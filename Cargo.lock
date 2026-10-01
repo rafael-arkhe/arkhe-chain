@@ -337,6 +337,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-e2e"
+version = "0.1.0"
+dependencies = [
+ "arkhe-replay",
+ "async-trait",
+ "blake3",
+ "serde",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
+name = "arkhe-exec"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hex",
+ "serde",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "arkhe-experiments"
 version = "0.1.0"
 dependencies = [
@@ -487,6 +509,16 @@ name = "arkhe-pea"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "arkhe-replay"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hex",
+ "serde",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

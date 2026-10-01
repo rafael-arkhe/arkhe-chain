@@ -41,9 +41,19 @@ members = [
     "crates/arkhe-ventoy",
     "crates/arkhe-hubble-ml",
     "crates/arkhe-experiments",
+
+    # Replay & Exec
+    "crates/arkhe-replay",
+    "crates/arkhe-e2e",
+    "crates/arkhe-exec",
 ]
 
 [workspace.dependencies]
+arkhe-replay = { path = "crates/arkhe-replay", version = "0.1.0" }
+arkhe-e2e = { path = "crates/arkhe-e2e", version = "0.1.0" }
+arkhe-exec = { path = "crates/arkhe-exec", version = "0.1.0" }
+hex = "0.4"
+async-trait = "0.1"
 # Camada 0
 blake3 = "1.5"
 ark-groth16 = "0.6.0"
