@@ -1,0 +1,12 @@
+[package]
+name = "arkhe-logos-blend"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ark-groth16 = { workspace = true }
+ark-bls12-381 = { workspace = true }
+ark-ff = { workspace = true }
+ark-ec = { workspace = true }
+ark-snark = { workspace = true }
+blake3 = { workspace = true }

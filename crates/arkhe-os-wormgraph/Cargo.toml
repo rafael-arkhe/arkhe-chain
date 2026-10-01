@@ -1,0 +1,10 @@
+[package]
+name = "arkhe-os-wormgraph"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+arkhe-os-core = { path = "../arkhe-os-core" }
+serde = { workspace = true }
+cid = { workspace = true }
+blake3 = { workspace = true }

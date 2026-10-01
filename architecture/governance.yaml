@@ -1,0 +1,4 @@
+quorum: "4/7"
+roles:
+  - validator
+  - auditor

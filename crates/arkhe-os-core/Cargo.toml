@@ -1,0 +1,15 @@
+[package]
+name = "arkhe-os-core"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "arkhe-os"
+path = "src/main.rs"
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+blake3 = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }

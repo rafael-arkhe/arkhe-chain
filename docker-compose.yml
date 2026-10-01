@@ -1,0 +1,66 @@
+# Deployment de referência do Arkhe.
+#
+# Objectivo: qualquer terceiro clona o repo, corre `docker compose up -d`,
+# e vê verificação funcionar. Sem ler o corpus.
+#
+# Custo alvo: ~$20/mês num VPS pequeno.
+# Hardware mínimo: 2 vCPU, 4GB RAM, 20GB disco.
+
+version: "3.9"
+
+services:
+  arkhe-os:
+    image: arkhe-os:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        SOURCE_DATE_EPOCH: 1787836800
+    environment:
+      # NOTA: "did:arkhe:" é um identificador interno não-resolvível.
+      # Não é um DID no sentido W3C. Ver anti-scope.md.
+      ARKHE_TRUST_ANCHOR: "arkhe:reference-node-2026"
+      ARKHE_DISK_BUDGET_BYTES: "1073741824"
+      RUST_LOG: "info"
+    ports:
+      - "8080:8080"
+    volumes:
+      - arkhe-ledger:/var/lib/arkhe/ledger
+      - arkhe-modules:/var/lib/arkhe/modules:ro
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+
+  arkhe-mcp:
+    image: arkhe-mcp:local
+    build:
+      context: .
+      dockerfile: Dockerfile.mcp
+    environment:
+      ARKHE_TRUST_ANCHOR: "arkhe:reference-node-2026"
+      ARKHE_BUDGET: "100.0"
+      RUST_LOG: "info"
+    ports:
+      - "8081:8081"
+    depends_on:
+      arkhe-os:
+        condition: service_healthy
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+
+volumes:
+  arkhe-ledger:
+  arkhe-modules:

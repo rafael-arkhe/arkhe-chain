@@ -1,0 +1,16 @@
+[package]
+name = "arkhe-ai-mcp"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "arkhe-mcp"
+path = "src/main.rs"
+
+[dependencies]
+arkhe-ai-core = { path = "../arkhe-ai-core" }
+arkhe-os-core = { path = "../arkhe-os-core" }
+postcard = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
