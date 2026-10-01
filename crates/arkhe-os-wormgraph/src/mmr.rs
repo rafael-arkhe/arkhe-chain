@@ -4,6 +4,12 @@ pub struct MerkleMountainRange {
     pub leaves: Vec<ArkheHash>,
 }
 
+impl Default for MerkleMountainRange {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MerkleMountainRange {
     pub fn new() -> Self {
         Self { leaves: Vec::new() }
