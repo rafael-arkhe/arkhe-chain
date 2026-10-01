@@ -54,6 +54,7 @@ O Arkhe OS é concebido sob um modelo de **segurança em camadas (Defense in Dep
 
 ### Camada 3 — Extensões e Interfaces Cross-Platform
 - **`arkhe-mobile`**: Binding C-ABI/FFI para execução em Android (JNI/Termux) e iOS (Swift).
+- **`arkhe-ffi`**: C-ABI e bridge FFI unificado (Diplomat/C-ABI) para geração automática de bindings multi-linguagem (C, C++, Python, C#/.NET, Go).
 - **`arkhe-code-review`**: Analisador estático de código acoplado à IA.
 - **`arkhe-web4`**: Nó de rede descentralizado para comunicação peer-to-peer.
 - **`arkhe-dotnet`**: Interop para ambientes executáveis .NET CLR.

@@ -35,6 +35,7 @@ members = [
     "crates/arkhe-governance",
     "crates/arkhe-pea",
     "crates/arkhe-mobile",
+    "crates/arkhe-ffi",
 
     # Camada 4 — Experimentos
     "crates/arkhe-ventoy",
