@@ -161,7 +161,8 @@ impl TestRun {
             .await
             .map_err(|e| E2eError::AgentFailed(e.to_string()))?;
 
-        self.cache.insert(ReplayEntry::permanent(hash, output.clone(), now))?;
+        self.cache
+            .insert(ReplayEntry::permanent(hash, output.clone(), now))?;
         self.steps.push(Step::AgentAction {
             description: description.to_string(),
             hash,
@@ -174,12 +175,7 @@ impl TestRun {
         })
     }
 
-    pub fn assert<C: AssertionChecker>(
-        &mut self,
-        description: &str,
-        context: &str,
-        checker: &C,
-    ) {
+    pub fn assert<C: AssertionChecker>(&mut self, description: &str, context: &str, checker: &C) {
         let result = checker.check(description, context);
         self.steps.push(Step::Assertion {
             description: description.to_string(),
@@ -201,7 +197,9 @@ impl TestRun {
         h.update(self.name.as_bytes());
         for step in &self.steps {
             match step {
-                Step::AgentAction { hash, from_replay, .. } => {
+                Step::AgentAction {
+                    hash, from_replay, ..
+                } => {
                     h.update(hash);
                     h.update(&[u8::from(*from_replay)]);
                 }

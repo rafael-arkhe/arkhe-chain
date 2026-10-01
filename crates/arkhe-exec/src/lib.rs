@@ -98,7 +98,11 @@ impl ExecScope {
         Ok(self.attempts)
     }
 
-    pub fn set(&mut self, key: impl Into<String>, value: impl Into<String>) -> Result<(), ExecError> {
+    pub fn set(
+        &mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<(), ExecError> {
         if self.frozen {
             return Err(ExecError::Frozen(self.id.clone()));
         }
@@ -247,7 +251,8 @@ mod tests {
     #[test]
     fn duplicate_scope_rejected() {
         let mut reg = ExecRegistry::new();
-        reg.create("dup", ScopeSpec::new("dup", Scope::Worker)).unwrap();
+        reg.create("dup", ScopeSpec::new("dup", Scope::Worker))
+            .unwrap();
         assert!(matches!(
             reg.create("dup", ScopeSpec::new("dup", Scope::Worker)),
             Err(ExecError::DuplicateScope(_))

@@ -13,10 +13,7 @@ pub enum ReplayError {
     #[error("entrada expirada: {0}")]
     Expired(String),
     #[error("hash inconsistente: esperado {expected}, obtido {actual}")]
-    HashMismatch {
-        expected: String,
-        actual: String,
-    },
+    HashMismatch { expected: String, actual: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,11 +139,7 @@ impl<V> ReplayCache<V> {
         Ok(())
     }
 
-    pub fn get(
-        &self,
-        key: &[u8; 32],
-        now_ns: u64,
-    ) -> Result<Option<&ReplayEntry<V>>, ReplayError> {
+    pub fn get(&self, key: &[u8; 32], now_ns: u64) -> Result<Option<&ReplayEntry<V>>, ReplayError> {
         let entry = match self.entries.get(key) {
             None => {
                 self.bump(|s| s.misses += 1);
@@ -296,7 +289,9 @@ mod tests {
 
         cache.insert(ReplayEntry::permanent(k1, 1u32, 100)).unwrap();
         cache.insert(ReplayEntry::permanent(k2, 2u32, 200)).unwrap();
-        cache.insert(ReplayEntry::permanent(k1, 10u32, 300)).unwrap();
+        cache
+            .insert(ReplayEntry::permanent(k1, 10u32, 300))
+            .unwrap();
         cache.insert(ReplayEntry::permanent(k3, 3u32, 400)).unwrap();
 
         assert!(cache.get(&k1, 1000).unwrap().is_some());
