@@ -1,6 +1,6 @@
+use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
-use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MobileInitConfig {
@@ -143,7 +143,8 @@ mod tests {
     #[test]
     fn test_mobile_init_and_status() {
         unsafe {
-            let config = r#"{"trust_anchor":"arkhe:test-anchor","max_memory_mb":16,"enable_pqc":true}"#;
+            let config =
+                r#"{"trust_anchor":"arkhe:test-anchor","max_memory_mb":16,"enable_pqc":true}"#;
             let config_c = CString::new(config).unwrap();
             let init_res_ptr = arkhe_mobile_init(config_c.as_ptr());
             let init_res = CStr::from_ptr(init_res_ptr).to_str().unwrap();
