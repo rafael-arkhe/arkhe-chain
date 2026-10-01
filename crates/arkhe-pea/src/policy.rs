@@ -5,6 +5,12 @@ pub struct PolicyEngine {
     pub active_hotfixes: Vec<String>,
 }
 
+impl Default for PolicyEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PolicyEngine {
     pub fn new() -> Self {
         Self {

@@ -5,6 +5,12 @@ pub struct FlockManager {
     pub nodes: Vec<String>,
 }
 
+impl Default for FlockManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FlockManager {
     pub fn new() -> Self {
         Self { nodes: Vec::new() }

@@ -4,6 +4,12 @@ pub struct FailClosedOrchestrator {
     pub lock_points: usize,
 }
 
+impl Default for FailClosedOrchestrator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FailClosedOrchestrator {
     pub fn new() -> Self {
         Self { lock_points: 4 }
