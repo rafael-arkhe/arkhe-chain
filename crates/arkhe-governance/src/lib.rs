@@ -1,2 +1,2 @@
-pub mod vote;
 pub mod quorum;
+pub mod vote;

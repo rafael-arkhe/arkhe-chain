@@ -7,7 +7,9 @@ pub struct PolicyEngine {
 
 impl PolicyEngine {
     pub fn new() -> Self {
-        Self { active_hotfixes: Vec::new() }
+        Self {
+            active_hotfixes: Vec::new(),
+        }
     }
 
     pub fn apply_hotfix(&mut self, id: impl Into<String>) {

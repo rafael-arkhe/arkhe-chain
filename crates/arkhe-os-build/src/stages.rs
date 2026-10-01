@@ -1,5 +1,5 @@
-use arkhe_os_core::error::ArkheError;
 use crate::receipt::StageReceipt;
+use arkhe_os_core::error::ArkheError;
 
 pub fn execute_8_stages(input: &[u8]) -> Result<Vec<StageReceipt>, ArkheError> {
     let mut receipts = Vec::new();

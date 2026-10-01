@@ -9,7 +9,11 @@ pub struct IPv7Packet {
 }
 
 impl IPv7Packet {
-    pub fn new(source: impl Into<String>, destination: impl Into<String>, payload: Vec<u8>) -> Self {
+    pub fn new(
+        source: impl Into<String>,
+        destination: impl Into<String>,
+        payload: Vec<u8>,
+    ) -> Self {
         Self {
             version: 7,
             source: source.into(),

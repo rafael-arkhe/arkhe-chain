@@ -1,2 +1,2 @@
-pub mod stages;
 pub mod receipt;
+pub mod stages;

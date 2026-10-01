@@ -1,3 +1,3 @@
-pub mod safetensors;
 pub mod gguf;
 pub mod onnx;
+pub mod safetensors;

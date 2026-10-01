@@ -1,7 +1,10 @@
-use std::collections::{HashMap, HashSet};
 use arkhe_os_core::error::ArkheError;
+use std::collections::{HashMap, HashSet};
 
-pub fn resolve_dfs_tricolor(nodes: &[String], deps: &HashMap<String, Vec<String>>) -> Result<Vec<String>, ArkheError> {
+pub fn resolve_dfs_tricolor(
+    nodes: &[String],
+    deps: &HashMap<String, Vec<String>>,
+) -> Result<Vec<String>, ArkheError> {
     let mut visited = HashSet::new();
     let mut visiting = HashSet::new();
     let mut order = Vec::new();
@@ -14,7 +17,10 @@ pub fn resolve_dfs_tricolor(nodes: &[String], deps: &HashMap<String, Vec<String>
         order: &mut Vec<String>,
     ) -> Result<(), ArkheError> {
         if visiting.contains(node) {
-            return Err(ArkheError::ModuleError(format!("Cycle detected at {}", node)));
+            return Err(ArkheError::ModuleError(format!(
+                "Cycle detected at {}",
+                node
+            )));
         }
         if !visited.contains(node) {
             visiting.insert(node.to_string());
