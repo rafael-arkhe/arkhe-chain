@@ -1,7 +1,7 @@
-use arkhe_os_core::types::GateResult;
-use arkhe_os_verify::verify::verify_4_gates;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
+use arkhe_os_core::types::GateResult;
+use arkhe_os_verify::verify::verify_4_gates;
 
 /// Returns the Arkhe FFI bridge version.
 ///
@@ -138,8 +138,7 @@ mod tests {
     fn test_ffi_verify_module_json() {
         unsafe {
             let valid_payload = b"12345678";
-            let json_ptr =
-                arkhe_ffi_verify_module_json(valid_payload.as_ptr(), valid_payload.len());
+            let json_ptr = arkhe_ffi_verify_module_json(valid_payload.as_ptr(), valid_payload.len());
             let json_str = CStr::from_ptr(json_ptr).to_str().unwrap();
             assert!(json_str.contains(r#""status":"pass""#));
             arkhe_ffi_free_string(json_ptr);
