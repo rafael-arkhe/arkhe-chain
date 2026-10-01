@@ -1,0 +1,96 @@
+[workspace]
+resolver = "2"
+
+members = [
+    # Camada 0 — Fundamentos
+    "crates/arkhe-crypto-sharing",
+    "crates/arkhe-logos-blend",
+    "crates/arkhe-ipv7",
+
+    # Camada 1 — Sistema Operativo
+    "crates/arkhe-os-core",
+    "crates/arkhe-os-config",
+    "crates/arkhe-os-modules",
+    "crates/arkhe-os-build",
+    "crates/arkhe-os-boot",
+    "crates/arkhe-os-verify",
+    "crates/arkhe-os-wormgraph",
+    "crates/arkhe-iso",
+    "crates/arkhe-image-builder",
+    "crates/arkhe-flock",
+    "crates/arkhe-consensus-tpm",
+
+    # Camada 2 — Servidor MCP de IA
+    "crates/arkhe-ai-core",
+    "crates/arkhe-ai-context",
+    "crates/arkhe-ai-routing",
+    "crates/arkhe-ai-verify",
+    "crates/arkhe-ai-mcp",
+
+    # Camada 3 — Extensões e Ferramentas
+    "crates/arkhe-code-review",
+    "crates/arkhe-web4",
+    "crates/arkhe-dotnet",
+    "crates/arkhe-domains",
+    "crates/arkhe-governance",
+    "crates/arkhe-pea",
+
+    # Camada 4 — Experimentos
+    "crates/arkhe-ventoy",
+    "crates/arkhe-hubble-ml",
+    "crates/arkhe-experiments",
+]
+
+[workspace.dependencies]
+# Camada 0
+blake3 = "1.5"
+ark-groth16 = "0.6.0"
+ark-bls12-381 = "0.6.0"
+ark-ff = "0.6.0"
+ark-ec = "0.6.0"
+ark-snark = "0.6.0"
+rand = "0.8"
+zeroize = "1.8"
+
+# Camada 1
+serde = { version = "1.0", features = ["derive"] }
+postcard = { version = "1.0", features = ["alloc"] }
+thiserror = "1.0"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+clap = { version = "4.6", features = ["derive"] }
+which = "8.0"
+walkdir = "2"
+tempfile = "3"
+sha2 = "0.10"
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+ml-dsa = "0.1.0"
+ed25519-dalek = "2.2"
+bs58 = "0.5"
+cid = "0.11"
+multihash = "0.19"
+
+# Camada 2
+tokio = { version = "1", features = ["full"] }
+axum = "0.7"
+tower = "0.5"
+hyper = "1"
+reqwest = { version = "0.12", features = ["json"] }
+
+# Camada 3
+tss-esapi = "7.5"
+
+# Dev
+criterion = "0.5"
+proptest = "1.5"
+mockall = "0.13"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+opt-level = 1

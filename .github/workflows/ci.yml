@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.87.0"
+
+jobs:
+  # ═══════════════════════════════════════════
+  # QG-01 — Formatação
+  # ═══════════════════════════════════════════
+  fmt:
+    name: "QG-01 — fmt"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  # ═══════════════════════════════════════════
+  # QG-02 — Clippy
+  # ═══════════════════════════════════════════
+  clippy:
+    name: "QG-02 — clippy"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  # ═══════════════════════════════════════════
+  # QG-03 — Testes
+  # ═══════════════════════════════════════════
+  test:
+    name: "QG-03 — test"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --verbose
+
+  # ═══════════════════════════════════════════
+  # QG-04 — Build de release
+  # ═══════════════════════════════════════════
+  build:
+    name: "QG-04 — build"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --workspace --release
+
+  # ═══════════════════════════════════════════
+  # QG-ARCH-01 — Completude arquitectural
+  # ═══════════════════════════════════════════
+  architecture:
+    name: "QG-ARCH-01 — completude"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: "Falsificador: architecture/test.sh"
+        run: bash architecture/test.sh
+
+  # ═══════════════════════════════════════════
+  # QG-ARCH-02 — Deployment de referência
+  # ═══════════════════════════════════════════
+  reference-deploy:
+    name: "QG-ARCH-02 — reference"
+    runs-on: ubuntu-latest
+    needs: [architecture, build]
+    steps:
+      - uses: actions/checkout@v4
+      - name: "Build imagens"
+        run: docker compose build
+      - name: "Verificar NFRs"
+        run: bash architecture/verify-reference.sh
+      - name: "Dump logs em falha"
+        if: failure()
+        run: docker compose logs
+
+  # ═══════════════════════════════════════════
+  # QG-META-01 — INV-META-01
+  # ═══════════════════════════════════════════
+  meta-invariants:
+    name: "QG-META-01 — meta-invariants"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: "Verificar que verificadores falham"
+        run: bash scripts/verify-meta-invariants.sh

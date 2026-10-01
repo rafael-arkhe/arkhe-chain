@@ -1,0 +1,8 @@
+[package]
+name = "arkhe-ai-verify"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+arkhe-os-core = { path = "../arkhe-os-core" }
+serde = { workspace = true }
