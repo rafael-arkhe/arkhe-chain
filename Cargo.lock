@@ -344,6 +344,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-ffi"
+version = "0.1.0"
+dependencies = [
+ "arkhe-ai-mcp",
+ "arkhe-os-core",
+ "arkhe-os-verify",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "arkhe-flock"
 version = "0.1.0"
 dependencies = [
