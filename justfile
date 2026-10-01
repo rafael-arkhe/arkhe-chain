@@ -51,11 +51,23 @@ meta-invariants:
 build:
     cargo build --workspace --release
 
+build-pc:
+    bash scripts/build-pc.sh release native
+
+build-mobile:
+    bash scripts/build-mobile.sh
+
 build-iso:
     cargo run -p arkhe-iso -- build
 
 build-image:
     cargo run -p arkhe-image-builder -- build
+
+install-pc:
+    bash scripts/install-pc.sh
+
+install-mobile:
+    bash scripts/install-mobile.sh
 
 # ═══════════════════════════════════════════
 # Deployment

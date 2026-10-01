@@ -398,6 +398,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-mobile"
+version = "0.1.0"
+dependencies = [
+ "arkhe-ai-mcp",
+ "arkhe-os-core",
+ "arkhe-os-verify",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
 name = "arkhe-os-boot"
 version = "0.1.0"
 dependencies = [
