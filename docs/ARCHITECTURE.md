@@ -81,3 +81,9 @@ O Arkhe OS é concebido sob um modelo de **segurança em camadas (Defense in Dep
 
 Toda a compilação do Arkhe OS pode utilizar a variável de ambiente `SOURCE_DATE_EPOCH` (padrão `1787836800`).
 Isso garante que a compilação gere hashes de saída idênticos independentemente da máquina ou do momento de compilação.
+
+---
+
+## 5. Suporte a Extensões e Formatos do Corpus
+
+O Arkhe OS reconhece e valida um catálogo canónico de extensões em 10 categorias cruciais para operabilidade (P0), integração (P1), rigor formal (P2), distribuição (P3) e análise em escala (P4). Para a especificação exata de cada extensão, ponto de ligação arquitetural e falsificador associado, consulte [**Especificação de Extensões e Formatos do Corpus**](EXTENSOES_E_FORMATOS.md).

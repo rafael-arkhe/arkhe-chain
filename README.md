@@ -132,6 +132,7 @@ Para detalhes detalhados sobre compilação APK/iOS Xcode framework, consulte [d
 ## 📚 Documentação Técnica Complementar
 
 - [**Arquitetura Detalhada**](docs/ARCHITECTURE.md)
+- [**Especificação de Extensões e Formatos do Corpus**](docs/EXTENSOES_E_FORMATOS.md)
 - [**Pesquisa e Avaliação: Implementação de Mais Linguagens**](docs/research-multi-language-bindings.md)
 - [**Modelo de Ameaças e Segurança Zero-Trust**](docs/SECURITY.md)
 - [**Guia de Instalação para PC / Servidor**](docs/PC_INSTALLATION.md)

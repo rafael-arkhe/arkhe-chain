@@ -1,46 +1,9 @@
-# Arkhe MCP — servidor MCP de IA
-FROM rust:1.87-slim AS builder
-
-WORKDIR /build
-
-RUN apt-get update && apt-get install -y \
-    pkg-config \
-    libssl-dev \
-    && rm -rf /var/lib/apt/lists/*
-
-COPY Cargo.toml Cargo.lock ./
-COPY crates/arkhe-ai-core/Cargo.toml crates/arkhe-ai-core/
-COPY crates/arkhe-ai-context/Cargo.toml crates/arkhe-ai-context/
-COPY crates/arkhe-ai-routing/Cargo.toml crates/arkhe-ai-routing/
-COPY crates/arkhe-ai-verify/Cargo.toml crates/arkhe-ai-verify/
-COPY crates/arkhe-ai-mcp/Cargo.toml crates/arkhe-ai-mcp/
-RUN mkdir -p crates/arkhe-ai-core/src crates/arkhe-ai-context/src \
-    crates/arkhe-ai-routing/src crates/arkhe-ai-verify/src \
-    crates/arkhe-ai-mcp/src && \
-    echo "fn main() {}" > crates/arkhe-ai-core/src/lib.rs && \
-    echo "fn main() {}" > crates/arkhe-ai-context/src/lib.rs && \
-    echo "fn main() {}" > crates/arkhe-ai-routing/src/lib.rs && \
-    echo "fn main() {}" > crates/arkhe-ai-verify/src/lib.rs && \
-    echo "fn main() {}" > crates/arkhe-ai-mcp/src/lib.rs && \
-    cargo build --release 2>/dev/null || true
-
+FROM rust:1.82-slim-bookworm AS builder
+WORKDIR /app
 COPY . .
-
 RUN cargo build --release --bin arkhe-mcp
 
-FROM debian:bookworm-slim
-
-RUN apt-get update && apt-get install -y ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/*
-
-COPY --from=builder /build/target/release/arkhe-mcp /usr/local/bin/
-
-RUN useradd -r -s /bin/false arkhe
-USER arkhe
-
-EXPOSE 8081
-
-HEALTHCHECK --interval=10s --timeout=3s --retries=5 \
-    CMD curl -sf http://localhost:8081/health || exit 1
-
-CMD ["arkhe-mcp", "serve"]
+FROM gcr.io/distroless/cc-debian12:nonroot
+COPY --from=builder /app/target/release/arkhe-mcp /usr/bin/arkhe-mcp
+USER 65532:65532
+ENTRYPOINT ["/usr/bin/arkhe-mcp"]

@@ -1,0 +1,13 @@
+Source: arkhe-os
+Section: admin
+Priority: optional
+Maintainer: Arkhe OS Core Team <dev@arkhe.os>
+Build-Depends: debhelper-compat (= 13), rustc, cargo
+Standards-Version: 4.6.2
+
+Package: arkhe-os
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, bcachefs-tools, nftables, systemd
+Description: Deterministic Verified Operating System
+ Arkhe OS is a deterministic, AI-first operating system with zero-trust execution
+ and cryptographically verifiable state ledger.

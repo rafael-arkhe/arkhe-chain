@@ -1,0 +1,19 @@
+[package]
+name = "arkhe-cli-tui"
+version = "0.1.0"
+edition = "2021"
+description = "Terminal UI para o Arkhe OS"
+
+[[bin]]
+name = "arkhe-tui"
+path = "src/main.rs"
+
+[dependencies]
+ratatui = "0.26"
+crossterm = "0.28"
+serde = { workspace = true }
+thiserror = { workspace = true }
+hex = { workspace = true }
+
+[dev-dependencies]
+ratatui = "0.26"
