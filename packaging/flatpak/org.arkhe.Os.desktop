@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Arkhe OS
+Comment=Deterministic Verified Operating System Console
+Exec=arkhe-cli-tui
+Icon=org.arkhe.Os
+Terminal=true
+Categories=System;TerminalEmulator;

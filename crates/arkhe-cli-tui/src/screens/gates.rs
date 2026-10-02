@@ -41,10 +41,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, gates: &[Gate]) {
             ratatui::layout::Constraint::Length(20),
         ],
     )
-    .header(
-        Row::new(vec!["ID", "GATE", "DETALHE", "RECORD_HASH"])
-            .style(Palette::dim()),
-    )
+    .header(Row::new(vec!["ID", "GATE", "DETALHE", "RECORD_HASH"]).style(Palette::dim()))
     .block(
         Block::default()
             .title(" GATES ")

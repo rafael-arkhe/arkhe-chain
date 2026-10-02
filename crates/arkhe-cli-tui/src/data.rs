@@ -105,7 +105,12 @@ pub struct Gate {
 }
 
 impl Gate {
-    pub fn verified(id: u8, name: impl Into<String>, detail: impl Into<String>, hash: [u8; 32]) -> Self {
+    pub fn verified(
+        id: u8,
+        name: impl Into<String>,
+        detail: impl Into<String>,
+        hash: [u8; 32],
+    ) -> Self {
         Self {
             id,
             name: name.into(),
@@ -226,7 +231,12 @@ impl MockDataSource {
         };
 
         let gates = vec![
-            Gate::verified(0, "Sanitização", "1.2 GB · 35 KV · 338 tensores", [0x11; 32]),
+            Gate::verified(
+                0,
+                "Sanitização",
+                "1.2 GB · 35 KV · 338 tensores",
+                [0x11; 32],
+            ),
             Gate::verified(1, "Hash", "SHA-256: 3a4f5c8a9b7d6e3f", [0x22; 32]),
             Gate::nonexistent(2, "Assinatura", "bundle Sigstore ausente"),
             Gate::nonexistent(3, "Inclusão", "sem prova de inclusão"),
@@ -326,7 +336,8 @@ impl MockDataSource {
             },
             Invariant {
                 id: "INV-META-01".into(),
-                statement: "Todo artefacto cujo nome declara verificação tem de poder falhar".into(),
+                statement: "Todo artefacto cujo nome declara verificação tem de poder falhar"
+                    .into(),
                 falsifier: "Script de verificação passa sob input adversarial".into(),
                 category: InvariantCategory::Governance,
                 status: ArkheStatus::Partial,
