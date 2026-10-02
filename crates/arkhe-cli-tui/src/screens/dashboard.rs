@@ -1,0 +1,131 @@
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::Frame;
+
+use crate::components::render_status_badge;
+use crate::data::GlobalState;
+use crate::theme::Palette;
+
+pub fn render(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(7),
+            Constraint::Length(5),
+            Constraint::Min(0),
+        ])
+        .split(area);
+
+    render_verdict(frame, chunks[0], state);
+    render_metrics(frame, chunks[1], state);
+    render_footer(frame, chunks[2], state);
+}
+
+fn render_verdict(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
+    let block = Block::default()
+        .title(" ARKHE ")
+        .borders(Borders::ALL)
+        .border_style(Palette::border_hi())
+        .style(Palette::base());
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines = Vec::new();
+    lines.push(Line::from(""));
+    let mut verdict = Vec::new();
+    verdict.push(Span::raw("  "));
+    verdict.extend(render_status_badge(state.status).spans);
+    lines.push(Line::from(verdict));
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("  Âncora:  ", Palette::dim()),
+        Span::styled(
+            state
+                .trust_anchor
+                .clone()
+                .unwrap_or_else(|| "(ausente)".into()),
+            Palette::accent(),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("  Budget:  ", Palette::dim()),
+        Span::styled(
+            format!("{:.2} / {:.2}", state.budget_used, state.budget_total),
+            if state.budget_exceeded() {
+                Style::default().fg(Palette::FAILED)
+            } else {
+                Palette::base()
+            },
+        ),
+    ]));
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_metrics(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
+    let block = Block::default()
+        .title(" MÉTRICAS ")
+        .borders(Borders::ALL)
+        .border_style(Palette::border())
+        .style(Palette::base());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("  Gates:        ", Palette::muted()),
+            Span::raw(format!(
+                "{}/{}",
+                state.gates_ok, state.gates_total
+            )),
+        ]),
+        Line::from(vec![
+            Span::styled("  Invariantes:  ", Palette::muted()),
+            Span::raw(format!(
+                "{}/{}",
+                state.invariants_ok, state.invariants_total
+            )),
+        ]),
+        Line::from(vec![
+            Span::styled("  Eventos:      ", Palette::muted()),
+            Span::raw(state.events_total.to_string()),
+        ]),
+    ];
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
+    let block = Block::default()
+        .title(" ESTADO ")
+        .borders(Borders::ALL)
+        .border_style(Palette::border())
+        .style(Palette::base());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let anchor_present = state.trust_anchor.is_some();
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("  Trust anchor: ", Palette::muted()),
+            if anchor_present {
+                Span::styled("\u{2713} configurada", Style::default().fg(Palette::VERIFIED))
+            } else {
+                Span::styled("\u{2717} ausente", Style::default().fg(Palette::FAILED))
+            },
+        ]),
+        Line::from(vec![
+            Span::styled("  Budget:       ", Palette::muted()),
+            if state.budget_exceeded() {
+                Span::styled("\u{2717} excedido", Style::default().fg(Palette::FAILED))
+            } else {
+                Span::styled("\u{2713} OK", Style::default().fg(Palette::VERIFIED))
+            },
+        ]),
+    ];
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
