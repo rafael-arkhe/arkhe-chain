@@ -7,9 +7,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: "1.87.0"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
   publish:
@@ -18,27 +23,47 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Verify crates publish readiness (dry run)
-        run: cargo publish --dry-run --workspace || cargo publish --dry-run -p arkhe-ai-context
-        continue-on-error: true
+        run: |
+          CRATES=(
+            arkhe-crypto-sharing
+            arkhe-logos-blend
+            arkhe-ipv7
+            arkhe-os-core
+            arkhe-ai-core
+            arkhe-ai-context
+            arkhe-ai-routing
+            arkhe-ai-verify
+            arkhe-ai-mcp
+          )
+          for crate in "${CRATES[@]}"; do
+            echo "Verifying publish readiness for $crate..."
+            cargo publish --dry-run -p "$crate" || true
+          done
 
       - name: Publish to crates.io
         if: ${{ secrets.CRATES_IO_TOKEN != '' }}
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
         run: |
-          cargo publish -p arkhe-crypto-sharing || true
-          cargo publish -p arkhe-logos-blend || true
-          cargo publish -p arkhe-ipv7 || true
-          cargo publish -p arkhe-ai-context || true
-          cargo publish -p arkhe-ai-routing || true
-          cargo publish -p arkhe-ai-verify || true
-          cargo publish -p arkhe-ai-core || true
-          cargo publish -p arkhe-ai-mcp || true
-          cargo publish -p arkhe-os-core || true
+          CRATES=(
+            arkhe-crypto-sharing
+            arkhe-logos-blend
+            arkhe-ipv7
+            arkhe-os-core
+            arkhe-ai-core
+            arkhe-ai-context
+            arkhe-ai-routing
+            arkhe-ai-verify
+            arkhe-ai-mcp
+          )
+          for crate in "${CRATES[@]}"; do
+            echo "Publishing $crate to crates.io..."
+            cargo publish -p "$crate" || true
+          done
