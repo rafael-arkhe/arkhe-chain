@@ -1,4 +1,6 @@
+pub mod attestation;
 pub mod gates;
+pub mod trust;
 pub mod verify;
 
 #[cfg(test)]

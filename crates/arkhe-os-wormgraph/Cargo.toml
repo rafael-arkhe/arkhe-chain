@@ -8,3 +8,6 @@ arkhe-os-core = { path = "../arkhe-os-core" }
 serde = { workspace = true }
 cid = { workspace = true }
 blake3 = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
