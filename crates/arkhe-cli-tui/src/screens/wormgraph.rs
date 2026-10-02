@@ -1,98 +1,86 @@
+use ratatui::layout::Rect;
+use ratatui::widgets::{Block, Borders, Row, Table};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Rect};
-use ratatui::style::{Style, Modifier};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table};
 
-use crate::app::App;
-use crate::components::hash_chip::HashChip;
-use crate::theme::{ACCENT, BORDER, BORDER_HI, FG, MUTED, SURFACE};
+use crate::components::HashChip;
+use crate::data::WormEvent;
+use crate::theme::Palette;
 
-pub fn render_wormgraph(f: &mut Frame, app: &App, area: Rect) {
-    let header_cells = ["Timestamp UTC", "Tipo", "Resumo", "CID Truncado"]
+pub fn render(frame: &mut Frame<'_>, area: Rect, events: &[WormEvent], selected: usize) {
+    let rows: Vec<Row<'_>> = events
         .iter()
-        .map(|h| Cell::from(*h).style(Style::default().fg(MUTED)));
-    let header = Row::new(header_cells).height(1).bottom_margin(1);
-
-    let rows = app.wormgraph_events.iter().enumerate().map(|(idx, event)| {
-        let is_selected = idx == app.selected_event_idx;
-        let style = if is_selected {
-            Style::default().bg(BORDER_HI).fg(FG).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(FG)
-        };
-
-        let cid_span = HashChip::render_span(&event.cid, false);
-
-        Row::new(vec![
-            Cell::from(event.timestamp.clone()),
-            Cell::from(event.kind.clone()),
-            Cell::from(event.summary.clone()),
-            Cell::from(cid_span),
-        ])
-        .style(style)
-    });
+        .enumerate()
+        .map(|(i, e)| {
+            let style = if i == selected {
+                Palette::selected()
+            } else {
+                Palette::base()
+            };
+            Row::new(vec![
+                format!("#{}", e.sequence),
+                e.kind.code().to_string(),
+                e.summary.clone(),
+                HashChip::truncated(e.cid.clone()).render(),
+            ])
+            .style(style)
+        })
+        .collect();
 
     let table = Table::new(
         rows,
         [
-            Constraint::Length(22),
-            Constraint::Length(15),
-            Constraint::Length(30),
-            Constraint::Min(18),
+            ratatui::layout::Constraint::Length(8),
+            ratatui::layout::Constraint::Length(14),
+            ratatui::layout::Constraint::Min(30),
+            ratatui::layout::Constraint::Length(28),
         ],
     )
-    .header(header)
+    .header(Row::new(vec!["SEQ", "KIND", "RESUMO", "CID"]).style(Palette::dim()))
     .block(
         Block::default()
+            .title(" WORMGRAPH ")
             .borders(Borders::ALL)
-            .title(" WormGraph (Append-Only Ledger) [Enter: Detalhe / ↑↓: Navegar] ")
-            .border_style(Style::default().fg(BORDER)),
+            .border_style(Palette::border_hi())
+            .style(Palette::base()),
     );
 
-    f.render_widget(table, area);
+    frame.render_widget(table, area);
+}
 
-    if app.event_detail_expanded {
-        if let Some(event) = app.wormgraph_events.get(app.selected_event_idx) {
-            let popup_area = crate::centered_rect(70, 60, area);
-            f.render_widget(Clear, popup_area);
+pub fn render_detail(frame: &mut Frame<'_>, area: Rect, event: &WormEvent) {
+    let block = Block::default()
+        .title(" DETALHE ")
+        .borders(Borders::ALL)
+        .border_style(Palette::border_hi())
+        .style(Palette::surface());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
 
-            let text = vec![
-                Line::from(vec![
-                    Span::styled("Timestamp: ", Style::default().fg(MUTED)),
-                    Span::styled(&event.timestamp, Style::default().fg(FG)),
-                ]),
-                Line::from(vec![
-                    Span::styled("Tipo de Evento: ", Style::default().fg(MUTED)),
-                    Span::styled(&event.kind, Style::default().fg(ACCENT)),
-                ]),
-                Line::from(vec![
-                    Span::styled("CID Completo: ", Style::default().fg(MUTED)),
-                    Span::styled(&event.cid, Style::default().fg(FG)),
-                ]),
-                Line::from(vec![
-                    Span::styled("Record Hash: ", Style::default().fg(MUTED)),
-                    Span::styled(&event.record_hash, Style::default().fg(FG)),
-                ]),
-                Line::from(""),
-                Line::from(Span::styled("Payload Preview:", Style::default().fg(MUTED))),
-                Line::from(Span::styled(&event.payload, Style::default().fg(FG))),
-                Line::from(""),
-                Line::from(Span::styled("Prova de Inclusão Merkle: VÁLIDA (✓)", Style::default().fg(crate::theme::VERIFIED))),
-                Line::from(""),
-                Line::from(Span::styled("[Esc/Enter para fechar]", Style::default().fg(MUTED))),
-            ];
-
-            let popup = Paragraph::new(text)
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(" Auditoria Forense do Evento ")
-                        .border_style(Style::default().fg(BORDER_HI)),
-                )
-                .style(Style::default().bg(SURFACE));
-
-            f.render_widget(popup, popup_area);
-        }
+    let cid_full = HashChip::full(event.cid.clone()).render();
+    let mut lines = vec![
+        ratatui::text::Line::from(vec![
+            ratatui::text::Span::styled("seq:    ", Palette::dim()),
+            ratatui::text::Span::raw(event.sequence.to_string()),
+        ]),
+        ratatui::text::Line::from(vec![
+            ratatui::text::Span::styled("kind:   ", Palette::dim()),
+            ratatui::text::Span::styled(event.kind.code().to_string(), Palette::accent()),
+        ]),
+        ratatui::text::Line::from(vec![
+            ratatui::text::Span::styled("cid:    ", Palette::dim()),
+            ratatui::text::Span::raw(cid_full),
+        ]),
+        ratatui::text::Line::from(vec![
+            ratatui::text::Span::styled("resumo: ", Palette::dim()),
+            ratatui::text::Span::raw(event.summary.clone()),
+        ]),
+    ];
+    if let Some(p) = &event.payload_hex {
+        lines.push(ratatui::text::Line::from(vec![
+            ratatui::text::Span::styled("payload:", Palette::dim()),
+        ]));
+        lines.push(ratatui::text::Line::from(format!("  {p}")));
     }
+
+    frame.render_widget(ratatui::widgets::Paragraph::new(lines), inner);
 }

@@ -2,18 +2,18 @@
 name = "arkhe-cli-tui"
 version = "0.1.0"
 edition = "2021"
-description = "TUI para o Arkhe OS (Terminal UI com ratatui e fail-closed design)"
+description = "Terminal UI para o Arkhe OS"
+
+[[bin]]
+name = "arkhe-tui"
+path = "src/main.rs"
 
 [dependencies]
 ratatui = "0.26"
 crossterm = "0.28"
-tokio = { workspace = true }
 serde = { workspace = true }
-blake3 = { workspace = true }
+thiserror = { workspace = true }
 hex = { workspace = true }
 
-arkhe-os-core = { path = "../arkhe-os-core", version = "0.1.0" }
-arkhe-os-wormgraph = { path = "../arkhe-os-wormgraph", version = "0.1.0" }
-arkhe-os-verify = { path = "../arkhe-os-verify", version = "0.1.0" }
-arkhe-ai-core = { path = "../arkhe-ai-core", version = "0.1.0" }
-arkhe-replay = { path = "../arkhe-replay", version = "0.1.0" }
+[dev-dependencies]
+ratatui = "0.26"

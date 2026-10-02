@@ -303,17 +303,11 @@ dependencies = [
 name = "arkhe-cli-tui"
 version = "0.1.0"
 dependencies = [
- "arkhe-ai-core",
- "arkhe-os-core",
- "arkhe-os-verify",
- "arkhe-os-wormgraph",
- "arkhe-replay",
- "blake3",
  "crossterm 0.28.1",
  "hex",
  "ratatui",
  "serde",
- "tokio",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
