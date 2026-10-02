@@ -1,44 +1,58 @@
+use ratatui::layout::Rect;
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Borders, Row, Table};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Rect};
-use ratatui::style::Style;
-use ratatui::widgets::{Block, Borders, Cell, Row, Table};
 
-use crate::app::App;
-use crate::components::hash_chip::HashChip;
-use crate::components::status_badge::StatusBadge;
-use crate::theme::{BORDER, FG, MUTED};
+use crate::components::{badge_content, HashChip};
+use crate::data::Gate;
+use crate::theme::Palette;
 
-pub fn render_gates(f: &mut Frame, app: &App, area: Rect) {
-    let header_cells = ["Gate ID", "Nome", "Detalhe", "Record Hash", "Status"]
+pub fn render(frame: &mut Frame<'_>, area: Rect, gates: &[Gate]) {
+    let rows: Vec<Row<'_>> = gates
         .iter()
-        .map(|h| Cell::from(*h).style(Style::default().fg(MUTED)));
-    let header = Row::new(header_cells).height(1).bottom_margin(1);
-
-    let rows = app.gates.iter().map(|gate| {
-        let status_span = StatusBadge::render_span(gate.status, true);
-        let hash_span = HashChip::render_span(&gate.record_hash, false);
-
-        Row::new(vec![
-            Cell::from(format!("[Gate {}]", gate.id)),
-            Cell::from(gate.name.clone()).style(Style::default().fg(FG)),
-            Cell::from(gate.detail.clone()).style(Style::default().fg(MUTED)),
-            Cell::from(hash_span),
-            Cell::from(status_span),
-        ])
-    });
+        .map(|g| {
+            let badge = badge_content(g.status);
+            let hash_cell = match g.record_hash {
+                Some(h) => HashChip::truncated(hex::encode(h)).render(),
+                None => "\u{2014}".into(),
+            };
+            Row::new(vec![
+                format!("Gate {}", g.id),
+                format!("{} {}", badge.symbol, g.name),
+                g.detail.clone(),
+                hash_cell,
+            ])
+            .style(match g.status {
+                crate::data::ArkheStatus::Verified => Palette::base(),
+                crate::data::ArkheStatus::Failed => {
+                    ratatui::style::Style::default().fg(Palette::FAILED)
+                }
+                _ => Palette::muted(),
+            })
+        })
+        .collect();
 
     let table = Table::new(
         rows,
         [
-            Constraint::Length(10),
-            Constraint::Length(20),
-            Constraint::Length(25),
-            Constraint::Length(18),
-            Constraint::Min(15),
+            ratatui::layout::Constraint::Length(8),
+            ratatui::layout::Constraint::Length(24),
+            ratatui::layout::Constraint::Min(20),
+            ratatui::layout::Constraint::Length(20),
         ],
     )
-    .header(header)
-    .block(Block::default().borders(Borders::ALL).title(" Pipeline de 4 Gates ").border_style(Style::default().fg(BORDER)));
+    .header(
+        Row::new(vec!["ID", "GATE", "DETALHE", "RECORD_HASH"])
+            .style(Palette::dim()),
+    )
+    .block(
+        Block::default()
+            .title(" GATES ")
+            .borders(Borders::ALL)
+            .border_style(Palette::border_hi())
+            .style(Palette::base()),
+    );
 
-    f.render_widget(table, area);
+    frame.render_widget(table, area);
+    let _ = Line::from("").style(Palette::base());
 }

@@ -1,68 +1,228 @@
-use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::Style;
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::Frame;
 
-use crate::app::App;
-use crate::components::cost_preview::CostPreview;
-use crate::components::hash_chip::HashChip;
-use crate::theme::{ACCENT, BORDER, FG, MUTED};
+use crate::components::{render_cost_preview, HashChip};
+use crate::data::{CostEstimate, InferenceResult};
+use crate::theme::Palette;
 
-pub fn render_infer(f: &mut Frame, app: &App, area: Rect) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InferPhase {
+    Editing,
+    Previewing,
+    Executing,
+    Done,
+    Failed,
+}
+
+impl InferPhase {
+    pub fn can_execute(self) -> bool {
+        matches!(self, InferPhase::Previewing)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct InferState {
+    pub prompt: String,
+    pub capability: String,
+    pub phase: InferPhase,
+    pub estimate: Option<CostEstimate>,
+    pub result: Option<InferenceResult>,
+    pub error: Option<String>,
+}
+
+impl Default for InferState {
+    fn default() -> Self {
+        Self {
+            prompt: String::new(),
+            capability: "text_generation".into(),
+            phase: InferPhase::Editing,
+            estimate: None,
+            result: None,
+            error: None,
+        }
+    }
+}
+
+impl InferState {
+    pub fn type_char(&mut self, c: char) {
+        if self.phase == InferPhase::Editing {
+            self.prompt.push(c);
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        if self.phase == InferPhase::Editing {
+            self.prompt.pop();
+        }
+    }
+
+    pub fn request_preview(&mut self, estimate: CostEstimate) {
+        if self.phase == InferPhase::Editing {
+            self.estimate = Some(estimate);
+            self.phase = InferPhase::Previewing;
+        }
+    }
+
+    pub fn confirm(&mut self) -> bool {
+        if self.phase.can_execute() {
+            self.phase = InferPhase::Executing;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn complete(&mut self, result: InferenceResult) {
+        self.result = Some(result);
+        self.phase = InferPhase::Done;
+    }
+
+    pub fn fail(&mut self, reason: String) {
+        self.error = Some(reason);
+        self.phase = InferPhase::Failed;
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+pub fn render(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
     let chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(area);
-
-    let left_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
-            Constraint::Min(6),
             Constraint::Length(3),
+            Constraint::Min(8),
             Constraint::Length(3),
         ])
-        .split(chunks[0]);
+        .split(area);
 
-    let capability_p = Paragraph::new(format!("Capability Selecionada: {}", app.infer_capability))
-        .block(Block::default().borders(Borders::ALL).title(" Modelo / Capability ").border_style(Style::default().fg(BORDER)));
-    f.render_widget(capability_p, left_chunks[0]);
+    render_prompt(frame, chunks[0], state);
+    render_phase_indicator(frame, chunks[1], state);
+    render_output(frame, chunks[2], state);
+    render_actions(frame, chunks[3], state);
+}
 
-    let prompt_p = Paragraph::new(app.prompt_input.as_str())
-        .block(Block::default().borders(Borders::ALL).title(" Digite o Prompt [Editar texto] ").border_style(Style::default().fg(BORDER)))
-        .style(Style::default().fg(FG));
-    f.render_widget(prompt_p, left_chunks[1]);
+fn render_prompt(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
+    let block = Block::default()
+        .title(" PROMPT ")
+        .borders(Borders::ALL)
+        .border_style(Palette::border_hi())
+        .style(Palette::base());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
 
-    let cost_span = CostPreview::render_span(app.estimated_cost(), app.budget);
-    let cost_p = Paragraph::new(Line::from(cost_span))
-        .block(Block::default().borders(Borders::ALL).title(" Preview de Custo Preventivo (INV-TUI-03) ").border_style(Style::default().fg(BORDER)));
-    f.render_widget(cost_p, left_chunks[2]);
+    let text = if state.prompt.is_empty() {
+        "(escreve o prompt)".into()
+    } else {
+        state.prompt.clone()
+    };
+    frame.render_widget(Paragraph::new(text).style(Palette::base()), inner);
+}
 
-    let action_p = Paragraph::new("[Pressione Enter para Executar Inferência]")
-        .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(BORDER)))
-        .style(Style::default().fg(ACCENT));
-    f.render_widget(action_p, left_chunks[3]);
+fn render_phase_indicator(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
+    let block = Block::default()
+        .title(" CAPABILITY / FASE ")
+        .borders(Borders::ALL)
+        .border_style(Palette::border())
+        .style(Palette::base());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
 
-    let mut result_lines = vec![
-        Line::from(Span::styled("Resultado da Inferência Verificada:", Style::default().fg(MUTED))),
-        Line::from(""),
+    let phase_text = match state.phase {
+        InferPhase::Editing => ("\u{25CF}", "editing", Palette::MUTED),
+        InferPhase::Previewing => ("\u{25D0}", "previewing", Palette::PENDING),
+        InferPhase::Executing => ("\u{25D0}", "executing", Palette::PENDING),
+        InferPhase::Done => ("\u{2713}", "done", Palette::VERIFIED),
+        InferPhase::Failed => ("\u{2717}", "failed", Palette::FAILED),
+    };
+
+    let mut spans = vec![
+        ratatui::text::Span::styled("  capability: ", Palette::dim()),
+        ratatui::text::Span::raw(state.capability.clone()),
+        ratatui::text::Span::raw("   "),
+        ratatui::text::Span::styled(
+            phase_text.0.to_string(),
+            ratatui::style::Style::default().fg(phase_text.2),
+        ),
+        ratatui::text::Span::raw(" "),
+        ratatui::text::Span::styled(
+            phase_text.1.to_string(),
+            ratatui::style::Style::default().fg(phase_text.2),
+        ),
     ];
 
-    if let Some(res) = &app.infer_result {
-        result_lines.push(Line::from(Span::styled(res, Style::default().fg(FG))));
-        result_lines.push(Line::from(""));
-        if let Some(hash) = &app.infer_record_hash {
-            result_lines.push(Line::from(vec![
-                Span::styled("Record Hash: ", Style::default().fg(MUTED)),
-                HashChip::render_span(hash, false),
-            ]));
-        }
-    } else {
-        result_lines.push(Line::from(Span::styled("Nenhuma inferência executada ainda.", Style::default().fg(MUTED))));
+    if let Some(est) = &state.estimate {
+        let preview = render_cost_preview(est);
+        spans.push(ratatui::text::Span::raw("   "));
+        spans.extend(preview.line.spans);
     }
 
-    let result_p = Paragraph::new(result_lines)
-        .block(Block::default().borders(Borders::ALL).title(" Resultado & Audit Record ").border_style(Style::default().fg(BORDER)));
-    f.render_widget(result_p, chunks[1]);
+    frame.render_widget(Paragraph::new(Line::from(spans)), inner);
+}
+
+fn render_output(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
+    let block = Block::default()
+        .title(" OUTPUT ")
+        .borders(Borders::ALL)
+        .border_style(Palette::border())
+        .style(Palette::base());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let lines = if let Some(result) = &state.result {
+        vec![
+            Line::from(result.output.clone()),
+            Line::from(""),
+            Line::from(vec![
+                ratatui::text::Span::styled("model:       ", Palette::dim()),
+                ratatui::text::Span::raw(result.model_id.clone()),
+            ]),
+            Line::from(vec![
+                ratatui::text::Span::styled("record_hash: ", Palette::dim()),
+                ratatui::text::Span::styled(
+                    HashChip::full(hex::encode(result.record_hash)).render(),
+                    Palette::accent(),
+                ),
+            ]),
+            Line::from(vec![
+                ratatui::text::Span::styled("cost:        ", Palette::dim()),
+                ratatui::text::Span::raw(format!("{:.6}", result.cost)),
+            ]),
+        ]
+    } else if let Some(err) = &state.error {
+        vec![Line::from(ratatui::text::Span::styled(
+            err.clone(),
+            ratatui::style::Style::default().fg(Palette::FAILED),
+        ))]
+    } else {
+        vec![Line::from(ratatui::text::Span::styled(
+            "(sem resultado)",
+            Palette::dim(),
+        ))]
+    };
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn render_actions(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Palette::border())
+        .style(Palette::base());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let text = match state.phase {
+        InferPhase::Editing => "Enter: ver custo   Esc: sair",
+        InferPhase::Previewing => "Enter: executar   Backspace: voltar a editar   Esc: sair",
+        InferPhase::Executing => "...",
+        InferPhase::Done => "r: reset   Esc: sair",
+        InferPhase::Failed => "r: reset   Esc: sair",
+    };
+
+    frame.render_widget(Paragraph::new(text).style(Palette::muted()), inner);
 }

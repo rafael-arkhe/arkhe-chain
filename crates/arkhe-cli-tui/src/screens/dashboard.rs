@@ -1,57 +1,131 @@
-use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Style, Modifier};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::Frame;
 
-use crate::app::App;
-use crate::components::status_badge::StatusBadge;
-use crate::theme::{BORDER, FG, MUTED, SURFACE};
+use crate::components::render_status_badge;
+use crate::data::GlobalState;
+use crate::theme::Palette;
 
-pub fn render_dashboard(f: &mut Frame, app: &App, area: Rect) {
+pub fn render(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(4),
-            Constraint::Length(8),
-            Constraint::Min(3),
+            Constraint::Length(7),
+            Constraint::Length(5),
+            Constraint::Min(0),
         ])
         .split(area);
 
-    let status_span = StatusBadge::render_span(app.global_status, true);
-    let status_p = Paragraph::new(Line::from(vec![
-        Span::raw("Estado Global do Sistema: "),
-        status_span,
-    ]))
-    .block(Block::default().borders(Borders::ALL).title(" ARKHE OS ").border_style(Style::default().fg(BORDER)));
-    f.render_widget(status_p, chunks[0]);
+    render_verdict(frame, chunks[0], state);
+    render_metrics(frame, chunks[1], state);
+    render_footer(frame, chunks[2], state);
+}
 
-    let info_text = vec![
+fn render_verdict(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
+    let block = Block::default()
+        .title(" ARKHE ")
+        .borders(Borders::ALL)
+        .border_style(Palette::border_hi())
+        .style(Palette::base());
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines = Vec::new();
+    lines.push(Line::from(""));
+    let mut verdict = Vec::new();
+    verdict.push(Span::raw("  "));
+    verdict.extend(render_status_badge(state.status).spans);
+    lines.push(Line::from(verdict));
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("  Âncora:  ", Palette::dim()),
+        Span::styled(
+            state
+                .trust_anchor
+                .clone()
+                .unwrap_or_else(|| "(ausente)".into()),
+            Palette::accent(),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("  Budget:  ", Palette::dim()),
+        Span::styled(
+            format!("{:.2} / {:.2}", state.budget_used, state.budget_total),
+            if state.budget_exceeded() {
+                Style::default().fg(Palette::FAILED)
+            } else {
+                Palette::base()
+            },
+        ),
+    ]));
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_metrics(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
+    let block = Block::default()
+        .title(" MÉTRICAS ")
+        .borders(Borders::ALL)
+        .border_style(Palette::border())
+        .style(Palette::base());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let lines = vec![
         Line::from(vec![
-            Span::styled("Âncora de Confiança: ", Style::default().fg(MUTED)),
-            Span::styled(app.anchor_did.clone(), Style::default().fg(FG).add_modifier(Modifier::BOLD)),
+            Span::styled("  Gates:        ", Palette::muted()),
+            Span::raw(format!(
+                "{}/{}",
+                state.gates_ok, state.gates_total
+            )),
         ]),
         Line::from(vec![
-            Span::styled("Orçamento Disponível: ", Style::default().fg(MUTED)),
-            Span::styled(format!("${:.2} / ${:.2}", app.current_cost, app.budget), Style::default().fg(FG)),
+            Span::styled("  Invariantes:  ", Palette::muted()),
+            Span::raw(format!(
+                "{}/{}",
+                state.invariants_ok, state.invariants_total
+            )),
         ]),
         Line::from(vec![
-            Span::styled("Última Verificação: ", Style::default().fg(MUTED)),
-            Span::styled("há 2 min", Style::default().fg(FG)),
+            Span::styled("  Eventos:      ", Palette::muted()),
+            Span::raw(state.events_total.to_string()),
         ]),
     ];
 
-    let info_p = Paragraph::new(info_text)
-        .block(Block::default().borders(Borders::ALL).title(" Informações de Execução ").border_style(Style::default().fg(BORDER)))
-        .style(Style::default().bg(SURFACE));
-    f.render_widget(info_p, chunks[1]);
+    frame.render_widget(Paragraph::new(lines), inner);
+}
 
-    let summary_text = vec![
-        Line::from(format!("Gates Verificados: {}/4", app.gates.iter().filter(|g| g.status == crate::theme::ArkheStatus::Verified).count())),
-        Line::from(format!("Invariantes Ativas: {}/{}", app.invariants.iter().filter(|i| i.status == crate::theme::ArkheStatus::Verified).count(), app.invariants.len())),
-        Line::from(format!("Eventos Gravados no WormGraph: {}", app.wormgraph_events.len())),
+fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
+    let block = Block::default()
+        .title(" ESTADO ")
+        .borders(Borders::ALL)
+        .border_style(Palette::border())
+        .style(Palette::base());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let anchor_present = state.trust_anchor.is_some();
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("  Trust anchor: ", Palette::muted()),
+            if anchor_present {
+                Span::styled("\u{2713} configurada", Style::default().fg(Palette::VERIFIED))
+            } else {
+                Span::styled("\u{2717} ausente", Style::default().fg(Palette::FAILED))
+            },
+        ]),
+        Line::from(vec![
+            Span::styled("  Budget:       ", Palette::muted()),
+            if state.budget_exceeded() {
+                Span::styled("\u{2717} excedido", Style::default().fg(Palette::FAILED))
+            } else {
+                Span::styled("\u{2713} OK", Style::default().fg(Palette::VERIFIED))
+            },
+        ]),
     ];
-    let summary_p = Paragraph::new(summary_text)
-        .block(Block::default().borders(Borders::ALL).title(" Métricas Resumidas ").border_style(Style::default().fg(BORDER)));
-    f.render_widget(summary_p, chunks[2]);
+
+    frame.render_widget(Paragraph::new(lines), inner);
 }
