@@ -57,7 +57,12 @@ fn run_loop<B: ratatui::backend::Backend>(
     }
 }
 
-fn handle_key(app: &mut App, infer_state: &mut screens::InferState, data: &dyn DataSource, key: KeyEvent) {
+fn handle_key(
+    app: &mut App,
+    infer_state: &mut screens::InferState,
+    data: &dyn DataSource,
+    key: KeyEvent,
+) {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         app.quit();
         return;
@@ -255,7 +260,10 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App, data: &dyn Da
     };
 
     let line = Line::from(vec![
-        Span::styled(anchor_marker.to_string(), Style::default().fg(anchor_colour)),
+        Span::styled(
+            anchor_marker.to_string(),
+            Style::default().fg(anchor_colour),
+        ),
         Span::raw(" anchor  "),
         Span::styled(hints, Palette::dim()),
     ]);

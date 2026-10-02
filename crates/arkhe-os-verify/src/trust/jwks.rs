@@ -37,8 +37,8 @@ impl JwksCache {
     }
 
     pub fn load_jwks_json(&mut self, json_str: &str) -> Result<JwksState, String> {
-        let jwks: Jwks = serde_json::from_str(json_str)
-            .map_err(|e| format!("Invalid JWKS JSON: {}", e))?;
+        let jwks: Jwks =
+            serde_json::from_str(json_str).map_err(|e| format!("Invalid JWKS JSON: {}", e))?;
         if jwks.keys.is_empty() {
             self.keyset = None;
             Ok(JwksState::Nonexistent)

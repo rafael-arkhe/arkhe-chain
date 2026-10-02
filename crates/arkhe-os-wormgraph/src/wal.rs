@@ -50,6 +50,7 @@ impl WriteAheadLog {
         let path = self.segment_path(target_index);
         let file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&path)?;
@@ -83,7 +84,11 @@ impl WriteAheadLog {
             if !path.exists() {
                 continue;
             }
-            let file = OpenOptions::new().read(true).write(true).open(&path)?;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&path)?;
             let mut reader = BufReader::new(file);
             let mut valid_offset = 0u64;
 

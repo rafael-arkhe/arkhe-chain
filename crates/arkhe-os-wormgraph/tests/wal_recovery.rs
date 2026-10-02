@@ -22,7 +22,8 @@ fn test_wal_recovery_truncates_partial_or_corrupt_entry() {
         .expect("open wal.0");
     use std::io::Write;
     file.write_all(&[10, 0, 0, 0]).expect("partial write len"); // length 10
-    file.write_all(&[0xDE, 0xAD, 0xBE, 0xEF]).expect("invalid checksum");
+    file.write_all(&[0xDE, 0xAD, 0xBE, 0xEF])
+        .expect("invalid checksum");
     file.write_all(b"partial").expect("partial payload");
     file.sync_all().expect("sync");
 

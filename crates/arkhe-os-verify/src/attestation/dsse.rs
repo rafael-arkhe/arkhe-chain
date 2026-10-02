@@ -16,8 +16,8 @@ pub struct DsseEnvelope {
 
 impl DsseEnvelope {
     pub fn parse_json(json_str: &str) -> Result<Self, String> {
-        let envelope: DsseEnvelope = serde_json::from_str(json_str)
-            .map_err(|e| format!("Invalid DSSE envelope: {}", e))?;
+        let envelope: DsseEnvelope =
+            serde_json::from_str(json_str).map_err(|e| format!("Invalid DSSE envelope: {}", e))?;
         if envelope.signatures.is_empty() {
             return Err("DSSE envelope contains no signatures".into());
         }
@@ -41,7 +41,12 @@ impl DsseEnvelope {
                 b'+' => 62,
                 b'/' => 63,
                 b'=' | b'\r' | b'\n' | b' ' => continue,
-                _ => return Err(format!("Invalid base64 char in DSSE payload: {}", b as char)),
+                _ => {
+                    return Err(format!(
+                        "Invalid base64 char in DSSE payload: {}",
+                        b as char
+                    ))
+                }
             };
 
             buf = (buf << 6) | val;

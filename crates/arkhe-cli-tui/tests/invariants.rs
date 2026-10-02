@@ -1,8 +1,6 @@
 use arkhe_cli_tui::app::{App, Screen};
 use arkhe_cli_tui::components::{badge_content, HashChip, HashMode};
-use arkhe_cli_tui::data::{
-    ArkheStatus, CostEstimate, DataSource, Gate, MockDataSource,
-};
+use arkhe_cli_tui::data::{ArkheStatus, CostEstimate, DataSource, Gate, MockDataSource};
 use arkhe_cli_tui::screens::InferPhase;
 
 #[test]
@@ -93,16 +91,8 @@ fn inv_tui_04_short_hash_not_falsely_truncated() {
 fn inv_tui_05_colour_never_alone() {
     for s in ArkheStatus::ALL {
         let badge = badge_content(s);
-        assert!(
-            !badge.symbol.is_empty(),
-            "estado {:?} sem símbolo",
-            s
-        );
-        assert!(
-            !badge.label.is_empty(),
-            "estado {:?} sem label",
-            s
-        );
+        assert!(!badge.symbol.is_empty(), "estado {:?} sem símbolo", s);
+        assert!(!badge.label.is_empty(), "estado {:?} sem label", s);
     }
 }
 

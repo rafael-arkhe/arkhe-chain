@@ -25,10 +25,7 @@ fn test_sarif_export_schema_validity() {
         res.locations[0].physical_location.artifact_location.uri,
         "src/main.rs"
     );
-    assert_eq!(
-        res.locations[0].physical_location.region.start_line,
-        42
-    );
+    assert_eq!(res.locations[0].physical_location.region.start_line, 42);
     assert_eq!(
         res.locations[0].physical_location.region.snippet.text,
         "let x = unwrap();"

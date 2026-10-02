@@ -77,10 +77,7 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
     let lines = vec![
         Line::from(vec![
             Span::styled("  Gates:        ", Palette::muted()),
-            Span::raw(format!(
-                "{}/{}",
-                state.gates_ok, state.gates_total
-            )),
+            Span::raw(format!("{}/{}", state.gates_ok, state.gates_total)),
         ]),
         Line::from(vec![
             Span::styled("  Invariantes:  ", Palette::muted()),
@@ -112,7 +109,10 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
         Line::from(vec![
             Span::styled("  Trust anchor: ", Palette::muted()),
             if anchor_present {
-                Span::styled("\u{2713} configurada", Style::default().fg(Palette::VERIFIED))
+                Span::styled(
+                    "\u{2713} configurada",
+                    Style::default().fg(Palette::VERIFIED),
+                )
             } else {
                 Span::styled("\u{2717} ausente", Style::default().fg(Palette::FAILED))
             },

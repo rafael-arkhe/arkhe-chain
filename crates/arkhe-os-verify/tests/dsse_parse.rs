@@ -15,6 +15,8 @@ fn test_parse_valid_dsse_envelope() {
 
     let env = DsseEnvelope::parse_json(json_str).expect("Valid DSSE envelope should parse");
     assert_eq!(env.payload_type, "application/vnd.in-toto+json");
-    let payload_bytes = env.decoded_payload().expect("Payload decoding should succeed");
+    let payload_bytes = env
+        .decoded_payload()
+        .expect("Payload decoding should succeed");
     assert_eq!(payload_bytes, b"Hello World");
 }
