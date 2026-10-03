@@ -55,7 +55,10 @@ fn test_wal_append_and_recover() {
     wal.append(b"payload2").unwrap();
     wal.append(b"payload3").unwrap();
 
-    let config2 = WalConfig { dir: dir.path().to_path_buf(), ..Default::default() };
+    let config2 = WalConfig {
+        dir: dir.path().to_path_buf(),
+        ..Default::default()
+    };
     let mut wal2 = WriteAheadLog::open(config2).unwrap();
     let recovered = wal2.recover().unwrap();
 
