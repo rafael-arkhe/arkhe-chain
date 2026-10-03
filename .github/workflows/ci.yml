@@ -112,6 +112,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: "Build imagens"
         run: docker compose build
+      - name: "Iniciar containers"
+        run: docker compose up -d --wait
       - name: "Verificar NFRs"
         run: bash architecture/verify-reference.sh
       - name: "Dump logs em falha"
