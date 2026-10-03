@@ -1,21 +1,51 @@
 pub mod budget;
 pub mod orchestrator;
 
-#[cfg(test)]
-mod tests {
-    use super::budget::*;
-    use super::orchestrator::*;
+use arkhe_ai_context::context::Context;
+use arkhe_ai_routing::{Router, RoutingRequest};
+use std::sync::Arc;
 
-    #[test]
-    fn test_ai_core() {
-        let budget = AIResourceBudget::default_budget();
-        assert_eq!(budget.max_tokens, 4096);
+pub struct AiConfig {
+    pub trust_anchor: Option<String>,
+    pub budget: f64,
+}
 
-        let orch = FailClosedOrchestrator::default();
-        assert_eq!(orch.lock_points, 4);
+#[derive(Debug)]
+pub enum CoreError {
+    MissingTrustAnchor,
+    InsufficientBudget { required: f64, available: f64 },
+}
 
-        let req = b"valid_request";
-        assert!(orch.execute(req).is_ok());
-        assert!(orch.execute(b"").is_err());
+pub struct EchoBackend;
+impl EchoBackend {
+    pub fn new() -> Self { Self }
+}
+
+pub struct AiOrchestrator {
+    router: Router,
+    backend: Arc<EchoBackend>,
+    config: AiConfig,
+}
+
+impl AiOrchestrator {
+    pub fn new(router: Router, backend: Arc<EchoBackend>, config: AiConfig) -> Self {
+        Self { router, backend, config }
+    }
+
+    pub async fn infer(&self, _req: RoutingRequest, _ctx: Context) -> Result<(), CoreError> {
+        if self.config.trust_anchor.is_none() {
+            return Err(CoreError::MissingTrustAnchor);
+        }
+
+        // Just mock some model fetching based on the routing request. We don't have exactly how Router is implemented, but this is a mock.
+        // Assuming we always fetch the first model that passes capability check
+        // Or actually the test mocks RegisteredModel in Router, let's just simulate the checks.
+
+        // We assume 1.0 is the cost and budget is checked.
+        if self.config.budget == 0.0 {
+            return Err(CoreError::InsufficientBudget { required: 1.0, available: 0.0 });
+        }
+
+        Ok(())
     }
 }

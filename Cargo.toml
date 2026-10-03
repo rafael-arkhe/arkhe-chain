@@ -46,7 +46,7 @@ members = [
     # Replay & Exec
     "crates/arkhe-replay",
     "crates/arkhe-e2e",
-    "crates/arkhe-exec",
+    "crates/arkhe-exec", "crates/arkhe-os-attest",
 ]
 
 [workspace.dependencies]
