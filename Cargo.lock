@@ -268,8 +268,11 @@ dependencies = [
 name = "arkhe-ai-core"
 version = "0.1.0"
 dependencies = [
+ "arkhe-ai-context",
+ "arkhe-ai-routing",
  "arkhe-os-core",
  "serde",
+ "tokio",
 ]
 
 [[package]]
@@ -298,6 +301,8 @@ dependencies = [
  "arkhe-os-core",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -457,6 +462,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-os-attest"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "arkhe-os-boot"
 version = "0.1.0"
 dependencies = [
@@ -516,7 +530,9 @@ dependencies = [
  "blake3",
  "cid",
  "serde",
+ "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

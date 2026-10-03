@@ -6,3 +6,6 @@ edition = "2021"
 [dependencies]
 arkhe-os-core = { path = "../arkhe-os-core" }
 serde = { workspace = true }
+tokio = { workspace = true }
+arkhe-ai-context = { path = "../arkhe-ai-context" }
+arkhe-ai-routing = { path = "../arkhe-ai-routing" }

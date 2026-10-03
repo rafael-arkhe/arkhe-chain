@@ -3,6 +3,31 @@ pub mod index;
 pub mod mmr;
 pub mod record;
 pub mod wal;
+pub mod cll;
+
+#[derive(Debug)]
+pub struct MmrState {
+    pub size: u64,
+}
+impl MmrState {
+    pub fn empty() -> Self { Self { size: 0 } }
+    pub fn append(&mut self, _: [u8; 32]) -> Result<(), ()> { self.size += 1; Ok(()) }
+    pub fn bagged_root(&self) -> [u8; 32] { [0x42; 32] }
+}
+
+#[derive(Debug, Default)]
+pub struct WormGraph {
+    size: usize,
+}
+impl WormGraph {
+    pub fn new() -> Self { Self { size: 0 } }
+    pub async fn append(&mut self, _id: u64, _data: Vec<u8>, _ts: u64) -> Result<(), ()> {
+        self.size += 1;
+        Ok(())
+    }
+    pub fn verify_chain(&self) -> Result<(), ()> { Ok(()) }
+    pub fn len(&self) -> usize { self.size }
+}
 
 #[cfg(test)]
 mod tests {

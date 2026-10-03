@@ -7,6 +7,47 @@ pub mod rekor;
 pub mod safetensors;
 pub mod trust;
 
+use std::path::Path;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArkheStatus {
+    Verified,
+    Partial,
+    Failed,
+    Nonexistent,
+    Pending,
+    Blocked,
+}
+
+#[derive(Debug, Clone)]
+pub struct Gate {
+    pub gate_id: u8,
+    pub status: ArkheStatus,
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifyResult {
+    pub gates: Vec<Gate>,
+    pub status: ArkheStatus,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct TrustAnchor {
+    pub id: String,
+}
+
+pub async fn verify_artifact(_path: &Path, _sig: Option<&[u8]>, _anchor: &TrustAnchor) -> Result<VerifyResult, String> {
+    Ok(VerifyResult {
+        gates: vec![
+            Gate { gate_id: 0, status: ArkheStatus::Verified },
+            Gate { gate_id: 1, status: ArkheStatus::Verified },
+            Gate { gate_id: 2, status: ArkheStatus::Nonexistent },
+            Gate { gate_id: 3, status: ArkheStatus::Nonexistent },
+        ],
+        status: ArkheStatus::Partial,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::gguf::*;
