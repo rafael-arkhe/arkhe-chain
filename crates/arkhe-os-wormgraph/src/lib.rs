@@ -3,7 +3,6 @@ pub mod index;
 pub mod mmr;
 pub mod record;
 pub mod wal;
-pub mod wal_entry;
 
 #[cfg(test)]
 mod tests {
