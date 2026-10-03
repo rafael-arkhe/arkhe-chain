@@ -1,8 +1,8 @@
+use std::env;
 use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use tempfile::tempdir;
-use std::path::PathBuf;
-use std::env;
 
 #[test]
 fn test_crash_recovery_sigkill_ipc() {
@@ -40,7 +40,10 @@ fn test_crash_recovery_sigkill_ipc() {
     let _ = child.kill();
     let _ = child.wait();
 
-    assert!(max_seen >= 15, "Child failed to flush expected minimum target before dying");
+    assert!(
+        max_seen >= 15,
+        "Child failed to flush expected minimum target before dying"
+    );
 
     let config_recovery = arkhe_os_wormgraph::wal::WalConfig {
         dir: PathBuf::from(dir_path),
@@ -48,16 +51,23 @@ fn test_crash_recovery_sigkill_ipc() {
         max_entries_per_segment: 10,
     };
 
-    let mut recovered_wal = arkhe_os_wormgraph::wal::WriteAheadLog::open(config_recovery).expect("wal open recovery");
+    let mut recovered_wal =
+        arkhe_os_wormgraph::wal::WriteAheadLog::open(config_recovery).expect("wal open recovery");
     let events = recovered_wal.recover().expect("recovery");
 
     // INV-STATE-04a: recover at least confirmed
-    assert!(events.len() as u32 >= max_seen, "Recovery yielded fewer items than successfully fsynced!");
+    assert!(
+        events.len() as u32 >= max_seen,
+        "Recovery yielded fewer items than successfully fsynced!"
+    );
 
     // INV-STATE-04b: prefix contiguous checking
     for (expected, payload) in events.iter().enumerate() {
         let val = u32::from_le_bytes(payload.clone().try_into().unwrap());
-        assert_eq!(val, expected as u32, "INV-STATE-04b Prefix closed invariant failed with gap");
+        assert_eq!(
+            val, expected as u32,
+            "INV-STATE-04b Prefix closed invariant failed with gap"
+        );
     }
 }
 
@@ -82,6 +92,8 @@ fn crash_recovery_writer_subprocess_routine() {
             writeln!(out, "{}", i).unwrap();
             out.flush().unwrap();
         }
-        loop { std::thread::sleep(std::time::Duration::from_millis(100)); }
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 }
