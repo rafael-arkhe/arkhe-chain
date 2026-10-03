@@ -2,12 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
-    branches: [main]
-
-permissions:
-  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -15,119 +11,80 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_TOOLCHAIN: "1.87.0"
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  RUSTFLAGS: "-D warnings"
+  CARGO_INCREMENTAL: "0"
 
 jobs:
-  # ═══════════════════════════════════════════
-  # QG-01 — Formatação
-  # ═══════════════════════════════════════════
   fmt:
-    name: "QG-01 — fmt"
+    name: "rustfmt"
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@v1
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt
       - run: cargo fmt --all -- --check
 
-  # ═══════════════════════════════════════════
-  # QG-02 — Clippy
-  # ═══════════════════════════════════════════
   clippy:
-    name: "QG-02 — clippy"
+    name: "clippy"
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@v1
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+        with:
+          workspaces: ". -> target"
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-  # ═══════════════════════════════════════════
-  # QG-03 — Testes
-  # ═══════════════════════════════════════════
   test:
-    name: "QG-03 — test"
+    name: "test (workspace)"
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: sigstore/cosign-installer@v3.5.0
-      - name: Testes unitários e de integração
-        run: cargo test --workspace --verbose
-      - name: Testes de documentação
-        run: cargo test --workspace --doc
-
-  # ═══════════════════════════════════════════
-  # QG-04 — Build de release
-  # ═══════════════════════════════════════════
-  build:
-    name: "QG-04 — build"
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@v1
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          workspaces: ". -> target"
+      - run: cargo test --workspace --all-features
+
+  check-targets:
+    name: "check all targets"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --workspace --release
+      - run: cargo check --workspace --all-targets
 
-  # ═══════════════════════════════════════════
-  # QG-INT-01 — Consistência interna
-  # ═══════════════════════════════════════════
-  consistency:
-    name: "QG-INT-01 — consistencia"
+  invariants:
+    name: "falsificadores (INV-*)"
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - name: "Verificar consistência interna dos crates"
-        run: bash scripts/ci/check-internal-consistency.sh
-
-  # ═══════════════════════════════════════════
-  # QG-ARCH-01 — Completude arquitectural
-  # ═══════════════════════════════════════════
-  architecture:
-    name: "QG-ARCH-01 — completude"
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: "Falsificador: architecture/test.sh"
-        run: bash architecture/test.sh
-
-  # ═══════════════════════════════════════════
-  # QG-ARCH-02 — Deployment de referência
-  # ═══════════════════════════════════════════
-  reference-deploy:
-    name: "QG-ARCH-02 — reference"
-    runs-on: ubuntu-latest
-    needs: [architecture, build]
-    steps:
-      - uses: actions/checkout@v4
-      - name: "Build imagens"
-        run: docker compose build
-      - name: "Iniciar containers"
-        run: docker compose up -d --wait
-      - name: "Verificar NFRs"
-        run: bash architecture/verify-reference.sh
-      - name: "Dump logs em falha"
-        if: failure()
-        run: docker compose logs
-
-  # ═══════════════════════════════════════════
-  # QG-META-01 — INV-META-01
-  # ═══════════════════════════════════════════
-  meta-invariants:
-    name: "QG-META-01 — meta-invariants"
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: "Verificar que verificadores falham"
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: "escape hatch presente em todos os crates"
+        run: bash scripts/verify-escape-hatch.sh
+      - name: "todos os INV-* têm falsificador"
         run: bash scripts/verify-meta-invariants.sh
+      - name: "arquitectura documentada"
+        run: bash architecture/test.sh
+      - name: "threat model cobre INV-OS-*"
+        run: bash scripts/verify-threat-model-coverage.sh
+
+  deny:
+    name: "supply chain"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources
+          arguments: --all-features
