@@ -1,7 +1,11 @@
+pub mod attestation;
 pub mod formats;
+pub mod gates;
 pub mod gguf;
 pub mod onnx;
+pub mod rekor;
 pub mod safetensors;
+pub mod trust;
 
 #[cfg(test)]
 mod tests {

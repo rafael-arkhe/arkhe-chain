@@ -40,3 +40,27 @@ fn test_wal_recovery_truncates_partial_or_corrupt_entry() {
     assert_eq!(events[0], b"event-0");
     assert_eq!(events[1], b"event-1");
 }
+
+#[test]
+fn test_wal_append_and_recover() {
+    let dir = tempdir().unwrap();
+    let config = WalConfig {
+        dir: dir.path().to_path_buf(),
+        sync_on_append: true,
+        max_entries_per_segment: 2,
+    };
+
+    let mut wal = WriteAheadLog::open(config).unwrap();
+    wal.append(b"payload1").unwrap();
+    wal.append(b"payload2").unwrap();
+    wal.append(b"payload3").unwrap();
+
+    let config2 = WalConfig { dir: dir.path().to_path_buf(), ..Default::default() };
+    let mut wal2 = WriteAheadLog::open(config2).unwrap();
+    let recovered = wal2.recover().unwrap();
+
+    assert_eq!(recovered.len(), 3);
+    assert_eq!(recovered[0], b"payload1");
+    assert_eq!(recovered[1], b"payload2");
+    assert_eq!(recovered[2], b"payload3");
+}

@@ -1,25 +1,15 @@
-use crate::wal_entry::WalEntry;
+pub mod entry;
+pub mod recovery;
+pub mod rotation;
+
+pub use entry::WalEntry;
+pub use recovery::recover;
+pub use rotation::WalConfig;
+
 use std::fs::File;
 use std::fs::OpenOptions;
-use std::io::{BufReader, Seek, SeekFrom};
+use std::io::{Seek, SeekFrom};
 use std::path::PathBuf;
-
-#[derive(Debug)]
-pub struct WalConfig {
-    pub dir: PathBuf,
-    pub sync_on_append: bool,
-    pub max_entries_per_segment: usize,
-}
-
-impl Default for WalConfig {
-    fn default() -> Self {
-        Self {
-            dir: PathBuf::from("wal_data"),
-            sync_on_append: true,
-            max_entries_per_segment: 1000,
-        }
-    }
-}
 
 pub struct WriteAheadLog {
     config: WalConfig,
@@ -81,25 +71,8 @@ impl WriteAheadLog {
         let mut valid_payloads = Vec::new();
         for idx in 0..2 {
             let path = self.segment_path(idx);
-            if !path.exists() {
-                continue;
-            }
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(&path)?;
-            let mut reader = BufReader::new(file);
-            let mut valid_offset = 0u64;
-
-            while let Ok(Some(entry)) = WalEntry::deserialize(&mut reader) {
-                valid_payloads.push(entry.payload);
-                valid_offset = reader.stream_position()?;
-            }
-
-            let target_file = reader.into_inner();
-            target_file.set_len(valid_offset)?;
-            target_file.sync_all()?;
+            let payloads = recovery::recover(&path)?;
+            valid_payloads.extend(payloads);
         }
         Ok(valid_payloads)
     }
