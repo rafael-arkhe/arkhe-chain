@@ -60,6 +60,7 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
+      - uses: sigstore/cosign-installer@v3.5.0
       - name: Testes unitários e de integração
         run: cargo test --workspace --verbose
       - name: Testes de documentação
