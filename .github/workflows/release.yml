@@ -36,7 +36,7 @@ jobs:
       - name: Generate SHA-256 Checksums
         run: |
           cd target/release
-          sha256sum arkhe-os arkhe-mcp > SHA256SUMS
+          sha256sum arkhe-os arkhe-mcp arkhe-tui > SHA256SUMS
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -44,5 +44,6 @@ jobs:
           files: |
             target/release/arkhe-os
             target/release/arkhe-mcp
+            target/release/arkhe-tui
             target/release/SHA256SUMS
           generate_release_notes: true
