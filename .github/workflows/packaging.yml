@@ -32,7 +32,7 @@ jobs:
           - image: mcp
             dockerfile: Dockerfile.mcp
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - uses: sigstore/cosign-installer@v3
 
@@ -81,7 +81,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: "lintian (Debian)"
         run: |
           sudo apt-get update && sudo apt-get install -y lintian
