@@ -1,0 +1,29 @@
+name: Code Review
+
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - 'crates/arkhe-code-review*/**'
+      - '.github/workflows/code-review.yml'
+  pull_request:
+    paths:
+      - 'crates/arkhe-code-review*/**'
+
+concurrency:
+  group: code-review-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: "test (arkhe-code-review)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p arkhe-code-review --all-features

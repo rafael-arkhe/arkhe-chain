@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
+<title>Arkhe OS — Verifying Integrity Pipeline</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-tertiary-container": "#5e26ae",
+            "tertiary": "#e1cdff",
+            "on-secondary-fixed-variant": "#004882",
+            "inverse-on-surface": "#2d3137",
+            "on-primary-fixed-variant": "#004a76",
+            "on-primary-container": "#004e7b",
+            "surface-container-lowest": "#0a0e14",
+            "secondary": "#a2c9ff",
+            "on-secondary-container": "#f0f4ff",
+            "on-secondary-fixed": "#001c38",
+            "on-tertiary-fixed-variant": "#5a21ab",
+            "on-background": "#dfe2eb",
+            "surface-container": "#1c2026",
+            "inverse-primary": "#00639a",
+            "outline": "#8a919b",
+            "surface-tint": "#96ccff",
+            "secondary-container": "#0071c7",
+            "primary": "#b5d9ff",
+            "error-container": "#93000a",
+            "on-error": "#690005",
+            "background": "#10141a",
+            "outline-variant": "#404750",
+            "surface-container-highest": "#31353c",
+            "surface-dim": "#10141a",
+            "on-surface-variant": "#c0c7d1",
+            "on-tertiary": "#41008b",
+            "primary-fixed": "#cee5ff",
+            "inverse-surface": "#dfe2eb",
+            "secondary-fixed-dim": "#a2c9ff",
+            "secondary-fixed": "#d3e4ff",
+            "surface": "#10141a",
+            "primary-container": "#79c0ff",
+            "on-tertiary-fixed": "#270058",
+            "error": "#ffb4ab",
+            "surface-bright": "#353940",
+            "on-secondary": "#00315c",
+            "surface-variant": "#31353c",
+            "on-primary": "#003353",
+            "tertiary-container": "#caabff",
+            "on-error-container": "#ffdad6",
+            "surface-container-high": "#262a31",
+            "on-primary-fixed": "#001d32",
+            "tertiary-fixed-dim": "#d5bbff",
+            "on-surface": "#dfe2eb",
+            "primary-fixed-dim": "#96ccff",
+            "surface-container-low": "#181c22",
+            "tertiary-fixed": "#ecdcff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "margin-mobile": "0.75rem",
+            "space-sm": "0.5rem",
+            "space-lg": "1rem",
+            "gutter": "1rem",
+            "space-xs": "0.25rem",
+            "margin": "1.5rem",
+            "gutter-mobile": "0.5rem",
+            "space-md": "0.75rem",
+            "space-xl": "1.5rem"
+          },
+          "fontFamily": {
+            "headline-lg-mobile": ["Inter"],
+            "label-sm": ["JetBrains Mono"],
+            "mono-md": ["JetBrains Mono"],
+            "headline-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "label-md": ["JetBrains Mono"],
+            "body-md": ["Inter"],
+            "body-sm": ["Inter"],
+            "mono-lg": ["JetBrains Mono"],
+            "headline-sm": ["Inter"],
+            "body-lg": ["Inter"],
+            "headline-lg": ["Inter"]
+          },
+          "fontSize": {
+            "headline-lg-mobile": ["1.5rem", { "lineHeight": "2rem", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "label-sm": ["0.625rem", { "lineHeight": "0.75rem", "letterSpacing": "0.08em", "fontWeight": "500" }],
+            "mono-md": ["0.8125rem", { "lineHeight": "1.125rem", "fontWeight": "400" }],
+            "headline-md": ["1.25rem", { "lineHeight": "1.75rem", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "mono-sm": ["0.75rem", { "lineHeight": "1rem", "fontWeight": "400" }],
+            "label-md": ["0.6875rem", { "lineHeight": "0.875rem", "letterSpacing": "0.06em", "fontWeight": "600" }],
+            "body-md": ["0.875rem", { "lineHeight": "1.375rem", "fontWeight": "400" }],
+            "body-sm": ["0.8125rem", { "lineHeight": "1.25rem", "fontWeight": "400" }],
+            "mono-lg": ["0.875rem", { "lineHeight": "1.25rem", "letterSpacing": "-0.01em", "fontWeight": "500" }],
+            "headline-sm": ["1rem", { "lineHeight": "1.5rem", "letterSpacing": "0", "fontWeight": "600" }],
+            "body-lg": ["0.9375rem", { "lineHeight": "1.5rem", "fontWeight": "400" }],
+            "headline-lg": ["2rem", { "lineHeight": "2.5rem", "letterSpacing": "-0.02em", "fontWeight": "600" }]
+          }
+        }
+      }
+    };
+  </script>
+<style>
+    @keyframes blink {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0; }
+    }
+    .cursor-blink {
+      animation: blink 1s step-end infinite;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 1.125rem;
+      line-height: 1;
+    }
+    /* Scrollbar minimalist styling */
+    ::-webkit-scrollbar {
+      width: 3px;
+      height: 3px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #0a0e14;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #31353c;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+  </head>
+<body class="bg-background text-on-surface antialiased font-mono-md text-mono-md select-none min-h-screen pb-20">
+<!-- TOP APP BAR -->
+<header class="flex justify-between items-center w-full px-space-md py-space-xs fixed top-0 left-0 z-50 bg-surface-container-lowest border-b border-surface-container-highest">
+<div class="flex items-center gap-space-xs">
+<span class="material-symbols-outlined text-primary text-mono-lg leading-none" data-icon="terminal">terminal</span>
+<span class="text-headline-sm font-mono-lg tracking-wider text-primary font-bold">ARKHE OS</span>
+<span class="text-label-sm font-label-sm text-outline-variant px-1 border border-outline-variant bg-surface-container-low hidden xs:inline">v2.4.9</span>
+</div>
+<div class="flex items-center gap-space-xs">
+<span class="text-label-sm font-label-sm px-1.5 py-0.5 border border-primary text-primary bg-primary/10 tracking-widest">[✓] VERIFIED</span>
+</div>
+</header>
+<!-- SECONDARY PERSISTENT STATUS SUB-BAR (DAEMON TELEMETRY) -->
+<div class="mt-10 px-space-md py-space-xs bg-surface-container-low border-b border-surface-container-highest flex items-center justify-between text-label-sm font-label-sm text-on-surface-variant">
+<div class="flex items-center gap-space-xs">
+<span class="w-1.5 h-1.5 rounded-full bg-primary animate-pulse"></span>
+<span class="text-primary font-bold">SYS:ONLINE</span>
+<span class="text-outline-variant">|</span>
+<span>MODE:<span class="text-error font-semibold">STRICT</span></span>
+</div>
+<div class="flex items-center gap-space-xs text-outline">
+<span>LATENCY:<span class="text-on-surface font-mono-sm">42ms</span></span>
+<span>TICK:#8921</span>
+</div>
+</div>
+<!-- MAIN SCROLLABLE CONTENT CANVAS -->
+<main class="px-space-md pt-space-md space-y-space-md max-w-lg mx-auto">
+<!-- TARGET ARTIFACT SUMMARY / VERIFICATION RUNNER BANNER -->
+<section class="border border-surface-container-highest bg-surface-container-lowest p-space-md relative overflow-hidden">
+<div class="flex items-center justify-between border-b border-surface-container-highest pb-space-xs mb-space-xs">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-primary-container text-mono-sm" data-icon="memory">memory</span>
+<span class="text-label-md font-label-md text-primary tracking-wide">TARGET ARTIFACT STREAM</span>
+</div>
+<span class="text-label-sm font-label-sm text-outline font-mono-sm tracking-wider">FAIL-CLOSED</span>
+</div>
+<div class="space-y-space-xs">
+<div class="flex items-baseline justify-between">
+<h1 class="text-mono-lg font-mono-lg text-primary font-bold tracking-tight break-all">arkhe-deepseek-8b-v1.gguf</h1>
+</div>
+<div class="grid grid-cols-2 gap-space-xs text-label-sm font-label-sm pt-space-xs">
+<div class="border border-surface-container-highest bg-surface-container-low px-2 py-1">
+<span class="text-outline block">PAYLOAD SIZE</span>
+<span class="text-on-surface font-bold">4.2 GiB (4,510,814,208 B)</span>
+</div>
+<div class="border border-surface-container-highest bg-surface-container-low px-2 py-1">
+<span class="text-outline block">POLICY DOMAIN</span>
+<span class="text-primary font-bold">prod.strict-invariants</span>
+</div>
+</div>
+<!-- ASCII PROGRESS & ENGINE SPINNER -->
+<div class="mt-space-sm pt-space-xs border-t border-surface-container-highest">
+<div class="flex justify-between items-center text-label-sm font-label-sm mb-1">
+<span class="text-on-surface flex items-center gap-1">
+<span class="text-primary-container animate-spin inline-block">⟳</span>
+              G3 MMR PROOF EVALUATION
+            </span>
+<span class="text-primary font-bold">75% [3/4 GATES]</span>
+</div>
+<!-- ASCII Visual Progress Bar -->
+<div class="bg-surface-container-low border border-surface-container-highest p-1 text-label-sm font-label-sm text-primary tracking-widest font-mono-sm overflow-x-hidden whitespace-nowrap">
+            [██████████████████░░░░░░]
+          </div>
+<div class="flex justify-between text-label-sm font-label-sm text-outline mt-1 font-mono-sm">
+<span>START: T+0.000s</span>
+<span>ELAPSED: 0.384s</span>
+<span>ACTIVE WORKERS: 4</span>
+</div>
+</div>
+</div>
+</section>
+<!-- PIPELINE GATES LIVE STREAM (4 GATES) -->
+<section class="space-y-space-xs">
+<div class="flex items-center justify-between text-label-md font-label-md px-1 text-outline">
+<span class="flex items-center gap-1">
+<span class="material-symbols-outlined text-mono-sm" data-icon="lock">lock</span>
+          CRYPTOGRAPHIC INGESTION GATES
+        </span>
+<span class="text-primary font-mono-sm">ORCHESTRATOR: ACTIVE</span>
+</div>
+<!-- GATE 0 -->
+<article class="border border-surface-container-highest bg-surface-container-lowest p-space-sm border-l-2 border-l-[#3FB950]">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="text-label-md font-label-md px-1.5 py-0.5 bg-[#238636]/20 border border-[#238636] text-[#3FB950] font-mono-sm">
+              [✓] G0
+            </span>
+<span class="font-bold text-on-surface text-mono-md">Sanitization &amp; AST Check</span>
+</div>
+<span class="text-label-sm font-label-sm text-outline font-mono-sm">32ms</span>
+</div>
+<div class="mt-space-xs text-label-sm font-label-sm text-on-surface-variant grid grid-cols-2 gap-x-2 gap-y-1 bg-surface-container-low/60 p-space-xs border border-surface-container-highest/60 mt-1.5">
+<div><span class="text-outline">HEADER:</span> GGUF Magic (0x46554747)</div>
+<div><span class="text-outline">CVE SINK:</span> 0 detected (clean)</div>
+<div><span class="text-outline">TENSOR SHAPE:</span> Sanitized [n=291]</div>
+<div><span class="text-outline">BYTECODE:</span> Null bytecode safe</div>
+</div>
+</article>
+<!-- GATE 1 -->
+<article class="border border-surface-container-highest bg-surface-container-lowest p-space-sm border-l-2 border-l-[#3FB950]">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="text-label-md font-label-md px-1.5 py-0.5 bg-[#238636]/20 border border-[#238636] text-[#3FB950] font-mono-sm">
+              [✓] G1
+            </span>
+<span class="font-bold text-on-surface text-mono-md">SHA-256 Content Digest</span>
+</div>
+<span class="text-label-sm font-label-sm text-outline font-mono-sm">142ms</span>
+</div>
+<div class="mt-space-xs space-y-1 bg-surface-container-low/60 p-space-xs border border-surface-container-highest/60 mt-1.5 text-label-sm font-label-sm">
+<div class="flex justify-between items-center text-outline">
+<span>CHUNKED DIGEST ACCUMULATOR</span>
+<span class="text-[#3FB950] font-bold">MATCH</span>
+</div>
+<div class="font-mono-sm text-on-surface truncate bg-surface-container-lowest px-1.5 py-0.5 border border-surface-container-highest flex items-center justify-between">
+<span class="truncate">sha256:9f2c417da2018b848e1bf9a2007d4c2b9a84</span>
+<button class="ml-1 text-primary hover:text-white" title="Copy digest">
+<span class="material-symbols-outlined text-mono-sm" data-icon="content_copy">content_copy</span>
+</button>
+</div>
+</div>
+</article>
+<!-- GATE 2 -->
+<article class="border border-surface-container-highest bg-surface-container-lowest p-space-sm border-l-2 border-l-[#3FB950]">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="text-label-md font-label-md px-1.5 py-0.5 bg-[#238636]/20 border border-[#238636] text-[#3FB950] font-mono-sm">
+              [✓] G2
+            </span>
+<span class="font-bold text-on-surface text-mono-md">Sigstore Bundle Signature</span>
+</div>
+<span class="text-label-sm font-label-sm text-outline font-mono-sm">88ms</span>
+</div>
+<div class="mt-space-xs space-y-1 bg-surface-container-low/60 p-space-xs border border-surface-container-highest/60 mt-1.5 text-label-sm font-label-sm">
+<div class="flex justify-between">
+<span class="text-outline">CERT ISSUER:</span>
+<span class="text-on-surface">Fulcio CA Root v2 (Public)</span>
+</div>
+<div class="flex justify-between">
+<span class="text-outline">SIGNER SUBJ:</span>
+<span class="text-primary font-bold truncate">dev@arkhe.ai [OIDC verified]</span>
+</div>
+<div class="flex justify-between">
+<span class="text-outline">ENVELOPE:</span>
+<span class="text-on-surface">Cosign DSSE / in-toto statement</span>
+</div>
+</div>
+</article>
+<!-- GATE 3 (ACTIVE / RUNNING) -->
+<article class="border border-primary-container bg-surface-container-lowest p-space-sm border-l-2 border-l-primary-container shadow-none">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="text-label-md font-label-md px-1.5 py-0.5 bg-secondary-container/20 border border-primary-container text-primary font-mono-sm flex items-center gap-1">
+<span class="animate-spin text-label-sm">⟳</span> [~] G3
+            </span>
+<span class="font-bold text-primary text-mono-md">WormGraph Inclusion Proof</span>
+</div>
+<span class="text-label-sm font-label-sm text-primary font-mono-sm animate-pulse">EVALUATING</span>
+</div>
+<div class="mt-space-xs space-y-1.5 bg-surface-container-low p-space-xs border border-surface-container-highest mt-1.5 text-label-sm font-label-sm">
+<div class="flex justify-between items-center">
+<span class="text-outline">REKOR MMR LEAF:</span>
+<span class="text-primary font-mono-sm font-bold">#48,291</span>
+</div>
+<div class="flex justify-between items-center">
+<span class="text-outline">ROOT ANCHOR:</span>
+<span class="text-on-surface font-mono-sm">Tree#1193854 [Ed25519]</span>
+</div>
+<div class="text-on-surface-variant font-mono-sm text-label-sm bg-surface-container-lowest p-1.5 border border-surface-container-highest">
+<span class="text-secondary block mb-0.5">&gt; Sibling Path Verification:</span>
+<div class="text-outline truncate">L0: 0x4a9fb2...88a1 [OK]</div>
+<div class="text-outline truncate">L1: 0x192bcf...7e04 [OK]</div>
+<div class="text-primary animate-pulse truncate">&gt; L2: H(L1, sibling_48290) -&gt; computing MMR root...</div>
+</div>
+</div>
+</article>
+</section>
+<!-- REAL-TIME TELEMETRY & CRYPTOGRAPHIC STREAM BOX (STDOUT) -->
+<section class="border border-surface-container-highest bg-surface-container-lowest">
+<div class="flex items-center justify-between px-space-sm py-space-xs border-b border-surface-container-highest bg-surface-container-low">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-outline text-mono-sm" data-icon="terminal">terminal</span>
+<span class="text-label-md font-label-md text-on-surface font-bold">STDOUT / DAEMON LOG STREAM</span>
+</div>
+<div class="flex items-center gap-2">
+<span class="inline-block w-2 h-2 rounded-full bg-[#3FB950]"></span>
+<span class="text-label-sm font-label-sm text-outline font-mono-sm">LIVE BUFFER</span>
+</div>
+</div>
+<!-- TERMINAL LOG ROWS -->
+<div class="p-space-sm font-mono-sm text-label-sm space-y-1 leading-relaxed bg-[#0a0e14] overflow-x-auto max-h-48 border-t border-surface-container-highest/40 font-mono-sm">
+<div class="text-outline-variant">[00:00.001] <span class="text-on-surface">SYS: Ingestion pipeline initiated for UUID: 48291f0</span></div>
+<div class="text-outline-variant">[00:00.032] <span class="text-[#3FB950]">G0:</span> <span class="text-on-surface">ELF/GGUF header parse: VALID magic (0x46554747)</span></div>
+<div class="text-outline-variant">[00:00.068] <span class="text-[#3FB950]">G0:</span> <span class="text-on-surface">Tensor topology verified: 291 layers, 0 malformed dimensions</span></div>
+<div class="text-outline-variant">[00:00.174] <span class="text-[#3FB950]">G1:</span> <span class="text-on-surface">Digest computation complete: 9f2c417da2018... MATCH</span></div>
+<div class="text-outline-variant">[00:00.262] <span class="text-[#3FB950]">G2:</span> <span class="text-on-surface">Fulcio leaf cert CN=dev@arkhe.ai verified against roots</span></div>
+<div class="text-outline-variant">[00:00.298] <span class="text-[#3FB950]">G2:</span> <span class="text-on-surface">Cosign signature envelope verified with public key</span></div>
+<div class="text-outline-variant">[00:00.310] <span class="text-primary-container">G3:</span> <span class="text-on-surface">Fetching MMR proof path from Rekor tree #1193854...</span></div>
+<div class="text-outline-variant">[00:00.342] <span class="text-primary-container">G3:</span> <span class="text-on-surface">Evaluating hash chain: H(leaf, sibling_48290) -&gt; accumulator</span></div>
+<div class="text-outline-variant">[00:00.384] <span class="text-secondary">G3:</span> <span class="text-primary font-bold">Verifying Merkle consistency against immutable epoch #48...</span><span class="inline-block w-1.5 h-3 bg-primary ml-1 cursor-blink align-middle"></span></div>
+</div>
+<div class="px-space-sm py-1 border-t border-surface-container-highest bg-surface-container-low text-label-sm font-label-sm text-outline flex justify-between">
+<span>STDOUT_PIPE: /dev/arkhe/audit_0x4f</span>
+<span>ENC: UTF-8</span>
+</div>
+</section>
+<!-- CLI QUICK ACTION HINT BOX -->
+<div class="border border-surface-container-highest bg-surface-container-low p-space-xs px-space-sm flex items-center justify-between text-label-sm font-label-sm">
+<div class="flex items-center gap-1.5 overflow-hidden">
+<span class="text-primary font-bold">&gt;</span>
+<span class="text-on-surface-variant font-mono-sm truncate">arkhe verify --inspect-live --stream</span>
+</div>
+<button class="text-primary hover:text-white shrink-0 ml-2" title="Copy CLI Command">
+<span class="material-symbols-outlined text-mono-sm" data-icon="copy_all">copy_all</span>
+</button>
+</div>
+<!-- TERMINAL ACTIONS -->
+<div class="space-y-space-xs pt-space-xs pb-space-lg">
+<!-- PENDING PRIMARY BUTTON -->
+<button class="w-full h-8 bg-surface-container border border-primary-container/40 text-primary font-mono-sm flex items-center justify-center gap-2 cursor-wait opacity-90 select-none" disabled="">
+<span class="animate-spin text-label-sm">⟳</span>
+<span>VERIFYING IN PROGRESS... (3/4 GATES)</span>
+</button>
+<!-- FAIL-CLOSED EMERGENCY HALT ACTION -->
+<button class="w-full h-8 bg-[#210E14] hover:bg-[#2e131b] active:bg-[#3d1a24] text-[#F85149] border border-[#F85149] font-mono-sm flex items-center justify-center gap-2 transition-colors">
+<span class="material-symbols-outlined text-mono-sm" data-icon="cancel">cancel</span>
+<span>[!] ABORT PIPELINE (EMERGENCY HALT)</span>
+</button>
+<p class="text-center text-label-sm font-label-sm text-outline pt-1">
+        POLICY: ABORT IMMEDIATELY PURGES ARTIFACT FROM INGESTION CACHE
+      </p>
+</div>
+</main>
+<!-- BOTTOM NAVBAR (SHARED COMPONENT EXECUTION) -->
+<nav class="fixed bottom-0 left-0 w-full z-50 flex justify-around items-center px-space-xs py-space-xs bg-surface-container-lowest border-t border-surface-container-highest select-none">
+<!-- Tab 0: Overview -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#overview">
+<span class="material-symbols-outlined mb-0.5" data-icon="dashboard">dashboard</span>
+<span>Overview</span>
+</a>
+<!-- Tab 1: Verify (ACTIVE AS REQUIRED BY SEMANTIC MAPPING & PROMPT) -->
+<a class="flex flex-col items-center justify-center text-primary font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#verify">
+<span class="material-symbols-outlined mb-0.5" data-icon="verified_user" style="font-variation-settings: 'FILL' 1;">verified_user</span>
+<span class="font-bold underline decoration-primary underline-offset-4">Verify</span>
+</a>
+<!-- Tab 2: WormGraph -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#wormgraph">
+<span class="material-symbols-outlined mb-0.5" data-icon="account_tree">account_tree</span>
+<span>WormGraph</span>
+</a>
+<!-- Tab 3: Invariants -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#invariants">
+<span class="material-symbols-outlined mb-0.5" data-icon="rule">rule</span>
+<span>Invariants</span>
+</a>
+<!-- Tab 4: Policies -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#policies">
+<span class="material-symbols-outlined mb-0.5" data-icon="policy">policy</span>
+<span>Policies</span>
+</a>
+</nav>
+<!-- MICRO INTERACTION SIMULATION SCRIPT -->
+<script>
+    // Lightweight live terminal stream ticker simulation
+    document.addEventListener('DOMContentLoaded', () => {
+      const spinnerChars = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+      let spinIndex = 0;
+
+      setInterval(() => {
+        spinIndex = (spinIndex + 1) % spinnerChars.length;
+      }, 80);
+    });
+  </script>
+</body></html>

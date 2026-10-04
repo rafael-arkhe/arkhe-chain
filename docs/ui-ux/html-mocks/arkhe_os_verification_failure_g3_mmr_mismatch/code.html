@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
+<title>Arkhe OS — Verification Failure (G3 MMR Mismatch / Fail-Closed Violation)</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-primary-container": "#004e7b",
+            "tertiary-fixed": "#ecdcff",
+            "surface-dim": "#10141a",
+            "surface-container-lowest": "#0a0e14",
+            "on-primary-fixed": "#001d32",
+            "tertiary": "#e1cdff",
+            "inverse-surface": "#dfe2eb",
+            "surface": "#10141a",
+            "secondary-fixed": "#d3e4ff",
+            "on-primary": "#003353",
+            "on-tertiary-fixed-variant": "#5a21ab",
+            "surface-container-high": "#262a31",
+            "on-secondary-fixed": "#001c38",
+            "secondary-fixed-dim": "#a2c9ff",
+            "on-error": "#690005",
+            "on-tertiary": "#41008b",
+            "outline": "#8a919b",
+            "on-background": "#dfe2eb",
+            "inverse-on-surface": "#2d3137",
+            "on-primary-fixed-variant": "#004a76",
+            "surface-container-low": "#181c22",
+            "error-container": "#93000a",
+            "primary": "#b5d9ff",
+            "on-tertiary-fixed": "#270058",
+            "primary-container": "#79c0ff",
+            "surface-variant": "#31353c",
+            "secondary-container": "#0071c7",
+            "surface-container": "#1c2026",
+            "on-secondary-container": "#f0f4ff",
+            "tertiary-container": "#caabff",
+            "tertiary-fixed-dim": "#d5bbff",
+            "on-tertiary-container": "#5e26ae",
+            "on-error-container": "#ffdad6",
+            "surface-container-highest": "#31353c",
+            "secondary": "#a2c9ff",
+            "inverse-primary": "#00639a",
+            "primary-fixed": "#cee5ff",
+            "outline-variant": "#404750",
+            "error": "#ffb4ab",
+            "background": "#10141a",
+            "on-surface": "#dfe2eb",
+            "on-secondary": "#00315c",
+            "on-surface-variant": "#c0c7d1",
+            "on-secondary-fixed-variant": "#004882",
+            "primary-fixed-dim": "#96ccff",
+            "surface-bright": "#353940",
+            "surface-tint": "#96ccff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xl": "1.5rem",
+            "margin": "1.5rem",
+            "gutter-mobile": "0.5rem",
+            "space-lg": "1rem",
+            "space-sm": "0.5rem",
+            "space-xs": "0.25rem",
+            "gutter": "1rem",
+            "space-md": "0.75rem",
+            "margin-mobile": "0.75rem"
+          },
+          "fontFamily": {
+            "body-sm": ["Inter"],
+            "headline-lg-mobile": ["Inter"],
+            "headline-md": ["Inter"],
+            "label-md": ["JetBrains Mono"],
+            "mono-md": ["JetBrains Mono"],
+            "label-sm": ["JetBrains Mono"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-lg": ["Inter"],
+            "headline-sm": ["Inter"],
+            "body-lg": ["Inter"],
+            "mono-lg": ["JetBrains Mono"],
+            "body-md": ["Inter"]
+          },
+          "fontSize": {
+            "body-sm": ["0.8125rem", { "lineHeight": "1.25rem", "fontWeight": "400" }],
+            "headline-lg-mobile": ["1.5rem", { "lineHeight": "2rem", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "headline-md": ["1.25rem", { "lineHeight": "1.75rem", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "label-md": ["0.6875rem", { "lineHeight": "0.875rem", "letterSpacing": "0.06em", "fontWeight": "600" }],
+            "mono-md": ["0.8125rem", { "lineHeight": "1.125rem", "fontWeight": "400" }],
+            "label-sm": ["0.625rem", { "lineHeight": "0.75rem", "letterSpacing": "0.08em", "fontWeight": "500" }],
+            "mono-sm": ["0.75rem", { "lineHeight": "1rem", "fontWeight": "400" }],
+            "headline-lg": ["2rem", { "lineHeight": "2.5rem", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-sm": ["1rem", { "lineHeight": "1.5rem", "letterSpacing": "0", "fontWeight": "600" }],
+            "body-lg": ["0.9375rem", { "lineHeight": "1.5rem", "fontWeight": "400" }],
+            "mono-lg": ["0.875rem", { "lineHeight": "1.25rem", "letterSpacing": "-0.01em", "fontWeight": "500" }],
+            "body-md": ["0.875rem", { "lineHeight": "1.375rem", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+  </head>
+<body class="bg-surface-container-lowest text-on-surface antialiased selection:bg-error-container selection:text-on-error-container min-h-screen pb-20">
+<!-- TOP APP BAR -->
+<header class="flex justify-between items-center w-full px-space-md py-space-xs fixed top-0 left-0 z-50 bg-surface-container-lowest border-b border-surface-container-highest">
+<div class="flex items-center gap-space-xs">
+<span class="material-symbols-outlined text-primary text-base" data-icon="terminal">terminal</span>
+<span class="text-headline-sm font-mono-lg tracking-wider text-primary font-bold">ARKHE OS</span>
+</div>
+<div class="flex items-center gap-space-xs">
+<span class="font-mono-sm text-label-sm border border-error bg-error-container/30 text-error px-space-xs py-0.5 rounded flex items-center gap-1 font-semibold animate-pulse">
+<span class="material-symbols-outlined text-xs" data-icon="gpp_bad">gpp_bad</span>
+        [!] VIOLATION: FAIL-CLOSED
+      </span>
+</div>
+</header>
+<!-- OPERATIONAL SUB-BAR / TELEMETRY STATUS -->
+<div class="fixed top-9 left-0 right-0 z-40 bg-surface-dim border-b border-surface-container-highest px-space-md py-1 flex items-center justify-between font-mono-sm text-label-sm text-on-surface-variant overflow-x-auto whitespace-nowrap">
+<div class="flex items-center gap-space-sm">
+<span class="flex items-center gap-1 text-error font-semibold">
+<span class="inline-block w-1.5 h-1.5 rounded-full bg-error animate-ping"></span>
+        SYS:ALERT
+      </span>
+<span class="text-outline-variant">|</span>
+<span class="text-error font-medium">MODE:FAIL-CLOSED</span>
+<span class="text-outline-variant">|</span>
+<span>LATENCY: 54ms</span>
+</div>
+<div class="pl-space-sm flex items-center">
+<span class="text-error font-bold tracking-tight bg-error/10 border border-error/40 px-1 py-0.2 rounded-sm text-[10px]">
+        QUARANTINE: ACTIVE
+      </span>
+</div>
+</div>
+<!-- MAIN SCROLLABLE CONTENT CANVAS -->
+<main class="pt-20 px-space-md space-y-space-md max-w-xl mx-auto w-full">
+<!-- CRITICAL ALERT BANNER -->
+<section class="border border-error bg-error-container/20 rounded p-space-md space-y-space-xs relative overflow-hidden">
+<div class="absolute -right-4 -bottom-4 text-error/10 pointer-events-none select-none">
+<span class="material-symbols-outlined text-7xl" data-icon="security_update_warning">security_update_warning</span>
+</div>
+<div class="flex items-center justify-between">
+<span class="font-mono-sm text-label-md text-error font-bold flex items-center gap-1.5">
+<span class="material-symbols-outlined text-sm" data-icon="report">report</span>
+          [ G3 VERIFICATION HALTED // INVARIANT BROKEN ]
+        </span>
+<span class="text-label-sm font-mono-sm bg-error text-on-error px-1 py-0.5 rounded font-bold text-[10px]">
+          FAIL-CLOSED
+        </span>
+</div>
+<div class="font-mono-sm text-label-sm text-on-surface space-y-0.5 pt-1">
+<p class="text-error font-semibold tracking-wide">VIOLATION CODE: ERR_MMR_PEAK_MISMATCH_INV03</p>
+<p class="text-on-surface-variant">SEVERITY: <span class="text-error font-bold">CRITICAL (UNTRUSTED ARTIFACT)</span></p>
+<p class="text-outline text-label-sm pt-0.5">Automated containment triggered: System locks memory pointers, revokes write-locks, and purges worker caches.</p>
+</div>
+</section>
+<!-- ARTIFACT INFO BOX & PIPELINE PROGRESS -->
+<section class="border border-surface-container-highest bg-surface-container-low rounded p-space-md space-y-space-sm">
+<div class="flex items-center justify-between border-b border-surface-container-highest pb-space-xs">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-outline text-sm" data-icon="inventory_2">inventory_2</span>
+<span class="font-mono-md text-mono-md text-on-surface font-semibold truncate max-w-[200px]">arkhe-deepseek-8b-v1.gguf</span>
+</div>
+<span class="font-mono-sm text-label-sm text-outline">4.2 GiB</span>
+</div>
+<div class="grid grid-cols-2 gap-space-xs font-mono-sm text-label-sm pt-0.5">
+<div>
+<span class="text-outline block text-[10px]">DOMAIN</span>
+<span class="text-on-surface-variant font-medium">prod.strict-invariants</span>
+</div>
+<div class="text-right">
+<span class="text-outline block text-[10px]">ARTIFACT STATUS</span>
+<span class="text-error font-bold">[ QUARANTINED &amp; ISOLATED ]</span>
+</div>
+</div>
+<!-- PROGRESS INDICATOR -->
+<div class="space-y-1 pt-space-xs">
+<div class="flex justify-between font-mono-sm text-label-sm">
+<span class="text-on-surface-variant">PIPELINE EXECUTION</span>
+<span class="text-error font-semibold">75% [3/4 GATES — G3 ABORTED]</span>
+</div>
+<!-- Progress Bar Terminal Style -->
+<div class="w-full bg-surface-container-highest h-2 rounded-sm overflow-hidden flex">
+<div class="bg-primary h-full w-[25%] border-r border-surface-container-lowest"></div>
+<div class="bg-primary h-full w-[25%] border-r border-surface-container-lowest"></div>
+<div class="bg-primary h-full w-[25%] border-r border-surface-container-lowest"></div>
+<div class="bg-error h-full w-[25%] animate-pulse"></div>
+</div>
+<div class="flex justify-between font-mono-sm text-[10px] text-outline">
+<span>[G0 ✓]</span>
+<span>[G1 ✓]</span>
+<span>[G2 ✓]</span>
+<span class="text-error font-bold">[G3 ✗ FAIL]</span>
+</div>
+</div>
+</section>
+<!-- CRYPTOGRAPHIC INGESTION GATES INSPECTION (ALL 4 GATES) -->
+<section class="space-y-space-xs">
+<div class="flex items-center justify-between px-space-xs">
+<h2 class="font-mono-sm text-label-md text-outline tracking-wider uppercase font-semibold">Verification Gates Inspection</h2>
+<span class="font-mono-sm text-label-sm text-error">1 REJECTION DETECTED</span>
+</div>
+<!-- G0 Card -->
+<div class="border border-surface-container-highest bg-surface-container-low rounded p-space-sm flex items-center justify-between">
+<div class="flex items-center gap-space-sm">
+<span class="font-mono-sm text-label-sm border border-primary/40 bg-primary/10 text-primary px-1.5 py-0.5 rounded font-bold">
+            [✓] G0
+          </span>
+<div>
+<div class="font-mono-sm text-mono-sm text-on-surface font-medium">Sanitization &amp; AST Check</div>
+<div class="font-mono-sm text-label-sm text-outline">Lexical scanner validation · Memory safety</div>
+</div>
+</div>
+<div class="text-right font-mono-sm text-label-sm">
+<span class="text-primary font-medium">MATCH</span>
+<span class="text-outline block text-[10px]">32ms</span>
+</div>
+</div>
+<!-- G1 Card -->
+<div class="border border-surface-container-highest bg-surface-container-low rounded p-space-sm flex items-center justify-between">
+<div class="flex items-center gap-space-sm">
+<span class="font-mono-sm text-label-sm border border-primary/40 bg-primary/10 text-primary px-1.5 py-0.5 rounded font-bold">
+            [✓] G1
+          </span>
+<div>
+<div class="font-mono-sm text-mono-sm text-on-surface font-medium">SHA-256 Content Digest</div>
+<div class="font-mono-sm text-label-sm text-outline">0x4a7e9f2...81c9b20 · Manifest align</div>
+</div>
+</div>
+<div class="text-right font-mono-sm text-label-sm">
+<span class="text-primary font-medium">MATCH</span>
+<span class="text-outline block text-[10px]">142ms</span>
+</div>
+</div>
+<!-- G2 Card -->
+<div class="border border-surface-container-highest bg-surface-container-low rounded p-space-sm flex items-center justify-between">
+<div class="flex items-center gap-space-sm">
+<span class="font-mono-sm text-label-sm border border-primary/40 bg-primary/10 text-primary px-1.5 py-0.5 rounded font-bold">
+            [✓] G2
+          </span>
+<div>
+<div class="font-mono-sm text-mono-sm text-on-surface font-medium">Sigstore Bundle Signature</div>
+<div class="font-mono-sm text-label-sm text-outline">Fulcio CA cert · Rekor root trusted</div>
+</div>
+</div>
+<div class="text-right font-mono-sm text-label-sm">
+<span class="text-primary font-medium">MATCH</span>
+<span class="text-outline block text-[10px]">88ms</span>
+</div>
+</div>
+<!-- G3 FAILED GATE (HIGHLIGHTED WITH DETAILED FORENSICS) -->
+<div class="border-2 border-error bg-surface-container-low rounded p-space-md space-y-space-sm shadow-none relative">
+<div class="flex items-center justify-between border-b border-error/30 pb-space-xs">
+<div class="flex items-center gap-space-sm">
+<span class="font-mono-sm text-label-sm border border-error bg-error-container text-on-error-container px-2 py-0.5 rounded font-bold flex items-center gap-1">
+<span class="material-symbols-outlined text-xs" data-icon="cancel">cancel</span>
+              [!] G3
+            </span>
+<div>
+<div class="font-mono-sm text-mono-sm text-error font-bold">WormGraph Inclusion Proof</div>
+<div class="font-mono-sm text-label-sm text-error/80">Merkle Mountain Range verification</div>
+</div>
+</div>
+<div class="text-right font-mono-sm text-label-sm">
+<span class="text-error font-bold tracking-wider">FAILED</span>
+<span class="text-outline block text-[10px]">189ms [ABORT]</span>
+</div>
+</div>
+<!-- DETAILED G3 FAILURE DIAGNOSTICS -->
+<div class="bg-surface-container-lowest border border-error/40 rounded p-space-sm space-y-space-xs font-mono-sm text-label-sm">
+<div class="flex justify-between items-center text-outline">
+<span>REKOR MMR LEAF:</span>
+<span class="text-on-surface font-semibold">#48,291</span>
+</div>
+<div class="space-y-0.5 pt-1">
+<div class="flex justify-between items-center text-outline text-[11px]">
+<span>CLAIMED ROOT:</span>
+<span class="text-outline-variant font-mono-sm">0x8f2a...c48a</span>
+</div>
+<div class="text-on-surface font-mono-sm break-all text-[11px] bg-surface-container-high/40 p-1 rounded border border-surface-container-highest">
+              0x8f2a673998b3c9f0019284ba54117849102c48a
+            </div>
+</div>
+<div class="space-y-0.5 pt-1">
+<div class="flex justify-between items-center text-error text-[11px]">
+<span class="font-semibold">COMPUTED MMR ROOT (ACTUAL):</span>
+<span class="text-error font-mono-sm">0x3d91...ab21</span>
+</div>
+<div class="text-error font-mono-sm break-all text-[11px] bg-error-container/20 p-1 rounded border border-error/30">
+              0x3d91c7a88019b88214fe91092c4f19b26719ab21
+            </div>
+</div>
+<div class="mt-2 pt-2 border-t border-surface-container-highest space-y-1">
+<div class="text-error font-semibold flex items-start gap-1">
+<span class="material-symbols-outlined text-xs mt-0.5" data-icon="difference">difference</span>
+<span>DELTA / DIFF: [!] SIBLING L2 HASH DRIFT (+4 bytes tampering detected or uncommitted ledger fork)</span>
+</div>
+<div class="text-on-surface-variant text-[11px] pl-4">
+              INVARIANT ASSERTION: <span class="text-error font-bold">INV-WORM-03 BROKEN</span> (Cold-Path MMR inclusion verification rejected)
+            </div>
+</div>
+</div>
+</div>
+</section>
+<!-- FORENSIC STDOUT BUFFER SNIPPET -->
+<section class="border border-surface-container-highest bg-surface-container-lowest rounded p-space-sm space-y-space-xs">
+<div class="flex items-center justify-between border-b border-surface-container-highest pb-1">
+<span class="font-mono-sm text-label-sm text-outline flex items-center gap-1 font-semibold">
+<span class="material-symbols-outlined text-xs" data-icon="terminal">terminal</span>
+          STDOUT // ENFORCEMENT AUDIT BUFFER
+        </span>
+<span class="font-mono-sm text-[10px] text-outline">STREAM: FAIL-CLOSED</span>
+</div>
+<div class="font-mono-sm text-[11px] leading-relaxed space-y-1 text-on-surface-variant overflow-x-auto whitespace-pre font-normal pt-1">
+<div class="text-outline">[00:00.384] G3: Computing sibling path for Leaf #48291...</div>
+<div class="text-error font-semibold">[00:00.573] [FATAL] MMR Peak hash disparity detected!</div>
+<div class="text-error">[00:00.574] SYS: Invariant INV-WORM-03 tripped. Executing immediate Fail-Closed quarantine.</div>
+<div class="text-primary-container">[00:00.575] CACHE: Payload purged from worker memory; isolated in /var/log/arkhe/quarantine/48291f0.quarantine</div>
+</div>
+</section>
+<!-- TERMINAL INSPECTION SHORTCUT -->
+<div class="bg-surface-container-low border border-surface-container-highest rounded p-space-sm flex items-center justify-between">
+<div class="flex items-center gap-2 overflow-hidden">
+<span class="text-primary font-mono-sm select-none">&gt;</span>
+<code class="font-mono-sm text-label-sm text-on-surface truncate">arkhe quarantine inspect --leaf 48291 --diff</code>
+</div>
+<button class="text-outline hover:text-primary transition-colors flex items-center p-1 rounded" title="Copy command">
+<span class="material-symbols-outlined text-sm" data-icon="content_copy">content_copy</span>
+</button>
+</div>
+<!-- FORENSIC INCIDENT & REMEDIATION ACTIONS -->
+<section class="space-y-space-xs pt-1">
+<button class="w-full bg-error-container hover:bg-error/30 text-on-error-container border border-error py-space-sm px-space-md rounded font-mono-sm text-label-md font-bold tracking-wider flex items-center justify-center gap-2 transition-colors active:bg-error">
+<span class="material-symbols-outlined text-sm" data-icon="delete_forever">delete_forever</span>
+        [ ⊗ PURGE &amp; DISCARD ARTIFACT FROM DISK ]
+      </button>
+<button class="w-full bg-surface-container-low hover:bg-surface-container border border-surface-container-highest text-on-surface py-space-sm px-space-md rounded font-mono-sm text-label-md font-semibold tracking-wide flex items-center justify-center gap-2 transition-colors">
+<span class="material-symbols-outlined text-sm text-primary" data-icon="archive">archive</span>
+        [ ⧉ EXPORT FORENSIC INCIDENT BUNDLE (.TAR) ]
+      </button>
+</section>
+<!-- TUI KEYMAP HINT BAR -->
+<div class="text-center font-mono-sm text-[10px] text-outline tracking-wider py-space-xs pb-4 border-t border-surface-container-highest">
+      [Esc] return to verify  ·  [^p] purge cache  ·  [d] inspect diff
+    </div>
+</main>
+<!-- SHARED BOTTOM NAVIGATION BAR -->
+<!-- Active state dynamically selected: 'Verify' matches the current Verification Failure journey -->
+<nav class="fixed bottom-0 left-0 w-full z-50 flex justify-around items-center px-space-xs py-space-xs bg-surface-container-lowest border-t border-surface-container-highest">
+<!-- Overview -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-xl" data-icon="dashboard">dashboard</span>
+<span>Overview</span>
+</a>
+<!-- Verify (ACTIVE TAB) -->
+<a class="flex flex-col items-center justify-center text-primary font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150 relative" href="#">
+<span class="material-symbols-outlined text-xl" data-icon="verified_user">verified_user</span>
+<span class="font-bold">Verify</span>
+<!-- Alert indicator dot for failure context -->
+<span class="absolute top-1 right-2 w-1.5 h-1.5 bg-error rounded-full ring-2 ring-surface-container-lowest"></span>
+</a>
+<!-- WormGraph -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-xl" data-icon="account_tree">account_tree</span>
+<span>WormGraph</span>
+</a>
+<!-- Invariants -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-xl" data-icon="rule">rule</span>
+<span>Invariants</span>
+</a>
+<!-- Policies -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-xl" data-icon="policy">policy</span>
+<span>Policies</span>
+</a>
+</nav>
+</body></html>
