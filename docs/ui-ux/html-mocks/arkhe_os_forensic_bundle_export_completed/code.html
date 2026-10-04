@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
+<title>Arkhe OS — Forensic Bundle Export Completed</title>
+<!-- Material Symbols Outlined -->
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<!-- Google Fonts: Inter & JetBrains Mono -->
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<!-- Tailwind CSS CDN -->
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-secondary-container": "#f0f4ff",
+            "surface-container": "#1c2026",
+            "on-secondary-fixed-variant": "#004882",
+            "on-secondary": "#00315c",
+            "on-error-container": "#ffdad6",
+            "primary-fixed-dim": "#96ccff",
+            "surface-container-highest": "#31353c",
+            "error-container": "#93000a",
+            "primary": "#b5d9ff",
+            "on-secondary-fixed": "#001c38",
+            "surface": "#10141a",
+            "secondary-container": "#0071c7",
+            "inverse-surface": "#dfe2eb",
+            "secondary-fixed-dim": "#a2c9ff",
+            "on-primary-container": "#004e7b",
+            "on-primary": "#003353",
+            "error": "#ffb4ab",
+            "surface-container-high": "#262a31",
+            "surface-tint": "#96ccff",
+            "on-surface-variant": "#c0c7d1",
+            "on-tertiary": "#41008b",
+            "on-background": "#dfe2eb",
+            "tertiary-fixed": "#ecdcff",
+            "surface-variant": "#31353c",
+            "secondary-fixed": "#d3e4ff",
+            "outline": "#8a919b",
+            "primary-container": "#79c0ff",
+            "background": "#10141a",
+            "tertiary-container": "#caabff",
+            "surface-bright": "#353940",
+            "inverse-primary": "#00639a",
+            "surface-container-lowest": "#0a0e14",
+            "on-primary-fixed": "#001d32",
+            "surface-dim": "#10141a",
+            "on-error": "#690005",
+            "on-tertiary-container": "#5e26ae",
+            "inverse-on-surface": "#2d3137",
+            "surface-container-low": "#181c22",
+            "secondary": "#a2c9ff",
+            "on-tertiary-fixed": "#270058",
+            "primary-fixed": "#cee5ff",
+            "on-tertiary-fixed-variant": "#5a21ab",
+            "tertiary": "#e1cdff",
+            "tertiary-fixed-dim": "#d5bbff",
+            "outline-variant": "#404750"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "margin-mobile": "0.75rem",
+            "gutter-mobile": "0.5rem",
+            "space-md": "0.75rem",
+            "space-lg": "1rem",
+            "margin": "1.5rem",
+            "gutter": "1rem",
+            "space-sm": "0.5rem",
+            "space-xl": "1.5rem",
+            "space-xs": "0.25rem"
+          },
+          "fontFamily": {
+            "label-md": ["JetBrains Mono"],
+            "mono-sm": ["JetBrains Mono"],
+            "mono-lg": ["JetBrains Mono"],
+            "mono-md": ["JetBrains Mono"],
+            "headline-sm": ["Inter"],
+            "body-sm": ["Inter"],
+            "headline-lg-mobile": ["Inter"],
+            "headline-lg": ["Inter"],
+            "label-sm": ["JetBrains Mono"],
+            "body-md": ["Inter"],
+            "headline-md": ["Inter"],
+            "body-lg": ["Inter"]
+          },
+          "fontSize": {
+            "label-md": ["0.6875rem", { "lineHeight": "0.875rem", "letterSpacing": "0.06em", "fontWeight": "600" }],
+            "mono-sm": ["0.75rem", { "lineHeight": "1rem", "fontWeight": "400" }],
+            "mono-lg": ["0.875rem", { "lineHeight": "1.25rem", "letterSpacing": "-0.01em", "fontWeight": "500" }],
+            "mono-md": ["0.8125rem", { "lineHeight": "1.125rem", "fontWeight": "400" }],
+            "headline-sm": ["1rem", { "lineHeight": "1.5rem", "letterSpacing": "0", "fontWeight": "600" }],
+            "body-sm": ["0.8125rem", { "lineHeight": "1.25rem", "fontWeight": "400" }],
+            "headline-lg-mobile": ["1.5rem", { "lineHeight": "2rem", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "headline-lg": ["2rem", { "lineHeight": "2.5rem", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "label-sm": ["0.625rem", { "lineHeight": "0.75rem", "letterSpacing": "0.08em", "fontWeight": "500" }],
+            "body-md": ["0.875rem", { "lineHeight": "1.375rem", "fontWeight": "400" }],
+            "headline-md": ["1.25rem", { "lineHeight": "1.75rem", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-lg": ["0.9375rem", { "lineHeight": "1.5rem", "fontWeight": "400" }]
+          }
+        },
+      },
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-family: 'Material Symbols Outlined';
+      font-weight: normal;
+      font-style: normal;
+      font-size: 1.125rem;
+      line-height: 1;
+      display: inline-block;
+      text-transform: none;
+      letter-spacing: normal;
+      word-wrap: normal;
+      white-space: nowrap;
+      direction: ltr;
+      -webkit-font-smoothing: antialiased;
+    }
+    /* Monospace deterministic scrollbar for TUI aesthetic */
+    ::-webkit-scrollbar {
+      width: 4px;
+      height: 4px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #0a0e14;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #31353c;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+  </head>
+<body class="bg-background text-on-surface antialiased font-body-sm text-body-sm flex justify-center selection:bg-primary-container selection:text-on-primary-container">
+<!-- Mobile Device Simulation Frame (Strict 390px Max Canvas) -->
+<div class="w-full max-w-[390px] min-h-screen bg-surface-container-lowest flex flex-col relative pb-[84px] shadow-2xl overflow-x-hidden border-x border-surface-container-highest">
+<!-- TopAppBar (from Shared Components JSON with injected styles & exact labels) -->
+<header class="bg-surface-container-lowest dark:bg-surface-container-lowest border-b border-surface-container-highest dark:border-surface-container-highest flex justify-between items-center w-full px-space-md py-space-xs fixed top-0 left-0 max-w-[390px] right-0 mx-auto z-50 transition-colors duration-150">
+<div class="flex items-center gap-space-xs">
+<span class="material-symbols-outlined text-primary dark:text-primary">terminal</span>
+<span class="text-headline-sm font-mono-lg tracking-wider text-primary dark:text-primary font-bold">ARKHE OS</span>
+</div>
+<div class="flex items-center">
+<span class="text-label-md font-label-md px-space-xs py-0.5 rounded-none border border-outline-variant bg-surface-container text-primary font-mono tracking-wider">
+          [✓] VERIFIED
+        </span>
+</div>
+</header>
+<!-- Sub-header Line (Deterministic Telemetry Status Bar) -->
+<div class="mt-[41px] bg-surface-container-low border-b border-surface-container-highest px-space-md py-space-xs flex items-center justify-between font-label-sm text-label-sm text-on-surface-variant tracking-tight select-none">
+<div class="flex items-center gap-1.5 overflow-hidden text-ellipsis whitespace-nowrap">
+<span class="inline-block w-1.5 h-1.5 rounded-full bg-primary animate-pulse"></span>
+<span>DAEMON: ONLINE</span>
+<span class="text-outline-variant">·</span>
+<span>BUNDLE: SEALED</span>
+<span class="text-outline-variant">·</span>
+<span class="text-primary font-medium">AIRGAP READY</span>
+</div>
+<span class="text-outline font-label-sm">390px.tui</span>
+</div>
+<!-- MAIN SCROLLABLE BODY CANVAS -->
+<main class="flex-1 px-space-md py-space-md space-y-space-md">
+<!-- 1. Success Banner / Cryptographic Sealing Header -->
+<section class="border-l-2 border-primary bg-surface-container-low p-space-md border-y border-r border-surface-container-highest space-y-space-xs">
+<div class="flex items-center justify-between gap-space-xs">
+<span class="text-label-md font-label-md text-primary font-bold tracking-wider">
+            [ EXPORT BUNDLE DISPATCHED // SUCCESS ]
+          </span>
+</div>
+<div class="inline-flex items-center gap-1 px-space-xs py-0.5 border border-outline-variant bg-surface-container text-primary text-label-md font-label-md">
+<span class="text-primary font-bold">[✓]</span>
+<span>200 DETERMINISTIC HASH ATTESTED</span>
+</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant pt-space-xs leading-relaxed">
+          Forensic audit bundle for leaf <span class="font-mono-sm text-on-surface font-semibold">#1248</span> successfully written to local disk. Cryptographic checksum matches the immutable Rekor log entry.
+        </p>
+</section>
+<!-- 2. Export Receipt & Integrity Spec Card -->
+<section class="bg-surface-container-low border border-surface-container-highest p-space-md space-y-space-sm">
+<div class="flex items-center justify-between border-b border-surface-container-highest pb-space-xs">
+<span class="text-label-md font-label-md text-on-surface-variant tracking-wider">
+            // 01 : LOCAL ARTIFACT RECEIPT
+          </span>
+<span class="inline-block w-2 h-2 bg-primary"></span>
+</div>
+<div class="space-y-space-xs font-mono-sm text-mono-sm">
+<div class="flex flex-col py-0.5">
+<span class="text-label-sm font-label-sm text-outline uppercase tracking-wider">FILE NAME</span>
+<span class="text-on-surface font-mono-md select-all text-primary truncate">bundle-rotation-0x4f19-leaf1248.tar.gz</span>
+</div>
+<div class="grid grid-cols-2 gap-space-xs py-0.5 border-t border-surface-container-highest">
+<div>
+<span class="text-label-sm font-label-sm text-outline uppercase tracking-wider">SIZE</span>
+<div class="text-on-surface">48.2 KB <span class="text-outline text-label-sm">(Deterministic)</span></div>
+</div>
+<div>
+<span class="text-label-sm font-label-sm text-outline uppercase tracking-wider">SIG STATUS</span>
+<div class="text-primary font-label-sm">Ed25519 [VALID]</div>
+</div>
+</div>
+<div class="flex flex-col py-0.5 border-t border-surface-container-highest">
+<span class="text-label-sm font-label-sm text-outline uppercase tracking-wider">TARGET PATH</span>
+<span class="text-on-surface-variant break-all select-all font-mono-sm">/var/log/arkhe/bundles/leaf1248/</span>
+</div>
+<!-- SHA-256 Digest Block with [COPY HASH] action -->
+<div class="border border-surface-container-highest bg-surface-container-lowest p-space-xs mt-space-xs space-y-1">
+<div class="flex items-center justify-between">
+<span class="text-label-sm font-label-sm text-outline">SHA-256 DIGEST</span>
+<button class="text-label-sm font-label-sm text-primary hover:text-on-surface transition-colors cursor-pointer tracking-wider underline" onclick="navigator.clipboard.writeText('e9b421a78c187e1082c9e4720938bfac90184710c81290bb3fa10984da7'); this.innerText='COPIED!';">
+                [COPY HASH]
+              </button>
+</div>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant break-all leading-tight select-all">
+              e9b421a78c187e1082c9e4720938bfac90184710c81290bb3fa10984da7
+            </div>
+</div>
+<div class="flex items-center justify-between text-label-sm font-label-sm pt-space-xs text-outline">
+<span>REKOR UUID:</span>
+<span class="font-mono text-on-surface-variant">24296fb2...e893</span>
+</div>
+</div>
+</section>
+<!-- 3. Offline CLI Airgap Verification Block -->
+<section class="bg-surface-container-low border border-surface-container-highest p-space-md space-y-space-sm">
+<div class="flex items-center justify-between border-b border-surface-container-highest pb-space-xs">
+<span class="text-label-md font-label-md text-on-surface-variant tracking-wider">
+            // 02 : AIRGAP VERIFICATION COMMAND (OFFLINE CLI)
+          </span>
+<span class="text-label-sm font-label-sm text-outline">SEC-LEVEL 4</span>
+</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant leading-relaxed">
+          Run this deterministic command in an airgapped terminal to verify detached signatures, MMR membership, and Fulcio identity without internet access:
+        </p>
+<!-- Interactive CLI Box -->
+<div class="bg-surface-container-lowest border border-surface-container-highest p-space-sm font-mono-sm text-mono-sm text-on-surface space-y-1 relative select-all">
+<div class="text-primary font-mono-md leading-relaxed break-all">
+<span class="text-outline">&gt;</span> arkhe-verify --bundle ./bundle-rotation-0x4f19-leaf1248.tar.gz \<br/>
+              --rekor-pub /etc/arkhe/rekor.pub \<br/>
+              --strict-invariants \<br/>
+              --offline
+          </div>
+</div>
+<!-- CLI Action Buttons -->
+<div class="grid grid-cols-1 gap-space-xs pt-space-xs">
+<button class="w-full h-8 bg-surface-container border border-surface-container-highest hover:bg-surface-container-high text-on-surface font-label-md text-label-md flex items-center justify-center gap-1.5 transition-colors active:bg-surface-container-highest" onclick="navigator.clipboard.writeText('arkhe-verify --bundle ./bundle-rotation-0x4f19-leaf1248.tar.gz --rekor-pub /etc/arkhe/rekor.pub --strict-invariants --offline'); this.innerText='[ COPIED TO CLIPBOARD ]';">
+<span>[ ⧉ COPY CLI COMMAND ]</span>
+</button>
+<button class="w-full h-8 bg-surface-container-lowest border border-primary text-primary hover:bg-surface-container font-label-md text-label-md flex items-center justify-center gap-1.5 transition-colors" id="simBtn" onclick="runSimulation()">
+<span>[ RUN AIRGAP TEST SIMULATION ]</span>
+</button>
+</div>
+<!-- Terminal Output Simulation Preview Box -->
+<div class="mt-space-sm border border-surface-container-highest bg-[#06080b] p-space-xs font-mono-sm text-mono-sm space-y-1">
+<div class="flex items-center justify-between border-b border-surface-container-highest pb-1 mb-1 text-label-sm font-label-sm text-outline">
+<span>PREVIEW // LOG BUFFER</span>
+<span class="text-primary">STDOUT</span>
+</div>
+<div class="text-on-surface-variant font-mono-sm space-y-0.5" id="simLog">
+<div class="text-primary">[+] Unpacking tarball: OK (3 files)</div>
+<div class="text-primary">[+] MMR root check (0x8f2a...): MATCHES LOCAL SEED</div>
+<div class="text-primary">[+] Cosign Ed25519 signature: VERIFIED</div>
+<div class="text-on-surface border-t border-surface-container-highest pt-0.5 font-bold">
+              [+] Result: INVARIANT INTEGRITY CONFIRMED <span class="text-primary font-normal">(EXEC: 0.18ms)</span>
+</div>
+</div>
+</div>
+</section>
+<!-- 4. Secondary Operations -->
+<section class="space-y-space-xs pt-space-xs">
+<button class="w-full h-9 bg-secondary-container hover:bg-primary-container text-on-secondary-container font-label-md text-label-md flex items-center justify-center gap-2 border border-transparent transition-colors duration-150 uppercase tracking-wider">
+<span class="material-symbols-outlined text-sm">account_tree</span>
+<span>[ VIEW AUDIT TRAIL IN WORMGRAPH ]</span>
+</button>
+<button class="w-full h-8 bg-surface-container-low border border-surface-container-highest hover:bg-surface-container text-on-surface-variant hover:text-on-surface font-label-md text-label-md flex items-center justify-center gap-2 transition-colors duration-150 uppercase tracking-wider">
+<span class="material-symbols-outlined text-sm">history_toggle_off</span>
+<span>[ EXPORT ANOTHER LEAF PROOF ]</span>
+</button>
+<div class="text-center pt-space-xs">
+<a class="text-label-md font-label-md text-outline hover:text-primary transition-colors duration-150 uppercase tracking-wider inline-flex items-center gap-1" href="#overview">
+<span>&lt; RETURN TO OVERVIEW DASHBOARD</span>
+</a>
+</div>
+</section>
+<!-- 5. TUI Bottom Keybindings Bar -->
+<div class="border border-surface-container-highest bg-surface-container-lowest px-space-sm py-1.5 text-center font-label-sm text-label-sm text-outline select-none">
+<span class="text-primary">[c]</span> copy CLI  · 
+        <span class="text-primary">[w]</span> wormgraph  · 
+        <span class="text-primary">[Esc]</span> dashboard
+      </div>
+</main>
+<!-- 6. Bottom Navigation Bar (Constructed strictly from Shared Components JSON) -->
+<!-- Destination count: 5 | label_texts: ["Overview", "Verify", "WormGraph", "Invariants", "Policies"] -->
+<!-- icons: ["dashboard", "verified_user", "account_tree", "rule", "policy"] -->
+<!-- Active selection mapped to "WormGraph" or verification context flow -->
+<nav class="fixed bottom-0 left-0 w-full z-50 flex justify-around items-center px-space-xs py-space-xs bg-surface-container-lowest dark:bg-surface-container-lowest border-t border-surface-container-highest max-w-[390px] right-0 mx-auto">
+<!-- Overview (Inactive) -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary dark:hover:text-primary transition-colors duration-150" href="#overview">
+<span class="material-symbols-outlined">dashboard</span>
+<span class="font-label-sm text-label-sm">Overview</span>
+</a>
+<!-- Verify (Inactive) -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary dark:hover:text-primary transition-colors duration-150" href="#verify">
+<span class="material-symbols-outlined">verified_user</span>
+<span class="font-label-sm text-label-sm">Verify</span>
+</a>
+<!-- WormGraph (Active - Injected style_active_navigation) -->
+<a class="flex flex-col items-center justify-center text-primary dark:text-primary font-label-sm text-label-sm py-space-xs hover:text-primary dark:hover:text-primary transition-colors duration-150" href="#wormgraph">
+<span class="material-symbols-outlined">account_tree</span>
+<span class="font-label-sm text-label-sm">WormGraph</span>
+</a>
+<!-- Invariants (Inactive) -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary dark:hover:text-primary transition-colors duration-150" href="#invariants">
+<span class="material-symbols-outlined">rule</span>
+<span class="font-label-sm text-label-sm">Invariants</span>
+</a>
+<!-- Policies (Inactive) -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary dark:hover:text-primary transition-colors duration-150" href="#policies">
+<span class="material-symbols-outlined">policy</span>
+<span class="font-label-sm text-label-sm">Policies</span>
+</a>
+</nav>
+</div>
+<!-- Micro-interactions: Simulation & Keyboard Bindings -->
+<script>
+    function runSimulation() {
+      const btn = document.getElementById('simBtn');
+      const log = document.getElementById('simLog');
+
+      btn.innerText = '[ RUNNING SIMULATION... ]';
+      log.innerHTML = '<div class="text-outline animate-pulse">&gt; Executing sandbox validation cycle...</div>';
+
+      setTimeout(() => {
+        log.innerHTML = `
+          <div class="text-primary">[+] Unpacking tarball: OK (3 files)</div>
+          <div class="text-primary">[+] MMR root check (0x8f2a...): MATCHES LOCAL SEED</div>
+          <div class="text-primary">[+] Cosign Ed25519 signature: VERIFIED</div>
+          <div class="text-on-surface border-t border-surface-container-highest pt-0.5 font-bold">
+            [+] Result: INVARIANT INTEGRITY CONFIRMED <span class="text-primary font-normal">(EXEC: 0.12ms)</span>
+          </div>
+        `;
+        btn.innerText = '[ SIMULATION PASSED (0.12ms) ]';
+        setTimeout(() => {
+          btn.innerText = '[ RUN AIRGAP TEST SIMULATION ]';
+        }, 3000);
+      }, 400);
+    }
+
+    // Keyboard Shortcuts
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'c' || e.key === 'C') {
+        navigator.clipboard.writeText('arkhe-verify --bundle ./bundle-rotation-0x4f19-leaf1248.tar.gz --rekor-pub /etc/arkhe/rekor.pub --strict-invariants --offline');
+      } else if (e.key === 'w' || e.key === 'W') {
+        window.location.hash = '#wormgraph';
+      } else if (e.key === 'Escape') {
+        window.location.hash = '#overview';
+      }
+    });
+  </script>
+</body></html>

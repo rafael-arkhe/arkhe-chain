@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Arkhe OS — Comparative Attestation Export Completed</title>
+<!-- Material Symbols Outlined Font -->
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<!-- Google Fonts: Inter & JetBrains Mono -->
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<!-- Tailwind CSS CDN -->
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "surface-container-high": "#262a31",
+            "on-secondary-fixed-variant": "#004882",
+            "on-surface-variant": "#c0c7d1",
+            "inverse-on-surface": "#2d3137",
+            "on-primary-container": "#004e7b",
+            "background": "#10141a",
+            "on-tertiary-container": "#5e26ae",
+            "primary": "#b5d9ff",
+            "surface-tint": "#96ccff",
+            "inverse-surface": "#dfe2eb",
+            "surface-container": "#1c2026",
+            "primary-fixed": "#cee5ff",
+            "on-surface": "#dfe2eb",
+            "secondary-fixed": "#d3e4ff",
+            "surface-container-highest": "#31353c",
+            "on-tertiary": "#41008b",
+            "surface-container-lowest": "#0a0e14",
+            "error-container": "#93000a",
+            "outline-variant": "#404750",
+            "surface-dim": "#10141a",
+            "secondary": "#a2c9ff",
+            "on-tertiary-fixed": "#270058",
+            "on-primary-fixed": "#001d32",
+            "on-error-container": "#ffdad6",
+            "surface-container-low": "#181c22",
+            "on-secondary-container": "#f0f4ff",
+            "primary-container": "#79c0ff",
+            "tertiary": "#e1cdff",
+            "surface-bright": "#353940",
+            "on-background": "#dfe2eb",
+            "surface-variant": "#31353c",
+            "on-secondary-fixed": "#001c38",
+            "surface": "#10141a",
+            "tertiary-fixed": "#ecdcff",
+            "secondary-fixed-dim": "#a2c9ff",
+            "on-secondary": "#00315c",
+            "on-error": "#690005",
+            "on-tertiary-fixed-variant": "#5a21ab",
+            "tertiary-fixed-dim": "#d5bbff",
+            "on-primary-fixed-variant": "#004a76",
+            "inverse-primary": "#00639a",
+            "error": "#ffb4ab",
+            "outline": "#8a919b",
+            "primary-fixed-dim": "#96ccff",
+            "tertiary-container": "#caabff",
+            "on-primary": "#003353",
+            "secondary-container": "#0071c7"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "gutter": "1rem",
+            "space-lg": "1rem",
+            "space-xs": "0.25rem",
+            "space-sm": "0.5rem",
+            "space-md": "0.75rem",
+            "space-xl": "1.5rem",
+            "margin": "1.5rem",
+            "gutter-mobile": "0.5rem",
+            "margin-mobile": "0.75rem"
+          },
+          "fontFamily": {
+            "headline-sm": ["Inter"],
+            "body-sm": ["Inter"],
+            "body-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "label-md": ["JetBrains Mono"],
+            "label-sm": ["JetBrains Mono"],
+            "mono-lg": ["JetBrains Mono"],
+            "mono-md": ["JetBrains Mono"],
+            "body-lg": ["Inter"],
+            "headline-md": ["Inter"],
+            "headline-lg-mobile": ["Inter"],
+            "headline-lg": ["Inter"]
+          },
+          "fontSize": {
+            "headline-sm": ["1rem", { "lineHeight": "1.5rem", "letterSpacing": "0", "fontWeight": "600" }],
+            "body-sm": ["0.8125rem", { "lineHeight": "1.25rem", "fontWeight": "400" }],
+            "body-md": ["0.875rem", { "lineHeight": "1.375rem", "fontWeight": "400" }],
+            "mono-sm": ["0.75rem", { "lineHeight": "1rem", "fontWeight": "400" }],
+            "label-md": ["0.6875rem", { "lineHeight": "0.875rem", "letterSpacing": "0.06em", "fontWeight": "600" }],
+            "label-sm": ["0.625rem", { "lineHeight": "0.75rem", "letterSpacing": "0.08em", "fontWeight": "500" }],
+            "mono-lg": ["0.875rem", { "lineHeight": "1.25rem", "letterSpacing": "-0.01em", "fontWeight": "500" }],
+            "mono-md": ["0.8125rem", { "lineHeight": "1.125rem", "fontWeight": "400" }],
+            "body-lg": ["0.9375rem", { "lineHeight": "1.5rem", "fontWeight": "400" }],
+            "headline-md": ["1.25rem", { "lineHeight": "1.75rem", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "headline-lg-mobile": ["1.5rem", { "lineHeight": "2rem", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "headline-lg": ["2rem", { "lineHeight": "2.5rem", "letterSpacing": "-0.02em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+  </head>
+<body class="bg-background text-on-surface font-body-sm text-body-sm min-h-screen flex flex-col selection:bg-primary-container selection:text-on-primary-container pb-24">
+<!-- TopAppBar Component (from Shared Components JSON & Spec) -->
+<header class="bg-surface-container-lowest dark:bg-surface-container-lowest flex justify-between items-center w-full px-space-md py-space-xs fixed top-0 left-0 z-50">
+<div class="flex items-center gap-space-sm">
+<span class="material-symbols-outlined text-primary dark:text-primary text-base" data-icon="terminal">terminal</span>
+<div class="flex flex-col">
+<span class="text-headline-sm font-mono-lg tracking-wider text-primary dark:text-primary font-bold">ARKHE OS</span>
+<span class="text-label-sm font-label-sm text-on-surface-variant font-mono">// AUDIT EXPORT</span>
+</div>
+</div>
+<div class="flex items-center gap-space-xs">
+<span class="border border-surface-container-highest px-space-xs py-0.5 rounded-none bg-surface-container-high text-primary dark:text-primary font-label-md text-label-md">
+        [✓] VERIFIED
+      </span>
+</div>
+</header>
+<!-- Sticky Subsystem Telemetry Ticker Strip -->
+<aside aria-label="Subsystem Telemetry" class="fixed top-[45px] left-0 w-full z-40 bg-surface-container-lowest border-t border-surface-container-highest px-space-md py-space-xs overflow-x-auto whitespace-nowrap flex items-center gap-space-md text-label-sm font-label-sm text-on-surface-variant">
+<span class="text-primary flex items-center gap-1">
+<span class="inline-block w-1.5 h-1.5 rounded-none bg-primary"></span>
+      SUBSYSTEM: AUDIT_EXPORT
+    </span>
+<span class="text-outline">|</span>
+<span>PROOF_FORMAT: RFC-6962+MMR</span>
+<span class="text-outline">|</span>
+<span class="text-secondary">STATUS: SHA256_SEALED</span>
+<span class="text-outline">|</span>
+<span>LATENCY: 12ms</span>
+<span class="text-outline">|</span>
+<span class="text-primary font-mono-sm">PAIR: #48,291 ↔ #48,292</span>
+</aside>
+<!-- Main Content Canvas (Mobile Viewport) -->
+<main class="w-full max-w-lg mx-auto px-space-md pt-24 pb-space-lg flex flex-col gap-space-md">
+<!-- Hero Success Banner Container -->
+<div class="bg-surface-container border border-surface-container-highest p-space-md flex flex-col gap-space-sm">
+<div class="flex items-center justify-between">
+<span class="text-label-md font-label-md text-primary tracking-wide">
+          [ DUAL-LEAF FORENSIC ATTESTATION EXPORTED // PROOF COMPLETE ]
+        </span>
+<span class="material-symbols-outlined text-primary text-base" data-icon="verified">verified</span>
+</div>
+<div class="flex flex-wrap gap-space-xs my-space-xs">
+<span class="border border-surface-container-highest px-space-xs py-0.5 bg-surface-container-lowest text-primary font-label-md text-label-md">
+          [✓] 256-BIT MERKLE INCLUSION PROVEN
+        </span>
+<span class="border border-surface-container-highest px-space-xs py-0.5 bg-surface-container-lowest text-secondary font-label-md text-label-md">
+          ZERO-REMANENCE ATTESTED
+        </span>
+</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant leading-snug">
+        Complete mathematical proof package exported. Contains cold accumulator root path, sibling branch severing proof, and NIST SP 800-88 zeroization tombstone receipt.
+      </p>
+<div class="pt-space-xs border-t border-surface-container-highest flex flex-col gap-0.5 text-mono-sm font-mono-sm text-on-surface-variant">
+<div class="flex justify-between items-center">
+<span class="text-outline">TIMESTAMP:</span>
+<span class="text-on-surface">2025-05-14T08:49:15.102Z</span>
+</div>
+<div class="flex justify-between items-center">
+<span class="text-outline">CHECKSUM:</span>
+<span class="text-primary font-mono-sm">sha256:7f3b89a2...9c41</span>
+</div>
+</div>
+</div>
+<!-- Card 1: 01 EXPORTED ARTIFACT MANIFEST -->
+<div class="bg-surface-container border border-surface-container-highest">
+<!-- Card Header -->
+<div class="px-space-md py-space-xs bg-surface-container-low border-b border-surface-container-highest flex items-center justify-between">
+<span class="text-label-md font-label-md text-primary font-bold">
+          // 01 EXPORTED ARTIFACT MANIFEST
+        </span>
+<span class="text-label-sm font-label-sm text-on-surface-variant">SEAL: ED25519</span>
+</div>
+<!-- Card Body -->
+<div class="p-space-md flex flex-col gap-space-sm text-mono-sm font-mono-sm">
+<div class="flex flex-col gap-0.5 pb-space-xs border-b border-surface-container-highest">
+<span class="text-label-sm font-label-sm text-outline">PACKAGE ARTIFACT</span>
+<span class="text-primary font-mono-sm font-semibold break-all">arkhe-sibling-audit-48291-48292.attestation.json</span>
+</div>
+<div class="grid grid-cols-2 gap-space-sm pb-space-xs border-b border-surface-container-highest">
+<div>
+<span class="text-label-sm font-label-sm text-outline block">FILE SIZE</span>
+<span class="text-on-surface">18.4 KiB (18,842 B)</span>
+</div>
+<div>
+<span class="text-label-sm font-label-sm text-outline block">ENCLAVE SIGNATURE</span>
+<span class="text-primary font-semibold">[PASS] SGX-v2</span>
+</div>
+</div>
+<div class="pb-space-xs border-b border-surface-container-highest">
+<span class="text-label-sm font-label-sm text-outline block">SIGNER KEY IDENTIFIER</span>
+<span class="text-on-surface-variant break-all">0x8F21E94C7D024B...A01 (Hardware Anchor)</span>
+</div>
+<div>
+<span class="text-label-sm font-label-sm text-outline block mb-space-xs">CRYPTO PROOF INVENTORY</span>
+<ul class="flex flex-col gap-space-xs text-body-sm font-body-sm">
+<li class="flex items-start gap-space-xs">
+<span class="text-primary font-mono-sm shrink-0">↳ [L1]</span>
+<span class="text-on-surface-variant">Leaf #48,291: Ingestion failure audit trace &amp; +4 byte hash delta</span>
+</li>
+<li class="flex items-start gap-space-xs">
+<span class="text-primary font-mono-sm shrink-0">↳ [L2]</span>
+<span class="text-on-surface-variant">Leaf #48,292: Zeroization tombstone &amp; NIST SP 800-88 wipe receipt</span>
+</li>
+<li class="flex items-start gap-space-xs">
+<span class="text-secondary font-mono-sm shrink-0">↳ [MMR]</span>
+<span class="text-on-surface-variant">Merkle Mountain Range: 3 Peak roots + Bagging accumulator proof</span>
+</li>
+<li class="flex items-start gap-space-xs">
+<span class="text-secondary font-mono-sm shrink-0">↳ [BFT]</span>
+<span class="text-on-surface-variant">Quorum Consensus: 6/6 Byzantine validator threshold signatures</span>
+</li>
+</ul>
+</div>
+</div>
+</div>
+<!-- Card 2: 02 ATTESTATION JSON PAYLOAD PREVIEW -->
+<div class="bg-surface-container border border-surface-container-highest">
+<!-- Card Header -->
+<div class="px-space-md py-space-xs bg-surface-container-low border-b border-surface-container-highest flex items-center justify-between">
+<span class="text-label-md font-label-md text-primary font-bold">
+          // 02 ATTESTATION JSON PAYLOAD PREVIEW
+        </span>
+<button class="bg-surface-container-high hover:bg-surface-bright text-primary px-space-xs py-0.5 border border-surface-container-highest text-label-sm font-label-sm transition-colors duration-150" id="copy-json-btn">
+          [ COPY JSON BUFFER ]
+        </button>
+</div>
+<!-- JSON Code Window -->
+<div class="p-space-md bg-surface-container-lowest font-mono-sm text-mono-sm overflow-x-auto text-on-surface leading-5">
+<pre class="text-on-surface-variant"><span class="text-outline">{</span>
+  <span class="text-primary">"schema"</span>: <span class="text-secondary">"arkhe.proof.dual_leaf_v1"</span>,
+  <span class="text-primary">"pair"</span>: { <span class="text-primary">"left_leaf"</span>: <span class="text-tertiary">48291</span>, <span class="text-primary">"right_leaf"</span>: <span class="text-tertiary">48292</span> },
+  <span class="text-primary">"state"</span>: <span class="text-secondary">"REMEDIATED_FAIL_CLOSED"</span>,
+  <span class="text-primary">"mmr_accumulator"</span>: {
+    <span class="text-primary">"peak_1"</span>: <span class="text-on-surface">"0x8f2a673998b3c9f0019284ba54117849102c48a"</span>,
+    <span class="text-primary">"severed_branch_hash"</span>: <span class="text-on-surface">"0x4a7e9f2a08dc81c9b20..."</span>,
+    <span class="text-primary">"tombstone_hash"</span>: <span class="text-on-surface">"0x9e2a87bc12fd4b01..."</span>
+  },
+  <span class="text-primary">"hardware_enclave_attestation"</span>: {
+    <span class="text-primary">"pcr0"</span>: <span class="text-on-surface">"7a89f...01c"</span>,
+    <span class="text-primary">"status"</span>: <span class="text-secondary">"ATTESTED"</span>
+  }
+<span class="text-outline">}</span></pre>
+</div>
+</div>
+<!-- Card 3: 03 OFFLINE VERIFICATION & VALIDATION CLI -->
+<div class="bg-surface-container border border-surface-container-highest">
+<!-- Card Header -->
+<div class="px-space-md py-space-xs bg-surface-container-low border-b border-surface-container-highest flex items-center justify-between">
+<span class="text-label-md font-label-md text-primary font-bold">
+          // 03 OFFLINE VERIFICATION &amp; VALIDATION CLI
+        </span>
+<span class="text-label-sm font-label-sm text-outline">RFC-6962</span>
+</div>
+<!-- Card Body -->
+<div class="p-space-md flex flex-col gap-space-sm">
+<p class="text-body-sm font-body-sm text-on-surface-variant">
+          Attestations can be validated standalone without active network connectivity using the verifiable accumulator root:
+        </p>
+<div class="bg-surface-container-lowest border border-surface-container-highest p-space-sm font-mono-sm text-mono-sm text-on-surface break-all select-all">
+<span class="text-primary select-none">&gt; </span>arkhe-verify-attestation --file arkhe-sibling-audit-48291-48292.attestation.json --root 0x8f2a...c48a
+        </div>
+<button class="w-full bg-surface-container border border-surface-container-highest hover:bg-surface-container-high py-space-xs text-on-surface font-label-md text-label-md flex items-center justify-center gap-space-xs transition-colors duration-150" id="copy-cli-btn">
+<span class="material-symbols-outlined text-sm" data-icon="content_copy">content_copy</span>
+          [ ⧉ COPY CLI VERIFY COMMAND ]
+        </button>
+</div>
+</div>
+<!-- Actions CTA Cluster -->
+<div class="flex flex-col gap-space-sm mt-space-xs">
+<!-- Primary Blue Action -->
+<button class="w-full bg-secondary-container hover:bg-on-secondary-fixed-variant text-on-secondary-container border border-primary font-mono-md text-mono-md py-space-sm font-bold flex items-center justify-center gap-space-xs transition-colors duration-150 active:bg-surface-container-highest">
+<span class="material-symbols-outlined text-base" data-icon="download">download</span>
+        [ ⤓ DOWNLOAD ARTIFACT (.JSON) ]
+      </button>
+<!-- Secondary Action -->
+<button class="w-full bg-surface-container hover:bg-surface-container-high text-on-surface border border-surface-container-highest font-mono-md text-mono-md py-space-sm flex items-center justify-center gap-space-xs transition-colors duration-150">
+<span class="material-symbols-outlined text-base" data-icon="account_tree">account_tree</span>
+        [ ⬡ RETURN TO WORMGRAPH LEDGER ]
+      </button>
+<!-- Sub-Link -->
+<div class="text-center pt-space-xs">
+<a class="text-label-md font-label-md text-on-surface-variant hover:text-primary transition-colors duration-150" href="#overview">
+          &lt; BACK TO OVERVIEW DASHBOARD
+        </a>
+</div>
+<!-- Terminal Keybindings Footer Micro-Hint -->
+<div class="text-center py-space-xs text-label-sm font-label-sm text-outline border-t border-surface-container-highest mt-space-xs">
+        [d] download again · [c] copy json · [w] wormgraph · [Esc] dashboard
+      </div>
+</div>
+</main>
+<!-- BottomNavBar Component (Shared Components JSON Specification) -->
+<!-- Contextual Active Tab: WormGraph represents the comparative leaf tree / ledger of the export -->
+<nav class="fixed bottom-0 left-0 w-full z-50 flex justify-around items-center px-space-xs py-space-xs bg-surface-container-lowest dark:bg-surface-container-lowest">
+<!-- Tab 1: Overview -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary dark:hover:text-primary transition-colors duration-150" href="#overview">
+<span class="material-symbols-outlined text-base" data-icon="dashboard">dashboard</span>
+<span>Overview</span>
+</a>
+<!-- Tab 2: Verify -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary dark:hover:text-primary transition-colors duration-150" href="#verify">
+<span class="material-symbols-outlined text-base" data-icon="verified_user">verified_user</span>
+<span>Verify</span>
+</a>
+<!-- Tab 3: WormGraph (ACTIVE) -->
+<a class="flex flex-col items-center justify-center text-primary dark:text-primary font-label-sm text-label-sm py-space-xs hover:text-primary dark:hover:text-primary transition-colors duration-150" href="#wormgraph">
+<span class="material-symbols-outlined text-base" data-icon="account_tree" style="font-variation-settings: 'FILL' 1;">account_tree</span>
+<span class="font-bold">WormGraph</span>
+</a>
+<!-- Tab 4: Invariants -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary dark:hover:text-primary transition-colors duration-150" href="#invariants">
+<span class="material-symbols-outlined text-base" data-icon="rule">rule</span>
+<span>Invariants</span>
+</a>
+<!-- Tab 5: Policies -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary dark:hover:text-primary transition-colors duration-150" href="#policies">
+<span class="material-symbols-outlined text-base" data-icon="policy">policy</span>
+<span>Policies</span>
+</a>
+</nav>
+<!-- Interactive clipboard notification handler (Vanilla JS) -->
+<script>
+    document.getElementById('copy-json-btn')?.addEventListener('click', function() {
+      const originalText = this.innerText;
+      this.innerText = '[ COPIED TO CLIPBOARD ]';
+      this.classList.add('text-secondary');
+      setTimeout(() => {
+        this.innerText = originalText;
+        this.classList.remove('text-secondary');
+      }, 2000);
+    });
+
+    document.getElementById('copy-cli-btn')?.addEventListener('click', function() {
+      const originalText = this.innerHTML;
+      this.innerHTML = '<span class="material-symbols-outlined text-sm">check</span> [ COMMAND COPIED ]';
+      setTimeout(() => {
+        this.innerHTML = originalText;
+      }, 2000);
+    });
+  </script>
+</body></html>

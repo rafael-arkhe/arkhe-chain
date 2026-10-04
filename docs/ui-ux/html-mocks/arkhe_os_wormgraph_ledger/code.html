@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Arkhe OS - WormGraph Ledger &amp; Audit Timeline</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "surface-container-highest": "#31353c",
+            "error-container": "#93000a",
+            "surface-variant": "#31353c",
+            "on-secondary": "#00315c",
+            "outline-variant": "#404750",
+            "on-secondary-fixed-variant": "#004882",
+            "primary-container": "#79c0ff",
+            "primary": "#b5d9ff",
+            "tertiary-fixed-dim": "#d5bbff",
+            "on-secondary-container": "#f0f4ff",
+            "surface-container": "#1c2026",
+            "primary-fixed": "#cee5ff",
+            "on-surface-variant": "#c0c7d1",
+            "on-secondary-fixed": "#001c38",
+            "secondary-fixed-dim": "#a2c9ff",
+            "on-error": "#690005",
+            "on-surface": "#dfe2eb",
+            "surface": "#10141a",
+            "primary-fixed-dim": "#96ccff",
+            "tertiary-container": "#caabff",
+            "secondary-container": "#0071c7",
+            "inverse-primary": "#00639a",
+            "surface-bright": "#353940",
+            "on-tertiary-container": "#5e26ae",
+            "surface-container-high": "#262a31",
+            "inverse-on-surface": "#2d3137",
+            "on-error-container": "#ffdad6",
+            "on-tertiary-fixed": "#270058",
+            "on-tertiary-fixed-variant": "#5a21ab",
+            "surface-container-low": "#181c22",
+            "on-background": "#dfe2eb",
+            "secondary": "#a2c9ff",
+            "tertiary-fixed": "#ecdcff",
+            "tertiary": "#e1cdff",
+            "on-primary-fixed-variant": "#004a76",
+            "inverse-surface": "#dfe2eb",
+            "secondary-fixed": "#d3e4ff",
+            "background": "#10141a",
+            "on-primary-fixed": "#001d32",
+            "on-tertiary": "#41008b",
+            "surface-container-lowest": "#0a0e14",
+            "on-primary-container": "#004e7b",
+            "surface-tint": "#96ccff",
+            "on-primary": "#003353",
+            "error": "#ffb4ab",
+            "surface-dim": "#10141a",
+            "outline": "#8a919b"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-lg": "1rem",
+            "space-xs": "0.25rem",
+            "space-md": "0.75rem",
+            "space-xl": "1.5rem",
+            "margin-mobile": "0.75rem",
+            "margin": "1.5rem",
+            "gutter-mobile": "0.5rem",
+            "gutter": "1rem",
+            "space-sm": "0.5rem"
+          },
+          "fontFamily": {
+            "label-sm": ["JetBrains Mono"],
+            "headline-md": ["Inter"],
+            "headline-sm": ["Inter"],
+            "headline-lg-mobile": ["Inter"],
+            "headline-lg": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "body-lg": ["Inter"],
+            "body-md": ["Inter"],
+            "label-md": ["JetBrains Mono"],
+            "body-sm": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "mono-lg": ["JetBrains Mono"]
+          },
+          "fontSize": {
+            "label-sm": ["0.625rem", { "lineHeight": "0.75rem", "letterSpacing": "0.08em", "fontWeight": "500" }],
+            "headline-md": ["1.25rem", { "lineHeight": "1.75rem", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "headline-sm": ["1rem", { "lineHeight": "1.5rem", "letterSpacing": "0", "fontWeight": "600" }],
+            "headline-lg-mobile": ["1.5rem", { "lineHeight": "2rem", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "headline-lg": ["2rem", { "lineHeight": "2.5rem", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "mono-md": ["0.8125rem", { "lineHeight": "1.125rem", "fontWeight": "400" }],
+            "body-lg": ["0.9375rem", { "lineHeight": "1.5rem", "fontWeight": "400" }],
+            "body-md": ["0.875rem", { "lineHeight": "1.375rem", "fontWeight": "400" }],
+            "label-md": ["0.6875rem", { "lineHeight": "0.875rem", "letterSpacing": "0.06em", "fontWeight": "600" }],
+            "body-sm": ["0.8125rem", { "lineHeight": "1.25rem", "fontWeight": "400" }],
+            "mono-sm": ["0.75rem", { "lineHeight": "1rem", "fontWeight": "400" }],
+            "mono-lg": ["0.875rem", { "lineHeight": "1.25rem", "letterSpacing": "-0.01em", "fontWeight": "500" }]
+          }
+        }
+      }
+    };
+  </script>
+<style>
+    /* Custom scrollbar suppression for dense horizontal chips */
+    .no-scrollbar::-webkit-scrollbar {
+      display: none;
+    }
+    .no-scrollbar {
+      -ms-overflow-style: none;
+      scrollbar-width: none;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+  </head>
+<body class="bg-background text-on-surface antialiased min-h-screen selection:bg-primary selection:text-on-primary font-body-md text-body-md flex flex-col pb-20">
+<!-- TopAppBar Anchor from Shared Components JSON -->
+<header class="flex justify-between items-center w-full px-space-md py-space-xs fixed top-0 left-0 z-50 bg-surface-container-lowest border-b border-surface-container-highest">
+<div class="flex items-center gap-space-xs">
+<span class="material-symbols-outlined text-primary text-headline-sm" data-icon="terminal">terminal</span>
+<span class="text-headline-sm font-mono-lg tracking-wider text-primary font-bold">ARKHE OS</span>
+<span class="text-outline-variant font-mono-sm text-mono-sm">// WORMGRAPH</span>
+</div>
+<div class="flex items-center">
+<span class="font-label-sm text-label-sm px-space-xs py-0.5 rounded bg-surface-container-low text-primary border border-surface-container-highest flex items-center gap-1 font-mono-sm">
+        [✓] VERIFIED
+      </span>
+</div>
+</header>
+<!-- Main Viewport Body -->
+<main class="w-full max-w-md mx-auto pt-12 px-space-sm flex flex-col gap-space-sm">
+<!-- Top Area: Ledger Telemetry Strip -->
+<section class="mt-space-xs p-space-sm bg-surface-container-lowest border border-surface-container-highest rounded">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-space-xs">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary animate-pulse"></span>
+<span class="text-label-sm font-label-sm text-outline uppercase tracking-wider">IMMUTABLE MMR LEDGER</span>
+</div>
+<span class="text-label-sm font-label-sm text-secondary font-mono-sm">STATE: FAIL-CLOSED</span>
+</div>
+<div class="mt-space-xs flex items-center justify-between bg-surface-container-low px-space-xs py-1 border border-surface-container-highest rounded">
+<span class="text-mono-sm font-mono-sm text-on-surface-variant">MMR Peaks: <span class="text-primary font-medium">3</span></span>
+<span class="text-outline-variant text-label-sm">·</span>
+<span class="text-mono-sm font-mono-sm text-on-surface-variant flex items-center gap-1">
+          Root: <span class="text-primary font-mono-sm">0x8f2a...c4</span>
+<span class="material-symbols-outlined text-outline text-[14px] cursor-pointer" data-icon="content_copy">content_copy</span>
+</span>
+</div>
+<!-- Filter & Search Input -->
+<div class="mt-space-sm flex flex-col gap-space-xs">
+<div class="relative flex items-center">
+<span class="absolute left-2 text-outline text-mono-sm font-mono-sm">&gt;</span>
+<input class="w-full bg-surface-container-lowest border border-outline-variant rounded pl-6 pr- space-sm py-1 text-mono-sm font-mono-sm text-on-surface placeholder:text-outline focus:outline-none focus:border-primary-container" placeholder="Search CID, seq or hash..." type="text"/>
+<span class="absolute right-2 text-label-sm font-label-sm text-outline border border-surface-container-highest px-1 rounded">⌘K</span>
+</div>
+<!-- Horizontal Chips Filter -->
+<div class="flex items-center gap-space-xs overflow-x-auto no-scrollbar pt-1">
+<button class="px-2 py-0.5 rounded border border-primary bg-primary text-on-primary font-label-sm text-label-sm tracking-wider uppercase shrink-0">ALL</button>
+<button class="px-2 py-0.5 rounded border border-surface-container-highest bg-surface-container-low hover:border-outline text-primary font-label-sm text-label-sm tracking-wider uppercase shrink-0 flex items-center gap-1">
+<span class="text-[#3FB950]">[✓]</span> VERIFY_OK
+          </button>
+<button class="px-2 py-0.5 rounded border border-surface-container-highest bg-surface-container-low hover:border-outline text-error font-label-sm text-label-sm tracking-wider uppercase shrink-0 flex items-center gap-1">
+<span class="text-error">[!]</span> VERIFY_FAIL
+          </button>
+<button class="px-2 py-0.5 rounded border border-surface-container-highest bg-surface-container-low hover:border-outline text-secondary font-label-sm text-label-sm tracking-wider uppercase shrink-0 flex items-center gap-1">
+<span class="text-secondary">[§]</span> SIGN
+          </button>
+<button class="px-2 py-0.5 rounded border border-surface-container-highest bg-surface-container-low hover:border-outline text-tertiary font-label-sm text-label-sm tracking-wider uppercase shrink-0">BOOT</button>
+<button class="px-2 py-0.5 rounded border border-surface-container-highest bg-surface-container-low hover:border-outline text-tertiary-container font-label-sm text-label-sm tracking-wider uppercase shrink-0">DEFENSE</button>
+</div>
+</div>
+</section>
+<!-- Timeline Feed -->
+<section class="flex flex-col">
+<div class="flex items-center justify-between px-space-xs py-1">
+<span class="text-label-sm font-label-sm text-outline uppercase tracking-wider">CHRONOLOGICAL AUDIT STREAM</span>
+<span class="text-label-sm font-label-sm text-outline-variant font-mono-sm">LIVE TAIL · SYNCED</span>
+</div>
+<!-- Vertical Timeline List -->
+<div class="relative pl-4 space-y-space-sm border-l border-surface-container-highest ml-2 my-space-xs">
+<!-- Event Card 1 (Active/Selected) -->
+<article class="relative pl-3">
+<!-- Active Node Anchor Pin -->
+<div class="absolute -left-[21px] top-2.5 w-2.5 h-2.5 rounded-full bg-primary-container border-2 border-background ring-1 ring-primary"></div>
+<div class="bg-surface-container-low border border-primary-container rounded p-space-sm shadow-sm transition-all duration-150">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="font-mono-sm text-mono-sm text-primary font-bold">#1247</span>
+<span class="border border-[#238636] bg-[rgba(46,160,67,0.15)] text-[#3FB950] font-label-sm text-label-sm px-1.5 py-0.2 rounded font-mono-sm">
+                  [✓] VERIFY_OK
+                </span>
+</div>
+<span class="text-label-sm font-label-sm text-outline font-mono-sm">4m ago</span>
+</div>
+<p class="mt-1 text-body-sm font-body-sm text-on-surface font-medium leading-tight">
+              Model verification passed (prod.yaml)
+            </p>
+<div class="mt-space-xs pt-space-xs border-t border-surface-container-highest flex items-center justify-between text-mono-sm font-mono-sm">
+<span class="text-outline-variant text-label-sm">CID: <span class="text-secondary font-mono-sm">bafybei...3m4</span></span>
+<span class="text-primary text-label-sm font-label-sm flex items-center gap-0.5">
+                SELECTED <span class="material-symbols-outlined text-[12px]" data-icon="arrow_downward">arrow_downward</span>
+</span>
+</div>
+</div>
+</article>
+<!-- Event Card 2 -->
+<article class="relative pl-3">
+<div class="absolute -left-[20px] top-2.5 w-2 h-2 rounded-full bg-secondary-container border border-surface-container-highest"></div>
+<div class="bg-surface-container-lowest border border-surface-container-highest rounded p-space-sm hover:border-outline-variant transition-colors duration-150">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">#1246</span>
+<span class="border border-[#388BFD] bg-[rgba(56,139,253,0.15)] text-[#58A6FF] font-label-sm text-label-sm px-1.5 py-0.2 rounded font-mono-sm">
+                  [§] SIGN
+                </span>
+</div>
+<span class="text-label-sm font-label-sm text-outline font-mono-sm">12m ago</span>
+</div>
+<p class="mt-1 text-body-sm font-body-sm text-on-surface-variant leading-tight">
+              Cosign bundle attached by dev@arkhe.ai
+            </p>
+<div class="mt-space-xs flex items-center justify-between text-mono-sm font-mono-sm">
+<span class="text-outline-variant text-label-sm">CID: <span class="text-outline font-mono-sm">bafybei...9k2</span></span>
+<span class="material-symbols-outlined text-outline text-[16px]" data-icon="chevron_right">chevron_right</span>
+</div>
+</div>
+</article>
+<!-- Event Card 3 -->
+<article class="relative pl-3">
+<div class="absolute -left-[20px] top-2.5 w-2 h-2 rounded-full bg-tertiary-container border border-surface-container-highest"></div>
+<div class="bg-surface-container-lowest border border-surface-container-highest rounded p-space-sm hover:border-outline-variant transition-colors duration-150">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">#1245</span>
+<span class="border border-[#8957E5] bg-[rgba(137,87,229,0.15)] text-[#A371F7] font-label-sm text-label-sm px-1.5 py-0.2 rounded font-mono-sm">
+                  [~] DEFENSE
+                </span>
+</div>
+<span class="text-label-sm font-label-sm text-outline font-mono-sm">28m ago</span>
+</div>
+<p class="mt-1 text-body-sm font-body-sm text-on-surface-variant leading-tight">
+              Input prompt sanitized: prompt injection suppressed
+            </p>
+<div class="mt-space-xs flex items-center justify-between text-mono-sm font-mono-sm">
+<span class="text-outline-variant text-label-sm">CID: <span class="text-outline font-mono-sm">bafybei...11z</span></span>
+<span class="material-symbols-outlined text-outline text-[16px]" data-icon="chevron_right">chevron_right</span>
+</div>
+</div>
+</article>
+<!-- Event Card 4 -->
+<article class="relative pl-3">
+<div class="absolute -left-[20px] top-2.5 w-2 h-2 rounded-full bg-error-container border border-error"></div>
+<div class="bg-surface-container-lowest border border-surface-container-highest rounded p-space-sm hover:border-outline-variant transition-colors duration-150">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">#1244</span>
+<span class="border border-[#DA3633] bg-[rgba(248,81,73,0.15)] text-[#F85149] font-label-sm text-label-sm px-1.5 py-0.2 rounded font-mono-sm">
+                  [!] VERIFY_FAIL
+                </span>
+</div>
+<span class="text-label-sm font-label-sm text-outline font-mono-sm">1h ago</span>
+</div>
+<p class="mt-1 text-body-sm font-body-sm text-error leading-tight">
+              G1 SHA mismatch on mistral-nemo-custom.onnx
+            </p>
+<div class="mt-space-xs flex items-center justify-between text-mono-sm font-mono-sm">
+<span class="text-outline-variant text-label-sm">CID: <span class="text-outline font-mono-sm">bafybei...00f</span></span>
+<span class="material-symbols-outlined text-outline text-[16px]" data-icon="chevron_right">chevron_right</span>
+</div>
+</div>
+</article>
+</div>
+</section>
+<!-- Selected Event Proof Viewer Section (Inspector Drawer) -->
+<section class="mt-space-xs bg-surface-container-low border border-surface-container-highest rounded p-space-md">
+<div class="flex items-center justify-between pb-space-xs border-b border-surface-container-highest">
+<div class="flex items-center gap-space-xs">
+<span class="material-symbols-outlined text-primary text-headline-sm" data-icon="account_tree">account_tree</span>
+<span class="text-label-md font-label-md text-on-surface tracking-wider">INCLUSION PROOF FOR #1247</span>
+</div>
+<span class="text-label-sm font-label-sm px-1.5 py-0.5 rounded bg-[rgba(46,160,67,0.15)] text-[#3FB950] border border-[#238636] font-mono-sm">
+          [✓] VERIFIED
+        </span>
+</div>
+<!-- Merkle Path Visualizer -->
+<div class="my-space-sm pl-2 space-y-2 relative border-l border-dashed border-outline-variant font-mono-sm text-mono-sm">
+<!-- Step 1: Leaf -->
+<div class="relative pl-3 flex items-center justify-between">
+<span class="absolute -left-[5px] top-1.5 w-2 h-2 rounded-full bg-primary"></span>
+<span class="text-outline">Leaf: <span class="text-on-surface">H(e_1247)</span></span>
+<span class="text-primary font-mono-sm bg-surface-container-highest px-1 py-0.5 rounded">0x9f...11</span>
+</div>
+<!-- Step 2: Sibling -->
+<div class="relative pl-3 flex items-center justify-between">
+<span class="absolute -left-[5px] top-1.5 w-2 h-2 rounded-full bg-outline"></span>
+<span class="text-outline">Sibling 1:</span>
+<span class="text-on-surface-variant font-mono-sm bg-surface-container px-1 py-0.5 rounded">0x44...ae</span>
+</div>
+<!-- Step 3: Peak -->
+<div class="relative pl-3 flex items-center justify-between">
+<span class="absolute -left-[5px] top-1.5 w-2 h-2 rounded-full bg-secondary"></span>
+<span class="text-outline">Peak 1:</span>
+<span class="text-secondary font-mono-sm bg-surface-container px-1 py-0.5 rounded">0x7b...82</span>
+</div>
+<!-- Step 4: Root Target -->
+<div class="relative pl-3 flex items-center justify-between pt-1 border-t border-surface-container-highest">
+<span class="absolute -left-[5px] top-2.5 w-2 h-2 rounded-full bg-[#3FB950]"></span>
+<span class="text-on-surface font-semibold">MMR Root:</span>
+<span class="text-primary font-mono-sm font-medium">0x8f2a...c4</span>
+</div>
+</div>
+<!-- Attestation Proof Details Strip -->
+<div class="border-l-2 border-[#3FB950] bg-surface-container-lowest p-space-xs rounded my-space-xs font-mono-sm text-mono-sm">
+<div class="flex justify-between text-label-sm text-outline">
+<span>ALGORITHM: Ed25519</span>
+<span>HEIGHT: 184,902</span>
+</div>
+<div class="text-label-sm text-on-surface-variant truncate mt-0.5">
+          PUBKEY: 0x02a1b7e4f9c09d3b44...a9f
+        </div>
+</div>
+<!-- Action Buttons -->
+<div class="mt-space-sm grid grid-cols-2 gap-space-xs">
+<button class="h-8 px-space-xs bg-surface-container hover:bg-surface-container-high border border-outline-variant rounded text-on-surface font-mono-sm text-mono-sm flex items-center justify-center gap-1 active:bg-surface-container-highest">
+<span class="material-symbols-outlined text-[16px]" data-icon="file_download">file_download</span>
+          Raw CID
+        </button>
+<button class="h-8 px-space-xs bg-secondary-container hover:bg-opacity-90 border border-primary text-on-secondary-container font-mono-sm text-mono-sm font-medium rounded flex items-center justify-center gap-1 active:opacity-80">
+<span class="material-symbols-outlined text-[16px]" data-icon="verified">verified</span>
+          Verify Proof
+        </button>
+</div>
+</section>
+</main>
+<!-- BottomNavBar Anchor from Shared Components JSON -->
+<!-- Target destination count: 5. Active destination: WormGraph -->
+<nav class="fixed bottom-0 left-0 w-full z-50 flex justify-around items-center px-space-xs py-space-xs bg-surface-container-lowest border-t border-surface-container-highest">
+<!-- Tab 1: Overview (Inactive) -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[20px]" data-icon="dashboard">dashboard</span>
+<span>Overview</span>
+</a>
+<!-- Tab 2: Verify (Inactive) -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[20px]" data-icon="verified_user">verified_user</span>
+<span>Verify</span>
+</a>
+<!-- Tab 3: WormGraph (ACTIVE) -->
+<a class="flex flex-col items-center justify-center text-primary font-label-sm text-label-sm py-space-xs" href="#">
+<span class="material-symbols-outlined text-[20px]" data-icon="account_tree" style="font-variation-settings: 'FILL' 1;">account_tree</span>
+<span>WormGraph</span>
+</a>
+<!-- Tab 4: Invariants (Inactive) -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[20px]" data-icon="rule">rule</span>
+<span>Invariants</span>
+</a>
+<!-- Tab 5: Policies (Inactive) -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[20px]" data-icon="policy">policy</span>
+<span>Policies</span>
+</a>
+</nav>
+</body></html>

@@ -77,6 +77,8 @@ jobs:
         run: bash architecture/test.sh
       - name: "threat model cobre INV-OS-*"
         run: bash scripts/verify-threat-model-coverage.sh
+      - name: "consistência interna do repositório"
+        run: bash scripts/ci/check-internal-consistency.sh
 
   deny:
     name: "supply chain"
