@@ -30,6 +30,7 @@ members = [
     # Camada 3 — Extensões e Ferramentas
     "crates/arkhe-code-review",
     "crates/arkhe-web4",
+    "tools/mmr_oracle",
     "crates/arkhe-dotnet",
     "crates/arkhe-domains",
     "crates/arkhe-governance",
