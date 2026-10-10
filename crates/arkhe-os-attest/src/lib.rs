@@ -1,2 +1,3 @@
-pub mod push;
+#![allow(dead_code)]
 pub mod modular;
+pub mod push;
