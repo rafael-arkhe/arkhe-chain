@@ -36,13 +36,29 @@ pub struct TrustAnchor {
     pub id: String,
 }
 
-pub async fn verify_artifact(_path: &Path, _sig: Option<&[u8]>, _anchor: &TrustAnchor) -> Result<VerifyResult, String> {
+pub async fn verify_artifact(
+    _path: &Path,
+    _sig: Option<&[u8]>,
+    _anchor: &TrustAnchor,
+) -> Result<VerifyResult, String> {
     Ok(VerifyResult {
         gates: vec![
-            Gate { gate_id: 0, status: ArkheStatus::Verified },
-            Gate { gate_id: 1, status: ArkheStatus::Verified },
-            Gate { gate_id: 2, status: ArkheStatus::Nonexistent },
-            Gate { gate_id: 3, status: ArkheStatus::Nonexistent },
+            Gate {
+                gate_id: 0,
+                status: ArkheStatus::Verified,
+            },
+            Gate {
+                gate_id: 1,
+                status: ArkheStatus::Verified,
+            },
+            Gate {
+                gate_id: 2,
+                status: ArkheStatus::Nonexistent,
+            },
+            Gate {
+                gate_id: 3,
+                status: ArkheStatus::Nonexistent,
+            },
         ],
         status: ArkheStatus::Partial,
     })

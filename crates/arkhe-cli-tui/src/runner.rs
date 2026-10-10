@@ -165,7 +165,7 @@ fn draw(
     infer_state: &screens::InferState,
     data: &dyn DataSource,
 ) {
-    let size = frame.size();
+    let size = frame.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([

@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use arkhe_ai_context::context::{Context, ContextSegment};
 use arkhe_ai_core::{AiConfig, AiOrchestrator, CoreError, EchoBackend};
-use arkhe_ai_routing::{Capability, ModelStatus, Preference, RegisteredModel, Router, RoutingRequest};
+use arkhe_ai_routing::{
+    Capability, ModelStatus, Preference, RegisteredModel, Router, RoutingRequest,
+};
 
 fn model() -> RegisteredModel {
     RegisteredModel {
@@ -32,7 +34,10 @@ async fn inv_os_04_missing_anchor_blocks() {
     let orch = AiOrchestrator::new(
         router,
         Arc::new(EchoBackend::new()),
-        AiConfig { trust_anchor: None, budget: 100.0 },
+        AiConfig {
+            trust_anchor: None,
+            budget: 100.0,
+        },
     );
     let req = RoutingRequest {
         capability: Capability::TextGeneration,
