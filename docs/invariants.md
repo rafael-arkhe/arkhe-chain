@@ -20,3 +20,18 @@ Falsificador: A validade de um `VerificationRecord` depender de o verifier ter s
 
 ## INV-ARKHE-13: Evidence Is Persistently Referenceable
 Falsificador: Alterar a identidade de evidência content-addressed ao reutilizá-la por referência, ou tratar a mesma evidência como tendo suficiência garantida independentemente do contexto.
+
+## INV-ARKHE-14: Independent Repair Verification
+Falsificador: Uma reparação é certificada apenas pela autoridade que a propôs.
+
+## INV-ARKHE-15: No Guardrail Self-Weakening
+Falsificador: Um loop de reparação enfraquece autonomamente o invariante que bloqueou a ação original para conseguir aprovação.
+
+## INV-ARKHE-16: Deterministic Enforcement Dominates Confidence
+Falsificador: O sistema aprova uma ação com um hard gate falhado apenas porque a confidence score estava alta.
+
+## INV-ARKHE-17: Bounded Adaptation
+Falsificador: O AdaptiveGovernor expande a sua própria autoridade para fora do envelope constitucional sem quórum humano ou constitucional.
+
+## INV-ARKHE-18: Autonomous Capability Expansion Forbidden
+Falsificador: Uma reparação ou ação autônoma ganha capacidades (capabilities) que o sistema original não possuía sem governança separada.
