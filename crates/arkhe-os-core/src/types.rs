@@ -22,3 +22,19 @@ pub enum GateResult {
     Pass,
     Fail(String),
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VerificationOutcome {
+    Pass,
+    Fail,
+    Inconclusive,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationRecord {
+    pub outcome: VerificationOutcome,
+    pub evidence_refs: Vec<String>,
+    pub method: String,
+    pub context: String,
+    pub policy: String,
+}
