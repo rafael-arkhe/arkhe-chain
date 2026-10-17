@@ -529,6 +529,7 @@ dependencies = [
  "arkhe-os-core",
  "blake3",
  "cid",
+ "hex",
  "serde",
  "serde_json",
  "tempfile",
