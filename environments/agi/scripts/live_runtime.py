@@ -14,7 +14,9 @@ def run(args, **kw):
     return subprocess.run([str(x) for x in args],check=True,**kw)
 def wait_ready(engine):
     for _ in range(60):
-        p=subprocess.run(engine+['exec',DB,'pg_isready','-U','postgres','-d','arkhe'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        # The image entrypoint starts a temporary Unix-socket-only server while
+        # initializing. TCP readiness identifies the final published server.
+        p=subprocess.run(engine+['exec',DB,'pg_isready','-h','127.0.0.1','-U','postgres','-d','arkhe'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         if p.returncode==0: return
         time.sleep(1)
     raise RuntimeError('PostgreSQL did not become ready')
