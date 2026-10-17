@@ -29,6 +29,9 @@ pub struct Context {
 
 impl Context {
     pub fn new(segments: Vec<ContextSegment>, max_tokens: usize) -> Result<Self, String> {
-        Ok(Self { segments, max_tokens })
+        Ok(Self {
+            segments,
+            max_tokens,
+        })
     }
 }

@@ -34,7 +34,9 @@ pub struct Router {
 }
 
 impl Router {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
     pub fn register(&mut self, model: RegisteredModel) {
         self.models.push(model);
     }

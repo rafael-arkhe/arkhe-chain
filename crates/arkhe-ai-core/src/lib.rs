@@ -1,3 +1,4 @@
+#![allow(dead_code, clippy::new_without_default)]
 pub mod budget;
 pub mod orchestrator;
 
@@ -18,7 +19,9 @@ pub enum CoreError {
 
 pub struct EchoBackend;
 impl EchoBackend {
-    pub fn new() -> Self { Self }
+    pub fn new() -> Self {
+        Self
+    }
 }
 
 pub struct AiOrchestrator {
@@ -29,7 +32,11 @@ pub struct AiOrchestrator {
 
 impl AiOrchestrator {
     pub fn new(router: Router, backend: Arc<EchoBackend>, config: AiConfig) -> Self {
-        Self { router, backend, config }
+        Self {
+            router,
+            backend,
+            config,
+        }
     }
 
     pub async fn infer(&self, _req: RoutingRequest, _ctx: Context) -> Result<(), CoreError> {
@@ -43,7 +50,10 @@ impl AiOrchestrator {
 
         // We assume 1.0 is the cost and budget is checked.
         if self.config.budget == 0.0 {
-            return Err(CoreError::InsufficientBudget { required: 1.0, available: 0.0 });
+            return Err(CoreError::InsufficientBudget {
+                required: 1.0,
+                available: 0.0,
+            });
         }
 
         Ok(())
