@@ -1,0 +1,89 @@
+name: agi-environment-execution
+on:
+  push:
+    branches: [ci/agi-environment-execution]
+  pull_request:
+    paths: ["environments/agi/**", ".github/workflows/agi-environment.yml"]
+  workflow_dispatch:
+defaults:
+  run:
+    working-directory: environments/agi
+permissions:
+  contents: read
+jobs:
+  kernel-and-contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: cargo install cargo-nextest --locked
+      - run: python scripts/record_gate.py architecture -- python scripts/check_architecture.py
+      - run: python scripts/record_gate.py static -- make verify-static
+      - run: python scripts/record_gate.py artifact-vectors -- python verification/scripts/verify-vectors.py
+      - run: python scripts/record_gate.py format -- cargo fmt --all --check
+      - run: python scripts/record_gate.py cargo-check -- cargo check --workspace --locked
+      - run: python scripts/record_gate.py cargo-test -- cargo test --workspace --locked
+      - run: python scripts/record_gate.py work-vectors -- python scripts/generate_work_vectors.py --check
+      - run: python scripts/record_gate.py nextest -- cargo nextest run --workspace --locked
+      - run: python scripts/record_gate.py cognition -- python scripts/cognition_conformance.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: execution-${{ github.job }}-${{ github.run_attempt }}
+          path: environments/agi/docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/
+          if-no-files-found: warn
+          retention-days: 30
+  surfaces-and-wasm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with: { targets: wasm32-unknown-unknown }
+      - uses: pnpm/action-setup@v4
+        with: { version: 11.25.0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: "24", cache: pnpm, cache-dependency-path: environments/agi/pnpm-lock.yaml }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: cargo install wasm-pack --locked
+      - run: python scripts/record_gate.py node-install -- pnpm install --frozen-lockfile
+      - run: python scripts/record_gate.py wasm -- pnpm verify:wasm
+      - run: python scripts/record_gate.py adapters -- pnpm build:adapters
+      - run: python scripts/record_gate.py node-tests -- pnpm -r test
+      - run: python scripts/record_gate.py apps -- pnpm build:apps
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: execution-${{ github.job }}-${{ github.run_attempt }}
+          path: environments/agi/docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/
+          if-no-files-found: warn
+          retention-days: 30
+  persistent-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    needs: [kernel-and-contracts, surfaces-and-wasm]
+    env:
+      ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: cargo install cargo-nextest --locked
+      - run: python scripts/record_gate.py live-kernel-sql -- python scripts/live_runtime.py up --engine docker
+      - run: python scripts/record_gate.py full-compose -- python scripts/full_stack.py --engine docker
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: execution-${{ github.job }}-${{ github.run_attempt }}
+          path: environments/agi/docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/
+          if-no-files-found: warn
+          retention-days: 30
