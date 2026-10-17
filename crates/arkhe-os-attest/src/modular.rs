@@ -88,7 +88,11 @@ impl EvidenceVerifier for TpmVerifier {
             return Err("evidência não é TPM".into());
         }
         for exp in expected {
-            if !evidence.claims.iter().any(|c| c.name == exp.name && c.value == exp.value) {
+            if !evidence
+                .claims
+                .iter()
+                .any(|c| c.name == exp.name && c.value == exp.value)
+            {
                 return Err(format!("claim em falta: {}", exp.name));
             }
         }
@@ -111,7 +115,11 @@ impl EvidenceVerifier for TeeVerifier {
             return Err("evidência não é TEE".into());
         }
         for exp in expected {
-            if !evidence.claims.iter().any(|c| c.name == exp.name && c.value == exp.value) {
+            if !evidence
+                .claims
+                .iter()
+                .any(|c| c.name == exp.name && c.value == exp.value)
+            {
                 return Err(format!("claim em falta: {}", exp.name));
             }
         }
@@ -145,11 +153,7 @@ impl AttestationService {
     ///
     /// Devolve `Err` se não houver verificador para a tecnologia ou a
     /// verificação falhar.
-    pub async fn verify(
-        &self,
-        evidence: &Evidence,
-        expected: &[Claim],
-    ) -> Result<(), String> {
+    pub async fn verify(&self, evidence: &Evidence, expected: &[Claim]) -> Result<(), String> {
         let verifier = self
             .verifiers
             .iter()
