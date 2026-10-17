@@ -1,4 +1,4 @@
-# Local execution results
+# Execution results
 
 Local execution only; no remote CI, protocol freeze or production attestation
 
@@ -28,3 +28,4 @@ Latest attempt per gate; earlier failures remain in results.json.
 | sql-rls | PASS | 0 | [32-sql-rls.log](32-sql-rls.log) |
 | sql-append-only | PASS | 0 | [33-sql-append-only.log](33-sql-append-only.log) |
 | sql-security-gates | PASS | 0 | [35-sql-security-gates.log](35-sql-security-gates.log) |
+| restart-readiness | PASS | 0 | [37-restart-readiness.log](37-restart-readiness.log) |
