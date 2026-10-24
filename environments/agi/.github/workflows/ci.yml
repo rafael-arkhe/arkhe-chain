@@ -13,7 +13,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.96.0
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: cargo install cargo-nextest --locked
+      - name: Install pinned nextest binary
+        run: |
+          curl --fail --location --silent --show-error --retry 3 https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.148/cargo-nextest-0.9.148-x86_64-unknown-linux-gnu.tar.gz -o /tmp/arkhe-nextest.tar.gz
+          echo "223ba936714cc861a9cdedad5a8eb664dfdd69d6fbdf6cea6aa8184f523290dc  /tmp/arkhe-nextest.tar.gz" | sha256sum --check
+          tar -xzf /tmp/arkhe-nextest.tar.gz -C "$HOME/.cargo/bin" cargo-nextest
+          cargo nextest --version
+      - run: python scripts/record_gate.py readiness-tests -- python -m unittest discover -s scripts/tests -v
       - run: python scripts/record_gate.py architecture -- python scripts/check_architecture.py
       - run: python scripts/record_gate.py static -- make verify-static
       - run: python scripts/record_gate.py artifact-vectors -- python verification/scripts/verify-vectors.py
@@ -69,7 +75,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.96.0
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: cargo install cargo-nextest --locked
+      - name: Install pinned nextest binary
+        run: |
+          curl --fail --location --silent --show-error --retry 3 https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.148/cargo-nextest-0.9.148-x86_64-unknown-linux-gnu.tar.gz -o /tmp/arkhe-nextest.tar.gz
+          echo "223ba936714cc861a9cdedad5a8eb664dfdd69d6fbdf6cea6aa8184f523290dc  /tmp/arkhe-nextest.tar.gz" | sha256sum --check
+          tar -xzf /tmp/arkhe-nextest.tar.gz -C "$HOME/.cargo/bin" cargo-nextest
+          cargo nextest --version
       - run: python scripts/record_gate.py live-kernel-sql -- python scripts/live_runtime.py up --engine docker
       - run: python scripts/record_gate.py full-compose -- python scripts/full_stack.py --engine docker
       - uses: actions/upload-artifact@v4

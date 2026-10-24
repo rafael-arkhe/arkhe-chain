@@ -705,6 +705,42 @@
       "log": "36-full-compose-stack.log",
       "log_sha256": "fc7fec0b2eab00d6f677b0d64aed5a4d746f9276567e8c254ee83ba15ce95d32",
       "inputs": "36-full-compose-stack.inputs.json"
+    },
+    {
+      "gate": "restart-readiness",
+      "command": [
+        "python",
+        "scripts/live_http_conformance.py"
+      ],
+      "cwd": ".",
+      "started_at_utc": "2026-10-17T16:17:08.156574+00:00",
+      "duration_seconds": 10.669,
+      "exit_code": 0,
+      "status": "PASS",
+      "source_before_sha256": "77ab9b11879490193c6ecaf881cfb3c112abb95c84cec87257a707487c445bf2",
+      "source_after_sha256": "77ab9b11879490193c6ecaf881cfb3c112abb95c84cec87257a707487c445bf2",
+      "source_changed_during_execution": false,
+      "log": "37-restart-readiness.log",
+      "log_sha256": "9aacec23d12927a73c3d62690bfc0e98ac29e2371d5426c69a59b56aa612218c",
+      "inputs": "37-restart-readiness.inputs.json"
+    },
+    {
+      "gate": "full-compose-stack",
+      "command": [
+        "python",
+        "scripts/full_stack.py"
+      ],
+      "cwd": ".",
+      "started_at_utc": "2026-10-17T17:40:40.036827+00:00",
+      "duration_seconds": 105.847,
+      "exit_code": 0,
+      "status": "PASS",
+      "source_before_sha256": "ef3de92c9c6245aadaa19eee6a091a6addaa512582652e19b10bf403a4668439",
+      "source_after_sha256": "ef3de92c9c6245aadaa19eee6a091a6addaa512582652e19b10bf403a4668439",
+      "source_changed_during_execution": false,
+      "log": "38-full-compose-stack.log",
+      "log_sha256": "b9a463422b9dff3f1540bfb8bb25595c66297f1a60b2f04a09e1f3547e995c6d",
+      "inputs": "38-full-compose-stack.inputs.json"
     }
   ]
 }

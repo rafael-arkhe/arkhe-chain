@@ -1,4 +1,4 @@
-# Local execution results
+# Execution results
 
 Local execution only; no remote CI, protocol freeze or production attestation
 
@@ -19,7 +19,7 @@ Latest attempt per gate; earlier failures remain in results.json.
 | wasm-build | PASS | 0 | [17-wasm-build.log](17-wasm-build.log) |
 | node-build | PASS | 0 | [18-node-build.log](18-node-build.log) |
 | live-kernel-sql | PASS | 0 | [34-live-kernel-sql.log](34-live-kernel-sql.log) |
-| full-compose-stack | PASS | 0 | [36-full-compose-stack.log](36-full-compose-stack.log) |
+| full-compose-stack | PASS | 0 | [38-full-compose-stack.log](38-full-compose-stack.log) |
 | static-audit | PASS | 0 | [22-static-audit.log](22-static-audit.log) |
 | config-audit | PASS | 0 | [23-config-audit.log](23-config-audit.log) |
 | artifact-vectors | PASS | 0 | [24-artifact-vectors.log](24-artifact-vectors.log) |
@@ -28,3 +28,4 @@ Latest attempt per gate; earlier failures remain in results.json.
 | sql-rls | PASS | 0 | [32-sql-rls.log](32-sql-rls.log) |
 | sql-append-only | PASS | 0 | [33-sql-append-only.log](33-sql-append-only.log) |
 | sql-security-gates | PASS | 0 | [35-sql-security-gates.log](35-sql-security-gates.log) |
+| restart-readiness | PASS | 0 | [37-restart-readiness.log](37-restart-readiness.log) |

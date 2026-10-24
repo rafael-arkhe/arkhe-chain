@@ -1,13 +1,23 @@
 """Live browser/API -> containment -> PostgreSQL -> WormGraph conformance.
 Includes application/database restarts and a real database outage.
 """
-import argparse, copy, json, secrets, subprocess, time, urllib.error, urllib.request
+import argparse, copy, http.client, json, secrets, subprocess, time, urllib.error, urllib.request
 from pathlib import Path
 from generate_work_vectors import cbor, projection
 from blake3_reference import b3
 ROOT=Path(__file__).resolve().parents[1]
 BASE='http://127.0.0.1:8788'
 DB='arkhe-live-postgres'; APP='arkhe-live-runtime'
+
+def wait_healthy(check, attempts=45, delay=1):
+    """Retry only readiness GETs across bounded restart transport failures."""
+    for _ in range(attempts):
+        try:
+            if check()==200: return
+        except (OSError, urllib.error.URLError, http.client.HTTPException):
+            pass
+        time.sleep(delay)
+    raise RuntimeError('Live runtime did not become healthy')
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--engine',default='podman',choices=['podman','docker'])
@@ -28,12 +38,7 @@ def main():
             with opener.open(req,timeout=15) as response: return response.status,response.read()
         except urllib.error.HTTPError as e: return e.code,e.read()
     def ready():
-        for _ in range(45):
-            try:
-                if request('/health')[0]==200: return
-            except (urllib.error.URLError,TimeoutError): pass
-            time.sleep(1)
-        raise RuntimeError('Live runtime did not become healthy')
+        wait_healthy(lambda: request('/health')[0])
     def proposal(kind='Simulate'):
         i=dict(requested_by='local-operator',intent_type=kind,target=[0]*32,parameters_digest=[1]*32,
             context_refs=[],request_identity=list(secrets.token_bytes(32)),claimed_created_at=int(time.time()))

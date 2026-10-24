@@ -8,6 +8,12 @@ services:
       POSTGRES_PASSWORD: ${ARKHE_POSTGRES_PASSWORD:?Run scripts/full_stack.py}
     ports: ["127.0.0.1:55432:5432"]
     volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "arkhe"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
     networks:
       default:
         aliases: [postgres]
@@ -23,7 +29,9 @@ services:
       ARKHE_TENANT_ID: local
       ARKHE_LISTEN: 0.0.0.0:8080
     ports: ["127.0.0.1:8788:8080"]
-    depends_on: [postgres]
+    depends_on:
+      postgres:
+        condition: service_healthy
   redis:
     image: docker.io/library/redis:7-alpine
     container_name: arkhe-live-redis
