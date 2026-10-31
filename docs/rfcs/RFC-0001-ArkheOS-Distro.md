@@ -362,8 +362,8 @@ Gate 3 — Rekor inclusion: checkpoint, SET, Merkle proof
 │ Sanitização │     │    Hash     │     │  Assinatura │     │   Rekor     │
 │             │     │             │     │             │     │  Inclusion  │
 │ • Limites   │     │ • SHA-256   │     │ • Sigstore  │     │ • Checkpoint│
-│ • Formato   │     │ • BLAKE3    │     │ • Fulcio    │     │ • SET       │
-│ • CVEs      │     │ • Streaming │     │ • Policy    │     │ • Merkle    │
+│ • Formato   │     │ • BLAKE3    │     │ • Streaming │     │ • Policy    │
+│ • CVEs      │     │ • Fulcio    │     │ • SET       │     │ • Merkle    │
 └─────────────┘     └─────────────┘     └─────────────┘     └─────────────┘
        │                   │                   │                   │
        ↓                   ↓                   ↓                   ↓
@@ -543,5 +543,3 @@ INV-OS-08: Build reproduzível bit-a-bit verificado em CI antes de release
 | SET | Signed Entry Timestamp — prova de inclusão no Rekor |
 
 ---
-
-*RFC-0001 ArkheOS v2 — Documento de arquitetura consolidado a partir de 31 iterações de design. Próxima revisão: após implementação da Fase D0.*
