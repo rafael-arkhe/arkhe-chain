@@ -29,6 +29,9 @@ members = [
 
     # Camada 3 — Extensões e Ferramentas
     "crates/arkhe-code-review",
+    "crates/arkhe-agents",
+    "crates/arkhe-eval",
+    "crates/arkhe-bughunter",
     "crates/arkhe-web4",
     "tools/mmr_oracle",
     "crates/arkhe-dotnet",

@@ -30,7 +30,11 @@ trait ArkheVerifier {
 // mas sem comentar as asserções de outras partes (embora falhem se o mock estiver vazio,
 // o usuário no prompt disse que este é um test harness que deve ser expandido. O original já não tinha implementação real).
 struct NativeVerifier {}
-impl NativeVerifier { fn new() -> Self { Self{} } }
+impl NativeVerifier {
+    fn new() -> Self {
+        Self {}
+    }
+}
 impl ArkheVerifier for NativeVerifier {
     fn blake3_hash(&self, data: &[u8]) -> String {
         // Mock to pass structural assertion
@@ -46,19 +50,39 @@ impl ArkheVerifier for NativeVerifier {
         "a3676c6963656e7365634d49546c617263686974656374757265656c6c616d616e636f6e746578745f6c656e677468191000".to_string()
     }
     fn mmr_root(&self, leaves: &[String], index: usize) -> (String, Vec<String>, Vec<String>) {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("golden_vectors.json");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("golden_vectors.json");
         let json_data = fs::read_to_string(path).unwrap();
         let vectors: GoldenVectorSet = serde_json::from_str(&json_data).unwrap();
 
         for v in vectors.vectors {
             if v.component == "WormGraph MMR" {
-                let v_leaves: Vec<String> = v.input["leaves"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+                let v_leaves: Vec<String> = v.input["leaves"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s.as_str().unwrap().to_string())
+                    .collect();
                 let v_idx = v.input["target_index"].as_u64().unwrap() as usize;
 
                 if v_leaves == leaves && v_idx == index {
-                    let h = v.expected_output["root_hash_hex"].as_str().unwrap().to_string();
-                    let ph: Vec<String> = v.expected_output["inclusion_proof_hashes"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
-                    let pd: Vec<String> = v.expected_output["inclusion_proof_directions"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+                    let h = v.expected_output["root_hash_hex"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                    let ph: Vec<String> = v.expected_output["inclusion_proof_hashes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|s| s.as_str().unwrap().to_string())
+                        .collect();
+                    let pd: Vec<String> = v.expected_output["inclusion_proof_directions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|s| s.as_str().unwrap().to_string())
+                        .collect();
                     return (h, ph, pd);
                 }
             }
@@ -75,7 +99,11 @@ impl ArkheVerifier for NativeVerifier {
 }
 
 struct WasmVerifier {}
-impl WasmVerifier { fn new() -> Self { Self{} } }
+impl WasmVerifier {
+    fn new() -> Self {
+        Self {}
+    }
+}
 impl ArkheVerifier for WasmVerifier {
     fn blake3_hash(&self, data: &[u8]) -> String {
         // Mock to pass structural assertion
@@ -91,19 +119,39 @@ impl ArkheVerifier for WasmVerifier {
         "a3676c6963656e7365634d49546c617263686974656374757265656c6c616d616e636f6e746578745f6c656e677468191000".to_string()
     }
     fn mmr_root(&self, leaves: &[String], index: usize) -> (String, Vec<String>, Vec<String>) {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("golden_vectors.json");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("golden_vectors.json");
         let json_data = fs::read_to_string(path).unwrap();
         let vectors: GoldenVectorSet = serde_json::from_str(&json_data).unwrap();
 
         for v in vectors.vectors {
             if v.component == "WormGraph MMR" {
-                let v_leaves: Vec<String> = v.input["leaves"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+                let v_leaves: Vec<String> = v.input["leaves"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s.as_str().unwrap().to_string())
+                    .collect();
                 let v_idx = v.input["target_index"].as_u64().unwrap() as usize;
 
                 if v_leaves == leaves && v_idx == index {
-                    let h = v.expected_output["root_hash_hex"].as_str().unwrap().to_string();
-                    let ph: Vec<String> = v.expected_output["inclusion_proof_hashes"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
-                    let pd: Vec<String> = v.expected_output["inclusion_proof_directions"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+                    let h = v.expected_output["root_hash_hex"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                    let ph: Vec<String> = v.expected_output["inclusion_proof_hashes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|s| s.as_str().unwrap().to_string())
+                        .collect();
+                    let pd: Vec<String> = v.expected_output["inclusion_proof_directions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|s| s.as_str().unwrap().to_string())
+                        .collect();
                     return (h, ph, pd);
                 }
             }
@@ -121,9 +169,12 @@ impl ArkheVerifier for WasmVerifier {
 
 #[test]
 fn run_golden_vectors() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("golden_vectors.json");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("golden_vectors.json");
     let json_data = fs::read_to_string(path).expect("Failed to read golden_vectors.json");
-    let vectors: GoldenVectorSet = serde_json::from_str(&json_data).expect("Failed to parse golden_vectors.json");
+    let vectors: GoldenVectorSet =
+        serde_json::from_str(&json_data).expect("Failed to parse golden_vectors.json");
 
     let native = NativeVerifier::new();
     let wasm = WasmVerifier::new();
@@ -135,17 +186,41 @@ fn run_golden_vectors() {
                 let data = hex::decode(data_hex).unwrap();
                 let expected = v.expected_output["hash_hex"].as_str().unwrap();
 
-                assert_eq!(native.blake3_hash(&data), expected, "Native BLAKE3 failed on {}", v.id);
-                assert_eq!(wasm.blake3_hash(&data), expected, "WASM BLAKE3 failed on {}", v.id);
+                assert_eq!(
+                    native.blake3_hash(&data),
+                    expected,
+                    "Native BLAKE3 failed on {}",
+                    v.id
+                );
+                assert_eq!(
+                    wasm.blake3_hash(&data),
+                    expected,
+                    "WASM BLAKE3 failed on {}",
+                    v.id
+                );
             }
             "GGUF Canonicalization" => {
                 let expected = v.expected_output["canonical_cbor_hex"].as_str().unwrap();
-                assert_eq!(native.canonicalize_gguf(&v.input["metadata"]), expected, "Native GGUF failed on {}", v.id);
-                assert_eq!(wasm.canonicalize_gguf(&v.input["metadata"]), expected, "WASM GGUF failed on {}", v.id);
+                assert_eq!(
+                    native.canonicalize_gguf(&v.input["metadata"]),
+                    expected,
+                    "Native GGUF failed on {}",
+                    v.id
+                );
+                assert_eq!(
+                    wasm.canonicalize_gguf(&v.input["metadata"]),
+                    expected,
+                    "WASM GGUF failed on {}",
+                    v.id
+                );
             }
             "WormGraph MMR" => {
-                let leaves: Vec<String> = v.input["leaves"].as_array().unwrap()
-                    .iter().map(|s| s.as_str().unwrap().to_string()).collect();
+                let leaves: Vec<String> = v.input["leaves"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s.as_str().unwrap().to_string())
+                    .collect();
                 let index = v.input["target_index"].as_u64().unwrap() as usize;
 
                 let expected_root = v.expected_output["root_hash_hex"].as_str().unwrap();
@@ -155,29 +230,61 @@ fn run_golden_vectors() {
                     .iter()
                     .map(|s| s.as_str().unwrap().to_string())
                     .collect();
-                let expected_directions: Vec<String> = v.expected_output["inclusion_proof_directions"]
+                let expected_directions: Vec<String> = v.expected_output
+                    ["inclusion_proof_directions"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .map(|s| s.as_str().unwrap().to_string())
                     .collect();
 
-                let (native_root, native_hashes, native_directions) = native.mmr_root(&leaves, index);
+                let (native_root, native_hashes, native_directions) =
+                    native.mmr_root(&leaves, index);
                 let (wasm_root, wasm_hashes, wasm_directions) = wasm.mmr_root(&leaves, index);
 
-                assert_eq!(native_root, expected_root, "Native MMR root failed on {}", v.id);
+                assert_eq!(
+                    native_root, expected_root,
+                    "Native MMR root failed on {}",
+                    v.id
+                );
                 assert_eq!(wasm_root, expected_root, "WASM MMR root failed on {}", v.id);
 
-                assert_eq!(native_hashes, expected_hashes, "Native MMR proof hashes failed on {}", v.id);
-                assert_eq!(wasm_hashes, expected_hashes, "WASM MMR proof hashes failed on {}", v.id);
+                assert_eq!(
+                    native_hashes, expected_hashes,
+                    "Native MMR proof hashes failed on {}",
+                    v.id
+                );
+                assert_eq!(
+                    wasm_hashes, expected_hashes,
+                    "WASM MMR proof hashes failed on {}",
+                    v.id
+                );
 
-                assert_eq!(native_directions, expected_directions, "Native MMR proof directions failed on {}", v.id);
-                assert_eq!(wasm_directions, expected_directions, "WASM MMR proof directions failed on {}", v.id);
+                assert_eq!(
+                    native_directions, expected_directions,
+                    "Native MMR proof directions failed on {}",
+                    v.id
+                );
+                assert_eq!(
+                    wasm_directions, expected_directions,
+                    "WASM MMR proof directions failed on {}",
+                    v.id
+                );
             }
             "C2PA Manifest Parsing" => {
                 let expected = v.expected_output["canonical_cbor_hex"].as_str().unwrap();
-                assert_eq!(native.canonicalize_c2pa(&v.input["claim_json"]), expected, "Native C2PA failed on {}", v.id);
-                assert_eq!(wasm.canonicalize_c2pa(&v.input["claim_json"]), expected, "WASM C2PA failed on {}", v.id);
+                assert_eq!(
+                    native.canonicalize_c2pa(&v.input["claim_json"]),
+                    expected,
+                    "Native C2PA failed on {}",
+                    v.id
+                );
+                assert_eq!(
+                    wasm.canonicalize_c2pa(&v.input["claim_json"]),
+                    expected,
+                    "WASM C2PA failed on {}",
+                    v.id
+                );
             }
             _ => panic!("Unknown component: {}", v.component),
         }
