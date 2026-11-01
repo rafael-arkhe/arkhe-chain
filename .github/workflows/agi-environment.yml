@@ -37,7 +37,7 @@ jobs:
       - run: python scripts/record_gate.py work-vectors -- python scripts/generate_work_vectors.py --check
       - run: python scripts/record_gate.py nextest -- cargo nextest run --workspace --locked
       - run: python scripts/record_gate.py cognition -- python scripts/cognition_conformance.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: execution-${{ github.job }}-${{ github.run_attempt }}
@@ -65,7 +65,7 @@ jobs:
       - run: python scripts/record_gate.py adapters -- pnpm build:adapters
       - run: python scripts/record_gate.py node-tests -- pnpm -r test
       - run: python scripts/record_gate.py apps -- pnpm build:apps
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: execution-${{ github.job }}-${{ github.run_attempt }}
@@ -91,7 +91,7 @@ jobs:
           cargo nextest --version
       - run: python scripts/record_gate.py live-kernel-sql -- python scripts/live_runtime.py up --engine docker
       - run: python scripts/record_gate.py full-compose -- python scripts/full_stack.py --engine docker
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: execution-${{ github.job }}-${{ github.run_attempt }}
