@@ -18,7 +18,7 @@ jobs:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: dtolnay/rust-toolchain@1.120.0
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - name: Install pinned nextest binary
@@ -51,7 +51,7 @@ jobs:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: dtolnay/rust-toolchain@1.120.0
         with: { targets: wasm32-unknown-unknown }
       - uses: pnpm/action-setup@v4
         with: { version: 11.25.0 }
@@ -80,7 +80,7 @@ jobs:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: dtolnay/rust-toolchain@1.120.0
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - name: Install pinned nextest binary
