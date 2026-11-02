@@ -1,0 +1,18 @@
+# Arkhe-Test: Release Gate Policy
+# Invariantes I-T01, I-T02, I-T04, I-T08.
+# merge permitido => unit tests pass AND golden vectors pass AND security/adversarial tests pass
+
+[quality_metrics]
+unit_feedback_minutes_max = 5
+invariant_coverage_percent_min = 100
+false_positive_rate_percent_max = 2.0
+rollback_time_minutes_max = 10
+mmr_divergence_allowed = 0
+invalid_receipts_accepted_allowed = 0
+corrupted_chunk_accepted_allowed = 0
+canary_success_percent_min = 99.5
+
+[stages]
+fast_feedback_minutes = 5
+integration_minutes = 20
+adversarial_required = true

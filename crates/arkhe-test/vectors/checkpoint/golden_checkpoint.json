@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "device_id_hex": "5472b45357f95df36d3270e4d7f631ccd6cb8acd1f35d0a1f68c00183dcdd768",
+  "mmr_size": 4,
+  "prev_ckpt_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+  "attestation_status": "VerifiedHardwareRoot",
+  "expected_valid": true
+}

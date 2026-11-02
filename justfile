@@ -29,6 +29,16 @@ test-doc:
     cargo test --workspace --doc
 
 # ═══════════════════════════════════════════
+# Arkhe-Test Pipeline
+# ═══════════════════════════════════════════
+
+arkhe-test:
+    cargo run -p arkhe-test
+
+arkhe-test-suite:
+    cargo test -p arkhe-test
+
+# ═══════════════════════════════════════════
 # Arquitectura
 # ═══════════════════════════════════════════
 
