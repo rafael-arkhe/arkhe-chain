@@ -28,6 +28,7 @@ members = [
     "crates/arkhe-ai-mcp",
 
     # Camada 3 — Extensões e Ferramentas
+    "crates/arkhe-test",
     "crates/arkhe-code-review",
     "crates/arkhe-agents",
     "crates/arkhe-eval",

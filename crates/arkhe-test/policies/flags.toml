@@ -1,0 +1,23 @@
+# Arkhe-Test: Feature Flags Policy
+# Invariante I-T06: Feature flag não enfraquece segurança.
+# Flags podem ativar funcionalidades experimentais, mas NUNCA desativar verificação obrigatória.
+# Regra: flag !in {signature check, hash check, MMR append-only, role separation}
+
+[allowed_flags]
+"network.experimental_transport" = { description = "Transporte alternativo P2P", can_disable_security = false }
+"moe.receipt_tree" = { description = "Ativação de árvore de recibos MoE", can_disable_security = false }
+"audit.bundle_v2" = { description = "Formato de exportação do bundle v2", can_disable_security = false }
+"cal.anchor_batching" = { description = "Frequência de ancoragem periódica", can_disable_security = false }
+"inference.zk_sampling" = { description = "Taxa de amostragem probabilística", can_disable_security = false }
+"mcp.action_tools" = { description = "Exposição de tools MCP", can_disable_security = false }
+"governance.proposals" = { description = "Criação de propostas de melhoria", can_disable_security = false }
+
+[forbidden_controls]
+disallow_disabling = [
+    "signature check",
+    "hash check",
+    "MMR append-only",
+    "role separation",
+    "verified boot attestation",
+    "human quorum canonification",
+]
