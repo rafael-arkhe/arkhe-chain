@@ -5,5 +5,5 @@ OUTPUT="${1:-dist/arkhe-os.ova}"
 mkdir -p "$(dirname "$OUTPUT")"
 
 echo "Building Arkhe OS Virtual Appliance OVA..."
-cargo build --release --bin arkhe-os-core
+cargo run -p arkhe-image-builder -- build ova "$OUTPUT"
 echo "Arkhe OS OVA created at $OUTPUT"

@@ -61,6 +61,22 @@ services:
           cpus: "1.0"
           memory: 1G
 
+  arkhe-tui:
+    image: arkhe-tui:local
+    build:
+      context: .
+      dockerfile: Dockerfile.tui
+    environment:
+      ARKHE_TRUST_ANCHOR: "arkhe:reference-node-2026"
+      RUST_LOG: "info"
+    depends_on:
+      arkhe-os:
+        condition: service_healthy
+    stdin_open: true
+    tty: true
+    profiles:
+      - tui
+
 volumes:
   arkhe-ledger:
   arkhe-modules:
