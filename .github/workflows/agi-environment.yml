@@ -17,7 +17,7 @@ jobs:
     env:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.120.0
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
@@ -50,7 +50,7 @@ jobs:
     env:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.120.0
         with: { targets: wasm32-unknown-unknown }
       - uses: pnpm/action-setup@v4
@@ -79,7 +79,7 @@ jobs:
     env:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.120.0
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
