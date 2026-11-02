@@ -1,8 +1,8 @@
 version: 1
 script:
-  - cargo build --release --bin arkhe-cli-tui
+  - cargo build --release --bin arkhe-tui
   - mkdir -p AppDir/usr/bin
-  - cp target/release/arkhe-cli-tui AppDir/usr/bin/
+  - cp target/release/arkhe-tui AppDir/usr/bin/
 AppDir:
   path: ./AppDir
   app_info:
@@ -10,6 +10,6 @@ AppDir:
     name: Arkhe OS
     icon: utilities-terminal
     version: 0.1.0
-    exec: usr/bin/arkhe-cli-tui
+    exec: usr/bin/arkhe-tui
 AppImage:
   arch: x86_64

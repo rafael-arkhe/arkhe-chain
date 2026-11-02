@@ -3,5 +3,9 @@ name = "arkhe-iso"
 version = "0.1.0"
 edition = "2021"
 
+[[bin]]
+name = "arkhe-iso"
+path = "src/main.rs"
+
 [dependencies]
 arkhe-os-core = { path = "../arkhe-os-core" }

@@ -63,6 +63,12 @@ build-iso:
 build-image:
     cargo run -p arkhe-image-builder -- build
 
+build-all-images:
+    bash scripts/build-all-images.sh
+
+generate-release-manifest:
+    bash scripts/generate-release-manifest.sh
+
 install-pc:
     bash scripts/install-pc.sh
 
