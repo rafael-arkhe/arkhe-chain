@@ -9,8 +9,8 @@ name = "arkhe-tui"
 path = "src/main.rs"
 
 [dependencies]
-ratatui = "0.29"
-crossterm = "0.28"
+ratatui = "0.29.0"
+crossterm = "0.28.1"
 serde = { workspace = true }
 thiserror = { workspace = true }
 hex = { workspace = true }
