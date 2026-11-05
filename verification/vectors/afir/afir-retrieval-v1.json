@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "profile": 1,
+  "payload_len": 140,
+  "signature_len": 3309,
+  "signed_len": 3449,
+  "public_key_len": 1952,
+  "context": "ARKHE_AFIR_RETRIEVAL_V1",
+  "sha256": "d67fe21c08c8e33df5e6b30ca490ce1118e0ebddd4fecdc4a4d4e1c5aece097c"
+}
