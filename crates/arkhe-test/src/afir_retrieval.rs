@@ -2,15 +2,15 @@
 //! Prova que um nó enviou uma requisição a uma fonte externa e recebeu uma resposta.
 //!
 //! O layout canônico de payload é de 140 bytes com inteiros em Big-Endian:
-//! - [0]: version (u8 = 0x01)
-//! - [1]: profile (u8 = 0x01)
-//! - [2..18]: policy_id (16 bytes)
-//! - [18..50]: source_fp (32 bytes)
-//! - [50..82]: request_hash (32 bytes)
-//! - [82..114]: response_hash (32 bytes)
-//! - [114..116]: http_status (2 bytes u16 BE)
-//! - [116..132]: session_nonce (16 bytes)
-//! - [132..140]: timestamp (8 bytes u64 BE)
+//! - `[0]`: version (u8 = 0x01)
+//! - `[1]`: profile (u8 = 0x01)
+//! - `[2..18]`: policy_id (16 bytes)
+//! - `[18..50]`: source_fp (32 bytes)
+//! - `[50..82]`: request_hash (32 bytes)
+//! - `[82..114]`: response_hash (32 bytes)
+//! - `[114..116]`: http_status (2 bytes u16 BE)
+//! - `[116..132]`: session_nonce (16 bytes)
+//! - `[132..140]`: timestamp (8 bytes u64 BE)
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -146,7 +146,8 @@ fn check_salt(salt: &[u8; SALT_LEN]) -> Result<(), Error> {
 
 pub fn request_hash(salt: &[u8; SALT_LEN], request: &Request<'_>) -> Result<[u8; 32], Error> {
     check_salt(salt)?;
-    let method_ok = !request.method.is_empty() && request.method.bytes().all(|b| b.is_ascii_uppercase());
+    let method_ok =
+        !request.method.is_empty() && request.method.bytes().all(|b| b.is_ascii_uppercase());
     let path_ok = request.path.starts_with('/')
         && !request.path.contains(['?', '#'])
         && !request.path.split('/').any(|s| s == "." || s == "..");
@@ -203,7 +204,8 @@ pub fn verify_signed_receipt(
     let receipt = Receipt::decode_payload(payload_bytes)?;
     let vk = VerifyingKey::from_bytes(public_key).map_err(|_| Error::PublicKey)?;
     let sig = Signature::from_bytes(signature);
-    vk.verify(payload_bytes, &sig).map_err(|_| Error::Signature)?;
+    vk.verify(payload_bytes, &sig)
+        .map_err(|_| Error::Signature)?;
 
     if expect.policy_id.is_some_and(|v| v != receipt.policy_id) {
         return Err(Error::Mismatch("POLICY_ID"));
@@ -211,7 +213,10 @@ pub fn verify_signed_receipt(
     if expect.source_fp.is_some_and(|v| v != receipt.source_fp) {
         return Err(Error::Mismatch("SOURCE_FP"));
     }
-    if expect.session_nonce.is_some_and(|v| v != receipt.session_nonce) {
+    if expect
+        .session_nonce
+        .is_some_and(|v| v != receipt.session_nonce)
+    {
         return Err(Error::Mismatch("SESSION_NONCE"));
     }
     if expect.request.is_none() && expect.response.is_none() {

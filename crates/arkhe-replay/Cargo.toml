@@ -2,6 +2,7 @@
 name = "arkhe-replay"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "Cache de operações verificadas com record_hash"
 
 [dependencies]

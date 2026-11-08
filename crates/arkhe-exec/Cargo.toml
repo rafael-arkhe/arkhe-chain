@@ -2,6 +2,7 @@
 name = "arkhe-exec"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "Escopos de execução isolados com record_hash"
 
 [dependencies]

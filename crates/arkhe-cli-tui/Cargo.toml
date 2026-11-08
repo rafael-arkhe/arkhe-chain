@@ -2,6 +2,7 @@
 name = "arkhe-cli-tui"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "Terminal UI para o Arkhe OS"
 
 [[bin]]

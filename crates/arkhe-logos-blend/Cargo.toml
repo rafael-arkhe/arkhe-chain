@@ -2,6 +2,7 @@
 name = "arkhe-logos-blend"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 
 [dependencies]
 ark-groth16 = { workspace = true }

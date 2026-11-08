@@ -2,6 +2,7 @@
 name = "arkhe-test"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 authors = ["Arkhe Project Contributors"]
 description = "Arkhe continuous test, invariant falsification, and quality pipeline"
 
