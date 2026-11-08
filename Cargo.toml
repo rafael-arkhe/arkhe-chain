@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 
+[workspace.package]
+license = "AGPL-3.0-only"
+
 members = [
     # Camada 0 — Fundamentos
     "crates/arkhe-crypto-sharing",

@@ -1,7 +1,7 @@
 # Arkhe OS — Sistema Operativo Zero-Trust & Servidor MCP de IA
 
 [![Rust](https://img.shields.io/badge/Rust-1.87.0-orange.svg)](https://www.rust-lang.org/)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Security](https://img.shields.io/badge/Security-Zero--Trust%20%7C%20PQC%20FIPS%20204-green.svg)](docs/SECURITY.md)
 [![Platform](https://img.shields.io/badge/Platform-PC%20%7C%20Mobile%20(Android%2FiOS)-purple.svg)](docs/GETTING_STARTED.md)
 
@@ -159,4 +159,4 @@ bash scripts/ci/check-internal-consistency.sh
 
 ## 📄 Licença
 
-Distribuído sob a licença MIT. Veja `LICENSE` para mais detalhes.
+Distribuído sob a GNU Affero General Public License versão 3. Veja `LICENSE`. Uma licença comercial está disponível com o titular do copyright.
