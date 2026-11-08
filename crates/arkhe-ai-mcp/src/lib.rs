@@ -1,5 +1,6 @@
 pub mod frame;
 pub mod preamble;
+pub mod rpc;
 pub mod server;
 
 #[cfg(test)]

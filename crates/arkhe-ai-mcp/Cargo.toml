@@ -12,5 +12,6 @@ arkhe-ai-core = { path = "../arkhe-ai-core" }
 arkhe-os-core = { path = "../arkhe-os-core" }
 postcard = { workspace = true }
 serde = { workspace = true }
+serde_json = "1.0"
 tokio = { workspace = true }
 axum = { workspace = true }

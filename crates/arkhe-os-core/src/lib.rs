@@ -1,6 +1,7 @@
 pub mod config;
 pub mod error;
 pub mod formats;
+pub mod status;
 pub mod types;
 
 #[cfg(test)]

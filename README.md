@@ -5,7 +5,7 @@
 [![Security](https://img.shields.io/badge/Security-Zero--Trust%20%7C%20PQC%20FIPS%20204-green.svg)](docs/SECURITY.md)
 [![Platform](https://img.shields.io/badge/Platform-PC%20%7C%20Mobile%20(Android%2FiOS)-purple.svg)](docs/GETTING_STARTED.md)
 
-**Arkhe OS** é uma plataforma de infraestrutura determinística e de grau militar para execução segura de modelos e contextos de Inteligência Artificial via o protocolo **MCP (Model Context Protocol)**. Concebido em Rust 1.87 com foco em **Zero-Trust**, **Criptografia Pós-Quântica (PQC)** e **Provas de Conhecimento Zero (ZK-SNARKs)**, o Arkhe OS oferece uma arquitetura dividida em 5 camadas estritas, otimizada para execução em alta performance tanto em servidores/PCs quanto em dispositivos móveis (Android e iOS).
+**Arkhe OS** é o esqueleto em Rust 1.87 de uma plataforma de verificação para modelos e contextos de IA, com um endpoint MCP. A arquitetura de destino continua em cinco camadas. Nesta revisão, o que não tem prova fica fechado: não há atestação TPM, prova Groth16 verificada, cadeia de boot UEFI nem execução de modelo.
 
 ---
 
@@ -44,12 +44,12 @@ O Arkhe é estruturado de forma modular e hierárquica para garantir isolamento 
 
 ## 🔒 Garantias de Segurança e Performance
 
-- **Atropelamento Quântico Resistente**: Implementação de **ML-DSA** (NIST FIPS 204) para assinaturas digitais pós-quânticas e **BLAKE3** para hashing criptográfico de alta velocidade.
-- **Verificação ZK (Zero-Knowledge)**: Provas **Groth16** sobre a curva BLS12-381 para atestação de integridade de estado e identidade sem vazamento de dados.
-- **Hardware Trust Anchor**: Atestação de PCRs via **TPM 2.0** com identificadores no padrão `arkhe:node-*`.
-- **Modo Fail-Closed de IA**: Roteamento e contextos de IA que cancelam a execução imediatamente caso haja violação de invariante ou sanitização de entrada.
-- **Baixa Pegada de Memória (Low Footprint)**: Consumo mantido abaixo de **20 MB de RSS**, ideal para computação de borda e dispositivos móveis.
-- **Build Determinístico**: Suporte nativo a `SOURCE_DATE_EPOCH` para reprodutibilidade bit-a-bit de binários e imagens ISO.
+- **Verificação fechada**: um artefacto só passa nos quatro gates com BLAKE3 conferido, assinatura Ed25519 e caminho de inclusão. Bytes sem essa prova falham.
+- **ZK e TPM**: uma prova Groth16 sem chave de verificação não é aceite. Um PCR sem quote medido não passa.
+- **MCP**: `POST /mcp` fala JSON-RPC (`initialize`, `tools/list`, `tools/call` de `arkhe_status`). `GET /health` só diz que o processo está de pé. `GET /status` na porta 8080 lista o que esta revisão realmente faz.
+- **ISO**: `arkhe-iso` grava um volume ISO 9660 com identificador `CD001`. Não é uma imagem bootável.
+- **Boot**: a checagem de ambiente falha enquanto não houver cadeia UEFI medida.
+- **Inferência**: sem trust anchor ou sem orçamento a chamada é recusada. Com ambos, ainda não há backend de modelo.
 
 ---
 
@@ -71,11 +71,13 @@ cargo check --workspace
 # Compilar binários de produção no PC
 bash scripts/build-pc.sh release native
 
-# Executar o Kernel do Arkhe OS (Porta 8080)
+# Executar o processo Arkhe OS (Porta 8080)
 ./target/release/arkhe-os
+curl http://127.0.0.1:8080/status
 
-# Em outro terminal, executar o Servidor MCP de IA (Porta 8081)
+# Em outro terminal, o endpoint MCP (Porta 8081)
 ./target/release/arkhe-mcp
+curl -s http://127.0.0.1:8081/mcp -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"initialize"}'
 ```
 
 ### Instalar no Sistema PC (Linux / macOS / Windows)

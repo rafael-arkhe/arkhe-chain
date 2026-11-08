@@ -13,6 +13,6 @@ mod tests {
             modules_to_load: vec!["core".into(), "network".into()],
         };
         assert_eq!(plan.modules_to_load.len(), 2);
-        assert!(verify_boot_environment().is_ok());
+        assert!(verify_boot_environment().is_err());
     }
 }

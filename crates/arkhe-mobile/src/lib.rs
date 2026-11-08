@@ -51,7 +51,7 @@ pub unsafe extern "C" fn arkhe_mobile_init(config_json: *const c_char) -> *mut c
     INITIALIZED.store(true, std::sync::atomic::Ordering::SeqCst);
 
     let response = format!(
-        r#"{{"status":"ok","trust_anchor":"{}","pqc_enabled":{}}}"#,
+        r#"{{"status":"ok","trust_anchor":"{}","pqc_requested":{},"pqc_active":false}}"#,
         config.trust_anchor, config.enable_pqc
     );
 
@@ -74,12 +74,10 @@ pub unsafe extern "C" fn arkhe_mobile_verify(hash_ptr: *const c_char) -> i32 {
         Err(_) => return -1,
     };
 
-    if hash_str.is_empty() {
-        return 0;
+    match arkhe_os_verify::verify::verify_4_gates(hash_str.as_bytes()) {
+        arkhe_os_core::types::GateResult::Pass => 1,
+        arkhe_os_core::types::GateResult::Fail(_) => 0,
     }
-
-    // Run verification logic
-    1
 }
 
 /// Executes an MCP AI context route directly on mobile device.
@@ -103,10 +101,8 @@ pub unsafe extern "C" fn arkhe_mobile_execute_mcp(prompt_json: *const c_char) ->
         }
     };
 
-    let response = format!(
-        r#"{{"status":"ok","mcp_response":"Executed MCP request: {}","fail_closed":true}}"#,
-        prompt
-    );
+    let _ = prompt;
+    let response = r#"{"status":"unavailable","fail_closed":true,"detail":"MCP execution is not bound to a verified model"}"#;
 
     CString::new(response).unwrap().into_raw()
 }
@@ -158,7 +154,7 @@ mod tests {
 
             let hash_c = CString::new("blake3_hash_1234567890").unwrap();
             let verify_res = arkhe_mobile_verify(hash_c.as_ptr());
-            assert_eq!(verify_res, 1);
+            assert_eq!(verify_res, 0);
         }
     }
 }

@@ -15,6 +15,7 @@ pub struct AiConfig {
 pub enum CoreError {
     MissingTrustAnchor,
     InsufficientBudget { required: f64, available: f64 },
+    NoModelBackend,
 }
 
 pub struct EchoBackend;
@@ -44,11 +45,6 @@ impl AiOrchestrator {
             return Err(CoreError::MissingTrustAnchor);
         }
 
-        // Just mock some model fetching based on the routing request. We don't have exactly how Router is implemented, but this is a mock.
-        // Assuming we always fetch the first model that passes capability check
-        // Or actually the test mocks RegisteredModel in Router, let's just simulate the checks.
-
-        // We assume 1.0 is the cost and budget is checked.
         if self.config.budget == 0.0 {
             return Err(CoreError::InsufficientBudget {
                 required: 1.0,
@@ -56,6 +52,7 @@ impl AiOrchestrator {
             });
         }
 
-        Ok(())
+        let _ = (&self.router, &self.backend);
+        Err(CoreError::NoModelBackend)
     }
 }

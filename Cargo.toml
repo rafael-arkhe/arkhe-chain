@@ -1,9 +1,5 @@
 [workspace]
 resolver = "2"
-
-[workspace.package]
-license = "AGPL-3.0-only"
-
 members = [
     # Camada 0 — Fundamentos
     "crates/arkhe-crypto-sharing",
@@ -56,6 +52,9 @@ members = [
     "crates/arkhe-e2e",
     "crates/arkhe-exec", "crates/arkhe-os-attest",
 ]
+
+[workspace.package]
+license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 arkhe-replay = { path = "crates/arkhe-replay", version = "0.1.0" }

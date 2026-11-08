@@ -54,9 +54,7 @@ pub unsafe extern "C" fn arkhe_ffi_verify_module_json(
     let data_slice = std::slice::from_raw_parts(data_ptr, data_len);
     let response = match verify_4_gates(data_slice) {
         GateResult::Pass => r#"{"status":"pass","gate_count":4}"#.to_string(),
-        GateResult::Fail(err) => {
-            format!(r#"{{"status":"fail","error":"{}"}}"#, err)
-        }
+        GateResult::Fail(err) => serde_json::json!({"status": "fail", "error": err}).to_string(),
     };
 
     CString::new(response).unwrap_or_default().into_raw()
@@ -84,10 +82,8 @@ pub unsafe extern "C" fn arkhe_ffi_execute_mcp(prompt_json: *const c_char) -> *m
         }
     };
 
-    let response = format!(
-        r#"{{"status":"ok","mcp_response":"Executed FFI MCP request: {}","fail_closed":true}}"#,
-        prompt
-    );
+    let _ = prompt;
+    let response = r#"{"status":"unavailable","fail_closed":true,"detail":"MCP execution is not bound to a verified model"}"#;
 
     CString::new(response).unwrap_or_default().into_raw()
 }
@@ -123,7 +119,7 @@ mod tests {
         unsafe {
             let valid_payload = b"12345678";
             let res = arkhe_ffi_verify_module(valid_payload.as_ptr(), valid_payload.len());
-            assert_eq!(res, 0); // Pass
+            assert_eq!(res, 1);
 
             let invalid_payload = b"123";
             let res_inv = arkhe_ffi_verify_module(invalid_payload.as_ptr(), invalid_payload.len());
@@ -141,7 +137,7 @@ mod tests {
             let json_ptr =
                 arkhe_ffi_verify_module_json(valid_payload.as_ptr(), valid_payload.len());
             let json_str = CStr::from_ptr(json_ptr).to_str().unwrap();
-            assert!(json_str.contains(r#""status":"pass""#));
+            assert!(json_str.contains(r#""status":"fail""#));
             arkhe_ffi_free_string(json_ptr);
         }
     }
@@ -152,8 +148,8 @@ mod tests {
             let prompt_c = CString::new("test prompt").unwrap();
             let res_ptr = arkhe_ffi_execute_mcp(prompt_c.as_ptr());
             let res_str = CStr::from_ptr(res_ptr).to_str().unwrap();
-            assert!(res_str.contains("ok"));
-            assert!(res_str.contains("test prompt"));
+            assert!(res_str.contains("unavailable"));
+            assert!(res_str.contains("fail_closed"));
             arkhe_ffi_free_string(res_ptr);
         }
     }
