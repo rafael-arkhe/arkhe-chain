@@ -32,10 +32,11 @@ use arkhe_verify_core::rfc9421::{
 use arkhe_verify_core::solana_swap::{
     base58_decode_32, compile_solana_message_v0, evaluate_message_v0, normalize_raw_0x_payload,
     reconcile_solana_confirmation, AddressLookupTableSnapshot, CompiledMessageV0Artifact,
-    EvaluationContext, OnChainConfirmationEvidence, OnChainReconciliationReport,
+    EvaluationContext, OnChainConfirmationEvidence, OnChainReconciliationReport, Raw0xSwapPayload,
     SolanaSwapEvaluation, SolanaSwapPolicy, RECON_CONFIRMED_WITHIN_POLICY,
     RECON_INSUFFICIENT_CONFIRMATION, VERDICT_BLOCKED, VERDICT_ELIGIBLE, VERDICT_INCONCLUSIVE,
 };
+use arkhe_verify_core::swap_guard_program::build_guard_bracket_instructions;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -168,6 +169,19 @@ pub struct EvaluateSwapRequest {
 pub struct CompileMessageRequest {
     #[serde(default)]
     pub payer: Option<String>,
+    pub recent_blockhash: String,
+    #[serde(default)]
+    pub response_body_base64: Option<String>,
+    #[serde(default)]
+    pub swap_instructions_payload: Option<Value>,
+    #[serde(default)]
+    pub address_lookup_tables: Vec<AddressLookupTableSnapshot>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WrapWithGuardRequest {
+    pub guard_state_pda: String,
     pub recent_blockhash: String,
     #[serde(default)]
     pub response_body_base64: Option<String>,
@@ -475,7 +489,12 @@ impl SolanaSwapGatewayState {
         hex::encode(blake3_256(&buf))
     }
 
-    fn sign_checkpoint(&self, leaf_count: u64, root: &[u8; 32], issued_at: i64) -> SignedSwapMmrCheckpoint {
+    fn sign_checkpoint(
+        &self,
+        leaf_count: u64,
+        root: &[u8; 32],
+        issued_at: i64,
+    ) -> SignedSwapMmrCheckpoint {
         let payload = SwapMmrCheckpointPayload {
             schema: SWAP_CHECKPOINT_SCHEMA.to_string(),
             profile: "arkhe-rbb-mmr-v3-blake3".to_string(),
@@ -496,7 +515,10 @@ impl SolanaSwapGatewayState {
         }
     }
 
-    fn sign_authorization(&self, payload: SwapTestAuthorizationPayload) -> SignedSwapTestAuthorization {
+    fn sign_authorization(
+        &self,
+        payload: SwapTestAuthorizationPayload,
+    ) -> SignedSwapTestAuthorization {
         let bytes = serde_json::to_vec(&payload).expect("auth payload serializes");
         let mut preimage = Vec::with_capacity(AUTH_DOMAIN.len() + bytes.len());
         preimage.extend_from_slice(AUTH_DOMAIN);
@@ -508,7 +530,10 @@ impl SolanaSwapGatewayState {
         }
     }
 
-    fn sign_receipt(&self, receipt: &SolanaSwapDecisionReceipt) -> Result<(Vec<u8>, String), String> {
+    fn sign_receipt(
+        &self,
+        receipt: &SolanaSwapDecisionReceipt,
+    ) -> Result<(Vec<u8>, String), String> {
         let leaf_json = serde_json::to_vec(receipt).map_err(|e| e.to_string())?;
         let mut preimage = Vec::with_capacity(RECEIPT_DOMAIN.len() + leaf_json.len());
         preimage.extend_from_slice(RECEIPT_DOMAIN);
@@ -639,7 +664,10 @@ pub fn verify_solana_swap_receipt_bundle(
 
     // 5. Verify zero real signatures / zero broadcasts and authorization eligibility invariants
     if decoded_receipt.real_signatures_produced != 0 || decoded_receipt.broadcast_calls != 0 {
-        return Err("pilot invariant violated: real_signatures_produced or broadcast_calls non-zero".to_string());
+        return Err(
+            "pilot invariant violated: real_signatures_produced or broadcast_calls non-zero"
+                .to_string(),
+        );
     }
     if decoded_receipt.policy_verdict == VERDICT_ELIGIBLE {
         let Some(auth) = &decoded_receipt.authorization else {
@@ -688,7 +716,10 @@ pub fn verify_solana_swap_confirmation_receipt(
     let decoded: SolanaSwapConfirmationReceipt = serde_json::from_slice(&raw_bytes)
         .map_err(|e| format!("invalid confirmation receipt JSON: {e}"))?;
     if decoded.schema != SWAP_CONFIRMATION_SCHEMA {
-        return Err(format!("unexpected confirmation schema: {}", decoded.schema));
+        return Err(format!(
+            "unexpected confirmation schema: {}",
+            decoded.schema
+        ));
     }
     let decoded_val = serde_json::to_value(&decoded).map_err(|e| e.to_string())?;
     let provided_val = serde_json::to_value(&signed.receipt).map_err(|e| e.to_string())?;
@@ -709,7 +740,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn authenticate(headers: &HeaderMap, state: &SolanaSwapGatewayState) -> Result<(), (StatusCode, Json<Value>)> {
+fn authenticate(
+    headers: &HeaderMap,
+    state: &SolanaSwapGatewayState,
+) -> Result<(), (StatusCode, Json<Value>)> {
     let expected = format!("Bearer {}", state.token);
     let provided = headers
         .get("authorization")
@@ -735,18 +769,12 @@ async fn health(
             Json(json!({ "error": "store lock poisoned" })),
         )
     })?;
-    store.health().map_err(|e| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": e })),
-        )
-    })?;
-    let stats = store.stats().map_err(|e| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": e })),
-        )
-    })?;
+    store
+        .health()
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
+    let stats = store
+        .stats()
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
     Ok(Json(json!({
         "status": "ok",
         "authority": RUST_SWAP_AUTHORITY,
@@ -799,7 +827,6 @@ fn evaluate_swap_internal(
     state: &SolanaSwapGatewayState,
     req: EvaluateSwapRequest,
 ) -> Result<(StatusCode, Json<EvaluateSwapResponse>), (StatusCode, Json<Value>)> {
-
     if req.provenance != "0x-official" && req.provenance != "test-fixture" {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -889,19 +916,23 @@ fn evaluate_swap_internal(
                         Json(json!({ "error": format!("invalid compiledMessageBase64: {e}") })),
                     )
                 })?,
-                (None, Some(bh)) => compile_solana_message_v0(
-                    &state.policy.taker,
-                    bh,
-                    &normalized_payload,
-                    &req.address_lookup_tables,
-                )
-                .map_err(|e| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": format!("native MessageV0 compile error: {e}") })),
+                (None, Some(bh)) => {
+                    compile_solana_message_v0(
+                        &state.policy.taker,
+                        bh,
+                        &normalized_payload,
+                        &req.address_lookup_tables,
                     )
-                })?
-                .compiled_message_bytes,
+                    .map_err(|e| {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(
+                                json!({ "error": format!("native MessageV0 compile error: {e}") }),
+                            ),
+                        )
+                    })?
+                    .compiled_message_bytes
+                }
                 (None, None) => {
                     return Err((
                         StatusCode::BAD_REQUEST,
@@ -938,7 +969,9 @@ fn evaluate_swap_internal(
                     .map_err(|e| {
                         (
                             StatusCode::SERVICE_UNAVAILABLE,
-                            Json(json!({ "error": format!("failed to persist authorization: {e}") })),
+                            Json(
+                                json!({ "error": format!("failed to persist authorization: {e}") }),
+                            ),
                         )
                     })?;
 
@@ -1257,7 +1290,9 @@ async fn signing_boundary(
         })?;
     let calls = state.test_signer_calls.fetch_add(1, Ordering::SeqCst) + 1;
     if sink_outcome.real_signature_produced {
-        state.real_signatures_produced.fetch_add(1, Ordering::SeqCst);
+        state
+            .real_signatures_produced
+            .fetch_add(1, Ordering::SeqCst);
     }
     Ok((
         StatusCode::OK,
@@ -1299,18 +1334,12 @@ async fn list_receipts(
     })?;
     let limit = q.limit.unwrap_or(50);
     let offset = q.offset.unwrap_or(0);
-    let rows = store.list_receipts(limit, offset).map_err(|e| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": e })),
-        )
-    })?;
-    let stats = store.stats().map_err(|e| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": e })),
-        )
-    })?;
+    let rows = store
+        .list_receipts(limit, offset)
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
+    let stats = store
+        .stats()
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
     let items: Vec<Value> = rows
         .into_iter()
         .map(|r| {
@@ -1346,12 +1375,7 @@ async fn list_signing_boundary_events(
     })?;
     let rows = store
         .list_signing_boundary_events(q.auth_id.as_deref())
-        .map_err(|e| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": e })),
-            )
-        })?;
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
     let events: Vec<Value> = rows
         .into_iter()
         .map(|e| {
@@ -1420,12 +1444,9 @@ async fn get_receipt_bundle(
             Json(json!({ "error": "store lock poisoned" })),
         )
     })?;
-    let Some(stored) = store.get_receipt_bundle(&receipt_id).map_err(|e| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": e })),
-        )
-    })?
+    let Some(stored) = store
+        .get_receipt_bundle(&receipt_id)
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?
     else {
         return Err((
             StatusCode::NOT_FOUND,
@@ -1433,8 +1454,8 @@ async fn get_receipt_bundle(
         ));
     };
 
-    let receipt: SolanaSwapDecisionReceipt = serde_json::from_slice(&stored.leaf_json)
-        .map_err(|e| {
+    let receipt: SolanaSwapDecisionReceipt =
+        serde_json::from_slice(&stored.leaf_json).map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("corrupted stored receipt JSON: {e}") })),
@@ -1478,12 +1499,9 @@ async fn get_checkpoint(
             Json(json!({ "error": "store lock poisoned" })),
         )
     })?;
-    let Some((leaf_count, root)) = store.latest_mmr_state().map_err(|e| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": e })),
-        )
-    })?
+    let Some((leaf_count, root)) = store
+        .latest_mmr_state()
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?
     else {
         return Err((
             StatusCode::NOT_FOUND,
@@ -1568,20 +1586,17 @@ fn confirm_receipt_internal(
             Json(json!({ "error": "store lock poisoned" })),
         )
     })?;
-    let Some(stored) = store.get_receipt_bundle(&receipt_id).map_err(|e| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": e })),
-        )
-    })?
+    let Some(stored) = store
+        .get_receipt_bundle(&receipt_id)
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?
     else {
         return Err((
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "receipt not found" })),
         ));
     };
-    let decision: SolanaSwapDecisionReceipt = serde_json::from_slice(&stored.leaf_json)
-        .map_err(|e| {
+    let decision: SolanaSwapDecisionReceipt =
+        serde_json::from_slice(&stored.leaf_json).map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("corrupted stored receipt JSON: {e}") })),
@@ -1694,20 +1709,17 @@ async fn get_receipt_confirmation(
             Json(json!({ "error": "store lock poisoned" })),
         )
     })?;
-    let Some(row) = store.get_onchain_confirmation(&receipt_id).map_err(|e| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": e })),
-        )
-    })?
+    let Some(row) = store
+        .get_onchain_confirmation(&receipt_id)
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?
     else {
         return Err((
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "on-chain confirmation not found for receipt" })),
         ));
     };
-    let receipt: SolanaSwapConfirmationReceipt = serde_json::from_slice(&row.report_json)
-        .map_err(|e| {
+    let receipt: SolanaSwapConfirmationReceipt =
+        serde_json::from_slice(&row.report_json).map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("corrupted stored confirmation JSON: {e}") })),
@@ -1736,7 +1748,9 @@ async fn shadow_quote_and_evaluate(
     };
 
     let quote_req = ZeroXQuoteRequest {
-        token_in: req.token_in.unwrap_or_else(|| state.policy.input_mint.clone()),
+        token_in: req
+            .token_in
+            .unwrap_or_else(|| state.policy.input_mint.clone()),
         token_out: req
             .token_out
             .unwrap_or_else(|| state.policy.output_mint.clone()),
@@ -1912,7 +1926,9 @@ pub fn validate_solana_swap_policy(policy: &SolanaSwapPolicy) -> Result<String, 
         base58_decode_32(prog_id)
             .map_err(|e| format!("coveredSwapPrograms key '{prog_id}' invalid base58: {e}"))?;
         if profile.name.trim().is_empty() {
-            return Err(format!("coveredSwapPrograms[{prog_id}].name must be non-empty"));
+            return Err(format!(
+                "coveredSwapPrograms[{prog_id}].name must be non-empty"
+            ));
         }
         let disc = hex::decode(profile.discriminator_hex.trim()).map_err(|e| {
             format!("coveredSwapPrograms[{prog_id}].discriminatorHex invalid hex: {e}")
@@ -1996,6 +2012,9 @@ pub fn openapi_spec() -> Value {
             "/v1/solana/swap/compile": {
                 "post": { "summary": "Pure-Rust Solana MessageV0 compiler with ALT compression" }
             },
+            "/v1/solana/swap/wrap-with-guard": {
+                "post": { "summary": "Wrap 0x/Settler instructions in [ArkheSwapGuardV1.PreCheck, ..., PostCheck] using server-pinned policy caps and compile MessageV0" }
+            },
             "/v1/solana/swap/evaluate": {
                 "post": { "summary": "Evaluate RFC 9421 0x response + MessageV0/ALTs against policy and emit signed MMR receipt" }
             },
@@ -2054,10 +2073,7 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     resp
 }
@@ -2081,12 +2097,9 @@ async fn get_metrics_prometheus(
             Json(json!({ "error": "store lock poisoned" })),
         )
     })?;
-    let stats = store.stats().map_err(|e| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": e })),
-        )
-    })?;
+    let stats = store
+        .stats()
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
     let body = format!(
         concat!(
             "# HELP arkhe_solana_swap_receipts_total Total signed decision receipts committed in SQLite WAL + MMR\n",
@@ -2171,7 +2184,9 @@ fn load_or_create_key_for_mount(
     if let Ok(val) = std::env::var(env_var) {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
-            return Ok(SigningKey::from_bytes(&decode_hex_32_key(trimmed, env_var)?));
+            return Ok(SigningKey::from_bytes(&decode_hex_32_key(
+                trimmed, env_var,
+            )?));
         }
     }
     if let Some(dir) = keys_dir {
@@ -2181,7 +2196,9 @@ fn load_or_create_key_for_mount(
         if path.exists() {
             let text = std::fs::read_to_string(&path)
                 .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
-            return Ok(SigningKey::from_bytes(&decode_hex_32_key(&text, file_name)?));
+            return Ok(SigningKey::from_bytes(&decode_hex_32_key(
+                &text, file_name,
+            )?));
         }
         let mut seed = [0u8; 32];
         seed[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
@@ -2214,8 +2231,8 @@ pub fn build_mounted_router(
     if let Some(extra_path) = &cfg.extra_0x_keys_path {
         let raw = std::fs::read_to_string(extra_path)
             .map_err(|e| format!("failed reading extra 0x keys {}: {e}", extra_path.display()))?;
-        let parsed: BTreeMap<String, String> = serde_json::from_str(&raw)
-            .map_err(|e| format!("invalid extra 0x keys JSON: {e}"))?;
+        let parsed: BTreeMap<String, String> =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid extra 0x keys JSON: {e}"))?;
         for (kid, pub_hex) in parsed {
             let bytes = decode_hex_32_key(&pub_hex, &kid)?;
             VerifyingKey::from_bytes(&bytes)
@@ -2271,11 +2288,21 @@ pub fn build_mounted_router(
         clock,
     );
 
-    if let Some(api_key) = cfg.zerox_api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(api_key) = cfg
+        .zerox_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         state = state.with_zerox_client(ZeroXSwapClient::new(&cfg.zerox_base_url, api_key)?);
     }
 
-    if let Some(rpc_url) = cfg.solana_rpc_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(rpc_url) = cfg
+        .solana_rpc_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let mut urls: Vec<String> = rpc_url
             .split(',')
             .map(|s| s.trim().to_string())
@@ -2289,8 +2316,14 @@ pub fn build_mounted_router(
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(1);
         let observer = match (
-            cfg.alt_observer_key_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-            cfg.alt_observer_key_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            cfg.alt_observer_key_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            cfg.alt_observer_key_hex
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
         ) {
             (Some(kid), Some(hex_seed)) => Some(AltObserverSigner {
                 key_id: kid.to_string(),
@@ -2501,20 +2534,17 @@ async fn track_tx_for_reconciliation(
             Json(json!({ "error": "store lock poisoned" })),
         )
     })?;
-    let Some(stored) = store.get_receipt_bundle(&receipt_id).map_err(|e| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": e })),
-        )
-    })?
+    let Some(stored) = store
+        .get_receipt_bundle(&receipt_id)
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?
     else {
         return Err((
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "receipt not found" })),
         ));
     };
-    let decision: SolanaSwapDecisionReceipt = serde_json::from_slice(&stored.leaf_json)
-        .map_err(|e| {
+    let decision: SolanaSwapDecisionReceipt =
+        serde_json::from_slice(&stored.leaf_json).map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("corrupted stored receipt JSON: {e}") })),
@@ -2535,12 +2565,7 @@ async fn track_tx_for_reconciliation(
     let now = (state.clock)();
     let inserted = store
         .enqueue_pending_reconciliation(&receipt_id, sig, now)
-        .map_err(|e| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": e })),
-            )
-        })?;
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
     if !inserted {
         return Err((
             StatusCode::CONFLICT,
@@ -2570,12 +2595,9 @@ async fn list_pending_reconciliations_http(
             Json(json!({ "error": "store lock poisoned" })),
         )
     })?;
-    let rows = store.list_pending_reconciliations(200).map_err(|e| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": e })),
-        )
-    })?;
+    let rows = store
+        .list_pending_reconciliations(200)
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
     let items: Vec<Value> = rows
         .into_iter()
         .map(|r| {
@@ -2595,6 +2617,137 @@ async fn list_pending_reconciliations_http(
     })))
 }
 
+async fn wrap_with_guard_http(
+    State(state): State<Arc<SolanaSwapGatewayState>>,
+    headers: HeaderMap,
+    Json(req): Json<WrapWithGuardRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    authenticate(&headers, &state)?;
+    let Some(guard) = &state.policy.trusted_swap_guard_program else {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "trustedSwapGuardProgram is not configured in server-pinned policy"
+            })),
+        ));
+    };
+
+    let raw_json: Value = match (&req.response_body_base64, req.swap_instructions_payload) {
+        (Some(b64), _) => {
+            let bytes = base64_decode_strict(b64).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("invalid responseBodyBase64: {e}") })),
+                )
+            })?;
+            serde_json::from_slice(&bytes).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("invalid 0x response JSON: {e}") })),
+                )
+            })?
+        }
+        (None, Some(v)) => v,
+        (None, None) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "either responseBodyBase64 or swapInstructionsPayload must be provided"
+                })),
+            ));
+        }
+    };
+    let normalized = normalize_raw_0x_payload(&raw_json).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("invalid 0x swap payload: {e}") })),
+        )
+    })?;
+
+    let max_in: u64 = state.policy.max_input_asset_debit.parse().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "invalid maxInputAssetDebit" })),
+        )
+    })?;
+    let min_out: u64 = state.policy.min_output_net_credit.parse().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "invalid minOutputNetCredit" })),
+        )
+    })?;
+    let max_total_sol: u64 = match &state.policy.max_total_sol_debit {
+        Some(v) => v.parse().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "invalid maxTotalSolDebit" })),
+            )
+        })?,
+        None => state.policy.max_sol_ancillary_debit.parse().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "invalid maxSolAncillaryDebit" })),
+            )
+        })?,
+    };
+
+    let (pre_ix, post_ix) = build_guard_bracket_instructions(
+        guard,
+        &state.policy.taker,
+        &req.guard_state_pda,
+        &state.policy.taker_input_token_account,
+        &state.policy.authorized_destination_token_account,
+        &state.policy.input_mint,
+        &state.policy.output_mint,
+        max_in,
+        min_out,
+        max_total_sol,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
+
+    let mut wrapped_ixs = Vec::with_capacity(normalized.instructions.len() + 2);
+    wrapped_ixs.push(pre_ix);
+    wrapped_ixs.extend(normalized.instructions);
+    wrapped_ixs.push(post_ix);
+
+    let wrapped_payload = Raw0xSwapPayload {
+        network: normalized.network,
+        genesis_hash: normalized.genesis_hash,
+        address_lookup_table_addresses: normalized.address_lookup_table_addresses,
+        instructions: wrapped_ixs,
+    };
+
+    let artifact = compile_solana_message_v0(
+        &state.policy.taker,
+        &req.recent_blockhash,
+        &wrapped_payload,
+        &req.address_lookup_tables,
+    )
+    .map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("wrapped MessageV0 compilation failed: {e}") })),
+        )
+    })?;
+
+    Ok(Json(json!({
+        "guardProgramId": guard.program_id,
+        "guardStatePda": req.guard_state_pda,
+        "enforcedBounds": {
+            "maxInputAssetDebit": max_in.to_string(),
+            "minOutputNetCredit": min_out.to_string(),
+            "maxTotalSolDebit": max_total_sol.to_string(),
+        },
+        "instructionCount": wrapped_payload.instructions.len(),
+        "compiledMessageBase64": artifact.compiled_message_base64,
+        "sha256": artifact.sha256,
+        "blake3": artifact.blake3,
+        "byteLength": artifact.byte_length,
+        "staticAccountCount": artifact.static_account_count,
+        "altLookupCount": artifact.alt_lookup_count,
+    })))
+}
+
 pub fn router(state: Arc<SolanaSwapGatewayState>) -> Router {
     Router::new()
         .route("/v1/solana/swap/health", get(health))
@@ -2604,6 +2757,10 @@ pub fn router(state: Arc<SolanaSwapGatewayState>) -> Router {
         .route("/v1/solana/swap/policy", get(get_policy))
         .route("/v1/solana/swap/checkpoint", get(get_checkpoint))
         .route("/v1/solana/swap/compile", post(compile_message_http))
+        .route(
+            "/v1/solana/swap/wrap-with-guard",
+            post(wrap_with_guard_http),
+        )
         .route("/v1/solana/swap/evaluate", post(evaluate_swap))
         .route(
             "/v1/solana/swap/shadow-quote-and-evaluate",

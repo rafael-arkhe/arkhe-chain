@@ -1,0 +1,58 @@
+{
+  "title": "Arkhe Solana Agent Firewall (0x + ArkheSwapGuardV1)",
+  "uid": "arkhe-solana-swap-firewall",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Signed Decision Receipts (MMR)",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "targets": [{ "expr": "arkhe_solana_swap_receipts_total", "refId": "A" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "0x Responses Consumed Once",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "targets": [{ "expr": "arkhe_solana_swap_consumed_0x_responses_total", "refId": "A" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Real Signatures Produced (Invariant = 0)",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "targets": [{ "expr": "arkhe_solana_swap_real_signatures_produced_total", "refId": "A" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Network Broadcasts (Invariant = 0)",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "targets": [{ "expr": "arkhe_solana_swap_broadcast_calls_total", "refId": "A" }]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Authorization & Signing Boundary Activity",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "targets": [
+        { "expr": "arkhe_solana_swap_issued_authorizations_total", "legendFormat": "Issued", "refId": "A" },
+        { "expr": "arkhe_solana_swap_consumed_authorizations_total", "legendFormat": "Consumed", "refId": "B" },
+        { "expr": "arkhe_solana_swap_signing_boundary_events_total", "legendFormat": "Boundary Events", "refId": "C" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Evidence #3: On-Chain Reconciliations",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "targets": [
+        { "expr": "arkhe_solana_swap_onchain_confirmations_total", "legendFormat": "Confirmed", "refId": "A" },
+        { "expr": "arkhe_solana_swap_pending_reconciliations", "legendFormat": "Pending Queue", "refId": "B" }
+      ]
+    }
+  ]
+}

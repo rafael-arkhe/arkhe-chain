@@ -34,6 +34,12 @@ use arkhe_verify_core::solana_swap::{
     base58_decode_32, base58_encode, canonical_alt_snapshot_bytes, normalize_raw_0x_payload,
     AddressLookupTableSnapshot, AltSnapshotAttestation, CoveredSwapProgramProfile,
     Raw0xAccountMeta, Raw0xInstruction, Raw0xSwapPayload, SolanaSwapPolicy,
+    SwapGuardProgramProfile, ZEROX_SETTLER_PROGRAM_ID,
+};
+use arkhe_verify_core::swap_guard_program::{
+    execute_post_check, execute_pre_check, GuardError, GuardExecutionAccounts,
+    DEFAULT_POST_CHECK_DISCRIMINATOR, DEFAULT_PRE_CHECK_DISCRIMINATOR, GUARD_STATE_SIZE,
+    SPL_TOKEN_ACCOUNT_MIN_LEN,
 };
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
@@ -205,7 +211,12 @@ fn compile_static_wire_v0(payer: &str, payload: &Raw0xSwapPayload) -> Vec<u8> {
     let num_req_sigs = (signers_w.len() + signers_r.len()) as u8;
     let num_ro_signed = signers_r.len() as u8;
     let num_ro_unsigned = unsign_r.len() as u8;
-    build_wire_v0((num_req_sigs, num_ro_signed, num_ro_unsigned), &static_keys, &refs, &[])
+    build_wire_v0(
+        (num_req_sigs, num_ro_signed, num_ro_unsigned),
+        &static_keys,
+        &refs,
+        &[],
+    )
 }
 
 fn make_attested_alt(alt_key: [u8; 32], addresses: Vec<String>) -> AddressLookupTableSnapshot {
@@ -353,14 +364,46 @@ impl TestScenario {
             instructions: vec![Raw0xInstruction {
                 program_id: base58_encode(&self.swap_program),
                 accounts: vec![
-                    Raw0xAccountMeta { pubkey: base58_encode(&self.taker), is_signer: true, is_writable: true },
-                    Raw0xAccountMeta { pubkey: base58_encode(&self.taker_in_ata), is_signer: false, is_writable: true },
-                    Raw0xAccountMeta { pubkey: base58_encode(&self.auth_dest_ata), is_signer: false, is_writable: true },
-                    Raw0xAccountMeta { pubkey: base58_encode(&self.input_mint), is_signer: false, is_writable: false },
-                    Raw0xAccountMeta { pubkey: base58_encode(&self.output_mint), is_signer: false, is_writable: false },
-                    Raw0xAccountMeta { pubkey: base58_encode(&self.pool_in), is_signer: false, is_writable: true },
-                    Raw0xAccountMeta { pubkey: base58_encode(&self.pool_out), is_signer: false, is_writable: true },
-                    Raw0xAccountMeta { pubkey: TOKEN_PROGRAM_ID.to_string(), is_signer: false, is_writable: false },
+                    Raw0xAccountMeta {
+                        pubkey: base58_encode(&self.taker),
+                        is_signer: true,
+                        is_writable: true,
+                    },
+                    Raw0xAccountMeta {
+                        pubkey: base58_encode(&self.taker_in_ata),
+                        is_signer: false,
+                        is_writable: true,
+                    },
+                    Raw0xAccountMeta {
+                        pubkey: base58_encode(&self.auth_dest_ata),
+                        is_signer: false,
+                        is_writable: true,
+                    },
+                    Raw0xAccountMeta {
+                        pubkey: base58_encode(&self.input_mint),
+                        is_signer: false,
+                        is_writable: false,
+                    },
+                    Raw0xAccountMeta {
+                        pubkey: base58_encode(&self.output_mint),
+                        is_signer: false,
+                        is_writable: false,
+                    },
+                    Raw0xAccountMeta {
+                        pubkey: base58_encode(&self.pool_in),
+                        is_signer: false,
+                        is_writable: true,
+                    },
+                    Raw0xAccountMeta {
+                        pubkey: base58_encode(&self.pool_out),
+                        is_signer: false,
+                        is_writable: true,
+                    },
+                    Raw0xAccountMeta {
+                        pubkey: TOKEN_PROGRAM_ID.to_string(),
+                        is_signer: false,
+                        is_writable: false,
+                    },
                 ],
                 data: base64_encode(&swap_data),
             }],
@@ -423,7 +466,12 @@ fn open_gateway(
     ))
 }
 
-async fn post_json(app: &axum::Router, uri: &str, body: &Value, token: Option<&str>) -> (StatusCode, Value) {
+async fn post_json(
+    app: &axum::Router,
+    uri: &str,
+    body: &Value,
+    token: Option<&str>,
+) -> (StatusCode, Value) {
     let mut builder = Request::builder()
         .method("POST")
         .uri(uri)
@@ -463,9 +511,18 @@ async fn test_official_0x_capture_http_and_durable_replay_across_restart() {
     let req_ev: HttpRequestEvidence = serde_json::from_value(parsed["request"].clone()).unwrap();
     let res_ev: HttpResponseEvidence = serde_json::from_value(parsed["response"].clone()).unwrap();
     let created = parsed["verification"]["created"].as_i64().unwrap();
-    let taker = parsed["request"]["bodyObj"]["taker"].as_str().unwrap().to_string();
-    let input_mint = parsed["request"]["bodyObj"]["token_in"].as_str().unwrap().to_string();
-    let output_mint = parsed["request"]["bodyObj"]["token_out"].as_str().unwrap().to_string();
+    let taker = parsed["request"]["bodyObj"]["taker"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let input_mint = parsed["request"]["bodyObj"]["token_in"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let output_mint = parsed["request"]["bodyObj"]["token_out"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let raw_res_bytes = base64_decode_strict(&res_ev.body_base64).unwrap();
     let raw_res_json: Value = serde_json::from_slice(&raw_res_bytes).unwrap();
@@ -497,7 +554,12 @@ async fn test_official_0x_capture_http_and_durable_replay_across_restart() {
 
     let tmp = TestTempDir::new("official-0x");
     let clock = Arc::new(AtomicI64::new(created + 5));
-    let state = open_gateway(&tmp.db_path(), policy.clone(), official_0x_prod_keys(), clock.clone());
+    let state = open_gateway(
+        &tmp.db_path(),
+        policy.clone(),
+        official_0x_prod_keys(),
+        clock.clone(),
+    );
     let app = router(state.clone());
 
     // 1. Official 0x response verified under official prod key, blocked by Rust policy (0 key calls)
@@ -516,13 +578,35 @@ async fn test_official_0x_capture_http_and_durable_replay_across_restart() {
     assert!(resp.http_signature_valid);
     assert_eq!(resp.policy_verdict, "BLOQUEADO");
     assert_eq!(resp.reason_code, "UNAUTHORIZED_ATA_CREATION");
-    let eval = resp.receipt.evaluation.as_ref().expect("evaluation present");
-    assert!(eval.violations.iter().any(|v| v.code == "INPUT_ASSET_CAP_EXCEEDED"));
-    assert_eq!(eval.instruction_analysis[2]["kind"], "ZeroXSettler.UnverifiedCpiRoute");
-    assert_eq!(eval.instruction_analysis[2]["zidHex"], "0x2aa3c060be30ef0ae6d00945");
-    assert_eq!(eval.instruction_analysis[2]["declaredAmountIn"], "100000000");
-    assert_eq!(eval.instruction_analysis[2]["declaredMinAmountOut"], "7217315");
-    assert_eq!(eval.instruction_analysis[2]["cpiAuditStatus"], "UNVERIFIED_EXTERNAL_CPI");
+    let eval = resp
+        .receipt
+        .evaluation
+        .as_ref()
+        .expect("evaluation present");
+    assert!(eval
+        .violations
+        .iter()
+        .any(|v| v.code == "INPUT_ASSET_CAP_EXCEEDED"));
+    assert_eq!(
+        eval.instruction_analysis[2]["kind"],
+        "ZeroXSettler.UnverifiedCpiRoute"
+    );
+    assert_eq!(
+        eval.instruction_analysis[2]["zidHex"],
+        "0x2aa3c060be30ef0ae6d00945"
+    );
+    assert_eq!(
+        eval.instruction_analysis[2]["declaredAmountIn"],
+        "100000000"
+    );
+    assert_eq!(
+        eval.instruction_analysis[2]["declaredMinAmountOut"],
+        "7217315"
+    );
+    assert_eq!(
+        eval.instruction_analysis[2]["cpiAuditStatus"],
+        "UNVERIFIED_EXTERNAL_CPI"
+    );
     assert!(resp.authorization.is_none());
     assert_eq!(resp.test_signer_calls, 0);
     assert_eq!(resp.real_signatures_produced, 0);
@@ -560,11 +644,21 @@ async fn test_official_0x_capture_http_and_durable_replay_across_restart() {
     drop(app);
     drop(state);
     clock.store(created + 10, Ordering::SeqCst);
-    let reopened_state = open_gateway(&tmp.db_path(), policy, official_0x_prod_keys(), clock.clone());
+    let reopened_state = open_gateway(
+        &tmp.db_path(),
+        policy,
+        official_0x_prod_keys(),
+        clock.clone(),
+    );
     let reopened_app = router(reopened_state);
 
-    let (r_status, r_body) =
-        post_json(&reopened_app, "/v1/solana/swap/evaluate", &eval_body, Some(TOKEN)).await;
+    let (r_status, r_body) = post_json(
+        &reopened_app,
+        "/v1/solana/swap/evaluate",
+        &eval_body,
+        Some(TOKEN),
+    )
+    .await;
     assert_eq!(r_status, StatusCode::FORBIDDEN);
     let replay_resp: EvaluateSwapResponse = serde_json::from_value(r_body).unwrap();
     assert!(!replay_resp.http_signature_valid);
@@ -573,11 +667,13 @@ async fn test_official_0x_capture_http_and_durable_replay_across_restart() {
 
     // 4. Swapped request with recomputed Content-Digest -> INVALID_0X_ED25519_SIGNATURE
     let mut swapped_req = req_ev.clone();
-    let new_req_body = br#"{"token_in":"So11111111111111111111111111111111111111112","amount_in":50000000}"#;
+    let new_req_body =
+        br#"{"token_in":"So11111111111111111111111111111111111111112","amount_in":50000000}"#;
     swapped_req.body_base64 = base64_encode(new_req_body);
-    swapped_req
-        .headers
-        .insert("content-digest".to_string(), format_content_digest(new_req_body));
+    swapped_req.headers.insert(
+        "content-digest".to_string(),
+        format_content_digest(new_req_body),
+    );
     let (sw_status, sw_body) = post_json(
         &reopened_app,
         "/v1/solana/swap/evaluate",
@@ -630,10 +726,16 @@ async fn test_eligible_route_signing_boundary_tamper_and_single_use_across_resta
         test_0x_signer().verifying_key().to_bytes(),
     );
 
-    let state = open_gateway(&tmp.db_path(), sc.policy.clone(), keys.clone(), clock.clone());
+    let state = open_gateway(
+        &tmp.db_path(),
+        sc.policy.clone(),
+        keys.clone(),
+        clock.clone(),
+    );
     let app = router(state.clone());
 
-    let (req_ev, res_ev, wire) = sc.build_signed_exchange(80_000_000, 96_000_000, sc.auth_dest_ata, "e1");
+    let (req_ev, res_ev, wire) =
+        sc.build_signed_exchange(80_000_000, 96_000_000, sc.auth_dest_ata, "e1");
     let (status, body) = post_json(
         &app,
         "/v1/solana/swap/evaluate",
@@ -651,7 +753,9 @@ async fn test_eligible_route_signing_boundary_tamper_and_single_use_across_resta
     assert_eq!(status, StatusCode::OK);
     let eval_resp: EvaluateSwapResponse = serde_json::from_value(body).unwrap();
     assert_eq!(eval_resp.policy_verdict, "ELEGÍVEL");
-    let auth = eval_resp.authorization.expect("ELEGÍVEL must issue authorization");
+    let auth = eval_resp
+        .authorization
+        .expect("ELEGÍVEL must issue authorization");
 
     // 1. Mutate 1 byte of MessageV0 AFTER authorization -> signing boundary rejects BEFORE key (0 calls)
     let mut tampered_wire = wire.clone();
@@ -714,7 +818,10 @@ async fn test_eligible_route_signing_boundary_tamper_and_single_use_across_resta
     assert_eq!(dup_status, StatusCode::FORBIDDEN);
     let dup_resp: SigningBoundaryResponse = serde_json::from_value(dup_body).unwrap();
     assert!(!dup_resp.accepted);
-    assert_eq!(dup_resp.reject_code.as_deref(), Some("AUTHORIZATION_ALREADY_CONSUMED"));
+    assert_eq!(
+        dup_resp.reject_code.as_deref(),
+        Some("AUTHORIZATION_ALREADY_CONSUMED")
+    );
     assert_eq!(dup_resp.test_signer_calls, 0);
 
     // 4. Fetch offline bundle after restart and verify rbb::mmr + Ed25519 offline
@@ -736,7 +843,8 @@ async fn test_eligible_route_signing_boundary_tamper_and_single_use_across_resta
 }
 
 #[tokio::test]
-async fn test_http_policy_blocks_above_cap_wire_mismatch_alt_swap_and_marks_unattested_inconclusive() {
+async fn test_http_policy_blocks_above_cap_wire_mismatch_alt_swap_and_marks_unattested_inconclusive(
+) {
     let sc = TestScenario::new();
     let tmp = TestTempDir::new("matrix");
     let clock = Arc::new(AtomicI64::new(FIXED_NOW));
@@ -863,7 +971,12 @@ async fn test_public_keys_receipts_boundary_events_verify_bundle_body_limit_and_
         test_0x_signer().verifying_key().to_bytes(),
     );
 
-    let state = open_gateway(&tmp.db_path(), sc.policy.clone(), keys.clone(), clock.clone());
+    let state = open_gateway(
+        &tmp.db_path(),
+        sc.policy.clone(),
+        keys.clone(),
+        clock.clone(),
+    );
     let app = router(state.clone());
 
     // 1. GET /v1/solana/swap/public-keys (requires auth)
@@ -1065,7 +1178,11 @@ async fn test_public_keys_receipts_boundary_events_verify_bundle_body_limit_and_
     let bad_bundle_path = tmp.path.join("bundle-tampered.json");
     let policy_path = tmp.path.join("policy.json");
     std::fs::write(&pk_path, serde_json::to_vec_pretty(&pk_json).unwrap()).unwrap();
-    std::fs::write(&bundle_path, serde_json::to_vec_pretty(&bundle_json).unwrap()).unwrap();
+    std::fs::write(
+        &bundle_path,
+        serde_json::to_vec_pretty(&bundle_json).unwrap(),
+    )
+    .unwrap();
     std::fs::write(
         &bad_bundle_path,
         serde_json::to_vec_pretty(&tampered_bundle).unwrap(),
@@ -1135,7 +1252,12 @@ async fn test_rust_native_compile_policy_checkpoint_and_onchain_reconciliation_e
         test_0x_signer().verifying_key().to_bytes(),
     );
 
-    let state = open_gateway(&tmp.db_path(), sc.policy.clone(), keys.clone(), clock.clone());
+    let state = open_gateway(
+        &tmp.db_path(),
+        sc.policy.clone(),
+        keys.clone(),
+        clock.clone(),
+    );
     let app = router(state.clone());
 
     // 1. GET /v1/solana/swap/policy returns pinned policy + digest
@@ -1338,7 +1460,11 @@ async fn test_rust_native_compile_policy_checkpoint_and_onchain_reconciliation_e
     std::fs::write(&conf_path, serde_json::to_vec_pretty(&fin_json).unwrap()).unwrap();
     let mut bad_conf = fin_json.clone();
     bad_conf["receipt"]["reconciliation"]["actualOutputNetCredit"] = json!("999999999");
-    std::fs::write(&bad_conf_path, serde_json::to_vec_pretty(&bad_conf).unwrap()).unwrap();
+    std::fs::write(
+        &bad_conf_path,
+        serde_json::to_vec_pretty(&bad_conf).unwrap(),
+    )
+    .unwrap();
 
     let cli_ok = std::process::Command::new(bin)
         .args([
@@ -1379,7 +1505,12 @@ async fn test_real_loopback_tcp_server_roundtrip() {
     let sc = TestScenario::new();
     let tmp = TestTempDir::new("tcp-loopback");
     let clock = Arc::new(AtomicI64::new(FIXED_NOW));
-    let state = open_gateway(&tmp.db_path(), sc.policy.clone(), official_0x_prod_keys(), clock);
+    let state = open_gateway(
+        &tmp.db_path(),
+        sc.policy.clone(),
+        official_0x_prod_keys(),
+        clock,
+    );
     let app = router(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1514,14 +1645,46 @@ async fn test_upstream_shadow_quote_alt_fetch_and_rpc_reconcile_end_to_end() {
                     instructions: vec![Raw0xInstruction {
                         program_id: swap_prog,
                         accounts: vec![
-                            Raw0xAccountMeta { pubkey: taker, is_signer: true, is_writable: true },
-                            Raw0xAccountMeta { pubkey: in_ata, is_signer: false, is_writable: true },
-                            Raw0xAccountMeta { pubkey: dest_ata, is_signer: false, is_writable: true },
-                            Raw0xAccountMeta { pubkey: in_mint, is_signer: false, is_writable: false },
-                            Raw0xAccountMeta { pubkey: out_mint, is_signer: false, is_writable: false },
-                            Raw0xAccountMeta { pubkey: pool_in, is_signer: false, is_writable: true },
-                            Raw0xAccountMeta { pubkey: pool_out, is_signer: false, is_writable: true },
-                            Raw0xAccountMeta { pubkey: TOKEN_PROGRAM_ID.to_string(), is_signer: false, is_writable: false },
+                            Raw0xAccountMeta {
+                                pubkey: taker,
+                                is_signer: true,
+                                is_writable: true,
+                            },
+                            Raw0xAccountMeta {
+                                pubkey: in_ata,
+                                is_signer: false,
+                                is_writable: true,
+                            },
+                            Raw0xAccountMeta {
+                                pubkey: dest_ata,
+                                is_signer: false,
+                                is_writable: true,
+                            },
+                            Raw0xAccountMeta {
+                                pubkey: in_mint,
+                                is_signer: false,
+                                is_writable: false,
+                            },
+                            Raw0xAccountMeta {
+                                pubkey: out_mint,
+                                is_signer: false,
+                                is_writable: false,
+                            },
+                            Raw0xAccountMeta {
+                                pubkey: pool_in,
+                                is_signer: false,
+                                is_writable: true,
+                            },
+                            Raw0xAccountMeta {
+                                pubkey: pool_out,
+                                is_signer: false,
+                                is_writable: true,
+                            },
+                            Raw0xAccountMeta {
+                                pubkey: TOKEN_PROGRAM_ID.to_string(),
+                                is_signer: false,
+                                is_writable: false,
+                            },
                         ],
                         data: base64_encode(&swap_data),
                     }],
@@ -1897,7 +2060,10 @@ async fn test_parallel_replay_races_sqlite_wal_atomicity_and_operational_hardeni
         }
     }
     assert_eq!(eval_ok, 1, "exactly 1 parallel 0x evaluate must succeed");
-    assert_eq!(eval_replay, 15, "exactly 15 parallel 0x evaluates must be blocked as replay");
+    assert_eq!(
+        eval_replay, 15,
+        "exactly 15 parallel 0x evaluates must be blocked as replay"
+    );
     let win = winning_resp.expect("winning eligible response");
     let auth = win.authorization.expect("winning authorization");
 
@@ -1941,8 +2107,14 @@ async fn test_parallel_replay_races_sqlite_wal_atomicity_and_operational_hardeni
             bound_dup += 1;
         }
     }
-    assert_eq!(bound_ok, 1, "exactly 1 parallel signing-boundary call must be accepted");
-    assert_eq!(bound_dup, 15, "exactly 15 parallel signing-boundary calls must be rejected");
+    assert_eq!(
+        bound_ok, 1,
+        "exactly 1 parallel signing-boundary call must be accepted"
+    );
+    assert_eq!(
+        bound_dup, 15,
+        "exactly 15 parallel signing-boundary calls must be rejected"
+    );
 
     // 3. 8-way parallel on-chain confirmation race: exactly 1 succeeds (200), 7 return 409 CONFLICT
     let confirm_payload = json!({
@@ -1991,7 +2163,10 @@ async fn test_parallel_replay_races_sqlite_wal_atomicity_and_operational_hardeni
         }
     }
     assert_eq!(conf_ok, 1, "exactly 1 parallel confirmation must commit");
-    assert_eq!(conf_conflict, 7, "exactly 7 parallel confirmations must hit 409 CONFLICT");
+    assert_eq!(
+        conf_conflict, 7,
+        "exactly 7 parallel confirmations must hit 409 CONFLICT"
+    );
 
     // 4. Security headers & x-request-id on responses + Prometheus /metrics + OpenAPI 3.1 /openapi.json
     let req_with_id = Request::builder()
@@ -2004,19 +2179,31 @@ async fn test_parallel_replay_races_sqlite_wal_atomicity_and_operational_hardeni
     let metrics_resp = app.clone().oneshot(req_with_id).await.unwrap();
     assert_eq!(metrics_resp.status(), StatusCode::OK);
     assert_eq!(
-        metrics_resp.headers().get("x-request-id").and_then(|v| v.to_str().ok()),
+        metrics_resp
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok()),
         Some("req-audit-12345")
     );
     assert_eq!(
-        metrics_resp.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+        metrics_resp
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
         Some("nosniff")
     );
     assert_eq!(
-        metrics_resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+        metrics_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
         Some("no-store")
     );
     assert_eq!(
-        metrics_resp.headers().get("x-frame-options").and_then(|v| v.to_str().ok()),
+        metrics_resp
+            .headers()
+            .get("x-frame-options")
+            .and_then(|v| v.to_str().ok()),
         Some("DENY")
     );
     let metrics_text = String::from_utf8(
@@ -2048,7 +2235,11 @@ async fn test_parallel_replay_races_sqlite_wal_atomicity_and_operational_hardeni
         .join("config")
         .join("solana-swap-policy.example.json");
     let vp_ok = std::process::Command::new(bin)
-        .args(["validate-policy", "--policy", example_policy.to_str().unwrap()])
+        .args([
+            "validate-policy",
+            "--policy",
+            example_policy.to_str().unwrap(),
+        ])
         .output()
         .expect("run validate-policy on example");
     assert!(
@@ -2061,11 +2252,20 @@ async fn test_parallel_replay_races_sqlite_wal_atomicity_and_operational_hardeni
     assert!(vp_json["policyDigest"].as_str().is_some());
 
     let bad_policy_path = tmp.path.join("bad-wsol-policy.json");
-    let mut bad_pol: Value = serde_json::from_str(&std::fs::read_to_string(&example_policy).unwrap()).unwrap();
+    let mut bad_pol: Value =
+        serde_json::from_str(&std::fs::read_to_string(&example_policy).unwrap()).unwrap();
     bad_pol.as_object_mut().unwrap().remove("maxTotalSolDebit");
-    std::fs::write(&bad_policy_path, serde_json::to_vec_pretty(&bad_pol).unwrap()).unwrap();
+    std::fs::write(
+        &bad_policy_path,
+        serde_json::to_vec_pretty(&bad_pol).unwrap(),
+    )
+    .unwrap();
     let vp_bad = std::process::Command::new(bin)
-        .args(["validate-policy", "--policy", bad_policy_path.to_str().unwrap()])
+        .args([
+            "validate-policy",
+            "--policy",
+            bad_policy_path.to_str().unwrap(),
+        ])
         .output()
         .expect("run validate-policy on invalid wSOL policy");
     assert!(!vp_bad.status.success());
@@ -2109,7 +2309,10 @@ async fn test_main_arkhe_runtime_router_merge_mount_preserves_isolation() {
     // Simulate orchestration/arkhe-runtime/src/main.rs router composition:
     // core routes carry 256 KiB limit, merged with /v1/solana/swap/* (1 MiB limit + security headers).
     let core_app = Router::new()
-        .route("/v1/health", get(|| async { Json(json!({ "status": "core-ok" })) }))
+        .route(
+            "/v1/health",
+            get(|| async { Json(json!({ "status": "core-ok" })) }),
+        )
         .layer(DefaultBodyLimit::max(262_144))
         .merge(swap_router);
 
@@ -2168,7 +2371,8 @@ impl IsolatedSigningSink for MockEnclaveDryRunSink {
 }
 
 #[tokio::test]
-async fn test_alt_multi_rpc_quorum_divergence_and_automatic_reconciliation_worker_and_isolated_sink() {
+async fn test_alt_multi_rpc_quorum_divergence_and_automatic_reconciliation_worker_and_isolated_sink(
+) {
     use axum::routing::post;
     use axum::{Json, Router};
     use std::sync::atomic::AtomicBool;
@@ -2179,11 +2383,23 @@ async fn test_alt_multi_rpc_quorum_divergence_and_automatic_reconciliation_worke
     let token_prog_bytes = base58_decode_32(TOKEN_PROGRAM_ID).unwrap();
     let good_alt_bytes = encode_solana_alt_account_bytes(
         u64::MAX,
-        &[sc.pool_in, sc.pool_out, sc.input_mint, sc.output_mint, token_prog_bytes],
+        &[
+            sc.pool_in,
+            sc.pool_out,
+            sc.input_mint,
+            sc.output_mint,
+            token_prog_bytes,
+        ],
     );
     let divergent_alt_bytes = encode_solana_alt_account_bytes(
         u64::MAX,
-        &[sc.pool_in, sc.pool_out, sc.input_mint, key_bytes(99), token_prog_bytes],
+        &[
+            sc.pool_in,
+            sc.pool_out,
+            sc.input_mint,
+            key_bytes(99),
+            token_prog_bytes,
+        ],
     );
 
     let rpc2_diverge = Arc::new(AtomicBool::new(false));
@@ -2284,7 +2500,11 @@ async fn test_alt_multi_rpc_quorum_divergence_and_automatic_reconciliation_worke
                     let result = match method {
                         "getGenesisHash" => json!(GENESIS),
                         "getAccountInfo" => {
-                            let data = if df.load(Ordering::SeqCst) { bb64 } else { gb64 };
+                            let data = if df.load(Ordering::SeqCst) {
+                                bb64
+                            } else {
+                                gb64
+                            };
                             json!({
                                 "context": { "slot": 310_000_005u64 },
                                 "value": {
@@ -2401,7 +2621,10 @@ async fn test_alt_multi_rpc_quorum_divergence_and_automatic_reconciliation_worke
     )
     .await;
     assert_eq!(sb_st, StatusCode::OK);
-    assert_eq!(sb_json["signingBoundaryOutcome"], "ACCEPTED_ENCLAVE_DRY_RUN");
+    assert_eq!(
+        sb_json["signingBoundaryOutcome"],
+        "ACCEPTED_ENCLAVE_DRY_RUN"
+    );
     assert_eq!(sink.invocations.load(Ordering::SeqCst), 1);
     assert_eq!(sb_json["realSignaturesProduced"], 0);
 
@@ -2451,8 +2674,14 @@ async fn test_alt_multi_rpc_quorum_divergence_and_automatic_reconciliation_worke
     .await;
     assert_eq!(conf_st, StatusCode::OK);
     let conf: SignedConfirmationReceipt = serde_json::from_value(conf_json).unwrap();
-    assert_eq!(conf.receipt.reconciliation.status, "CONFIRMED_WITHIN_POLICY");
-    assert_eq!(conf.receipt.reconciliation.actual_output_net_credit, "99000000");
+    assert_eq!(
+        conf.receipt.reconciliation.status,
+        "CONFIRMED_WITHIN_POLICY"
+    );
+    assert_eq!(
+        conf.receipt.reconciliation.actual_output_net_credit,
+        "99000000"
+    );
     verify_solana_swap_confirmation_receipt(&conf, &receipt_signer().verifying_key())
         .expect("worker-reconciled confirmation must verify offline");
 
@@ -2468,4 +2697,273 @@ async fn test_alt_multi_rpc_quorum_divergence_and_automatic_reconciliation_worke
 
     rpc1_task.abort();
     rpc2_task.abort();
+}
+
+#[tokio::test]
+async fn test_full_stack_guard_wrap_settler_evaluate_vm_and_confirm() {
+    let sc = TestScenario::new();
+    let guard_prog = key_bytes(71);
+    let guard_pda = key_bytes(72);
+    let settler_data = hex::decode(
+        "002aa3c060be30ef0ae6d0094500e1f50500000000a3206e00000000000310221795fb0900ca9a3b024fae6e0000000000",
+    )
+    .unwrap();
+
+    // Policy with ArkheSwapGuardV1 pinned (caps >= 0.1 SOL so Settler header fits inside guard)
+    let mut policy = sc.policy.clone();
+    policy.input_mint = "So11111111111111111111111111111111111111112".to_string();
+    policy.max_input_asset_debit = "150000000".to_string();
+    policy.max_total_sol_debit = Some("155000000".to_string());
+    policy.min_output_net_credit = "7000000".to_string();
+    policy.trusted_swap_guard_program = Some(SwapGuardProgramProfile {
+        program_id: base58_encode(&guard_prog),
+        pre_check_discriminator_hex: hex::encode(DEFAULT_PRE_CHECK_DISCRIMINATOR),
+        post_check_discriminator_hex: hex::encode(DEFAULT_POST_CHECK_DISCRIMINATOR),
+        guarantees: vec!["Atomic on-chain balance guard ArkheSwapGuardV1".to_string()],
+    });
+
+    let tmp = TestTempDir::new("fullstack-guard");
+    let clock = Arc::new(AtomicI64::new(FIXED_NOW));
+    let mut keys = BTreeMap::new();
+    keys.insert(
+        TEST_0X_KEY_ID.to_string(),
+        test_0x_signer().verifying_key().to_bytes(),
+    );
+    let state = open_gateway(&tmp.db_path(), policy.clone(), keys, clock);
+    let app = router(state);
+
+    // 1. Signed 0x response carrying real Settler instruction (0.1 SOL -> >= 7.217315 USDC)
+    let settler_payload = Raw0xSwapPayload {
+        network: Some("solana-mainnet-beta".to_string()),
+        genesis_hash: Some(GENESIS.to_string()),
+        address_lookup_table_addresses: vec![],
+        instructions: vec![Raw0xInstruction {
+            program_id: ZEROX_SETTLER_PROGRAM_ID.to_string(),
+            accounts: vec![
+                Raw0xAccountMeta {
+                    pubkey: policy.taker_input_token_account.clone(),
+                    is_signer: false,
+                    is_writable: true,
+                },
+                Raw0xAccountMeta {
+                    pubkey: policy.authorized_destination_token_account.clone(),
+                    is_signer: false,
+                    is_writable: true,
+                },
+                Raw0xAccountMeta {
+                    pubkey: policy.taker.clone(),
+                    is_signer: true,
+                    is_writable: true,
+                },
+                Raw0xAccountMeta {
+                    pubkey: TOKEN_PROGRAM_ID.to_string(),
+                    is_signer: false,
+                    is_writable: false,
+                },
+            ],
+            data: base64_encode(&settler_data),
+        }],
+    };
+    let req_bytes = serde_json::to_vec(&json!({
+        "token_in": policy.input_mint,
+        "token_out": policy.output_mint,
+        "amount_in": 100_000_000u64,
+        "taker": policy.taker,
+    }))
+    .unwrap();
+    let res_bytes = serde_json::to_vec(&settler_payload).unwrap();
+    let (req_ev, res_ev) = sign_0x_http_response(
+        HttpRequestEvidence {
+            method: "POST".to_string(),
+            authority: "api.0x.org".to_string(),
+            path: "/solana/swap-instructions".to_string(),
+            query: Some("?".to_string()),
+            headers: BTreeMap::new(),
+            body_base64: base64_encode(&req_bytes),
+        },
+        HttpResponseEvidence {
+            status: 200,
+            headers: BTreeMap::new(),
+            body_base64: base64_encode(&res_bytes),
+        },
+        &test_0x_signer(),
+        TEST_0X_KEY_ID,
+        FIXED_CREATED,
+    )
+    .unwrap();
+
+    // 2. POST /v1/solana/swap/wrap-with-guard wraps Settler in [PreCheck, Settler, PostCheck]
+    let blockhash = base58_encode(&[77u8; 32]);
+    let (w_st, w_json) = post_json(
+        &app,
+        "/v1/solana/swap/wrap-with-guard",
+        &json!({
+            "guardStatePda": base58_encode(&guard_pda),
+            "recentBlockhash": blockhash,
+            "responseBodyBase64": res_ev.body_base64,
+            "addressLookupTables": [],
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(w_st, StatusCode::OK);
+    assert_eq!(w_json["instructionCount"], 3);
+    let wrapped_msg_b64 = w_json["compiledMessageBase64"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 3. POST /v1/solana/swap/evaluate authorizes guarded Settler route -> 200 OK ELEGÍVEL
+    let (ev_st, ev_json) = post_json(
+        &app,
+        "/v1/solana/swap/evaluate",
+        &json!({
+            "caseId": "fullstack-guarded-settler",
+            "provenance": "test-fixture",
+            "request": req_ev,
+            "response": res_ev,
+            "compiledMessageBase64": wrapped_msg_b64,
+            "addressLookupTables": [],
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(ev_st, StatusCode::OK);
+    let eval_resp: EvaluateSwapResponse = serde_json::from_value(ev_json).unwrap();
+    assert_eq!(eval_resp.policy_verdict, "ELEGÍVEL");
+    let auth = eval_resp
+        .authorization
+        .expect("guarded Settler route authorized");
+
+    // 4. Signing boundary accepts exact guarded MessageV0 once (0 real signatures)
+    let (sb_st, sb_json) = post_json(
+        &app,
+        "/v1/solana/swap/signing-boundary",
+        &json!({
+            "compiledMessageBase64": wrapped_msg_b64,
+            "authorization": auth,
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(sb_st, StatusCode::OK);
+    assert_eq!(sb_json["accepted"], true);
+    assert_eq!(sb_json["realSignaturesProduced"], 0);
+
+    // 5. Simulate on-chain VM execution of ArkheSwapGuardV1 (honest vs skimming Settler CPI)
+    let mk_spl = |mint: [u8; 32], owner: [u8; 32], amt: u64| {
+        let mut b = vec![0u8; SPL_TOKEN_ACCOUNT_MIN_LEN];
+        b[0..32].copy_from_slice(&mint);
+        b[32..64].copy_from_slice(&owner);
+        b[64..72].copy_from_slice(&amt.to_le_bytes());
+        b
+    };
+    let in_mint_b = base58_decode_32(&policy.input_mint).unwrap();
+    let out_mint_b = base58_decode_32(&policy.output_mint).unwrap();
+    let src_pre = mk_spl(in_mint_b, sc.taker, 200_000_000);
+    let dst_pre = mk_spl(out_mint_b, sc.taker, 10_000_000);
+    let mut guard_state_buf = vec![0u8; GUARD_STATE_SIZE];
+    let pre_accts = GuardExecutionAccounts {
+        guard_program_id: &guard_prog,
+        taker_pubkey: &sc.taker,
+        taker_is_signer: true,
+        taker_lamports: 1_000_000_000,
+        guard_state_owner: &guard_prog,
+        guard_state_is_writable: true,
+        src_token_pubkey: &sc.taker_in_ata,
+        src_token_data: &src_pre,
+        dst_token_pubkey: &sc.auth_dest_ata,
+        dst_token_data: &dst_pre,
+        input_mint_pubkey: &in_mint_b,
+        output_mint_pubkey: &out_mint_b,
+        current_slot: 310_000_050,
+    };
+    execute_pre_check(
+        &pre_accts,
+        &mut guard_state_buf,
+        &DEFAULT_PRE_CHECK_DISCRIMINATOR,
+        &DEFAULT_PRE_CHECK_DISCRIMINATOR,
+    )
+    .unwrap();
+
+    let mut post_ix_data = Vec::with_capacity(32);
+    post_ix_data.extend_from_slice(&DEFAULT_POST_CHECK_DISCRIMINATOR);
+    post_ix_data.extend_from_slice(&150_000_000u64.to_le_bytes());
+    post_ix_data.extend_from_slice(&7_000_000u64.to_le_bytes());
+    post_ix_data.extend_from_slice(&155_000_000u64.to_le_bytes());
+
+    // Adversarial skimming CPI (only +5M < 7M min) -> ATOMIC REVERT
+    let src_post = mk_spl(in_mint_b, sc.taker, 100_000_000);
+    let dst_skimmed = mk_spl(out_mint_b, sc.taker, 15_000_000);
+    let mut post_skim = pre_accts;
+    post_skim.taker_lamports = 999_995_000;
+    post_skim.src_token_data = &src_post;
+    post_skim.dst_token_data = &dst_skimmed;
+    assert_eq!(
+        execute_post_check(
+            &post_skim,
+            &mut guard_state_buf,
+            &post_ix_data,
+            &DEFAULT_POST_CHECK_DISCRIMINATOR,
+        ),
+        Err(GuardError::OutputCreditBelowMinimum {
+            actual: 5_000_000,
+            min_required: 7_000_000
+        })
+    );
+
+    // Honest execution (+7.25M >= 7M min) -> COMMITS
+    let dst_ok = mk_spl(out_mint_b, sc.taker, 17_250_000);
+    let mut post_ok = post_skim;
+    post_ok.dst_token_data = &dst_ok;
+    let vm_ok = execute_post_check(
+        &post_ok,
+        &mut guard_state_buf,
+        &post_ix_data,
+        &DEFAULT_POST_CHECK_DISCRIMINATOR,
+    )
+    .unwrap();
+    assert_eq!(vm_ok.actual_input_debit, 100_000_000);
+    assert_eq!(vm_ok.actual_output_credit, 7_250_000);
+
+    // 6. Evidence #3 confirmation reconciles the exact wrapped MessageV0
+    let (cf_st, cf_json) = post_json(
+        &app,
+        &format!("/v1/solana/swap/receipts/{}/confirm", eval_resp.receipt_id),
+        &json!({
+            "network": "solana-mainnet-beta",
+            "signature": "5FullStackGuardedSettlerSig111111111111111111111111111111111111111",
+            "slot": 310000050u64,
+            "blockTime": FIXED_NOW + 5,
+            "confirmationStatus": "finalized",
+            "err": null,
+            "compiledMessageBase64": wrapped_msg_b64,
+            "accountKeys": [
+                policy.taker,
+                policy.taker_input_token_account,
+                policy.authorized_destination_token_account,
+            ],
+            "feeLamports": 5000u64,
+            "preBalances": [1000000000u64, 2039280u64, 2039280u64],
+            "postBalances": [999995000u64, 2039280u64, 2039280u64],
+            "preTokenBalances": [
+                { "accountIndex": 1, "mint": policy.input_mint, "owner": policy.taker, "amount": "200000000" },
+                { "accountIndex": 2, "mint": policy.output_mint, "owner": policy.authorized_recipient, "amount": "10000000" }
+            ],
+            "postTokenBalances": [
+                { "accountIndex": 1, "mint": policy.input_mint, "owner": policy.taker, "amount": "100000000" },
+                { "accountIndex": 2, "mint": policy.output_mint, "owner": policy.authorized_recipient, "amount": "17250000" }
+            ]
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(cf_st, StatusCode::OK);
+    let signed_conf: SignedConfirmationReceipt = serde_json::from_value(cf_json).unwrap();
+    assert_eq!(
+        signed_conf.receipt.reconciliation.status,
+        "CONFIRMED_WITHIN_POLICY"
+    );
+    verify_solana_swap_confirmation_receipt(&signed_conf, &receipt_signer().verifying_key())
+        .expect("full-stack guarded Settler confirmation verifies offline");
 }

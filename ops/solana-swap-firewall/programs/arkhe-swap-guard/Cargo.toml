@@ -1,0 +1,12 @@
+[package]
+name = "arkhe-swap-guard-sbf"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Minimal on-chain Solana atomic balance guard (ArkheSwapGuardV1) for Arkhe x 0x agent swaps"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+solana-program = "2.1"

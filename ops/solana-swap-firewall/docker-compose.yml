@@ -1,0 +1,94 @@
+services:
+  solana-swap-gateway:
+    build:
+      context: ../..
+      dockerfile: ops/solana-swap-firewall/Dockerfile.gateway
+    container_name: arkhe-solana-swap-gateway
+    restart: unless-stopped
+    environment:
+      ARKHE_SOLANA_SWAP_TOKEN: ${ARKHE_SOLANA_SWAP_TOKEN:?ARKHE_SOLANA_SWAP_TOKEN must be set}
+      ZEROX_API_KEY: ${ZEROX_API_KEY:-}
+      ARKHE_ALT_OBSERVER_KEY_HEX: ${ARKHE_ALT_OBSERVER_KEY_HEX:-}
+    command:
+      - serve
+      - --bind
+      - 0.0.0.0:8090
+      - --db
+      - /data/state.sqlite
+      - --keys-dir
+      - /data/keys
+      - --policy
+      - /config/policy.json
+      - --zerox-base-url
+      - ${ZEROX_BASE_URL:-https://api.0x.org}
+      - --solana-rpc-url
+      - ${SOLANA_RPC_URL_1:-https://api.mainnet-beta.solana.com}
+      - --alt-quorum-min
+      - ${ALT_QUORUM_MIN:-1}
+      - --reconcile-interval-secs
+      - ${RECONCILE_INTERVAL_SECS:-15}
+    volumes:
+      - solana_firewall_data:/data
+      - ${POLICY_FILE_HOST:-../../orchestration/arkhe-runtime/config/solana-swap-policy.example.json}:/config/policy.json:ro
+    ports:
+      - "127.0.0.1:8090:8090"
+    networks:
+      - arkhe-firewall
+
+  arkhe-intra:
+    build:
+      context: ../..
+      dockerfile: apps/arkhe-intra/Dockerfile
+    container_name: arkhe-intra-ui
+    restart: unless-stopped
+    depends_on:
+      solana-swap-gateway:
+        condition: service_healthy
+    environment:
+      ARKHE_INTRA_ORIGIN: http://127.0.0.1:3003
+      ARKHE_SOLANA_SWAP_GATEWAY_URL: http://solana-swap-gateway:8090
+      ARKHE_SOLANA_SWAP_TOKEN: ${ARKHE_SOLANA_SWAP_TOKEN:?ARKHE_SOLANA_SWAP_TOKEN must be set}
+    ports:
+      - "127.0.0.1:3003:3003"
+    networks:
+      - arkhe-firewall
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    container_name: arkhe-firewall-prometheus
+    restart: unless-stopped
+    depends_on:
+      solana-swap-gateway:
+        condition: service_healthy
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ${PROMETHEUS_BEARER_TOKEN_FILE:-./secrets/gateway-bearer.token}:/etc/prometheus/gateway-bearer.token:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+    networks:
+      - arkhe-firewall
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    container_name: arkhe-firewall-grafana
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change-me-local-only}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:3004:3000"
+    networks:
+      - arkhe-firewall
+
+volumes:
+  solana_firewall_data:
+
+networks:
+  arkhe-firewall:
+    driver: bridge

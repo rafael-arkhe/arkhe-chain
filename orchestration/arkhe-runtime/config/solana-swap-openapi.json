@@ -55,6 +55,11 @@
         "summary": "Pure-Rust Solana MessageV0 compiler with ALT compression"
       }
     },
+    "/v1/solana/swap/wrap-with-guard": {
+      "post": {
+        "summary": "Wrap 0x/Settler instructions in [ArkheSwapGuardV1.PreCheck, ..., PostCheck] using server-pinned policy caps and compile MessageV0"
+      }
+    },
     "/v1/solana/swap/evaluate": {
       "post": {
         "summary": "Evaluate RFC 9421 0x response + MessageV0/ALTs against policy and emit signed MMR receipt"
