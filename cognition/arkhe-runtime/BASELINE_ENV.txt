@@ -1,0 +1,7 @@
+interpreter: C:\Python314\python.exe
+python: 3.14.2
+numpy_imported: 2.4.6
+numpy_path: C:\Python314\Lib\site-packages\numpy\__init__.py
+note: This is the same interpreter that produced the four baseline targets. python -m pip on the user site reports numpy 2.4.4, and that copy was not imported.
+zip_pin_before_encoder_seed: 5a97d362d9dd8349b712d7a807f4cd4f784624829d902a1bbefe1dce075c3cb1
+repo_head_does_not_contain_this_tree: 5f0b02b99ada8762185d14d7c1a8ae85e13743f9

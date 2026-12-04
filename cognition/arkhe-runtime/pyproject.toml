@@ -1,0 +1,9 @@
+[project]
+name = "arkhe-runtime"
+version = "0.1.0"
+description = "Bounded cognitive cycle for the Arkhe runtime: perception, memory protection, and high-level control modules."
+requires-python = ">=3.10"
+dependencies = ["numpy"]
+
+[tool.setuptools.packages.find]
+include = ["arkhe_runtime*"]
