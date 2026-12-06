@@ -55,12 +55,14 @@ class AgenticCognitiveCycle:
         modalities: dict | None = None,
         external_goal: str | None = None,
         mutate: bool = False,
+        zero_matrix_term: bool = False,
     ) -> dict:
         """Action the cycle would take. Counterfactuals pass a raw vector or a latent.
 
         `mutate` updates the curiosity heads. A paired ablation leaves it false
         so the baseline state stays fixed. Saturation is read from telemetry
-        and does not depend on the latent.
+        and does not depend on the latent. `zero_matrix_term` drops the
+        classic utility and leaves relief, curiosity, and ethics in place.
         """
         anchor = cognitive_anchor(telemetry)
         if raw is None:
@@ -94,6 +96,7 @@ class AgenticCognitiveCycle:
             latent=latent,
             curiosity_bonus=bonuses,
             alpha=self.meta.alpha,
+            zero_matrix_term=zero_matrix_term,
         )
         action = hierarchy["selected_action"]
         legal = LEGAL_ACTIONS.get(anchor, ())

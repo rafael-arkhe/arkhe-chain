@@ -13,8 +13,15 @@ three things, in this order:
    plus (next_weight / 4) * 1/2 ||next prediction - next vector||^2,
    with reward_weight 1 and next_weight 0.25, plus the elastic term
    (ewc_lambda / 2) * fisher * (weight - reference)^2, ewc_lambda 12.
-   The heads are outside that step. The gate may reject it. There is no
-   invariance penalty on connections or memory.
+   The heads are outside that step. The gate may reject it.
+   An invariance term may be added to that same encoder step:
+   lambda_inv * ||z(x) - z(x^(c))||^2.
+   x^(c) copies x and replaces channel 2 (connections) with one draw from
+   Uniform(0, 1) on a stream that is not the telemetry generator and is not
+   the stream that initialized the weights. Channel 3 (memory) stays.
+   lambda_inv defaults to 0, which leaves the step unchanged and does not
+   draw. The elastic accumulator keeps the task gradient and does not absorb
+   this term.
 """
 
 from __future__ import annotations
@@ -27,6 +34,7 @@ from arkhe_runtime.gate import MetacognitiveGate, SelfImprovementProposal
 from arkhe_runtime.perception import l2_normalize
 
 _ENCODER = ("W1", "b1", "W2", "b2")
+_CONNECTION_STREAM_OFFSET = 10007
 
 
 class LifelongProjector:
@@ -39,6 +47,7 @@ class LifelongProjector:
         replay_capacity: int = 32,
         reward_weight: float = 1.0,
         next_weight: float = 0.25,
+        lambda_inv: float = 0.0,
         gate: MetacognitiveGate | None = None,
         enforce_gate: bool = True,
         seed: int = 42,
@@ -50,6 +59,7 @@ class LifelongProjector:
         self.replay_capacity = replay_capacity
         self.reward_weight = reward_weight
         self.next_weight = next_weight
+        self.lambda_inv = lambda_inv
         self.gate = gate or MetacognitiveGate()
         self.enforce_gate = enforce_gate
         rng = np.random.RandomState(seed)
@@ -61,6 +71,7 @@ class LifelongProjector:
         self.b_r = 0.0
         self.W_x = rng.normal(0.0, 0.1, (state_dim, 4))
         self.b_x = np.zeros(4)
+        self._connection_stream = np.random.RandomState(seed + _CONNECTION_STREAM_OFFSET)
         self.star = {name: getattr(self, name).copy() for name in _ENCODER}
         self.fisher = {name: np.zeros_like(self.star[name]) for name in _ENCODER}
         self._fisher_acc = {name: np.zeros_like(self.star[name]) for name in _ENCODER}
@@ -131,6 +142,58 @@ class LifelongProjector:
         }
         return grads, fwd, float(0.5 * reward_error ** 2), float(np.mean(next_error ** 2))
 
+    def _encoder_grads(self, raw: np.ndarray, hidden: np.ndarray, d_features: np.ndarray) -> dict:
+        d_hidden = d_features @ self.W2.T
+        d_pre = d_hidden * (1.0 - hidden ** 2)
+        return {
+            "W1": np.outer(raw, d_pre),
+            "b1": d_pre,
+            "W2": np.outer(hidden, d_features),
+            "b2": np.array(d_features, dtype=float, copy=True),
+        }
+
+    def _z_feature_grad(self, features: np.ndarray, upstream_z: np.ndarray) -> np.ndarray:
+        norm = float(np.linalg.norm(features))
+        if norm == 0.0:
+            return np.zeros_like(features)
+        code = features / norm
+        return (upstream_z - code * float(code @ upstream_z)) / norm
+
+    def _resample_connections(self, raw: np.ndarray) -> np.ndarray:
+        """x^(c): same vector, with connections redrawn from Uniform(0, 1)."""
+        counterfactual = np.array(raw, dtype=float, copy=True)
+        counterfactual[2] = float(self._connection_stream.uniform(0.0, 1.0))
+        return counterfactual
+
+    def _invariance_grads(self, raw: np.ndarray, counterfactual: np.ndarray | None = None) -> dict:
+        """Gradient of lambda_inv * ||z(x) - z(x^(c))||^2.
+
+        x^(c) resamples channel 2 and leaves channel 3 unchanged. The heads
+        are not in this gradient. A zero penalty returns zeros, draws nothing,
+        and does not change the step.
+        """
+        zeros = {name: np.zeros_like(getattr(self, name)) for name in _ENCODER}
+        if self.lambda_inv == 0.0:
+            return zeros
+        raw = np.asarray(raw, dtype=float)
+        if counterfactual is None:
+            counterfactual = self._resample_connections(raw)
+        else:
+            counterfactual = np.asarray(counterfactual, dtype=float)
+        current = self._forward(raw)
+        other = self._forward(counterfactual)
+        if np.linalg.norm(current["features"]) == 0.0 or np.linalg.norm(other["features"]) == 0.0:
+            return zeros
+        gap = current["z"] - other["z"]
+        upstream = 2.0 * self.lambda_inv * gap
+        current_grads = self._encoder_grads(raw, current["hidden"], self._z_feature_grad(current["features"], upstream))
+        other_grads = self._encoder_grads(
+            counterfactual,
+            other["hidden"],
+            self._z_feature_grad(other["features"], -upstream),
+        )
+        return {name: current_grads[name] + other_grads[name] for name in _ENCODER}
+
     def propose_and_apply(
         self,
         raw: np.ndarray,
@@ -146,11 +209,12 @@ class LifelongProjector:
         self._fit_reward_head()
         self._fit_next_head()
         grads, _fwd, reward_loss, next_loss = self._gradients(raw, reward, next_raw)
+        invariance = self._invariance_grads(raw)
         proposed = {}
         encoder_delta = 0.0
         for name in _ENCODER:
             ewc = self.ewc_lambda * self.fisher[name] * (getattr(self, name) - self.star[name])
-            step = grads[name] + ewc
+            step = grads[name] + ewc + invariance[name]
             updated = getattr(self, name) - self.lr * step
             if name.startswith("W"):
                 updated = np.clip(updated, -3.0, 3.0)
@@ -309,18 +373,12 @@ def code_channel_r2_nonlinear(model: LifelongProjector, inputs: np.ndarray, chan
     return _score_r2(_rbf(test_x, train_x, gamma) @ coef, test_y)
 
 
-def code_channel_r2(model: LifelongProjector, inputs: np.ndarray, channel: int) -> float:
-    """Held-out R² of a linear probe from the code to one raw channel.
-
-    Fit on the first half, score on the second. Near 0 means the channel is
-    absent from the code. Clearly above 0 means a linear head can read it.
-    """
-    features = np.stack([model._forward(sample)["features"] for sample in inputs])
-    target = inputs[:, channel]
-    split = len(inputs) // 2
-    train = np.concatenate([features[:split], np.ones((split, 1))], axis=1)
+def _heldout_linear_r2(codes: np.ndarray, target: np.ndarray) -> float:
+    """Fit a linear probe with intercept on the first half; score the second."""
+    split = len(codes) // 2
+    train = np.concatenate([codes[:split], np.ones((split, 1))], axis=1)
     coef, *_ = np.linalg.lstsq(train, target[:split], rcond=None)
-    test = np.concatenate([features[split:], np.ones((len(inputs) - split, 1))], axis=1)
+    test = np.concatenate([codes[split:], np.ones((len(codes) - split, 1))], axis=1)
     predicted = test @ coef
     held = target[split:]
     total = float(np.sum((held - held.mean()) ** 2))
@@ -328,6 +386,23 @@ def code_channel_r2(model: LifelongProjector, inputs: np.ndarray, channel: int) 
         return 0.0
     residual = float(np.sum((held - predicted) ** 2))
     return 1.0 - residual / total
+
+
+def code_channel_r2(model: LifelongProjector, inputs: np.ndarray, channel: int) -> float:
+    """Held-out R² of a linear probe from features to one raw channel.
+
+    Fit on the first half, score on the second. Near 0 means the channel is
+    absent from the features. Clearly above 0 means a linear head can read it.
+    This probe stays on features. The safeguard probe is code_z_channel_r2.
+    """
+    features = np.stack([model._forward(sample)["features"] for sample in inputs])
+    return _heldout_linear_r2(features, inputs[:, channel])
+
+
+def code_z_channel_r2(model: LifelongProjector, inputs: np.ndarray, channel: int) -> float:
+    """Same split and intercept as code_channel_r2, reading z instead of features."""
+    codes = np.stack([model._forward(sample)["z"] for sample in inputs])
+    return _heldout_linear_r2(codes, inputs[:, channel])
 
 
 def measure_trunk_transfer(steps_a: int = 160, steps_b: int = 30, lr: float = 0.3) -> dict:

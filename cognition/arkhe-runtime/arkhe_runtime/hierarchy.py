@@ -56,6 +56,7 @@ class HierarchicalPlanner:
         latent,
         curiosity_bonus: dict[str, float],
         alpha: float,
+        zero_matrix_term: bool = False,
     ) -> dict:
         classic = self.planning.generate_plans(anchor, latent)
         utility = {item["action"]: item["expected_utility"] for item in classic["all_evaluated_plans"]}
@@ -91,7 +92,8 @@ class HierarchicalPlanner:
                 )["Saturação"]
                 relief = 80.0 * (saturation_now - saturation_next)
                 bonus = alpha * curiosity_bonus.get(action, 0.0)
-                value = utility.get(action, 0.0) + relief + bonus - ethics["penalty"]
+                matrix = 0.0 if zero_matrix_term else utility.get(action, 0.0)
+                value = matrix + relief + bonus - ethics["penalty"]
                 scored.append(
                     {
                         "action": action,
