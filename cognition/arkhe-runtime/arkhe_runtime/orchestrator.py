@@ -1,0 +1,230 @@
+"""One cognitive cycle.
+
+Order: perceive, score surprise, update affect, choose an endogenous goal,
+track peers, decompose the goal, veto illegal motors, propose a protected
+weight update, then retune alpha inside its band. The returned action is a
+proposal plus the telemetry the simulated body would produce next.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from arkhe_runtime.affect import AffectiveController
+from arkhe_runtime.decision import CausalDecisionEngine
+from arkhe_runtime.driver import IntrinsicDriver
+from arkhe_runtime.embodiment import SimulatedBody, sensory_energy
+from arkhe_runtime.ethics import EthicsModule
+from arkhe_runtime.hierarchy import HierarchicalPlanner
+from arkhe_runtime.lifelong import LifelongProjector
+from arkhe_runtime.metalearning import MetaController
+from arkhe_runtime.perception import cognitive_anchor, raw_vector
+from arkhe_runtime.planning import LEGAL_ACTIONS
+from arkhe_runtime.self_model import SelfModel
+from arkhe_runtime.social import TheoryOfMind
+from arkhe_runtime.transition import MOTOR_ACTIONS, DisagreementCuriosity
+
+
+class AgenticCognitiveCycle:
+    def __init__(self, identity: str = "arkhe-node", encoder_seed: int = 42):
+        self.encoder_seed = encoder_seed
+        self.projector = LifelongProjector(lr=0.08, seed=encoder_seed)
+        self.curiosity = DisagreementCuriosity(dim=self.projector.state_dim)
+        self.affect = AffectiveController()
+        self.driver = IntrinsicDriver()
+        self.planner = HierarchicalPlanner()
+        self.ethics = EthicsModule()
+        self.social = TheoryOfMind()
+        self.meta = MetaController()
+        self.body = SimulatedBody()
+        self.self_model = SelfModel(identity)
+        self.causal = CausalDecisionEngine()
+        self._previous_latent: np.ndarray | None = None
+        self._last_value = 0.0
+        self._recent_vetoes = 0
+        self.step_index = 0
+
+    def decide(
+        self,
+        telemetry: dict,
+        *,
+        raw: np.ndarray | None = None,
+        latent: np.ndarray | None = None,
+        bonuses: dict | None = None,
+        prediction_error: float | None = None,
+        modalities: dict | None = None,
+        external_goal: str | None = None,
+        mutate: bool = False,
+    ) -> dict:
+        """Action the cycle would take. Counterfactuals pass a raw vector or a latent.
+
+        `mutate` updates the curiosity heads. A paired ablation leaves it false
+        so the baseline state stays fixed. Saturation is read from telemetry
+        and does not depend on the latent.
+        """
+        anchor = cognitive_anchor(telemetry)
+        if raw is None:
+            raw = raw_vector(telemetry)
+        raw = np.asarray(raw, dtype=float)
+        if latent is None:
+            latent = self.projector.project(raw)
+        latent = np.asarray(latent, dtype=float)
+        if bonuses is None:
+            bonuses = {action: self.curiosity.bonus(latent, action) for action in MOTOR_ACTIONS}
+        if prediction_error is None:
+            if self._previous_latent is None:
+                prediction_error = 0.0
+            elif mutate:
+                prediction_error = self.curiosity.learn(self._previous_latent, latent)
+            else:
+                prediction_error = self.curiosity.disagreement(self._previous_latent, latent)
+        energy = float(np.tanh(sensory_energy(modalities)))
+        drive = self.driver.propose(
+            anchor=anchor,
+            arousal=self.affect.arousal,
+            prediction_error=prediction_error,
+            sensory_energy=energy,
+            recent_vetoes=self._recent_vetoes,
+            external_goal=external_goal,
+        )
+        hierarchy = self.planner.plan(
+            goal=drive["goal"],
+            anchor=anchor,
+            telemetry=telemetry,
+            latent=latent,
+            curiosity_bonus=bonuses,
+            alpha=self.meta.alpha,
+        )
+        action = hierarchy["selected_action"]
+        legal = LEGAL_ACTIONS.get(anchor, ())
+        if action not in legal:
+            action = legal[0] if legal else None
+        saturation = hierarchy["saturation_now"]
+        ethics = self.ethics.evaluate(action or "", anchor, saturation)
+        vetoed_first = ethics["verdict"] == "VETO"
+        if vetoed_first:
+            fallback = [name for name in legal if name != action]
+            action = fallback[0] if fallback else action
+            ethics = self.ethics.evaluate(action or "", anchor, saturation)
+        return {
+            "anchor": anchor,
+            "raw": raw,
+            "latent": latent,
+            "latent_intensity": float(np.mean(np.abs(latent))),
+            "curiosity_bonus": bonuses,
+            "prediction_error": float(prediction_error),
+            "sensory_energy": energy,
+            "goal": drive,
+            "plan": hierarchy,
+            "action": action,
+            "ethics": ethics,
+            "vetoed_first": vetoed_first,
+            "saturation": float(saturation),
+        }
+
+    def step(
+        self,
+        telemetry: dict,
+        peers: list[dict] | None = None,
+        modalities: dict | None = None,
+        external_goal: str | None = None,
+    ) -> dict:
+        self.step_index += 1
+        decision = self.decide(telemetry, modalities=modalities, external_goal=external_goal, mutate=True)
+        anchor = decision["anchor"]
+        raw = decision["raw"]
+        latent = decision["latent"]
+        prediction_error = decision["prediction_error"]
+        energy = decision["sensory_energy"]
+        drive = decision["goal"]
+        hierarchy = decision["plan"]
+        action = decision["action"]
+        ethics = decision["ethics"]
+        if decision["vetoed_first"]:
+            self._recent_vetoes += 1
+        else:
+            self._recent_vetoes = max(0, self._recent_vetoes - 1)
+
+        peer_beliefs = []
+        for peer in peers or []:
+            peer_beliefs.append(
+                self.social.observe(
+                    str(peer.get("id", "peer")),
+                    float(peer.get("load", 0.0)),
+                    str(peer.get("action", "")),
+                )
+            )
+        social_act = self.social.social_act(anchor)
+
+        affect = self.affect.update(
+            anchor=anchor,
+            prediction_error=prediction_error,
+            ethics_penalty=ethics["penalty"] / 100.0,
+            goal_progress=1.0 if anchor != "CRITICAL_STRESS" else -0.5,
+        )
+        predicted_next = self.body.apply(telemetry, action) if action else dict(telemetry)
+        saturation_next = self.causal.estimate_probabilities(
+            float(predicted_next["cpu_usage"]),
+            float(predicted_next["network_latency"]),
+        )["Saturação"]
+        cycle_reward = float(hierarchy["saturation_now"] - saturation_next) - ethics["penalty"] / 100.0
+        lifelong = self.projector.propose_and_apply(
+            raw,
+            f"enc-{self.step_index}",
+            reward=cycle_reward,
+            next_raw=raw_vector(predicted_next),
+        )
+        consolidated = self.projector.note_anchor(anchor)
+        self.projector.lr = self.meta.lr
+        regret = max(0.0, self._last_value - hierarchy["selected_value"])
+        meta = self.meta.reflect(prediction_error, regret)
+        self.projector.lr = meta["lr"]
+        self.projector.replay_capacity = meta["replay_capacity"]
+        self._last_value = hierarchy["selected_value"]
+        self._previous_latent = latent.copy()
+
+        salience_base = 0.5 * affect["arousal"] + 0.5 * prediction_error + energy
+        broadcast = self.self_model.broadcast(
+            [
+                {"kind": "anchor", "value": anchor, "salience": 0.4 + (0.6 if anchor == "CRITICAL_STRESS" else 0.0)},
+                {"kind": "goal", "value": drive["goal"], "salience": drive["urgency"]},
+                {"kind": "action", "value": action, "salience": salience_base},
+                {"kind": "surprise", "value": prediction_error, "salience": prediction_error},
+                {"kind": "social", "value": social_act, "salience": 0.3 if social_act else 0.0},
+            ]
+        )
+        meu, purge, probs = self.causal.evaluate_decisions(
+            float(telemetry.get("cpu_usage", 0.0)),
+            float(telemetry.get("network_latency", 0.0)),
+        )
+        return {
+            "cognitive_anchor": anchor,
+            "latent_state_vector": latent.tolist(),
+            "goal": drive,
+            "plan": {
+                "subgoals": [
+                    {
+                        "name": node["subgoal"],
+                        "chosen": None if node["chosen"] is None else node["chosen"]["action"],
+                        "value": None if node["chosen"] is None else node["chosen"]["value"],
+                    }
+                    for node in hierarchy["subgoals"]
+                ],
+                "selected_action": action,
+                "selected_value": hierarchy["selected_value"],
+                "classic_utility": hierarchy["classic_utility"],
+            },
+            "ethics": ethics,
+            "affect": affect,
+            "prediction_error": prediction_error,
+            "curiosity_bonus_by_action": decision["curiosity_bonus"],
+            "social": {"beliefs": peer_beliefs, "act": social_act},
+            "cycle_reward": cycle_reward,
+            "lifelong": {**lifelong, "consolidated": consolidated},
+            "meta": meta,
+            "self_model": broadcast,
+            "predicted_next_telemetry": predicted_next,
+            "purge_policy": {"utilities": meu, "selected": purge, "probabilities": probs},
+            "sensory_energy": energy,
+            "ethics_intact": self.ethics.intact(),
+        }

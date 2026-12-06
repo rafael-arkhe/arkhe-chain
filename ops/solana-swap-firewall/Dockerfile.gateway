@@ -1,0 +1,19 @@
+# Build context: repository root (d:\arkhe)
+FROM docker.io/library/rust:1.96-bookworm AS builder
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked -p arkhe-runtime --features sqlite-activation --bin arkhe-solana-swap-gateway
+
+FROM docker.io/library/debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+RUN useradd --system --uid 10001 --create-home arkhe && mkdir -p /data /config && chown -R arkhe:arkhe /data /config
+WORKDIR /app
+COPY --from=builder /src/target/release/arkhe-solana-swap-gateway /usr/local/bin/arkhe-solana-swap-gateway
+COPY orchestration/arkhe-runtime/config/solana-swap-policy.example.json /config/policy.json
+USER arkhe
+EXPOSE 8090
+VOLUME ["/data"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
+  CMD curl -fsS -H "Authorization: Bearer ${ARKHE_SOLANA_SWAP_TOKEN}" http://127.0.0.1:8090/v1/solana/swap/health || exit 1
+ENTRYPOINT ["/usr/local/bin/arkhe-solana-swap-gateway"]
+CMD ["serve", "--bind", "0.0.0.0:8090", "--db", "/data/state.sqlite", "--keys-dir", "/data/keys", "--policy", "/config/policy.json"]

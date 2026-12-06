@@ -1,77 +1,143 @@
-# arkhe-chain
+# Arkhe Environment
 
-**Presentation site (GitHub Pages):** build from [`site/`](site/) — expected at <https://rafael-arkhe.github.io/arkhe-chain/> after Pages is enabled (Settings → Pages → GitHub Actions). See [`site/README.md`](site/README.md).
+Monorepo do ambiente Arkhe: kernel, cognição, governança, evidência persistente,
+verificação, aplicações e adapters seguem uma arquitetura comum na raiz.
 
-**arkhe-chain** is a local node that extends a tip. Admission is `ArkheNode::ingest`. Transaction payload is canonical CBOR of `DecisionVerdict` in domain `AKG:VERDICT:v1`.
+| Pasta | Responsabilidade |
+|---|---|
+| `kernel/` | Identidade canônica, contratos e ContainmentGate. `arkhe-gate` é espécime e não autoriza |
+| `barrier/`, `state/`, `probes/` | Esqueleto no workspace: segura efeito, não retoma, mede a barreira |
+| `models/`, `formal/`, `eval/` | Cliente sem snapshot, prova por escrever, avaliação fora do write set |
+| `cognition/` | Módulos substituíveis que produzem WER, sem autoridade de escrita |
+| `governance/`, `work/` | Resolução de política, pedidos e dados privados |
+| `evidence/`, `orchestration/` | WormGraph, memória e runtime HTTP |
+| `storage/sql/` | Única sequência de migrações PostgreSQL, RLS e append-only |
+| `verification/` | Verificador puro, CLI, WASM e golden vectors de artefatos |
+| `integrations/` | MCP de verificação, health scaffold e ponte Cosign |
+| `integration/` | Providers Rust (Ollama) e integração de bug bounty |
+| `apps/` | Interfaces preflight e laboratório melódico |
+| `plugins/paybox/` | Pacote isolado, com contrato e lockfile próprios preservados |
+| `specs/`, `docs/`, `design/` | Especificações, decisões e referências visuais |
+| `archive/` | Snapshots P0/Phase A e manifests antigos, fora do build ativo |
 
-There is no type `ArkheChain` and no function `ingest_transaction`. The crate is **not homologated**. Gates **A3** and **A4** remain **PENDING** (a third person must rerun on the published commit). Full gate history, logs, and open items are in [docs/homologacao.md](docs/homologacao.md)—not summarized here.
+[Arquitetura e limites](docs/ARCHITECTURE.md) · [Estado verificado](docs/STATUS.md) ·
+[Registro de componentes](config/architecture.json) · [Mapa da reorganização](docs/architecture/moves.json)
 
-## Publication
+O primeiro [fluxo de saída com certificado aritmético](docs/PROOF-CARRYING-BUDGET.md)
+tem produtor e checker separados, integração opt-in ao gate e exemplo offline.
+A [auditoria das cinco camadas](docs/audits/2026-10-22-five-layer-external-and-code-audit.md)
+separa fontes externas verificadas, capacidades locais e hipóteses sobre AGI.
 
-| Mirror | Location |
-| --- | --- |
-| GitHub | <https://github.com/rafael-arkhe/arkhe-chain> |
-| Hashtree | `htree://npub16azl5mr3qp2tf6duv0z6uh2ky4cvp60gj30yhnm0882k420c5a6shjzett/arkhe-chain` |
-| Hashtree (web) | <https://git.iris.to/#/npub16azl5mr3qp2tf6duv0z6uh2ky4cvp60gj30yhnm0882k420c5a6shjzett/arkhe-chain> |
-| Radicle (lean mirror) | `rad:zC1r1HgkAcmHm8fLCqaNugjny8i1` — may lag the monorepo and may not include the latest **A1** gate artifacts |
+A [reconciliação de 118 features e lacunas P0](docs/backlog/README.md) mapeia
+fontes, testes, prioridades e dependências dos dois workspaces. Inclui os novos
+[predicados SPDX/AP2 e broker opcional](docs/FORMAL-PREDICATES.md), com limites de
+qualificação explícitos e [resultados locais](docs/evidence/2026-10-22-feature-backlog/RESULTS.md).
 
-This repository is the standalone crate layout. In the Arkhe monorepo, the same sources live under `kernel/arkhe-chain/` and tests run with `cargo test -p arkhe-chain`.
+## Comandos a partir da raiz
 
-## Build and test
-
-From this repository root:
-
-```text
-cargo test -- --test-threads=1
+```powershell
+python scripts/check_architecture.py
+cargo check --workspace --locked
+cargo test --workspace --locked
+pnpm install --frozen-lockfile
+pnpm build:apps
+pnpm verify:wasm
+pnpm build:adapters
+pnpm test:adapters
+python scripts/live_runtime.py up
 ```
 
-**Latest documented A1 gate** (15 November 2026): [docs/gate-2026-11-15-a1-tree.log](docs/gate-2026-11-15-a1-tree.log) — exit 0, **236** passed, **0** failed, **0** ignored; tree **T** at commit `076c9459a8f60117a3883a45b020312598c49009`. The homologation record and log are **T′** artifacts on the branch that contains them.
+O runtime usa a VM Podman `arkhe-runtime`. Para Docker, acrescente `--engine docker`.
+O provisionamento executa os gates antes de publicar a API local e conserva o
+volume PostgreSQL existente. [Operação e autenticação](docs/LIVE-RUNTIME.md).
 
-After **C2** (`4ff40ef7`, `tests/c2_canonical_vote.rs`), the development branch reports **248** passed locally with the same command; there is **no published A1 log** yet for that suite size. Incremental Windows logs (e.g. 217 tests) are not the A1 source of truth—see [docs/homologacao.md](docs/homologacao.md).
+Há um Cargo.lock e um pnpm-lock.yaml para o código ativo. O Paybox preserva o
+seu pacote congelado e toolchain própria; não é absorvido pelo workspace Node.
+Aplicações são superfícies independentes e adapters não recebem autoridade do
+kernel. A política de desenvolvimento do runtime rejeita ações protegidas.
 
-## Gate status (summary)
+O perfil explícito de [admissão de preview Rust](docs/PREVIEW-ADMISSION.md) verifica
+receipts do supervisor e revisão humana com chaves separadas, passa pelo gate e
+grava admissão/outbox PostgreSQL atomicamente. O CLI `arkhe-preview` verifica ou
+enfileira. O [worker e o cockpit](docs/PREVIEW-EXECUTION.md) incluem leases, fencing
+e recuperação; iniciar código exige qualificação externa assinada do perfil exato.
 
-| ID | Status | Notes |
-| --- | --- | --- |
-| A1 | Logged (**T**) | 236/0/0 at `076c9459`; log SHA256 in [homologacao.md](docs/homologacao.md) |
-| A3 | **PENDING** | Third-person rerun on published **T′**; `arkhen` on this machine does not close A3 |
-| A4 | **PENDING** | Third-person rerun on published root when applicable |
-| C1 | Open | Sibling stays `Fork`; precommit threshold does not move the tip |
-| C2 | Partial LEMMA | `CanonicalVote` + pure `consensus::bft_commit` and 4096-leaf `rotation_proof` paths tested; live **Precommit v4** and `ArkheNode::bft_commit` on the tip unchanged; **CanonicalVote** is not the live wire yet |
-| F1 | Open | Guest ELF, 32-byte `image_id`, verification key |
-| F2 | Open | No Bitcoin payout the crate declares; `broadcast` stays false |
-| F3 | Open | `settled` stays false; confirmation does not enter the file |
-| KMS | Open | No HSM custody; see [docs/seguranca_chaves.md](docs/seguranca_chaves.md) |
-| Testnet | Scaffolding | `testnet/` — not homologated; see [docs/testnet.md](docs/testnet.md) |
+## Ollama local
 
-Details and historical logs: [docs/homologacao.md](docs/homologacao.md).
+O provider usa o Ollama instalado nesta máquina e o modelo já disponível,
+`north-mini-code-1.0:latest`. A configuração e o digest aprovado ficam em
+[config/ollama.json](config/ollama.json).
 
-## Documentation
+```powershell
+python scripts/ollama.py status
+python scripts/ollama.py chat "Explique o fluxo de evidência do Arkhe."
+python scripts/ollama.py triage report.json High Triaged
+```
 
-- [Gate record](docs/homologacao.md)
-- [Admission](docs/admissao.md)
-- [Attestations](docs/atestados.md)
-- [State and snapshot](docs/estado.md)
-- [Tip, fork, and finality](docs/consenso.md)
-- [Synchronization](docs/sincronizacao.md)
-- [Proof and anchor](docs/liquidacao.md)
-- [Key hardening and contingency](docs/seguranca_chaves.md)
-- [Errors](docs/erros.md)
-- [Rules (A/P/R/R4)](docs/regras.md)
-- [Audit remediation](docs/audit-remediation.md)
-- [Local testnet (scaffolding)](docs/testnet.md) — `testnet/`; not homologated
+O launcher reutiliza o servidor local ou inicia o executável instalado em segundo
+plano. O provider também implementa `LlmAnalyzer` no módulo de bug bounty. Respostas
+continuam sendo propostas: assinatura, admissão e política permanecem separadas.
+[Uso e limites](integration/arkhe-ollama/README.md).
 
-## Limits the code maintains
+## Arkhe-Intra fullstack
 
-- Every send requires Ed25519 and ML-DSA-65. Empty field, size other than 3309 bytes, invalid signature or missing key does not move balance.
-- A sibling block from another proposer, with the same parent and height, returns `Fork` and does not replace the tip.
-- Two distinct blocks from the same proposer at the same height return `Equivocation`.
-- `finality` is local depth. On the live path, `ArkheNode::bft_commit` counts only the highest round and passes only with more than two thirds of validators, weight 1 each, on the canonical hash; wire signatures use `AKG:CHAIN:PRECOMMIT:v4` (round, single part equal to block hash, identifier `arkhe-chain`). The `consensus` module also defines `CanonicalVote` and a pure `consensus::bft_commit` for quorum checks under test (**C2**); that path is not the live wire, and production precommit behavior on the tip is unchanged.
-- `submit_proof_and_bridge_assets` returns `VerifierAbsent`. Set `image_id` does not load. `verifyProof` in the contract returns false.
-- Accepted anchor is 37 bytes, `ARKHE` followed by `state_root`. `broadcast` stays false.
-- `cite_ethereum_execution` cites execution block reported by caller and stores that citation. Another citation at the same height is `EthereumConflict`. `confirm_ethereum_execution` confirms only when a client returns the same hash. Without client, response is `RpcAbsent`. `settled` stays false and confirmation does not enter the file.
-- `accepted_peers` lists node validators. There is no peer discovery on the network.
+As telas de `design/stitch` estão implementadas em `apps/arkhe-intra`, com API,
+SQLite local, sessões, papéis, assinaturas Ed25519, auditoria, adaptador Rekor,
+verificador offline WASM e assistente Ollama.
 
-## Testnet
+```powershell
+pnpm intra:prepare
+pnpm dev:intra
+```
 
-Scaffolding and hygiene for a local devnet are in [docs/testnet.md](docs/testnet.md) and `testnet/README.md`. Running testnet scripts does not homologate the crate.
+Abra `http://127.0.0.1:3003`. Credenciais locais são geradas em
+`ops/local/intra/credentials.json`. Publicação exige Rekor e chave confiável
+configurados. [Guia, testes e limites](apps/arkhe-intra/README.md).
+
+## Distribuição Windows do Intra
+
+Launcher gráfico, CLI, ZIP portátil e instalador MSI por usuário são gerados em
+`dist/`. A distribuição inclui os runtimes necessários e mantém dados privados
+fora da instalação. [Artefatos e validação](docs/WINDOWS-DISTRIBUTION.md) ·
+[Uso e reprodução do build](packaging/windows/README.md).
+
+A revisão de todas as telas do Intra, com prévias e validação no navegador, está
+em [UI-REFRESH](docs/UI-REFRESH.md). O pacote `ui-refresh` é gerado separadamente
+para preservar instalações e sessões já em uso.
+
+O [registro de credenciais](docs/CREDENTIAL-REGISTRATION.md) acrescenta convites,
+prova de posse e ativação assinada pela governança. A [bancada de desenvolvimento](docs/INTRA-DEVELOPMENT.md)
+permite gerar e testar propostas Rust em sandbox local, com exportação aprovada
+por assinatura. O pacote `development` reúne essas telas. Os módulos cognitivos
+continuam sendo implementações de referência; capacidade AGI não foi demonstrada.
+
+A tela `/avaliacoes` implementa [baseline congelado e comparação independente](docs/CAPABILITY-EVALUATION.md),
+com tarefas reservadas, retenção, generalização, ciclos sucessivos e decisões de
+promoção/rollback assinadas. A suíte inicial mede capacidades sintéticas do adaptador
+de avaliação; não constitui demonstração de AGI.
+
+## Evidência governamental sintética
+
+A [PoC arkhe-gov](integration/arkhe-gov/README.md) verifica quatro payloads sintéticos e suas provas MMR em Rust/WASM, com testes negativos e checkpoint de laboratório. Não é um verificador CIN/VIO nem certificação de conformidade.
+
+## Detecção causal sintética
+
+A [PoC Stage 8](docs/STAGE8-DETECTION.md) admite eventos assinados no WormGraph,
+gera um alerta causal de falhas de login seguidas de sucesso e exporta uma trilha
+verificável offline contra chave e checkpoint retidos pelo auditor.
+
+## Verificação GGUF sintética
+
+A [PoC Stage 10](docs/STAGE10-GGUF.md) verifica um GGUF binário restrito por
+estrutura, digests SHA-256/BLAKE3, proveniência assinada e inclusão RFC 6962 em
+log local. O [adapter Sigstore/Fulcio](integrations/cosign/README.md) verifica
+bundles padrão offline com cadeia X.509, identidade/OIDC exatos, SCT e prova
+Rekor assinada, usando a mesma inspeção binária Rust para GGUF.
+
+## Arkhe GovTech
+
+Aplicação local em `/govtech`: processos, revisão assinada, políticas por órgão, parada de emergência, journal do simulador e verificação offline. Inicie com `pnpm dev:govtech` em `http://127.0.0.1:3012/govtech`, usando banco próprio em `ops/local/govtech`. [Fluxo, contas e limites](docs/GOVTECH-APP.md).
+
+## Oferta
+
+A frase de produto, o que a demo do Intra sustenta, o deck com lacunas explícitas e o piloto de uma conversa estão em [docs/mercado](docs/mercado/README.md). Preço, tração e tamanho de mercado continuam em aberto. Esse pacote prepara a primeira conversa. Não qualifica produção nem uma rodada.

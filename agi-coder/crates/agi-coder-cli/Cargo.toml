@@ -1,0 +1,34 @@
+[package]
+name = "agi-coder-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+default-run = "agi"
+
+[lib]
+name = "agi_coder_cli"
+path = "src/lib.rs"
+
+[dependencies]
+agi-coder-inference.workspace = true
+agi-coder-journal.workspace = true
+serde.workspace = true
+agi-coder-core.workspace = true
+agi-coder-kernel.workspace = true
+agi-coder-cognition.workspace = true
+agi-coder-pipeline.workspace = true
+agi-coder-jules.workspace = true
+agi-coder-wormgraph.workspace = true
+agi-coder-verification.workspace = true
+agi-coder-cost.workspace = true
+serde_json.workspace = true
+ed25519-dalek.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+hex.workspace = true
+
+[[bin]]
+name = "agi"
+path = "src/main.rs"
+

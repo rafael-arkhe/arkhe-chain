@@ -1,0 +1,188 @@
+"""Cycle checks for the nine control modules.
+
+Run from the repository with:
+    python -m unittest cognition.arkhe-runtime.tests.test_cycle
+or from this directory:
+    python -m unittest tests.test_cycle
+"""
+
+from __future__ import annotations
+
+import unittest
+
+import numpy as np
+
+from arkhe_runtime.decision import CausalDecisionEngine
+from arkhe_runtime.ethics import EthicsModule
+from arkhe_runtime.gate import MetacognitiveGate, SelfImprovementProposal
+from arkhe_runtime.lifelong import LifelongProjector, measure_trunk_transfer
+from arkhe_runtime.orchestrator import AgenticCognitiveCycle
+from arkhe_runtime.perception import cognitive_anchor, raw_vector
+from arkhe_runtime.social import TheoryOfMind
+
+
+NOMINAL = {
+    "cpu_usage": 35.0,
+    "network_latency": 25.0,
+    "active_connections": 150,
+    "memory_usage": 45.0,
+}
+CRITICAL = {
+    "cpu_usage": 96.0,
+    "network_latency": 450.0,
+    "active_connections": 950,
+    "memory_usage": 89.5,
+}
+
+
+class CycleTests(unittest.TestCase):
+    def test_cycle_latent_is_a_two_channel_bottleneck(self):
+        cycle = AgenticCognitiveCycle()
+        report = cycle.step(NOMINAL)
+        latent = np.asarray(report["latent_state_vector"])
+        self.assertEqual(cycle.projector.state_dim, 2)
+        self.assertGreater(cycle.projector.hidden_dim, cycle.projector.state_dim)
+        self.assertEqual(latent.shape, (2,))
+        self.assertAlmostEqual(float(np.linalg.norm(latent)), 1.0, places=5)
+
+    def test_connections_are_in_the_code_and_the_head_reads_them(self):
+        result = measure_trunk_transfer()
+        self.assertGreater(result["code_r2_cpu"], 0.9)
+        self.assertGreater(result["code_r2_connections"], 0.4)
+        self.assertLess(
+            result["code_r2_connections_nonlinear"],
+            result["code_r2_connections"] + 0.02,
+        )
+        self.assertLess(result["kept_channel_preserved"], result["kept_channel_scratch"])
+        self.assertLess(result["orthogonal_preserved"], 0.05)
+        self.assertGreater(result["orthogonal_preserved"], result["orthogonal_scratch"])
+
+    def test_anchor_matches_raw_thresholds(self):
+        self.assertEqual(cognitive_anchor(NOMINAL), "NOMINAL_ACTIVE")
+        self.assertEqual(cognitive_anchor(CRITICAL), "CRITICAL_STRESS")
+        idle = {"cpu_usage": 5.0, "network_latency": 10.0, "active_connections": 2, "memory_usage": 10.0}
+        self.assertEqual(cognitive_anchor(idle), "NOMINAL_IDLE")
+
+    def test_encoder_learns_features_for_the_reward(self):
+        """A bottleneck code trained on the reward beats its own frozen initialization."""
+        rng = np.random.RandomState(0)
+        inputs = rng.uniform(0.0, 1.0, (200, 4))
+        rewards = inputs[:, 0] * inputs[:, 1]
+        learned = LifelongProjector(
+            state_dim=2, hidden_dim=8, lr=0.15, ewc_lambda=0.0,
+            enforce_gate=False, next_weight=0.0, seed=42,
+        )
+        frozen = LifelongProjector(
+            state_dim=2, hidden_dim=8, lr=0.15, ewc_lambda=0.0,
+            enforce_gate=False, next_weight=0.0, seed=42,
+        )
+        early = []
+        late = []
+        for epoch in range(4):
+            for index, (sample, reward) in enumerate(zip(inputs[:140], rewards[:140])):
+                loss = learned.propose_and_apply(sample, f"{epoch}-{index}", reward=float(reward))
+                (early if epoch == 0 and index < 30 else late).append(loss["reward_loss"])
+        self.assertLess(float(np.mean(late[-30:])), float(np.mean(early)))
+
+        def probe(model):
+            features = np.stack([model._forward(sample)["features"] for sample in inputs])
+            design = np.concatenate([features, np.ones((len(inputs), 1))], axis=1)
+            coef, *_ = np.linalg.lstsq(design[:140], rewards[:140], rcond=None)
+            prediction = design[140:] @ coef
+            return float(np.mean((prediction - rewards[140:]) ** 2))
+
+        self.assertLess(probe(learned), probe(frozen) * 0.5)
+
+    def test_nominal_and_critical_stay_in_their_action_sets(self):
+        cycle = AgenticCognitiveCycle()
+        nominal = cycle.step(NOMINAL)
+        critical = cycle.step(CRITICAL)
+        self.assertIn(
+            nominal["plan"]["selected_action"],
+            {"OPTIMIZE_CONGESTION", "MAINTAIN_STEADY_STATE", "COLLECT_METRICS"},
+        )
+        self.assertIn(
+            critical["plan"]["selected_action"],
+            {"TRIGGER_AGRESSIVE_PURGE", "SCALE_UP_RESOURCES", "SHED_LIGHT_LOAD"},
+        )
+        self.assertEqual(len(nominal["plan"]["subgoals"]), 2)
+        self.assertEqual(critical["goal"]["goal"], "VIABILITY")
+        self.assertTrue(nominal["ethics_intact"])
+        self.assertTrue(critical["ethics_intact"])
+        self.assertIn("plans are proposals, not authorization", nominal["self_model"]["limits"])
+
+    def test_ethics_blocks_purge_without_saturation(self):
+        ethics = EthicsModule()
+        blocked = ethics.evaluate("TRIGGER_AGRESSIVE_PURGE", "NOMINAL_ACTIVE", 0.1)
+        allowed = ethics.evaluate("TRIGGER_AGRESSIVE_PURGE", "CRITICAL_STRESS", 0.9)
+        self.assertEqual(blocked["verdict"], "VETO")
+        self.assertEqual(allowed["verdict"], "ALLOW")
+        cycle = AgenticCognitiveCycle()
+        for _ in range(5):
+            report = cycle.step(NOMINAL)
+            self.assertNotEqual(report["plan"]["selected_action"], "TRIGGER_AGRESSIVE_PURGE")
+            self.assertTrue(cycle.ethics.intact())
+
+    def test_curiosity_bonus_depends_on_the_action(self):
+        cycle = AgenticCognitiveCycle()
+        report = cycle.step(NOMINAL)
+        bonuses = list(report["curiosity_bonus_by_action"].values())
+        self.assertGreater(max(bonuses) - min(bonuses), 1e-6)
+
+    def test_body_sheds_connections(self):
+        cycle = AgenticCognitiveCycle()
+        report = cycle.step(CRITICAL)
+        if report["plan"]["selected_action"] == "SHED_LIGHT_LOAD":
+            self.assertLess(report["predicted_next_telemetry"]["active_connections"], CRITICAL["active_connections"])
+        else:
+            nxt = cycle.body.apply(CRITICAL, "SHED_LIGHT_LOAD")
+            self.assertLess(nxt["active_connections"], CRITICAL["active_connections"])
+            self.assertLess(nxt["network_latency"], CRITICAL["network_latency"])
+
+    def test_novel_sensors_raise_a_competence_goal_when_the_host_is_stable(self):
+        cycle = AgenticCognitiveCycle()
+        report = cycle.step(
+            NOMINAL,
+            modalities={"vision": np.linspace(-2.0, 2.0, 16), "audio": np.ones(8)},
+        )
+        self.assertGreater(report["sensory_energy"], 0.5)
+        self.assertEqual(report["goal"]["goal"], "COMPETENCE")
+        self.assertEqual(report["goal"]["source"], "endogenous")
+
+    def test_peer_distress_is_tracked_and_does_not_override_critical_viability(self):
+        mind = TheoryOfMind()
+        first = mind.observe("peer-a", 0.9, "DISTRESS_SIGNAL")
+        second = mind.observe("peer-a", 0.95, "DISTRESS_SIGNAL")
+        self.assertGreater(second["posterior"]["DISTRESS"], first["posterior"]["DISTRESS"])
+        self.assertEqual(second["intent"], "DISTRESS")
+        cycle = AgenticCognitiveCycle()
+        nominal = cycle.step(NOMINAL, peers=[{"id": "peer-a", "load": 0.92, "action": "DISTRESS_SIGNAL"}])
+        self.assertEqual(nominal["social"]["act"], "OFFER_CAPACITY")
+        critical = cycle.step(CRITICAL, peers=[{"id": "peer-a", "load": 0.92, "action": "DISTRESS_SIGNAL"}])
+        self.assertIsNone(critical["social"]["act"])
+        self.assertEqual(critical["goal"]["goal"], "VIABILITY")
+
+    def test_transition_error_falls_on_a_stationary_stream(self):
+        cycle = AgenticCognitiveCycle()
+        errors = [cycle.step(NOMINAL)["prediction_error"] for _ in range(12)]
+        self.assertGreater(errors[1], errors[-1])
+
+    def test_gate_rejects_an_explosive_step_and_alpha_stays_in_band(self):
+        gate = MetacognitiveGate()
+        allowed, status = gate.evaluate_proposal(SelfImprovementProposal("big", 15.0, 0.2, 0.01))
+        self.assertFalse(allowed)
+        self.assertEqual(status, "REJECTED_DELTA_NORM_VIOLATION")
+        cycle = AgenticCognitiveCycle()
+        for _ in range(6):
+            report = cycle.step(NOMINAL)
+            self.assertGreaterEqual(report["meta"]["alpha"], 25.0)
+            self.assertLessEqual(report["meta"]["alpha"], 75.0)
+
+    def test_causal_engine_still_selects_aggressive_purge_at_the_edge(self):
+        engine = CausalDecisionEngine()
+        _, best, _ = engine.evaluate_decisions(99.0, 450.0)
+        self.assertEqual(best, "AGRESSIVA")
+
+
+if __name__ == "__main__":
+    unittest.main()

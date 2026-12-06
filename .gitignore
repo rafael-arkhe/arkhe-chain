@@ -1,6 +1,101 @@
 /target
-*.lock
-*.log
-.data/
-data/
-testnet/data/
+/packaging/windows/bin/
+/packaging/windows/obj/
+.env
+node_modules/
+dist/
+.DS_Store
+
+__pycache__/
+ops/local/
+
+**/target/
+**/node_modules/
+**/dist/
+**/pkg/
+**/__pycache__/
+**/.angular/
+**/.env
+**/.env.*
+!**/.env.example
+!**/.env.template
+ops/local/
+
+/apps/melodic-lab/arkhe_cache.sqlite*
+/apps/arkhe-intra/.next/
+/apps/arkhe-intra/tsconfig.tsbuildinfo
+/apps/arkhe-intra/public/verifier/
+
+# Local key material and local service state. Never commit these.
+**/.local/
+**/.wrangler/
+
+# arkhe-chain testnet: private keys, chain data, inbox, announce, generated env
+**/testnet/local/
+**/kernel/arkhe-chain/testnet/local/
+**/testnet/**/*.lock
+**/testnet/**/*.dump
+**/testnet/**/faucet.tx
+**/testnet/data/
+# layout antigo — não voltar a versionar
+**/networks/testnet/
+
+
+# Local chat export extract. Personal data, never commit.
+/memory.md
+
+# Local nested clone; was orphan gitlink without .gitmodules (breaks Actions checkout)
+aegis-publicacao-20261026/
+
+
+# Orphan gitlinks without .gitmodules (break Actions checkout)
+arkhe-aegis/
+heesch/
+output/arkhe-arc-checkout-verification/
+output/arkhe-arc-repository/
+output/arkhe-govtech-repo/
+output/wasm-policy-release-repo/
+plugins/zenodo-access/
+releases/arkhe-e02-hashtree-check/
+releases/arkhe-e02-v1/
+releases/arkhe-e02-v1-clone-check/
+releases/arkhe-e02-v1-transport.1-clone-check/
+releases/arkhe-kya-hashtree-check/
+releases/arkhe-kya-hashtree-check-v0.1.1/
+releases/arkhe-kya-poc-v0.1.0/
+salesforce-arkhe-integration/
+tmp/arkhe-chain-rad-standalone/
+tmp/arkhe-chain-rad-win/
+tmp/arkhe-chain-rad-wt/
+tmp/govtech-clean-check/
+tmp/gravit-verifier-arkhe-interop/
+tmp/n8n-local/
+work/a1-pr/
+work/arkhe-chain-devnet/
+work/arkhe-near/
+work/nixpkgs-arkhe-integration/
+work/rbb-arkhe/
+
+
+# Pesos de modelo. Acima do limite de arquivo de qualquer remoto, e refazíveis
+# pelo manifesto. O download-manifest, o config e o tokenizer continuam versionados.
+*.safetensors
+
+# Binários baixados, não construídos aqui. Os checksums ao lado continuam versionados.
+output/signing-tools/*.exe
+tmp/shmup-tools/Godot_v4.5.1-stable_win64.exe
+integrations/tucano-qvac/local/
+
+# Rascunho em tmp/ sem nada versionado dentro. Os arquivos soltos de tmp/ ficam
+# visíveis de propósito: há 120 deles já versionados, e uma regra por extensão
+# esconderia trabalho que hoje aparece no status.
+tmp/agpl-relicense/
+tmp/bounty-reports/
+tmp/bounty-review/
+tmp/mtbf-harness/
+tmp/pub-policy/
+tmp/pub-testnet/
+tmp/pub-testnet2/
+tmp/readme-pr/
+tmp/src/
+/tmp-readme-b64.txt
