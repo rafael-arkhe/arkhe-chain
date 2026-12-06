@@ -1,12 +1,20 @@
 """Encoder trained by the cycle, with elastic consolidation.
 
-The latent is a two-dimensional code of the four telemetry channels, not a fixed
-projection and not a 4-to-4 map that can store every input. Each step
-backpropagates two losses into that map: the scalar reward realized by the cycle, and the
-next telemetry vector. After the same anchor has held for eight observations,
-the encoder weights become the elastic reference. Later steps pay a quadratic
-penalty for leaving them. Readout heads stay free, so a new reward can be fit
-without erasing the protected features.
+The latent is a two-dimensional code of four telemetry channels. One step does
+three things, in this order:
+
+1. Refit the reward head by ridge least squares, 1e-4, from current features
+   to the scalar cycle reward. That reward is saturation relief on CPU and
+   latency, minus the ethics penalty divided by 100. Connections and memory
+   are not in the scalar.
+2. Refit the next-state head the same way onto the body's next four-vector.
+3. Propose an encoder step on W1, b1, W2, b2. The gradient is
+   reward_weight * 1/2 (prediction - reward)^2
+   plus (next_weight / 4) * 1/2 ||next prediction - next vector||^2,
+   with reward_weight 1 and next_weight 0.25, plus the elastic term
+   (ewc_lambda / 2) * fisher * (weight - reference)^2, ewc_lambda 12.
+   The heads are outside that step. The gate may reject it. There is no
+   invariance penalty on connections or memory.
 """
 
 from __future__ import annotations
