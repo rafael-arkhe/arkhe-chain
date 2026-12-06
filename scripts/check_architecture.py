@@ -95,6 +95,9 @@ def main():
     discovered_crates=discover_crates(ROOT, ['apps','kernel','cognition','governance','work','evidence','orchestration','storage','verification','integration','integrations','barrier','state','probes','models','formal','eval'], vendors)
     check(discovered_crates==set(workspace['members']),'active Rust crate missing from the unified workspace')
     for component in architecture['components']:
+        # Separate repositories are absent from a clean checkout; an absent path hides nothing.
+        if component.get('status') == 'independent-workspace':
+            continue
         check((ROOT/component['path']).exists(),'missing component '+component['id'])
     component_ids={item['id'] for item in architecture['components']}
     edges=architecture.get('edges',[])
