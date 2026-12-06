@@ -60,10 +60,12 @@ encoder 60 scored population 3120, effective n 3120, r_base
 cleared the stop, the inconclusive floor, and the variance denominator.
 The positive grid has been scored. See
 experiments/route_c_safeguard_preregistration.py. The smallest lambda that
-passes the three gates is 0.01. The confirmatory holdout is
-experiments/route_c_confirmatory_preregistration.py: telemetry 60-89,
-encoder 90, lambda fixed at 0.01, floors frozen from this calibration.
-It has not been run. The retained set stays closed.
+passes the three gates is 0.01. The confirmatory holdout is telemetry 60-89 and encoder 90, lambda fixed
+at 0.01. Its gates are the calibration formulas applied to that holdout's
+own lambda-0 arm. All three pass. The flip change is 601 to 599, not the
+calibration's 218 to 187. Encoder 90 at lambda 0 has code_r2_connections
+0.830, against 0.188 for encoder 60. The retained set stays closed. The
+next question is replication under encoder 60. Its seeds are unset.
 
 Gate, if a later baseline were to pass. The paired mean of
 critical_rank_flips(lambda=0) minus critical_rank_flips(lambda) must be

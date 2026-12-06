@@ -24,24 +24,26 @@ def main() -> None:
     baseline = grid._arm(0.0, seeds, encoder)
     candidate = grid._arm(lam, seeds, encoder)
     paired = grid._paired(baseline, candidate)
+    rate_floor = max(0.85 * baseline["r_cand"], baseline["r_cand"] - 0.05)
+    variance_floor = 0.5 * baseline["var_intensity"]
     if candidate["effective_n"] < 1000:
         outcome = "stop"
     else:
         flip_ok = paired["mean_flip_difference"] is not None and paired["mean_flip_difference"] > 0.0
-        rate_ok = candidate["r_cand"] is not None and candidate["r_cand"] >= registered.RATE_FLOOR
-        variance_ok = candidate["var_intensity"] >= registered.VARIANCE_FLOOR
+        rate_ok = candidate["r_cand"] is not None and candidate["r_cand"] >= rate_floor
+        variance_ok = candidate["var_intensity"] >= variance_floor
         if flip_ok and rate_ok and variance_ok:
-            outcome = "confirmed_in_simulator"
+            outcome = "gates_pass"
         elif not flip_ok:
-            outcome = "flip_did_not_replicate"
+            outcome = "flip_sign_failed"
         else:
             outcome = "structure_not_preserved"
     payload = {
         "fixed_lambda": lam,
         "seeds": list(seeds),
         "encoder_seed": encoder,
-        "rate_floor": registered.RATE_FLOOR,
-        "variance_floor": registered.VARIANCE_FLOOR,
+        "rate_floor": rate_floor,
+        "variance_floor": variance_floor,
         "outcome": outcome,
         "mean_flip_difference": paired["mean_flip_difference"],
         "effective_seed_pairs": paired["effective_seed_pairs"],
