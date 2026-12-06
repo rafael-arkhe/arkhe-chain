@@ -38,3 +38,13 @@ class CognitionDependenciesTests(unittest.TestCase):
     def test_local_path_substitution(self):
         self.metadata["packages"][0]["manifest_path"] = str(self.root / "cognition/impostor/Cargo.toml")
         self.assertTrue(self.audit())
+    def test_multi_version_allowlist_entry(self):
+        self.approved["helper"] = [
+            {"version": "1", "source": "registry+approved"},
+            {"version": "2", "source": "registry+approved"},
+        ]
+        self.assertEqual(self.audit(), [])
+        self.metadata["packages"][1]["version"] = "2"
+        self.assertEqual(self.audit(), [])
+        self.metadata["packages"][1]["version"] = "3"
+        self.assertIn("unapproved cognition dependency: helper", self.audit())

@@ -81,6 +81,13 @@ jobs:
       - run: cargo install wasm-pack --locked
       - run: python scripts/record_gate.py node-install -- pnpm install --frozen-lockfile
       - run: python scripts/record_gate.py wasm -- pnpm verify:wasm
+      - name: Share built Node WASM package with downstream jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: arkhe-verify-wasm-pkg-${{ github.run_attempt }}
+          path: verification/crates/arkhe-verify-wasm/pkg/
+          if-no-files-found: error
+          retention-days: 1
       - run: python scripts/record_gate.py representation-engine -- cargo build --locked -p arkhe-wormgraph --bin arkhe-representation-anchor
       - run: python scripts/record_gate.py adapters -- pnpm build:adapters
       - run: python scripts/record_gate.py node-tests -- pnpm -r test
@@ -96,6 +103,7 @@ jobs:
     # integration/arkhe-p2p is an independent workspace (config/architecture.json):
     # Hashtree tree verification, Bao, bounded Blossom/Nostr transport and the
     # IDBIND Nostr cross-check. Offline: fixtures only, no public relays/servers.
+    needs: [surfaces-and-wasm]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -107,6 +115,13 @@ jobs:
           components: rustfmt, clippy
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
+      - uses: actions/setup-node@v4
+        with: { node-version: "24" }
+      - name: Restore built Node WASM package
+        uses: actions/download-artifact@v4
+        with:
+          name: arkhe-verify-wasm-pkg-${{ github.run_attempt }}
+          path: verification/crates/arkhe-verify-wasm/pkg
       - run: python scripts/record_gate.py p2p-format -- cargo fmt --manifest-path integration/arkhe-p2p/Cargo.toml --check
       - run: python scripts/record_gate.py p2p-clippy -- cargo clippy --manifest-path integration/arkhe-p2p/Cargo.toml --locked --all-targets -- -D warnings
       - run: python scripts/record_gate.py p2p-tests -- cargo test --manifest-path integration/arkhe-p2p/Cargo.toml --locked

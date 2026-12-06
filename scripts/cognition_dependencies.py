@@ -22,7 +22,8 @@ def audit_cognition_graph(metadata, approved, root):
                 actual["manifest"] = Path(package["manifest_path"]).resolve().relative_to(root.resolve()).as_posix()
             except ValueError:
                 actual["manifest"] = "OUTSIDE_WORKSPACE"
-        if expected != actual:
+        allowed = expected if isinstance(expected, list) else ([expected] if expected is not None else [])
+        if actual not in allowed:
             errors.append("unapproved cognition dependency: " + package["name"])
         pending.extend(nodes[identity]["dependencies"])
     return errors
