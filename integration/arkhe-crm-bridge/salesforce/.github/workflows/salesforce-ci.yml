@@ -48,6 +48,21 @@ jobs:
         with: {python-version: '3.12'}
       - name: Install Salesforce CLI
         run: npm install --global @salesforce/cli@2.155.7
+      - name: Verify required Salesforce environment credentials
+        env:
+          SF_JWT_KEY: ${{ secrets.SF_JWT_KEY }}
+          SF_CLIENT_ID: ${{ secrets.SF_CLIENT_ID }}
+          SF_USERNAME: ${{ secrets.SF_USERNAME }}
+          SF_INSTANCE_URL: ${{ vars.SF_INSTANCE_URL }}
+        run: |
+          python -c "
+          import os, sys
+          missing = [k for k in ('SF_JWT_KEY', 'SF_CLIENT_ID', 'SF_USERNAME', 'SF_INSTANCE_URL') if not os.environ.get(k, '').strip()]
+          if missing:
+              sys.stderr.write('Missing Salesforce validation-qa environment configuration: ' + ', '.join(missing) + '\n')
+              sys.stderr.write('Configure secrets/vars in GitHub Environment validation-qa and verify via python scripts/provision_github_governance.py --verify-only\n')
+              sys.exit(1)
+          "
       - name: Authenticate dedicated validation principal
         env:
           SF_JWT_KEY: ${{ secrets.SF_JWT_KEY }}

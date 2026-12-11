@@ -8,7 +8,8 @@
     "build": "node scripts/build.mjs",
     "start": "next start --hostname 127.0.0.1 --port 3003",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/*.test.mjs",
+    "test": "node ../../scripts/ensure_verifier_wasm.mjs && node --test tests/*.test.mjs",
+    "test:e2e": "node ../../scripts/ensure_verifier_wasm.mjs && playwright test",
     "setup": "node scripts/setup.mjs",
     "test:http": "node scripts/http-smoke.mjs"
   },
@@ -21,6 +22,7 @@
     "lucide-react": "0.468.0"
   },
   "devDependencies": {
+    "@playwright/test": "1.65.2",
     "typescript": "5.9.3",
     "@types/node": "24.10.0",
     "@types/react": "18.3.26",

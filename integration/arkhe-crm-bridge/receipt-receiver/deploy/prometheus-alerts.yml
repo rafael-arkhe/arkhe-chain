@@ -1,0 +1,32 @@
+groups:
+  - name: arkhe-crm-receipt-receiver
+    rules:
+      - alert: ArkheReceiptDeadLetterAlert
+        expr: increase(arkhe_receipt_dead_letter_alerts_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          service: arkhe-crm-receipt-receiver
+        annotations:
+          summary: "Arkhe CRM receipt dead-letter or hash conflict detected"
+          description: "One or more Salesforce receipt deliveries triggered a dead-letter alert or conflicting event_id hash in the last 5 minutes."
+
+      - alert: ArkheReceiptOAuthFailureSpike
+        expr: increase(arkhe_receipt_oauth_auth_failures_total[5m]) > 10
+        for: 2m
+        labels:
+          severity: warning
+          service: arkhe-crm-receipt-receiver
+        annotations:
+          summary: "Elevated OAuth authentication failures on receipt receiver"
+          description: "More than 10 OAuth token or bearer validation failures occurred in 5 minutes. Check Salesforce External Credential rotation."
+
+      - alert: ArkheReceiptForbiddenPayloadRejected
+        expr: increase(arkhe_receipt_rejected_total{reason="forbidden_or_missing_event_fields"}[10m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          service: arkhe-crm-receipt-receiver
+        annotations:
+          summary: "Receipt batch rejected due to forbidden/unexpected fields"
+          description: "A caller attempted to send unexpected fields (potentially Lead PII) to POST /v1/receipts. Audit the Salesforce outbox serializer immediately."

@@ -78,14 +78,31 @@ jobs:
         with: { node-version: "24", cache: pnpm }
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: cargo install wasm-pack --locked
+      - name: Cache compiled WASM verifier artifacts
+        id: cache-wasm
+        uses: actions/cache@v4
+        with:
+          path: |
+            verification/crates/arkhe-verify-wasm/pkg
+            apps/arkhe-intra/public/verifier
+          key: wasm-verifier-${{ runner.os }}-${{ hashFiles('verification/crates/arkhe-verify-wasm/**', 'verification/crates/arkhe-verify-core/**', 'Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Install wasm-pack on cache miss
+        if: steps.cache-wasm.outputs.cache-hit != 'true'
+        run: cargo install wasm-pack --locked
       - run: python scripts/record_gate.py node-install -- pnpm install --frozen-lockfile
-      - run: python scripts/record_gate.py wasm -- pnpm verify:wasm
+      - run: python scripts/record_gate.py wasm -- pnpm ensure:wasm
       - name: Share built Node WASM package with downstream jobs
         uses: actions/upload-artifact@v4
         with:
           name: arkhe-verify-wasm-pkg-${{ github.run_attempt }}
           path: verification/crates/arkhe-verify-wasm/pkg/
+          if-no-files-found: error
+          retention-days: 1
+      - name: Share built Web WASM verifier with downstream jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: arkhe-verify-wasm-web-${{ github.run_attempt }}
+          path: apps/arkhe-intra/public/verifier/
           if-no-files-found: error
           retention-days: 1
       - run: python scripts/record_gate.py representation-engine -- cargo build --locked -p arkhe-wormgraph --bin arkhe-representation-anchor
@@ -99,6 +116,51 @@ jobs:
           path: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/
           if-no-files-found: warn
           retention-days: 30
+
+  playwright-e2e:
+    name: playwright-e2e-${{ matrix.browser }}
+    needs: [surfaces-and-wasm]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with: { version: 11.25.0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: "24", cache: pnpm }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Restore built Node WASM verifier package
+        uses: actions/download-artifact@v4
+        with:
+          name: arkhe-verify-wasm-pkg-${{ github.run_attempt }}
+          path: verification/crates/arkhe-verify-wasm/pkg
+      - name: Restore built Web WASM verifier package
+        uses: actions/download-artifact@v4
+        with:
+          name: arkhe-verify-wasm-web-${{ github.run_attempt }}
+          path: apps/arkhe-intra/public/verifier
+      - run: pnpm install --frozen-lockfile
+      - name: Install Playwright browser (${{ matrix.browser }})
+        run: pnpm --filter @arkhe/intra exec playwright install --with-deps ${{ matrix.browser }}
+      - name: Build arkhe-intra
+        run: pnpm build:intra
+      - name: Run Playwright E2E suite (${{ matrix.browser }})
+        run: pnpm --filter @arkhe/intra exec playwright test --project=${{ matrix.browser }}
+      - name: Upload Playwright report and traces
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-${{ matrix.browser }}-${{ github.run_attempt }}
+          path: |
+            apps/arkhe-intra/playwright-report/
+            apps/arkhe-intra/test-results/
+          if-no-files-found: warn
+          retention-days: 14
   p2p-acquisition:
     # integration/arkhe-p2p is an independent workspace (config/architecture.json):
     # Hashtree tree verification, Bao, bounded Blossom/Nostr transport and the

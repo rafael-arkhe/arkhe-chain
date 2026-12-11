@@ -35,11 +35,15 @@ revogação ensaiadas. O runner usa chave temporária com permissão 0600 e apag
 o diretório no encerramento normal. Não usar o usuário administrativo pessoal.
 
 O workflow de promoção verifica pela API do GitHub a existência de reviewers
-obrigatórios e um job QA bem-sucedido para o SHA exato de `main`. A disponibilidade
-dessas proteções depende do plano/configuração GitHub: se a API não comprovar
-proteção, a promoção falha. O YAML sozinho não cria Environment nem proteção.
-Produção também exige `SF_PRODUCTION_ACCEPTED_COMMIT` igual ao SHA revisado.
-Não configurar esse aceite antes dos ensaios operacionais abaixo.
+obrigatórios, a proteção ativa da branch `main` e um job QA bem-sucedido para o
+SHA exato de `main`. Use `scripts/provision_github_governance.py` para provisionar
+ou auditar (`--verify-only`) a proteção de `main`, os três environments e os secrets
+(`SF_JWT_KEY`, `SF_CLIENT_ID`, `SF_USERNAME`) e variável (`SF_INSTANCE_URL`).
+A disponibilidade dessas proteções depende do plano/configuração GitHub (HTTP 422
+em repositórios privados sem plano suportado; HTTP 403 com token sem permissão de
+administração): se a API não comprovar proteção, a promoção falha. O YAML sozinho
+não cria Environment nem proteção. Produção também exige `SF_PRODUCTION_ACCEPTED_COMMIT`
+igual ao SHA revisado. Não configurar esse aceite antes dos ensaios operacionais abaixo.
 
 `salesforce-ci.yml`: parser Apex, XML estrutural, testes Python/Rust, Clippy e
 check-only QA com RunLocalTests. `salesforce-promote.yml`: acionamento manual,
