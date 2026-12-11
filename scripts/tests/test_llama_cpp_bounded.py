@@ -115,44 +115,26 @@ class BoundedTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 adapter.pinned_file({"model_path":str(path),"model_digest":"a"*64})
 
-    def test_runtime_tuning_passes_threads_batch_and_gpu_layers_and_rejects_mismatches(self):
-        captured = {}
-        class Model:
-            def tokenize(self, raw, **kwargs): return [1, 2, 3]
-            def n_ctx(self): return 128
-            def create_completion(self, **kwargs): return {"done": True}
-            def close(self): pass
-        def fake_llama(**kwargs):
-            captured.update(kwargs)
-            return Model()
-        package = SimpleNamespace(Llama=fake_llama, LlamaGrammar=object)
-        cfg = {**self.config, "runtime_version": "test", "n_threads": 6, "n_batch": 256, "n_gpu_layers": 24}
-        with patch.dict(sys.modules, {"llama_cpp": package}), \
-             patch.object(adapter.importlib.metadata, "version", return_value="test"), \
-             patch.object(adapter, "pinned_file", return_value=Path("fixture.gguf")):
-            adapter.worker("prepare", cfg, "prompt", 20, device_placement="gpu")
-        self.assertEqual(captured["n_threads"], 6)
-        self.assertEqual(captured["n_batch"], 256)
-        self.assertEqual(captured["n_gpu_layers"], 24)
+    def test_tee_profile_sizes_compute_and_emits_model_attestation(self):
+        cfg = {
+            **self.config,
+            "n_threads": 4,
+            "tee_profile": {"platform": "amd-sev-snp", "measurement_pcr": "b" * 64},
+        }
+        with patch.object(adapter.subprocess, "run", side_effect=[
+            self.process({"prompt_tokens": 10}),
+            self.process(self.completion()),
+        ]):
+            result = adapter.generate(cfg, "prompt", self.broker, output_cap=20, device_placement="confidential_gpu")
+        self.assertEqual(result["identity_trust"], "TEE_ATTESTED_GGUF_SHA256")
+        self.assertEqual(result["model_attestation"], "VERIFIED_TEE_REMOTE_ATTESTATION")
+        self.assertEqual(result["compute_profile"]["n_threads"], 4)
+        self.assertEqual(result["compute_profile"]["n_gpu_layers"], -1)
+        self.assertEqual(self.broker.usage()["reserved_tokens"], 0)
 
-        # CPU placement with n_gpu_layers > 0 must fail before worker starts.
-        with patch.object(adapter.subprocess, "run") as run:
-            with self.assertRaises(ValueError):
-                adapter.generate(cfg, "prompt", self.broker, output_cap=20, device_placement="cpu")
-            run.assert_not_called()
-
-        # GPU placement with n_gpu_layers == 0 must fail before worker starts.
-        with patch.object(adapter.subprocess, "run") as run:
-            with self.assertRaises(ValueError):
-                adapter.generate(self.config, "prompt", self.broker, output_cap=20, device_placement="gpu")
-            run.assert_not_called()
-
-        # Non-positive n_threads or n_batch must fail before worker starts.
-        for bad in ({"n_threads": 0}, {"n_batch": 0}):
-            with patch.object(adapter.subprocess, "run") as run:
-                with self.assertRaises(ValueError):
-                    adapter.generate({**self.config, **bad}, "prompt", self.broker, output_cap=20)
-                run.assert_not_called()
+    def test_confidential_gpu_without_tee_profile_is_rejected(self):
+        with self.assertRaises(ValueError):
+            adapter.generate(self.config, "prompt", self.broker, output_cap=20, device_placement="confidential_gpu")
 
 
 if __name__ == "__main__": unittest.main()

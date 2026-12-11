@@ -1,0 +1,388 @@
+<body class="h-full bg-canvas-subtle text-text-primary antialiased flex flex-col font-body-md text-body-md">
+<!-- TOP INSTITUTIONAL BAR (Shared TopNavBar component) -->
+<header class="w-full px-6 h-14 flex items-center justify-between border-b border-border-subtle bg-canvas-base max-w-full z-30 select-none">
+<div class="flex items-center gap-6">
+<div class="flex items-center gap-3">
+<span class="w-2.5 h-2.5 bg-primary"></span>
+<span class="text-headline-sm font-headline-sm font-semibold tracking-tight text-primary">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.arkhe_protocol_engine"}}</span>
+<span class="px-1.5 py-0.5 rounded text-label-sm font-label-sm bg-status-pending-bg text-status-pending-text border border-status-pending-border">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.mainnet_wer_06"}}</span>
+</div>
+<!-- Search Affordance -->
+<div class="hidden lg:flex items-center gap-2 px-2.5 py-1.5 rounded border border-border-subtle bg-canvas-subtle w-64 text-text-secondary">
+<span class="material-symbols-outlined text-[16px] text-text-tertiary" data-icon="search">search</span>
+<input class="bg-transparent border-0 p-0 text-body-sm font-body-sm focus:ring-0 placeholder:text-text-tertiary w-full text-text-primary" placeholder="{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.consultar_wer_hash_did_ou_lote"}}" readonly="" type="text" value="RUN-REQ-0x8f2a...c914"/>
+</div>
+<!-- Shared Navigation Links -->
+<nav class="hidden md:flex items-center gap-5 ml-2">
+<a class="text-text-primary font-semibold border-b-2 border-primary pb-1 text-label-md font-label-md" href="#">{{t "common.audit_trail"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150 text-label-md font-label-md" href="#">{{t "common.inclusion_proofs"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150 text-label-md font-label-md" href="#">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.wormgraph"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150 text-label-md font-label-md" href="#">{{t "common.hardware_enclaves"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150 text-label-md font-label-md" href="#">{{t "common.revocation_registry"}}</a>
+</nav>
+</div>
+<!-- Trailing Actions from Shared JSON -->
+<div class="flex items-center gap-3">
+<div class="hidden sm:flex items-center gap-2 text-text-secondary">
+<button class="p-1.5 rounded hover:bg-canvas-subtle text-text-secondary hover:text-text-primary border border-border-subtle" title="{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.copiar_hash"}}">
+<span class="material-symbols-outlined text-[16px]" data-icon="content_copy">content_copy</span>
+</button>
+<button class="p-1.5 rounded hover:bg-canvas-subtle text-text-secondary hover:text-text-primary border border-border-subtle" title="{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.download_prova"}}">
+<span class="material-symbols-outlined text-[16px]" data-icon="download">download</span>
+</button>
+<button class="p-1.5 rounded hover:bg-canvas-subtle text-text-secondary hover:text-text-primary border border-border-subtle" title="{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.abrir_cli_enclave"}}">
+<span class="material-symbols-outlined text-[16px]" data-icon="terminal">terminal</span>
+</button>
+</div>
+<div class="h-4 w-px bg-border-subtle mx-1"></div>
+<button class="px-2.5 py-1 text-label-sm font-label-sm rounded border border-border-subtle bg-canvas-base hover:bg-canvas-subtle text-text-primary font-medium">
+        {{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.exportar_jcs"}}
+      </button>
+<button class="px-2.5 py-1 text-label-sm font-label-sm rounded bg-primary text-on-primary hover:bg-inverse-surface font-medium">
+        {{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.verificar_offline_wasm"}}
+      </button>
+<!-- Profile Avatar Token -->
+<div class="flex items-center gap-2 pl-2">
+<img class="w-7 h-7 rounded border border-border-subtle object-cover" data-alt="{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.close_up_forensic_macro_portrait_of"}}" src="https://lh3.googleusercontent.com/aida-public/AB6AXuAKPUKMSNOc3CXsQzczdMRqKOlcRhINHxcjN3xbHOWdG5g1ucnDyTS9BbIReUlNeWgKy9D_JFQcWCjJgOfNMgDujOMjR9ay9ZgMcKA6GZkoI-6YTqWwLQiQN36vTobgkHB3oOSYmDyHs1AphRozrhR2Fk0C49UiFqqzRf5qVhUeENbMPPtLhIYVUqs7eoEZ0rehopMLr0Pn0pG5pAQG7AimZokpgo80t9YIx0FFEs2LMGZWXyDp8k-k"/>
+</div>
+</div>
+</header>
+<div class="flex flex-1 overflow-hidden relative">
+<!-- LEFT SIDE NAV (Shared SideNavBar component) -->
+<aside class="fixed top-14 left-0 bottom-0 w-64 flex flex-col justify-between p-3 border-r border-border-subtle bg-canvas-subtle z-20 select-none">
+<div class="flex flex-col gap-4">
+<!-- Kernel Header -->
+<div class="px-2 py-1.5 border-b border-border-subtle">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[18px] text-text-primary" data-icon="hub">hub</span>
+<span class="text-headline-sm font-headline-sm font-bold text-text-primary">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.arkhe_kernel_v4_2"}}</span>
+</div>
+<p class="text-label-sm font-label-sm text-text-tertiary mt-0.5">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.mmr_checkpoint_849_204"}}</p>
+</div>
+<!-- Navigation Tabs from JSON -->
+<nav class="flex flex-col gap-1">
+<a class="flex items-center gap-3 px-3 py-2 text-text-primary bg-canvas-base border-l-2 border-primary font-medium text-body-sm" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="verified_user">verified_user</span>
+<span>{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.explorador_de_provas"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-canvas-base hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="memory">memory</span>
+<span>{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.atestacao_de_enclave"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-canvas-base hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="hub">hub</span>
+<span>{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.ancora_rekor"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-canvas-base hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="fact_check">fact_check</span>
+<span>{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.status_list_v1_0"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-canvas-base hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="key">key</span>
+<span>{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.chaves_ed25519"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-canvas-base hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="history">history</span>
+<span>{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.log_de_raiz_de_epoca"}}</span>
+</a>
+</nav>
+</div>
+<div class="flex flex-col gap-3">
+<!-- CTA -->
+<button class="w-full py-1.5 px-3 rounded bg-canvas-base border border-border-subtle hover:bg-border-subtle text-text-primary font-medium text-body-sm flex items-center justify-center gap-2">
+<span class="w-2 h-2 rounded-full bg-status-pass-text"></span>
+          {{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.anchor_state"}}
+        </button>
+<!-- Footer Tabs -->
+<div class="border-t border-border-subtle pt-2 flex flex-col gap-1">
+<a class="flex items-center gap-2 px-2 py-1.5 text-text-tertiary hover:text-text-primary text-label-sm font-label-sm" href="#">
+<span class="material-symbols-outlined text-[16px]" data-icon="terminal">terminal</span>
+<span>{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.diagnostico_do_sistema"}}</span>
+</a>
+<a class="flex items-center gap-2 px-2 py-1.5 text-text-tertiary hover:text-text-primary text-label-sm font-label-sm" href="#">
+<span class="material-symbols-outlined text-[16px]" data-icon="menu_book">menu_book</span>
+<span>{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.documentacao_da_api"}}</span>
+</a>
+</div>
+</div>
+</aside>
+<!-- MAIN CANVASES UNDERNEATH (Background execution ledger to simulate Bloomberg audit surface) -->
+<main class="ml-64 flex-1 overflow-y-auto p-6 bg-canvas-subtle flex flex-col gap-4 select-none filter blur-[1px] opacity-60 pointer-events-none">
+<!-- Surface Ledger Overview -->
+<div class="flex items-center justify-between pb-2 border-b border-border-subtle">
+<div>
+<h1 class="text-headline-lg font-headline-lg text-text-primary">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.fila_de_execucoes_e_atribuicoes_inva"}}</h1>
+<p class="text-body-sm font-body-sm text-text-secondary">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.containmentgate_inv_wer_06_monitoram"}}</p>
+</div>
+<div class="flex items-center gap-2 text-label-sm font-label-sm text-text-tertiary">
+<span>{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.ultimo_bloco_ebpf_9_481_202"}}</span>
+<span>•</span>
+<span class="text-status-warning-text font-semibold">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.1_execucao_retida_m24"}}</span>
+</div>
+</div>
+<!-- Tabular Mock Ledger Data -->
+<div class="bg-canvas-base border border-border-subtle rounded overflow-hidden">
+<table class="w-full text-left border-collapse text-body-sm font-body-sm">
+<thead>
+<tr class="bg-canvas-subtle border-b border-border-subtle text-text-secondary text-label-sm font-label-sm">
+<th class="py-2.5 px-4 font-medium">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.exec_id"}}</th>
+<th class="py-2.5 px-4 font-medium">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.agente_did"}}</th>
+<th class="py-2.5 px-4 font-medium">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.modulo"}}</th>
+<th class="py-2.5 px-4 font-medium text-right">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.valor_requerido"}}</th>
+<th class="py-2.5 px-4 font-medium">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.estado"}}</th>
+<th class="py-2.5 px-4 font-medium">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.timestamp_utc"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-border-subtle font-code-inline text-code-inline">
+<tr class="bg-status-warning-bg/40 font-medium">
+<td class="py-2.5 px-4 text-text-primary">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.run_req_0x8f2a_c914"}}</td>
+<td class="py-2.5 px-4 text-text-secondary">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.did_arkhe_ag_9941_liquidator"}}</td>
+<td class="py-2.5 px-4">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.fintech_verifier_v1"}}</td>
+<td class="py-2.5 px-4 text-right text-text-primary font-bold">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.r_250_000_00"}}</td>
+<td class="py-2.5 px-4">
+<span class="px-2 py-0.5 rounded text-label-sm font-label-sm bg-status-warning-bg text-status-warning-text border border-status-warning-border">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.held_quorum"}}</span>
+</td>
+<td class="py-2.5 px-4 text-text-tertiary">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.2025_05_18t14_32_09_112z"}}</td>
+</tr>
+<tr class="text-text-secondary">
+<td class="py-2.5 px-4">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.run_req_0x31ba_90f2"}}</td>
+<td class="py-2.5 px-4">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.did_arkhe_ag_1002_rebalancer"}}</td>
+<td class="py-2.5 px-4">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.treasury_core_v2"}}</td>
+<td class="py-2.5 px-4 text-right">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.r_12_450_00"}}</td>
+<td class="py-2.5 px-4">
+<span class="px-2 py-0.5 rounded text-label-sm font-label-sm bg-status-pass-bg text-status-pass-text border border-status-pass-border">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.settled"}}</span>
+</td>
+<td class="py-2.5 px-4 text-text-tertiary">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.2025_05_18t14_31_40_801z"}}</td>
+</tr>
+<tr class="text-text-secondary">
+<td class="py-2.5 px-4">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.run_req_0x12c4_e330"}}</td>
+<td class="py-2.5 px-4">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.did_arkhe_ag_4401_hackenproof"}}</td>
+<td class="py-2.5 px-4">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.oracle_sentinel_v1"}}</td>
+<td class="py-2.5 px-4 text-right">--</td>
+<td class="py-2.5 px-4">
+<span class="px-2 py-0.5 rounded text-label-sm font-label-sm bg-status-pass-bg text-status-pass-text border border-status-pass-border">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.pass"}}</span>
+</td>
+<td class="py-2.5 px-4 text-text-tertiary">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.2025_05_18t14_29_12_004z"}}</td>
+</tr>
+</tbody>
+</table>
+</div>
+</main>
+<!-- BACKDROP INSTITUCIONAL (Sóbrio / Não escuro excessivo, foco na seriedade bancária) -->
+<div class="fixed inset-0 bg-primary/40 backdrop-blur-[2px] z-50 flex items-center justify-center p-4 sm:p-6 overflow-y-auto">
+<!-- MODAL CONTAINER (M24 RUN APPROVAL: 760px Audit Grade Window) -->
+<div class="bg-canvas-base border border-border-muted rounded shadow-[0_4px_6px_-1px_rgba(0,0,0,0.05),0_2px_4px_-2px_rgba(0,0,0,0.05)] w-full max-w-[760px] my-auto overflow-hidden flex flex-col animate-in fade-in zoom-in-95 duration-150">
+<!-- MODAL HEADER -->
+<div class="px-5 py-3.5 border-b border-border-subtle bg-canvas-subtle flex items-center justify-between">
+<div class="flex items-center gap-2.5">
+<span class="px-2 py-0.5 rounded text-label-sm font-label-sm bg-status-warning-bg text-status-warning-text border border-status-warning-border font-semibold tracking-wider">
+              {{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.execucao_retida_aprovacao_humana_obr"}}
+            </span>
+<span class="text-text-tertiary text-label-sm font-label-sm">|</span>
+<span class="text-text-secondary font-code-inline text-code-inline">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.id_run_req_0x8f2a_c914"}}</span>
+</div>
+<div class="flex items-center gap-3">
+<span class="text-text-tertiary font-code-inline text-code-inline">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.14_32_09_112_utc"}}</span>
+<button class="text-text-tertiary hover:text-text-primary p-0.5 rounded focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary" title="{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.fechar_inspecao_temporaria"}}">
+<span class="material-symbols-outlined text-[18px]" data-icon="close">close</span>
+</button>
+</div>
+</div>
+<!-- CALLOUT DE INVARIANTE / MOTIVO DA RETENÇÃO -->
+<div class="p-5 border-b border-border-subtle bg-status-warning-bg/30">
+<div class="flex items-start gap-3">
+<div class="p-1 rounded bg-status-warning-bg text-status-warning-text border border-status-warning-border mt-0.5">
+<span class="material-symbols-outlined text-[18px]" data-icon="shield">shield</span>
+</div>
+<div class="flex-1">
+<div class="flex items-center justify-between">
+<h2 class="text-headline-sm font-headline-sm text-text-primary">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.containmentgate_inv_wer_06_ativado"}}</h2>
+<span class="text-label-sm font-label-sm text-status-fail-text font-medium bg-status-fail-bg border border-status-fail-border px-1.5 py-0.2 rounded">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.teto_excedido_500"}}</span>
+</div>
+<p class="text-body-sm font-body-sm text-text-secondary mt-1">
+                {{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.a_requisicao_unitaria_de_transferenc"}} <strong class="text-text-primary font-semibold">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.r_250_000_00"}}</strong> {{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.ultrapassa_o_limite_mandatorio_auton"}} <strong class="text-text-primary font-semibold">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.r_50_000_00"}}</strong> {{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.fixado_na_apolice_do_agente_a_libera"}}
+              </p>
+</div>
+</div>
+</div>
+<!-- RESUMO DA INTENÇÃO RETIDA & WORKER RECORD GRID -->
+<div class="p-5 border-b border-border-subtle space-y-4">
+<div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-body-sm font-body-sm">
+<!-- Coluna 1: Entidades Envolvidas -->
+<div class="p-3 rounded border border-border-subtle bg-canvas-subtle space-y-2">
+<div class="text-label-sm font-label-sm text-text-tertiary">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.agente_solicitante_operador"}}</div>
+<div class="flex flex-col gap-1">
+<div class="flex items-center justify-between">
+<span class="text-text-secondary text-body-sm font-body-sm">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.did_do_agente"}}</span>
+<span class="font-code-inline text-code-inline text-text-primary font-semibold">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.did_arkhe_ag_9941"}}</span>
+</div>
+<div class="text-text-tertiary text-body-sm font-body-sm text-right">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.liquidator_auto_settler_v1_4"}}</div>
+<div class="h-px bg-border-subtle my-1"></div>
+<div class="flex items-center justify-between">
+<span class="text-text-secondary text-body-sm font-body-sm">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.operador_vinculado"}}</span>
+<span class="text-text-primary font-medium text-right truncate max-w-[200px]" title="{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.banco_santander_brasil_s_a"}}">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.banco_santander_brasil"}}</span>
+</div>
+<div class="text-text-tertiary font-code-inline text-code-inline text-right">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.e_cnpj_00_360_305_0001_04_icp_a1"}}</div>
+</div>
+</div>
+<!-- Coluna 2: Métricas de Execução e Invariantes -->
+<div class="p-3 rounded border border-border-subtle bg-canvas-subtle space-y-2">
+<div class="text-label-sm font-label-sm text-text-tertiary">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.inspecao_wer_destino_bacen"}}</div>
+<div class="flex flex-col gap-1">
+<div class="flex items-center justify-between">
+<span class="text-text-secondary text-body-sm font-body-sm">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.rede_canal"}}</span>
+<span class="font-code-inline text-code-inline text-text-primary">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.spi_bacen_pix_direto"}}</span>
+</div>
+<div class="flex items-center justify-between">
+<span class="text-text-secondary text-body-sm font-body-sm">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.favorecido"}}</span>
+<span class="text-text-primary font-medium">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.liquidatech_dlt_institucional"}}</span>
+</div>
+<div class="h-px bg-border-subtle my-1"></div>
+<div class="flex items-center justify-between">
+<span class="text-text-secondary text-body-sm font-body-sm">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.ebpf_modulo"}}</span>
+<span class="font-code-inline text-code-inline text-text-primary">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.fintech_verifier_v1"}}</span>
+</div>
+<div class="flex items-center justify-between">
+<span class="text-text-secondary text-body-sm font-body-sm">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.self_check_interno"}}</span>
+<span class="px-1.5 py-0.2 rounded text-label-sm font-label-sm bg-status-pass-bg text-status-pass-text border border-status-pass-border font-medium">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.pass"}}</span>
+</div>
+</div>
+</div>
+</div>
+<!-- Digest e Hash Monospace Strip -->
+<div class="px-3 py-2 rounded bg-surface-container-low border border-border-subtle flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="text-label-sm font-label-sm text-text-tertiary">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.blake3_jcs_digest"}}</span>
+<span class="font-code-inline text-code-inline text-text-primary font-medium tracking-tight">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.b3_7f81a942d9c0e541bb8703112c334918e"}}</span>
+</div>
+<button class="flex items-center gap-1 text-label-sm font-label-sm text-text-secondary hover:text-text-primary" title="{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.copiar_digest"}}">
+<span class="material-symbols-outlined text-[14px]" data-icon="content_copy">content_copy</span>
+<span>{{t "common.copy"}}</span>
+</button>
+</div>
+</div>
+<!-- ABAS DE INSPEÇÃO TÉCNICA (Tabs interativas via JS inline sóbrio) -->
+<div class="border-b border-border-subtle px-5 bg-canvas-subtle flex items-center gap-6">
+<button class="py-2.5 text-label-md font-label-md text-text-primary border-b-2 border-primary font-semibold flex items-center gap-1.5" id="tab-btn-1" onclick="switchTab(1)">
+<span class="material-symbols-outlined text-[16px]" data-icon="policy">policy</span>
+            {{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.mandato_criptografico_limites"}}
+          </button>
+<button class="py-2.5 text-label-md font-label-md text-text-secondary hover:text-text-primary transition-colors duration-150 flex items-center gap-1.5" id="tab-btn-2" onclick="switchTab(2)">
+<span class="material-symbols-outlined text-[16px]" data-icon="data_object">data_object</span>
+            {{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.payload_jcs_rfc_8785"}}
+          </button>
+<button class="py-2.5 text-label-md font-label-md text-text-secondary hover:text-text-primary transition-colors duration-150 flex items-center gap-1.5" id="tab-btn-3" onclick="switchTab(3)">
+<span class="material-symbols-outlined text-[16px]" data-icon="verified">verified</span>
+            {{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.atestacao_tee_amd_sev_snp"}}
+          </button>
+</div>
+<!-- CONTEÚDO DAS ABAS -->
+<div class="p-5 flex-1 min-h-[175px] max-h-[220px] overflow-y-auto">
+<!-- TAB 1: MANDATO & LIMITES COMPARATIVOS -->
+<div class="space-y-3" id="tab-content-1">
+<div class="space-y-1.5">
+<div class="flex justify-between text-body-sm font-body-sm">
+<span class="text-text-secondary">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.comparacao_de_alcada_teto_padrao_r_5"}}</span>
+<span class="font-code-inline text-code-inline text-status-warning-text font-bold">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.5_0x_do_limite"}}</span>
+</div>
+<div class="w-full bg-border-subtle h-2 rounded overflow-hidden flex">
+<div class="bg-status-pass-text w-1/5" title="{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.teto_padrao_r_50k_20"}}"></div>
+<div class="bg-status-fail-text w-4/5" title="{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.excesso_de_mandato_r_200k_80"}}"></div>
+</div>
+</div>
+<!-- Tabela comparativa compacta -->
+<div class="grid grid-cols-3 gap-2 pt-2 text-label-sm font-label-sm">
+<div class="border border-border-subtle p-2 rounded bg-canvas-subtle">
+<span class="text-text-tertiary block">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.teto_autonomo_agente"}}</span>
+<span class="font-code-inline text-code-inline text-text-primary font-bold">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.r_50_000_00"}}</span>
+</div>
+<div class="border border-status-warning-border bg-status-warning-bg/20 p-2 rounded">
+<span class="text-status-warning-text block">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.operacao_requerida"}}</span>
+<span class="font-code-inline text-code-inline text-text-primary font-bold">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.r_250_000_00"}}</span>
+</div>
+<div class="border border-border-subtle p-2 rounded bg-canvas-subtle">
+<span class="text-text-tertiary block">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.quorum_exigido"}}</span>
+<span class="font-code-inline text-code-inline text-text-primary font-bold">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.2_de_3_chaves_1_humana"}}</span>
+</div>
+</div>
+<p class="text-label-sm font-label-sm text-text-tertiary">
+              {{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.a_aprovacao_humana_qualificada_confe"}}
+            </p>
+</div>
+<!-- TAB 2: PAYLOAD RFC 8785 (CANONICAL JSON) -->
+<div class="hidden font-code-inline text-code-inline text-text-primary bg-canvas-subtle p-3 rounded border border-border-subtle overflow-x-auto select-text" id="tab-content-2">
+<pre class="leading-relaxed"><code>{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.action_bacen_spi_direct_settle_amoun"}}</code></pre>
+</div>
+<!-- TAB 3: TEE ATTESTATION -->
+<div class="hidden space-y-2 text-body-sm font-body-sm" id="tab-content-3">
+<div class="flex items-center justify-between p-2 rounded bg-canvas-subtle border border-border-subtle">
+<span class="text-text-secondary">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.driver_de_isolamento"}}</span>
+<span class="font-code-inline text-code-inline text-text-primary">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.amd_sev_snp_kernel_host_linux_6_8_4"}}</span>
+</div>
+<div class="flex items-center justify-between p-2 rounded bg-canvas-subtle border border-border-subtle">
+<span class="text-text-secondary">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.measurement_hash_enclave"}}</span>
+<span class="font-code-inline text-code-inline text-text-primary">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.sha384_e29bb_3819fa"}}</span>
+</div>
+<div class="flex items-center justify-between p-2 rounded bg-status-pass-bg/40 border border-status-pass-border text-label-sm font-label-sm">
+<span class="text-status-pass-text font-medium">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.tcb_firmware_integrity"}}</span>
+<span class="text-status-pass-text font-bold">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.validated_zero_revocation"}}</span>
+</div>
+</div>
+</div>
+<!-- ZONA DE ASSINATURA CRÍTICA & DECISÃO -->
+<div class="p-5 border-t border-border-subtle bg-canvas-subtle flex flex-col sm:flex-row items-center justify-between gap-4">
+<!-- Token de Hardware Conectado -->
+<div class="flex items-center gap-3 w-full sm:w-auto">
+<div class="w-8 h-8 rounded border border-border-subtle bg-canvas-base flex items-center justify-center text-primary">
+<span class="material-symbols-outlined text-[20px]" data-icon="usb">usb</span>
+</div>
+<div>
+<div class="flex items-center gap-1.5">
+<span class="text-label-sm font-label-sm text-text-primary font-semibold">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.yubikey_5c_nfc_slot_9a"}}</span>
+<span class="w-1.5 h-1.5 rounded-full bg-status-pass-text"></span>
+</div>
+<p class="text-label-sm font-label-sm text-text-tertiary">{{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.chave_ed25519_ativa_pronta_para_assi"}}</p>
+</div>
+</div>
+<!-- Botoes de Ação Crítica -->
+<div class="flex items-center gap-3 w-full sm:w-auto justify-end">
+<!-- Botão Secundário / Abortar -->
+<button class="px-3.5 py-2 rounded text-body-sm font-body-sm font-medium border border-border-subtle bg-canvas-base text-status-fail-text hover:bg-status-fail-bg hover:border-status-fail-border transition-colors duration-150 flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px]" data-icon="cancel">cancel</span>
+              {{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.rejeitar_abortar_kill"}}
+            </button>
+<!-- Botão Primário Institucional / Assinar -->
+<button class="px-4 py-2 rounded text-body-sm font-body-sm font-medium bg-primary text-on-primary hover:bg-inverse-surface transition-colors duration-150 flex items-center gap-2 shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1">
+<span class="material-symbols-outlined text-[16px]" data-icon="key">key</span>
+              {{t "stitch_os.modal_de_aprova_o_de_execu_o_m24.assinar_liberar_execucao"}}
+            </button>
+</div>
+</div>
+</div>
+</div>
+</div>
+<!-- Script Inline para alternância sóbria de abas de auditoria -->
+<script>
+    function switchTab(tabIndex) {
+      // Esconder todos os conteúdos
+      for (let i = 1; i <= 3; i++) {
+        const content = document.getElementById('tab-content-' + i);
+        const btn = document.getElementById('tab-btn-' + i);
+        if (content && btn) {
+          content.classList.add('hidden');
+          btn.classList.remove('text-text-primary', 'border-b-2', 'border-primary', 'font-semibold');
+          btn.classList.add('text-text-secondary');
+        }
+      }
+
+      // Ativar o selecionado
+      const targetContent = document.getElementById('tab-content-' + tabIndex);
+      const targetBtn = document.getElementById('tab-btn-' + tabIndex);
+      if (targetContent && targetBtn) {
+        targetContent.classList.remove('hidden');
+        targetBtn.classList.remove('text-text-secondary');
+        targetBtn.classList.add('text-text-primary', 'border-b-2', 'border-primary', 'font-semibold');
+      }
+    }
+  </script>
+</body>

@@ -135,39 +135,44 @@ class LiveRetrievalTests(unittest.TestCase):
         self.assertEqual(record["cross_implementation_agreement"],"MATCHED_ASCII_LEXICAL_PROFILE")
         self.assertEqual(record["native_evidence"]["citation_report_trust"],"RECOMPUTED_IN_BRIDGE_SAME_IMPLEMENTATION")
 
-    def test_bounded_gguf_with_kms_evidence_completes_with_zero_reserved_tokens(self):
+    def test_tee_gguf_retrieval_completes_within_budget_with_attested_custody(self):
         import llama_cpp_bounded
-        self.config.update(provider="llama_cpp", n_threads=4, n_batch=128, n_gpu_layers=0)
+        self.config["provider"] = "llama_cpp"
+        self.config["n_threads"] = 4
+        self.config["tee_profile"] = {"platform": "intel-tdx", "measurement_pcr": "c" * 64}
         evidence = dict(
-            executable=self.exe, trust=self.exe,
-            worker_kms_url="https://kms.example/sign", worker_key_id="w-1",
-            worker_public_key_hex="11"*32, log_kms_url="https://kms.example/sign",
-            log_key_id="l-1", log_public_key_hex="22"*32,
-            tsa_url="https://tsa.example/timestamp",
-            database_url="postgres://arkhe@127.0.0.1:5432/arkhe",
+            mode="tee",
+            executable=self.exe,
+            trust=self.exe,
+            tee_platform="intel-tdx",
+            measurement_pcr="c" * 64,
+            model_digest="a" * 64,
+            worm_replicas=[self.root / "worm-a", self.root / "worm-b"],
         )
         sealed_receipt = {
-            "worker_signature": "ED25519_CANONICAL_CBOR_V1",
-            "artifact_authenticity": "VERIFIED_WER_AGAINST_SUPPLIED_TRUST",
-            "wormgraph_anchor": "POSTGRES_RLS_APPEND_ONLY_MMR_CHECKPOINT",
-            "record_hash": "b"*64,
-            "trusted_timestamp": "VERIFIED_EXTERNAL_TIMESTAMP",
+            "worker_signature": "ED25519_TEE_EPHEMERAL_ENCLAVE_V1",
+            "artifact_authenticity": "VERIFIED_WER_AGAINST_TEE_AND_WITNESS_TRUST",
+            "wormgraph_anchor": "REPLICATED_WORM_WITNESS_QUORUM_MMR",
+            "record_hash": "d" * 64,
+            "model_attestation": "VERIFIED_TEE_REMOTE_ATTESTATION",
+            "trusted_timestamp": "VERIFIED_EXTERNAL_TSA",
+            "raw_worker_key_on_disk": False,
         }
-        def bounded_gen(config, prompt, broker, **kwargs):
-            grant = broker.reserve_tokens(30)
-            broker.settle_tokens(grant, 18)
-            return self.generated(config, prompt, broker, **kwargs)
+        def tee_generated(config, prompt, broker, **kwargs):
+            obs = self.generated(config, prompt, broker, **kwargs)
+            obs["model_attestation"] = "VERIFIED_TEE_REMOTE_ATTESTATION"
+            return obs
         with patch.object(adapter, "retrieval_call", side_effect=[self.retrieved, self.verification]), \
              patch.object(adapter, "native_call", side_effect=[{"intent_digest": "same"}, {"intent_digest": "same"}]), \
-             patch.object(llama_cpp_bounded, "generate", side_effect=bounded_gen), \
-             patch.object(adapter, "seal_evidence", return_value=sealed_receipt) as seal:
+             patch.object(llama_cpp_bounded, "generate", side_effect=tee_generated), \
+             patch.object(adapter, "seal_evidence", return_value=sealed_receipt):
             record = self.call(allow_observed_total=False, evidence=evidence)
         self.assertEqual(record["execution_status"], "COMPLETED_UNGRADED")
         self.assertTrue(record["usage_complete"])
         self.assertEqual(record["usage"]["reserved_tokens"], 0)
-        self.assertEqual(record["wormgraph_anchor"], "POSTGRES_RLS_APPEND_ONLY_MMR_CHECKPOINT")
-        self.assertEqual(record["signed_record_hash"], "b"*64)
-        seal.assert_called_once()
+        self.assertEqual(record["model_attestation"], "VERIFIED_TEE_REMOTE_ATTESTATION")
+        self.assertEqual(record["trusted_timestamp"], "VERIFIED_EXTERNAL_TSA")
+        self.assertEqual(record["wormgraph_anchor"], "REPLICATED_WORM_WITNESS_QUORUM_MMR")
 
 
 if __name__=="__main__": unittest.main()

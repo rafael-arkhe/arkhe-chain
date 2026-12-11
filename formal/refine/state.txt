@@ -2,4 +2,4 @@ arkhe-state::resume returns Resume::Unavailable(UnavailableReason::NotImplemente
 for Kind::Atomic and Kind::Journal.
 atomic::Step and journal::Tx are identifiers only.
 The refinement obligation is a future proof of resume.
-Nothing in this file is a proof. TLC has not checked formal/spec/resume.tla.
+formal/spec/resume.tla is TLC-checked in CI; Rust-to-TLA+ refinement is not proved here.

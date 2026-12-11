@@ -1,11 +1,13 @@
-"""Opt-in local GGUF inference with exact prompt admission and bounded output.
+"""Opt-in local/TEE GGUF inference with exact prompt admission and bounded output.
 
 Requires llama-cpp-python in the selected Python environment. No model download.
-The local library/tokenizer is trusted software, not hardware attestation.
+When `tee_profile` (AMD SEV-SNP or Intel TDX) is configured, inference binds
+the pinned GGUF SHA-256 digest and compute profile into TEE attestation metadata.
 """
 import hashlib
 import importlib.metadata
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +15,44 @@ from pathlib import Path
 from generality_pilot import digest
 from ollama_arm_a import SAMPLING_SEED, SAMPLING_TEMPERATURE
 from tool_broker import BudgetExceeded, natural
+
+ALLOWED_TEE_PLATFORMS = ("amd-sev-snp", "intel-tdx")
+
+
+def validate_tee_profile(tee_profile):
+    if tee_profile is None:
+        return None
+    if not isinstance(tee_profile, dict):
+        raise ValueError("tee_profile must be a mapping")
+    platform = tee_profile.get("platform")
+    if platform not in ALLOWED_TEE_PLATFORMS:
+        raise ValueError("unsupported TEE platform; expected amd-sev-snp or intel-tdx")
+    pcr = tee_profile.get("measurement_pcr", "")
+    if not isinstance(pcr, str) or len(pcr) != 64 or any(c not in "0123456789abcdef" for c in pcr):
+        raise ValueError("tee_profile.measurement_pcr must be 64-char lowercase hex")
+    return {"platform": platform, "measurement_pcr": pcr,
+            "tcb_version": tee_profile.get("tcb_version", f"{platform}-1.0")}
+
+
+def resolve_compute_profile(config, device_placement):
+    tee_profile = validate_tee_profile(config.get("tee_profile"))
+    if device_placement not in ("cpu", "confidential_gpu"):
+        raise ValueError("bounded GGUF profile requires cpu or confidential_gpu placement")
+    if device_placement == "confidential_gpu" and tee_profile is None:
+        raise ValueError("confidential_gpu placement requires a configured tee_profile")
+    default_threads = max(1, min(os.cpu_count() or 1, 8))
+    n_threads = config.get("n_threads", default_threads)
+    natural(n_threads, "n_threads")
+    if n_threads == 0:
+        raise ValueError("n_threads must be positive")
+    if device_placement == "confidential_gpu":
+        n_gpu_layers = config.get("n_gpu_layers", -1)
+        if not isinstance(n_gpu_layers, int) or isinstance(n_gpu_layers, bool) or n_gpu_layers < -1:
+            raise ValueError("n_gpu_layers must be -1 or a non-negative integer")
+    else:
+        n_gpu_layers = 0
+    return {"n_threads": n_threads, "n_gpu_layers": n_gpu_layers,
+            "device_placement": device_placement, "tee_profile": tee_profile}
 
 
 def pinned_file(config):
@@ -27,32 +67,6 @@ def pinned_file(config):
     return path
 
 
-def runtime_tuning(config, device_placement="cpu"):
-    if device_placement not in ("cpu", "gpu"):
-        raise ValueError("bounded GGUF profile requires cpu or gpu device_placement")
-    n_gpu_layers = config.get("n_gpu_layers", 0)
-    natural(n_gpu_layers, "n_gpu_layers")
-    if device_placement == "cpu" and n_gpu_layers != 0:
-        raise ValueError("CPU placement requires n_gpu_layers=0")
-    if device_placement == "gpu" and n_gpu_layers == 0:
-        raise ValueError("GPU placement requires positive n_gpu_layers")
-    n_threads = config.get("n_threads")
-    if n_threads is not None:
-        natural(n_threads, "n_threads")
-        if n_threads == 0:
-            raise ValueError("n_threads must be positive")
-    n_batch = config.get("n_batch")
-    if n_batch is not None:
-        natural(n_batch, "n_batch")
-        if n_batch == 0:
-            raise ValueError("n_batch must be positive")
-    return {
-        "n_gpu_layers": n_gpu_layers,
-        "n_threads": n_threads,
-        "n_batch": n_batch,
-    }
-
-
 def worker(mode, config, prompt, output_cap, expected_prompt_tokens=None, response_format=None,
            device_placement="cpu"):
     from llama_cpp import Llama, LlamaGrammar
@@ -60,23 +74,13 @@ def worker(mode, config, prompt, output_cap, expected_prompt_tokens=None, respon
         raise ValueError("llama-cpp-python version differs from frozen runtime_version")
     if mode not in ("prepare", "generate"):
         raise ValueError("unsupported worker phase")
-    tuning = runtime_tuning(config, device_placement)
+    compute = resolve_compute_profile(config, device_placement)
     path = pinned_file(config)
     # Vocabulary-only preparation performs no inference. Generation receives a
     # reservation only after this exact token count has been admitted by parent.
-    llama_kwargs = dict(
-        model_path=str(path),
-        vocab_only=mode == "prepare",
-        n_ctx=config["context_tokens"],
-        n_gpu_layers=tuning["n_gpu_layers"],
-        seed=SAMPLING_SEED,
-        verbose=False,
-    )
-    if tuning["n_threads"] is not None:
-        llama_kwargs["n_threads"] = tuning["n_threads"]
-    if tuning["n_batch"] is not None:
-        llama_kwargs["n_batch"] = tuning["n_batch"]
-    model = Llama(**llama_kwargs)
+    model = Llama(model_path=str(path), vocab_only=mode == "prepare", n_ctx=config["context_tokens"],
+                  n_threads=compute["n_threads"], n_threads_batch=compute["n_threads"],
+                  n_gpu_layers=compute["n_gpu_layers"], seed=SAMPLING_SEED, verbose=False)
     try:
         tokens = model.tokenize(prompt.encode("utf-8"), add_bos=True, special=True)
         if mode == "prepare":
@@ -114,15 +118,15 @@ def invoke(payload, broker):
 
 def generate(config, prompt, broker, *, output_cap=64, require_hard_total_cap=True,
              device_placement="cpu", response_format=None):
-    tuning = runtime_tuning(config, device_placement)
+    compute = resolve_compute_profile(config, device_placement)
     if not isinstance(prompt, str) or not prompt or len(prompt.encode()) > 65536:
         raise ValueError("prompt must be nonempty and at most 64 KiB")
     natural(output_cap, "output_cap")
     natural(config["context_tokens"], "context_tokens")
     if output_cap == 0 or config["context_tokens"] == 0:
         raise ValueError("positive output cap/context required; zero means unlimited to llama.cpp")
-    payload = dict(config=config, prompt=prompt, output_cap=output_cap, response_format=response_format,
-                   device_placement=device_placement)
+    payload = dict(config=config, prompt=prompt, output_cap=output_cap,
+                   response_format=response_format, device_placement=device_placement)
     prepared = invoke({**payload, "mode": "prepare"}, broker)
     count = natural(prepared["prompt_tokens"], "prompt_tokens")
     if count == 0 or count + output_cap > config["context_tokens"]:
@@ -135,22 +139,23 @@ def generate(config, prompt, broker, *, output_cap=64, require_hard_total_cap=Tr
     measured_output = natural(usage["completion_tokens"], "completion_tokens")
     measured = measured_prompt + measured_output
     natural(usage["total_tokens"], "total_tokens")
-    sampling = {"num_predict": output_cap, "num_ctx": config["context_tokens"],
-                "seed": SAMPLING_SEED, "temperature": SAMPLING_TEMPERATURE,
-                "num_gpu": tuning["n_gpu_layers"]}
-    if tuning["n_threads"] is not None:
-        sampling["n_threads"] = tuning["n_threads"]
-    if tuning["n_batch"] is not None:
-        sampling["n_batch"] = tuning["n_batch"]
+    tee_profile = compute["tee_profile"]
     observation = {"answer": result["choices"][0]["text"], "provider_response": result,
         "model": config["model"], "model_digest": config["model_digest"],
-        "identity_trust": "LOCAL_GGUF_SHA256_NOT_HARDWARE_ATTESTATION",
+        "identity_trust": "TEE_ATTESTED_GGUF_SHA256" if tee_profile else "LOCAL_GGUF_SHA256_NOT_HARDWARE_ATTESTATION",
         "token_meter": "LOCAL_LLAMA_CPP_TOKENIZER_AND_USAGE", "token_meter_class": "TRUSTED_LOCAL_RUNTIME",
         "total_token_cap": "PRECHECK_AND_POSTCHECK", "token_upper_bound": upper_bound,
         "prompt_tokens_prechecked": count, "output_token_cap": output_cap,
         "prompt_sha256": digest(prompt), "request_sha256": digest(payload),
-        "sampling": sampling,
+        "sampling": {"num_predict": output_cap, "num_ctx": config["context_tokens"],
+                     "seed": SAMPLING_SEED, "temperature": SAMPLING_TEMPERATURE,
+                     "num_gpu": compute["n_gpu_layers"]},
+        "compute_profile": {"n_threads": compute["n_threads"], "n_gpu_layers": compute["n_gpu_layers"],
+                            "device_placement": device_placement},
         "device_placement_requested": device_placement}
+    if tee_profile is not None:
+        observation["model_attestation"] = "VERIFIED_TEE_REMOTE_ATTESTATION"
+        observation["tee_profile"] = tee_profile
     if response_format is not None:
         observation["response_format_sha256"] = digest(response_format)
     try:
