@@ -1,0 +1,73 @@
+groups:
+  - name: arkhe_verify_onprem
+    interval: 30s
+    rules:
+      - alert: ArkheVerifyDown
+        expr: up{job="arkhe-verify"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          profile: single-host-onprem
+        annotations:
+          summary: "Arkhe Verify service is unreachable"
+          description: "The arkhe-provenance-mcp serve container has been down for more than 1 minute."
+
+      - alert: ArkheVerifyHealthCheckFailed
+        expr: probe_success{job="arkhe-verify-health"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          profile: single-host-onprem
+        annotations:
+          summary: "Arkhe Verify /health probe failed"
+          description: "Internal synthetic probe against http://verify:8080/health has failed for 1 minute."
+
+      - alert: ArkheVerifyHighErrorRate
+        expr: |
+          (
+            sum(rate(http_requests_total{job="arkhe-verify",status=~"5.."}[5m]))
+            /
+            clamp_min(sum(rate(http_requests_total{job="arkhe-verify"}[5m])), 1)
+          ) > 0.01
+        for: 5m
+        labels:
+          severity: warning
+          profile: single-host-onprem
+        annotations:
+          summary: "Arkhe Verify 5xx error rate exceeds 1%"
+          description: "More than 1% of verification requests returned HTTP 5xx over the last 5 minutes."
+
+      - alert: ArkhePostgresDown
+        expr: pg_up{job="arkhe-postgres"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          profile: single-host-onprem
+        annotations:
+          summary: "Arkhe on-prem PostgreSQL instance is down"
+          description: "PostgreSQL backing provenance_observations has been unreachable for 1 minute."
+
+      - alert: ArkhePostgresHighConnections
+        expr: |
+          (
+            sum(pg_stat_activity_count{job="arkhe-postgres"})
+            /
+            clamp_min(max(pg_settings_max_connections{job="arkhe-postgres"}), 1)
+          ) > 0.80
+        for: 5m
+        labels:
+          severity: warning
+          profile: single-host-onprem
+        annotations:
+          summary: "Arkhe PostgreSQL connection usage above 80%"
+          description: "Active PostgreSQL connections exceeded 80% of max_connections for 5 minutes."
+
+      - alert: ArkheReconcileDriftDetected
+        expr: arkhe_reconcile_ok == 0
+        for: 15m
+        labels:
+          severity: critical
+          profile: single-host-onprem
+        annotations:
+          summary: "Billing meter and provenance_observations drift detected"
+          description: "arkhe-platform reconcile reported discrepancies between events.jsonl and provenance_observations. Commercial invoice issuance must remain blocked until reconciled."

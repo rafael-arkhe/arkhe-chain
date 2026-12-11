@@ -40,7 +40,7 @@ envelhece a cada commit e convida a erros de composição.
 | `.../tests/aid_canonicalization.rs` | As regras de parse e de árvore de que o `aid` depende — 10 testes |
 | `.../examples/aid_basics_fixture.rs`, `aid_v06_fixture.rs`, `aid_v07_fixture.rs`, `aid_history_fixture.rs` | Os geradores |
 
-Regenerar (o resultado tem de ser byte-idêntico ao ficheiro comitado):
+Regenerar (o resultado precisa ser byte-idêntico ao arquivo comitado):
 
 ```powershell
 cargo run -q -p arkhe-verify-core --example aid_basics_fixture -- --vector V01 > verification/vectors/aid/V01.json
@@ -83,7 +83,7 @@ a relação entre dois históricos — e mudam juntos.
 
 ## 1. Os bytes
 
-Comuns a todos os ficheiros:
+Comuns a todos os arquivos:
 
 | Campo | Valor |
 |:---|:---|
@@ -100,7 +100,7 @@ Os cinco são os **mesmos dois snapshots**, apresentados de cinco maneiras. O
 V01 é o predecessor do V06 apresentado sozinho; o V03 é o sucessor do V06 com o
 predecessor removido; o V04 é o envelope do V01 byte por byte, sob uma política
 que autoriza a chave para outro `agent_id`. Os `aid` têm portanto de coincidir
-entre ficheiros, e um teste exige isso — é o que faz destes ficheiros uma cadeia
+entre arquivos, e um teste exige isso — é o que faz destes arquivos uma cadeia
 auditável em vez de sete fixtures soltas.
 
 | Campo | Valor |
@@ -114,8 +114,8 @@ auditável em vez de sete fixtures soltas.
 | V07, `aid` do payload trocado | `sha256:7a3a7c416aeb9894af5d9feb1e6e4000f5ab3f889ae532538d42bb58ec019d17` |
 | V07, operações autorizadas na política | `genesis`, `extend`, **`rotate`** |
 
-O predecessor e o sucessor assinado são o mesmo snapshot nos dois ficheiros, com
-os mesmos bytes canónicos e por isso o mesmo `aid`. É o que faz dos dois
+O predecessor e o sucessor assinado são o mesmo snapshot nos dois arquivos, com
+os mesmos bytes canônicos e por isso o mesmo `aid`. É o que faz dos dois
 vetores a mesma cadeia vista de dois ângulos.
 
 A variante do V06 preserva um digest sintaticamente válido e altera **apenas** a
@@ -127,10 +127,10 @@ No V07 o `rotate` está autorizado de propósito. Sem isso, o V07b pararia em
 assinatura. Um teste verifica a política antes de afirmar a etapa — um vetor que
 falha na etapa errada não demonstrou a regra para que foi escrito. Outro teste
 repõe `extend` no payload trocado e recupera exatamente o `aid` e os bytes
-canónicos originais: nada mais no payload foi tocado, é a operação que move o
+canônicos originais: nada mais no payload foi tocado, é a operação que move o
 digest.
 
-O V01 passa, e o que ele **não** prova está escrito no próprio ficheiro: que
+O V01 passa, e o que ele **não** prova está escrito no próprio arquivo: que
 aquela é a única génese do agente. Uma segunda génese autorizada passaria
 sozinha do mesmo modo, e nada aqui escolhe entre as duas — é o V16, e continua
 `PENDING`. A dimensão `continuity` de uma génese é `PASS` porque não há aresta
@@ -147,7 +147,7 @@ assinados pela mesma chave, dão `PASS` sob uma política e `FAIL` sob outra.
 
 ### V02 e V14
 
-Os eventos são objetos canónicos com `event_index`, `kind` e `payload_digest`, e
+Os eventos são objetos canônicos com `event_index`, `kind` e `payload_digest`, e
 os bytes da folha são o JCS desse objeto — o hash de folha é aplicado uma vez.
 
 | Caso | `N` → `M` | Passos da prova | Veredito |
@@ -174,14 +174,14 @@ fechado está nos testes, não só aqui.
 
 | Ponto | Decisão | Porquê |
 |:---|:---|:---|
-| Classes de vetor por algoritmo | Duas: **derivado de semente** — Ed25519 (RFC 8032) e ML-DSA-65 em modo determinístico puro (`ctx` vazio, `rnd` = `0^32`, FIPS 204), onde chave e assinatura se regeneram de uma semente de 32 bytes — e **assinatura opaca**, em que a assinatura é dada pré-gerada (inclui o ML-DSA-65 *hedged*) e o harness só verifica | A distinção não é «Ed25519 determinístico contra ML-DSA probabilístico»: o FIPS 204 padroniza o modo determinístico, e a `fips204 0.4.6` já expõe a feature `ml-dsa-65` e o `try_sign_with_seed`, que alimenta esse `rnd`. Os vetores aqui são derivados de semente com Ed25519 porque nenhum verificador ML-DSA está ligado ao caminho do AID (a crate entra como dependência opcional com ml-dsa-44), e porque 6618 caracteres hex por assinatura contra 128 pesam no ficheiro. É trabalho não feito, não uma impossibilidade |
+| Classes de vetor por algoritmo | Duas: **derivado de semente** — Ed25519 (RFC 8032) e ML-DSA-65 em modo determinístico puro (`ctx` vazio, `rnd` = `0^32`, FIPS 204), onde chave e assinatura se regeneram de uma semente de 32 bytes — e **assinatura opaca**, em que a assinatura é dada pré-gerada (inclui o ML-DSA-65 *hedged*) e o harness só verifica | A distinção não é «Ed25519 determinístico contra ML-DSA probabilístico»: o FIPS 204 padroniza o modo determinístico, e a `fips204 0.4.6` já expõe a feature `ml-dsa-65` e o `try_sign_with_seed`, que alimenta esse `rnd`. Os vetores aqui são derivados de semente com Ed25519 porque nenhum verificador ML-DSA está ligado ao caminho do AID (a crate entra como dependência opcional com ml-dsa-44), e porque 6618 caracteres hex por assinatura contra 128 pesam no arquivo. É trabalho não feito, não uma impossibilidade |
 | Bytes de evidência | **hex minúsculo**, não base64 | Os restantes vetores deste repositório são hex. Um vetor congelado não deve exigir uma segunda codificação de transporte para ser lido |
 | Passos da prova de consistência | Cada passo é um nó de 32 bytes em hex minúsculo, numa lista ordenada | Sem a lista e o seu comprimento declarados, o consumo do caminho é ambíguo |
 | Instantes | `YYYY-MM-DDTHH:MM:SSZ` exatamente: 20 caracteres, UTC, segundo | Com a forma fixa, comparar dois instantes é comparar duas strings. Sem ela, duas implementações discordam sobre fusos, frações e `+00:00` |
 | Janela da chave | `valid_from` inclusivo, `valid_until` exclusivo | A fronteira era ambígua nas rc2–rc5 |
 | Instante de verificação | Limita o instante de proveniência declarado | Um snapshot não pode declarar ter sido assinado depois do momento em que está a ser verificado. É o único uso do instante de verificação no perfil `model-only`, e é o que torna o parâmetro verificável em vez de decorativo |
 | `previous_aid` | Tem de estar **presente**; a génese declara `null` | Ausência e `null` não são a mesma afirmação, e qualquer desserializador lê as duas como «nenhum». O parse rejeita a ausência antes de calcular o `aid` |
-| Folhas da árvore | A entrada são os **bytes canónicos do evento** e o hash de folha é aplicado **uma vez** | Fecha o ponto «Vetores Merkle» da auditoria: o exemplo recebia 32 bytes e os testes passavam `Vec<u8>` de comprimento variável |
+| Folhas da árvore | A entrada são os **bytes canônicos do evento** e o hash de folha é aplicado **uma vez** | Fecha o ponto «Vetores Merkle» da auditoria: o exemplo recebia 32 bytes e os testes passavam `Vec<u8>` de comprimento variável |
 | Lista de eventos vazia | É evidência **completa** para `event_count: 0` e evidência **ausente** para contagem maior | Sem esta regra, um histórico vazio e um histórico não apresentado são indistinguíveis |
 | Regra dos papéis | Dividida em duas: comprimentos hex e um papel por assinatura são regras de **bytes** e correm no parse; a **cardinalidade** que cada operação exige é semântica e corre depois da assinatura do emissor | Sem a divisão, um pacote `rotate` com uma só assinatura parava na cardinalidade e nunca chegava à assinatura — o V07b não podia existir |
 | Âmbito não implementado | Só é declarado `INCONCLUSIVE` **depois** das etapas que este build implementa | Uma contradição encontrada numa etapa implementada é `FAIL`. Primeiro reportar o âmbito seria desculpar um pacote adulterado com «não sei verificar isto» |
@@ -201,7 +201,7 @@ A tabela da rc5 enumerava apenas `model_manifest`, embora o perfil exija também
 | Dimensão | Evidência exigida | Verificação | Se faltar |
 |:---|:---|:---|:---|
 | `model` | `evidence.model_manifest` (bytes do manifesto) | `SHA-256(bytes)` = `descriptor.model.manifest_hash` | `INCONCLUSIVE` |
-| `history` | `evidence.history_events[]` (bytes canónicos de cada evento, em ordem) | `tree_hash(eventos)` = `descriptor.history.history_root` **e** `len(eventos)` = `event_count` | `INCONCLUSIVE` se a contagem for maior que zero e a lista estiver vazia; `FAIL` se a lista contradisser a contagem |
+| `history` | `evidence.history_events[]` (bytes canônicos de cada evento, em ordem) | `tree_hash(eventos)` = `descriptor.history.history_root` **e** `len(eventos)` = `event_count` | `INCONCLUSIVE` se a contagem for maior que zero e a lista estiver vazia; `FAIL` se a lista contradisser a contagem |
 | `continuity` | `predecessor.payload`, `predecessor.signatures`, `predecessor.evidence.model_manifest`, `predecessor.evidence.history_events[]` e `evidence.history_consistency_proof` | `aid` do predecessor recomputado; chave autorizada para aquele `agent_id` e aquela operação, válida no instante declarado; assinatura sobre o `aid`; `previous_aid` = `aid` do predecessor; `agent_id` igual; evidência própria do predecessor verificada; prova de consistência RFC 9162 entre as duas raízes | `INCONCLUSIVE` se o predecessor ou a sua evidência não forem apresentados; `FAIL` se forem apresentados e contradisserem |
 
 As quatro dimensões restantes (`training`, `runtime`, `capabilities`,
@@ -213,13 +213,13 @@ fora do âmbito da afirmação, e não contribui para o veredito global.
 As etapas, na ordem em que o verificador para:
 
 1. `parse` — JSON estrito: membros duplicados, floats e inteiros fora de
-   `[-(2^53-1), 2^53-1]` são rejeitados antes de haver bytes canónicos; os
+   `[-(2^53-1), 2^53-1]` são rejeitados antes de haver bytes canônicos; os
    comprimentos hex de `signature_bytes` e `public_key` que a §1.2 fixa; um
    papel por assinatura.
 2. `schema` — campos desconhecidos rejeitados, não ignorados.
 3. `aid_recomputation` — o `aid` do próprio snapshot. **← V07a**
 4. **`predecessor_aid_recomputation`** — antes de qualquer assinatura. **← V06**.
-   Um predecessor declarado e não apresentado não para aqui: fica registado como
+   Um predecessor declarado e não apresentado não para aqui: fica registrado como
    `continuity` inconclusiva. **← V03**
 5. `authorization` — chave na política, algoritmo, `agent_id`, operação, janela
    temporal. **← V04**

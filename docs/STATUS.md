@@ -1,5 +1,12 @@
 # Status
 
+## Verificador de relatório Gate 0 e gate PostgreSQL descartável — 11/12/2026
+
+- **Verificador de relatório Gate 0 (`scripts/check_gate0_report.py`)**: adicionado script leve em Python (com 9 testes unitários em `scripts/tests/test_check_gate0_report.py`) que valida um `GATE0-REPORT-TEMPLATE.md` devolvido contra os digests `RELEASE-SHA256SUMS` de [`docs/evidence/2026-11-25-phase-b-alpha-release/RESULTS.md`](evidence/2026-11-25-phase-b-alpha-release/RESULTS.md), os 9 comandos/vereditos/códigos de saída esperados (`0`/`2`/`1`), os checkboxes de independência/fronteiras e rejeita autoauditoria do autor (`rafael-arkhe`) ou template em branco.
+- **Gate técnico PostgreSQL descartável ([evidência](evidence/2026-12-11-postgres-disposable-gate/RESULTS.md))**: os três testes PostgreSQL antes ignorados em [`PRODUCTION-READINESS-2026-10-24.md`](PRODUCTION-READINESS-2026-10-24.md) (`transactional_preview_outbox_and_real_cli`, `real_postgres_commit_kill_reopen_rollback_and_tenant_isolation` e `postgres_source_and_anchored_checkpoint_round_trip`), além das auditorias `arkhe-sql-migrate` (`migrate`, `checksum-verify`, `rls-audit`, `append-only-audit`), passaram contra um container `postgres:16` descartável com roles restritas (removido ao final). Isso fecha o gate técnico delimitado de `PRODUCTION-READINESS-2026-10-24.md`, **sem** alegar prontidão geral de produção, custódia KMS/HSM, alertas ou SLA vendido.
+- **Faturamento somente leitura preservado**: `packaging/core/crates/arkhe-platform/src/lib.rs` permanece inalterado (`status: "draft"`, `collects_payment: false`); faturas `draft` não contam como receita nem fecham o Gate 1.
+- **Portões externos ainda abertos**: **M1 / Gate 0** (aguardando reexecução independente por terceiro fora do ambiente do autor e devolução de `GATE0-REPORT-TEMPLATE.md` válido), **10 entrevistas de descoberta** (`docs/mercado/design-partners.md` / `docs/mercado/piloto.md`) e **M4 / Gate 1** (primeiro cliente pagante externo com liquidação manual comprovável).
+
 ## Fase A e Fase B (Arkhe Verify Alpha) — 25/11/2026
 
 - **Fase B ([evidência](evidence/2026-11-25-phase-b-alpha-release/RESULTS.md))**: fechamento de **R-02** (`--expect-invariant-version` sem alterar o schema `/v1`), adição de `LICENSE-APACHE` e `LICENSE-MIT` na raiz e em `packaging/core`, endurecimento de `verify_release.py` e execução verde do CI remoto [arkhe-verify-release.yml](../../.github/workflows/arkhe-verify-release.yml) (Run `45625806852`, commit `cebf25e0`, `5/5` jobs `success`, incluindo `build-docker-image` + `compose.yaml` e atestação Sigstore OIDC).
@@ -244,5 +251,7 @@ in the execution ledger. Cosign/Kubernetes/production gates remain unexecuted.
 PASS for the dedicated AGI environment workflow: all three jobs and 17 recorded
 gates completed successfully at commit 241c96e9e915572367ab83143e2aecdd905b6816.
 See [REMOTE-CI](REMOTE-CI.md) for downloaded ledgers, source/log hash verification,
-two corrected startup races, and the separate pre-existing formal.yml failure.
+two corrected startup races, and the current `arkhe-chain` CI configuration
+(modular PostgreSQL/pgvector/Kafka jobs in `.github/workflows/ci.yml` and active
+`tlapm`/TLC/SANY verification in `.github/workflows/formal.yml`).
 Cosign/Kubernetes/production and C2PA validation remain pending; no freeze is implied.
