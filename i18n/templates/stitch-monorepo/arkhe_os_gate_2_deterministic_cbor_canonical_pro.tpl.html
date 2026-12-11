@@ -1,0 +1,496 @@
+<body class="bg-surface text-on-surface antialiased overflow-hidden select-none font-mono-sm text-mono-sm">
+<!-- ==================== TOP NAVIGATION BAR ==================== -->
+<header class="flex justify-between items-center w-full px-space-md h-12 bg-surface border-b border-outline-variant z-50 fixed top-0 left-0 right-0">
+<!-- Left: Brand + Scope Search + Pipeline Links -->
+<div class="flex items-center gap-4">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary-container" data-icon="terminal">terminal</span>
+<span class="text-headline-md font-headline-md font-bold tracking-tight text-primary">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.arkhe_os"}}</span>
+</div>
+<div class="h-4 w-[1px] bg-outline-variant"></div>
+<!-- Primary Scope Filter Badge -->
+<div class="flex items-center gap-1.5 px-2 py-0.5 bg-surface-container-high border border-outline-variant rounded">
+<span class="material-symbols-outlined text-secondary text-xs" data-icon="data_object">data_object</span>
+<span class="text-primary font-mono-sm text-mono-sm">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.inspetor_do_portao_2_cbor_determinis"}}</span>
+</div>
+<!-- Navigation Links from Shared Spec -->
+<nav class="hidden xl:flex items-center gap-4 ml-2">
+<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#monorepo">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.monorepo_explorer"}}</a>
+<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#gguf">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.pipeline_gguf_de_4_portoes"}}</a>
+<a class="border-b-2 border-primary-container text-primary pb-1 font-mono-sm text-mono-sm" href="#formal">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.verificacao_formal"}}</a>
+<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#matrix">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.matriz_adr"}}</a>
+</nav>
+</div>
+<!-- Center/Right: Micro Telemetry Tags & Armed Status -->
+<div class="flex items-center gap-3">
+<div class="hidden md:flex items-center gap-2 px-2 py-1 bg-surface-container-low border border-outline-variant rounded text-on-surface-variant text-[10px] tracking-wider uppercase">
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.tcb"}}</span>
+<span class="text-primary font-mono-sm">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.arkhe_verify_core_v0_2_0"}}</span>
+</div>
+<div class="hidden lg:flex items-center gap-1.5 px-2 py-1 bg-surface-container-lowest border border-tertiary-fixed-dim/30 rounded text-tertiary text-[10px]">
+<span class="inline-block w-1.5 h-1.5 rounded-full bg-tertiary-container animate-pulse"></span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.zeroize_resolved_2024"}}</span>
+</div>
+<!-- Armed Pill Badge -->
+<div class="flex items-center gap-1.5 px-2.5 py-1 bg-error-container/20 border border-error/40 text-error rounded font-mono-sm text-[11px] font-semibold tracking-wide">
+<span class="material-symbols-outlined text-xs" data-icon="shield">shield</span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.fail_closed_armed"}}</span>
+</div>
+<div class="h-4 w-[1px] bg-outline-variant"></div>
+<!-- Action Buttons -->
+<div class="flex items-center gap-2">
+<button class="px-2.5 py-1 bg-surface-container-high hover:bg-surface-bright text-on-surface border border-outline-variant rounded transition-all text-mono-sm flex items-center gap-1.5" id="btn-copy-crate">
+<span class="material-symbols-outlined text-sm" data-icon="content_copy">content_copy</span>
+<span class="hidden sm:inline">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.copiar_crate_completa"}}</span>
+</button>
+<button class="px-3 py-1 bg-primary-container text-on-primary-container font-semibold rounded hover:bg-primary transition-all text-mono-sm flex items-center gap-1.5 glow-cyan" id="btn-verify-cargo">
+<span class="material-symbols-outlined text-sm" data-icon="play_arrow">play_arrow</span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.verify_cargo_test"}}</span>
+</button>
+</div>
+<!-- Auxiliary Icon Actions -->
+<div class="hidden sm:flex items-center gap-1 pl-1">
+<button class="p-1 text-on-surface-variant hover:text-primary transition-colors" title="{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.topologia_da_rede_hub"}}">
+<span class="material-symbols-outlined" data-icon="hub">hub</span>
+</button>
+<button class="p-1 text-on-surface-variant hover:text-primary transition-colors" title="{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.ajuste_do_pipeline"}}">
+<span class="material-symbols-outlined" data-icon="tune">tune</span>
+</button>
+</div>
+</div>
+</header>
+<!-- ==================== MAIN WORKBENCH GRID ==================== -->
+<div class="pt-12 h-screen w-screen flex overflow-hidden">
+<!-- 1. LEFT PANE: DOCKED SIDEBAR & SOURCE CODE TREE -->
+<aside class="w-72 flex-shrink-0 bg-surface-container-lowest border-r border-outline-variant flex flex-col justify-between z-40 select-none">
+<!-- Top Section: Identity / Operator Proof Header -->
+<div class="p-space-sm border-b border-outline-variant bg-surface-container-low">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary-container" data-icon="verified_user">verified_user</span>
+<div>
+<div class="text-label-caps font-label-caps text-primary tracking-wider">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.raiz_0x8f2a_c01d"}}</div>
+<div class="text-[9px] text-tertiary-container tracking-wider font-mono-sm flex items-center gap-1">
+<span class="w-1 h-1 rounded-full bg-tertiary-container"></span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.mmr_verificado_zero_desvio"}}</span>
+</div>
+</div>
+</div>
+<span class="px-1.5 py-0.5 bg-surface-container text-[9px] text-on-surface-variant rounded border border-outline-variant font-mono-sm">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.ed25519"}}</span>
+</div>
+</div>
+<!-- Navigation Tabs (AST WormGraph, GGUF Gates, Prover Lemmata, etc.) -->
+<div class="px-2 py-2 border-b border-outline-variant flex items-center justify-between text-[10px] text-on-surface-variant font-label-caps">
+<span class="flex items-center gap-1 text-primary">
+<span class="material-symbols-outlined text-xs" data-icon="rule">rule</span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.harness_de_verificacao_de_4_portoes"}}</span>
+</span>
+<span class="text-secondary font-mono-sm">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.pass_4_4"}}</span>
+</div>
+<!-- Pipeline Status Ribbon -->
+<div class="px-space-sm py-2 bg-surface-dim border-b border-outline-variant grid grid-cols-4 gap-1 text-center font-mono-sm text-[10px]">
+<div class="p-1 bg-surface-container-low border border-tertiary/20 text-tertiary rounded">
+<div class="text-[8px] text-on-surface-variant">G1</div>
+<div class="font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.parser"}}</div>
+</div>
+<div class="p-1 bg-surface-container-low border border-primary-container text-primary-container rounded shadow-sm">
+<div class="text-[8px] text-primary-container font-bold">G2</div>
+<div class="font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor"}}</div>
+</div>
+<div class="p-1 bg-surface-container-low border border-tertiary/20 text-tertiary rounded">
+<div class="text-[8px] text-on-surface-variant">G3</div>
+<div class="font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.in_toto"}}</div>
+</div>
+<div class="p-1 bg-surface-container-low border border-tertiary/20 text-tertiary rounded">
+<div class="text-[8px] text-on-surface-variant">G4</div>
+<div class="font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.combine"}}</div>
+</div>
+</div>
+<!-- File Tree Selector (Switching Rust Module Source) -->
+<div class="flex-1 overflow-y-auto custom-scrollbar py-2 text-mono-sm">
+<div class="px-space-sm mb-1.5 flex items-center justify-between text-label-caps font-label-caps text-on-surface-variant">
+<span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.arvore_de_arquivos_da_crate_arkhe_ve"}}</span>
+<span class="text-[10px]">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.6_arquivos"}}</span>
+</div>
+<nav class="space-y-0.5" id="file-nav-list">
+<!-- File 1: src/lib.rs -->
+<button class="file-nav-item w-full text-left flex items-center justify-between px-space-sm py-1.5 hover:bg-surface-container text-on-surface-variant transition-colors" data-file="lib">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-outline" data-icon="code">code</span>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.src_lib_rs"}}</span>
+</div>
+<span class="text-[9px] px-1 bg-surface-container text-outline rounded">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.48l"}}</span>
+</button>
+<!-- File 2: src/gguf.rs -->
+<button class="file-nav-item w-full text-left flex items-center justify-between px-space-sm py-1.5 hover:bg-surface-container text-on-surface-variant transition-colors" data-file="gguf">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-outline" data-icon="security">security</span>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.src_gguf_rs"}}</span>
+</div>
+<span class="text-[9px] px-1 bg-tertiary/10 text-tertiary border border-tertiary/30 rounded">G1</span>
+</button>
+<!-- File 3: src/canon.rs (ACTIVE) -->
+<button class="file-nav-item active-border-notch w-full text-left flex items-center justify-between px-space-sm py-1.5 bg-surface-container-low text-primary transition-colors border-l-2 border-primary-container glow-cyan" data-file="canon">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary-container" data-icon="account_tree">account_tree</span>
+<span class="font-semibold text-primary">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.src_canon_rs"}}</span>
+</div>
+<span class="text-[9px] px-1 bg-primary-container/20 text-primary-container border border-primary-container/40 rounded font-bold">G2</span>
+</button>
+<!-- File 4: src/gate3.rs -->
+<button class="file-nav-item w-full text-left flex items-center justify-between px-space-sm py-1.5 hover:bg-surface-container text-on-surface-variant transition-colors" data-file="gate3">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-outline" data-icon="fingerprint">fingerprint</span>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.src_gate3_rs"}}</span>
+</div>
+<span class="text-[9px] px-1 bg-primary-container/20 text-primary border border-primary-container/40 rounded">G3</span>
+</button>
+<!-- File 5: src/gate4.rs -->
+<button class="file-nav-item w-full text-left flex items-center justify-between px-space-sm py-1.5 hover:bg-surface-container text-on-surface-variant transition-colors" data-file="gate4">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-outline" data-icon="lock_clock">lock_clock</span>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.src_gate4_rs"}}</span>
+</div>
+<span class="text-[9px] px-1 bg-primary-container/20 text-primary border border-primary-container/40 rounded">G4</span>
+</button>
+<!-- File 6: tests/pipeline.rs -->
+<button class="file-nav-item w-full text-left flex items-center justify-between px-space-sm py-1.5 hover:bg-surface-container text-on-surface-variant transition-colors" data-file="tests">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-outline" data-icon="checklist">checklist</span>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.tests_pipeline_rs"}}</span>
+</div>
+<span class="text-[9px] px-1 bg-secondary-container/20 text-secondary border border-secondary/40 rounded">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.12t"}}</span>
+</button>
+</nav>
+<!-- Security Proof Checklist Section -->
+<div class="mt-6 px-space-sm border-t border-outline-variant pt-3">
+<div class="text-label-caps font-label-caps text-on-surface-variant mb-2">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.lemas_de_verificacao"}}</div>
+<div class="space-y-1.5 text-[10px]">
+<div class="flex items-center justify-between text-on-surface">
+<span class="flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 bg-tertiary-container rounded-full"></span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.l1_encoded_byte_key_order_rfc_8949_4"}}</span>
+</span>
+<span class="text-tertiary font-mono-sm font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.q_e_d"}}</span>
+</div>
+<div class="flex items-center justify-between text-on-surface">
+<span class="flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 bg-tertiary-container rounded-full"></span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.l2_bit_exact_float_uncollapsed"}}</span>
+</span>
+<span class="text-tertiary font-mono-sm font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.q_e_d"}}</span>
+</div>
+<div class="flex items-center justify-between text-on-surface">
+<span class="flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 bg-tertiary-container rounded-full"></span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.l3_duplicate_key_rejection"}}</span>
+</span>
+<span class="text-tertiary font-mono-sm font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.q_e_d"}}</span>
+</div>
+<div class="flex items-center justify-between text-primary bg-primary-container/10 px-1.5 py-0.5 rounded border border-primary-container/30">
+<span class="flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 bg-primary-container rounded-full animate-pulse"></span>
+<span class="font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.l4_rfc_6962_domain_separation"}}</span>
+</span>
+<span class="text-primary-container font-mono-sm font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.proved"}}</span>
+</div>
+</div>
+</div>
+</div>
+<!-- Bottom Nav Action (CTA: EXEC PROVER) -->
+<div class="p-space-sm border-t border-outline-variant bg-surface-container-lowest">
+<button class="w-full py-2 px-3 bg-surface-container-high hover:bg-surface-container text-primary border border-primary-container/40 rounded font-semibold text-mono-sm flex items-center justify-center gap-2 transition-all" id="btn-exec-prover">
+<span class="material-symbols-outlined text-primary-container" data-icon="terminal">terminal</span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.exec_prover"}}</span>
+</button>
+<div class="mt-2 flex items-center justify-between text-on-surface-variant text-[10px]">
+<span class="flex items-center gap-1 hover:text-on-surface cursor-pointer">
+<span class="material-symbols-outlined text-xs" data-icon="settings">settings</span> {{t "common.settings"}}
+          </span>
+<span class="flex items-center gap-1 hover:text-on-surface cursor-pointer">
+<span class="material-symbols-outlined text-xs" data-icon="menu_book">menu_book</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.docs"}}
+          </span>
+</div>
+</div>
+</aside>
+<!-- 2. CENTER PANE: SOURCE CODE EDITOR & INVARIANT ANNOTATIONS -->
+<main class="flex-1 flex flex-col bg-surface-container-lowest overflow-hidden border-r border-outline-variant">
+<!-- Editor Tab Strip -->
+<div class="h-10 bg-surface-container-low border-b border-outline-variant flex items-center justify-between px-space-sm">
+<div class="flex items-center h-full">
+<!-- Active Tab -->
+<div class="flex items-center gap-2 px-3 h-full bg-surface-container-lowest border-r border-outline-variant border-t-2 border-t-primary-container text-primary font-mono-sm">
+<span class="material-symbols-outlined text-xs text-primary-container" data-icon="lock">lock</span>
+<span class="font-semibold text-primary" id="active-filename">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.src_canon_rs"}}</span>
+<span class="px-1 bg-primary-container/20 text-primary-container text-[9px] rounded border border-primary-container/40">G2</span>
+<span class="text-[10px] text-on-surface-variant ml-1 font-normal" id="active-filelines">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.108_lines"}}</span>
+<button class="ml-1 text-on-surface-variant hover:text-primary">
+<span class="material-symbols-outlined text-xs" data-icon="close">close</span>
+</button>
+</div>
+</div>
+<!-- Verification Badges for Currently Open File -->
+<div class="flex items-center gap-2">
+<span class="flex items-center gap-1 px-2 py-0.5 bg-tertiary-container/10 border border-tertiary-container/30 text-tertiary text-[10px] rounded">
+<span class="material-symbols-outlined text-xs" data-icon="verified">verified</span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.theorem_proved"}}</span>
+</span>
+<span class="flex items-center gap-1 px-2 py-0.5 bg-surface-container-high border border-outline-variant text-on-surface text-[10px] rounded">
+<span class="material-symbols-outlined text-xs" data-icon="shield">shield</span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.audited_fail_closed"}}</span>
+</span>
+<span class="text-on-surface-variant text-[11px] px-2">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.utf_8_rust_1_78"}}</span>
+</div>
+</div>
+<!-- Invariant Highlight Banner -->
+<div class="bg-surface-container/60 border-b border-outline-variant px-space-md py-1.5 flex items-center justify-between text-xs" id="invariant-banner">
+<div class="flex items-center gap-2">
+<span class="px-1.5 py-0.5 bg-primary-container/20 text-primary border border-primary-container/40 text-[10px] font-mono-sm rounded font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.invariant_i_2_deterministic_projecti"}}</span>
+<span class="text-on-surface text-mono-sm" id="invariant-banner-text">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.chaves_de_mapa_ordenadas_por_bytes_c"}}</span>
+</div>
+<span class="text-[10px] text-tertiary-container font-mono-sm font-bold bg-tertiary-container/10 px-1.5 py-0.5 rounded border border-tertiary-container/30">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.verificado_strict_theorem_0_fail"}}</span>
+</div>
+<!-- Code Surface with High-Density Rust Code & Invariant Callouts -->
+<div class="flex-1 overflow-auto custom-scrollbar bg-surface-container-lowest font-mono-sm text-[12px] leading-[20px] p-0 relative" id="code-container">
+<!-- Rendered Code Content -->
+<div class="flex min-w-full">
+<!-- Line Numbers Column -->
+<div class="w-12 py-3 bg-surface-container-lowest text-right pr-3 select-none text-outline border-r border-outline-variant font-mono-sm text-[11px] leading-[20px]" id="line-numbers"><div>1</div><div>2</div><div>3</div><div>4</div><div>5</div><div>6</div><div>7</div><div>8</div><div>9</div><div>10</div><div>11</div><div>12</div><div>13</div><div>14</div><div>15</div><div>16</div><div>17</div><div>18</div><div>19</div><div>20</div><div>21</div><div>22</div><div>23</div><div>24</div><div>25</div><div>26</div><div>27</div><div>28</div><div>29</div><div>30</div><div>31</div><div>32</div><div>33</div><div>34</div><div>35</div><div>36</div><div>37</div><div>38</div><div>39</div><div>40</div><div>41</div><div>42</div><div>43</div><div>44</div><div>45</div><div>46</div><div>47</div><div>48</div><div>49</div><div>50</div><div>51</div><div>52</div><div>53</div><div>54</div><div>55</div><div>56</div><div>57</div><div>58</div><div>59</div><div>60</div><div>61</div><div>62</div><div>63</div><div>64</div><div>65</div><div>66</div><div>67</div><div>68</div><div>69</div><div>70</div><div>71</div><div>72</div><div>73</div><div>74</div><div>75</div><div>76</div><div>77</div><div>78</div><div>79</div><div>80</div><div>81</div><div>82</div><div>83</div><div>84</div><div>85</div><div>86</div><div>87</div><div>88</div><div>89</div><div>90</div><div>91</div><div>92</div><div>93</div><div>94</div><div>95</div><div>96</div><div>97</div><div>98</div><div>99</div><div>100</div><div>101</div><div>102</div><div>103</div><div>104</div><div>105</div><div>106</div><div>107</div><div>108</div></div>
+<!-- Code Canvas -->
+<div class="py-3 px-4 flex-1 text-on-surface whitespace-pre overflow-x-auto leading-[20px]" id="code-content"><span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.gate_2_cbor_deterministico_rfc_8949"}}</span>
+<span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.projecao_canonica_e_raiz_merkle_rfc"}}</span>
+<span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.use"}}</span> <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.crate"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.gguf_metavalue_parsedgguf"}}
+<span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.use"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.sha2_digest_sha256_derive_debug_clon"}}
+<span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.pub_enum"}}</span> <span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.canonerror"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.duplicatemapkey_derive_debug_clone_p"}}
+<span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.pub_enum"}}</span> <span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_2"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.uint"}}<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.u64"}}</span>),
+    <span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.valor_1_n"}}</span>
+    {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.nint"}}<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.u64"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.text"}}<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.string"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.bool"}}<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.bool_2"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.array"}}<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.vec"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_map"}}<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.vec"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_cbor"}}
+
+<span class="text-secondary font-semibold">fn</span> <span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.head"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.out"}}<span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.mut"}}</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.vec"}}</span>&lt;<span class="text-primary-container">u8</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.major"}} <span class="text-primary-container">u8</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.arg"}} <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.u64"}}</span>) {
+    <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.let"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.m_major"}} <span class="text-tertiary font-bold">5</span>;
+    <span class="text-secondary font-semibold">if</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.arg_2"}} <span class="text-tertiary font-bold">24</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.out_push_m_arg"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">u8</span>); }
+    <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.else_if"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.arg_3"}} <span class="text-tertiary font-bold">0xff</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.out_push_m"}} <span class="text-tertiary font-bold">24</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.out_push_arg"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">u8</span>); }
+    <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.else_if"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.arg_3"}} <span class="text-tertiary font-bold">0xffff</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.out_push_m"}} <span class="text-tertiary font-bold">25</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.out_extend_from_slice_arg"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.u16"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.to_be_bytes"}}
+    <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.else_if"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.arg_3"}} <span class="text-tertiary font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.0xffff_ffff"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.out_push_m"}} <span class="text-tertiary font-bold">26</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.out_extend_from_slice_arg"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.u32"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.to_be_bytes"}}
+    <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.else"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.out_push_m"}} <span class="text-tertiary font-bold">27</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.out_extend_from_slice_arg_to_be_byte"}}
+
+<span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.impl"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_3"}}
+    <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.pub_fn"}}</span> <span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.text_2"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.s"}}<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.str"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_cbor_text_s_to_string"}}
+    <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.pub_fn"}}</span> <span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.int"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.v"}} <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.i64"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_4"}} <span class="text-secondary font-semibold">if</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.v_2"}} <span class="text-tertiary font-bold">0</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_uint_v"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.u64"}}</span>) } <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.else"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_nint"}}<span class="text-tertiary font-bold">1</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.v_3"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.u64"}}</span>) } }
+    <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.pub_fn"}}</span> <span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.encode"}}</span>(&amp;<span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.self"}}</span>) -&gt; <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.result"}}</span>&lt;<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.vec"}}</span>&lt;<span class="text-primary-container">u8</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.canonerror_2"}}
+        <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.let_mut"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.out_2"}} <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.vec"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.new"}}
+        <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.self"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.write"}}<span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.mut"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.out_3"}}
+        <span class="text-secondary font-semibold">Ok</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.out_4"}}
+    <span class="text-secondary font-semibold">fn</span> <span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.write_2"}}</span>(&amp;<span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.self"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.out_5"}}<span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.mut"}}</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.vec"}}</span>&lt;<span class="text-primary-container">u8</span>&gt;) -&gt; <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.result"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.canonerror_3"}}
+        <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.match_self"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_uint_n_head_out"}} <span class="text-tertiary font-bold">0</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.n_cbor_nint_n_head_out"}} <span class="text-tertiary font-bold">1</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.n_cbor_text_s_head_out"}} <span class="text-tertiary font-bold">3</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.s_len"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.u64"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.out_extend_from_slice_s_as_bytes_cbo"}}<span class="text-secondary font-semibold">if</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.b"}} <span class="text-tertiary font-bold">0xf5</span> } <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.else"}}</span> { <span class="text-tertiary font-bold">0xf4</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_array_a_head_out"}} <span class="text-tertiary font-bold">4</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.a_len"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.u64"}}</span>); <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.for"}}</span> x <span class="text-secondary font-semibold">in</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.a_x_write_out_cbor_map_m"}}
+                <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.let_mut"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.ents"}} <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.vec"}}</span>&lt;(<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.vec"}}</span>&lt;<span class="text-primary-container">u8</span>&gt;, <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.vec"}}</span>&lt;<span class="text-primary-container">u8</span>&gt;)&gt; = <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.vec"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.new"}}
+                <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.for"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.k_v"}} <span class="text-secondary font-semibold">in</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.m_ents_push_k_encode_v_encode_ents_s"}}<span class="text-tertiary font-bold">0</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cmp_b"}}<span class="text-tertiary font-bold">0</span>));
+                <span class="text-secondary font-semibold">if</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.ents_windows"}}<span class="text-tertiary font-bold">2</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.any_w_w"}}<span class="text-tertiary font-bold">0</span>].<span class="text-tertiary font-bold">0</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.w"}}<span class="text-tertiary font-bold">1</span>].<span class="text-tertiary font-bold">0</span>) { <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.return_err"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.canonerror_duplicatemapkey_head_out"}} <span class="text-tertiary font-bold">5</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.ents_len"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.u64"}}</span>);
+                <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.for"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.k_v"}} <span class="text-secondary font-semibold">in</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.ents_out_extend_from_slice_k_out_ext"}}
+        <span class="text-secondary font-semibold">Ok</span>(())
+    }
+}
+
+<span class="text-secondary font-semibold">fn</span> <span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.meta_to_cbor"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.v_metavalue_cbor"}}
+    <span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.floats_padrao_de_bits_exato_sem_norm"}}</span>
+<span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.let"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.inner"}} <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.match"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.v_metavalue_u8_x_cbor_uint_x"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.u64"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.metavalue_u16_x_cbor_uint_x"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.u64"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.metavalue_u32_x_cbor_uint_x"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.u64"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.metavalue_u64_x_cbor_uint_x_metavalu"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.i64"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.metavalue_i16_x_cbor_int_x"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.i64"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.metavalue_i32_x_cbor_int_x"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.i64"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.metavalue_i64_x_cbor_int_x_metavalue"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.u64"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.metavalue_f64_x_cbor_uint_x_to_bits"}}<span class="text-tertiary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.e"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_uint_elem_type"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.u64"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_text"}}<span class="text-tertiary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.i"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_array_items_iter_map_meta_to_cb"}}<span class="text-tertiary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.t"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_uint_v_type_id"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.u64"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_text_2"}}<span class="text-tertiary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.v_4"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.inner_2"}}
+
+<span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.projecao_canonica_versao_alinhamento"}}</span>
+<span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.pub_fn"}}</span> <span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.projection_bytes"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.p_parsedgguf"}} <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.result"}}</span>&lt;<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.vec"}}</span>&lt;<span class="text-primary-container">u8</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.canonerror_2"}}
+    <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.let"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.meta_cbor_map_p_metadata_iter_map_k"}}
+    <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.let_mut"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.ts"}} <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.vec"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.p_tensors_iter_collect_ts_sort_by_a"}}
+    <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.let"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.tensors_cbor_array_ts_iter_map_t_cbo"}}<span class="text-tertiary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.n"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_text_t_name_clone_cbor_text"}}<span class="text-tertiary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.d"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_array_t_dims_iter_map_d_cbor_ui"}}<span class="text-tertiary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.t"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_uint_t_tensor_type_id"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.u64"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_text_3"}}<span class="text-tertiary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.o"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_uint_t_offset_cbor_text"}}<span class="text-tertiary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.s_2"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_uint_t_nbytes_collect_cbor_map"}}<span class="text-tertiary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.v_4"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_uint_p_version"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.u64"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_text_3"}}<span class="text-tertiary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.a"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cbor_uint_p_alignment_cbor_text"}}<span class="text-tertiary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.m"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.meta_cbor_text"}}<span class="text-tertiary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.t_2"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.tensors_encode"}}
+
+<span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.pub_fn"}}</span> <span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.sha256"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.data"}}<span class="text-primary-container">u8</span>]) -&gt; [<span class="text-primary-container">u8</span>; <span class="text-tertiary font-bold">32</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.sha256_digest_data_into"}}
+<span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.pub_fn"}}</span> <span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.projection_digest"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.p_parsedgguf"}} <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.result"}}</span>&lt;[<span class="text-primary-container">u8</span>; <span class="text-tertiary font-bold">32</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.canonerror_4"}} <span class="text-secondary font-semibold">Ok</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.sha256_projection_bytes_p"}}
+
+<span class="text-secondary font-semibold">fn</span> <span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.mth"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.leaves"}}<span class="text-primary-container">u8</span>; <span class="text-tertiary font-bold">32</span>]]) -&gt; [<span class="text-primary-container">u8</span>; <span class="text-tertiary font-bold">32</span>] {
+    <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.match"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.leaves_len"}}
+        <span class="text-tertiary font-bold">0</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.sha256_b"}}<span class="text-tertiary-container">""</span>),
+        <span class="text-tertiary font-bold">1</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.leaves_2"}}<span class="text-tertiary font-bold">0</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.n_2"}}
+            <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.let_mut"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.k"}} <span class="text-tertiary font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.1usize"}}</span>;
+            <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.while"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.k_2"}} <span class="text-tertiary font-bold">2</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.n_k"}} <span class="text-tertiary font-bold">2</span>; }
+            <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.let"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.l_r_mth_leaves_k_mth_leaves_k"}}
+            <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.let_mut"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.h_sha256_new_h_update"}}<span class="text-tertiary font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.1u8"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.h_update_l_h_update_r_h_finalize_int"}}
+
+<span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.raiz_merkle_sobre_os_bytes_dos_tenso"}}</span>
+<span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.pub_fn"}}</span> <span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.tensor_root"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.p_parsedgguf_buf"}}<span class="text-primary-container">u8</span>]) -&gt; [<span class="text-primary-container">u8</span>; <span class="text-tertiary font-bold">32</span>] {
+    <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.let_mut"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.ts"}} <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.vec"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.p_tensors_iter_collect_ts_sort_by_a"}}
+    <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.let"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.leaves_3"}} <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.vec"}}</span>&lt;[<span class="text-primary-container">u8</span>; <span class="text-tertiary font-bold">32</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.ts_iter_map_t"}}
+        <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.let"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.s_p_data_offset_t_offset"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.usize"}}</span>;
+        <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.let"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.data_buf_s_s_t_nbytes"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.usize"}}</span>];
+        <span class="text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.let_mut"}}</span> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.h_sha256_new_h_update_2"}}<span class="text-tertiary font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.0u8"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.h_update_t_name_len"}} <span class="text-secondary font-semibold">as</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.u64"}}</span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.to_le_bytes_h_update_t_name_as_bytes"}}</div>
+</div>
+</div>
+<!-- Editor Bottom Terminal Drawer / Cargo Output Preview -->
+<div class="h-28 bg-surface-container-low border-t border-outline-variant flex flex-col">
+<div class="px-space-md py-1 bg-surface-container border-b border-outline-variant flex items-center justify-between text-label-caps text-on-surface-variant font-label-caps">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-xs text-primary-container" data-icon="terminal">terminal</span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.saida_do_harness_cargo_test_7_7_test"}}</span>
+</div>
+<div class="flex items-center gap-3">
+<span class="text-tertiary">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.todos_os_portoes_deterministicos"}}</span>
+<span class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.time_0_21ms"}}</span>
+</div>
+</div>
+<div class="p-2 overflow-y-auto custom-scrollbar font-mono-sm text-[11px] text-on-surface leading-[16px] bg-surface-container-lowest flex-1">
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.cargo_test_canon_nocapture"}}</span><br/>
+<span class="text-on-surface-variant">   {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.compiling_arkhe_verify_core_v0_2_0_w"}}</span><br/>
+<span class="text-on-surface-variant">    {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.finished_test_unoptimized_debuginfo"}}</span><br/>
+<span class="text-tertiary font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.running_7_tests"}}</span><br/>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.test_cbor_rfc_vectors"}} </span><span class="text-tertiary">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.ok_0_02ms"}}</span><br/>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.test_cbor_map_order_is_by_encoded_ke"}} </span><span class="text-tertiary">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.ok_0_04ms"}}</span><br/>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.test_cbor_duplicate_keys_rejected"}} </span><span class="text-tertiary">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.ok_0_03ms"}}</span><br/>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.test_projection_independent_of_metad"}} </span><span class="text-tertiary">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.ok_0_03ms"}}</span><br/>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.test_projection_preserves_float_bit"}} </span><span class="text-tertiary">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.ok_0_03ms"}}</span><br/>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.test_projection_distinguishes_empty"}} </span><span class="text-tertiary">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.ok_0_03ms"}}</span><br/>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.test_tensor_root_changes_with_one_we"}} </span><span class="text-tertiary">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.ok_0_03ms"}}</span><br/>
+<span class="text-tertiary font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.test_result_ok_7_passed_0_failed_0_i"}}</span>
+</div>
+</div>
+</main>
+<!-- 3. RIGHT PANE: INVARIANT ANALYSIS DRAWER & DEFENSE MATRIX -->
+<aside class="w-80 flex-shrink-0 bg-surface-container-lowest flex flex-col overflow-y-auto custom-scrollbar select-none">
+<!-- Drawer Header -->
+<div class="p-space-sm border-b border-outline-variant bg-surface-container-low flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-secondary" data-icon="policy">policy</span>
+<span class="font-headline-md text-headline-md font-semibold text-primary text-xs">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.analise_de_invariantes_de_seguranca"}}</span>
+</div>
+<span class="px-1.5 py-0.5 bg-tertiary/10 text-tertiary border border-tertiary/30 rounded text-[9px] font-mono-sm">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.fail_closed"}}</span>
+</div>
+<!-- Security Audit Breakdown / τ-Classification Ledger -->
+<div class="p-space-sm border-b border-outline-variant">
+<div class="text-label-caps font-label-caps text-on-surface-variant mb-2 flex items-center justify-between">
+<span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.classification_ledger"}}</span>
+<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.nivel_4_alto"}}</span>
+</div>
+<div class="space-y-1.5 text-[11px] font-mono-sm">
+<div class="p-2 bg-surface-container-low border border-outline-variant rounded">
+<div class="flex justify-between items-center text-primary">
+<span class="font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.structural_rigidity"}}</span>
+<span class="text-tertiary">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.100_pass"}}</span>
+</div>
+<p class="text-[10px] text-on-surface-variant mt-0.5">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.strict_24_byte_magic_fixture_little"}}</p>
+</div>
+<div class="p-2 bg-surface-container-low border border-primary-container/40 rounded bg-primary-container/5">
+<div class="flex justify-between items-center text-primary">
+<span class="font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.deterministic_canon"}}</span>
+<span class="text-tertiary-container font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.100_pass"}}</span>
+</div>
+<p class="text-[10px] text-on-surface mt-0.5">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.rfc_8949_4_2_1_byte_ordered_keys_pre"}}</p>
+</div>
+<div class="p-2 bg-surface-container-low border border-outline-variant rounded">
+<div class="flex justify-between items-center text-primary">
+<span class="font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.identidade_de_atestacao"}}</span>
+<span class="text-tertiary">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.ed25519_strict"}}</span>
+</div>
+<p class="text-[10px] text-on-surface-variant mt-0.5">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.dual_hash_binding_blake3_stream_sha"}}</p>
+</div>
+<div class="p-2 bg-surface-container-low border border-outline-variant rounded">
+<div class="flex justify-between items-center text-primary">
+<span class="font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.combinator_non_vacuity"}}</span>
+<span class="text-error font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.armed_reject"}}</span>
+</div>
+<p class="text-[10px] text-on-surface-variant mt-0.5">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.o_estado_pendente_e_estritamente_con"}}</p>
+</div>
+</div>
+</div>
+<!-- Attack Vector Defense Matrix -->
+<div class="p-space-sm border-b border-outline-variant">
+<div class="text-label-caps font-label-caps text-on-surface-variant mb-2">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.matriz_de_defesa_de_vetores_de_ataqu"}}</div>
+<div class="space-y-2 text-[10px] font-mono-sm">
+<div class="p-2 bg-surface-container border border-outline-variant rounded">
+<div class="flex items-center justify-between text-on-surface">
+<span class="font-semibold text-error">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.divergencia_de_ordem_lexica"}}</span>
+<span class="px-1 bg-tertiary-container/20 text-tertiary-container rounded border border-tertiary-container/30 font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.defeated"}}</span>
+</div>
+<div class="text-on-surface-variant mt-1">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.keys_sorted_by_encoded_cbor_bytes_le"}}</div>
+</div>
+<div class="p-2 bg-surface-container border border-outline-variant rounded">
+<div class="flex items-center justify-between text-on-surface">
+<span class="font-semibold text-error">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.ambiguidade_de_chave_duplicada"}}</span>
+<span class="px-1 bg-tertiary-container/20 text-tertiary-container rounded border border-tertiary-container/30 font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.defeated"}}</span>
+</div>
+<div class="text-on-surface-variant mt-1">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.window_checks_reject_duplicated_map"}} <code class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.canonerror_duplicatemapkey"}}</code> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.strictly_failing_closed"}}</div>
+</div>
+<div class="p-2 bg-surface-container border border-outline-variant rounded">
+<div class="flex items-center justify-between text-on-surface">
+<span class="font-semibold text-error">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.float_canonicalization_collapse"}}</span>
+<span class="px-1 bg-tertiary-container/20 text-tertiary-container rounded border border-tertiary-container/30 font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.defeated"}}</span>
+</div>
+<div class="text-on-surface-variant mt-1">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.exact_bit_patterns_via"}} <code class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.to_bits"}}</code> {{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.preserves_0_0_vs_0_0_and_distinct_na"}}</div>
+</div>
+<div class="p-2 bg-surface-container border border-outline-variant rounded">
+<div class="flex items-center justify-between text-on-surface">
+<span class="font-semibold text-error">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.ataque_de_segunda_pre_imagem_merkle"}}</span>
+<span class="px-1 bg-tertiary-container/20 text-tertiary-container rounded border border-tertiary-container/30 font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.defeated"}}</span>
+</div>
+<div class="text-on-surface-variant mt-1">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.prefixos_de_dominio_rfc_6962_0x00_na"}}</div>
+</div>
+</div>
+</div>
+<!-- Raw Bytes Canonical CBOR / RFC 8949 Fixture -->
+<div class="p-space-sm border-b border-outline-variant">
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-caps font-label-caps text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.canonical_fixture_rfc_8949"}}</span>
+<span class="text-[9px] text-primary">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.map_byte_sort"}}</span>
+</div>
+<div class="bg-surface-container-lowest p-2 border border-outline-variant rounded font-mono-sm text-[10px] text-secondary leading-tight space-y-1">
+<div class="flex justify-between">
+<span class="text-on-surface-variant">0000:</span>
+<span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.a2_61_62_02"}}</span> <!-- {"b": 2} -->
+<span class="text-tertiary">62 61 61 01</span> <!-- {"aa": 1} -->
+</div>
+<div class="pt-1 text-[9px] text-on-surface-variant flex items-center justify-between border-t border-outline-variant/40 mt-1">
+<span>{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.pattern_b_2_aa_1"}}</span>
+<span class="text-tertiary">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.rfc_8949_app_a"}}</span>
+</div>
+</div>
+</div>
+<!-- Test Harness Micro-Telemetry -->
+<div class="p-space-sm">
+<div class="text-label-caps font-label-caps text-on-surface-variant mb-1.5">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.telemetria_de_integridade"}}</div>
+<div class="grid grid-cols-2 gap-2 text-center text-[10px]">
+<div class="p-1.5 bg-surface-container border border-outline-variant rounded">
+<div class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.velocidade_de_hash_canonico"}}</div>
+<div class="text-primary font-bold text-xs mt-0.5">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.3_4_gb_s"}}</div>
+</div>
+<div class="p-1.5 bg-surface-container border border-outline-variant rounded">
+<div class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.desvio_de_prova"}}</div>
+<div class="text-tertiary font-bold text-xs mt-0.5">{{t "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.0_000_ppm"}}</div>
+</div>
+</div>
+</div>
+</aside>
+</div>
+<!-- Inline Logic for Copy and Cargo Verification Micro-Interactions -->
+<script>
+    // Copy Crate Action
+    document.getElementById('btn-copy-crate').addEventListener('click', () => {
+      const codeText = document.getElementById('code-content').innerText;
+      navigator.clipboard.writeText(codeText);
+      const original = document.getElementById('btn-copy-crate').innerHTML;
+      document.getElementById('btn-copy-crate').innerHTML = `
+        <span class="material-symbols-outlined text-sm text-tertiary" data-icon="check">check</span>
+        <span class="text-tertiary">Copied</span>
+      `;
+      setTimeout(() => {
+        document.getElementById('btn-copy-crate').innerHTML = original;
+      }, 1500);
+    });
+
+    // Run Verify Cargo Action with Visual Micro-Reaction
+    document.getElementById('btn-verify-cargo').addEventListener('click', () => {
+      const btn = document.getElementById('btn-verify-cargo');
+      btn.innerHTML = `<span class="material-symbols-outlined text-sm animate-spin" data-icon="sync">sync</span> <span>Compiling...</span>`;
+      setTimeout(() => {
+        btn.innerHTML = `<span class="material-symbols-outlined text-sm" data-icon="check_circle">check_circle</span> <span>7/7 PASS (0.21ms)</span>`;
+        setTimeout(() => {
+          btn.innerHTML = `<span class="material-symbols-outlined text-sm" data-icon="play_arrow">play_arrow</span> <span>Verify Cargo Test</span>`;
+        }, 2000);
+      }, 500);
+    });
+</script>
+</body>

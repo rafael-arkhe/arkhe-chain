@@ -326,8 +326,13 @@ jobs:
         with: {persist-credentials: false}
       - uses: actions/setup-node@v4
         with: { node-version: "22" }
+      - name: Validate pt-BR templates, catalogs and zero HTML drift
+        run: node i18n/scripts/build_i18n.mjs --check
       - name: Run pt-BR localization validator
         run: node scripts/check_ptbr_localization.mjs
+      - name: Run chladni-dashboard unit tests
+        working-directory: apps/chladni-dashboard
+        run: node --test tests/http.test.mjs tests/protocol.test.mjs
 
   ptbr-hygiene:
     name: pt-BR Hygiene Baseline Check

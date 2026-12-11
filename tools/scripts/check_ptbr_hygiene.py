@@ -677,7 +677,7 @@ def collect_violations(root: Path, files: list[str]) -> list[Violation]:
         except OSError:
             continue
 
-        if is_html:
+        if is_html and not rel.startswith("i18n/templates/"):
             violations.extend(check_html_lang(rel, text))
 
         if is_term_target:

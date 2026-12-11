@@ -1,8 +1,10 @@
 # Admissão
 
+Idioma: Português (canônico) | [English](en/protocol/admissao.md)
+
 `ArkheNode::ingest` recebe uma `Transaction`. Não existe uma segunda função que receba a transação e o veredito separadamente.
 
-O payload é o CBOR canônico de `arkhe_core::decision::DecisionVerdict`, domínio `AKG:VERDICT:v1`. O mapa possui as chaves `version`, `subject`, `event_type`, `policy_id`, `policy_digest`, `rule_id`, `decision` (`ALLOW` ou `REJECT`) e `reason` (`RULE_ALLOWED`, `RULE_REJECTED`, `NO_RULE_MATCHED`, `POLICY_UNAVAILABLE` ou `EMERGENCY_STOP`). Apenas `RULE_ALLOWED` produz `Allow`. O `subject` do veredito deve ser igual a `Transaction::subject`.
+O payload é o CBOR canônico de `arkhe_core::decision::DecisionVerdict`, domínio `AKG:VERDICT:v1`. O mapa possui as chaves `version`, `subject`, `event_type`, `policy_id`, `policy_digest`, `rule_id`, `decision` (`ALLOW` ou `REJECT`) e `reason` (`RULE_ALLOWED`, `RULE_REJECTED`, `NO_RULE_MATCHED`, `POLICY_UNAVAILABLE` ou `EMERGENCY_STOP`). Somente `RULE_ALLOWED` produz `Allow`. O campo `subject` do veredito deve ser igual a `Transaction::subject`.
 
 `subject` inclui `signature_mldsa` e exclui o payload e `sender_signature`.
 
@@ -21,10 +23,10 @@ A ordem em `apply_tx` é formato (shape), chave Ed25519, verificação Ed25519, 
 
 ## Nonce, valor e fila
 
-O nonce deve ser o próximo da conta. Qualquer outro valor resulta em `BadNonce`. Um veredito diferente de allow não consome nonce, mas a transação ainda precisa de assinaturas válidas para chegar a `Admission("not-allow")`.
+O nonce deve ser o próximo da conta. Qualquer outro valor é `BadNonce`. Um veredito diferente de allow não consome nonce, mas a transação ainda precisa de assinaturas válidas para alcançar `Admission("not-allow")`.
 
-Valor zero não altera saldos e ainda assim acrescenta uma folha à MMR. Transferência para a mesma conta resulta em `SelfTransfer`. Saldo insuficiente resulta em `InsufficientBalance` e a transação não entra no mempool.
+Valor zero não altera saldos e ainda anexa uma folha à MMR. Transferência para a mesma conta é `SelfTransfer`. Saldo insuficiente é `InsufficientBalance` e a transação não entra no mempool.
 
-O mempool comporta 1000 transações. O payload comporta até 4096 bytes. Um bloco sela no máximo 250 transações. `propose_and_seal_block` apenas estende a ponta (tip) deste nó em um bloco. O timestamp deve ser maior que zero e maior que o do bloco pai.
+O mempool comporta 1000 transações. O payload comporta até 4096 bytes. Um bloco sela no máximo 250 transações. `propose_and_seal_block` estende o tip deste nó em apenas uma unidade. O timestamp deve ser maior que zero e maior que o do pai.
 
-`emergency.halt=true` em `arkhe-chain.properties` bloqueia ingestão, selagem e importação. Texto que não seja exatamente `true` ou `false` resulta em `HaltConfig` e o nó permanece parado.
+`emergency.halt=true` em `arkhe-chain.properties` bloqueia ingestão, selagem e importação. Qualquer texto que não seja exatamente `true` ou `false` é `HaltConfig` e o nó permanece parado.

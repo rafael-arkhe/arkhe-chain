@@ -1,0 +1,518 @@
+<body class="bg-canvas-subtle text-text-primary font-body-md antialiased overflow-hidden min-h-screen">
+<!-- ========================================================================= -->
+<!-- 1. TOP NAVIGATION BAR (Shared Component Anchor)                           -->
+<!-- ========================================================================= -->
+<header class="w-full px-6 h-14 flex items-center justify-between border-b border-border-subtle bg-canvas-base z-30 fixed top-0 left-0">
+<div class="flex items-center gap-6">
+<div class="flex items-center gap-3">
+<span class="flex items-center justify-center w-7 h-7 bg-primary text-canvas-base rounded text-label-md font-semibold">
+          {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.text"}}
+        </span>
+<span class="text-headline-sm font-headline-sm font-semibold tracking-tight text-primary">
+          {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.arkhe_protocol_engine"}}
+        </span>
+</div>
+<!-- Search on left -->
+<div class="relative w-64 hidden lg:block">
+<span class="material-symbols-outlined absolute left-2.5 top-2.5 text-text-tertiary text-[16px]">search</span>
+<input class="w-full pl-8 pr-3 py-1 bg-canvas-subtle border border-border-subtle rounded text-body-sm text-text-primary focus:outline-none focus:ring-1 focus:ring-primary font-label-sm" placeholder="{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.buscar_digest_op_id_mmr"}}" readonly="" type="text" value="op_8fbc29e08a"/>
+</div>
+<!-- Top Nav Links: 'Inclusion Proofs' is Active based on M20 modal context -->
+<nav class="hidden md:flex items-center gap-5 text-label-md">
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">{{t "common.audit_trail"}}</a>
+<a class="text-text-primary font-semibold border-b-2 border-primary pb-1" href="#">{{t "common.inclusion_proofs"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.wormgraph"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">{{t "common.hardware_enclaves"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">{{t "common.revocation_registry"}}</a>
+</nav>
+</div>
+<div class="flex items-center gap-3">
+<button class="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 text-label-sm border border-border-subtle rounded text-text-primary hover:bg-canvas-subtle transition-colors duration-150">
+<span class="material-symbols-outlined text-[16px]">terminal</span>
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.exportar_jcs"}}</span>
+</button>
+<button class="inline-flex items-center gap-1.5 px-3 py-1 text-label-sm bg-primary text-canvas-base rounded hover:bg-neutral-800 transition-colors duration-150 font-medium">
+<span class="material-symbols-outlined text-[16px]">verified_user</span>
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.verificar_offline_wasm"}}</span>
+</button>
+<div class="h-4 w-px bg-border-subtle mx-1"></div>
+<div class="flex items-center gap-2 pl-1">
+<div class="w-7 h-7 rounded bg-border-muted flex items-center justify-center text-text-secondary text-label-sm font-semibold border border-border-subtle">
+          OP
+        </div>
+<div class="hidden xl:flex flex-col text-left">
+<span class="text-body-sm font-medium leading-none text-text-primary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.operador_criptografico_credenciado"}}</span>
+<span class="text-code-inline text-text-tertiary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.ed25519_pub_73a1"}}</span>
+</div>
+</div>
+</div>
+</header>
+<!-- ========================================================================= -->
+<!-- 2. SIDEBAR NAVIGATION (Shared Component Anchor)                           -->
+<!-- ========================================================================= -->
+<aside class="fixed top-14 left-0 bottom-0 w-64 flex flex-col justify-between p-3 border-r border-border-subtle bg-canvas-subtle z-20">
+<div class="space-y-4">
+<!-- SideNav Brand Identity Anchor -->
+<div class="px-3 pt-2 pb-1 border-b border-border-subtle">
+<div class="text-headline-sm font-headline-sm font-bold text-text-primary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.arkhe_kernel_v4_2"}}</div>
+<div class="text-label-sm text-text-tertiary font-label-sm mt-0.5">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.mmr_checkpoint_849_204"}}</div>
+</div>
+<!-- Navigation Tabs: 'Proof Explorer' is active matching primary verification screen -->
+<nav class="space-y-0.5">
+<a class="flex items-center gap-3 px-3 py-2 text-text-primary bg-canvas-base border-l-2 border-primary font-medium text-body-sm" href="#">
+<span class="material-symbols-outlined text-text-primary">verified_user</span>
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.explorador_de_provas"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined">memory</span>
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.atestacao_de_enclave"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined">hub</span>
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.ancora_rekor"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined">fact_check</span>
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.status_list_v1_0"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined">key</span>
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.chaves_ed25519"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined">history</span>
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.log_de_raiz_de_epoca"}}</span>
+</a>
+</nav>
+</div>
+<!-- CTA & Footer Tabs -->
+<div class="space-y-3 pt-3 border-t border-border-subtle">
+<button class="w-full flex items-center justify-center gap-2 py-1.5 px-3 bg-canvas-base border border-border-subtle text-text-primary text-label-md font-medium rounded hover:bg-border-subtle transition-colors duration-150">
+<span class="material-symbols-outlined text-[16px]">anchor</span>
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.ancorar_estado"}}</span>
+</button>
+<div class="space-y-0.5">
+<a class="flex items-center gap-3 px-3 py-1.5 text-text-secondary hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]">terminal</span>
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.diagnostico_do_sistema"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-1.5 text-text-secondary hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]">menu_book</span>
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.documentacao_da_api"}}</span>
+</a>
+</div>
+</div>
+</aside>
+<!-- ========================================================================= -->
+<!-- 3. BACKGROUND CANVAS: PAINEL DE VERIFICAÇÕES (Simulated under overlay)     -->
+<!-- ========================================================================= -->
+<main aria-hidden="true" class="ml-64 mt-14 p-6 min-h-[calc(100vh-3.5rem)] filter blur-[1.5px] pointer-events-none select-none opacity-80">
+<!-- Header of background view -->
+<div class="flex items-center justify-between pb-4 border-b border-border-subtle mb-6">
+<div>
+<h1 class="text-headline-md font-headline-md text-text-primary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.painel_de_verificacoes_criptografica"}}</h1>
+<p class="text-body-sm font-body-sm text-text-secondary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.registro_imutavel_de_recebimentos_e"}}</p>
+</div>
+<div class="flex items-center gap-3">
+<span class="text-code-inline font-code-inline bg-canvas-base border border-border-subtle px-2.5 py-1 rounded">
+          {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.status_de_sincronizacao_sincronizado"}}
+        </span>
+</div>
+</div>
+<!-- High Density Tabular Overview -->
+<div class="bg-canvas-base border border-border-subtle rounded overflow-hidden">
+<table class="w-full text-left text-body-sm border-collapse">
+<thead>
+<tr class="bg-canvas-subtle border-b border-border-subtle text-text-secondary font-label-sm text-label-sm">
+<th class="py-2.5 px-4 font-medium">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.recibo_id_da_operacao"}}</th>
+<th class="py-2.5 px-4 font-medium">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.tipo_canal"}}</th>
+<th class="py-2.5 px-4 font-medium">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.hash_blake3"}}</th>
+<th class="py-2.5 px-4 font-medium">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.posicao_mmr"}}</th>
+<th class="py-2.5 px-4 font-medium">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.icp_brasil"}}</th>
+<th class="py-2.5 px-4 font-medium text-right">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.valor_brl"}}</th>
+<th class="py-2.5 px-4 font-medium">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.estado"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-border-subtle font-code-inline text-code-inline">
+<tr class="bg-status-pending-bg/30">
+<td class="py-2.5 px-4 font-medium text-text-primary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.849_204_op_8fbc29e0_a91c"}}</td>
+<td class="py-2.5 px-4 text-text-secondary font-body-sm">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.pix_liquidado"}}</td>
+<td class="py-2.5 px-4 text-text-tertiary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.blake3_e3b0c442_890a"}}</td>
+<td class="py-2.5 px-4 text-text-secondary tabular-nums">1,698,407</td>
+<td class="py-2.5 px-4 text-status-pass-text">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.valido_a1_serpro"}}</td>
+<td class="py-2.5 px-4 text-right tabular-nums text-text-primary">15.000,00</td>
+<td class="py-2.5 px-4">
+<span class="inline-block px-1.5 py-0.5 bg-status-pass-bg text-status-pass-text border border-status-pass-border rounded text-[11px] font-semibold">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.theorem"}}</span>
+</td>
+</tr>
+<tr>
+<td class="py-2.5 px-4 text-text-primary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.849_203_op_02ad3819_4bc1"}}</td>
+<td class="py-2.5 px-4 text-text-secondary font-body-sm">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.pix_liquidado"}}</td>
+<td class="py-2.5 px-4 text-text-tertiary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.blake3_99b1a03c_ff21"}}</td>
+<td class="py-2.5 px-4 text-text-secondary tabular-nums">1,698,406</td>
+<td class="py-2.5 px-4 text-status-pass-text">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.valido_a3_valid"}}</td>
+<td class="py-2.5 px-4 text-right tabular-nums text-text-primary">420,50</td>
+<td class="py-2.5 px-4">
+<span class="inline-block px-1.5 py-0.5 bg-status-pass-bg text-status-pass-text border border-status-pass-border rounded text-[11px] font-semibold">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.theorem"}}</span>
+</td>
+</tr>
+<tr>
+<td class="py-2.5 px-4 text-text-primary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.849_202_op_92bf44a1_7e88"}}</td>
+<td class="py-2.5 px-4 text-text-secondary font-body-sm">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.str_ted_transf"}}</td>
+<td class="py-2.5 px-4 text-text-tertiary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.blake3_883bfca0_102a"}}</td>
+<td class="py-2.5 px-4 text-text-secondary tabular-nums">1,698,405</td>
+<td class="py-2.5 px-4 text-text-tertiary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.nao_requerido"}}</td>
+<td class="py-2.5 px-4 text-right tabular-nums text-text-primary">1.250.000,00</td>
+<td class="py-2.5 px-4">
+<span class="inline-block px-1.5 py-0.5 bg-status-pass-bg text-status-pass-text border border-status-pass-border rounded text-[11px] font-semibold">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.theorem"}}</span>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+</main>
+<!-- ========================================================================= -->
+<!-- 4. MODAL OVERLAY & MODAL M3 (Verification Result) + M20 (Proof Details)  -->
+<!-- ========================================================================= -->
+<div aria-labelledby="modal-title" aria-modal="true" class="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 overflow-y-auto bg-slate-900/40 backdrop-blur-sm" role="dialog">
+<!-- Modal Window (max-w-4xl / 960px institutional paper surface) -->
+<div class="relative w-full max-w-4xl bg-canvas-base border border-border-subtle rounded shadow-sm overflow-hidden my-auto max-h-[92vh] flex flex-col">
+<!-- ======================================================================= -->
+<!-- MODAL HEADER                                                            -->
+<!-- ======================================================================= -->
+<div class="px-6 py-4 border-b border-border-subtle bg-canvas-base flex flex-col sm:flex-row sm:items-center justify-between gap-3 shrink-0">
+<div>
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[20px]">verified</span>
+<h2 class="text-headline-md font-headline-md font-semibold text-text-primary" id="modal-title">
+              {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.resultado_da_verificacao_recibo_pix"}}
+            </h2>
+</div>
+<div class="flex flex-wrap items-center gap-3 mt-1 text-code-inline font-code-inline text-text-secondary">
+<span class="flex items-center gap-1">
+<span class="text-text-tertiary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.op_id"}}</span>
+<span class="bg-canvas-subtle px-1.5 py-0.5 border border-border-subtle rounded text-text-primary font-medium">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.op_8fbc29e0_a91c"}}</span>
+<button class="hover:text-primary transition-colors duration-150" title="{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.copiar_op_id"}}">
+<span class="material-symbols-outlined text-[14px]">content_copy</span>
+</button>
+</span>
+<span class="text-border-muted">•</span>
+<span class="flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px] text-text-tertiary">schedule</span>
+<span class="tabular-nums">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.2026_10_24t14_32_08z_utc"}}</span>
+</span>
+<span class="text-border-muted">•</span>
+<span class="text-text-tertiary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.epoch"}} <strong class="text-text-primary font-normal">#4,188</strong></span>
+</div>
+</div>
+<!-- Master Verdict Badge -->
+<div class="flex items-center gap-2 shrink-0">
+<div class="px-3 py-1 bg-status-pass-bg border border-status-pass-border rounded text-status-pass-text flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px]">check_circle</span>
+<span class="font-label-sm text-label-sm font-semibold tracking-wider">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.teorema_verificado"}}</span>
+</div>
+<button aria-label="{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.fechar_modal"}}" class="p-1.5 text-text-tertiary hover:text-text-primary hover:bg-canvas-subtle rounded transition-colors duration-150">
+<span class="material-symbols-outlined text-[20px]">close</span>
+</button>
+</div>
+</div>
+<!-- ======================================================================= -->
+<!-- MODAL SCROLLABLE BODY                                                   -->
+<!-- ======================================================================= -->
+<div class="p-6 overflow-y-auto space-y-6">
+<!-- 4-EIXOS DE VERIFICAÇÃO COM HONESTIDADE EPISTÊMICA -->
+<section aria-labelledby="eixos-verificacao-heading">
+<div class="flex items-center justify-between mb-2.5">
+<h3 class="text-label-md font-label-md text-text-secondary font-semibold uppercase tracking-wider" id="eixos-verificacao-heading">
+              {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.eixos_institucionais_de_verificacao"}}
+            </h3>
+<span class="text-body-sm font-body-sm text-text-tertiary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.criterio_de_politica_regra_br_pix_v2"}}</span>
+</div>
+<div class="grid grid-cols-1 md:grid-cols-4 gap-3">
+<!-- Eixo 1: Hardware Enclave (TEE) -> NOT_CHECKED / PENDING -->
+<div class="p-3 border border-border-subtle bg-canvas-subtle rounded flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between mb-1.5">
+<span class="text-body-sm font-medium text-text-primary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.enclave_tee"}}</span>
+<span class="px-1.5 py-0.5 text-[10px] font-label-sm font-semibold bg-status-pending-bg text-status-pending-text border border-status-pending-border rounded">
+                    {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.not_checked"}}
+                  </span>
+</div>
+<p class="text-[11px] font-body-sm text-text-secondary leading-tight">
+                  {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.atestacao_remota_sgx_tdx_nao_exigida"}}
+                </p>
+</div>
+<div class="mt-2 pt-2 border-t border-border-subtle text-[11px] font-code-inline text-text-tertiary">
+                {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.policy_tee_optional"}}
+              </div>
+</div>
+<!-- Eixo 2: Identidade Legal (ICP-Brasil) -> VERIFIED -->
+<div class="p-3 border border-border-subtle bg-canvas-subtle rounded flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between mb-1.5">
+<span class="text-body-sm font-medium text-text-primary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.icp_brasil"}}</span>
+<span class="px-1.5 py-0.5 text-[10px] font-label-sm font-semibold bg-status-pass-bg text-status-pass-text border border-status-pass-border rounded">
+                    {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.verified"}}
+                  </span>
+</div>
+<p class="text-[11px] font-body-sm text-text-secondary leading-tight">
+                  {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.certificado_e_cnpj_a1_valido_ac_serp"}}
+                </p>
+</div>
+<div class="mt-2 pt-2 border-t border-border-subtle text-[11px] font-code-inline text-text-tertiary truncate">
+                {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.cnpj_00_360_305_0001_04"}}
+              </div>
+</div>
+<!-- Eixo 3: Ancoragem WormGraph (MMR + Rekor) -> VERIFIED -->
+<div class="p-3 border border-border-subtle bg-canvas-subtle rounded flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between mb-1.5">
+<span class="text-body-sm font-medium text-text-primary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.wormgraph_mmr"}}</span>
+<span class="px-1.5 py-0.5 text-[10px] font-label-sm font-semibold bg-status-pass-bg text-status-pass-text border border-status-pass-border rounded">
+                    {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.verified"}}
+                  </span>
+</div>
+<p class="text-[11px] font-body-sm text-text-secondary leading-tight">
+                  {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.checkpoint_849_204_ancorado_rekor_lo"}}
+                </p>
+</div>
+<div class="mt-2 pt-2 border-t border-border-subtle text-[11px] font-code-inline text-text-tertiary">
+                {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.rekor_14_092_pass"}}
+              </div>
+</div>
+<!-- Eixo 4: Lista de Revogação -> VERIFIED -->
+<div class="p-3 border border-border-subtle bg-canvas-subtle rounded flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between mb-1.5">
+<span class="text-body-sm font-medium text-text-primary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.status_de_revogacao"}}</span>
+<span class="px-1.5 py-0.5 text-[10px] font-label-sm font-semibold bg-status-pass-bg text-status-pass-text border border-status-pass-border rounded">
+                    {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.verified"}}
+                  </span>
+</div>
+<p class="text-[11px] font-body-sm text-text-secondary leading-tight">
+                  {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.bitstring_v1_0_indice_bit_4_912_veri"}}
+                </p>
+</div>
+<div class="mt-2 pt-2 border-t border-border-subtle text-[11px] font-code-inline text-text-tertiary">
+                {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.bit_4_912_0x0_ok"}}
+              </div>
+</div>
+</div>
+</section>
+<!-- ===================================================================== -->
+<!-- SEÇÃO M20: PROVA DE INCLUSÃO CRIPTOGRÁFICA MMR (WormGraph Merkle Mountain Range) -->
+<!-- ===================================================================== -->
+<section aria-labelledby="mmr-proof-heading" class="border border-border-subtle rounded bg-canvas-base">
+<div class="px-4 py-3 bg-canvas-subtle border-b border-border-subtle flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-primary text-[18px]">account_tree</span>
+<h3 class="text-headline-sm font-headline-sm font-semibold text-text-primary" id="mmr-proof-heading">
+                {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.m20_prova_de_inclusao_merkle_mountai"}}
+              </h3>
+</div>
+<div class="flex items-center gap-2 text-label-sm font-label-sm text-text-tertiary">
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.algoritmo"}} <strong class="text-text-primary font-normal">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.blake3"}}</strong></span>
+<span class="text-border-muted">•</span>
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.assinatura"}} <strong class="text-text-primary font-normal">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.ed25519"}}</strong></span>
+</div>
+</div>
+<div class="p-4 space-y-4">
+<!-- DIAGRAMA HIERÁRQUICO SÓBRIO (Leaf -> Node Bagging -> MMR Root -> Checkpoint Assinado) -->
+<div class="p-3 bg-canvas-subtle border border-border-subtle rounded">
+<div class="text-label-sm font-label-sm text-text-secondary mb-2 font-medium">
+                {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.caminho_estruturado_da_prova_audit_p"}}
+              </div>
+<!-- Step Flow -->
+<div class="grid grid-cols-1 md:grid-cols-4 gap-2 text-body-sm">
+<!-- Passo 1: Leaf -->
+<div class="bg-canvas-base p-2.5 border border-border-subtle rounded relative">
+<div class="flex items-center justify-between mb-1 text-[11px] font-label-sm text-text-tertiary">
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.1_folha_atual"}}</span>
+<span class="text-text-primary font-semibold">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.pos_1_698_407"}}</span>
+</div>
+<div class="text-code-inline font-code-inline text-text-primary font-medium truncate" title="{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.blake3_e3b0c44298fc1c149afbf4c8996fb"}}">
+                    {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.blake3_e3b0c442"}}
+                  </div>
+<div class="text-[10px] text-text-secondary mt-1">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.leaf_index_849_204"}}</div>
+</div>
+<!-- Passo 2: Picos MMR -->
+<div class="bg-canvas-base p-2.5 border border-border-subtle rounded relative">
+<div class="flex items-center justify-between mb-1 text-[11px] font-label-sm text-text-tertiary">
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.2_picos_mmr"}}</span>
+<span class="text-text-primary font-semibold">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.2_picos_ativos"}}</span>
+</div>
+<div class="text-code-inline font-code-inline text-text-primary truncate">
+                    {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.p0_blake3_7a419b"}}
+                  </div>
+<div class="text-code-inline font-code-inline text-text-secondary truncate text-[11px]">
+                    {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.p1_blake3_9f02c1"}}
+                  </div>
+</div>
+<!-- Passo 3: Node Bagging -->
+<div class="bg-canvas-base p-2.5 border border-border-subtle rounded relative">
+<div class="flex items-center justify-between mb-1 text-[11px] font-label-sm text-text-tertiary">
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.3_bagging_step"}}</span>
+<span class="text-status-pass-text font-semibold">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.h_p0_p1"}}</span>
+</div>
+<div class="text-code-inline font-code-inline text-text-primary font-medium truncate">
+                    {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.blake3_04d166"}}
+                  </div>
+<div class="text-[10px] text-text-secondary mt-1">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.fusao_deterministica"}}</div>
+</div>
+<!-- Passo 4: MMR Root + Kernel Sig -->
+<div class="bg-status-pass-bg/40 p-2.5 border border-status-pass-border rounded relative">
+<div class="flex items-center justify-between mb-1 text-[11px] font-label-sm text-status-pass-text">
+<span class="font-semibold">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.4_root_assinada"}}</span>
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.ed25519_ok"}}</span>
+</div>
+<div class="text-code-inline font-code-inline text-text-primary font-medium truncate" title="{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.sig_d92f1b88e02c918347f89b"}}">
+                    {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.sig_d92f1b88"}}
+                  </div>
+<div class="text-[10px] text-status-pass-text font-medium mt-1">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.epoch_4_188_anchor"}}</div>
+</div>
+</div>
+</div>
+<!-- Detalhes Técnicos dos Nós Criptográficos (Row-by-Row audit list) -->
+<div class="border border-border-subtle rounded overflow-hidden text-body-sm">
+<div class="bg-canvas-subtle px-3 py-1.5 border-b border-border-subtle font-label-sm text-label-sm text-text-secondary flex justify-between">
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.identificador_criptografico_primitiv"}}</span>
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.valor_hex_estado_de_inclusao"}}</span>
+</div>
+<div class="divide-y divide-border-subtle font-code-inline text-code-inline">
+<!-- Leaf Hash -->
+<div class="p-3 bg-canvas-base flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-canvas-subtle transition-colors duration-150">
+<div class="flex items-center gap-2">
+<span class="text-text-tertiary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.leaf_hash"}}</span>
+<span class="text-text-primary font-semibold">0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855</span>
+</div>
+<div class="flex items-center gap-2 shrink-0">
+<span class="text-text-tertiary text-label-sm">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.leaf_849_204"}}</span>
+<button class="text-text-secondary hover:text-text-primary transition-colors duration-150" title="{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.copiar_hash"}}">
+<span class="material-symbols-outlined text-[16px]">content_copy</span>
+</button>
+</div>
+</div>
+<!-- MMR Peak 0 -->
+<div class="p-3 bg-canvas-base flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-canvas-subtle transition-colors duration-150">
+<div class="flex items-center gap-2">
+<span class="text-text-tertiary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.peak_0_height_19"}}</span>
+<span class="text-text-primary">0x7a419b33e144a0b2cc982b1d4400e981aa7166120934ffeed121bca90821d341</span>
+</div>
+<div class="flex items-center gap-2 shrink-0">
+<span class="text-status-pass-text text-label-sm">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.valido"}}</span>
+<button class="text-text-secondary hover:text-text-primary transition-colors duration-150" title="{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.copiar_hash"}}">
+<span class="material-symbols-outlined text-[16px]">content_copy</span>
+</button>
+</div>
+</div>
+<!-- MMR Peak 1 -->
+<div class="p-3 bg-canvas-base flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-canvas-subtle transition-colors duration-150">
+<div class="flex items-center gap-2">
+<span class="text-text-tertiary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.peak_1_height_3"}}</span>
+<span class="text-text-primary">0x9f02c11877a3df04cb88921ec56711802be99341aa4401bbdc7190034a78c120</span>
+</div>
+<div class="flex items-center gap-2 shrink-0">
+<span class="text-status-pass-text text-label-sm">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.valido"}}</span>
+<button class="text-text-secondary hover:text-text-primary transition-colors duration-150" title="{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.copiar_hash"}}">
+<span class="material-symbols-outlined text-[16px]">content_copy</span>
+</button>
+</div>
+</div>
+<!-- MMR Root Checkpoint -->
+<div class="p-3 bg-canvas-base flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-canvas-subtle transition-colors duration-150">
+<div class="flex items-center gap-2">
+<span class="text-text-tertiary font-semibold text-text-primary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.mmr_root"}}</span>
+<span class="text-text-primary font-semibold">0x04d1668e1b3490aa189ce4b8702b89013acde4115e982187bcf9910245a1f0a2</span>
+</div>
+<div class="flex items-center gap-2 shrink-0">
+<span class="px-1.5 py-0.5 bg-status-pass-bg text-status-pass-text border border-status-pass-border rounded text-[10px] font-semibold">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.checkpoint_849_204"}}</span>
+</div>
+</div>
+<!-- Kernel Signature -->
+<div class="p-3 bg-canvas-base flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-canvas-subtle transition-colors duration-150">
+<div class="flex items-center gap-2">
+<span class="text-text-tertiary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.ed25519_sig"}}</span>
+<span class="text-text-secondary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.sig_d92f1b88e02c918347f89b02_c89011b"}}</span>
+</div>
+<div class="flex items-center gap-2 shrink-0 text-text-secondary text-label-sm">
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.pubkey"}}</span>
+<span class="text-text-primary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.ed25519_pub_73a1"}}</span>
+</div>
+</div>
+</div>
+</div>
+</div>
+</section>
+<!-- ===================================================================== -->
+<!-- DADOS CANÓNICOS DA OPERAÇÃO (JCS - JSON CANONICALIZATION SCHEME)       -->
+<!-- ===================================================================== -->
+<section aria-labelledby="jcs-payload-heading" class="border border-border-subtle rounded bg-canvas-base overflow-hidden">
+<div class="px-4 py-2.5 bg-canvas-subtle border-b border-border-subtle flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-secondary text-[18px]">data_object</span>
+<h3 class="text-label-md font-label-md font-semibold text-text-primary" id="jcs-payload-heading">
+                {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.payload_canonico_verificado_rfc_8785"}}
+              </h3>
+</div>
+<div class="flex items-center gap-2">
+<span class="text-[11px] font-code-inline text-text-tertiary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.hash_jcs_0x48a1_10bb"}}</span>
+<button class="inline-flex items-center gap-1 px-2 py-0.5 border border-border-subtle rounded text-text-secondary hover:text-text-primary hover:bg-canvas-base text-label-sm transition-colors duration-150">
+<span class="material-symbols-outlined text-[14px]">content_copy</span>
+<span>{{t "common.copy"}}</span>
+</button>
+</div>
+</div>
+<!-- Code Box -->
+<div class="p-3 bg-canvas-subtle text-text-primary font-code-inline text-code-inline overflow-x-auto border-t border-border-subtle">
+<pre class="leading-relaxed"><code>{
+  <span class="text-text-tertiary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.amount_cents"}}</span>: <span class="text-secondary font-semibold">1500000</span>,
+  <span class="text-text-tertiary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.currency"}}</span>: <span class="text-status-pass-text">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.brl"}}</span>,
+  <span class="text-text-tertiary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.end_to_end_id"}}</span>: <span class="text-status-pass-text">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.e0036030520261024143208a91c049021"}}</span>,
+  <span class="text-text-tertiary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.initiator_cpf_cnpj"}}</span>: <span class="text-status-pass-text">"00360305000104"</span>,
+  <span class="text-text-tertiary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.mmr_leaf_index"}}</span>: <span class="text-secondary font-semibold">849204</span>,
+  <span class="text-text-tertiary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.passport_digest"}}</span>: <span class="text-status-pass-text">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.blake3_99b1a03cff214088921ec56711802"}}</span>,
+  <span class="text-text-tertiary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.purpose_hash"}}</span>: <span class="text-status-pass-text">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.blake3_48a101f89012aabccdf0218841029"}}</span>,
+  <span class="text-text-tertiary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.status_list_bit_index"}}</span>: <span class="text-secondary font-semibold">4912</span>,
+  <span class="text-text-tertiary">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.timestamp_utc"}}</span>: <span class="text-status-pass-text">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.2026_10_24t14_32_08z"}}</span>
+}</code></pre>
+</div>
+</section>
+</div>
+<!-- ======================================================================= -->
+<!-- MODAL FOOTER: ACTIONABLE BUTTONS                                        -->
+<!-- ======================================================================= -->
+<div class="px-6 py-3.5 bg-canvas-subtle border-t border-border-subtle flex flex-col sm:flex-row items-center justify-between gap-3 shrink-0">
+<!-- Status summary on left -->
+<div class="flex items-center gap-2 text-label-sm font-label-sm text-text-tertiary w-full sm:w-auto">
+<span class="w-2 h-2 rounded-full bg-status-pass-text inline-block"></span>
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.integridade_de_prova_100_criptografi"}}</span>
+</div>
+<!-- Action cluster on right -->
+<div class="flex items-center gap-2.5 w-full sm:w-auto justify-end">
+<!-- Secondary: Fechar (Esc) -->
+<button class="px-3 py-1.5 bg-canvas-base border border-border-subtle rounded text-text-secondary hover:text-text-primary hover:bg-border-subtle font-label-md text-label-md transition-colors duration-150">
+            {{t "common.close"}} <span class="text-text-tertiary text-label-sm">{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.esc"}}</span>
+</button>
+<!-- Secondary: Copiar Prova Canônica (JCS) -->
+<button class="inline-flex items-center gap-1.5 px-3 py-1.5 bg-canvas-base border border-border-subtle rounded text-text-primary hover:bg-border-subtle font-label-md text-label-md transition-colors duration-150">
+<span class="material-symbols-outlined text-[16px]">content_copy</span>
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.copiar_prova_canonica_jcs"}}</span>
+</button>
+<!-- Secondary: Verificar Offline (WASM) with Client-Side badge -->
+<button class="inline-flex items-center gap-1.5 px-3 py-1.5 bg-canvas-base border border-border-subtle rounded text-text-primary hover:bg-border-subtle font-label-md text-label-md transition-colors duration-150 relative">
+<span class="material-symbols-outlined text-[16px]">memory</span>
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.verificar_offline_wasm_2"}}</span>
+<span class="px-1 py-0.2 bg-status-pending-bg text-status-pending-text border border-status-pending-border rounded text-[10px] font-semibold">
+              {{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.client_side"}}
+            </span>
+</button>
+<!-- Primary: Exportar Pacote de Auditoria (JSON + Prova) -->
+<button class="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-primary text-canvas-base rounded hover:bg-neutral-800 font-label-md text-label-md transition-colors duration-150 shadow-sm font-medium">
+<span class="material-symbols-outlined text-[16px]">download</span>
+<span>{{t "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.exportar_pacote_de_auditoria_json_pr"}}</span>
+</button>
+</div>
+</div>
+</div>
+</div>
+</body>

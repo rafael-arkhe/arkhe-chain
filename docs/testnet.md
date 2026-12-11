@@ -1,8 +1,10 @@
 # Testnet local do arkhe-chain
 
-Estrutura base em `testnet/`. **Não homologada.** Não há descoberta automática de pares. Dois processos com `--seal` em paralelo podem gerar fork: apenas um nó deve selar.
+Idioma: Português (canônico) | [English](en/protocol/testnet.md)
 
-Chaves privadas residem apenas em `testnet/local/` (ignorado pelo Git). Não copie essas chaves para o repositório. A ponta pública de referência `rafael-arkhe/arkhe-chain` em `1182b4ff` publica chaves em `testnet/keys/`; este monorepo adota a higiene oposta.
+Estrutura em `testnet/`. **Não homologada.** Não há descoberta automática de pares. Dois processos com `--seal` em paralelo podem causar fork: apenas um nó sela.
+
+Chaves privadas vivem apenas em `testnet/local/` (ignorado pelo git). Não copie essas chaves para o repositório. O tip público de referência `rafael-arkhe/arkhe-chain` em `1182b4ff` publica chaves em `testnet/keys/`; este monorepo mantém a higiene oposta.
 
 ## Layout
 
@@ -24,9 +26,9 @@ O gênese (`local/genesis.txt`) segue o formato do operador:
 
 - `validator <id> <ed25519 hex>`
 - `account <id> <ed25519 hex> [mldsa65 hex]`
-- linhas em branco e iniciadas por `#` são ignoradas
+- linhas em branco e `#` são ignoradas
 
-`genesis-alloc` recebe a oferta inicial no código (`GENESIS_SUPPLY`). Contas de faucet utilizam Ed25519 + ML-DSA-65.
+`genesis-alloc` recebe a oferta gênese no código (`GENESIS_SUPPLY`). Contas de faucet utilizam Ed25519 + ML-DSA-65.
 
 ## 1. Gerar chaves e gênese
 
@@ -46,9 +48,9 @@ Ou:
 cargo run -p arkhe-chain --example testnet_gen_keys
 ```
 
-Isso cria `local/genesis.txt`, `local/keys/*.key`, `local/inbox/`, `local/node1.env` … `local/observer.env` e um `local/peers.txt` ainda sem multiendereços. O selador (`node1`) recebe `ARKHE_INBOX`.
+Isso cria `local/genesis.txt`, `local/keys/*.key`, `local/inbox/`, `local/node1.env` … `local/observer.env` e um `local/peers.txt` ainda sem multiaddresses. O selador (`node1`) recebe `ARKHE_INBOX`.
 
-Verificar o BLAKE3:
+Verifique o BLAKE3:
 
 ```text
 cargo run -p arkhe-chain -- --show-genesis --genesis kernel/arkhe-chain/testnet/local/genesis.txt
@@ -66,15 +68,15 @@ cargo run -p arkhe-chain -- --show-peers --genesis kernel/arkhe-chain/testnet/lo
 .\kernel\arkhe-chain\testnet\scripts\start-node.ps1 -Node observer -Once
 ```
 
-Atalho: `.\kernel\arkhe-chain\testnet\scripts\init-local.ps1` (`gen-keys` se ausente, `show-genesis`, anúncio `--once`, `collect-peers`). `run-local.ps1` executa apenas anúncio + coleta.
+Atalho: `.\kernel\arkhe-chain\testnet\scripts\init-local.ps1` (gen-keys se ausente, show-genesis, anúncio `--once`, collect-peers). `run-local.ps1` executa apenas anúncio + collect.
 
-2. Colete os multiendereços (caso ainda não tenha sido feito):
+2. Coletar multiaddresses (se ainda não foi feito):
 
 ```powershell
 .\kernel\arkhe-chain\testnet\scripts\collect-peers.ps1
 ```
 
-3. Inicie os nós de forma persistente (apenas `node1` possui `ARKHE_SEAL=1` e `--inbox`). `ARKHE_TIME=now` resolve para o tempo Unix na inicialização (timestamp do bloco 1; depois `parent+1`):
+3. Iniciar nós de forma persistente (apenas `node1` tem `ARKHE_SEAL=1` e `--inbox`). `ARKHE_TIME=now` resolve para tempo unix na inicialização (timestamp do bloco 1; depois pai+1):
 
 ```powershell
 .\kernel\arkhe-chain\testnet\scripts\start-node.ps1 -Node node1
@@ -84,7 +86,7 @@ Atalho: `.\kernel\arkhe-chain\testnet\scripts\init-local.ps1` (`gen-keys` se aus
 .\kernel\arkhe-chain\testnet\scripts\start-node.ps1 -Node observer
 ```
 
-Ou em segundo plano (seguidores primeiro, depois selador):
+Ou em segundo plano (seguidores primeiro, depois o selador):
 
 ```powershell
 .\kernel\arkhe-chain\testnet\scripts\run-background.ps1
@@ -92,7 +94,7 @@ Ou em segundo plano (seguidores primeiro, depois selador):
 .\kernel\arkhe-chain\testnet\scripts\stop-background.ps1
 ```
 
-Cada processo imprime `listen …` e linhas de `--status` quando o estado muda. O selador lê `local/inbox/*.txs` e `*.ops` uma vez por segundo e sela o que estiver aguardando se todos os pares nomeados responderam.
+Cada processo imprime `listen …` e linhas de `--status` quando o estado muda. O selador lê `local/inbox/*.txs` e `*.ops` uma vez por segundo e sela o que aguarda se todos os pares nomeados responderam.
 
 ## 3. Status
 
@@ -116,19 +118,19 @@ Grava um arquivo na caixa de entrada (inbox) do selador (renomeação atômica p
 .\kernel\arkhe-chain\testnet\scripts\faucet-tx.ps1 -Nonce 0 -Recipient alice -Value 100
 ```
 
-O log de `node1` exibe `inbox <name>.txs ingested <n>` (ou `rejected`). O remetente é `genesis-alloc`. O payload é um `DecisionVerdict` Allow em CBOR no domínio utilizado pelos testes. O nonce deve ser o próximo do remetente.
+O log de `node1` exibe `inbox <name>.txs ingested <n>` (ou `rejected`). O remetente é `genesis-alloc`. O payload é o CBOR `DecisionVerdict` Allow no domínio utilizado pelos testes. O nonce deve ser o próximo do remetente.
 
 `--inbox` é aceito apenas com `--seal` e sem `--once`. Quem puder gravar no diretório pode submeter; não há outra autenticação.
 
-## 4.1. Fluxo de atestados no inbox
+## 4.1. Fluxo de atestados na inbox
 
-`testnet_gen_keys` cria as contas `testnet-{root,requester,author,evaluator,approver}` e as linhas `grant` correspondentes. Sem o papel Executor: na crate local a execução é feita pelo selador via `AttestOp::Execute` (`submit_execution`), e não por um quinto atestado no inbox.
+`testnet_gen_keys` cria as contas `testnet-{root,requester,author,evaluator,approver}` e as linhas `grant` correspondentes. Sem papel Executor: no crate local, a execução é `AttestOp::Execute` do selador (`submit_execution`), e não um quinto atestado na inbox.
 
 ```powershell
 .\kernel\arkhe-chain\testnet\scripts\send-attest.ps1 -Run 1
 ```
 
-Isso grava `local/inbox/flow-1.ops` (quatro atestados; renomeação atômica). O selador os admite no próximo bloco se os pares responderam. A avaliação vem com `passed: true` porque a ferramenta a grava assim; nada é realmente avaliado.
+Isso grava `local/inbox/flow-1.ops` (quatro atestados; renomeação atômica). O selador os admite no próximo bloco se os pares responderam. A avaliação vem com `passed: true` porque a ferramenta grava esse valor; nada é efetivamente avaliado.
 
 ## 5. Docker Compose
 
@@ -144,7 +146,7 @@ O Compose monta o monorepo e executa o binário de `target/debug` ou `target/rel
 docker compose -f kernel/arkhe-chain/testnet/docker-compose.yml down
 ```
 
-No Docker, as linhas de `peers.txt` devem usar o hostname do serviço (`node1`, `node2`, …) ou IP da bridge, não apenas `127.0.0.1` do host. No `.env` montado pelo compose, utilize `ARKHE_LISTEN=/ip4/0.0.0.0/tcp/…` (o `gen-keys` nativo grava `127.0.0.1`). Após executar `collect-peers` nativamente:
+No Docker, as linhas de `peers.txt` devem usar o hostname de serviço (`node1`, `node2`, …) ou o IP da bridge, não apenas `127.0.0.1` do host. No `.env` montado pelo compose, utilize `ARKHE_LISTEN=/ip4/0.0.0.0/tcp/…` (o `gen-keys` nativo grava `127.0.0.1`). Após o collect-peers nativo:
 
 ```powershell
 .\kernel\arkhe-chain\testnet\scripts\write-peers-docker.ps1
@@ -156,14 +158,14 @@ No Docker, as linhas de `peers.txt` devem usar o hostname do serviço (`node1`, 
 .\kernel\arkhe-chain\testnet\scripts\smoke-local.ps1
 ```
 
-Inicia em segundo plano, envia uma transferência de faucet e um fluxo de 4 atestados via inbox, aguarda acordo nas alturas 1 e 2 e depois para. Encerra com `PASS: local smoke (transfer + attest admit). Not homologation.` — não fecha A3 nem marca a testnet como homologada. Sem Executor: a execução continua sendo `submit_execution` do selador, fora deste smoke.
+Inicia em segundo plano, envia uma transferência de faucet e um fluxo de 4 atestados via inbox, aguarda consenso nas alturas 1 e 2 e então para. Encerra com `PASS: local smoke (transfer + attest admit). Not homologation.` — não fecha A3 nem marca a testnet como homologada. Sem Executor: a execução permanece sendo `submit_execution` do selador, fora deste smoke.
 
 ## Limites honestos
 
 - Sem Kademlia/mDNS: apenas `--peer` / `--peer-file`.
-- Sem eleição de proponente: `--seal` em mais de um processo pode gerar fork.
-- `bft_commit` não move a ponta; não há `CanonicalVote`.
-- Liquidação (Groth16 / transmissão Bitcoin / Ethereum `settled`) permanece recusada na crate.
+- Sem eleição de proponente: `--seal` em mais de um processo pode causar fork.
+- `bft_commit` não move o tip; não há `CanonicalVote`.
+- A liquidação (Groth16 / transmissão Bitcoin / Ethereum settled) permanece recusada no crate.
 - Esta pasta não fecha A3 nem marca a cadeia como homologada.
-- Ponta pública alinhada para documentação: `1182b4ff` (`rafael-arkhe/arkhe-chain`). Portes locais: `--inbox`, selagem com `attest_pool`, layout `testnet/`, `Admission("policy")`, certificado de commit preservado na reabertura, regras A/P/R em [regras.md](regras.md), smoke com replay/halt/catch-up/restart. Sem commit de chaves e sem papel `executor`.
+- Tip público alinhado para documentação: `1182b4ff` (`rafael-arkhe/arkhe-chain`). Portes locais: `--inbox`, selagem com `attest_pool`, layout `testnet/`, `Admission("policy")`, certificado de commit preservado na reabertura, regras A/P/R em [regras.md](regras.md), smoke com replay/halt/catch-up/restart. Sem commit de chaves e sem papel `executor`.
 - Evidência de gate fora do checkout: `python kernel/arkhe-chain/scripts/audit_gate.py --output ../arkhe-gate-result` (exige `kernel/arkhe-chain` limpo).
