@@ -291,3 +291,162 @@ jobs:
       - run: python scripts/check_ai_release.py
       - run: cargo test -p arkhe-rag --test adversarial --locked
       - run: cargo test -p arkhe-ollama --test client --locked
+
+  postgres-wormgraph-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+    env:
+      ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
+      ARKHE_TEST_RUNTIME_DATABASE_URL: postgresql://arkhe_live:arkhe_live_ci@127.0.0.1:5432/arkhe_ci
+      ARKHE_MEMO_DATABASE_URL: postgresql://arkhe_live:arkhe_live_ci@127.0.0.1:5432/arkhe_ci
+      ARKHE_MEMO_TEST_ADMIN_URL: postgresql://postgres@127.0.0.1:5432/arkhe_ci
+      ARKHE_TEST_FENCE_ADMIN_URL: postgresql://postgres@127.0.0.1:5432/arkhe_ci
+      ARKHE_TEST_FENCE_AWS_URL: postgresql://aws_writer:aws_writer_ci@127.0.0.1:5432/arkhe_ci
+      ARKHE_TEST_FENCE_AZURE_URL: postgresql://azure_writer:azure_writer_ci@127.0.0.1:5432/arkhe_ci
+      ARKHE_TEST_PREVIEW_ADMIN_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/postgres
+      ARKHE_MEMO_EXAMPLE_BINARY: ${{ github.workspace }}/target/debug/examples/memo_persistence
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d86e0fa8f147d6539442c26a61ebba8becc19489 # 1.96.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Apply migrations and provision restricted PostgreSQL roles
+        run: |
+          set -euo pipefail
+          command -v psql >/dev/null 2>&1 || (sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql-client)
+          psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE arkhe_ci;"
+          LC_ALL=C
+          for migration in storage/sql/migrations/*.sql; do
+            echo "Applying $migration"
+            psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d arkhe_ci -f "$migration"
+          done
+          psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d arkhe_ci <<'SQL'
+          CREATE ROLE arkhe_live LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT PASSWORD 'arkhe_live_ci';
+          GRANT arkhe_append, arkhe_read, arkhe_operations TO arkhe_live;
+          CREATE ROLE aws_writer LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD 'aws_writer_ci';
+          GRANT arkhe_append, arkhe_read TO aws_writer;
+          CREATE ROLE azure_writer LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD 'azure_writer_ci';
+          GRANT arkhe_append, arkhe_read TO azure_writer;
+          SQL
+      - name: Build memo_persistence example binary
+        run: python scripts/record_gate.py memo-example-build -- cargo build --locked -p arkhe-wormgraph --example memo_persistence
+      - name: Run arkhe-wormgraph PostgreSQL integration tests
+        run: |
+          python scripts/record_gate.py wormgraph-absence-postgres -- cargo test --locked -p arkhe-wormgraph --test absence_postgres -- --ignored --nocapture
+          python scripts/record_gate.py wormgraph-custody-postgres -- cargo test --locked -p arkhe-wormgraph --test custody -- --ignored --nocapture
+          python scripts/record_gate.py wormgraph-fencing-postgres -- cargo test --locked -p arkhe-wormgraph --test fencing_postgres -- --ignored --nocapture
+          python scripts/record_gate.py wormgraph-memo-postgres -- cargo test --locked -p arkhe-wormgraph --test memo_postgres -- --ignored --nocapture
+          python scripts/record_gate.py wormgraph-regenerate-postgres -- cargo test --locked -p arkhe-wormgraph --test postgres_regenerate -- --ignored --nocapture
+      - name: Run arkhe-runtime PostgreSQL integration tests
+        run: |
+          python scripts/record_gate.py runtime-absence-postgres -- cargo test --locked -p arkhe-runtime --test absence_postgres -- --ignored --nocapture
+          python scripts/record_gate.py runtime-preview-postgres -- cargo test --locked -p arkhe-runtime --test preview_postgres -- --ignored --nocapture
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: execution-${{ github.job }}-${{ github.run_attempt }}
+          path: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/
+          if-no-files-found: warn
+          retention-days: 30
+
+  ask-postgres-kafka:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    services:
+      pgvector:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: arkhe
+          POSTGRES_USER: arkhe
+          POSTGRES_PASSWORD: arkhe_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U arkhe -d arkhe"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+      kafka:
+        image: apache/kafka:3.9.1
+        env:
+          KAFKA_NODE_ID: 1
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:9092
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+          KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+        ports:
+          - 9092:9092
+        options: >-
+          --health-cmd "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"
+          --health-interval 5s
+          --health-timeout 10s
+          --health-retries 20
+    env:
+      ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
+      DATABASE_URL: postgres://arkhe:arkhe_ci_password@127.0.0.1:5432/arkhe
+      KAFKA_BROKERS: 127.0.0.1:9092
+      KAFKA_TEST_TOPIC: arkhe.ask.test.v1
+      KAFKA_TRACE_TEST_TOPIC: arkhe.ask.trace.v1
+      KAFKA_CRASH_TEST_TOPIC: arkhe.ask.crash.v1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d86e0fa8f147d6539442c26a61ebba8becc19489 # 1.96.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Enable pgvector extension and pre-create single-partition Kafka test topics
+        run: |
+          set -euo pipefail
+          command -v psql >/dev/null 2>&1 || (sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql-client)
+          psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -c "CREATE EXTENSION IF NOT EXISTS vector;"
+          for topic in "$KAFKA_TEST_TOPIC" "$KAFKA_TRACE_TEST_TOPIC" "$KAFKA_CRASH_TEST_TOPIC"; do
+            docker run --rm --network host apache/kafka:3.9.1 \
+              /opt/kafka/bin/kafka-topics.sh \
+              --bootstrap-server "$KAFKA_BROKERS" \
+              --create --if-not-exists \
+              --topic "$topic" \
+              --partitions 1 \
+              --replication-factor 1
+          done
+      - name: Run arkhe-ask pgvector and Kafka integration tests
+        run: |
+          python scripts/record_gate.py ask-auth-pgvector -- cargo test --locked -p arkhe-ask --test auth -- --ignored --nocapture
+          python scripts/record_gate.py ask-hybrid-retrieval -- cargo test --locked -p arkhe-ask --test hybrid_retrieval -- --ignored --nocapture
+          python scripts/record_gate.py ask-events-kafka -- cargo test --locked -p arkhe-ask --test events -- --ignored --nocapture
+          python scripts/record_gate.py ask-crash-recovery -- cargo test --locked -p arkhe-ask --test crash_recovery -- --ignored --nocapture
+          python scripts/record_gate.py ask-providers-pgvector -- cargo test --locked -p arkhe-ask --test providers -- --ignored --skip azure_generate_returns_text --skip full_pipeline_real_llm_rejects_hallucination --nocapture
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: execution-${{ github.job }}-${{ github.run_attempt }}
+          path: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/
+          if-no-files-found: warn
+          retention-days: 30
