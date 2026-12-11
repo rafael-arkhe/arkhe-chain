@@ -8,13 +8,13 @@ Este documento descreve o procedimento operacional para criar, publicar e automa
 
 | Conceito | **Releases (GitHub)** | **Packages (Registries / crates.io / GHCR)** |
 | :--- | :--- | :--- |
-| **O que é** | Registo de versão do repositório no GitHub | Canal de distribuição instalável/consumível |
+| **O que é** | Registro de versão do repositório no GitHub | Canal de distribuição instalável/consumível |
 | **Base** | Git tags (`v0.1.0`) | Registries (crates.io, GHCR, npm) |
 | **Conteúdo** | Release notes + binários do workspace (`arkhe-os`, `arkhe-mcp`) | Crates executáveis e bibliotecas consumíveis como dependências |
 | **Consumido por** | Download manual ou via `gh release download` | `cargo add <crate>`, `docker pull ghcr.io/...` |
 | **Falsificador** | `gh release view v0.1.0` devolve JSON válido | `cargo search <crate>` / `cargo add` funciona em projeto limpo |
 
-> **Regra Prática:** Releases é o **registo canónico** da versão no GitHub; Packages é o **canal de instalação** dessa versão para outros projetos.
+> **Regra Prática:** Releases é o **registro canônico** da versão no GitHub; Packages é o **canal de instalação** dessa versão para outros projetos.
 
 ---
 
@@ -88,6 +88,6 @@ O Arkhe OS utiliza workflows dedicados em `.github/workflows/`:
 | :--- | :--- | :--- |
 | **Tag Git** | `git tag -l v0.1.0` | Retorna a tag `v0.1.0` |
 | **Release GitHub** | `gh release view v0.1.0` | Retorna o JSON do release sem erro |
-| **Binários Anexados** | `gh release download v0.1.0 -p arkhe-os` | Descarrega o binário com sucesso |
+| **Binários Anexados** | `gh release download v0.1.0 -p arkhe-os` | Baixa o binário com sucesso |
 | **Crate Publicada** | `cargo search arkhe-ai-context` | Encontra a crate no registry |
 | **Build Integridade** | `cargo check --workspace` | Código compila sem avisos/erros |

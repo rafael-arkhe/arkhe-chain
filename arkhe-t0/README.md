@@ -17,7 +17,7 @@ de invariantes INV-BB-*.
 - Não substitui patente, trademark, ou proteção legal.
 
 ## Como verificar
-1. `sha256sum` de cada ficheiro contra T0.json.
+1. `sha256sum` de cada arquivo contra T0.json.
 2. `cosign verify-blob` contra T0.json.bundle.
 3. `git verify-commit` do commit assinado.
 
