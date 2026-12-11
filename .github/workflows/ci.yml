@@ -91,8 +91,8 @@ jobs:
           command: check advisories bans licenses sources
           arguments: --all-features
 
-  pt-br-localization:
-    name: "localização pt-BR"
+  ptbr-localization:
+    name: "pt-BR localization"
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -100,4 +100,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: node scripts/check-pt-br-localization.mjs
+      - name: "Validate pt-BR HTML mocks"
+        run: node scripts/ci/check_ptbr_localization.mjs
+      - name: "Validate pt-BR web apps"
+        run: node scripts/check-pt-br-localization.mjs
