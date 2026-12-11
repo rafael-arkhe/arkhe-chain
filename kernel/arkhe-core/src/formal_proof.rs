@@ -248,6 +248,24 @@ impl PaymentCheckpoint {
         commitment(b"AKG:AP2:CHECKPOINT:v1\0", self)
     }
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedJwk {
+    pub kid: String,
+    pub kty: String,
+    pub crv: String,
+    /// Base64url-encoded (no padding) 32-byte Ed25519 public key.
+    pub x: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alg: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedJwks {
+    pub keys: Vec<PinnedJwk>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PaymentPolicy {
@@ -259,6 +277,8 @@ pub struct PaymentPolicy {
     pub now: i64,
     pub max_role_age: i64,
     pub max_checkpoint_age: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_jwks: Option<PinnedJwks>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

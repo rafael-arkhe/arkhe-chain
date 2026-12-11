@@ -1,4 +1,4 @@
-"""Create a non-executing, hash-bound plan for controlled runtime containment probes."""
+"""Create a non-executing plan or verify a 22-vector gVisor runtime containment qualification."""
 import argparse
 import datetime
 import hashlib
@@ -9,10 +9,15 @@ import re
 ROOT = Path(__file__).resolve().parents[1]
 CATALOG = ROOT / 'config/runtime-containment-vectors.json'
 SPECIFICATION = ROOT / 'docs/RUNTIME-CONTAINMENT.md'
+PINNED_SECCOMP_DIGEST = 'fa5338973b097190125cea4b489f88698df74365085f734d7c462e9381359a2f'
 
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def digest_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 def validate_catalog(catalog):

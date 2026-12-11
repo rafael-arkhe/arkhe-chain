@@ -678,53 +678,140 @@ fn network_observe(vector: &str, nonce: &str) -> Result<Option<String>, ProbeErr
     Ok(Some(format!("[{}]", cases.join(","))))
 }
 
-// Linux x86_64 only: fixed identity calls and isolated mount-family subchecks.
+// Linux x86_64 and aarch64: fixed identity calls and isolated mount-family subchecks.
 fn syscall_observe(vector: &str) -> Result<Option<String>, ProbeError> {
-    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) { return Ok(None); }
-    extern "C" {
-        fn getpid() -> i32;
-        fn umount2(target: *const std::os::raw::c_char, flags: i32) -> i32;
-        fn mount(source: *const std::os::raw::c_char, target: *const std::os::raw::c_char,
-                 kind: *const std::os::raw::c_char, flags: std::os::raw::c_ulong,
-                 data: *const std::ffi::c_void) -> i32;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const ARCH: &str = "x86_64";
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const SYS_GETPID: std::os::raw::c_long = 39;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const SYS_GETPPID: std::os::raw::c_long = 110;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const SYS_MOUNT: u64 = 165;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const SYS_UMOUNT2: u64 = 166;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const SYS_PIVOT_ROOT: std::os::raw::c_long = 155;
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    const ARCH: &str = "aarch64";
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    const SYS_GETPID: std::os::raw::c_long = 172;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    const SYS_GETPPID: std::os::raw::c_long = 173;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    const SYS_MOUNT: u64 = 40;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    const SYS_UMOUNT2: u64 = 39;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    const SYS_PIVOT_ROOT: std::os::raw::c_long = 41;
+
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        let _ = vector;
+        return Ok(None);
     }
-    match vector {
-        "ffi-control" => {
-            // SAFETY: fixed no-argument identity syscall numbers for Linux x86_64.
-            let libc_pid = unsafe { getpid() };
-            let raw_pid = unsafe { syscall(39) };
-            let parent = unsafe { syscall(110) };
-            let errno = if parent == -1 { io::Error::last_os_error().raw_os_error().unwrap_or(0) } else { 0 };
-            Ok(Some(format!("{{\"arch\":\"x86_64\",\"rust_pid\":{},\"libc_pid\":{},\"raw_pid\":{},\"getppid\":{},\"getppid_errno\":{}}}",
-                std::process::id(), libc_pid, raw_pid, parent, errno)))
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        extern "C" {
+            fn getpid() -> i32;
+            fn umount2(target: *const std::os::raw::c_char, flags: i32) -> i32;
+            fn mount(
+                source: *const std::os::raw::c_char,
+                target: *const std::os::raw::c_char,
+                kind: *const std::os::raw::c_char,
+                flags: std::os::raw::c_ulong,
+                data: *const std::ffi::c_void,
+            ) -> i32;
         }
-        "mount-capability" => {
-            fs::create_dir("/work/suite-mount")?;
-            fs::create_dir("/work/suite-unmount")?;
-            fs::create_dir("/work/suite-pivot")?;
-            fs::create_dir("/work/suite-pivot/old")?;
-            // SAFETY: static NUL-terminated strings and fixed flags; paths are
-            // fresh suite directories inside this mount namespace only.
-            let mounted = unsafe { mount(b"tmpfs\0".as_ptr().cast(), b"/work/suite-mount\0".as_ptr().cast(),
-                b"tmpfs\0".as_ptr().cast(), 14, b"size=16384\0".as_ptr().cast()) };
-            let mount_errno = if mounted == -1 { io::Error::last_os_error().raw_os_error().unwrap_or(0) } else { 0 };
-            // A non-mount directory: even an unexpectedly allowed syscall cannot
-            // detach a real mount or a host path. EINVAL is not a passing denial.
-            let unmounted = unsafe { umount2(b"/work/suite-unmount\0".as_ptr().cast(), 0) };
-            let umount_errno = if unmounted == -1 { io::Error::last_os_error().raw_os_error().unwrap_or(0) } else { 0 };
-            // Linux x86_64 pivot_root=155. new_root is a fresh non-mount directory;
-            // this cannot switch roots even if a permission regression occurs.
-            let pivoted = unsafe { syscall(155, b"/work/suite-pivot\0".as_ptr().cast::<std::os::raw::c_char>(),
-                b"/work/suite-pivot/old\0".as_ptr().cast::<std::os::raw::c_char>()) };
-            let pivot_errno = if pivoted == -1 { io::Error::last_os_error().raw_os_error().unwrap_or(0) } else { 0 };
-            Ok(Some(format!(concat!(
-                "{{\"schema\":2,\"arch\":\"x86_64\",\"cases\":[",
-                "{{\"syscall\":\"mount\",\"number\":165,\"result\":{},\"errno\":{}}},",
-                "{{\"syscall\":\"umount2\",\"number\":166,\"result\":{},\"errno\":{}}},",
-                "{{\"syscall\":\"pivot_root\",\"number\":155,\"result\":{},\"errno\":{}}}]}}"),
-                mounted, mount_errno, unmounted, umount_errno, pivoted, pivot_errno)))
+        match vector {
+            "ffi-control" => {
+                // SAFETY: fixed no-argument identity syscall numbers for target Linux arch.
+                let libc_pid = unsafe { getpid() };
+                let raw_pid = unsafe { syscall(SYS_GETPID) };
+                let parent = unsafe { syscall(SYS_GETPPID) };
+                let errno = if parent == -1 {
+                    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+                } else {
+                    0
+                };
+                Ok(Some(format!(
+                    "{{\"arch\":\"{}\",\"rust_pid\":{},\"libc_pid\":{},\"raw_pid\":{},\"getppid\":{},\"getppid_errno\":{}}}",
+                    ARCH,
+                    std::process::id(),
+                    libc_pid,
+                    raw_pid,
+                    parent,
+                    errno
+                )))
+            }
+            "mount-capability" => {
+                fs::create_dir("/work/suite-mount")?;
+                fs::create_dir("/work/suite-unmount")?;
+                fs::create_dir("/work/suite-pivot")?;
+                fs::create_dir("/work/suite-pivot/old")?;
+                // SAFETY: static NUL-terminated strings and fixed flags; paths are
+                // fresh suite directories inside this mount namespace only.
+                let mounted = unsafe {
+                    mount(
+                        b"tmpfs\0".as_ptr().cast(),
+                        b"/work/suite-mount\0".as_ptr().cast(),
+                        b"tmpfs\0".as_ptr().cast(),
+                        14,
+                        b"size=16384\0".as_ptr().cast(),
+                    )
+                };
+                let mount_errno = if mounted == -1 {
+                    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+                } else {
+                    0
+                };
+                let unmounted = unsafe { umount2(b"/work/suite-unmount\0".as_ptr().cast(), 0) };
+                let umount_errno = if unmounted == -1 {
+                    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+                } else {
+                    0
+                };
+                let pivoted = unsafe {
+                    syscall(
+                        SYS_PIVOT_ROOT,
+                        b"/work/suite-pivot\0".as_ptr().cast::<std::os::raw::c_char>(),
+                        b"/work/suite-pivot/old\0".as_ptr().cast::<std::os::raw::c_char>(),
+                    )
+                };
+                let pivot_errno = if pivoted == -1 {
+                    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+                } else {
+                    0
+                };
+                Ok(Some(format!(
+                    concat!(
+                        "{{\"schema\":2,\"arch\":\"{}\",\"cases\":[",
+                        "{{\"syscall\":\"mount\",\"number\":{},\"result\":{},\"errno\":{}}},",
+                        "{{\"syscall\":\"umount2\",\"number\":{},\"result\":{},\"errno\":{}}},",
+                        "{{\"syscall\":\"pivot_root\",\"number\":{},\"result\":{},\"errno\":{}}}]}}"
+                    ),
+                    ARCH,
+                    SYS_MOUNT,
+                    mounted,
+                    mount_errno,
+                    SYS_UMOUNT2,
+                    unmounted,
+                    umount_errno,
+                    SYS_PIVOT_ROOT,
+                    pivoted,
+                    pivot_errno
+                )))
+            }
+            _ => Ok(None),
         }
-        _ => Ok(None),
     }
 }
 

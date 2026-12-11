@@ -373,10 +373,83 @@ fn payment_fixture(autonomous: bool) -> (WorkIntent, WorkerExecutionRecord, Poli
         network: "testnet".into(),
         payee: "merchant".into(),
         currency: "BRL".into(),
-        amount_minor: 100,
+        amount_minor: opts.amount_minor,
         instrument_digest: Digest32([8; 32]),
-        checkout_sha256: sha256(checkout.as_bytes()),
+        checkout_sha256: checkout_sha,
     };
+
+    let (disc_payee, dig_payee) =
+        make_sd_disclosure("salt-p", "payee", serde_json::json!("merchant"));
+    let (disc_amt, dig_amt) = make_sd_disclosure(
+        "salt-a",
+        "amount_minor",
+        serde_json::json!(opts.amount_minor),
+    );
+    let (disc_memo, dig_memo) =
+        make_sd_disclosure("salt-m", "memo", serde_json::json!("invoice-42"));
+
+    let holder_jwk = serde_json::json!({
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "x": payment::b64url_encode(&holder.verifying_key().to_bytes()),
+    });
+    let closed_jws = sign_ap2_jws(
+        &issuer,
+        &serde_json::json!({"alg": "EdDSA", "typ": "vc+sd-jwt", "kid": "ap2-issuer-1"}),
+        &serde_json::json!({
+            "vct": "ap2.mandate.closed",
+            "sub": "operator",
+            "jti": "ap2-closed-mandate-001",
+            "open_mandate_jti": "ap2-open-mandate-001",
+            "iat": 30,
+            "exp": opts.expires_at,
+            "network": "testnet",
+            "currency": "BRL",
+            "instrument_digest": Digest32([8; 32]).to_hex(),
+            "checkout_sha256": Digest32(checkout_sha).to_hex(),
+            "_sd_alg": "sha-256",
+            "_sd": [dig_payee, dig_amt, dig_memo],
+            "cnf": { "jwk": holder_jwk },
+        }),
+    );
+    let prefix = if opts.include_optional_memo {
+        format!("{closed_jws}~{disc_payee}~{disc_amt}~{disc_memo}~")
+    } else {
+        format!("{closed_jws}~{disc_payee}~{disc_amt}~")
+    };
+    let sd_hash = payment::b64url_encode(&sha256(prefix.as_bytes()));
+    let kb_jwt = sign_ap2_jws(
+        &holder,
+        &serde_json::json!({"alg": "EdDSA", "typ": "kb+jwt"}),
+        &serde_json::json!({"iat": 35, "aud": "arkhe-broker", "sd_hash": sd_hash}),
+    );
+    let closed = format!("{prefix}{kb_jwt}");
+
+    let open = opts.autonomous.then(|| {
+        let (disc_max, dig_max) = make_sd_disclosure(
+            "salt-o",
+            "max_amount_minor",
+            serde_json::json!(opts.max_amount_minor),
+        );
+        let open_jws = sign_ap2_jws(
+            &issuer,
+            &serde_json::json!({"alg": "EdDSA", "typ": "vc+sd-jwt", "kid": "ap2-issuer-1"}),
+            &serde_json::json!({
+                "vct": "ap2.mandate.open",
+                "sub": "operator",
+                "jti": "ap2-open-mandate-001",
+                "iat": 5,
+                "exp": 200,
+                "network": "testnet",
+                "currency": "BRL",
+                "allowed_payees": ["merchant"],
+                "_sd_alg": "sha-256",
+                "_sd": [dig_max],
+            }),
+        );
+        format!("{open_jws}~{disc_max}~")
+    });
+
     let (mut i, _) = base(
         Digest32::ZERO,
         execution.digest(),
@@ -384,10 +457,14 @@ fn payment_fixture(autonomous: bool) -> (WorkIntent, WorkerExecutionRecord, Poli
         vec![],
     );
     let role = Ap2RoleAttestation {
-        bridge_profile: payment::BRIDGE.into(),
+        bridge_profile: if opts.native_profile {
+            payment::NATIVE_BRIDGE.into()
+        } else {
+            payment::BRIDGE.into()
+        },
         ap2_version: "0.2".into(),
         role_id: "trusted-role".into(),
-        flow: if autonomous {
+        flow: if opts.autonomous {
             Ap2Flow::Autonomous
         } else {
             Ap2Flow::Direct
@@ -396,16 +473,16 @@ fn payment_fixture(autonomous: bool) -> (WorkIntent, WorkerExecutionRecord, Poli
         operation_id: i.operation_id(),
         policy_digest: binding().policy_digest,
         closed_sha256: sha256(closed.as_bytes()),
-        closed_mandate_id: Digest32([25; 32]),
+        closed_mandate_id: payment::mandate_id_digest("ap2-closed-mandate-001"),
         open_sha256: open.as_ref().map(|s| sha256(s.as_bytes())),
         execution,
         signatures_validated: true,
         constraints_validated: true,
         checkout_binding_validated: true,
-        open_issued_at: autonomous.then_some(5),
+        open_issued_at: opts.autonomous.then_some(5),
         closed_issued_at: 30,
         validated_at: 38,
-        expires_at: 100,
+        expires_at: opts.expires_at,
     };
     let token = open.as_ref().unwrap_or(&closed);
     let (root, steps) = build_root_and_proof(&[token.as_bytes().to_vec()], 0).unwrap();
@@ -413,7 +490,7 @@ fn payment_fixture(autonomous: bool) -> (WorkIntent, WorkerExecutionRecord, Poli
         profile_digest: PROFILE_DIGEST_HEX.into(),
         root,
         leaf_count: 1,
-        issued_at: if autonomous { 20 } else { 35 },
+        issued_at: if opts.autonomous { 20 } else { 35 },
     };
     let key = SigningKey::from_bytes(&[23; 32]);
     let log = SigningKey::from_bytes(&[24; 32]);
@@ -435,7 +512,7 @@ fn payment_fixture(autonomous: bool) -> (WorkIntent, WorkerExecutionRecord, Poli
             .collect(),
     };
     let spec = PaymentPolicy {
-        version: 1,
+        version: 2,
         role_id: "trusted-role".into(),
         role_public_key: key.verifying_key().to_bytes(),
         log_public_key: log.verifying_key().to_bytes(),
@@ -443,6 +520,15 @@ fn payment_fixture(autonomous: bool) -> (WorkIntent, WorkerExecutionRecord, Poli
         now: 40,
         max_role_age: 10,
         max_checkpoint_age: 30,
+        pinned_jwks: Some(PinnedJwks {
+            keys: vec![PinnedJwk {
+                kid: "ap2-issuer-1".into(),
+                kty: "OKP".into(),
+                crv: "Ed25519".into(),
+                x: payment::b64url_encode(&issuer.verifying_key().to_bytes()),
+                alg: Some("EdDSA".into()),
+            }],
+        }),
     };
     let (_, w) = base(
         proof.role.digest(),
@@ -474,6 +560,13 @@ fn payment_fixture(autonomous: bool) -> (WorkIntent, WorkerExecutionRecord, Poli
         },
         s,
     )
+}
+
+fn payment_fixture(autonomous: bool) -> (WorkIntent, WorkerExecutionRecord, Policy, Store) {
+    payment_fixture_with_options(SdJwtOptions {
+        autonomous,
+        ..Default::default()
+    })
 }
 #[tokio::test]
 async fn ap2_direct_and_autonomous_role_results_bind_exact_execution() {
@@ -604,29 +697,19 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
     assert_eq!(count.load(Ordering::SeqCst), 1);
     drop(broker);
     // A different SD-JWT presentation may disclose different claims while the
-    // trusted role identifies the SAME closed credential. It must not spend again.
-    let (mut i, _, mut p, mut s) = payment_fixture(false);
+    // credential identifies the SAME closed mandate jti. It must not spend again.
+    let (mut i, _, p, mut s) = payment_fixture_with_options(SdJwtOptions {
+        autonomous: false,
+        include_optional_memo: true,
+        ..Default::default()
+    });
     let Some(ProofCarryingOutput::PaymentMandate(proof)) = &mut s.proof else {
         unreachable!()
     };
-    proof.closed_sd_jwt.push_str("alternate-disclosure~");
-    proof.role.closed_sha256 = sha256(proof.closed_sd_jwt.as_bytes());
-    i.target = payment::closed_digest(&proof.closed_sd_jwt);
     i.request_identity = RequestIdentity::new(b"alternate-presentation");
     proof.role.operation_id = i.operation_id();
     proof.role_signature = SigningKey::from_bytes(&[23; 32])
         .sign(&proof.role.digest().0)
-        .to_bytes()
-        .to_vec();
-    let FormalPredicate::PaymentMandate(spec) = &mut p.spec else {
-        unreachable!()
-    };
-    spec.retained_checkpoint.root =
-        build_root_and_proof(&[proof.closed_sd_jwt.as_bytes().to_vec()], 0)
-            .unwrap()
-            .0;
-    proof.checkpoint_signature = SigningKey::from_bytes(&[24; 32])
-        .sign(&spec.retained_checkpoint.digest().0)
         .to_bytes()
         .to_vec();
     let (_, w) = base(
@@ -659,4 +742,82 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
     assert_eq!(count.load(Ordering::SeqCst), 1);
     drop(broker);
     std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn ap2_native_sd_jwt_rejects_tampered_disclosures_expired_mandates_and_constraint_violations()
+{
+    // 1. Out-of-bounds autonomous amount (closed > open max_amount_minor)
+    let (i, w, p, s) = payment_fixture_with_options(SdJwtOptions {
+        autonomous: true,
+        amount_minor: 600,
+        max_amount_minor: 500,
+        ..Default::default()
+    });
+    assert!(!allowed(&i, &w, &p, &s).await);
+
+    // 2. Expired closed mandate (exp <= now=40)
+    let (i, w, p, s) = payment_fixture_with_options(SdJwtOptions {
+        autonomous: false,
+        expires_at: 40,
+        ..Default::default()
+    });
+    assert!(!allowed(&i, &w, &p, &s).await);
+
+    // 3. Tampered disclosure (validly recomputed hashes/checkpoint, but disclosure digest not in _sd)
+    let (mut i, _, mut p, mut s) = payment_fixture(false);
+    let Some(ProofCarryingOutput::PaymentMandate(proof)) = &mut s.proof else {
+        unreachable!()
+    };
+    let (rogue_disc, _) = make_sd_disclosure("evil-salt", "extra", serde_json::json!("forged"));
+    let mut parts: Vec<&str> = proof.closed_sd_jwt.split('~').collect();
+    let kb = parts.pop().unwrap();
+    parts.push(&rogue_disc);
+    let tampered = format!("{}~{kb}", parts.join("~"));
+    proof.closed_sd_jwt = tampered;
+    proof.role.closed_sha256 = sha256(proof.closed_sd_jwt.as_bytes());
+    i.target = payment::closed_digest(&proof.closed_sd_jwt);
+    proof.role.operation_id = i.operation_id();
+    let FormalPredicate::PaymentMandate(spec) = &mut p.spec else {
+        unreachable!()
+    };
+    spec.retained_checkpoint.root =
+        build_root_and_proof(&[proof.closed_sd_jwt.as_bytes().to_vec()], 0)
+            .unwrap()
+            .0;
+    proof.checkpoint_signature = SigningKey::from_bytes(&[24; 32])
+        .sign(&spec.retained_checkpoint.digest().0)
+        .to_bytes()
+        .to_vec();
+    let (_, w) = base(
+        proof.role.digest(),
+        proof.role.execution.digest(),
+        i.target,
+        vec![],
+    );
+    i.context = vec![
+        ContextEntry {
+            kind: ContextKind::SourceReport,
+            hash: w.input_digest,
+        },
+        ContextEntry {
+            kind: ContextKind::AnalysisRecord,
+            hash: w.digest(),
+        },
+    ];
+    s.worker = w.clone();
+    assert!(!allowed(&i, &w, &p, &s).await);
+
+    // 4. Legacy arkhe-ap2-payment-role@1 remains backward-compatible and enforces role signature
+    let (i, w, p, mut s) = payment_fixture_with_options(SdJwtOptions {
+        autonomous: true,
+        native_profile: false,
+        ..Default::default()
+    });
+    assert!(allowed(&i, &w, &p, &s).await);
+    let Some(ProofCarryingOutput::PaymentMandate(proof)) = &mut s.proof else {
+        unreachable!()
+    };
+    proof.role_signature[0] ^= 0xff;
+    assert!(!allowed(&i, &w, &p, &s).await);
 }

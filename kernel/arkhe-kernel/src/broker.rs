@@ -47,6 +47,21 @@ pub trait DispatchJournal {
     ) -> Result<Reservation, String> {
         Err("journal lacks atomic closed-mandate consumption".into())
     }
+    /// Atomic reservation plus unique closed-mandate AND authenticated-nonce
+    /// consumption across operations in a single transaction.
+    fn reserve_payment_authenticated(
+        &mut self,
+        _caller: &str,
+        _operation: Digest32,
+        _binding: Digest32,
+        _closed_mandate: Digest32,
+        _nonce: Digest32,
+    ) -> Result<Reservation, String> {
+        Err(
+            "journal lacks atomic combined closed-mandate and authenticated-nonce consumption"
+                .into(),
+        )
+    }
     fn reserve(
         &mut self,
         caller: &str,
@@ -213,8 +228,10 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
     pub fn set_emergency_stop(&mut self, enabled: bool) {
         self.gate.set_emergency_stop(enabled);
     }
-    /// AP2-role-validated path. The required Payment predicate is checked by the
+    /// AP2-validated path. The required Payment predicate is checked by the
     /// gate; no local mandate is substituted for AP2 protocol validation.
+    /// When an authenticated profile is active, closed-mandate and caller-nonce
+    /// consumption are enforced atomically in a single journal transaction.
     pub async fn execute_payment<E: EvidenceReader>(
         &mut self,
         intent: &WorkIntent,
