@@ -1,0 +1,26 @@
+[package]
+name = "arkhe-broker-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Isolated broker daemon running under a dedicated OS UID with arkhe-gate, arkhe-barrier, arkhe-state, Unix socket kill switch, and async reconciliation."
+
+[dependencies]
+arkhe-core = { path = "../../kernel/arkhe-core" }
+arkhe-gate = { path = "../../kernel/arkhe-gate" }
+arkhe-barrier = { path = "../../barrier/arkhe-barrier" }
+arkhe-state = { path = "../../state/arkhe-state" }
+arkhe-kernel = { path = "../../kernel/arkhe-kernel", features = ["sqlite-broker"] }
+arkhe-governance = { path = "../../governance/arkhe-governance" }
+arkhe-sql = { path = "../../storage/sql/crates/arkhe-sql" }
+async-trait.workspace = true
+blake3.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "process", "io-util", "signal", "macros", "rt-multi-thread", "sync", "time", "fs"] }
+uuid.workspace = true

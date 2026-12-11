@@ -1,0 +1,999 @@
+//! Fenced dispatch queue consumer for the isolated broker daemon.
+//!
+//! Claims leased jobs using `FOR UPDATE SKIP LOCKED` and strictly monotonic
+//! fencing tokens modeled on `20261022000016_preview_dispatch.sql` and
+//! `20261211000020_broker_dispatch.sql`.
+
+use arkhe_barrier::Channel;
+use arkhe_core::Digest32;
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::{PgPool, Postgres, Row, Transaction};
+use std::{collections::HashMap, sync::Mutex};
+use uuid::Uuid;
+
+/// Parse a channel name from a dispatch job into [`arkhe_barrier::Channel`].
+pub fn parse_channel(name: &str) -> Result<Channel, String> {
+    match name {
+        "Network" => Ok(Channel::Network),
+        "Filesystem" => Ok(Channel::Filesystem),
+        "LocalIpc" => Ok(Channel::LocalIpc),
+        "SharedMemory" => Ok(Channel::SharedMemory),
+        other => Err(format!("unknown barrier channel: {other}")),
+    }
+}
+
+/// A leased, fenced dispatch job claimed by the broker daemon.
+#[derive(Debug, Clone)]
+pub struct LeasedBrokerJob {
+    pub tenant_id: String,
+    pub requested_by: String,
+    pub operation_id: Digest32,
+    pub policy_digest: Digest32,
+    pub authorization_ref: Digest32,
+    pub action: String,
+    pub scope: String,
+    pub required_channels: Vec<Channel>,
+    pub payload: Value,
+    pub admission_digest: Digest32,
+    pub fence: i64,
+    pub attempts: i32,
+    pub owner_token: Uuid,
+}
+
+/// Terminal or intermediate outcome recorded for a leased job.
+#[derive(Debug, Clone)]
+pub enum BrokerJobOutcome {
+    Succeeded { receipt: Vec<u8>, details: Value },
+    Failed { reason: String },
+    Uncertain { reason: String },
+    Retry { reason: String },
+}
+
+/// An `UNCERTAIN` dispatch entry awaiting asynchronous reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UncertainJob {
+    pub tenant_id: String,
+    pub requested_by: String,
+    pub operation_id: Digest32,
+    pub fence: i64,
+    pub action: String,
+    pub scope: String,
+    pub payload: Value,
+}
+
+/// An escalated `manual_reconciliation_requests` record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualEscalation {
+    pub tenant_id: String,
+    pub requested_by: String,
+    pub operation_id: Digest32,
+    pub fence: i64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobSnapshot {
+    pub state: String,
+    pub fence: i64,
+    pub attempts: i32,
+    pub receipt: Option<Vec<u8>>,
+    pub result: Option<Value>,
+}
+
+/// Storage abstraction for claiming, transitioning, and reconciling fenced broker jobs.
+#[async_trait]
+pub trait BrokerDispatchStore: Send + Sync {
+    async fn claim(&self, lease_seconds: i32) -> Result<Option<LeasedBrokerJob>, String>;
+    async fn mark_running(&self, job: &LeasedBrokerJob) -> Result<bool, String>;
+    async fn finish(
+        &self,
+        job: &LeasedBrokerJob,
+        outcome: BrokerJobOutcome,
+    ) -> Result<bool, String>;
+    async fn mark_uncertain_recovered(
+        &self,
+        requested_by: &str,
+        operation_id: Digest32,
+        fence: i64,
+        reason: &str,
+    ) -> Result<bool, String>;
+    async fn list_uncertain(&self) -> Result<Vec<UncertainJob>, String>;
+    async fn reconcile_succeeded(&self, job: &UncertainJob, receipt: &[u8])
+        -> Result<bool, String>;
+    async fn reconcile_failed(&self, job: &UncertainJob, reason: &str) -> Result<bool, String>;
+    async fn escalate_manual_reconciliation(
+        &self,
+        job: &UncertainJob,
+        reason: &str,
+    ) -> Result<(), String>;
+    async fn list_manual_escalations(&self) -> Result<Vec<ManualEscalation>, String>;
+    async fn snapshot(
+        &self,
+        requested_by: &str,
+        operation_id: Digest32,
+    ) -> Result<Option<JobSnapshot>, String>;
+}
+
+/// PostgreSQL implementation backed by `broker_admissions`, `broker_dispatches`,
+/// `broker_execution_events`, and `broker_reconciliation_escalations` /
+/// `manual_reconciliation_requests` under `arkhe_broker_execute` + FORCE RLS.
+pub struct PgBrokerDispatchStore {
+    pool: PgPool,
+    tenant_id: String,
+}
+
+impl PgBrokerDispatchStore {
+    pub async fn connect(url: &str, tenant_id: &str) -> Result<Self, String> {
+        if tenant_id.trim().is_empty() {
+            return Err("tenant_id is required".into());
+        }
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(8)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect(url)
+            .await
+            .map_err(|_| "broker database unavailable".to_owned())?;
+        let privileged: bool = sqlx::query_scalar(
+            "SELECT rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole FROM pg_roles WHERE rolname = current_user",
+        )
+        .fetch_one(&pool)
+        .await
+        .map_err(|_| "broker role check failed".to_owned())?;
+        if privileged {
+            return Err("broker daemon refuses administrative database roles".into());
+        }
+        Ok(Self {
+            pool,
+            tenant_id: tenant_id.to_owned(),
+        })
+    }
+
+    async fn begin(&self) -> Result<Transaction<'_, Postgres>, String> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        sqlx::query("SET LOCAL ROLE arkhe_broker_execute")
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        arkhe_sql::tenant::set_tenant(&mut tx, &self.tenant_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(tx)
+    }
+
+    async fn record_event(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        requested_by: &str,
+        operation_id: &[u8],
+        fence: i64,
+        state: &str,
+        details: Value,
+    ) -> Result<(), String> {
+        sqlx::query(
+            "INSERT INTO broker_execution_events(
+                tenant_id, requested_by, operation_id, event_id, fence, state, details
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(&self.tenant_id)
+        .bind(requested_by)
+        .bind(operation_id)
+        .bind(Uuid::new_v4())
+        .bind(fence)
+        .bind(state)
+        .bind(details)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+}
+
+fn db_err(err: sqlx::Error) -> String {
+    format!("broker database error: {err}")
+}
+
+fn to_digest32(raw: Vec<u8>, label: &str) -> Result<Digest32, String> {
+    let arr: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| format!("invalid 32-byte digest for {label}"))?;
+    Ok(Digest32(arr))
+}
+
+#[async_trait]
+impl BrokerDispatchStore for PgBrokerDispatchStore {
+    async fn claim(&self, lease_seconds: i32) -> Result<Option<LeasedBrokerJob>, String> {
+        if !(10..=300).contains(&lease_seconds) {
+            return Err("lease_seconds must be within 10..=300".into());
+        }
+        let mut tx = self.begin().await?;
+
+        // Expired RUNNING leases may have dispatched an external effect:
+        // transition them to UNCERTAIN (never auto-reclaim!).
+        let expired = sqlx::query(
+            "UPDATE broker_dispatches
+             SET state = CASE WHEN state = 'RUNNING' THEN 'UNCERTAIN' ELSE 'DEAD' END,
+                 owner_token = NULL,
+                 lease_until = NULL,
+                 result = '\"lease expired\"'::jsonb,
+                 updated_at = clock_timestamp()
+             WHERE lease_until <= clock_timestamp()
+               AND (state = 'RUNNING' OR (state = 'LEASED' AND attempts >= 3))
+             RETURNING requested_by, operation_id, fence, state",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        for row in expired {
+            let actor: String = row.get("requested_by");
+            let op: Vec<u8> = row.get("operation_id");
+            let fence: i64 = row.get("fence");
+            let state: String = row.get("state");
+            self.record_event(
+                &mut tx,
+                &actor,
+                &op,
+                fence,
+                &state,
+                json!({"reason": "lease expired; requires reconciliation"}),
+            )
+            .await?;
+        }
+
+        // Claim the next eligible job with FOR UPDATE SKIP LOCKED.
+        let candidate = sqlx::query(
+            "SELECT requested_by, operation_id
+             FROM broker_dispatches
+             WHERE attempts < 3
+               AND available_at <= clock_timestamp()
+               AND (state IN ('READY', 'RETRY') OR (state = 'LEASED' AND lease_until <= clock_timestamp()))
+             ORDER BY available_at, operation_id
+             FOR UPDATE SKIP LOCKED
+             LIMIT 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let Some(row) = candidate else {
+            tx.commit().await.map_err(db_err)?;
+            return Ok(None);
+        };
+        let requested_by: String = row.get("requested_by");
+        let op_raw: Vec<u8> = row.get("operation_id");
+        let owner_token = Uuid::new_v4();
+
+        let leased = sqlx::query(
+            "UPDATE broker_dispatches
+             SET state = 'LEASED',
+                 attempts = attempts + 1,
+                 fence = fence + 1,
+                 owner_token = $3,
+                 lease_until = clock_timestamp() + make_interval(secs => $4),
+                 updated_at = clock_timestamp(),
+                 result = NULL
+             WHERE requested_by = $1 AND operation_id = $2
+             RETURNING fence, attempts",
+        )
+        .bind(&requested_by)
+        .bind(&op_raw)
+        .bind(owner_token)
+        .bind(f64::from(lease_seconds))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let fence: i64 = leased.get("fence");
+        let attempts: i32 = leased.get("attempts");
+
+        let adm = sqlx::query(
+            "SELECT policy_digest, authorization_ref, action, scope, required_channels, payload, admission_digest
+             FROM broker_admissions
+             WHERE requested_by = $1 AND operation_id = $2",
+        )
+        .bind(&requested_by)
+        .bind(&op_raw)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let channel_names: Vec<String> = serde_json::from_value(adm.get("required_channels"))
+            .map_err(|e| format!("corrupt required_channels: {e}"))?;
+        let mut required_channels = Vec::with_capacity(channel_names.len());
+        for name in channel_names {
+            required_channels.push(parse_channel(&name)?);
+        }
+
+        self.record_event(
+            &mut tx,
+            &requested_by,
+            &op_raw,
+            fence,
+            "LEASED",
+            json!({"attempt": attempts}),
+        )
+        .await?;
+
+        tx.commit().await.map_err(db_err)?;
+
+        Ok(Some(LeasedBrokerJob {
+            tenant_id: self.tenant_id.clone(),
+            requested_by,
+            operation_id: to_digest32(op_raw, "operation_id")?,
+            policy_digest: to_digest32(adm.get("policy_digest"), "policy_digest")?,
+            authorization_ref: to_digest32(adm.get("authorization_ref"), "authorization_ref")?,
+            action: adm.get("action"),
+            scope: adm.get("scope"),
+            required_channels,
+            payload: adm.get("payload"),
+            admission_digest: to_digest32(adm.get("admission_digest"), "admission_digest")?,
+            fence,
+            attempts,
+            owner_token,
+        }))
+    }
+
+    async fn mark_running(&self, job: &LeasedBrokerJob) -> Result<bool, String> {
+        let mut tx = self.begin().await?;
+        let n = sqlx::query(
+            "UPDATE broker_dispatches
+             SET state = 'RUNNING', updated_at = clock_timestamp()
+             WHERE requested_by = $1 AND operation_id = $2
+               AND owner_token = $3 AND fence = $4
+               AND state = 'LEASED' AND lease_until > clock_timestamp()",
+        )
+        .bind(&job.requested_by)
+        .bind(job.operation_id.0.as_slice())
+        .bind(job.owner_token)
+        .bind(job.fence)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .rows_affected();
+        if n == 1 {
+            self.record_event(
+                &mut tx,
+                &job.requested_by,
+                job.operation_id.0.as_slice(),
+                job.fence,
+                "RUNNING",
+                json!({"action": job.action, "scope": job.scope}),
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(n == 1)
+    }
+
+    async fn finish(
+        &self,
+        job: &LeasedBrokerJob,
+        outcome: BrokerJobOutcome,
+    ) -> Result<bool, String> {
+        let (state, details, receipt, retry) = match outcome {
+            BrokerJobOutcome::Succeeded { receipt, details } => {
+                ("SUCCEEDED", details, Some(receipt), false)
+            }
+            BrokerJobOutcome::Failed { reason } => {
+                ("FAILED", json!({"reason": reason}), None, false)
+            }
+            BrokerJobOutcome::Uncertain { reason } => {
+                ("UNCERTAIN", json!({"reason": reason}), None, false)
+            }
+            BrokerJobOutcome::Retry { reason } => (
+                if job.attempts >= 3 { "DEAD" } else { "RETRY" },
+                json!({"reason": reason}),
+                None,
+                job.attempts < 3,
+            ),
+        };
+        let delay = if retry {
+            f64::from(1 << job.attempts)
+        } else {
+            0.0
+        };
+        let mut tx = self.begin().await?;
+        let n = sqlx::query(
+            "UPDATE broker_dispatches
+             SET state = $5,
+                 owner_token = NULL,
+                 lease_until = NULL,
+                 available_at = clock_timestamp() + make_interval(secs => $6),
+                 result = $7,
+                 receipt = $8,
+                 updated_at = clock_timestamp()
+             WHERE requested_by = $1 AND operation_id = $2
+               AND owner_token = $3 AND fence = $4
+               AND state IN ('LEASED', 'RUNNING')",
+        )
+        .bind(&job.requested_by)
+        .bind(job.operation_id.0.as_slice())
+        .bind(job.owner_token)
+        .bind(job.fence)
+        .bind(state)
+        .bind(delay)
+        .bind(&details)
+        .bind(receipt.as_deref())
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .rows_affected();
+        if n == 1 {
+            self.record_event(
+                &mut tx,
+                &job.requested_by,
+                job.operation_id.0.as_slice(),
+                job.fence,
+                state,
+                details,
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(n == 1)
+    }
+
+    async fn mark_uncertain_recovered(
+        &self,
+        requested_by: &str,
+        operation_id: Digest32,
+        fence: i64,
+        reason: &str,
+    ) -> Result<bool, String> {
+        let mut tx = self.begin().await?;
+        let n = sqlx::query(
+            "UPDATE broker_dispatches
+             SET state = 'UNCERTAIN',
+                 owner_token = NULL,
+                 lease_until = NULL,
+                 result = $4,
+                 updated_at = clock_timestamp()
+             WHERE requested_by = $1 AND operation_id = $2
+               AND fence = $3 AND state IN ('LEASED', 'RUNNING')",
+        )
+        .bind(requested_by)
+        .bind(operation_id.0.as_slice())
+        .bind(fence)
+        .bind(json!({"reason": reason}))
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .rows_affected();
+        if n == 1 {
+            self.record_event(
+                &mut tx,
+                requested_by,
+                operation_id.0.as_slice(),
+                fence,
+                "UNCERTAIN",
+                json!({"reason": reason, "source": "startup_state_recovery"}),
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(n == 1)
+    }
+
+    async fn list_uncertain(&self) -> Result<Vec<UncertainJob>, String> {
+        let mut tx = self.begin().await?;
+        let rows = sqlx::query(
+            "SELECT d.requested_by, d.operation_id, d.fence, a.action, a.scope, a.payload
+             FROM broker_dispatches d
+             JOIN broker_admissions a
+               ON a.tenant_id = d.tenant_id
+              AND a.requested_by = d.requested_by
+              AND a.operation_id = d.operation_id
+             LEFT JOIN broker_reconciliation_escalations e
+               ON e.tenant_id = d.tenant_id
+              AND e.requested_by = d.requested_by
+              AND e.operation_id = d.operation_id
+             WHERE d.state = 'UNCERTAIN' AND e.operation_id IS NULL
+             ORDER BY d.updated_at ASC",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(UncertainJob {
+                tenant_id: self.tenant_id.clone(),
+                requested_by: row.get("requested_by"),
+                operation_id: to_digest32(row.get("operation_id"), "operation_id")?,
+                fence: row.get("fence"),
+                action: row.get("action"),
+                scope: row.get("scope"),
+                payload: row.get("payload"),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn reconcile_succeeded(
+        &self,
+        job: &UncertainJob,
+        receipt: &[u8],
+    ) -> Result<bool, String> {
+        let mut tx = self.begin().await?;
+        let n = sqlx::query(
+            "UPDATE broker_dispatches
+             SET state = 'SUCCEEDED',
+                 fence = fence + 1,
+                 receipt = $4,
+                 result = $5,
+                 updated_at = clock_timestamp()
+             WHERE requested_by = $1 AND operation_id = $2
+               AND fence = $3 AND state = 'UNCERTAIN'",
+        )
+        .bind(&job.requested_by)
+        .bind(job.operation_id.0.as_slice())
+        .bind(job.fence)
+        .bind(receipt)
+        .bind(json!({"reconciled": true, "outcome": "confirmed_completed"}))
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .rows_affected();
+        if n == 1 {
+            self.record_event(
+                &mut tx,
+                &job.requested_by,
+                job.operation_id.0.as_slice(),
+                job.fence + 1,
+                "SUCCEEDED",
+                json!({"reconciled": true}),
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(n == 1)
+    }
+
+    async fn reconcile_failed(&self, job: &UncertainJob, reason: &str) -> Result<bool, String> {
+        let mut tx = self.begin().await?;
+        let n = sqlx::query(
+            "UPDATE broker_dispatches
+             SET state = 'FAILED',
+                 fence = fence + 1,
+                 result = $4,
+                 updated_at = clock_timestamp()
+             WHERE requested_by = $1 AND operation_id = $2
+               AND fence = $3 AND state = 'UNCERTAIN'",
+        )
+        .bind(&job.requested_by)
+        .bind(job.operation_id.0.as_slice())
+        .bind(job.fence)
+        .bind(json!({"reconciled": true, "reason": reason}))
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .rows_affected();
+        if n == 1 {
+            self.record_event(
+                &mut tx,
+                &job.requested_by,
+                job.operation_id.0.as_slice(),
+                job.fence + 1,
+                "FAILED",
+                json!({"reconciled": true, "reason": reason}),
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(n == 1)
+    }
+
+    async fn escalate_manual_reconciliation(
+        &self,
+        job: &UncertainJob,
+        reason: &str,
+    ) -> Result<(), String> {
+        let mut tx = self.begin().await?;
+        sqlx::query(
+            "INSERT INTO broker_reconciliation_escalations(
+                tenant_id, requested_by, operation_id, fence, reason
+             ) VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&self.tenant_id)
+        .bind(&job.requested_by)
+        .bind(job.operation_id.0.as_slice())
+        .bind(job.fence)
+        .bind(reason)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        // Also insert into manual_reconciliation_requests when a corresponding
+        // operation_journal entry exists.
+        let _ = sqlx::query(
+            "INSERT INTO manual_reconciliation_requests(
+                tenant_id, requested_by, operation_id, reason
+             ) SELECT $1, $2, $3, $4
+               WHERE EXISTS (
+                 SELECT 1 FROM operation_journal
+                 WHERE tenant_id = $1 AND requested_by = $2 AND operation_id = $3
+               )
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&self.tenant_id)
+        .bind(&job.requested_by)
+        .bind(job.operation_id.0.as_slice())
+        .bind(reason)
+        .execute(&mut *tx)
+        .await;
+
+        self.record_event(
+            &mut tx,
+            &job.requested_by,
+            job.operation_id.0.as_slice(),
+            job.fence,
+            "ESCALATED_MANUAL_RECONCILIATION",
+            json!({"reason": reason}),
+        )
+        .await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn list_manual_escalations(&self) -> Result<Vec<ManualEscalation>, String> {
+        let mut tx = self.begin().await?;
+        let rows = sqlx::query(
+            "SELECT requested_by, operation_id, fence, reason
+             FROM broker_reconciliation_escalations
+             ORDER BY created_at ASC",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(ManualEscalation {
+                tenant_id: self.tenant_id.clone(),
+                requested_by: row.get("requested_by"),
+                operation_id: to_digest32(row.get("operation_id"), "operation_id")?,
+                fence: row.get("fence"),
+                reason: row.get("reason"),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn snapshot(
+        &self,
+        requested_by: &str,
+        operation_id: Digest32,
+    ) -> Result<Option<JobSnapshot>, String> {
+        let mut tx = self.begin().await?;
+        let row = sqlx::query(
+            "SELECT state, fence, attempts, receipt, result
+             FROM broker_dispatches
+             WHERE requested_by = $1 AND operation_id = $2",
+        )
+        .bind(requested_by)
+        .bind(operation_id.0.as_slice())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(row.map(|r| JobSnapshot {
+            state: r.get("state"),
+            fence: r.get("fence"),
+            attempts: r.get("attempts"),
+            receipt: r.get("receipt"),
+            result: r.get("result"),
+        }))
+    }
+}
+
+/// Deterministic in-memory fenced dispatch store mirroring the exact PostgreSQL
+/// state machine (`READY -> LEASED -> RUNNING -> SUCCEEDED/FAILED/UNCERTAIN`,
+/// monotonic fencing, and `manual_reconciliation_requests` escalations) for
+/// end-to-end integration tests without requiring a live PostgreSQL instance.
+#[derive(Default)]
+pub struct InMemoryBrokerDispatchStore {
+    inner: Mutex<InMemoryInner>,
+}
+
+#[derive(Default)]
+struct InMemoryInner {
+    jobs: HashMap<(String, Digest32), StoredJob>,
+    escalations: HashMap<(String, Digest32), ManualEscalation>,
+}
+
+#[derive(Clone)]
+struct StoredJob {
+    tenant_id: String,
+    requested_by: String,
+    operation_id: Digest32,
+    policy_digest: Digest32,
+    authorization_ref: Digest32,
+    action: String,
+    scope: String,
+    required_channels: Vec<Channel>,
+    payload: Value,
+    admission_digest: Digest32,
+    state: String,
+    fence: i64,
+    attempts: i32,
+    owner_token: Option<Uuid>,
+    receipt: Option<Vec<u8>>,
+    result: Option<Value>,
+}
+
+impl InMemoryBrokerDispatchStore {
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_ready(
+        &self,
+        tenant_id: impl Into<String>,
+        requested_by: impl Into<String>,
+        operation_id: Digest32,
+        policy_digest: Digest32,
+        authorization_ref: Digest32,
+        action: impl Into<String>,
+        scope: impl Into<String>,
+        required_channels: Vec<Channel>,
+        payload: Value,
+        admission_digest: Digest32,
+    ) {
+        let requested_by = requested_by.into();
+        let mut guard = self.inner.lock().unwrap();
+        guard.jobs.insert(
+            (requested_by.clone(), operation_id),
+            StoredJob {
+                tenant_id: tenant_id.into(),
+                requested_by,
+                operation_id,
+                policy_digest,
+                authorization_ref,
+                action: action.into(),
+                scope: scope.into(),
+                required_channels,
+                payload,
+                admission_digest,
+                state: "READY".into(),
+                fence: 0,
+                attempts: 0,
+                owner_token: None,
+                receipt: None,
+                result: None,
+            },
+        );
+    }
+}
+
+#[async_trait]
+impl BrokerDispatchStore for InMemoryBrokerDispatchStore {
+    async fn claim(&self, lease_seconds: i32) -> Result<Option<LeasedBrokerJob>, String> {
+        if !(10..=300).contains(&lease_seconds) {
+            return Err("lease_seconds must be within 10..=300".into());
+        }
+        let mut guard = self.inner.lock().unwrap();
+        let key = guard
+            .jobs
+            .iter()
+            .filter(|(_, j)| j.attempts < 3 && matches!(j.state.as_str(), "READY" | "RETRY"))
+            .map(|(k, _)| k.clone())
+            .next();
+        let Some(key) = key else {
+            return Ok(None);
+        };
+        let job = guard.jobs.get_mut(&key).unwrap();
+        job.state = "LEASED".into();
+        job.attempts += 1;
+        job.fence += 1;
+        let owner = Uuid::new_v4();
+        job.owner_token = Some(owner);
+        Ok(Some(LeasedBrokerJob {
+            tenant_id: job.tenant_id.clone(),
+            requested_by: job.requested_by.clone(),
+            operation_id: job.operation_id,
+            policy_digest: job.policy_digest,
+            authorization_ref: job.authorization_ref,
+            action: job.action.clone(),
+            scope: job.scope.clone(),
+            required_channels: job.required_channels.clone(),
+            payload: job.payload.clone(),
+            admission_digest: job.admission_digest,
+            fence: job.fence,
+            attempts: job.attempts,
+            owner_token: owner,
+        }))
+    }
+
+    async fn mark_running(&self, job: &LeasedBrokerJob) -> Result<bool, String> {
+        let mut guard = self.inner.lock().unwrap();
+        let Some(stored) = guard
+            .jobs
+            .get_mut(&(job.requested_by.clone(), job.operation_id))
+        else {
+            return Ok(false);
+        };
+        if stored.state == "LEASED"
+            && stored.fence == job.fence
+            && stored.owner_token == Some(job.owner_token)
+        {
+            stored.state = "RUNNING".into();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    async fn finish(
+        &self,
+        job: &LeasedBrokerJob,
+        outcome: BrokerJobOutcome,
+    ) -> Result<bool, String> {
+        let mut guard = self.inner.lock().unwrap();
+        let Some(stored) = guard
+            .jobs
+            .get_mut(&(job.requested_by.clone(), job.operation_id))
+        else {
+            return Ok(false);
+        };
+        if stored.fence != job.fence
+            || stored.owner_token != Some(job.owner_token)
+            || !matches!(stored.state.as_str(), "LEASED" | "RUNNING")
+        {
+            return Ok(false);
+        }
+        match outcome {
+            BrokerJobOutcome::Succeeded { receipt, details } => {
+                if stored.state != "RUNNING" {
+                    return Ok(false);
+                }
+                stored.state = "SUCCEEDED".into();
+                stored.receipt = Some(receipt);
+                stored.result = Some(details);
+            }
+            BrokerJobOutcome::Failed { reason } => {
+                stored.state = "FAILED".into();
+                stored.result = Some(json!({"reason": reason}));
+            }
+            BrokerJobOutcome::Uncertain { reason } => {
+                stored.state = "UNCERTAIN".into();
+                stored.result = Some(json!({"reason": reason}));
+            }
+            BrokerJobOutcome::Retry { reason } => {
+                if stored.state != "LEASED" {
+                    return Ok(false);
+                }
+                stored.state = if stored.attempts >= 3 {
+                    "DEAD".into()
+                } else {
+                    "RETRY".into()
+                };
+                stored.result = Some(json!({"reason": reason}));
+            }
+        }
+        stored.owner_token = None;
+        Ok(true)
+    }
+
+    async fn mark_uncertain_recovered(
+        &self,
+        requested_by: &str,
+        operation_id: Digest32,
+        fence: i64,
+        reason: &str,
+    ) -> Result<bool, String> {
+        let mut guard = self.inner.lock().unwrap();
+        let Some(stored) = guard.jobs.get_mut(&(requested_by.to_owned(), operation_id)) else {
+            return Ok(false);
+        };
+        if stored.fence == fence && matches!(stored.state.as_str(), "LEASED" | "RUNNING") {
+            stored.state = "UNCERTAIN".into();
+            stored.owner_token = None;
+            stored.result = Some(json!({"reason": reason}));
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    async fn list_uncertain(&self) -> Result<Vec<UncertainJob>, String> {
+        let guard = self.inner.lock().unwrap();
+        Ok(guard
+            .jobs
+            .iter()
+            .filter(|(k, j)| j.state == "UNCERTAIN" && !guard.escalations.contains_key(*k))
+            .map(|(_, j)| UncertainJob {
+                tenant_id: j.tenant_id.clone(),
+                requested_by: j.requested_by.clone(),
+                operation_id: j.operation_id,
+                fence: j.fence,
+                action: j.action.clone(),
+                scope: j.scope.clone(),
+                payload: j.payload.clone(),
+            })
+            .collect())
+    }
+
+    async fn reconcile_succeeded(
+        &self,
+        job: &UncertainJob,
+        receipt: &[u8],
+    ) -> Result<bool, String> {
+        let mut guard = self.inner.lock().unwrap();
+        let Some(stored) = guard
+            .jobs
+            .get_mut(&(job.requested_by.clone(), job.operation_id))
+        else {
+            return Ok(false);
+        };
+        if stored.state == "UNCERTAIN" && stored.fence == job.fence {
+            stored.state = "SUCCEEDED".into();
+            stored.fence += 1;
+            stored.receipt = Some(receipt.to_vec());
+            stored.result = Some(json!({"reconciled": true, "outcome": "confirmed_completed"}));
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    async fn reconcile_failed(&self, job: &UncertainJob, reason: &str) -> Result<bool, String> {
+        let mut guard = self.inner.lock().unwrap();
+        let Some(stored) = guard
+            .jobs
+            .get_mut(&(job.requested_by.clone(), job.operation_id))
+        else {
+            return Ok(false);
+        };
+        if stored.state == "UNCERTAIN" && stored.fence == job.fence {
+            stored.state = "FAILED".into();
+            stored.fence += 1;
+            stored.result = Some(json!({"reconciled": true, "reason": reason}));
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    async fn escalate_manual_reconciliation(
+        &self,
+        job: &UncertainJob,
+        reason: &str,
+    ) -> Result<(), String> {
+        let mut guard = self.inner.lock().unwrap();
+        guard
+            .escalations
+            .entry((job.requested_by.clone(), job.operation_id))
+            .or_insert_with(|| ManualEscalation {
+                tenant_id: job.tenant_id.clone(),
+                requested_by: job.requested_by.clone(),
+                operation_id: job.operation_id,
+                fence: job.fence,
+                reason: reason.to_owned(),
+            });
+        Ok(())
+    }
+
+    async fn list_manual_escalations(&self) -> Result<Vec<ManualEscalation>, String> {
+        let guard = self.inner.lock().unwrap();
+        Ok(guard.escalations.values().cloned().collect())
+    }
+
+    async fn snapshot(
+        &self,
+        requested_by: &str,
+        operation_id: Digest32,
+    ) -> Result<Option<JobSnapshot>, String> {
+        let guard = self.inner.lock().unwrap();
+        Ok(guard
+            .jobs
+            .get(&(requested_by.to_owned(), operation_id))
+            .map(|j| JobSnapshot {
+                state: j.state.clone(),
+                fence: j.fence,
+                attempts: j.attempts,
+                receipt: j.receipt.clone(),
+                result: j.result.clone(),
+            }))
+    }
+}
