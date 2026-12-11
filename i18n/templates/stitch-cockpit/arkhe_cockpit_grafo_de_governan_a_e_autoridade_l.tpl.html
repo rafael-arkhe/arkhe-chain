@@ -1,0 +1,566 @@
+<body class="bg-surface-base text-on-surface antialiased h-screen w-screen overflow-hidden flex flex-col font-body-md select-none">
+<!-- TOPNAVBAR (Shared Component Implementation) -->
+<header class="flex justify-between items-center w-full px-space-lg h-14 bg-surface-container border-b border-border-subtle z-50 shrink-0">
+<!-- Left Section: Brand & Stratum indicator -->
+<div class="flex items-center gap-space-lg">
+<div class="flex items-center gap-space-sm">
+<span class="w-2.5 h-2.5 bg-primary rounded-full animate-ping"></span>
+<span class="text-label-mono-lg font-label-mono-lg font-bold tracking-wider text-primary">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.arkhe_cockpit"}}</span>
+</div>
+<div class="hidden lg:flex items-center gap-space-xs text-label-mono-sm font-label-mono-sm text-text-muted bg-surface-dim px-space-sm py-1 border border-border-subtle">
+<span class="text-status-verified">●</span>
+<span class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.estrato_l3_governanca_e_autoridade"}}</span>
+<span class="text-border-subtle mx-1">|</span>
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.epoch"}} <span class="text-primary font-code-dense text-code-dense">0x4F92</span></span>
+<span class="text-border-subtle mx-1">|</span>
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.wormgraph"}} <span class="text-secondary font-code-dense text-code-dense">#14,029</span></span>
+<span class="text-border-subtle mx-1">|</span>
+<span class="text-status-verified font-bold">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.invariants_pass"}}</span>
+</div>
+</div>
+<!-- Center Navigation Links (Exact names from JSON) -->
+<nav class="hidden md:flex items-center gap-space-lg">
+<a class="text-on-surface-variant font-label-mono-md hover:text-on-surface transition-colors duration-150" href="#">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.telemetria"}}</a>
+<a class="text-on-surface-variant font-label-mono-md hover:text-on-surface transition-colors duration-150" href="#">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.stratum_l0_l9"}}</a>
+<!-- Active Link for Triad Triangulation / Authority Graph -->
+<a class="text-primary border-b-2 border-primary font-label-mono-md pb-1 flex items-center gap-1" href="#">
+<span class="material-symbols-outlined" data-icon="hub">hub</span>
+        {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.triangulacao_da_triade"}}
+      </a>
+<a class="text-on-surface-variant font-label-mono-md hover:text-on-surface transition-colors duration-150" href="#">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.provas_de_auditoria"}}</a>
+</nav>
+<!-- Right Section: Trailing Actions & Icons -->
+<div class="flex items-center gap-space-md">
+<!-- Search Input Minimal -->
+<div class="hidden xl:flex items-center bg-surface-base border border-border-subtle px-space-sm py-1 text-label-mono-sm font-label-mono-sm">
+<span class="material-symbols-outlined text-text-muted mr-1" data-icon="search">search</span>
+<input class="bg-transparent border-none text-on-surface text-label-mono-sm font-label-mono-sm focus:outline-none w-48 placeholder-text-muted p-0" placeholder="{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.consultar_did_key_ou_hash"}}" type="text"/>
+</div>
+<div class="flex items-center gap-1 text-on-surface-variant">
+<button class="p-1.5 hover:bg-surface-elevated hover:text-primary transition-colors border border-transparent hover:border-border-subtle" title="{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.guarda_verificado"}}">
+<span class="material-symbols-outlined" data-icon="verified_user">verified_user</span>
+</button>
+<button class="p-1.5 hover:bg-surface-elevated hover:text-primary transition-colors border border-transparent hover:border-border-subtle" title="{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.bloqueios_criptograficos"}}">
+<span class="material-symbols-outlined" data-icon="lock">lock</span>
+</button>
+<button class="p-1.5 hover:bg-surface-elevated hover:text-primary transition-colors border border-transparent hover:border-border-subtle" title="{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.sensores_ativos"}}">
+<span class="material-symbols-outlined" data-icon="sensors">sensors</span>
+</button>
+<button class="p-1.5 hover:bg-surface-elevated hover:text-primary transition-colors border border-transparent hover:border-border-subtle" title="{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.shell_de_terminal_de_depuracao"}}">
+<span class="material-symbols-outlined" data-icon="terminal">terminal</span>
+</button>
+</div>
+<!-- Action Buttons from JSON -->
+<div class="hidden sm:flex items-center gap-space-sm pl-space-sm border-l border-border-subtle">
+<button class="px-space-md py-1 border border-border-subtle bg-surface-elevated text-on-surface hover:text-primary text-label-mono-sm font-label-mono-sm transition-all duration-150 active:scale-[0.99]">
+          {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.propose_patch"}}
+        </button>
+<button class="px-space-md py-1 border border-primary text-primary bg-primary/10 hover:bg-primary hover:text-on-primary text-label-mono-sm font-label-mono-sm font-medium transition-all duration-150 active:scale-[0.99] flex items-center gap-1">
+<span class="material-symbols-outlined" data-icon="edit_document">edit_document</span>
+          {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.sign_releasemanifest"}}
+        </button>
+</div>
+<!-- Operator Key Fingerprint Avatar -->
+<div class="w-8 h-8 rounded-none border border-primary/50 bg-surface-dim flex items-center justify-center font-code-dense text-code-dense text-primary font-bold shadow-inner" title="{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.operator_cryptographic_key_fingerpri"}}">
+        0x7D
+      </div>
+</div>
+</header>
+<!-- MAIN WORKSPACE LAYOUT (SideNav + Center Cockpit + Inspector Drawer) -->
+<div class="flex-1 flex overflow-hidden w-full relative">
+<!-- SIDENAVBAR (Stratum Navigator Component) -->
+<aside class="flex flex-col justify-between w-64 h-full border-r border-border-subtle bg-surface-base py-space-md px-space-sm shrink-0 z-40">
+<div class="flex flex-col gap-space-md">
+<!-- Strata Header -->
+<div class="px-space-md pb-space-sm border-b border-border-subtle">
+<div class="flex items-center justify-between">
+<span class="text-label-mono-md font-label-mono-md text-primary uppercase tracking-widest">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.stratum_l0_l9_2"}}</span>
+<span class="w-2 h-2 rounded-full bg-status-verified" title="{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.maintainer_node_consensus_badge"}}"></span>
+</div>
+<div class="text-code-dense font-code-dense text-text-muted mt-0.5">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.epoch_0x4f92_synced"}}</div>
+</div>
+<!-- Layer Strata Tabs (6 tabs strictly matching Shared Components JSON) -->
+<nav class="flex flex-col space-y-1">
+<!-- Tab 1 -->
+<a class="text-text-muted font-label-mono-sm px-space-md py-space-sm hover:text-on-surface hover:bg-surface-container flex items-center justify-between transition-all duration-150" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-muted" data-icon="deployed_code">deployed_code</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.l0_l1_foundation"}}</span>
+</div>
+<span class="text-code-dense text-status-verified">OK</span>
+</a>
+<!-- Tab 2: L2-L3 Sealed Vaults (ACTIVE FOR THIS L3 SCREEN) -->
+<a class="bg-surface-elevated text-primary border-l-2 border-primary font-label-mono-sm px-space-md py-space-sm flex items-center justify-between transition-all duration-150 shadow-sm" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary" data-icon="lock">lock</span>
+<span class="font-bold">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.cofres_selados_l2_l3"}}</span>
+</div>
+<span class="text-code-dense px-1 py-0.2 bg-primary/20 text-primary border border-primary/40 font-bold">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.l3_act"}}</span>
+</a>
+<!-- Tab 3 -->
+<a class="text-text-muted font-label-mono-sm px-space-md py-space-sm hover:text-on-surface hover:bg-surface-container flex items-center justify-between transition-all duration-150" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-muted" data-icon="layers">layers</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.l4_l7_protocol_strata"}}</span>
+</div>
+<span class="text-code-dense text-status-verified">OK</span>
+</a>
+<!-- Tab 4 -->
+<a class="text-text-muted font-label-mono-sm px-space-md py-space-sm hover:text-on-surface hover:bg-surface-container flex items-center justify-between transition-all duration-150" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-muted" data-icon="hub">hub</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.beacon_de_consenso_l8"}}</span>
+</div>
+<span class="text-code-dense text-status-verified">OK</span>
+</a>
+<!-- Tab 5 -->
+<a class="text-text-muted font-label-mono-sm px-space-md py-space-sm hover:text-on-surface hover:bg-surface-container flex items-center justify-between transition-all duration-150" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-muted" data-icon="shield">shield</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.fronteira_externa_l9"}}</span>
+</div>
+<span class="text-code-dense text-status-verified">OK</span>
+</a>
+<!-- Tab 6 -->
+<a class="text-text-muted font-label-mono-sm px-space-md py-space-sm hover:text-on-surface hover:bg-surface-container flex items-center justify-between transition-all duration-150" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-muted" data-icon="account_tree">account_tree</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.checkpoint_ledger"}}</span>
+</div>
+<span class="text-code-dense text-secondary">#892</span>
+</a>
+</nav>
+<!-- L3 Layer Specific Micro Actions -->
+<div class="px-space-md pt-space-sm border-t border-border-subtle flex flex-col gap-1.5">
+<div class="text-code-dense font-code-dense text-text-muted uppercase">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.acoes_de_governanca_l3"}}</div>
+<button class="w-full text-left px-2 py-1 bg-surface-dim hover:bg-surface-elevated text-on-surface-variant hover:text-primary text-label-mono-sm font-label-mono-sm border border-border-subtle flex items-center gap-1.5 transition-colors">
+<span class="material-symbols-outlined text-xs" data-icon="rotate_right">rotate_right</span> {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.propose_ratchet"}}
+          </button>
+<button class="w-full text-left px-2 py-1 bg-surface-dim hover:bg-surface-elevated text-on-surface-variant hover:text-secondary text-label-mono-sm font-label-mono-sm border border-border-subtle flex items-center gap-1.5 transition-colors">
+<span class="material-symbols-outlined text-xs" data-icon="draw">draw</span> {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.assinar_folha_wormgraph"}}
+          </button>
+<button class="w-full text-left px-2 py-1 bg-surface-dim hover:bg-surface-elevated text-on-surface-variant hover:text-status-conjecture text-label-mono-sm font-label-mono-sm border border-border-subtle flex items-center gap-1.5 transition-colors">
+<span class="material-symbols-outlined text-xs" data-icon="sync_alt">sync_alt</span> {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.rotacionar_chave_de_epoca"}}
+          </button>
+<button class="w-full text-left px-2 py-1 bg-status-refuted/10 hover:bg-status-refuted/20 text-status-refuted border border-status-refuted/30 text-label-mono-sm font-label-mono-sm flex items-center gap-1.5 transition-colors">
+<span class="material-symbols-outlined text-xs" data-icon="crisis_alert">crisis_alert</span> {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.emergency_freeze"}}
+          </button>
+</div>
+</div>
+<!-- SideNav Footer Area -->
+<div class="flex flex-col gap-space-sm">
+<!-- CTA from JSON -->
+<button class="w-full py-space-sm px-space-md bg-primary/10 border border-primary text-primary hover:bg-primary hover:text-on-primary transition-all duration-150 text-label-mono-sm font-label-mono-sm font-bold flex items-center justify-center gap-2">
+<span class="material-symbols-outlined" data-icon="anchor">anchor</span>
+          {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.anchor_checkpoint"}}
+        </button>
+<!-- Footer Navigation Items from JSON -->
+<div class="pt-space-sm border-t border-border-subtle flex flex-col space-y-1">
+<a class="text-text-muted font-label-mono-sm px-space-md py-1 hover:text-on-surface hover:bg-surface-container flex items-center gap-2 transition-colors" href="#">
+<span class="material-symbols-outlined" data-icon="tune">tune</span>
+            {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.diagnostics"}}
+          </a>
+<a class="text-text-muted font-label-mono-sm px-space-md py-1 hover:text-on-surface hover:bg-surface-container flex items-center gap-2 transition-colors" href="#">
+<span class="material-symbols-outlined" data-icon="terminal">terminal</span>
+            {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.shell_de_terminal"}}
+          </a>
+</div>
+</div>
+</aside>
+<!-- CENTER CANVAS & UPPER COCKPIT TELEMETRY -->
+<main class="flex-1 flex flex-col overflow-hidden bg-surface-base">
+<!-- UPPER COCKPIT: BREADCRUMB, BANNER & 4 TELEMETRY CARDS -->
+<section class="border-b border-border-subtle bg-surface-container/80 p-space-md flex flex-col gap-space-sm shrink-0">
+<!-- Breadcrumb & Quorum Status Banner -->
+<div class="flex flex-wrap items-center justify-between gap-2">
+<div class="flex items-center gap-2 font-code-dense text-code-dense">
+<span class="text-primary font-bold">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.cofre_de_governanca_l3"}}</span>
+<span class="text-text-muted">//</span>
+<span class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.vinculos_de_identidade_e_wormgraph"}}</span>
+<span class="text-text-muted">//</span>
+<span class="text-secondary bg-surface-elevated px-1.5 py-0.5 border border-border-subtle">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.epoch_0x4f92"}}</span>
+</div>
+<!-- Quorum Badge -->
+<div class="flex items-center gap-2 bg-surface-base border border-border-subtle px-space-md py-1">
+<span class="w-2 h-2 rounded-full bg-status-verified animate-pulse"></span>
+<span class="text-label-mono-sm font-label-mono-sm text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.regra_de_limiar"}} <strong class="text-primary">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.k_2_of_3_ed25519_ml_dsa"}}</strong></span>
+<span class="text-text-muted font-code-dense text-code-dense">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.ratchet_locked_synchronized"}}</span>
+</div>
+</div>
+<!-- 4 Bento Telemetric Metric Containers -->
+<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-space-sm pt-1">
+<!-- Metric 1: Keyset Quorum -->
+<div class="bg-surface-elevated border border-border-subtle p-space-sm flex flex-col justify-between">
+<div class="flex items-center justify-between text-code-dense font-code-dense text-text-muted uppercase">
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.autoridade_do_conjunto_de_chaves"}}</span>
+<span class="text-status-verified font-bold px-1 bg-status-verified/10 border border-status-verified/30">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.lemma"}}</span>
+</div>
+<div class="mt-1 text-label-mono-md font-label-mono-md text-on-surface font-bold">
+              {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.threshold_satisfied"}}
+            </div>
+<div class="text-code-dense font-code-dense text-status-verified flex items-center gap-1 mt-0.5">
+<span class="material-symbols-outlined text-xs" data-icon="check_circle">check_circle</span>
+              {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.2_3_assinaturas_criptograficas_ativa"}}
+            </div>
+</div>
+<!-- Metric 2: WormGraph Ledger Anchor -->
+<div class="bg-surface-elevated border border-border-subtle p-space-sm flex flex-col justify-between">
+<div class="flex items-center justify-between text-code-dense font-code-dense text-text-muted uppercase">
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.wormgraph_ledger"}}</span>
+<span class="text-secondary font-code-dense">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.raiz_height_892"}}</span>
+</div>
+<div class="mt-1 flex items-center justify-between">
+<span class="text-code-dense font-code-dense text-on-surface font-mono truncate max-w-[170px]" title="0x7d1b38f821aa90c884b2e">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.0x7d1b38f821_884b2e"}}</span>
+<button class="text-xs text-text-muted hover:text-primary transition-colors p-0.5" title="{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.copiar_hash_raiz_blake3"}}">
+<span class="material-symbols-outlined text-xs" data-icon="content_copy">content_copy</span>
+</button>
+</div>
+<div class="text-code-dense font-code-dense text-text-muted mt-0.5">
+              {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.merkle_leaf_blake3_ratchet_anchor"}}
+            </div>
+</div>
+<!-- Metric 3: Total IdentityBindings -->
+<div class="bg-surface-elevated border border-border-subtle p-space-sm flex flex-col justify-between">
+<div class="flex items-center justify-between text-code-dense font-code-dense text-text-muted uppercase">
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.vinculos_de_topologia"}}</span>
+<span class="text-status-pending px-1 bg-status-pending/10 border border-status-pending/30">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.pendente_1"}}</span>
+</div>
+<div class="mt-1 text-label-mono-md font-label-mono-md text-on-surface font-bold">
+              {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.7_nos_mapeados_na_malha"}}
+            </div>
+<div class="text-code-dense font-code-dense text-text-muted mt-0.5">
+              {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.3_core_did_key"}} <span class="text-border-subtle">|</span> {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.4_peripherals"}}
+            </div>
+</div>
+<!-- Metric 4: Fail-Closed Protocol Guard -->
+<div class="bg-surface-elevated border border-border-subtle p-space-sm flex flex-col justify-between">
+<div class="flex items-center justify-between text-code-dense font-code-dense text-text-muted uppercase">
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.fail_closed_sentinel"}}</span>
+<span class="text-status-conjecture px-1 bg-status-conjecture/10 border border-status-conjecture/30">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.armed"}}</span>
+</div>
+<div class="mt-1 text-label-mono-md font-label-mono-md text-on-surface font-bold">
+              {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.poda_automatica_ativa"}}
+            </div>
+<div class="text-code-dense font-code-dense text-status-conjecture flex items-center gap-1 mt-0.5">
+<span class="material-symbols-outlined text-xs" data-icon="security_update_warning">security_update_warning</span>
+              {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.comprometimento_de_chave_aciona_expu"}}
+            </div>
+</div>
+</div>
+</section>
+<!-- CENTER: INTERACTIVE AUTHORITY GRAPH CANVAS -->
+<div class="flex-1 relative overflow-hidden bg-grid-tech flex items-center justify-center p-space-md">
+<!-- Canvas Background Hologram Coordinates / Scale Overlay -->
+<div class="absolute top-3 left-4 pointer-events-none flex flex-col gap-0.5 font-code-dense text-code-dense text-text-muted/60">
+<div>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.topology_non_euclidean_wormgraph_mes"}}</div>
+<div>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.projection_l3_autoridade_binding_v4"}}</div>
+<div>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.invariant_sig_ed25519_sig_9a7f3c42"}}</div>
+</div>
+<div class="absolute top-3 right-4 pointer-events-none flex items-center gap-3 font-code-dense text-code-dense text-text-muted/70">
+<div class="flex items-center gap-1">
+<span class="w-2 h-2 bg-status-verified inline-block"></span> {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.verificado_lema"}}
+          </div>
+<div class="flex items-center gap-1">
+<span class="w-2 h-2 bg-status-conjecture inline-block"></span> {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.conjecture_expiring"}}
+          </div>
+<div class="flex items-center gap-1">
+<span class="w-2 h-2 bg-status-pending inline-block"></span> {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.vinculo_de_identidade"}}
+          </div>
+</div>
+<!-- SVG Connective Lines and Vector Mesh -->
+<svg class="absolute inset-0 w-full h-full pointer-events-none z-10" xmlns="http://www.w3.org/2000/svg">
+<defs>
+<lineargradient id="grad-green" x1="0%" x2="100%" y1="0%" y2="100%">
+<stop offset="0%" stop-color="#10b981" stop-opacity="0.8"></stop>
+<stop offset="100%" stop-color="#10b981" stop-opacity="0.2"></stop>
+</lineargradient>
+<lineargradient id="grad-amber" x1="0%" x2="100%" y1="0%" y2="100%">
+<stop offset="0%" stop-color="#10b981" stop-opacity="0.6"></stop>
+<stop offset="100%" stop-color="#f59e0b" stop-opacity="0.9"></stop>
+</lineargradient>
+<lineargradient id="grad-cyan" x1="0%" x2="100%" y1="0%" y2="100%">
+<stop offset="0%" stop-color="#10b981" stop-opacity="0.8"></stop>
+<stop offset="100%" stop-color="#0ea5e9" stop-opacity="0.6"></stop>
+</lineargradient>
+<!-- Arrow markers -->
+<marker id="arrow-green" markerheight="6" markerwidth="6" orient="auto-start-reverse" refx="5" refy="5" viewbox="0 0 10 10">
+<path d="M 0 0 L 10 5 L 0 10 z" fill="#10b981"></path>
+</marker>
+<marker id="arrow-amber" markerheight="6" markerwidth="6" orient="auto-start-reverse" refx="5" refy="5" viewbox="0 0 10 10">
+<path d="M 0 0 L 10 5 L 0 10 z" fill="#f59e0b"></path>
+</marker>
+</defs>
+<!-- Core Triangle Quorum Interlinks (A -> B -> C -> A) -->
+<!-- Edge A-B -->
+<line stroke="url(#grad-green)" stroke-dasharray="3 3" stroke-width="2" x1="28%" x2="52%" y1="38%" y2="24%"></line>
+<!-- Edge B-C -->
+<line stroke="url(#grad-amber)" stroke-dasharray="5 3" stroke-width="2" x1="52%" x2="54%" y1="24%" y2="62%"></line>
+<!-- Edge C-A -->
+<line stroke="url(#grad-amber)" stroke-dasharray="5 3" stroke-width="2" x1="54%" x2="28%" y1="62%" y2="38%"></line>
+<!-- Peripheral Bindings -->
+<!-- A to Nostr Master npub -->
+<line stroke="url(#grad-cyan)" stroke-width="1.5" x1="28%" x2="16%" y1="38%" y2="68%"></line>
+<!-- A to Radicle Maintainer Node -->
+<line stroke="url(#grad-cyan)" stroke-width="1.5" x1="28%" x2="12%" y1="38%" y2="20%"></line>
+<!-- B to Witness Node A (Interlegis) -->
+<line stroke="url(#grad-cyan)" stroke-width="1.5" x1="52%" x2="78%" y1="24%" y2="18%"></line>
+<!-- C to Witness Node B (Univ-X) -->
+<line stroke="url(#grad-amber)" stroke-dasharray="4 2" stroke-width="1.5" x1="54%" x2="79%" y1="62%" y2="72%"></line>
+</svg>
+<!-- GRAPH NODES CONTAINER (Absolute layout simulating coordinate graph) -->
+<div class="relative w-full h-full max-w-5xl max-h-[620px] z-20">
+<!-- 1. CORE NODE 1: Delegate A (Lead Architect) -->
+<div class="absolute top-[32%] left-[22%] -translate-x-1/2 -translate-y-1/2 bg-surface-elevated border border-primary p-space-sm w-64 shadow-2xl transition-all hover:scale-105 cursor-pointer">
+<div class="flex items-center justify-between pb-1 border-b border-border-subtle">
+<span class="text-code-dense font-code-dense text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.delegado_principal_a"}}</span>
+<span class="text-status-verified text-code-dense font-code-dense font-bold px-1 bg-status-verified/15 border border-status-verified/40">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.lemma"}}</span>
+</div>
+<div class="mt-1.5 flex items-start gap-2">
+<span class="material-symbols-outlined text-primary text-lg" data-icon="key">key</span>
+<div class="overflow-hidden">
+<div class="text-label-mono-sm font-label-mono-sm text-on-surface font-bold">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.did_key_z6mkq5_4a21"}}</div>
+<div class="text-code-dense font-code-dense text-primary truncate">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.lead_architect_ml_dsa_87"}}</div>
+</div>
+</div>
+<div class="mt-2 pt-1 border-t border-border-subtle flex items-center justify-between text-code-dense font-code-dense">
+<span class="text-status-verified">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.signatario_1_ativo"}}</span>
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.weight_1_0"}}</span>
+</div>
+</div>
+<!-- 2. CORE NODE 2: Delegate B (SecOps Custodian) -->
+<div class="absolute top-[18%] left-[52%] -translate-x-1/2 -translate-y-1/2 bg-surface-elevated border border-primary p-space-sm w-64 shadow-2xl transition-all hover:scale-105 cursor-pointer">
+<div class="flex items-center justify-between pb-1 border-b border-border-subtle">
+<span class="text-code-dense font-code-dense text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.delegado_principal_b"}}</span>
+<span class="text-status-verified text-code-dense font-code-dense font-bold px-1 bg-status-verified/15 border border-status-verified/40">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.lemma"}}</span>
+</div>
+<div class="mt-1.5 flex items-start gap-2">
+<span class="material-symbols-outlined text-primary text-lg" data-icon="key">key</span>
+<div class="overflow-hidden">
+<div class="text-label-mono-sm font-label-mono-sm text-on-surface font-bold">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.did_key_z6mkn8_98c1"}}</div>
+<div class="text-code-dense font-code-dense text-primary truncate">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.secops_custodian_ed25519"}}</div>
+</div>
+</div>
+<div class="mt-2 pt-1 border-t border-border-subtle flex items-center justify-between text-code-dense font-code-dense">
+<span class="text-status-verified">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.signatario_2_ativo"}}</span>
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.weight_1_0"}}</span>
+</div>
+</div>
+<!-- 3. CORE NODE 3: Delegate C (Hardware Enclave) - SELECTED & ALERT STATE -->
+<div class="absolute top-[64%] left-[54%] -translate-x-1/2 -translate-y-1/2 bg-surface-elevated border-2 border-status-conjecture p-space-sm w-72 shadow-2xl glow-active-conjecture transition-all cursor-pointer">
+<!-- Inspection Flag Floating Header -->
+<div class="absolute -top-3 left-3 bg-status-conjecture text-surface-base px-2 py-0.2 font-code-dense text-code-dense font-bold uppercase tracking-wider">
+              {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.inspecting_review"}}
+            </div>
+<div class="flex items-center justify-between pb-1 pt-1 border-b border-border-subtle">
+<span class="text-code-dense font-code-dense text-status-conjecture">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.delegado_principal_c"}}</span>
+<span class="text-status-conjecture text-code-dense font-code-dense font-bold px-1 bg-status-conjecture/15 border border-status-conjecture/40">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.conjecture"}}</span>
+</div>
+<div class="mt-1.5 flex items-start gap-2">
+<span class="material-symbols-outlined text-status-conjecture text-xl" data-icon="warning">warning</span>
+<div class="overflow-hidden">
+<div class="text-label-mono-sm font-label-mono-sm text-on-surface font-bold">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.did_key_z6mkw9_11a0"}}</div>
+<div class="text-code-dense font-code-dense text-status-conjecture">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.enclave_de_hardware_yubihsm2"}}</div>
+</div>
+</div>
+<!-- In-canvas Quick Action Pill -->
+<div class="mt-2 bg-surface-dim p-1.5 border border-border-subtle flex items-center justify-between text-code-dense font-code-dense">
+<span class="text-status-conjecture">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.ratchet_expiring_in_18h"}}</span>
+<div class="flex items-center gap-1">
+<button class="px-1.5 py-0.5 bg-surface-elevated text-primary hover:bg-primary/20 border border-primary/30" title="{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.inspecionar_prova_da_folha"}}">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.prova"}}</button>
+<button class="px-1.5 py-0.5 bg-status-refuted/10 text-status-refuted hover:bg-status-refuted/30 border border-status-refuted/40" title="{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.revogar_chave"}}">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.revoke"}}</button>
+</div>
+</div>
+</div>
+<!-- PERIPHERAL NODE 1: Nostr Master npub -->
+<div class="absolute top-[72%] left-[15%] -translate-x-1/2 -translate-y-1/2 bg-surface-dim border border-border-subtle p-space-sm w-56 hover:border-secondary transition-all">
+<div class="flex items-center justify-between text-code-dense font-code-dense text-text-muted border-b border-border-subtle pb-1">
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.nostr_relays"}}</span>
+<span class="text-status-pending">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.bound"}}</span>
+</div>
+<div class="mt-1 flex items-center gap-1.5">
+<span class="material-symbols-outlined text-secondary text-sm" data-icon="cell_tower">cell_tower</span>
+<div class="text-code-dense font-code-dense text-on-surface truncate font-mono">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.npub189f72c_88a1"}}</div>
+</div>
+<div class="text-code-dense font-code-dense text-text-muted mt-1">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.signed_by_did_key_z6mkq"}}</div>
+</div>
+<!-- PERIPHERAL NODE 2: Radicle Maintainer Node -->
+<div class="absolute top-[16%] left-[10%] -translate-x-1/2 -translate-y-1/2 bg-surface-dim border border-border-subtle p-space-sm w-56 hover:border-secondary transition-all">
+<div class="flex items-center justify-between text-code-dense font-code-dense text-text-muted border-b border-border-subtle pb-1">
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.radicle_repo_anchor"}}</span>
+<span class="text-status-verified">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.verificado"}}</span>
+</div>
+<div class="mt-1 flex items-center gap-1.5">
+<span class="material-symbols-outlined text-primary text-sm" data-icon="deployed_code">deployed_code</span>
+<div class="text-code-dense font-code-dense text-on-surface truncate font-mono">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.rad_z4v9n_kqp2"}}</div>
+</div>
+<div class="text-code-dense font-code-dense text-status-verified mt-1">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.commit_invariant_linked"}}</div>
+</div>
+<!-- PERIPHERAL NODE 3: Witness Node A (Interlegis) -->
+<div class="absolute top-[14%] left-[82%] -translate-x-1/2 -translate-y-1/2 bg-surface-dim border border-border-subtle p-space-sm w-56 hover:border-secondary transition-all">
+<div class="flex items-center justify-between text-code-dense font-code-dense text-text-muted border-b border-border-subtle pb-1">
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.witness_federation_a"}}</span>
+<span class="text-status-verified">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.ativo"}}</span>
+</div>
+<div class="mt-1 flex items-center gap-1.5">
+<span class="material-symbols-outlined text-secondary text-sm" data-icon="account_balance">account_balance</span>
+<div class="text-code-dense font-code-dense text-on-surface truncate font-mono">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.witness_interlegis_fed"}}</div>
+</div>
+<div class="text-code-dense font-code-dense text-text-muted mt-1">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.senado_federal_witness_peer"}}</div>
+</div>
+<!-- PERIPHERAL NODE 4: Witness Node B (Universidade X) -->
+<div class="absolute top-[76%] left-[82%] -translate-x-1/2 -translate-y-1/2 bg-surface-dim border border-border-subtle p-space-sm w-56 hover:border-status-conjecture transition-all">
+<div class="flex items-center justify-between text-code-dense font-code-dense text-text-muted border-b border-border-subtle pb-1">
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.witness_federation_b"}}</span>
+<span class="text-status-conjecture">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.slow_echo"}}</span>
+</div>
+<div class="mt-1 flex items-center gap-1.5">
+<span class="material-symbols-outlined text-status-conjecture text-sm" data-icon="school">school</span>
+<div class="text-code-dense font-code-dense text-on-surface truncate font-mono">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.witness_univ_x_sentinel"}}</div>
+</div>
+<div class="text-code-dense font-code-dense text-text-muted mt-1">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.latency_284ms_epistemic_lag"}}</div>
+</div>
+</div>
+<!-- Graph Floating Controls Bottom-Left -->
+<div class="absolute bottom-4 left-4 bg-surface-container/90 border border-border-subtle p-1 flex items-center gap-1 z-30">
+<button class="p-1 hover:bg-surface-elevated text-on-surface hover:text-primary transition-colors" title="{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.zoom_in"}}">
+<span class="material-symbols-outlined text-sm" data-icon="zoom_in">zoom_in</span>
+</button>
+<button class="p-1 hover:bg-surface-elevated text-on-surface hover:text-primary transition-colors" title="{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.zoom_out"}}">
+<span class="material-symbols-outlined text-sm" data-icon="zoom_out">zoom_out</span>
+</button>
+<button class="p-1 hover:bg-surface-elevated text-on-surface hover:text-primary transition-colors" title="{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.redefinir_visualizacao"}}">
+<span class="material-symbols-outlined text-sm" data-icon="center_focus_strong">center_focus_strong</span>
+</button>
+<span class="text-border-subtle">|</span>
+<button class="px-2 py-0.5 text-code-dense font-code-dense text-text-muted hover:text-primary">
+            {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.exportar_graphml"}}
+          </button>
+</div>
+</div>
+</main>
+<!-- RIGHT DRAWER: CRYPTOGRAPHIC INSPECTOR & FAIL-CLOSED REVOCATION CONTROLLER -->
+<aside class="w-96 border-l border-border-subtle bg-surface-container flex flex-col justify-between shrink-0 overflow-y-auto z-40">
+<!-- Top Inspector Header -->
+<div class="p-space-md border-b border-border-subtle">
+<div class="flex items-center justify-between">
+<span class="text-code-dense font-code-dense text-status-conjecture uppercase font-bold tracking-wider">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.inspetor_criptografico"}}</span>
+<span class="text-code-dense font-code-dense text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.slot_03"}}</span>
+</div>
+<h2 class="text-headline-md font-headline-md text-on-surface font-semibold mt-1">
+          {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.did_key_z6mkw9xz1_11a0"}}
+        </h2>
+<div class="text-code-dense font-code-dense text-text-muted flex items-center gap-1 mt-0.5">
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.delegado_c"}}</span>
+<span class="text-border-subtle">•</span>
+<span class="text-status-conjecture">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.status_conjectura_expirando"}}</span>
+</div>
+</div>
+<!-- Inspector Detailed Metadata Grid -->
+<div class="p-space-md flex flex-col gap-space-md">
+<!-- Algorithm & Hardware Specs -->
+<div class="bg-surface-base border border-border-subtle p-space-sm flex flex-col gap-1.5 font-code-dense text-code-dense">
+<div class="flex justify-between items-center text-text-muted">
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.algoritmo_de_assinatura"}}</span>
+<span class="text-on-surface font-bold">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.ml_dsa_87_ed25519_hybrid"}}</span>
+</div>
+<div class="flex justify-between items-center text-text-muted">
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.id_do_enclave_de_hardware"}}</span>
+<span class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.yubihsm2_id_9821_sec"}}</span>
+</div>
+<div class="flex justify-between items-center text-text-muted">
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.vinculo_da_folha_wormgraph"}}</span>
+<span class="text-secondary">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.leaf_874_anchor_2025_11_12"}}</span>
+</div>
+<div class="flex justify-between items-center text-text-muted">
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.validity_window"}}</span>
+<span class="text-status-conjecture font-bold">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.expires_2026_11_12_18_00_utc"}}</span>
+</div>
+<div class="flex justify-between items-center text-text-muted">
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.resumo_do_certificado_de_atestacao"}}</span>
+<span class="text-text-muted truncate max-w-[150px]">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.sha256_d84f220a1c"}}</span>
+</div>
+</div>
+<!-- FAIL-CLOSED REVOCATION HAZARD ZONE (DESIGN.md Compliance) -->
+<div class="border border-status-refuted/40 bg-status-refuted/5 p-space-md flex flex-col gap-space-sm relative">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-status-refuted" data-icon="crisis_alert">crisis_alert</span>
+<span class="text-label-mono-sm font-label-mono-sm text-status-refuted font-bold uppercase tracking-wide">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.fail_closed_protocol_gateway"}}</span>
+</div>
+<p class="text-body-sm font-body-sm text-text-muted leading-relaxed">
+            {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.ao_revogar_o_sistema_emite_imediatam"}} <code class="text-code-dense font-code-dense text-on-surface bg-surface-dim px-1">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.valid_until_now"}}</code>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.o_quorum"}} <strong class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.k_2_3"}}</strong> {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.e_recalculado_e_toda_a_arvore_propag"}}
+          </p>
+<!-- Emergency Action Trigger -->
+<button class="w-full mt-1 py-2 px-space-md bg-status-refuted/15 hover:bg-status-refuted border border-status-refuted text-status-refuted hover:text-white transition-all duration-150 font-label-mono-sm text-label-mono-sm font-bold flex items-center justify-center gap-2 active:scale-[0.98]">
+<span class="material-symbols-outlined text-sm" data-icon="bolt">bolt</span>
+            {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.revogar_identidade_e_emitir_folha_wo"}}
+          </button>
+</div>
+<!-- Recent WormGraph Ledger Activity Log -->
+<div class="flex flex-col gap-1.5">
+<div class="flex items-center justify-between text-code-dense font-code-dense text-text-muted uppercase">
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.folhas_recentes_do_wormgraph"}}</span>
+<span class="text-status-verified">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.ledger_head_892"}}</span>
+</div>
+<div class="flex flex-col gap-1">
+<!-- Leaf 1 -->
+<div class="bg-surface-base border border-border-subtle p-2 flex items-center justify-between font-code-dense text-code-dense">
+<div>
+<div class="text-on-surface flex items-center gap-1">
+<span class="text-status-verified font-bold">[✔]</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.leaf_892_ratchet_epoch_advance"}}</span>
+</div>
+<div class="text-text-muted mt-0.5">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.by_did_key_z6mkq5_20m_ago"}}</div>
+</div>
+<span class="text-text-muted">0x4F92</span>
+</div>
+<!-- Leaf 2 -->
+<div class="bg-surface-base border border-border-subtle p-2 flex items-center justify-between font-code-dense text-code-dense">
+<div>
+<div class="text-on-surface flex items-center gap-1">
+<span class="text-status-verified font-bold">[✔]</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.leaf_891_identitybinding_radicle_nod"}}</span>
+</div>
+<div class="text-text-muted mt-0.5">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.by_did_key_z6mkn8_2h_ago"}}</div>
+</div>
+<span class="text-text-muted">0x4F91</span>
+</div>
+<!-- Leaf 3 -->
+<div class="bg-surface-base border border-border-subtle p-2 flex items-center justify-between font-code-dense text-code-dense">
+<div>
+<div class="text-on-surface flex items-center gap-1">
+<span class="text-status-conjecture font-bold">[!]</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.leaf_890_enclave_certificate_echo"}}</span>
+</div>
+<div class="text-text-muted mt-0.5">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.by_did_key_z6mkw9_5h_ago"}}</div>
+</div>
+<span class="text-status-conjecture">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.exp_notif"}}</span>
+</div>
+</div>
+</div>
+</div>
+<!-- Inspector Footer Summary -->
+<div class="p-space-md border-t border-border-subtle bg-surface-dim flex items-center justify-between font-code-dense text-code-dense text-text-muted">
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.acumulador_de_hash_blake3_256"}}</span>
+<span class="text-status-verified">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.fail_safe_engaged"}}</span>
+</div>
+</aside>
+</div>
+<!-- FIXED MONOSPACED STATUS BAR / SYSTEM FOOTER -->
+<footer class="h-7 w-full bg-surface-container-lowest border-t border-border-subtle px-space-md flex items-center justify-between text-code-dense font-code-dense text-text-muted shrink-0 z-50">
+<div class="flex items-center gap-4">
+<span class="flex items-center gap-1 text-status-verified">
+<span class="w-1.5 h-1.5 rounded-full bg-status-verified"></span>
+        {{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.imutabilidade_do_wormgraph_verificad"}}
+      </span>
+<span class="text-border-subtle">|</span>
+<span class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.did_key_registry_fail_closed"}}</span>
+<span class="text-border-subtle">|</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.epoch_ratchet"}} <span class="text-primary font-bold">0x4F92</span></span>
+</div>
+<div class="flex items-center gap-4">
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.latencia_14ms_stratum_mesh"}}</span>
+<span class="text-border-subtle">|</span>
+<span class="text-secondary font-bold">{{t "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.iso_iec_29128_cat_4_compliant"}}</span>
+</div>
+</footer>
+</body>
