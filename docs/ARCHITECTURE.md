@@ -35,7 +35,7 @@ O Arkhe OS é concebido sob um modelo de **segurança em camadas (Defense in Dep
 - **`arkhe-logos-blend`**: Engine de estado determinístico e roteamento de blends de provas de conhecimento zero utilizando a curva **BLS12-381** e o sistema de provador **Groth16**.
 - **`arkhe-ipv7`**: Formato de pacotes de rede de próxima geração com integridade criptográfica empacotada por padrão (`IPv7Packet`).
 
-### Camada 1 — Sistema Operativo
+### Camada 1 — Sistema Operacional
 - **`arkhe-os-core`**: Ponto de entrada do serviço e orquestração do Kernel Arkhe.
 - **`arkhe-os-config`**: Validação determinística de configurações de sistema e orquestração.
 - **`arkhe-os-modules`**: Gerenciador de módulos isolados do SO.
@@ -86,4 +86,4 @@ Isso garante que a compilação gere hashes de saída idênticos independentemen
 
 ## 5. Suporte a Extensões e Formatos do Corpus
 
-O Arkhe OS reconhece e valida um catálogo canónico de extensões em 10 categorias cruciais para operabilidade (P0), integração (P1), rigor formal (P2), distribuição (P3) e análise em escala (P4). Para a especificação exata de cada extensão, ponto de ligação arquitetural e falsificador associado, consulte [**Especificação de Extensões e Formatos do Corpus**](EXTENSOES_E_FORMATOS.md).
+O Arkhe OS reconhece e valida um catálogo canônico de extensões em 10 categorias cruciais para operabilidade (P0), integração (P1), rigor formal (P2), distribuição (P3) e análise em escala (P4). Para a especificação exata de cada extensão, ponto de ligação arquitetural e falsificador associado, consulte [**Especificação de Extensões e Formatos do Corpus**](EXTENSOES_E_FORMATOS.md).

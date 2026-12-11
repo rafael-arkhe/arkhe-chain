@@ -1,16 +1,16 @@
-1. **Understand the Goal**: The objective is to implement the "AGI-bughunter", the adversarial autonomous discovery layer for the 119 invariants in Arkhe. This entails structuring a compound agent (`Scout`, `Hypothesizer`, `Falsifier`, `Anchor`) that bridges the invariants, `arkhe-eval` and `WormGraph`, with a focus on *offline verifiable provenance*.
-2. **Setup the Crates**: Create the foundational crates needed.
-   - I've created `arkhe-eval` with the `verdict` structures to hold criteria and evaluation verdicts.
-   - I've created `arkhe-agents` to represent the "swarm" of 119 specialized agents with their traits, representations, and compositions. It handles definitions for `InvariantAgent`, `CompositeAgent`, `Family`, `Tool`, `Severity`, `Poc`, `SubInvariant`, etc.
-   - I've created `arkhe-bughunter` to orchestrate this logic (`Scout`, `Hypothesizer`, `Falsifier`, `Anchor` interfaces and structs).
-3. **Flesh Out `arkhe-agents`**:
-   - `InvariantAgent` trait is already written in `arkhe-agents/src/agent.rs` defining the contract every agent must respect.
-   - `AgentOrchestrator` in `arkhe-agents/src/orchestrator.rs` handles agent selection, freshness checks, and composition logic.
-   - Examples of agents like `SignatureContextAgent` are in `arkhe-agents/src/agent_impls.rs`.
-4. **Flesh Out `arkhe-bughunter`**:
-   - Implemented the interfaces for the compound agent: `Scout`, `Hypothesizer`, `Falsifier`, `Anchor` in `arkhe-bughunter/src/core.rs`.
-5. **Verify the implementation**:
-   - The workspace builds cleanly (`cargo check --workspace` and `cargo test --workspace` pass).
-   - Clippy has no warnings.
-6. **Pre-commit**: Complete standard pre-commit steps by ensuring testing, verifications, code reviews and reflections are performed (`test_script.sh` covers formatting, linting, and testing).
-7. **Submit Changes**: Wrap everything in a Git commit and push it up.
+1. **Entender o objetivo**: O objetivo é implementar o "AGI-bughunter", a camada autônoma adversarial de descoberta para os 119 invariantes no Arkhe. Isso envolve estruturar um agente composto (`Scout`, `Hypothesizer`, `Falsifier`, `Anchor`) que conecta os invariantes, o `arkhe-eval` e o `WormGraph`, com foco em *proveniência verificável offline*.
+2. **Configurar os crates**: Criar os crates fundamentais necessários.
+   - Criado `arkhe-eval` com as estruturas de `verdict` para armazenar critérios e vereditos de avaliação.
+   - Criado `arkhe-agents` para representar o enxame ("swarm") de 119 agentes especializados com seus traits, representações e composições. Ele trata definições de `InvariantAgent`, `CompositeAgent`, `Family`, `Tool`, `Severity`, `Poc`, `SubInvariant`, etc.
+   - Criado `arkhe-bughunter` para orquestrar essa lógica (interfaces e structs `Scout`, `Hypothesizer`, `Falsifier`, `Anchor`).
+3. **Detalhar `arkhe-agents`**:
+   - O trait `InvariantAgent` já está escrito em `arkhe-agents/src/agent.rs`, definindo o contrato que todo agente deve respeitar.
+   - O `AgentOrchestrator` em `arkhe-agents/src/orchestrator.rs` gerencia seleção de agentes, verificações de frescor e lógica de composição.
+   - Exemplos de agentes como `SignatureContextAgent` estão em `arkhe-agents/src/agent_impls.rs`.
+4. **Detalhar `arkhe-bughunter`**:
+   - Implementadas as interfaces do agente composto: `Scout`, `Hypothesizer`, `Falsifier`, `Anchor` em `arkhe-bughunter/src/core.rs`.
+5. **Verificar a implementação**:
+   - O workspace compila sem erros (`cargo check --workspace` e `cargo test --workspace` passam).
+   - O Clippy não emite avisos.
+6. **Pré-commit**: Concluir as etapas padrão de pré-commit garantindo que testes, verificações, revisões de código e validações sejam executados (`test_script.sh` cobre formatação, lint e testes).
+7. **Enviar alterações**: Empacotar tudo em um commit Git e enviar para o repositório remoto.
