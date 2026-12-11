@@ -113,8 +113,12 @@ do DML local exige retry idempotente.
 Contrato: POST `/v1/receipts`, JSON `{schema:1,events:[{event_id,request_hash,
 checkpoint_hash,consumed_at}]}`. HTTP 204 significa aceite durável de TODOS os
 eventos. Qualquer outro status ou timeout mantém retry/Dead. O receptor não
-recebe valores de Lead nem tokens no payload. O serviço receptor OAuth e sua
-operação não são provisionados aqui; mocks não validam autenticação real.
+recebe valores de Lead nem tokens no payload. Uma implementação de referência
+leve em Python (`receipt-receiver/server.py`, com `POST /oauth/token`,
+`POST /v1/receipts`, persistência SQLite e deduplicação idempotente HTTP 204 por
+`event_id` com verificação de conflito de hashes) está disponível no repositório;
+o provisionamento de host HTTPS/TLS e segredos de org continua responsabilidade
+operacional do ambiente alvo.
 
 Configurar External Credential OAuth 2.0 com principal dedicado e grant
 adequado ao provedor (preferencialmente client credentials quando suportado),

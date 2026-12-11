@@ -18,15 +18,16 @@ def main():
     version=subprocess.check_output(psql+['-Atqc','SHOW server_version_num'],text=True).strip()
     if not 160000 <= int(version) < 170000: raise SystemExit('FAIL PostgreSQL 16 required')
     migrations=sorted((args.sql_root/'migrations').glob('*.sql'))
-    if len(migrations)!=12: raise SystemExit('FAIL expected twelve arkhe-sql migrations')
-    gate=args.sql_root/'tests/postgres16/phase1_security_gates.sql'
-    if not gate.is_file(): raise SystemExit('FAIL missing security gates')
+    if not migrations: raise SystemExit('FAIL no arkhe-sql migrations found')
+    gates=[args.sql_root/'tests/postgres16'/name for name in ('phase1_security_gates.sql','bugbounty_security_gates.sql','billing_security_gates.sql')]
+    missing=[gate.name for gate in gates if not gate.is_file()]
+    if missing: raise SystemExit('FAIL missing security gates: '+', '.join(missing))
     database='arkhe_conformance_'+uuid.uuid4().hex
     subprocess.run(psql,input=('CREATE DATABASE '+database+';').encode(),check=True)
     psql[-1]=database
     print('Isolated test database: '+database,flush=True)
-    for path in migrations+[gate,args.sql_root/'tests/postgres16/bugbounty_security_gates.sql']:
+    for path in migrations+gates:
         print('Applying '+path.name,flush=True)
         subprocess.run(psql,input=path.read_bytes(),check=True)
-    print('PASS PostgreSQL 16: arkhe-sql migrations + real RLS/append-only gates')
+    print(f'PASS PostgreSQL 16: {len(migrations)} arkhe-sql migrations + real RLS/append-only/billing gates')
 if __name__=='__main__': main()

@@ -6,9 +6,16 @@ export const VerifyC2paSignatureInput = z.object({
   trustRootsJson: z.string().min(2).max(65536)
 }).strict();
 
-/** Arkhe Ed25519 claim-signature profile; not standard C2PA/COSE validation. */
+/** Verify a C2PA claim signature (legacy Ed25519 v1 or standard COSE_Sign1 + X.509 profile). */
 export async function verifyC2paSignature(input: unknown) {
   const args = VerifyC2paSignatureInput.parse(input);
   const wasm = await loadVerifier();
   return JSON.parse(wasm.verify_c2pa_claim_signature(args.envelopeJson, args.trustRootsJson));
+}
+
+/** Verify a standard C2PA COSE_Sign1 signature and X.509 certificate chain offline. */
+export async function verifyC2paStandardSignature(input: unknown) {
+  const args = VerifyC2paSignatureInput.parse(input);
+  const wasm = await loadVerifier();
+  return JSON.parse(wasm.verify_c2pa_standard_signature(args.envelopeJson, args.trustRootsJson));
 }

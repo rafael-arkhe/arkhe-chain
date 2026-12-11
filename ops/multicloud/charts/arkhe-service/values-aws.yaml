@@ -4,3 +4,15 @@ serviceAccount:
   annotations: {}
 ingress:
   className: alb
+admissionPolicy:
+  enabled: true
+  name: arkhe-signed-images
+  authorities:
+    - name: arkhe-release-keyless
+      keyless:
+        url: https://fulcio.sigstore.dev
+        identities:
+          - issuer: https://token.actions.githubusercontent.com
+            subject: https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/arkhe-verify-release.yml@refs/heads/main
+      ctlog:
+        url: https://rekor.sigstore.dev

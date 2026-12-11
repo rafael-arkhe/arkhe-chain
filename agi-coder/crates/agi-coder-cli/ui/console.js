@@ -1,14 +1,14 @@
 const MEASURED = [
-  ["perception", "Perception"],
-  ["generation", "Generation"],
-  ["attention", "Attention"],
-  ["learning", "Learning"],
-  ["memory", "Memory"],
-  ["reasoning", "Reasoning"],
-  ["metacognition", "Metacognition"],
-  ["executive_function", "Executive function"],
-  ["problem_solving", "Problem solving"],
-  ["social_cognition", "Social cognition"],
+  ["perception", "Percepção"],
+  ["generation", "Geração"],
+  ["attention", "Atenção"],
+  ["learning", "Aprendizado"],
+  ["memory", "Memória"],
+  ["reasoning", "Raciocínio"],
+  ["metacognition", "Metacognição"],
+  ["executive_function", "Função executiva"],
+  ["problem_solving", "Resolução de problemas"],
+  ["social_cognition", "Cognição social"],
 ];
 
 function badge(text, kind) {
@@ -37,7 +37,7 @@ function hideError(node) {
 async function readJson(response) {
   const payload = await response.json();
   if (!response.ok) {
-    throw new Error(payload.error || `Request failed (${response.status})`);
+    throw new Error(payload.error || `Falha na requisição (${response.status})`);
   }
   return payload;
 }
@@ -51,7 +51,7 @@ function labeledCell(tag, label, text) {
 
 function renderStatus(report) {
   document.getElementById("status-lead").textContent =
-    "Catalog compiled into this binary. Local means implemented here. Pending means this process cannot do it.";
+    "Catálogo compilado neste binário. Local significa implementado aqui. Pendente significa que este processo não consegue executá-lo.";
   document.title = `AGI - v${report.version}`;
   document.querySelector(".brand-name").textContent = document.title;
   document.getElementById("authority-value").textContent = report.authority ? "true" : "false";
@@ -60,11 +60,11 @@ function renderStatus(report) {
   facts.hidden = false;
   clear(facts);
   for (const [name, value] of [
-    ["Product", report.product],
-    ["Version", report.version],
-    ["Authority", report.authority ? "true" : "false"],
-    ["Runtime verified", report.runtime_verified ? "true" : "false"],
-    ["Persistence", report.persistence],
+    ["Produto", report.product],
+    ["Versão", report.version],
+    ["Autoridade", report.authority ? "true" : "false"],
+    ["Runtime verificado", report.runtime_verified ? "true" : "false"],
+    ["Persistência", report.persistence],
   ]) {
     const wrap = document.createElement("div");
     const term = document.createElement("p");
@@ -80,13 +80,13 @@ function renderStatus(report) {
   clear(rows);
   for (const item of report.components) {
     const row = document.createElement("tr");
-    const name = labeledCell("th", "Component", item.name);
+    const name = labeledCell("th", "Componente", item.name);
     name.scope = "row";
     const state = document.createElement("td");
-    state.dataset.label = "State";
+    state.dataset.label = "Estado";
     const kind = item.state === "local" ? "local" : "pending";
-    state.append(badge(item.state === "local" ? "Local" : "Pending", kind));
-    const limit = labeledCell("td", "Limitation", item.limitation);
+    state.append(badge(item.state === "local" ? "Local" : "Pendente", kind));
+    const limit = labeledCell("td", "Limitação", item.limitation);
     row.append(name, state, limit);
     rows.append(row);
   }
@@ -94,17 +94,17 @@ function renderStatus(report) {
   clear(commands);
   for (const item of report.commands) {
     const row = document.createElement("tr");
-    const name = labeledCell("th", "Command", item.name);
+    const name = labeledCell("th", "Comando", item.name);
     name.scope = "row";
     const surface = document.createElement("td");
-    surface.dataset.label = "Surface";
+    surface.dataset.label = "Superfície";
     const operator = item.surface === "operator";
-    surface.append(badge(operator ? "Operator" : "Terminal", operator ? "operator" : "terminal"));
+    surface.append(badge(operator ? "Operador" : "Terminal", operator ? "operator" : "terminal"));
     row.append(
       name,
       surface,
-      labeledCell("td", "Does", item.summary),
-      labeledCell("td", "Constraint", item.constraint),
+      labeledCell("td", "Função", item.summary),
+      labeledCell("td", "Restrição", item.constraint),
     );
     commands.append(row);
   }
@@ -136,7 +136,7 @@ function bindForm(form, output, path, render) {
     button.disabled = true;
     clear(output);
     const waiting = document.createElement("p");
-    waiting.textContent = "Waiting for this agi.exe process.";
+    waiting.textContent = "Aguardando este processo agi.exe.";
     output.append(waiting);
     try {
       const response = await fetch(path, {
@@ -163,7 +163,7 @@ function bindForm(form, output, path, render) {
 
 bindForm(document.getElementById("plan-form"), document.getElementById("plan-result"), "/api/plan", (output, payload) => {
   const note = document.createElement("p");
-  note.textContent = "Plan built. Stages are pending. This is not an implementation and not a PASS.";
+  note.textContent = "Plano construído. Os estágios estão pendentes. Isto não é uma implementação nem um PASS.";
   output.append(note, stageList(payload.tasks));
   refreshSession().catch((error) => showError(document.getElementById("status-error"), error.message));
 });
@@ -172,13 +172,13 @@ bindForm(document.getElementById("demo-form"), document.getElementById("demo-res
   const verdict = document.createElement("p");
   verdict.append(
     badge("INCONCLUSIVE", "inconclusive"),
-    document.createTextNode(` Deployment: ${payload.deployment_reason}`),
+    document.createTextNode(` Implantação: ${payload.deployment_reason}`),
   );
   const meta = document.createElement("p");
-  meta.textContent = `Mode ${payload.mode}. Records ${payload.records}. Authority ${payload.authority}. Deployed ${payload.deployed}.`;
+  meta.textContent = `Modo ${payload.mode}. Registros ${payload.records}. Autoridade ${payload.authority}. Implantado ${payload.deployed}.`;
   const note = document.createElement("p");
   note.className = "hint";
-  note.textContent = "Planner status verified means the demo stage finished inside this process. It is not independent production verification.";
+  note.textContent = "O status verified do planejador significa que o estágio de demonstração terminou dentro deste processo. Não é uma verificação independente em produção.";
   output.append(verdict, meta, note, stageList(payload.plan.tasks));
   refreshSession().catch((error) => showError(document.getElementById("status-error"), error.message));
 });
@@ -195,7 +195,7 @@ document.getElementById("bitflip").addEventListener("click", async () => {
     line.append(badge("FAIL", "fail"), document.createTextNode(` ${payload.reason}`));
     const digests = document.createElement("p");
     digests.className = "hint";
-    digests.textContent = `BLAKE3 ${payload.original} -> ${payload.flipped}. Signature checked: ${payload.signature_checked}.`;
+    digests.textContent = `BLAKE3 ${payload.original} -> ${payload.flipped}. Assinatura verificada: ${payload.signature_checked}.`;
     output.append(line, digests);
     refreshSession().catch(() => {});
   } catch (error) {
@@ -215,7 +215,7 @@ document.getElementById("bundle-file").addEventListener("change", async () => {
   const note = document.getElementById("bundle-note");
   const file = document.getElementById("bundle-file").files[0];
   if (!file) {
-    note.textContent = "No bundle selected.";
+    note.textContent = "Nenhum pacote selecionado.";
     return;
   }
   try {
@@ -239,17 +239,17 @@ function paintBadge(text) {
 
 function nextStep(session) {
   if (session.correction_available) {
-    return "A failed action is still in the log. Record a correction, or the assessment stays contested.";
+    return "Uma ação com falha ainda está no log. Registre uma correção ou a avaliação permanecerá contestada.";
   }
   const gridPassed = session.actions.some((action) => action.kind === "grid" && action.verdict === "pass");
-  if (!gridPassed) return "Next: run a grid check. Nothing else on this page can place L1.";
+  if (!gridPassed) return "Próximo passo: execute uma verificação de grade. Nada mais nesta página pode posicionar L1.";
   if (!session.separation || !session.separation.pass) {
-    return "Next: check that the proposer and the evaluator differ.";
+    return "Próximo passo: verifique se o proponente e o avaliador são distintos.";
   }
-  if (!session.receipt.valid) return "Next: issue a process receipt.";
+  if (!session.receipt.valid) return "Próximo passo: emita um recibo do processo.";
   const bundlePassed = session.actions.some((action) => action.kind === "bundle" && action.verdict === "pass");
-  if (!bundlePassed) return "Next: import a bundle signed by a different key.";
-  return "The checks recorded in this process passed. This does not certify AGI.";
+  if (!bundlePassed) return "Próximo passo: importe um pacote assinado por uma chave diferente.";
+  return "As verificações registradas neste processo foram aprovadas. Isto não certifica AGI.";
 }
 
 function renderSession(session) {
@@ -262,8 +262,8 @@ function renderSession(session) {
   }
   const placed = session.ladder === "L1";
   document.getElementById("ladder-line").textContent = placed
-    ? "L1 placed by a grid check in this process. L2 through L7 are not available here."
-    : "L1 is not placed. L2 through L7 are not available here.";
+    ? "L1 posicionado por uma verificação de grade neste processo. L2 a L7 não estão disponíveis aqui."
+    : "L1 não está posicionado. L2 a L7 não estão disponíveis aqui.";
   const summary = document.getElementById("grid-summary");
   const grid = document.getElementById("arc-grid");
   clear(grid);
@@ -271,7 +271,7 @@ function renderSession(session) {
   if (width === 0) {
     grid.hidden = true;
     summary.hidden = false;
-    summary.textContent = "No grid check in this process yet.";
+    summary.textContent = "Nenhuma verificação de grade neste processo ainda.";
   } else {
     summary.hidden = true;
     grid.hidden = false;
@@ -293,21 +293,21 @@ function renderSession(session) {
   }
   const last = session.horizons_ms.at(-1);
   document.getElementById("efficiency").textContent = [
-    session.efficiency ? `Learning efficiency 1/(cost+tokens) = ${session.efficiency}. Inputs were supplied with the task.` : "",
-    last === undefined ? "" : `Latest check took ${last} ms in this process.`,
+    session.efficiency ? `Eficiência de aprendizado 1/(cost+tokens) = ${session.efficiency}. As entradas foram fornecidas com a tarefa.` : "",
+    last === undefined ? "" : `A última verificação levou ${last} ms neste processo.`,
   ].filter(Boolean).join(" ");
   const separation = session.separation;
   document.getElementById("proposer-state").textContent = separation ? separation.reason : "";
   document.getElementById("evaluator-state").textContent = separation
-    ? `Separation ${separation.pass ? "passed" : "failed"}.`
+    ? `Separação ${separation.pass ? "aprovada" : "reprovada"}.`
     : "";
-  document.getElementById("separation-note").textContent = separation ? "" : "No separation check has run.";
+  document.getElementById("separation-note").textContent = separation ? "" : "Nenhuma verificação de separação foi executada.";
   document.getElementById("correct").hidden = !session.correction_available;
   const rows = document.getElementById("action-rows");
   clear(rows);
   if (session.actions.length === 0) {
     const row = document.createElement("tr");
-    const cell = labeledCell("td", "Log", "No actions recorded.");
+    const cell = labeledCell("td", "Log", "Nenhuma ação registrada.");
     cell.colSpan = 4;
     row.append(cell);
     rows.append(row);
@@ -315,14 +315,14 @@ function renderSession(session) {
   for (const action of session.actions) {
     const row = document.createElement("tr");
     row.append(
-      labeledCell("td", "Index", String(action.index)),
-      labeledCell("td", "Kind", action.kind),
-      labeledCell("td", "Verdict", action.verdict),
-      labeledCell("td", "Corrects", action.corrects == null ? "" : String(action.corrects)),
+      labeledCell("td", "Índice", String(action.index)),
+      labeledCell("td", "Tipo", action.kind),
+      labeledCell("td", "Veredito", action.verdict),
+      labeledCell("td", "Corrige", action.corrects == null ? "" : String(action.corrects)),
     );
     rows.append(row);
   }
-  document.getElementById("mmr-root").textContent = session.leaves ? session.root : "none";
+  document.getElementById("mmr-root").textContent = session.leaves ? session.root : "nenhuma";
   const proof = document.getElementById("mmr-proof");
   proof.hidden = !session.proof;
   proof.textContent = session.proof ? JSON.stringify(session.proof, null, 2) : "";
@@ -330,8 +330,8 @@ function renderSession(session) {
   clear(fields);
   const receiptFields = session.receipt.fields;
   document.getElementById("receipt-summary").textContent = receiptFields
-    ? `Receipt is 174 bytes. Signature ${session.receipt.valid ? "verifies" : "does not verify"}. Algorithm ${session.algorithm}.`
-    : "No receipt issued.";
+    ? `O recibo tem 174 bytes. Assinatura ${session.receipt.valid ? "verificada" : "não verificada"}. Algoritmo ${session.algorithm}.`
+    : "Nenhum recibo emitido.";
   document.getElementById("copy-receipt").hidden = !session.receipt.hex;
   document.getElementById("receipt-raw").hidden = !receiptFields;
   if (receiptFields) {
@@ -350,25 +350,25 @@ function renderSession(session) {
   verdict.append(
     paintBadge(session.assessment),
     document.createTextNode(session.assessment === "pass"
-      ? " Checks in this process passed. This does not certify AGI."
-      : " declares_agi is false."),
+      ? " As verificações neste processo foram aprovadas. Isto não certifica AGI."
+      : " declares_agi é false."),
   );
   document.getElementById("next-step").textContent = nextStep(session);
   const recorded = [...session.actions].reverse().find((action) => action.kind === "bundle");
   const bundleState = document.getElementById("bundle-state");
   if (!recorded) {
-    bundleState.textContent = "No bundle check recorded.";
+    bundleState.textContent = "Nenhuma verificação de pacote registrada.";
   } else if (recorded.verdict === "pass") {
-    bundleState.textContent = "Last bundle check passed. declares_agi is false.";
+    bundleState.textContent = "Última verificação de pacote aprovada. declares_agi é false.";
   } else if (!session.receipt.valid) {
-    bundleState.textContent = `Last bundle check ${recorded.verdict}. The process receipt does not verify. declares_agi is false.`;
+    bundleState.textContent = `Última verificação de pacote: ${recorded.verdict}. O recibo do processo não verifica. declares_agi é false.`;
   } else {
-    bundleState.textContent = `Last bundle check ${recorded.verdict}. declares_agi is false.`;
+    bundleState.textContent = `Última verificação de pacote: ${recorded.verdict}. declares_agi é false.`;
   }
   const faculty = session.last_check;
   document.getElementById("faculty-result").textContent = faculty
     ? `${faculty.kind}: ${faculty.verdict.toUpperCase()}. ${faculty.reason}`
-    : "No faculty check has run.";
+    : "Nenhuma verificação de faculdade foi executada.";
   paintArc3(session.arc3);
 }
 
@@ -378,7 +378,7 @@ function paintArc3(arc3) {
   clear(grid);
   if (!arc3) {
     grid.hidden = true;
-    status.textContent = "No interactive frame yet.";
+    status.textContent = "Nenhum quadro interativo ainda.";
     return;
   }
   grid.hidden = false;
@@ -390,10 +390,10 @@ function paintArc3(arc3) {
       grid.append(span);
     }
   }
-  const walls = arc3.walls ? `${arc3.walls} walls. ` : "";
-  const ratio = arc3.ratio ? ` Finished level ${arc3.ratio} against the known shortest path.` : "";
-  const next = arc3.won && arc3.level < arc3.levels ? " The next action opens the next level." : "";
-  status.textContent = `Level ${arc3.level} of ${arc3.levels}. ${walls}${arc3.actions} actions.${ratio}${next} ${arc3.won ? "Level ended." : "Level open."} No RHAE score. declares_agi false.`;
+  const walls = arc3.walls ? `${arc3.walls} paredes. ` : "";
+  const ratio = arc3.ratio ? ` Nível concluído em ${arc3.ratio} frente ao menor caminho conhecido.` : "";
+  const next = arc3.won && arc3.level < arc3.levels ? " A próxima ação abre o próximo nível." : "";
+  status.textContent = `Nível ${arc3.level} de ${arc3.levels}. ${walls}${arc3.actions} ações.${ratio}${next} ${arc3.won ? "Nível encerrado." : "Nível aberto."} Sem pontuação RHAE. declares_agi false.`;
 }
 
 async function postJson(path, payload) {
@@ -584,10 +584,10 @@ document.getElementById("bundle-verify").addEventListener("click", async () => {
   button.disabled = true;
   try {
     if (!publicKey || !signature) {
-      throw new Error("Paste the evaluator public key and signature. This page does not take the seed.");
+      throw new Error("Cole a chave pública e a assinatura do avaliador. Esta página não recebe a semente.");
     }
     const raw = document.getElementById("bundle-draft-json").value;
-    if (!raw) throw new Error("Prepare the independent bundle before pasting a signature.");
+    if (!raw) throw new Error("Prepare o pacote independente antes de colar uma assinatura.");
     const draft = JSON.parse(raw);
     draft.public_key_hex = publicKey;
     draft.signature_hex = signature;
@@ -611,12 +611,12 @@ document.getElementById("copy-receipt").addEventListener("click", async () => {
   const note = document.getElementById("receipt-note");
   try {
     const session = await readJson(await fetch("/api/session"));
-    if (!session.receipt.hex) throw new Error("No receipt issued.");
+    if (!session.receipt.hex) throw new Error("Nenhum recibo emitido.");
     await navigator.clipboard.writeText(session.receipt.hex);
     note.className = "hint";
     note.hidden = false;
     note.removeAttribute("role");
-    note.textContent = "Receipt hex copied.";
+    note.textContent = "Hex do recibo copiado.";
   } catch (error) {
     showError(note, error.message);
   }
