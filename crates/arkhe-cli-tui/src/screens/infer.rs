@@ -116,7 +116,7 @@ fn render_prompt(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
     frame.render_widget(block, area);
 
     let text = if state.prompt.is_empty() {
-        arkhe_l10n::t("tui.infer.placeholder.prompt").into()
+        "(digite o prompt)".into()
     } else {
         state.prompt.clone()
     };
@@ -125,7 +125,7 @@ fn render_prompt(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
 
 fn render_phase_indicator(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
     let block = Block::default()
-        .title(arkhe_l10n::t("tui.infer.title.phase"))
+        .title(" CAPACIDADE / FASE ")
         .borders(Borders::ALL)
         .border_style(Palette::border())
         .style(Palette::base());
@@ -133,35 +133,15 @@ fn render_phase_indicator(frame: &mut Frame<'_>, area: Rect, state: &InferState)
     frame.render_widget(block, area);
 
     let phase_text = match state.phase {
-        InferPhase::Editing => (
-            "\u{25CF}",
-            arkhe_l10n::t("tui.infer.phase.editing"),
-            Palette::MUTED,
-        ),
-        InferPhase::Previewing => (
-            "\u{25D0}",
-            arkhe_l10n::t("tui.infer.phase.previewing"),
-            Palette::PENDING,
-        ),
-        InferPhase::Executing => (
-            "\u{25D0}",
-            arkhe_l10n::t("tui.infer.phase.executing"),
-            Palette::PENDING,
-        ),
-        InferPhase::Done => (
-            "\u{2713}",
-            arkhe_l10n::t("tui.infer.phase.done"),
-            Palette::VERIFIED,
-        ),
-        InferPhase::Failed => (
-            "\u{2717}",
-            arkhe_l10n::t("tui.infer.phase.failed"),
-            Palette::FAILED,
-        ),
+        InferPhase::Editing => ("\u{25CF}", "editando", Palette::MUTED),
+        InferPhase::Previewing => ("\u{25D0}", "pré-visualizando", Palette::PENDING),
+        InferPhase::Executing => ("\u{25D0}", "executando", Palette::PENDING),
+        InferPhase::Done => ("\u{2713}", "concluído", Palette::VERIFIED),
+        InferPhase::Failed => ("\u{2717}", "falhou", Palette::FAILED),
     };
 
     let mut spans = vec![
-        ratatui::text::Span::styled(arkhe_l10n::t("tui.infer.label.capability"), Palette::dim()),
+        ratatui::text::Span::styled("  capacidade: ", Palette::dim()),
         ratatui::text::Span::raw(state.capability.clone()),
         ratatui::text::Span::raw("   "),
         ratatui::text::Span::styled(
@@ -186,7 +166,7 @@ fn render_phase_indicator(frame: &mut Frame<'_>, area: Rect, state: &InferState)
 
 fn render_output(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
     let block = Block::default()
-        .title(arkhe_l10n::t("tui.infer.title.output"))
+        .title(" SAÍDA ")
         .borders(Borders::ALL)
         .border_style(Palette::border())
         .style(Palette::base());
@@ -198,7 +178,7 @@ fn render_output(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
             Line::from(result.output.clone()),
             Line::from(""),
             Line::from(vec![
-                ratatui::text::Span::styled(arkhe_l10n::t("tui.infer.label.model"), Palette::dim()),
+                ratatui::text::Span::styled("modelo:      ", Palette::dim()),
                 ratatui::text::Span::raw(result.model_id.clone()),
             ]),
             Line::from(vec![
@@ -212,7 +192,7 @@ fn render_output(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
                 ),
             ]),
             Line::from(vec![
-                ratatui::text::Span::styled(arkhe_l10n::t("tui.infer.label.cost"), Palette::dim()),
+                ratatui::text::Span::styled("custo:       ", Palette::dim()),
                 ratatui::text::Span::raw(format!("{:.6}", result.cost)),
             ]),
         ]
@@ -240,11 +220,11 @@ fn render_actions(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
     frame.render_widget(block, area);
 
     let text = match state.phase {
-        InferPhase::Editing => arkhe_l10n::t("tui.infer.actions.editing"),
-        InferPhase::Previewing => arkhe_l10n::t("tui.infer.actions.previewing"),
-        InferPhase::Executing => arkhe_l10n::t("tui.infer.actions.executing"),
-        InferPhase::Done => arkhe_l10n::t("tui.infer.actions.done"),
-        InferPhase::Failed => arkhe_l10n::t("tui.infer.actions.failed"),
+        InferPhase::Editing => "Enter: ver custo   Esc: sair",
+        InferPhase::Previewing => "Enter: executar   Backspace: voltar a editar   Esc: sair",
+        InferPhase::Executing => "...",
+        InferPhase::Done => "r: reiniciar   Esc: sair",
+        InferPhase::Failed => "r: reiniciar   Esc: sair",
     };
 
     frame.render_widget(Paragraph::new(text).style(Palette::muted()), inner);

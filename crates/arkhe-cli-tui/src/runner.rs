@@ -250,9 +250,9 @@ fn render_screen(
 fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App, data: &dyn DataSource) {
     let state = data.global_state();
     let hints = match app.screen {
-        Screen::Infer => arkhe_l10n::t("tui.status.hints.infer"),
-        Screen::WormGraph | Screen::Invariants => arkhe_l10n::t("tui.status.hints.list"),
-        _ => arkhe_l10n::t("tui.status.hints.default"),
+        Screen::Infer => "[Tab] próxima · [Esc] reiniciar/sair",
+        Screen::WormGraph | Screen::Invariants => "[↑↓] navegar · [Enter] detalhe · [Tab] próxima",
+        _ => "[Tab] próxima · [1-5] ir para tela · [q] sair",
     };
     let anchor_ok = state.trust_anchor.is_some();
     let anchor_marker = if anchor_ok { "\u{2713}" } else { "\u{2717}" };
@@ -267,7 +267,7 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App, data: &dyn Da
             anchor_marker.to_string(),
             Style::default().fg(anchor_colour),
         ),
-        Span::raw(arkhe_l10n::t("tui.status.anchor_label")),
+        Span::raw(" âncora  "),
         Span::styled(hints, Palette::dim()),
     ]);
 

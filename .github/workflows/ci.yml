@@ -108,3 +108,5 @@ jobs:
         run: node scripts/ci/check_i18n_catalogs.mjs
       - name: "Validate pt-BR web apps"
         run: node scripts/check-pt-br-localization.mjs
+      - name: "Validate pt-BR CLI/TUI/MCP strings"
+        run: python3 scripts/ci/check_pt_br_locale.py
