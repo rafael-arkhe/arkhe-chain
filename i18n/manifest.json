@@ -1,0 +1,295 @@
+{
+  "schemaVersion": "1.0.0",
+  "locale": "pt-BR",
+  "checkUnusedKeysDomains": [
+    "arkhe-os-mocks"
+  ],
+  "targets": [
+    {
+      "id": "arkhe-os-mocks:arkhe_os_agents_inspector",
+      "shell": "stitch",
+      "template": "templates/arkhe-os-mocks/arkhe_os_agents_inspector.tpl.html",
+      "output": "docs/ui-ux/html-mocks/arkhe_os_agents_inspector/code.html",
+      "catalogs": [
+        "common",
+        "arkhe-os-mocks"
+      ],
+      "theme": "arkhe-os-mocks-5c08a6b3",
+      "titleKey": "arkhe_os_mocks.arkhe_os_agents_inspector.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    body {\n      min-height: max(884px, 100dvh);\n    }\n  </style>"
+    },
+    {
+      "id": "arkhe-os-mocks:arkhe_os_comparative_attestation_export_complete",
+      "shell": "stitch",
+      "template": "templates/arkhe-os-mocks/arkhe_os_comparative_attestation_export_complete.tpl.html",
+      "output": "docs/ui-ux/html-mocks/arkhe_os_comparative_attestation_export_completed.json/code.html",
+      "catalogs": [
+        "common",
+        "arkhe-os-mocks"
+      ],
+      "theme": "arkhe-os-mocks-67acdcb7",
+      "titleKey": "arkhe_os_mocks.arkhe_os_comparative_attestation_export_complete.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    body {\n      min-height: max(884px, 100dvh);\n    }\n  </style>"
+    },
+    {
+      "id": "arkhe-os-mocks:arkhe_os_forensic_bundle_export_completed",
+      "shell": "stitch",
+      "template": "templates/arkhe-os-mocks/arkhe_os_forensic_bundle_export_completed.tpl.html",
+      "output": "docs/ui-ux/html-mocks/arkhe_os_forensic_bundle_export_completed/code.html",
+      "catalogs": [
+        "common",
+        "arkhe-os-mocks"
+      ],
+      "theme": "arkhe-os-mocks-cdf3a26c",
+      "titleKey": "arkhe_os_mocks.arkhe_os_forensic_bundle_export_completed.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-family: 'Material Symbols Outlined';\n      font-weight: normal;\n      font-style: normal;\n      font-size: 1.125rem;\n      line-height: 1;\n      display: inline-block;\n      text-transform: none;\n      letter-spacing: normal;\n      word-wrap: normal;\n      white-space: nowrap;\n      direction: ltr;\n      -webkit-font-smoothing: antialiased;\n    }\n    /* Monospace deterministic scrollbar for TUI aesthetic */\n    ::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    ::-webkit-scrollbar-track {\n      background: #0a0e14;\n    }\n    ::-webkit-scrollbar-thumb {\n      background: #31353c;\n    }\n  </style>\n<style>\n    body {\n      min-height: max(884px, 100dvh);\n    }\n  </style>"
+    },
+    {
+      "id": "arkhe-os-mocks:arkhe_os_forensic_bundle_export_modal",
+      "shell": "stitch",
+      "template": "templates/arkhe-os-mocks/arkhe_os_forensic_bundle_export_modal.tpl.html",
+      "output": "docs/ui-ux/html-mocks/arkhe_os_forensic_bundle_export_modal/code.html",
+      "catalogs": [
+        "common",
+        "arkhe-os-mocks"
+      ],
+      "theme": "arkhe-os-mocks-67acdcb7",
+      "titleKey": "arkhe_os_mocks.arkhe_os_forensic_bundle_export_modal.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    body {\n      min-height: max(884px, 100dvh);\n    }\n  </style>"
+    },
+    {
+      "id": "arkhe-os-mocks:arkhe_os_invariant_breach_simulation_audit_inv_w",
+      "shell": "stitch",
+      "template": "templates/arkhe-os-mocks/arkhe_os_invariant_breach_simulation_audit_inv_w.tpl.html",
+      "output": "docs/ui-ux/html-mocks/arkhe_os_invariant_breach_simulation_audit_inv_worm_03/code.html",
+      "catalogs": [
+        "common",
+        "arkhe-os-mocks"
+      ],
+      "theme": "arkhe-os-mocks-babcd708",
+      "titleKey": "arkhe_os_mocks.arkhe_os_invariant_breach_simulation_audit_inv_w.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    /* Absolute Fail-Closed TUI styling constraints */\n    * {\n      -webkit-tap-highlight-color: transparent;\n      box-sizing: border-box;\n    }\n    body {\n      background-color: #0a0e14;\n      color: #dfe2eb;\n      font-family: 'Inter', sans-serif;\n      text-rendering: optimizeLegibility;\n      overflow-x: hidden;\n      margin: 0;\n      padding: 0;\n    }\n    .font-mono-raw {\n      font-family: 'JetBrains Mono', monospace;\n    }\n    /* Subtle scanline effect for high-assurance TUI audit workspace */\n    .terminal-grid {\n      background-size: 20px 20px;\n      background-image:\n        linear-gradient(to right, rgba(49, 53, 60, 0.15) 1px, transparent 1px),\n        linear-gradient(to bottom, rgba(49, 53, 60, 0.15) 1px, transparent 1px);\n    }\n    /* Custom scrollbar for raw payload buffers */\n    ::-webkit-scrollbar {\n      width: 3px;\n      height: 3px;\n    }\n    ::-webkit-scrollbar-track {\n      background: #0a0e14;\n    }\n    ::-webkit-scrollbar-thumb {\n      background: #31353c;\n    }\n  </style>\n<style>\n    body {\n      min-height: max(884px, 100dvh);\n    }\n  </style>"
+    },
+    {
+      "id": "arkhe-os-mocks:arkhe_os_overview_dashboard",
+      "shell": "stitch",
+      "template": "templates/arkhe-os-mocks/arkhe_os_overview_dashboard.tpl.html",
+      "output": "docs/ui-ux/html-mocks/arkhe_os_overview_dashboard/code.html",
+      "catalogs": [
+        "common",
+        "arkhe-os-mocks"
+      ],
+      "theme": "arkhe-os-mocks-67acdcb7",
+      "titleKey": "arkhe_os_mocks.arkhe_os_overview_dashboard.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    body {\n      min-height: max(884px, 100dvh);\n    }\n  </style>"
+    },
+    {
+      "id": "arkhe-os-mocks:arkhe_os_policies_editor",
+      "shell": "stitch",
+      "template": "templates/arkhe-os-mocks/arkhe_os_policies_editor.tpl.html",
+      "output": "docs/ui-ux/html-mocks/arkhe_os_policies_editor/code.html",
+      "catalogs": [
+        "common",
+        "arkhe-os-mocks"
+      ],
+      "theme": "arkhe-os-mocks-67acdcb7",
+      "titleKey": "arkhe_os_mocks.arkhe_os_policies_editor.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;\n      font-size: 1.125rem;\n      line-height: 1;\n      display: inline-block;\n      vertical-align: middle;\n    }\n    /* Hide scrollbar for technical tab strip */\n    .no-scrollbar::-webkit-scrollbar {\n      display: none;\n    }\n    .no-scrollbar {\n      -ms-overflow-style: none;\n      scrollbar-width: none;\n    }\n  </style>\n<style>\n    body {\n      min-height: max(884px, 100dvh);\n    }\n  </style>"
+    },
+    {
+      "id": "arkhe-os-mocks:arkhe_os_quarantine_purge_completed_zeroization",
+      "shell": "stitch",
+      "template": "templates/arkhe-os-mocks/arkhe_os_quarantine_purge_completed_zeroization.tpl.html",
+      "output": "docs/ui-ux/html-mocks/arkhe_os_quarantine_purge_completed_zeroization_receipt/code.html",
+      "catalogs": [
+        "common",
+        "arkhe-os-mocks"
+      ],
+      "theme": "arkhe-os-mocks-67acdcb7",
+      "titleKey": "arkhe_os_mocks.arkhe_os_quarantine_purge_completed_zeroization.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    /* Custom terminal scanlines & focus styling */\n    .terminal-grid {\n      background-size: 24px 24px;\n      background-image:\n        linear-gradient(to right, rgba(49, 53, 60, 0.25) 1px, transparent 1px),\n        linear-gradient(to bottom, rgba(49, 53, 60, 0.25) 1px, transparent 1px);\n    }\n    .custom-scrollbar::-webkit-scrollbar {\n      width: 3px;\n      height: 3px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-track {\n      background: #0a0e14;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb {\n      background: #31353c;\n    }\n  </style>\n<style>\n    body {\n      min-height: max(884px, 100dvh);\n    }\n  </style>"
+    },
+    {
+      "id": "arkhe-os-mocks:arkhe_os_quarantine_purge_confirmation_modal",
+      "shell": "stitch",
+      "template": "templates/arkhe-os-mocks/arkhe_os_quarantine_purge_confirmation_modal.tpl.html",
+      "output": "docs/ui-ux/html-mocks/arkhe_os_quarantine_purge_confirmation_modal/code.html",
+      "catalogs": [
+        "common",
+        "arkhe-os-mocks"
+      ],
+      "theme": "arkhe-os-mocks-67acdcb7",
+      "titleKey": "arkhe_os_mocks.arkhe_os_quarantine_purge_confirmation_modal.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    body {\n      min-height: max(884px, 100dvh);\n    }\n  </style>"
+    },
+    {
+      "id": "arkhe-os-mocks:arkhe_os_rotation_audit_proof_wormgraph",
+      "shell": "stitch",
+      "template": "templates/arkhe-os-mocks/arkhe_os_rotation_audit_proof_wormgraph.tpl.html",
+      "output": "docs/ui-ux/html-mocks/arkhe_os_rotation_audit_proof_wormgraph/code.html",
+      "catalogs": [
+        "common",
+        "arkhe-os-mocks"
+      ],
+      "theme": "arkhe-os-mocks-67acdcb7",
+      "titleKey": "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    body {\n      min-height: max(884px, 100dvh);\n    }\n  </style>"
+    },
+    {
+      "id": "arkhe-os-mocks:arkhe_os_settings",
+      "shell": "stitch",
+      "template": "templates/arkhe-os-mocks/arkhe_os_settings.tpl.html",
+      "output": "docs/ui-ux/html-mocks/arkhe_os_settings/code.html",
+      "catalogs": [
+        "common",
+        "arkhe-os-mocks"
+      ],
+      "theme": "arkhe-os-mocks-67acdcb7",
+      "titleKey": "arkhe_os_mocks.arkhe_os_settings.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;\n      font-size: 16px;\n      display: inline-block;\n      vertical-align: middle;\n    }\n    /* Monospace crisp rendering */\n    * {\n      -webkit-font-smoothing: antialiased;\n      -moz-osx-font-smoothing: grayscale;\n    }\n    /* Custom scrollbar for raw terminal feeling */\n    ::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    ::-webkit-scrollbar-track {\n      background: #0a0e14;\n    }\n    ::-webkit-scrollbar-thumb {\n      background: #1c2026;\n    }\n    ::-webkit-scrollbar-thumb:hover {\n      background: #31353c;\n    }\n  </style>\n<style>\n    body {\n      min-height: max(884px, 100dvh);\n    }\n  </style>"
+    },
+    {
+      "id": "arkhe-os-mocks:arkhe_os_sibling_chain_verification_modal_48_291",
+      "shell": "stitch",
+      "template": "templates/arkhe-os-mocks/arkhe_os_sibling_chain_verification_modal_48_291.tpl.html",
+      "output": "docs/ui-ux/html-mocks/arkhe_os_sibling_chain_verification_modal_48_291_48_292/code.html",
+      "catalogs": [
+        "common",
+        "arkhe-os-mocks"
+      ],
+      "theme": "arkhe-os-mocks-67acdcb7",
+      "titleKey": "arkhe_os_mocks.arkhe_os_sibling_chain_verification_modal_48_291.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-family: 'Material Symbols Outlined';\n      font-weight: normal;\n      font-style: normal;\n      font-size: 1.125rem;\n      line-height: 1;\n      display: inline-block;\n      white-space: nowrap;\n      word-wrap: normal;\n      direction: ltr;\n      -webkit-font-feature-settings: 'liga';\n      -webkit-font-smoothing: antialiased;\n    }\n    /* Custom scrollbar for terminal micro-panes */\n    ::-webkit-scrollbar {\n      width: 3px;\n      height: 3px;\n    }\n    ::-webkit-scrollbar-track {\n      background: #0a0e14;\n    }\n    ::-webkit-scrollbar-thumb {\n      background: #31353c;\n    }\n  </style>\n<style>\n    body {\n      min-height: max(884px, 100dvh);\n    }\n  </style>"
+    },
+    {
+      "id": "arkhe-os-mocks:arkhe_os_system_invariants",
+      "shell": "stitch",
+      "template": "templates/arkhe-os-mocks/arkhe_os_system_invariants.tpl.html",
+      "output": "docs/ui-ux/html-mocks/arkhe_os_system_invariants/code.html",
+      "catalogs": [
+        "common",
+        "arkhe-os-mocks"
+      ],
+      "theme": "arkhe-os-mocks-67acdcb7",
+      "titleKey": "arkhe_os_mocks.arkhe_os_system_invariants.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    body {\n      min-height: max(884px, 100dvh);\n    }\n  </style>"
+    },
+    {
+      "id": "arkhe-os-mocks:arkhe_os_trust_anchor_rotation_modal",
+      "shell": "stitch",
+      "template": "templates/arkhe-os-mocks/arkhe_os_trust_anchor_rotation_modal.tpl.html",
+      "output": "docs/ui-ux/html-mocks/arkhe_os_trust_anchor_rotation_modal/code.html",
+      "catalogs": [
+        "common",
+        "arkhe-os-mocks"
+      ],
+      "theme": "arkhe-os-mocks-67acdcb7",
+      "titleKey": "arkhe_os_mocks.arkhe_os_trust_anchor_rotation_modal.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;\n      font-size: 16px;\n      display: inline-block;\n      vertical-align: middle;\n    }\n    /* Monospace crisp rendering */\n    * {\n      -webkit-font-smoothing: antialiased;\n      -moz-osx-font-smoothing: grayscale;\n    }\n    /* Custom scrollbar for raw terminal feeling */\n    ::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    ::-webkit-scrollbar-track {\n      background: #0a0e14;\n    }\n    ::-webkit-scrollbar-thumb {\n      background: #1c2026;\n    }\n    ::-webkit-scrollbar-thumb:hover {\n      background: #31353c;\n    }\n  </style>\n<style>\n    body {\n      min-height: max(884px, 100dvh);\n    }\n  </style>"
+    },
+    {
+      "id": "arkhe-os-mocks:arkhe_os_verification_failure_g3_mmr_mismatch",
+      "shell": "stitch",
+      "template": "templates/arkhe-os-mocks/arkhe_os_verification_failure_g3_mmr_mismatch.tpl.html",
+      "output": "docs/ui-ux/html-mocks/arkhe_os_verification_failure_g3_mmr_mismatch/code.html",
+      "catalogs": [
+        "common",
+        "arkhe-os-mocks"
+      ],
+      "theme": "arkhe-os-mocks-67acdcb7",
+      "titleKey": "arkhe_os_mocks.arkhe_os_verification_failure_g3_mmr_mismatch.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    body {\n      min-height: max(884px, 100dvh);\n    }\n  </style>"
+    },
+    {
+      "id": "arkhe-os-mocks:arkhe_os_verify_pipeline_in_progress",
+      "shell": "stitch",
+      "template": "templates/arkhe-os-mocks/arkhe_os_verify_pipeline_in_progress.tpl.html",
+      "output": "docs/ui-ux/html-mocks/arkhe_os_verify_pipeline_in_progress/code.html",
+      "catalogs": [
+        "common",
+        "arkhe-os-mocks"
+      ],
+      "theme": "arkhe-os-mocks-67acdcb7",
+      "titleKey": "arkhe_os_mocks.arkhe_os_verify_pipeline_in_progress.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    @keyframes blink {\n      0%, 100% { opacity: 1; }\n      50% { opacity: 0; }\n    }\n    .cursor-blink {\n      animation: blink 1s step-end infinite;\n    }\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;\n      font-size: 1.125rem;\n      line-height: 1;\n    }\n    /* Scrollbar minimalist styling */\n    ::-webkit-scrollbar {\n      width: 3px;\n      height: 3px;\n    }\n    ::-webkit-scrollbar-track {\n      background: #0a0e14;\n    }\n    ::-webkit-scrollbar-thumb {\n      background: #31353c;\n    }\n  </style>\n<style>\n    body {\n      min-height: max(884px, 100dvh);\n    }\n  </style>"
+    },
+    {
+      "id": "arkhe-os-mocks:arkhe_os_verify_pipeline",
+      "shell": "stitch",
+      "template": "templates/arkhe-os-mocks/arkhe_os_verify_pipeline.tpl.html",
+      "output": "docs/ui-ux/html-mocks/arkhe_os_verify_pipeline/code.html",
+      "catalogs": [
+        "common",
+        "arkhe-os-mocks"
+      ],
+      "theme": "arkhe-os-mocks-67acdcb7",
+      "titleKey": "arkhe_os_mocks.arkhe_os_verify_pipeline.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;\n      font-size: 1.125rem;\n      line-height: 1;\n    }\n    /* Structural custom borders mimicking strict Level 1/2 borders */\n    .border-hard {\n      border: 1px solid #1C2128;\n    }\n    .border-dashed-hard {\n      border: 1px dashed #30363D;\n    }\n    .bg-canvas {\n      background-color: #0A0A1A;\n    }\n    .bg-panel {\n      background-color: #0D1117;\n    }\n    .bg-subpanel {\n      background-color: #161B22;\n    }\n    .text-terminal-green {\n      color: #3FB950;\n    }\n    .border-terminal-green {\n      border-color: #238636;\n    }\n    .bg-terminal-green-15 {\n      background-color: rgba(46, 160, 67, 0.15);\n    }\n  </style>\n<style>\n    body {\n      min-height: max(884px, 100dvh);\n    }\n  </style>"
+    },
+    {
+      "id": "arkhe-os-mocks:arkhe_os_wormgraph_ledger_leaf_48_292_inspected",
+      "shell": "stitch",
+      "template": "templates/arkhe-os-mocks/arkhe_os_wormgraph_ledger_leaf_48_292_inspected.tpl.html",
+      "output": "docs/ui-ux/html-mocks/arkhe_os_wormgraph_ledger_leaf_48_292_inspected/code.html",
+      "catalogs": [
+        "common",
+        "arkhe-os-mocks"
+      ],
+      "theme": "arkhe-os-mocks-67acdcb7",
+      "titleKey": "arkhe_os_mocks.arkhe_os_wormgraph_ledger_leaf_48_292_inspected.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    /* Absolute terminal precision, eliminate standard scrolling visual bloat */\n    ::-webkit-scrollbar {\n      width: 3px;\n      height: 3px;\n    }\n    ::-webkit-scrollbar-track {\n      background: #0a0e14;\n    }\n    ::-webkit-scrollbar-thumb {\n      background: #31353c;\n    }\n    .material-symbols-outlined {\n      font-size: 16px;\n      line-height: 1;\n      display: inline-block;\n      vertical-align: middle;\n    }\n  </style>\n<style>\n    body {\n      min-height: max(884px, 100dvh);\n    }\n  </style>"
+    },
+    {
+      "id": "arkhe-os-mocks:arkhe_os_wormgraph_ledger",
+      "shell": "stitch",
+      "template": "templates/arkhe-os-mocks/arkhe_os_wormgraph_ledger.tpl.html",
+      "output": "docs/ui-ux/html-mocks/arkhe_os_wormgraph_ledger/code.html",
+      "catalogs": [
+        "common",
+        "arkhe-os-mocks"
+      ],
+      "theme": "arkhe-os-mocks-67acdcb7",
+      "titleKey": "arkhe_os_mocks.arkhe_os_wormgraph_ledger.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    /* Custom scrollbar suppression for dense horizontal chips */\n    .no-scrollbar::-webkit-scrollbar {\n      display: none;\n    }\n    .no-scrollbar {\n      -ms-overflow-style: none;\n      scrollbar-width: none;\n    }\n  </style>\n<style>\n    body {\n      min-height: max(884px, 100dvh);\n    }\n  </style>"
+    }
+  ],
+  "bundles": []
+}
