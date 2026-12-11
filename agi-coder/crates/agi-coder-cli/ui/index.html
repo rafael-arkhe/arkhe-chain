@@ -3,56 +3,56 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>AGI</title>
+    <title>AGI — Auditoria Local</title>
     <link rel="stylesheet" href="/console.css" />
   </head>
   <body>
-    <a class="skip" href="#main">Pular para o conteúdo</a>
+    <a class="skip" href="#main" data-i18n="a11y.skip">Pular para o conteúdo</a>
     <div class="shell">
       <aside class="side">
-        <p class="brand-name">AGI</p>
-        <p class="brand-meta">Auditoria local deste processo. Não declara AGI.</p>
+        <p class="brand-name" data-i18n="brand.name">AGI</p>
+        <p class="brand-meta" data-i18n="brand.meta">Auditoria local deste processo. Não declara AGI.</p>
         <nav class="jumps" aria-label="Nesta página">
-          <a href="#step-grid">Verificar grade</a>
-          <a href="#step-arc3">Quadro interativo</a>
-          <a href="#step-faculties">Verificações de faculdades</a>
-          <a href="#step-separation">Comparar chaves</a>
-          <a href="#step-receipt">Recibo e pacote</a>
-          <a href="#step-log">Log da sessão</a>
-          <a href="#catalog">Catálogo pendente</a>
-          <a href="#step-tools">Plano e demonstração</a>
+          <a href="#step-grid" data-i18n="nav.grid">Verificar uma grade</a>
+          <a href="#step-arc3" data-i18n="nav.arc3">Quadro interativo</a>
+          <a href="#step-faculties" data-i18n="nav.faculties">Verificações de faculdade</a>
+          <a href="#step-separation" data-i18n="nav.separation">Comparar chaves</a>
+          <a href="#step-receipt" data-i18n="nav.receipt">Recibo e pacote</a>
+          <a href="#step-log" data-i18n="nav.log">Log da sessão</a>
+          <a href="#catalog" data-i18n="nav.catalog">Catálogo pendente</a>
+          <a href="#step-tools" data-i18n="nav.tools">Plano e demonstração</a>
         </nav>
       </aside>
       <div class="workspace">
     <header class="top">
-      <p id="assessment-verdict" class="verdict" role="status">Carregando este processo.</p>
+      <p id="assessment-verdict" class="verdict" role="status" data-i18n="status.loadingProcess">Carregando este processo.</p>
     </header>
     <aside id="authority-banner" class="banner">
-      <p class="banner-title">Este processo não tem autoridade</p>
+      <p class="banner-title" data-i18n="banner.title">Este processo não possui autoridade</p>
       <p>Autoridade <span id="authority-value">false</span>. Runtime verificado <span id="runtime-value">false</span>. declares_agi permanece false.</p>
     </aside>
-    <p id="next-step" class="next">Carregando a próxima ação.</p>
+    <p id="next-step" class="next" data-i18n="status.loadingNext">Carregando a próxima ação.</p>
     <main id="main">
       <section id="step-grid" class="step">
         <div class="step-copy">
           <p class="step-index">1</p>
-          <h1>Verificar uma grade</h1>
-          <p>Executa identity, transpose, flip_horizontal ou flip_vertical. Isto não pontua ARC-AGI. Apenas L1 pode ser posicionado, e somente após a saída de teste corresponder.</p>
+          <h1 data-i18n="grid.title">Verificar uma grade</h1>
+          <p data-i18n="grid.description">Executa identity, transpose, flip_horizontal ou flip_vertical. Isto não pontua ARC-AGI. Apenas L1 pode ser posicionado, e somente após a saída de teste coincidir.</p>
         </div>
         <div class="step-body">
           <form id="arc-form">
-            <label for="arc-task">Tarefa de grade</label>
+            <label for="arc-task" data-i18n="grid.taskLabel">Tarefa de grade</label>
             <textarea id="arc-task" name="task" required rows="8">{"program":"transpose","train":[{"input":[[1,2],[3,4]],"output":[[1,3],[2,4]]}],"test_input":[[0,1],[2,3]],"test_output":[[0,2],[1,3]],"cost_micro_usd":2,"tokens":3}</textarea>
-            <p class="hint">Os pares de treino já devem corresponder ao programa. Custo e tokens são seus inteiros. A razão 1/(cost+tokens) aparece apenas após aprovação com ambos maiores que zero.</p>
+            <p class="hint" data-i18n="grid.hint">Os pares de treino já devem corresponder ao programa. Custo e tokens são inteiros fornecidos por você. A razão 1/(custo+tokens) aparece apenas após aprovação com ambos maiores que zero.</p>
             <p id="grid-error" class="alert" role="alert" hidden></p>
             <div class="actions">
-              <button class="primary" type="submit">Executar verificação de grade</button>
-              <button class="secondary" id="grid-handoff" type="button">Enviar esta grade para as verificações relacionadas</button>
+              <button class="primary" type="submit" data-i18n="grid.run">Executar verificação de grade</button>
+              <button class="secondary" id="grid-handoff" type="button" data-i18n="grid.handoff">Enviar esta grade para as verificações relacionadas</button>
             </div>
             <p id="handoff-note" class="hint"></p>
           </form>
           <div class="result-pane">
-            <p id="grid-summary" class="empty">Nenhuma verificação de grade neste processo ainda.</p>
+            <p id="grid-summary" class="empty" data-i18n="grid.empty">Nenhuma verificação de grade neste processo ainda.</p>
             <div id="arc-grid" class="grid" role="img" aria-label="Grade de saída da última verificação" hidden></div>
             <p id="efficiency" class="hint"></p>
             <ol id="arc-trace"></ol>
@@ -62,22 +62,22 @@
 
       <section id="step-arc3" class="step">
         <div class="step-copy">
-          <h2>Quadro interativo</h2>
-          <p>local-seek tem três níveis. As teclas 1–5, desfazer e clique em célula seguem o formato público de turno do ARC-AGI-3. O nível 3 tem paredes: um passo bloqueado ainda conta e o marcador permanece no lugar. Um nível concluído mostra os passos dados em relação ao menor caminho conhecido neste quadro. Essa razão não é uma pontuação RHAE. O comando e esta página continuam observations/local-seek.json.</p>
+          <h2 data-i18n="arc3.title">Quadro interativo</h2>
+          <p>local-seek possui três níveis. As teclas 1–5, desfazer e clique em célula seguem o formato público de turno do ARC-AGI-3. O nível 3 tem paredes: um passo bloqueado ainda conta e o marcador permanece. Um nível concluído mostra os passos dados sobre o menor caminho conhecido neste quadro. Essa razão não é uma pontuação RHAE. O comando e esta página continuam observations/local-seek.json.</p>
         </div>
-        <p id="arc3-status" class="empty">Nenhum quadro interativo ainda.</p>
+        <p id="arc3-status" class="empty" data-i18n="arc3.statusEmpty">Nenhum quadro interativo ainda.</p>
         <div id="arc3-grid" class="grid" role="img" aria-label="Quadro interativo local" hidden></div>
         <ul class="legend">
-          <li><span data-c="1"></span> Marcador</li>
-          <li><span data-c="2"></span> Alvo</li>
-          <li><span data-c="3"></span> Marca</li>
-          <li><span data-c="4"></span> Parede</li>
+          <li><span data-c="1"></span> <span data-i18n="arc3.legend.marker">Marcador</span></li>
+          <li><span data-c="2"></span> <span data-i18n="arc3.legend.goal">Objetivo</span></li>
+          <li><span data-c="3"></span> <span data-i18n="arc3.legend.mark">Marca</span></li>
+          <li><span data-c="4"></span> <span data-i18n="arc3.legend.wall">Parede</span></li>
         </ul>
         <div class="actions">
-          <button type="button" data-arc3="1">1 direita</button>
-          <button type="button" data-arc3="2">2 esquerda</button>
-          <button type="button" data-arc3="3">3 baixo</button>
-          <button type="button" data-arc3="4">4 cima</button>
+          <button type="button" data-arc3="1" data-i18n="arc3.btn.right">1 direita</button>
+          <button type="button" data-arc3="2" data-i18n="arc3.btn.left">2 esquerda</button>
+          <button type="button" data-arc3="3" data-i18n="arc3.btn.down">3 baixo</button>
+          <button type="button" data-arc3="4" data-i18n="arc3.btn.up">4 cima</button>
           <button type="button" data-arc3="5">5 aguardar</button>
           <button type="button" data-arc3="undo">Desfazer</button>
           <button type="button" data-arc3="reset">Reiniciar</button>

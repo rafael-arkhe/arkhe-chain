@@ -23,7 +23,7 @@ describe("resolveLocale", () => {
     expect(resolveLocale("zh-Hant-TW", available)).toBe("zh-hant");
   });
 
-  it("falls back to pt-br for unknown or missing tags", () => {
+  it("falls back to pt-BR for unknown or missing tags", () => {
     expect(resolveLocale("fr-FR", available)).toBe("pt-br");
     expect(resolveLocale(undefined, available)).toBe("pt-br");
     expect(resolveLocale("", available)).toBe("pt-br");
@@ -31,6 +31,11 @@ describe("resolveLocale", () => {
 });
 
 describe("t", () => {
+  it("returns the English catalog value when English is selected", () => {
+    setLocale("en");
+    expect(t("engines.cloud")).toBe("Cloud");
+  });
+
   it("returns the pt-br catalog value by default", () => {
     setLocale(undefined);
     expect(t("engines.cloud")).toBe(locales["pt-br"]["engines.cloud"]);
@@ -49,7 +54,7 @@ describe("t", () => {
     // a shipped base pack catches its regional variants…
     expect(setLocale("de-AT")).toBe("de");
     expect(t("engines.local")).toBe("Lokal");
-    // …and a genuinely unknown tag falls back to pt-br
+    // …and a genuinely unknown tag falls back to pt-BR
     expect(setLocale("xx-YY")).toBe("pt-br");
     expect(t("engines.local")).toBe(locales["pt-br"]["engines.local"]);
   });
@@ -202,7 +207,7 @@ describe("page language", () => {
     expect(root.lang).toBe("zh-TW");
     setLocale("ja");
     expect(root.lang).toBe("ja");
-    // an unknown language shows pt-BR, so the page says pt-BR
+    // an unknown language falls back to pt-BR, so the page says pt-BR
     setLocale("xx-YY");
     expect(root.lang).toBe("pt-BR");
   });

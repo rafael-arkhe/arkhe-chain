@@ -1,0 +1,23 @@
+{
+  "meta.title": "Arkhe Melodic Pipeline | Laboratório de Similaridade Jorge Ben × Rod Stewart",
+  "meta.description": "Pipeline de musicologia forense e análise de similaridade melódica para o caso autoral Jorge Ben ('Taj Mahal', 1972) vs. Rod Stewart ('Da Ya Think I'm Sexy?', 1978).",
+  "a11y.skipToMain": "Pular para o conteúdo principal",
+  "tabs.ariaLabel": "Visualizações do Melodic Lab",
+  "tabs.workbench": "Bancada Forense",
+  "tabs.calibration": "Calibração Conformal",
+  "tabs.report": "Relatório e Exportação",
+  "header.title": "Arkhe Melodic Pipeline",
+  "header.subtitle": "Musicologia Forense · Similaridade Melódica · Auditoria Determinística",
+  "header.viewScript": "Ver Script",
+  "header.viewReport": "Exportar Relatório",
+  "hero.badge": "CASO FORENSE CANÔNICO",
+  "hero.title": "Jorge Ben × Rod Stewart — Análise de Similaridade Melódica",
+  "hero.subtitle": "Comparação auditável de contornos melódicos, intervalos e calibração conformal.",
+  "actions.runPipeline": "Executar Pipeline",
+  "actions.customBenchmark": "Benchmark Personalizado",
+  "actions.exportJson": "Exportar JSON",
+  "actions.close": "Fechar",
+  "status.ready": "Pronto",
+  "status.running": "Executando...",
+  "status.verified": "Integridade verificada"
+}

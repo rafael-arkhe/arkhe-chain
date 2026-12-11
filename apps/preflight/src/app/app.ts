@@ -11,6 +11,7 @@ import {
 } from './models/arkhe.types';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
 import {SolanaWeb3Service} from './services/solana-web3.service';
+import {I18nService} from './services/i18n.service';
 import {SOLANA_CLUSTERS, SolanaCluster} from './models/solana.types';
 import {buildSampleScenarios, SampleScenario} from './services/sample-ledgers';
 import {clopperPearsonUpper, sha256Sync, base58Encode} from './services/crypto-utils';
@@ -54,6 +55,7 @@ export interface MmrEdgeVisual {
 export class App {
   private verifier = inject(ArkheVerifierService);
   readonly solanaService = inject(SolanaWeb3Service);
+  readonly i18n = inject(I18nService);
 
   // Web3 & Solana signals
   readonly solanaCluster = this.solanaService.selectedCluster;

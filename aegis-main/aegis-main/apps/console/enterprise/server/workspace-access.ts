@@ -5,7 +5,11 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { hostedWorkspaceConfiguration, type WorkspaceAccess, type WorkspaceAccessOptions } from "../../server/enterprise.ts";
 import { isAllowedOrigin, isLoopbackHost, isProxied, parseCookies, requestSource, serializeSessionCookie } from "../../server/request-auth.ts";
 import { cookieMaxAgeSeconds, type Scope, type SessionRecord } from "../../server/sessions.ts";
+import { createTranslator } from "@arkhe/i18n-pt-br";
+import aegisCatalog from "@arkhe/i18n-pt-br/catalogs/aegis" with { type: "json" };
 import { HOSTED_CONTRACT_ERROR, HOSTED_CONTRACT_VERSION, hostedContractCompatible } from "../../server/hosted-contract.ts";
+
+const i18n = createTranslator(aegisCatalog);
 
 const START = "/api/auth/hosted/start";
 const CALLBACK = "/api/auth/hosted/callback";
@@ -14,8 +18,8 @@ const MAX_PENDING = 1_000;
 const START_WINDOW_MS = 60_000;
 const STARTS_PER_SOURCE = 20;
 const PROOF = /^[A-Za-z0-9_-]{43}$/;
-const unavailable = { status: 503 as const, error: "O acesso ao espaço de trabalho está indisponível. Tente novamente em instantes." };
-const denied = { status: 401 as const, error: "O acesso ao espaço de trabalho foi encerrado. Entre novamente." };
+const unavailable = { status: 503 as const, error: i18n.t("workspaceAccess.unavailable") };
+const denied = { status: 401 as const, error: i18n.t("workspaceAccess.denied") };
 const incompatible = { status: 503 as const, error: HOSTED_CONTRACT_ERROR };
 
 function equal(a: string, b: string): boolean {
@@ -46,10 +50,10 @@ export function createWorkspaceAccess(options: WorkspaceAccessOptions): Workspac
   const tenantHost = (req: IncomingMessage) => config !== null && req.headers.host?.toLowerCase() === config.tenant.host;
   const localOwner = (req: IncomingMessage) => !isProxied(req) && isLoopbackHost(req.headers.host) && isAllowedOrigin(typeof req.headers.origin === "string" ? req.headers.origin : undefined);
   const redirect = (res: ServerResponse, to: string) => { res.writeHead(302, { location: to, "cache-control": "no-store", "referrer-policy": "no-referrer" }); res.end(); };
-  const failurePage = (res: ServerResponse, status: number, message = "Não foi possível concluir o acesso ao espaço de trabalho.") => {
+  const failurePage = (res: ServerResponse, status: number, message = i18n.t("workspaceAccess.failureDefault")) => {
     res.setHeader("set-cookie", clearCookie());
     res.writeHead(status, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer" });
-    res.end(`<!doctype html><html lang="pt-BR"><title>Acesso ao espaço de trabalho</title><p>${message}</p><a href="${START}">Tentar entrar novamente</a></html>`);
+    res.end(`<!doctype html><html lang="pt-BR"><title>${i18n.t("workspaceAccess.failureTitle")}</title><p>${message}</p><a href="${START}">${i18n.t("workspaceAccess.retryLink")}</a></html>`);
   };
   const post = async (path: string, body: object) => {
     if (!config || !options.entitled()) return { status: 503, body: null };
@@ -111,7 +115,7 @@ export function createWorkspaceAccess(options: WorkspaceAccessOptions): Workspac
         // work instead of evicting another person's live sign-in or cookie.
         if (pending.size >= MAX_PENDING || (recent?.count ?? 0) >= STARTS_PER_SOURCE || (!recent && starts.size >= MAX_PENDING)) {
           res.writeHead(429, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", "retry-after": String(START_WINDOW_MS / 1_000) });
-          res.end('<!doctype html><html lang="pt-BR"><title>Acesso ao espaço de trabalho</title><p>Muitas tentativas de acesso. Tente novamente em instantes.</p></html>');
+          res.end(`<!doctype html><html lang="pt-BR"><title>${i18n.t("workspaceAccess.failureTitle")}</title><p>${i18n.t("workspaceAccess.tooManyAttempts")}</p></html>`);
           return true;
         }
         starts.set(source, { count: (recent?.count ?? 0) + 1, expiresAt: recent?.expiresAt ?? time + START_WINDOW_MS });
