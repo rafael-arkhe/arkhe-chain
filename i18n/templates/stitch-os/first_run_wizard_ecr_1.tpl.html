@@ -1,0 +1,432 @@
+<body class="h-full flex flex-col font-body-md text-text-primary bg-background antialiased selection:bg-surface-container-high selection:text-text-primary">
+<!-- 1. Header Institucional (Conforme TopNavBar Anchor) -->
+<header class="w-full px-6 h-14 flex items-center justify-between border-b border-border-muted bg-canvas-base flex-shrink-0 z-30">
+<div class="flex items-center gap-4">
+<div class="flex items-center gap-2.5">
+<span class="w-2.5 h-2.5 bg-primary rounded-none inline-block"></span>
+<span class="font-headline-sm text-headline-sm text-text-primary tracking-tight">{{t "stitch_os.first_run_wizard_ecr_1.arkhe_protocol_engine"}}</span>
+</div>
+<div class="h-4 w-px bg-border-muted"></div>
+<div class="flex items-center gap-2">
+<span class="font-label-sm text-label-sm text-text-secondary">{{t "stitch_os.first_run_wizard_ecr_1.setup_wizard"}}</span>
+<span class="px-1.5 py-0.5 rounded font-label-sm text-label-sm bg-status-pending-bg text-status-pending-text border border-status-pending-border">{{t "stitch_os.first_run_wizard_ecr_1.kernel_v4_2_stable"}}</span>
+</div>
+</div>
+<!-- Telemetria & Controles do Topo -->
+<div class="flex items-center gap-4">
+<div class="hidden md:flex items-center gap-2 font-label-sm text-label-sm text-text-secondary">
+<span class="w-1.5 h-1.5 rounded-full bg-status-pass-text"></span>
+<span>{{t "stitch_os.first_run_wizard_ecr_1.isolamento_amd_sev_snp_ativo"}}</span>
+</div>
+<div class="h-4 w-px bg-border-muted hidden md:block"></div>
+<a class="flex items-center gap-1.5 font-body-sm text-body-sm text-text-secondary hover:text-text-primary transition-colors focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none" href="#docs">
+<span class="material-symbols-outlined text-[16px]" data-icon="menu_book">menu_book</span>
+<span>{{t "stitch_os.first_run_wizard_ecr_1.documentacao_tecnica_rfc_8785"}}</span>
+</a>
+<button class="flex items-center gap-1.5 px-2.5 py-1 text-text-secondary hover:text-text-primary bg-canvas-subtle hover:bg-surface-container-high border border-border-muted rounded text-body-sm font-body-sm focus-visible:ring-2 focus-visible:ring-primary" type="button">
+<span class="material-symbols-outlined text-[16px]" data-icon="terminal">terminal</span>
+<span>{{t "stitch_os.first_run_wizard_ecr_1.cli_debug"}}</span>
+</button>
+</div>
+</header>
+<!-- 2. Stepper Horizontal Institucional -->
+<nav aria-label="{{t "stitch_os.first_run_wizard_ecr_1.progresso_do_wizard"}}" class="w-full bg-canvas-base border-b border-border-muted flex-shrink-0">
+<div class="max-w-[1440px] mx-auto px-6 py-3">
+<ol class="grid grid-cols-1 md:grid-cols-4 gap-3 lg:gap-4">
+<!-- Passo 1: Concluído -->
+<li class="flex items-center gap-3 p-2 bg-canvas-subtle border border-border-muted rounded">
+<div class="w-6 h-6 flex items-center justify-center bg-status-pass-bg border border-status-pass-border text-status-pass-text rounded font-label-sm text-label-sm">
+<span class="material-symbols-outlined text-[14px]" data-icon="check">check</span>
+</div>
+<div class="flex flex-col min-w-0">
+<span class="font-label-sm text-label-sm text-status-pass-text leading-none uppercase">{{t "stitch_os.first_run_wizard_ecr_1.etapa_01_concluida"}}</span>
+<span class="font-body-sm text-body-sm font-medium text-text-primary truncate mt-0.5">{{t "stitch_os.first_run_wizard_ecr_1.identidade_did_do_no"}}</span>
+</div>
+</li>
+<!-- Passo 2: Ativo -->
+<li class="flex items-center gap-3 p-2 bg-canvas-base border-2 border-primary rounded shadow-none">
+<div class="w-6 h-6 flex items-center justify-center bg-primary text-canvas-base rounded font-label-sm text-label-sm">
+            02
+          </div>
+<div class="flex flex-col min-w-0">
+<span class="font-label-sm text-label-sm text-primary font-semibold leading-none uppercase">{{t "stitch_os.first_run_wizard_ecr_1.etapa_02_ativa"}}</span>
+<span class="font-body-sm text-body-sm font-medium text-text-primary truncate mt-0.5">{{t "stitch_os.first_run_wizard_ecr_1.provisionamento_de_chaves_ed25519_ha"}}</span>
+</div>
+</li>
+<!-- Passo 3: Pendente -->
+<li class="flex items-center gap-3 p-2 bg-canvas-subtle border border-border-muted rounded opacity-75">
+<div class="w-6 h-6 flex items-center justify-center bg-status-pending-bg border border-status-pending-border text-text-tertiary rounded font-label-sm text-label-sm">
+            03
+          </div>
+<div class="flex flex-col min-w-0">
+<span class="font-label-sm text-label-sm text-text-tertiary leading-none uppercase">{{t "stitch_os.first_run_wizard_ecr_1.etapa_03_pendente"}}</span>
+<span class="font-body-sm text-body-sm font-medium text-text-secondary truncate mt-0.5">{{t "stitch_os.first_run_wizard_ecr_1.politica_de_integridade_instituciona"}}</span>
+</div>
+</li>
+<!-- Passo 4: Pendente -->
+<li class="flex items-center gap-3 p-2 bg-canvas-subtle border border-border-muted rounded opacity-75">
+<div class="w-6 h-6 flex items-center justify-center bg-status-pending-bg border border-status-pending-border text-text-tertiary rounded font-label-sm text-label-sm">
+            04
+          </div>
+<div class="flex flex-col min-w-0">
+<span class="font-label-sm text-label-sm text-text-tertiary leading-none uppercase">{{t "stitch_os.first_run_wizard_ecr_1.etapa_04_pendente"}}</span>
+<span class="font-body-sm text-body-sm font-medium text-text-secondary truncate mt-0.5">{{t "stitch_os.first_run_wizard_ecr_1.endpoints_de_ancoragem_wormgraph_rek"}}</span>
+</div>
+</li>
+</ol>
+</div>
+</nav>
+<!-- Conteúdo Principal Scrollável -->
+<main class="flex-1 overflow-y-auto px-6 py-6 bg-canvas-subtle">
+<div class="max-w-[1440px] mx-auto">
+<!-- Cabeçalho de Contexto da Etapa -->
+<div class="mb-6 flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-border-muted pb-4">
+<div>
+<div class="flex items-center gap-2 mb-1">
+<span class="font-label-sm text-label-sm text-text-secondary uppercase">{{t "stitch_os.first_run_wizard_ecr_1.configuracao_criptografica_de_origem"}}</span>
+<span class="px-2 py-0.5 font-label-sm text-label-sm rounded bg-status-pass-bg text-status-pass-text border border-status-pass-border">{{t "stitch_os.first_run_wizard_ecr_1.nist_sp_800_56a_rev_3"}}</span>
+</div>
+<h1 class="font-headline-lg text-headline-lg text-text-primary">{{t "stitch_os.first_run_wizard_ecr_1.provisionamento_de_par_de_chaves_ins"}}</h1>
+<p class="font-body-md text-body-md text-text-secondary mt-1 max-w-3xl">
+            {{t "stitch_os.first_run_wizard_ecr_1.vincule_a_raiz_de_assinatura_do_no_v"}}
+          </p>
+</div>
+<div class="flex items-center gap-2 flex-shrink-0">
+<button class="px-3 py-1.5 text-body-sm font-body-sm border border-border-muted bg-canvas-base text-text-primary hover:bg-surface-container-high rounded focus-visible:ring-2 focus-visible:ring-primary inline-flex items-center gap-1.5" type="button">
+<span class="material-symbols-outlined text-[16px]" data-icon="refresh">refresh</span>
+<span>{{t "stitch_os.first_run_wizard_ecr_1.recarregar_fips_slot"}}</span>
+</button>
+<button class="px-3 py-1.5 text-body-sm font-body-sm border border-border-muted bg-canvas-base text-text-primary hover:bg-surface-container-high rounded focus-visible:ring-2 focus-visible:ring-primary inline-flex items-center gap-1.5" type="button">
+<span class="material-symbols-outlined text-[16px]" data-icon="download">download</span>
+<span>{{t "stitch_os.first_run_wizard_ecr_1.exportar_jcs"}}</span>
+</button>
+</div>
+</div>
+<!-- Layout em Grid de Duas Colunas (65% / 35%) -->
+<div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+<!-- Coluna da Esquerda: Configuração Ativa (lg:col-span-7) -->
+<div class="lg:col-span-7 space-y-5">
+<!-- Card 1: Identificador DID e Par Ed25519 -->
+<section class="bg-canvas-base border border-border-muted rounded p-5">
+<div class="flex items-center justify-between pb-3 border-b border-border-muted mb-4">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-primary text-[20px]" data-icon="key">key</span>
+<h2 class="font-headline-sm text-headline-sm text-text-primary">{{t "stitch_os.first_run_wizard_ecr_1.identidade_criptografica_do_no_did"}}</h2>
+</div>
+<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg px-2 py-0.5 rounded border border-status-pass-border">{{t "stitch_os.first_run_wizard_ecr_1.blake3_digest_ok"}}</span>
+</div>
+<div class="space-y-4">
+<div>
+<label class="block font-body-sm text-body-sm font-medium text-text-primary mb-1.5">
+                  {{t "stitch_os.first_run_wizard_ecr_1.did_canonico_atribuido_w3c_did_v1_0"}}
+                </label>
+<div class="flex items-center gap-2">
+<div class="flex-1 bg-canvas-subtle border border-border-muted rounded px-3 py-2 font-code-inline text-code-inline text-text-primary truncate select-all">
+                    {{t "stitch_os.first_run_wizard_ecr_1.did_arkhe_node_0x4a92f8b1c098e721a4d"}}
+                  </div>
+<button class="px-3 py-2 border border-border-muted hover:border-primary bg-canvas-base rounded text-text-primary hover:bg-canvas-subtle font-body-sm text-body-sm inline-flex items-center gap-1.5 focus-visible:ring-2 focus-visible:ring-primary" title="{{t "stitch_os.first_run_wizard_ecr_1.copiar_did_para_area_de_transferenci"}}" type="button">
+<span class="material-symbols-outlined text-[16px]" data-icon="content_copy">content_copy</span>
+<span>{{t "common.copy"}}</span>
+</button>
+</div>
+</div>
+<!-- Chave Pública & Fingerprint BLAKE3 -->
+<div class="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2">
+<div class="p-3 bg-canvas-subtle border border-border-muted rounded">
+<div class="flex items-center justify-between mb-1">
+<span class="font-label-sm text-label-sm text-text-secondary uppercase">{{t "stitch_os.first_run_wizard_ecr_1.curva_de_assinatura"}}</span>
+<span class="font-label-sm text-label-sm text-text-primary font-semibold">{{t "stitch_os.first_run_wizard_ecr_1.ed25519_edwards"}}</span>
+</div>
+<span class="font-label-sm text-label-sm text-text-secondary block mb-1">{{t "stitch_os.first_run_wizard_ecr_1.chave_publica_hex_32_bytes"}}</span>
+<div class="font-code-inline text-code-inline text-text-primary bg-canvas-base border border-border-muted p-1.5 rounded truncate select-all">
+                    7d8c6b7145290f6c2436fbb481ad1243ca553f1246c4f5ea78cb8921df010ac4
+                  </div>
+</div>
+<div class="p-3 bg-canvas-subtle border border-border-muted rounded">
+<div class="flex items-center justify-between mb-1">
+<span class="font-label-sm text-label-sm text-text-secondary uppercase">{{t "stitch_os.first_run_wizard_ecr_1.fingerprint_hash"}}</span>
+<span class="font-label-sm text-label-sm text-text-primary font-semibold">{{t "stitch_os.first_run_wizard_ecr_1.blake3_256"}}</span>
+</div>
+<span class="font-label-sm text-label-sm text-text-secondary block mb-1">{{t "stitch_os.first_run_wizard_ecr_1.invariable_anchor_id"}}</span>
+<div class="font-code-inline text-code-inline text-text-primary bg-canvas-base border border-border-muted p-1.5 rounded truncate select-all">
+                    a8e29184fc3b92d8e001946b5a34e021a00831fe7b2c91834190cbb1945a0e31
+                  </div>
+</div>
+</div>
+</div>
+</section>
+<!-- Card 2: Método de Armazenamento Seguro de Chave -->
+<section class="bg-canvas-base border border-border-muted rounded p-5">
+<div class="flex items-center justify-between pb-3 border-b border-border-muted mb-4">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-primary text-[20px]" data-icon="memory">memory</span>
+<h2 class="font-headline-sm text-headline-sm text-text-primary">{{t "stitch_os.first_run_wizard_ecr_1.modulo_de_armazenamento_criptografic"}}</h2>
+</div>
+<span class="font-label-sm text-label-sm text-text-secondary">{{t "stitch_os.first_run_wizard_ecr_1.isolamento_nivel_l4"}}</span>
+</div>
+<fieldset class="space-y-3">
+<legend class="sr-only">{{t "stitch_os.first_run_wizard_ecr_1.selecione_o_metodo_de_custodia_e_iso"}}</legend>
+<!-- Opção HSM / Enclave (Recomendada / Selecionada) -->
+<label class="flex items-start gap-3 p-3.5 border-2 border-primary bg-canvas-base rounded cursor-pointer">
+<input checked="" class="mt-1 text-primary focus:ring-primary border-border-muted" name="storage_method" type="radio" value="hsm"/>
+<div class="flex-1">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="font-body-md text-body-md font-semibold text-text-primary">{{t "stitch_os.first_run_wizard_ecr_1.hardware_security_module_hsm_enclave"}}</span>
+<span class="font-label-sm text-label-sm px-1.5 py-0.2 bg-status-pass-bg text-status-pass-text border border-status-pass-border rounded">{{t "stitch_os.first_run_wizard_ecr_1.recomendado_auditoria"}}</span>
+</div>
+<span class="font-label-sm text-label-sm text-text-secondary">{{t "stitch_os.first_run_wizard_ecr_1.fips_140_3_nivel_3"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-text-secondary mt-1">
+                    {{t "stitch_os.first_run_wizard_ecr_1.gera_e_mantem_chaves_em_hardware_ded"}}
+                  </p>
+<div class="mt-3 pt-3 border-t border-border-muted flex items-center justify-between bg-canvas-subtle p-2.5 rounded">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-status-pass-text text-[18px]" data-icon="usb">usb</span>
+<span class="font-label-sm text-label-sm text-text-primary">{{t "stitch_os.first_run_wizard_ecr_1.dispositivo_detetado_yubikey_5_serie"}}</span>
+</div>
+<span class="font-label-sm text-label-sm text-status-pass-text font-semibold">{{t "stitch_os.first_run_wizard_ecr_1.paired_slot_9a"}}</span>
+</div>
+</div>
+</label>
+<!-- Opção Keystore Local Criptografado -->
+<label class="flex items-start gap-3 p-3.5 border border-border-muted hover:border-outline bg-canvas-subtle rounded cursor-pointer">
+<input class="mt-1 text-primary focus:ring-primary border-border-muted" name="storage_method" type="radio" value="local_keystore"/>
+<div class="flex-1">
+<div class="flex items-center justify-between">
+<span class="font-body-md text-body-md font-semibold text-text-primary">{{t "stitch_os.first_run_wizard_ecr_1.keystore_criptografado_local_aes_gcm"}}</span>
+<span class="font-label-sm text-label-sm text-status-warning-text bg-status-warning-bg px-1.5 py-0.2 border border-status-warning-border rounded">{{t "stitch_os.first_run_wizard_ecr_1.apenas_staging_dev"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-text-secondary mt-1">
+                    {{t "stitch_os.first_run_wizard_ecr_1.armazena_as_chaves_no_disco_local_pr"}}
+                  </p>
+</div>
+</label>
+</fieldset>
+</section>
+<!-- Card 3: Frase Mestre de Recuperação (BIP-39) & Checklist -->
+<section class="bg-canvas-base border border-border-muted rounded p-5">
+<div class="flex items-center justify-between pb-3 border-b border-border-muted mb-4">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-primary text-[20px]" data-icon="lock_reset">lock_reset</span>
+<h2 class="font-headline-sm text-headline-sm text-text-primary">{{t "stitch_os.first_run_wizard_ecr_1.frase_mestre_de_recuperacao_12_palav"}}</h2>
+</div>
+<span class="font-label-sm text-label-sm text-text-secondary">{{t "stitch_os.first_run_wizard_ecr_1.entropia_local_128_bits"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-text-secondary mb-3">
+              {{t "stitch_os.first_run_wizard_ecr_1.garantia_de_reconstrucao_do_estado_d"}}
+            </p>
+<!-- Grid de Palavras BIP-39 Monospace -->
+<div class="grid grid-cols-3 md:grid-cols-4 gap-2 mb-4 bg-canvas-subtle p-3.5 border border-border-muted rounded">
+<div class="flex items-center gap-2 bg-canvas-base px-2 py-1.5 border border-border-muted rounded">
+<span class="font-label-sm text-label-sm text-text-tertiary">01</span>
+<span class="font-code-inline text-code-inline text-text-primary font-medium">{{t "stitch_os.first_run_wizard_ecr_1.absent"}}</span>
+</div>
+<div class="flex items-center gap-2 bg-canvas-base px-2 py-1.5 border border-border-muted rounded">
+<span class="font-label-sm text-label-sm text-text-tertiary">02</span>
+<span class="font-code-inline text-code-inline text-text-primary font-medium">{{t "stitch_os.first_run_wizard_ecr_1.merkle"}}</span>
+</div>
+<div class="flex items-center gap-2 bg-canvas-base px-2 py-1.5 border border-border-muted rounded">
+<span class="font-label-sm text-label-sm text-text-tertiary">03</span>
+<span class="font-code-inline text-code-inline text-text-primary font-medium">{{t "stitch_os.first_run_wizard_ecr_1.vector"}}</span>
+</div>
+<div class="flex items-center gap-2 bg-canvas-base px-2 py-1.5 border border-border-muted rounded">
+<span class="font-label-sm text-label-sm text-text-tertiary">04</span>
+<span class="font-code-inline text-code-inline text-text-primary font-medium">{{t "stitch_os.first_run_wizard_ecr_1.canopy"}}</span>
+</div>
+<div class="flex items-center gap-2 bg-canvas-base px-2 py-1.5 border border-border-muted rounded">
+<span class="font-label-sm text-label-sm text-text-tertiary">05</span>
+<span class="font-code-inline text-code-inline text-text-primary font-medium">{{t "stitch_os.first_run_wizard_ecr_1.shiver"}}</span>
+</div>
+<div class="flex items-center gap-2 bg-canvas-base px-2 py-1.5 border border-border-muted rounded">
+<span class="font-label-sm text-label-sm text-text-tertiary">06</span>
+<span class="font-code-inline text-code-inline text-text-primary font-medium">{{t "stitch_os.first_run_wizard_ecr_1.hybrid"}}</span>
+</div>
+<div class="flex items-center gap-2 bg-canvas-base px-2 py-1.5 border border-border-muted rounded">
+<span class="font-label-sm text-label-sm text-text-tertiary">07</span>
+<span class="font-code-inline text-code-inline text-text-primary font-medium">{{t "stitch_os.first_run_wizard_ecr_1.witness"}}</span>
+</div>
+<div class="flex items-center gap-2 bg-canvas-base px-2 py-1.5 border border-border-muted rounded">
+<span class="font-label-sm text-label-sm text-text-tertiary">08</span>
+<span class="font-code-inline text-code-inline text-text-primary font-medium">{{t "stitch_os.first_run_wizard_ecr_1.enclave"}}</span>
+</div>
+<div class="flex items-center gap-2 bg-canvas-base px-2 py-1.5 border border-border-muted rounded">
+<span class="font-label-sm text-label-sm text-text-tertiary">09</span>
+<span class="font-code-inline text-code-inline text-text-primary font-medium">{{t "stitch_os.first_run_wizard_ecr_1.anchor"}}</span>
+</div>
+<div class="flex items-center gap-2 bg-canvas-base px-2 py-1.5 border border-border-muted rounded">
+<span class="font-label-sm text-label-sm text-text-tertiary">10</span>
+<span class="font-code-inline text-code-inline text-text-primary font-medium">{{t "stitch_os.first_run_wizard_ecr_1.rekor"}}</span>
+</div>
+<div class="flex items-center gap-2 bg-canvas-base px-2 py-1.5 border border-border-muted rounded">
+<span class="font-label-sm text-label-sm text-text-tertiary">11</span>
+<span class="font-code-inline text-code-inline text-text-primary font-medium">{{t "stitch_os.first_run_wizard_ecr_1.epoch"}}</span>
+</div>
+<div class="flex items-center gap-2 bg-canvas-base px-2 py-1.5 border border-border-muted rounded">
+<span class="font-label-sm text-label-sm text-text-tertiary">12</span>
+<span class="font-code-inline text-code-inline text-text-primary font-medium">{{t "stitch_os.first_run_wizard_ecr_1.genesis"}}</span>
+</div>
+</div>
+<!-- Checklist de Verificação de Auditoria -->
+<div class="space-y-2 border-t border-border-muted pt-3">
+<label class="flex items-center gap-2.5 text-body-sm font-body-sm text-text-primary cursor-pointer select-none">
+<input checked="" class="w-4 h-4 rounded-none text-primary border-border-muted focus:ring-primary" type="checkbox"/>
+<span>{{t "stitch_os.first_run_wizard_ecr_1.confirmo_a_copia_manual_para_suporte"}}</span>
+</label>
+<label class="flex items-center gap-2.5 text-body-sm font-body-sm text-text-primary cursor-pointer select-none">
+<input checked="" class="w-4 h-4 rounded-none text-primary border-border-muted focus:ring-primary" type="checkbox"/>
+<span>{{t "stitch_os.first_run_wizard_ecr_1.declaro_estar_ciente_de_que_o_arkhe"}}</span>
+</label>
+</div>
+</section>
+</div>
+<!-- Coluna da Direita: Painel de Inspeção & Validação em Tempo Real (lg:col-span-5) -->
+<div class="lg:col-span-5 space-y-5">
+<!-- Card de Verificação de Ambiente de Execução -->
+<section class="bg-canvas-base border border-border-muted rounded p-5">
+<div class="flex items-center justify-between pb-3 border-b border-border-muted mb-4">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-primary text-[20px]" data-icon="verified_user">verified_user</span>
+<h2 class="font-headline-sm text-headline-sm text-text-primary">{{t "stitch_os.first_run_wizard_ecr_1.verificacao_de_ambiente_de_execucao"}}</h2>
+</div>
+<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg px-2 py-0.5 rounded border border-status-pass-border">{{t "stitch_os.first_run_wizard_ecr_1.attested"}}</span>
+</div>
+<div class="space-y-3">
+<!-- Item 1: TEE Isolation -->
+<div class="flex items-center justify-between p-2.5 bg-canvas-subtle border border-border-muted rounded">
+<div>
+<div class="font-body-sm text-body-sm font-medium text-text-primary">{{t "stitch_os.first_run_wizard_ecr_1.isolamento_de_memoria_tee"}}</div>
+<div class="font-label-sm text-label-sm text-text-secondary">{{t "stitch_os.first_run_wizard_ecr_1.amd_sev_snp_driver_v2_10_4"}}</div>
+</div>
+<div class="text-right">
+<span class="font-label-sm text-label-sm px-2 py-0.5 bg-status-pass-bg text-status-pass-text border border-status-pass-border rounded font-semibold">{{t "stitch_os.first_run_wizard_ecr_1.hardware_validated"}}</span>
+</div>
+</div>
+<!-- Item 2: Compilador WASM Offline -->
+<div class="flex items-center justify-between p-2.5 bg-canvas-subtle border border-border-muted rounded">
+<div>
+<div class="font-body-sm text-body-sm font-medium text-text-primary">{{t "stitch_os.first_run_wizard_ecr_1.compilador_wasm_deterministico"}}</div>
+<div class="font-label-sm text-label-sm text-text-secondary">{{t "stitch_os.first_run_wizard_ecr_1.wasmtime_sandboxed_runtime_v14_0"}}</div>
+</div>
+<div class="text-right">
+<span class="font-label-sm text-label-sm px-2 py-0.5 bg-status-pass-bg text-status-pass-text border border-status-pass-border rounded font-semibold">{{t "stitch_os.first_run_wizard_ecr_1.pass_aot_offline"}}</span>
+</div>
+</div>
+<!-- Item 3: Page Table Integrity -->
+<div class="flex items-center justify-between p-2.5 bg-canvas-subtle border border-border-muted rounded">
+<div>
+<div class="font-body-sm text-body-sm font-medium text-text-primary">{{t "stitch_os.first_run_wizard_ecr_1.integridade_de_paginas_stack_guard"}}</div>
+<div class="font-label-sm text-label-sm text-text-secondary">{{t "stitch_os.first_run_wizard_ecr_1.cfi_control_flow_guard_habilitado"}}</div>
+</div>
+<div class="text-right">
+<span class="font-label-sm text-label-sm px-2 py-0.5 bg-status-pass-bg text-status-pass-text border border-status-pass-border rounded font-semibold">{{t "stitch_os.first_run_wizard_ecr_1.enforced"}}</span>
+</div>
+</div>
+</div>
+</section>
+<!-- Card de Política de Inicialização do Nó (E02) -->
+<section class="bg-canvas-base border border-border-muted rounded p-5">
+<div class="flex items-center justify-between pb-3 border-b border-border-muted mb-4">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-primary text-[20px]" data-icon="fact_check">fact_check</span>
+<h2 class="font-headline-sm text-headline-sm text-text-primary">{{t "stitch_os.first_run_wizard_ecr_1.politica_de_inicializacao_do_no"}}</h2>
+</div>
+<span class="font-label-sm text-label-sm text-text-secondary">{{t "stitch_os.first_run_wizard_ecr_1.especificacao_e02"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-text-secondary mb-3">
+              {{t "stitch_os.first_run_wizard_ecr_1.validacao_formal_e_automatizada_das"}}
+            </p>
+<!-- Tabela Compacta de Invariantes -->
+<div class="border border-border-muted rounded overflow-hidden">
+<table class="w-full text-left border-collapse">
+<thead>
+<tr class="bg-canvas-subtle border-b border-border-muted font-label-sm text-label-sm text-text-secondary">
+<th class="py-1.5 px-3">{{t "stitch_os.first_run_wizard_ecr_1.invariante"}}</th>
+<th class="py-1.5 px-3">{{t "stitch_os.first_run_wizard_ecr_1.descricao_da_regra"}}</th>
+<th class="py-1.5 px-3 text-right">{{t "stitch_os.first_run_wizard_ecr_1.resultado"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-border-muted font-body-sm text-body-sm">
+<tr>
+<td class="py-2 px-3 font-code-inline text-code-inline font-medium text-text-primary">{{t "stitch_os.first_run_wizard_ecr_1.e02_01"}}</td>
+<td class="py-2 px-3 text-text-secondary">{{t "stitch_os.first_run_wizard_ecr_1.verificacao_de_entropia_nao_determin"}}</td>
+<td class="py-2 px-3 text-right">
+<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg px-1.5 py-0.5 rounded border border-status-pass-border">{{t "stitch_os.first_run_wizard_ecr_1.pass"}}</span>
+</td>
+</tr>
+<tr>
+<td class="py-2 px-3 font-code-inline text-code-inline font-medium text-text-primary">{{t "stitch_os.first_run_wizard_ecr_1.e02_04"}}</td>
+<td class="py-2 px-3 text-text-secondary">{{t "stitch_os.first_run_wizard_ecr_1.isolamento_da_raiz_de_assinatura_ed2"}}</td>
+<td class="py-2 px-3 text-right">
+<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg px-1.5 py-0.5 rounded border border-status-pass-border">{{t "stitch_os.first_run_wizard_ecr_1.pass"}}</span>
+</td>
+</tr>
+<tr>
+<td class="py-2 px-3 font-code-inline text-code-inline font-medium text-text-primary">{{t "stitch_os.first_run_wizard_ecr_1.e02_09"}}</td>
+<td class="py-2 px-3 text-text-secondary">{{t "stitch_os.first_run_wizard_ecr_1.validacao_de_canonical_rfc_8785_jcs"}}</td>
+<td class="py-2 px-3 text-right">
+<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg px-1.5 py-0.5 rounded border border-status-pass-border">{{t "stitch_os.first_run_wizard_ecr_1.pass"}}</span>
+</td>
+</tr>
+<tr>
+<td class="py-2 px-3 font-code-inline text-code-inline font-medium text-text-primary">{{t "stitch_os.first_run_wizard_ecr_1.e02_13"}}</td>
+<td class="py-2 px-3 text-text-secondary">{{t "stitch_os.first_run_wizard_ecr_1.proibicao_de_persistencia_em_memoria"}}</td>
+<td class="py-2 px-3 text-right">
+<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg px-1.5 py-0.5 rounded border border-status-pass-border">{{t "stitch_os.first_run_wizard_ecr_1.pass"}}</span>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+<div class="mt-3 flex items-center justify-between text-body-sm font-body-sm text-text-secondary">
+<span>{{t "stitch_os.first_run_wizard_ecr_1.status_dos_invariantes_13_de_13_vali"}}</span>
+<span class="font-label-sm text-label-sm text-status-pass-text font-semibold">{{t "stitch_os.first_run_wizard_ecr_1.zero_drift_detected"}}</span>
+</div>
+</section>
+<!-- Card de Pré-visualização do Certificado de Inicialização -->
+<section class="bg-canvas-base border border-border-muted rounded p-5">
+<div class="flex items-center justify-between pb-3 border-b border-border-muted mb-3">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-primary text-[20px]" data-icon="description">description</span>
+<h2 class="font-headline-sm text-headline-sm text-text-primary">{{t "stitch_os.first_run_wizard_ecr_1.node_initialization_certificate_jcs"}}</h2>
+</div>
+<span class="font-label-sm text-label-sm text-text-tertiary">{{t "stitch_os.first_run_wizard_ecr_1.preview_draft"}}</span>
+</div>
+<!-- Terminal / Code Block Monospace -->
+<pre class="bg-canvas-subtle border border-border-muted rounded p-3 text-code-inline font-code-inline text-text-secondary overflow-x-auto text-[11px] leading-relaxed select-all"><code>{{t "stitch_os.first_run_wizard_ecr_1.schema_https_arkhe_org_schemas_v4_no"}}</code></pre>
+<div class="mt-2.5 flex items-center justify-between font-label-sm text-label-sm text-text-secondary">
+<span>{{t "stitch_os.first_run_wizard_ecr_1.canonical_encoding_utf_8_no_bom"}}</span>
+<span>{{t "stitch_os.first_run_wizard_ecr_1.bytes_486_bytes"}}</span>
+</div>
+</section>
+</div>
+</div>
+</div>
+</main>
+<!-- 4. Rodapé Fixo de Navegação e Ação do Wizard -->
+<footer class="w-full bg-canvas-base border-t border-border-muted px-6 py-3 flex-shrink-0 z-30">
+<div class="max-w-[1440px] mx-auto flex flex-col sm:flex-row items-center justify-between gap-4">
+<!-- Indicador Discreto de Integridade (Esquerda) -->
+<div class="flex items-center gap-2 font-label-sm text-label-sm text-text-secondary">
+<span class="w-2 h-2 rounded-full bg-status-pass-text"></span>
+<span>{{t "stitch_os.first_run_wizard_ecr_1.conformidade_com_spec_e02_validada_l"}}</span>
+<span class="text-text-tertiary">|</span>
+<span class="text-text-tertiary">{{t "stitch_os.first_run_wizard_ecr_1.latency_0_4ms"}}</span>
+</div>
+<!-- Ações do Wizard (Direita) -->
+<div class="flex items-center gap-3 w-full sm:w-auto justify-end">
+<button class="px-3.5 py-2 border border-border-muted hover:border-text-secondary bg-canvas-base text-text-primary rounded font-body-sm text-body-sm transition-colors focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none" type="button">
+          {{t "stitch_os.first_run_wizard_ecr_1.salvar_rascunho_exportar_config_json"}}
+        </button>
+<button class="px-3.5 py-2 border border-border-muted hover:bg-canvas-subtle bg-canvas-base text-text-secondary hover:text-text-primary rounded font-body-sm text-body-sm transition-colors focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none flex items-center gap-1.5" type="button">
+<span class="material-symbols-outlined text-[16px]" data-icon="arrow_back">arrow_back</span>
+<span>{{t "common.back"}}</span>
+</button>
+<button class="px-4 py-2 bg-primary hover:bg-neutral-800 text-canvas-base rounded font-body-sm text-body-sm font-medium transition-colors focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:outline-none flex items-center gap-2" type="button">
+<span>{{t "stitch_os.first_run_wizard_ecr_1.assinar_avancar_para_politicas_passo"}}</span>
+<span class="material-symbols-outlined text-[16px]" data-icon="arrow_forward">arrow_forward</span>
+</button>
+</div>
+</div>
+</footer>
+</body>

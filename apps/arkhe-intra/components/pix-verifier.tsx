@@ -16,7 +16,7 @@ export function PixVerifier({enterprise=false}:{enterprise?:boolean}) {
  } catch(cause){setResult(null);setError(cause instanceof Error?cause.message:'Não verificável.');}finally{setBusy(false);}}
  const positive=result?.verdict==='signature_valid_synthetic';
  return <section className="panel pix-panel"><h2>Assinatura do recibo · synthetic-poc</h2>
- <p>Liquidação, identidade das partes e autorização KYA não verificadas. Propósito e passaporte são declarações assinadas; seus hashes não validam os artefactos referenciados.</p>
+ <p>Liquidação, identidade das partes e autorização KYA não verificadas. Propósito e passaporte são declarações assinadas; seus hashes não validam os artefatos referenciados.</p>
  <label htmlFor="pix-receipt">Recibo JSON (máximo 32 KiB)</label><textarea id="pix-receipt" rows={14} value={receipt} disabled={busy} onChange={e=>{setReceipt(e.target.value);reset();}} spellCheck={false}/>
  <label htmlFor="pix-key">Chave pública confiável para verificação local (hex minúsculo)</label><input id="pix-key" value={key} disabled={busy} maxLength={64} onChange={e=>{setKey(e.target.value);reset();}} spellCheck={false}/>
  <p>Obtenha a chave por canal independente. A chave pública da fixture permite que qualquer pessoa emita recibos de teste.</p>

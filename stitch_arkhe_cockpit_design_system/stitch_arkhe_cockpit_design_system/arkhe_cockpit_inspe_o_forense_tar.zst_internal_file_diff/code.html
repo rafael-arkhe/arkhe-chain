@@ -1,127 +1,213 @@
 <!DOCTYPE html>
-
-<html class="dark" lang="pt-BR"><head>
+<html class="dark" lang="pt-BR">
+<head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
 <title>Arkhe Cockpit — Análise Forense de Divergência de Build (L0 Nix)</title>
+<!-- Material Symbols Outlined -->
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
 <!-- Fonts -->
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
-<!-- Material Symbols -->
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
 <!-- Tailwind CSS -->
 <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
 <script id="tailwind-config">
     tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          "colors": {
-            "status-pending": "#0ea5e9",
-            "on-error": "#690005",
-            "border-subtle": "#1e293b",
-            "inverse-surface": "#e0e2ea",
-            "surface-container": "#121820",
-            "secondary-container": "#00a2e6",
-            "error": "#ffb4ab",
-            "on-tertiary-fixed": "#2a1700",
-            "surface-dim": "#101419",
-            "on-primary": "#003824",
-            "secondary-fixed": "#c9e6ff",
-            "on-background": "#e0e2ea",
-            "primary-container": "#10b981",
-            "secondary-fixed-dim": "#89ceff",
-            "text-muted": "#64748b",
-            "background": "#101419",
-            "on-tertiary-container": "#523200",
-            "tertiary-fixed-dim": "#ffb95f",
-            "tertiary": "#ffb95f",
-            "on-primary-fixed-variant": "#005236",
-            "on-error-container": "#ffdad6",
-            "text-subtle": "#475569",
-            "inverse-primary": "#006c49",
-            "status-verified": "#10b981",
-            "surface": "#101419",
-            "surface-elevated": "#182230",
-            "surface-variant": "#31353b",
-            "surface-tint": "#4edea3",
-            "on-tertiary": "#472a00",
-            "primary-fixed-dim": "#4edea3",
-            "status-refuted": "#f43f5e",
-            "on-surface": "#e0e2ea",
-            "on-secondary": "#00344d",
-            "tertiary-container": "#e29100",
-            "error-container": "#93000a",
-            "secondary": "#89ceff",
-            "inverse-on-surface": "#2d3136",
-            "on-primary-container": "#00422b",
-            "surface-container-low": "#181c21",
-            "primary-fixed": "#6ffbbe",
-            "surface-container-highest": "#31353b",
-            "on-tertiary-fixed-variant": "#653e00",
-            "surface-base": "#0b0f14",
-            "surface-bright": "#36393f",
-            "outline": "#86948a",
-            "on-primary-fixed": "#002113",
-            "surface-container-high": "#262a30",
-            "on-secondary-fixed-variant": "#004c6e",
-            "border-grid": "#1f2937",
-            "on-surface-variant": "#bbcabf",
-            "surface-container-lowest": "#0a0e13",
-            "on-secondary-container": "#00344e",
-            "tertiary-fixed": "#ffddb8",
-            "outline-variant": "#3c4a42",
-            "status-conjecture": "#f59e0b",
-            "primary": "#4edea3",
-            "on-secondary-fixed": "#001e2f"
-          },
-          "borderRadius": {
-            "DEFAULT": "0.125rem",
-            "lg": "0.25rem",
-            "xl": "0.5rem",
-            "full": "0.75rem"
-          },
-          "spacing": {
-            "space-xl": "1.5rem",
-            "margin": "1.5rem",
-            "space-sm": "0.5rem",
-            "gutter": "1rem",
-            "space-xs": "0.25rem",
-            "margin-sm": "1rem",
-            "space-lg": "1rem",
-            "space-md": "0.75rem",
-            "gutter-dense": "0.5rem"
-          },
-          "fontFamily": {
-            "body-md": ["Inter"],
-            "label-mono-md": ["JetBrains Mono"],
-            "label-mono-sm": ["JetBrains Mono"],
-            "body-lg": ["Inter"],
-            "headline-md": ["Inter"],
-            "headline-xl": ["Inter"],
-            "code-dense": ["JetBrains Mono"],
-            "body-sm": ["Inter"],
-            "label-mono-lg": ["JetBrains Mono"],
-            "headline-lg": ["Inter"]
-          },
-          "fontSize": {
-            "body-md": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
-            "label-mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.04em", "fontWeight": "500" }],
-            "label-mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.06em", "fontWeight": "500" }],
-            "body-lg": ["16px", { "lineHeight": "24px", "fontWeight": "400" }],
-            "headline-md": ["20px", { "lineHeight": "28px", "letterSpacing": "-0.01em", "fontWeight": "500" }],
-            "headline-xl": ["32px", { "lineHeight": "40px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
-            "code-dense": ["10px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "400" }],
-            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
-            "label-mono-lg": ["14px", { "lineHeight": "20px", "letterSpacing": "0.02em", "fontWeight": "500" }],
-            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.01em", "fontWeight": "600" }]
+  "darkMode": "class",
+  "theme": {
+    "extend": {
+      "borderRadius": {
+        "DEFAULT": "0.125rem",
+        "full": "0.75rem",
+        "lg": "0.25rem",
+        "xl": "0.5rem"
+      },
+      "colors": {
+        "background": "#101419",
+        "border-grid": "#1f2937",
+        "border-subtle": "#1e293b",
+        "error": "#ffb4ab",
+        "error-container": "#93000a",
+        "inverse-on-surface": "#2d3136",
+        "inverse-primary": "#006c49",
+        "inverse-surface": "#e0e2ea",
+        "on-background": "#e0e2ea",
+        "on-error": "#690005",
+        "on-error-container": "#ffdad6",
+        "on-primary": "#003824",
+        "on-primary-container": "#00422b",
+        "on-primary-fixed": "#002113",
+        "on-primary-fixed-variant": "#005236",
+        "on-secondary": "#00344d",
+        "on-secondary-container": "#00344e",
+        "on-secondary-fixed": "#001e2f",
+        "on-secondary-fixed-variant": "#004c6e",
+        "on-surface": "#e0e2ea",
+        "on-surface-variant": "#bbcabf",
+        "on-tertiary": "#472a00",
+        "on-tertiary-container": "#523200",
+        "on-tertiary-fixed": "#2a1700",
+        "on-tertiary-fixed-variant": "#653e00",
+        "outline": "#86948a",
+        "outline-variant": "#3c4a42",
+        "primary": "#4edea3",
+        "primary-container": "#10b981",
+        "primary-fixed": "#6ffbbe",
+        "primary-fixed-dim": "#4edea3",
+        "secondary": "#89ceff",
+        "secondary-container": "#00a2e6",
+        "secondary-fixed": "#c9e6ff",
+        "secondary-fixed-dim": "#89ceff",
+        "status-conjecture": "#f59e0b",
+        "status-pending": "#0ea5e9",
+        "status-refuted": "#f43f5e",
+        "status-verified": "#10b981",
+        "surface": "#101419",
+        "surface-base": "#0b0f14",
+        "surface-bright": "#36393f",
+        "surface-container": "#121820",
+        "surface-container-high": "#262a30",
+        "surface-container-highest": "#31353b",
+        "surface-container-low": "#181c21",
+        "surface-container-lowest": "#0a0e13",
+        "surface-dim": "#101419",
+        "surface-elevated": "#182230",
+        "surface-tint": "#4edea3",
+        "surface-variant": "#31353b",
+        "tertiary": "#ffb95f",
+        "tertiary-container": "#e29100",
+        "tertiary-fixed": "#ffddb8",
+        "tertiary-fixed-dim": "#ffb95f",
+        "text-muted": "#64748b",
+        "text-subtle": "#475569"
+      },
+      "fontFamily": {
+        "body-lg": [
+          "Inter"
+        ],
+        "body-md": [
+          "Inter"
+        ],
+        "body-sm": [
+          "Inter"
+        ],
+        "code-dense": [
+          "JetBrains Mono"
+        ],
+        "headline-lg": [
+          "Inter"
+        ],
+        "headline-md": [
+          "Inter"
+        ],
+        "headline-xl": [
+          "Inter"
+        ],
+        "label-mono-lg": [
+          "JetBrains Mono"
+        ],
+        "label-mono-md": [
+          "JetBrains Mono"
+        ],
+        "label-mono-sm": [
+          "JetBrains Mono"
+        ]
+      },
+      "fontSize": {
+        "body-lg": [
+          "16px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "24px"
           }
-        }
+        ],
+        "body-md": [
+          "14px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "20px"
+          }
+        ],
+        "body-sm": [
+          "12px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "16px"
+          }
+        ],
+        "code-dense": [
+          "10px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "0.02em",
+            "lineHeight": "14px"
+          }
+        ],
+        "headline-lg": [
+          "24px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "32px"
+          }
+        ],
+        "headline-md": [
+          "20px",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "28px"
+          }
+        ],
+        "headline-xl": [
+          "32px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "40px"
+          }
+        ],
+        "label-mono-lg": [
+          "14px",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "0.02em",
+            "lineHeight": "20px"
+          }
+        ],
+        "label-mono-md": [
+          "12px",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "0.04em",
+            "lineHeight": "16px"
+          }
+        ],
+        "label-mono-sm": [
+          "11px",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "0.06em",
+            "lineHeight": "14px"
+          }
+        ]
+      },
+      "spacing": {
+        "gutter": "1rem",
+        "gutter-dense": "0.5rem",
+        "margin": "1.5rem",
+        "margin-sm": "1rem",
+        "space-lg": "1rem",
+        "space-md": "0.75rem",
+        "space-sm": "0.5rem",
+        "space-xl": "1.5rem",
+        "space-xs": "0.25rem"
       }
     }
-  </script>
+  }
+};
+</script>
 <style>
     .material-symbols-outlined {
       font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
@@ -336,7 +422,7 @@
 <!-- Golden Rule: Typed Error Box -->
 <div class="mt-3 p-space-md bg-surface-base border border-border-grid font-code-dense text-status-refuted text-[12px] leading-relaxed overflow-x-auto whitespace-pre-wrap select-text">
 <span class="text-text-muted">// Golden Rule Verification Failure Payload:</span>
-<span class="font-bold text-status-refuted">Refuted{BuildDivergence(</span>drv="<span class="text-on-surface">/nix/store/9f1a28cb4081efbc9a28-arkhe-core-v1.4.2.drv</span>", builder_A="<span class="text-primary">Alpha-x86_64</span>", narHash_A="<span class="text-primary">sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=</span>", builder_B="<span class="text-status-refuted">Beta-aarch64</span>", narHash_B="<span class="text-status-refuted">sha256-7x90PQm3ZKLc-/RUmX+1ABceQeRkm5NMpJWZG8hTqZA=</span>", byte_offset=<span class="text-status-conjecture">0x0041F9A0</span>, diff_type="<span class="text-status-conjecture">Timestamps_or_Inlined_Pointer_Drift</span>", delta_bytes=<span class="text-status-refuted">184</span>, nar_hash_mismatch=<span class="text-status-refuted font-bold">true</span>, status=<span class="text-status-refuted font-bold">HALTED</span><span class="font-bold text-status-refuted">)}</span>
+<span class="font-bold text-status-refuted">Refuted{BuildDivergence(</span>drv=&quot;<span class="text-on-surface">/nix/store/9f1a28cb4081efbc9a28-arkhe-core-v1.4.2.drv</span>&quot;, builder_A=&quot;<span class="text-primary">Alpha-x86_64</span>&quot;, narHash_A=&quot;<span class="text-primary">sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=</span>&quot;, builder_B=&quot;<span class="text-status-refuted">Beta-aarch64</span>&quot;, narHash_B=&quot;<span class="text-status-refuted">sha256-7x90PQm3ZKLc-/RUmX+1ABceQeRkm5NMpJWZG8hTqZA=</span>&quot;, byte_offset=<span class="text-status-conjecture">0x0041F9A0</span>, diff_type=&quot;<span class="text-status-conjecture">Timestamps_or_Inlined_Pointer_Drift</span>&quot;, delta_bytes=<span class="text-status-refuted">184</span>, nar_hash_mismatch=<span class="text-status-refuted font-bold">true</span>, status=<span class="text-status-refuted font-bold">HALTED</span><span class="font-bold text-status-refuted">)}</span>
 </div>
 </section>
 <!-- ================= B. SIDE-BY-SIDE BUILDER COMPARISON MATRIX ================= -->
@@ -677,7 +763,7 @@
 </div>
 </section>
 </main>
-<div class="fixed inset-0 z-50 flex items-center justify-center p-3 lg:p-6 bg-surface-base/90 backdrop-blur-md" id="archive-inspection-modal"><div class="w-full max-w-6xl max-h-[92vh] flex flex-col bg-surface-container border border-status-refuted/60 shadow-[0_0_32px_rgba(244,63,94,0.18)] rounded-DEFAULT overflow-hidden"><div class="px-space-md py-3 bg-surface-elevated/60 border-b border-border-subtle flex flex-wrap items-center justify-between gap-2"><div class="flex items-center gap-2.5"><div class="w-7 h-7 rounded-DEFAULT bg-status-refuted/15 border border-status-refuted/50 flex items-center justify-center"><span class="material-symbols-outlined text-status-refuted text-[16px]">folder_zip</span></div><div><div class="flex items-center gap-2"><h3 class="font-label-mono-md font-bold text-on-surface tracking-wider">ARCHIVE DIFFOSCOPE :: /nix/store/...arkhe-core-v1.4.2.tar.zst</h3><span class="px-1.5 py-0.5 bg-status-refuted/20 border border-status-refuted/40 text-status-refuted font-label-mono-sm text-[10px] font-bold">[τ: REFUTED]</span></div><div class="text-[11px] font-code-dense text-text-muted mt-0.5 flex flex-wrap items-center gap-3"><span>COMPRESSION: <strong class="text-secondary">Zstandard (level 19, deterministic frame)</strong></span><span class="text-border-subtle">|</span><span>Tamanho Alpha: <strong class="text-primary">42,810,492 B</strong></span><span class="text-border-subtle">|</span><span>Tamanho Beta: <strong class="text-status-refuted">42,810,676 B</strong></span><span class="text-border-subtle">|</span><span>Delta: <strong class="text-status-refuted font-bold">+184 Bytes</strong></span><span class="text-border-subtle">|</span><span>Arquivos Totais: <strong class="text-on-surface">3,412</strong> (<span class="text-status-refuted font-bold">1 Divergente</span>, 3,411 Bit-Stable)</span></div></div></div><button class="px-2.5 py-1 bg-surface-base hover:bg-status-refuted/20 border border-border-subtle hover:border-status-refuted/50 text-text-muted hover:text-status-refuted font-label-mono-sm text-[11px] flex items-center gap-1.5 transition-colors cursor-pointer" onclick="document.getElementById('archive-inspection-modal').classList.add('hidden')"><span class="material-symbols-outlined text-[14px]">close</span><span>[ESC] FECHAR INSPEÇÃO</span></button></div><div class="grid grid-cols-1 lg:grid-cols-12 flex-1 overflow-hidden divide-y lg:divide-y-0 lg:divide-x divide-border-subtle bg-surface-base min-h-[460px]"><div class="lg:col-span-4 flex flex-col bg-surface-container-low border-r border-border-subtle overflow-hidden"><div class="p-2.5 border-b border-border-subtle bg-surface-container"><div class="relative flex items-center"><span class="material-symbols-outlined text-text-subtle text-[15px] absolute left-2 pointer-events-none">filter_alt</span><input class="w-full pl-7 pr-2 py-1 bg-surface-base border border-border-subtle text-[11px] font-code-dense text-on-surface placeholder-text-subtle focus:outline-none focus:border-status-pending" placeholder="Filtrar membros do tar.zst (ex: *.rodata, lib/)..." type="text" value="lib/"/></div><div class="mt-2 flex items-center justify-between text-[10px] font-label-mono-sm text-text-muted"><span>MEMBROS DO ARCHIVE TAR</span><span class="text-status-refuted font-mono font-semibold">1 / 3,412 DIVERGÊNCIAS</span></div></div><div class="flex-1 overflow-y-auto custom-scrollbar p-1.5 space-y-1 font-code-dense text-[11px]"><div class="p-1.5 bg-surface-base/50 hover:bg-surface-elevated/40 border border-transparent text-text-muted flex items-center justify-between cursor-pointer rounded-DEFAULT"><div class="flex items-center gap-1.5 truncate"><span class="text-primary text-[10px] font-bold">[✓]</span><span class="text-on-surface-variant truncate">bin/arkhe-core</span></div><span class="text-[9px] text-text-subtle font-mono">CRC:0x89A4B12C</span></div><div class="p-2 bg-status-refuted/10 border border-status-refuted text-on-surface flex flex-col gap-1 cursor-pointer rounded-DEFAULT shadow-[0_0_10px_rgba(244,63,94,0.12)]"><div class="flex items-center justify-between"><div class="flex items-center gap-1.5 font-bold text-status-refuted"><span class="text-[11px]">[✗] DIVERGENT</span><span>lib/libarkhe_runtime.so</span></div><span class="px-1 py-0.2 bg-status-refuted text-surface-base font-label-mono-sm text-[9px] font-bold uppercase">+184B</span></div><div class="text-[10px] text-text-muted flex items-center justify-between font-label-mono-sm"><span>Seção: <span class="text-status-conjecture">.rodata.str1.1</span></span><span class="text-status-refuted font-semibold">VAZAMENTO DE HOST DETECTADO</span></div></div><div class="p-1.5 bg-surface-base/50 hover:bg-surface-elevated/40 border border-transparent text-text-muted flex items-center justify-between cursor-pointer rounded-DEFAULT"><div class="flex items-center gap-1.5 truncate"><span class="text-primary text-[10px] font-bold">[✓]</span><span class="text-on-surface-variant truncate">share/arkhe/spec-v1.json</span></div><span class="text-[9px] text-primary font-mono">BIT-STABLE</span></div><div class="p-1.5 bg-surface-base/50 hover:bg-surface-elevated/40 border border-transparent text-text-muted flex items-center justify-between cursor-pointer rounded-DEFAULT"><div class="flex items-center gap-1.5 truncate"><span class="text-primary text-[10px] font-bold">[✓]</span><span class="text-on-surface-variant truncate">include/arkhe/invariants.h</span></div><span class="text-[9px] text-primary font-mono">BIT-STABLE</span></div><div class="p-1.5 bg-surface-base/50 hover:bg-surface-elevated/40 border border-transparent text-text-muted flex items-center justify-between cursor-pointer rounded-DEFAULT"><div class="flex items-center gap-1.5 truncate"><span class="text-primary text-[10px] font-bold">[✓]</span><span class="text-on-surface-variant truncate">etc/ssl/certs/arkhe-roots.pem</span></div><span class="text-[9px] text-primary font-mono">BIT-STABLE</span></div><div class="p-1.5 bg-surface-base/50 hover:bg-surface-elevated/40 border border-transparent text-text-muted flex items-center justify-between cursor-pointer rounded-DEFAULT"><div class="flex items-center gap-1.5 truncate"><span class="text-primary text-[10px] font-bold">[✓]</span><span class="text-on-surface-variant truncate">nix-support/propagated-build-inputs</span></div><span class="text-[9px] text-primary font-mono">BIT-STABLE</span></div></div></div><div class="lg:col-span-8 flex flex-col bg-surface-base overflow-hidden"><div class="p-2.5 bg-surface-container border-b border-border-subtle flex flex-wrap items-center justify-between gap-2"><div class="flex items-center gap-2"><span class="material-symbols-outlined text-status-refuted text-[17px]">difference</span><span class="font-label-mono-sm font-bold text-on-surface">ALVO: lib/libarkhe_runtime.so</span><span class="text-[10px] font-code-dense text-text-muted">[ELF Shared Object 64-bit LSB]</span></div><div class="flex items-center gap-1 font-label-mono-sm text-[10px]"><button class="px-2 py-0.5 bg-surface-base border border-border-subtle text-on-surface font-semibold">ELF Headers (.rodata)</button><button class="px-2 py-0.5 text-text-muted hover:text-on-surface transition-colors">String Table (.strtab)</button><button class="px-2 py-0.5 text-text-muted hover:text-on-surface transition-colors">Disassembly (x86_64)</button><button class="px-2 py-0.5 text-text-muted hover:text-on-surface transition-colors">Metadados Tar (mtime, uid)</button></div></div><div class="p-2 bg-surface-container-high/60 border-b border-border-subtle grid grid-cols-1 md:grid-cols-2 gap-2 text-[10px] font-code-dense"><div class="p-1.5 bg-surface-base border border-primary/30 flex flex-col gap-0.5"><div class="text-primary font-bold flex items-center justify-between"><span>TAR HEADER (ALPHA CANONICAL):</span><span class="text-[9px]">PASS</span></div><div class="text-text-muted">UID: 0 | GID: 0 | PERMS: 0555 (r-xr-xr-x)</div><div class="text-on-surface-variant">MTIME: <span class="text-primary font-semibold">1</span> (1970-01-01 00:00:01 UTC) [SOURCE_DATE_EPOCH=1]</div></div><div class="p-1.5 bg-surface-base border border-status-refuted/40 flex flex-col gap-0.5"><div class="text-status-refuted font-bold flex items-center justify-between"><span>TAR HEADER (BETA DIVERGENT):</span><span class="text-[9px]">REFUTED</span></div><div class="text-text-muted">UID: 0 | GID: 0 | PERMS: 0555 (r-xr-xr-x)</div><div class="text-on-surface-variant">MTIME: <span class="text-status-refuted font-semibold">1747578361</span> (2025-05-18 14:26:01 UTC) [LEAK HOST TIME]</div></div></div><div class="flex-1 overflow-y-auto custom-scrollbar p-space-md space-y-2 font-code-dense text-[11px] leading-relaxed select-text"><div class="text-text-subtle text-[10px] pb-1 border-b border-border-subtle flex justify-between"><span>--- a/lib/libarkhe_runtime.so [Alpha Builder (Deterministic)]</span><span>+++ b/lib/libarkhe_runtime.so [Beta Builder (Contaminated)]</span></div><div class="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1"><div class="space-y-1 bg-surface-elevated/30 p-2 border border-primary/20"><div class="text-[10px] text-primary font-bold pb-1 border-b border-border-subtle">ALPHA BUILDER (HERMETIC)</div><div class="text-text-subtle">0041F990: 0000 0000 0000 0000</div><div class="p-1 bg-primary/10 border-l-2 border-primary text-primary"><span class="text-text-muted">0041F9A0:</span> 4f4e 4958 5f42 5549 4c44 5f54 494d 453d 3139 3730<br/><span class="text-[10px] text-on-surface font-semibold">&gt; "ONIX_BUILD_TIME=1970-01-01T00:00:01Z"</span></div><div class="p-1 bg-primary/10 border-l-2 border-primary text-primary mt-1"><span class="text-text-muted">0041F9C0:</span> 4255 494c 445f 484f 5354 3d22 6e69 782d 6865 726d<br/><span class="text-[10px] text-on-surface font-semibold">&gt; BUILD_HOST="nix-hermetic-sandbox"</span></div><div class="text-text-subtle">0041F9E0: 0000 0000 0000 0000 c390 9090 9090</div></div><div class="space-y-1 bg-surface-elevated/30 p-2 border border-status-refuted/30"><div class="text-[10px] text-status-refuted font-bold pb-1 border-b border-border-subtle">BETA BUILDER (HOST DRIFT)</div><div class="text-text-subtle">0041F990: 0000 0000 0000 0000</div><div class="p-1 bg-status-refuted/15 border-l-2 border-status-refuted text-status-refuted"><span class="text-text-muted">0041F9A0:</span> 4f4e 4958 5f42 5549 4c44 5f54 494d 453d 3230 3235<br/><span class="text-[10px] text-on-surface font-semibold">&gt; "ONIX_BUILD_TIME=2025-05-18T14:26:01Z"</span></div><div class="p-1 bg-status-refuted/15 border-l-2 border-status-refuted text-status-refuted mt-1"><span class="text-text-muted">0041F9C0:</span> 4255 494c 445f 484f 5354 3d22 6265 7461 2d64 6172<br/><span class="text-[10px] text-on-surface font-semibold">&gt; BUILD_HOST="beta-darwin-runner-04.infra.arkhe.io"</span></div><div class="text-text-subtle">0041F9E0: 0000 0000 0000 0000 c390 9090 9090</div></div></div><div class="mt-2 p-2 bg-surface-container-high border border-border-subtle text-[11px] font-code-dense text-text-muted flex items-center justify-between"><span>Diff Offset: <strong class="text-status-conjecture">0x0041F9A0 - 0x0041FA58</strong> (+184 bytes em string tables embutidas)</span><span class="text-status-refuted font-bold flex items-center gap-1"><span class="material-symbols-outlined text-[14px]">warning</span> HOST LEAKAGE CONFIRMED</span></div></div></div></div><div class="p-space-md bg-surface-container-high border-t border-border-subtle flex flex-wrap items-center justify-between gap-3"><div class="flex items-center gap-2"><button class="flex items-center gap-1.5 px-3 py-1.5 bg-status-pending/10 hover:bg-status-pending/20 border border-status-pending/40 text-status-pending font-label-mono-sm text-[11px] cursor-pointer transition-colors"><span class="material-symbols-outlined text-[15px]">difference</span><span>Exportar Tar Diff Patch (.patch)</span></button><button class="flex items-center gap-1.5 px-3 py-1.5 bg-surface-base hover:bg-surface-elevated border border-border-subtle text-on-surface font-label-mono-sm text-[11px] cursor-pointer transition-colors"><span class="material-symbols-outlined text-primary text-[15px]">download</span><span>Baixar Archive Dump Alpha (.tar.zst)</span></button><button class="flex items-center gap-1.5 px-3 py-1.5 bg-surface-base hover:bg-surface-elevated border border-border-subtle text-on-surface font-label-mono-sm text-[11px] cursor-pointer transition-colors"><span class="material-symbols-outlined text-status-refuted text-[15px]">download</span><span>Baixar Archive Dump Beta (.tar.zst)</span></button></div><button class="flex items-center gap-1.5 px-3 py-1.5 bg-surface-base hover:bg-surface-elevated border border-border-subtle text-text-muted hover:text-on-surface font-label-mono-sm text-[11px] cursor-pointer transition-colors"><span class="material-symbols-outlined text-[15px]">content_copy</span><span>Copiar Relatório Forense JSON</span></button></div></div></div></div>
+<div class="fixed inset-0 z-50 flex items-center justify-center p-3 lg:p-6 bg-surface-base/90 backdrop-blur-md" id="archive-inspection-modal"><div class="w-full max-w-6xl max-h-[92vh] flex flex-col bg-surface-container border border-status-refuted/60 shadow-[0_0_32px_rgba(244,63,94,0.18)] rounded-DEFAULT overflow-hidden"><div class="px-space-md py-3 bg-surface-elevated/60 border-b border-border-subtle flex flex-wrap items-center justify-between gap-2"><div class="flex items-center gap-2.5"><div class="w-7 h-7 rounded-DEFAULT bg-status-refuted/15 border border-status-refuted/50 flex items-center justify-center"><span class="material-symbols-outlined text-status-refuted text-[16px]">folder_zip</span></div><div><div class="flex items-center gap-2"><h3 class="font-label-mono-md font-bold text-on-surface tracking-wider">ARCHIVE DIFFOSCOPE :: /nix/store/...arkhe-core-v1.4.2.tar.zst</h3><span class="px-1.5 py-0.5 bg-status-refuted/20 border border-status-refuted/40 text-status-refuted font-label-mono-sm text-[10px] font-bold">[τ: REFUTED]</span></div><div class="text-[11px] font-code-dense text-text-muted mt-0.5 flex flex-wrap items-center gap-3"><span>COMPRESSION: <strong class="text-secondary">Zstandard (level 19, deterministic frame)</strong></span><span class="text-border-subtle">|</span><span>Tamanho Alpha: <strong class="text-primary">42,810,492 B</strong></span><span class="text-border-subtle">|</span><span>Tamanho Beta: <strong class="text-status-refuted">42,810,676 B</strong></span><span class="text-border-subtle">|</span><span>Delta: <strong class="text-status-refuted font-bold">+184 Bytes</strong></span><span class="text-border-subtle">|</span><span>Arquivos Totais: <strong class="text-on-surface">3,412</strong> (<span class="text-status-refuted font-bold">1 Divergente</span>, 3,411 Bit-Stable)</span></div></div></div><button class="px-2.5 py-1 bg-surface-base hover:bg-status-refuted/20 border border-border-subtle hover:border-status-refuted/50 text-text-muted hover:text-status-refuted font-label-mono-sm text-[11px] flex items-center gap-1.5 transition-colors cursor-pointer" onclick="document.getElementById('archive-inspection-modal').classList.add('hidden')"><span class="material-symbols-outlined text-[14px]">close</span><span>[ESC] FECHAR INSPEÇÃO</span></button></div><div class="grid grid-cols-1 lg:grid-cols-12 flex-1 overflow-hidden divide-y lg:divide-y-0 lg:divide-x divide-border-subtle bg-surface-base min-h-[460px]"><div class="lg:col-span-4 flex flex-col bg-surface-container-low border-r border-border-subtle overflow-hidden"><div class="p-2.5 border-b border-border-subtle bg-surface-container"><div class="relative flex items-center"><span class="material-symbols-outlined text-text-subtle text-[15px] absolute left-2 pointer-events-none">filter_alt</span><input class="w-full pl-7 pr-2 py-1 bg-surface-base border border-border-subtle text-[11px] font-code-dense text-on-surface placeholder-text-subtle focus:outline-none focus:border-status-pending" placeholder="Filtrar membros do tar.zst (ex: *.rodata, lib/)..." type="text" value="lib/"/></div><div class="mt-2 flex items-center justify-between text-[10px] font-label-mono-sm text-text-muted"><span>MEMBROS DO ARCHIVE TAR</span><span class="text-status-refuted font-mono font-semibold">1 / 3,412 DIVERGÊNCIAS</span></div></div><div class="flex-1 overflow-y-auto custom-scrollbar p-1.5 space-y-1 font-code-dense text-[11px]"><div class="p-1.5 bg-surface-base/50 hover:bg-surface-elevated/40 border border-transparent text-text-muted flex items-center justify-between cursor-pointer rounded-DEFAULT"><div class="flex items-center gap-1.5 truncate"><span class="text-primary text-[10px] font-bold">[✓]</span><span class="text-on-surface-variant truncate">bin/arkhe-core</span></div><span class="text-[9px] text-text-subtle font-mono">CRC:0x89A4B12C</span></div><div class="p-2 bg-status-refuted/10 border border-status-refuted text-on-surface flex flex-col gap-1 cursor-pointer rounded-DEFAULT shadow-[0_0_10px_rgba(244,63,94,0.12)]"><div class="flex items-center justify-between"><div class="flex items-center gap-1.5 font-bold text-status-refuted"><span class="text-[11px]">[✗] DIVERGENT</span><span>lib/libarkhe_runtime.so</span></div><span class="px-1 py-0.2 bg-status-refuted text-surface-base font-label-mono-sm text-[9px] font-bold uppercase">+184B</span></div><div class="text-[10px] text-text-muted flex items-center justify-between font-label-mono-sm"><span>Seção: <span class="text-status-conjecture">.rodata.str1.1</span></span><span class="text-status-refuted font-semibold">VAZAMENTO DE HOST DETECTADO</span></div></div><div class="p-1.5 bg-surface-base/50 hover:bg-surface-elevated/40 border border-transparent text-text-muted flex items-center justify-between cursor-pointer rounded-DEFAULT"><div class="flex items-center gap-1.5 truncate"><span class="text-primary text-[10px] font-bold">[✓]</span><span class="text-on-surface-variant truncate">share/arkhe/spec-v1.json</span></div><span class="text-[9px] text-primary font-mono">BIT-STABLE</span></div><div class="p-1.5 bg-surface-base/50 hover:bg-surface-elevated/40 border border-transparent text-text-muted flex items-center justify-between cursor-pointer rounded-DEFAULT"><div class="flex items-center gap-1.5 truncate"><span class="text-primary text-[10px] font-bold">[✓]</span><span class="text-on-surface-variant truncate">include/arkhe/invariants.h</span></div><span class="text-[9px] text-primary font-mono">BIT-STABLE</span></div><div class="p-1.5 bg-surface-base/50 hover:bg-surface-elevated/40 border border-transparent text-text-muted flex items-center justify-between cursor-pointer rounded-DEFAULT"><div class="flex items-center gap-1.5 truncate"><span class="text-primary text-[10px] font-bold">[✓]</span><span class="text-on-surface-variant truncate">etc/ssl/certs/arkhe-roots.pem</span></div><span class="text-[9px] text-primary font-mono">BIT-STABLE</span></div><div class="p-1.5 bg-surface-base/50 hover:bg-surface-elevated/40 border border-transparent text-text-muted flex items-center justify-between cursor-pointer rounded-DEFAULT"><div class="flex items-center gap-1.5 truncate"><span class="text-primary text-[10px] font-bold">[✓]</span><span class="text-on-surface-variant truncate">nix-support/propagated-build-inputs</span></div><span class="text-[9px] text-primary font-mono">BIT-STABLE</span></div></div></div><div class="lg:col-span-8 flex flex-col bg-surface-base overflow-hidden"><div class="p-2.5 bg-surface-container border-b border-border-subtle flex flex-wrap items-center justify-between gap-2"><div class="flex items-center gap-2"><span class="material-symbols-outlined text-status-refuted text-[17px]">difference</span><span class="font-label-mono-sm font-bold text-on-surface">ALVO: lib/libarkhe_runtime.so</span><span class="text-[10px] font-code-dense text-text-muted">[ELF Shared Object 64-bit LSB]</span></div><div class="flex items-center gap-1 font-label-mono-sm text-[10px]"><button class="px-2 py-0.5 bg-surface-base border border-border-subtle text-on-surface font-semibold">ELF Headers (.rodata)</button><button class="px-2 py-0.5 text-text-muted hover:text-on-surface transition-colors">String Table (.strtab)</button><button class="px-2 py-0.5 text-text-muted hover:text-on-surface transition-colors">Disassembly (x86_64)</button><button class="px-2 py-0.5 text-text-muted hover:text-on-surface transition-colors">Metadados Tar (mtime, uid)</button></div></div><div class="p-2 bg-surface-container-high/60 border-b border-border-subtle grid grid-cols-1 md:grid-cols-2 gap-2 text-[10px] font-code-dense"><div class="p-1.5 bg-surface-base border border-primary/30 flex flex-col gap-0.5"><div class="text-primary font-bold flex items-center justify-between"><span>TAR HEADER (ALPHA CANONICAL):</span><span class="text-[9px]">PASS</span></div><div class="text-text-muted">UID: 0 | GID: 0 | PERMS: 0555 (r-xr-xr-x)</div><div class="text-on-surface-variant">MTIME: <span class="text-primary font-semibold">1</span> (1970-01-01 00:00:01 UTC) [SOURCE_DATE_EPOCH=1]</div></div><div class="p-1.5 bg-surface-base border border-status-refuted/40 flex flex-col gap-0.5"><div class="text-status-refuted font-bold flex items-center justify-between"><span>TAR HEADER (BETA DIVERGENT):</span><span class="text-[9px]">REFUTED</span></div><div class="text-text-muted">UID: 0 | GID: 0 | PERMS: 0555 (r-xr-xr-x)</div><div class="text-on-surface-variant">MTIME: <span class="text-status-refuted font-semibold">1747578361</span> (2025-05-18 14:26:01 UTC) [LEAK HOST TIME]</div></div></div><div class="flex-1 overflow-y-auto custom-scrollbar p-space-md space-y-2 font-code-dense text-[11px] leading-relaxed select-text"><div class="text-text-subtle text-[10px] pb-1 border-b border-border-subtle flex justify-between"><span>--- a/lib/libarkhe_runtime.so [Alpha Builder (Deterministic)]</span><span>+++ b/lib/libarkhe_runtime.so [Beta Builder (Contaminated)]</span></div><div class="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1"><div class="space-y-1 bg-surface-elevated/30 p-2 border border-primary/20"><div class="text-[10px] text-primary font-bold pb-1 border-b border-border-subtle">ALPHA BUILDER (HERMETIC)</div><div class="text-text-subtle">0041F990: 0000 0000 0000 0000</div><div class="p-1 bg-primary/10 border-l-2 border-primary text-primary"><span class="text-text-muted">0041F9A0:</span> 4f4e 4958 5f42 5549 4c44 5f54 494d 453d 3139 3730<br/><span class="text-[10px] text-on-surface font-semibold">&gt; &quot;ONIX_BUILD_TIME=1970-01-01T00:00:01Z&quot;</span></div><div class="p-1 bg-primary/10 border-l-2 border-primary text-primary mt-1"><span class="text-text-muted">0041F9C0:</span> 4255 494c 445f 484f 5354 3d22 6e69 782d 6865 726d<br/><span class="text-[10px] text-on-surface font-semibold">&gt; BUILD_HOST=&quot;nix-hermetic-sandbox&quot;</span></div><div class="text-text-subtle">0041F9E0: 0000 0000 0000 0000 c390 9090 9090</div></div><div class="space-y-1 bg-surface-elevated/30 p-2 border border-status-refuted/30"><div class="text-[10px] text-status-refuted font-bold pb-1 border-b border-border-subtle">BETA BUILDER (HOST DRIFT)</div><div class="text-text-subtle">0041F990: 0000 0000 0000 0000</div><div class="p-1 bg-status-refuted/15 border-l-2 border-status-refuted text-status-refuted"><span class="text-text-muted">0041F9A0:</span> 4f4e 4958 5f42 5549 4c44 5f54 494d 453d 3230 3235<br/><span class="text-[10px] text-on-surface font-semibold">&gt; &quot;ONIX_BUILD_TIME=2025-05-18T14:26:01Z&quot;</span></div><div class="p-1 bg-status-refuted/15 border-l-2 border-status-refuted text-status-refuted mt-1"><span class="text-text-muted">0041F9C0:</span> 4255 494c 445f 484f 5354 3d22 6265 7461 2d64 6172<br/><span class="text-[10px] text-on-surface font-semibold">&gt; BUILD_HOST=&quot;beta-darwin-runner-04.infra.arkhe.io&quot;</span></div><div class="text-text-subtle">0041F9E0: 0000 0000 0000 0000 c390 9090 9090</div></div></div><div class="mt-2 p-2 bg-surface-container-high border border-border-subtle text-[11px] font-code-dense text-text-muted flex items-center justify-between"><span>Diff Offset: <strong class="text-status-conjecture">0x0041F9A0 - 0x0041FA58</strong> (+184 bytes em string tables embutidas)</span><span class="text-status-refuted font-bold flex items-center gap-1"><span class="material-symbols-outlined text-[14px]">warning</span> HOST LEAKAGE CONFIRMED</span></div></div></div></div><div class="p-space-md bg-surface-container-high border-t border-border-subtle flex flex-wrap items-center justify-between gap-3"><div class="flex items-center gap-2"><button class="flex items-center gap-1.5 px-3 py-1.5 bg-status-pending/10 hover:bg-status-pending/20 border border-status-pending/40 text-status-pending font-label-mono-sm text-[11px] cursor-pointer transition-colors"><span class="material-symbols-outlined text-[15px]">difference</span><span>Exportar Tar Diff Patch (.patch)</span></button><button class="flex items-center gap-1.5 px-3 py-1.5 bg-surface-base hover:bg-surface-elevated border border-border-subtle text-on-surface font-label-mono-sm text-[11px] cursor-pointer transition-colors"><span class="material-symbols-outlined text-primary text-[15px]">download</span><span>Baixar Archive Dump Alpha (.tar.zst)</span></button><button class="flex items-center gap-1.5 px-3 py-1.5 bg-surface-base hover:bg-surface-elevated border border-border-subtle text-on-surface font-label-mono-sm text-[11px] cursor-pointer transition-colors"><span class="material-symbols-outlined text-status-refuted text-[15px]">download</span><span>Baixar Archive Dump Beta (.tar.zst)</span></button></div><button class="flex items-center gap-1.5 px-3 py-1.5 bg-surface-base hover:bg-surface-elevated border border-border-subtle text-text-muted hover:text-on-surface font-label-mono-sm text-[11px] cursor-pointer transition-colors"><span class="material-symbols-outlined text-[15px]">content_copy</span><span>Copiar Relatório Forense JSON</span></button></div></div></div></div>
 <!-- ================= BOTTOM TELEMETRY STATUS BAR ================= -->
 <footer class="h-9 w-full bg-surface-container border-t border-border-subtle flex items-center justify-between px-space-lg font-label-mono-sm text-[11px] z-50 shrink-0">
 <div class="flex items-center gap-3">
@@ -700,4 +786,5 @@
 </div>
 </div>
 </footer>
-</body></html>
+</body>
+</html>

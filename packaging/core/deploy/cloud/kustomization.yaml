@@ -1,0 +1,14 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: arkhe-verify-cloud
+resources:
+  - deployment.yaml
+  - service.yaml
+  - hpa-pdb.yaml
+  - ingress-tls-waf.yaml
+  - networkpolicy.yaml
+  - postgres-ha.yaml
+  - monitoring.yaml
+commonLabels:
+  app.kubernetes.io/part-of: arkhe-verify-cloud
+  app.kubernetes.io/managed-by: kustomize

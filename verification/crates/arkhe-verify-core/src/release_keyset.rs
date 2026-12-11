@@ -14,22 +14,31 @@ pub struct DelegateSignature {
     pub signature: [u8; 64],
 }
 
-pub fn message(object_digest: &[u8; 32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(DOMAIN.len() + 32);
-    out.extend_from_slice(DOMAIN);
+pub fn message_with_domain(domain: &[u8], object_digest: &[u8; 32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(domain.len() + 32);
+    out.extend_from_slice(domain);
     out.extend_from_slice(object_digest);
     out
 }
 
-/// Count distinct keyset signatures over `object_digest`.
+pub fn message(object_digest: &[u8; 32]) -> Vec<u8> {
+    message_with_domain(DOMAIN, object_digest)
+}
+
+/// Count distinct keyset signatures over `object_digest` using a caller-supplied
+/// domain separation prefix.
 /// `threshold` below 2, a short keyset, a bad signature, or fewer than `k`
 /// verified signatures is an error.
-pub fn admit(
+pub fn admit_with_domain(
+    domain: &[u8],
     object_digest: &[u8; 32],
     keyset: &[[u8; 32]],
     threshold: usize,
     signatures: &[DelegateSignature],
 ) -> Result<usize, &'static str> {
+    if domain.is_empty() {
+        return Err("domain");
+    }
     if threshold < 2 {
         return Err("threshold");
     }
@@ -47,7 +56,7 @@ pub fn admit(
         }
         seen.push(*key);
     }
-    let signed = message(object_digest);
+    let signed = message_with_domain(domain, object_digest);
     let mut accepted = Vec::with_capacity(signatures.len());
     for vote in signatures {
         if !keyset.contains(&vote.public_key) || accepted.contains(&vote.public_key) {
@@ -64,4 +73,16 @@ pub fn admit(
         return Err("threshold");
     }
     Ok(accepted.len())
+}
+
+/// Count distinct keyset signatures over `object_digest`.
+/// `threshold` below 2, a short keyset, a bad signature, or fewer than `k`
+/// verified signatures is an error.
+pub fn admit(
+    object_digest: &[u8; 32],
+    keyset: &[[u8; 32]],
+    threshold: usize,
+    signatures: &[DelegateSignature],
+) -> Result<usize, &'static str> {
+    admit_with_domain(DOMAIN, object_digest, keyset, threshold, signatures)
 }

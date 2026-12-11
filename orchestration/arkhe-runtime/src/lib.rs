@@ -2,9 +2,11 @@ use arkhe_core::work::WorkIntent;
 use arkhe_governance::{PolicyBinding, PolicyResolver};
 use arkhe_kernel::{AuthorizationDecision, ContainmentGate};
 
+pub mod ap2_role_connector;
 #[cfg(feature = "sqlite-dispatch")]
 pub mod authenticated_dispatch;
-pub mod broker_service;
+#[cfg(feature = "sqlite-dispatch")]
+pub mod capability_broker_daemon;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_gateway;
 pub mod http_routes;

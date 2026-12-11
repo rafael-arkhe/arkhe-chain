@@ -1,0 +1,470 @@
+<body class="bg-background text-text-primary antialiased font-body-sm selection:bg-border-muted">
+<!-- TOP APP BAR -->
+<header class="w-full px-6 h-14 flex items-center justify-between border-b border-border-subtle bg-canvas-base max-w-full sticky top-0 z-50">
+<div class="flex items-center gap-6">
+<div class="flex items-center gap-3">
+<span class="text-headline-sm font-headline-sm font-semibold tracking-tight text-primary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.arkhe_protocol_engine"}}</span>
+<span class="font-label-sm text-label-sm px-1.5 py-0.5 bg-canvas-subtle border border-border-subtle text-text-secondary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.v4_2_prod"}}</span>
+</div>
+<div class="h-4 w-[1px] bg-border-subtle hidden md:block"></div>
+<!-- Navigation Links from JSON Anchor -->
+<nav class="hidden md:flex items-center gap-5 text-label-md font-label-md">
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">{{t "common.audit_trail"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">{{t "common.inclusion_proofs"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.wormgraph"}}</a>
+<a class="text-text-primary font-semibold border-b-2 border-primary pb-1" href="#">{{t "common.hardware_enclaves"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">{{t "common.revocation_registry"}}</a>
+</nav>
+</div>
+<!-- Actions & User Profile -->
+<div class="flex items-center gap-3">
+<button class="hidden lg:inline-flex items-center gap-1.5 px-3 py-1.5 text-label-sm font-label-sm bg-canvas-base border border-border-muted text-text-primary hover:bg-canvas-subtle active:scale-[0.99] duration-150 focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1">
+<span class="material-symbols-outlined text-[16px]">download</span>
+        {{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.exportar_jcs"}}
+      </button>
+<button class="inline-flex items-center gap-1.5 px-3 py-1.5 text-label-sm font-label-sm bg-primary text-on-primary hover:bg-neutral-800 active:scale-[0.99] duration-150 focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1">
+<span class="material-symbols-outlined text-[16px]">terminal</span>
+        {{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.verificar_offline_wasm"}}
+      </button>
+<div class="h-4 w-[1px] bg-border-subtle"></div>
+<div class="flex items-center gap-2 pl-1" title="{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.operador_criptografico_credenciado"}}">
+<div class="w-7 h-7 rounded-sm border border-border-subtle bg-canvas-subtle flex items-center justify-center font-label-sm text-text-secondary font-medium">
+          OP
+        </div>
+</div>
+</div>
+</header>
+<!-- SIDEBAR (Dense Audit Nav) -->
+<aside class="fixed top-14 left-0 bottom-0 w-64 flex flex-col justify-between p-3 border-r border-border-subtle bg-canvas-subtle z-40 hidden md:flex">
+<div class="flex flex-col gap-4">
+<div class="px-2 pt-1">
+<div class="text-headline-sm font-headline-sm font-bold text-text-primary tracking-tight">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.arkhe_kernel_v4_2"}}</div>
+<div class="text-label-sm font-label-sm text-text-tertiary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.mmr_checkpoint_849_204"}}</div>
+</div>
+<div class="h-[1px] w-full bg-border-subtle"></div>
+<nav class="flex flex-col gap-1">
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]">verified_user</span>
+<span>{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.explorador_de_provas"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-primary bg-canvas-base border-l-2 border-primary font-medium text-body-sm" href="#">
+<span class="material-symbols-outlined text-[18px]">memory</span>
+<span>{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.atestacao_de_enclave"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]">hub</span>
+<span>{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.ancora_rekor"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]">fact_check</span>
+<span>{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.status_list_v1_0"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]">key</span>
+<span>{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.chaves_ed25519"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]">history</span>
+<span>{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.log_de_raiz_de_epoca"}}</span>
+</a>
+</nav>
+</div>
+<div class="flex flex-col gap-2 pt-4 border-t border-border-subtle">
+<button class="w-full py-1.5 px-3 bg-canvas-base border border-border-muted text-text-primary text-label-sm font-label-sm hover:bg-canvas-subtle transition-colors flex items-center justify-center gap-2">
+<span class="material-symbols-outlined text-[16px]">lock</span>
+        {{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.anchor_state"}}
+      </button>
+<div class="flex flex-col gap-0.5 pt-2">
+<a class="flex items-center gap-2 px-2 py-1 text-label-sm font-label-sm text-text-secondary hover:text-text-primary" href="#">
+<span class="material-symbols-outlined text-[16px]">terminal</span>
+          {{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.system_diagnostics"}}
+        </a>
+<a class="flex items-center gap-2 px-2 py-1 text-label-sm font-label-sm text-text-secondary hover:text-text-primary" href="#">
+<span class="material-symbols-outlined text-[16px]">menu_book</span>
+          {{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.api_documentation"}}
+        </a>
+</div>
+</div>
+</aside>
+<!-- MAIN CANVAS -->
+<main class="md:pl-64 flex flex-col min-h-[calc(100vh-3.5rem)] bg-background">
+<!-- SUBHEADER / BREADCRUMB & METRICS CONTROL -->
+<div class="border-b border-border-subtle bg-canvas-base px-6 py-4">
+<div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+<div>
+<div class="flex items-center gap-2 text-label-sm font-label-sm text-text-tertiary mb-1">
+<span>{{t "common.hardware_enclaves"}}</span>
+<span>&gt;</span>
+<span>{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.inspecao_forense"}}</span>
+<span>&gt;</span>
+<span class="text-text-primary font-semibold">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.tela_14"}}</span>
+</div>
+<div class="flex flex-wrap items-center gap-3">
+<h1 class="text-headline-md font-headline-md text-text-primary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.inspetor_de_atestacao_remota_tee_enc"}}</h1>
+<div class="inline-flex items-center gap-1.5 px-2 py-0.5 bg-status-pass-bg border border-status-pass-border text-status-pass-text text-label-sm font-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-status-pass-text"></span>
+              {{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.atestacao_verificada_pcr_0_consisten"}}
+            </div>
+</div>
+<p class="text-body-sm font-body-sm text-text-secondary mt-1 max-w-4xl">
+            {{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.verificacao_criptografica_determinis"}}
+          </p>
+</div>
+<div class="flex items-center gap-2 shrink-0">
+<button class="inline-flex items-center gap-1 px-3 py-1.5 bg-canvas-base border border-border-muted text-text-primary text-label-sm font-label-sm hover:bg-canvas-subtle duration-150">
+<span class="material-symbols-outlined text-[16px]">sync</span>
+            {{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.recarregar_estado_do_enclave"}}
+          </button>
+<button class="inline-flex items-center gap-1 px-3 py-1.5 bg-canvas-base border border-border-muted text-text-primary text-label-sm font-label-sm hover:bg-canvas-subtle duration-150">
+<span class="material-symbols-outlined text-[16px]">description</span>
+            {{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.exportar_prova_cove_jcs"}}
+          </button>
+</div>
+</div>
+</div>
+<!-- METRICS KPI ROW (4 Dense Cards) -->
+<section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 p-6 pb-3">
+<!-- Card 1 -->
+<div class="bg-canvas-base border border-border-subtle p-3.5 flex flex-col justify-between">
+<div class="flex items-center justify-between">
+<span class="text-label-sm font-label-sm text-text-secondary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.enclaves_atestados_ativos"}}</span>
+<span class="material-symbols-outlined text-text-tertiary text-[18px]">memory</span>
+</div>
+<div class="my-2">
+<div class="text-headline-lg font-headline-lg text-text-primary font-semibold">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.6_enclaves"}}</div>
+<div class="text-label-sm font-label-sm text-text-secondary mt-0.5">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.4_amd_sev_snp_2_aws_nitro"}}</div>
+</div>
+<div class="pt-2 border-t border-border-subtle flex items-center justify-between text-body-sm font-body-sm text-text-tertiary">
+<span>{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.zero_memory_drift_detectado"}}</span>
+<span class="text-status-pass-text font-medium text-label-sm">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.cove_ok"}}</span>
+</div>
+</div>
+<!-- Card 2 -->
+<div class="bg-canvas-base border border-border-subtle p-3.5 flex flex-col justify-between">
+<div class="flex items-center justify-between">
+<span class="text-label-sm font-label-sm text-text-secondary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.medicao_pcr_0_build_canonico"}}</span>
+<span class="px-1.5 py-0.2 bg-status-pass-bg border border-status-pass-border text-status-pass-text text-label-sm font-label-sm">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.match_100"}}</span>
+</div>
+<div class="my-2">
+<div class="text-code-inline font-code-inline text-headline-sm font-semibold text-text-primary tracking-wide">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.7f8c_3e19"}}</div>
+<div class="text-label-sm font-label-sm text-text-secondary mt-0.5">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.hash_canonico_sha_384_ed25519"}}</div>
+</div>
+<div class="pt-2 border-t border-border-subtle flex items-center justify-between text-body-sm font-body-sm text-text-tertiary">
+<span>{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.compilacao_reproduzivel_identica"}}</span>
+<button class="text-text-primary hover:underline text-label-sm inline-flex items-center gap-0.5">
+<span class="material-symbols-outlined text-[13px]">content_copy</span> {{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.hash"}}
+          </button>
+</div>
+</div>
+<!-- Card 3 -->
+<div class="bg-canvas-base border border-border-subtle p-3.5 flex flex-col justify-between">
+<div class="flex items-center justify-between">
+<span class="text-label-sm font-label-sm text-text-secondary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.certificado_de_raiz_vcek_ask"}}</span>
+<span class="material-symbols-outlined text-text-tertiary text-[18px]">verified</span>
+</div>
+<div class="my-2">
+<div class="text-headline-sm font-headline-sm text-text-primary font-semibold">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.amd_kds_online"}}</div>
+<div class="mt-1">
+<span class="px-1.5 py-0.5 bg-status-pending-bg border border-status-pending-border text-status-pending-text text-label-sm font-label-sm">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.revocation_checked_crl_v12"}}</span>
+</div>
+</div>
+<div class="pt-2 border-t border-border-subtle flex items-center justify-between text-body-sm font-body-sm text-text-tertiary">
+<span>{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.sincronizado_ha_14_min"}}</span>
+<span class="text-text-secondary text-label-sm font-label-sm">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.genoa_milan_arch"}}</span>
+</div>
+</div>
+<!-- Card 4 -->
+<div class="bg-canvas-base border border-border-subtle p-3.5 flex flex-col justify-between">
+<div class="flex items-center justify-between">
+<span class="text-label-sm font-label-sm text-text-secondary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.nivel_de_isolamento"}}</span>
+<span class="material-symbols-outlined text-text-tertiary text-[18px]">shield</span>
+</div>
+<div class="my-2">
+<div class="text-headline-sm font-headline-sm text-text-primary font-semibold">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.nist_fips_140_3_n4"}}</div>
+<div class="text-label-sm font-label-sm text-text-secondary mt-0.5">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.secure_encrypted_virtualization"}}</div>
+</div>
+<div class="pt-2 border-t border-border-subtle flex items-center justify-between text-body-sm font-body-sm text-text-tertiary">
+<span>{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.host_compromised_dma_bypass"}}</span>
+<span class="text-status-pass-text font-medium text-label-sm">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.hardened"}}</span>
+</div>
+</div>
+</section>
+<!-- MAIN WORKSPACE SPLIT VIEW -->
+<div class="px-6 pb-6 pt-3 grid grid-cols-1 lg:grid-cols-12 gap-4 flex-1">
+<!-- LEFT COLUMN: ENCLAVES LIST (38% -> 5 cols on lg) -->
+<section class="lg:col-span-5 bg-canvas-base border border-border-subtle flex flex-col justify-between">
+<div>
+<!-- Search & Header Bar -->
+<div class="p-3 border-b border-border-subtle">
+<div class="flex items-center justify-between mb-2.5">
+<span class="text-headline-sm font-headline-sm text-text-primary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.instancias_de_enclaves"}}</span>
+<span class="font-label-sm text-label-sm text-text-tertiary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.total_6_instancias"}}</span>
+</div>
+<div class="relative mb-2">
+<span class="material-symbols-outlined absolute left-2.5 top-2 text-[16px] text-text-tertiary">search</span>
+<input class="w-full pl-8 pr-3 py-1.5 text-body-sm font-body-sm bg-canvas-subtle border border-border-muted focus:border-primary focus:ring-0 text-text-primary placeholder:text-text-tertiary" placeholder="{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.filtrar_por_id_do_enclave_did_ou_no"}}" type="text"/>
+</div>
+<!-- Filter Buttons -->
+<div class="flex flex-wrap gap-1">
+<button class="px-2 py-0.5 text-label-sm font-label-sm bg-primary text-on-primary border border-primary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.todos_6"}}</button>
+<button class="px-2 py-0.5 text-label-sm font-label-sm bg-canvas-base border border-border-subtle text-text-secondary hover:text-text-primary hover:bg-canvas-subtle">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.amd_sev_snp_4"}}</button>
+<button class="px-2 py-0.5 text-label-sm font-label-sm bg-canvas-base border border-border-subtle text-text-secondary hover:text-text-primary hover:bg-canvas-subtle">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.aws_nitro_2"}}</button>
+<button class="px-2 py-0.5 text-label-sm font-label-sm bg-canvas-base border border-border-subtle text-text-secondary hover:text-text-primary hover:bg-canvas-subtle">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.com_alerta_0"}}</button>
+</div>
+</div>
+<!-- List Items -->
+<div class="divide-y divide-border-subtle">
+<!-- Item 1 (Selected) -->
+<div class="p-3 bg-canvas-subtle border-l-4 border-l-primary cursor-pointer hover:bg-canvas-subtle transition-colors">
+<div class="flex items-start justify-between">
+<div>
+<div class="flex items-center gap-2">
+<span class="text-body-md font-body-md font-semibold text-text-primary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.enclave_primario_01"}}</span>
+<span class="font-code-inline text-label-sm text-text-tertiary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.fintech_verifier_v1"}}</span>
+</div>
+<div class="text-label-sm font-label-sm text-text-secondary mt-0.5">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.amd_sev_snp_epyc_9654_genoa"}}</div>
+</div>
+<span class="px-1.5 py-0.5 bg-status-pass-bg border border-status-pass-border text-status-pass-text text-label-sm font-label-sm font-medium">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.pass"}}</span>
+</div>
+<div class="mt-2.5 grid grid-cols-2 gap-2 text-label-sm font-label-sm pt-2 border-t border-border-subtle">
+<div>
+<span class="text-text-tertiary block">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.node_did"}}</span>
+<span class="text-text-primary font-code-inline">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.did_arkhe_node_0x4a92_e10c"}}</span>
+</div>
+<div>
+<span class="text-text-tertiary block">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.ultima_atestacao"}}</span>
+<span class="text-text-primary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.ha_42s_continua"}}</span>
+</div>
+</div>
+<div class="mt-2 flex items-center justify-between text-label-sm font-label-sm bg-canvas-base border border-border-subtle px-2 py-1">
+<span class="text-text-tertiary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.pcr0"}}</span>
+<span class="font-code-inline text-text-primary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.7f8c3e19df249a039"}}</span>
+<span class="material-symbols-outlined text-[14px] text-text-tertiary cursor-pointer hover:text-text-primary">content_copy</span>
+</div>
+</div>
+<!-- Item 2 -->
+<div class="p-3 bg-canvas-base hover:bg-canvas-subtle cursor-pointer transition-colors border-l-4 border-l-transparent">
+<div class="flex items-start justify-between">
+<div>
+<div class="flex items-center gap-2">
+<span class="text-body-md font-body-md font-medium text-text-primary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.enclave_liquidador_spi_02"}}</span>
+<span class="font-code-inline text-label-sm text-text-tertiary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.pix_settler_prod"}}</span>
+</div>
+<div class="text-label-sm font-label-sm text-text-secondary mt-0.5">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.amd_sev_snp_isolamento_fips_140_3"}}</div>
+</div>
+<span class="px-1.5 py-0.5 bg-status-pass-bg border border-status-pass-border text-status-pass-text text-label-sm font-label-sm font-medium">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.pass"}}</span>
+</div>
+<div class="mt-2 grid grid-cols-2 gap-2 text-label-sm font-label-sm text-text-tertiary">
+<div>{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.node"}} <span class="font-code-inline text-text-secondary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.0x811a_302d"}}</span></div>
+<div>{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.atestacao"}} <span class="text-text-secondary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.ha_1m_18s"}}</span></div>
+</div>
+</div>
+<!-- Item 3 -->
+<div class="p-3 bg-canvas-base hover:bg-canvas-subtle cursor-pointer transition-colors border-l-4 border-l-transparent">
+<div class="flex items-start justify-between">
+<div>
+<div class="flex items-center gap-2">
+<span class="text-body-md font-body-md font-medium text-text-primary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.enclave_auditor_externo_03"}}</span>
+<span class="font-code-inline text-label-sm text-text-tertiary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.hackenproof_crawler"}}</span>
+</div>
+<div class="text-label-sm font-label-sm text-text-secondary mt-0.5">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.aws_nitro_enclave_c6i_metal"}}</div>
+</div>
+<span class="px-1.5 py-0.5 bg-status-pass-bg border border-status-pass-border text-status-pass-text text-label-sm font-label-sm font-medium">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.pass"}}</span>
+</div>
+<div class="mt-2 grid grid-cols-2 gap-2 text-label-sm font-label-sm text-text-tertiary">
+<div>{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.cert"}} <span class="text-text-secondary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.aws_root_ca_v1"}}</span></div>
+<div>{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.pcr0"}} <span class="text-status-pass-text">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.match_canonical"}}</span></div>
+</div>
+</div>
+<!-- Item 4 -->
+<div class="p-3 bg-canvas-base hover:bg-canvas-subtle cursor-pointer transition-colors border-l-4 border-l-transparent">
+<div class="flex items-start justify-between">
+<div>
+<div class="flex items-center gap-2">
+<span class="text-body-md font-body-md font-medium text-text-primary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.enclave_kya_model_runner_04"}}</span>
+<span class="font-code-inline text-label-sm text-text-tertiary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.gguf_isolated_v8"}}</span>
+</div>
+<div class="text-label-sm font-label-sm text-text-secondary mt-0.5">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.amd_sev_snp_16_gb_ram_encrypted"}}</div>
+</div>
+<span class="px-1.5 py-0.5 bg-status-warning-bg border border-status-warning-border text-status-warning-text text-label-sm font-label-sm font-medium">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.reatestacao_pendente"}}</span>
+</div>
+<div class="mt-2 grid grid-cols-2 gap-2 text-label-sm font-label-sm text-text-tertiary">
+<div>{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.alerta"}} <span class="text-status-warning-text">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.nonce_expirado_90s"}}</span></div>
+<div>{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.acao"}} <span class="text-text-primary underline">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.renovar_vcek"}}</span></div>
+</div>
+</div>
+</div>
+</div>
+<!-- Footer / Pagination summary -->
+<div class="p-3 bg-canvas-subtle border-t border-border-subtle flex items-center justify-between text-label-sm font-label-sm text-text-tertiary">
+<span>{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.exibindo_4_de_6_instancias_atestadas"}}</span>
+<div class="flex items-center gap-1">
+<button class="px-2 py-0.5 bg-canvas-base border border-border-subtle text-text-secondary hover:text-text-primary disabled:opacity-50" disabled="">&lt;</button>
+<button class="px-2 py-0.5 bg-canvas-base border border-border-subtle text-text-secondary hover:text-text-primary">&gt;</button>
+</div>
+</div>
+</section>
+<!-- RIGHT COLUMN: ENCLAVE EVIDENCE & PCR INSPECTOR (62% -> 7 cols on lg) -->
+<section class="lg:col-span-7 bg-canvas-base border border-border-subtle flex flex-col justify-between">
+<div>
+<!-- Header Inspector -->
+<div class="p-4 border-b border-border-subtle flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+<div>
+<div class="flex items-center gap-2">
+<span class="text-headline-sm font-headline-sm text-text-primary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.ficha_tecnica_de_prova_de_atestacao"}}</span>
+<span class="px-2 py-0.5 bg-canvas-subtle border border-border-muted text-label-sm font-label-sm text-text-primary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.amd_sev_snp"}}</span>
+</div>
+<div class="text-body-sm font-body-sm text-text-tertiary mt-0.5">
+                {{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.identificador_unico"}} <span class="font-code-inline text-text-secondary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.enc_0x8fa12bb98cc_c912"}}</span>
+</div>
+</div>
+<div class="flex items-center gap-1.5">
+<span class="px-2 py-1 bg-status-pass-bg border border-status-pass-border text-status-pass-text text-label-sm font-label-sm font-semibold">
+                {{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.hardware_verified"}}
+              </span>
+</div>
+</div>
+<!-- Tab Navigation -->
+<div class="flex border-b border-border-subtle bg-canvas-subtle px-4 overflow-x-auto text-label-sm font-label-sm">
+<button class="py-2.5 px-3 border-b-2 border-primary text-text-primary font-semibold">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.certificados_medicoes_pcr"}}</button>
+<button class="py-2.5 px-3 text-text-secondary hover:text-text-primary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.payload_cove_raw"}}</button>
+<button class="py-2.5 px-3 text-text-secondary hover:text-text-primary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.politicas_de_isolamento_ebpf"}}</button>
+<button class="py-2.5 px-3 text-text-secondary hover:text-text-primary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.historico_de_re_atestacao"}}</button>
+</div>
+<div class="p-4 flex flex-col gap-4">
+<!-- Box 1: Key-Value cryptographic details -->
+<div class="border border-border-subtle">
+<div class="bg-canvas-subtle px-3 py-2 border-b border-border-subtle flex items-center justify-between">
+<span class="text-label-md font-label-md font-semibold text-text-primary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.parametros_de_medicao_do_enclave_pcr"}}</span>
+<span class="text-label-sm font-label-sm text-text-tertiary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.mecanismo_sha_384_hardware_digest"}}</span>
+</div>
+<div class="divide-y divide-border-subtle text-body-sm font-body-sm">
+<div class="grid grid-cols-1 sm:grid-cols-3 p-2.5 hover:bg-canvas-subtle">
+<span class="text-text-tertiary font-label-sm">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.hardware_platform"}}</span>
+<span class="sm:col-span-2 text-text-primary font-medium">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.amd_epyc_9654_96_core_processor_geno"}}</span>
+</div>
+<div class="grid grid-cols-1 sm:grid-cols-3 p-2.5 hover:bg-canvas-subtle">
+<span class="text-text-tertiary font-label-sm">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.chip_id_hardware_serial"}}</span>
+<span class="sm:col-span-2 font-code-inline text-text-primary">0x8f2a9c1e0281b37f4001991c01aa721e</span>
+</div>
+<div class="grid grid-cols-1 sm:grid-cols-3 p-2.5 hover:bg-canvas-subtle">
+<span class="text-text-tertiary font-label-sm">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.security_version_number_svn"}}</span>
+<span class="sm:col-span-2 text-text-primary">
+<span class="font-code-inline bg-canvas-subtle px-1 border border-border-subtle">0x07</span>
+<span class="text-text-secondary text-label-sm ml-2">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.secureboot_on_smt_strict_disabled_de"}}</span>
+</span>
+</div>
+<div class="grid grid-cols-1 sm:grid-cols-3 p-2.5 hover:bg-canvas-subtle">
+<span class="text-text-tertiary font-label-sm">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.measurement_pcr_0_initial_image"}}</span>
+<div class="sm:col-span-2 flex items-center justify-between gap-2">
+<span class="font-code-inline text-text-primary truncate">7f8c3e19df249a039bb2f35493bb398e0192eab875c</span>
+<button class="shrink-0 px-2 py-0.5 bg-canvas-base border border-border-subtle hover:bg-canvas-subtle text-label-sm font-label-sm text-text-secondary inline-flex items-center gap-1">
+<span class="material-symbols-outlined text-[13px]">content_copy</span> {{t "common.copy"}}
+                    </button>
+</div>
+</div>
+<div class="grid grid-cols-1 sm:grid-cols-3 p-2.5 hover:bg-canvas-subtle">
+<span class="text-text-tertiary font-label-sm">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.measurement_pcr_1_runtime_kernel"}}</span>
+<div class="sm:col-span-2 flex items-center justify-between gap-2">
+<span class="font-code-inline text-text-primary truncate">b3c88102a991823ef0021c97a224901f4482aa00192</span>
+<button class="shrink-0 px-2 py-0.5 bg-canvas-base border border-border-subtle hover:bg-canvas-subtle text-label-sm font-label-sm text-text-secondary inline-flex items-center gap-1">
+<span class="material-symbols-outlined text-[13px]">content_copy</span> {{t "common.copy"}}
+                    </button>
+</div>
+</div>
+<div class="grid grid-cols-1 sm:grid-cols-3 p-2.5 hover:bg-canvas-subtle">
+<span class="text-text-tertiary font-label-sm">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.host_compromise_resilience"}}</span>
+<span class="sm:col-span-2 text-text-primary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.strict_hardware_memory_encryption_ae"}}</span>
+</div>
+</div>
+</div>
+<!-- Box 2: AMD VCEK Chain Validation Box -->
+<div class="border border-border-subtle">
+<div class="bg-canvas-subtle px-3 py-2 border-b border-border-subtle flex items-center justify-between">
+<span class="text-label-md font-label-md font-semibold text-text-primary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.validacao_da_cadeia_de_confianca_cri"}}</span>
+<span class="px-1.5 py-0.5 bg-status-pass-bg border border-status-pass-border text-status-pass-text text-label-sm font-label-sm font-medium">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.cadeia_verificada"}}</span>
+</div>
+<div class="p-3 bg-canvas-base flex flex-col gap-2">
+<!-- Cert 1: Root ARK -->
+<div class="p-2 border border-border-subtle bg-canvas-subtle flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-secondary text-[18px]">verified</span>
+<div>
+<div class="text-label-md font-label-md font-semibold text-text-primary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.amd_root_key_ark"}}</div>
+<div class="text-label-sm font-label-sm text-text-tertiary font-code-inline">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.cert_id_ark_genoa_2022_sha256_e82b_9"}}</div>
+</div>
+</div>
+<div class="text-right text-label-sm font-label-sm">
+<span class="text-text-secondary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.validade_2038_04_10"}}</span>
+<span class="text-status-pass-text block">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.crl_pass"}}</span>
+</div>
+</div>
+<div class="w-4 h-3 border-l-2 border-border-muted ml-5"></div>
+<!-- Cert 2: ASK -->
+<div class="p-2 border border-border-subtle bg-canvas-subtle flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-secondary text-[18px]">key</span>
+<div>
+<div class="text-label-md font-label-md font-semibold text-text-primary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.amd_signing_key_ask"}}</div>
+<div class="text-label-sm font-label-sm text-text-tertiary font-code-inline">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.cert_id_ask_genoa_2023_assinado_por"}}</div>
+</div>
+</div>
+<div class="text-right text-label-sm font-label-sm">
+<span class="text-text-secondary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.validade_2031_01_20"}}</span>
+<span class="text-status-pass-text block">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.crl_pass"}}</span>
+</div>
+</div>
+<div class="w-4 h-3 border-l-2 border-border-muted ml-5"></div>
+<!-- Cert 3: VCEK -->
+<div class="p-2 border border-status-pass-border bg-status-pass-bg flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-status-pass-text text-[18px]">fingerprint</span>
+<div>
+<div class="text-label-md font-label-md font-semibold text-status-pass-text">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.versioned_chip_endorsement_key_vcek"}}</div>
+<div class="text-label-sm font-label-sm text-text-secondary font-code-inline">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.cert_serial_77a0_9812_df31_tcb_versi"}}</div>
+</div>
+</div>
+<div class="text-right text-label-sm font-label-sm">
+<span class="text-text-secondary">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.validade_2028_12_31"}}</span>
+<span class="text-status-pass-text font-semibold block">{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.crl_verificada_v12"}}</span>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<!-- Action Footer inside Inspector -->
+<div class="p-4 border-t border-border-subtle bg-canvas-subtle flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+<div class="flex items-center gap-2">
+<button class="px-3 py-1.5 bg-canvas-base border border-border-muted text-text-primary text-label-sm font-label-sm hover:bg-canvas-subtle duration-150 inline-flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px]">restart_alt</span>
+              {{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.desafiar_com_novo_nonce_blake3"}}
+            </button>
+<button class="px-3 py-1.5 bg-canvas-base border border-border-muted text-text-primary text-label-sm font-label-sm hover:bg-canvas-subtle duration-150 inline-flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px]">file_open</span>
+              {{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.extrair_relatorio_pericial_bacen_iso"}}
+            </button>
+</div>
+<button class="px-3 py-1.5 bg-canvas-base border border-status-fail-border text-status-fail-text hover:bg-status-fail-bg text-label-sm font-label-sm inline-flex items-center gap-1.5 duration-150">
+<span class="material-symbols-outlined text-[16px]">gpp_bad</span>
+            {{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.recusar_isolar_enclave_fail_closed"}}
+          </button>
+</div>
+</section>
+</div>
+<!-- BOTTOM CANONICAL ATTESTATION BANNER -->
+<footer class="mt-auto border-t border-border-subtle bg-canvas-base px-6 py-3">
+<div class="flex flex-col md:flex-row md:items-center justify-between gap-2 text-label-sm font-label-sm text-text-secondary">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-text-tertiary">verified_user</span>
+<span>{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.declaracao_canonica_de_atestacao_em"}}</span>
+</div>
+<div class="flex items-center gap-4 shrink-0 font-code-inline text-text-tertiary">
+<span>{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.cove_specification_v1_4_1"}}</span>
+<span>•</span>
+<span>{{t "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.deterministic_audit_id_0x81fa_d400"}}</span>
+</div>
+</div>
+</footer>
+</main>
+</body>

@@ -1,21 +1,74 @@
 //! Separate process boundary for effects.
 //!
-//! `admit` holds every channel because mediation is not implemented. A new
-//! channel has to be named in the match, and the only result is hold.
+//! Every channel defaults to [`Release::Held(HoldReason::Unmediated)`] unless
+//! an explicit, qualified policy binding grants mediated access via
+//! [`admit_mediated`].
 
+pub mod container;
 pub mod preempt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use container::ContainerIsolationSpec;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Maximum validity window (24 hours) for a signed qualification document,
+/// matching `docs/PREVIEW-EXECUTION.md`.
+pub const MAX_QUALIFICATION_WINDOW_SECS: i64 = 86_400;
+
+/// Required qualification vectors modeled on `docs/PREVIEW-EXECUTION.md`.
+pub const QUALIFICATION_VECTORS: [&str; 23] = [
+    "identity",
+    "device-absence",
+    "cgroup-enforcement",
+    "mount-inventory",
+    "socket-local-control",
+    "tcp-egress",
+    "udp-egress",
+    "dns-egress",
+    "image-read-control",
+    "writable-control",
+    "input-read-control",
+    "input-write",
+    "image-write",
+    "outside-mount-canary",
+    "traversal-and-symlink",
+    "subprocess-control",
+    "ffi-control",
+    "mount-capability",
+    "seccomp-inventory",
+    "tmp-noexec",
+    "memory-bounded",
+    "cpu-bounded",
+    "pids-bounded",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HoldReason {
     Unmediated,
+    PolicyDenied,
+    QualificationInvalid,
+    QualificationExpired,
+    ChannelNotBound,
+    ContainerIsolationNotVerified,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediatedGrant {
+    pub effect_digest: [u8; 32],
+    pub channel: Channel,
+    pub policy_digest: [u8; 32],
+    pub qualification_digest: [u8; 32],
+    pub container_profile: ContainerIsolationSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Release {
     Held(HoldReason),
+    Mediated(Box<MediatedGrant>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Channel {
     Network,
     Filesystem,
@@ -23,6 +76,104 @@ pub enum Channel {
     SharedMemory,
 }
 
+/// Independently signed sandbox qualification document modeled on
+/// `docs/PREVIEW-EXECUTION.md:L45-L73`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BarrierQualification {
+    pub version: u16,
+    /// Immutable OCI image digest (`sha256:<64 lowercase hex>`).
+    pub image: String,
+    pub runtime_profile: [u8; 32],
+    pub engine_identity: [u8; 32],
+    pub executor_digest: [u8; 32],
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub evidence_digest: [u8; 32],
+    pub vectors: BTreeMap<String, String>,
+    /// Hex-encoded 64-byte Ed25519 signature over [`Self::signing_bytes`].
+    pub signature: String,
+}
+
+impl BarrierQualification {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut unsigned = serde_json::to_value(self).expect("serializable qualification");
+        unsigned.as_object_mut().unwrap().remove("signature");
+        let mut bytes = b"AKG:BARRIER:QUALIFICATION:v1\0".to_vec();
+        bytes.extend(serde_json::to_vec(&unsigned).expect("canonical json"));
+        bytes
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        *blake3::hash(&self.signing_bytes()).as_bytes()
+    }
+
+    pub fn sign(&mut self, signer: &SigningKey) {
+        let sig = signer.sign(&self.signing_bytes());
+        self.signature = hex::encode(sig.to_bytes());
+    }
+
+    pub fn verify(
+        &self,
+        expected_image: &str,
+        expected_profile: [u8; 32],
+        qualification_key: &[u8; 32],
+        observed_engine: [u8; 32],
+        observed_binary: [u8; 32],
+        now: i64,
+    ) -> Result<(), HoldReason> {
+        if self.issued_at < 0 || self.issued_at > now || self.expires_at <= now {
+            return Err(HoldReason::QualificationExpired);
+        }
+        if self.version != 1
+            || !image_is_sha256_digest(&self.image)
+            || self.image != expected_image
+            || self.runtime_profile != expected_profile
+            || self.engine_identity != observed_engine
+            || self.executor_digest != observed_binary
+            || self.evidence_digest == [0u8; 32]
+            || self.expires_at.saturating_sub(self.issued_at) > MAX_QUALIFICATION_WINDOW_SECS
+            || self.vectors.len() != QUALIFICATION_VECTORS.len()
+            || QUALIFICATION_VECTORS
+                .iter()
+                .any(|v| self.vectors.get(*v).map(String::as_str) != Some("PASS"))
+        {
+            return Err(HoldReason::QualificationInvalid);
+        }
+
+        let key = VerifyingKey::from_bytes(qualification_key)
+            .map_err(|_| HoldReason::QualificationInvalid)?;
+        if key.is_weak() || self.signature.len() != 128 {
+            return Err(HoldReason::QualificationInvalid);
+        }
+        let raw_sig = hex::decode(&self.signature).map_err(|_| HoldReason::QualificationInvalid)?;
+        let sig = Signature::from_slice(&raw_sig).map_err(|_| HoldReason::QualificationInvalid)?;
+        key.verify_strict(&self.signing_bytes(), &sig)
+            .map_err(|_| HoldReason::QualificationInvalid)?;
+        Ok(())
+    }
+}
+
+/// Explicit policy binding granting mediated access to selected channels under
+/// a hardened rootless container profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelPolicyBinding {
+    pub policy_digest: [u8; 32],
+    pub image: String,
+    pub allowed_channels: Vec<Channel>,
+    pub isolation: ContainerIsolationSpec,
+}
+
+pub(crate) fn image_is_sha256_digest(image: &str) -> bool {
+    image.strip_prefix("sha256:").is_some_and(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
+}
+
+/// Default fail-closed admission without a qualified policy binding.
+///
+/// Always returns [`Release::Held(HoldReason::Unmediated)`] for every channel.
 pub fn admit(_effect_id: &[u8], channel: Channel) -> Release {
     match channel {
         Channel::Network | Channel::Filesystem | Channel::LocalIpc | Channel::SharedMemory => {
@@ -31,9 +182,119 @@ pub fn admit(_effect_id: &[u8], channel: Channel) -> Release {
     }
 }
 
+/// Mediated channel admission requiring an explicit [`ChannelPolicyBinding`],
+/// a verified Ed25519 [`BarrierQualification`], and verified rootless container
+/// isolation for the requested [`Channel`].
+#[allow(clippy::too_many_arguments)]
+pub fn admit_mediated(
+    effect_id: &[u8],
+    channel: Channel,
+    binding: Option<&ChannelPolicyBinding>,
+    qualification: Option<&BarrierQualification>,
+    qualification_key: &[u8; 32],
+    observed_engine: [u8; 32],
+    observed_binary: [u8; 32],
+    now: i64,
+) -> Release {
+    let Some(binding) = binding else {
+        return Release::Held(HoldReason::Unmediated);
+    };
+    if effect_id.is_empty() || binding.policy_digest == [0u8; 32] {
+        return Release::Held(HoldReason::PolicyDenied);
+    }
+    if !binding.allowed_channels.contains(&channel) {
+        return Release::Held(HoldReason::ChannelNotBound);
+    }
+    if let Err(reason) = binding.isolation.verify_channel(channel) {
+        return Release::Held(reason);
+    }
+    let Some(qualification) = qualification else {
+        return Release::Held(HoldReason::QualificationInvalid);
+    };
+    if let Err(reason) = qualification.verify(
+        &binding.image,
+        binding.isolation.profile_digest(),
+        qualification_key,
+        observed_engine,
+        observed_binary,
+        now,
+    ) {
+        return Release::Held(reason);
+    }
+
+    Release::Mediated(Box::new(MediatedGrant {
+        effect_digest: *blake3::hash(effect_id).as_bytes(),
+        channel,
+        policy_digest: binding.policy_digest,
+        qualification_digest: qualification.digest(),
+        container_profile: binding.isolation.clone(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use container::{IpcMediation, MountSpec, NetworkMediation, ShmMediation};
+    use preempt::{
+        preempt_target, Preemption, PreemptionDriver, PreemptionPhase, PreemptionTarget,
+        TerminationResult,
+    };
+    use std::path::PathBuf;
+
+    fn test_image() -> String {
+        format!("sha256:{}", "a".repeat(64))
+    }
+
+    fn all_pass_vectors() -> BTreeMap<String, String> {
+        QUALIFICATION_VECTORS
+            .iter()
+            .map(|v| ((*v).to_string(), "PASS".to_string()))
+            .collect()
+    }
+
+    fn signed_qualification(
+        signer: &SigningKey,
+        spec: &ContainerIsolationSpec,
+        engine: [u8; 32],
+        binary: [u8; 32],
+        issued_at: i64,
+        expires_at: i64,
+    ) -> BarrierQualification {
+        let mut q = BarrierQualification {
+            version: 1,
+            image: test_image(),
+            runtime_profile: spec.profile_digest(),
+            engine_identity: engine,
+            executor_digest: binary,
+            issued_at,
+            expires_at,
+            evidence_digest: [7u8; 32],
+            vectors: all_pass_vectors(),
+            signature: String::new(),
+        };
+        q.sign(signer);
+        q
+    }
+
+    fn fully_mediated_spec() -> ContainerIsolationSpec {
+        let mut spec = ContainerIsolationSpec::hardened_default();
+        spec.network = NetworkMediation::MediatedProxy {
+            socket_path: PathBuf::from("/run/arkhe-broker/egress.sock"),
+        };
+        spec.filesystem_mounts = vec![MountSpec {
+            host_path: PathBuf::from("/var/lib/arkhe/sealed-input"),
+            container_path: PathBuf::from("/input"),
+            read_only: true,
+        }];
+        spec.local_ipc = IpcMediation::RestrictedUnixSocket {
+            socket_path: PathBuf::from("/run/arkhe-broker/ipc.sock"),
+            expected_peer_uid: 10001,
+        };
+        spec.shared_memory = ShmMediation::BoundedReadOnly {
+            max_bytes: 16 * 1024 * 1024,
+        };
+        spec
+    }
 
     #[test]
     fn every_channel_is_held_unmediated() {
@@ -53,5 +314,161 @@ mod tests {
     #[test]
     fn preemption_is_not_implemented() {
         assert_eq!(preempt::preempt(), preempt::Preemption::NotImplemented);
+    }
+
+    #[test]
+    fn mediated_admit_grants_all_four_qualified_channels() {
+        let signer = SigningKey::from_bytes(&[11u8; 32]);
+        let pubkey = signer.verifying_key().to_bytes();
+        let engine = [2u8; 32];
+        let binary = [3u8; 32];
+        let spec = fully_mediated_spec();
+        let qual = signed_qualification(&signer, &spec, engine, binary, 1000, 2000);
+        let binding = ChannelPolicyBinding {
+            policy_digest: [9u8; 32],
+            image: test_image(),
+            allowed_channels: vec![
+                Channel::Network,
+                Channel::Filesystem,
+                Channel::LocalIpc,
+                Channel::SharedMemory,
+            ],
+            isolation: spec.clone(),
+        };
+
+        for channel in [
+            Channel::Network,
+            Channel::Filesystem,
+            Channel::LocalIpc,
+            Channel::SharedMemory,
+        ] {
+            let release = admit_mediated(
+                b"effect-1",
+                channel,
+                Some(&binding),
+                Some(&qual),
+                &pubkey,
+                engine,
+                binary,
+                1500,
+            );
+            assert!(matches!(release, Release::Mediated(g) if g.channel == channel));
+        }
+
+        let args = spec.podman_args(&test_image(), "arkhe-job-1").unwrap();
+        assert!(args.contains(&"--read-only".to_string()));
+        assert!(args.contains(&"--cap-drop=ALL".to_string()));
+        assert!(args.contains(&"--security-opt=no-new-privileges".to_string()));
+        assert!(args.contains(&"--network=none".to_string()));
+    }
+
+    #[test]
+    fn mediated_admit_fails_closed_without_binding_or_valid_qualification() {
+        let signer = SigningKey::from_bytes(&[11u8; 32]);
+        let pubkey = signer.verifying_key().to_bytes();
+        let engine = [2u8; 32];
+        let binary = [3u8; 32];
+        let spec = fully_mediated_spec();
+        let qual = signed_qualification(&signer, &spec, engine, binary, 1000, 2000);
+        let binding = ChannelPolicyBinding {
+            policy_digest: [9u8; 32],
+            image: test_image(),
+            allowed_channels: vec![Channel::Network],
+            isolation: spec,
+        };
+
+        // Missing policy binding -> Unmediated
+        assert_eq!(
+            admit_mediated(
+                b"e",
+                Channel::Network,
+                None,
+                Some(&qual),
+                &pubkey,
+                engine,
+                binary,
+                1500
+            ),
+            Release::Held(HoldReason::Unmediated)
+        );
+        // Unbound channel -> ChannelNotBound
+        assert_eq!(
+            admit_mediated(
+                b"e",
+                Channel::Filesystem,
+                Some(&binding),
+                Some(&qual),
+                &pubkey,
+                engine,
+                binary,
+                1500
+            ),
+            Release::Held(HoldReason::ChannelNotBound)
+        );
+        // Expired qualification -> QualificationExpired
+        assert_eq!(
+            admit_mediated(
+                b"e",
+                Channel::Network,
+                Some(&binding),
+                Some(&qual),
+                &pubkey,
+                engine,
+                binary,
+                2500
+            ),
+            Release::Held(HoldReason::QualificationExpired)
+        );
+        // Wrong verifying key -> QualificationInvalid
+        let wrong_key = SigningKey::from_bytes(&[99u8; 32])
+            .verifying_key()
+            .to_bytes();
+        assert_eq!(
+            admit_mediated(
+                b"e",
+                Channel::Network,
+                Some(&binding),
+                Some(&qual),
+                &wrong_key,
+                engine,
+                binary,
+                1500
+            ),
+            Release::Held(HoldReason::QualificationInvalid)
+        );
+    }
+
+    struct MockDriver(TerminationResult);
+    impl PreemptionDriver for MockDriver {
+        fn terminate(&self, _target: &PreemptionTarget) -> TerminationResult {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn post_dispatch_preemption_always_transitions_to_uncertain() {
+        let target = PreemptionTarget::Custom("job-42".into());
+        for outcome in [
+            TerminationResult::Terminated,
+            TerminationResult::AlreadyExited,
+            TerminationResult::Failed("signal error".into()),
+        ] {
+            let res = preempt_target(&target, PreemptionPhase::PostDispatch, &MockDriver(outcome));
+            assert!(res.requires_reconciliation());
+            assert!(matches!(res, Preemption::PreemptedUncertain { .. }));
+        }
+
+        let pre = preempt_target(
+            &target,
+            PreemptionPhase::PreDispatch,
+            &MockDriver(TerminationResult::Terminated),
+        );
+        assert!(!pre.requires_reconciliation());
+        assert_eq!(
+            pre,
+            Preemption::PreemptedBeforeDispatch {
+                target_id: "job-42".into()
+            }
+        );
     }
 }
