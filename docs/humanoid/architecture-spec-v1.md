@@ -1,3 +1,16 @@
+---
+version: 1.0.0
+date: 2026-12-11
+status: reference
+supersedes: null
+sources:
+  - Synapticon POSITRON Safety AI
+  - EG-H v0.1.6
+  - fail-passive gap paper
+  - SNU TOCABI
+  - Open Humanoid
+---
+
 # Arquitetura de Humanóide Baseado no Arkhe — Especificação Rastreável Final
 
 ## 1. Princípio estrutural: quatro camadas + safety plane independente
