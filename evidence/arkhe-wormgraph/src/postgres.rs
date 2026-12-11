@@ -318,6 +318,92 @@ impl PgWormGraph {
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(hash)
     }
+    /// Commit a protected-intent authorization after `ContainmentGate::authorize_admitted`
+    /// or `authorize_routed_admitted` succeeds. The referenced analysis/review
+    /// records must already be admitted in `wormgraph_records`.
+    pub async fn commit_protected_work(
+        &self,
+        intent: &WorkIntent,
+        evidence: EvidenceEnvelope,
+    ) -> Result<Digest32, String> {
+        if evidence.kind != "work-authorization"
+            || evidence.subject != intent.digest()
+            || evidence.policy_digest.is_none()
+            || evidence.causal_parents.is_empty()
+        {
+            return Err("inconsistent protected work admission".into());
+        }
+        let mut tx = self.begin("arkhe_append").await?;
+        self.require_parents(&mut tx, &intent.context_refs).await?;
+        self.insert_object(&mut tx, "WorkIntent", intent).await?;
+        self.insert_envelope(&mut tx, &evidence).await?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(evidence.record_hash)
+    }
+    /// Store an untrusted authenticated policy request JSON bound to a worker digest
+    /// for later cryptographic verification by `ContainmentGate`.
+    pub async fn commit_authenticated_policy_request(
+        &self,
+        worker_digest: Digest32,
+        request_json: &[u8],
+    ) -> Result<(), String> {
+        let mut tx = self.begin("arkhe_append").await?;
+        sqlx::query("INSERT INTO work_objects(tenant_id,object_type,object_digest,canonical_bytes) VALUES($1,'AuthenticatedPolicyRequest',$2,$3) ON CONFLICT (tenant_id,object_type,object_digest) DO NOTHING")
+            .bind(&self.tenant)
+            .bind(worker_digest.0.to_vec())
+            .bind(request_json)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        let stored: Vec<u8> = sqlx::query_scalar("SELECT canonical_bytes FROM work_objects WHERE tenant_id=$1 AND object_type='AuthenticatedPolicyRequest' AND object_digest=$2")
+            .bind(&self.tenant)
+            .bind(worker_digest.0.to_vec())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        if stored != request_json {
+            return Err("authenticated policy request already bound to different bytes".into());
+        }
+        tx.commit().await.map_err(|e| e.to_string())
+    }
+    /// Admit a formal proof bound to an already-admitted worker record and its input.
+    pub async fn commit_formal_proof(
+        &self,
+        worker: &WorkerExecutionRecord,
+        policy_digest: Digest32,
+        proof: &arkhe_core::formal_proof::ProofCarryingOutput,
+    ) -> Result<Digest32, String> {
+        let digest = proof.digest();
+        let bytes = serde_json::to_vec(proof).map_err(|e| e.to_string())?;
+        let evidence = EvidenceEnvelope {
+            record_hash: digest,
+            kind: "FormalProof".into(),
+            subject: worker.digest(),
+            payload_digest: digest,
+            policy_digest: Some(policy_digest),
+            causal_parents: vec![worker.digest(), worker.input_digest],
+        };
+        let mut tx = self.begin("arkhe_append").await?;
+        sqlx::query("INSERT INTO work_objects(tenant_id,object_type,object_digest,canonical_bytes) VALUES($1,'FormalProof',$2,$3) ON CONFLICT (tenant_id,object_type,object_digest) DO NOTHING")
+            .bind(&self.tenant)
+            .bind(worker.digest().0.to_vec())
+            .bind(&bytes)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        let stored: Vec<u8> = sqlx::query_scalar("SELECT canonical_bytes FROM work_objects WHERE tenant_id=$1 AND object_type='FormalProof' AND object_digest=$2")
+            .bind(&self.tenant)
+            .bind(worker.digest().0.to_vec())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        if stored != bytes {
+            return Err("formal proof already bound to different bytes".into());
+        }
+        self.insert_envelope(&mut tx, &evidence).await?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(digest)
+    }
     async fn insert_object<T: CanonicalEncode>(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -441,6 +527,26 @@ fn digest_from_bytes(bytes: &[u8], field: &str) -> Result<Digest32, String> {
 
 #[async_trait]
 impl EvidenceReader for PgWormGraph {
+    async fn authenticated_policy_request(
+        &self,
+        worker: Digest32,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.canonical_object("AuthenticatedPolicyRequest", worker)
+            .await
+    }
+
+    async fn formal_proof(
+        &self,
+        worker_digest: Digest32,
+    ) -> Result<Option<arkhe_core::formal_proof::ProofCarryingOutput>, String> {
+        let Some(bytes) = self.canonical_object("FormalProof", worker_digest).await? else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| format!("invalid stored formal proof JSON: {e}"))
+    }
+
     async fn get(&self, hash: Digest32) -> Result<Option<EvidenceEnvelope>, String> {
         let mut tx = self.begin("arkhe_read").await?;
         let value: Option<serde_json::Value> = sqlx::query_scalar(

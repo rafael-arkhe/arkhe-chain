@@ -3,6 +3,8 @@ name = "arkhe-state"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Resume boundary. Atomic files and the journal are not implemented."
+description = "Resume boundary. Journal resume reads active fenced PostgreSQL dispatch state; atomic store is not implemented."
 
 [dependencies]
+sqlx.workspace = true
+tokio.workspace = true

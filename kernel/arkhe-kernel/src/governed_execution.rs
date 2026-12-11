@@ -9,18 +9,18 @@
 
 use crate::activation_sqlite::{OutboxError, OutboxRecord, SqliteActivationStore};
 use crate::{AuthorizationDecision, ContainmentGate};
-use arkhe_core::work::{WorkIntent, WorkIntentType};
+use arkhe_core::work::WorkIntent;
 use arkhe_core::{canonical, CanonicalEncode, Digest32};
 use arkhe_governance::activation::candidate_digest;
 use arkhe_governance::policy_bundle::{SignaturePolicy, TrustStore};
-use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
+use arkhe_governance::PolicyResolver;
 use arkhe_verify_core::rbb::mmr::{self, Frontier, Proof};
 use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
-pub const ACTIVE_POLICY_SCHEMA: &str = "arkhe.kernel.active-policy/1";
+pub use crate::active_policy::{ActivePolicyDocument, ActivePolicyResolver, ACTIVE_POLICY_SCHEMA};
 pub const EXECUTION_RECEIPT_SCHEMA: &str = "arkhe.kernel.execution-receipt/1";
 pub const MMR_CHECKPOINT_SCHEMA: &str = "arkhe.kernel.mmr-checkpoint/1";
 pub const REVIEW_APPROVAL_SCHEMA: &str = "arkhe.kernel.review-approval/1";
@@ -47,55 +47,6 @@ pub fn compute_action_digest(intent_digest: &str, action_input_digest: &str) -> 
         "blake3:{}",
         Digest32::blake3(DOMAIN_GOVERNED_ACTION, &encoded).to_hex()
     )
-}
-
-/// Declarative default-deny policy document carried inside the candidate bytes
-/// of an activated `SignedPolicyBundle`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ActivePolicyDocument {
-    pub schema: String,
-    pub allowed_intents: Vec<WorkIntentType>,
-    /// Subset of `allowed_intents` that require a signed, exact, single-use
-    /// [`ReviewApproval`] before any effect may execute.
-    #[serde(default)]
-    pub review_required_intents: Vec<WorkIntentType>,
-}
-
-impl ActivePolicyDocument {
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let doc: Self = serde_json::from_slice(bytes)
-            .map_err(|e| format!("invalid active policy document JSON: {e}"))?;
-        if doc.schema != ACTIVE_POLICY_SCHEMA {
-            return Err(format!("unknown active policy schema {:?}", doc.schema));
-        }
-        Ok(doc)
-    }
-
-    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
-        serde_json::to_vec(self).map_err(|e| format!("serialize active policy document: {e}"))
-    }
-}
-
-/// Default-deny [`PolicyResolver`] backed by the active policy bytes loaded from
-/// [`SqliteActivationStore`].
-pub struct ActivePolicyResolver(pub ActivePolicyDocument);
-
-impl PolicyResolver for ActivePolicyResolver {
-    fn review_routing_required(&self, intent: &WorkIntent, _binding: &PolicyBinding) -> bool {
-        self.0.review_required_intents.contains(&intent.intent_type)
-    }
-
-    fn resolve(&self, intent: &WorkIntent, _binding: &PolicyBinding) -> PolicyVerdict {
-        if self.0.allowed_intents.contains(&intent.intent_type) {
-            PolicyVerdict::Allow
-        } else {
-            PolicyVerdict::Deny(format!(
-                "intent {:?} not permitted by active policy",
-                intent.intent_type
-            ))
-        }
-    }
 }
 
 /// Signed single-use approval binding an exact action digest to the exact

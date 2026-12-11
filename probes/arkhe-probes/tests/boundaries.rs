@@ -25,7 +25,7 @@ fn neither_store_resumes() {
     );
     assert_eq!(
         resume(Kind::Journal),
-        Resume::Unavailable(UnavailableReason::NotImplemented)
+        Resume::Unavailable(UnavailableReason::NotConfigured)
     );
 }
 
