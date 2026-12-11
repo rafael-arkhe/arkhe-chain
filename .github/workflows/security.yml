@@ -1,4 +1,4 @@
-﻿# Security gates scoped to `kernel/arkhe-chain`. The copied monorepo workflow
+# Security gates scoped to `kernel/arkhe-chain`. The copied monorepo workflow
 # (AI/RAG/billing/gov-worker) does not apply to this repository layout.
 name: security
 on: [push, pull_request, workflow_dispatch]
@@ -29,6 +29,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.96.0
       - name: Locked dependency tree (arkhe-chain)
         run: cargo tree -p arkhe-chain --locked --depth 0
+      - name: Install pinned cargo-audit
+        env:
+          RUSTFLAGS: ""
+        run: cargo install cargo-audit --version 0.22.1 --locked
+      - name: Audit root Cargo.lock
+        run: cargo audit --file Cargo.lock
       - name: Secret scan (crate sources)
         uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
         with:

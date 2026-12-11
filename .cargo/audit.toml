@@ -1,0 +1,76 @@
+# Cargo audit policy for root Cargo.lock.
+# Reference: docs/evidence/2026-11-25-phase-a-root-hygiene/QA-003-AUDIT-TRIAGE.md
+#
+# Only verified unreachable (Group A) advisories and remaining upstream
+# major-upgrade (Group C) advisories are ignored here. Every entry carries
+# an owner/scope rationale so CI fails closed on any new vulnerability.
+
+[advisories]
+ignore = [
+    # -------------------------------------------------------------------------
+    # Group A — Unreachable in active workspace graph (`cargo tree --locked -i`
+    # returns `nothing to print`; present in Cargo.lock only as inactive
+    # optional dependencies).
+    # -------------------------------------------------------------------------
+
+    # Owner: security/platform — rsa 0.9.10 (inactive optional sqlx MySQL feature)
+    "RUSTSEC-2023-0071",
+
+    # Owner: consensus/arkhe-chain — libp2p-quic 0.11.1 (inactive optional libp2p feature)
+    "RUSTSEC-2026-0525",
+
+    # Owner: security/platform — h2 0.3.27 (unreachable in default workspace graph)
+    "RUSTSEC-2026-0258",
+
+    # Owner: security/platform — ring 0.16.20 (unreachable in default workspace graph)
+    "RUSTSEC-2025-0009",
+
+    # Owner: security/platform — rustls-webpki 0.101.7 (unreachable legacy version;
+    # active TLS stack uses patched rustls-webpki >=0.103.17)
+    "RUSTSEC-2026-0098",
+    "RUSTSEC-2026-0099",
+    "RUSTSEC-2026-0104",
+    "RUSTSEC-2026-0382",
+
+    # Owner: consensus/arkhe-chain — hickory-proto 0.24.4 & hickory-resolver 0.24.4
+    # (inactive optional libp2p-dns dependency after pruning unused "dns" feature
+    # from kernel/arkhe-chain/Cargo.toml; `cargo tree --locked -i hickory-proto`
+    # and `cargo tree --locked -i hickory-resolver` return nothing)
+    "RUSTSEC-2026-0119",
+    "RUSTSEC-2026-0487",
+    "RUSTSEC-2026-0489",
+    "RUSTSEC-2026-0490",
+    "RUSTSEC-2026-0491",
+    "RUSTSEC-2026-0505",
+    "RUSTSEC-2026-0511",
+    "RUSTSEC-2026-0512",
+    "RUSTSEC-2026-0514",
+    "RUSTSEC-2026-0530",
+    "RUSTSEC-2026-0531",
+    "RUSTSEC-2026-0550",
+    "RUSTSEC-2026-0551",
+
+    # -------------------------------------------------------------------------
+    # Group C — Remaining upstream major-upgrade advisories (mitigated in scope).
+    # -------------------------------------------------------------------------
+
+    # Owner: consensus/arkhe-chain — lru 0.12.5 unsoundness via libp2p-swarm 0.45.1;
+    # scoped to arkhe-chain lab and awaits upstream libp2p major upgrade.
+    "RUSTSEC-2026-0002",
+    "RUSTSEC-2026-0253",
+
+    # Owner: kernel/arkhe-kernel — libsqlite3-sys 0.30.1 (CVE-2026-119375) via
+    # rusqlite 0.32.1; mitigated by L1 UID/permission boundary in
+    # arkhe-native-control-lab and awaits rusqlite 0.41 major migration.
+    "RUSTSEC-2026-0459",
+
+    # Owner: verification/arkhe-runtime — crypto-bigint 0.5.5 via k256 0.13.4;
+    # used for external public signature verification (Nostr/EIP-191), not
+    # production private-key signing; awaits k256/elliptic-curve 0.14.
+    "RUSTSEC-2026-0387",
+
+    # Owner: security/platform — curve25519-dalek 4.1.3 via ed25519-dalek 2.2.0;
+    # AVX-512 backend bug requires nightly rustc on 4.0.0-4.1.3 and is unaffected
+    # on pinned stable toolchains (1.96.0 / 1.99.1); awaits curve25519-dalek >=5.1.0.
+    "RUSTSEC-2026-0620",
+]
