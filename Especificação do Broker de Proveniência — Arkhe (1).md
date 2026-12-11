@@ -259,7 +259,7 @@ Os casos negativos cobrem as três verificações e a falha fechada. Os positivo
 | N-VIG-03 | Consulta de estado expirou (idade > `state_max_age`) | `vigency = Stale` | `Exclude` |
 | N-VIG-04 | Estado desconhecido (fonte de estado indisponível) | `vigency = Unknown` | `Exclude` |
 | N-VIG-05 ★ | Rollback: checkpoint antigo apresentado como actual (`is_historical = false`) | checkpoint fora da janela | `Exclude` |
-| N-VIG-06 ★ | Projeção atrasada: índice devolve registo que o WormGraph já revogou | `state = Revoked` no WormGraph | `Reject` |
+| N-VIG-06 ★ | Projeção atrasada: índice devolve registro que o WormGraph já revogou | `state = Revoked` no WormGraph | `Reject` |
 
 ### 5.3 Negativos — vínculo documental
 
@@ -302,7 +302,7 @@ Toda afirmação substancial sobre comportamento do sistema deve ser verificáve
 | --- | --- | --- |
 | `status` | `não medido` \| `medido` | Se a afirmação foi verificada |
 | `método` | `leitura documental` \| `inspeção de código` \| `teste executado` | Como foi verificada |
-| `artefato` | nome do ficheiro + commit/hash + data | Qual versão foi inspeccionada |
+| `artefato` | nome do arquivo + commit/hash + data | Qual versão foi inspeccionada |
 | `força` | `THEOREM` \| `LEMMA` \| `CONJECTURE` \| `ECHO` | O que a evidência sustenta |
 | `confiança` | intervalo de probabilidade (ex: 0,80–0,95) | Grau de certeza, quando justificável |
 
@@ -310,7 +310,7 @@ Toda afirmação substancial sobre comportamento do sistema deve ser verificáve
 
 | Afirmação | Status | Método | Artefato | Força | Confiança |
 | --- | --- | --- | --- | --- | --- |
-| Cognee é Apache 2.0 | medido — artefato incompleto (ver 6.3) | leitura documental | LICENSE, README, docs.cognee.ai — commit não registado nesta conversa; inspeção não reproduzível por terceiros sem o hash | `LEMMA` | 0,95–0,99 |
+| Cognee é Apache 2.0 | medido — artefato incompleto (ver 6.3) | leitura documental | LICENSE, README, docs.cognee.ai — commit não registrado nesta conversa; inspeção não reproduzível por terceiros sem o hash | `LEMMA` | 0,95–0,99 |
 | Default do Cognee é `gliner2.5-base-v1` | medido | leitura documental | docs.cognee.ai, SKILL.md | `LEMMA` | 0,95–0,99 |
 | Configurar só LLM faz embeddings cair para OpenAI | medido | leitura documental | docs.cognee.ai/guides/local-setup | `LEMMA` | 0,95–0,99 |
 | `multi-v1` exige adaptador ou tarefa customizada | não medido | — | — | `CONJECTURE` | 0,50–0,80 |
@@ -321,10 +321,10 @@ Toda afirmação substancial sobre comportamento do sistema deve ser verificáve
 
 ### 6.3 Requisito de reprodutibilidade
 
-Para que uma afirmação passe de `CONJECTURE` para `LEMMA`, o registo mínimo é:
+Para que uma afirmação passe de `CONJECTURE` para `LEMMA`, o registro mínimo é:
 
 ```text
-artefato:  <nome do ficheiro, ex: LICENSE, arkhe-memory/src/lib.rs>
+artefato:  <nome do arquivo, ex: LICENSE, arkhe-memory/src/lib.rs>
 commit:    <SHA-1 ou SHA-256 do repositório>
 data:      <YYYY-MM-DD>
 método:    leitura documental | inspeção de código | teste executado

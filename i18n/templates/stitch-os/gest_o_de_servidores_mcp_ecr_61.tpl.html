@@ -1,0 +1,697 @@
+<body class="h-full flex flex-col overflow-hidden bg-background text-text-primary antialiased font-body-md text-body-md selection:bg-primary-fixed selection:text-text-primary">
+<!-- TOP NAV BAR (Shared Component Execution) -->
+<header class="w-full px-6 h-14 flex items-center justify-between border-b border-border-subtle bg-canvas-base max-w-full shrink-0 z-50">
+<div class="flex items-center gap-6">
+<div class="flex items-center gap-2">
+<span class="w-2.5 h-2.5 bg-primary rounded-none"></span>
+<span class="text-headline-sm font-headline-sm font-semibold tracking-tight text-primary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.arkhe_protocol_engine"}}</span>
+<span class="font-label-sm text-label-sm text-text-tertiary px-1.5 py-0.5 bg-canvas-subtle border border-border-subtle rounded">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.l1_orch"}}</span>
+</div>
+<!-- Quick Search Bar -->
+<div class="relative w-64 hidden lg:block">
+<span class="material-symbols-outlined absolute left-2.5 top-1/2 -translate-y-1/2 text-text-tertiary text-base" data-icon="search">search</span>
+<input class="w-full pl-8 pr-3 py-1 bg-canvas-subtle border border-border-subtle text-text-primary font-body-sm text-body-sm rounded focus:bg-canvas-base focus:border-primary focus:outline-none focus:ring-0" placeholder="{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.localizar_servidor_tool_ou_did"}}" type="text"/>
+</div>
+<!-- Navigation Links -->
+<nav class="hidden xl:flex items-center gap-5 text-label-md font-label-md">
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">{{t "common.audit_trail"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">{{t "common.inclusion_proofs"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.wormgraph"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">{{t "common.hardware_enclaves"}}</a>
+<a class="text-text-primary font-semibold border-b-2 border-primary pb-1" href="#">{{t "common.revocation_registry"}}</a>
+</nav>
+</div>
+<!-- Actions & Profile -->
+<div class="flex items-center gap-3">
+<div class="flex items-center gap-1 border-r border-border-subtle pr-3">
+<button class="p-1.5 text-text-secondary hover:text-text-primary hover:bg-canvas-subtle transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-primary rounded" title="{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.terminal_cli"}}">
+<span class="material-symbols-outlined text-lg" data-icon="terminal">terminal</span>
+</button>
+<button class="p-1.5 text-text-secondary hover:text-text-primary hover:bg-canvas-subtle transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-primary rounded" title="{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.copiar_assinatura"}}">
+<span class="material-symbols-outlined text-lg" data-icon="content_copy">content_copy</span>
+</button>
+<button class="p-1.5 text-text-secondary hover:text-text-primary hover:bg-canvas-subtle transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-primary rounded" title="{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.exportar_jcs"}}">
+<span class="material-symbols-outlined text-lg" data-icon="download">download</span>
+</button>
+</div>
+<button class="px-2.5 py-1 text-label-sm font-label-sm border border-border-subtle bg-canvas-base text-text-primary hover:bg-canvas-subtle transition-colors duration-150 rounded">
+        {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.exportar_jcs"}}
+      </button>
+<button class="px-2.5 py-1 text-label-sm font-label-sm bg-primary text-on-primary hover:bg-neutral-800 transition-colors duration-150 rounded">
+        {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.verificar_offline_wasm"}}
+      </button>
+<div class="flex items-center gap-2 pl-2">
+<div class="w-7 h-7 bg-surface-container-high border border-border-subtle flex items-center justify-center font-label-sm text-label-sm text-text-secondary rounded">
+          OP
+        </div>
+</div>
+</div>
+</header>
+<!-- APP BODY (SideNav + Main Canvas) -->
+<div class="flex flex-1 overflow-hidden relative">
+<!-- SIDE NAV BAR (Shared Component Execution) -->
+<aside class="fixed top-14 left-0 bottom-0 w-64 flex flex-col justify-between p-3 border-r border-border-subtle bg-canvas-subtle z-40">
+<div class="flex flex-col gap-4">
+<!-- Kernel Identity Header -->
+<div class="px-3 py-2 bg-canvas-base border border-border-subtle rounded">
+<div class="flex items-center justify-between">
+<span class="font-headline-sm text-headline-sm font-bold text-text-primary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.arkhe_kernel_v4_2"}}</span>
+<span class="w-2 h-2 rounded-full bg-status-pass-text"></span>
+</div>
+<div class="font-label-sm text-label-sm text-text-tertiary mt-0.5">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.mmr_checkpoint_849_204"}}</div>
+</div>
+<!-- Navigation Tabs -->
+<nav class="flex flex-col gap-0.5">
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150 rounded" href="#">
+<span class="material-symbols-outlined text-base" data-icon="verified_user">verified_user</span>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.explorador_de_provas"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150 rounded" href="#">
+<span class="material-symbols-outlined text-base" data-icon="memory">memory</span>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.atestacao_de_enclave"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150 rounded" href="#">
+<span class="material-symbols-outlined text-base" data-icon="hub">hub</span>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.ancora_rekor"}}</span>
+</a>
+<!-- Active Tab: MCP & Status List Extension -->
+<a class="flex items-center gap-3 px-3 py-2 text-text-primary bg-canvas-base border-l-2 border-primary font-medium text-body-sm shadow-[0_1px_2px_rgba(0,0,0,0.02)]" href="#">
+<span class="material-symbols-outlined text-base text-primary" data-icon="fact_check">fact_check</span>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.status_list_v1_0"}}</span>
+<span class="ml-auto font-label-sm text-[10px] px-1 py-0.2 bg-primary text-on-primary rounded">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.mcp"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150 rounded" href="#">
+<span class="material-symbols-outlined text-base" data-icon="key">key</span>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.chaves_ed25519"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150 rounded" href="#">
+<span class="material-symbols-outlined text-base" data-icon="history">history</span>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.log_de_raiz_de_epoca"}}</span>
+</a>
+</nav>
+</div>
+<!-- Footer Side Actions -->
+<div class="flex flex-col gap-2 pt-3 border-t border-border-subtle">
+<button class="w-full py-1.5 px-3 bg-canvas-base border border-border-subtle hover:bg-surface-container-high text-text-primary font-label-sm text-label-sm font-semibold flex items-center justify-center gap-2 rounded transition-colors duration-150">
+<span class="material-symbols-outlined text-sm" data-icon="terminal">terminal</span>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.ancorar_estado"}}</span>
+</button>
+<div class="flex flex-col gap-0.5">
+<a class="flex items-center gap-2 px-3 py-1.5 text-text-tertiary hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-sm" data-icon="terminal">terminal</span>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.diagnostico_do_sistema"}}</span>
+</a>
+<a class="flex items-center gap-2 px-3 py-1.5 text-text-tertiary hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-sm" data-icon="menu_book">menu_book</span>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.documentacao_da_api"}}</span>
+</a>
+</div>
+</div>
+</aside>
+<!-- MAIN OPERATIONAL WORKSPACE (Offset by SideNav w-64) -->
+<main class="ml-64 flex-1 flex flex-col h-[calc(100vh-3.5rem)] overflow-hidden bg-background">
+<!-- SUBHEADER / CONTEXT BAR -->
+<section class="px-6 py-3.5 border-b border-border-subtle bg-canvas-base shrink-0 flex flex-wrap items-center justify-between gap-4">
+<div class="flex flex-col gap-1">
+<div class="flex items-center gap-2 text-text-tertiary font-label-sm text-label-sm">
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.extensoes_protocolos"}}</span>
+<span class="material-symbols-outlined text-xs" data-icon="chevron_right">chevron_right</span>
+<span class="text-text-secondary font-medium">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.mcp_servers"}}</span>
+<span class="material-symbols-outlined text-xs" data-icon="chevron_right">chevron_right</span>
+<span class="text-primary font-semibold">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.tela_61"}}</span>
+</div>
+<div class="flex items-center gap-3">
+<h1 class="text-headline-md font-headline-md font-bold tracking-tight text-text-primary">
+              {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.arkhe_protocol_mcp_servers_managemen"}}
+            </h1>
+<span class="font-label-sm text-label-sm px-2 py-0.5 bg-canvas-subtle border border-border-subtle text-text-secondary rounded">
+              {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.l1_extension_runtime"}}
+            </span>
+</div>
+</div>
+<!-- Quick Action Bar -->
+<div class="flex items-center gap-2">
+<button class="px-3 py-1.5 text-label-sm font-label-sm border border-border-muted bg-canvas-base text-text-primary hover:bg-canvas-subtle transition-colors duration-150 rounded flex items-center gap-1.5 focus-visible:ring-2 focus-visible:ring-primary">
+<span class="material-symbols-outlined text-sm" data-icon="terminal">terminal</span>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.inspecionar_protocolo_mcp_json_rpc"}}</span>
+</button>
+<button class="px-3 py-1.5 text-label-sm font-label-sm border border-border-muted bg-canvas-base text-text-primary hover:bg-canvas-subtle transition-colors duration-150 rounded flex items-center gap-1.5 focus-visible:ring-2 focus-visible:ring-primary">
+<span class="material-symbols-outlined text-sm" data-icon="network_check">network_check</span>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.testar_todas_conexoes_ping"}}</span>
+</button>
+<button class="px-3 py-1.5 text-label-sm font-label-sm bg-primary text-on-primary hover:bg-neutral-800 transition-colors duration-150 rounded flex items-center gap-1.5 focus-visible:ring-2 focus-visible:ring-primary shadow-none">
+<span class="material-symbols-outlined text-sm" data-icon="add">add</span>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.adicionar_servidor_mcp"}}</span>
+</button>
+</div>
+</section>
+<!-- KPI METRICS & STATUS BANNER (Epistemic Honesty) -->
+<section class="px-6 py-3 border-b border-border-subtle bg-canvas-subtle shrink-0">
+<div class="grid grid-cols-1 md:grid-cols-5 gap-3">
+<!-- Metric 1 -->
+<div class="p-3 bg-canvas-base border border-border-subtle rounded flex flex-col justify-between">
+<div class="flex items-center justify-between text-text-tertiary">
+<span class="font-label-sm text-label-sm uppercase">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.total_servidores_registrados"}}</span>
+<span class="material-symbols-outlined text-base" data-icon="dns">dns</span>
+</div>
+<div class="mt-2 flex items-baseline gap-2">
+<span class="text-headline-lg font-headline-lg font-bold text-text-primary">5</span>
+<span class="font-label-sm text-label-sm text-text-secondary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.endpoints_l1"}}</span>
+</div>
+<div class="mt-1 font-body-sm text-body-sm text-text-tertiary truncate">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.orquestracao_ativa"}}</div>
+</div>
+<!-- Metric 2 -->
+<div class="p-3 bg-canvas-base border border-border-subtle rounded flex flex-col justify-between">
+<div class="flex items-center justify-between text-status-pass-text">
+<span class="font-label-sm text-label-sm uppercase font-semibold">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.conectados_verificados"}}</span>
+<span class="material-symbols-outlined text-base" data-icon="check_circle">check_circle</span>
+</div>
+<div class="mt-2 flex items-baseline gap-2">
+<span class="text-headline-lg font-headline-lg font-bold text-status-pass-text">3</span>
+<span class="font-label-sm text-label-sm px-1.5 py-0.2 bg-status-pass-bg text-status-pass-text border border-status-pass-border rounded">
+                {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.60_0_quorum"}}
+              </span>
+</div>
+<div class="mt-1 font-body-sm text-body-sm text-text-secondary truncate">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.latencia_media_28ms"}}</div>
+</div>
+<!-- Metric 3 -->
+<div class="p-3 bg-canvas-base border border-border-subtle rounded flex flex-col justify-between">
+<div class="flex items-center justify-between text-status-warning-text">
+<span class="font-label-sm text-label-sm uppercase font-semibold">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.auth_pendente"}}</span>
+<span class="material-symbols-outlined text-base" data-icon="pending">pending</span>
+</div>
+<div class="mt-2 flex items-baseline gap-2">
+<span class="text-headline-lg font-headline-lg font-bold text-status-warning-text">1</span>
+<span class="font-label-sm text-label-sm px-1.5 py-0.2 bg-status-warning-bg text-status-warning-text border border-status-warning-border rounded">
+                {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.oauth_expired"}}
+              </span>
+</div>
+<div class="mt-1 font-body-sm text-body-sm text-text-secondary truncate">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.open_finance_pkce"}}</div>
+</div>
+<!-- Metric 4 -->
+<div class="p-3 bg-canvas-base border border-border-subtle rounded flex flex-col justify-between">
+<div class="flex items-center justify-between text-status-fail-text">
+<span class="font-label-sm text-label-sm uppercase font-semibold">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.erro_desconectado"}}</span>
+<span class="material-symbols-outlined text-base" data-icon="cancel">cancel</span>
+</div>
+<div class="mt-2 flex items-baseline gap-2">
+<span class="text-headline-lg font-headline-lg font-bold text-status-fail-text">1</span>
+<span class="font-label-sm text-label-sm px-1.5 py-0.2 bg-status-fail-bg text-status-fail-text border border-status-fail-border rounded">
+                {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.rpc_32000"}}
+              </span>
+</div>
+<div class="mt-1 font-body-sm text-body-sm text-text-secondary truncate">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.adapter_fs_legada"}}</div>
+</div>
+<!-- Protocol Spec Sheet Card -->
+<div class="p-3 bg-canvas-base border border-border-subtle rounded flex flex-col justify-between">
+<div class="flex items-center justify-between text-text-tertiary">
+<span class="font-label-sm text-label-sm uppercase">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.padrao_da_especificacao"}}</span>
+<span class="material-symbols-outlined text-base" data-icon="code">code</span>
+</div>
+<div class="mt-1">
+<div class="font-label-sm text-label-sm font-semibold text-text-primary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.mcp_v2024_11_05"}}</div>
+<div class="font-code-inline text-[11px] text-text-tertiary mt-0.5">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.stdio_sse_http_stream"}}</div>
+</div>
+<div class="mt-2 pt-1 border-t border-border-muted flex items-center justify-between text-[11px] font-label-sm">
+<span class="text-text-tertiary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.jcs_canon_rfc_8785"}}</span>
+<span class="text-status-pass-text font-medium">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.conforme"}}</span>
+</div>
+</div>
+</div>
+</section>
+<!-- SPLIT VIEW CONTENT: SERVERS TABLE (Left) + TOOL SCHEMAS INSPECTOR (Right) -->
+<div class="flex-1 flex overflow-hidden">
+<!-- LEFT: MAIN SERVERS MANAGEMENT PANEL -->
+<section class="flex-1 flex flex-col border-r border-border-subtle bg-canvas-base overflow-hidden">
+<!-- Table Control Bar -->
+<div class="px-6 py-2.5 border-b border-border-subtle flex items-center justify-between bg-canvas-base shrink-0">
+<div class="flex items-center gap-3">
+<span class="font-label-sm text-label-sm text-text-tertiary font-semibold uppercase tracking-wider">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.servidores_registrados"}}</span>
+<div class="h-3 w-px bg-border-subtle"></div>
+<div class="flex items-center gap-1 font-label-sm text-label-sm text-text-secondary">
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.filtro"}}</span>
+<button class="px-2 py-0.5 bg-canvas-subtle border border-border-subtle text-text-primary rounded">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.todos_5"}}</button>
+<button class="px-2 py-0.5 text-text-tertiary hover:text-text-primary rounded">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.ativos_3"}}</button>
+<button class="px-2 py-0.5 text-text-tertiary hover:text-text-primary rounded">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.incidentes_2"}}</button>
+</div>
+</div>
+<div class="flex items-center gap-2">
+<span class="font-label-sm text-label-sm text-text-tertiary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.ordem_prioridade_de_quorum"}}</span>
+<button class="p-1 text-text-secondary hover:text-text-primary hover:bg-canvas-subtle rounded border border-border-subtle">
+<span class="material-symbols-outlined text-sm" data-icon="swap_vert">swap_vert</span>
+</button>
+</div>
+</div>
+<!-- Dense Tabular Content Area -->
+<div class="flex-1 overflow-y-auto">
+<table class="w-full text-left border-collapse">
+<thead>
+<tr class="border-b border-border-subtle bg-canvas-subtle text-text-tertiary font-label-sm text-label-sm">
+<th class="py-2 px-4 font-medium">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.nome_do_servidor_transporte"}}</th>
+<th class="py-2 px-4 font-medium">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.status_operacional"}}</th>
+<th class="py-2 px-4 font-medium">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.ferramentas_tools"}}</th>
+<th class="py-2 px-4 font-medium">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.agentes_vinculados_dids"}}</th>
+<th class="py-2 px-4 font-medium text-right">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.acoes_forenses"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-border-subtle font-body-sm text-body-sm">
+<!-- ROW 1: HackenProof (SELECTED) -->
+<tr class="bg-surface-container-low hover:bg-surface-container transition-colors duration-100 cursor-pointer">
+<td class="py-3 px-4 align-top">
+<div class="flex items-start gap-2.5">
+<div class="w-2 h-2 mt-1.5 rounded-full bg-status-pass-text shrink-0"></div>
+<div>
+<div class="font-headline-sm text-headline-sm font-semibold text-text-primary flex items-center gap-2">
+                          {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.hackenproof_security_intel"}}
+                          <span class="font-label-sm text-[10px] px-1 py-0.2 bg-canvas-base border border-border-subtle text-text-secondary rounded">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.sse"}}</span>
+</div>
+<div class="font-code-inline text-code-inline text-text-secondary mt-1 flex items-center gap-1.5">
+<span class="truncate max-w-xs">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.https_mcp_hackenproof_com_v1_sse"}}</span>
+<button class="text-text-tertiary hover:text-text-primary" title="{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.copiar_uri"}}">
+<span class="material-symbols-outlined text-xs" data-icon="content_copy">content_copy</span>
+</button>
+</div>
+<div class="font-label-sm text-[11px] text-text-tertiary mt-1">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.id"}} <span class="font-code-inline">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.srv_hacken_091a8"}}</span></div>
+</div>
+</div>
+</td>
+<td class="py-3 px-4 align-top">
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 bg-status-pass-bg border border-status-pass-border text-status-pass-text font-label-sm text-label-sm rounded font-medium">
+<span class="material-symbols-outlined text-xs" data-icon="check_circle">check_circle</span>
+                      {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.conectado"}}
+                    </span>
+<div class="font-label-sm text-label-sm text-text-secondary mt-1">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.ping_42ms"}}</div>
+<div class="font-label-sm text-[11px] text-text-tertiary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.tls_v1_3_pinning_ok"}}</div>
+</td>
+<td class="py-3 px-4 align-top">
+<div class="font-label-sm text-label-sm text-text-primary font-medium">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.6_ferramentas_expostas"}}</div>
+<div class="flex flex-wrap gap-1 mt-1 max-w-xs">
+<span class="font-code-inline text-[11px] bg-canvas-base border border-border-subtle px-1.5 py-0.5 rounded text-text-secondary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.verify_smart_contract"}}</span>
+<span class="font-code-inline text-[11px] bg-canvas-base border border-border-subtle px-1.5 py-0.5 rounded text-text-secondary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.fetch_cve_exploit"}}</span>
+<span class="font-code-inline text-[11px] bg-canvas-base border border-border-subtle px-1.5 py-0.5 rounded text-text-secondary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.4_schemas"}}</span>
+</div>
+</td>
+<td class="py-3 px-4 align-top">
+<div class="flex flex-col gap-1">
+<div class="flex items-center gap-1 font-code-inline text-code-inline text-text-secondary">
+<span class="w-1.5 h-1.5 bg-status-pass-text rounded-full"></span>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.did_arkhe_ag_9941"}}</span>
+<span class="text-text-tertiary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.liquidator_sentinel"}}</span>
+</div>
+<div class="flex items-center gap-1 font-code-inline text-code-inline text-text-secondary">
+<span class="w-1.5 h-1.5 bg-status-pass-text rounded-full"></span>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.did_arkhe_sec_auditor"}}</span>
+</div>
+</div>
+</td>
+<td class="py-3 px-4 align-top text-right">
+<div class="inline-flex items-center gap-1">
+<button class="px-2 py-1 font-label-sm text-label-sm border border-border-muted bg-canvas-base hover:bg-canvas-subtle text-text-primary rounded">
+                        {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.ver_schemas"}}
+                      </button>
+<button class="px-2 py-1 font-label-sm text-label-sm border border-border-muted bg-canvas-base hover:bg-canvas-subtle text-text-primary rounded">
+                        {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.logs"}}
+                      </button>
+<button class="p-1 text-status-fail-text hover:bg-status-fail-bg border border-status-fail-border rounded" title="{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.desconectar_servidor"}}">
+<span class="material-symbols-outlined text-sm" data-icon="power_settings_new">power_settings_new</span>
+</button>
+</div>
+</td>
+</tr>
+<!-- ROW 2: BACEN SPI & PIX Settlement Gateway -->
+<tr class="hover:bg-canvas-subtle transition-colors duration-100 cursor-pointer">
+<td class="py-3 px-4 align-top">
+<div class="flex items-start gap-2.5">
+<div class="w-2 h-2 mt-1.5 rounded-full bg-status-pass-text shrink-0"></div>
+<div>
+<div class="font-headline-sm text-headline-sm font-semibold text-text-primary flex items-center gap-2">
+                          {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.bacen_spi_pix_settlement_gateway"}}
+                          <span class="font-label-sm text-[10px] px-1 py-0.2 bg-canvas-subtle border border-border-subtle text-text-secondary rounded">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.stdio"}}</span>
+</div>
+<div class="font-code-inline text-code-inline text-text-secondary mt-1 flex items-center gap-1.5">
+<span class="truncate max-w-xs">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.usr_local_bin_arkhe_pix_mcp_bridge"}}</span>
+<button class="text-text-tertiary hover:text-text-primary" title="{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.copiar_path"}}">
+<span class="material-symbols-outlined text-xs" data-icon="content_copy">content_copy</span>
+</button>
+</div>
+<div class="font-label-sm text-[11px] text-text-tertiary mt-1">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.id"}} <span class="font-code-inline">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.srv_bacen_spi_02"}}</span></div>
+</div>
+</div>
+</td>
+<td class="py-3 px-4 align-top">
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 bg-status-pass-bg border border-status-pass-border text-status-pass-text font-label-sm text-label-sm rounded font-medium">
+<span class="material-symbols-outlined text-xs" data-icon="memory">memory</span>
+                      {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.conectado"}}
+                    </span>
+<div class="font-label-sm text-label-sm text-text-secondary mt-1">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.enclave_ipc_local"}}</div>
+<div class="font-label-sm text-[11px] text-text-tertiary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.fd_stdio_pipe_3"}}</div>
+</td>
+<td class="py-3 px-4 align-top">
+<div class="font-label-sm text-label-sm text-text-primary font-medium">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.4_ferramentas_expostas"}}</div>
+<div class="flex flex-wrap gap-1 mt-1 max-w-xs">
+<span class="font-code-inline text-[11px] bg-canvas-subtle border border-border-subtle px-1.5 py-0.5 rounded text-text-secondary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.create_pix_mandate"}}</span>
+<span class="font-code-inline text-[11px] bg-canvas-subtle border border-border-subtle px-1.5 py-0.5 rounded text-text-secondary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.check_settlement"}}</span>
+<span class="font-code-inline text-[11px] bg-canvas-subtle border border-border-subtle px-1.5 py-0.5 rounded text-text-secondary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.sign_jcs_receipt"}}</span>
+</div>
+</td>
+<td class="py-3 px-4 align-top">
+<div class="flex flex-col gap-1">
+<div class="flex items-center gap-1 font-code-inline text-code-inline text-text-secondary">
+<span class="w-1.5 h-1.5 bg-status-pass-text rounded-full"></span>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.liquidator_auto_settler_v1_4"}}</span>
+</div>
+<div class="font-label-sm text-[11px] text-text-tertiary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.permissoes_l1_finops_signer"}}</div>
+</div>
+</td>
+<td class="py-3 px-4 align-top text-right">
+<div class="inline-flex items-center gap-1">
+<button class="px-2 py-1 font-label-sm text-label-sm border border-border-muted bg-canvas-base hover:bg-canvas-subtle text-text-primary rounded">
+                        {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.reiniciar"}}
+                      </button>
+<button class="px-2 py-1 font-label-sm text-label-sm border border-border-muted bg-canvas-base hover:bg-canvas-subtle text-text-primary rounded">
+                        {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.stderr"}}
+                      </button>
+<button class="px-2 py-1 font-label-sm text-label-sm border border-border-muted bg-canvas-base hover:bg-canvas-subtle text-text-primary rounded">
+                        {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.permissoes"}}
+                      </button>
+</div>
+</td>
+</tr>
+<!-- ROW 3: Rekor & RBB Transparência Anchor -->
+<tr class="hover:bg-canvas-subtle transition-colors duration-100 cursor-pointer">
+<td class="py-3 px-4 align-top">
+<div class="flex items-start gap-2.5">
+<div class="w-2 h-2 mt-1.5 rounded-full bg-status-pass-text shrink-0"></div>
+<div>
+<div class="font-headline-sm text-headline-sm font-semibold text-text-primary flex items-center gap-2">
+                          {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.rekor_rbb_transparencia_anchor"}}
+                          <span class="font-label-sm text-[10px] px-1 py-0.2 bg-canvas-subtle border border-border-subtle text-text-secondary rounded">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.http_stream"}}</span>
+</div>
+<div class="font-code-inline text-code-inline text-text-secondary mt-1 flex items-center gap-1.5">
+<span class="truncate max-w-xs">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.https_rekor_mcp_arkhe_internal_8443"}}</span>
+<button class="text-text-tertiary hover:text-text-primary" title="{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.copiar_endpoint"}}">
+<span class="material-symbols-outlined text-xs" data-icon="content_copy">content_copy</span>
+</button>
+</div>
+<div class="font-label-sm text-[11px] text-text-tertiary mt-1">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.id"}} <span class="font-code-inline">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.srv_rekor_witness_07"}}</span></div>
+</div>
+</div>
+</td>
+<td class="py-3 px-4 align-top">
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 bg-status-pass-bg border border-status-pass-border text-status-pass-text font-label-sm text-label-sm rounded font-medium">
+<span class="material-symbols-outlined text-xs" data-icon="hub">hub</span>
+                      {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.conectado"}}
+                    </span>
+<div class="font-label-sm text-label-sm text-text-secondary mt-1">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.quorum_5_5_nos"}}</div>
+<div class="font-label-sm text-[11px] text-text-tertiary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.root_mmr_synced"}}</div>
+</td>
+<td class="py-3 px-4 align-top">
+<div class="font-label-sm text-label-sm text-text-primary font-medium">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.3_ferramentas_expostas"}}</div>
+<div class="flex flex-wrap gap-1 mt-1 max-w-xs">
+<span class="font-code-inline text-[11px] bg-canvas-subtle border border-border-subtle px-1.5 py-0.5 rounded text-text-secondary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.submit_mmr_root"}}</span>
+<span class="font-code-inline text-[11px] bg-canvas-subtle border border-border-subtle px-1.5 py-0.5 rounded text-text-secondary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.get_log_entry_proof"}}</span>
+<span class="font-code-inline text-[11px] bg-canvas-subtle border border-border-subtle px-1.5 py-0.5 rounded text-text-secondary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.verify_checkpoint"}}</span>
+</div>
+</td>
+<td class="py-3 px-4 align-top">
+<div class="flex flex-col gap-1">
+<div class="flex items-center gap-1 font-code-inline text-code-inline text-text-secondary">
+<span class="w-1.5 h-1.5 bg-status-pass-text rounded-full"></span>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.kernel_bridge_daemon"}}</span>
+</div>
+</div>
+</td>
+<td class="py-3 px-4 align-top text-right">
+<div class="inline-flex items-center gap-1">
+<button class="px-2 py-1 font-label-sm text-label-sm border border-border-muted bg-canvas-base hover:bg-canvas-subtle text-text-primary rounded">
+                        {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.ver_schemas"}}
+                      </button>
+<button class="px-2 py-1 font-label-sm text-label-sm border border-border-muted bg-canvas-base hover:bg-canvas-subtle text-text-primary rounded">
+                        {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.configuracao"}}
+                      </button>
+</div>
+</td>
+</tr>
+<!-- ROW 4: Open Finance Consent & Banking Auth (WARNING / AUTH NEEDED) -->
+<tr class="hover:bg-canvas-subtle transition-colors duration-100 cursor-pointer bg-status-warning-bg/20">
+<td class="py-3 px-4 align-top">
+<div class="flex items-start gap-2.5">
+<div class="w-2 h-2 mt-1.5 rounded-full bg-status-warning-text shrink-0"></div>
+<div>
+<div class="font-headline-sm text-headline-sm font-semibold text-text-primary flex items-center gap-2">
+                          {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.open_finance_consent_banking_auth"}}
+                          <span class="font-label-sm text-[10px] px-1 py-0.2 bg-canvas-subtle border border-border-subtle text-text-secondary rounded">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.sse"}}</span>
+</div>
+<div class="font-code-inline text-code-inline text-text-secondary mt-1 flex items-center gap-1.5">
+<span class="truncate max-w-xs">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.https_auth_openfinance_org_br_mcp"}}</span>
+<button class="text-text-tertiary hover:text-text-primary" title="{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.copiar_url"}}">
+<span class="material-symbols-outlined text-xs" data-icon="content_copy">content_copy</span>
+</button>
+</div>
+<div class="font-label-sm text-[11px] text-text-tertiary mt-1">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.id"}} <span class="font-code-inline">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.srv_openfinance_br"}}</span></div>
+</div>
+</div>
+</td>
+<td class="py-3 px-4 align-top">
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 bg-status-warning-bg border border-status-warning-border text-status-warning-text font-label-sm text-label-sm rounded font-medium">
+<span class="material-symbols-outlined text-xs" data-icon="lock_clock">lock_clock</span>
+                      {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.reautenticacao_necessaria"}}
+                    </span>
+<div class="font-label-sm text-label-sm text-status-warning-text mt-1">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.oauth_2_0_pkce_expirou"}}</div>
+<div class="font-label-sm text-[11px] text-text-tertiary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.expirado_ha_14_min_atras"}}</div>
+</td>
+<td class="py-3 px-4 align-top">
+<div class="font-label-sm text-label-sm text-text-tertiary font-medium">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.bloqueado_por_auth"}}</div>
+<div class="font-body-sm text-body-sm text-text-tertiary mt-1">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.5_tools_suspensas_temporariamente"}}</div>
+</td>
+<td class="py-3 px-4 align-top">
+<div class="flex flex-col gap-1">
+<div class="flex items-center gap-1 font-code-inline text-code-inline text-text-secondary">
+<span class="w-1.5 h-1.5 bg-status-warning-text rounded-full"></span>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.banking_consent_worker"}}</span>
+</div>
+</div>
+</td>
+<td class="py-3 px-4 align-top text-right">
+<div class="inline-flex items-center gap-1">
+<button class="px-2.5 py-1 font-label-sm text-label-sm bg-status-warning-text text-on-primary hover:bg-amber-800 transition-colors rounded font-medium">
+                        {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.iniciar_login_oauth"}}
+                      </button>
+<button class="px-2 py-1 font-label-sm text-label-sm border border-border-muted bg-canvas-base hover:bg-canvas-subtle text-text-primary rounded">
+                        {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.detalhe_erro"}}
+                      </button>
+</div>
+</td>
+</tr>
+<!-- ROW 5: Filesystem Sandbox Adapter (Legacy) (FAILED) -->
+<tr class="hover:bg-canvas-subtle transition-colors duration-100 cursor-pointer bg-status-fail-bg/20">
+<td class="py-3 px-4 align-top">
+<div class="flex items-start gap-2.5">
+<div class="w-2 h-2 mt-1.5 rounded-full bg-status-fail-text shrink-0"></div>
+<div>
+<div class="font-headline-sm text-headline-sm font-semibold text-text-primary flex items-center gap-2">
+                          {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.filesystem_sandbox_adapter_legacy"}}
+                          <span class="font-label-sm text-[10px] px-1 py-0.2 bg-canvas-subtle border border-border-subtle text-text-secondary rounded">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.stdio"}}</span>
+</div>
+<div class="font-code-inline text-code-inline text-text-secondary mt-1 flex items-center gap-1.5">
+<span class="truncate max-w-xs">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.arkhe_fs_adapter"}}</span>
+<button class="text-text-tertiary hover:text-text-primary" title="{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.copiar_comando"}}">
+<span class="material-symbols-outlined text-xs" data-icon="content_copy">content_copy</span>
+</button>
+</div>
+<div class="font-label-sm text-[11px] text-text-tertiary mt-1">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.id"}} <span class="font-code-inline">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.srv_fs_adapter_old"}}</span></div>
+</div>
+</div>
+</td>
+<td class="py-3 px-4 align-top">
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 bg-status-fail-bg border border-status-fail-border text-status-fail-text font-label-sm text-label-sm rounded font-medium">
+<span class="material-symbols-outlined text-xs" data-icon="error">error</span>
+                      {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.desconectado"}}
+                    </span>
+<div class="font-label-sm text-label-sm text-status-fail-text mt-1">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.json_rpc_handshake_fail"}}</div>
+<div class="font-label-sm text-[11px] text-text-tertiary font-code-inline">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.code_32000_init_timeout"}}</div>
+</td>
+<td class="py-3 px-4 align-top">
+<div class="font-label-sm text-label-sm text-text-tertiary font-medium">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.0_tools_disponiveis"}}</div>
+<div class="font-body-sm text-body-sm text-status-fail-text mt-1">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.capabilities_negadas"}}</div>
+</td>
+<td class="py-3 px-4 align-top">
+<div class="flex flex-col gap-1">
+<div class="flex items-center gap-1 font-code-inline text-code-inline text-text-tertiary">
+<span class="w-1.5 h-1.5 bg-status-fail-text rounded-full"></span>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.nenhum_agente_ativo"}}</span>
+</div>
+</div>
+</td>
+<td class="py-3 px-4 align-top text-right">
+<div class="inline-flex items-center gap-1">
+<button class="px-2 py-1 font-label-sm text-label-sm border border-status-fail-border bg-canvas-base text-status-fail-text hover:bg-status-fail-bg rounded">
+                        {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.re_tentar_handshake"}}
+                      </button>
+<button class="px-2 py-1 font-label-sm text-label-sm border border-border-muted bg-canvas-base hover:bg-canvas-subtle text-text-primary rounded">
+                        {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.diagnostico"}}
+                      </button>
+</div>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+<!-- Table Bottom Status Bar -->
+<div class="px-6 py-2 border-t border-border-subtle bg-canvas-subtle shrink-0 flex items-center justify-between font-label-sm text-label-sm text-text-secondary">
+<div class="flex items-center gap-3">
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.sessao_de_auditoria"}} <span class="font-code-inline text-text-primary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.0x4a91_bc11"}}</span></span>
+<span>•</span>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.canal_json_rpc"}} <span class="text-status-pass-text font-medium">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.estavel_sse_heartbeat_15s"}}</span></span>
+</div>
+<div>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.mostrando_5_de_5_servidores_de_conte"}}</span>
+</div>
+</div>
+</section>
+<!-- RIGHT: TOOL INSPECTOR & CAPABILITIES DRAWER (Split View) -->
+<aside class="w-96 xl:w-[440px] flex flex-col bg-canvas-subtle border-l border-border-subtle overflow-hidden shrink-0">
+<!-- Inspector Header -->
+<div class="p-4 border-b border-border-subtle bg-canvas-base shrink-0 flex items-center justify-between">
+<div>
+<div class="font-label-sm text-[11px] text-text-tertiary uppercase tracking-wider font-semibold">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.tool_inspector_capabilities"}}</div>
+<div class="font-headline-sm text-headline-sm font-bold text-text-primary mt-0.5">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.hackenproof_security_intel"}}</div>
+</div>
+<div class="flex items-center gap-1">
+<span class="font-label-sm text-[10px] px-1.5 py-0.5 bg-status-pass-bg border border-status-pass-border text-status-pass-text rounded">
+                {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.live_sse"}}
+              </span>
+<button class="p-1 text-text-secondary hover:text-text-primary" title="{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.recarregar_schemas"}}">
+<span class="material-symbols-outlined text-sm" data-icon="refresh">refresh</span>
+</button>
+</div>
+</div>
+<!-- Inspector Body (Scrollable) -->
+<div class="flex-1 overflow-y-auto p-4 space-y-4">
+<!-- Security Sandboxing Status Card -->
+<div class="p-3 bg-canvas-base border border-border-subtle rounded">
+<div class="font-label-sm text-label-sm font-semibold text-text-primary flex items-center gap-1.5">
+<span class="material-symbols-outlined text-sm text-secondary" data-icon="shield">shield</span>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.isolamento_e_seguranca_sandbox_guard"}}</span>
+</div>
+<div class="mt-2.5 grid grid-cols-2 gap-2 text-label-sm font-label-sm">
+<div class="p-2 bg-canvas-subtle border border-border-subtle rounded">
+<span class="text-text-tertiary block text-[10px]">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.acesso_de_rede"}}</span>
+<span class="font-medium text-text-primary flex items-center gap-1 mt-0.5">
+<span class="w-1.5 h-1.5 bg-status-pass-text rounded-full"></span>
+                    {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.restrito_a_whitelist"}}
+                  </span>
+</div>
+<div class="p-2 bg-canvas-subtle border border-border-subtle rounded">
+<span class="text-text-tertiary block text-[10px]">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.permissao_fs_local"}}</span>
+<span class="font-medium text-text-primary flex items-center gap-1 mt-0.5">
+<span class="w-1.5 h-1.5 bg-status-fail-text rounded-full"></span>
+                    {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.no_access_bloqueado"}}
+                  </span>
+</div>
+<div class="p-2 bg-canvas-subtle border border-border-subtle rounded">
+<span class="text-text-tertiary block text-[10px]">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.wer_enclave_state"}}</span>
+<span class="font-medium text-text-primary flex items-center gap-1 mt-0.5">
+<span class="w-1.5 h-1.5 bg-status-pass-text rounded-full"></span>
+                    {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.read_only_sealed"}}
+                  </span>
+</div>
+<div class="p-2 bg-canvas-subtle border border-border-subtle rounded">
+<span class="text-text-tertiary block text-[10px]">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.jcs_signatures"}}</span>
+<span class="font-medium text-text-primary flex items-center gap-1 mt-0.5">
+<span class="w-1.5 h-1.5 bg-status-pass-text rounded-full"></span>
+                    {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.obrigatorio_strict"}}
+                  </span>
+</div>
+</div>
+</div>
+<!-- Exposed Tools List -->
+<div class="space-y-3">
+<div class="flex items-center justify-between">
+<span class="font-label-sm text-label-sm font-semibold uppercase tracking-wider text-text-tertiary">
+                  {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.schemas_declarados_mcp_tools"}}
+                </span>
+<span class="font-label-sm text-label-sm text-text-secondary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.6_tools_ativas"}}</span>
+</div>
+<!-- Tool 1: verify_smart_contract (Expanded) -->
+<div class="p-3 bg-canvas-base border border-border-subtle rounded">
+<div class="flex items-start justify-between">
+<div class="flex items-center gap-2">
+<span class="font-code-inline text-code-inline font-semibold text-text-primary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.verify_smart_contract"}}</span>
+<span class="font-label-sm text-[10px] px-1 bg-surface-container-high text-text-secondary rounded">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.mutation_none"}}</span>
+</div>
+<span class="material-symbols-outlined text-sm text-text-tertiary" data-icon="data_object">data_object</span>
+</div>
+<p class="font-body-sm text-body-sm text-text-secondary mt-1">
+                  {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.valida_bytecode_evm_contra_bases_cve"}}
+                </p>
+<!-- Input Schema JSON View -->
+<div class="mt-2.5">
+<div class="text-[11px] font-label-sm text-text-tertiary mb-1">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.input_arguments_json_schema_draft_07"}}</div>
+<pre class="p-2 bg-canvas-subtle border border-border-subtle rounded font-code-inline text-[11px] text-text-secondary overflow-x-auto leading-relaxed">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.contract_address_0x_chain_id_1_compi"}}</pre>
+</div>
+<div class="mt-2 pt-2 border-t border-border-subtle flex items-center justify-between text-[11px] font-label-sm">
+<span class="text-text-tertiary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.tempo_medio_de_resposta_180ms"}}</span>
+<button class="text-primary hover:underline font-semibold flex items-center gap-0.5">
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.simular_chamada"}}</span>
+<span class="material-symbols-outlined text-xs" data-icon="play_arrow">play_arrow</span>
+</button>
+</div>
+</div>
+<!-- Tool 2: fetch_cve_exploit -->
+<div class="p-3 bg-canvas-base border border-border-subtle rounded">
+<div class="flex items-start justify-between">
+<div class="flex items-center gap-2">
+<span class="font-code-inline text-code-inline font-semibold text-text-primary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.fetch_cve_exploit"}}</span>
+<span class="font-label-sm text-[10px] px-1 bg-surface-container-high text-text-secondary rounded">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.query"}}</span>
+</div>
+<span class="material-symbols-outlined text-sm text-text-tertiary" data-icon="data_object">data_object</span>
+</div>
+<p class="font-body-sm text-body-sm text-text-secondary mt-1">
+                  {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.recupera_vetores_de_exploit_conhecid"}}
+                </p>
+<div class="mt-2 flex items-center gap-2 font-label-sm text-[11px] text-text-tertiary">
+<span class="font-code-inline">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.cve_id_string_required"}}</span>
+<span>•</span>
+<span class="font-code-inline">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.severity_min_float"}}</span>
+</div>
+</div>
+<!-- Tool 3: audit_report_hash -->
+<div class="p-3 bg-canvas-base border border-border-subtle rounded">
+<div class="flex items-start justify-between">
+<div class="flex items-center gap-2">
+<span class="font-code-inline text-code-inline font-semibold text-text-primary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.audit_report_hash"}}</span>
+<span class="font-label-sm text-[10px] px-1 bg-surface-container-high text-text-secondary rounded">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.attestation"}}</span>
+</div>
+<span class="material-symbols-outlined text-sm text-text-tertiary" data-icon="data_object">data_object</span>
+</div>
+<p class="font-body-sm text-body-sm text-text-secondary mt-1">
+                  {{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.verifica_a_prova_de_inclusao_do_rela"}}
+                </p>
+</div>
+</div>
+<!-- Raw JSON-RPC Handshake Capabilities -->
+<div class="p-3 bg-canvas-base border border-border-subtle rounded">
+<div class="flex items-center justify-between mb-2">
+<span class="font-label-sm text-label-sm font-semibold text-text-primary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.server_capabilities_raw_negotiated"}}</span>
+<span class="font-code-inline text-[10px] text-text-tertiary">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.mcp_initialize"}}</span>
+</div>
+<pre class="p-2 bg-canvas-subtle border border-border-subtle rounded font-code-inline text-[10px] text-text-secondary overflow-x-auto leading-relaxed">{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.protocolversion_2024_11_05_capabilit"}}</pre>
+</div>
+</div>
+<!-- Inspector Footer Actions -->
+<div class="p-3 border-t border-border-subtle bg-canvas-base shrink-0 flex items-center justify-between">
+<button class="px-2.5 py-1.5 text-label-sm font-label-sm border border-border-muted bg-canvas-base text-text-primary hover:bg-canvas-subtle rounded flex items-center gap-1">
+<span class="material-symbols-outlined text-sm" data-icon="download">download</span>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.exportar_schemas"}}</span>
+</button>
+<button class="px-3 py-1.5 text-label-sm font-label-sm bg-primary text-on-primary hover:bg-neutral-800 rounded flex items-center gap-1 font-medium">
+<span class="material-symbols-outlined text-sm" data-icon="tune">tune</span>
+<span>{{t "stitch_os.gest_o_de_servidores_mcp_ecr_61.editar_configuracao"}}</span>
+</button>
+</div>
+</aside>
+</div>
+</main>
+</div>
+</body>

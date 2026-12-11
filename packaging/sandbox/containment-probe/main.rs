@@ -80,6 +80,7 @@ fn read_table(path: &str) -> io::Result<String> {
 #[derive(Clone)]
 struct SeccompCase {
     id: String,
+    #[allow(dead_code)]
     rule_id: String,
     number: u64,
     expected: String,
