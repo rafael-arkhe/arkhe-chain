@@ -1,0 +1,550 @@
+<body class="h-full flex flex-col font-body-md text-text-primary bg-canvas-subtle antialiased select-none">
+<!-- TopNavBar (Shared Component JSON Implementation) -->
+<header class="w-full px-6 h-14 flex items-center justify-between border-b border-border-subtle bg-canvas-base max-w-full fixed top-0 left-0 right-0 z-50">
+<!-- Brand Anchor & Node Telemetry -->
+<div class="flex items-center gap-6">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[20px]" data-icon="shield">shield</span>
+<span class="text-headline-sm font-headline-sm font-semibold tracking-tight text-primary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.arkhe_protocol_engine"}}</span>
+</div>
+<div class="h-4 w-px bg-border-subtle"></div>
+<!-- Node Status & Regulatory Proof Flags -->
+<div class="flex items-center gap-2">
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-status-pass-border bg-status-pass-bg text-status-pass-text font-label-sm text-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-status-pass-text"></span>
+          {{t "stitch_os.desktop_shell_command_palette_ecr_3.kernel_v4_2_online_fips_140_3"}}
+        </span>
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-border-muted bg-surface-container-low text-text-secondary font-label-sm text-label-sm">
+          {{t "stitch_os.desktop_shell_command_palette_ecr_3.bacen_icp_brasil_validated"}}
+        </span>
+</div>
+</div>
+<!-- Central Global Search Command Trigger -->
+<button class="flex items-center justify-between w-96 px-3 py-1.5 bg-canvas-subtle border border-border-subtle hover:border-text-secondary rounded text-text-secondary transition-colors duration-150 group" onclick="toggleCommandPalette()">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-text-tertiary" data-icon="search">search</span>
+<span class="font-body-sm text-body-sm text-text-tertiary group-hover:text-text-primary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.procurar_por_hash_leaf_did_ou_acao"}}</span>
+</div>
+<kbd class="px-1.5 py-0.5 text-[10px] font-label-sm border border-border-muted bg-canvas-base rounded text-text-secondary font-semibold">{{t "stitch_os.desktop_shell_command_palette_ecr_3.k"}}</kbd>
+</button>
+<!-- Navigation & Operador Actions -->
+<div class="flex items-center gap-3">
+<div class="flex items-center gap-1">
+<button class="p-1.5 text-text-secondary hover:text-text-primary hover:bg-canvas-subtle rounded transition-colors" title="{{t "stitch_os.desktop_shell_command_palette_ecr_3.copiar_hash_do_estado_atual"}}">
+<span class="material-symbols-outlined text-[18px]" data-icon="content_copy">content_copy</span>
+</button>
+<button class="p-1.5 text-text-secondary hover:text-text-primary hover:bg-canvas-subtle rounded transition-colors" title="{{t "stitch_os.desktop_shell_command_palette_ecr_3.exportar_jcs_canonical"}}">
+<span class="material-symbols-outlined text-[18px]" data-icon="download">download</span>
+</button>
+<button class="p-1.5 text-text-secondary hover:text-text-primary hover:bg-canvas-subtle rounded transition-colors" title="{{t "stitch_os.desktop_shell_command_palette_ecr_3.terminal_rpc"}}">
+<span class="material-symbols-outlined text-[18px]" data-icon="terminal">terminal</span>
+</button>
+</div>
+<div class="h-4 w-px bg-border-subtle"></div>
+<button class="px-2.5 py-1 text-body-sm font-headline-sm font-medium border border-border-muted bg-canvas-base hover:bg-canvas-subtle text-text-primary rounded transition-colors">
+        {{t "stitch_os.desktop_shell_command_palette_ecr_3.exportar_jcs"}}
+      </button>
+<button class="px-2.5 py-1 text-body-sm font-headline-sm font-medium bg-primary text-on-primary rounded hover:bg-neutral-800 transition-colors">
+        {{t "stitch_os.desktop_shell_command_palette_ecr_3.verificar_offline_wasm"}}
+      </button>
+<!-- Certified Operator Tag -->
+<div class="flex items-center gap-2 pl-2">
+<div class="w-7 h-7 rounded bg-surface-container-high border border-border-subtle flex items-center justify-center font-label-sm text-label-sm text-text-primary">
+          OP
+        </div>
+</div>
+</div>
+</header>
+<!-- SideNavBar (Dense Audit Nav) -->
+<aside class="fixed top-14 left-0 bottom-0 w-64 flex flex-col justify-between p-3 border-r border-border-subtle bg-canvas-subtle z-40">
+<div class="space-y-4">
+<!-- Node Header -->
+<div class="px-2 py-1">
+<div class="text-headline-sm font-headline-sm font-bold text-text-primary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.arkhe_kernel_v4_2"}}</div>
+<div class="font-code-inline text-code-inline text-text-tertiary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.mmr_checkpoint_849_204"}}</div>
+</div>
+<!-- Navigation Links -->
+<nav class="space-y-0.5">
+<a class="flex items-center gap-3 px-3 py-2 text-text-primary bg-canvas-base border-l-2 border-primary font-medium text-body-sm" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="verified_user">verified_user</span>
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.explorador_de_provas"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="memory">memory</span>
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.atestacao_de_enclave"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="hub">hub</span>
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.ancora_rekor"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="fact_check">fact_check</span>
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.status_list_v1_0"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="key">key</span>
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.chaves_ed25519"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="history">history</span>
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.log_de_raiz_de_epoca"}}</span>
+</a>
+</nav>
+</div>
+<!-- Navigation Footer Actions -->
+<div class="pt-3 border-t border-border-subtle space-y-1">
+<button class="w-full flex items-center justify-center gap-1.5 py-1.5 bg-canvas-base hover:bg-surface-container-high border border-border-subtle text-text-primary font-headline-sm text-body-sm font-medium rounded transition-colors mb-2">
+<span class="material-symbols-outlined text-[16px]" data-icon="anchor">anchor</span>
+        {{t "stitch_os.desktop_shell_command_palette_ecr_3.anchor_state"}}
+      </button>
+<a class="flex items-center gap-3 px-3 py-1.5 text-text-secondary hover:text-text-primary text-body-sm transition-colors" href="#">
+<span class="material-symbols-outlined text-[16px]" data-icon="terminal">terminal</span>
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.diagnostico_do_sistema"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-1.5 text-text-secondary hover:text-text-primary text-body-sm transition-colors" href="#">
+<span class="material-symbols-outlined text-[16px]" data-icon="menu_book">menu_book</span>
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.documentacao_da_api"}}</span>
+</a>
+</div>
+</aside>
+<!-- Main Canvas Content Area -->
+<main class="ml-64 mt-14 mb-10 p-6 flex-1 flex flex-col gap-6 max-w-7xl">
+<!-- Workspace Overview Header -->
+<div class="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-border-subtle gap-4">
+<div>
+<h1 class="font-headline-lg text-headline-lg text-text-primary font-semibold tracking-tight">{{t "stitch_os.desktop_shell_command_palette_ecr_3.launcher_de_protocolo_ambiente_opera"}}</h1>
+<p class="font-body-md text-body-md text-text-secondary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.tela_3_f0_ponto_de_ancoragem_estatic"}}</p>
+</div>
+<div class="flex items-center gap-3">
+<div class="text-right">
+<div class="font-label-sm text-label-sm text-text-tertiary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.root_blake3_atual"}}</div>
+<div class="font-code-inline text-code-inline font-medium text-text-primary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.b3_7f28_a091"}}</div>
+</div>
+<button class="px-3 py-1.5 bg-primary text-on-primary text-body-sm font-medium rounded hover:bg-neutral-800 transition-colors flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px]" data-icon="refresh">refresh</span>
+          {{t "stitch_os.desktop_shell_command_palette_ecr_3.sincronizar_epoch"}}
+        </button>
+</div>
+</div>
+<!-- Integrated Central Command Palette (Visible / Focus Area) -->
+<div class="w-full bg-canvas-base border border-border-subtle rounded-lg shadow-sm overflow-hidden">
+<!-- Search Input Toolbar -->
+<div class="px-4 py-3 border-b border-border-subtle flex items-center gap-3 bg-canvas-base">
+<span class="material-symbols-outlined text-text-secondary text-[20px]" data-icon="search">search</span>
+<input class="flex-1 bg-transparent border-0 p-0 font-code-inline text-body-md text-text-primary focus:ring-0 placeholder:text-text-tertiary focus:outline-none" placeholder="{{t "stitch_os.desktop_shell_command_palette_ecr_3.procurar_por_hash_blake3_did_numero"}}" type="text" value="b3:0x8fbc92c0..."/>
+<div class="flex items-center gap-1.5">
+<span class="px-1.5 py-0.5 rounded border border-status-pass-border bg-status-pass-bg text-status-pass-text font-label-sm text-label-sm">{{t "stitch_os.desktop_shell_command_palette_ecr_3.blake3_match"}}</span>
+<kbd class="px-2 py-0.5 text-[10px] font-label-sm border border-border-muted bg-canvas-subtle text-text-secondary rounded">{{t "stitch_os.desktop_shell_command_palette_ecr_3.esc_para_limpar"}}</kbd>
+</div>
+</div>
+<!-- Categorized Instant Results -->
+<div class="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-border-subtle bg-canvas-subtle">
+<!-- Fast Actions Section -->
+<div class="p-4 space-y-3">
+<div class="flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-text-tertiary font-semibold tracking-wider">{{t "stitch_os.desktop_shell_command_palette_ecr_3.acoes_rapidas"}}</span>
+<span class="font-code-inline text-[10px] text-text-tertiary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.4_disponiveis"}}</span>
+</div>
+<div class="space-y-1">
+<button class="w-full text-left p-2 rounded hover:bg-canvas-base border border-transparent hover:border-border-subtle flex items-center justify-between group transition-colors">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-secondary group-hover:text-primary text-[18px]" data-icon="verified">verified</span>
+<span class="font-body-sm text-body-sm text-text-primary font-medium">{{t "stitch_os.desktop_shell_command_palette_ecr_3.verificar_recibo_offline_wasm"}}</span>
+</div>
+<span class="font-label-sm text-[10px] text-text-tertiary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.alt_v"}}</span>
+</button>
+<button class="w-full text-left p-2 rounded hover:bg-canvas-base border border-transparent hover:border-border-subtle flex items-center justify-between group transition-colors">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-secondary group-hover:text-primary text-[18px]" data-icon="anchor">anchor</span>
+<span class="font-body-sm text-body-sm text-text-primary font-medium">{{t "stitch_os.desktop_shell_command_palette_ecr_3.ancorar_estado_imediatamente"}}</span>
+</div>
+<span class="font-label-sm text-[10px] text-text-tertiary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.alt_a"}}</span>
+</button>
+<button class="w-full text-left p-2 rounded hover:bg-canvas-base border border-transparent hover:border-border-subtle flex items-center justify-between group transition-colors">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-secondary group-hover:text-primary text-[18px]" data-icon="add_moderator">add_moderator</span>
+<span class="font-body-sm text-body-sm text-text-primary font-medium">{{t "stitch_os.desktop_shell_command_palette_ecr_3.provisionar_nova_chave_ed25519"}}</span>
+</div>
+<span class="font-label-sm text-[10px] text-text-tertiary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.alt_k"}}</span>
+</button>
+<button class="w-full text-left p-2 rounded bg-status-fail-bg/40 hover:bg-status-fail-bg border border-status-fail-border flex items-center justify-between group transition-colors">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-status-fail-text text-[18px]" data-icon="dangerous">dangerous</span>
+<span class="font-body-sm text-body-sm text-status-fail-text font-medium">{{t "stitch_os.desktop_shell_command_palette_ecr_3.acionar_fail_closed_tela_36"}}</span>
+</div>
+<span class="font-label-sm text-[10px] text-status-fail-text font-semibold">{{t "stitch_os.desktop_shell_command_palette_ecr_3.kill_0"}}</span>
+</button>
+</div>
+</div>
+<!-- Recent Hashes & History -->
+<div class="p-4 space-y-3">
+<div class="flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-text-tertiary font-semibold tracking-wider">{{t "stitch_os.desktop_shell_command_palette_ecr_3.historico_hashes_recentes"}}</span>
+<span class="font-code-inline text-[10px] text-text-tertiary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.ultimas_24h"}}</span>
+</div>
+<div class="space-y-1">
+<div class="p-2 rounded bg-canvas-base border border-border-subtle flex flex-col gap-1 cursor-pointer hover:border-text-secondary">
+<div class="flex items-center justify-between">
+<span class="font-body-sm text-body-sm font-medium text-text-primary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.recibo_pix_e00038166"}}</span>
+<span class="px-1.5 py-0.2 rounded border border-status-pass-border bg-status-pass-bg text-status-pass-text font-label-sm text-[10px]">{{t "stitch_os.desktop_shell_command_palette_ecr_3.incluido"}}</span>
+</div>
+<div class="font-code-inline text-code-inline text-text-tertiary truncate">{{t "stitch_os.desktop_shell_command_palette_ecr_3.b3_8fbc92c019284fa6e890cd12e"}}</div>
+</div>
+<div class="p-2 rounded bg-canvas-base border border-border-subtle flex flex-col gap-1 cursor-pointer hover:border-text-secondary">
+<div class="flex items-center justify-between">
+<span class="font-body-sm text-body-sm font-medium text-text-primary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.mmr_leaf_849_204"}}</span>
+<span class="px-1.5 py-0.2 rounded border border-status-pass-border bg-status-pass-bg text-status-pass-text font-label-sm text-[10px]">{{t "stitch_os.desktop_shell_command_palette_ecr_3.checkpoint"}}</span>
+</div>
+<div class="font-code-inline text-code-inline text-text-tertiary truncate">{{t "stitch_os.desktop_shell_command_palette_ecr_3.sha256_d82e817c1a8934df9021"}}</div>
+</div>
+<div class="p-2 rounded bg-canvas-base border border-border-subtle flex flex-col gap-1 cursor-pointer hover:border-text-secondary">
+<div class="flex items-center justify-between">
+<span class="font-body-sm text-body-sm font-medium text-text-primary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.contrato_hackenproof_attest"}}</span>
+<span class="px-1.5 py-0.2 rounded border border-status-pending-border bg-status-pending-bg text-status-pending-text font-label-sm text-[10px]">{{t "stitch_os.desktop_shell_command_palette_ecr_3.auditoria_pendente"}}</span>
+</div>
+<div class="font-code-inline text-code-inline text-text-tertiary truncate">{{t "stitch_os.desktop_shell_command_palette_ecr_3.0x918f_4e10"}}</div>
+</div>
+</div>
+</div>
+<!-- System Screens & Subsystems -->
+<div class="p-4 space-y-3">
+<div class="flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-text-tertiary font-semibold tracking-wider">{{t "stitch_os.desktop_shell_command_palette_ecr_3.telas_subsistemas"}}</span>
+<span class="font-code-inline text-[10px] text-text-tertiary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.registro_fips"}}</span>
+</div>
+<div class="space-y-1">
+<a class="p-2 rounded hover:bg-canvas-base border border-transparent hover:border-border-subtle flex items-center justify-between group transition-colors" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-secondary group-hover:text-primary text-[18px]" data-icon="developer_board">developer_board</span>
+<div>
+<div class="font-body-sm text-body-sm text-text-primary font-medium">{{t "stitch_os.desktop_shell_command_palette_ecr_3.mcp_server_management"}}</div>
+<div class="font-code-inline text-[11px] text-text-tertiary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.tela_61_orquestracao_de_agentes"}}</div>
+</div>
+</div>
+<span class="material-symbols-outlined text-[16px] text-text-tertiary" data-icon="chevron_right">chevron_right</span>
+</a>
+<a class="p-2 rounded hover:bg-canvas-base border border-transparent hover:border-border-subtle flex items-center justify-between group transition-colors" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-secondary group-hover:text-primary text-[18px]" data-icon="badge">badge</span>
+<div>
+<div class="font-body-sm text-body-sm text-text-primary font-medium">{{t "stitch_os.desktop_shell_command_palette_ecr_3.kya_passport_registry"}}</div>
+<div class="font-code-inline text-[11px] text-text-tertiary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.tela_19_identidade_soberana"}}</div>
+</div>
+</div>
+<span class="material-symbols-outlined text-[16px] text-text-tertiary" data-icon="chevron_right">chevron_right</span>
+</a>
+<a class="p-2 rounded hover:bg-canvas-base border border-transparent hover:border-border-subtle flex items-center justify-between group transition-colors" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-secondary group-hover:text-primary text-[18px]" data-icon="schedule">schedule</span>
+<div>
+<div class="font-body-sm text-body-sm text-text-primary font-medium">{{t "stitch_os.desktop_shell_command_palette_ecr_3.scheduled_runs_cron_daemon"}}</div>
+<div class="font-code-inline text-[11px] text-text-tertiary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.tela_63_ancoragem_periodica"}}</div>
+</div>
+</div>
+<span class="material-symbols-outlined text-[16px] text-text-tertiary" data-icon="chevron_right">chevron_right</span>
+</a>
+</div>
+</div>
+</div>
+</div>
+<!-- App Launcher Grid (Bento Matrix) -->
+<div class="space-y-4">
+<div class="flex items-center justify-between">
+<h2 class="font-headline-sm text-headline-sm font-semibold text-text-primary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.modulos_de_producao_e_ferramentas_cr"}}</h2>
+<span class="font-label-sm text-label-sm text-text-tertiary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.disciplina_operacional_100_auditavel"}}</span>
+</div>
+<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+<!-- Category 1: Módulos de Verificação -->
+<div class="bg-canvas-base border border-border-subtle rounded p-4 flex flex-col justify-between hover:border-text-secondary transition-colors">
+<div class="space-y-3">
+<div class="flex items-center justify-between">
+<span class="p-2 bg-canvas-subtle border border-border-subtle rounded text-text-primary">
+<span class="material-symbols-outlined text-[20px]" data-icon="payments">payments</span>
+</span>
+<span class="px-1.5 py-0.5 rounded border border-status-pass-border bg-status-pass-bg text-status-pass-text font-label-sm text-[10px]">{{t "stitch_os.desktop_shell_command_palette_ecr_3.pix_spi_v2"}}</span>
+</div>
+<div>
+<h3 class="font-headline-sm text-headline-sm font-semibold text-text-primary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.validador_de_transacoes_pix"}}</h3>
+<p class="font-body-sm text-body-sm text-text-secondary mt-1">{{t "stitch_os.desktop_shell_command_palette_ecr_3.conformidade_sincrona_com_o_regulame"}}</p>
+</div>
+<div class="pt-2 font-code-inline text-[11px] text-text-tertiary border-t border-border-subtle flex justify-between">
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.taxa_erro_0_00"}}</span>
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.tps_1_842"}}</span>
+</div>
+</div>
+<div class="pt-4 mt-auto">
+<button class="w-full py-1.5 px-3 bg-canvas-subtle hover:bg-surface-container-high border border-border-subtle rounded font-body-sm text-body-sm font-medium text-text-primary flex items-center justify-center gap-1.5 transition-colors">
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.abrir_verificador"}}</span>
+<span class="material-symbols-outlined text-[14px]" data-icon="arrow_forward">arrow_forward</span>
+</button>
+</div>
+</div>
+<div class="bg-canvas-base border border-border-subtle rounded p-4 flex flex-col justify-between hover:border-text-secondary transition-colors">
+<div class="space-y-3">
+<div class="flex items-center justify-between">
+<span class="p-2 bg-canvas-subtle border border-border-subtle rounded text-text-primary">
+<span class="material-symbols-outlined text-[20px]" data-icon="account_tree">account_tree</span>
+</span>
+<span class="px-1.5 py-0.5 rounded border border-status-pass-border bg-status-pass-bg text-status-pass-text font-label-sm text-[10px]">{{t "stitch_os.desktop_shell_command_palette_ecr_3.mmr_core"}}</span>
+</div>
+<div>
+<h3 class="font-headline-sm text-headline-sm font-semibold text-text-primary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.inspetor_de_inclusao_mmr"}}</h3>
+<p class="font-body-sm text-body-sm text-text-secondary mt-1">{{t "stitch_os.desktop_shell_command_palette_ecr_3.geracao_de_provas_de_trilha_para_ver"}}</p>
+</div>
+<div class="pt-2 font-code-inline text-[11px] text-text-tertiary border-t border-border-subtle flex justify-between">
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.depth_24"}}</span>
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.roots_849k"}}</span>
+</div>
+</div>
+<div class="pt-4 mt-auto">
+<button class="w-full py-1.5 px-3 bg-canvas-subtle hover:bg-surface-container-high border border-border-subtle rounded font-body-sm text-body-sm font-medium text-text-primary flex items-center justify-center gap-1.5 transition-colors">
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.examinar_folhas"}}</span>
+<span class="material-symbols-outlined text-[14px]" data-icon="arrow_forward">arrow_forward</span>
+</button>
+</div>
+</div>
+<div class="bg-canvas-base border border-border-subtle rounded p-4 flex flex-col justify-between hover:border-text-secondary transition-colors">
+<div class="space-y-3">
+<div class="flex items-center justify-between">
+<span class="p-2 bg-canvas-subtle border border-border-subtle rounded text-text-primary">
+<span class="material-symbols-outlined text-[20px]" data-icon="workspace_premium">workspace_premium</span>
+</span>
+<span class="px-1.5 py-0.5 rounded border border-border-muted bg-surface-container-low text-text-secondary font-label-sm text-[10px]">{{t "stitch_os.desktop_shell_command_palette_ecr_3.mp_2_200_2"}}</span>
+</div>
+<div>
+<h3 class="font-headline-sm text-headline-sm font-semibold text-text-primary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.validador_icp_brasil_e_cnpj"}}</h3>
+<p class="font-body-sm text-body-sm text-text-secondary mt-1">{{t "stitch_os.desktop_shell_command_palette_ecr_3.validacao_e_verificacao_de_cadeias_x"}}</p>
+</div>
+<div class="pt-2 font-code-inline text-[11px] text-text-tertiary border-t border-border-subtle flex justify-between">
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.status_ocsp_ativo"}}</span>
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.cadeia_v11"}}</span>
+</div>
+</div>
+<div class="pt-4 mt-auto">
+<button class="w-full py-1.5 px-3 bg-canvas-subtle hover:bg-surface-container-high border border-border-subtle rounded font-body-sm text-body-sm font-medium text-text-primary flex items-center justify-center gap-1.5 transition-colors">
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.validar_assinatura"}}</span>
+<span class="material-symbols-outlined text-[14px]" data-icon="arrow_forward">arrow_forward</span>
+</button>
+</div>
+</div>
+<!-- Category 2: Autonomia & Agentes -->
+<div class="bg-canvas-base border border-border-subtle rounded p-4 flex flex-col justify-between hover:border-text-secondary transition-colors">
+<div class="space-y-3">
+<div class="flex items-center justify-between">
+<span class="p-2 bg-canvas-subtle border border-border-subtle rounded text-text-primary">
+<span class="material-symbols-outlined text-[20px]" data-icon="fingerprint">fingerprint</span>
+</span>
+<span class="px-1.5 py-0.5 rounded border border-status-pass-border bg-status-pass-bg text-status-pass-text font-label-sm text-[10px]">{{t "stitch_os.desktop_shell_command_palette_ecr_3.kya_v1_0"}}</span>
+</div>
+<div>
+<h3 class="font-headline-sm text-headline-sm font-semibold text-text-primary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.kya_passport_registry"}}</h3>
+<p class="font-body-sm text-body-sm text-text-secondary mt-1">{{t "stitch_os.desktop_shell_command_palette_ecr_3.emissao_e_controle_de_credenciais_pa"}}</p>
+</div>
+<div class="pt-2 font-code-inline text-[11px] text-text-tertiary border-t border-border-subtle flex justify-between">
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.dids_ativos_42"}}</span>
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.revogados_0"}}</span>
+</div>
+</div>
+<div class="pt-4 mt-auto">
+<button class="w-full py-1.5 px-3 bg-canvas-subtle hover:bg-surface-container-high border border-border-subtle rounded font-body-sm text-body-sm font-medium text-text-primary flex items-center justify-center gap-1.5 transition-colors">
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.aceder_passaportes"}}</span>
+<span class="material-symbols-outlined text-[14px]" data-icon="arrow_forward">arrow_forward</span>
+</button>
+</div>
+</div>
+<!-- Category 3: Evidência & WormGraph -->
+<div class="bg-canvas-base border border-border-subtle rounded p-4 flex flex-col justify-between hover:border-text-secondary transition-colors">
+<div class="space-y-3">
+<div class="flex items-center justify-between">
+<span class="p-2 bg-canvas-subtle border border-border-subtle rounded text-text-primary">
+<span class="material-symbols-outlined text-[20px]" data-icon="conversion_path">conversion_path</span>
+</span>
+<span class="px-1.5 py-0.5 rounded border border-border-muted bg-surface-container-low text-text-secondary font-label-sm text-[10px]">{{t "stitch_os.desktop_shell_command_palette_ecr_3.dag_directed"}}</span>
+</div>
+<div>
+<h3 class="font-headline-sm text-headline-sm font-semibold text-text-primary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.artefatos_wormgraph_causal_dag"}}</h3>
+<p class="font-body-sm text-body-sm text-text-secondary mt-1">{{t "stitch_os.desktop_shell_command_palette_ecr_3.exploracao_visual_da_cadeia_de_causa"}}</p>
+</div>
+<div class="pt-2 font-code-inline text-[11px] text-text-tertiary border-t border-border-subtle flex justify-between">
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.nos_dag_1_2m"}}</span>
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.ciclos_0_strict"}}</span>
+</div>
+</div>
+<div class="pt-4 mt-auto">
+<button class="w-full py-1.5 px-3 bg-canvas-subtle hover:bg-surface-container-high border border-border-subtle rounded font-body-sm text-body-sm font-medium text-text-primary flex items-center justify-center gap-1.5 transition-colors">
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.inspecionar_grafo"}}</span>
+<span class="material-symbols-outlined text-[14px]" data-icon="arrow_forward">arrow_forward</span>
+</button>
+</div>
+</div>
+<div class="bg-canvas-base border border-border-subtle rounded p-4 flex flex-col justify-between hover:border-text-secondary transition-colors">
+<div class="space-y-3">
+<div class="flex items-center justify-between">
+<span class="p-2 bg-canvas-subtle border border-border-subtle rounded text-text-primary">
+<span class="material-symbols-outlined text-[20px]" data-icon="rule">rule</span>
+</span>
+<span class="px-1.5 py-0.5 rounded border border-status-pass-border bg-status-pass-bg text-status-pass-text font-label-sm text-[10px]">{{t "stitch_os.desktop_shell_command_palette_ecr_3.w3c_ccg"}}</span>
+</div>
+<div>
+<h3 class="font-headline-sm text-headline-sm font-semibold text-text-primary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.bitstring_status_list_v1_0"}}</h3>
+<p class="font-body-sm text-body-sm text-text-secondary mt-1">{{t "stitch_os.desktop_shell_command_palette_ecr_3.estrutura_compacta_de_alta_densidade"}}</p>
+</div>
+<div class="pt-2 font-code-inline text-[11px] text-text-tertiary border-t border-border-subtle flex justify-between">
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.bits_alocados_16mb"}}</span>
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.gzip_98"}}</span>
+</div>
+</div>
+<div class="pt-4 mt-auto">
+<button class="w-full py-1.5 px-3 bg-canvas-subtle hover:bg-surface-container-high border border-border-subtle rounded font-body-sm text-body-sm font-medium text-text-primary flex items-center justify-center gap-1.5 transition-colors">
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.auditar_lista"}}</span>
+<span class="material-symbols-outlined text-[14px]" data-icon="arrow_forward">arrow_forward</span>
+</button>
+</div>
+</div>
+<div class="bg-canvas-base border border-border-subtle rounded p-4 flex flex-col justify-between hover:border-text-secondary transition-colors">
+<div class="space-y-3">
+<div class="flex items-center justify-between">
+<span class="p-2 bg-canvas-subtle border border-border-subtle rounded text-text-primary">
+<span class="material-symbols-outlined text-[20px]" data-icon="policy">policy</span>
+</span>
+<span class="px-1.5 py-0.5 rounded border border-border-muted bg-surface-container-low text-text-secondary font-label-sm text-[10px]">{{t "stitch_os.desktop_shell_command_palette_ecr_3.rfc_6962"}}</span>
+</div>
+<div>
+<h3 class="font-headline-sm text-headline-sm font-semibold text-text-primary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.rekor_rbb_anchor"}}</h3>
+<p class="font-body-sm text-body-sm text-text-secondary mt-1">{{t "stitch_os.desktop_shell_command_palette_ecr_3.conexao_transparente_ao_registro_pub"}}</p>
+</div>
+<div class="pt-2 font-code-inline text-[11px] text-text-tertiary border-t border-border-subtle flex justify-between">
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.ultima_ancoragem_4m_atras"}}</span>
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.gas_0_gwei"}}</span>
+</div>
+</div>
+<div class="pt-4 mt-auto">
+<button class="w-full py-1.5 px-3 bg-canvas-subtle hover:bg-surface-container-high border border-border-subtle rounded font-body-sm text-body-sm font-medium text-text-primary flex items-center justify-center gap-1.5 transition-colors">
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.ver_prova_rekor"}}</span>
+<span class="material-symbols-outlined text-[14px]" data-icon="arrow_forward">arrow_forward</span>
+</button>
+</div>
+</div>
+<!-- Category 4: Governança & Emergência -->
+<div class="bg-canvas-base border border-status-fail-border rounded p-4 flex flex-col justify-between hover:border-status-fail-text transition-colors">
+<div class="space-y-3">
+<div class="flex items-center justify-between">
+<span class="p-2 bg-status-fail-bg border border-status-fail-border rounded text-status-fail-text">
+<span class="material-symbols-outlined text-[20px]" data-icon="emergency_home">emergency_home</span>
+</span>
+<span class="px-1.5 py-0.5 rounded border border-status-fail-border bg-status-fail-bg text-status-fail-text font-label-sm text-[10px]">{{t "stitch_os.desktop_shell_command_palette_ecr_3.fail_closed"}}</span>
+</div>
+<div>
+<h3 class="font-headline-sm text-headline-sm font-semibold text-status-fail-text">{{t "stitch_os.desktop_shell_command_palette_ecr_3.kill_switch_parada"}}</h3>
+<p class="font-body-sm text-body-sm text-text-secondary mt-1">{{t "stitch_os.desktop_shell_command_palette_ecr_3.procedimento_de_travamento_de_emerge"}}</p>
+</div>
+<div class="pt-2 font-code-inline text-[11px] text-text-tertiary border-t border-border-subtle flex justify-between">
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.quorum_3_de_5"}}</span>
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.estado_nominal"}}</span>
+</div>
+</div>
+<div class="pt-4 mt-auto">
+<button class="w-full py-1.5 px-3 bg-status-fail-bg hover:bg-rose-100 border border-status-fail-border rounded font-body-sm text-body-sm font-medium text-status-fail-text flex items-center justify-center gap-1.5 transition-colors">
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.console_de_parada"}}</span>
+<span class="material-symbols-outlined text-[14px]" data-icon="shield_with_heart">shield_with_heart</span>
+</button>
+</div>
+</div>
+</div>
+</div>
+<!-- Active System Invariants Status Table -->
+<div class="bg-canvas-base border border-border-subtle rounded p-4">
+<div class="flex items-center justify-between pb-3 border-b border-border-subtle">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-secondary text-[18px]" data-icon="fact_check">fact_check</span>
+<h3 class="font-headline-sm text-headline-sm font-semibold text-text-primary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.regras_invariantes_constitucionais_c"}}</h3>
+</div>
+<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-2 py-0.5 rounded">
+          {{t "stitch_os.desktop_shell_command_palette_ecr_3.100_das_invariantes_ativas_verificad"}}
+        </span>
+</div>
+<div class="mt-3 overflow-x-auto">
+<table class="w-full text-left font-body-sm text-body-sm">
+<thead>
+<tr class="text-text-tertiary font-label-sm text-[11px] border-b border-border-subtle">
+<th class="pb-2 font-medium">{{t "stitch_os.desktop_shell_command_palette_ecr_3.identificador"}}</th>
+<th class="pb-2 font-medium">{{t "stitch_os.desktop_shell_command_palette_ecr_3.descricao_da_regra_invariante"}}</th>
+<th class="pb-2 font-medium">{{t "stitch_os.desktop_shell_command_palette_ecr_3.verificacao_local"}}</th>
+<th class="pb-2 font-medium text-right">{{t "stitch_os.desktop_shell_command_palette_ecr_3.execucoes_24h"}}</th>
+<th class="pb-2 font-medium text-right">{{t "stitch_os.desktop_shell_command_palette_ecr_3.estado"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-border-subtle">
+<tr>
+<td class="py-2.5 font-code-inline text-code-inline font-medium text-text-primary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.inv_bacen_01"}}</td>
+<td class="py-2.5 text-text-secondary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.assinatura_digital_valida_obrigatori"}}</td>
+<td class="py-2.5 font-code-inline text-code-inline text-text-tertiary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.rust_wasm_v2_4_native"}}</td>
+<td class="py-2.5 text-right font-code-inline text-code-inline">41,208</td>
+<td class="py-2.5 text-right">
+<span class="px-1.5 py-0.5 rounded border border-status-pass-border bg-status-pass-bg text-status-pass-text font-label-sm text-[10px]">{{t "stitch_os.desktop_shell_command_palette_ecr_3.theorem"}}</span>
+</td>
+</tr>
+<tr>
+<td class="py-2.5 font-code-inline text-code-inline font-medium text-text-primary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.inv_dag_04"}}</td>
+<td class="py-2.5 text-text-secondary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.acyclicidade_absoluta_no_wormgraph_r"}}</td>
+<td class="py-2.5 font-code-inline text-code-inline text-text-tertiary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.topological_sorter_o_n"}}</td>
+<td class="py-2.5 text-right font-code-inline text-code-inline">1,402,891</td>
+<td class="py-2.5 text-right">
+<span class="px-1.5 py-0.5 rounded border border-status-pass-border bg-status-pass-bg text-status-pass-text font-label-sm text-[10px]">{{t "stitch_os.desktop_shell_command_palette_ecr_3.theorem"}}</span>
+</td>
+</tr>
+<tr>
+<td class="py-2.5 font-code-inline text-code-inline font-medium text-text-primary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.inv_sec_09"}}</td>
+<td class="py-2.5 text-text-secondary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.enclave_intel_sgx_aws_nitro_attestat"}}</td>
+<td class="py-2.5 font-code-inline text-code-inline text-text-tertiary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.enclave_verifier_pcr0_2"}}</td>
+<td class="py-2.5 text-right font-code-inline text-code-inline">94</td>
+<td class="py-2.5 text-right">
+<span class="px-1.5 py-0.5 rounded border border-status-pass-border bg-status-pass-bg text-status-pass-text font-label-sm text-[10px]">{{t "stitch_os.desktop_shell_command_palette_ecr_3.theorem"}}</span>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+</main>
+<!-- Real-time Bottom Monitoring Dock -->
+<aside class="fixed bottom-0 left-64 right-0 h-10 bg-canvas-base border-t border-border-subtle px-6 flex items-center justify-between z-40">
+<div class="flex items-center gap-6">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-status-pass-text"></span>
+<span class="font-label-sm text-label-sm text-text-secondary">{{t "stitch_os.desktop_shell_command_palette_ecr_3.checkpoint_mmr"}} <span class="text-text-primary font-semibold">#849,204</span></span>
+</div>
+<div class="h-3 w-px bg-border-subtle"></div>
+<div class="font-label-sm text-label-sm text-text-secondary">
+        {{t "stitch_os.desktop_shell_command_palette_ecr_3.latencia_wasm"}} <span class="text-text-primary font-code-inline font-medium">{{t "stitch_os.desktop_shell_command_palette_ecr_3.0_38ms"}}</span>
+</div>
+<div class="h-3 w-px bg-border-subtle"></div>
+<div class="font-label-sm text-label-sm text-text-secondary">
+        {{t "stitch_os.desktop_shell_command_palette_ecr_3.derivacoes_irregulares"}} <span class="text-status-pass-text font-code-inline font-semibold">{{t "stitch_os.desktop_shell_command_palette_ecr_3.0_detectadas"}}</span>
+</div>
+</div>
+<!-- Formal Legal Footer -->
+<div class="flex items-center gap-4 text-text-tertiary font-label-sm text-[11px]">
+<span>{{t "stitch_os.desktop_shell_command_palette_ecr_3.conformidade_deterministica_mp_2_200"}}</span>
+<div class="h-3 w-px bg-border-subtle"></div>
+<span class="font-code-inline">{{t "stitch_os.desktop_shell_command_palette_ecr_3.arkhe_os_v4_2_0_stable"}}</span>
+</div>
+</aside>
+<!-- Interactive Hotkey Listener Script -->
+<script>
+    function toggleCommandPalette() {
+      const input = document.querySelector('input[type="text"]');
+      if (input) {
+        input.focus();
+        input.select();
+      }
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
+        e.preventDefault();
+        toggleCommandPalette();
+      }
+    });
+  </script>
+</body>

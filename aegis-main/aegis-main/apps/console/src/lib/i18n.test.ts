@@ -36,6 +36,11 @@ describe("t", () => {
     expect(t("engines.cloud")).toBe("Cloud");
   });
 
+  it("returns the pt-br catalog value by default", () => {
+    setLocale(undefined);
+    expect(t("engines.cloud")).toBe(locales["pt-br"]["engines.cloud"]);
+  });
+
   it("keeps new team lifecycle labels available in partial packs, with interpolated names and counts", () => {
     setLocale("de");
     expect(t("team.create")).toBe("Create team");
@@ -51,7 +56,7 @@ describe("t", () => {
     expect(t("engines.local")).toBe("Lokal");
     // …and a genuinely unknown tag falls back to pt-BR
     expect(setLocale("xx-YY")).toBe("pt-br");
-    expect(t("engines.local")).toBe("Local");
+    expect(t("engines.local")).toBe(locales["pt-br"]["engines.local"]);
   });
 
   it("resolves every registered locale to itself", () => {

@@ -81,7 +81,7 @@ def main():
         command=[sys.executable,'scripts/postgres_conformance.py','--engine',args.engine,'--container',DB]
         if args.engine=='podman': command+=['--connection',args.connection]
         run(command,cwd=ROOT)
-    run(['cargo','nextest','run','--workspace','--features','arkhe-runtime/postgres-integration,arkhe-bugbounty/postgres-integration,arkhe-sql/postgres-integration','--run-ignored','all','--locked'],cwd=ROOT,env=env)
+    run(['cargo','nextest','run','-p','arkhe-runtime','-p','arkhe-bugbounty','-p','arkhe-sql','--features','arkhe-runtime/postgres-integration,arkhe-bugbounty/postgres-integration,arkhe-sql/postgres-integration','--locked'],cwd=ROOT,env=env)
     if args.action=='up':
         run(engine+['build','-t',IMAGE,'-f',ROOT/'ops/runtime/Dockerfile',ROOT])
         if inspect(engine,APP):

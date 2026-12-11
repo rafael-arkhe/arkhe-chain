@@ -17,7 +17,7 @@ import { PipelineService } from '../services/pipeline.service';
         <div class="max-w-3xl space-y-3">
           <div class="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-amber-400/10 border border-amber-400/20 text-amber-300 text-xs font-mono">
             <mat-icon class="text-sm">gavel</mat-icon>
-            <span>FORENSIC MUSICOLOGY BENCHMARK · CASE STUDY</span>
+            <span>BENCHMARK DE MUSICOLOGIA FORENSE · ESTUDO DE CASO</span>
           </div>
 
           <h1 class="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
@@ -49,7 +49,7 @@ import { PipelineService } from '../services/pipeline.service';
         <div class="grid grid-cols-2 sm:grid-cols-3 gap-3 w-full lg:w-auto shrink-0 font-mono">
           <!-- Melodic Score -->
           <div class="p-3 rounded-xl bg-slate-950/80 border border-slate-800 flex flex-col justify-between">
-            <span class="text-[11px] text-slate-400">SW MELODIC SIM</span>
+            <span class="text-[11px] text-slate-400">SIM. MELÓDICA SW</span>
             <div class="flex items-baseline space-x-1 my-1">
               <span class="text-2xl font-bold" [class.text-emerald-400]="pipeline.decisionStatus() === 'above_threshold'" [class.text-slate-300]="pipeline.decisionStatus() !== 'above_threshold'">
                 {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%
@@ -59,7 +59,7 @@ import { PipelineService } from '../services/pipeline.service';
               @if (pipeline.decisionStatus() === 'above_threshold') {
                 Acima do limiar de exemplo > {{ (pipeline.calibrationResult().threshold * 100).toFixed(1) }}%
               } @else {
-                Below Threshold
+                Abaixo do Limiar
               }
             </span>
           </div>
@@ -77,14 +77,14 @@ import { PipelineService } from '../services/pipeline.service';
 
           <!-- Conformal Alpha -->
           <div class="p-3 rounded-xl bg-slate-950/80 border border-slate-800 flex flex-col justify-between col-span-2 sm:col-span-1">
-            <span class="text-[11px] text-slate-400">CONFORMAL FPR</span>
+            <span class="text-[11px] text-slate-400">FPR CONFORMAL</span>
             <div class="flex items-baseline space-x-1 my-1">
               <span class="text-2xl font-bold text-purple-400">
                 &le; {{ (pipeline.alpha() * 100).toFixed(0) }}%
               </span>
             </div>
             <span class="text-[10px] text-purple-300/80">
-              k={{ mathCeil((pipeline.calibrationResult().n_calibration + 1) * (1 - pipeline.alpha())) }} (Valid)
+              k={{ mathCeil((pipeline.calibrationResult().n_calibration + 1) * (1 - pipeline.alpha())) }} (Válido)
             </span>
           </div>
         </div>
@@ -97,14 +97,14 @@ import { PipelineService } from '../services/pipeline.service';
           <div class="flex items-start justify-between">
             <div>
               <div class="flex items-center space-x-2">
-                <span class="px-2 py-0.5 rounded text-[10px] font-bold font-mono bg-amber-500/20 text-amber-300 border border-amber-500/30">TARGET A</span>
-                <span class="text-xs font-mono text-slate-400">{{ targetA().year }} · ORIGINAL WORK</span>
+                <span class="px-2 py-0.5 rounded text-[10px] font-bold font-mono bg-amber-500/20 text-amber-300 border border-amber-500/30">ALVO A</span>
+                <span class="text-xs font-mono text-slate-400">{{ targetA().year }} · OBRA ORIGINAL</span>
               </div>
               <h3 class="text-base font-bold text-white mt-1">{{ targetA().title }}</h3>
               <p class="text-xs text-amber-400 font-medium">{{ targetA().artist }}</p>
             </div>
             <div class="text-right text-[11px] text-slate-400 font-mono">
-              <p>Key: {{ targetA().originalKey }}</p>
+              <p>Tom: {{ targetA().originalKey }}</p>
               <p>{{ targetA().bpm }} BPM</p>
             </div>
           </div>
@@ -125,14 +125,14 @@ import { PipelineService } from '../services/pipeline.service';
           <div class="flex items-start justify-between">
             <div>
               <div class="flex items-center space-x-2">
-                <span class="px-2 py-0.5 rounded text-[10px] font-bold font-mono bg-rose-500/20 text-rose-300 border border-rose-500/30">TARGET B</span>
-                <span class="text-xs font-mono text-slate-400">{{ targetB().year }} · ALLEGED INFRINGEMENT</span>
+                <span class="px-2 py-0.5 rounded text-[10px] font-bold font-mono bg-rose-500/20 text-rose-300 border border-rose-500/30">ALVO B</span>
+                <span class="text-xs font-mono text-slate-400">{{ targetB().year }} · SUPOSTA INFRAÇÃO</span>
               </div>
               <h3 class="text-base font-bold text-white mt-1">{{ targetB().title }}</h3>
               <p class="text-xs text-rose-400 font-medium">{{ targetB().artist }}</p>
             </div>
             <div class="text-right text-[11px] text-slate-400 font-mono">
-              <p>Key: {{ targetB().originalKey }}</p>
+              <p>Tom: {{ targetB().originalKey }}</p>
               <p>{{ targetB().bpm }} BPM</p>
             </div>
           </div>

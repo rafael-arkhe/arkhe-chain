@@ -154,7 +154,7 @@ export function createWorkspaceAccess(options: WorkspaceAccessOptions): Workspac
     async authorize(req, auth) {
       if (auth.kind === "loopback") return null;
       if (!config || !options.entitled()) return unavailable;
-      if (!tenantHost(req)) return { status: 403, error: "Use the configured workspace address." };
+      if (!tenantHost(req)) return { status: 403, error: "Use o endereço configurado do espaço de trabalho." };
       if (!auth.session.userId?.startsWith("portal:") || auth.session.userId.length <= "portal:".length) return denied;
       observed.set(auth.session.id, auth.session);
       return check(auth.session);

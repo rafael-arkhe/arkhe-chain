@@ -22,8 +22,8 @@ export function setLocale(tag: string | undefined): string {
   const resolved = resolveLocale(tag, new Set(Object.keys(locales)));
   activePack = locales[resolved] ?? locales[DEFAULT_LOCALE] ?? en;
   active = resolved;
-  // Screen readers choose pronunciation from <html lang>; sync it whenever the
-  // active locale changes.
+  // Screen readers choose pronunciation from <html lang>; index.html ships
+  // "pt-BR", so switching locales keeps pronunciation aligned with the active pack.
   const root = typeof document === "undefined" ? undefined : document?.documentElement;
   if (root) {
     root.lang = documentLanguage(resolved);
