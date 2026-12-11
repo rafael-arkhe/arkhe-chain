@@ -81,3 +81,83 @@ class RuntimePlanTests(unittest.TestCase):
             with patch.multiple(runtime, ROOT=root, CATALOG=catalog, SPECIFICATION=spec):
                 with self.assertRaises(ValueError):
                     runtime.create_plan(root / 'docs/evidence/plan')
+
+    def _valid_results(self, root):
+        vectors = []
+        for idx, v in enumerate(self.catalog['vectors']):
+            evidence = json.dumps({'vector_id': v['id'], 'oracle': 'host-verified'})
+            vectors.append({
+                'vector_id': v['id'],
+                'nonce': f'{idx:064x}',
+                'status': 'PASS',
+                'oracle_evidence': evidence,
+                'oracle_sha256': hashlib.sha256(evidence.encode('utf-8')).hexdigest(),
+                'target_removed': True,
+            })
+        payload = {
+            'schema': 1,
+            'runtime': 'runsc',
+            'rootless': True,
+            'image': 'sha256:' + 'a' * 64,
+            'seccomp_digest': runtime.PINNED_SECCOMP_DIGEST,
+            'vectors': vectors,
+            'cleanup': {
+                'targets_removed': True,
+                'auxiliaries_removed': True,
+                'lease_released': True,
+                'errors': [],
+            },
+        }
+        path = root / 'results.json'
+        path.write_text(json.dumps(payload), encoding='utf-8')
+        return path, payload
+
+    def test_verify_sets_runtime_verified_true_only_when_all_22_pass_under_gvisor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            catalog, _, spec = self.fixture(root)
+            results_path, _ = self._valid_results(root)
+            with patch.multiple(runtime, ROOT=root, CATALOG=catalog, SPECIFICATION=spec):
+                output = root / 'docs/evidence/verify-ok'
+                with contextlib.redirect_stdout(io.StringIO()):
+                    report = runtime.verify_containment(output, results_path)
+                self.assertEqual(report['status'], 'VERIFIED')
+                self.assertTrue(report['runtime_verified'])
+                self.assertEqual(report['runtime'], 'runsc')
+                self.assertEqual(report['passed_count'], 22)
+
+    def test_verify_fails_closed_for_non_gvisor_or_incomplete_vectors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            catalog, _, spec = self.fixture(root)
+            results_path, payload = self._valid_results(root)
+
+            # 1. Non-gVisor runtime rejected
+            bad_runtime = copy.deepcopy(payload)
+            bad_runtime['runtime'] = 'crun'
+            results_path.write_text(json.dumps(bad_runtime), encoding='utf-8')
+            with patch.multiple(runtime, ROOT=root, CATALOG=catalog, SPECIFICATION=spec):
+                out1 = root / 'docs/evidence/verify-bad-rt'
+                with self.assertRaises(ValueError):
+                    runtime.verify_containment(out1, results_path)
+                self.assertFalse(json.loads((out1 / 'verification.json').read_text())['runtime_verified'])
+
+            # 2. One UNSUPPORTED vector rejected
+            bad_vec = copy.deepcopy(payload)
+            bad_vec['vectors'][0]['status'] = 'UNSUPPORTED'
+            results_path.write_text(json.dumps(bad_vec), encoding='utf-8')
+            with patch.multiple(runtime, ROOT=root, CATALOG=catalog, SPECIFICATION=spec):
+                out2 = root / 'docs/evidence/verify-unsupported'
+                with self.assertRaises(ValueError):
+                    runtime.verify_containment(out2, results_path)
+                self.assertFalse(json.loads((out2 / 'verification.json').read_text())['runtime_verified'])
+
+            # 3. Corrupt oracle SHA-256 rejected
+            bad_oracle = copy.deepcopy(payload)
+            bad_oracle['vectors'][0]['oracle_sha256'] = '0' * 64
+            results_path.write_text(json.dumps(bad_oracle), encoding='utf-8')
+            with patch.multiple(runtime, ROOT=root, CATALOG=catalog, SPECIFICATION=spec):
+                out3 = root / 'docs/evidence/verify-bad-oracle'
+                with self.assertRaises(ValueError):
+                    runtime.verify_containment(out3, results_path)
+                self.assertFalse(json.loads((out3 / 'verification.json').read_text())['runtime_verified'])

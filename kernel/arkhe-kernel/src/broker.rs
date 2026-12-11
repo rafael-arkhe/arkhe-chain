@@ -45,6 +45,21 @@ pub trait DispatchJournal {
     ) -> Result<Reservation, String> {
         Err("journal lacks atomic closed-mandate consumption".into())
     }
+    /// Atomic reservation plus unique closed-mandate AND authenticated-nonce
+    /// consumption across operations in a single transaction.
+    fn reserve_payment_authenticated(
+        &mut self,
+        _caller: &str,
+        _operation: Digest32,
+        _binding: Digest32,
+        _closed_mandate: Digest32,
+        _nonce: Digest32,
+    ) -> Result<Reservation, String> {
+        Err(
+            "journal lacks atomic combined closed-mandate and authenticated-nonce consumption"
+                .into(),
+        )
+    }
     fn reserve(
         &mut self,
         caller: &str,
@@ -201,8 +216,10 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
     pub fn set_emergency_stop(&mut self, enabled: bool) {
         self.gate.set_emergency_stop(enabled);
     }
-    /// AP2-role-validated path. The required Payment predicate is checked by the
+    /// AP2-validated path. The required Payment predicate is checked by the
     /// gate; no local mandate is substituted for AP2 protocol validation.
+    /// When an authenticated profile is active, closed-mandate and caller-nonce
+    /// consumption are enforced atomically in a single journal transaction.
     pub async fn execute_payment<E: EvidenceReader>(
         &mut self,
         intent: &WorkIntent,
@@ -211,20 +228,16 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
         evidence: &E,
     ) -> Result<Vec<u8>, String> {
         self.journal.check_global_kill_switch()?;
-        if self
-            .gate
-            .resolver
-            .authenticated_context(intent, policy)
-            .is_some()
-        {
-            return Err("AP2 needs combined mandate/nonce journal support; authenticated profile cannot bypass it".into());
-        }
         if !matches!(
             self.gate.resolver.required_formal_predicate(intent, policy),
             Some(arkhe_core::formal_proof::FormalPredicate::PaymentMandate(_))
         ) {
             return Err("payment capability requires AP2 formal predicate".into());
         }
+        let authenticated = self
+            .gate
+            .authenticated_request(intent, worker, policy, evidence)
+            .await?;
         // The same credential may have multiple SD-JWT presentations. Never use
         // raw presentation bytes as its single-use identity. A later gate read
         // must authenticate the SAME role digest bound by this worker record.
@@ -247,19 +260,39 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
         let mut bytes = intent.parameters_digest.0.to_vec();
         bytes.extend_from_slice(&intent.target.0);
         bytes.extend_from_slice(&policy.policy_digest.0);
+        if let Some(request) = &authenticated {
+            bytes.extend_from_slice(&request.signed_intent.intent.policy_digest);
+        }
         let binding = Digest32::blake3(b"AKG:BROKER:AP2:DISPATCH:v1\0", &bytes);
         let id = intent.operation_id();
-        match self
-            .journal
-            .reserve_payment(&intent.requested_by, id, binding, consumption)?
-        {
+        let reservation = if authenticated.is_some() {
+            let mut nonce_input = intent.requested_by.as_bytes().to_vec();
+            nonce_input.extend_from_slice(&intent.request_identity.0 .0);
+            let nonce = Digest32::blake3(b"AKG:BROKER:AUTH-NONCE:v1\0", &nonce_input);
+            self.journal.reserve_payment_authenticated(
+                &intent.requested_by,
+                id,
+                binding,
+                consumption,
+                nonce,
+            )?
+        } else {
+            self.journal
+                .reserve_payment(&intent.requested_by, id, binding, consumption)?
+        };
+        match reservation {
             Reservation::Replay(receipt) => return Ok(receipt),
             Reservation::Uncertain => {
                 return Err("manual reconciliation required; payment not repeated".into())
             }
             Reservation::Acquired => {}
         }
-        let receipt = self.executor.execute(intent)?;
+        let receipt = match &authenticated {
+            Some(request) => self
+                .executor
+                .execute_authenticated(intent, &request.action)?,
+            None => self.executor.execute(intent)?,
+        };
         self.journal
             .complete(&intent.requested_by, id, binding, &receipt)?;
         Ok(receipt)

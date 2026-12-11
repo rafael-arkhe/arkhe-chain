@@ -38,6 +38,10 @@ name = "arkhe-solana-swap-gateway"
 path = "src/bin/arkhe-solana-swap-gateway.rs"
 required-features = ["sqlite-activation"]
 
+[[bin]]
+name = "arkhe-broker"
+path = "src/bin/arkhe-broker.rs"
+
 [dev-dependencies]
 uuid.workspace = true
 

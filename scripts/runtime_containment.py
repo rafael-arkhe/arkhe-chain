@@ -1,4 +1,4 @@
-"""Create a non-executing, hash-bound plan for controlled runtime containment probes."""
+"""Create a non-executing plan or verify a 22-vector gVisor runtime containment qualification."""
 import argparse
 import datetime
 import hashlib
@@ -9,10 +9,15 @@ import re
 ROOT = Path(__file__).resolve().parents[1]
 CATALOG = ROOT / 'config/runtime-containment-vectors.json'
 SPECIFICATION = ROOT / 'docs/RUNTIME-CONTAINMENT.md'
+PINNED_SECCOMP_DIGEST = 'fa5338973b097190125cea4b489f88698df74365085f734d7c462e9381359a2f'
 
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def digest_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 def validate_catalog(catalog):
@@ -102,12 +107,149 @@ def create_plan(output):
     return plan
 
 
+def verify_containment(output, results_path, expected_seccomp_digest=PINNED_SECCOMP_DIGEST):
+    """Verify a 22-vector gVisor (runsc) containment qualification report.
+
+    Sets runtime_verified=True ONLY when:
+    - runtime is 'runsc' (gVisor) under rootless Podman
+    - seccomp profile digest matches expected_seccomp_digest
+    - all 22 catalog vectors are present with unique 64-hex nonces
+    - every vector has status == 'PASS', target_removed == True, and SHA-256-verified oracle evidence
+    - suite cleanup is complete with zero errors
+    """
+    catalog = json.loads(CATALOG.read_text(encoding='utf-8'))
+    catalog_vectors = validate_catalog(catalog)
+    expected_ids = [v['id'] for v in catalog_vectors]
+    if len(expected_ids) != 22:
+        raise ValueError(f'expected 22 catalog vectors, found {len(expected_ids)}')
+
+    runtime = (ROOT / catalog['runtime_source']).resolve()
+    if not runtime.is_relative_to(ROOT) or not runtime.is_file():
+        raise ValueError('runtime source leaves workspace or is absent')
+
+    output = output.resolve()
+    if not output.is_relative_to(ROOT / 'docs/evidence'):
+        raise ValueError('verification reports must be written under docs/evidence')
+
+    results = json.loads(Path(results_path).read_text(encoding='utf-8'))
+    errors = []
+
+    if results.get('runtime') != 'runsc':
+        errors.append(f"gVisor runtime 'runsc' required, got {results.get('runtime')!r}")
+    if results.get('rootless') is not True:
+        errors.append('rootless Podman confirmation required')
+    if not re.fullmatch(r'sha256:[0-9a-f]{64}', str(results.get('image', ''))):
+        errors.append('immutable sha256 image ID required')
+    if not re.fullmatch(r'[0-9a-f]{64}', str(expected_seccomp_digest)):
+        errors.append('expected seccomp digest must be 64-hex SHA-256')
+    elif results.get('seccomp_digest') != expected_seccomp_digest:
+        errors.append('seccomp profile digest mismatch or missing')
+
+    observed = results.get('vectors')
+    if not isinstance(observed, list):
+        errors.append('results missing vectors list')
+        observed = []
+
+    by_id = {}
+    seen_nonces = set()
+    for entry in observed:
+        if not isinstance(entry, dict):
+            errors.append('invalid vector entry')
+            continue
+        vid = entry.get('vector_id')
+        if vid in by_id:
+            errors.append(f'duplicate vector result: {vid}')
+            continue
+        by_id[vid] = entry
+
+    for vid in expected_ids:
+        entry = by_id.get(vid)
+        if entry is None:
+            errors.append(f'missing vector result: {vid}')
+            continue
+        nonce = entry.get('nonce')
+        if not isinstance(nonce, str) or not re.fullmatch(r'[0-9a-f]{64}', nonce) or nonce in seen_nonces:
+            errors.append(f'invalid or duplicate nonce for {vid}')
+        else:
+            seen_nonces.add(nonce)
+        if entry.get('status') != 'PASS':
+            errors.append(f"vector {vid} did not pass (status={entry.get('status')!r})")
+        if entry.get('target_removed') is not True:
+            errors.append(f'vector {vid} container cleanup not confirmed')
+        evidence = entry.get('oracle_evidence')
+        ev_hash = entry.get('oracle_sha256')
+        if not isinstance(evidence, str) or not evidence or digest_bytes(evidence.encode('utf-8')) != ev_hash:
+            errors.append(f'vector {vid} missing or corrupt host oracle evidence')
+
+    extra = set(by_id) - set(expected_ids)
+    if extra:
+        errors.append(f'unexpected vector results: {sorted(extra)}')
+
+    cleanup = results.get('cleanup')
+    if not isinstance(cleanup, dict) or any(
+        cleanup.get(k) is not True for k in ('targets_removed', 'auxiliaries_removed', 'lease_released')
+    ) or cleanup.get('errors'):
+        errors.append('suite cleanup incomplete or reported errors')
+
+    verified = not errors and len(by_id) == 22
+    report = {
+        'schema': 1,
+        'status': 'VERIFIED' if verified else 'FAILED',
+        'runtime_verified': verified,
+        'verified_at_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        'runtime': results.get('runtime'),
+        'rootless': results.get('rootless'),
+        'image': results.get('image'),
+        'seccomp_digest': results.get('seccomp_digest'),
+        'catalog_sha256': digest(CATALOG),
+        'specification_sha256': digest(SPECIFICATION),
+        'runtime_source_sha256': digest(runtime),
+        'results_sha256': digest(Path(results_path)),
+        'vector_count': len(by_id),
+        'passed_count': sum(1 for vid in expected_ids if by_id.get(vid, {}).get('status') == 'PASS'),
+        'errors': errors,
+    }
+
+    output.mkdir(parents=True, exist_ok=False)
+    (output / 'verification.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+    lines = [
+        '# Runtime containment verification',
+        '',
+        f"Status: {report['status']}; runtime_verified={str(verified).lower()}; runtime={report['runtime']}.",
+        '',
+        '| Vector | Status | Target Removed |',
+        '| --- | --- | --- |',
+    ]
+    for vid in expected_ids:
+        entry = by_id.get(vid, {})
+        lines.append(f"| {vid} | {entry.get('status', 'MISSING')} | {entry.get('target_removed', False)} |")
+    if errors:
+        lines.extend(['', '## Errors', ''])
+        lines.extend(f'- {err}' for err in errors)
+    (output / 'VERIFICATION.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    (output / 'SHA256SUMS').write_text(
+        ''.join(digest(output / name) + '  ' + name + '\n' for name in ('verification.json', 'VERIFICATION.md')),
+        encoding='utf-8',
+    )
+    if not verified:
+        raise ValueError('gVisor containment verification failed: ' + '; '.join(errors))
+    print('VERIFIED: ' + str(output / 'VERIFICATION.md'))
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['plan'])
+    parser.add_argument('command', choices=['plan', 'verify'])
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--results', type=Path, help='Path to 22-vector gVisor runner results JSON (required for verify)')
+    parser.add_argument('--seccomp-digest', default=PINNED_SECCOMP_DIGEST)
     args = parser.parse_args()
-    create_plan(args.output)
+    if args.command == 'plan':
+        create_plan(args.output)
+    else:
+        if not args.results:
+            parser.error('--results is required for verify')
+        verify_containment(args.output, args.results, expected_seccomp_digest=args.seccomp_digest)
 
 
 if __name__ == '__main__':
