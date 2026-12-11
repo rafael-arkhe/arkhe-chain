@@ -14,16 +14,16 @@ import { MatrixCell } from '../models/pipeline.model';
         <div>
           <h2 class="text-base font-bold text-white flex items-center gap-2">
             <mat-icon class="text-amber-400 text-lg">grid_on</mat-icon>
-            Smith-Waterman Dynamic Programming Alignment Matrix
+            Matriz de Alinhamento por Programação Dinâmica Smith-Waterman
           </h2>
           <p class="text-xs text-slate-400">
-            Local melodic alignment over relative interval vectors. Traceback path highlighted in emerald.
+            Alinhamento melódico local sobre vetores de intervalos relativos. Caminho de traceback destacado em esmeralda.
           </p>
         </div>
 
         <!-- Formula Callout -->
         <div class="px-3 py-1.5 rounded-xl bg-slate-950/80 border border-slate-800 text-[11px] font-mono text-slate-300 flex items-center gap-2">
-          <span class="text-amber-400 font-bold">NORMALIZATION:</span>
+          <span class="text-amber-400 font-bold">NORMALIZAÇÃO:</span>
           <span>max(H) / (match &times; min(m, n))</span>
           <span class="text-emerald-400 font-bold">= {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%</span>
         </div>
@@ -34,8 +34,8 @@ import { MatrixCell } from '../models/pipeline.model';
         <!-- Tolerance -->
         <div class="space-y-1">
           <div class="flex justify-between text-slate-400">
-            <span>TOLERANCE:</span>
-            <span class="text-amber-300 font-bold">&plusmn;{{ pipeline.tolerance() }} semitone</span>
+            <span>TOLERÂNCIA:</span>
+            <span class="text-amber-300 font-bold">&plusmn;{{ pipeline.tolerance() }} semitom</span>
           </div>
           <input
             type="range"
@@ -51,7 +51,7 @@ import { MatrixCell } from '../models/pipeline.model';
         <!-- Match Score -->
         <div class="space-y-1">
           <div class="flex justify-between text-slate-400">
-            <span>MATCH SCORE:</span>
+            <span>PONTUAÇÃO DE MATCH:</span>
             <span class="text-emerald-300 font-bold">+{{ pipeline.matchScore() }}</span>
           </div>
           <input
@@ -68,7 +68,7 @@ import { MatrixCell } from '../models/pipeline.model';
         <!-- Mismatch Score -->
         <div class="space-y-1">
           <div class="flex justify-between text-slate-400">
-            <span>MISMATCH:</span>
+            <span>DIVERGÊNCIA:</span>
             <span class="text-rose-300 font-bold">{{ pipeline.mismatchScore() }}</span>
           </div>
           <input
@@ -85,7 +85,7 @@ import { MatrixCell } from '../models/pipeline.model';
         <!-- Gap Score -->
         <div class="space-y-1">
           <div class="flex justify-between text-slate-400">
-            <span>GAP PENALTY:</span>
+            <span>PENALIDADE DE GAP:</span>
             <span class="text-purple-300 font-bold">{{ pipeline.gapScore() }}</span>
           </div>
           <input
@@ -103,10 +103,10 @@ import { MatrixCell } from '../models/pipeline.model';
       <!-- Matrix Interactive Heatmap Grid -->
       <div class="space-y-2">
         <div class="flex items-center justify-between text-xs font-mono text-slate-400">
-          <span>Rows: Target A intervals ({{ pipeline.similarityResult().intervalsALength }}) &bull; Cols: Target B intervals ({{ pipeline.similarityResult().intervalsBLength }})</span>
+          <span>Linhas: intervalos do Alvo A ({{ pipeline.similarityResult().intervalsALength }}) &bull; Colunas: intervalos do Alvo B ({{ pipeline.similarityResult().intervalsBLength }})</span>
           <span class="text-emerald-400 font-bold flex items-center gap-1">
             <span class="w-2.5 h-2.5 rounded bg-emerald-500 inline-block"></span>
-            Optimal Traceback Path (Length: {{ pipeline.similarityResult().alignedLength }})
+            Caminho Ótimo de Traceback (Extensão: {{ pipeline.similarityResult().alignedLength }})
           </span>
         </div>
 
@@ -117,7 +117,7 @@ import { MatrixCell } from '../models/pipeline.model';
                 <th class="p-1.5 text-slate-600 bg-slate-950 sticky left-0 z-10 border-b border-r border-slate-800">i &#92; j</th>
                 <th class="p-1.5 text-slate-600 bg-slate-950 border-b border-slate-800">0</th>
                 @for (valB of pipeline.similarityResult().intervalsB; track $index) {
-                  <th class="p-1.5 text-rose-300 bg-slate-900/60 border-b border-slate-800 text-center font-bold" title="Interval B {{ $index }}">
+                  <th class="p-1.5 text-rose-300 bg-slate-900/60 border-b border-slate-800 text-center font-bold" title="Intervalo B {{ $index }}">
                     {{ valB > 0 ? '+' : '' }}{{ valB }}
                   </th>
                 }
@@ -158,20 +158,20 @@ import { MatrixCell } from '../models/pipeline.model';
         <div class="p-3 rounded-xl bg-slate-950 border border-emerald-500/30 text-xs font-mono text-slate-300 flex flex-wrap items-center justify-between gap-2 animate-fadeIn">
           <div class="flex items-center space-x-2">
             <span class="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-bold">
-              Cell [{{ hoveredCell()!.r }}, {{ hoveredCell()!.c }}]
+              Célula [{{ hoveredCell()!.r }}, {{ hoveredCell()!.c }}]
             </span>
-            <span>Score: <strong class="text-white">{{ hoveredCell()!.cell.score }}</strong></span>
-            <span>Direction: <strong class="text-amber-400 uppercase">{{ hoveredCell()!.cell.dir }}</strong></span>
-            <span>Aligned length so far: <strong class="text-slate-200">{{ hoveredCell()!.cell.len }}</strong></span>
+            <span>Pontuação: <strong class="text-white">{{ hoveredCell()!.cell.score }}</strong></span>
+            <span>Direção: <strong class="text-amber-400 uppercase">{{ hoveredCell()!.cell.dir }}</strong></span>
+            <span>Extensão alinhada até aqui: <strong class="text-slate-200">{{ hoveredCell()!.cell.len }}</strong></span>
           </div>
 
           <div class="text-[11px] text-slate-400">
             @if (hoveredCell()!.cell.inTrace) {
               <span class="text-emerald-400 font-bold flex items-center gap-1">
-                <mat-icon class="text-xs">star</mat-icon> In Optimal Traceback Alignment
+                <mat-icon class="text-xs">star</mat-icon> No Alinhamento Ótimo de Traceback
               </span>
             } @else {
-              <span>Non-optimal cell</span>
+              <span>Célula não ótima</span>
             }
           </div>
         </div>
