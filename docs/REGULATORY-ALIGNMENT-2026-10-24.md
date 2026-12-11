@@ -1,4 +1,4 @@
-# Alinhamento regulatório — artefactos, F0/F1 e limites
+# Alinhamento regulatório — artefatos, F0/F1 e limites
 
 Data de verificação: 24/10/2026. Este mapa descreve controles técnicos e sua evidência; não atribui conformidade a uma instituição ou produto. O `arkhe-fintech-backend` do texto é um blueprint, não um membro do workspace Cargo ativo.
 
@@ -38,16 +38,16 @@ O endpoint declara `automatic_deletion=false`, `external_archive_configured=fals
 
 ## Matriz de requisitos e evidências
 
-| Referência/tema | Artefacto real e suporte técnico | Critério ainda aberto |
+| Referência/tema | Artefato real e suporte técnico | Critério ainda aberto |
 |---|---|---|
 | Pix — segregação/exclusividade | Registro local e gate CERTPIC/CERTPIA; quatro testes de política | Cadastro confiável e validação de certificados reais; operação PSP/HSM e aceite institucional |
 | PCI 10.5.1, se aplicável | Piso de política, API de inspeção, privilégios append-only; testes de configuração | Histórico real, disponibilidade, backups/arquivo, capacidade e avaliação do ambiente em escopo |
 | BCBS 239 — qualidade/linhagem | WER, bytes canônicos, Digest32, MMR e exportação/verificação | Binding a dados e motor de risco, completude, governança e evidência de cálculos corretos |
-| ISO 20022 / CBPR+ | Recibo Pix sintético canônico é um artefacto de integridade | Conversor XML, schemas, regras de uso, campos de partes/endereços e validação por canal; não implementados |
+| ISO 20022 / CBPR+ | Recibo Pix sintético canônico é um artefato de integridade | Conversor XML, schemas, regras de uso, campos de partes/endereços e validação por canal; não implementados |
 | SOC 2 / ISO 27001 / DORA | RLS, autenticação, backup, health e logs podem compor evidências | Escopo, controles organizacionais, período operacional, risco, testes de resiliência e avaliação específica de cada referencial |
 | LGPD / GDPR | Fronteiras de acesso e logs ajudam rastreabilidade | Inventário de tratamentos, bases, atendimento de direitos, minimização e retenção por categoria; hashes não são automaticamente anônimos |
 
-RLS não é MFA; `TenantKind` não é RBAC; `rustls` como dependência não prova TLS do servidor; outbox não é automaticamente arquivo imutável; `pgcrypto` não prova criptografia completa em repouso. A versão atual usa AKG-CBOR em partes do kernel e JCS no perfil Pix: não se atribui um único formato a todos os artefactos.
+RLS não é MFA; `TenantKind` não é RBAC; `rustls` como dependência não prova TLS do servidor; outbox não é automaticamente arquivo imutável; `pgcrypto` não prova criptografia completa em repouso. A versão atual usa AKG-CBOR em partes do kernel e JCS no perfil Pix: não se atribui um único formato a todos os artefatos.
 
 ## Validação e reprodução
 
