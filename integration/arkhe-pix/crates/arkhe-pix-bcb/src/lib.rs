@@ -1,17 +1,39 @@
-//! BCB Pix certificate policy, native X.509 ICP-Brasil validator, HSM/KMS
-//! message signing (`CERTPIA`), and mTLS PSP adapter (`CERTPIC`).
+//! BCB Pix credential policy gate, delegated trust-broker / PSP gateway client,
+//! native X.509 ICP-Brasil validator (`x509` feature), HSM/KMS message signing
+//! (`CERTPIA`), and direct mTLS PSP adapter (`CERTPIC`).
 //!
-//! Synthetic Ed25519 receipts in `arkhe-pix-receipt` remain separate from
-//! ICP-Brasil settlement proofs (see ADR-001).
+//! Two deployment topologies are supported:
+//! - [`BcbClient`]: verifies signed trust-broker attestations locally and delegates
+//!   HSM signing and BCB Pix API v2.10.0 `POST /cob` calls to an operator-managed
+//!   internal gateway over a mutually authenticated transport.
+//! - [`DirectBcbClient`]: enforces local certificate policy (backed by either
+//!   trust-broker attestations or native X.509 ICP-Brasil validation) and invokes
+//!   a [`signer::MessageSigner`] (HSM/KMS) and [`psp::PspTransport`] (mTLS) directly.
+//!
+//! Per `ADR-001-receipt-not-settlement.md`, synthetic Ed25519 receipts produced by
+//! `arkhe-pix-receipt` remain strictly distinct from PSP settlement proofs.
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use std::sync::Arc;
 use thiserror::Error;
 
 pub mod certificates;
+pub mod gateway;
 pub mod psp;
 pub mod signer;
 #[cfg(feature = "x509")]
 pub mod x509;
+
+pub use gateway::{
+    compute_request_digest, compute_response_digest, sign_gateway_response, verify_gateway_request,
+    CobCalendario, CobCalendarioResponse, CobDevedor, CobInfoAdicional, CobRequest, CobResponse,
+    CobStatus, CobValor, GatewayClientAuth, GatewayClientConfig, GatewayCobRequest,
+    GatewayEndpoint, GatewayHttpClient, PixGatewayClient, SignMessageRequest,
+    SignedMessageResponse, DEFAULT_CONNECT_TIMEOUT, DEFAULT_IO_TIMEOUT,
+    DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_MAX_RESPONSE_BYTES, HEADER_CLIENT_KEY_ID,
+    HEADER_GATEWAY_KEY_ID, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
+};
 
 #[derive(Debug, Error)]
 pub enum BcbError {
@@ -21,24 +43,142 @@ pub enum BcbError {
     Signer(#[from] signer::SignerError),
     #[error(transparent)]
     Transport(#[from] psp::TransportError),
-    #[error("invalid PSP request: {0}")]
-    InvalidRequest(String),
-    #[error("invalid PSP response: {0}")]
-    InvalidResponse(String),
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
     #[error("psp credentials missing")]
     NoCredentials,
+    #[error("invalid request: {0}")]
+    InvalidRequest(&'static str),
+    #[error("invalid PSP request: {0}")]
+    InvalidPspRequest(String),
+    #[error("invalid PSP response: {0}")]
+    InvalidResponse(String),
+    #[error("gateway request timed out")]
+    GatewayTimeout,
+    #[error("gateway transport error: {0}")]
+    GatewayTransport(String),
+    #[error("gateway mutual authentication failed: {0}")]
+    GatewayAuthFailed(&'static str),
+    #[error("gateway returned HTTP status {status}: {body}")]
+    GatewayHttpStatus { status: u16, body: String },
+    #[error("invalid gateway response: {0}")]
+    InvalidGatewayResponse(String),
 }
 
-pub struct BcbClient {
+pub struct BcbClient<G: PixGatewayClient> {
+    pub base_url: String,
+    gateway: G,
+}
+
+impl<G: PixGatewayClient> BcbClient<G> {
+    pub fn new(base_url: impl Into<String>, gateway: G) -> Self {
+        Self {
+            base_url: base_url.into(),
+            gateway,
+        }
+    }
+
+    pub fn gateway(&self) -> &G {
+        &self.gateway
+    }
+
+    /// Authorizes `Purpose::CertpiaMessage` locally against the verified `CertificateRegistry`
+    /// and delegates message signing to the operator-managed signing gateway using the
+    /// verified certificate fingerprint.
+    pub fn prepare_message_signing(
+        &self,
+        registry: &certificates::CertificateRegistry,
+        fingerprint: &[u8; 32],
+        environment: certificates::Environment,
+        now: u64,
+        payload: &[u8],
+    ) -> Result<SignedMessageResponse, BcbError> {
+        registry.authorize(
+            fingerprint,
+            certificates::Purpose::CertpiaMessage,
+            environment,
+            now,
+        )?;
+        if payload.is_empty() {
+            return Err(BcbError::InvalidRequest(
+                "signing payload must not be empty",
+            ));
+        }
+        let expected_fingerprint = hex::encode(fingerprint);
+        let request = SignMessageRequest {
+            certificate_sha256: expected_fingerprint.clone(),
+            environment,
+            payload_b64: URL_SAFE_NO_PAD.encode(payload),
+        };
+        let response = self.gateway.sign_message(&request)?;
+        if response.certificate_sha256 != expected_fingerprint {
+            return Err(BcbError::InvalidGatewayResponse(
+                "gateway signed with unexpected certificate fingerprint".into(),
+            ));
+        }
+        if response.algorithm.is_empty() || response.signature_b64.is_empty() {
+            return Err(BcbError::InvalidGatewayResponse(
+                "gateway returned empty algorithm or signature".into(),
+            ));
+        }
+        Ok(response)
+    }
+
+    /// Authorizes `Purpose::CertpicChannel` locally against the verified `CertificateRegistry`,
+    /// validates the BCB Pix API v2.10.0 `POST /cob` request, and submits it through the
+    /// operator-managed mTLS PSP gateway.
+    pub fn create_cob(
+        &self,
+        registry: &certificates::CertificateRegistry,
+        fingerprint: &[u8; 32],
+        environment: certificates::Environment,
+        now: u64,
+        request: &CobRequest,
+    ) -> Result<CobResponse, BcbError> {
+        registry.authorize(
+            fingerprint,
+            certificates::Purpose::CertpicChannel,
+            environment,
+            now,
+        )?;
+        request.validate()?;
+        let gateway_request = GatewayCobRequest {
+            certificate_sha256: hex::encode(fingerprint),
+            environment,
+            cob: request.clone(),
+        };
+        let response = self.gateway.create_cob(&gateway_request)?;
+        if response.txid.is_empty() {
+            return Err(BcbError::InvalidGatewayResponse(
+                "gateway returned empty cob txid".into(),
+            ));
+        }
+        if let Some(expected_txid) = &request.txid {
+            if &response.txid != expected_txid {
+                return Err(BcbError::InvalidGatewayResponse(
+                    "gateway returned mismatched cob txid".into(),
+                ));
+            }
+        }
+        if response.chave != request.chave || response.valor.original != request.valor.original {
+            return Err(BcbError::InvalidGatewayResponse(
+                "gateway returned mismatched cob chave or valor".into(),
+            ));
+        }
+        Ok(response)
+    }
+}
+
+/// Direct BCB Pix client invoking a local HSM/KMS [`signer::MessageSigner`] and
+/// mTLS [`psp::PspTransport`] after enforcing [`certificates::CertificateRegistry`] policy.
+pub struct DirectBcbClient {
     pub base_url: String,
     signer: Option<Arc<dyn signer::MessageSigner>>,
     transport: Option<Arc<dyn psp::PspTransport>>,
     bearer_token: Option<String>,
 }
 
-impl BcbClient {
+impl DirectBcbClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into(),
@@ -125,10 +265,10 @@ impl BcbClient {
             now,
         )?;
         let transport = self.transport.as_ref().ok_or(BcbError::NoCredentials)?;
-        request.validate().map_err(BcbError::InvalidRequest)?;
+        request.validate().map_err(BcbError::InvalidPspRequest)?;
 
         let body = serde_json::to_vec(request)
-            .map_err(|err| BcbError::InvalidRequest(format!("serialize CobRequest: {err}")))?;
+            .map_err(|err| BcbError::InvalidPspRequest(format!("serialize CobRequest: {err}")))?;
         let url = format!("{}/cob", self.base_url.trim_end_matches('/'));
         let http_request = psp::PspHttpRequest {
             method: "POST".to_string(),

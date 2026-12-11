@@ -8,7 +8,7 @@ use arkhe_pix_bcb::psp::{
 use arkhe_pix_bcb::signer::{
     KmsMessageSigner, KmsSigningBackend, MessageSigner, SignerError, SigningAlgorithm,
 };
-use arkhe_pix_bcb::{BcbClient, BcbError};
+use arkhe_pix_bcb::{BcbError, DirectBcbClient};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -147,14 +147,14 @@ fn sample_cob_response_json() -> Vec<u8> {
 fn sign_message_succeeds_for_certpia_and_rejects_certpic_before_reaching_signer() {
     let certpic_fp = [0x11; 32];
     let certpia_fp = [0x22; 32];
-    let registry = CertificateRegistry::new(vec![
+    let registry = CertificateRegistry::from_registrations(vec![
         reg(certpic_fp, [0xA1; 32], Purpose::CertpicChannel),
         reg(certpia_fp, [0xB2; 32], Purpose::CertpiaMessage),
     ])
     .unwrap();
 
     let signer = Arc::new(MockSigner::new());
-    let client = BcbClient::new("https://psp.example.com/pix/v2").with_signer(signer.clone());
+    let client = DirectBcbClient::new("https://psp.example.com/pix/v2").with_signer(signer.clone());
 
     // CERTPIC must fail closed with WrongPurpose before reaching the signer.
     let err = client
@@ -207,7 +207,7 @@ fn sign_message_succeeds_for_certpia_and_rejects_certpic_before_reaching_signer(
 fn kms_message_signer_routes_bound_certpia_key_and_rejects_unknown() {
     let certpia_fp = [0x33; 32];
     let unbound_fp = [0x44; 32];
-    let registry = CertificateRegistry::new(vec![
+    let registry = CertificateRegistry::from_registrations(vec![
         reg(certpia_fp, [0xC1; 32], Purpose::CertpiaMessage),
         reg(unbound_fp, [0xC2; 32], Purpose::CertpiaMessage),
     ])
@@ -222,7 +222,7 @@ fn kms_message_signer_routes_bound_certpia_key_and_rejects_unknown() {
             "arn:aws:kms:sa-east-1:123456789012:key/pix-certpia",
         ),
     );
-    let client = BcbClient::new("https://psp.example.com/pix/v2").with_signer(kms_signer);
+    let client = DirectBcbClient::new("https://psp.example.com/pix/v2").with_signer(kms_signer);
 
     let signed = client
         .sign_message(&registry, &certpia_fp, Environment::Pix, 2_000, b"spi-msg")
@@ -243,7 +243,7 @@ fn kms_message_signer_routes_bound_certpia_key_and_rejects_unknown() {
 fn create_cob_sends_post_cob_with_certpic_and_parses_bcb_v2_10_0_response() {
     let certpic_fp = [0x55; 32];
     let certpia_fp = [0x66; 32];
-    let registry = CertificateRegistry::new(vec![
+    let registry = CertificateRegistry::from_registrations(vec![
         reg(certpic_fp, [0xD1; 32], Purpose::CertpicChannel),
         reg(certpia_fp, [0xD2; 32], Purpose::CertpiaMessage),
     ])
@@ -253,7 +253,7 @@ fn create_cob_sends_post_cob_with_certpic_and_parses_bcb_v2_10_0_response() {
         status: 201,
         body: sample_cob_response_json(),
     })));
-    let client = BcbClient::new("https://psp.example.com/pix/v2/")
+    let client = DirectBcbClient::new("https://psp.example.com/pix/v2/")
         .with_transport(transport.clone())
         .with_bearer_token("oauth-token-123");
 
@@ -293,12 +293,15 @@ fn create_cob_sends_post_cob_with_certpic_and_parses_bcb_v2_10_0_response() {
 #[test]
 fn create_cob_fails_closed_on_invalid_request_http_error_or_malformed_response() {
     let certpic_fp = [0x77; 32];
-    let registry =
-        CertificateRegistry::new(vec![reg(certpic_fp, [0xE1; 32], Purpose::CertpicChannel)])
-            .unwrap();
+    let registry = CertificateRegistry::from_registrations(vec![reg(
+        certpic_fp,
+        [0xE1; 32],
+        Purpose::CertpicChannel,
+    )])
+    .unwrap();
 
     // Missing transport returns NoCredentials.
-    let unconfigured = BcbClient::new("https://psp.example.com/pix/v2");
+    let unconfigured = DirectBcbClient::new("https://psp.example.com/pix/v2");
     assert!(matches!(
         unconfigured.create_cob(
             &registry,
@@ -315,12 +318,13 @@ fn create_cob_fails_closed_on_invalid_request_http_error_or_malformed_response()
         status: 201,
         body: sample_cob_response_json(),
     })));
-    let client = BcbClient::new("https://psp.example.com/pix/v2").with_transport(transport.clone());
+    let client =
+        DirectBcbClient::new("https://psp.example.com/pix/v2").with_transport(transport.clone());
     let mut bad_req = sample_cob_request();
     bad_req.valor = CobValor::from_cents(0);
     assert!(matches!(
         client.create_cob(&registry, &certpic_fp, Environment::Pix, 2_000, &bad_req),
-        Err(BcbError::InvalidRequest(_))
+        Err(BcbError::InvalidPspRequest(_))
     ));
     assert!(transport.captured_requests().is_empty());
 
@@ -329,7 +333,8 @@ fn create_cob_fails_closed_on_invalid_request_http_error_or_malformed_response()
         status: 401,
         body: b"unauthorized".to_vec(),
     })));
-    let err_client = BcbClient::new("https://psp.example.com/pix/v2").with_transport(err_transport);
+    let err_client =
+        DirectBcbClient::new("https://psp.example.com/pix/v2").with_transport(err_transport);
     assert!(matches!(
         err_client.create_cob(
             &registry,
@@ -359,7 +364,7 @@ fn create_cob_fails_closed_on_invalid_request_http_error_or_malformed_response()
         .into_bytes(),
     })));
     let bad_resp_client =
-        BcbClient::new("https://psp.example.com/pix/v2").with_transport(bad_resp_transport);
+        DirectBcbClient::new("https://psp.example.com/pix/v2").with_transport(bad_resp_transport);
     assert!(matches!(
         bad_resp_client.create_cob(
             &registry,

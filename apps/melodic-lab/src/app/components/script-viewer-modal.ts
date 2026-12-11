@@ -19,11 +19,11 @@ import { PipelineService } from '../services/pipeline.service';
               <div class="flex items-center space-x-2">
                 <h3 class="text-base font-bold text-white font-mono">arkhe_melodic_pipeline.py</h3>
                 <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/20">
-                  v11 · Forensic Engine
+                  v11 · Motor Forense
                 </span>
               </div>
               <p class="text-xs text-slate-400">
-                Forensic Melodic Authorship & Similarity Pipeline &bull; Active Case: {{ activePreset().name }}
+                Pipeline Forense de Autoria e Similaridade Melódica &bull; Caso Ativo: {{ activePreset().name }}
               </p>
             </div>
           </div>
@@ -35,14 +35,14 @@ import { PipelineService } from '../services/pipeline.service';
               class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono transition"
             >
               <mat-icon class="text-sm">{{ copied() ? 'check' : 'content_copy' }}</mat-icon>
-              <span>{{ copied() ? 'Copied' : 'Copy Script' }}</span>
+              <span>{{ copied() ? 'Copiado' : 'Copiar Script' }}</span>
             </button>
 
             <button
               type="button"
               (click)="closeModal.emit()"
               class="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
-              title="Close modal"
+              title="Fechar modal"
             >
               <mat-icon class="text-lg">close</mat-icon>
             </button>
@@ -51,7 +51,7 @@ import { PipelineService } from '../services/pipeline.service';
 
         <!-- Function Jump Navigator -->
         <div class="px-4 py-2 border-b border-slate-800/80 bg-slate-950/40 flex items-center gap-2 overflow-x-auto text-[11px] font-mono text-slate-400">
-          <span class="text-slate-500 shrink-0">KEY ALGORITHMS:</span>
+          <span class="text-slate-500 shrink-0">ALGORITMOS-CHAVE:</span>
           <span class="px-2 py-0.5 rounded bg-slate-800/80 text-amber-300 shrink-0">extract_skyline()</span>
           <span class="px-2 py-0.5 rounded bg-slate-800/80 text-amber-300 shrink-0">intervals_from_pitches()</span>
           <span class="px-2 py-0.5 rounded bg-slate-800/80 text-amber-300 shrink-0">smith_waterman()</span>

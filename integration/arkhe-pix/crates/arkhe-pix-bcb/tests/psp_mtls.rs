@@ -9,7 +9,7 @@ use arkhe_pix_bcb::psp::{
     CobCalendario, CobRequest, CobStatus, CobValor, PspHttpRequest, PspTransport, TransportError,
 };
 use arkhe_pix_bcb::x509::{certificate_sha256, IcpBrasilPolicy, TrustAnchorStore};
-use arkhe_pix_bcb::BcbClient;
+use arkhe_pix_bcb::DirectBcbClient;
 use const_oid::db::rfc5280::{
     ID_CE_BASIC_CONSTRAINTS, ID_CE_CERTIFICATE_POLICIES, ID_CE_EXT_KEY_USAGE, ID_CE_KEY_USAGE,
     ID_CE_SUBJECT_ALT_NAME, ID_KP_CLIENT_AUTH, ID_KP_SERVER_AUTH,
@@ -328,9 +328,9 @@ fn rustls_mtls_transport_creates_cob_against_local_mtls_psp_server() {
         Err(TransportError::ChannelCredentialMismatch)
     );
 
-    // Execute real mTLS POST /cob via BcbClient.
+    // Execute real mTLS POST /cob via DirectBcbClient.
     let client =
-        BcbClient::new(format!("https://localhost:{port}/pix/v2")).with_transport(transport);
+        DirectBcbClient::new(format!("https://localhost:{port}/pix/v2")).with_transport(transport);
     let resp = client
         .create_cob(
             &registry,

@@ -62,10 +62,14 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 name = "arkhe-pix-bcb"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "blake3",
  "const-oid",
  "cryptoki",
  "der",
  "ecdsa",
+ "ed25519-dalek",
+ "hex",
  "p256",
  "p384",
  "rand_core",
@@ -74,6 +78,7 @@ dependencies = [
  "rustls-pemfile",
  "rustls-pki-types",
  "serde",
+ "serde_jcs",
  "serde_json",
  "sha1",
  "sha2",
