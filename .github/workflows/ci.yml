@@ -49,6 +49,30 @@ jobs:
         env:
           ARKHE_TEST_PREVIEW_ADMIN_DATABASE_URL: postgres://postgres@127.0.0.1:5432/postgres
         run: python scripts/record_gate.py preview-postgres -- cargo test --locked -p arkhe-runtime --test preview_postgres -- --ignored --nocapture
+      - name: Wormgraph memo recovery and anchored checkpoint round-trip on disposable PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p arkhe-runtime --bin arkhe-runtime
+          cargo build --locked -p arkhe-wormgraph --example memo_persistence
+          PG_ADMIN_BASE="postgres://postgres@127.0.0.1:5432"
+          psql "${PG_ADMIN_BASE}/postgres" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS arkhe_wormgraph_ci;" -c "CREATE DATABASE arkhe_wormgraph_ci;"
+          DATABASE_URL="${PG_ADMIN_BASE}/arkhe_wormgraph_ci" ./target/debug/arkhe-runtime migrate
+          psql "${PG_ADMIN_BASE}/arkhe_wormgraph_ci" -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ci_runtime') THEN
+              CREATE ROLE ci_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT;
+            END IF;
+          END
+          $$;
+          GRANT arkhe_append, arkhe_read TO ci_runtime;
+          SQL
+          export ARKHE_MEMO_DATABASE_URL="postgres://ci_runtime@127.0.0.1:5432/arkhe_wormgraph_ci"
+          export ARKHE_MEMO_TEST_ADMIN_URL="${PG_ADMIN_BASE}/arkhe_wormgraph_ci"
+          export ARKHE_MEMO_EXAMPLE_BINARY="$PWD/target/debug/examples/memo_persistence"
+          export ARKHE_TEST_RUNTIME_DATABASE_URL="postgres://ci_runtime@127.0.0.1:5432/arkhe_wormgraph_ci"
+          python scripts/record_gate.py wormgraph-postgres -- cargo test --locked -p arkhe-wormgraph --test memo_postgres --test postgres_regenerate -- --ignored --nocapture --test-threads=1
       - run: python scripts/record_gate.py work-vectors -- python scripts/generate_work_vectors.py --check
       - run: python scripts/record_gate.py release-vectors -- python scripts/generate_release_manifest_vectors.py --check
       - run: python scripts/record_gate.py idbind-vectors -- python scripts/generate_identity_binding_vectors.py --check
@@ -91,6 +115,7 @@ jobs:
       - run: python scripts/record_gate.py representation-engine -- cargo build --locked -p arkhe-wormgraph --bin arkhe-representation-anchor
       - run: python scripts/record_gate.py adapters -- pnpm build:adapters
       - run: python scripts/record_gate.py node-tests -- pnpm -r test
+      - run: python scripts/record_gate.py pt-br-localization -- node scripts/check-pt-br-localization.mjs
       - run: python scripts/record_gate.py apps -- pnpm build:apps
       - uses: actions/upload-artifact@v4
         if: always()
@@ -303,3 +328,13 @@ jobs:
         with: { node-version: "22" }
       - name: Run pt-BR localization validator
         run: node scripts/check_ptbr_localization.mjs
+
+  ptbr-hygiene:
+    name: pt-BR Hygiene Baseline Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {persist-credentials: false}
+      - name: Run pt-BR hygiene checker
+        run: python3 tools/scripts/check_ptbr_hygiene.py

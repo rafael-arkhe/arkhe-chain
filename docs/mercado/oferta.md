@@ -42,7 +42,7 @@ A confiança que permanece com o comprador: a chave, a política aprovada e a m�
 - Verificação de documento oficial. A PoC em `integration/arkhe-gov` confere quatro payloads sintéticos. Não é verificador do CIN nem do VIO.
 - AGI, orquestração autônoma em produção, ou modelo com autoridade de escrita.
 - Cadeia institucional em produção, PSP, validação X.509/ICP-Brasil.
-- Preço, margem, royalty ou participação em receita. A especificação de 21/10/2026 permite experimentar uma fórmula e não adota nenhuma.
+- Royalty ou participação em receita. Para implantação on-prem single-host (`packaging/core`), o faturamento por verificação usa tabela comercial publicada (`arkhe-price-book/v1`, `status: "commercial"`) e fatura finalizada emitida via `arkhe-platform bill --issue` após reconciliação (`arkhe-platform reconcile`), mantendo faturas `draft` fora de receita.
 - Salesforce, créditos de nuvem ou implantação no ambiente do comprador como parte desta oferta. A ponte Salesforce de 25/10/2026 é local e não teve deploy em org.
 
 ## Por que agora, como hipótese
