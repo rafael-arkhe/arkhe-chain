@@ -78,171 +78,171 @@ role AP2 externo, GPU/TEE ou qualificação do isolamento do host. Os três P0
 parciais restantes são de ativação AP2 (11.5), broker isolado (13.1) e sandbox
 qualificado (13.5). Software opt-in testado não é produção qualificada.
 
-The [five-layer external/code audit](audits/2026-10-22-five-layer-external-and-code-audit.md)
-records source verification and the first opt-in
-[proof-carrying budget flow](PROOF-CARRYING-BUDGET.md), with an independent bounded
-arithmetic checker integrated into admitted gate paths. This is an offline/library
-slice, not a production proof transport, Rocq/STL integration, ZK LLM or AGI claim.
+A [auditoria externa e de código em cinco camadas](audits/2026-10-22-five-layer-external-and-code-audit.md)
+registra a verificação de fontes e o primeiro
+[fluxo opt-in de orçamento com prova](PROOF-CARRYING-BUDGET.md), com um verificador aritmético
+limitado independente integrado aos caminhos admitidos do gate. Trata-se de uma fatia offline/biblioteca,
+e não de um transporte de provas em produção, integração Rocq/STL, ZK LLM ou alegação de AGI.
 
-For the October 22, 2026 specification audit, verified corrections, and current
-validation limits, see [the audit report](audits/2026-10-22-specification-audit.md).
-The validation claims below retain their original October 17 scope and date.
+Para a auditoria de especificação de 22 de outubro de 2026, correções verificadas e limites atuais
+de validação, consulte [o relatório de auditoria](audits/2026-10-22-specification-audit.md).
+As declarações de validação abaixo mantêm seu escopo e data originais de 17 de outubro.
 
-Validated locally on 2026-10-17. This is a development/reference environment;
-production governance, factual model validity and AGI conformance are not implied.
+Validado localmente em 17/10/2026. Este é um ambiente de desenvolvimento/referência;
+governança de produção, validade factual de modelos e conformidade AGI não são implicadas.
 
-| Area | State |
+| Área | Estado |
 |---|---|
-| Architecture | PASS: unified root, 19 Rust crates, 4 editable Node packages, registered packaged/historical boundaries |
-| Rust compilation | PASS: cargo check --workspace --locked, Rust 1.96.0 |
-| Workspace tests | PASS: cargo test --workspace --locked |
-| Nextest with PostgreSQL integration | PASS: 16 tests, 0 failures, 0 skips (all PostgreSQL tests enabled) |
-| Node workspace | PASS: pnpm install --frozen-lockfile with a single active lockfile |
-| Application builds | PASS: preflight and melodic-lab Angular browser/server builds |
-| WASM verifier and MCP | PASS: wasm32 build + relocated TypeScript adapter build + 3 verifier Node tests + 1 health HTTP test |
-| Node recursive tests | PASS: all four packages executed tests; six cases total |
-| Real cognition conformance | PASS: six modules and ContainmentGate rejection cases |
-| WorkIntent / WER identity | READY: AKG-CBOR-v1, 17 independent Python vectors verified by Rust |
-| PostgreSQL persistence | PASS: eight real arkhe-sql migrations tracked by SQLx |
-| SQL security suite | PASS: 13 gates, FORCE RLS on all nine tenant tables |
-| Migration CLI audits | PASS: migrate, checksum-verify, rls-audit, append-only-audit |
-| Live WormGraph | PASS: persistent authorization records, canonical objects and parent links via HTTP |
-| Container runtime | RUNNING: rootless Podman/WSL arkhe-runtime; Linux image built successfully |
-| Runtime DB role | Restricted login; runtime refuses superuser/RLS-bypass/admin credentials |
-| WorkerExecutionRecord | Canonical identity validated; module semantics remain reference |
-| ContainmentGate | Development policy; all protected intents rejected by live service |
-| Memory | REFERENCE IMPLEMENTATION |
-| Perception/RAG/Metacognition/World/Learning/Agent | REFERENCE IMPLEMENTATIONS |
-| Dream-RSI efficacy | CONJECTURE |
-| Causal world model validity | CONJECTURE |
-| AGI claim | PENDING / NOT DEMONSTRATED |
+| Arquitetura | PASS: raiz unificada, 19 crates Rust, 4 pacotes Node editáveis, fronteiras empacotadas/históricas registradas |
+| Compilação Rust | PASS: `cargo check --workspace --locked`, Rust 1.96.0 |
+| Testes do workspace | PASS: `cargo test --workspace --locked` |
+| Nextest com integração PostgreSQL | PASS: 16 testes, 0 falhas, 0 ignorados (todos os testes PostgreSQL habilitados) |
+| Workspace Node | PASS: `pnpm install --frozen-lockfile` com um único lockfile ativo |
+| Builds de aplicações | PASS: builds Angular browser/server de `preflight` e `melodic-lab` |
+| Verificador WASM e MCP | PASS: build wasm32 + build do adaptador TypeScript realocado + 3 testes Node do verificador + 1 teste HTTP de health |
+| Testes recursivos Node | PASS: todos os quatro pacotes executaram testes; seis casos no total |
+| Conformidade de cognição real | PASS: seis módulos e casos de rejeição do `ContainmentGate` |
+| Identidade WorkIntent / WER | READY: `AKG-CBOR-v1`, 17 vetores Python independentes verificados por Rust |
+| Persistência PostgreSQL | PASS: oito migrações reais `arkhe-sql` rastreadas pelo SQLx |
+| Suíte de segurança SQL | PASS: 13 gates, `FORCE RLS` em todas as nove tabelas multi-tenant |
+| Auditorias CLI de migração | PASS: `migrate`, `checksum-verify`, `rls-audit`, `append-only-audit` |
+| WormGraph ativo | PASS: registros persistentes de autorização, objetos canônicos e links de pai via HTTP |
+| Runtime de contêiner | RUNNING: Podman/WSL rootless `arkhe-runtime`; imagem Linux compilada com sucesso |
+| Papel de BD do runtime | Login restrito; runtime recusa credenciais de superuser/RLS-bypass/admin |
+| WorkerExecutionRecord | Identidade canônica validada; semântica dos módulos permanece de referência |
+| ContainmentGate | Política de desenvolvimento; todas as intenções protegidas rejeitadas pelo serviço ativo |
+| Memória | IMPLEMENTAÇÃO DE REFERÊNCIA |
+| Percepção/RAG/Metacognição/Mundo/Aprendizado/Agente | IMPLEMENTAÇÕES DE REFERÊNCIA |
+| Eficácia Dream-RSI | CONJECTURA |
+| Validade do modelo causal de mundo | CONJECTURA |
+| Alegação de AGI | PENDENTE / NÃO DEMONSTRADA |
 
-## Executed validation
+## Validação executada
 
 - `cargo check --workspace --locked`
 - `cargo test --workspace --locked`
 - `cargo nextest run --workspace --locked`
 - `python scripts/cognition_conformance.py`
 - `cargo fmt --all --check`
-- Static, configuration, and cognition/work boundary audits
-- Independent stdlib Python CBOR/BLAKE3 vector regeneration
-- `python scripts/live_runtime.py up` with the local Podman machine
-- `python scripts/live_runtime.py up` from the unified root: 16 Nextest tests including previously ignored SQL cases, and live HTTP conformance
-- Original `arkhe-sql-migrate` commands against the real migrated application DB:
+- Auditorias estáticas, de configuração e de fronteira cognição/trabalho
+- Regeneração independente de vetores CBOR/BLAKE3 em Python stdlib
+- `python scripts/live_runtime.py up` com a máquina Podman local
+- `python scripts/live_runtime.py up` a partir da raiz unificada: 16 testes Nextest incluindo casos SQL anteriormente ignorados e conformidade HTTP ao vivo
+- Comandos originais `arkhe-sql-migrate` contra o banco de aplicação migrado real:
   `migrate`, `checksum-verify`, `rls-audit`, `append-only-audit`
 
-The runtime emits receipts only after atomic persistence of WorkIntent CBOR,
-WER CBOR and authorization evidence. Real database tests exercise eight concurrent
-replays, full-envelope conflict detection, missing-parent rollback, reconnection,
-parent links, tenant-isolation queries without application filters, rejected
-cross-tenant INSERTs, missing tenant context and denied UPDATE/DELETE/TRUNCATE.
-They also verify that elevated DB credentials are refused by the runtime.
+O runtime emite recibos somente após a persistência atômica de WorkIntent CBOR,
+WER CBOR e evidência de autorização. Testes em banco de dados real exercitam oito replays
+concorrentes, detecção de conflito de envelope completo, rollback por pai ausente, reconexão,
+links de pai, consultas de isolamento por tenant sem filtros de aplicação, INSERTs entre tenants
+rejeitados, contexto de tenant ausente e negação de UPDATE/DELETE/TRUNCATE.
+Eles também verificam que credenciais elevadas de banco de dados são recusadas pelo runtime.
 
-HTTP tests independently compute CBOR and domain-separated BLAKE3 in Python and
-compare the actual bytes returned from PostgreSQL. They verify authentication,
-actor/WER binding, protected-policy rejection and exact replay. Records survive
-application and PostgreSQL restarts. During a real database outage, health and
-admission return 503; after recovery the failed work has no persisted object or
-receipt, and previous records and parent links remain readable.
+Os testes HTTP computam de forma independente o CBOR e o BLAKE3 com separação de domínio em Python e
+comparam os bytes reais retornados pelo PostgreSQL. Eles verificam autenticação,
+vínculo ator/WER, rejeição de política protegida e replay exato. Os registros sobrevivem a
+reinicializações da aplicação e do PostgreSQL. Durante uma indisponibilidade real do banco, health e
+admissão retornam 503; após a recuperação, o trabalho falho não possui objeto nem recibo persistido,
+e os registros anteriores e links de pai permanecem legíveis.
 
-The original seven SQL migrations were preserved. Additive migration
-`20261017000008_wormgraph.sql` installs `work_objects` and `wormgraph_records`
-with the shared tenant function, FORCE RLS, append-only triggers and explicit
-role privileges. The SQL test harness grants access only to its temporary results
-table so SET ROLE can record outcomes. No production table privileges were
-relaxed. SQLx migration macro support is enabled in the root workspace. SQL imports the
-MMR profile from arkhe-verify-core instead of duplicating its definition.
+As sete migrações SQL originais foram preservadas. A migração aditiva
+`20261017000008_wormgraph.sql` instala `work_objects` e `wormgraph_records`
+com a função compartilhada de tenant, `FORCE RLS`, gatilhos append-only e privilégios explícitos
+de papel. O harness de testes SQL concede acesso apenas à sua tabela temporária de resultados
+para que `SET ROLE` possa registrar os desfechos. Nenhum privilégio de tabela de produção foi
+relaxado. O suporte a macros de migração do SQLx está habilitado no workspace raiz. O SQL importa o
+perfil MMR de `arkhe-verify-core` em vez de duplicar sua definição.
 
-## Running services
+## Serviços em execução
 
-- API: `http://127.0.0.1:8788` (Bearer authentication required)
-- Application container: `arkhe-live-runtime`, non-root UID 10001
-- PostgreSQL: `127.0.0.1:55432`, container `arkhe-live-postgres`
-- Durable data: named volume `arkhe-live-pgdata`
-- Generated local credentials: ignored `ops/local/live.json`
-- Lifecycle/reproduction: [LIVE-RUNTIME.md](LIVE-RUNTIME.md)
+- API: `http://127.0.0.1:8788` (autenticação Bearer obrigatória)
+- Contêiner de aplicação: `arkhe-live-runtime`, UID não-root 10001
+- PostgreSQL: `127.0.0.1:55432`, contêiner `arkhe-live-postgres`
+- Dados duráveis: volume nomeado `arkhe-live-pgdata`
+- Credenciais locais geradas: `ops/local/live.json` (ignorado pelo git)
+- Ciclo de vida/reprodução: [LIVE-RUNTIME.md](LIVE-RUNTIME.md)
 
-The earlier broken `podman-machine-default` was preserved; the separate
-`arkhe-runtime` machine has its own WSL-generated ext4.vhdx. Docker CLI itself
-was not used; the live image and deployment were tested through Podman.
-The old `arkhe-postgres-conformance` container is separate from application data.
+A antiga `podman-machine-default` quebrada foi preservada; a máquina separada
+`arkhe-runtime` possui seu próprio `ext4.vhdx` gerado pelo WSL. A CLI do Docker em si
+não foi utilizada; a imagem ativa e a implantação foram testadas via Podman.
+O antigo contêiner `arkhe-postgres-conformance` permanece separado dos dados da aplicação.
 
-## Scope of remaining reference boundaries
+## Escopo das fronteiras de referência remanescentes
 
-Authorization envelopes retain the existing kernel authorization-reference
-protocol; this does not freeze a new EvidenceEnvelope canonical identity.
-The live endpoint records authorization of unprotected proposals and executes no
-external effects. Production protected-transition policy, exactly-once external
-effects, MMR checkpoint/proof integration and the broader future governance cases
-in `tests/negative_cases.md` are outside this completed persistence integration.
+Os envelopes de autorização mantêm o protocolo existente de referência de autorização do kernel;
+isso não congela uma nova identidade canônica `EvidenceEnvelope`.
+O endpoint ativo registra a autorização de propostas não protegidas e não executa efeitos
+externos. Política de transição protegida em produção, efeitos externos exatamente-uma-vez,
+integração de checkpoint/prova MMR e os casos futuros mais amplos de governança em
+`tests/negative_cases.md` estão fora desta integração de persistência concluída.
 
-## Unified layout validation on 2026-10-17
+## Validação do layout unificado em 17/10/2026
 
-All former exported bundle roots have been assigned to a layer. The active
-kernel/runtime code is at the repository root; SQL is in `storage/sql`, portable
-verification in `verification`, applications in `apps`, adapters in `integrations`,
-visual references in `design/stitch`, normative material in `specs` and
-`docs/normative-review`, and older P0/Phase A variants in `archive`.
-The original path changes are recorded in `docs/architecture/*moves.json`.
+Todas as antigas raízes de pacotes exportados foram atribuídas a uma camada. O código ativo
+do kernel/runtime está na raiz do repositório; SQL está em `storage/sql`, verificação portável
+em `verification`, aplicações em `apps`, adaptadores em `integrations`,
+referências visuais em `design/stitch`, material normativo em `specs` e
+`docs/normative-review`, e variantes antigas P0/Phase A em `archive`.
+As alterações originais de caminho estão registradas em `docs/architecture/*moves.json`.
 
-Passed after consolidation:
+Aprovado após a consolidação:
 
-- `python scripts/check_architecture.py`: 19 active crates, 4 editable Node packages,
-  no outside local dependencies or obsolete active workspace roots, and eight
-  unchanged published migrations
-- Unified Cargo check/test/format, cross-module cognition, native READY verification
-  vectors and MMR proofs, SQL profile identity, and all 16 live Nextest tests
+- `python scripts/check_architecture.py`: 19 crates ativos, 4 pacotes Node editáveis,
+  sem dependências locais externas nem raízes de workspace ativas obsoletas, e oito
+  migrações publicadas inalteradas
+- Cargo check/test/format unificado, cognição entre módulos, vetores nativos de verificação
+  READY e provas MMR, identidade de perfil SQL e todos os 16 testes Nextest ao vivo
 - `pnpm install --frozen-lockfile`
-- `pnpm build:apps`: both Angular applications, including browser and server bundles
-- `pnpm verify:wasm`: wasm32-unknown-unknown compilation and NodeJS package generation
-- `pnpm build:adapters` and `pnpm test:adapters`: 4 adapter tests passed, 0 skipped
-- Runtime Linux image built from the new root context, deployed over the same
-  persistent volume, and verified through the authenticated HTTP API including
-  restart durability and a real database outage
+- `pnpm build:apps`: ambas as aplicações Angular, incluindo bundles de navegador e servidor
+- `pnpm verify:wasm`: compilação `wasm32-unknown-unknown` e geração do pacote NodeJS
+- `pnpm build:adapters` e `pnpm test:adapters`: 4 testes de adaptador aprovados, 0 ignorados
+- Imagem Linux de runtime compilada a partir do novo contexto raiz, implantada sobre o mesmo
+  volume persistente e verificada pela API HTTP autenticada, incluindo durabilidade em
+  reinicialização e indisponibilidade real do banco de dados
 
-The melodic-lab production build emits one non-blocking initial-bundle budget
-warning (534.78 kB against the 500 kB warning threshold); the build succeeds.
-The packaged Paybox retains its own frozen lockfile/toolchain and was preserved,
-not silently re-qualified by the root Node tests. Historical Phase A and P0
-snapshots remain outside the active build. Standalone application surfaces and
-optional Cosign/Kubernetes examples are registered components, not implicitly
-connected or production-certified services. The CI configuration is consolidated;
-remote GitHub CI execution is not claimed from these local results.
-
-
-## Re-execution evidence
-
-The complete local command ledger, including earlier failures and corrected
-retries, is [RESULTS](evidence/2026-10-17-execution/RESULTS.md).
-Each attempt records its exit code, UTC time, duration, source snapshot and
-SHA256 of the sanitized log. The baseline Nextest run has 12 passing tests and
-two ignored SQL cases; the PostgreSQL-enabled run adds runtime integration
-coverage and runs 16 tests with zero skipped. Explicit rejection tests cover
-missing WER evidence, EmergencyStop and PolicyDenied. WER integrity tests bind
-all unsigned fields and reference order to the object digest.
-
-`pnpm -r test` executes all four packages: one test in each Angular application,
-one HTTP health/metrics test, and three verifier adapter tests including real
-stdio MCP client/server communication with the built WASM. The application
-tests are smoke tests, not complete product-flow qualification.
-
-The independent Python generator now offers `--check`; the committed JSON uses
-LF so Windows line endings do not obscure byte-for-byte regeneration. No vector
-content, expected digest or READY status changed during normalization.
+O build de produção do `melodic-lab` emite um aviso não bloqueante de orçamento de bundle inicial
+(534,78 kB contra o limiar de aviso de 500 kB); o build é concluído com sucesso.
+O Paybox empacotado mantém seu próprio lockfile/toolchain congelado e foi preservado,
+sem ser silenciosamente requalificado pelos testes Node da raiz. Snapshots históricos Phase A e P0
+permanecem fora do build ativo. Superfícies de aplicação independentes e
+exemplos opcionais de Cosign/Kubernetes são componentes registrados, não serviços implicitamente
+conectados ou certificados para produção. A configuração de CI está consolidada;
+execução remota no GitHub CI não é alegada a partir destes resultados locais.
 
 
-The full six-service Compose stack is now built, running and verified locally.
-PostgreSQL data was preserved during adoption. Redis PING, MCP operational
-metrics, Prometheus scraping and the authenticated Grafana datasource query
-passed, followed by persistent HTTP replay/restart/database-outage tests.
-The Windows provider compatibility wrapper and failed attempts are documented
-in the execution ledger. Cosign/Kubernetes/production gates remain unexecuted.
+## Evidência de reexecução
+
+O ledger completo de comandos locais, incluindo falhas anteriores e tentativas corrigidas,
+está em [RESULTS](evidence/2026-10-17-execution/RESULTS.md).
+Cada tentativa registra seu código de saída, horário UTC, duração, snapshot de código-fonte e
+SHA256 do log sanitizado. A execução base do Nextest tem 12 testes aprovados e
+dois casos SQL ignorados; a execução com PostgreSQL habilitado adiciona cobertura de integração
+de runtime e executa 16 testes com zero ignorados. Testes explícitos de rejeição cobrem
+evidência WER ausente, `EmergencyStop` e `PolicyDenied`. Testes de integridade WER vinculam
+todos os campos não assinados e a ordem de referência ao digest do objeto.
+
+`pnpm -r test` executa todos os quatro pacotes: um teste em cada aplicação Angular,
+um teste HTTP de health/métricas e três testes de adaptador verificador incluindo comunicação
+real cliente/servidor MCP via stdio com o WASM compilado. Os testes de aplicação
+são testes de fumaça (smoke tests), não qualificação completa de fluxo de produto.
+
+O gerador Python independente agora oferece `--check`; o JSON commitado utiliza
+LF para que quebras de linha do Windows não ofusquem a regeneração byte a byte. Nenhum conteúdo
+de vetor, digest esperado ou status READY mudou durante a normalização.
 
 
-## Remote execution
+A pilha completa Compose de seis serviços agora está compilada, em execução e verificada localmente.
+Os dados do PostgreSQL foram preservados durante a adoção. Redis PING, métricas operacionais
+MCP, coleta do Prometheus e a consulta autenticada de datasource do Grafana
+passaram, seguidos pelos testes persistentes de replay HTTP, reinicialização e indisponibilidade de banco.
+O wrapper de compatibilidade de provedor Windows e as tentativas falhas estão documentados
+no ledger de execução. Os gates Cosign/Kubernetes/produção permanecem não executados.
 
-PASS for the dedicated AGI environment workflow: all three jobs and 17 recorded
-gates completed successfully at commit 241c96e9e915572367ab83143e2aecdd905b6816.
-See [REMOTE-CI](REMOTE-CI.md) for downloaded ledgers, source/log hash verification,
-two corrected startup races, and the separate pre-existing formal.yml failure.
-Cosign/Kubernetes/production and C2PA validation remain pending; no freeze is implied.
+
+## Execução remota
+
+PASS para o workflow dedicado do ambiente AGI: todos os três jobs e 17 gates registrados
+foram concluídos com sucesso no commit `241c96e9e915572367ab83143e2aecdd905b6816`.
+Consulte [REMOTE-CI](REMOTE-CI.md) para os ledgers baixados, verificação de hash de código/log,
+duas condições de corrida de inicialização corrigidas e a falha pré-existente separada em `formal.yml`.
+Validações Cosign/Kubernetes/produção e C2PA permanecem pendentes; nenhum congelamento é implicado.
