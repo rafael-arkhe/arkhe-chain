@@ -24,6 +24,8 @@ pub mod release;
 pub mod release_keyset;
 pub mod rfc9421;
 pub mod solana_swap;
+pub mod spdx_zk;
 pub mod swap_guard_program;
+pub mod tee_attestation;
 pub mod types;
 pub mod verification;

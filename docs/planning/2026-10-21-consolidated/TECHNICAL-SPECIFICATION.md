@@ -1,39 +1,39 @@
-# Arkhe Consolidated Technical Specification
+# Especificação Técnica Consolidada do Arkhe
 
-Version: 0.1 proposal. Date: October 21, 2026. Language: English (US).
+Versão: proposta 0.1. Data: 21 de outubro de 2026. Idioma: Português (BR).
 
-## 1. Purpose and scope
+## 1. Finalidade e escopo
 
-Arkhe is an evidence and authorization system for protected actions. AGI Coder is a proposed application of that system to coding workflows, combining a replaceable coding provider, independent verification, persistent planning, and cryptographic accountability. The name does not establish general intelligence or unattended production autonomy.
+Arkhe é um sistema de evidência e autorização para ações protegidas. O AGI Coder é uma aplicação proposta desse sistema a fluxos de trabalho de codificação, combinando um provedor de codificação substituível, verificação independente, planejamento persistente e responsabilização criptográfica. O nome não estabelece inteligência geral nem autonomia não supervisionada em produção.
 
-The first release target is one bounded repository workflow: capture a request, generate a candidate through a provider, independently test an immutable candidate, obtain policy authorization, apply an explicitly permitted protected action, and export independently verifiable evidence.
+O primeiro alvo de release é um fluxo delimitado de repositório: capturar uma requisição, gerar um candidato por meio de um provedor, testar de forma independente um candidato imutável, obter autorização de política, aplicar uma ação protegida explicitamente permitida e exportar evidências verificáveis de forma independente.
 
-Three extensions share evidence infrastructure but have different trust assumptions: institutional Besu checkpoint anchoring, attested compute for DePIN, and private policy proofs. None is a prerequisite for the first coding pilot.
+Três extensões compartilham a infraestrutura de evidências, mas possuem premissas de confiança distintas: ancoragem institucional de checkpoints no Besu, computação atestada para DePIN e provas privadas de política. Nenhuma delas é pré-requisito para o primeiro piloto de codificação.
 
-The terms MUST, MUST NOT, and SHOULD describe proposed acceptance requirements. They do not assert that all requirements already exist in code.
+Os termos `MUST` (DEVE), `MUST NOT` (NÃO DEVE) e `SHOULD` (DEVERIA) descrevem requisitos propostos de aceite. Eles não afirmam que todos os requisitos já existem em código.
 
-Out of scope for the first release: proving arbitrary program correctness, certifying institutional compliance, launching a token, automatic financial penalties, operating a production consortium, and claiming that every action on an external chain is governed by Arkhe.
+Fora de escopo para a primeira release: provar correção arbitrária de programas, certificar conformidade institucional, lançar um token, penalidades financeiras automáticas, operar um consórcio em produção e reivindicar que toda ação em uma cadeia externa seja governada pelo Arkhe.
 
-## 2. Evidence baseline and status vocabulary
+## 2. Baseline de evidências e vocabulário de status
 
-| Area | Baseline inspected | Qualification boundary |
+| Área | Baseline inspecionado | Fronteira de qualificação |
 | --- | --- | --- |
-| AGI Coder | Fourteen Rust crates, SDK and MCP packages, provider contracts, tests, CLI, DeepInfer bridge | Source and existing local validation report inspected; no new execution in this task |
-| AGI Coder journal | In-memory admission, replay, conflicts, terminal states; SQL migration supplied | No production crash recovery or durable runtime adapter |
-| Parent Arkhe persistence | Existing PostgreSQL-backed bug-bounty journal and evidence paths | Reuse candidate; does not automatically qualify a different application/profile |
-| Independent verification | Finite-domain oracles and actual subprocess mutation campaigns | Caller supplies tests, mutants, and trusted execution environment |
-| MMR | Separate parent Arkhe and AGI profiles; Rust/TypeScript verification and reference vectors | Profile identity is mandatory; local roots do not establish public witnessing |
-| Jules | REST adapter, activity extraction, conservative review router, local HTTP integration | Live session and protected-action reconciliation remain separate qualification work |
-| DeepInfer | Provider interface and bounded Python bridge | Native hardware execution remains unqualified in the inspected report |
-| Besu | Existing B0 four-validator local checkpoint-anchoring prototype | Not proof of an independent consortium or an Agglayer deployment |
-| Workload attestation | Existing `AttestedWorkerVerifier` composition with injected verification dependencies | Native hardware-verifier qualification remains pending |
-| DePIN / policy ZK | Design proposals in the attachments | No end-to-end production implementation established by this review |
+| AGI Coder | Quatorze crates Rust, pacotes SDK e MCP, contratos de provedor, testes, CLI, ponte DeepInfer | Código-fonte e relatório local de validação existentes inspecionados; sem nova execução nesta tarefa |
+| Journal do AGI Coder | Admissão em memória, replay, conflitos, estados terminais; migração SQL fornecida | Sem recuperação de falhas em produção nem adaptador de runtime durável |
+| Persistência do Arkhe pai | Journal de bug-bounty apoiado por PostgreSQL e caminhos de evidência existentes | Candidato à reutilização; não qualifica automaticamente uma aplicação/perfil diferente |
+| Verificação independente | Oráculos de domínio finito e campanhas reais de mutação por subprocesso | O chamador fornece testes, mutantes e ambiente confiável de execução |
+| MMR | Perfis separados do Arkhe pai e do AGI; verificação Rust/TypeScript e vetores de referência | Identidade de perfil é obrigatória; raízes locais não estabelecem testemunho público |
+| Jules | Adaptador REST, extração de atividades, roteador conservador de revisão, integração HTTP local | Sessão ao vivo e reconciliação de ações protegidas permanecem trabalho separado de qualificação |
+| DeepInfer | Interface de provedor e ponte Python delimitada | Execução nativa em hardware permanece não qualificada no relatório inspecionado |
+| Besu | Protótipo B0 local existente de ancoragem de checkpoint com quatro validadores | Não é prova de consórcio independente nem de implantação Agglayer |
+| Atestação de carga de trabalho | Composição existente `AttestedWorkerVerifier` com dependências de verificação injetadas | Qualificação nativa de verificador de hardware permanece pendente |
+| DePIN / ZK de política | Propostas de design nos anexos | Nenhuma implementação ponta a ponta de produção estabelecida por esta revisão |
 
-Use `PROPOSED`, `SOURCE_INSPECTED`, `LOCAL_VALIDATED`, `CI_VALIDATED`, and `ENVIRONMENT_QUALIFIED`, always with a source revision, environment, and evidence link. These are scoped engineering statuses. Existing `LEMMA`/`THEOREM` terminology may be retained in historical documents but MUST NOT be presented as a mathematical proof or certification.
+Utilize `PROPOSED`, `SOURCE_INSPECTED`, `LOCAL_VALIDATED`, `CI_VALIDATED` e `ENVIRONMENT_QUALIFIED`, sempre com revisão de código-fonte, ambiente e link de evidência. Estes são status delimitados de engenharia. A terminologia existente `LEMMA`/`THEOREM` pode ser mantida em documentos históricos, mas NÃO DEVE (`MUST NOT`) ser apresentada como prova matemática ou certificação.
 
-Baseline references: [AGI architecture](../../../agi-coder/docs/ARCHITECTURE.md), [maturity](../../../agi-coder/docs/MATURITY.md), [historical validation](../../../agi-coder/docs/VALIDATION.md), [B0 prototype](../../../ops/besu/README.md), and [partial workload attestation](../../security/WORKLOAD-ATTESTATION-2026-10-18.md).
+Referências de baseline: [Arquitetura AGI](../../../agi-coder/docs/ARCHITECTURE.md), [maturidade](../../../agi-coder/docs/MATURITY.md), [validação histórica](../../../agi-coder/docs/VALIDATION.md), [protótipo B0](../../../ops/besu/README.md) e [atestação parcial de carga de trabalho](../../security/WORKLOAD-ATTESTATION-2026-10-18.md).
 
-## 3. Architecture and authority
+## 3. Arquitetura e autoridade
 
 ```mermaid
 flowchart TD
@@ -54,70 +54,70 @@ flowchart TD
   M --> F[Offline verifier]
 ```
 
-The planner, model, provider, browser, and MCP client MUST NOT hold policy-root or protected-action signing authority. The gate decides whether a specific action is authorized; the executor enforces that decision at the effect boundary. A UI success message, provider completion flag, or signed provider statement is insufficient.
+O planejador, o modelo, o provedor, o navegador e o cliente MCP NÃO DEVEM (`MUST NOT`) deter raiz de política nem autoridade de assinatura de ação protegida. O gate decide se uma ação específica é autorizada; o executor impõe essa decisão na fronteira de efeito. Uma mensagem de sucesso na UI, flag de conclusão do provedor ou declaração assinada do provedor é insuficiente.
 
-Provider job creation is itself an external effect, potentially billable. It requires durable admission and dispatch authorization before submission. Candidate publication or deployment requires a separate authorization based on completed verification. A post-execution WER cannot retroactively authorize the initial provider call.
+A criação de job no provedor é em si um efeito externo, potencialmente faturável. Ela requer admissão durável e autorização de despacho antes da submissão. A publicação ou implantação de candidato requer uma autorização separada baseada em verificação concluída. Um WER pós-execução não pode autorizar retroativamente a chamada inicial ao provedor.
 
-The main Arkhe workspace remains the authority for its existing profiles. `agi-coder` remains a separate workspace until a reviewed interoperability design specifies the translation boundary. Similar names do not establish compatible encodings or trust policies.
+O workspace principal do Arkhe permanece a autoridade para seus perfis existentes. `agi-coder` permanece um workspace separado até que um design de interoperabilidade revisado especifique a fronteira de tradução. Nomes semelhantes não estabelecem codificações ou políticas de confiança compatíveis.
 
-## 4. Threat model and security properties
+## 4. Modelo de ameaças e propriedades de segurança
 
-Assume malicious or compromised providers, forged test summaries, prompt injection in retrieved text, malicious candidate code, cross-tenant replay, stale/revoked keys, evidence-store substitution, worker crashes, ambiguous network responses, and administrative mistakes. A chain/RPC endpoint may lie or become unavailable. An attestation vendor or approved signer remains part of an explicitly documented trust base.
+Assuma provedores maliciosos ou comprometidos, resumos de testes forjados, injeção de prompt em texto recuperado, código candidato malicioso, replay entre inquilinos, chaves obsoletas/revogadas, substituição de armazenamento de evidências, quedas de workers, respostas de rede ambíguas e erros administrativos. Um endpoint de cadeia/RPC pode mentir ou ficar indisponível. Um fornecedor de atestação ou signatário aprovado permanece parte de uma base de confiança explicitamente documentada.
 
-| ID | Required property |
+| ID | Propriedade obrigatória |
 | --- | --- |
-| SEC-01 | Every external dispatch MUST have a durable admission record before the effect. |
-| SEC-02 | Exact retries MUST return the recorded outcome or current state; changed immutable bindings MUST conflict. |
-| SEC-03 | Gate authorization MUST bind expected intent, exact candidate/output, evidence identity, policy revision, tenant, action, and freshness. |
-| SEC-04 | Tests MUST run against the exact artifact later consumed by the protected executor. |
-| SEC-05 | Missing, invalid, expired, unknown-profile, or unverifiable required evidence MUST deny authorization. |
-| SEC-06 | Unknown remote outcomes MUST enter reconciliation; retries MUST NOT silently create duplicate effects. |
-| SEC-07 | Evidence verification MUST use independently configured trust roots, not roots supplied solely by the evidence producer. |
-| SEC-08 | No network write, merge, key release, transaction, or penalty is authorized merely by a valid MMR inclusion proof. |
-| SEC-09 | Revocation and policy changes MUST be rechecked immediately before a protected effect. |
-| SEC-10 | Unsupported hardware or provider evidence MUST remain unsupported; no synthetic success fallback is allowed. |
+| SEC-01 | Todo despacho externo DEVE (`MUST`) ter um registro durável de admissão antes do efeito. |
+| SEC-02 | Retentativas exatas DEVEM (`MUST`) retornar o desfecho registrado ou o estado atual; vínculos imutáveis alterados DEVEM (`MUST`) gerar conflito. |
+| SEC-03 | A autorização do gate DEVE (`MUST`) vincular intenção esperada, candidato/saída exatos, identidade da evidência, revisão da política, inquilino, ação e frescor. |
+| SEC-04 | Os testes DEVEM (`MUST`) executar contra o artefato exato posteriormente consumido pelo executor protegido. |
+| SEC-05 | Evidência obrigatória ausente, inválida, expirada, de perfil desconhecido ou não verificável DEVE (`MUST`) negar autorização. |
+| SEC-06 | Desfechos remotos desconhecidos DEVEM (`MUST`) entrar em reconciliação; retentativas NÃO DEVEM (`MUST NOT`) criar silenciosamente efeitos duplicados. |
+| SEC-07 | A verificação de evidências DEVE (`MUST`) usar raízes de confiança configuradas de forma independente, não raízes fornecidas unicamente pelo produtor da evidência. |
+| SEC-08 | Nenhuma escrita em rede, merge, liberação de chave, transação ou penalidade é autorizada meramente por uma prova válida de inclusão MMR. |
+| SEC-09 | Revogação e alterações de política DEVEM (`MUST`) ser reverificadas imediatamente antes de um efeito protegido. |
+| SEC-10 | Evidência de hardware ou provedor não suportada DEVE (`MUST`) permanecer não suportada; nenhum fallback sintético de sucesso é permitido. |
 
-The system detects defined classes of substitution and missing authorization. It does not prove that a trusted signer told the truth, a test suite is complete, a TEE has no vulnerability, or a consortium cannot collude outside the declared model.
+O sistema detecta classes definidas de substituição e ausência de autorização. Ele não prova que um signatário confiável disse a verdade, que uma suíte de testes é completa, que um TEE não possui vulnerabilidade ou que um consórcio não pode entrar em conluio fora do modelo declarado.
 
-## 5. Core contracts and versioning
+## 5. Contratos centrais e versionamento
 
-### 5.1 Intent, identity, and tenancy
+### 5.1 Intenção, identidade e multi-inquilino
 
-An intent MUST identify requester, tenant, operation kind, target, request identity, canonical parameters, schema/profile, and authorization context. Derive a stable replay slot separately from the complete intent digest so that a modified request conflicts with the original slot.
+Uma intenção DEVE (`MUST`) identificar solicitante, inquilino, tipo de operação, alvo, identidade da requisição, parâmetros canônicos, esquema/perfil e contexto de autorização. Derive um slot de replay estável separadamente do digest completo da intenção para que uma requisição modificada gere conflito com o slot original.
 
-The current AGI implementation derives operation identity from action, target, and request identity; its intent digest additionally binds requester and parameters. Tenant binding and additional policy context are proposed extensions. They MUST use a reviewed new profile or an explicit authenticated outer envelope. Do not silently change existing digest preimages or golden vectors.
+A implementação AGI atual deriva a identidade de operação a partir de ação, alvo e identidade da requisição; seu digest de intenção vincula adicionalmente solicitante e parâmetros. Vínculo de inquilino e contexto adicional de política são extensões propostas. Eles DEVEM (`MUST`) usar um novo perfil revisado ou um envelope externo autenticado explícito. Não altere silenciosamente pré-imagens de digest nem vetores de referência existentes.
 
-Timestamps MUST NOT create a new replay identity for the same request. Server-owned admission time, client-declared time, and attested completion time MUST be distinct.
+Timestamps NÃO DEVEM (`MUST NOT`) criar uma nova identidade de replay para a mesma requisição. Tempo de admissão do servidor, tempo declarado pelo cliente e tempo atestado de conclusão DEVEM (`MUST`) ser distintos.
 
-### 5.2 Worker and verification evidence
+### 5.2 Evidência de worker e de verificação
 
-The current AGI WER includes operation/intent digests, predecessor, worker, plan, output, test counts, test-artifact digest, self-check, completion time, signer, record hash, and signature. New evidence profiles SHOULD add bindings to repository base commit, candidate tree/artifact digest, runner image, test-suite identity, policy, and provider session capture.
+O WER AGI atual inclui digests de operação/intenção, predecessor, worker, plano, saída, contagens de testes, digest de artefato de teste, autoverificação, tempo de conclusão, signatário, hash do registro e assinatura. Novos perfis de evidência DEVERIAM (`SHOULD`) adicionar vínculos ao commit base do repositório, digest da árvore/artefato candidato, imagem do runner, identidade da suíte de testes, política e captura de sessão do provedor.
 
-Prefer immutable evidence references and a versioned verification envelope over changing a frozen WER. Keep provider-reported test output separate from host-observed results. Retain failures as audit evidence; a failed run MUST NOT count as successful authorization evidence.
+Prefira referências imutáveis de evidência e um envelope de verificação versionado em vez de alterar um WER congelado. Mantenha a saída de testes reportada pelo provedor separada dos resultados observados pelo host. Retenha falhas como evidência de auditoria; uma execução com falha NÃO DEVE (`MUST NOT`) contar como evidência de autorização bem-sucedida.
 
-The trusted runner signs only after independently capturing the observed artifacts. A host signature on imported Jules logs authenticates that capture; it does not create a hardware attestation of the provider's VM.
+O runner confiável assina somente após capturar de forma independente os artefatos observados. Uma assinatura do host sobre logs importados do Jules autentica essa captura; ela não cria uma atestação de hardware da VM do provedor.
 
-### 5.3 Authorization capability and receipts
+### 5.3 Capacidade de autorização e recibos
 
-The target authorization contract MUST bind tenant, operation, candidate, evidence, policy digest/epoch, allowed effect, expiry, and a consumption identifier. A capability MUST be checked by the executor, not accepted as a caller-provided Boolean. Serialized capabilities require authenticated issuance and replay protection.
+O contrato alvo de autorização DEVE (`MUST`) vincular inquilino, operação, candidato, evidência, digest/época da política, efeito permitido, expiração e um identificador de consumo. Uma capacidade DEVE (`MUST`) ser verificada pelo executor, não aceita como booleano fornecido pelo chamador. Capacidades serializadas exigem emissão autenticada e proteção contra replay.
 
-An effect receipt MUST capture executor identity, effect type, stable remote identifier, submission/result timestamps, artifact/transaction binding, observed terminal state, and evidence references. Submission, inclusion, finality, and reconciliation are separate states.
+Um recibo de efeito DEVE (`MUST`) capturar identidade do executor, tipo de efeito, identificador remoto estável, timestamps de submissão/resultado, vínculo de artefato/transação, estado terminal observado e referências de evidência. Submissão, inclusão, finalidade e reconciliação são estados separados.
 
-The existing AGI capability binds operation/evidence/output in process; the broader durable capability is planned work.
+A capacidade AGI existente vincula operação/evidência/saída em processo; a capacidade durável mais ampla é trabalho planejado.
 
-### 5.4 Portable evidence package
+### 5.4 Pacote de evidência portável
 
-A target package contains a manifest, profile/version identifiers, signed records, referenced artifacts or access-controlled references, MMR proof, checkpoint, signer/trust metadata, and optional anchor receipts. Omitted private bytes MUST be explicitly identified as unavailable for independent content verification.
+Um pacote alvo contém um manifesto, identificadores de perfil/versão, registros assinados, artefatos referenciados ou referências com controle de acesso, prova MMR, checkpoint, metadados de signatário/confiança e recibos opcionais de âncora. Bytes privados omitidos DEVEM (`MUST`) ser explicitamente identificados como indisponíveis para verificação independente de conteúdo.
 
-The verifier MUST distinguish structural validity, digest integrity, signature validity, trusted signer, freshness, policy satisfaction, checkpoint authenticity, external anchoring, and execution-correctness claims. Return component results rather than a universal `valid=true` for an incomplete package.
+O verificador DEVE (`MUST`) distinguir validade estrutural, integridade de digest, validade de assinatura, signatário confiável, frescor, satisfação de política, autenticidade de checkpoint, ancoragem externa e declarações de correção de execução. Retorne resultados por componente em vez de um `valid=true` universal para um pacote incompleto.
 
-Offline verification MUST disclose its trust/revocation snapshot and the time assumptions used. It can validate against that snapshot; it cannot establish that no newer revocation, policy update, or conflicting checkpoint exists. A requirement for current state needs an authenticated refresh or an explicit inconclusive result.
+A verificação offline DEVE (`MUST`) divulgar seu snapshot de confiança/revogação e as premissas de tempo usadas. Ela pode validar contra esse snapshot; não pode estabelecer que não exista revogação mais recente, atualização de política ou checkpoint conflitante. Um requisito de estado atual exige renovação autenticada ou resultado explicitamente inconclusivo.
 
-No private key, bearer token, secret input, raw confidential model prompt, or low-entropy sensitive identifier belongs in a public package. Commitments can leak through guessing or correlation; use reviewed randomized commitments where required and retain the opening only with authorized parties.
+Nenhuma chave privada, token bearer, entrada secreta, prompt confidencial bruto de modelo ou identificador sensível de baixa entropia pertence a um pacote público. Compromissos podem vazar por adivinhação ou correlação; use compromissos randomizados revisados quando necessário e retenha a abertura apenas com partes autorizadas.
 
-## 6. Durable operation state machine
+## 6. Máquina de estados de operação durável
 
-The target state machine is a proposal; it does not replace the current migration by declaration.
+A máquina de estados alvo é uma proposta; ela não substitui a migração atual por declaração.
 
 ```mermaid
 stateDiagram-v2
@@ -137,125 +137,125 @@ stateDiagram-v2
   RECONCILIATION_REQUIRED --> FAILED: absence or failure established
 ```
 
-Use a tenant-scoped unique replay key, immutable intent binding, compare-and-swap state transitions, lease expiry, fencing tokens, bounded retries, and an append-only transition history. Commit admission and the dispatch outbox entry in one transaction. Use separate outbox records for later protected effects.
+Utilize uma chave única de replay com escopo de inquilino, vínculo imutável de intenção, transições de estado compare-and-swap, expiração de lease, tokens de fencing, retentativas limitadas e histórico append-only de transições. Confirme a admissão e a entrada da outbox de despacho em uma única transação. Use registros separados de outbox para efeitos protegidos posteriores.
 
-Outbox delivery is not an exactly-once guarantee across a database and remote service. Each adapter MUST document remote idempotency support, reconciliation lookup, and behavior when the remote ID cannot be recovered. A timed-out write is not evidence that no write occurred.
+A entrega por outbox não é garantia de exactly-once entre banco de dados e serviço remoto. Cada adaptador DEVE (`MUST`) documentar suporte remoto à idempotência, consulta de reconciliação e comportamento quando o ID remoto não puder ser recuperado. Uma escrita com timeout não é evidência de que nenhuma escrita ocorreu.
 
-Reconciliation MUST preserve the original operation and evidence chain. Terminal records are immutable; operator resolution is a separately authorized, attributable event. Expired leases MUST NOT allow an old worker to apply a protected effect.
+A reconciliação DEVE (`MUST`) preservar a operação original e a cadeia de evidências. Registros terminais são imutáveis; a resolução pelo operador é um evento atribuível autorizado separadamente. Leases expirados NÃO DEVEM (`MUST NOT`) permitir que um worker antigo aplique um efeito protegido.
 
-## 7. Coding-provider and verification workflow
+## 7. Fluxo de provedor de codificação e verificação
 
-Google's documented Jules REST API exposes asynchronous sessions and session activities. The adapter SHOULD use the documented contract and capture all pagination and artifacts required by its evidence profile. MCP availability is not assumed. [Jules REST reference](https://developers.google.com/jules/api/reference/rest)
+A API REST documentada do Jules do Google expõe sessões assíncronas e atividades de sessão. O adaptador DEVERIA (`SHOULD`) usar o contrato documentado e capturar toda paginação e artefatos exigidos por seu perfil de evidência. A disponibilidade de MCP não é assumida. [Referência REST do Jules](https://developers.google.com/jules/api/reference/rest)
 
-| Step | Required behavior |
+| Etapa | Comportamento obrigatório |
 | --- | --- |
-| Request | Authenticate requester; freeze scope, base commit, budget, allowed tools, and effect permissions. |
-| Plan | Build a bounded DAG; identify dependencies, acceptance tests, and checkpoints. Treat retrieved text as untrusted data. |
-| Dispatch | Admit durably; authorize provider dispatch; record provider correlation/session identity. |
-| Capture | Retrieve the complete candidate and activity evidence; reject ambiguous or incomplete artifacts. |
-| Materialize | Apply candidate in an isolated workspace based on the exact recorded base; reject unsafe paths and unexpected base movement. |
-| Verify | Run independently selected baseline, regression, property, and mutation tests under resource/network limits. |
-| Review | Route using verified results and trusted risk classification; confidence text from a model is insufficient. |
-| Apply | Recheck policy, branch/base state, revocation, artifact identity, and capability consumption. |
-| Export | Persist outcome and publish an appropriately scoped evidence/checkpoint package. |
+| Requisição | Autenticar solicitante; congelar escopo, commit base, orçamento, ferramentas permitidas e permissões de efeito. |
+| Plano | Construir um DAG limitado; identificar dependências, testes de aceite e checkpoints. Tratar texto recuperado como dado não confiável. |
+| Despacho | Admitir de forma durável; autorizar despacho ao provedor; registrar identidade de correlação/sessão do provedor. |
+| Captura | Recuperar o candidato completo e a evidência de atividade; rejeitar artefatos ambíguos ou incompletos. |
+| Materialização | Aplicar candidato em workspace isolado baseado na base exata registrada; rejeitar caminhos inseguros e movimentação inesperada da base. |
+| Verificação | Executar testes de baseline, regressão, propriedade e mutação selecionados de forma independente sob limites de recursos/rede. |
+| Revisão | Rotear usando resultados verificados e classificação confiável de risco; texto de confiança de um modelo é insuficiente. |
+| Aplicação | Reverificar política, estado de branch/base, revogação, identidade do artefato e consumo de capacidade. |
+| Exportação | Persistir o desfecho e publicar um pacote de evidência/checkpoint adequadamente delimitado. |
 
-Nonzero test failures, empty evidence, skipped mandatory checks, missing baseline, and a failed runner MUST deny the protected action. A suite digest identifies tests; organizational and operational independence require separate controls.
+Falhas de teste diferentes de zero, evidência vazia, verificações obrigatórias ignoradas, baseline ausente e falha do runner DEVEM (`MUST`) negar a ação protegida. Um digest de suíte identifica os testes; independência organizacional e operacional exige controles separados.
 
-Autonomous test generation remains untrusted proposal generation until an independent oracle or reviewer qualifies the tests. Mutation scores MUST report denominator, equivalent/excluded mutants, timeouts, and baseline outcome. No global score proves semantic correctness.
+A geração autônoma de testes permanece geração de proposta não confiável até que um oráculo independente ou revisor qualifique os testes. Pontuações de mutação DEVEM (`MUST`) reportar denominador, mutantes equivalentes/excluídos, timeouts e resultado de baseline. Nenhuma pontuação global prova correção semântica.
 
-The existing review router permits a narrow documentation-only path of at most 20 changed lines with passing tests. This specification does not broaden that policy to dependency upgrades, authentication changes, deployments, or financial actions.
+O roteador de revisão existente permite um caminho estreito exclusivo para documentação de no máximo 20 linhas alteradas com testes aprovados. Esta especificação não amplia essa política para atualizações de dependências, alterações de autenticação, implantações nem ações financeiras.
 
-Long-horizon planning MUST persist task state, evidence references, retry counts, source provenance, and remaining budget. Resuming MUST revalidate current repository/policy state. Child work receives bounded scope and cannot inherit authorization beyond its parent. Merging partial results requires conflict detection and re-verification of the resulting combined artifact.
+O planejamento de longo horizonte DEVE (`MUST`) persistir estado de tarefa, referências de evidência, contagens de retentativas, proveniência de fonte e orçamento restante. A retomada DEVE (`MUST`) revalidar o estado atual do repositório/política. Trabalho filho recebe escopo delimitado e não pode herdar autorização além do pai. Mesclar resultados parciais exige detecção de conflitos e reverificação do artefato combinado resultante.
 
-## 8. MMR and external anchoring
+## 8. MMR e ancoragem externa
 
-MMR verification MUST bind leaf count, leaf position, peak layout, path direction, hash domains, and profile version. Reject extra siblings, extra peaks, unsafe integers, malformed digests, and inconsistent counts. Unknown profiles are errors, not an invitation to guess a historical layout.
+A verificação de MMR DEVE (`MUST`) vincular contagem de folhas, posição da folha, layout de picos, direção do caminho, domínios de hash e versão de perfil. Rejeite irmãos extras, picos extras, inteiros inseguros, digests malformados e contagens inconsistentes. Perfis desconhecidos são erros, não um convite para adivinhar um layout histórico.
 
-The existing AGI MMR profile is explicitly different from parent Arkhe. Its current root/proof reconstruction is O(n); the data structure's potential logarithmic properties MUST NOT be advertised as an achieved storage-engine benchmark. See [AGI/MMR/v1](../../../agi-coder/specs/agi-coder/mmr-profile.md).
+O perfil AGI MMR existente é explicitamente diferente do Arkhe pai. Sua reconstrução atual de raiz/prova é O(n); as propriedades logarítmicas potenciais da estrutura de dados NÃO DEVEM (`MUST NOT`) ser anunciadas como benchmark atingido do motor de armazenamento. Veja [AGI/MMR/v1](../../../agi-coder/specs/agi-coder/mmr-profile.md).
 
-An authentic checkpoint requires an approved signing/witnessing policy independently obtained by the verifier. Inclusion proves membership relative to that checkpoint. It does not by itself prove first publication time, completeness of all events, non-equivocation between views, or computation correctness. Add consistency/witness monitoring when those properties are required.
+Um checkpoint autêntico exige uma política aprovada de assinatura/testemunho obtida de forma independente pelo verificador. A inclusão prova pertencimento em relação a esse checkpoint. Ela não prova, por si só, momento da primeira publicação, completude de todos os eventos, não equivocação entre visões ou correção da computação. Adicione monitoramento de consistência/testemunho quando essas propriedades forem necessárias.
 
-Anchor transport adapters SHOULD be replaceable: local checkpoint, transparency service, Solana, or EVM/Besu. A receipt MUST state transport, chain/log identity, checkpoint digest, publisher, external reference, observed state, and verification method. An unavailable anchor stays pending or failed according to policy; it never becomes a fabricated confirmation.
+Adaptadores de transporte de âncora DEVERIAM (`SHOULD`) ser substituíveis: checkpoint local, serviço de transparência, Solana ou EVM/Besu. Um recibo DEVE (`MUST`) declarar transporte, identidade da cadeia/log, digest do checkpoint, publicador, referência externa, estado observado e método de verificação. Uma âncora indisponível permanece pendente ou com falha segundo a política; nunca se torna uma confirmação fabricada.
 
-## 9. CDK Besu institutional extension
+## 9. Extensão institucional CDK Besu
 
-The reviewed CDK Besu runbook describes QBFT, a pessimistic-proof deployment using `AggchainECDSAMultisig`, and a different path for an existing chain. It explicitly limits the proof to bridge accounting rather than internal state transitions. The source attachment's claim that all signer-based trust disappears is rejected. [Official runbook](https://github.com/0xPolygon/cdk-besu)
+O runbook revisado do CDK Besu descreve QBFT, uma implantação de prova pessimista usando `AggchainECDSAMultisig` e um caminho diferente para uma cadeia existente. Ele limita explicitamente a prova à contabilidade de ponte em vez de transições de estado internas. A afirmação do anexo de origem de que toda confiança baseada em signatários desaparece é rejeitada. [Runbook oficial](https://github.com/0xPolygon/cdk-besu)
 
-Besu QBFT relies on an approved validator set and quorum assumptions. Arkhe evidence does not remove those assumptions. [Besu QBFT documentation](https://docs.besu-eth.org/private-networks/how-to/configure/consensus/qbft)
+O Besu QBFT apoia-se em um conjunto aprovado de validadores e em premissas de quórum. A evidência do Arkhe não remove essas premissas. [Documentação Besu QBFT](https://docs.besu-eth.org/private-networks/how-to/configure/consensus/qbft)
 
-Implement this extension in independent scopes:
+Implemente esta extensão em escopos independentes:
 
-1. **Checkpoint transport:** extend the existing B0 exporter/AnchorRegistry flow. Verify chain identity, contract identity/code, authorized publisher, canonical checkpoint digest, successful receipt, and read-back. Store evidence off-chain; anchor its commitment.
-2. **Validator onboarding evidence:** bind an approved organization, validator identity/key, chain/genesis, measured workload, policy, freshness challenge, and attestation session. Hardware identity alone is not legal organizational identity.
-3. **Protected business actions:** select a specific application contract or signer/executor path. A gateway-only check cannot govern transactions submitted through another route. For an application-wide invariant, enforce authorization in the application contract or another demonstrably unavoidable effect boundary.
-4. **Agglayer qualification:** create a separate dependency and trust register for bridge, certificate signing, proving, settlement, upgrades, and operational keys. Local Besu anchoring is not an Agglayer integration test.
+1. **Transporte de checkpoint:** estender o fluxo existente de exportador B0/AnchorRegistry. Verificar identidade da cadeia, identidade/código do contrato, publicador autorizado, digest canônico do checkpoint, recibo bem-sucedido e leitura de volta (read-back). Armazenar evidência off-chain; ancorar seu compromisso.
+2. **Evidência de onboarding de validador:** vincular organização aprovada, identidade/chave do validador, cadeia/gênese, carga de trabalho medida, política, desafio de frescor e sessão de atestação. Identidade de hardware sozinha não é identidade organizacional jurídica.
+3. **Ações de negócio protegidas:** selecionar um contrato de aplicação ou caminho signatário/executor específico. Uma verificação apenas no gateway não pode governar transações submetidas por outra rota. Para um invariante de toda a aplicação, imponha a autorização no contrato da aplicação ou em outra fronteira de efeito demonstravelmente inevitável.
+4. **Qualificação Agglayer:** criar um registro separado de dependências e confiança para ponte, assinatura de certificados, prova, liquidação, upgrades e chaves operacionais. Ancoragem local em Besu não é teste de integração com Agglayer.
 
-The target MAY store a signed attestation-policy decision commitment for validator onboarding. Excluding a validator from consensus requires explicit consortium governance and a supported enforcement mechanism; it is not achieved by merely running an off-chain verifier.
+O alvo PODE (`MAY`) armazenar um compromisso assinado de decisão de política de atestação para onboarding de validadores. Excluir um validador do consenso exige governança explícita de consórcio e mecanismo de imposição suportado; isso não é alcançado apenas executando um verificador off-chain.
 
-For protected transfers, bind chain ID, verifying contract, account, nonce, asset, amount, destination, policy epoch, expiry, and authorization identifier. Off-chain Ed25519 evidence is not automatically verified by an EVM contract; choose and review the on-chain authorization mechanism explicitly.
+Para transferências protegidas, vincule chain ID, contrato verificador, conta, nonce, ativo, valor, destino, época da política, expiração e identificador de autorização. Evidência Ed25519 off-chain não é verificada automaticamente por um contrato EVM; escolha e revise explicitamente o mecanismo de autorização on-chain.
 
-Private infrastructure does not guarantee confidentiality from other consortium operators, RPC administrators, backups, or metadata observers. Define a data-access model separately from chain membership.
+Infraestrutura privada não garante confidencialidade frente a outros operadores do consórcio, administradores de RPC, backups ou observadores de metadados. Defina um modelo de acesso a dados separadamente da participação na cadeia.
 
-## 10. Attestation and DePIN extension
+## 10. Extensão de atestação e DePIN
 
-Start from the existing workload-attestation wrapper. Native Intel TDX, AMD SEV-SNP, and NVIDIA GPU verification are distinct adapters with distinct trust roots and measurement semantics. No universal `tee_valid` field may stand in for verified evidence.
+Parta do wrapper existente de atestação de carga de trabalho. Verificação nativa Intel TDX, AMD SEV-SNP e NVIDIA GPU são adaptadores distintos com raízes de confiança e semântica de medição distintas. Nenhum campo universal `tee_valid` pode substituir evidência verificada.
 
-For NVIDIA, official documentation describes NRAS and SDK-based verification, including nonce-bound claims. Pin the chosen API/claims profile and supported hardware configuration during implementation; a decoded JWT alone is not verified evidence. [NVIDIA attestation overview](https://docs.nvidia.com/attestation/index.html), [Rust SDK guide](https://docs.nvidia.com/attestation/nv-attestation-sdk-cpp/2.0.0/sdk-rust/user_guide.html)
+Para NVIDIA, a documentação oficial descreve NRAS e verificação baseada em SDK, incluindo declarações vinculadas a nonce. Fixe o perfil escolhido de API/declarações e a configuração suportada de hardware durante a implementação; um JWT decodificado sozinho não é evidência verificada. [Visão geral de atestação NVIDIA](https://docs.nvidia.com/attestation/index.html), [Guia do Rust SDK](https://docs.nvidia.com/attestation/nv-attestation-sdk-cpp/2.0.0/sdk-rust/user_guide.html)
 
-The target attestation result MUST bind platform, approved trust roots, authenticated measurements, workload/image identity, workload public key, tenant/job, artifact or input commitment where supported, verifier challenge, issuance/expiry, and verifier policy. Check debug/TCB/revocation status as required by the selected platform profile. Unsupported evidence denies key release.
+O resultado alvo de atestação DEVE (`MUST`) vincular plataforma, raízes de confiança aprovadas, medições autenticadas, identidade de carga de trabalho/imagem, chave pública da carga de trabalho, inquilino/job, compromisso de artefato ou entrada onde suportado, desafio do verificador, emissão/expiração e política do verificador. Verifique status debug/TCB/revogação conforme exigido pelo perfil de plataforma selecionado. Evidência não suportada nega liberação de chave.
 
-Periodic re-attestation is sampled evidence, not continuous proof of every executed instruction. Define maximum lease age, refresh cadence, bounded clock skew, failure response, and key-release policy. A missed refresh can suspend future authorization; terminating an already running workload requires a separate enforcement channel and tested failure behavior.
+Reatestação periódica é evidência amostrada, não prova contínua de cada instrução executada. Defina idade máxima de lease, cadência de renovação, desvio máximo de relógio, resposta a falhas e política de liberação de chaves. Uma renovação perdida pode suspender autorização futura; encerrar uma carga de trabalho já em execução exige canal de imposição separado e comportamento de falha testado.
 
-A confidential-compute claim requires hardware qualification plus workload/key binding. Mathematical output correctness requires an additional validated computation-verification mechanism. Model identity, model quality, and hardware authenticity are separate results.
+Uma alegação de computação confidencial exige qualificação de hardware mais vínculo carga de trabalho/chave. Correção matemática de saída exige mecanismo validado adicional de verificação de computação. Identidade do modelo, qualidade do modelo e autenticidade de hardware são resultados separados.
 
-DePIN service evidence SHOULD bind reservation/job ID, resource identity, tenant, input/model/output commitments, execution interval, metering source, policy, attestation references, and acceptance result. GPU claims do not automatically attest CPU software, storage, networking, or the entire inference service.
+Evidência de serviço DePIN DEVERIA (`SHOULD`) vincular ID de reserva/job, identidade de recurso, inquilino, compromissos de entrada/modelo/saída, intervalo de execução, fonte de medição, política, referências de atestação e resultado de aceite. Declarações de GPU não atestam automaticamente software de CPU, armazenamento, rede ou o serviço completo de inferência.
 
-An idempotency conflict is not automatically punishable equivocation. A proposed equivocation package MUST contain two valid signatures by the same bound identity, the same canonical slot/epoch, mutually incompatible commitments under a documented rule, and all required context. Client mistakes, key rotation, timeouts, and ordinary retries MUST NOT trigger automatic penalties. Adjudication and appeals precede any financial enforcement.
+Um conflito de idempotência não é automaticamente equivocação punível. Um pacote proposto de equivocação DEVE (`MUST`) conter duas assinaturas válidas pela mesma identidade vinculada, no mesmo slot/época canônico, compromissos mutuamente incompatíveis sob regra documentada e todo contexto obrigatório. Erros de cliente, rotação de chaves, timeouts e retentativas comuns NÃO DEVEM (`MUST NOT`) acionar penalidades automáticas. Adjudicação e apelações precedem qualquer aplicação financeira.
 
-## 11. Private policy proofs
+## 11. Provas privadas de política
 
-This is a research track. A proposed proof MUST bind the exact action commitment, policy version, verifier/circuit identity, public inputs, chain/tenant context, freshness, and a nullifier or equivalent replay defense. Verifier-key distribution and circuit upgrades require governance.
+Esta é uma trilha de pesquisa. Uma prova proposta DEVE (`MUST`) vincular o compromisso exato da ação, versão da política, identidade do verificador/circuito, entradas públicas, contexto de cadeia/inquilino, frescor e um nullifier ou defesa equivalente contra replay. Distribuição de chave de verificação e upgrades de circuito requerem governança.
 
-Specify the statement before selecting a proof system: for example, membership in an approved recipient set at a fixed epoch while preserving defined private fields. A proof about hidden attributes cannot authorize a different visible transaction. ZK policy checks do not inherit correctness from an unrelated bridge proof.
+Especifique a declaração antes de selecionar um sistema de prova: por exemplo, pertencimento a um conjunto aprovado de destinatários em uma época fixa preservando campos privados definidos. Uma prova sobre atributos ocultos não pode autorizar uma transação visível diferente. Verificações ZK de política não herdam correção de uma prova de ponte não relacionada.
 
-No production commitment is made until the circuit, witness binding, trusted setup assumptions where applicable, soundness/privacy review, and integration bypass tests are complete.
+Nenhum compromisso de produção é assumido até que o circuito, o vínculo de testemunha, as premissas de trusted setup quando aplicáveis, a revisão de solidez/privacidade e os testes de contorno de integração estejam concluídos.
 
-## 12. Interfaces and operating model
+## 12. Interfaces e modelo operacional
 
-Expose contract-first application APIs for submitting work, reading operation state, retrieving evidence, requesting review, and recording authorized reconciliation. Exact routes and schemas are a deliverable of WP-01, not a claim of existing endpoints. Require authentication, tenant scoping, bounded request sizes, idempotency identity, correlation IDs, and explicit error codes.
+Exponha APIs de aplicação orientadas a contrato para submeter trabalho, ler estado de operação, recuperar evidências, solicitar revisão e registrar reconciliação autorizada. Rotas e esquemas exatos são entregáveis do WP-01, não reivindicação de endpoints existentes. Exija autenticação, escopo de inquilino, tamanhos limitados de requisição, identidade de idempotência, IDs de correlação e códigos de erro explícitos.
 
-MCP remains an adapter over those controls. Verification tools SHOULD be read-only. Dispatch and protected-action tools MUST require the same authorization and audit trail as any other entry point. Unsupported GPU attestation remains an explicit unsupported result until qualified.
+O MCP permanece um adaptador sobre esses controles. Ferramentas de verificação DEVERIAM (`SHOULD`) ser somente leitura. Ferramentas de despacho e ação protegida DEVEM (`MUST`) exigir a mesma autorização e trilha de auditoria que qualquer outro ponto de entrada. Atestação de GPU não suportada permanece resultado explícito não suportado até ser qualificada.
 
-| Surface | Required user-visible behavior |
+| Superfície | Comportamento visível ao usuário obrigatório |
 | --- | --- |
-| Coding dashboard, proposed | Current phase, immutable candidate/base, budget, test evidence, review requirement, uncertain outcomes, reconciliation, export |
-| Intra | Preserve existing document/role workflows; native-kernel admission is a separately qualified integration |
-| Preflight | Show signature/inclusion/trust/finality as separate outcomes; preserve explicit unsupported and network-failure states |
-| Melodic Lab | Distinguish preset metadata, local note calculations, actual audio processing, and externally verified identity |
-| Chladni | Remain an observability surface; no authorization from visual status or legacy simulation metrics |
+| Painel de codificação, proposto | Fase atual, candidato/base imutável, orçamento, evidência de testes, requisito de revisão, desfechos incertos, reconciliação, exportação |
+| Intra | Preservar fluxos existentes de documento/papel; admissão no kernel nativo é integração qualificada separadamente |
+| Preflight | Exibir assinatura/inclusão/confiança/finalidade como resultados separados; preservar estados explícitos não suportados e de falha de rede |
+| Melodic Lab | Distinguir metadados de preset, cálculos locais de notas, processamento real de áudio e identidade verificada externamente |
+| Chladni | Permanecer superfície de observabilidade; sem autorização a partir de status visual ou métricas legadas de simulação |
 
-The TypeScript SDK SHOULD independently validate portable proofs and typed results. A dashboard or desktop package is optional until the underlying durable workflow passes its acceptance gates.
+O SDK TypeScript DEVERIA (`SHOULD`) validar de forma independente provas portáveis e resultados tipados. Um painel ou pacote desktop é opcional até que o fluxo durável subjacente passe por seus gates de aceite.
 
-## 13. Reliability, isolation, cost, and delivery
+## 13. Confiabilidade, isolamento, custo e entrega
 
-Use a modular service boundary initially. Introduce queues, service mesh, CQRS, CDC, or additional services only for a measured requirement. A transactional outbox is required where durable admission and dispatch must agree; it does not make all remote effects atomic.
+Utilize inicialmente uma fronteira modular de serviço. Introduza filas, service mesh, CQRS, CDC ou serviços adicionais apenas para uma necessidade medida. Uma outbox transacional é obrigatória onde admissão durável e despacho devem concordar; ela não torna atômicos todos os efeitos remotos.
 
-Candidate code MUST execute in an isolated, resource-limited runner without production credentials. Bound CPU, memory, process count, filesystem access, network destinations, wall time, output size, and artifact size. Treat build scripts and test commands as executable code. Testing directly on the host is permitted only for trusted operator-authored fixtures.
+Código candidato DEVE (`MUST`) executar em um runner isolado com recursos limitados e sem credenciais de produção. Limite CPU, memória, contagem de processos, acesso ao sistema de arquivos, destinos de rede, tempo de parede, tamanho de saída e tamanho de artefatos. Trate scripts de build e comandos de teste como código executável. Testar diretamente no host é permitido apenas para fixtures confiáveis criadas pelo operador.
 
-Secrets belong in approved secret storage. Production evidence-signing, release-signing, chain-publishing, and provider-access identities MUST have distinct scopes and rotation/revocation procedures. A deployment image signature alone does not establish its runtime configuration or workload behavior.
+Segredos pertencem a armazenamento aprovado de segredos. Identidades de assinatura de evidência em produção, assinatura de release, publicação em cadeia e acesso a provedores DEVEM (`MUST`) ter escopos distintos e procedimentos de rotação/revogação. A assinatura de uma imagem de implantação sozinha não estabelece sua configuração de runtime nem o comportamento da carga de trabalho.
 
-Use structured logs and traces correlated by tenant-scoped operation identifiers; exclude private inputs and secrets. Measure queue delay, provider/verifier latency, reconciliation rate, authorization denials, attestation expiry, anchor lag, and storage growth. Establish numeric latency, availability, RPO/RTO, and retention targets before pilot qualification; their values remain unresolved here.
+Utilize logs estruturados e traces correlacionados por identificadores de operação com escopo de inquilino; exclua entradas privadas e segredos. Meça atraso de fila, latência de provedor/verificador, taxa de reconciliação, negações de autorização, expiração de atestação, atraso de âncora e crescimento de armazenamento. Estabeleça metas numéricas de latência, disponibilidade, RPO/RTO e retenção antes da qualificação do piloto; seus valores permanecem em aberto aqui.
 
-Track integer currency units, measurement source, pricing version, time window, shared-cost allocation, and measured versus estimated status. Include provider execution, verification, proving/anchoring, storage/egress, failed attempts, and operations. A price formula may guide experiments; no price, provider fee, margin, or royalty is established by this document.
+Rastreie unidades monetárias inteiras, fonte de medição, versão de precificação, janela de tempo, alocação de custos compartilhados e status medido versus estimado. Inclua execução de provedor, verificação, prova/ancoragem, armazenamento/egress, tentativas com falha e operações. Uma fórmula de preço pode orientar experimentos; nenhum preço, taxa de provedor, margem ou royalty é estabelecido por este documento.
 
-Build delivery requires pinned dependencies, immutable source identity, static golden vectors, positive and negative verification tests, signed artifacts, SBOM, and captured provenance. Select explicit requirements from the applicable SLSA track before claiming a level. The current published specification reviewed here is v1.2; producing provenance alone does not establish a particular level. [SLSA specification](https://slsa.dev/spec/v1.2/)
+A entrega de build requer dependências fixadas, identidade imutável de código-fonte, vetores de referência estáticos, testes positivos e negativos de verificação, artefatos assinados, SBOM e proveniência capturada. Selecione requisitos explícitos da trilha SLSA aplicável antes de reivindicar um nível. A especificação publicada atual revisada aqui é a v1.2; produzir proveniência sozinho não estabelece um nível específico. [Especificação SLSA](https://slsa.dev/spec/v1.2/)
 
-## 14. Acceptance and change control
+## 14. Aceite e controle de mudanças
 
-A pilot passes only when an approved workflow completes through durable admission, independent verification, authorized effect, and portable evidence, and when its required negative/failure cases pass. It MUST survive tested restart and uncertain-write scenarios within agreed operational targets.
+Um piloto é aprovado somente quando um fluxo aprovado completa admissão durável, verificação independente, efeito autorizado e evidência portável, e quando seus casos negativos/de falha obrigatórios são aprovados. Ele DEVE (`MUST`) sobreviver a cenários testados de reinicialização e escrita incerta dentro das metas operacionais acordadas.
 
-Every claim promotion requires exact source revision, configuration/runner image identity, test inputs, command/exit status, retained failure logs, and reviewer decision. Local, CI, hardware, and consortium qualification remain separate. Historical tests do not certify later source changes.
+Toda promoção de declaração exige revisão exata de código-fonte, identidade de configuração/imagem do runner, entradas de teste, comando/status de saída, logs retidos de falha e decisão do revisor. Qualificação local, de CI, de hardware e de consórcio permanecem separadas. Testes históricos não certificam alterações posteriores de código-fonte.
 
-Changes to profiles, golden vectors, trust roots, authority boundaries, protected-action policies, immutable migrations, licenses, financial rules, or public claims require explicit review. This specification proposes work; it grants no operational permissions.
+Alterações em perfis, vetores de referência, raízes de confiança, fronteiras de autoridade, políticas de ações protegidas, migrações imutáveis, licenças, regras financeiras ou declarações públicas exigem revisão explícita. Esta especificação propõe trabalho; ela não concede permissões operacionais.
 
-See [implementation work packages and gates](IMPLEMENTATION-PLAN.md) and [claim corrections and open decisions](CLAIMS-AND-DECISIONS.md).
+Consulte [pacotes de trabalho e gates de implementação](IMPLEMENTATION-PLAN.md) e [correções de declarações e decisões em aberto](CLAIMS-AND-DECISIONS.md).

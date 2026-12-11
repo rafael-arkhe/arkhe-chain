@@ -438,8 +438,8 @@ O segundo é a demo de um byte: o assunto intacto confere; um byte invertido dei
 o arquivo na mesa. A âncora do commit original permanece `INCONCLUSIVE` e não
 promove o byte novo. O script sai 1 se qualquer uma das dezessete condições
 esperadas mudar. Medição nesta máquina em 19/11/2026: 0,70 s, com a última linha
-`FAILED no byte adulterado; a ancora nao cobre esse byte, e o veredito nao
-descarrega bytes que voce nao tem` — o caminho de sucesso. A medição de
+`FAILED no byte adulterado; a ancora nao cobre esse byte, e o veredito nao descarrega bytes que voce nao tem`
+— o caminho de sucesso. A medição de
 17/11/2026 registrada em `docs/mercado/fundo-e-noventa-dias.md` foi 0,46 s; as
 duas são a mesma conta em máquinas com carga diferente, e nenhuma é benchmark.
 
@@ -802,7 +802,7 @@ como faixa do Arkhe.
 
 ### O que defende isto de ser copiado
 
-Checker separado de quem produz, política que tem de ser nomeada para descarregar
+Checker separado de quem produz, política que precisa ser nomeada para descarregar
 qualquer coisa, e um pacote que um terceiro recalcula. Isso só é defesa **depois**
 que o terceiro verifica sem o autor presente. Até o Gate 0 fechar, é arquitetura
 demonstrada em local — e dizer mais do que isso numa conversa com fundo é perder
@@ -992,7 +992,7 @@ conjunto mínimo:
 | Digest do executável efetivamente usado | o jar construído aqui pode não ser o jar construído lá |
 | Digest da base SQLite efetivamente usada | `calculadora-pro.db` é onde vivem as tabelas; dois bancos dão dois números |
 | `dhFatoGerador` da operação | o tempo da regra, que não é o tempo da execução |
-| As entradas submetidas a **cada** motor | o payload do fornecedor e o payload da referência têm de ser os mesmos bytes, ou a comparação é de outra coisa |
+| As entradas submetidas a **cada** motor | o payload do fornecedor e o payload da referência precisam ser os mesmos bytes, ou a comparação é de outra coisa |
 | Versão do ERP ou do motor do fornecedor | o lado que está sendo homologado |
 | A origem das alíquotas | base de referência ou `aliquotasNominais` do chamador |
 | A política de comparação | quais campos, com qual escala, e quais `estadoItem` são admissíveis |

@@ -1,13 +1,13 @@
 # E02 — compromisso de prova em memo (perfil v1)
 
 **Status:** `FROZEN` — `arkhe-e02@1`, 2026-10-23.
-**Registo do freeze:** `specs/e02/README.md`; integridade dos ficheiros em
+**Registro do freeze:** `specs/e02/README.md`; integridade dos arquivos em
 `specs/e02/manifest.json`. Freeze local do perfil devnet; não é release público.
 **Âmbito:** devnet. Perfil de transporte e verificação local; não é autoridade.
 **Relação com E01:** E02 é um perfil **distinto**. Os recibos E01 continuam
 válidos sob o seu próprio perfil e não são reinterpretados por este documento.
 
-Este perfil define como uma transação referencia um artefacto já comprometido
+Este perfil define como uma transação referencia um artefato já comprometido
 num MMR `arkhe-mmr@1`, e como um verificador local decide entre **verificável** e
 **não verificável** sem depender de um servidor, indexer ou API de terceiros.
 
@@ -22,10 +22,10 @@ E02 v1 não faz, e o verificador não pode afirmar que faz:
 
 - impor memos a transferências (SPL legacy não tem extensões; `MemoTransfer` é
   extensão de conta e não valida conteúdo);
-- provar que o pagador produziu o artefacto referenciado;
+- provar que o pagador produziu o artefato referenciado;
 - provar completude (que nenhuma folha foi omitida do dataset);
 - provar ordem, tempo ou ausência de eventos;
-- verificar artefactos de produção — v1 aceita apenas o rótulo `synthetic-poc`;
+- verificar artefatos de produção — v1 aceita apenas o rótulo `synthetic-poc`;
 - operar em mainnet (perfil E03, ainda não especificado);
 - atribuir autoridade, admissão ou execução a quem verifica;
 - substituir o kernel, o WormGraph ou o `ContainmentGate`.
@@ -68,7 +68,7 @@ base58-char    = %x31-39 / %x41-48 / %x4A-4E / %x50-5A / %x61-6B / %x6D-7A
 |---|---|---|
 | `ARKHE:REF:v1` | 12 + `:` | Prefixo de perfil; não confundir com `ARKHE:ANCHOR:v1`. |
 | `op_id` | 64 | `BLAKE3(AKG:E02:OP:v1\0 ‖ kind ‖ 0x00 ‖ subject)` (§3.2). |
-| `leaf_hash` | 64 | `BLAKE3(0x00 ‖ leaf_bytes)` do artefacto (§3.1). |
+| `leaf_hash` | 64 | `BLAKE3(0x00 ‖ leaf_bytes)` do artefato (§3.1). |
 | `root` | 64 | Root do checkpoint `arkhe-mmr@1`. |
 | `n` | 1–10 | Número de folhas do MMR. Tem de coincidir com dataset e âncora. |
 | `anchor_ref` | 64–88 | Assinatura base58 da transação de ancoragem (§2.2). |
@@ -87,7 +87,7 @@ ARKHE:ANCHOR:v1:<root>:<n>:<dataset_digest>
 | `ARKHE:ANCHOR:v1` | 15 + `:` | Prefixo distinto do de referência. |
 | `root` | 64 | Root publicada. |
 | `n` | 1–10 | Número de folhas. |
-| `dataset_digest` | 64 | `BLAKE3-256` dos **bytes exatos** do ficheiro de dataset (§4). |
+| `dataset_digest` | 64 | `BLAKE3-256` dos **bytes exatos** do arquivo de dataset (§4). |
 
 Tamanho máximo: 156 bytes. A transação de ancoragem contém **exatamente uma**
 instrução Memo e é assinada pelo pagador. O pagador é o publisher observado; a
@@ -146,7 +146,7 @@ verificador MUST rejeitar `production` com `LABEL_OUT_OF_SCOPE`.
 | `gov-synthetic` | Digest do bundle governamental sintético |
 
 `subject` e `producer` são compromissos; E02 não verifica que o produtor assinou
-o artefacto. Essa verificação pertence ao perfil do artefacto, não ao E02.
+o artefato. Essa verificação pertence ao perfil do artefato, não ao E02.
 
 ### 3.2 `op_id`
 
@@ -154,11 +154,11 @@ o artefacto. Essa verificação pertence ao perfil do artefacto, não ao E02.
 op_id = BLAKE3( ASCII("AKG:E02:OP:v1\0") ‖ UTF8(kind) ‖ 0x00 ‖ hex_decode(subject) )
 ```
 
-`op_id` é derivável do artefacto e por isso verificável: o verificador MUST
+`op_id` é derivável do artefato e por isso verificável: o verificador MUST
 recalcular `op_id` a partir da folha encontrada e comparar com o memo. Um `op_id`
 arbitrário é inválido.
 
-### 3.3 JSON canónico
+### 3.3 JSON canônico
 
 - UTF-8, apenas ASCII imprimível dentro de strings;
 - chaves ordenadas por byte, sem duplicados;
@@ -197,7 +197,7 @@ reconstruir um caminho de inclusão.
 
 | Limite | Valor |
 |---|---|
-| Ficheiro de dataset | 16 MiB |
+| Arquivo de dataset | 16 MiB |
 | Folhas | 4096 |
 | `leaf_bytes` | 1040 bytes |
 | Passos por prova | 32 |
@@ -218,7 +218,7 @@ assinatura como substituto da root ancorada.
 Entrada: assinatura de transação (base58), dataset, recibo da transação de
 referência, recibo da transação de ancoragem e cluster esperado `devnet`.
 
-1. `signature` não canónica → `INVALID_INPUT`; cluster diferente de `devnet` →
+1. `signature` não canônica → `INVALID_INPUT`; cluster diferente de `devnet` →
    `CLUSTER_NOT_ALLOWED`.
 2. Obter a transação por RPC ou usar um recibo `getTransaction`
    (`encoding: json` ou `jsonParsed`) capturado. Recibo ausente →
@@ -242,8 +242,8 @@ referência, recibo da transação de ancoragem e cluster esperado `devnet`.
 11. Exigir nela exatamente uma instrução Memo com §2.2. Divergência de root, `n`
     ou `dataset_digest` → `ANCHOR_ROOT_MISMATCH`, `ANCHOR_N_MISMATCH` ou
     `ANCHOR_DATASET_MISMATCH`.
-12. Extrair o artefacto de `leaf_bytes` (após o prefixo de §3.1) e exigir JSON
-    canónico: não parseável ou re-encode diferente → `ARTIFACT_INVALID`.
+12. Extrair o artefato de `leaf_bytes` (após o prefixo de §3.1) e exigir JSON
+    canônico: não parseável ou re-encode diferente → `ARTIFACT_INVALID`.
     Recalcular `op_id`; divergência → `OP_ID_MISMATCH`.
 13. Exigir `label == "synthetic-poc"`; caso contrário `LABEL_OUT_OF_SCOPE`.
 14. Só se 1–13 passarem, o resultado é `VERIFIED`.
@@ -302,10 +302,10 @@ Uma prova malformada ou fora dos limites é `DATASET_INVALID`.
 
 Os símbolos A, R, P e S representam os valores observados; `n` representa a
 contagem validada (o exemplo de §5.1 usa 5). PT-BR continua a saída padrão do
-código atual. Esta secção fixa a tradução EN, sem afirmar que existe seletor
+código atual. Esta seção fixa a tradução EN, sem afirmar que existe seletor
 de idioma na UI.
 
-**PT-BR — VERIFIED:** “O pagador da transação referenciou o artefacto A; A está
+**PT-BR — VERIFIED:** “O pagador da transação referenciou o artefato A; A está
 incluído na root R (n=5); R foi publicada pelo pagador P no slot S; o dataset
 recomputa R. Isto não prova quem produziu A nem que A é verdadeiro.”
 
@@ -326,12 +326,12 @@ ser evidência de observação on-chain por produzirem `VERIFIED`.
 
 | Proposição | E02 prova? |
 |---|---|
-| O signatário da transação referenciou o artefacto A | **Sim**, porque o memo está coberto pela assinatura da transação. |
+| O signatário da transação referenciou o artefato A | **Sim**, porque o memo está coberto pela assinatura da transação. |
 | A está incluído na root R | **Sim**, por prova de inclusão `arkhe-mmr@1`. |
 | R corresponde ao dataset publicado | **Sim**, se a root recalculada coincidir. |
 | R foi publicada no slot S pelo pagador P | **Sim**, observado via RPC. |
 | P é honesto ou autorizado | **Não.** |
-| O artefacto A é verdadeiro ou de produção | **Não.** v1 só aceita PoC sintético. |
+| O artefato A é verdadeiro ou de produção | **Não.** v1 só aceita PoC sintético. |
 | O dataset contém todas as folhas | **Não.** Inclusão não é completude. |
 | A transação ocorreu antes/depois de outra | **Não.** Sem ordem ou tempo provados. |
 | O verificador tem autoridade | **Não.** `PortableVerifier ⇏ EnforcementAuthority`. |
@@ -344,7 +344,7 @@ da TCB operacional de publicação; a inclusão não demonstra a sua honestidade
 Multisig 2-of-3 e ancoragem externa são requisitos do desenho futuro de mainnet,
 fora da autorização de E02. Um log de transparência pode tornar equivocações
 detetáveis sob as suas próprias hipóteses de consulta e consistência; não prova
-correção nem veracidade dos artefactos.
+correção nem veracidade dos artefatos.
 
 **Limite dos recibos offline.** O verificador atual não reconstrói nem verifica
 a assinatura Ed25519 da transação a partir do JSON fornecido e não verifica
@@ -363,13 +363,13 @@ offline isolada não é uma prova trustless de publicação.
 | ID | Invariante |
 |---|---|
 | `E02-1` | Todo memo E02 v1 tem `<= 566` bytes ASCII e o número exato de campos de §2. |
-| `E02-2` | Hex é minúsculo e canónico; base58 re-encoda para os mesmos bytes. |
+| `E02-2` | Hex é minúsculo e canônico; base58 re-encoda para os mesmos bytes. |
 | `E02-3` | `leaf_hash` do memo é exatamente `BLAKE3(0x00 ‖ leaf_bytes)` da folha única encontrada. |
 | `E02-4` | `root` do memo, do dataset e da âncora são o mesmo valor. |
 | `E02-5` | `n` do memo, do dataset e da âncora são o mesmo valor. |
-| `E02-6` | `verify_mmr` é chamado com a prova reconstruída do dataset, nunca com prova fornecida pelo utilizador. |
-| `E02-7` | `anchor_ref` resolve para uma transação com exatamente um memo `ARKHE:ANCHOR:v1` e `dataset_digest` igual ao ficheiro usado. |
-| `E02-8` | `op_id` é recalculado do artefacto e comparado; nunca é aceito como identificador opaco. |
+| `E02-6` | `verify_mmr` é chamado com a prova reconstruída do dataset, nunca com prova fornecida pelo usuário. |
+| `E02-7` | `anchor_ref` resolve para uma transação com exatamente um memo `ARKHE:ANCHOR:v1` e `dataset_digest` igual ao arquivo usado. |
+| `E02-8` | `op_id` é recalculado do artefato e comparado; nunca é aceito como identificador opaco. |
 | `E02-9` | v1 só aceita `label = synthetic-poc`; `production` é rejeitado. |
 | `E02-10` | Qualquer falha produz `NOT_VERIFIABLE` com `reason`; não existe `VERIFIED` parcial. |
 | `E02-11` | O `statement` distingue referência de autoria e inclusão de veracidade. |
@@ -394,21 +394,21 @@ Negativos (cada um com o `reason` esperado):
 14. duas folhas com o mesmo `leaf_hash`; 15. root do dataset diferente do memo;
 16. `n` do memo diferente de `leaves.length`; 17. prova de outra folha;
 18. `anchor_ref` inexistente; 19. âncora com root diferente; 20. âncora com
-`dataset_digest` de outro ficheiro; 21. `op_id` arbitrário; 22. `label=production`;
+`dataset_digest` de outro arquivo; 21. `op_id` arbitrário; 22. `label=production`;
 23. dataset com 4097 folhas; 24. JSON com chaves duplicadas; 25. `meta.err`
-não nulo; 26. zero ou duas instruções Memo na mesma transação; 27. artefacto
-não canónico dentro de `leaf_bytes`.
+não nulo; 26. zero ou duas instruções Memo na mesma transação; 27. artefato
+não canônico dentro de `leaf_bytes`.
 
-Cada vetor é um ficheiro JSON com entrada, saída esperada e `reason`. Os vetores
+Cada vetor é um arquivo JSON com entrada, saída esperada e `reason`. Os vetores
 positivos MUST ser verificados também com `verify_mmr` compilado de Rust para
 garantir paridade com o builder JS.
 
 ### 8.1 Cobertura executada e propriedades de implementação
 
 Os casos 1–27 estão materializados em
-`verification/vectors/e02/conformance/*.json` (o caso 26 tem dois ficheiros).
+`verification/vectors/e02/conformance/*.json` (o caso 26 tem dois arquivos).
 Há ainda os casos 28–31: `n` da âncora divergente, folha com 1041 bytes,
-prova com 33 passos e declaração de proveniência malformada. São 32 ficheiros,
+prova com 33 passos e declaração de proveniência malformada. São 32 arquivos,
 cada um com entrada, saída esperada, `reason` e invariantes associados.
 `scripts/e02_conformance.test.mjs` executa-os em Node e no motor browser com o
 mesmo WASM Rust, comparando as saídas completas. Os vetores de fio continuam
@@ -416,12 +416,12 @@ independentes de BLAKE3 em `scripts/e02_memo_commitment.test.mjs`.
 
 A [matriz de conformidade](E02-CONFORMANCE.md) mapeia invariantes, regras e
 limites aos testes. Limites de 16 MiB são construídos em memória, evitando um
-ficheiro de fixture de 16 MiB. Não-escrita/não-assinatura, exceções, conteúdo do
+arquivo de fixture de 16 MiB. Não-escrita/não-assinatura, exceções, conteúdo do
 statement e limites da observação RPC são propriedades de implementação,
 testadas fora dos vetores de fio. Timeout RPC pertence ao transporte devnet;
 o verificador offline não faz chamadas de rede.
 
-Base58 canónico é uma representação única: acrescentar `1` inicial acrescenta
+Base58 canônico é uma representação única: acrescentar `1` inicial acrescenta
 um byte zero e não é outra codificação dos mesmos bytes. Testa-se comprimento
 descodificado incorreto e round-trip; não se inventa um vetor impossível de
 re-encode diferente para o mesmo valor. `kid` desconhecido e assinatura
@@ -439,9 +439,9 @@ a validade criptográfica do positivo 5 é testada separadamente.
 | RPC | Apenas devnet, allowlist explícita, timeout de 15 s, sem retry após estado ambíguo. O RPC é usado para obter transações, não como raiz de confiança. |
 | Dataset remoto | Se for servido por URL, mostrar origem e digest; nunca substituir silenciosamente por outro dataset. |
 | Recibo `getTransaction` | Aceitar `encoding: json` e `jsonParsed`; resolver o programa por `programId` ou `programIdIndex`; exigir `meta.err == null` e `signatures[0]` igual à assinatura pedida. |
-| Verificação offline | `scripts/e02_verify.mjs` implementa §5 a partir de dois recibos JSON e do ficheiro de dataset, sem RPC. `node scripts/e02_verify.mjs --receipt … --anchor … --dataset …` sai 0 apenas em `VERIFIED`. |
-| Ancoragem devnet | `scripts/e02_anchor.mjs` constrói o dataset a partir de artefactos, envia uma transação Memo `ANCHOR` e, opcionalmente, uma `REF`, confirma por `getSignatureStatuses` e captura os recibos por `getTransaction`. O `--airdrop` é opt-in; nunca há retry cego. |
-| Chaves | O ficheiro de chave contém apenas uma seed hex de 32 bytes (modo `0600`) e nunca é impresso. `init` escreve-o com `wx`, recusando sobrescrever. Não há custódia nem assinatura fora das transações Memo. |
+| Verificação offline | `scripts/e02_verify.mjs` implementa §5 a partir de dois recibos JSON e do arquivo de dataset, sem RPC. `node scripts/e02_verify.mjs --receipt … --anchor … --dataset …` sai 0 apenas em `VERIFIED`. |
+| Ancoragem devnet | `scripts/e02_anchor.mjs` constrói o dataset a partir de artefatos, envia uma transação Memo `ANCHOR` e, opcionalmente, uma `REF`, confirma por `getSignatureStatuses` e captura os recibos por `getTransaction`. O `--airdrop` é opt-in; nunca há retry cego. |
+| Chaves | O arquivo de chave contém apenas uma seed hex de 32 bytes (modo `0600`) e nunca é impresso. `init` escreve-o com `wx`, recusando sobrescrever. Não há custódia nem assinatura fora das transações Memo. |
 | Faucet | O faucet público de devnet é limitado por IP; `--airdrop` é opt-in e o erro é reportado como `airdrop failed: …`. Um 429 não deve ser contornado com retries agressivos: usar uma conta devnet já financiada. |
 | Falha parcial | Se a `REF` falhar depois da `ANCHOR`, o comando termina com erro e não escreve `ref.json`; a âncora já publicada permanece verificável por si. |
 | Token | Fora do âmbito. E02 não exige nem verifica transferência de token; não há acoplamento entre o perfil e qualquer mint. |
@@ -461,12 +461,12 @@ node scripts/e02_verify.mjs --receipt <ref.json> --anchor <anchor.json> --datase
 ## 10. Decisões fechadas para v1
 
 1. **Fechada.** `anchor_ref` é a assinatura base58 (64–88 chars) da transação de
-   ancoragem. O endereço de conta canónica com histórico de roots fica para E03.
+   ancoragem. O endereço de conta canônica com histórico de roots fica para E03.
 2. **Fechada.** A proveniência do dataset é opcional e apenas exibida
    (`signed: true`/`false`). Não altera o memo: o formato de §2 é fixo e
    acrescentar campos exigiria `v2`.
-3. **Fechada.** Devnet: ficheiro público no repo e digest dos bytes exatos no
-   memo de âncora. A revisão do repo usada deve ser identificável e o ficheiro
+3. **Fechada.** Devnet: arquivo público no repo e digest dos bytes exatos no
+   memo de âncora. A revisão do repo usada deve ser identificável e o arquivo
    ancorado deve ser preservado sem alterações. E03 tem como direção uma release
    assinada (ou URL fixa com digest); os requisitos finais pertencem a E03.
 4. **Fechada.** Devnet: chave única com aviso explícito de PoC e ausência de
@@ -480,7 +480,7 @@ O resumo de retomada antecede a implementação presente no workspace. Parser,
 builder MMR, verificador offline, ancorador e UI já existem; isso não confirma
 publicação do dashboard. Nesta primeira etapa os recibos da demonstração eram
 sintéticos e não houve envio de transações. O smoke real executado depois está
-registado em §11; as fixtures da UI continuam sintéticas.
+registrado em §11; as fixtures da UI continuam sintéticas.
 
 - `require('blake3')`: `MODULE_NOT_FOUND`. O alvo Node do WASM local funciona e
   os testes de paridade MMR passam; o pacote npm não é necessário.
@@ -489,7 +489,7 @@ registado em §11; as fixtures da UI continuam sintéticas.
 - `dataset --keypair`: gera proveniência Ed25519 opcional com chave pública
   base58 em `kid`; a UI continua apenas a exibir a declaração, sem autenticar
   confiança no publisher. Assinar altera os bytes/digest do dataset: fazê-lo
-  antes da ancoragem, nunca substituir o ficheiro já comprometido.
+  antes da ancoragem, nunca substituir o arquivo já comprometido.
 - Devnet usa chave única para PoC. Mainnet permanece fora do perfil E02 e exige
   multisig 2-of-3; não há implementação mainnet autorizada por este perfil.
 - Pump.fun `create_v2`: `EXTERNAL-UNVERIFIED` nesta retomada; não foi inspecionada
@@ -512,7 +512,7 @@ registado em §11; as fixtures da UI continuam sintéticas.
 | O verificador offline executa §5 sobre entradas no formato de recibos | `LEMMA` | `scripts/e02_verify.mjs`, 11 testes reproduzidos em 2026-10-23; composição CLI e paridade com o browser testadas. Os recibos usados nos testes são sintéticos: este resultado não demonstra ancoragem real. |
 | A verificação §5 corre no browser com o mesmo WASM do crate | `IMPLEMENTAÇÃO PARCIAL` | `apps/arkhe-intra/lib/e02-browser.mjs` (port sem APIs de Node, WASM injetado) e `/verificar/e02`; paridade deep-equal com o servidor nos vetores positivo e negativos (`apps/arkhe-intra/tests/e02.test.mjs`); validado à mão num browser real com veredicto idêntico ao CLI. O WASM do browser e o parser integram a TCB local (§6). |
 | Um recibo capturado alimenta o verificador sem transformação | `LEMMA` | Teste de composição CLI em `scripts/e02_anchor.test.mjs` ("anchor receipts feed the verifier CLI"). |
-| As fixtures da UI commitam artefactos reais do repo | `LEMMA` | `apps/arkhe-intra/public/e02/fixtures/`: folhas `output/stage10-gguf/bundle.json` e `output/stage8-detection.json` com BLAKE3 e chaves de laboratório reais; recibos ainda sintéticos (ver linha seguinte). |
+| As fixtures da UI commitam artefatos reais do repo | `LEMMA` | `apps/arkhe-intra/public/e02/fixtures/`: folhas `output/stage10-gguf/bundle.json` e `output/stage8-detection.json` com BLAKE3 e chaves de laboratório reais; recibos ainda sintéticos (ver linha seguinte). |
 | A ancoragem e a recolha por RPC funcionam em devnet | `LEMMA` | Smoke real em 2026-10-23: ANCHOR no slot 514359515 e REF no slot 514359520, ambas finalized; dataset assinado de 2 folhas e CLI `VERIFIED`. Evidências em `docs/evidence/2026-10-23-e02-devnet-smoke/`. Escopo: uma execução PoC, não garantia geral de disponibilidade RPC. |
 | Os casos obrigatórios de §8 e a declaração E02-13 são executados | `LEMMA` | `scripts/e02_conformance.test.mjs`, 32 vetores, fronteiras, exceções, não-escrita/não-assinatura e falsificação coerente com aviso; 109 testes E02 no total e typecheck aprovados em 2026-10-23. Matriz: `docs/E02-CONFORMANCE.md`. Não é auditoria externa. |
 | Existe código E02 implementado | `IMPLEMENTAÇÃO PARCIAL` | Parser, MMR builder, verificador offline, ancorador devnet, UI browser+servidor e 109 testes reproduzidos em 2026-10-23; typecheck da UI aprovado; smoke real de ancoragem concluído (evidências abaixo). |
@@ -525,7 +525,7 @@ devolveu **0 lamports** no slot `514359084` para a conta pública
 airdrop nem enviada transação nessa consulta inicial. A falta de fundos foi
 resolvida na etapa seguinte; a seed local não deve ser partilhada.
 
-Após o utilizador informar o airdrop, a consulta confirmou 5 SOL devnet.
+Após o usuário informar o airdrop, a consulta confirmou 5 SOL devnet.
 Foi gerado um dataset assinado novo, sem alterar as fixtures sintéticas da UI.
 A âncora e a referência foram enviadas uma vez cada, recolhidas via RPC e
 confirmadas novamente como `finalized`, sem erros. O genesis observado coincide
@@ -537,7 +537,7 @@ dataset, recibos reais, saída do CLI e confirmação RPC no mesmo diretório.
 O bloqueio de financiamento/smoke foi resolvido. O status era então
 `SPEC CANDIDATE — NOT FROZEN`. A ronda posterior fechou a cobertura dos 27
 casos obrigatórios de §8 e acrescentou E02-13: 109 testes passaram, incluindo
-32 ficheiros de conformidade com paridade Node/browser e propriedades de
+32 arquivos de conformidade com paridade Node/browser e propriedades de
 implementação; o typecheck da UI também passou. Ver `docs/E02-CONFORMANCE.md`.
 O freeze local foi formalizado depois dessa validação, como `arkhe-e02@1`;
 ver §11.1. A publicação de um release não é inferida do freeze.
@@ -559,15 +559,15 @@ de produção; E03/mainnet continua fora do perfil e exige os seus próprios gat
 Não se declara aprovação externa nem se reutilizam gates de outros perfis.
 
 O workspace não é um checkout Git nesta execução: nenhuma tag nem release Git
-foi criada. A identidade local do artefacto é o manifest; uma futura publicação
+foi criada. A identidade local do artefato é o manifest; uma futura publicação
 deve transportar os mesmos bytes e registrar a revisão/tag correspondente.
-Mudanças normativas posteriores exigem uma nova versão do perfil e novo registo
+Mudanças normativas posteriores exigem uma nova versão do perfil e novo registro
 de integridade; o manifest congelado não deve ser refeito silenciosamente.
 
 ## 12. Referências
 
 - `scripts/e01_solana_transport.mjs` — transporte Memo, limite de 566 bytes, allowlist devnet.
-- `scripts/e02_memo_commitment.mjs` — parser e construtores de §2, JSON canónico,
+- `scripts/e02_memo_commitment.mjs` — parser e construtores de §2, JSON canônico,
   `leaf_bytes`/`op_id`, dataset. Testes em `scripts/e02_memo_commitment.test.mjs`.
 - `scripts/e02_mmr.mjs` — builder/verificador MMR em JS, adaptador para
   `verify_mmr` e digest do dataset. Testes em `scripts/e02_mmr.test.mjs`.
@@ -591,4 +591,4 @@ de integridade; o manifest congelado não deve ser refeito silenciosamente.
 - `verification/crates/arkhe-verify-wasm/src/lib.rs` — `verify_mmr`.
 - `verification/tests/golden_vectors.json` — vetores de paridade.
 - `integration/arkhe-gov/README.md`, `docs/STAGE8-DETECTION.md`,
-  `docs/STAGE10-GGUF.md` — artefactos rotulados como sintéticos.
+  `docs/STAGE10-GGUF.md` — artefatos rotulados como sintéticos.

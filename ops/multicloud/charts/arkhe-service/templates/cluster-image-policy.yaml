@@ -1,0 +1,53 @@
+{{- if .Values.admissionPolicy.enabled }}
+{{- $authorities := .Values.admissionPolicy.authorities -}}
+{{- if or (not $authorities) (eq (len $authorities) 0) }}
+{{- fail "admissionPolicy.authorities must not be empty: exact keyless OIDC issuer and subject identities are required" }}
+{{- end }}
+{{- range $idx, $auth := $authorities }}
+  {{- if not $auth.keyless }}
+    {{- fail (printf "admissionPolicy.authorities[%d] must define keyless OIDC configuration" $idx) }}
+  {{- end }}
+  {{- $identities := $auth.keyless.identities -}}
+  {{- if or (not $identities) (eq (len $identities) 0) }}
+    {{- fail (printf "admissionPolicy.authorities[%d].keyless.identities must not be empty" $idx) }}
+  {{- end }}
+  {{- range $j, $id := $identities }}
+    {{- if or (hasKey $id "issuerRegExp") (hasKey $id "subjectRegExp") }}
+      {{- fail (printf "admissionPolicy.authorities[%d].keyless.identities[%d] must not use issuerRegExp or subjectRegExp; exact OIDC strings are required" $idx $j) }}
+    {{- end }}
+    {{- $issuer := required (printf "admissionPolicy.authorities[%d].keyless.identities[%d].issuer is required" $idx $j) $id.issuer -}}
+    {{- $subject := required (printf "admissionPolicy.authorities[%d].keyless.identities[%d].subject is required" $idx $j) $id.subject -}}
+    {{- if or (regexMatch "[*?\\[\\]^$]" $issuer) (regexMatch "[*?\\[\\]^$]" $subject) }}
+      {{- fail (printf "admissionPolicy.authorities[%d].keyless.identities[%d] must not contain wildcard or regex characters" $idx $j) }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- $repository := required "image.repository is required" .Values.image.repository -}}
+---
+apiVersion: policy.sigstore.dev/v1beta1
+kind: ClusterImagePolicy
+metadata:
+  name: {{ .Values.admissionPolicy.name | default (printf "%s-signed-images" .Release.Name) | quote }}
+spec:
+  images:
+    {{- if and .Values.admissionPolicy.images (gt (len .Values.admissionPolicy.images) 0) }}
+    {{- range .Values.admissionPolicy.images }}
+    - glob: {{ required "admissionPolicy.images[].glob is required" .glob | quote }}
+    {{- end }}
+    {{- else }}
+    - glob: {{ printf "%s@*" $repository | quote }}
+    {{- end }}
+  authorities:
+    {{- range $idx, $auth := $authorities }}
+    - name: {{ $auth.name | default (printf "keyless-%d" $idx) | quote }}
+      keyless:
+        url: {{ $auth.keyless.url | default "https://fulcio.sigstore.dev" | quote }}
+        identities:
+          {{- range $auth.keyless.identities }}
+          - issuer: {{ .issuer | quote }}
+            subject: {{ .subject | quote }}
+          {{- end }}
+      ctlog:
+        url: {{ ($auth.ctlog).url | default "https://rekor.sigstore.dev" | quote }}
+    {{- end }}
+{{- end }}

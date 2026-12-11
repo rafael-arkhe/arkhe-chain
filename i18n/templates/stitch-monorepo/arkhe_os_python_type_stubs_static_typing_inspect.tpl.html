@@ -1,0 +1,521 @@
+<body class="bg-background text-on-surface antialiased overflow-hidden select-none font-body-md text-body-md h-screen flex flex-col">
+<!-- TOP APP BAR -->
+<header class="flex justify-between items-center w-full px-space-md h-12 bg-surface dark:bg-surface border-b border-outline-variant z-50 shrink-0">
+<!-- Left Section: Brand, Version, Breadcrumbs -->
+<div class="flex items-center gap-space-md">
+<div class="flex items-center gap-2">
+<span class="text-headline-md font-headline-md font-bold tracking-tight text-primary dark:text-primary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkhe_os"}}</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container-high border border-outline-variant font-label-caps text-label-caps text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.v0_2_0"}}</span>
+</div>
+<div class="h-4 w-px bg-outline-variant"></div>
+<!-- Active File Breadcrumb Indicator -->
+<div class="flex items-center gap-1.5 px-2 py-1 rounded bg-surface-container-lowest border border-outline-variant">
+<span class="material-symbols-outlined text-secondary text-sm">code</span>
+<span class="font-mono-sm text-mono-sm text-on-surface font-medium">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.python_arkhe_ffi_pyi"}}</span>
+<span class="text-outline-variant text-xs">/</span>
+<span class="font-label-caps text-label-caps text-tertiary-fixed-dim bg-on-tertiary-container px-1 rounded">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.pep_561_typing_stubs"}}</span>
+</div>
+<!-- Top Nav Shared Links -->
+<nav class="hidden xl:flex items-center gap-space-md pl-space-sm">
+<a class="border-b-2 border-primary-container dark:border-primary-container text-primary dark:text-primary pb-1 font-mono-sm text-mono-sm" href="#">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.monorepo_explorer"}}</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors" href="#">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.pipeline_gguf_de_4_portoes"}}</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors" href="#">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.verificacao_formal"}}</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors" href="#">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.matriz_adr"}}</a>
+</nav>
+</div>
+<!-- Right Trailing Actions & Telemetry status -->
+<div class="flex items-center gap-2">
+<!-- Fail-Closed Armed Status Pill -->
+<div class="flex items-center gap-1.5 px-2 py-1 rounded bg-error-container/20 border border-error/40 text-error font-mono-sm text-mono-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-error animate-pulse"></span>
+<span class="font-label-caps text-label-caps">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.fail_closed_armed"}}</span>
+</div>
+<!-- Static Type Verifier Badge -->
+<div class="hidden sm:flex items-center gap-1 px-2 py-1 rounded bg-surface-container border border-outline-variant font-mono-sm text-mono-sm text-on-surface-variant">
+<span class="material-symbols-outlined text-tertiary-fixed-dim" style="font-variation-settings: 'FILL' 1;">verified</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.mypy_pyright_strict"}}</span>
+</div>
+<!-- Zero Drift Indicator -->
+<div class="hidden md:flex items-center gap-1 px-2 py-1 rounded bg-surface-container border border-outline-variant font-label-caps text-label-caps text-primary-fixed-dim">
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span>
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.zero_drift"}}</span>
+</div>
+<!-- Trailing Action Icons -->
+<div class="flex items-center gap-1 pl-1">
+<button class="p-1.5 rounded bg-surface-container hover:bg-surface-container-high hover:text-primary text-on-surface-variant border border-outline-variant transition-colors" title="{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.visao_do_terminal"}}">
+<span class="material-symbols-outlined">terminal</span>
+</button>
+<button class="p-1.5 rounded bg-surface-container hover:bg-surface-container-high hover:text-primary text-on-surface-variant border border-outline-variant transition-colors" title="{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.formal_shield"}}">
+<span class="material-symbols-outlined">shield</span>
+</button>
+<button class="p-1.5 rounded bg-surface-container hover:bg-surface-container-high hover:text-primary text-on-surface-variant border border-outline-variant transition-colors" title="{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.ast_hub"}}">
+<span class="material-symbols-outlined">hub</span>
+</button>
+<button class="p-1.5 rounded bg-surface-container hover:bg-surface-container-high hover:text-primary text-on-surface-variant border border-outline-variant transition-colors" title="{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.ajuste_do_sistema_de_tipos"}}">
+<span class="material-symbols-outlined">tune</span>
+</button>
+</div>
+<div class="h-4 w-px bg-outline-variant"></div>
+<!-- Action Buttons -->
+<button class="hidden lg:flex items-center gap-1.5 px-2.5 py-1 rounded bg-surface-container border border-outline-variant hover:border-secondary hover:bg-surface-container-high text-on-surface font-mono-sm text-mono-sm transition-colors">
+<span class="material-symbols-outlined text-sm">file_download</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.exportar_stubs_pyi"}}</span>
+</button>
+<button class="flex items-center gap-1.5 px-3 py-1 rounded bg-primary-container hover:bg-secondary text-on-primary-fixed font-mono-sm text-mono-sm font-semibold photonic-active active:opacity-80 transition-all">
+<span class="material-symbols-outlined text-sm" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.run_mypy_strict"}}</span>
+</button>
+</div>
+</header>
+<!-- MAIN WORKBENCH 3-PANE LAYOUT -->
+<div class="flex-1 flex overflow-hidden">
+<!-- PANE 1: LEFT SIDEBAR / MONOREPO & LEMMATA TREE (w-64) -->
+<aside class="w-64 flex flex-col justify-between bg-surface-container-lowest border-r border-outline-variant shrink-0 z-40 select-none">
+<!-- Top Section: Identity + Nav Tabs -->
+<div class="flex flex-col overflow-hidden">
+<!-- Cryptographic Operator Key Identity -->
+<div class="p-space-sm border-b border-outline-variant bg-surface-container-low/60">
+<div class="flex items-center gap-2">
+<div class="w-7 h-7 rounded bg-surface-container-high border border-outline-variant flex items-center justify-center text-primary-container">
+<span class="material-symbols-outlined text-sm">fingerprint</span>
+</div>
+<div class="overflow-hidden">
+<div class="font-mono-sm text-mono-sm text-primary font-semibold truncate tracking-tight">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.raiz_0x8f2a_c01d"}}</div>
+<div class="font-label-caps text-label-caps text-tertiary-fixed-dim truncate">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.mmr_verificado_zero_desvio"}}</div>
+</div>
+</div>
+</div>
+<!-- System Architecture Mode Bar -->
+<div class="border-b border-outline-variant bg-surface-container-lowest p-1 flex gap-1">
+<button class="flex-1 py-1 px-1.5 text-center font-label-caps text-label-caps rounded bg-surface-container text-primary-container border border-outline-variant">
+            {{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arvore_de_arquivos"}}
+          </button>
+<button class="flex-1 py-1 px-1.5 text-center font-label-caps text-label-caps rounded hover:bg-surface-container text-on-surface-variant transition-colors">
+            {{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.portoes_de_tipo"}}
+          </button>
+</div>
+<!-- Scrollable Crate & File Tree View -->
+<div class="p-space-sm overflow-y-auto custom-scrollbar max-h-56 border-b border-outline-variant">
+<div class="font-label-caps text-label-caps text-outline mb-1.5 px-1 flex items-center justify-between">
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arvore_do_repositorio_monorepo"}}</span>
+<span class="text-on-surface-variant font-mono-sm">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.pep_561"}}</span>
+</div>
+<!-- Tree Directory: python/ -->
+<div class="space-y-0.5">
+<div class="flex items-center gap-1.5 px-1.5 py-1 text-on-surface font-mono-sm text-mono-sm font-medium">
+<span class="material-symbols-outlined text-xs text-primary-container">folder_open</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.python"}}</span>
+</div>
+<!-- python/arkhe_ffi.py -->
+<div class="flex items-center gap-1.5 pl-5 pr-2 py-1 rounded text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm cursor-pointer transition-colors group">
+<span class="material-symbols-outlined text-xs text-outline group-hover:text-primary">description</span>
+<span class="truncate">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkhe_ffi_py"}}</span>
+<span class="ml-auto text-[9px] font-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.ctypes"}}</span>
+</div>
+<!-- python/arkhe_ffi.pyi [ACTIVE] -->
+<div class="flex items-center gap-1.5 pl-5 pr-2 py-1 rounded border-l-2 border-primary-container bg-surface-container-low text-primary font-mono-sm text-mono-sm cursor-pointer photonic-active">
+<span class="material-symbols-outlined text-xs text-primary-container">sticky_note_2</span>
+<span class="font-semibold truncate">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkhe_ffi_pyi"}}</span>
+<span class="ml-auto text-[9px] font-label-caps bg-primary-container/20 text-primary-container px-1 rounded">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.stub"}}</span>
+</div>
+<!-- python/py.typed -->
+<div class="flex items-center gap-1.5 pl-5 pr-2 py-1 rounded text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm cursor-pointer transition-colors group">
+<span class="material-symbols-outlined text-xs text-tertiary-fixed-dim">verified</span>
+<span class="truncate">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.py_typed"}}</span>
+<span class="ml-auto text-[9px] font-label-caps text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.pep_561_2"}}</span>
+</div>
+<!-- python/tests/test_typing.py -->
+<div class="flex items-center gap-1.5 pl-5 pr-2 py-1 rounded text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm cursor-pointer transition-colors group">
+<span class="material-symbols-outlined text-xs text-outline group-hover:text-primary">science</span>
+<span class="truncate">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.tests_test_typing_py"}}</span>
+</div>
+<!-- include/arkhe_verify.h -->
+<div class="flex items-center gap-1.5 px-1.5 py-1 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm cursor-pointer transition-colors group">
+<span class="material-symbols-outlined text-xs text-secondary-fixed-dim">article</span>
+<span class="truncate">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.include_arkhe_verify_h"}}</span>
+<span class="ml-auto text-[9px] font-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.c99"}}</span>
+</div>
+<!-- src/ffi.rs -->
+<div class="flex items-center gap-1.5 px-1.5 py-1 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm cursor-pointer transition-colors group">
+<span class="material-symbols-outlined text-xs text-secondary">memory</span>
+<span class="truncate">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.src_ffi_rs"}}</span>
+<span class="ml-auto text-[9px] font-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.rust"}}</span>
+</div>
+<!-- scripts/generate-gguf-vectors.py -->
+<div class="flex items-center gap-1.5 px-1.5 py-1 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm cursor-pointer transition-colors group">
+<span class="material-symbols-outlined text-xs text-outline">terminal</span>
+<span class="truncate">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.scripts_gen_gguf_py"}}</span>
+</div>
+</div>
+</div>
+<!-- Static Type Safety Lemmata (5/5 PASS) -->
+<div class="p-space-sm flex-1 overflow-y-auto custom-scrollbar">
+<div class="flex items-center justify-between mb-2 px-1">
+<span class="font-label-caps text-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.suite_de_lemas_estaticos"}}</span>
+<span class="font-label-caps text-label-caps text-tertiary-fixed-dim bg-on-tertiary-container/30 px-1.5 py-0.2 rounded border border-tertiary-fixed-dim/30">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.5_5_verificados"}}</span>
+</div>
+<div class="space-y-1.5">
+<!-- Lemma 1 -->
+<div class="p-1.5 rounded bg-surface-container border border-outline-variant hover:border-outline transition-colors">
+<div class="flex items-center justify-between text-mono-sm font-mono-sm">
+<span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.l1_pep_561_package"}}</span>
+<span class="text-tertiary-fixed-dim flex items-center"><span class="material-symbols-outlined text-xs" style="font-variation-settings: 'FILL' 1;">check_circle</span></span>
+</div>
+<p class="text-[10px] text-on-surface-variant font-mono-md mt-0.5 leading-tight">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.py_typed_marker_verified_in_root"}}</p>
+</div>
+<!-- Lemma 2 -->
+<div class="p-1.5 rounded bg-surface-container border border-outline-variant hover:border-outline transition-colors">
+<div class="flex items-center justify-between text-mono-sm font-mono-sm">
+<span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.l2_zero_cost_static"}}</span>
+<span class="text-tertiary-fixed-dim flex items-center"><span class="material-symbols-outlined text-xs" style="font-variation-settings: 'FILL' 1;">check_circle</span></span>
+</div>
+<p class="text-[10px] text-on-surface-variant font-mono-md mt-0.5 leading-tight">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.0_000_ms_runtime_overhead_cost"}}</p>
+</div>
+<!-- Lemma 3 -->
+<div class="p-1.5 rounded bg-surface-container border border-outline-variant hover:border-outline transition-colors">
+<div class="flex items-center justify-between text-mono-sm font-mono-sm">
+<span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.l3_buffer_protocol"}}</span>
+<span class="text-tertiary-fixed-dim flex items-center"><span class="material-symbols-outlined text-xs" style="font-variation-settings: 'FILL' 1;">check_circle</span></span>
+</div>
+<p class="text-[10px] text-on-surface-variant font-mono-md mt-0.5 leading-tight">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.pep_688_anybuffer_strict_union"}}</p>
+</div>
+<!-- Lemma 4 -->
+<div class="p-1.5 rounded bg-surface-container border border-outline-variant hover:border-outline transition-colors">
+<div class="flex items-center justify-between text-mono-sm font-mono-sm">
+<span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.l4_literal_narrowing"}}</span>
+<span class="text-tertiary-fixed-dim flex items-center"><span class="material-symbols-outlined text-xs" style="font-variation-settings: 'FILL' 1;">check_circle</span></span>
+</div>
+<p class="text-[10px] text-on-surface-variant font-mono-md mt-0.5 leading-tight">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.literal_0_3_intenum_match_sound"}}</p>
+</div>
+<!-- Lemma 5 -->
+<div class="p-1.5 rounded bg-surface-container border border-outline-variant hover:border-outline transition-colors">
+<div class="flex items-center justify-between text-mono-sm font-mono-sm">
+<span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.l5_typeguard_predicates"}}</span>
+<span class="text-tertiary-fixed-dim flex items-center"><span class="material-symbols-outlined text-xs" style="font-variation-settings: 'FILL' 1;">check_circle</span></span>
+</div>
+<p class="text-[10px] text-on-surface-variant font-mono-md mt-0.5 leading-tight">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.is_valid_verdict_narrowing_proven"}}</p>
+</div>
+</div>
+</div>
+</div>
+<!-- Bottom Dock: Actions & Footer Links -->
+<div class="border-t border-outline-variant bg-surface-container-lowest p-space-sm space-y-2">
+<button class="w-full py-1.5 px-2 rounded bg-surface-container-high hover:bg-surface-container border border-outline-variant text-primary font-mono-sm text-mono-sm font-semibold flex items-center justify-center gap-1.5 transition-colors">
+<span class="material-symbols-outlined text-sm">terminal</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.executar_harness_mypy"}}</span>
+</button>
+<!-- Footer Utility Links -->
+<div class="flex items-center justify-between pt-1 text-on-surface-variant font-mono-sm text-mono-sm px-1">
+<a class="flex items-center gap-1 hover:text-primary transition-colors" href="#">
+<span class="material-symbols-outlined text-xs">settings</span>
+<span>{{t "common.settings"}}</span>
+</a>
+<a class="flex items-center gap-1 hover:text-primary transition-colors" href="#">
+<span class="material-symbols-outlined text-xs">menu_book</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.docs"}}</span>
+</a>
+</div>
+</div>
+</aside>
+<!-- PANE 2: CENTRAL EDITOR & VERIFICATION HARNESS (flex-1) -->
+<main class="flex-1 flex flex-col min-w-0 bg-surface-container-lowest overflow-hidden">
+<!-- Editor Tab Header Bar -->
+<div class="flex items-center justify-between bg-surface-container-low border-b border-outline-variant px-space-xs shrink-0 select-none">
+<!-- Tab List -->
+<div class="flex items-center overflow-x-auto no-scrollbar">
+<!-- Active Tab: python/arkhe_ffi.pyi -->
+<div class="flex items-center gap-2 px-3 py-2 bg-surface-container-lowest border-r border-outline-variant border-t-2 border-t-primary-container text-primary font-mono-sm text-mono-sm">
+<span class="material-symbols-outlined text-primary-container text-xs">sticky_note_2</span>
+<span class="font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.python_arkhe_ffi_pyi"}}</span>
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span>
+<span class="material-symbols-outlined text-xs text-outline hover:text-primary cursor-pointer ml-1">close</span>
+</div>
+<!-- Inactive Tab 1: python/arkhe_ffi.py -->
+<div class="flex items-center gap-2 px-3 py-2 border-r border-outline-variant text-on-surface-variant hover:bg-surface-container font-mono-sm text-mono-sm cursor-pointer transition-colors">
+<span class="material-symbols-outlined text-xs text-outline">description</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkhe_ffi_py"}}</span>
+</div>
+<!-- Inactive Tab 2: py.typed -->
+<div class="flex items-center gap-2 px-3 py-2 border-r border-outline-variant text-on-surface-variant hover:bg-surface-container font-mono-sm text-mono-sm cursor-pointer transition-colors">
+<span class="material-symbols-outlined text-xs text-tertiary-fixed-dim">verified</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.py_typed"}}</span>
+</div>
+<!-- Inactive Tab 3: tests/test_typing.py -->
+<div class="hidden sm:flex items-center gap-2 px-3 py-2 border-r border-outline-variant text-on-surface-variant hover:bg-surface-container font-mono-sm text-mono-sm cursor-pointer transition-colors">
+<span class="material-symbols-outlined text-xs text-outline">science</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.tests_test_typing_py"}}</span>
+</div>
+<!-- Inactive Tab 4: include/arkhe_verify.h -->
+<div class="hidden md:flex items-center gap-2 px-3 py-2 border-r border-outline-variant text-on-surface-variant hover:bg-surface-container font-mono-sm text-mono-sm cursor-pointer transition-colors">
+<span class="material-symbols-outlined text-xs text-secondary-fixed-dim">article</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.include_arkhe_verify_h"}}</span>
+</div>
+</div>
+<!-- Tab Bar Metadata Info -->
+<div class="hidden lg:flex items-center gap-3 px-2 text-outline font-mono-sm text-mono-sm">
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.sha256_7f3b_e4a1"}}</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.142_lines"}}</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-tertiary-fixed-dim font-label-caps text-label-caps">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.strict_mypy_pass"}}</span>
+</div>
+</div>
+<!-- High-Fidelity Monospace Code Editor Area -->
+<div class="flex-1 flex overflow-hidden bg-[#070b11]">
+<!-- Code Content with Line Numbers -->
+<div class="flex-1 overflow-auto custom-scrollbar p-space-sm font-mono-md text-mono-md leading-relaxed flex">
+<!-- Line Numbers Gutter -->
+<div class="text-right pr-4 select-none text-outline-variant/60 font-mono-sm text-mono-sm space-y-[2px]">
+<div>01</div><div>02</div><div>03</div><div>04</div><div>05</div>
+<div>06</div><div>07</div><div>08</div><div>09</div><div>10</div>
+<div>11</div><div>12</div><div>13</div><div>14</div><div>15</div>
+<div>16</div><div>17</div><div>18</div><div>19</div><div>20</div>
+<div>21</div><div>22</div><div>23</div><div>24</div><div>25</div>
+<div>26</div><div>27</div><div>28</div><div>29</div><div>30</div>
+<div>31</div><div>32</div><div>33</div><div>34</div><div>35</div>
+<div>36</div><div>37</div><div>38</div><div>39</div><div>40</div>
+<div>41</div><div>42</div><div>43</div><div>44</div><div>45</div>
+</div>
+<!-- Code Token Syntax Body -->
+<div class="overflow-x-auto whitespace-pre font-mono-sm text-mono-sm text-on-surface space-y-[2px] flex-1 pl-2">
+<div><span class="text-outline-variant">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.python_arkhe_ffi_pyi_2"}}</span></div>
+<div><span class="text-outline-variant">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkhe_verificacao_formal_c_abi_pytho"}}</span></div>
+<div><span class="text-outline-variant">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.generated_for_arkhe_verify_core_v0_2"}}</span></div>
+<div><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.from"}}</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.future"}}</span> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.import"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.annotations"}}</span></div>
+<div></div>
+<div><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.import"}}</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.ctypes"}}</span></div>
+<div><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.from"}}</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.enum"}}</span> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.import"}}</span> <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.intenum"}}</span></div>
+<div><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.from"}}</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.typing"}}</span> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.import"}}</span> <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.final"}}</span>, <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.literal"}}</span>, <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.optional"}}</span>, <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.sequence"}}</span>, <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.typealias"}}</span>, <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.typeguard"}}</span>, <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.union"}}</span>, <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.overload"}}</span></div>
+<div><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.from"}}</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.collections_abc"}}</span> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.import"}}</span> <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.buffer"}}</span> <span class="text-outline-variant">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.python_3_12_pep_688_zero_copy"}}</span></div>
+<div></div>
+<div><span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkhe_abi_version"}}</span>: <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.final"}}</span>[<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.int"}}</span>] = <span class="text-secondary-fixed">0x000200</span> <span class="text-outline-variant">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.v0_2_0_strict_match"}}</span></div>
+<div></div>
+<div><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.class"}}</span> <span class="text-tertiary-fixed-dim font-bold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkhestatus"}}</span>(<span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.intenum"}}</span>):</div>
+<div> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.pass"}}</span>: <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.literal"}}</span>[<span class="text-secondary-fixed">0</span>] = <span class="text-secondary-fixed">0</span></div>
+<div> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.reject"}}</span>: <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.literal"}}</span>[<span class="text-secondary-fixed">1</span>] = <span class="text-secondary-fixed">1</span></div>
+<div> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.panic_trapped"}}</span>: <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.literal"}}</span>[<span class="text-secondary-fixed">2</span>] = <span class="text-secondary-fixed">2</span></div>
+<div> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.incomplete"}}</span>: <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.literal"}}</span>[<span class="text-secondary-fixed">3</span>] = <span class="text-secondary-fixed">3</span></div>
+<div></div>
+<div><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.class"}}</span> <span class="text-tertiary-fixed-dim font-bold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkheerrorcode"}}</span>(<span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.intenum"}}</span>):</div>
+<div> <span class="text-on-surface">OK</span>: <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.literal"}}</span>[<span class="text-secondary-fixed">0</span>] = <span class="text-secondary-fixed">0</span></div>
+<div> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.invalid_magic"}}</span>: <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.literal"}}</span>[-<span class="text-secondary-fixed">1</span>] = -<span class="text-secondary-fixed">1</span></div>
+<div> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.integer_overflow"}}</span>: <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.literal"}}</span>[-<span class="text-secondary-fixed">2</span>] = -<span class="text-secondary-fixed">2</span></div>
+<div> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.sha256_mismatch"}}</span>: <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.literal"}}</span>[-<span class="text-secondary-fixed">3</span>] = -<span class="text-secondary-fixed">3</span></div>
+<div> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.signature_invalid"}}</span>: <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.literal"}}</span>[-<span class="text-secondary-fixed">4</span>] = -<span class="text-secondary-fixed">4</span></div>
+<div> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.unaligned_buffer"}}</span>: <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.literal"}}</span>[-<span class="text-secondary-fixed">5</span>] = -<span class="text-secondary-fixed">5</span></div>
+<div> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.panic_unwind_blocked"}}</span>: <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.literal"}}</span>[-<span class="text-secondary-fixed">99</span>] = -<span class="text-secondary-fixed">99</span></div>
+<div></div>
+<div><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.class"}}</span> <span class="text-tertiary-fixed-dim font-bold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkheverdict"}}</span>(<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.ctypes"}}</span>.<span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.structure"}}</span>):</div>
+<div> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.status"}}</span>: <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.int"}}</span></div>
+<div> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.error_code"}}</span>: <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.int"}}</span></div>
+<div> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.details"}}</span>: <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.optional"}}</span>[<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.bytes"}}</span>]</div>
+<div> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.def"}}</span> <span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.init"}}</span>(<span class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.self"}}</span>, <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.status"}}</span>: <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.int"}}</span> = ..., <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.error_code"}}</span>: <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.int"}}</span> = ..., <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.details"}}</span>: <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.optional"}}</span>[<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.bytes"}}</span>] = ...) -&gt; <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.none"}}</span>: ...</div>
+<div> <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.property"}}</span></div>
+<div> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.def"}}</span> <span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.is_verified"}}</span>(<span class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.self"}}</span>) -&gt; <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.bool"}}</span>: ...</div>
+<div> <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.property"}}</span></div>
+<div> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.def"}}</span> <span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.diagnostic_message"}}</span>(<span class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.self"}}</span>) -&gt; <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.str"}}</span>: ...</div>
+<div> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.def"}}</span> <span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.enter"}}</span>(<span class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.self"}}</span>) -&gt; <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkheverdict"}}</span>: ...</div>
+<div> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.def"}}</span> <span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.exit"}}</span>(<span class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.self"}}</span>, <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.exc_type"}}</span>: <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.object"}}</span>, <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.exc_val"}}</span>: <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.object"}}</span>, <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.exc_tb"}}</span>: <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.object"}}</span>) -&gt; <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.none"}}</span>: ...</div>
+<div></div>
+<div><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.class"}}</span> <span class="text-tertiary-fixed-dim font-bold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkhebytebuffer"}}</span>(<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.ctypes"}}</span>.<span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.structure"}}</span>):</div>
+<div> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.data"}}</span>: <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.ctypes_c_void_p"}}</span></div>
+<div> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.len"}}</span>: <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.int"}}</span></div>
+<div> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.cap"}}</span>: <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.int"}}</span></div>
+<div> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.def"}}</span> <span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.to_bytes"}}</span>(<span class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.self"}}</span>) -&gt; <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.bytes"}}</span>: ...</div>
+<div> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.def"}}</span> <span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.to_memoryview"}}</span>(<span class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.self"}}</span>) -&gt; <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.memoryview"}}</span>: ...</div>
+<div></div>
+<div><span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.anybuffer"}}</span>: <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.typealias"}}</span> = <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.union"}}</span>[<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.bytes"}}</span>, <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.bytearray"}}</span>, <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.memoryview"}}</span>, <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.buffer"}}</span>]</div>
+<div></div>
+<div><span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.overload_2"}}</span></div>
+<div><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.def"}}</span> <span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkhe_verify_gguf"}}</span>(<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.model_bytes"}}</span>: <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.anybuffer"}}</span>, <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.policy_bytes"}}</span>: <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.optional"}}</span>[<span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.anybuffer"}}</span>] = ...) -&gt; <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkheverdict"}}</span>: ...</div>
+<div></div>
+<div><span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.overload_2"}}</span></div>
+<div><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.def"}}</span> <span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkhe_verify_intoto_statement"}}</span>(<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.statement_bytes"}}</span>: <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.anybuffer"}}</span>, <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.public_key_32"}}</span>: <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.bytes"}}</span>) -&gt; <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkheverdict"}}</span>: ...</div>
+<div></div>
+<div><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.def"}}</span> <span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkhe_project_canonical_cbor"}}</span>(<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.gguf_bytes"}}</span>: <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.anybuffer"}}</span>) -&gt; <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkhebytebuffer"}}</span>: ...</div>
+<div><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.def"}}</span> <span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkhe_abi_version_2"}}</span>() -&gt; <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.int"}}</span>: ...</div>
+<div><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.def"}}</span> <span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.is_valid_verdict"}}</span>(<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.verdict"}}</span>: <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.object"}}</span>) -&gt; <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.typeguard"}}</span>[<span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkheverdict"}}</span>]: ...</div>
+</div>
+</div>
+</div>
+<!-- Sub-Pane Terminal / Type Checker Execution Harness -->
+<section class="h-44 border-t border-outline-variant bg-surface-container-lowest flex flex-col shrink-0">
+<!-- Terminal Header Bar -->
+<div class="flex items-center justify-between px-space-sm py-1 bg-surface-container-low border-b border-outline-variant">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-xs text-primary-container">terminal</span>
+<span class="font-label-caps text-label-caps text-primary tracking-wider">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.terminal_de_verificacao_estrita_mypy"}}</span>
+</div>
+<div class="flex items-center gap-2">
+<span class="font-mono-sm text-mono-sm text-tertiary-fixed-dim flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary-fixed-dim"></span>
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.synchronized_0_04s"}}</span>
+</span>
+<button class="text-outline hover:text-on-surface transition-colors">
+<span class="material-symbols-outlined text-xs">clear_all</span>
+</button>
+</div>
+</div>
+<!-- Terminal Shell Output Log -->
+<div class="p-space-sm flex-1 overflow-y-auto font-mono-sm text-mono-sm space-y-1 text-on-surface leading-tight custom-scrollbar bg-surface-container-lowest">
+<div class="flex items-center gap-2 text-outline">
+<span class="text-secondary">$</span>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.mypy_strict_no_incremental_show_erro"}}</span>
+</div>
+<div class="text-tertiary-fixed-dim pl-3 flex items-center gap-1.5">
+<span class="material-symbols-outlined text-xs">check</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.success_no_issues_found_in_2_source"}}</span>
+</div>
+<div class="flex items-center gap-2 text-outline pt-1">
+<span class="text-secondary">$</span>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.pyright_lib_python"}}</span>
+</div>
+<div class="text-primary-container pl-3">
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.0_errors_0_warnings_0_informations_a"}}</span>
+</div>
+<div class="text-on-surface-variant pl-3 font-label-caps text-label-caps">
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.pep_561_verificado_package_distribut"}}</span>
+</div>
+</div>
+</section>
+</main>
+<!-- PANE 3: RIGHT INSPECTOR & TYPE SYSTEM TELEMETRY (w-80) -->
+<aside class="w-80 bg-surface-container-low border-l border-outline-variant flex flex-col justify-between shrink-0 overflow-y-auto custom-scrollbar select-none">
+<!-- Top Inspector Header -->
+<div class="p-space-sm border-b border-outline-variant bg-surface-container-low sticky top-0 z-20">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-sm text-primary-container">rule</span>
+<span class="font-label-caps text-label-caps text-primary tracking-wider">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.matriz_de_invariantes_de_tipo_pep_56"}}</span>
+</div>
+<span class="font-label-caps text-label-caps text-tertiary-fixed-dim bg-on-tertiary-container/30 px-1 rounded">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.sound"}}</span>
+</div>
+</div>
+<!-- Bento Cards Container -->
+<div class="p-space-sm space-y- space-y-space-sm">
+<!-- Card 1: PEP 688 Buffer Protocol Interop -->
+<div class="p-3 rounded bg-surface-container border border-outline-variant hover:border-secondary transition-all">
+<div class="flex items-center justify-between">
+<div class="font-mono-sm text-mono-sm font-semibold text-primary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.pep_688_buffer_protocol"}}</div>
+<span class="font-label-caps text-label-caps px-1 rounded bg-surface-container-high text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.zero_copiar"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-1.5">
+            {{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.accepts"}} <code class="font-mono-sm text-primary bg-surface-container-lowest px-1 rounded">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.anybuffer"}}</code> (<code class="font-mono-sm text-xs text-secondary-fixed">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.bytes"}}</code>, <code class="font-mono-sm text-xs text-secondary-fixed">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.memoryview"}}</code>, <code class="font-mono-sm text-xs text-secondary-fixed">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.buffer"}}</code>).
+          </p>
+<div class="mt-2 pt-2 border-t border-outline-variant flex items-center justify-between text-mono-sm font-mono-sm">
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.solidez_de_tipos"}}</span>
+<span class="text-tertiary-fixed-dim font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.100_sound"}}</span>
+</div>
+</div>
+<!-- Card 2: Literal & IntEnum Exhaustive Narrowing -->
+<div class="p-3 rounded bg-surface-container border border-outline-variant hover:border-secondary transition-all">
+<div class="flex items-center justify-between">
+<div class="font-mono-sm text-mono-sm font-semibold text-primary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.literal_intenum_exhaustive"}}</div>
+<span class="font-label-caps text-label-caps px-1 rounded bg-surface-container-high text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.exhaustive"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-1.5">
+            {{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.pattern_matching"}} <code class="font-mono-sm text-secondary-fixed">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.assert_never"}}</code> {{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.narrowing_for"}} <code class="font-mono-sm text-primary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkhestatus"}}</code> {{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.and"}} <code class="font-mono-sm text-primary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkheerrorcode"}}</code>.
+          </p>
+<div class="mt-2 pt-2 border-t border-outline-variant flex items-center justify-between text-mono-sm font-mono-sm">
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.unreachable_traps"}}</span>
+<span class="text-tertiary-fixed-dim font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.pass_0_leaks"}}</span>
+</div>
+</div>
+<!-- Card 3: ContextManager & RAII Typing -->
+<div class="p-3 rounded bg-surface-container border border-outline-variant hover:border-secondary transition-all">
+<div class="flex items-center justify-between">
+<div class="font-mono-sm text-mono-sm font-semibold text-primary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.contextmanager_raii"}}</div>
+<span class="font-label-caps text-label-caps px-1 rounded bg-surface-container-high text-primary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.deterministic"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-1.5">
+<code class="font-mono-sm text-primary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkheverdict"}}</code> {{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.enforces"}} <code class="font-mono-sm text-xs text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.enter"}}</code> &amp; <code class="font-mono-sm text-xs text-secondary">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.exit"}}</code> {{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.typing_for_unmanaged_c_abi_finalizat"}}
+          </p>
+<div class="mt-2 pt-2 border-t border-outline-variant flex items-center justify-between text-mono-sm font-mono-sm">
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.finalizer_risk"}}</span>
+<span class="text-tertiary-fixed-dim font-semibold">0.000%</span>
+</div>
+</div>
+<!-- Card 4: Type Checker Matrix -->
+<div class="p-3 rounded bg-surface-container border border-outline-variant">
+<div class="font-mono-sm text-mono-sm font-semibold text-primary mb-2">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.matriz_de_motores_de_verificacao_de"}}</div>
+<div class="space-y-1.5 font-mono-sm text-mono-sm">
+<div class="flex items-center justify-between p-1.5 rounded bg-surface-container-lowest">
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.mypy_1_8_0_strict"}}</span>
+<span class="text-tertiary-fixed-dim font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.pass_0_04s"}}</span>
+</div>
+<div class="flex items-center justify-between p-1.5 rounded bg-surface-container-lowest">
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.pyright_1_1_350"}}</span>
+<span class="text-tertiary-fixed-dim font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.pass_0_02s"}}</span>
+</div>
+<div class="flex items-center justify-between p-1.5 rounded bg-surface-container-lowest">
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.pylance_lsp"}}</span>
+<span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.sound"}}</span>
+</div>
+</div>
+</div>
+<!-- Card 5: Benchmark & Type-Checking Latency -->
+<div class="p-3 rounded bg-surface-container border border-outline-variant">
+<div class="flex items-center justify-between text-mono-sm font-mono-sm mb-1.5">
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.latencia_de_verificacao"}}</span>
+<span class="text-primary-container font-mono-lg text-mono-lg font-bold">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.38_ms"}}</span>
+</div>
+<!-- Sparkline Indicator Bars -->
+<div class="h-6 flex items-end gap-1 px-1 py-0.5 bg-surface-container-lowest rounded border border-outline-variant">
+<div class="w-full bg-surface-container-high h-[40%] rounded-xs"></div>
+<div class="w-full bg-surface-container-high h-[55%] rounded-xs"></div>
+<div class="w-full bg-surface-container-high h-[35%] rounded-xs"></div>
+<div class="w-full bg-surface-container-high h-[70%] rounded-xs"></div>
+<div class="w-full bg-secondary h-[45%] rounded-xs"></div>
+<div class="w-full bg-primary-container h-[20%] rounded-xs photonic-active"></div>
+<div class="w-full bg-primary-container h-[30%] rounded-xs"></div>
+<div class="w-full bg-tertiary-fixed-dim h-[18%] rounded-xs"></div>
+</div>
+<div class="flex justify-between text-[10px] text-outline font-mono-sm mt-1">
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.ast_parse"}}</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.unification"}}</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.cold_finish"}}</span>
+</div>
+</div>
+</div>
+<!-- Inspector Quick Action CTA Stack -->
+<div class="p-space-sm border-t border-outline-variant bg-surface-container-lowest space-y-2 sticky bottom-0">
+<button class="w-full py-1.5 px-2 rounded bg-primary-container hover:bg-secondary text-on-primary-fixed font-mono-sm text-mono-sm font-semibold flex items-center justify-center gap-1.5 photonic-active transition-all">
+<span class="material-symbols-outlined text-sm" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.run_mypy_typecheck"}}</span>
+</button>
+<div class="grid grid-cols-2 gap-2">
+<button class="py-1 px-2 rounded bg-surface-container hover:bg-surface-container-high border border-outline-variant text-on-surface font-mono-sm text-mono-sm flex items-center justify-center gap-1 transition-colors">
+<span class="material-symbols-outlined text-xs">archive</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.exportar_pyi"}}</span>
+</button>
+<button class="py-1 px-2 rounded bg-surface-container hover:bg-surface-container-high border border-outline-variant text-on-surface font-mono-sm text-mono-sm flex items-center justify-center gap-1 transition-colors">
+<span class="material-symbols-outlined text-xs">content_copy</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.copiar_stubs"}}</span>
+</button>
+</div>
+</div>
+</aside>
+</div>
+<!-- DETERMINISTIC FOOTER STATUS BAR -->
+<footer class="h-6 bg-surface-container-lowest border-t border-outline-variant flex items-center justify-between px-space-md text-[11px] font-mono-sm text-outline shrink-0 select-none">
+<!-- Left Status -->
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-tertiary-fixed-dim"></span>
+<span class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.arkhe_type_stub_engine_pep_561_stric"}}</span>
+</div>
+<!-- Center Status -->
+<div class="hidden md:flex items-center gap-4">
+<span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.mypy_strict_0_errors"}}</span>
+<span class="text-outline-variant">|</span>
+<span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.pyright_0_errors"}}</span>
+<span class="text-outline-variant">|</span>
+<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.zero_runtime_cost"}}</span>
+</div>
+<!-- Right Status -->
+<div class="flex items-center gap-3">
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.sha256_7f3b4a2_9c01"}}</span>
+<span class="text-outline-variant">|</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.utf_8_lf"}}</span>
+<span class="text-outline-variant">|</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.tab_4"}}</span>
+</div>
+</footer>
+</body>

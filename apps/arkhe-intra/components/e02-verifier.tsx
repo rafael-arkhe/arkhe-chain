@@ -13,7 +13,7 @@ type SlotKey = 'dataset' | 'ref' | 'anchor';
 type Engine = 'browser-wasm' | 'server';
 
 const ENGINES: Record<Engine, string> = {
-  'browser-wasm': 'arkhe-verify-wasm no browser (offline)',
+  'browser-wasm': 'arkhe-verify-wasm no navegador (offline)',
   server: 'servidor local (Node)',
 };
 
@@ -51,7 +51,7 @@ export function E02Verifier() {
 
   async function load(key: SlotKey, file: File) {
     if (file.size > 262144) {
-      setError('Cada ficheiro deve ter no máximo 256 KiB.');
+      setError('Cada arquivo deve ter no máximo 256 KiB.');
       return;
     }
     const text = await file.text();
@@ -151,10 +151,10 @@ export function E02Verifier() {
       <div>
         <form className="panel" onSubmit={submit}>
           <h2>
-            <FileJson size={18} aria-hidden="true" /> Ficheiros do compromisso
+            <FileJson size={18} aria-hidden="true" /> Arquivos do compromisso
           </h2>
           <p>
-            Carregue o dataset e os dois recibos. A verificação primária corre no seu browser com o
+            Carregue o dataset e os dois recibos. A verificação primária roda no seu navegador com o
             mesmo WASM do verificador Rust; nada sai da sua máquina. O servidor fica como comparação.
           </p>
           <div className="verification-steps">
@@ -178,13 +178,13 @@ export function E02Verifier() {
           <label>Contagem de folhas esperada (opcional)
             <input type="number" min="1" max="4096" step="1" value={expectedCount} disabled={busy}
               onChange={event => { setExpectedCount(event.target.value); setResult(null); setDialogOpen(false); }} />
-            <small>Use uma contagem obtida de fonte confiável. Sem ela, o E02 confere apenas a consistência entre os ficheiros fornecidos.</small>
+            <small>Use uma contagem obtida de fonte confiável. Sem ela, o E02 confere apenas a consistência entre os arquivos fornecidos.</small>
           </label>
-          {isDemo ? <Notice>Demonstração: artefactos do repositório com recibos sintéticos. Não representa ancoragem real.</Notice> : null}
+          {isDemo ? <Notice>Demonstração: artefatos do repositório com recibos sintéticos. Não representa ancoragem real.</Notice> : null}
           {error ? <Notice error>{error}</Notice> : null}
           <div className="page-actions">
             <button className="button" type="button" onClick={verifyInBrowser} disabled={!ready || busy}>
-              <Cpu size={16} aria-hidden="true" /> {busy ? 'A verificar…' : 'Verificar no browser'}
+              <Cpu size={16} aria-hidden="true" /> {busy ? 'Verificando…' : 'Verificar no navegador'}
             </button>
             <button className="button secondary" type="submit" disabled={!ready || busy}>
               <Play size={16} aria-hidden="true" /> Verificar no servidor
@@ -273,26 +273,26 @@ export function E02Verifier() {
           <WifiOff size={18} aria-hidden="true" /> O que isto prova
         </h2>
         <p>
-          Que o pagador da transação de referência comprometeu este artefacto, que ele está incluído na root
+          Que o pagador da transação de referência comprometeu este artefato, que ele está incluído na root
           publicada e que o dataset recomputa essa root.
         </p>
         <p>
-          <strong>Não prova</strong> autoria, veracidade, qualidade ou valor do artefacto. O token não entra
+          <strong>Não prova</strong> autoria, veracidade, qualidade ou valor do artefato. O token não entra
           neste cálculo.
         </p>
         <p>
-          A verificação primária corre <strong>no seu browser</strong>, com o mesmo binário
+          A verificação primária roda <strong>no seu navegador</strong>, com o mesmo binário
           WASM (`arkhe-verify-wasm`) que os adapters Rust usam — o leitor é o verificador. O
           botão do servidor existe para comparar os dois motores; divergência é falha.
         </p>
         <p>
-          Também pode verificar fora do browser, no CLI:
+          Você também pode verificar fora do navegador, na CLI:
         </p>
         <pre className="mono break-all">
           node scripts/e02_verify.mjs --receipt ref.json --anchor anchor.json --dataset dataset.json
         </pre>
         <p>
-          Entrega mínima: três ficheiros e este veredicto. O recibo diz <code>NOT_VERIFIABLE</code> quando
+          Entrega mínima: três arquivos e este veredicto. O recibo diz <code>NOT_VERIFIABLE</code> quando
           qualquer passo falha.
         </p>
       </aside>

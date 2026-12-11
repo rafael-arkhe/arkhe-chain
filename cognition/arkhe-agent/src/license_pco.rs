@@ -25,6 +25,33 @@ pub fn prove_license(
         intent_digest: intent.digest(),
         worker_digest: worker.digest(),
         output: propose_output(&input),
-        input,
+        input: Some(input),
+        zk_receipt: None,
+    }))
+}
+
+/// Package a ZK SPDX receipt into a `ProofCarryingOutput` without disclosing
+/// raw `spdx_json` or `artifact` bytes.
+pub fn package_license_zk(
+    receipt: ZkSpdxReceipt,
+    spec: &LicensePolicy,
+    policy_digest: Digest32,
+    intent: &WorkIntent,
+    worker: &WorkerExecutionRecord,
+) -> ProofCarryingOutput {
+    let output = LicenseOutput {
+        compatible: receipt.public_inputs.compatible,
+        sbom_digest: receipt.public_inputs.sbom_digest,
+        artifact_digest: receipt.public_inputs.artifact_digest,
+    };
+    ProofCarryingOutput::License(Box::new(LicenseProof {
+        checker: receipt.public_inputs.checker.clone(),
+        policy_digest,
+        spec_digest: spec.digest(),
+        intent_digest: intent.digest(),
+        worker_digest: worker.digest(),
+        input: None,
+        output,
+        zk_receipt: Some(receipt),
     }))
 }

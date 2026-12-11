@@ -7,7 +7,7 @@ verificação, aplicações e adapters seguem uma arquitetura comum na raiz.
 |---|---|
 | `kernel/` | Identidade canônica, contratos e ContainmentGate. `arkhe-gate` é espécime e não autoriza |
 | `barrier/`, `state/`, `probes/` | Esqueleto no workspace: segura efeito, não retoma, mede a barreira |
-| `models/`, `formal/`, `eval/` | Cliente sem snapshot, prova por escrever, avaliação fora do write set |
+| `models/`, `formal/`, `eval/` | Cliente sem snapshot, modelos TLA+/TLAPS verificados em CI (refinamento Rust pendente), avaliação fora do write set |
 | `cognition/` | Módulos substituíveis que produzem WER, sem autoridade de escrita |
 | `governance/`, `work/` | Resolução de política, pedidos e dados privados |
 | `evidence/`, `orchestration/` | WormGraph, memória e runtime HTTP |

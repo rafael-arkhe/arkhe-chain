@@ -154,5 +154,26 @@ class BoundedTests(unittest.TestCase):
                     adapter.generate({**self.config, **bad}, "prompt", self.broker, output_cap=20)
                 run.assert_not_called()
 
+    def test_tee_profile_sizes_compute_and_emits_model_attestation(self):
+        cfg = {
+            **self.config,
+            "n_threads": 4,
+            "tee_profile": {"platform": "amd-sev-snp", "measurement_pcr": "b" * 64},
+        }
+        with patch.object(adapter.subprocess, "run", side_effect=[
+            self.process({"prompt_tokens": 10}),
+            self.process(self.completion()),
+        ]):
+            result = adapter.generate(cfg, "prompt", self.broker, output_cap=20, device_placement="confidential_gpu")
+        self.assertEqual(result["identity_trust"], "TEE_ATTESTED_GGUF_SHA256")
+        self.assertEqual(result["model_attestation"], "VERIFIED_TEE_REMOTE_ATTESTATION")
+        self.assertEqual(result["compute_profile"]["n_threads"], 4)
+        self.assertEqual(result["compute_profile"]["n_gpu_layers"], -1)
+        self.assertEqual(self.broker.usage()["reserved_tokens"], 0)
+
+    def test_confidential_gpu_without_tee_profile_is_rejected(self):
+        with self.assertRaises(ValueError):
+            adapter.generate(self.config, "prompt", self.broker, output_cap=20, device_placement="confidential_gpu")
+
 
 if __name__ == "__main__": unittest.main()

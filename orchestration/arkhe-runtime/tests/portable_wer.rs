@@ -4,10 +4,15 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_runtime::portable_wer::{
-    append, append_with_signer, InMemoryEd25519Signer, KmsHsmSigner, KmsSigningBackend,
-    PgPortableWerStore, Rfc3161TsaProvider, WerTrust, WitnessTimestampProvider,
+    append, append_with_signer, append_worm, InMemoryEd25519Signer, InMemoryPortableWerIndex,
+    KmsHsmSigner, KmsSigningBackend, PgPortableWerStore, PortableWerIndex,
+    ReplicatedWormObjectStore, Rfc3161TsaProvider, TeeEnclaveSigner, WerTrust,
+    WitnessTimestampProvider, WormObjectStore, WormSealContext,
 };
-use arkhe_wormgraph::anchor::{CheckpointTrust, TimestampTrust, TrustedKey};
+use arkhe_verify_core::tee_attestation::{TeePlatform, TeeTrustPolicy};
+use arkhe_wormgraph::anchor::{
+    CheckpointTrust, TimestampAuthorityTrust, TimestampTrust, TrustedKey, WitnessQuorumTrust,
+};
 use ed25519_dalek::{Signer, SigningKey};
 use std::{collections::BTreeMap, fs, path::PathBuf, sync::Arc};
 
@@ -37,7 +42,11 @@ impl Fixture {
                 latest_issued_at: 2000,
                 rotated_keys: vec![],
                 timestamp_authority: None,
+                witness_quorum: None,
+                timestamp_trust: None,
             },
+            tee_policy: None,
+            require_production_custody: None,
         };
         Self {
             dir,
@@ -260,7 +269,7 @@ fn kms_signer_and_rfc3161_timestamp_verify_offline_and_reject_bad_kms_output() {
                 valid_until: 2000,
                 revoked_at: None,
             }],
-            timestamp_authority: Some(TimestampTrust {
+            timestamp_authority: Some(TimestampAuthorityTrust {
                 trusted_authorities: BTreeMap::from([(
                     "arkhe-tsa-1".into(),
                     tsa_sk.verifying_key().to_bytes(),
@@ -268,7 +277,11 @@ fn kms_signer_and_rfc3161_timestamp_verify_offline_and_reject_bad_kms_output() {
                 max_skew_secs: 60,
                 required: true,
             }),
+            witness_quorum: None,
+            timestamp_trust: None,
         },
+        tee_policy: None,
+        require_production_custody: None,
     };
 
     let path = f.dir.join("kms-journal.jsonl");
@@ -381,7 +394,7 @@ fn key_rotation_and_revocation_reject_expired_or_revoked_while_preserving_histor
                     revoked_at: None,
                 },
             ],
-            timestamp_authority: Some(TimestampTrust {
+            timestamp_authority: Some(TimestampAuthorityTrust {
                 trusted_authorities: BTreeMap::from([(
                     "witness-1".into(),
                     witness_sk.verifying_key().to_bytes(),
@@ -389,7 +402,11 @@ fn key_rotation_and_revocation_reject_expired_or_revoked_while_preserving_histor
                 max_skew_secs: 60,
                 required: true,
             }),
+            witness_quorum: None,
+            timestamp_trust: None,
         },
+        tee_policy: None,
+        require_production_custody: None,
     };
 
     let path = f.dir.join("rotated.jsonl");
@@ -492,4 +509,146 @@ async fn postgres_portable_wer_enforces_rls_append_only_and_exports_offline_json
     assert_eq!(store.export_jsonl(&f.trust, &export_path).await.unwrap(), 2);
     let offline = arkhe_runtime::portable_wer::read_log(&export_path, &f.trust).unwrap();
     assert_eq!(offline.len(), 2);
+}
+
+#[tokio::test]
+async fn tee_attested_worm_custody_verifies_offline_and_rejects_tampering() {
+    let f = Fixture::new();
+    let endorsement_key = SigningKey::from_bytes(&[81u8; 32]);
+    let w1 = SigningKey::from_bytes(&[82u8; 32]);
+    let w2 = SigningKey::from_bytes(&[83u8; 32]);
+    let w3 = SigningKey::from_bytes(&[84u8; 32]);
+    let tsa_key = SigningKey::from_bytes(&[85u8; 32]);
+    let pcr = [0xAAu8; 32];
+    let model_digest = [0xBBu8; 32];
+    let nonce = [0xCCu8; 32];
+
+    let enclave = TeeEnclaveSigner::provision(
+        TeePlatform::AmdSevSnp,
+        pcr,
+        model_digest,
+        nonce,
+        1500,
+        "sev-snp-1.55.22".into(),
+        &endorsement_key,
+    );
+
+    let trust = WerTrust {
+        worker_public_key: [0u8; 32], // Authenticated via TEE attestation report
+        worker_keys: vec![],
+        checkpoint: CheckpointTrust {
+            log_id: [19; 32],
+            public_key: f.log_key.verifying_key().to_bytes(),
+            tenant_id: "enterprise-a".into(),
+            stream_id: "tee-retrieval".into(),
+            minimum_leaf_count: 1,
+            maximum_leaf_count: 100,
+            earliest_issued_at: 1000,
+            latest_issued_at: 2000,
+            rotated_keys: vec![],
+            timestamp_authority: None,
+            witness_quorum: Some(WitnessQuorumTrust {
+                witness_public_keys: vec![
+                    w1.verifying_key().to_bytes(),
+                    w2.verifying_key().to_bytes(),
+                    w3.verifying_key().to_bytes(),
+                ],
+                threshold: 2,
+            }),
+            timestamp_trust: Some(TimestampTrust {
+                allowed_tsa_keys: vec![tsa_key.verifying_key().to_bytes()],
+                max_clock_skew_secs: 30,
+            }),
+        },
+        tee_policy: Some(TeeTrustPolicy {
+            allowed_platforms: vec![TeePlatform::AmdSevSnp, TeePlatform::IntelTdx],
+            pinned_measurement_pcrs: vec![pcr],
+            pinned_model_digest: model_digest,
+            endorsement_public_keys: vec![endorsement_key.verifying_key().to_bytes()],
+            earliest_issued_at: 1000,
+            latest_issued_at: 2000,
+        }),
+        require_production_custody: Some(true),
+    };
+
+    let replica_a = f.dir.join("worm-replica-a");
+    let replica_b = f.dir.join("worm-replica-b");
+    let store = ReplicatedWormObjectStore::new(vec![replica_a, replica_b]).unwrap();
+    let index = InMemoryPortableWerIndex::default();
+
+    let (intent, worker) = f.objects("tee-run-1");
+    let witness_refs = [&w1, &w2];
+    let ctx = WormSealContext {
+        enclave_signer: &enclave,
+        log_key: &f.log_key,
+        witness_keys: &witness_refs,
+        tsa_id: "arkhe-tsa@1".into(),
+        tsa_key: &tsa_key,
+        tsa_nonce: nonce,
+        issued_at: 1500,
+        tsa_timestamp_secs: 1505,
+    };
+
+    let (bundle, receipt) = append_worm(&store, &index, intent, worker, &ctx, &trust)
+        .await
+        .unwrap();
+
+    // Offline verification succeeds.
+    bundle.verify(&trust).unwrap();
+    assert_eq!(receipt.replica_uris.len(), 2);
+    assert_eq!(bundle.checkpoint.witness_signatures.len(), 2);
+    assert!(bundle.tee_attestation.is_some());
+    assert!(bundle.checkpoint.external_timestamp.is_some());
+
+    // Index recorded the WORM object and TEE metadata.
+    let entries = index
+        .list_entries("enterprise-a", "tee-retrieval")
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].tee_measurement_pcr, Some(pcr));
+    assert_eq!(entries[0].witness_count, 2);
+    assert_eq!(entries[0].external_timestamp_secs, Some(1505));
+
+    // WORM immutability rejects overwriting an existing key with different bytes.
+    let object_key = format!(
+        "enterprise-a/tee-retrieval/{:08}-{}.json",
+        bundle.leaf_index,
+        bundle.record_hash.to_hex()
+    );
+    assert!(store.put_immutable(&object_key, b"tampered").await.is_err());
+
+    // Tampered TEE measurement PCR rejected.
+    let mut bad_pcr = bundle.clone();
+    bad_pcr.tee_attestation.as_mut().unwrap().measurement_pcr[0] ^= 1;
+    assert!(bad_pcr.verify(&trust).is_err());
+
+    // Insufficient witness quorum (< k) rejected.
+    let mut bad_quorum = bundle.clone();
+    bad_quorum.checkpoint.witness_signatures.pop();
+    assert!(bad_quorum.verify(&trust).is_err());
+
+    // Tampered external timestamp rejected.
+    let mut bad_ts = bundle.clone();
+    bad_ts
+        .checkpoint
+        .external_timestamp
+        .as_mut()
+        .unwrap()
+        .timestamp_secs = 1510;
+    assert!(bad_ts.verify(&trust).is_err());
+
+    // Unpinned PCR in trust policy rejected.
+    let mut wrong_pcr_trust = trust.clone();
+    wrong_pcr_trust
+        .tee_policy
+        .as_mut()
+        .unwrap()
+        .pinned_measurement_pcrs = vec![[0xFFu8; 32]];
+    assert!(bundle.verify(&wrong_pcr_trust).is_err());
+
+    // Production custody flag rejects missing TEE policy.
+    let mut weak_trust = trust;
+    weak_trust.tee_policy = None;
+    assert!(bundle.verify(&weak_trust).is_err());
 }

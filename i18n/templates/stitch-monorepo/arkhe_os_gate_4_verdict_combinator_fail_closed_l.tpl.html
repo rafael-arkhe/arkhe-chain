@@ -1,0 +1,506 @@
+<body class="bg-background text-on-surface antialiased overflow-hidden h-screen flex flex-col select-none">
+<!-- TOP BAR (Derived from Shared Components JSON: TopNavBar) -->
+<header class="flex justify-between items-center w-full px-space-md h-12 bg-surface dark:bg-surface border-b border-outline-variant z-50 shrink-0">
+<!-- Brand Anchor & Search / Breadcrumb Context -->
+<div class="flex items-center gap-space-md">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary-container text-[20px]" data-icon="terminal">terminal</span>
+<span class="text-headline-md font-headline-md font-bold tracking-tight text-primary dark:text-primary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.arkhe_os"}}</span>
+</div>
+<div class="h-4 w-px bg-outline-variant mx-1"></div>
+<!-- Breadcrumbs / Active Context -->
+<div class="flex items-center gap-2 text-mono-sm font-mono-sm text-on-surface-variant">
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.inspect"}}</span>
+<span class="text-primary font-mono-sm text-mono-sm bg-surface-container-low px-2 py-0.5 border border-outline-variant">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.inspetor_do_combinador_de_veredito_e"}}</span>
+</div>
+</div>
+<!-- Central Navigation Links from JSON: Active is 'Formal Verification' -->
+<nav class="hidden lg:flex items-center gap-6 h-full pt-1">
+<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.monorepo_explorer"}}</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.pipeline_gguf_de_4_portoes"}}</a>
+<a class="border-b-2 border-primary-container dark:border-primary-container text-primary dark:text-primary pb-1 font-mono-sm text-mono-sm" href="#">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.verificacao_formal"}}</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.matriz_adr"}}</a>
+</nav>
+<!-- Trailing Actions, Pill Badges & System Arming -->
+<div class="flex items-center gap-2">
+<!-- Pill Badges -->
+<div class="hidden xl:flex items-center gap-1.5 bg-surface-container-low border border-outline-variant px-2 py-1 rounded">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary-container pulse-dot"></span>
+<span class="font-label-caps text-label-caps text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.tcb_arkhe_verify_core_v0_2_0"}}</span>
+</div>
+<div class="hidden 2xl:flex items-center bg-surface-container-low border border-outline-variant px-2 py-1 rounded">
+<span class="font-label-caps text-label-caps text-secondary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.zeroize_resolved_2024"}}</span>
+</div>
+<!-- Trailing Primary Action from JSON: Fail-Closed [ARMED] -->
+<div class="flex items-center gap-1.5 bg-error-container/20 border border-error/50 px-2.5 py-1 rounded text-error font-mono-sm text-mono-sm">
+<span class="material-symbols-outlined text-[14px]" data-icon="shield">shield</span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.fail_closed_armed"}}</span>
+</div>
+<!-- Quick Action Utilities -->
+<button class="flex items-center gap-1 px-2 py-1 bg-surface-container hover:bg-surface-container-high border border-outline-variant text-on-surface text-mono-sm font-mono-sm rounded transition-colors duration-150" title="{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.copiar_codigo_completo_da_crate"}}">
+<span class="material-symbols-outlined text-[14px]" data-icon="content_copy">content_copy</span>
+<span class="hidden md:inline">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.copiar_crate_completa"}}</span>
+</button>
+<button class="flex items-center gap-1 px-2 py-1 bg-primary-container hover:bg-surface-tint text-surface-container-lowest font-mono-sm text-mono-sm font-semibold rounded glow-cyan transition-all duration-150">
+<span class="material-symbols-outlined text-[15px]" data-icon="play_arrow">play_arrow</span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.verify_cargo_test"}}</span>
+</button>
+<div class="h-4 w-px bg-outline-variant mx-1"></div>
+<!-- Trailing Icon Actions from JSON -->
+<div class="flex items-center gap-1 text-on-surface-variant">
+<button class="p-1 hover:bg-surface-container-high hover:text-primary rounded transition-colors" title="{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.rede_hub"}}"><span class="material-symbols-outlined text-[18px]" data-icon="hub">hub</span></button>
+<button class="p-1 hover:bg-surface-container-high hover:text-primary rounded transition-colors" title="{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.ajustar_parametros_dos_portoes"}}"><span class="material-symbols-outlined text-[18px]" data-icon="tune">tune</span></button>
+</div>
+<!-- Version Tag from JSON -->
+<span class="font-mono-sm text-mono-sm text-outline px-1">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.v0_1_0"}}</span>
+</div>
+</header>
+<!-- MAIN WORKBENCH VIEWPORT -->
+<div class="flex flex-1 w-full overflow-hidden">
+<!-- LEFT SIDEBAR: File Tree & Lemma Prover (Derived from Shared Components JSON: SideNavBar) -->
+<aside class="w-64 bg-surface-container-lowest border-r border-outline-variant flex flex-col justify-between shrink-0 z-30 select-none">
+<!-- Top Operational Identity & MMR State -->
+<div class="p-space-sm border-b border-outline-variant bg-surface-container-low/40">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary-container text-[18px]" data-icon="lock_clock">lock_clock</span>
+<div>
+<div class="font-mono-sm text-mono-sm font-bold text-primary tracking-wider">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.raiz_0x8f2a_c01d"}}</div>
+<div class="font-label-caps text-label-caps text-tertiary-container flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary-container"></span>
+                {{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.mmr_verificado_zero_desvio"}}
+              </div>
+</div>
+</div>
+<span class="material-symbols-outlined text-outline text-[16px]" data-icon="verified_user">verified_user</span>
+</div>
+<!-- 4-Gate Rapid Verification Selector Harness -->
+<div class="mt-3 pt-2 border-t border-outline-variant/60">
+<div class="font-label-caps text-label-caps text-outline mb-1.5 flex justify-between">
+<span>{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.portoes_do_pipeline"}}</span>
+<span class="text-tertiary-container">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.g1_g4_ativo"}}</span>
+</div>
+<div class="grid grid-cols-4 gap-1">
+<button class="py-1 text-center font-mono-sm text-mono-sm border border-outline-variant bg-surface-container text-on-surface-variant hover:border-primary-container transition-colors">
+              G1
+            </button>
+<button class="py-1 text-center font-mono-sm text-mono-sm border border-outline-variant bg-surface-container text-on-surface-variant hover:border-primary-container transition-colors">
+              G2
+            </button>
+<button class="py-1 text-center font-mono-sm text-mono-sm border border-outline-variant bg-surface-container text-on-surface-variant hover:border-primary-container transition-colors">
+              G3
+            </button>
+<button class="py-1 text-center font-mono-sm text-mono-sm border border-primary-container bg-surface-container-low text-primary-container font-bold glow-cyan transition-all">
+              G4
+            </button>
+</div>
+</div>
+</div>
+<!-- Navigation & File Tree Workspace -->
+<div class="flex-1 overflow-y-auto terminal-scrollbar p-space-xs space-y-3">
+<!-- Tab Labels from SideNavBar JSON (Contextual active highlighting) -->
+<div class="space-y-0.5">
+<div class="px-2 py-1 font-label-caps text-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.workspace_navigation"}}</div>
+<a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm transition-colors" href="#">
+<span class="material-symbols-outlined text-[16px]" data-icon="account_tree">account_tree</span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.ast_wormgraph"}}</span>
+</a>
+<a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm transition-colors" href="#">
+<span class="material-symbols-outlined text-[16px]" data-icon="verified_user">verified_user</span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.gguf_gates"}}</span>
+</a>
+<!-- Active navigation item matching Prover Lemmata / Formal Verification -->
+<a class="flex items-center gap-2 px-space-sm py-1.5 border-l-2 border-primary-container bg-surface-container-low text-primary font-mono-sm text-mono-sm" href="#">
+<span class="material-symbols-outlined text-[16px] text-primary-container" data-icon="rule">rule</span>
+<span class="font-bold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.prover_lemmata"}}</span>
+</a>
+<a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm transition-colors" href="#">
+<span class="material-symbols-outlined text-[16px]" data-icon="monitoring">monitoring</span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.log_de_telemetria"}}</span>
+</a>
+<a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm transition-colors" href="#">
+<span class="material-symbols-outlined text-[16px]" data-icon="lock_clock">lock_clock</span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.cadeia_de_auditoria"}}</span>
+</a>
+</div>
+<div class="h-px bg-outline-variant/60 my-1 mx-2"></div>
+<!-- Crate Hierarchy: arkhe-verify-core -->
+<div>
+<div class="px-2 py-1 font-label-caps text-label-caps text-outline flex items-center justify-between">
+<span>{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.crate_arkhe_verify_core"}}</span>
+<span class="text-secondary text-[10px]">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.v0_2_0"}}</span>
+</div>
+<div class="mt-1 space-y-0.5 text-mono-sm font-mono-sm">
+<div class="flex items-center gap-1.5 px-2 py-1 text-on-surface-variant hover:bg-surface-container hover:text-on-surface cursor-pointer">
+<span class="material-symbols-outlined text-[14px] text-outline" data-icon="description">description</span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.src_lib_rs"}}</span>
+</div>
+<div class="flex items-center gap-1.5 px-2 py-1 text-on-surface-variant hover:bg-surface-container hover:text-on-surface cursor-pointer">
+<span class="material-symbols-outlined text-[14px] text-outline" data-icon="description">description</span>
+<span class="flex-1">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.src_gguf_rs"}}</span>
+<span class="text-[10px] text-outline border border-outline-variant px-1 rounded">G1</span>
+</div>
+<div class="flex items-center gap-1.5 px-2 py-1 text-on-surface-variant hover:bg-surface-container hover:text-on-surface cursor-pointer">
+<span class="material-symbols-outlined text-[14px] text-outline" data-icon="description">description</span>
+<span class="flex-1">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.src_canon_rs"}}</span>
+<span class="text-[10px] text-outline border border-outline-variant px-1 rounded">G2</span>
+</div>
+<div class="flex items-center gap-1.5 px-2 py-1 text-on-surface-variant hover:bg-surface-container hover:text-on-surface cursor-pointer">
+<span class="material-symbols-outlined text-[14px] text-outline" data-icon="description">description</span>
+<span class="flex-1">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.src_gate3_rs"}}</span>
+<span class="text-[10px] text-outline border border-outline-variant px-1 rounded">G3</span>
+</div>
+<!-- Active Target File -->
+<div class="flex items-center gap-1.5 px-2 py-1 bg-surface-container text-primary font-bold border-l-2 border-primary-container cursor-pointer">
+<span class="material-symbols-outlined text-[14px] text-primary-container" data-icon="code">code</span>
+<span class="flex-1">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.src_gate4_rs"}}</span>
+<span class="text-[10px] bg-primary-container/20 text-primary-container border border-primary-container/40 px-1 rounded">G4</span>
+</div>
+<div class="flex items-center gap-1.5 px-2 py-1 text-on-surface-variant hover:bg-surface-container hover:text-on-surface cursor-pointer">
+<span class="material-symbols-outlined text-[14px] text-outline" data-icon="bug_report">bug_report</span>
+<span class="flex-1">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.tests_pipeline_rs"}}</span>
+<span class="text-[10px] text-tertiary-container font-mono-sm">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.12t"}}</span>
+</div>
+</div>
+</div>
+<div class="h-px bg-outline-variant/60 my-1 mx-2"></div>
+<!-- Verification Lemmas & Proof Status -->
+<div class="px-2">
+<div class="font-label-caps text-label-caps text-outline mb-1.5 flex items-center justify-between">
+<span>{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.lemas_verificados"}}</span>
+<span class="text-tertiary-container font-bold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.4_4_ok"}}</span>
+</div>
+<div class="space-y-1.5">
+<div class="p-1.5 bg-surface-container-low border border-outline-variant rounded hover:border-tertiary-container/50 transition-colors">
+<div class="flex items-center justify-between text-mono-sm font-mono-sm">
+<span class="text-on-surface text-[11px] font-bold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.l1_pendente_incomplete"}}</span>
+<span class="text-[10px] text-tertiary-container font-semibold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.q_e_d"}}</span>
+</div>
+<div class="text-[10px] text-on-surface-variant mt-0.5">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.strict_mapping_guaranteed"}}</div>
+</div>
+<div class="p-1.5 bg-surface-container-low border border-outline-variant rounded hover:border-tertiary-container/50 transition-colors">
+<div class="flex items-center justify-between text-mono-sm font-mono-sm">
+<span class="text-on-surface text-[11px] font-bold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.l2_zero_pass_through"}}</span>
+<span class="text-[10px] text-tertiary-container font-semibold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.q_e_d"}}</span>
+</div>
+<div class="text-[10px] text-on-surface-variant mt-0.5">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.offline_cannot_promote"}}</div>
+</div>
+<div class="p-1.5 bg-surface-container-low border border-outline-variant rounded hover:border-tertiary-container/50 transition-colors">
+<div class="flex items-center justify-between text-mono-sm font-mono-sm">
+<span class="text-on-surface text-[11px] font-bold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.l3_precedence_g1_g3"}}</span>
+<span class="text-[10px] text-tertiary-container font-semibold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.q_e_d"}}</span>
+</div>
+<div class="text-[10px] text-on-surface-variant mt-0.5">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.antecedent_failures_trigger_reject"}}</div>
+</div>
+<div class="p-1.5 bg-surface-container-low border border-outline-variant rounded hover:border-tertiary-container/50 transition-colors">
+<div class="flex items-center justify-between text-mono-sm font-mono-sm">
+<span class="text-on-surface text-[11px] font-bold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.l4_non_vacuous_combinator"}}</span>
+<span class="text-[10px] text-tertiary-container font-semibold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.proved"}}</span>
+</div>
+<div class="text-[10px] text-on-surface-variant mt-0.5">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.satisfiability_domain_intact"}}</div>
+</div>
+</div>
+</div>
+</div>
+<!-- Bottom CTA & Settings / Docs (from SideNavBar JSON) -->
+<div class="p-space-sm border-t border-outline-variant bg-surface-container-low/60 space-y-2">
+<button class="w-full py-2 bg-primary-container hover:bg-surface-tint text-surface-container-lowest font-mono-sm text-mono-sm font-bold rounded flex items-center justify-center gap-1.5 glow-cyan active:scale-[0.99] transition-all">
+<span class="material-symbols-outlined text-[16px]" data-icon="terminal">terminal</span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.exec_prover"}}</span>
+</button>
+<div class="flex items-center justify-between pt-1 text-mono-sm font-mono-sm">
+<a class="flex items-center gap-1.5 text-on-surface-variant hover:text-on-surface hover:bg-surface-container px-2 py-1 rounded transition-colors" href="#">
+<span class="material-symbols-outlined text-[16px]" data-icon="settings">settings</span>
+<span>{{t "common.settings"}}</span>
+</a>
+<a class="flex items-center gap-1.5 text-on-surface-variant hover:text-on-surface hover:bg-surface-container px-2 py-1 rounded transition-colors" href="#">
+<span class="material-symbols-outlined text-[16px]" data-icon="menu_book">menu_book</span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.docs"}}</span>
+</a>
+</div>
+</div>
+</aside>
+<!-- CENTER CODE VIEWER & PROVER WORKBENCH -->
+<main class="flex-1 flex flex-col min-w-0 bg-surface-dim overflow-hidden border-r border-outline-variant">
+<!-- File Tabs Header -->
+<div class="h-9 bg-surface-container-lowest border-b border-outline-variant flex items-center justify-between px-space-sm shrink-0">
+<div class="flex items-center h-full">
+<div class="flex items-center gap-2 px-3 h-full bg-surface-dim border-r border-outline-variant border-t-2 border-t-primary-container text-primary font-mono-sm text-mono-sm font-bold">
+<span class="material-symbols-outlined text-[14px] text-primary-container" data-icon="code">code</span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.src_gate4_rs_g4"}}</span>
+<span class="text-outline hover:text-on-surface cursor-pointer ml-1">×</span>
+</div>
+<div class="flex items-center gap-2 px-3 h-full border-r border-outline-variant text-on-surface-variant hover:bg-surface-container-low cursor-pointer font-mono-sm text-mono-sm transition-colors">
+<span class="material-symbols-outlined text-[14px]" data-icon="description">description</span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.src_gate3_rs"}}</span>
+</div>
+</div>
+<div class="flex items-center gap-3 text-mono-sm font-mono-sm">
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.48_lines"}}</span>
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-tertiary-container/15 text-tertiary-container border border-tertiary-container/30 font-label-caps text-label-caps">
+<span class="w-1 h-1 rounded-full bg-tertiary-container"></span>
+            {{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.theorem_proved"}}
+          </span>
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-error/10 text-error border border-error/30 font-label-caps text-label-caps">
+            {{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.audited_fail_closed"}}
+          </span>
+<span class="text-on-surface-variant text-[11px] font-mono-sm">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.utf_8_rust_1_78"}}</span>
+</div>
+</div>
+<!-- Invariant Definition Header Banner -->
+<div class="bg-surface-container-low border-b border-outline-variant p-3 shrink-0">
+<div class="flex items-start gap-2.5">
+<div class="p-1 bg-primary-container/10 border border-primary-container/30 rounded text-primary-container mt-0.5">
+<span class="material-symbols-outlined text-[18px]" data-icon="verified">verified</span>
+</div>
+<div class="flex-1">
+<div class="flex items-center gap-2">
+<span class="font-label-caps text-label-caps text-primary-container tracking-wider">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.invariant_i_4_verdict_combinator_non"}}</span>
+<span class="font-label-caps text-[9px] bg-surface-container-high px-1.5 py-0.2 rounded text-secondary border border-outline-variant">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.fail_closed_formula"}}</span>
+</div>
+<p class="mt-1 font-body-sm text-body-sm text-on-surface leading-tight">
+<code class="text-primary font-mono-sm text-[11px] bg-surface-container px-1 py-0.2 rounded">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.pendente"}}</code> {{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.state_is_strictly_mapped_to"}} <code class="text-primary font-mono-sm text-[11px] bg-surface-container px-1 py-0.2 rounded">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.verdict_incomplete"}}</code>{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.a_verdict_of"}} <code class="text-tertiary-container font-mono-sm text-[11px] bg-surface-container px-1 py-0.2 rounded">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.pass"}}</code> {{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.strictly_requires_all_3_antecedent_v"}} <code class="text-tertiary-container font-mono-sm text-[11px] bg-surface-container px-1 py-0.2 rounded">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.ok"}}</code> {{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.and_gate_4_status_to_be"}} <code class="text-primary font-mono-sm text-[11px] bg-surface-container px-1 py-0.2 rounded">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.verificado"}}</code>{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.any_gate_failure_unconditionally_ret"}} <code class="text-error font-mono-sm text-[11px] bg-surface-container px-1 py-0.2 rounded">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.verdict_reject"}}</code>.
+            </p>
+</div>
+</div>
+</div>
+<!-- Syntax-Highlighted Rust Source Code View -->
+<div class="flex-1 overflow-y-auto terminal-scrollbar bg-surface-container-lowest font-mono-sm text-mono-sm leading-relaxed p-2 flex">
+<!-- Line Numbers Column -->
+<div class="text-right text-outline/50 select-none pr-3 border-r border-outline-variant/40 space-y-0.5 w-8 shrink-0">
+<div>1</div><div>2</div><div>3</div><div>4</div><div>5</div><div>6</div><div>7</div><div>8</div><div>9</div><div>10</div>
+<div>11</div><div>12</div><div>13</div><div>14</div><div>15</div><div>16</div><div>17</div><div>18</div><div>19</div><div>20</div>
+<div>21</div><div>22</div><div>23</div><div>24</div><div>25</div><div>26</div><div>27</div><div>28</div><div>29</div><div>30</div>
+<div>31</div><div>32</div><div>33</div><div>34</div><div>35</div><div>36</div><div>37</div>
+</div>
+<!-- Rust Code Listing with High-Fidelity Theming -->
+<div class="pl-4 space-y-0.5 text-on-surface whitespace-pre overflow-x-auto flex-1">
+<div><span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.gate_4_apenas_o_combinador_pendente"}}</span></div>
+<div><span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.use"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.crate_gate3"}}</span><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.gate3error"}}</span>;</div>
+<div><span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.use"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.crate_gguf"}}</span><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.gguferror"}}</span>;</div>
+<div></div>
+<div><span class="text-outline">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.derive_debug_clone_partialeq_eq"}}</span></div>
+<div><span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.pub_enum"}}</span> <span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.gate4status"}}</span> {</div>
+<div> <span class="text-tertiary-container">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.verificado"}}</span>,</div>
+<div> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.pendente_2"}}</span>(<span class="text-primary-fixed">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.string"}}</span>),</div>
+<div> <span class="text-error">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.falhou"}}</span>(<span class="text-primary-fixed">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.string"}}</span>),</div>
+<div>}</div>
+<div></div>
+<div><span class="text-outline">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.derive_debug_clone_partialeq_eq"}}</span></div>
+<div><span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.pub_enum"}}</span> <span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.verdict"}}</span> {</div>
+<div> <span class="text-tertiary-container font-bold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.pass"}}</span>,</div>
+<div> <span class="text-error">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.reject"}}</span>(<span class="text-primary-fixed">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.string"}}</span>),</div>
+<div> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.incomplete"}}</span>(<span class="text-primary-fixed">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.string"}}</span>),</div>
+<div>}</div>
+<div></div>
+<div><span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.combinador_de_veredito_fail_closed"}}</span></div>
+<div><span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.axioma_de_seguranca_pendente_nunca_e"}}</span></div>
+<div><span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.pub_fn"}}</span> <span class="text-secondary-fixed font-bold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.final_verdict"}}</span>(</div>
+<div> <span class="text-on-surface">g1</span>: &amp;<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.result"}}</span>&lt;(), <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.gguferror"}}</span>&gt;,</div>
+<div> <span class="text-on-surface">g3</span>: &amp;<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.result"}}</span>&lt;(), <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.gate3error"}}</span>&gt;,</div>
+<div> <span class="text-on-surface">g4</span>: &amp;<span class="text-primary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.gate4status"}}</span>,</div>
+<div>) -&gt; <span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.verdict"}}</span> {</div>
+<div class="bg-surface-container-high/40 px-1 rounded -mx-1"><span class="text-primary-container font-semibold">    {{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.if_let"}}</span> <span class="text-error">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.err"}}</span>(<span class="text-on-surface">e</span>) = <span class="text-on-surface">g1</span> {</div>
+<div> <span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.return"}}</span> <span class="text-primary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.verdict"}}</span>::<span class="text-error">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.reject"}}</span>(<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.format"}}</span>(<span class="text-tertiary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.gate1"}}</span>, <span class="text-on-surface">e</span>));</div>
+<div>    }</div>
+<div class="bg-surface-container-high/40 px-1 rounded -mx-1"><span class="text-primary-container font-semibold">    {{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.if_let"}}</span> <span class="text-error">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.err"}}</span>(<span class="text-on-surface">e</span>) = <span class="text-on-surface">g3</span> {</div>
+<div> <span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.return"}}</span> <span class="text-primary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.verdict"}}</span>::<span class="text-error">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.reject"}}</span>(<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.format"}}</span>(<span class="text-tertiary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.gate3"}}</span>, <span class="text-on-surface">e</span>));</div>
+<div>    }</div>
+<div class="bg-surface-container-low/80 border-l border-primary-container pl-2 -ml-2 py-0.5"> <span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.match"}}</span> <span class="text-on-surface">g4</span> {</div>
+<div> <span class="text-primary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.gate4status"}}</span>::<span class="text-tertiary-container">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.verificado"}}</span> =&gt; <span class="text-primary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.verdict"}}</span>::<span class="text-tertiary-container font-bold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.pass"}}</span>,</div>
+<div> <span class="text-primary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.gate4status"}}</span>::<span class="text-secondary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.pendente_2"}}</span>(<span class="text-on-surface">r</span>) =&gt; <span class="text-primary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.verdict"}}</span>::<span class="text-secondary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.incomplete"}}</span>(<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.format"}}</span>(<span class="text-tertiary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.gate4_pending"}}</span>, <span class="text-on-surface">r</span>)),</div>
+<div> <span class="text-primary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.gate4status"}}</span>::<span class="text-error">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.falhou"}}</span>(<span class="text-on-surface">r</span>) =&gt; <span class="text-primary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.verdict"}}</span>::<span class="text-error">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.reject"}}</span>(<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.format"}}</span>(<span class="text-tertiary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.gate4"}}</span>, <span class="text-on-surface">r</span>)),</div>
+<div>    }</div>
+<div>}</div>
+</div>
+</div>
+<!-- Bottom Embedded Prover Output & Terminal -->
+<div class="h-44 bg-surface-container-lowest border-t border-outline-variant flex flex-col shrink-0">
+<div class="h-7 bg-surface-container-low px-3 flex items-center justify-between border-b border-outline-variant">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-tertiary-container text-[14px]" data-icon="terminal">terminal</span>
+<span class="font-label-caps text-label-caps text-on-surface">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.cargo_test_execution_trace"}}</span>
+<span class="text-[10px] text-tertiary-container bg-tertiary-container/10 px-1 rounded border border-tertiary-container/30">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.deterministic_pass"}}</span>
+</div>
+<div class="flex items-center gap-2 text-outline text-[11px] font-mono-sm">
+<span>{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.2_passed"}}</span>
+<span>•</span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.0_failed"}}</span>
+<span>•</span>
+<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.0_03ms"}}</span>
+</div>
+</div>
+<div class="flex-1 p-2 font-mono-sm text-mono-sm overflow-y-auto terminal-scrollbar space-y-0.5 text-on-surface-variant">
+<div class="flex items-center gap-2 text-primary font-bold">
+<span class="text-primary-container">$</span>
+<span>{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.cargo_test_verdict_nocapture"}}</span>
+</div>
+<div class="text-outline">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.compiling_arkhe_verify_core_v0_2_0_w"}}</div>
+<div class="text-outline">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.running_2_tests"}}</div>
+<div class="flex items-center justify-between py-0.5">
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.test"}} <span class="text-primary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.verdict_pending_is_never_pass"}}</span> ...</span>
+<span class="text-tertiary-container font-bold flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary-container"></span>
+              {{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.ok_0_01ms"}}
+            </span>
+</div>
+<div class="flex items-center justify-between py-0.5">
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.test"}} <span class="text-primary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.verdict_pass_requires_all"}}</span> ...</span>
+<span class="text-tertiary-container font-bold flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary-container"></span>
+              {{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.ok_0_02ms"}}
+            </span>
+</div>
+<div class="pt-1 border-t border-outline-variant/40 text-tertiary-container font-bold">
+            {{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.test_result_ok_2_passed_0_failed_fin"}}
+          </div>
+</div>
+</div>
+</main>
+<!-- RIGHT SIDEBAR: Security Invariant Analysis & State Machine Matrix -->
+<aside class="w-80 bg-surface-container-lowest border-l border-outline-variant flex flex-col shrink-0 overflow-y-auto terminal-scrollbar select-none">
+<!-- Panel Header -->
+<div class="p-space-sm border-b border-outline-variant bg-surface-container-low flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary-container text-[18px]" data-icon="policy">policy</span>
+<span class="font-label-caps text-label-caps text-primary tracking-wider">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.analise_de_invariantes_de_seguranca"}}</span>
+</div>
+<span class="font-label-caps text-label-caps px-1.5 py-0.5 bg-error/15 text-error border border-error/40 rounded">
+          {{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.fail_closed"}}
+        </span>
+</div>
+<!-- tau-Classification Ledger -->
+<div class="p-3 border-b border-outline-variant space-y-2">
+<div class="flex items-center justify-between">
+<span class="font-label-caps text-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.tau_classification_ledger"}}</span>
+<span class="font-mono-sm text-[11px] text-tertiary-container font-bold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.nivel_4_alto"}}</span>
+</div>
+<div class="space-y-1.5 text-mono-sm font-mono-sm">
+<div class="flex items-center justify-between p-1.5 bg-surface-container-low border border-outline-variant rounded">
+<div class="flex items-center gap-1.5">
+<span class="text-primary-container font-bold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.text"}}</span>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.structural_rigidity"}}</span>
+</div>
+<span class="text-tertiary-container font-bold text-[11px]">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.100_pass"}}</span>
+</div>
+<div class="flex items-center justify-between p-1.5 bg-surface-container-low border border-outline-variant rounded">
+<div class="flex items-center gap-1.5">
+<span class="text-primary-container font-bold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.text_2"}}</span>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.deterministic_canon"}}</span>
+</div>
+<span class="text-tertiary-container font-bold text-[11px]">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.100_pass"}}</span>
+</div>
+<div class="flex items-center justify-between p-1.5 bg-surface-container-low border border-outline-variant rounded">
+<div class="flex items-center gap-1.5">
+<span class="text-primary-container font-bold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.text_3"}}</span>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.identidade_de_atestacao"}}</span>
+</div>
+<span class="text-tertiary-container font-bold text-[11px]">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.100_pass"}}</span>
+</div>
+<div class="p-1.5 bg-surface-container border border-primary-container/60 rounded">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.text_4"}}</span>
+<span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.combinator_non_vacuity"}}</span>
+</div>
+<span class="text-primary-container font-bold text-[11px]">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.100_pass"}}</span>
+</div>
+<div class="mt-1 text-[10px] text-on-surface-variant leading-tight">
+              {{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.rejeicao_armada_para_pendente_parcia"}}
+            </div>
+</div>
+</div>
+</div>
+<!-- State Transition Matrix / Truth Table -->
+<div class="p-3 border-b border-outline-variant space-y-2">
+<div class="flex items-center justify-between">
+<span class="font-label-caps text-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.tabela_verdade_de_transicao_de_estad"}}</span>
+<span class="font-label-caps text-[9px] text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.deterministic_eval"}}</span>
+</div>
+<div class="border border-outline-variant rounded overflow-hidden">
+<table class="w-full text-left font-mono-sm text-mono-sm">
+<thead class="bg-surface-container border-b border-outline-variant text-[10px] text-outline font-label-caps">
+<tr>
+<th class="p-1.5">G1</th>
+<th class="p-1.5">G3</th>
+<th class="p-1.5">G4</th>
+<th class="p-1.5 text-right">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.verdict_2"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-outline-variant/50 text-[11px]">
+<tr class="bg-surface-container-low/50">
+<td class="p-1.5 text-tertiary-container">Ok</td>
+<td class="p-1.5 text-tertiary-container">Ok</td>
+<td class="p-1.5 text-primary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.verificado"}}</td>
+<td class="p-1.5 text-right font-bold text-tertiary-container">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.pass_2"}}</td>
+</tr>
+<tr>
+<td class="p-1.5 text-tertiary-container">Ok</td>
+<td class="p-1.5 text-tertiary-container">Ok</td>
+<td class="p-1.5 text-secondary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.pendente_3"}}</td>
+<td class="p-1.5 text-right font-bold text-secondary">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.incomplete_2"}}</td>
+</tr>
+<tr class="bg-surface-container-low/50">
+<td class="p-1.5 text-error">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.err_e"}}</td>
+<td class="p-1.5 text-outline">*</td>
+<td class="p-1.5 text-outline">*</td>
+<td class="p-1.5 text-right font-bold text-error">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.reject_2"}}</td>
+</tr>
+<tr>
+<td class="p-1.5 text-outline">*</td>
+<td class="p-1.5 text-error">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.err_e"}}</td>
+<td class="p-1.5 text-outline">*</td>
+<td class="p-1.5 text-right font-bold text-error">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.reject_2"}}</td>
+</tr>
+<tr class="bg-surface-container-low/50">
+<td class="p-1.5 text-tertiary-container">Ok</td>
+<td class="p-1.5 text-tertiary-container">Ok</td>
+<td class="p-1.5 text-error">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.falhou_2"}}</td>
+<td class="p-1.5 text-right font-bold text-error">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.reject_2"}}</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+<!-- Gate 4 Threat Mitigation Callouts -->
+<div class="p-3 border-b border-outline-variant space-y-2.5">
+<span class="font-label-caps text-label-caps text-outline block">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.formal_threat_mitigation"}}</span>
+<div class="p-2 bg-surface-container-low border border-outline-variant rounded space-y-1">
+<div class="flex items-center justify-between">
+<span class="font-mono-sm text-[11px] font-bold text-on-surface">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.ataque_de_desconexao_offline_e_atest"}}</span>
+<span class="font-label-caps text-[9px] text-tertiary-container border border-tertiary-container/30 px-1 rounded">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.defeated"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant text-[11px] leading-tight">
+            {{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.sistemas_offline_nao_podem_forjar_pr"}}
+          </p>
+</div>
+<div class="p-2 bg-surface-container-low border border-outline-variant rounded space-y-1">
+<div class="flex items-center justify-between">
+<span class="font-mono-sm text-[11px] font-bold text-on-surface">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.vacuous_pass_vulnerability"}}</span>
+<span class="font-label-caps text-[9px] text-tertiary-container border border-tertiary-container/30 px-1 rounded">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.defeated"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant text-[11px] leading-tight">
+            {{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.todos_os_portoes_antecedentes_devem"}}
+          </p>
+</div>
+</div>
+<!-- Real-Time Telemetry & Verification Health -->
+<div class="p-3 mt-auto bg-surface-container-low border-t border-outline-variant space-y-2">
+<div class="flex items-center justify-between">
+<span class="font-label-caps text-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.telemetria_de_integridade"}}</span>
+<span class="material-symbols-outlined text-tertiary-container text-[14px]" data-icon="speed">speed</span>
+</div>
+<div class="grid grid-cols-2 gap-2 text-mono-sm font-mono-sm">
+<div class="p-1.5 bg-surface-container border border-outline-variant rounded">
+<div class="text-outline text-[10px]">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.latencia_de_avaliacao_do_combinador"}}</div>
+<div class="text-primary-container font-bold text-[13px] mt-0.5">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.0_04_s"}}</div>
+</div>
+<div class="p-1.5 bg-surface-container border border-outline-variant rounded">
+<div class="text-outline text-[10px]">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.risco_de_colapso_de_estado"}}</div>
+<div class="text-tertiary-container font-bold text-[13px] mt-0.5">{{t "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.0_000_ppm"}}</div>
+</div>
+</div>
+</div>
+</aside>
+</div>
+</body>
