@@ -3,26 +3,56 @@ use std::process::ExitCode;
 
 use arkhe_chain::{
     format_genesis, format_status, genesis_fingerprint, genesis_peer_lines, next_status_line,
-    parse_configured_peer,
-    read_operator_files, read_peer_file, read_status, run_operator, ChainError, OperatorRequest,
+    parse_configured_peer, read_operator_files, read_peer_file, read_status, run_operator,
+    ChainError, OperatorRequest,
 };
 
 enum CliError {
     Usage,
-    Failed(String),
+    Failed {
+        code: String,
+        detail: Option<String>,
+    },
 }
+
+const AJUDA_PT_BR: &str = "\
+Uso: arkhe-chain [OPÇÕES]
+
+Opções principais:
+  --data <DIR>          Diretório de dados do nó
+  --id <ID>             Identificador do validador
+  --key <ARQUIVO>       Arquivo da chave secreta do operador
+  --genesis <ARQUIVO>   Arquivo de gênese da rede
+  --listen <MULTIADDR>  Endereço de escuta P2P
+  --peer <PEER>         Adiciona um par configurado
+  --peer-file <ARQUIVO> Carrega pares de um arquivo
+  --tx <ARQUIVO>        Arquivo de transações iniciais
+  --inbox <DIR>         Diretório de caixa de entrada (com --seal, sem --once)
+  --seal --time <SEG>   Habilita selagem de blocos no timestamp informado
+  --once                Executa apenas uma passagem e encerra
+  --status              Exibe o status atual do diretório de dados
+  --show-peers          Lista os pares definidos no arquivo de gênese
+  --show-genesis        Exibe o fingerprint do arquivo de gênese
+  --explain, --detalhes Exibe explicação detalhada em pt-BR junto ao código FAIL_CLOSED
+  --help                Exibe esta mensagem de ajuda";
 
 fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
         None => ExitCode::from(2),
-        Some("--help") => ExitCode::from(2),
+        Some("--help") => {
+            println!("{AJUDA_PT_BR}");
+            ExitCode::from(2)
+        }
         Some(_) => match parse_args(std::env::args().skip(1)) {
             Err(CliError::Usage) => ExitCode::from(2),
-            Err(CliError::Failed(text)) => {
-                eprintln!("{text}");
+            Err(CliError::Failed { code, detail }) => {
+                eprintln!("{code}");
+                if let Some(detail) = detail {
+                    eprintln!("Detalhe: {detail}");
+                }
                 ExitCode::from(1)
             }
-            Ok((request, inbox)) => {
+            Ok((request, inbox, explain)) => {
                 let once = request.once;
                 let runtime = match tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
@@ -30,14 +60,14 @@ fn main() -> ExitCode {
                 {
                     Ok(runtime) => runtime,
                     Err(err) => {
-                        eprintln!("{err}");
+                        eprintln!("Falha ao inicializar runtime assíncrono: {err}");
                         return ExitCode::from(1);
                     }
                 };
                 match runtime.block_on(run_operator(request)) {
                     Ok(handle) => match handle.status() {
                         Err(err) => {
-                            eprintln!("{err}");
+                            print_chain_error(&err, explain);
                             ExitCode::from(1)
                         }
                         Ok(mut seen) => {
@@ -55,19 +85,33 @@ fn main() -> ExitCode {
                                                 Ok(files) => {
                                                     for file in files {
                                                         match file.outcome {
-                                                            Ok(count) => println!("inbox {} ingested {count}", file.name),
-                                                            Err(err) => println!("inbox {} rejected {err}", file.name),
+                                                            Ok(count) => println!(
+                                                                "caixa de entrada {}: {count} transação(ões) ingerida(s)",
+                                                                file.name
+                                                            ),
+                                                            Err(err) => {
+                                                                println!(
+                                                                    "caixa de entrada {} rejeitada: {err}",
+                                                                    file.name
+                                                                );
+                                                                if explain {
+                                                                    println!(
+                                                                        "  detalhe: {}",
+                                                                        err.explicacao_pt_br()
+                                                                    );
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
                                                 Err(err) => {
-                                                    eprintln!("{err}");
+                                                    print_chain_error(&err, explain);
                                                     return ExitCode::from(1);
                                                 }
                                             }
                                         }
                                         if let Err(err) = handle.catch_up().await {
-                                            eprintln!("{err}");
+                                            print_chain_error(&err, explain);
                                             return ExitCode::from(1);
                                         }
                                         match handle.status() {
@@ -79,7 +123,7 @@ fn main() -> ExitCode {
                                                 }
                                             }
                                             Err(err) => {
-                                                eprintln!("{err}");
+                                                print_chain_error(&err, explain);
                                                 return ExitCode::from(1);
                                             }
                                         }
@@ -89,7 +133,7 @@ fn main() -> ExitCode {
                         }
                     },
                     Err(err) => {
-                        eprintln!("{err}");
+                        print_chain_error(&err, explain);
                         ExitCode::from(1)
                     }
                 }
@@ -98,11 +142,18 @@ fn main() -> ExitCode {
     }
 }
 
+fn print_chain_error(err: &ChainError, explain: bool) {
+    eprintln!("{err}");
+    if explain {
+        eprintln!("Detalhe: {}", err.explicacao_pt_br());
+    }
+}
+
 /// `--inbox <dir>` goes with `--seal` and without `--once`: only the sealing
 /// process reads the directory, once per pass.
 fn parse_args(
     args: impl Iterator<Item = String>,
-) -> Result<(OperatorRequest, Option<PathBuf>), CliError> {
+) -> Result<(OperatorRequest, Option<PathBuf>, bool), CliError> {
     let mut inbox = None;
     let mut data = None;
     let mut id = None;
@@ -119,6 +170,7 @@ fn parse_args(
     let mut time = None;
     let mut announce = None;
     let mut peer_file = false;
+    let mut explain = false;
     let mut announced_genesis = None;
     let mut args = args.peekable();
     while let Some(flag) = args.next() {
@@ -128,6 +180,7 @@ fn parse_args(
             "--show-genesis" => show_genesis = true,
             "--status" => status = true,
             "--seal" => seal = true,
+            "--explain" | "--detalhes" => explain = true,
             "--data" => data = Some(need(&mut args)?),
             "--id" => id = Some(need(&mut args)?),
             "--key" => key = Some(need(&mut args)?),
@@ -143,11 +196,12 @@ fn parse_args(
             "--peer-file" => {
                 peer_file = true;
                 let path = need(&mut args)?;
-                let file = read_peer_file(std::path::Path::new(&path)).map_err(failed)?;
+                let file = read_peer_file(std::path::Path::new(&path))
+                    .map_err(|err| failed(err, explain))?;
                 if let Some(hash) = file.genesis {
                     match announced_genesis {
                         Some(stored) if stored != hash => {
-                            return Err(failed(ChainError::Malformed));
+                            return Err(failed(ChainError::Malformed, explain));
                         }
                         Some(_) => {}
                         None => announced_genesis = Some(hash),
@@ -155,7 +209,9 @@ fn parse_args(
                 }
                 peers.extend(file.peers);
             }
-            "--peer" => peers.push(parse_configured_peer(&need(&mut args)?).map_err(failed)?),
+            "--peer" => peers.push(
+                parse_configured_peer(&need(&mut args)?).map_err(|err| failed(err, explain))?,
+            ),
             _ => return Err(CliError::Usage),
         }
     }
@@ -167,7 +223,7 @@ fn parse_args(
     }
     if let Some(dir) = &inbox {
         if !dir.is_dir() {
-            return Err(failed(ChainError::Snapshot));
+            return Err(failed(ChainError::Snapshot, explain));
         }
     }
     if status {
@@ -188,13 +244,14 @@ fn parse_args(
         {
             return Err(CliError::Usage);
         }
-        let status = read_status(std::path::Path::new(data)).map_err(failed)?;
+        let status = read_status(std::path::Path::new(data)).map_err(|err| failed(err, explain))?;
         if let Some(genesis) = genesis.as_deref() {
-            let text = std::fs::read_to_string(genesis).map_err(|_| failed(ChainError::Snapshot))?;
-            let fingerprint = genesis_fingerprint(&text).map_err(failed)?;
+            let text = std::fs::read_to_string(genesis)
+                .map_err(|_| failed(ChainError::Snapshot, explain))?;
+            let fingerprint = genesis_fingerprint(&text).map_err(|err| failed(err, explain))?;
             match status.genesis {
                 Some(stored) if stored == fingerprint.hash => {}
-                _ => return Err(failed(ChainError::Genesis)),
+                _ => return Err(failed(ChainError::Genesis, explain)),
             }
         }
         print!("{}", format_status(&status));
@@ -219,8 +276,9 @@ fn parse_args(
         {
             return Err(CliError::Usage);
         }
-        let text = std::fs::read_to_string(genesis).map_err(|_| failed(ChainError::Snapshot))?;
-        let lines = genesis_peer_lines(&text).map_err(failed)?;
+        let text =
+            std::fs::read_to_string(genesis).map_err(|_| failed(ChainError::Snapshot, explain))?;
+        let lines = genesis_peer_lines(&text).map_err(|err| failed(err, explain))?;
         print!("{lines}");
         std::process::exit(0);
     }
@@ -242,8 +300,9 @@ fn parse_args(
         {
             return Err(CliError::Usage);
         }
-        let text = std::fs::read_to_string(genesis).map_err(|_| failed(ChainError::Snapshot))?;
-        let fingerprint = genesis_fingerprint(&text).map_err(failed)?;
+        let text =
+            std::fs::read_to_string(genesis).map_err(|_| failed(ChainError::Snapshot, explain))?;
+        let fingerprint = genesis_fingerprint(&text).map_err(|err| failed(err, explain))?;
         print!("{}", format_genesis(&fingerprint));
         std::process::exit(0);
     }
@@ -254,10 +313,11 @@ fn parse_args(
         let Some(path) = genesis.as_deref() else {
             return Err(CliError::Usage);
         };
-        let text = std::fs::read_to_string(path).map_err(|_| failed(ChainError::Snapshot))?;
-        let fingerprint = genesis_fingerprint(&text).map_err(failed)?;
+        let text =
+            std::fs::read_to_string(path).map_err(|_| failed(ChainError::Snapshot, explain))?;
+        let fingerprint = genesis_fingerprint(&text).map_err(|err| failed(err, explain))?;
         if fingerprint.hash != expected {
-            return Err(failed(ChainError::Genesis));
+            return Err(failed(ChainError::Genesis, explain));
         }
     }
     let (data, id, key, genesis, listen) = match (data, id, key, genesis, listen) {
@@ -266,12 +326,16 @@ fn parse_args(
         }
         _ => return Err(CliError::Usage),
     };
-    let listen = listen.parse().map_err(|_| failed(ChainError::Malformed))?;
-    let (secret, genesis) =
-        read_operator_files(PathBuf::from(key).as_path(), PathBuf::from(genesis).as_path())
-            .map_err(failed)?;
+    let listen = listen
+        .parse()
+        .map_err(|_| failed(ChainError::Malformed, explain))?;
+    let (secret, genesis) = read_operator_files(
+        PathBuf::from(key).as_path(),
+        PathBuf::from(genesis).as_path(),
+    )
+    .map_err(|err| failed(err, explain))?;
     let txs = match txs {
-        Some(path) => std::fs::read(path).map_err(|_| failed(ChainError::Snapshot))?,
+        Some(path) => std::fs::read(path).map_err(|_| failed(ChainError::Snapshot, explain))?,
         None => Vec::new(),
     };
     Ok((
@@ -288,11 +352,15 @@ fn parse_args(
             announce,
         },
         inbox,
+        explain,
     ))
 }
 
-fn failed(err: ChainError) -> CliError {
-    CliError::Failed(err.to_string())
+fn failed(err: ChainError, explain: bool) -> CliError {
+    CliError::Failed {
+        code: err.to_string(),
+        detail: explain.then(|| err.explicacao_pt_br()),
+    }
 }
 
 fn need(args: &mut std::iter::Peekable<impl Iterator<Item = String>>) -> Result<String, CliError> {
