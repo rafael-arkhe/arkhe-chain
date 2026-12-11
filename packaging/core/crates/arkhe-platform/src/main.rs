@@ -57,6 +57,29 @@ enum Command {
         #[arg(long)]
         window_auth_key: Option<PathBuf>,
     },
+    /// Evaluate independent multi-region external probes against a customer SLA spec.
+    CustomerSla {
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long)]
+        probes: PathBuf,
+    },
+    /// Verify a Stripe-Signature header against a webhook payload file.
+    VerifyWebhook {
+        #[arg(long)]
+        signature: String,
+        #[arg(long)]
+        payload: PathBuf,
+        #[arg(long)]
+        secret: String,
+        #[arg(long, default_value_t = 300)]
+        tolerance_seconds: i64,
+    },
+    /// Validate an operator KMS/HSM keyring file and report rotation status.
+    KmsCheck {
+        #[arg(long)]
+        keyring: PathBuf,
+    },
     /// Reconcile events.jsonl (billing source) against exported provenance_observations rows (P-07).
     /// Exits non-zero when any discrepancy exists.
     Reconcile {
@@ -161,6 +184,47 @@ fn main() -> anyhow::Result<()> {
                 observe_sla(&spec, &parsed)?
             };
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::CustomerSla { spec, probes } => {
+            let spec: CustomerSlaSpec = serde_json::from_slice(&std::fs::read(spec)?)?;
+            let mut parsed = Vec::new();
+            for line in std::fs::read_to_string(probes)?.lines() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                parsed.push(serde_json::from_str::<ExternalProbe>(line)?);
+            }
+            let report = observe_customer_sla(&spec, &parsed)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if report.observed != "PASS" {
+                std::process::exit(1);
+            }
+        }
+        Command::VerifyWebhook {
+            signature,
+            payload,
+            secret,
+            tolerance_seconds,
+        } => {
+            let bytes = std::fs::read(payload)?;
+            let now = Utc::now().timestamp();
+            let ts = verify_stripe_webhook_signature(&signature, &bytes, &secret, now, tolerance_seconds)?;
+            println!("VERIFIED timestamp={ts}");
+        }
+        Command::KmsCheck { keyring } => {
+            let ring = KmsKeyRing::load(&keyring)?;
+            let now = Utc::now().timestamp();
+            let verify_count = ring.verification_keys(now).len();
+            let needs_rotation = ring.needs_rotation(now);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "schema": ring.schema,
+                    "custody_scope": ring.custody_scope,
+                    "verification_keys": verify_count,
+                    "needs_rotation": needs_rotation,
+                }))?
+            );
         }
         Command::Reconcile { meter, observations, from, to } => {
             let rows = read_observation_rows(&observations)?;

@@ -12,6 +12,26 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
+pub mod billing;
+pub mod cloud_auth;
+pub mod customer_sla;
+
+pub use billing::{
+    build_stripe_usage_payload, hmac_sha256, sign_stripe_webhook_payload,
+    verify_stripe_webhook_signature, BillingLedger, LedgerMeterEvent, SettledInvoice,
+    StripeBillingConfig, StripeUsageEventData, StripeUsagePayload, StripeWebhookEvent,
+    StripeWebhookInvoiceData, CLOUD_INVOICE_SCHEMA, STRIPE_METER_EVENT_SCHEMA,
+};
+pub use cloud_auth::{
+    b64url_decode, b64url_encode, sign_oidc_jwt, verify_oidc_jwt, JwkEd25519, KmsKeyRing,
+    KmsKeyStatus, KmsKeyVersion, OidcClaims, OidcConfig, RateLimitDecision, RevocationList,
+    TenantRateLimiter, KMS_KEYRING_SCHEMA, OIDC_CONFIG_SCHEMA,
+};
+pub use customer_sla::{
+    observe_customer_sla, CustomerSlaReport, CustomerSlaSpec, ExternalProbe,
+    CUSTOMER_SLA_REPORT_SCHEMA, CUSTOMER_SLA_SPEC_SCHEMA,
+};
+
 pub const CALLER_TOKEN_SCHEMA: &str = "arkhe-caller-token/v1";
 pub const CALLER_AUTH_KEY_SCHEMA: &str = "arkhe-caller-auth-key/v1";
 pub const CALLER_TOKEN_DOMAIN: &[u8] = b"ARKHE-CALLER-TOKEN-V1\n";
@@ -781,15 +801,15 @@ fn read_events(path: &Path) -> anyhow::Result<Vec<MeterEvent>> {
     Ok(events)
 }
 
-fn valid_id(value: &str) -> bool {
+pub(crate) fn valid_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= 64 && value.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
-fn valid_key(value: &str) -> bool {
+pub(crate) fn valid_key(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
-fn is_hex64(value: &str) -> bool {
+pub(crate) fn is_hex64(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
