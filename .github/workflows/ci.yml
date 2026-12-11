@@ -36,6 +36,7 @@ jobs:
       - run: python scripts/record_gate.py readiness-tests -- python -m unittest discover -s scripts/tests -v
       - run: python scripts/record_gate.py architecture -- python scripts/check_architecture.py
       - run: python scripts/record_gate.py feature-backlog -- python scripts/check_feature_backlog.py
+      - run: python scripts/record_gate.py pt-br-locale -- python scripts/check_pt_br_locale.py
       - run: python scripts/record_gate.py static -- make verify-static
       - run: python scripts/record_gate.py artifact-vectors -- python verification/scripts/verify-vectors.py
       - run: python scripts/record_gate.py format -- cargo fmt --all --check
