@@ -4,5 +4,61 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+x509 = [
+    "dep:const-oid",
+    "dep:der",
+    "dep:ecdsa",
+    "dep:p256",
+    "dep:p384",
+    "dep:rsa",
+    "dep:sha1",
+    "dep:sha2",
+    "dep:signature",
+    "dep:spki",
+    "dep:x509-cert",
+    "dep:x509-ocsp",
+]
+psp-http = [
+    "dep:rustls",
+    "dep:rustls-pemfile",
+    "dep:rustls-pki-types",
+    "dep:ureq",
+]
+hsm-pkcs11 = [
+    "dep:cryptoki",
+]
+
 [dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+
+# Optional: x509 (native ICP-Brasil X.509 & CRL/OCSP validation)
+const-oid = { version = "0.9", optional = true }
+der = { version = "0.7", features = ["alloc", "derive", "oid", "pem"], optional = true }
+ecdsa = { version = "0.16", features = ["der", "verifying"], optional = true }
+p256 = { version = "0.13", features = ["ecdsa"], optional = true }
+p384 = { version = "0.13", features = ["ecdsa"], optional = true }
+rsa = { version = "0.9", features = ["sha2"], optional = true }
+sha1 = { version = "0.10", optional = true }
+sha2 = { version = "0.10", optional = true }
+signature = { version = "2.2", optional = true }
+spki = { version = "0.7", features = ["alloc"], optional = true }
+x509-cert = { version = "0.2", features = ["std", "pem"], optional = true }
+x509-ocsp = { version = "0.2", optional = true }
+
+# Optional: psp-http (rustls mTLS HTTP client for BCB Pix API v2.10.0)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-pemfile = { version = "2", optional = true }
+rustls-pki-types = { version = "1", optional = true }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider"], optional = true }
+
+# Optional: hsm-pkcs11 (PKCS#11 HSM signing adapter)
+cryptoki = { version = "0.10", optional = true }
+
+[dev-dependencies]
+rand_core = { version = "0.6", features = ["getrandom"] }
+x509-cert = { version = "0.2", features = ["builder", "pem", "std"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
