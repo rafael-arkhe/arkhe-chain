@@ -1,50 +1,50 @@
-# Errors
+# Erros
 
-Every `ChainError` variant is fail-closed. Stable text starts with `FAIL_CLOSED:`.
+Toda variante de `ChainError` é fail-closed. O texto estável começa com `FAIL_CLOSED:`.
 
-| Variant | When it appears |
+| Variante | Quando ocorre |
 | --- | --- |
-| `MempoolEmpty` | Seal with no transaction in the queue |
-| `MempoolFull` | Queue at 1000 |
-| `EmptyValidators` | Empty validator set |
-| `NotProposer` | Identity outside the set |
-| `BadProposerKey` | Unreadable proposer key |
-| `BadProposerSignature` | Ed25519 signature on block or precommit does not verify |
-| `BadAccount` | Rejected account identifier |
-| `BadTimestamp` | Timestamp zero or not advancing |
-| `BadSignatureLength` | `signature_mldsa` length not 3309 and not empty |
-| `UnverifiedSignature` | Empty ML-DSA field, invalid signature, or missing key |
-| `Admission` | Verdict, payload, or subject rejected |
-| `Attest` | Attestation or execution rejected by the attest registry; reasons are in [atestados.md](atestados.md) |
-| `BadNonce` | Nonce is not the next one |
-| `SelfTransfer` | Send to the same account |
-| `InsufficientBalance` | Debit greater than balance |
-| `Overflow` | Sum does not fit in `u64` |
-| `Mmr` | Frontier does not accept the leaf |
-| `Malformed` | Bytes are not the canonical block |
-| `ParentMismatch` | Parent or height does not extend the tip |
-| `Fork` | Valid sibling that does not replace the tip |
-| `QuorumAbsent` | `bft_commit` without more than two thirds of validators on the highest round of the canonical hash |
-| `RoundRegression` | Precommit from a round lower than already stored for the same hash |
-| `BadPartSet` | Precommit whose part count is not 1, or whose part hash is not the block hash |
-| `ChainId` | Precommit whose identifier is not `arkhe-chain` |
-| `Equivocation` | Two blocks from the same proposer at the same height |
-| `StateMismatch` | Root or MMR count differs from the header |
-| `UnknownBlock` | Height or hash this chain does not have |
-| `LockPoisoned` | Poisoned lock |
-| `AnchorAddress` | EVM address without `0x` and 40 hex digits |
-| `EthereumHeader` | Execution block number zero or all-zero execution hash |
-| `EthereumConflict` | Second different citation at the same height, or execution number not advancing |
-| `CircuitConfig` | Circuit pin differs from embedded file, or `image_id` set |
-| `ProofRejected` | Journal, selector, or seal does not bind the block |
-| `InvalidSelector` | Selector other than `73c457ba` |
-| `InvalidSealLength` | Seal other than 260 bytes |
-| `InvalidAnchorPrefix` | Buffer other than `ARKHE` plus `state_root` |
-| `VerifierAbsent` | Groth16 verifier not deployed |
-| `RpcAbsent` | Settlement client absent |
-| `RpcTimeout` | Settlement did not respond in time |
-| `RpcUnavailable` | Settlement unavailable |
-| `EmergencyHalt` | Emergency halt enabled |
-| `HaltConfig` | Unreadable halt file |
-| `P2p` | Out-of-set peer, own key (`self`), sync fork, hash, limit, or timeout |
-| `Snapshot` | File does not reproduce state |
+| `MempoolEmpty` | Selagem sem nenhuma transação na fila |
+| `MempoolFull` | Fila atingiu 1000 transações |
+| `EmptyValidators` | Conjunto de validadores vazio |
+| `NotProposer` | Identidade fora do conjunto de validadores |
+| `BadProposerKey` | Chave do proponente ilegível |
+| `BadProposerSignature` | Assinatura Ed25519 no bloco ou precommit não verifica |
+| `BadAccount` | Identificador de conta rejeitado |
+| `BadTimestamp` | Timestamp zero ou que não avança |
+| `BadSignatureLength` | Comprimento de `signature_mldsa` diferente de 3309 e não vazio |
+| `UnverifiedSignature` | Campo ML-DSA vazio, assinatura inválida ou chave ausente |
+| `Admission` | Veredito, payload ou subject rejeitado |
+| `Attest` | Atestado ou execução rejeitada pelo registro de atestados; os motivos estão em [atestados.md](atestados.md) |
+| `BadNonce` | Nonce não é o próximo esperado |
+| `SelfTransfer` | Envio para a própria conta |
+| `InsufficientBalance` | Débito maior que o saldo disponível |
+| `Overflow` | Soma não cabe em `u64` |
+| `Mmr` | A fronteira (frontier) não aceita a folha |
+| `Malformed` | Bytes não correspondem ao bloco canônico |
+| `ParentMismatch` | Pai ou altura não estende a ponta (tip) |
+| `Fork` | Bloco irmão válido que não substitui a ponta |
+| `QuorumAbsent` | `bft_commit` sem mais de dois terços dos validadores na rodada mais alta do hash canônico |
+| `RoundRegression` | Precommit de uma rodada inferior à já armazenada para o mesmo hash |
+| `BadPartSet` | Precommit cuja contagem de partes não é 1, ou cujo hash de parte não é o hash do bloco |
+| `ChainId` | Precommit cujo identificador não é `arkhe-chain` |
+| `Equivocation` | Dois blocos do mesmo proponente na mesma altura |
+| `StateMismatch` | Raiz ou contagem MMR difere do cabeçalho |
+| `UnknownBlock` | Altura ou hash inexistente nesta cadeia |
+| `LockPoisoned` | Lock envenenado (poisoned lock) |
+| `AnchorAddress` | Endereço EVM sem prefixo `0x` e 40 dígitos hexadecimais |
+| `EthereumHeader` | Número do bloco de execução igual a zero ou hash de execução todo zerado |
+| `EthereumConflict` | Segunda citação diferente na mesma altura, ou número de execução que não avança |
+| `CircuitConfig` | Pin do circuito difere do arquivo embutido, ou `image_id` definido |
+| `ProofRejected` | Journal, seletor ou selo não vinculam o bloco |
+| `InvalidSelector` | Seletor diferente de `73c457ba` |
+| `InvalidSealLength` | Selo com tamanho diferente de 260 bytes |
+| `InvalidAnchorPrefix` | Buffer diferente de `ARKHE` seguido de `state_root` |
+| `VerifierAbsent` | Verificador Groth16 não implantado |
+| `RpcAbsent` | Cliente de liquidação ausente |
+| `RpcTimeout` | Liquidação não respondeu dentro do prazo |
+| `RpcUnavailable` | Liquidação indisponível |
+| `EmergencyHalt` | Parada de emergência habilitada |
+| `HaltConfig` | Arquivo de parada ilegível |
+| `P2p` | Par fora do conjunto, chave própria (`self`), fork de sincronização, hash, limite ou timeout |
+| `Snapshot` | Arquivo não reproduz o estado |

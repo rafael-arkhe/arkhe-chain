@@ -1,19 +1,19 @@
-# State and snapshot
+# Estado e snapshot
 
-The genesis account is `genesis-alloc`. Initial supply is `100_000_000`. Debit and credit of a transfer happen together, or neither happens.
+A conta de gênese é `genesis-alloc`. A oferta inicial é `100_000_000`. Débito e crédito de uma transferência ocorrem juntos, ou nenhum dos dois ocorre.
 
-The MMR leaf is `tx.record()`, hash `AKG:CHAIN:TXREC:v1` over the full canonical transaction, including payload. The frontier is `arkhe_verify_core::rbb::mmr::Frontier`. `mmr_root` returns that raw root.
+A folha da MMR é `tx.record()`, hash `AKG:CHAIN:TXREC:v1` sobre a transação canônica completa, incluindo o payload. A fronteira (frontier) é `arkhe_verify_core::rbb::mmr::Frontier`. `mmr_root` retorna essa raiz bruta.
 
-`state_root` is a separate commitment, domain `AKG:CHAIN:STATE:v1`, over MMR root, count, balances, and nonces. Account keys are not in that commitment. The block header stores `state_root`. On import, reproduced state must match that field and `mmr_count`.
+`state_root` é um compromisso separado, domínio `AKG:CHAIN:STATE:v1`, sobre raiz da MMR, contagem, saldos e nonces. Chaves de contas não entram nesse compromisso. O cabeçalho do bloco armazena `state_root`. Na importação, o estado reproduzido deve corresponder a esse campo e a `mmr_count`.
 
-When the attest registry has at least one leaf, the domain becomes `AKG:CHAIN:STATE:v2` and the commitment also covers that registry’s root and count. State with an empty registry keeps the v1 commitment, byte for byte. `mmr_count` still counts only transactions. Details are in [atestados.md](atestados.md).
+Quando o registro de atestados possui ao menos uma folha, o domínio passa a ser `AKG:CHAIN:STATE:v2` e o compromisso também cobre a raiz e a contagem desse registro. O estado com registro vazio mantém o compromisso v1, byte a byte. `mmr_count` continua contando apenas transações. Os detalhes estão em [atestados.md](atestados.md).
 
-## File
+## Arquivo
 
-`ArkheNode::open` replays the chain from genesis. `new` without a path stays in memory only.
+`ArkheNode::open` reproduz a cadeia a partir do gênese. `new` sem caminho permanece apenas em memória.
 
-The file written without a paused walk is `AKGCHNS7`: height, tip, MMR peaks, balances, nonces, blocks, mempool, Ed25519 keys, ML-DSA keys, sibling blocks, precommits with round, and execution-block citations. The file ends with the 32-byte BLAKE3 of genesis. `AKGCHNS8` adds announced tip, cursor, and bodies already checked when sync hits the limit. The import that finishes clears that cursor. `AKGCHNS9` adds height confirmed by quorum. That height in the file is a claim: `open` runs `bft_commit` again with votes already checked; without quorum the file does not open and is not rewritten. `AKGCHN10` joins that height to the sync cursor. `AKGCHNS6` still opens; precommit in that file has no round and comes back as round 0. `AKGCHNS5` still opens and carries empty citations. `AKGCHNS1`, `AKGCHNS2`, `AKGCHNS3`, and `AKGCHNS4` return `Snapshot`. `ArkheNode::open` still opens a file without those 32 bytes, and the next write stores the hash from whoever opened. The `arkhe-chain` process does not adopt that file: it returns `Genesis` and does not rewrite. Another BLAKE3 is `Genesis` on both paths, and the file is not rewritten.
+O arquivo gravado sem caminhada pausada é `AKGCHNS7`: altura, ponta, picos da MMR, saldos, nonces, blocos, mempool, chaves Ed25519, chaves ML-DSA, blocos irmãos, precommits com rodada e citações de blocos de execução. O arquivo termina com o BLAKE3 de 32 bytes do gênese. `AKGCHNS8` adiciona ponta anunciada, cursor e corpos já verificados quando a sincronização atinge o limite. A importação que conclui limpa esse cursor. `AKGCHNS9` adiciona altura confirmada por quórum. Essa altura no arquivo é uma declaração: `open` executa `bft_commit` novamente com votos já verificados; sem quórum, o arquivo não abre e não é reescrito. `AKGCHN10` reúne essa altura ao cursor de sincronização. `AKGCHNS6` ainda abre; o precommit nesse arquivo não tem rodada e retorna como rodada 0. `AKGCHNS5` ainda abre e carrega citações vazias. `AKGCHNS1`, `AKGCHNS2`, `AKGCHNS3` e `AKGCHNS4` retornam `Snapshot`. `ArkheNode::open` ainda abre um arquivo sem esses 32 bytes, e a próxima gravação armazena o hash de quem abriu. O processo `arkhe-chain` não adota esse arquivo: retorna `Genesis` e não reescreve. Outro BLAKE3 retorna `Genesis` em ambos os caminhos, e o arquivo não é reescrito.
 
-A mismatch in height, tip, peaks, balances, nonces, or keys also returns `Snapshot`. A precommit with altered signature does not open, and the file is not rewritten. A failed write on seal does not move tip, balance, or mempool. A failed write when storing a precommit removes that precommit from memory.
+Uma divergência em altura, ponta, picos, saldos, nonces ou chaves também retorna `Snapshot`. Um precommit com assinatura alterada não abre e o arquivo não é reescrito. Uma falha de gravação na selagem não move ponta, saldo nem mempool. Uma falha de gravação ao armazenar um precommit remove esse precommit da memória.
 
-Import and seal replay the queue. What no longer applies is dropped. The next nonce remains.
+Importação e selagem reproduzem a fila. O que não se aplica mais é descartado. O próximo nonce permanece.

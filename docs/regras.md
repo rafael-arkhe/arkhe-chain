@@ -1,95 +1,95 @@
-# Agreement, liveness, and recovery rules
+# Regras de acordo, vivacidade e recuperação
 
-This document states the rules the code enforces today and, for each, where it lives and which test exercises it. Where a rule is weak, the text says it is weak. Nothing here is a formal proof: verification is by test, with the listed scenarios.
+Este documento declara as regras que o código impõe hoje e, para cada uma, onde ela reside e qual teste a exercita. Onde uma regra é fraca, o texto afirma explicitamente que ela é fraca. Nada aqui constitui prova formal: a verificação ocorre por teste, nos cenários listados.
 
-The scenario is the local testnet: four validators, weight 1 each, and a single sealing process. The crate is not homologated. The public reference tip is `1182b4ff` (`rafael-arkhe/arkhe-chain`); this monorepo ports A/P/R rules without the `executor` role from the tip.
+O cenário é a testnet local: quatro validadores, peso 1 cada, e um único processo selador. A crate não está homologada. A ponta pública de referência é `1182b4ff` (`rafael-arkhe/arkhe-chain`); este monorepo porta as regras A/P/R sem o papel `executor` da ponta pública.
 
-## Model
+## Modelo
 
-- **Honest validator:** runs this code unmodified. Signs at most one precommit per height for the block canonical on its own node.
-- **Faulty validator:** may sign different blocks at the same height, seal out of turn, or stay silent.
-- **Network:** peers are named addresses. A message may delay or be lost. There is no discovery.
+- **Validador honesto:** executa este código sem modificações. Assina no máximo um precommit por altura para o bloco canônico em seu próprio nó.
+- **Validador faltoso:** pode assinar blocos diferentes na mesma altura, selar fora de ordem ou permanecer silencioso.
+- **Rede:** os pares são endereços nomeados. Uma mensagem pode atrasar ou se perder. Não há descoberta automática.
 
-## Agreement
+## Acordo (Agreement)
 
-**A1. Confirmation requires more than two thirds.** A node records height `h` as confirmed when votes on the highest round, on its canonical hash at `h`, satisfy `votes × 3 > validators × 2`. With four validators that is three votes. Confirmation is sequential: `h` confirms only after `h − 1`. Confirming does not move the tip.
-Where: `ArkheNode::bft_commit`. Test: `a1_a_height_commits_only_with_more_than_two_thirds_of_the_validators`.
+**A1. A confirmação requer mais de dois terços.** Um nó registra a altura `h` como confirmada quando os votos na rodada mais alta, sobre seu hash canônico em `h`, satisfazem `votes × 3 > validators × 2`. Com quatro validadores, isso corresponde a três votos. A confirmação é sequencial: `h` só confirma após `h − 1`. Confirmar não move a ponta.
+Onde: `ArkheNode::bft_commit`. Teste: `a1_a_height_commits_only_with_more_than_two_thirds_of_the_validators`.
 
-**A2. A node counts votes only for its own canonical block.** Vote for a sibling is `Fork`. Vote for unknown block is `UnknownBlock`. Vote from non-validator is `NotProposer`. Signature not from validator key is `BadProposerSignature`. Vote for another chain id is `ChainId`. The same vote counted once.
-Where: `ArkheNode::note_precommit`. Test: `a2_a_node_counts_votes_only_for_its_own_canonical_block`.
+**A2. Um nó conta votos apenas para seu próprio bloco canônico.** Voto para um bloco irmão é `Fork`. Voto para bloco desconhecido é `UnknownBlock`. Voto de não validador é `NotProposer`. Assinatura que não pertence à chave do validador é `BadProposerSignature`. Voto para outro identificador de cadeia é `ChainId`. O mesmo voto é contado uma única vez.
+Onde: `ArkheNode::note_precommit`. Teste: `a2_a_node_counts_votes_only_for_its_own_canonical_block`.
 
-**A3. Two blocks at one height cannot both confirm with at most one faulty validator.** Confirmation needs three of four votes. Two sets of three share at least two validators, and an honest validator signs only one block per height. With zero faulty and the network split two-two, neither side confirms. With one faulty signing both blocks, at most one side confirms.
-Where: A1 and A2 together. Test: `a3_two_blocks_at_one_height_cannot_both_commit_with_one_double_signer`.
+**A3. Dois blocos na mesma altura não podem ambos confirmar com no máximo um validador faltoso.** A confirmação exige três de quatro votos. Dois conjuntos de três compartilham ao menos dois validadores, e um validador honesto assina apenas um bloco por altura. Com zero faltosos e a rede dividida em dois contra dois, nenhum lado confirma. Com um faltoso assinando ambos os blocos, no máximo um lado confirma.
+Onde: A1 e A2 em conjunto. Teste: `a3_two_blocks_at_one_height_cannot_both_commit_with_one_double_signer`.
 
-**A4. With two faulty of four, agreement fails.** If two validators sign both blocks, both sides reach three votes and confirm different blocks. That is the rule’s limit, and the test shows it on purpose.
-Test: `a4_two_double_signers_of_four_break_agreement`.
+**A4. Com dois faltosos em quatro, o acordo falha.** Se dois validadores assinarem ambos os blocos, ambos os lados atingem três votos e confirmam blocos diferentes. Esse é o limite da regra, e o teste demonstra isso propositalmente.
+Teste: `a4_two_double_signers_of_four_break_agreement`.
 
-**A5. A canonical block is not replaced.** A sibling from another proposer is recorded as `Fork` and does not change the tip. A longer chain does not change the tip. Two blocks from the same proposer at the same height are `Equivocation` and the second is not stored. There is no reorg, before or after confirmation.
-Where: `ArkheNode::import_block`. Test: `a5_a_committed_block_is_not_replaced_by_a_sibling_or_a_longer_chain`.
+**A5. Um bloco canônico não é substituído.** Um irmão vindo de outro proponente é registrado como `Fork` e não altera a ponta. Uma cadeia mais longa não altera a ponta. Dois blocos do mesmo proponente na mesma altura configuram `Equivocation` e o segundo não é armazenado. Não há reorg, antes nem depois da confirmação.
+Onde: `ArkheNode::import_block`. Teste: `a5_a_committed_block_is_not_replaced_by_a_sibling_or_a_longer_chain`.
 
-What agreement does not cover:
+O que o acordo não cobre:
 
-- There is no evidence of fault or punishment. Double signing is not detected by a node that only sees one side.
-- A fork does not resolve itself. If two processes seal and the network splits, each node keeps the block it saw first, forever. Escaping that requires erasing the file on discarded-side nodes, which is an operator decision outside the protocol.
-- The validator set is genesis. It does not change.
+- Não há evidência de falta nem punição. Assinatura dupla não é detectada por um nó que enxergue apenas um lado.
+- Um fork não se resolve sozinho. Se dois processos selarem e a rede se dividir, cada nó mantém para sempre o bloco que viu primeiro. Sair disso exige apagar o arquivo nos nós do lado descartado, o que é uma decisão operacional fora do protocolo.
+- O conjunto de validadores é fixado no gênese. Ele não muda.
 
-## Liveness
+## Vivacidade (Liveness)
 
-**P1. The sealer seals only after hearing every named peer in the pass.** A peer that did not answer, or whose announced tip lags, holds the seal. Transactions and attestations stay queued until a pass where everyone answers at the same tip. With one validator stopped, height does not advance; when it returns, what waited is sealed.
-Where: `OperatorHandle::catch_up` and `heard_every_peer`. Test: `p1_the_sealer_seals_only_after_every_named_peer_answered`.
+**P1. O selador só sela após ouvir todos os pares nomeados na passagem.** Um par que não respondeu, ou cuja ponta anunciada esteja atrasada, segura a selagem. Transações e atestados permanecem na fila até uma passagem em que todos respondam na mesma ponta. Com um validador parado, a altura não avança; quando ele retorna, o que aguardava é selado.
+Onde: `OperatorHandle::catch_up` e `heard_every_peer`. Teste: `p1_the_sealer_seals_only_after_every_named_peer_answered`.
 
-**P2. A block requires content.** With no transaction and no attestation in the queue, no block is sealed. Block 1 timestamp is `--time`; each following block uses parent plus one.
-Where: `ArkheNode::propose_and_seal_block` and `seal_timestamp`. Test: `the_sealing_operator_takes_lists_from_the_inbox_and_seals_them`, in `tests/operator.rs`.
+**P2. Um bloco exige conteúdo.** Sem transação nem atestado na fila, nenhum bloco é selado. O timestamp do bloco 1 é `--time`; cada bloco seguinte usa o do pai mais um.
+Onde: `ArkheNode::propose_and_seal_block` e `seal_timestamp`. Teste: `the_sealing_operator_takes_lists_from_the_inbox_and_seals_them`, em `tests/operator.rs`.
 
-What liveness does not guarantee:
+O que a vivacidade não garante:
 
-- **No crash tolerance.** A1 would confirm with three of four votes, but P1 does not let the block be born with a peer down. The network stops with any validator stopped. That is a choice: with no reorg, sealing without hearing everyone risks a permanent fork when more than one sealer exists.
-- **No sealer failover.** If the only process with `--seal` stops, nobody seals. There is no round after 0 and no proposer selection.
-- **No deadline.** Nothing guarantees an accepted transaction is sealed within a given time.
+- **Sem tolerância a quedas.** A1 confirmaria com três de quatro votos, mas P1 não permite que o bloco nasça com um par fora do ar. A rede para quando qualquer validador para. Essa é uma escolha intencional: sem reorg, selar sem ouvir todos arrisca um fork permanente quando existe mais de um selador.
+- **Sem failover de selador.** Se o único processo com `--seal` parar, ninguém sela. Não há rodada após a 0 nem seleção de proponente.
+- **Sem prazo garantido.** Nada garante que uma transação aceita seja selada dentro de um tempo determinado.
 
-## Recovery
+## Recuperação (Recovery)
 
-**R1. A node that lost its file resyncs from genesis.** It starts at height 0, fetches blocks from peers, replays each against header root, and votes again. Others’ votes arrive again and confirmed height is rebuilt.
-Where: `sync_pass` and `attest_configured`. Test: `r1_a_follower_that_lost_its_file_syncs_from_genesis_and_votes_again`.
+**R1. Um nó que perdeu seu arquivo ressincroniza a partir do gênese.** Ele inicia na altura 0, busca blocos nos pares, reproduz cada um contra a raiz do cabeçalho e vota novamente. Os votos dos demais chegam novamente e a altura confirmada é reconstruída.
+Onde: `sync_pass` e `attest_configured`. Teste: `r1_a_follower_that_lost_its_file_syncs_from_genesis_and_votes_again`.
 
-**R2. A restarted node resumes from its own file.** Height, tip, confirmed height, and transaction queue return as they were. The file is replayed from genesis on open and refused if result differs from what is stored. Confirmed height in the file is a claim: `open` rebuilds it with `bft_commit` and stored votes.
-Where: `ArkheNode::open`. Test: `r2_a_restarted_node_resumes_from_its_file`.
+**R2. Um nó reiniciado retoma a partir de seu próprio arquivo.** Altura, ponta, altura confirmada e fila de transações retornam como estavam. O arquivo é reproduzido a partir do gênese na abertura e recusado se o resultado diferir do que está armazenado. A altura confirmada no arquivo é uma declaração: `open` a reconstrói com `bft_commit` e os votos armazenados.
+Onde: `ArkheNode::open`. Teste: `r2_a_restarted_node_resumes_from_its_file`.
 
-**R3. An orphan temporary blocks startup until removed.** A process killed mid-write leaves `<file>.arkhe-tmp`. The node does not start while it exists and returns `Snapshot`. Chain file is swapped whole or not at all, so the orphan may be removed.
-Where: `persist::write_atomic`. Tests: `r2_a_restarted_node_resumes_from_its_file` and `a_stale_temporary_file_cannot_be_followed_or_truncated`, in `tests/audit_regressions.rs`.
+**R3. Um arquivo temporário órfão bloqueia a inicialização até ser removido.** Um processo encerrado no meio da gravação deixa `<file>.arkhe-tmp`. O nó não inicia enquanto ele existir e retorna `Snapshot`. O arquivo da cadeia é trocado por inteiro ou não é trocado, portanto o arquivo órfão pode ser removido.
+Onde: `persist::write_atomic`. Testes: `r2_a_restarted_node_resumes_from_its_file` e `a_stale_temporary_file_cannot_be_followed_or_truncated`, em `tests/audit_regressions.rs`.
 
-**R4. A block delivered two ways does not break sync.** A vote may carry the block while fetch still asks for it. Fetch accepts a block already canonical on the node.
-Where: `import_synced` in `src/p2p.rs`. Test: `r4_a_synced_reimport_of_an_already_canonical_block_is_not_a_failed_walk`.
+**R4. Um bloco entregue por dois caminhos não quebra a sincronização.** Um voto pode carregar o bloco enquanto a busca (fetch) ainda o solicita. A busca aceita um bloco que já é canônico no nó.
+Onde: `import_synced` em `src/p2p.rs`. Teste: `r4_a_synced_reimport_of_an_already_canonical_block_is_not_a_failed_walk`.
 
-What recovery does not cover:
+O que a recuperação não cobre:
 
-- **Attest queue is not in the file.** A restarted sealer loses waiting attestations. Waiting transactions return.
-- **No fork recovery**, as stated under Agreement.
-- **No backup.** A node with corrupted file must be erased and resynced (R1), which only works while the other three are up (P1).
+- **A fila de atestados não fica no arquivo.** Um selador reiniciado perde atestados em espera. Transações em espera retornam.
+- **Sem recuperação de fork**, conforme declarado em Acordo.
+- **Sem backup.** Um nó com arquivo corrompido deve ser apagado e ressincronizado (R1), o que só funciona enquanto os outros três estiverem no ar (P1).
 
-## Authorization
+## Autorização
 
-Attest registry rules are in [atestados.md](atestados.md). In this monorepo the execution path differs from the public tip: there is no `executor` role.
+As regras do registro de atestados estão em [atestados.md](atestados.md). Neste monorepo o caminho de execução difere da ponta pública: não há papel `executor`.
 
-**Z1. `Execute` has no signature of its own.** The block operation is `AttestOp::Execute` covered only by proposer signature. Whoever seals can consume a valid approval. The receipt does not name an executor. The public tip requires a `Execution` attestation signed by an account with `executor` role; that was not ported on purpose.
-Where: `AttestOp::Execute` and `submit_execution`. See [atestados.md](atestados.md).
+**Z1. `Execute` não possui assinatura própria.** A operação de bloco é `AttestOp::Execute` coberta apenas pela assinatura do proponente. Quem sela pode consumir uma aprovação válida. O recibo não nomeia um executor. A ponta pública exige um atestado `Execution` assinado por uma conta com papel `executor`; isso não foi portado propositalmente.
+Onde: `AttestOp::Execute` e `submit_execution`. Veja [atestados.md](atestados.md).
 
-**Z2. Role separation on admission.** Evaluator and approver are distinct accounts; artifact author is not evaluator or approver. Genesis roles are `requester`, `author`, `evaluator`, and `approver`.
-Attest suite test: `Attest("separation")` (gate `attest-separation`).
+**Z2. Separação de papéis na admissão.** Avaliador e aprovador são contas distintas; o autor do artefato não é avaliador nem aprovador. Os papéis de gênese são `requester`, `author`, `evaluator` e `approver`.
+Teste da suíte de atestados: `Attest("separation")` (gate `attest-separation`).
 
-**Z3. Request `budget` is signed and not charged.** The registry stores the value; local execution does not sum costs against budget. The public tip refuses with `Attest("budget")`; that is not in this monorepo.
-See [atestados.md](atestados.md).
+**Z3. O campo `budget` da solicitação é assinado e não é cobrado.** O registro armazena o valor; a execução local não soma custos contra o orçamento. A ponta pública recusa com `Attest("budget")`; isso não está neste monorepo.
+Veja [atestados.md](atestados.md).
 
-**Z4. An approval is single-use.** Second execution of the same approval is `Attest("consumed")`.
-See gate `attest-consumed`.
+**Z4. Uma aprovação é de uso único.** A segunda execução da mesma aprovação retorna `Attest("consumed")`.
+Veja o gate `attest-consumed`.
 
-What authorization does not cover:
+O que a autorização não cobre:
 
-- **Transaction admission verdict is signed by nobody.** `apply_tx` requires `DecisionVerdict` with `Allow`, transaction `subject`, and local policy (`Admission("policy")`), and does not require signature from a policy authority. Whoever has an account key can emit their own verdict, as `examples/testnet_faucet_tx.rs` does.
-- **`--inbox` does not authenticate writers.** What protects is each transaction and attestation signature. Whoever can write the directory can fill the queue.
-- **Execution effect is off-chain.** The receipt records that execution was authorized and consumed, not that the action was applied correctly.
+- **O veredito de admissão de transação não é assinado por ninguém.** `apply_tx` exige `DecisionVerdict` com `Allow`, o `subject` da transação e a política local (`Admission("policy")`), e não exige assinatura de uma autoridade de política. Quem possui uma chave de conta pode emitir seu próprio veredito, como faz `examples/testnet_faucet_tx.rs`.
+- **`--inbox` não autentica quem escreve.** O que protege é a assinatura de cada transação e atestado. Quem puder gravar no diretório pode preencher a fila.
+- **O efeito da execução é off-chain.** O recibo registra que a execução foi autorizada e consumida, não que a ação foi aplicada corretamente.
 
-## How to rerun
+## Como reexecutar
 
 ```bash
 cargo test -p arkhe-chain --test devnet_rules -- --test-threads=1
@@ -103,4 +103,4 @@ cargo test -p arkhe-chain --test audit_regressions -- --test-threads=1
 bash kernel/arkhe-chain/testnet/scripts/smoke-local.sh
 ```
 
-The third command starts local processes and checks transfer, attestations (4 ops), replay, stopping a follower, catch-up, and restart. It does not homologate.
+O terceiro comando inicia processos locais e verifica transferência, atestados (4 ops), replay, parada de um seguidor, catch-up e reinicialização. Ele não homologa a crate.

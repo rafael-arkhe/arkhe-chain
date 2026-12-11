@@ -1,103 +1,103 @@
-# Attestations
+# Atestados
 
-`AttestRegistry` (`src/attest.rs`) records signed statements and consumes single-use approvals. The node keeps it in state and operations ride in blocks. The covered flow is request, artifact proposal, evaluation, approval of the exact hash, single execution, and receipt.
+`AttestRegistry` (`src/attest.rs`) registra declarações assinadas e consome aprovações de uso único. O nó o mantém em estado e as operações trafegam dentro de blocos. O fluxo coberto inclui solicitação, proposta de artefato, avaliação, aprovação do hash exato, execução única e recibo.
 
-## What does not exist yet
+## O que ainda não existe
 
-- Inclusion in a block is not finality. An inclusion proof is valid against the registry root at the node tip. Finality remains that of `finality` and `committed_height`, with limits described in [consenso.md](consenso.md).
-- The registry root does not enter anchoring or the proof journal.
-- Pending operations live only in memory on the node that received them. They are not written to the file and are not sent to other nodes. Peers only see them inside a block.
-- `Execute` has no signature of its own. The block proposer signature covers it, so any validator that seals can consume a valid approval. The receipt does not name an executor.
-- The operator reads grants from genesis and opens the chain with them, but has no command-line option to send attestations or executions. `submit_attestation` and `submit_execution` exist only in the library.
-- `--show-genesis` does not print grant count. The hash it prints covers them.
-- The registry accepts 4096 leaves over the chain lifetime, counting attestations and receipts. After that it returns `Attest("full")`.
-- There is no API or explorer page.
-- The only accepted scheme is Ed25519 (`ATTEST_SCHEME_ED25519`). EIP-712 and ERC-1271 are not implemented. Ed25519 is not post-quantum.
-- Request `budget` is signed and is not charged anywhere.
+- A inclusão em um bloco não é finalidade. Uma prova de inclusão é válida contra a raiz do registro na ponta (tip) do nó. A finalidade continua sendo a de `finality` e `committed_height`, com os limites descritos em [consenso.md](consenso.md).
+- A raiz do registro não entra na ancoragem nem no journal de prova.
+- Operações pendentes residem apenas em memória no nó que as recebeu. Elas não são gravadas em arquivo nem enviadas a outros nós. Os pares só as enxergam dentro de um bloco.
+- `Execute` não possui assinatura própria. A assinatura do proponente do bloco a cobre, portanto qualquer validador que sele pode consumir uma aprovação válida. O recibo não nomeia um executor.
+- O operador lê concessões (`grants`) do gênese e abre a cadeia com elas, mas não possui opção de linha de comando para enviar atestados ou execuções. `submit_attestation` e `submit_execution` existem apenas na biblioteca.
+- `--show-genesis` não imprime a contagem de concessões. O hash impresso as cobre.
+- O registro aceita 4096 folhas ao longo da vida da cadeia, contando atestados e recibos. Após isso, retorna `Attest("full")`.
+- Não há API nem página de explorador.
+- O único esquema aceito é Ed25519 (`ATTEST_SCHEME_ED25519`). EIP-712 e ERC-1271 não estão implementados. Ed25519 não é pós-quântico.
+- O campo `budget` da solicitação é assinado e não é cobrado em nenhum lugar.
 
-## On the node
+## No nó
 
-The registry is part of `ChainState`. Domain is `CHAIN_ID`, the node genesis hash, and audience `arkhe-chain/attest`. Policy keys are Ed25519 keys of accounts. Grants enter via `ArkheNode::new_with_grants` and `open_with_grants` and are part of genesis hash, one line `grant <account> <role> <grantor> <height>` per grant. Without grants, genesis hash is unchanged. A node opened without grants admits attestations and executes no approval.
+O registro faz parte de `ChainState`. O domínio é `CHAIN_ID`, o hash de gênese do nó e a audiência `arkhe-chain/attest`. As chaves de política são chaves Ed25519 de contas. As concessões entram via `ArkheNode::new_with_grants` e `open_with_grants` e fazem parte do hash de gênese, com uma linha `grant <account> <role> <grantor> <height>` por concessão. Sem concessões, o hash de gênese permanece inalterado. Um nó aberto sem concessões admite atestados e não executa nenhuma aprovação.
 
-In the operator genesis file the line is the same: `grant <account> <role> <grantor> <height>`. Role is `requester`, `author`, `evaluator`, or `approver`, lowercase. Height is the last height the grant is valid, only digits as a `u64` prints; `0500` and `+5` are `Malformed`. `parse_genesis` checks these lines and `parse_genesis_grants` returns them. Hash covers validators, then accounts, then grants, each group in file order. A grant naming an account absent from genesis returns `BadAccount` on open and does not create the file. A file created with certain grants only opens with the same ones; others return `Genesis`.
+No arquivo de gênese do operador a linha é a mesma: `grant <account> <role> <grantor> <height>`. O papel (`role`) é `requester`, `author`, `evaluator` ou `approver`, em minúsculas. A altura (`height`) é a última altura em que a concessão é válida, apenas dígitos conforme a impressão de um `u64`; `0500` e `+5` resultam em `Malformed`. `parse_genesis` verifica essas linhas e `parse_genesis_grants` as retorna. O hash cobre validadores, depois contas e depois concessões, cada grupo na ordem do arquivo. Uma concessão que nomeie uma conta ausente do gênese retorna `BadAccount` na abertura e não cria o arquivo. Um arquivo criado com determinadas concessões só abre com as mesmas; outras retornam `Genesis`.
 
-A block carries, after transactions, a list of up to 64 operations: `Admit` with the attestation or `Execute` with `approval`, `action`, and `artifact`. A block with no operations has the same bytes as before. A block may have operations and no transactions; without both it is `Malformed`. The proposer signature covers operations.
+Um bloco carrega, após as transações, uma lista de até 64 operações: `Admit` com o atestado ou `Execute` com `approval`, `action` e `artifact`. Um bloco sem operações possui os mesmos bytes de antes. Um bloco pode conter operações e nenhuma transação; sem ambos, resulta em `Malformed`. A assinatura do proponente cobre as operações.
 
-Operations are applied after transactions at block height. On import, any rejected operation rejects the block. `state_root` covers registry root and count from the first leaf, under `AKG:CHAIN:STATE:v2`. While the transaction MMR is empty, v2 writes 32 zero bytes in place of its root.
+As operações são aplicadas após as transações na altura do bloco. Na importação, qualquer operação rejeitada rejeita o bloco. `state_root` cobre a raiz e a contagem do registro a partir da primeira folha, sob `AKG:CHAIN:STATE:v2`. Enquanto a MMR de transações estiver vazia, a v2 grava 32 bytes zero no lugar de sua raiz.
 
-`submit_attestation` and `submit_execution` test the operation against state at the next height, after those already waiting, and place it in a queue of 256. `propose_and_seal_block` takes up to 64 from the queue. An operation that fails when building the block stays out and appears in `rejected`. After each block, the queue keeps only what still applies.
+`submit_attestation` e `submit_execution` testam a operação contra o estado na próxima altura, após aquelas já em espera, e a colocam em uma fila de 256. `propose_and_seal_block` retira até 64 da fila. Uma operação que falhe ao construir o bloco fica de fora e aparece em `rejected`. Após cada bloco, a fila mantém apenas o que ainda se aplica.
 
-The node file does not store the registry separately. `open_with_grants` replays blocks and each header checks the root. Opening with other grants returns `Genesis`.
+O arquivo do nó não armazena o registro separadamente. `open_with_grants` reproduz os blocos e cada cabeçalho verifica a raiz. Abrir com outras concessões retorna `Genesis`.
 
-`attest_status`, `attest_receipt`, `attest_root`, `attest_count`, `attest_policy_digest`, and `attest_inclusion_proof` read the registry at the tip.
+`attest_status`, `attest_receipt`, `attest_root`, `attest_count`, `attest_policy_digest` e `attest_inclusion_proof` leem o registro na ponta.
 
-## Attestation
+## Atestado
 
-Fields: `version` (1), `scheme` (1), `chain_id`, `genesis`, `audience`, `signer`, 32-byte `nonce`, `not_before`, `expires` (heights, inclusive), `claim`, and `signature`.
+Campos: `version` (1), `scheme` (1), `chain_id`, `genesis`, `audience`, `signer`, `nonce` de 32 bytes, `not_before`, `expires` (alturas, inclusivas), `claim` e `signature`.
 
-`Attestation::id` is BLAKE3 domain `AKG:CHAIN:ATTEST:v1` over all fields except signature. Signature is Ed25519 over `AKG:CHAIN:ATTEST:SIG:v1` followed by id.
+`Attestation::id` é o hash BLAKE3 no domínio `AKG:CHAIN:ATTEST:v1` sobre todos os campos exceto `signature`. A assinatura é Ed25519 sobre `AKG:CHAIN:ATTEST:SIG:v1` seguido do id.
 
-| `Claim` | Fields | Signer role |
+| `Claim` | Campos | Papel do signatário |
 | --- | --- | --- |
 | `Request` | `task`, `budget` | `Requester` |
-| `Artifact` | `request` (request id), `artifact` | `Author` |
+| `Artifact` | `request` (id da solicitação), `artifact` | `Author` |
 | `Evaluation` | `artifact`, `suite`, `environment`, `evidence`, `passed` | `Evaluator` |
-| `Approval` | `action`, `artifact`, `evaluation` (evaluation id), `policy` | `Approver` |
-| `Revocation` | `delegate`, `role` | grantor |
+| `Approval` | `action`, `artifact`, `evaluation` (id da avaliação), `policy` | `Approver` |
+| `Revocation` | `delegate`, `role` | concedente (`grantor`) |
 
-## Policy
+## Política
 
-`AttestPolicy` has Ed25519 keys per account and grants (`delegate`, `role`, `grantor`, `expires`). Each account–role pair appears at most once. `AttestPolicy::digest` covers keys and grants. Revocations are registry state and sit outside the digest.
+`AttestPolicy` contém chaves Ed25519 por conta e concessões (`delegate`, `role`, `grantor`, `expires`). Cada par conta–papel aparece no máximo uma vez. `AttestPolicy::digest` cobre chaves e concessões. Revogações fazem parte do estado do registro e ficam fora do digest.
 
-## Admission
+## Admissão
 
-`admit(att, height)` checks, in this order: version and scheme (`Attest("version")`), `chain_id`, `genesis`, and `audience` equal to the registry’s (`Attest("domain")`), account shape, height window (`Attest("window")`), known key and signature (`UnverifiedSignature`), signer and nonce not yet used (`Attest("replay")`), 4096 leaves in the registry (`Attest("full")`), and 64 attestations per signer (`Attest("quota")`).
+`admit(att, height)` verifica, nesta ordem: versão e esquema (`Attest("version")`), `chain_id`, `genesis` e `audience` iguais aos do registro (`Attest("domain")`), formato da conta, janela de altura (`Attest("window")`), chave conhecida e assinatura (`UnverifiedSignature`), signatário e nonce ainda não utilizados (`Attest("replay")`), limite de 4096 folhas no registro (`Attest("full")`) e limite de 64 atestados por signatário (`Attest("quota")`).
 
-A revocation is admitted only when the signer is the `grantor` of the grant (`Attest("authority")`). It takes effect from the height it was admitted.
+Uma revogação só é admitida quando o signatário é o `grantor` da concessão (`Attest("authority")`). Ela entra em vigor a partir da altura em que foi admitida.
 
-Admission does not require role and does not check links or content. A false evaluation signed by an account with a key is admitted.
+A admissão não exige papel e não verifica vínculos nem conteúdo. Uma avaliação falsa assinada por uma conta com chave é admitida.
 
-## Execution
+## Execução
 
-`execute(approval, action, artifact, height, effect)` runs `effect` after all checks. If `effect` fails, the approval stays unused and the registry does not change. If it passes, the approval is consumed and the receipt enters the MMR in the same call. Exclusion between concurrent calls is `&mut self`.
+`execute(approval, action, artifact, height, effect)` executa `effect` após todas as verificações. Se `effect` falhar, a aprovação permanece não utilizada e o registro não muda. Se passar, a aprovação é consumida e o recibo entra na MMR na mesma chamada. A exclusão entre chamadas concorrentes é garantida por `&mut self`.
 
-| Check | Error |
+| Verificação | Erro |
 | --- | --- |
-| unknown id | `Attest("unknown")` |
-| attestation is not `Approval` | `Attest("kind")` |
-| approval already consumed | `Attest("consumed")` |
-| height outside approval or evaluation window | `Attest("window")` |
-| approver or evaluator without current role | `Attest("authority")` |
-| `policy` differs from registry digest | `Attest("policy")` |
-| `action` differs from requested | `Attest("action")` |
-| `artifact` differs from request | `Attest("artifact")` |
-| evaluation missing, wrong type, or wrong artifact | `Attest("link")` |
-| evaluation with `passed = false` | `Attest("evaluation")` |
-| evaluator equals approver, or author equals one of them | `Attest("separation")` |
-| no artifact proposal from current author for current requester request | `Attest("link")` |
+| id desconhecido | `Attest("unknown")` |
+| atestado não é `Approval` | `Attest("kind")` |
+| aprovação já consumida | `Attest("consumed")` |
+| altura fora da janela de aprovação ou avaliação | `Attest("window")` |
+| aprovador ou avaliador sem papel vigente | `Attest("authority")` |
+| `policy` difere do digest do registro | `Attest("policy")` |
+| `action` difere da solicitada | `Attest("action")` |
+| `artifact` difere do solicitado | `Attest("artifact")` |
+| avaliação ausente, tipo errado ou artefato errado | `Attest("link")` |
+| avaliação com `passed = false` | `Attest("evaluation")` |
+| avaliador igual ao aprovador, ou autor igual a um deles | `Attest("separation")` |
+| nenhuma proposta de artefato de autor vigente para solicitação de solicitante vigente | `Attest("link")` |
 
 ## Status
 
-`status(id, height)` returns separate fields. None of them assert the statement is true.
+`status(id, height)` retorna campos separados. Nenhum deles afirma que a declaração é verdadeira.
 
-| Field | Meaning |
+| Campo | Significado |
 | --- | --- |
-| `signature_valid` | signature verified on admission |
-| `authority_confirmed` | signer has the claim type’s role at requested height |
-| `included` | leaf index in registry MMR |
-| `execution_recorded` | receipt leaf index when approval was executed |
-| `evidence_referenced` | statement cites an evidence hash; registry does not store evidence or verify fetchability |
+| `signature_valid` | assinatura verificada na admissão |
+| `authority_confirmed` | signatário possui o papel do tipo de claim na altura solicitada |
+| `included` | índice da folha na MMR do registro |
+| `execution_recorded` | índice da folha do recibo quando a aprovação foi executada |
+| `evidence_referenced` | declaração cita um hash de evidência; o registro não armazena a evidência nem verifica sua disponibilidade |
 
-`inclusion_proof(leaf)` returns proof, leaf, and root. Verification is `arkhe_verify_core::rbb::mmr::verify`.
+`inclusion_proof(leaf)` retorna prova, folha e raiz. A verificação é feita por `arkhe_verify_core::rbb::mmr::verify`.
 
-## Tests
+## Testes
 
-`cargo test -p arkhe-chain --test attest` runs 14 tests. Each invariant has at least one rejection: field changed after signature, signature from another domain, second execution, 16 concurrent executions with one effect, key without role, expired grant, revoked grant, approval for A used on B, and false statement that only gets provable statuses.
+`cargo test -p arkhe-chain --test attest` executa 14 testes. Cada invariante tem ao menos uma rejeição: campo alterado após assinatura, assinatura de outro domínio, segunda execução, 16 execuções concorrentes com um único efeito, chave sem papel, concessão expirada, concessão revogada, aprovação para A usada em B e declaração falsa que recebe apenas os status comprováveis.
 
-`cargo test -p arkhe-chain --test attest_chain` runs 5 tests with two nodes: the second replays operations and reaches the same root and receipt; a resigned block with one fewer operation, wrong order, other artifact, or repeated execution is rejected; transfer and operation share a block; reopened file rebuilds registry and refuses other grants.
+`cargo test -p arkhe-chain --test attest_chain` executa 5 testes com dois nós: o segundo reproduz operações e alcança a mesma raiz e recibo; um bloco reassinado com uma operação a menos, ordem incorreta, outro artefato ou execução repetida é rejeitado; transferência e operação compartilham um bloco; arquivo reaberto reconstrói o registro e recusa outras concessões.
 
-`cargo test -p arkhe-chain --test operator a_genesis_grant` covers the `grant` line: parsing, seven refused shapes, hash equal to `new_with_grants`, and binary does not create file for missing account and does not open file with different grants.
+`cargo test -p arkhe-chain --test operator a_genesis_grant` cobre a linha `grant`: análise (parsing), sete formatos recusados, hash igual ao de `new_with_grants`, e o binário não cria arquivo para conta ausente nem abre arquivo com concessões diferentes.
 
-There is no fork test, P2P sync test, or precommit test with blocks carrying operations.
+Não há teste de fork, teste de sincronização P2P nem teste de precommit com blocos carregando operações.
 
-The case where artifact author is also approver or evaluator is in code and has no test.
+O caso em que o autor do artefato também é aprovador ou avaliador está no código e não possui teste.
