@@ -149,6 +149,7 @@ fn license_pco_and_affine_eval_learner_behave_deterministically() {
     let input = LicenseInput {
         spdx_json: r#"{"spdxVersion":"SPDX-2.3"}"#.into(),
         artifact: b"binary-bytes".to_vec(),
+        sbom_signatures: vec![],
     };
     let out = propose_output(&input);
     assert!(out.compatible);
@@ -160,6 +161,7 @@ fn license_pco_and_affine_eval_learner_behave_deterministically() {
         obligations: BTreeMap::new(),
         permitted_obligations: BTreeSet::new(),
         require_zk: false,
+        zk_config: None,
     };
     let intent = sample_intent(out.digest());
     let (_, worker) = plan(&intent, vec![]);

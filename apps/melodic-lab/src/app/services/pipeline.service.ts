@@ -244,12 +244,12 @@ export class PipelineService {
         let explanation = '';
         if (diff === 0) {
           type = 'exact';
-          explanation = `Exact interval match (${valA > 0 ? '+' : ''}${valA} st)`;
+          explanation = `Correspondência exata de intervalo (${valA > 0 ? '+' : ''}${valA} st)`;
         } else if (diff <= tolerance) {
           type = 'tolerance';
-          explanation = `Tolerated interval (A: ${valA > 0 ? '+' : ''}${valA}, B: ${valB > 0 ? '+' : ''}${valB}, Δ ${diff} st)`;
+          explanation = `Intervalo tolerado (A: ${valA > 0 ? '+' : ''}${valA}, B: ${valB > 0 ? '+' : ''}${valB}, Δ ${diff} st)`;
         } else {
-          explanation = `Mismatch interval (A: ${valA}, B: ${valB})`;
+          explanation = `Intervalo divergente (A: ${valA}, B: ${valB})`;
         }
 
         alignmentSteps.unshift({
@@ -269,7 +269,7 @@ export class PipelineService {
           valA: a[curI - 1],
           valB: null,
           type: 'gap_b',
-          explanation: `Deletion in B / Insertion in A (${a[curI - 1]})`,
+          explanation: `Deleção em B / Inserção em A (${a[curI - 1]})`,
         });
         curI--;
       } else if (dir === 'left') {
@@ -279,7 +279,7 @@ export class PipelineService {
           valA: null,
           valB: b[curJ - 1],
           type: 'gap_a',
-          explanation: `Insertion in B / Deletion in A (${b[curJ - 1]})`,
+          explanation: `Inserção em B / Deleção em A (${b[curJ - 1]})`,
         });
         curJ--;
       } else {
@@ -337,7 +337,7 @@ export class PipelineService {
         precision: 0,
         f1: 0,
         val_scores: [],
-        reason: 'Insufficient negatives (minimum 2 required to split)',
+        reason: 'Negativos insuficientes (mínimo de 2 necessários para divisão)',
       };
     }
 
@@ -575,12 +575,12 @@ export class PipelineService {
       id: 'benjor-stewart',
       name: 'Jorge Ben × Rod Stewart',
       shortDesc: 'Taj Mahal (1972) × Da Ya Think I\'m Sexy? (1978)',
-      legalOutcome: 'Unconscious plagiarism acknowledged by Rod Stewart in 2012 autobiography. Royalties settled and redirected to UNICEF in perpetuity.',
+      legalOutcome: 'Plágio inconsciente reconhecido por Rod Stewart em sua autobiografia de 2012. Royalties acordados e redirecionados à UNICEF em caráter perpétuo.',
       yearA: 1972,
       yearB: 1978,
       clapCosine: 0.841,
-      historicalQuote: 'I held my hands up... I had been in Rio for Carnival and the melody had lodged itself in my subconscious.',
-      historicalQuoteAuthor: 'Rod Stewart (Autobiography, 2012), on the unintentional derivation of the chorus from Jorge Ben\'s "Taj Mahal".',
+      historicalQuote: 'Eu levantei as mãos e admiti... Estive no Rio para o Carnaval e a melodia ficou gravada no meu subconsciente.',
+      historicalQuoteAuthor: 'Rod Stewart (Autobiografia, 2012), sobre a derivação não intencional do refrão de "Taj Mahal", de Jorge Ben.',
       targetA: {
         id: 'A',
         title: 'Taj Mahal',
@@ -588,7 +588,7 @@ export class PipelineService {
         year: 1972,
         album: 'Ben (1972) / África Brasil (1976)',
         genre: 'Samba Rock / MPB',
-        historicalContext: 'Composed by Jorge Ben in Rio de Janeiro. Celebrated Brazilian anthem with an irresistible, infectious vocal scat refrain that captivated carnival revelers.',
+        historicalContext: 'Composta por Jorge Ben no Rio de Janeiro. Celebrado hino brasileiro com um refrão vocal contagiante que marcou os foliões do Carnaval.',
         recording: {
           mbid: '7be9baef-1f19-482a-a035-ff9c7c4f4a38',
           title: 'Taj Mahal',
@@ -634,10 +634,10 @@ export class PipelineService {
         source: 'vocals',
         notes: benJorNotes,
         bpm: 128,
-        originalKey: 'F# minor (Tê-tê-têtêretê)',
+        originalKey: 'F# menor (Tê-tê-têtêretê)',
         youtubeMusicUrl: 'https://music.youtube.com/search?q=Jorge+Ben+Taj+Mahal',
         youtubeVideoId: 'f0XzMfZqM-g',
-        hookTimestamp: '0:56 (Vocal Chorus Refrain)',
+        hookTimestamp: '0:56 (Refrão Vocal)',
         hookLyrics: 'Tê-tê-têtêretê, tê-tê-têtêretê... (C#5 -> A4 -> F#4 -> D4 -> F#4 -> D4)',
       },
       targetB: {
@@ -647,7 +647,7 @@ export class PipelineService {
         year: 1978,
         album: 'Blondes Have More Fun (1978)',
         genre: 'Disco Rock / Pop',
-        historicalContext: 'Rod Stewart visited Rio de Janeiro for Carnival in early 1978. In his autobiography, he wrote: "I held my hands up... the melody had lodged itself in my subconscious."',
+        historicalContext: 'Rod Stewart visitou o Rio de Janeiro no Carnaval no início de 1978. Em sua autobiografia, escreveu: "Eu levantei as mãos... a melodia ficou gravada no meu subconsciente."',
         recording: {
           mbid: 'c36d0b55-8d5f-4663-95aa-2831518f8eb0',
           title: "Da Ya Think I'm Sexy?",
@@ -693,10 +693,10 @@ export class PipelineService {
         source: 'vocals / synth lead',
         notes: rodStewartNotes,
         bpm: 112,
-        originalKey: 'D minor (ARP Quadra / Synth Riff)',
+        originalKey: 'Ré menor (ARP Quadra / Riff de Sintetizador)',
         youtubeMusicUrl: 'https://music.youtube.com/search?q=Rod+Stewart+Da+Ya+Think+I%27m+Sexy',
         youtubeVideoId: 'Hphwfq1wLJs',
-        hookTimestamp: '0:44 (Synth Lead & Chorus)',
+        hookTimestamp: '0:44 (Sintetizador Principal e Refrão)',
         hookLyrics: "If you want my body... (C5 -> A4 -> F4 -> D4 -> F4 -> D4)",
       },
       calibrationBenchmark: this.getBenchmarkPairs(),
@@ -740,12 +740,12 @@ export class PipelineService {
       id: 'chiffons-harrison',
       name: 'The Chiffons × George Harrison',
       shortDesc: "He's So Fine (1963) × My Sweet Lord (1970)",
-      legalOutcome: 'Bright Tunes Music v. Harrisongs Music (1976). Court found Harrison guilty of subconscious plagiarism ("subconscious copying").',
+      legalOutcome: 'Bright Tunes Music v. Harrisongs Music (1976). O tribunal considerou Harrison responsável por plágio inconsciente ("subconscious copying").',
       yearA: 1963,
       yearB: 1970,
       clapCosine: 0.792,
-      historicalQuote: 'Did Harrison deliberately use the music of He\'s So Fine? I do not believe he did so deliberately... but it is subconscious plagiarism nonetheless.',
-      historicalQuoteAuthor: 'U.S. District Judge Richard Owen (Bright Tunes Music v. Harrisongs Music, 1976).',
+      historicalQuote: 'Harrison usou deliberadamente a música de He\'s So Fine? Não acredito que tenha feito deliberadamente... mas ainda assim trata-se de plágio inconsciente.',
+      historicalQuoteAuthor: 'Juiz Distrital dos EUA Richard Owen (Bright Tunes Music v. Harrisongs Music, 1976).',
       targetA: {
         id: 'A',
         title: "He's So Fine",
@@ -753,7 +753,7 @@ export class PipelineService {
         year: 1963,
         album: "He's So Fine (Laurie Records)",
         genre: 'Doo-wop / Girl Group Pop',
-        historicalContext: 'Written by Ronnie Mack. Signature motive of G-E-D followed by grace notes and scalar ascent.',
+        historicalContext: 'Composta por Ronnie Mack. Motivo característico G-E-D seguido de notas de passagem e ascensão escalar.',
         recording: {
           mbid: '8a83fa71-5fa5-455a-bd5c-b179374026bb',
           title: "He's So Fine",
@@ -772,10 +772,10 @@ export class PipelineService {
         source: 'vocals',
         notes: chiffonsNotes,
         bpm: 122,
-        originalKey: 'G major (Motif A: G4-E4-D4)',
+        originalKey: 'Sol maior (Motivo A: G4-E4-D4)',
         youtubeMusicUrl: 'https://music.youtube.com/search?q=The+Chiffons+He%27s+So+Fine',
         youtubeVideoId: 'rinz9AKnPXc',
-        hookTimestamp: '0:12 (Intro Hook Motif)',
+        hookTimestamp: '0:12 (Motivo de Introdução)',
         hookLyrics: "He's so fine... (Doo-lang doo-lang doo-lang)",
       },
       targetB: {
@@ -784,8 +784,8 @@ export class PipelineService {
         artist: 'George Harrison',
         year: 1970,
         album: 'All Things Must Pass (Apple Records)',
-        genre: 'Folk Rock / Spiritual',
-        historicalContext: 'Judge Richard Owen ruled: "Did Harrison deliberately use the music of He\'s So Fine? I do not believe he did so deliberately... but it is subconscious plagiarism nonetheless."',
+        genre: 'Folk Rock / Espiritual',
+        historicalContext: 'O juiz Richard Owen decidiu: "Harrison usou deliberadamente a música de He\'s So Fine? Não acredito que tenha feito deliberadamente... mas ainda assim trata-se de plágio inconsciente."',
         recording: {
           mbid: 'c5208b04-20a8-4bb4-a82f-b4b3b1856c42',
           title: 'My Sweet Lord',
@@ -804,10 +804,10 @@ export class PipelineService {
         source: 'vocals',
         notes: harrisonNotes,
         bpm: 121,
-        originalKey: 'G major (Motif A: G4-E4-D4)',
+        originalKey: 'Sol maior (Motivo A: G4-E4-D4)',
         youtubeMusicUrl: 'https://music.youtube.com/search?q=George+Harrison+My+Sweet+Lord',
         youtubeVideoId: '04v-SdKeEpE',
-        hookTimestamp: '0:35 (Vocal Entry Chorus)',
+        hookTimestamp: '0:35 (Entrada Vocal do Refrão)',
         hookLyrics: "My sweet Lord... (Mm, my Lord...)",
       },
       calibrationBenchmark: this.getBenchmarkPairs(),
@@ -853,20 +853,20 @@ export class PipelineService {
       id: 'queen-vanillaice',
       name: 'Queen & Bowie × Vanilla Ice',
       shortDesc: 'Under Pressure (1981) × Ice Ice Baby (1990)',
-      legalOutcome: 'Vanilla Ice settled out of court, paying $4M to Queen & Bowie and granting David Bowie and all Queen members permanent songwriting co-credits.',
+      legalOutcome: 'Vanilla Ice fez acordo extrajudicial, pagando US$ 4 milhões ao Queen e David Bowie e concedendo coautoria permanente a Bowie e a todos os integrantes do Queen.',
       yearA: 1981,
       yearB: 1990,
       clapCosine: 0.885,
-      historicalQuote: "I was like, 'Mine\\'s not the same, it\\'s got a ding at the end!' Then I grew up and realized I had copied their song.",
-      historicalQuoteAuthor: 'Vanilla Ice (Interview, MTV/Dan Patrick Show)',
+      historicalQuote: "Eu dizia: 'A minha não é igual, tem um ding no final!' Depois amadureci e percebi que tinha copiado a música deles.",
+      historicalQuoteAuthor: 'Vanilla Ice (Entrevista, MTV / Dan Patrick Show)',
       targetA: {
         id: 'A',
         title: 'Under Pressure',
         artist: 'Queen & David Bowie',
         year: 1981,
         album: 'Hot Space (1982) / EMI Records',
-        genre: 'Rock / Post-Punk',
-        historicalContext: 'Composed during late-night Montreux jam session. John Deacon conceived the iconic two-bar repetitive ostinato bassline.',
+        genre: 'Rock / Pós-Punk',
+        historicalContext: 'Composta em uma jam session noturna em Montreux. John Deacon criou a icônica linha de baixo ostinato de dois compassos.',
         recording: {
           mbid: '50e82c58-4034-45b6-bc24-8178d8a7c295',
           title: 'Under Pressure',
@@ -885,11 +885,11 @@ export class PipelineService {
         source: 'bassline',
         notes: queenNotes,
         bpm: 116,
-        originalKey: 'D major (Bass: D3-D3-D3-D3-D3-D3-A2)',
+        originalKey: 'Ré maior (Baixo: D3-D3-D3-D3-D3-D3-A2)',
         youtubeMusicUrl: 'https://music.youtube.com/search?q=Queen+David+Bowie+Under+Pressure',
         youtubeVideoId: 'a01QQZyl-_I',
-        hookTimestamp: '0:02 (Iconic Bass Riff)',
-        hookLyrics: 'Bass groove: D3 - D3 - D3 - D3 - D3 - D3 - A2',
+        hookTimestamp: '0:02 (Riff Icônico de Baixo)',
+        hookLyrics: 'Groove de baixo: D3 - D3 - D3 - D3 - D3 - D3 - A2',
       },
       targetB: {
         id: 'B',
@@ -898,7 +898,7 @@ export class PipelineService {
         year: 1990,
         album: 'To the Extreme (SBK Records)',
         genre: 'Hip Hop / Pop Rap',
-        historicalContext: 'Produced by Earthquake. Sampler copied John Deacon\'s bassline with an added beat-3 syncopated sixteenth pickup.',
+        historicalContext: 'Produzida por Earthquake. O sampler copiou a linha de baixo de John Deacon com uma semicolcheia sincopada adicional no terceiro tempo.',
         recording: {
           mbid: '1234abcd-5678-90ef-1234-567890abcdef',
           title: 'Ice Ice Baby',
@@ -917,11 +917,11 @@ export class PipelineService {
         source: 'bassline',
         notes: vanillaIceNotes,
         bpm: 116,
-        originalKey: 'D major (Bass + "ting": D3-D3-D3-D3-D3-D3-D3-A2)',
+        originalKey: 'Ré maior (Baixo + "ting": D3-D3-D3-D3-D3-D3-D3-A2)',
         youtubeMusicUrl: 'https://music.youtube.com/search?q=Vanilla+Ice+Ice+Ice+Baby',
         youtubeVideoId: 'rog8ou-ZepE',
-        hookTimestamp: '0:08 (Bass Riff Entry)',
-        hookLyrics: 'All right stop, collaborate and listen... (Extra pickup note "ting")',
+        hookTimestamp: '0:08 (Entrada do Riff de Baixo)',
+        hookLyrics: 'All right stop, collaborate and listen... (Nota extra "ting")',
       },
       calibrationBenchmark: this.getBenchmarkPairs(),
     };
@@ -954,20 +954,20 @@ export class PipelineService {
       id: 'spirit-ledzeppelin',
       name: 'Spirit × Led Zeppelin',
       shortDesc: 'Taurus (1968) × Stairway to Heaven (1971)',
-      legalOutcome: 'Skidmore v. Led Zeppelin (9th Cir. en banc 2020). Jury and appellate court affirmed Led Zeppelin did not infringe, ruling chromatic descending basslines belong in the public musical commons.',
+      legalOutcome: 'Skidmore v. Led Zeppelin (9º Circuito en banc, 2020). Júri e corte de apelação confirmaram que o Led Zeppelin não cometeu infração, decidindo que linhas cromáticas descendentes pertencem ao domínio musical comum.',
       yearA: 1968,
       yearB: 1971,
       clapCosine: 0.720,
-      historicalQuote: 'The chromatic four-measure descending passage is a common musical building block that belongs in the public musical commons.',
-      historicalQuoteAuthor: '9th U.S. Circuit Court of Appeals (en banc decision, 2020)',
+      historicalQuote: 'A passagem cromática descendente de quatro compassos é um bloco construtivo musical comum que pertence ao patrimônio musical público.',
+      historicalQuoteAuthor: 'Tribunal de Apelações do 9º Circuito dos EUA (decisão en banc, 2020)',
       targetA: {
         id: 'A',
         title: 'Taurus',
         artist: 'Spirit',
         year: 1968,
         album: 'Spirit (Ode Records)',
-        genre: 'Psychedelic Rock / Instrumental',
-        historicalContext: 'Written by Randy California. Instrumental track featuring a descending chromatic arpeggiated acoustic guitar pattern.',
+        genre: 'Rock Psicodélico / Instrumental',
+        historicalContext: 'Composta por Randy California. Faixa instrumental com padrão arpejado cromático descendente ao violão.',
         recording: {
           mbid: '7890abcd-1234-5678-90ab-cdef12345678',
           title: 'Taurus',
@@ -986,11 +986,11 @@ export class PipelineService {
         source: 'acoustic guitar',
         notes: spiritNotes,
         bpm: 78,
-        originalKey: 'A minor (Arpeggio: A3-C4-E4-A4-B4-G#4-G4-F#4-F4)',
+        originalKey: 'Lá menor (Arpejo: A3-C4-E4-A4-B4-G#4-G4-F#4-F4)',
         youtubeMusicUrl: 'https://music.youtube.com/search?q=Spirit+Taurus+1968',
         youtubeVideoId: 'gFHLO_2_THg',
-        hookTimestamp: '0:45 (Acoustic Guitar Fingerpicking)',
-        hookLyrics: 'Descending chromatic arpeggio in A minor',
+        hookTimestamp: '0:45 (Dedilhado de Violão)',
+        hookLyrics: 'Arpejo cromático descendente em Lá menor',
       },
       targetB: {
         id: 'B',
@@ -999,7 +999,7 @@ export class PipelineService {
         year: 1971,
         album: 'Led Zeppelin IV (Atlantic Records)',
         genre: 'Hard Rock / Folk Rock',
-        historicalContext: 'Jimmy Page composed the acoustic intro at Headley Grange, Hampshire. The 9th Circuit affirmed fair use of standard chromatic line clichés.',
+        historicalContext: 'Jimmy Page compôs a introdução acústica em Headley Grange, Hampshire. O 9º Circuito confirmou o uso legítimo de clichês cromáticos padrão.',
         recording: {
           mbid: '9876fedc-ba98-7654-3210-fedcba987654',
           title: 'Stairway to Heaven',
@@ -1018,11 +1018,11 @@ export class PipelineService {
         source: 'acoustic guitar',
         notes: zeppelinNotes,
         bpm: 76,
-        originalKey: 'A minor (Acoustic Intro: A3-C4-E4-A4-B4-G#4-G4-F#4-F4)',
+        originalKey: 'Lá menor (Intro Acústica: A3-C4-E4-A4-B4-G#4-G4-F#4-F4)',
         youtubeMusicUrl: 'https://music.youtube.com/search?q=Led+Zeppelin+Stairway+to+Heaven',
         youtubeVideoId: 'QkF3oxziUI4',
-        hookTimestamp: '0:01 (Opening Acoustic Guitar Motif)',
-        hookLyrics: 'Iconic acoustic guitar fingerpicked intro',
+        hookTimestamp: '0:01 (Motivo Inicial de Violão)',
+        hookLyrics: 'Icônica introdução dedilhada ao violão',
       },
       calibrationBenchmark: this.getBenchmarkPairs(),
     };
@@ -1051,22 +1051,22 @@ export class PipelineService {
 
     const caseNegative: CasePreset = {
       id: 'control-negative',
-      name: 'Beethoven × Daft Punk (Negative Control)',
-      shortDesc: 'Symphony No. 5, Op. 67 (1808) × Get Lucky (2013)',
-      legalOutcome: 'True Negative: Completely unrelated compositions. Pipeline cleanly reports sub-threshold score, confirming zero false positives.',
+      name: 'Beethoven × Daft Punk (Controle Negativo)',
+      shortDesc: 'Sinfonia nº 5, Op. 67 (1808) × Get Lucky (2013)',
+      legalOutcome: 'Verdadeiro Negativo: composições completamente sem relação. O pipeline reporta pontuação abaixo do limiar, confirmando zero falsos positivos.',
       yearA: 1808,
       yearB: 2013,
       clapCosine: 0.124,
-      historicalQuote: 'Music is a higher revelation than all wisdom and philosophy.',
-      historicalQuoteAuthor: 'Ludwig van Beethoven — Unrelated artistic expressions across two centuries.',
+      historicalQuote: 'A música é uma revelação mais alta do que toda sabedoria e filosofia.',
+      historicalQuoteAuthor: 'Ludwig van Beethoven — Expressões artísticas independentes separadas por dois séculos.',
       targetA: {
         id: 'A',
         title: 'Symphony No. 5 in C Minor, Op. 67',
         artist: 'Ludwig van Beethoven',
         year: 1808,
-        album: 'Vienna Premiere',
-        genre: 'Classical / Symphonic',
-        historicalContext: 'Iconic four-note "Fate" motif (short-short-short-long).',
+        album: 'Estreia em Viena',
+        genre: 'Clássico / Sinfônico',
+        historicalContext: 'Icônico motivo de quatro notas do "Destino" (curta-curta-curta-longa).',
         recording: {
           mbid: 'b55e378f-6da0-4211-a83a-86cb73e72849',
           title: 'Symphony No. 5 in C minor, op. 67: I. Allegro con brio',
@@ -1085,11 +1085,11 @@ export class PipelineService {
         source: 'orchestral mix',
         notes: beethovenNotes,
         bpm: 108,
-        originalKey: 'C minor (Fate Motif: G4-G4-G4-Eb4)',
+        originalKey: 'Dó menor (Motivo do Destino: G4-G4-G4-Eb4)',
         youtubeMusicUrl: 'https://music.youtube.com/search?q=Beethoven+Symphony+No+5',
         youtubeVideoId: 'fOk8Tm815lE',
-        hookTimestamp: '0:01 (Fate Motif Opening)',
-        hookLyrics: 'Fate Motif: G4 - G4 - G4 - Eb4',
+        hookTimestamp: '0:01 (Abertura do Motivo do Destino)',
+        hookLyrics: 'Motivo do Destino: G4 - G4 - G4 - Eb4',
       },
       targetB: {
         id: 'B',
@@ -1098,7 +1098,7 @@ export class PipelineService {
         year: 2013,
         album: 'Random Access Memories (Columbia)',
         genre: 'Disco / Funk',
-        historicalContext: 'Modern funk groove based on minor pentatonic vocal hooks.',
+        historicalContext: 'Groove funk moderno baseado em ganchos vocais em pentatônica menor.',
         recording: {
           mbid: '499e7d36-8a8b-493e-a745-f98aa3ffc2b4',
           title: 'Get Lucky',
@@ -1117,10 +1117,10 @@ export class PipelineService {
         source: 'vocals',
         notes: daftPunkNotes,
         bpm: 116,
-        originalKey: 'F#m / Bm (Pentatonic)',
+        originalKey: 'F#m / Bm (Pentatônica)',
         youtubeMusicUrl: 'https://music.youtube.com/search?q=Daft+Punk+Get+Lucky',
         youtubeVideoId: '5NV6Rdv1a3I',
-        hookTimestamp: '0:55 (Chorus Hook)',
+        hookTimestamp: '0:55 (Gancho do Refrão)',
         hookLyrics: "We've come too far to give up who we are...",
       },
       calibrationBenchmark: this.getBenchmarkPairs(),

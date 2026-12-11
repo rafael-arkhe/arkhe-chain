@@ -133,9 +133,9 @@ pub fn c2pa_claim_signing_payload(
     Ok(hex::encode(payload))
 }
 
-/// Verify an Arkhe C2PA claim signature against pinned Ed25519 trust roots.
-/// Standard C2PA/COSE validation, trust-root provenance and signer intent are
-/// explicitly not performed by this profile.
+/// Verify an Arkhe C2PA claim signature (either the legacy `arkhe-c2pa-claim-signature-v1`
+/// Ed25519 profile or the standard `c2pa-cose-sign1-x509-v1` COSE_Sign1 + X.509 profile).
+/// Offline verification grants no execution authority (`authority: false` always).
 #[wasm_bindgen]
 pub fn verify_c2pa_claim_signature(
     envelope_json: &str,
@@ -143,6 +143,20 @@ pub fn verify_c2pa_claim_signature(
 ) -> Result<String, JsValue> {
     let result = arkhe_verify_core::c2pa::signature::verify(envelope_json, trust_roots_json)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    serde_json::to_string(&result).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Verify a standard C2PA COSE_Sign1 signature and X.509 certificate chain offline
+/// against caller-supplied trust anchors (`c2pa-cose-sign1-x509-v1`).
+/// Deterministic, bounded, and offline; grants no execution authority.
+#[wasm_bindgen]
+pub fn verify_c2pa_standard_signature(
+    envelope_json: &str,
+    trust_roots_json: &str,
+) -> Result<String, JsValue> {
+    let result =
+        arkhe_verify_core::c2pa::signature::verify_standard(envelope_json, trust_roots_json)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
     serde_json::to_string(&result).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 

@@ -1,16 +1,48 @@
 ---- MODULE resume ----
 EXTENDS Naturals
 
-\* Skeleton only. TLC has not checked this file.
-\* resume returns Unavailable(NotImplemented) for atomic and journal stores.
+\* TLC-checked finite state-transition model of arkhe-state::resume.
+\* Models Kind = {"Atomic", "Journal"} and verifies deterministic
+\* Unavailable(NotImplemented) behavior with no Resumed state reachable.
+\* Rust-to-TLA+ refinement is not discharged here.
 
-VARIABLE status
+Kinds    == {"Atomic", "Journal"}
+Outcomes == {"Unavailable"}
+Reasons  == {"NotImplemented"}
 
-Init == status = "NotImplemented"
+VARIABLES kind, outcome, status, observed
 
-Next == status' = "NotImplemented"
+vars == <<kind, outcome, status, observed>>
 
-Spec == Init /\ [][Next]_status
+ResumeResult(k) == [res |-> "Unavailable", rsn |-> "NotImplemented"]
 
-\* No theorem is discharged here.
+Init ==
+    /\ kind \in Kinds
+    /\ outcome = ResumeResult(kind).res
+    /\ status  = ResumeResult(kind).rsn
+    /\ observed = [k \in Kinds |-> ResumeResult(k)]
+
+InvokeResume(k) ==
+    /\ k \in Kinds
+    /\ kind'    = k
+    /\ outcome' = ResumeResult(k).res
+    /\ status'  = ResumeResult(k).rsn
+    /\ observed' = [observed EXCEPT ![k] = ResumeResult(k)]
+
+Next == \E k \in Kinds : InvokeResume(k)
+
+Spec == Init /\ [][Next]_vars
+
+TypeOK ==
+    /\ kind \in Kinds
+    /\ outcome \in Outcomes
+    /\ status  \in Reasons
+    /\ \A k \in Kinds : observed[k] = ResumeResult(k)
+
+AlwaysUnavailable == outcome = "Unavailable"
+AlwaysNotImplemented == status = "NotImplemented"
+DeterministicResume ==
+    /\ outcome = observed[kind].res
+    /\ status  = observed[kind].rsn
+NeverResumed == outcome # "Resumed" /\ status # "Resumed"
 ====

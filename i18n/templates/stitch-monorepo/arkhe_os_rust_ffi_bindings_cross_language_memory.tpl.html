@@ -1,0 +1,478 @@
+<body class="bg-background text-on-surface font-mono-sm text-mono-sm overflow-hidden select-none antialiased h-screen flex flex-col">
+<!-- ========================================================================= -->
+<!-- 1. TopNavBar (Shared Component JSON Source of Truth)                      -->
+<!-- ========================================================================= -->
+<header class="flex justify-between items-center w-full px-space-md h-12 bg-surface dark:bg-surface border-b border-outline-variant z-50 shrink-0">
+<!-- Left Section: Logo & Brand Anchor -->
+<div class="flex items-center gap-space-md">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary-container" style="font-variation-settings: 'FILL' 1;">terminal</span>
+<span class="text-headline-md font-headline-md font-bold tracking-tight text-primary dark:text-primary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.arkhe_os"}}</span>
+</div>
+<span class="px-1.5 py-0.5 rounded bg-surface-container-high border border-outline-variant text-primary-fixed-dim font-label-caps text-label-caps">
+        {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.v0_2_0"}}
+      </span>
+<!-- Primary Navigation Links from JSON Anchor -->
+<nav class="hidden md:flex items-center gap-space-lg ml-space-md">
+<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm hover:bg-surface-container-high transition-colors duration-150" href="#">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.monorepo_explorer"}}</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm hover:bg-surface-container-high transition-colors duration-150" href="#">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.pipeline_gguf_de_4_portoes"}}</a>
+<!-- Active Link Determined Semantically: Formal Verification -->
+<a class="border-b-2 border-primary-container dark:border-primary-container text-primary dark:text-primary pb-1 font-mono-sm text-mono-sm" href="#">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.verificacao_formal"}}</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm hover:bg-surface-container-high transition-colors duration-150" href="#">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.matriz_adr"}}</a>
+</nav>
+</div>
+<!-- Center/Context Status Badges -->
+<div class="hidden xl:flex items-center gap-2">
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-surface-container-lowest border border-outline-variant text-on-surface-variant font-label-caps text-label-caps">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary-container status-pulse"></span>
+        {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.libarkhe_verify_core_so"}}
+      </span>
+<span class="inline-flex items-center px-2 py-0.5 rounded bg-surface-container-lowest border border-outline-variant text-tertiary-fixed font-label-caps text-label-caps">
+        {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.abi_c_unwind_stable"}}
+      </span>
+<span class="inline-flex items-center px-2 py-0.5 rounded bg-surface-container-lowest border border-outline-variant text-secondary font-label-caps text-label-caps">
+        {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.panic_abort_fail_closed"}}
+      </span>
+</div>
+<!-- Right Controls & Actions -->
+<div class="flex items-center gap-space-sm">
+<div class="hidden lg:flex items-center gap-1.5 text-outline font-label-caps text-label-caps pr-2 border-r border-outline-variant">
+<span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.raiz_0x8f2a_c01d"}}</span>
+<span class="px-1 bg-surface-container-high text-tertiary rounded text-[9px]">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.mmr_verificado"}}</span>
+</div>
+<button class="px-2.5 py-1 rounded bg-surface-container border border-outline hover:border-primary-container text-primary font-mono-sm text-mono-sm flex items-center gap-1.5 transition-colors duration-150 active:opacity-80">
+<span class="material-symbols-outlined text-[14px]">memory</span>
+<span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.run_valgrind_asan"}}</span>
+</button>
+<button class="px-2.5 py-1 rounded bg-primary-container hover:bg-secondary-fixed text-on-primary-container font-mono-sm text-mono-sm font-semibold flex items-center gap-1.5 transition-all duration-150 shadow-[0_0_8px_rgba(0,240,255,0.3)] active:opacity-80">
+<span class="material-symbols-outlined text-[14px]">content_copy</span>
+<span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.copiar_cabecalho_c"}}</span>
+</button>
+<!-- Trailing JSON Icon Actions -->
+<div class="flex items-center gap-1 ml-1 text-on-surface-variant">
+<button class="p-1 hover:text-primary transition-colors" title="{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.terminal"}}"><span class="material-symbols-outlined">terminal</span></button>
+<button class="p-1 hover:text-primary transition-colors" title="{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.shield"}}"><span class="material-symbols-outlined">shield</span></button>
+<button class="p-1 hover:text-primary transition-colors" title="{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.hub"}}"><span class="material-symbols-outlined">hub</span></button>
+<button class="p-1 hover:text-primary transition-colors" title="{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.tune"}}"><span class="material-symbols-outlined">tune</span></button>
+</div>
+</div>
+</header>
+<!-- ========================================================================= -->
+<!-- Main Workbench Split Screen                                               -->
+<!-- ========================================================================= -->
+<div class="flex-1 flex overflow-hidden">
+<!-- ======================================================================= -->
+<!-- 2. Left Sidebar (SideNavBar Shell Layout & Crate Tree)                 -->
+<!-- ======================================================================= -->
+<aside class="w-64 flex flex-col justify-between py-space-sm bg-surface-container-lowest border-r border-outline-variant shrink-0 z-40 overflow-y-auto">
+<!-- Top Section: Identity & Navigation Hierarchy -->
+<div class="flex flex-col gap-space-sm">
+<!-- Header Operator Identity from SideNavBar JSON -->
+<div class="px-space-sm pb-2 border-b border-outline-variant">
+<div class="flex items-center justify-between">
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.identidade_da_chave_do_operador"}}</span>
+<span class="inline-block w-2 h-2 rounded-full bg-tertiary-fixed-dim"></span>
+</div>
+<div class="text-mono-sm font-mono-sm text-primary font-bold mt-1">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.raiz_0x8f2a_c01d"}}</div>
+<div class="text-[10px] text-tertiary font-mono-sm">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.mmr_verificado_zero_desvio"}}</div>
+</div>
+<!-- Primary Workspace Tabs from JSON (Active: Prover Lemmata / AST) -->
+<div class="flex flex-col gap-0.5">
+<div class="px-space-sm py-1 text-label-caps font-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.bancadas_do_sistema"}}</div>
+<a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm" href="#">
+<span class="material-symbols-outlined">account_tree</span>
+<span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.ast_wormgraph"}}</span>
+</a>
+<a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm" href="#">
+<span class="material-symbols-outlined">verified_user</span>
+<span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.gguf_gates"}}</span>
+</a>
+<!-- Active Workspace Anchor Tab -->
+<a class="flex items-center gap-2 px-space-sm py-1.5 border-l-2 border-primary-container bg-surface-container-low text-primary font-mono-sm text-mono-sm" href="#">
+<span class="material-symbols-outlined text-primary-container">rule</span>
+<span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.prover_lemmata"}}</span>
+</a>
+<a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm" href="#">
+<span class="material-symbols-outlined">monitoring</span>
+<span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.log_de_telemetria"}}</span>
+</a>
+<a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm" href="#">
+<span class="material-symbols-outlined">lock_clock</span>
+<span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.cadeia_de_auditoria"}}</span>
+</a>
+</div>
+<!-- Crate Module Tree (ABI Boundary Explorer) -->
+<div class="mt-2 flex flex-col gap-0.5 border-t border-outline-variant pt-2">
+<div class="px-space-sm py-1 flex items-center justify-between text-label-caps font-label-caps text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.arvore_de_modulos_da_crate"}}</span>
+<span class="text-[9px] text-primary-fixed-dim">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.abi_v0_2_0"}}</span>
+</div>
+<div class="flex flex-col">
+<div class="flex items-center justify-between px-space-sm py-1 text-on-surface-variant hover:bg-surface-container cursor-pointer font-mono-sm text-mono-sm">
+<span class="flex items-center gap-1.5"><span class="material-symbols-outlined text-[14px]">description</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.src_lib_rs"}}</span>
+<span class="text-[9px] text-outline">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.root"}}</span>
+</div>
+<!-- Active File ffi.rs -->
+<div class="flex items-center justify-between px-space-sm py-1 bg-surface-container-low border-l-2 border-primary-container text-primary font-mono-sm text-mono-sm font-semibold cursor-pointer">
+<span class="flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary status-pulse"></span>
+<span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.src_ffi_rs"}}</span>
+</span>
+<span class="text-[9px] bg-primary-container/20 text-primary-fixed-dim px-1 rounded border border-primary-container/40">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.ffi"}}</span>
+</div>
+<div class="flex items-center justify-between px-space-sm py-1 text-on-surface-variant hover:bg-surface-container cursor-pointer font-mono-sm text-mono-sm">
+<span class="flex items-center gap-1.5 text-on-surface-variant/80"><span class="material-symbols-outlined text-[14px]">lock</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.src_gguf_rs"}}</span>
+<span class="text-[9px] text-outline">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.g1"}}</span>
+</div>
+<div class="flex items-center justify-between px-space-sm py-1 text-on-surface-variant hover:bg-surface-container cursor-pointer font-mono-sm text-mono-sm">
+<span class="flex items-center gap-1.5 text-on-surface-variant/80"><span class="material-symbols-outlined text-[14px]">lock</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.src_canon_rs"}}</span>
+<span class="text-[9px] text-outline">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.g2"}}</span>
+</div>
+<div class="flex items-center justify-between px-space-sm py-1 text-on-surface-variant hover:bg-surface-container cursor-pointer font-mono-sm text-mono-sm">
+<span class="flex items-center gap-1.5 text-on-surface-variant/80"><span class="material-symbols-outlined text-[14px]">lock</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.src_gate3_rs"}}</span>
+<span class="text-[9px] text-outline">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.g3"}}</span>
+</div>
+<div class="flex items-center justify-between px-space-sm py-1 text-on-surface-variant hover:bg-surface-container cursor-pointer font-mono-sm text-mono-sm">
+<span class="flex items-center gap-1.5 text-on-surface-variant/80"><span class="material-symbols-outlined text-[14px]">lock</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.src_gate4_rs"}}</span>
+<span class="text-[9px] text-outline">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.g4"}}</span>
+</div>
+<div class="flex items-center justify-between px-space-sm py-1 text-on-surface-variant hover:bg-surface-container cursor-pointer font-mono-sm text-mono-sm">
+<span class="flex items-center gap-1.5"><span class="material-symbols-outlined text-[14px] text-secondary">code</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.include_arkhe_verify_h"}}</span>
+<span class="text-[9px] text-secondary font-mono-sm">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.c_abi"}}</span>
+</div>
+<div class="flex items-center justify-between px-space-sm py-1 text-on-surface-variant hover:bg-surface-container cursor-pointer font-mono-sm text-mono-sm">
+<span class="flex items-center gap-1.5"><span class="material-symbols-outlined text-[14px] text-tertiary-fixed-dim">terminal</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.python_arkhe_ffi_py"}}</span>
+<span class="text-[9px] text-tertiary font-mono-sm">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.ctypes"}}</span>
+</div>
+</div>
+</div>
+<!-- Memory Safety & ABI Lemmata Checklist -->
+<div class="mt-2 px-space-sm border-t border-outline-variant pt-2 flex flex-col gap-1.5">
+<div class="text-label-caps font-label-caps text-outline mb-0.5">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.seguranca_de_memoria_e_lemas_abi"}}</div>
+<div class="flex items-center justify-between p-1 rounded bg-surface-container-low border border-outline-variant/60">
+<span class="text-[10px] text-on-surface font-mono-sm">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.l1_zero_copiar_lifetime"}}</span>
+<span class="px-1 text-[9px] bg-tertiary-container/15 text-tertiary font-bold rounded">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.q_e_d"}}</span>
+</div>
+<div class="flex items-center justify-between p-1 rounded bg-surface-container-low border border-outline-variant/60">
+<span class="text-[10px] text-on-surface font-mono-sm">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.l2_panic_boundary_guard"}}</span>
+<span class="px-1 text-[9px] bg-tertiary-container/15 text-tertiary font-bold rounded">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.q_e_d"}}</span>
+</div>
+<div class="flex items-center justify-between p-1 rounded bg-surface-container-low border border-outline-variant/60">
+<span class="text-[10px] text-on-surface font-mono-sm">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.l3_null_ptr_alignment"}}</span>
+<span class="px-1 text-[9px] bg-tertiary-container/15 text-tertiary font-bold rounded">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.q_e_d"}}</span>
+</div>
+<div class="flex items-center justify-between p-1 rounded bg-surface-container-low border border-outline-variant/60">
+<span class="text-[10px] text-on-surface font-mono-sm">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.l4_buffer_ownership_prot"}}</span>
+<span class="px-1 text-[9px] bg-secondary-container/20 text-secondary font-bold rounded">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.proved"}}</span>
+</div>
+<div class="flex items-center justify-between p-1 rounded bg-surface-container-low border border-outline-variant/60">
+<span class="text-[10px] text-on-surface font-mono-sm">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.l5_utf_8_invariant_defense"}}</span>
+<span class="px-1 text-[9px] bg-tertiary-container/15 text-tertiary font-bold rounded">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.q_e_d"}}</span>
+</div>
+</div>
+</div>
+<!-- Footer Section: CTA & Docs/Settings from JSON -->
+<div class="px-space-sm pt-2 border-t border-outline-variant flex flex-col gap-2">
+<!-- CTA from JSON: "EXEC PROVER" adapted with ASAN action -->
+<button class="w-full py-1.5 px-space-sm bg-primary-container text-on-primary-container font-mono-sm text-mono-sm font-bold rounded flex items-center justify-center gap-1.5 hover:bg-secondary-fixed transition-all duration-150 shadow-[0_0_10px_rgba(0,240,255,0.25)] active:scale-[0.99]">
+<span class="material-symbols-outlined text-[15px]">security</span>
+<span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.executar_suite_asan_valgrind"}}</span>
+</button>
+<div class="flex items-center justify-between pt-1 text-on-surface-variant font-mono-sm text-mono-sm">
+<a class="flex items-center gap-1 hover:text-primary transition-colors" href="#">
+<span class="material-symbols-outlined text-[15px]">settings</span>
+<span>{{t "common.settings"}}</span>
+</a>
+<a class="flex items-center gap-1 hover:text-primary transition-colors" href="#">
+<span class="material-symbols-outlined text-[15px]">menu_book</span>
+<span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.docs"}}</span>
+</a>
+</div>
+</div>
+</aside>
+<!-- ======================================================================= -->
+<!-- 3. Main Central Workspace (Code Editor & Integrated Terminal)           -->
+<!-- ======================================================================= -->
+<main class="flex-1 flex flex-col bg-surface border-r border-outline-variant min-w-0 overflow-hidden">
+<!-- Editor Tab Bar -->
+<div class="h-9 bg-surface-container-lowest border-b border-outline-variant flex items-center justify-between px-space-md shrink-0">
+<div class="flex items-center h-full">
+<div class="h-full flex items-center gap-2 px-space-md bg-surface border-r border-outline-variant border-t-2 border-t-primary-container text-primary font-mono-sm text-mono-sm">
+<span class="w-2 h-2 rounded-full bg-tertiary-container status-pulse"></span>
+<span class="font-bold">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.src_ffi_rs"}}</span>
+<span class="text-[10px] text-outline">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.142_lines"}}</span>
+<span class="material-symbols-outlined text-[13px] text-outline hover:text-on-surface cursor-pointer ml-1">close</span>
+</div>
+<div class="h-full flex items-center gap-2 px-space-md text-on-surface-variant hover:text-on-surface border-r border-outline-variant cursor-pointer font-mono-sm text-mono-sm">
+<span class="material-symbols-outlined text-[14px]">code</span>
+<span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.include_arkhe_verify_h"}}</span>
+</div>
+<div class="h-full flex items-center gap-2 px-space-md text-on-surface-variant hover:text-on-surface border-r border-outline-variant cursor-pointer font-mono-sm text-mono-sm">
+<span class="material-symbols-outlined text-[14px]">terminal</span>
+<span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.python_arkhe_ffi_py"}}</span>
+</div>
+</div>
+<div class="flex items-center gap-2">
+<span class="px-2 py-0.5 rounded bg-surface-container-high border border-outline-variant text-[10px] text-primary font-mono-sm">
+            {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.no_mangle_pub_extern_c"}}
+          </span>
+<span class="px-2 py-0.5 rounded bg-tertiary/10 border border-tertiary/30 text-[10px] text-tertiary font-label-caps font-semibold">
+            {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.prova_zero_panico_conforme_c_abi"}}
+          </span>
+</div>
+</div>
+<!-- Description Banner -->
+<div class="p-space-sm bg-surface-container-low border-b border-outline-variant shrink-0 flex items-start gap-2">
+<span class="material-symbols-outlined text-primary-container text-[18px] mt-0.5">verified</span>
+<div class="flex-1 text-[11px] font-mono-sm text-on-surface-variant leading-relaxed">
+<span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.rust_c_abi_compatibility_layer_arkhe"}}</span>
+          {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.expoe_a_verificacao_do_pipeline_de_p"}}
+        </div>
+</div>
+<!-- Center Code Editor with Syntax Highlighting -->
+<div class="flex-1 overflow-auto bg-surface p-space-md font-mono-sm text-mono-sm text-on-surface leading-5 select-text">
+<div class="flex">
+<!-- Line Numbers -->
+<div class="pr-space-md text-right text-outline/50 select-none border-r border-outline-variant/50 mr-space-md flex flex-col font-mono-sm">
+<span>01</span><span>02</span><span>03</span><span>04</span><span>05</span>
+<span>06</span><span>07</span><span>08</span><span>09</span><span>10</span>
+<span>11</span><span>12</span><span>13</span><span>14</span><span>15</span>
+<span>16</span><span>17</span><span>18</span><span>19</span><span>20</span>
+<span>21</span><span>22</span><span>23</span><span>24</span><span>25</span>
+<span>26</span><span>27</span><span>28</span><span>29</span><span>30</span>
+<span>31</span><span>32</span><span>33</span><span>34</span><span>35</span>
+<span>36</span><span>37</span><span>38</span><span>39</span><span>40</span>
+</div>
+<!-- Code Stream -->
+<div class="flex-1 overflow-x-auto whitespace-pre">
+<span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.arkhe_core_verificacao_formal_c_abi"}}</span>
+<span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.use"}}</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.std_ffi_c_char_cstring"}}
+<span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.use"}}</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.std_panic_catch_unwind_assertunwinds"}}
+<span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.use"}}</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.std_slice"}}
+
+<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.repr_c"}}</span>
+<span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.pub_struct"}}</span> <span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.arkheverdict"}}</span> {
+    <span class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.pub_status"}}</span> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.u32"}}</span>,         <span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.0_verificado_1_provafail_2_panicinte"}}</span>
+<span class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.pub_error_code"}}</span> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.i32"}}</span>,     <span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.negative_values_indicate_fail_closed"}}</span>
+<span class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.pub_details"}}</span> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.const_c_char"}}</span>,
+}
+
+<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.repr_c"}}</span>
+<span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.pub_struct"}}</span> <span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.arkhebytebuffer"}}</span> {
+    <span class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.pub_data"}}</span> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.mut_u8"}}</span>,
+    <span class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.pub_len"}}</span> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.usize"}}</span>,
+    <span class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.pub_cap"}}</span> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.usize"}}</span>,
+}
+
+<span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.main_gate_1_4_verification_entry_poi"}}</span>
+<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.no_mangle"}}</span>
+<span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.pub_unsafe_extern_c_fn"}}</span> <span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.arkhe_verify_gguf"}}</span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.ptr"}} <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.const_u8"}}</span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.len"}} <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.usize"}}</span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.policy_ptr"}} <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.const_u8"}}</span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.policy_len"}} <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.usize"}}</span>,
+) -&gt; <span class="text-primary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.arkheverdict"}}</span> {
+    <span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.l3_explicit_null_pointer_pre_derefer"}}</span>
+<span class="text-secondary">if</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.ptr_is_null_policy_ptr_is_null_len_0"}}
+        <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.return"}}</span> <span class="text-primary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.arkheverdict"}}</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.status_2_error_code_101"}} <span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.err_null_ptr_deref_attempt"}}</span>
+            {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.details_c"}}<span class="text-tertiary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.null_or_zero_sized_pointer_rejected"}}</span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.as_ptr"}}
+
+    <span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.l2_catch_unwind_panic_boundary_guard"}}</span>
+<span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.let"}}</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.result_catch_unwind_assertunwindsafe"}}
+        <span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.l1_safe_borrowed_slice_via_from_raw"}}</span>
+<span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.let"}}</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.model_bytes_slice_from_raw_parts_ptr"}}
+        <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.let"}}</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.policy_bytes_slice_from_raw_parts_po"}}
+
+        <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.crate"}}</span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.pipeline_execute_gates_1_to_4_model"}}
+
+    <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.match"}}</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.result_ok_ok_verdict"}} <span class="text-primary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.arkheverdict"}}</span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.from_engine_verdict_ok_err_err"}} <span class="text-primary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.arkheverdict"}}</span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.err_proof_failed_err_err_panic_paylo"}}
+            <span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.fail_closed_deterministic_trap_zero"}}</span>
+<span class="text-primary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.arkheverdict"}}</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.status_2_error_code_99"}} <span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.verdict_code_panic_isolated"}}</span>
+                {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.details_c"}}<span class="text-error">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.fatal_engine_panic_intercepted_clean"}}</span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.as_ptr_2"}}
+
+<span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.l4_deterministic_buffer_freeing_prot"}}</span>
+<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.no_mangle"}}</span>
+<span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.pub_unsafe_extern_c_fn"}}</span> <span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.arkhe_free_byte_buffer"}}</span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.buf"}} <span class="text-primary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.arkhebytebuffer"}}</span>) {
+    <span class="text-secondary">if</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.buf_data_is_null_buf_cap_0"}}
+        <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.drop"}}</span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.vec_from_raw_parts_buf_data_buf_len"}}
+          </div>
+</div>
+</div>
+<!-- Integrated Interactive FFI Terminal -->
+<div class="h-48 bg-surface-container-lowest border-t border-outline-variant flex flex-col shrink-0">
+<!-- Terminal Bar -->
+<div class="h-7 bg-surface-container px-space-md border-b border-outline-variant flex items-center justify-between text-label-caps font-label-caps">
+<div class="flex items-center gap-2 text-primary">
+<span class="material-symbols-outlined text-[14px]">terminal</span>
+<span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.harness_ffi_integrado_e_bancada_valg"}}</span>
+<span class="text-[9px] text-tertiary bg-tertiary-container/20 px-1 rounded">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.todos_os_harnesses_aprovados"}}</span>
+</div>
+<div class="flex items-center gap-3 text-outline">
+<span class="flex items-center gap-1"><span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.asan_clean"}}</span>
+<span class="flex items-center gap-1"><span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.valgrind_0_leak"}}</span>
+<span class="hover:text-primary cursor-pointer"><span class="material-symbols-outlined text-[13px]">refresh</span></span>
+</div>
+</div>
+<!-- Terminal Output Area -->
+<div class="flex-1 p-space-sm font-mono-sm text-mono-sm overflow-y-auto leading-relaxed text-on-surface">
+<div class="text-outline">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.gcc_wall_werror_i_include_o_test_ffi"}}</div>
+<div class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.ok_compilation_succeeded_zero_warnin"}}</div>
+<div class="text-outline mt-1">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.valgrind_leak_check_full_show_leak_k"}}</div>
+<div class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.39418_memcheck_a_memory_error_detect"}}</div>
+<div class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.39418_invoking_arkhe_verify_gguf_wit"}}</div>
+<div class="text-tertiary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.39418_gate_1_4_verification_complete"}}</div>
+<div class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.39418_heap_summary_in_use_at_exit_0"}}</div>
+<div class="text-tertiary-fixed font-bold">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.39418_all_heap_blocks_were_freed_no"}}</div>
+<div class="text-outline mt-1">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.python3_scripts_generate_gguf_vector"}}</div>
+<div class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.ffi_parity_python_ctypes_rust_libark"}}</div>
+</div>
+</div>
+</main>
+<!-- ======================================================================= -->
+<!-- 4. Right Panel (Cross-Language Security & ABI Matrix)                   -->
+<!-- ======================================================================= -->
+<aside class="w-80 flex flex-col bg-surface-container-lowest shrink-0 overflow-y-auto">
+<!-- Panel Header -->
+<div class="p-space-sm bg-surface-container-low border-b border-outline-variant flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[16px]">verified</span>
+<span class="text-headline-md font-headline-md text-sm font-bold text-primary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.matriz_de_invariantes_abi"}}</span>
+</div>
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-tertiary font-label-caps text-[9px] border border-outline-variant">
+          {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.fail_closed"}}
+        </span>
+</div>
+<!-- Invariant Defense Cards (Tonal Stratification) -->
+<div class="p-space-sm flex flex-col gap-space-sm border-b border-outline-variant">
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.critical_defense_guards"}}</span>
+<!-- Guard 1 -->
+<div class="p-2 rounded bg-surface-container border border-outline-variant flex flex-col gap-1">
+<div class="flex items-center justify-between">
+<span class="font-bold text-primary font-mono-sm text-mono-sm">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.unwind_isolation"}}</span>
+<span class="text-[9px] px-1 bg-tertiary/10 text-tertiary rounded font-label-caps">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.100_defended"}}</span>
+</div>
+<p class="text-[11px] text-on-surface-variant font-mono-sm">
+            {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.catch_unwind_catch_all_guarantees_ze"}}
+          </p>
+</div>
+<!-- Guard 2 -->
+<div class="p-2 rounded bg-surface-container border border-outline-variant flex flex-col gap-1">
+<div class="flex items-center justify-between">
+<span class="font-bold text-primary font-mono-sm text-mono-sm">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.buffer_ownership"}}</span>
+<span class="text-[9px] px-1 bg-tertiary/10 text-tertiary rounded font-label-caps">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.0_leaks_clean"}}</span>
+</div>
+<p class="text-[11px] text-on-surface-variant font-mono-sm">
+            {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.paired_arkhe_free_destructors_preven"}}
+          </p>
+</div>
+<!-- Guard 3 -->
+<div class="p-2 rounded bg-surface-container border border-outline-variant flex flex-col gap-1">
+<div class="flex items-center justify-between">
+<span class="font-bold text-primary font-mono-sm text-mono-sm">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.null_pointer_guard"}}</span>
+<span class="text-[9px] px-1 bg-tertiary/10 text-tertiary rounded font-label-caps">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.pre_deref_barrier"}}</span>
+</div>
+<p class="text-[11px] text-on-surface-variant font-mono-sm">
+            {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.explicit_pointer_validation_halts_ex"}}
+          </p>
+</div>
+<!-- Guard 4 -->
+<div class="p-2 rounded bg-surface-container border border-outline-variant flex flex-col gap-1">
+<div class="flex items-center justify-between">
+<span class="font-bold text-primary font-mono-sm text-mono-sm">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.alignment_checking"}}</span>
+<span class="text-[9px] px-1 bg-secondary/10 text-secondary rounded font-label-caps">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.strict_u64_simd"}}</span>
+</div>
+<p class="text-[11px] text-on-surface-variant font-mono-sm">
+            {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.ensures_unaligned_c_buffers_fault_gr"}}
+          </p>
+</div>
+</div>
+<!-- Cross-Language Binding Status -->
+<div class="p-space-sm flex flex-col gap-2 border-b border-outline-variant">
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.matriz_de_harness_multi_linguagem"}}</span>
+<div class="flex flex-col gap-1.5">
+<!-- Python ctypes -->
+<div class="p-2 rounded bg-surface-container-low border border-outline-variant/60 flex flex-col gap-1">
+<div class="flex items-center justify-between">
+<span class="text-on-surface font-semibold font-mono-sm">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.python_3_11_ctypes"}}</span>
+<span class="text-[10px] text-tertiary flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span> {{t "common.active"}}
+              </span>
+</div>
+<div class="flex items-center justify-between text-[10px] text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.drift"}} <span class="text-primary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.0_000_ppm"}}</span></span>
+<span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.latency"}} <span class="text-primary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.0_12_ms"}}</span></span>
+</div>
+</div>
+<!-- C99 Standalone -->
+<div class="p-2 rounded bg-surface-container-low border border-outline-variant/60 flex flex-col gap-1">
+<div class="flex items-center justify-between">
+<span class="text-on-surface font-semibold font-mono-sm">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.c99_standalone"}}</span>
+<span class="text-[10px] text-tertiary flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.zero_copiar"}}
+              </span>
+</div>
+<div class="flex items-center justify-between text-[10px] text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.overhead"}} <span class="text-primary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.18_4_ns"}}</span></span>
+<span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.latency"}} <span class="text-primary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.0_04_ms"}}</span></span>
+</div>
+</div>
+<!-- Go cgo -->
+<div class="p-2 rounded bg-surface-container-low border border-outline-variant/60 flex flex-col gap-1">
+<div class="flex items-center justify-between">
+<span class="text-on-surface font-semibold font-mono-sm">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.go_1_22_cgo"}}</span>
+<span class="text-[10px] text-secondary flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.standby"}}
+              </span>
+</div>
+<div class="flex items-center justify-between text-[10px] text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.assinaturas"}} <span class="text-primary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.verificado"}}</span></span>
+<span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.stack"}} <span class="text-primary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.isolated"}}</span></span>
+</div>
+</div>
+</div>
+</div>
+<!-- C-ABI Header Preview Snippet -->
+<div class="flex-1 p-space-sm flex flex-col min-h-40 border-b border-outline-variant">
+<div class="flex items-center justify-between mb-1">
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.pre_visualizacao_do_cabecalho_c_incl"}}</span>
+<span class="material-symbols-outlined text-[13px] text-outline cursor-pointer hover:text-primary">open_in_new</span>
+</div>
+<div class="flex-1 p-2 rounded bg-surface border border-outline-variant font-mono-sm text-[10px] text-on-surface-variant overflow-x-auto leading-4">
+<span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.ifndef"}}</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.arkhe_verify_h"}}
+<span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.define"}}</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.arkhe_verify_h"}}
+
+<span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.include"}}</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.stdint_h"}}
+<span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.include"}}</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.stddef_h"}}
+
+<span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.typedef_struct"}}</span> {{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.uint32_t_status_int32_t_error_code"}}
+    <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.const_char"}}</span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.details_arkheverdict"}}
+
+<span class="text-primary font-bold">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.arkheverdict_arkhe_verify_gguf"}}</span>(
+    <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.const_uint8_t"}}</span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.ptr_size_t_len"}}
+    <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.const_uint8_t"}}</span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.policy_ptr_size_t_policy_len"}}
+
+<span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.void_arkhe_free_byte_buffer"}}</span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.arkhebytebuffer_buf"}}
+
+<span class="text-secondary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.endif"}}</span>
+</div>
+</div>
+<!-- Real-Time Micro-Telemetry Readout & Action -->
+<div class="p-space-sm bg-surface-container flex flex-col gap-2 shrink-0">
+<div class="grid grid-cols-3 gap-1 text-center font-mono-sm">
+<div class="p-1.5 rounded bg-surface-container-lowest border border-outline-variant">
+<div class="text-[9px] text-outline font-label-caps">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.overhead_2"}}</div>
+<div class="text-xs font-bold text-primary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.18_4_ns"}}</div>
+</div>
+<div class="p-1.5 rounded bg-surface-container-lowest border border-outline-variant">
+<div class="text-[9px] text-outline font-label-caps">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.leaks"}}</div>
+<div class="text-xs font-bold text-tertiary">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.0_b"}}</div>
+</div>
+<div class="p-1.5 rounded bg-surface-container-lowest border border-outline-variant">
+<div class="text-[9px] text-outline font-label-caps">{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.panic_leak"}}</div>
+<div class="text-xs font-bold text-secondary">0.000%</div>
+</div>
+</div>
+<button class="w-full py-1.5 bg-primary-container text-on-primary-container font-mono-sm text-mono-sm font-semibold rounded flex items-center justify-center gap-1.5 hover:bg-secondary-fixed transition-colors active:opacity-80">
+<span class="material-symbols-outlined text-[15px]">download</span>
+<span>{{t "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.exportar_cabecalho_c_c_h"}}</span>
+</button>
+</div>
+</aside>
+</div>
+</body>

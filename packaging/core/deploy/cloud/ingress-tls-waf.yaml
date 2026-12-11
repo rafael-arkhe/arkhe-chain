@@ -1,0 +1,61 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: arkhe-verify-edge
+  namespace: arkhe-verify-cloud
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/ssl-protocols: "TLSv1.3"
+    nginx.ingress.kubernetes.io/proxy-body-size: "1m"
+    nginx.ingress.kubernetes.io/enable-modsecurity: "true"
+    nginx.ingress.kubernetes.io/enable-owasp-core-rules: "true"
+    nginx.ingress.kubernetes.io/modsecurity-snippet: |
+      SecRuleEngine On
+      SecRequestBodyLimit 1048576
+      SecRequestBodyNoFilesLimit 1048576
+    nginx.ingress.kubernetes.io/limit-rps: "100"
+    nginx.ingress.kubernetes.io/limit-burst-multiplier: "2"
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      more_set_headers "Strict-Transport-Security: max-age=63072000; includeSubDomains; preload";
+      more_set_headers "X-Content-Type-Options: nosniff";
+      more_set_headers "X-Frame-Options: DENY";
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - verify.arkhe.cloud
+      secretName: arkhe-verify-edge-tls
+  rules:
+    - host: verify.arkhe.cloud
+      http:
+        paths:
+          - path: /v1/verify
+            pathType: Exact
+            backend:
+              service:
+                name: arkhe-verify-api
+                port:
+                  number: 80
+          - path: /v1/auth/revoke
+            pathType: Exact
+            backend:
+              service:
+                name: arkhe-verify-api
+                port:
+                  number: 80
+          - path: /v1/billing/webhooks/stripe
+            pathType: Exact
+            backend:
+              service:
+                name: arkhe-verify-api
+                port:
+                  number: 80
+          - path: /health
+            pathType: Exact
+            backend:
+              service:
+                name: arkhe-verify-api
+                port:
+                  number: 80

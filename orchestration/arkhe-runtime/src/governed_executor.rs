@@ -1,0 +1,232 @@
+//! Allowlisted, host-configured capability executors for the mounted governed gateway.
+//!
+//! Security boundary:
+//! - Only `WorkIntentType`s explicitly listed in the host configuration may execute.
+//! - Callers and agents can NEVER supply target URLs, executable paths, or credentials.
+//! - Every upstream dispatch passes a deterministic `intent.operation_id().to_hex()`
+//!   idempotency key (`Idempotency-Key` and `X-Arkhe-Operation-Id` headers plus JSON body).
+//! - External network calls NEVER execute inside `SqliteDispatchJournal::transact_authenticated`.
+
+use arkhe_core::work::{WorkIntent, WorkIntentType};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::path::Path;
+use std::time::Duration;
+
+/// Host-configured target for a single allowlisted capability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CapabilityTarget {
+    /// Outbound HTTP POST webhook with host-pinned URL, timeout, and optional static
+    /// authorization header. Sends `Idempotency-Key: <operation_id_hex>` upstream.
+    HttpWebhook {
+        url: String,
+        #[serde(default = "default_timeout_ms")]
+        timeout_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authorization_header: Option<String>,
+    },
+    /// Deterministic local echo capability for single-node dry-run/staging verification.
+    /// Produces `arkhe-local:<operation_id_hex>:<action_input_hex>` with zero external I/O.
+    LocalEcho,
+}
+
+fn default_timeout_ms() -> u64 {
+    10_000
+}
+
+/// One allowlisted capability binding a `WorkIntentType` to its host-configured target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowlistedCapabilityEntry {
+    pub intent_type: WorkIntentType,
+    pub target: CapabilityTarget,
+}
+
+/// Host-configured allowlist mapping `WorkIntentType` -> `CapabilityTarget`.
+/// Default-deny: any `WorkIntentType` absent from `capabilities` is refused.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowlistedCapabilitiesConfig {
+    #[serde(default)]
+    pub capabilities: Vec<AllowlistedCapabilityEntry>,
+}
+
+impl AllowlistedCapabilitiesConfig {
+    pub fn from_file(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read capabilities config {}: {e}", path.display()))?;
+        let cfg: Self = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid capabilities config {}: {e}", path.display()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for (idx, entry) in self.capabilities.iter().enumerate() {
+            if self.capabilities[..idx]
+                .iter()
+                .any(|prev| prev.intent_type == entry.intent_type)
+            {
+                return Err(format!(
+                    "duplicate capability allowlist entry for {:?}",
+                    entry.intent_type
+                ));
+            }
+            if let CapabilityTarget::HttpWebhook {
+                url, timeout_ms, ..
+            } = &entry.target
+            {
+                if !(url.starts_with("https://") || url.starts_with("http://")) {
+                    return Err(format!(
+                        "capability {:?} url must start with http:// or https://",
+                        entry.intent_type
+                    ));
+                }
+                if *timeout_ms == 0 || *timeout_ms > 300_000 {
+                    return Err(format!(
+                        "capability {:?} timeout_ms must be between 1 and 300000",
+                        entry.intent_type
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn target_for(&self, intent_type: &WorkIntentType) -> Option<&CapabilityTarget> {
+        self.capabilities
+            .iter()
+            .find(|e| &e.intent_type == intent_type)
+            .map(|e| &e.target)
+    }
+}
+
+/// Host-side capability executor enforcing the explicit allowlist and deterministic
+/// `intent.operation_id()` idempotency keys.
+#[derive(Debug, Clone)]
+pub struct AllowlistedCapabilityExecutor {
+    config: AllowlistedCapabilitiesConfig,
+}
+
+impl AllowlistedCapabilityExecutor {
+    pub fn new(config: AllowlistedCapabilitiesConfig) -> Result<Self, String> {
+        config.validate()?;
+        Ok(Self { config })
+    }
+
+    pub fn is_allowed(&self, intent_type: &WorkIntentType) -> bool {
+        self.config.target_for(intent_type).is_some()
+    }
+
+    /// Execute an allowlisted capability for `intent` and `action_input`, propagating
+    /// deterministic `intent.operation_id().to_hex()` as the upstream idempotency key.
+    pub fn execute_with_input(
+        &self,
+        intent: &WorkIntent,
+        action_input: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let target = self
+            .config
+            .target_for(&intent.intent_type)
+            .ok_or_else(|| {
+                format!(
+                    "capability not in host allowlist: {:?}",
+                    intent.intent_type
+                )
+            })?;
+        let operation_id_hex = intent.operation_id().to_hex();
+        match target {
+            CapabilityTarget::LocalEcho => Ok(format!(
+                "arkhe-local:{operation_id_hex}:{}",
+                hex::encode(action_input)
+            )
+            .into_bytes()),
+            CapabilityTarget::HttpWebhook {
+                url,
+                timeout_ms,
+                authorization_header,
+            } => dispatch_http_webhook(
+                url,
+                *timeout_ms,
+                authorization_header.as_deref(),
+                intent,
+                &operation_id_hex,
+                action_input,
+            ),
+        }
+    }
+}
+
+#[cfg(feature = "sqlite-dispatch")]
+impl arkhe_kernel::broker::CapabilityExecutor for AllowlistedCapabilityExecutor {
+    fn execute(&mut self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
+        self.execute_with_input(intent, &[])
+    }
+}
+
+fn dispatch_http_webhook(
+    url: &str,
+    timeout_ms: u64,
+    authorization_header: Option<&str>,
+    intent: &WorkIntent,
+    operation_id_hex: &str,
+    action_input: &[u8],
+) -> Result<Vec<u8>, String> {
+    let url = url.to_string();
+    let auth = authorization_header.map(str::to_string);
+    let op_id = operation_id_hex.to_string();
+    let payload = json!({
+        "operation_id": operation_id_hex,
+        "intent_digest": intent.digest().to_hex(),
+        "intent_type": intent.intent_type,
+        "requested_by": intent.requested_by,
+        "target_hex": intent.target.to_hex(),
+        "action_input_hex": hex::encode(action_input),
+    });
+
+    // Execute the async reqwest call on an isolated current-thread runtime inside a
+    // dedicated OS thread so this works safely from both single-threaded tokio tests
+    // and multi-threaded tokio servers without blocking executor worker threads.
+    let handle = std::thread::spawn(move || -> Result<Vec<u8>, String> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("failed to build webhook runtime: {e}"))?;
+        rt.block_on(async move {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_millis(timeout_ms))
+                .build()
+                .map_err(|e| format!("failed to build webhook http client: {e}"))?;
+            let mut req = client
+                .post(&url)
+                .header("Idempotency-Key", &op_id)
+                .header("X-Arkhe-Operation-Id", &op_id)
+                .json(&payload);
+            if let Some(auth_val) = auth {
+                req = req.header("Authorization", auth_val);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("upstream capability dispatch failed: {e}"))?;
+            let status = resp.status();
+            let body = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("upstream capability response read failed: {e}"))?;
+            if !status.is_success() {
+                return Err(format!(
+                    "upstream capability returned HTTP {}: {}",
+                    status.as_u16(),
+                    String::from_utf8_lossy(&body)
+                ));
+            }
+            Ok(body.to_vec())
+        })
+    });
+
+    handle
+        .join()
+        .map_err(|_| "upstream capability worker thread panicked".to_string())?
+}

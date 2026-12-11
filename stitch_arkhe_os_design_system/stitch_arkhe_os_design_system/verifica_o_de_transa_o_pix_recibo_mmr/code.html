@@ -1,125 +1,217 @@
 <!DOCTYPE html>
-
-<html lang="pt-BR"><head>
+<html lang="pt-BR">
+<head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
 <title>Verificação de Transação PIX — Arkhe Protocol Engine</title>
-<!-- Google Fonts: Inter & JetBrains Mono -->
+<!-- Material Symbols Outlined -->
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<!-- Fonts -->
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
-<!-- Material Symbols Outlined -->
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<!-- Tailwind CSS v3 -->
+<!-- Tailwind CSS -->
 <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
 <script id="tailwind-config">
     tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          "colors": {
-            "outline-variant": "#c6c6cd",
-            "status-warning-text": "#B45309",
-            "primary-fixed-dim": "#bec6e0",
-            "surface-variant": "#e4e2e4",
-            "status-pass-bg": "#ECFDF5",
-            "status-pending-bg": "#F1F5F9",
-            "primary-fixed": "#dae2fd",
-            "surface-container-lowest": "#ffffff",
-            "status-pending-text": "#334155",
-            "on-tertiary": "#ffffff",
-            "inverse-on-surface": "#f3f0f2",
-            "secondary-fixed-dim": "#b4c5ff",
-            "status-warning-border": "#FDE68A",
-            "on-surface": "#1b1b1d",
-            "on-tertiary-container": "#98805d",
-            "on-primary": "#ffffff",
-            "on-secondary-fixed-variant": "#003ea8",
-            "secondary-container": "#316bf3",
-            "on-secondary": "#ffffff",
-            "secondary": "#0051d5",
-            "inverse-primary": "#bec6e0",
-            "canvas-subtle": "#F9FAFB",
-            "on-primary-fixed": "#131b2e",
-            "surface-container-low": "#f6f3f5",
-            "border-muted": "#E2E8F0",
-            "tertiary": "#000000",
-            "canvas-base": "#FFFFFF",
-            "surface-dim": "#dcd9db",
-            "on-error": "#ffffff",
-            "on-primary-container": "#7c839b",
-            "on-surface-variant": "#45464d",
-            "tertiary-fixed-dim": "#dec29a",
-            "text-tertiary": "#6B7280",
-            "surface-container-highest": "#e4e2e4",
-            "border-subtle": "#E5E7EB",
-            "inverse-surface": "#303032",
-            "on-primary-fixed-variant": "#3f465c",
-            "tertiary-fixed": "#fcdeb5",
-            "text-secondary": "#4B5563",
-            "background": "#fcf8fa",
-            "surface-tint": "#565e74",
-            "surface-container": "#f0edef",
-            "secondary-fixed": "#dbe1ff",
-            "primary-container": "#131b2e",
-            "on-tertiary-fixed-variant": "#574425",
-            "status-pending-border": "#CBD5E1",
-            "surface-container-high": "#eae7e9",
-            "on-tertiary-fixed": "#271901",
-            "on-error-container": "#93000a",
-            "error-container": "#ffdad6",
-            "on-secondary-container": "#fefcff",
-            "surface-bright": "#fcf8fa",
-            "primary": "#000000",
-            "status-fail-bg": "#FFF1F2",
-            "outline": "#76777d",
-            "text-primary": "#111827",
-            "surface": "#fcf8fa",
-            "status-fail-text": "#BE123C",
-            "on-secondary-fixed": "#00174b",
-            "error": "#ba1a1a",
-            "tertiary-container": "#271901",
-            "status-pass-text": "#047857",
-            "on-background": "#1b1b1d",
-            "status-pass-border": "#A7F3D0",
-            "status-fail-border": "#FECDD3",
-            "status-warning-bg": "#FFFBEB"
-          },
-          "borderRadius": {
-            "DEFAULT": "0.125rem",
-            "lg": "0.25rem",
-            "xl": "0.5rem",
-            "full": "0.75rem"
-          },
-          "fontFamily": {
-            "headline-lg": ["Inter", "sans-serif"],
-            "body-sm": ["Inter", "sans-serif"],
-            "headline-xl": ["Inter", "sans-serif"],
-            "body-lg": ["Inter", "sans-serif"],
-            "code-inline": ["JetBrains Mono", "monospace"],
-            "headline-md": ["Inter", "sans-serif"],
-            "headline-sm": ["Inter", "sans-serif"],
-            "body-md": ["Inter", "sans-serif"],
-            "label-sm": ["JetBrains Mono", "monospace"],
-            "label-md": ["JetBrains Mono", "monospace"]
-          },
-          "fontSize": {
-            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
-            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
-            "headline-xl": ["32px", { "lineHeight": "40px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
-            "body-lg": ["16px", { "lineHeight": "24px", "fontWeight": "400" }],
-            "code-inline": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
-            "headline-md": ["20px", { "lineHeight": "28px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
-            "headline-sm": ["16px", { "lineHeight": "24px", "fontWeight": "600" }],
-            "body-md": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
-            "label-sm": ["11px", { "lineHeight": "16px", "fontWeight": "500" }],
-            "label-md": ["13px", { "lineHeight": "18px", "fontWeight": "500" }]
+  "darkMode": "class",
+  "theme": {
+    "extend": {
+      "borderRadius": {
+        "DEFAULT": "0.125rem",
+        "full": "0.75rem",
+        "lg": "0.25rem",
+        "xl": "0.5rem"
+      },
+      "colors": {
+        "background": "#fcf8fa",
+        "border-muted": "#E2E8F0",
+        "border-subtle": "#E5E7EB",
+        "canvas-base": "#FFFFFF",
+        "canvas-subtle": "#F9FAFB",
+        "error": "#ba1a1a",
+        "error-container": "#ffdad6",
+        "inverse-on-surface": "#f3f0f2",
+        "inverse-primary": "#bec6e0",
+        "inverse-surface": "#303032",
+        "on-background": "#1b1b1d",
+        "on-error": "#ffffff",
+        "on-error-container": "#93000a",
+        "on-primary": "#ffffff",
+        "on-primary-container": "#7c839b",
+        "on-primary-fixed": "#131b2e",
+        "on-primary-fixed-variant": "#3f465c",
+        "on-secondary": "#ffffff",
+        "on-secondary-container": "#fefcff",
+        "on-secondary-fixed": "#00174b",
+        "on-secondary-fixed-variant": "#003ea8",
+        "on-surface": "#1b1b1d",
+        "on-surface-variant": "#45464d",
+        "on-tertiary": "#ffffff",
+        "on-tertiary-container": "#98805d",
+        "on-tertiary-fixed": "#271901",
+        "on-tertiary-fixed-variant": "#574425",
+        "outline": "#76777d",
+        "outline-variant": "#c6c6cd",
+        "primary": "#000000",
+        "primary-container": "#131b2e",
+        "primary-fixed": "#dae2fd",
+        "primary-fixed-dim": "#bec6e0",
+        "secondary": "#0051d5",
+        "secondary-container": "#316bf3",
+        "secondary-fixed": "#dbe1ff",
+        "secondary-fixed-dim": "#b4c5ff",
+        "status-fail-bg": "#FFF1F2",
+        "status-fail-border": "#FECDD3",
+        "status-fail-text": "#BE123C",
+        "status-pass-bg": "#ECFDF5",
+        "status-pass-border": "#A7F3D0",
+        "status-pass-text": "#047857",
+        "status-pending-bg": "#F1F5F9",
+        "status-pending-border": "#CBD5E1",
+        "status-pending-text": "#334155",
+        "status-warning-bg": "#FFFBEB",
+        "status-warning-border": "#FDE68A",
+        "status-warning-text": "#B45309",
+        "surface": "#fcf8fa",
+        "surface-bright": "#fcf8fa",
+        "surface-container": "#f0edef",
+        "surface-container-high": "#eae7e9",
+        "surface-container-highest": "#e4e2e4",
+        "surface-container-low": "#f6f3f5",
+        "surface-container-lowest": "#ffffff",
+        "surface-dim": "#dcd9db",
+        "surface-tint": "#565e74",
+        "surface-variant": "#e4e2e4",
+        "tertiary": "#000000",
+        "tertiary-container": "#271901",
+        "tertiary-fixed": "#fcdeb5",
+        "tertiary-fixed-dim": "#dec29a",
+        "text-primary": "#111827",
+        "text-secondary": "#4B5563",
+        "text-tertiary": "#6B7280"
+      },
+      "fontFamily": {
+        "body-lg": [
+          "Inter",
+          "sans-serif"
+        ],
+        "body-md": [
+          "Inter",
+          "sans-serif"
+        ],
+        "body-sm": [
+          "Inter",
+          "sans-serif"
+        ],
+        "code-inline": [
+          "JetBrains Mono",
+          "monospace"
+        ],
+        "headline-lg": [
+          "Inter",
+          "sans-serif"
+        ],
+        "headline-md": [
+          "Inter",
+          "sans-serif"
+        ],
+        "headline-sm": [
+          "Inter",
+          "sans-serif"
+        ],
+        "headline-xl": [
+          "Inter",
+          "sans-serif"
+        ],
+        "label-md": [
+          "JetBrains Mono",
+          "monospace"
+        ],
+        "label-sm": [
+          "JetBrains Mono",
+          "monospace"
+        ]
+      },
+      "fontSize": {
+        "body-lg": [
+          "16px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "24px"
           }
-        }
+        ],
+        "body-md": [
+          "14px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "20px"
+          }
+        ],
+        "body-sm": [
+          "12px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "16px"
+          }
+        ],
+        "code-inline": [
+          "12px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "16px"
+          }
+        ],
+        "headline-lg": [
+          "24px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.015em",
+            "lineHeight": "32px"
+          }
+        ],
+        "headline-md": [
+          "20px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "28px"
+          }
+        ],
+        "headline-sm": [
+          "16px",
+          {
+            "fontWeight": "600",
+            "lineHeight": "24px"
+          }
+        ],
+        "headline-xl": [
+          "32px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "40px"
+          }
+        ],
+        "label-md": [
+          "13px",
+          {
+            "fontWeight": "500",
+            "lineHeight": "18px"
+          }
+        ],
+        "label-sm": [
+          "11px",
+          {
+            "fontWeight": "500",
+            "lineHeight": "16px"
+          }
+        ]
       }
     }
-  </script>
+  }
+};
+</script>
 </head>
 <body class="bg-background text-text-primary antialiased font-body-md selection:bg-primary selection:text-white">
 <!-- ================= TOP NAVIGATION (TopNavBar from JSON) ================= -->
@@ -590,50 +682,50 @@
 <!-- Code Block -->
 <div class="relative bg-canvas-subtle border border-border-muted rounded p-4 overflow-x-auto">
 <pre class="font-code-inline text-code-inline text-text-primary leading-relaxed" id="canonical-jcs-code"><code>{
-  "protocol": "arkhe/settlement/pix/v2.4",
-  "receipt": {
-    "endToEndId": "E00038166202610241432A9812401B2",
-    "amount": "48500.00",
-    "currency": "BRL",
-    "settlementTimestamp": "2026-10-24T14:32:08Z",
-    "payer": {
-      "ispb": "00360305",
-      "legalName": "Banco Santander (Brasil) S.A.",
-      "taxId": "00360305000104",
-      "authCertificate": "ICP-Brasil A1 SERPRO #492810AA"
+  &quot;protocol&quot;: &quot;arkhe/settlement/pix/v2.4&quot;,
+  &quot;receipt&quot;: {
+    &quot;endToEndId&quot;: &quot;E00038166202610241432A9812401B2&quot;,
+    &quot;amount&quot;: &quot;48500.00&quot;,
+    &quot;currency&quot;: &quot;BRL&quot;,
+    &quot;settlementTimestamp&quot;: &quot;2026-10-24T14:32:08Z&quot;,
+    &quot;payer&quot;: {
+      &quot;ispb&quot;: &quot;00360305&quot;,
+      &quot;legalName&quot;: &quot;Banco Santander (Brasil) S.A.&quot;,
+      &quot;taxId&quot;: &quot;00360305000104&quot;,
+      &quot;authCertificate&quot;: &quot;ICP-Brasil A1 SERPRO #492810AA&quot;
     },
-    "payee": {
-      "key": "liquid@arkhe.network",
-      "legalName": "Liquidatech Soluções DLT Ltda",
-      "destinationAccount": "dlt:arkhe:acc-8820"
+    &quot;payee&quot;: {
+      &quot;key&quot;: &quot;liquid@arkhe.network&quot;,
+      &quot;legalName&quot;: &quot;Liquidatech Soluções DLT Ltda&quot;,
+      &quot;destinationAccount&quot;: &quot;dlt:arkhe:acc-8820&quot;
     },
-    "kyaMandate": {
-      "agentDid": "did:arkhe:ag-9941",
-      "mandatePurposeHash": "0x4a92e10c78f192b3a8849c00b9bb4e9812401b22e10c78f192b3a8849c00b9bb4",
-      "dailyCeiling": "100000.00",
-      "allocatedAmount": "48500.00"
+    &quot;kyaMandate&quot;: {
+      &quot;agentDid&quot;: &quot;did:arkhe:ag-9941&quot;,
+      &quot;mandatePurposeHash&quot;: &quot;0x4a92e10c78f192b3a8849c00b9bb4e9812401b22e10c78f192b3a8849c00b9bb4&quot;,
+      &quot;dailyCeiling&quot;: &quot;100000.00&quot;,
+      &quot;allocatedAmount&quot;: &quot;48500.00&quot;
     }
   },
-  "mmrInclusionProof": {
-    "checkpointIndex": 849204,
-    "leafPosition": 1698407,
-    "leafHash": "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "peaks": [
-      "0x7f9a88c112e432a98f12cb49120ac92019b88491230198234abcf091231a4819",
-      "0x81b0a2fe8941092830192e10c78f192b3a8849c00b9bb4e9812401b22e10c78f"
+  &quot;mmrInclusionProof&quot;: {
+    &quot;checkpointIndex&quot;: 849204,
+    &quot;leafPosition&quot;: 1698407,
+    &quot;leafHash&quot;: &quot;0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855&quot;,
+    &quot;peaks&quot;: [
+      &quot;0x7f9a88c112e432a98f12cb49120ac92019b88491230198234abcf091231a4819&quot;,
+      &quot;0x81b0a2fe8941092830192e10c78f192b3a8849c00b9bb4e9812401b22e10c78f&quot;
     ],
-    "checkpointRoot": "0x04d1668e1b3490aa897120e981bc92a8b340192e10c78f192b3a8849c00b9bb4"
+    &quot;checkpointRoot&quot;: &quot;0x04d1668e1b3490aa897120e981bc92a8b340192e10c78f192b3a8849c00b9bb4&quot;
   },
-  "signatures": [
+  &quot;signatures&quot;: [
     {
-      "signer": "ed25519:pub_73a1fe0c9a281029384729102837491028374910283749102837491028374910",
-      "algorithm": "Ed25519",
-      "sig": "0x5c4f19028e3b1c902...fe981a"
+      &quot;signer&quot;: &quot;ed25519:pub_73a1fe0c9a281029384729102837491028374910283749102837491028374910&quot;,
+      &quot;algorithm&quot;: &quot;Ed25519&quot;,
+      &quot;sig&quot;: &quot;0x5c4f19028e3b1c902...fe981a&quot;
     }
   ],
-  "rekorAnchor": {
-    "logIndex": 14092,
-    "integratedTime": 1792852328
+  &quot;rekorAnchor&quot;: {
+    &quot;logIndex&quot;: 14092,
+    &quot;integratedTime&quot;: 1792852328
   }
 }</code></pre>
 </div>
@@ -658,4 +750,5 @@
 </section>
 </div>
 </main>
-</body></html>
+</body>
+</html>

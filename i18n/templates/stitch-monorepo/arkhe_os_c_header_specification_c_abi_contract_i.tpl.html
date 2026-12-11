@@ -1,0 +1,508 @@
+<body class="bg-background text-on-surface antialiased font-mono-sm text-mono-sm min-h-screen flex flex-col selection:bg-primary-container selection:text-on-primary-container overflow-x-hidden">
+<!-- TOP APP BAR (Shared Component Execution) -->
+<header class="flex justify-between items-center w-full px-space-md h-12 bg-surface dark:bg-surface border-b border-outline-variant z-50 sticky top-0">
+<!-- Brand / Search Cluster -->
+<div class="flex items-center gap-4">
+<div class="flex items-center gap-2">
+<span class="text-headline-md font-headline-md font-bold tracking-tight text-primary dark:text-primary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_os"}}</span>
+<span class="px-1.5 py-0.5 bg-surface-container-high text-secondary border border-outline-variant text-label-caps font-label-caps rounded">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.v0_2_0"}}</span>
+</div>
+<div class="hidden lg:flex items-center bg-surface-container-lowest border border-outline-variant px-2 py-1 rounded gap-2 text-on-surface-variant w-56">
+<span class="material-symbols-outlined text-outline">search</span>
+<input class="bg-transparent border-none p-0 text-mono-sm font-mono-sm text-on-surface placeholder-outline focus:outline-none focus:ring-0 w-full" placeholder="{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.grep_c_symbols"}}" readonly="" type="text" value="include/arkhe_verify.h"/>
+<span class="text-label-caps font-label-caps text-outline bg-surface-container px-1">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.c99"}}</span>
+</div>
+</div>
+<!-- Central Navigation Links -->
+<nav class="hidden md:flex items-center gap-6">
+<a class="border-b-2 border-primary-container dark:border-primary-container text-primary dark:text-primary pb-1 font-mono-sm text-mono-sm flex items-center gap-1.5" href="#">
+<span class="material-symbols-outlined text-sm">account_tree</span> {{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.monorepo_explorer"}}
+      </a>
+<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm" href="#">
+        {{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.pipeline_gguf_de_4_portoes"}}
+      </a>
+<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm" href="#">
+        {{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.verificacao_formal"}}
+      </a>
+<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm" href="#">
+        {{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.matriz_adr"}}
+      </a>
+</nav>
+<!-- Trailing Actions Cluster -->
+<div class="flex items-center gap-2.5">
+<div class="hidden sm:flex items-center gap-1 bg-surface-container-low px-2 py-1 rounded border border-outline-variant text-on-surface-variant">
+<span class="material-symbols-outlined text-sm text-secondary">terminal</span>
+<span class="material-symbols-outlined text-sm text-outline hover:text-primary">shield</span>
+<span class="material-symbols-outlined text-sm text-outline hover:text-primary">hub</span>
+<span class="material-symbols-outlined text-sm text-outline hover:text-primary">tune</span>
+</div>
+<div class="px-2 py-0.5 border border-error text-error bg-error-container/30 text-label-caps font-label-caps rounded flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-error animate-ping"></span>
+        {{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.fail_closed_armed"}}
+      </div>
+<button class="bg-primary-container text-on-primary-container hover:bg-secondary font-mono-sm font-semibold px-2.5 py-1 rounded transition-colors duration-150 flex items-center gap-1">
+<span class="material-symbols-outlined text-sm">play_arrow</span>
+<span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.exec_prover"}}</span>
+</button>
+</div>
+</header>
+<!-- SECONDARY MISSION CONTROL SUBHEADER / CONTEXT STRIP -->
+<div class="w-full bg-surface-container-lowest border-b border-outline-variant px-space-md py-1.5 flex flex-wrap items-center justify-between gap-3 text-mono-sm z-40">
+<div class="flex items-center flex-wrap gap-2">
+<div class="flex items-center gap-1.5 text-primary font-mono-md">
+<span class="material-symbols-outlined text-primary-container">file_copy</span>
+<span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.include_arkhe_verify_h"}}</span>
+<span class="px-1.5 py-0.2 bg-surface-container-high text-primary-container border border-primary-container/30 text-label-caps font-label-caps rounded">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.c_abi_spec"}}</span>
+</div>
+<span class="text-outline-variant">|</span>
+<div class="flex items-center gap-1.5">
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-label-caps font-label-caps bg-tertiary-container/10 border border-tertiary-container/30 text-tertiary-container">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary-container"></span>
+          {{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.iso_c99_c11_compatible"}}
+        </span>
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-label-caps font-label-caps bg-surface-container-high border border-outline-variant text-on-surface">
+<span class="material-symbols-outlined text-xs text-primary-container">memory</span>
+          {{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.zero_alloc_borrowing"}}
+        </span>
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-label-caps font-label-caps bg-surface-container-low border border-outline-variant text-on-surface-variant">
+          {{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.mmr_verificado_zero_desvio"}}
+        </span>
+</div>
+</div>
+<!-- Header Actions -->
+<div class="flex items-center gap-2">
+<button class="px-2.5 py-1 bg-surface-container hover:bg-surface-container-high border border-outline-variant hover:border-secondary text-primary font-mono-sm rounded flex items-center gap-1.5 transition-colors">
+<span class="material-symbols-outlined text-sm">download</span>
+<span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.exportar_cabecalho_c_h"}}</span>
+</button>
+<button class="px-2.5 py-1 bg-primary-container text-on-primary-container hover:bg-secondary font-mono-sm font-semibold rounded flex items-center gap-1.5 transition-colors">
+<span class="material-symbols-outlined text-sm">fact_check</span>
+<span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.verify_clang_gcc_ast"}}</span>
+</button>
+</div>
+</div>
+<!-- WORKBENCH 3-PANE CONTAINER -->
+<div class="flex-1 flex overflow-hidden">
+<!-- LEFT COLUMN: Filesystem, ABI Topology, & Safety Lemmata (280px) -->
+<aside class="w-72 flex-shrink-0 bg-surface-container-lowest border-r border-outline-variant flex flex-col justify-between overflow-y-auto">
+<div class="p-3 space-y-4">
+<!-- Header File Hierarchy Tabs -->
+<div>
+<div class="flex items-center justify-between pb-1.5 mb-2 border-b border-outline-variant text-label-caps font-label-caps text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.peer_repository_topology"}}</span>
+<span class="text-primary-container font-mono-sm">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.4_arquivos"}}</span>
+</div>
+<div class="space-y-1">
+<div class="flex items-center justify-between px-2 py-1.5 rounded bg-surface-container-low border-l-2 border-primary-container text-primary font-mono-sm">
+<div class="flex items-center gap-1.5 truncate">
+<span class="material-symbols-outlined text-xs text-primary-container">terminal</span>
+<span class="truncate font-semibold">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.include_arkhe_verify_h"}}</span>
+</div>
+<span class="text-label-caps font-label-caps text-primary-container bg-surface-container px-1 rounded">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.spec"}}</span>
+</div>
+<div class="flex items-center justify-between px-2 py-1.5 rounded text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm transition-colors">
+<div class="flex items-center gap-1.5 truncate">
+<span class="material-symbols-outlined text-xs text-outline">code</span>
+<span class="truncate">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.src_ffi_rs"}}</span>
+</div>
+<span class="text-label-caps font-label-caps text-outline bg-surface-container-low px-1 rounded">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.peer"}}</span>
+</div>
+<div class="flex items-center justify-between px-2 py-1.5 rounded text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm transition-colors">
+<div class="flex items-center gap-1.5 truncate">
+<span class="material-symbols-outlined text-xs text-outline">bug_report</span>
+<span class="truncate">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.tests_test_ffi_c"}}</span>
+</div>
+<span class="text-label-caps font-label-caps text-outline bg-surface-container-low px-1 rounded">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.harness"}}</span>
+</div>
+<div class="flex items-center justify-between px-2 py-1.5 rounded text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm transition-colors">
+<div class="flex items-center gap-1.5 truncate">
+<span class="material-symbols-outlined text-xs text-outline">data_object</span>
+<span class="truncate">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.python_arkhe_ffi_py"}}</span>
+</div>
+<span class="text-label-caps font-label-caps text-outline bg-surface-container-low px-1 rounded">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.ctypes"}}</span>
+</div>
+</div>
+</div>
+<!-- ABI Structure Definitions Tree -->
+<div>
+<div class="flex items-center justify-between pb-1.5 mb-2 border-b border-outline-variant text-label-caps font-label-caps text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.abi_struct_definitions"}}</span>
+<span class="text-secondary font-mono-sm">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.c99_pod"}}</span>
+</div>
+<div class="space-y-1.5 font-mono-sm">
+<!-- Struct 1 -->
+<div class="p-2 rounded bg-surface-container border border-outline-variant hover:border-primary-container transition-colors">
+<div class="flex items-center justify-between text-primary font-semibold">
+<span class="text-primary-container font-mono-md">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkheverdict"}}</span>
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.16_bytes"}}</span>
+</div>
+<div class="text-on-surface-variant text-xs mt-1 space-y-0.5 border-l border-outline-variant pl-2 ml-1">
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.00_uint32_t"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.status"}}</span></div>
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.04_int32_t"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.error_code"}}</span></div>
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.08_const_char"}}</span> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.details"}}</span></div>
+</div>
+</div>
+<!-- Struct 2 -->
+<div class="p-2 rounded bg-surface-container border border-outline-variant hover:border-primary-container transition-colors">
+<div class="flex items-center justify-between text-primary font-semibold">
+<span class="text-primary-container font-mono-md">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhebytebuffer"}}</span>
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.24_bytes"}}</span>
+</div>
+<div class="text-on-surface-variant text-xs mt-1 space-y-0.5 border-l border-outline-variant pl-2 ml-1">
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.00_uint8_t"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.data"}}</span></div>
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.08_size_t"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.len"}}</span></div>
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.16_size_t"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.cap"}}</span></div>
+</div>
+</div>
+<!-- Struct 3 -->
+<div class="p-2 rounded bg-surface-container border border-outline-variant hover:border-primary-container transition-colors">
+<div class="flex items-center justify-between text-primary font-semibold">
+<span class="text-primary-container font-mono-md">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhecanonicaldigest"}}</span>
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.64_bytes"}}</span>
+</div>
+<div class="text-on-surface-variant text-xs mt-1 space-y-0.5 border-l border-outline-variant pl-2 ml-1">
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.00_uint8_t_32"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.sha256"}}</span></div>
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.32_uint8_t_32"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.blake3"}}</span></div>
+</div>
+</div>
+<!-- Struct 4 -->
+<div class="p-2 rounded bg-surface-container border border-outline-variant hover:border-primary-container transition-colors">
+<div class="flex items-center justify-between text-primary font-semibold">
+<span class="text-primary-container font-mono-md">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhepoliticaconstraints"}}</span>
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.40_bytes"}}</span>
+</div>
+<div class="text-on-surface-variant text-xs mt-1 space-y-0.5 border-l border-outline-variant pl-2 ml-1">
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.00_uint32_t"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.min_version"}}</span></div>
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.04_uint8_t_32"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.allowed_key_id"}}</span></div>
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.36_bool"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.require_tee"}}</span></div>
+</div>
+</div>
+</div>
+</div>
+<!-- Memory Safety Lemmata & ABI Guard Checklist -->
+<div>
+<div class="flex items-center justify-between pb-1.5 mb-2 border-b border-outline-variant text-label-caps font-label-caps text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.lemas_de_seguranca_e_guardas_abi"}}</span>
+<span class="text-tertiary-container font-mono-sm">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.5_5_pass"}}</span>
+</div>
+<div class="space-y-1.5 text-xs">
+<div class="flex items-center justify-between p-1.5 rounded bg-surface-container-low border border-outline-variant">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-tertiary-container text-xs">check_circle</span>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.l1_panic_barrier"}}</span>
+</div>
+<span class="text-label-caps font-label-caps text-tertiary-container bg-tertiary-container/10 px-1 rounded">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.guaranteed"}}</span>
+</div>
+<div class="flex items-center justify-between p-1.5 rounded bg-surface-container-low border border-outline-variant">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-tertiary-container text-xs">check_circle</span>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.l2_non_zero_traps"}}</span>
+</div>
+<span class="text-label-caps font-label-caps text-tertiary-container bg-tertiary-container/10 px-1 rounded">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.enforced"}}</span>
+</div>
+<div class="flex items-center justify-between p-1.5 rounded bg-surface-container-low border border-outline-variant">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-tertiary-container text-xs">check_circle</span>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.l3_explicit_arena_free"}}</span>
+</div>
+<span class="text-label-caps font-label-caps text-secondary bg-secondary/10 px-1 rounded">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_free"}}</span>
+</div>
+<div class="flex items-center justify-between p-1.5 rounded bg-surface-container-low border border-outline-variant">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-tertiary-container text-xs">check_circle</span>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.l4_alignment_safety"}}</span>
+</div>
+<span class="text-label-caps font-label-caps text-tertiary-container bg-tertiary-container/10 px-1 rounded">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.8_byte_u64"}}</span>
+</div>
+<div class="flex items-center justify-between p-1.5 rounded bg-surface-container-low border border-outline-variant">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-tertiary-container text-xs">check_circle</span>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.l5_version_tagging"}}</span>
+</div>
+<span class="text-label-caps font-label-caps text-outline bg-surface-container px-1 rounded">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.v0_2_0_tag"}}</span>
+</div>
+</div>
+</div>
+</div>
+<!-- Left Panel Bottom Operator Key Anchor -->
+<div class="p-3 border-t border-outline-variant bg-surface-container">
+<div class="flex items-center justify-between mb-1">
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.raiz_criptografica"}}</span>
+<span class="w-2 h-2 rounded-full bg-tertiary-container"></span>
+</div>
+<div class="text-primary font-mono-sm font-semibold truncate">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.raiz_0x8f2a_c01d"}}</div>
+<div class="text-on-surface-variant text-label-caps font-label-caps text-xs">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.chave_de_host_ed25519_verificada"}}</div>
+</div>
+</aside>
+<!-- CENTER MAIN COLUMN: C Header Viewer & Clang Terminal (Fluid) -->
+<main class="flex-1 flex flex-col bg-surface-dim overflow-hidden min-w-0">
+<!-- Center Tab Header & Compilation Status Bar -->
+<div class="flex items-center justify-between bg-surface-container-low border-b border-outline-variant px-space-md py-1">
+<div class="flex items-center gap-2">
+<div class="flex items-center gap-1.5 bg-surface-container-highest px-3 py-1 border-t-2 border-primary-container text-primary">
+<span class="material-symbols-outlined text-primary-container text-xs">code_blocks</span>
+<span class="font-semibold text-xs">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.include_arkhe_verify_h"}}</span>
+<span class="text-outline text-label-caps font-label-caps ml-2">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.340_lines"}}</span>
+</div>
+<span class="text-outline-variant">/</span>
+<span class="text-on-surface-variant text-xs">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.c99_c11_header_dual_mit_apache_2_0"}}</span>
+</div>
+<div class="hidden sm:flex items-center gap-3 text-xs">
+<span class="text-outline font-label-caps text-label-caps">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.cpp_guards"}} <span class="text-tertiary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.ifndef_arkhe_verify_h"}}</span></span>
+<span class="text-outline font-label-caps text-label-caps">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.compiler"}} <span class="text-primary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.clang_17_0_gcc_13_2"}}</span></span>
+<span class="text-outline font-label-caps text-label-caps">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.heap"}} <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.zero_alloc"}}</span></span>
+</div>
+</div>
+<!-- Main Code Viewer Area -->
+<div class="flex-1 overflow-y-auto flex font-mono-sm bg-surface-container-lowest grid-lines text-xs">
+<!-- Line Numbers Column -->
+<div class="w-12 py-3 bg-surface-container-lowest border-r border-outline-variant/50 text-outline select-none text-right pr-2 space-y-0.5 font-mono-sm opacity-60">
+<div>01</div><div>02</div><div>03</div><div>04</div><div>05</div><div>06</div><div>07</div><div>08</div>
+<div>09</div><div>10</div><div>11</div><div>12</div><div>13</div><div>14</div><div>15</div><div>16</div>
+<div>17</div><div>18</div><div>19</div><div>20</div><div>21</div><div>22</div><div>23</div><div>24</div>
+<div>25</div><div>26</div><div>27</div><div>28</div><div>29</div><div>30</div><div>31</div><div>32</div>
+<div>33</div><div>34</div><div>35</div><div>36</div><div>37</div><div>38</div><div>39</div><div>40</div>
+<div>41</div><div>42</div><div>43</div><div>44</div><div>45</div><div>46</div><div>47</div><div>48</div>
+</div>
+<!-- Code Content -->
+<div class="flex-1 p-3 overflow-x-auto text-on-surface leading-5 font-mono-sm">
+<div class="text-outline italic">// ============================================================================</div>
+<div class="text-outline italic">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_os_formal_verification_interfa"}}</div>
+<div class="text-outline italic">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.module_include_arkhe_verify_h_abi_ve"}}</div>
+<div class="text-outline italic">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.mission_safety_fail_closed_panic_bar"}}</div>
+<div class="text-outline italic">// ============================================================================</div>
+<div class="mt-2"><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.ifndef"}}</span> <span class="text-primary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_verify_h"}}</span></div>
+<div><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.define"}}</span> <span class="text-primary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_verify_h"}}</span></div>
+<div class="mt-2"><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.include"}}</span> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.stddef_h"}}</span></div>
+<div><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.include"}}</span> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.stdint_h"}}</span></div>
+<div><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.include"}}</span> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.stdbool_h"}}</span></div>
+<div class="mt-3"><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.ifdef"}}</span> {{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.cplusplus"}}</div>
+<div><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.extern"}}</span> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.c"}}</span> {</div>
+<div><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.endif"}}</span></div>
+<div class="mt-3 text-outline italic">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.abi_version_tags"}}</div>
+<div><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.define"}}</span> <span class="text-primary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_abi_version_major"}}</span> <span class="text-tertiary-container">0</span></div>
+<div><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.define"}}</span> <span class="text-primary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_abi_version_minor"}}</span> <span class="text-tertiary-container">2</span></div>
+<div><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.define"}}</span> <span class="text-primary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_abi_version_patch"}}</span> <span class="text-tertiary-container">0</span></div>
+<div class="mt-3 text-outline italic">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.formal_verdict_classification_code"}}</div>
+<div><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.define"}}</span> <span class="text-primary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_verdict_pass"}}</span> <span class="text-tertiary-container">0</span></div>
+<div><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.define"}}</span> <span class="text-primary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_verdict_reject"}}</span> <span class="text-error">1</span></div>
+<div><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.define"}}</span> <span class="text-primary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_verdict_panic_trapped"}}</span> <span class="text-error">2</span></div>
+<div><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.define"}}</span> <span class="text-primary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_verdict_incomplete"}}</span> <span class="text-secondary">3</span></div>
+<div class="mt-3 text-outline italic">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.high_integrity_return_status_enums"}}</div>
+<div><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.typedef"}}</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.enum"}}</span> {</div>
+<div class="pl-4"><span class="text-tertiary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_err_ok"}}</span>                   =  <span class="text-tertiary-container">0</span>,</div>
+<div class="pl-4"><span class="text-error">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_err_invalid_magic"}}</span>        = -<span class="text-error">1</span>,</div>
+<div class="pl-4"><span class="text-error">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_err_integer_overflow"}}</span>     = -<span class="text-error">2</span>,</div>
+<div class="pl-4"><span class="text-error">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_err_sha256_mismatch"}}</span>      = -<span class="text-error">3</span>,</div>
+<div class="pl-4"><span class="text-error">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_err_signature_invalid"}}</span>    = -<span class="text-error">4</span>,</div>
+<div class="pl-4"><span class="text-error">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_err_unaligned_buffer"}}</span>     = -<span class="text-error">5</span>,</div>
+<div class="pl-4"><span class="text-error">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_err_panic_unwind_blocked"}}</span> = -<span class="text-error">99</span></div>
+<div>} <span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkheerrorcode"}}</span>;</div>
+<div class="mt-3 text-outline italic">/**</div>
+<div class="text-outline italic"> {{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.brief_deterministic_verification_ver"}}</div>
+<div class="text-outline italic"> {{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.struct_is_strictly_64_bit_aligned_de"}}</div>
+<div class="text-outline italic"> {{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.and_must_be_released_using_arkhe_fre"}}</div>
+<div class="text-outline italic"> */</div>
+<div><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.typedef"}}</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.struct"}}</span> {</div>
+<div class="pl-4"><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.uint32_t"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.status"}}</span>;      <span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.0_pass_1_reject_2_trapped"}}</span></div>
+<div class="pl-4"><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.int32_t"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.error_code"}}</span>;  <span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.negative_error_enumeration"}}</span></div>
+<div class="pl-4"><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.const"}}</span> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.char"}}</span>* <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.details"}}</span>;     <span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.utf_8_null_terminated_diagnostic_tex"}}</span></div>
+<div>} <span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkheverdict"}}</span>;</div>
+<div class="mt-3 text-outline italic">/**</div>
+<div class="text-outline italic"> {{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.brief_sliced_contiguous_byte_buffer"}}</div>
+<div class="text-outline italic"> */</div>
+<div><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.typedef"}}</span> <span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.struct"}}</span> {</div>
+<div class="pl-4"><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.uint8_t"}}</span>*    <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.data"}}</span>;</div>
+<div class="pl-4"><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.size_t"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.len"}}</span>;</div>
+<div class="pl-4"><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.size_t"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.cap"}}</span>;</div>
+<div>} <span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhebytebuffer"}}</span>;</div>
+<div class="mt-4 text-outline italic">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.function_prototypes_with_zero_copiar"}}</div>
+<div class="mt-1"><span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkheverdict"}}</span> <span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_verify_gguf"}}</span>(</div>
+<div class="pl-4"><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.const"}}</span> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.uint8_t"}}</span>* <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.model_bytes"}}</span>, <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.size_t"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.model_len"}}</span>,</div>
+<div class="pl-4"><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.const"}}</span> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.uint8_t"}}</span>* <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.policy_bytes"}}</span>, <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.size_t"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.policy_len"}}</span>);</div>
+<div class="mt-2"><span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkheverdict"}}</span> <span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_verify_intoto_statement"}}</span>(</div>
+<div class="pl-4"><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.const"}}</span> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.uint8_t"}}</span>* <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.stmt_bytes"}}</span>, <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.size_t"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.stmt_len"}}</span>,</div>
+<div class="pl-4"><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.const"}}</span> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.uint8_t"}}</span>* <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.public_key_32"}}</span>);</div>
+<div class="mt-2"><span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhebytebuffer"}}</span> <span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_project_canonical_cbor"}}</span>(</div>
+<div class="pl-4"><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.const"}}</span> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.uint8_t"}}</span>* <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.gguf_bytes"}}</span>, <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.size_t"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.gguf_len"}}</span>);</div>
+<div class="mt-2"><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.void"}}</span> <span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_free_verdict"}}</span>(<span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkheverdict"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.verdict"}}</span>);</div>
+<div><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.void"}}</span> <span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_free_byte_buffer"}}</span>(<span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhebytebuffer"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.buffer"}}</span>);</div>
+<div><span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.uint32_t"}}</span> <span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_abi_version"}}</span>(<span class="text-secondary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.void"}}</span>);</div>
+<div class="mt-3"><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.ifdef"}}</span> {{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.cplusplus"}}</div>
+<div>}</div>
+<div><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.endif"}}</span></div>
+<div class="mt-2"><span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.endif"}}</span> <span class="text-outline italic">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_verify_h_2"}}</span></div>
+</div>
+</div>
+<!-- Integrated Clang / GCC Verification Terminal -->
+<div class="h-44 bg-surface-container-lowest border-t border-outline-variant flex flex-col font-mono-sm">
+<div class="flex items-center justify-between px-3 py-1 bg-surface-container border-b border-outline-variant text-label-caps font-label-caps text-outline">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-xs text-primary-container">terminal</span>
+<span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.terminal_de_sintaxe_e_emissao_abi_cl"}}</span>
+<span class="text-tertiary-container bg-tertiary-container/10 px-1 rounded">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.exit_0"}}</span>
+</div>
+<div class="flex items-center gap-2">
+<span class="text-on-surface-variant font-mono-sm">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arch_x86_64_unknown_linux_gnu"}}</span>
+<button class="hover:text-primary"><span class="material-symbols-outlined text-xs">refresh</span></button>
+</div>
+</div>
+<div class="p-2.5 overflow-y-auto space-y-1 text-xs">
+<div class="flex items-center gap-2 text-on-surface">
+<span class="text-primary-container">$</span>
+<span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.clang_wall_wextra_wpedantic_werror_s"}}</span>
+</div>
+<div class="text-tertiary-container flex items-center gap-1.5 pl-3">
+<span class="material-symbols-outlined text-xs">check</span>
+<span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.0_warnings_0_errors_generated_perfec"}}</span>
+</div>
+<div class="flex items-center gap-2 text-on-surface pt-1">
+<span class="text-primary-container">$</span>
+<span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.nm_d_target_release_libarkhe_verify"}}</span>
+</div>
+<div class="pl-3 space-y-0.5 text-on-surface-variant">
+<div class="flex items-center gap-3"><span class="text-secondary font-mono-sm">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.000000000001f340_t"}}</span> <span class="text-primary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_verify_gguf"}}</span> <span class="text-outline">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.binding_safe"}}</span></div>
+<div class="flex items-center gap-3"><span class="text-secondary font-mono-sm">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.000000000001f810_t"}}</span> <span class="text-primary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_verify_intoto_statement"}}</span> <span class="text-outline">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.binding_safe"}}</span></div>
+<div class="flex items-center gap-3"><span class="text-secondary font-mono-sm">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.00000000000201a0_t"}}</span> <span class="text-primary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_project_canonical_cbor"}}</span> <span class="text-outline">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.binding_safe"}}</span></div>
+<div class="flex items-center gap-3"><span class="text-secondary font-mono-sm">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.00000000000204d0_t"}}</span> <span class="text-primary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_free_verdict"}}</span> <span class="text-outline">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.dtor_safe"}}</span></div>
+<div class="flex items-center gap-3"><span class="text-secondary font-mono-sm">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.0000000000020520_t"}}</span> <span class="text-primary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_free_byte_buffer"}}</span> <span class="text-outline">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.dtor_safe"}}</span></div>
+<div class="flex items-center gap-3"><span class="text-secondary font-mono-sm">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.000000000001f010_t"}}</span> <span class="text-primary">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_abi_version"}}</span> <span class="text-outline">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.const_0x000200"}}</span></div>
+</div>
+</div>
+</div>
+</main>
+<!-- RIGHT COLUMN: C-ABI Contract Invariants & Interoperability Harness (320px) -->
+<aside class="w-80 flex-shrink-0 bg-surface-container-lowest border-l border-outline-variant flex flex-col justify-between overflow-y-auto">
+<div class="p-3 space-y-4">
+<!-- Section Header -->
+<div class="flex items-center justify-between pb-1.5 border-b border-outline-variant text-label-caps font-label-caps text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.invariantes_do_contrato_abi"}}</span>
+<span class="text-primary-container font-mono-sm">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.amd64_arm64"}}</span>
+</div>
+<!-- Invariant Defense Cards (Asymmetric Bento style) -->
+<div class="space-y-2.5">
+<!-- Card 1 -->
+<div class="p-2.5 rounded bg-surface-container border border-outline-variant hover:border-secondary transition-all">
+<div class="flex items-center justify-between mb-1">
+<span class="font-semibold text-primary text-xs">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.strict_alignment_struct_packing"}}</span>
+<span class="px-1 py-0.2 bg-surface-container-high text-secondary text-label-caps font-label-caps rounded">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.8_byte"}}</span>
+</div>
+<p class="text-on-surface-variant text-xs leading-4">
+              {{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.natural_64_bit_word_boundaries_maint"}}
+            </p>
+</div>
+<!-- Card 2 -->
+<div class="p-2.5 rounded bg-surface-container border border-outline-variant hover:border-secondary transition-all">
+<div class="flex items-center justify-between mb-1">
+<span class="font-semibold text-primary text-xs">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.ownership_protocol_lifecycles"}}</span>
+<span class="px-1 py-0.2 bg-surface-container-high text-tertiary-container text-label-caps font-label-caps rounded">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.zero_leak"}}</span>
+</div>
+<p class="text-on-surface-variant text-xs leading-4">
+              {{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.caller_maintains_ownership_of_input"}} <code class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_free_2"}}</code> {{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.invocation"}}
+            </p>
+</div>
+<!-- Card 3 -->
+<div class="p-2.5 rounded bg-surface-container border border-outline-variant hover:border-secondary transition-all">
+<div class="flex items-center justify-between mb-1">
+<span class="font-semibold text-primary text-xs">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.c_linkage_name_mangling"}}</span>
+<span class="px-1 py-0.2 bg-surface-container-high text-outline text-label-caps font-label-caps rounded">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.extern_c"}}</span>
+</div>
+<p class="text-on-surface-variant text-xs leading-4">
+              {{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.bi_directional"}} <code class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.extern_c_2"}}</code> {{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.guards_prevent_symbol_mangling_acros"}}
+            </p>
+</div>
+<!-- Card 4 -->
+<div class="p-2.5 rounded bg-surface-container border border-outline-variant hover:border-secondary transition-all">
+<div class="flex items-center justify-between mb-1">
+<span class="font-semibold text-primary text-xs">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.ffi_offset_stability_assurance"}}</span>
+<span class="px-1 py-0.2 bg-surface-container-high text-primary-container text-label-caps font-label-caps rounded">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.static_assert"}}</span>
+</div>
+<div class="space-y-1 font-mono-sm text-xs mt-1 text-on-surface">
+<div class="flex justify-between bg-surface-container-low px-1.5 py-0.5 rounded">
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.offset_of_arkheverdict_error_code"}}</span>
+<span class="text-tertiary-container font-semibold">== 4</span>
+</div>
+<div class="flex justify-between bg-surface-container-low px-1.5 py-0.5 rounded">
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.offset_of_arkheverdict_details"}}</span>
+<span class="text-tertiary-container font-semibold">== 8</span>
+</div>
+</div>
+</div>
+</div>
+<!-- Foreign Runtime Cross-Check Matrix -->
+<div>
+<div class="flex items-center justify-between pb-1.5 mb-2 border-b border-outline-variant text-label-caps font-label-caps text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.matriz_de_runtimes_estrangeiros"}}</span>
+<span class="text-secondary font-mono-sm">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.4_bindings"}}</span>
+</div>
+<div class="space-y-1.5 font-mono-sm text-xs">
+<!-- Binding 1 -->
+<div class="p-2 rounded bg-surface-container-low border border-outline-variant">
+<div class="flex items-center justify-between">
+<span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.c99_direct_bindings"}}</span>
+<span class="text-tertiary-container text-label-caps font-label-caps">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.18_4_ns"}}</span>
+</div>
+<div class="text-outline mt-0.5">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.zero_sobrecarga_0_alocacoes_de_heap"}}</div>
+</div>
+<!-- Binding 2 -->
+<div class="p-2 rounded bg-surface-container-low border border-outline-variant">
+<div class="flex items-center justify-between">
+<span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.c_20_wrapper"}}</span>
+<span class="text-secondary text-label-caps font-label-caps">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.raii_unique_ptr"}}</span>
+</div>
+<div class="text-outline mt-0.5">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.automated_custom_deleter_via_std_uni"}}</div>
+</div>
+<!-- Binding 3 -->
+<div class="p-2 rounded bg-surface-container-low border border-outline-variant">
+<div class="flex items-center justify-between">
+<span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.python_ctypes_cffi"}}</span>
+<span class="text-primary-container text-label-caps font-label-caps">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.zero_copiar"}}</span>
+</div>
+<div class="text-outline mt-0.5">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.pointer_arkheverdict_directly_mapped"}}</div>
+</div>
+<!-- Binding 4 -->
+<div class="p-2 rounded bg-surface-container-low border border-outline-variant">
+<div class="flex items-center justify-between">
+<span class="text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.wasm_wasip1_emscripten"}}</span>
+<span class="text-tertiary-container text-label-caps font-label-caps">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.linear_mem"}}</span>
+</div>
+<div class="text-outline mt-0.5">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.pointer_translation_over_webassembly"}}</div>
+</div>
+</div>
+</div>
+</div>
+<!-- Quick Action Footer Bar -->
+<div class="p-3 border-t border-outline-variant bg-surface-container space-y-2">
+<button class="w-full py-1.5 bg-surface-container-high hover:bg-surface-bright text-primary border border-outline-variant font-mono-sm rounded flex items-center justify-center gap-1.5 transition-colors">
+<span class="material-symbols-outlined text-sm">content_copy</span>
+<span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.copiar_cabecalho_para_a_area_de_tran"}}</span>
+</button>
+<div class="grid grid-cols-2 gap-1.5">
+<button class="py-1 bg-surface-container hover:bg-surface-container-high text-on-surface-variant hover:text-on-surface border border-outline-variant font-mono-sm rounded text-xs flex items-center justify-center gap-1">
+<span class="material-symbols-outlined text-xs">schema</span>
+<span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.clang_ast"}}</span>
+</button>
+<button class="py-1 bg-surface-container hover:bg-surface-container-high text-on-surface-variant hover:text-on-surface border border-outline-variant font-mono-sm rounded text-xs flex items-center justify-center gap-1">
+<span class="material-symbols-outlined text-xs">terminal</span>
+<span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.gen_ctypes"}}</span>
+</button>
+</div>
+</div>
+</aside>
+</div>
+<!-- STATUS FOOTER STRIP -->
+<footer class="h-6 bg-surface-container-lowest border-t border-outline-variant px-space-md flex items-center justify-between text-label-caps font-label-caps text-outline z-50">
+<div class="flex items-center gap-4">
+<span class="flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary-container"></span>
+        {{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.abi_syntax_parser_idle"}}
+      </span>
+<span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.c99_strict_pedantic_enforced"}}</span>
+<span class="hidden sm:inline">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.endianness_deterministic_le"}}</span>
+</div>
+<div class="flex items-center gap-4">
+<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.arkhe_core_v0_2_0"}}</span>
+<span>{{t "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.sha256_e3b0c442_b960"}}</span>
+</div>
+</footer>
+</body>

@@ -98,4 +98,9 @@ tmp/pub-testnet/
 tmp/pub-testnet2/
 tmp/readme-pr/
 tmp/src/
+
+# Playwright E2E reports and isolated fixture metadata
+/apps/arkhe-intra/playwright-report/
+/apps/arkhe-intra/test-results/
+/apps/arkhe-intra/.e2e-fixture.json
 /tmp-readme-b64.txt

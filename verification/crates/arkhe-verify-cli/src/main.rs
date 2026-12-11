@@ -60,6 +60,11 @@ enum Command {
     VerifyC2pa {
         json_file: String,
     },
+    /// Verify a C2PA claim signature offline (supports both legacy Ed25519 and standard COSE_Sign1 + X.509).
+    VerifyC2paSignature {
+        envelope_file: String,
+        trust_roots_file: String,
+    },
     /// Manage the offline entitlement for paid kits.
     License {
         #[command(subcommand)]
@@ -210,6 +215,20 @@ fn main() -> anyhow::Result<()> {
             let cbor = arkhe_verify_core::c2pa::claim::canonicalize_claim_v2(&v)?;
             println!("{}", hex::encode(cbor));
         }
+        Command::VerifyC2paSignature {
+            envelope_file,
+            trust_roots_file,
+        } => {
+            use arkhe_verify_core::c2pa::signature::MAX_STANDARD_INPUT_BYTES;
+            let envelope_bytes = bounded_release_read(&envelope_file, MAX_STANDARD_INPUT_BYTES)?;
+            let roots_bytes = bounded_release_read(&trust_roots_file, MAX_STANDARD_INPUT_BYTES)?;
+            let envelope_json =
+                std::str::from_utf8(&envelope_bytes).context("C2PA envelope is not valid UTF-8")?;
+            let roots_json = std::str::from_utf8(&roots_bytes)
+                .context("C2PA trust roots file is not valid UTF-8")?;
+            let verdict = arkhe_verify_core::c2pa::signature::verify(envelope_json, roots_json)?;
+            println!("{}", serde_json::to_string_pretty(&verdict)?);
+        }
         Command::License { command } => license(command)?,
     }
     Ok(())
@@ -348,6 +367,13 @@ mod tests {
         let parsed = Cli::try_parse_from(["arkhe-verify", "blake3", "616263"]).unwrap();
         assert!(matches!(parsed.command, Command::Blake3 { hex } if hex == "616263"));
         assert!(Cli::try_parse_from(["arkhe-verify", "license", "status"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "arkhe-verify",
+            "verify-c2pa-signature",
+            "env.json",
+            "roots.json"
+        ])
+        .is_ok());
         assert!(Cli::try_parse_from(["arkhe-verify", "nonexistent"]).is_err());
     }
 

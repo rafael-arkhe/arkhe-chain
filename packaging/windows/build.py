@@ -7,8 +7,12 @@ import re
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import uuid
 import xml.etree.ElementTree as ET
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sign as code_sign  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = '0.1.0'
@@ -17,6 +21,76 @@ DIST = ROOT / 'dist' / f'Arkhe-{VERSION}-windows-x64'
 
 def run(*args):
     subprocess.run(list(map(str, args)), cwd=ROOT, check=True)
+
+
+def build_update_manifest(
+    *,
+    version: str,
+    channel: str,
+    feed_url: str,
+    artifacts: dict[str, Path],
+    signing_provider: str,
+    publisher_subject: str = '',
+    publisher_thumbprint: str = '',
+) -> dict:
+    """Create the verified auto-update manifest with SHA-256 digests and data preservation contract."""
+    entries = {}
+    for kind, path in artifacts.items():
+        if path and path.is_file():
+            entries[kind] = {
+                'filename': path.name,
+                'size': path.stat().st_size,
+                'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+                'url': f'{feed_url.rstrip("/")}/{path.name}' if feed_url else path.name,
+            }
+    return {
+        'schema': 1,
+        'product': 'Arkhe Intra',
+        'version': version,
+        'channel': channel,
+        'feedUrl': feed_url,
+        'preserveUserDataDir': '%LOCALAPPDATA%\\Arkhe\\Intra',
+        'signing': {
+            'provider': signing_provider,
+            'requireAuthenticode': signing_provider != 'none',
+            'publisherSubject': publisher_subject,
+            'publisherThumbprint': publisher_thumbprint,
+        },
+        'artifacts': entries,
+    }
+
+
+def package_velopack(vpk_path: str, version: str, channel: str, dist_dir: Path, out_dir: Path) -> dict[str, Path]:
+    """Package Velopack auto-updating Windows distribution with delta feed support."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    run(
+        vpk_path,
+        'pack',
+        '--packId', 'ArkheIntra',
+        '--packVersion', version,
+        '--packDir', dist_dir,
+        '--mainExe', 'Arkhe.exe',
+        '--packTitle', 'Arkhe Intra',
+        '--packAuthors', 'Arkhe',
+        '--channel', channel,
+        '--outputDir', out_dir,
+    )
+    produced: dict[str, Path] = {}
+    setup_exe = out_dir / f'ArkheIntra-{channel}-Setup.exe'
+    if not setup_exe.exists():
+        matches = sorted(out_dir.glob('*Setup.exe'))
+        if matches:
+            setup_exe = matches[0]
+    if setup_exe.exists():
+        produced['velopackSetup'] = setup_exe
+    for nupkg in sorted(out_dir.glob('*-full.nupkg')):
+        produced['velopackFull'] = nupkg
+    for delta in sorted(out_dir.glob('*-delta.nupkg')):
+        produced['velopackDelta'] = delta
+    feed_json = out_dir / f'releases.{channel}.json'
+    if feed_json.exists():
+        produced['velopackFeed'] = feed_json
+    return produced
 
 
 def copy(source, target, exclude_modules=False):
@@ -72,22 +146,35 @@ def installer(wix):
 
 
 def main():
-    global DIST
+    global DIST, VERSION
     parser = argparse.ArgumentParser()
     parser.add_argument('--skip-build', action='store_true')
+    parser.add_argument('--version', default=VERSION)
+    parser.add_argument('--channel', default='stable')
+    parser.add_argument('--update-feed-url', default=os.environ.get('ARKHE_UPDATE_FEED_URL', ''))
+    parser.add_argument('--signing-provider', choices=('none', 'azure-trusted-signing', 'digicert-keylocker'), default=os.environ.get('ARKHE_SIGNING_PROVIDER', 'none'))
+    parser.add_argument('--require-signing', action='store_true')
+    parser.add_argument('--velopack', action='store_true', help='Build Velopack auto-update feed alongside MSI fallback')
+    parser.add_argument('--vpk', default=str(ROOT / 'ops/local/packaging/tools/vpk.exe'))
     parser.add_argument('--wix', default=str(ROOT / 'ops/local/packaging/tools/wix.exe'))
-    parser.add_argument('--output-name', default=DIST.name)
+    parser.add_argument('--output-name', default='')
     args = parser.parse_args()
-    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{1,80}', args.output_name):
+    if not re.fullmatch(r'\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?', args.version):
+        raise SystemExit(f'Invalid version: {args.version}')
+    if args.require_signing and args.signing_provider == 'none':
+        raise SystemExit('Signing is required (--require-signing) but --signing-provider is none.')
+    VERSION = args.version
+    output_name = args.output_name or f'Arkhe-{VERSION}-windows-x64'
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{1,80}', output_name):
         raise SystemExit('Output name must be a simple directory name.')
-    DIST = ROOT / 'dist' / args.output_name
+    DIST = ROOT / 'dist' / output_name
     if DIST.exists(): raise SystemExit(f'Refusing to overwrite existing output: {DIST}. Move it aside first.')
     if not args.skip_build:
         env = {**os.environ, 'NODE_OPTIONS': '--require="' + str(ROOT / 'packaging/windows/windows-links.cjs') + '"'}
         subprocess.run(['pnpm.cmd', 'build:intra'], cwd=ROOT, env=env, check=True)
         run('cargo', 'build', '--release', '--locked', '-p', 'arkhe-ollama', '-p', 'arkhe-verify-cli')
-        run('dotnet', 'publish', 'packaging/windows/Arkhe.Launcher.csproj', '-c', 'Release', '-o', 'ops/local/packaging/launcher')
-        run('dotnet', 'publish', 'packaging/windows/Arkhe.Launcher.csproj', '-c', 'Release', '-p:OutputType=WinExe', '-p:AssemblyName=ArkheDesktop', '-o', 'ops/local/packaging/desktop')
+        run('dotnet', 'publish', 'packaging/windows/Arkhe.Launcher.csproj', '-c', 'Release', f'-p:Version={VERSION}', '-o', 'ops/local/packaging/launcher')
+        run('dotnet', 'publish', 'packaging/windows/Arkhe.Launcher.csproj', '-c', 'Release', f'-p:Version={VERSION}', '-p:OutputType=WinExe', '-p:AssemblyName=ArkheDesktop', '-o', 'ops/local/packaging/desktop')
     standalone = ROOT / 'apps/arkhe-intra/.next/standalone'
     copy(standalone, DIST / 'app', exclude_modules=True)
     # Flatten the traced pnpm store to ordinary node_modules. This avoids long
@@ -123,21 +210,60 @@ def main():
     copy(ROOT / 'packaging/windows/server-host.mjs', DIST / 'setup/server-host.mjs')
     copy(ROOT / 'config/ollama.json', DIST / 'config/ollama.json')
     copy(ROOT / 'config/architecture.json', DIST / 'config/architecture.json')
+    (DIST / 'config/updater.json').write_text(
+        json.dumps(
+            {
+                'version': VERSION,
+                'channel': args.channel,
+                'feedUrl': args.update_feed_url,
+                'requireAuthenticode': args.signing_provider != 'none',
+                'publisherSubject': os.environ.get('ARKHE_PUBLISHER_SUBJECT', ''),
+                'publisherThumbprint': os.environ.get('ARKHE_PUBLISHER_THUMBPRINT', ''),
+                'preserveUserDataDir': '%LOCALAPPDATA%\\Arkhe\\Intra',
+            },
+            indent=2,
+        ),
+        encoding='utf-8',
+    )
     copy(ROOT / 'packaging/windows/README.md', DIST / 'README.md')
     copy(ROOT / 'packaging/windows/licenses', DIST / 'licenses')
     # Fail if tracing picked up any local credentials or signing material.
     for path in DIST.rglob('*'):
         if path.is_file() and (path.name in {'credentials.json', 'accounts.json', 'intra.sqlite', '.env.local'} or path.name.endswith('.private.pem')):
             raise SystemExit(f'Private file found in package: {path}')
+    # Sign all 4 required executables before computing manifest.sha256.json and packaging installers.
+    if args.signing_provider != 'none':
+        code_sign.sign_artifacts(args.signing_provider, code_sign.discover_distribution_binaries(DIST), verify=True)
     manifest = {p.relative_to(DIST).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(DIST.rglob('*')) if p.is_file()}
     (DIST / 'manifest.sha256.json').write_text(json.dumps(manifest, indent=2), encoding='utf-8')
     shutil.make_archive(str(DIST), 'zip', DIST.parent, DIST.name)
     installer(args.wix)
-    hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in [Path(str(DIST) + '.zip'), Path(str(DIST) + '.msi')]}
+    msi_path = Path(str(DIST) + '.msi')
+    zip_path = Path(str(DIST) + '.zip')
+    release_artifacts: dict[str, Path] = {'zip': zip_path, 'msi': msi_path}
+    installers_to_sign = [msi_path]
+    if args.velopack:
+        vpk_artifacts = package_velopack(args.vpk, VERSION, args.channel, DIST, DIST.parent / 'velopack')
+        release_artifacts.update(vpk_artifacts)
+        if 'velopackSetup' in vpk_artifacts:
+            installers_to_sign.append(vpk_artifacts['velopackSetup'])
+    if args.signing_provider != 'none':
+        code_sign.sign_artifacts(args.signing_provider, installers_to_sign, verify=True)
+    hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in release_artifacts.values() if p.is_file()}
     (DIST.parent / (DIST.name + '.sha256.json')).write_text(json.dumps(hashes, indent=2), encoding='utf-8')
-    if args.output_name == f'Arkhe-{VERSION}-windows-x64':
+    if output_name == f'Arkhe-{VERSION}-windows-x64':
         (DIST.parent / 'SHA256SUMS.json').write_text(json.dumps(hashes, indent=2), encoding='utf-8')
-    print(json.dumps({'output': str(DIST), 'sha256': hashes}, indent=2))
+    update_manifest = build_update_manifest(
+        version=VERSION,
+        channel=args.channel,
+        feed_url=args.update_feed_url,
+        artifacts=release_artifacts,
+        signing_provider=args.signing_provider,
+        publisher_subject=os.environ.get('ARKHE_PUBLISHER_SUBJECT', ''),
+        publisher_thumbprint=os.environ.get('ARKHE_PUBLISHER_THUMBPRINT', ''),
+    )
+    (DIST.parent / 'update-manifest.json').write_text(json.dumps(update_manifest, indent=2), encoding='utf-8')
+    print(json.dumps({'output': str(DIST), 'version': VERSION, 'signing': args.signing_provider, 'sha256': hashes}, indent=2))
 
 
 if __name__ == '__main__': main()

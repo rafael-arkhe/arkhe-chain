@@ -13,7 +13,11 @@
     "test:api": "node --experimental-strip-types --test tests/*.test.ts"
   },
   "private": true,
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
   "dependencies": {
+    "@arkhe/i18n-pt-br": "workspace:*",
     "@angular/cdk": "^21.0.0",
     "@angular/common": "^21.0.0",
     "@angular/compiler": "^21.0.0",

@@ -14,6 +14,7 @@ import { ScriptViewerModal } from './components/script-viewer-modal';
 import { CustomBenchmarkModal } from './components/custom-benchmark-modal';
 import { YoutubeMusicExplorer } from './components/youtube-music-explorer';
 import { PipelineService } from './services/pipeline.service';
+import { I18nService } from './services/i18n.service';
 
 @Component({
   selector: 'app-root',
@@ -39,6 +40,7 @@ import { PipelineService } from './services/pipeline.service';
 })
 export class App {
   readonly pipeline = inject(PipelineService);
+  readonly i18n = inject(I18nService);
 
   readonly activeTab = signal<'workbench' | 'calibration' | 'report' | 'cases' | 'youtube'>('workbench');
   readonly showScriptModal = signal<boolean>(false);
