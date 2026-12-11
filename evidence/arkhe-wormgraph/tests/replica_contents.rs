@@ -62,6 +62,8 @@ fn fixture() -> (ReplicaBundle, ReplicaTrust, SigningKey) {
             maximum_leaf_count: 1,
             earliest_issued_at: 1000,
             latest_issued_at: 2000,
+            rotated_keys: vec![],
+            timestamp_authority: None,
         },
     };
     (bundle, trust, key)

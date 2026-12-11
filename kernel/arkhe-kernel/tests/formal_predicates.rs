@@ -6,7 +6,13 @@ use arkhe_core::{
     worker::*,
     Digest32,
 };
-use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
+use arkhe_governance::{
+    license_policy::{
+        adopted_obligation_table, load_verified_license_policy, sign_license_policy_bundle,
+    },
+    policy_bundle::TrustStore,
+    EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict,
+};
 use arkhe_kernel::{AuthorizationDecision, ContainmentGate};
 use arkhe_verify_core::{
     hash::sha256,
@@ -15,7 +21,7 @@ use arkhe_verify_core::{
 };
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Clone)]
 struct Policy {
@@ -138,33 +144,86 @@ async fn allowed(i: &WorkIntent, w: &WorkerExecutionRecord, p: &Policy, s: &Stor
         AuthorizationDecision::Allow { .. }
     )
 }
-fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, Store) {
+fn governance_signed_license_policy(sbom_issuer: &SigningKey) -> LicensePolicy {
+    let gov_key = SigningKey::from_bytes(&[51; 32]);
+    let mut trust_store = TrustStore::new();
+    trust_store
+        .insert_signing("gov-spdx-root-v1", &gov_key)
+        .unwrap();
+    let (obligations, permitted_obligations) = adopted_obligation_table();
+    let policy = LicensePolicy {
+        version: 1,
+        obligations,
+        permitted_obligations,
+        require_zk: false,
+        trusted_sbom_issuers: BTreeMap::from([(
+            "sbom-issuer-v1".into(),
+            sbom_issuer.verifying_key().to_bytes(),
+        )]),
+        sbom_issuer_threshold: 1,
+    };
+    let bundle = sign_license_policy_bundle(
+        &policy,
+        1,
+        1,
+        "arkhe-governance",
+        "gov-spdx-root-v1",
+        1_000,
+        2_000,
+        &gov_key,
+    )
+    .unwrap();
+    let (_binding, verified_policy) =
+        load_verified_license_policy(&bundle, &trust_store, 1, 1_500).unwrap();
+    verified_policy
+}
+
+fn license_fixture_with_options(
+    expr: &str,
+    files_analyzed: bool,
+    package_verification_code: Option<serde_json::Value>,
+) -> (WorkIntent, WorkerExecutionRecord, Policy, Store) {
     let artifact = b"test artifact".to_vec();
     let checksum: String = sha256(&artifact)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let json = serde_json::json!({"spdxVersion":"SPDX-2.3","dataLicense":"CC0-1.0","SPDXID":"SPDXRef-DOCUMENT","name":"test","documentNamespace":"https://example.test/spdx/1","creationInfo":{"creators":["Tool: test"],"created":"2026-10-22T00:00:00Z"},"documentDescribes":["SPDXRef-root"],"packages":[{"SPDXID":"SPDXRef-root","name":"test","downloadLocation":"NOASSERTION","filesAnalyzed":false,"licenseConcluded":expr,"licenseDeclared":expr,"copyrightText":"test copyright","checksums":[{"algorithm":"SHA256","checksumValue":checksum}]}]});
-    let input = LicenseInput {
+    let mut pkg = serde_json::json!({
+        "SPDXID": "SPDXRef-root",
+        "name": "test",
+        "downloadLocation": "NOASSERTION",
+        "filesAnalyzed": files_analyzed,
+        "licenseConcluded": expr,
+        "licenseDeclared": expr,
+        "copyrightText": "test copyright",
+        "checksums": [{"algorithm": "SHA256", "checksumValue": checksum}]
+    });
+    if let Some(pvc) = package_verification_code {
+        pkg["packageVerificationCode"] = pvc;
+    }
+    let json = serde_json::json!({
+        "spdxVersion": "SPDX-2.3",
+        "dataLicense": "CC0-1.0",
+        "SPDXID": "SPDXRef-DOCUMENT",
+        "name": "test",
+        "documentNamespace": "https://example.test/spdx/1",
+        "creationInfo": {"creators": ["Tool: test"], "created": "2026-10-22T00:00:00Z"},
+        "documentDescribes": ["SPDXRef-root"],
+        "packages": [pkg]
+    });
+    let sbom_issuer = SigningKey::from_bytes(&[52; 32]);
+    let mut input = LicenseInput {
         spdx_json: json.to_string(),
         artifact,
+        sbom_signatures: vec![],
     };
-    let spec = LicensePolicy {
-        version: 1,
-        obligations: BTreeMap::from([
-            (
-                "MIT".into(),
-                BTreeSet::from(["attribution".into(), "license-copy".into()]),
-            ),
-            (
-                "BSD-2-Clause".into(),
-                BTreeSet::from(["attribution".into()]),
-            ),
-            ("GPL-3.0-only".into(), BTreeSet::from(["source".into()])),
-        ]),
-        permitted_obligations: BTreeSet::from(["attribution".into(), "license-copy".into()]),
-        require_zk: false,
-    };
+    let sig = sbom_issuer.sign(&input.sbom_origin_message());
+    let sig_hex: String = sig.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    input.sbom_signatures.push(SbomIssuerSignature {
+        key_id: "sbom-issuer-v1".into(),
+        signature_hex: sig_hex,
+    });
+    let spec = governance_signed_license_policy(&sbom_issuer);
     let output = license_pco::propose_output(&input);
     let (i, w) = base(
         input.digest(),
@@ -183,6 +242,10 @@ fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, St
         admitted: true,
     };
     (i, w, p, s)
+}
+
+fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, Store) {
+    license_fixture_with_options(expr, false, None)
 }
 
 #[tokio::test]
@@ -247,6 +310,94 @@ async fn zk_requirement_and_governance_denial_cannot_be_bypassed() {
     };
     proof.spec_digest = spec.digest();
     assert!(!allowed(&i, &w, &p, &s).await);
+}
+
+#[tokio::test]
+async fn containment_gate_enforces_sbom_origin_and_files_analyzed_verification_code() {
+    // Valid filesAnalyzed=true with packageVerificationCode passes.
+    let (i, w, p, s) = license_fixture_with_options(
+        "MIT",
+        true,
+        Some(serde_json::json!({
+            "packageVerificationCodeValue": "d6a770ba38583ed4bb4525bd96e50461655d2758"
+        })),
+    );
+    assert!(allowed(&i, &w, &p, &s).await);
+
+    // filesAnalyzed=true without packageVerificationCode is rejected.
+    let (i, w, p, s) = license_fixture_with_options("MIT", true, None);
+    assert!(!allowed(&i, &w, &p, &s).await);
+
+    // Tampered SBOM issuer signature is rejected even when bindings are recomputed.
+    let (i, w, p, mut s) = license_fixture("MIT");
+    let Some(ProofCarryingOutput::License(proof)) = &mut s.proof else {
+        unreachable!()
+    };
+    let tampered_prefix = if proof.input.sbom_signatures[0]
+        .signature_hex
+        .starts_with("00")
+    {
+        "ff"
+    } else {
+        "00"
+    };
+    proof.input.sbom_signatures[0].signature_hex = format!(
+        "{tampered_prefix}{}",
+        &proof.input.sbom_signatures[0].signature_hex[2..]
+    );
+    assert!(!allowed(&i, &w, &p, &s).await);
+
+    // Unsigned SBOM is rejected even when worker/intent bindings match the unsigned input.
+    let sbom_issuer = SigningKey::from_bytes(&[52; 32]);
+    let spec = governance_signed_license_policy(&sbom_issuer);
+    let artifact = b"test artifact".to_vec();
+    let checksum: String = sha256(&artifact)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let unsigned_input = LicenseInput {
+        spdx_json: serde_json::json!({
+            "spdxVersion": "SPDX-2.3",
+            "dataLicense": "CC0-1.0",
+            "SPDXID": "SPDXRef-DOCUMENT",
+            "name": "test",
+            "documentNamespace": "https://example.test/spdx/1",
+            "creationInfo": {"creators": ["Tool: test"], "created": "2026-10-22T00:00:00Z"},
+            "documentDescribes": ["SPDXRef-root"],
+            "packages": [{
+                "SPDXID": "SPDXRef-root",
+                "name": "test",
+                "downloadLocation": "NOASSERTION",
+                "filesAnalyzed": false,
+                "licenseConcluded": "MIT",
+                "licenseDeclared": "MIT",
+                "copyrightText": "test copyright",
+                "checksums": [{"algorithm": "SHA256", "checksumValue": checksum}]
+            }]
+        })
+        .to_string(),
+        artifact,
+        sbom_signatures: vec![],
+    };
+    let output = license_pco::propose_output(&unsigned_input);
+    let (ui, uw) = base(
+        unsigned_input.digest(),
+        output.digest(),
+        unsigned_input.artifact_digest(),
+        vec![unsigned_input.sbom_digest()],
+    );
+    let uproof =
+        license_pco::prove_license(unsigned_input, &spec, binding().policy_digest, &ui, &uw);
+    let up = Policy {
+        spec: FormalPredicate::License(spec),
+        deny: false,
+    };
+    let us = Store {
+        worker: uw.clone(),
+        proof: Some(uproof),
+        admitted: true,
+    };
+    assert!(!allowed(&ui, &uw, &up, &us).await);
 }
 
 fn payment_fixture(autonomous: bool) -> (WorkIntent, WorkerExecutionRecord, Policy, Store) {

@@ -3,10 +3,13 @@ use arkhe_core::{
     worker::WorkerExecutionRecord,
     Digest32,
 };
-use arkhe_runtime::portable_wer::{append, WerTrust};
-use arkhe_wormgraph::anchor::CheckpointTrust;
-use ed25519_dalek::SigningKey;
-use std::{fs, path::PathBuf};
+use arkhe_runtime::portable_wer::{
+    append, append_with_signer, InMemoryEd25519Signer, KmsHsmSigner, KmsSigningBackend,
+    PgPortableWerStore, Rfc3161TsaProvider, WerTrust, WitnessTimestampProvider,
+};
+use arkhe_wormgraph::anchor::{CheckpointTrust, TimestampTrust, TrustedKey};
+use ed25519_dalek::{Signer, SigningKey};
+use std::{collections::BTreeMap, fs, path::PathBuf, sync::Arc};
 
 struct Fixture {
     dir: PathBuf,
@@ -22,6 +25,7 @@ impl Fixture {
         let log_key = SigningKey::from_bytes(&[18; 32]);
         let trust = WerTrust {
             worker_public_key: worker_key.verifying_key().to_bytes(),
+            worker_keys: vec![],
             checkpoint: CheckpointTrust {
                 log_id: [19; 32],
                 public_key: log_key.verifying_key().to_bytes(),
@@ -31,6 +35,8 @@ impl Fixture {
                 maximum_leaf_count: 100,
                 earliest_issued_at: 1000,
                 latest_issued_at: 2000,
+                rotated_keys: vec![],
+                timestamp_authority: None,
             },
         };
         Self {
@@ -176,4 +182,314 @@ fn retained_floor_detects_tail_truncation() {
     fs::write(&path, first).unwrap();
     let (i, w) = f.objects("three");
     assert!(append(&path, i, w, &f.worker_key, &f.log_key, &f.trust, 1500).is_err());
+}
+
+struct MockKmsBackend {
+    keys: BTreeMap<String, SigningKey>,
+    corrupt_signature: bool,
+}
+
+impl KmsSigningBackend for MockKmsBackend {
+    fn sign_payload(&self, key_id: &str, payload: &[u8]) -> Result<[u8; 64], String> {
+        let sk = self
+            .keys
+            .get(key_id)
+            .ok_or_else(|| format!("unknown KMS key_id {key_id}"))?;
+        let mut sig = sk.sign(payload).to_bytes();
+        if self.corrupt_signature {
+            sig[0] ^= 0xff;
+        }
+        Ok(sig)
+    }
+}
+
+#[test]
+fn kms_signer_and_rfc3161_timestamp_verify_offline_and_reject_bad_kms_output() {
+    let f = Fixture::new();
+    let worker_sk = SigningKey::from_bytes(&[61; 32]);
+    let log_sk = SigningKey::from_bytes(&[62; 32]);
+    let tsa_sk = SigningKey::from_bytes(&[63; 32]);
+
+    let backend = Arc::new(MockKmsBackend {
+        keys: BTreeMap::from([
+            ("kms-worker-v1".into(), worker_sk.clone()),
+            ("kms-log-v1".into(), log_sk.clone()),
+            ("kms-tsa-v1".into(), tsa_sk.clone()),
+        ]),
+        corrupt_signature: false,
+    });
+    let worker_signer = KmsHsmSigner::new(
+        "kms-worker-v1",
+        worker_sk.verifying_key().to_bytes(),
+        backend.clone(),
+    )
+    .unwrap();
+    let log_signer = KmsHsmSigner::new(
+        "kms-log-v1",
+        log_sk.verifying_key().to_bytes(),
+        backend.clone(),
+    )
+    .unwrap();
+    let tsa_signer = Arc::new(
+        KmsHsmSigner::new("kms-tsa-v1", tsa_sk.verifying_key().to_bytes(), backend).unwrap(),
+    );
+    let tsa_provider = Rfc3161TsaProvider::new("arkhe-tsa-1", tsa_signer);
+
+    let trust = WerTrust {
+        worker_public_key: [0; 32],
+        worker_keys: vec![TrustedKey {
+            key_id: "kms-worker-v1".into(),
+            public_key: worker_sk.verifying_key().to_bytes(),
+            valid_from: 1000,
+            valid_until: 2000,
+            revoked_at: None,
+        }],
+        checkpoint: CheckpointTrust {
+            log_id: [19; 32],
+            public_key: [0; 32],
+            tenant_id: "test".into(),
+            stream_id: "pilot-wer".into(),
+            minimum_leaf_count: 1,
+            maximum_leaf_count: 100,
+            earliest_issued_at: 1000,
+            latest_issued_at: 2000,
+            rotated_keys: vec![TrustedKey {
+                key_id: "kms-log-v1".into(),
+                public_key: log_sk.verifying_key().to_bytes(),
+                valid_from: 1000,
+                valid_until: 2000,
+                revoked_at: None,
+            }],
+            timestamp_authority: Some(TimestampTrust {
+                trusted_authorities: BTreeMap::from([(
+                    "arkhe-tsa-1".into(),
+                    tsa_sk.verifying_key().to_bytes(),
+                )]),
+                max_skew_secs: 60,
+                required: true,
+            }),
+        },
+    };
+
+    let path = f.dir.join("kms-journal.jsonl");
+    let (i, w) = f.objects("kms-run-1");
+    let bundle = append_with_signer(
+        &path,
+        i,
+        w,
+        &worker_signer,
+        &log_signer,
+        &trust,
+        1500,
+        Some(&tsa_provider),
+    )
+    .unwrap();
+    assert!(bundle.checkpoint.timestamp_proof.is_some());
+    bundle.verify(&trust).unwrap();
+
+    // Missing required RFC 3161 timestamp fails closed.
+    let mut no_ts = bundle.clone();
+    no_ts.checkpoint.timestamp_proof = None;
+    assert!(no_ts.verify(&trust).is_err());
+
+    // Corrupt KMS backend signature is rejected before bundle creation.
+    let bad_backend = Arc::new(MockKmsBackend {
+        keys: BTreeMap::from([("kms-worker-v1".into(), worker_sk.clone())]),
+        corrupt_signature: true,
+    });
+    let bad_signer = KmsHsmSigner::new(
+        "kms-worker-v1",
+        worker_sk.verifying_key().to_bytes(),
+        bad_backend,
+    )
+    .unwrap();
+    let (i2, w2) = f.objects("kms-run-2");
+    assert!(append_with_signer(
+        &path,
+        i2,
+        w2,
+        &bad_signer,
+        &log_signer,
+        &trust,
+        1505,
+        Some(&tsa_provider),
+    )
+    .is_err());
+}
+
+#[test]
+fn key_rotation_and_revocation_reject_expired_or_revoked_while_preserving_historical_checkpoints() {
+    let f = Fixture::new();
+    let worker_v1 = SigningKey::from_bytes(&[71; 32]);
+    let worker_v2 = SigningKey::from_bytes(&[72; 32]);
+    let log_v1 = SigningKey::from_bytes(&[73; 32]);
+    let log_v2 = SigningKey::from_bytes(&[74; 32]);
+    let witness_sk = SigningKey::from_bytes(&[75; 32]);
+
+    let ws1 = InMemoryEd25519Signer::with_key_id("worker-v1", worker_v1.clone());
+    let ws2 = InMemoryEd25519Signer::with_key_id("worker-v2", worker_v2.clone());
+    let ls1 = InMemoryEd25519Signer::with_key_id("log-v1", log_v1.clone());
+    let ls2 = InMemoryEd25519Signer::with_key_id("log-v2", log_v2.clone());
+    let witness = WitnessTimestampProvider::new(
+        "witness-1",
+        Arc::new(InMemoryEd25519Signer::with_key_id(
+            "witness-1",
+            witness_sk.clone(),
+        )),
+    );
+
+    let trust = WerTrust {
+        worker_public_key: [0; 32],
+        worker_keys: vec![
+            TrustedKey {
+                key_id: "worker-v1".into(),
+                public_key: worker_v1.verifying_key().to_bytes(),
+                valid_from: 1000,
+                valid_until: 2000,
+                revoked_at: Some(1800),
+            },
+            TrustedKey {
+                key_id: "worker-v2".into(),
+                public_key: worker_v2.verifying_key().to_bytes(),
+                valid_from: 1700,
+                valid_until: 3000,
+                revoked_at: None,
+            },
+        ],
+        checkpoint: CheckpointTrust {
+            log_id: [19; 32],
+            public_key: [0; 32],
+            tenant_id: "test".into(),
+            stream_id: "pilot-wer".into(),
+            minimum_leaf_count: 1,
+            maximum_leaf_count: 100,
+            earliest_issued_at: 1000,
+            latest_issued_at: 3000,
+            rotated_keys: vec![
+                TrustedKey {
+                    key_id: "log-v1".into(),
+                    public_key: log_v1.verifying_key().to_bytes(),
+                    valid_from: 1000,
+                    valid_until: 2000,
+                    revoked_at: Some(1800),
+                },
+                TrustedKey {
+                    key_id: "log-v2".into(),
+                    public_key: log_v2.verifying_key().to_bytes(),
+                    valid_from: 1700,
+                    valid_until: 3000,
+                    revoked_at: None,
+                },
+            ],
+            timestamp_authority: Some(TimestampTrust {
+                trusted_authorities: BTreeMap::from([(
+                    "witness-1".into(),
+                    witness_sk.verifying_key().to_bytes(),
+                )]),
+                max_skew_secs: 60,
+                required: true,
+            }),
+        },
+    };
+
+    let path = f.dir.join("rotated.jsonl");
+    // 1) Historical entry signed with v1 keys at t=1500 (before revocation at 1800).
+    let (i1, w1) = f.objects("hist-1");
+    let b1 = append_with_signer(&path, i1, w1, &ws1, &ls1, &trust, 1500, Some(&witness)).unwrap();
+    b1.verify(&trust).unwrap();
+
+    // 2) Revoked worker-v1 key rejected at t=1800.
+    let (i2, w2) = f.objects("revoked-worker");
+    assert!(append_with_signer(&path, i2, w2, &ws1, &ls2, &trust, 1800, Some(&witness)).is_err());
+
+    // 3) Revoked log-v1 key rejected at t=1800.
+    let (i3, w3) = f.objects("revoked-log");
+    assert!(append_with_signer(&path, i3, w3, &ws2, &ls1, &trust, 1800, Some(&witness)).is_err());
+
+    // 4) Rotated v2 keys succeed at t=2200 while historical b1 stays verifiable!
+    let (i4, w4) = f.objects("rotated-2");
+    let b2 = append_with_signer(&path, i4, w4, &ws2, &ls2, &trust, 2200, Some(&witness)).unwrap();
+    b1.verify(&trust).unwrap();
+    b2.verify(&trust).unwrap();
+    assert_eq!(b2.leaf_index, 1);
+
+    // 5) Expired v2 keys rejected at t=3001.
+    let (i5, w5) = f.objects("expired-v2");
+    assert!(append_with_signer(&path, i5, w5, &ws2, &ls2, &trust, 3001, Some(&witness)).is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires ARKHE_TEST_PREVIEW_ADMIN_DATABASE_URL pointing only to a disposable PostgreSQL cluster"]
+async fn postgres_portable_wer_enforces_rls_append_only_and_exports_offline_jsonl() {
+    let admin_url = std::env::var("ARKHE_TEST_PREVIEW_ADMIN_DATABASE_URL")
+        .expect("disposable PostgreSQL admin URL required");
+    let setup = sqlx::PgPool::connect(&admin_url).await.unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let database = format!("wer_custody_{suffix}");
+    let login = format!("wer_login_{suffix}");
+    sqlx::query(&format!("CREATE DATABASE {database}"))
+        .execute(&setup)
+        .await
+        .unwrap();
+    let (base_url, _) = admin_url.rsplit_once('/').unwrap();
+    let url = format!("{base_url}/{database}");
+    setup.close().await;
+
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!("../../storage/sql/migrations")
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "CREATE ROLE {login} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(&format!("GRANT arkhe_append, arkhe_read TO {login}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let runtime_url = url.replace("postgres@", &format!("{login}@"));
+    let runtime_pool = sqlx::PgPool::connect(&runtime_url).await.unwrap();
+
+    let f = Fixture::new();
+    let ws = InMemoryEd25519Signer::new(f.worker_key.clone());
+    let ls = InMemoryEd25519Signer::new(f.log_key.clone());
+    let store = PgPortableWerStore::new(runtime_pool.clone()).with_append_role(true);
+
+    let (i1, w1) = f.objects("pg-1");
+    let b1 = store
+        .append(i1, w1, &ws, &ls, &f.trust, 1500, None)
+        .await
+        .unwrap();
+    let (i2, w2) = f.objects("pg-2");
+    let b2 = store
+        .append(i2, w2, &ws, &ls, &f.trust, 1505, None)
+        .await
+        .unwrap();
+    assert_eq!(b1.leaf_index, 0);
+    assert_eq!(b2.leaf_index, 1);
+
+    // Tenant isolation: another tenant cannot read rows.
+    let mut other_trust = f.trust.clone();
+    other_trust.checkpoint.tenant_id = "other-tenant".into();
+    assert!(store.load_stream(&other_trust).await.unwrap().is_empty());
+
+    // Append-only trigger rejects mutation even as owner.
+    let mut tx = pool.begin().await.unwrap();
+    arkhe_sql::tenant::set_tenant(&mut tx, &f.trust.checkpoint.tenant_id)
+        .await
+        .unwrap();
+    let mutated = sqlx::query("DELETE FROM portable_wer_records")
+        .execute(&mut *tx)
+        .await;
+    assert!(mutated.is_err());
+    tx.rollback().await.unwrap();
+
+    // Offline JSONL export verifies against trust policy.
+    let export_path = f.dir.join("offline-export.jsonl");
+    assert_eq!(store.export_jsonl(&f.trust, &export_path).await.unwrap(), 2);
+    let offline = arkhe_runtime::portable_wer::read_log(&export_path, &f.trust).unwrap();
+    assert_eq!(offline.len(), 2);
 }

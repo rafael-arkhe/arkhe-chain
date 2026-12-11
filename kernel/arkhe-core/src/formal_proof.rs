@@ -11,6 +11,19 @@ pub fn commitment(domain: &[u8], value: &impl Serialize) -> Digest32 {
     )
 }
 
+pub const SBOM_ORIGIN_DOMAIN: &[u8] = b"AKG:LICENSE:SBOM-ORIGIN:v1\0";
+
+fn default_sbom_issuer_threshold() -> u16 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SbomIssuerSignature {
+    pub key_id: String,
+    pub signature_hex: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LicensePolicy {
@@ -19,6 +32,12 @@ pub struct LicensePolicy {
     pub obligations: BTreeMap<String, BTreeSet<String>>,
     pub permitted_obligations: BTreeSet<String>,
     pub require_zk: bool,
+    /// Pinned Ed25519 verifying keys of trusted SBOM issuers (`key_id -> [u8; 32]`).
+    #[serde(default)]
+    pub trusted_sbom_issuers: BTreeMap<String, [u8; 32]>,
+    /// Minimum distinct issuer signatures required from `trusted_sbom_issuers`.
+    #[serde(default = "default_sbom_issuer_threshold")]
+    pub sbom_issuer_threshold: u16,
 }
 impl LicensePolicy {
     pub fn digest(&self) -> Digest32 {
@@ -31,6 +50,9 @@ impl LicensePolicy {
 pub struct LicenseInput {
     pub spdx_json: String,
     pub artifact: Vec<u8>,
+    /// Authenticated issuer signatures over `sbom_origin_message()`.
+    #[serde(default)]
+    pub sbom_signatures: Vec<SbomIssuerSignature>,
 }
 impl LicenseInput {
     pub fn digest(&self) -> Digest32 {
@@ -41,6 +63,13 @@ impl LicenseInput {
     }
     pub fn artifact_digest(&self) -> Digest32 {
         Digest32::blake3(b"AKG:LICENSE:ARTIFACT:v1\0", &self.artifact)
+    }
+    pub fn sbom_origin_message(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(SBOM_ORIGIN_DOMAIN.len() + 64);
+        out.extend_from_slice(SBOM_ORIGIN_DOMAIN);
+        out.extend_from_slice(&self.sbom_digest().0);
+        out.extend_from_slice(&self.artifact_digest().0);
+        out
     }
 }
 

@@ -27,9 +27,16 @@ def retrieval_call(executable, payload, broker):
 
 def seal_evidence(executable, output, evidence, broker):
     command = [str(executable.resolve()), "seal", "--native", str((output/"native-evidence.json").resolve()),
-        "--output", str((output/"portable-wer.json").resolve())]
-    for name in ("trust", "worker_key_file", "log_key_file", "journal"):
-        command.extend(["--"+name.replace("_", "-"), str(Path(evidence[name]).resolve())])
+        "--output", str((output/"portable-wer.json").resolve()),
+        "--trust", str(Path(evidence["trust"]).resolve())]
+    for name in ("worker_key_file", "log_key_file", "journal"):
+        if evidence.get(name) is not None:
+            command.extend(["--"+name.replace("_", "-"), str(Path(evidence[name]).resolve())])
+    for name in ("worker_kms_url", "worker_key_id", "worker_public_key_hex", "worker_kms_token_env",
+                 "log_kms_url", "log_key_id", "log_public_key_hex", "log_kms_token_env",
+                 "tsa_url", "tsa_token_env", "database_url"):
+        if evidence.get(name) is not None:
+            command.extend(["--"+name.replace("_", "-"), str(evidence[name])])
     process = subprocess.run(command, capture_output=True, check=True, timeout=broker.remaining_seconds(),
         creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
     broker.remaining_seconds()
@@ -37,14 +44,14 @@ def seal_evidence(executable, output, evidence, broker):
 
 
 def run(config, corpus, query, bridge, retrieval_bridge, output, limits, output_cap=256, python_crosscheck=False,
-        allow_observed_total=False, evidence=None):
+        allow_observed_total=False, evidence=None, device_placement="cpu"):
     output.mkdir(parents=True,exist_ok=False)
     def persist(name,value):
         with (output/name).open("x",encoding="utf-8") as stream:
             json.dump(value,stream,indent=2,allow_nan=False)
             stream.write("\n")
     source={"phase":"B_live_retrieval_smoke","config":config,"corpus":corpus,"query":query,
-        "limits":limits,"output_cap":output_cap,"placement":"cpu",
+        "limits":limits,"output_cap":output_cap,"placement":device_placement,
         "bridge_sha256":hashlib.sha256(bridge.read_bytes()).hexdigest(),
         "retrieval_bridge_sha256":hashlib.sha256(retrieval_bridge.read_bytes()).hexdigest()}
     source["python_crosscheck"]={"enabled":python_crosscheck,"profile":"ASCII_LEXICAL_AND_UNSIGNED_EXPORT_V1",
@@ -96,7 +103,7 @@ def run(config, corpus, query, bridge, retrieval_bridge, output, limits, output_
             "evidence_id":{"type":"string","enum":ids}},"required":["text","evidence_id"],
             "additionalProperties":False}}},"required":["claims"],"additionalProperties":False}
         frozen={**source,"prompt_sha256":digest(prompt),"memory_sha256":digest(memory),
-            "response_format_sha256":digest(schema),"device_placement_requested":"cpu",
+            "response_format_sha256":digest(schema),"device_placement_requested":device_placement,
             "sampling":{"seed":SAMPLING_SEED,"temperature":SAMPLING_TEMPERATURE,
                         "num_ctx":config["context_tokens"],"raw_prompt":True}}
         persist("manifest.json",frozen)
@@ -111,7 +118,7 @@ def run(config, corpus, query, bridge, retrieval_bridge, output, limits, output_
         record["generation_status"] = "ATTEMPTED"
         record["total_token_cap"] = "PRECHECK_AND_POSTCHECK" if provider == "llama_cpp" else "POSTCHECK_ONLY"
         generated=timed("generation_seconds",generator,config,prompt,broker,output_cap=output_cap,
-            require_hard_total_cap=not allow_observed_total,device_placement="cpu",response_format=schema)
+            require_hard_total_cap=not allow_observed_total,device_placement=device_placement,response_format=schema)
         check_matches_manifest(generated,frozen)
         record.update(generated)
         record["generation_status"] = "RETURNED_AND_MANIFEST_CHECKED"
@@ -171,19 +178,58 @@ if __name__=="__main__":
     parser.add_argument("--config",type=Path,default=Path(__file__).resolve().parents[1]/"config/ollama.json")
     parser.add_argument("--allow-observed-total",action="store_true")
     parser.add_argument("--python-crosscheck",action="store_true")
+    parser.add_argument("--max-tokens",type=int,default=4096)
+    parser.add_argument("--max-wall-clock",type=float,default=180.0)
+    parser.add_argument("--output-cap",type=int,default=256)
+    parser.add_argument("--n-threads",type=int)
+    parser.add_argument("--n-batch",type=int)
+    parser.add_argument("--n-gpu-layers",type=int)
+    parser.add_argument("--device-placement",choices=("cpu","gpu"),default="cpu")
     parser.add_argument("--evidence-exe",type=Path)
     parser.add_argument("--wer-trust",type=Path)
     parser.add_argument("--worker-key-file",type=Path)
     parser.add_argument("--log-key-file",type=Path)
+    parser.add_argument("--worker-kms-url")
+    parser.add_argument("--worker-key-id")
+    parser.add_argument("--worker-public-key-hex")
+    parser.add_argument("--worker-kms-token-env")
+    parser.add_argument("--log-kms-url")
+    parser.add_argument("--log-key-id")
+    parser.add_argument("--log-public-key-hex")
+    parser.add_argument("--log-kms-token-env")
+    parser.add_argument("--tsa-url")
+    parser.add_argument("--tsa-token-env")
+    parser.add_argument("--database-url")
     parser.add_argument("--journal",type=Path)
     args=parser.parse_args()
-    options = [args.evidence_exe,args.wer_trust,args.worker_key_file,args.log_key_file,args.journal]
-    if any(options) and not all(options): parser.error("all five signed-evidence options are required together")
-    evidence = None if not any(options) else dict(executable=args.evidence_exe,trust=args.wer_trust,
-        worker_key_file=args.worker_key_file,log_key_file=args.log_key_file,journal=args.journal)
+    has_evidence = any([args.evidence_exe, args.wer_trust, args.worker_key_file, args.log_key_file,
+                        args.worker_kms_url, args.log_kms_url, args.database_url, args.journal])
+    if has_evidence:
+        if not (args.evidence_exe and args.wer_trust):
+            parser.error("--evidence-exe and --wer-trust are required for signed evidence")
+        if not (args.database_url or args.journal):
+            parser.error("--database-url or --journal is required for signed evidence")
+        if not (args.worker_kms_url or args.worker_key_file) or not (args.log_kms_url or args.log_key_file):
+            parser.error("worker and log signers (--*-kms-url or --*-key-file) are required for signed evidence")
+    evidence = None if not has_evidence else dict(
+        executable=args.evidence_exe, trust=args.wer_trust,
+        worker_key_file=args.worker_key_file, log_key_file=args.log_key_file,
+        worker_kms_url=args.worker_kms_url, worker_key_id=args.worker_key_id,
+        worker_public_key_hex=args.worker_public_key_hex, worker_kms_token_env=args.worker_kms_token_env,
+        log_kms_url=args.log_kms_url, log_key_id=args.log_key_id,
+        log_public_key_hex=args.log_public_key_hex, log_kms_token_env=args.log_kms_token_env,
+        tsa_url=args.tsa_url, tsa_token_env=args.tsa_token_env,
+        database_url=args.database_url, journal=args.journal)
     config=json.loads(args.config.read_text(encoding="utf-8"))
+    if args.n_threads is not None:
+        config["n_threads"] = args.n_threads
+    if args.n_batch is not None:
+        config["n_batch"] = args.n_batch
+    if args.n_gpu_layers is not None:
+        config["n_gpu_layers"] = args.n_gpu_layers
     corpus=json.loads(args.corpus.read_text(encoding="utf-8"))
+    limits={"max_tokens":args.max_tokens,"max_tool_calls":0,"max_wall_clock":args.max_wall_clock}
     result=run(config,corpus,args.query,args.bridge_exe.resolve(strict=True),args.retrieval_exe.resolve(strict=True),
-               args.output_dir,{"max_tokens":4096,"max_tool_calls":0,"max_wall_clock":180},python_crosscheck=args.python_crosscheck,
-               allow_observed_total=args.allow_observed_total,evidence=evidence)
+               args.output_dir,limits,output_cap=args.output_cap,python_crosscheck=args.python_crosscheck,
+               allow_observed_total=args.allow_observed_total,evidence=evidence,device_placement=args.device_placement)
     raise SystemExit(0 if result["execution_status"]=="COMPLETED_UNGRADED" else 2)
