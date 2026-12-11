@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 
-<html class="dark" lang="en"><head>
+<html class="dark" lang="pt-BR"><head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
 <title>Arkhe OS — Secure Purge &amp; Deletion Protocol</title>
@@ -132,7 +132,7 @@
 </div>
 <div class="flex items-center gap-space-xs">
 <div class="px-space-xs py-0.5 border border-outline-variant bg-surface-container text-on-surface font-label-md text-label-md">
-        [✓] VERIFIED
+        [✓] VERIFICADO
       </div>
 </div>
 </header>
@@ -143,14 +143,14 @@
 <div class="border border-error-container bg-error-container/20 p-space-sm flex items-center justify-between">
 <div class="flex items-center gap-space-xs text-error font-mono-md text-mono-md">
 <span class="material-symbols-outlined" data-icon="error">error</span>
-<span>[!] VERIFICATION FAILURE // G3 MMR PEAK MISMATCH</span>
+<span>[!] FALHA DE VERIFICAÇÃO // DIVERGÊNCIA DE PICO MMR G3</span>
 </div>
 </div>
 <!-- Simulated Quarantined Card -->
 <div class="border border-surface-container-highest bg-surface-container-low p-space-md space-y-space-sm">
 <div class="flex justify-between items-center border-b border-surface-container-highest pb-space-xs">
-<span class="font-label-md text-label-md text-on-surface-variant">ISOLATION BUFFER #48291</span>
-<span class="px-1 border border-error text-error font-label-sm text-label-sm">[!] QUARANTINED</span>
+<span class="font-label-md text-label-md text-on-surface-variant">BUFFER DE ISOLAMENTO #48291</span>
+<span class="px-1 border border-error text-error font-label-sm text-label-sm">[!] EM QUARENTENA</span>
 </div>
 <div class="font-mono-sm text-mono-sm space-y-1 text-outline">
 <div>ROOT_STATE: 0x9f83...bc01</div>
@@ -180,11 +180,11 @@
             [ DANGER // SECURE PURGE &amp; ZEROIZATION PROTOCOL ]
           </span>
 <span class="px-1.5 py-0.5 border border-error bg-surface-container-lowest font-label-sm text-label-sm text-error uppercase">
-            [ESC] ABORT
+            [ESC] ABORTAR
           </span>
 </div>
 <div class="flex items-center justify-between text-on-surface-variant font-label-sm text-label-sm">
-<span class="text-error font-semibold tracking-wider">STATUS: QUARANTINE DISPOSAL</span>
+<span class="text-error font-semibold tracking-wider">STATUS: DESCARTE DE QUARENTENA</span>
 <span class="font-mono-sm text-mono-sm text-outline">REF: ERR_MMR_PEAK_MISMATCH_INV03</span>
 </div>
 </div>
@@ -193,24 +193,24 @@
 <!-- Target Artifact Details Panel -->
 <div class="border border-surface-container-highest bg-surface-container-low p-space-sm space-y-space-xs">
 <div class="flex justify-between items-center border-b border-surface-container-highest pb-space-xs">
-<span class="font-label-md text-label-md text-primary uppercase">Target Evidence Payload</span>
-<span class="px-1 border border-outline-variant bg-surface-container text-on-surface-variant font-label-sm text-label-sm">TAINTED LEAF</span>
+<span class="font-label-md text-label-md text-primary uppercase">Payload de Evidência Alvo</span>
+<span class="px-1 border border-outline-variant bg-surface-container text-on-surface-variant font-label-sm text-label-sm">FOLHA CONTAMINADA</span>
 </div>
 <div class="grid grid-cols-1 gap-y-1 font-mono-sm text-mono-sm">
 <div class="flex flex-col sm:flex-row sm:justify-between">
-<span class="text-on-surface-variant font-label-sm text-label-sm uppercase">Target Artifact:</span>
+<span class="text-on-surface-variant font-label-sm text-label-sm uppercase">Artefato Alvo:</span>
 <span class="text-on-surface font-semibold text-primary-fixed">arkhe-deepseek-8b-v1.gguf</span>
 </div>
 <div class="flex flex-col sm:flex-row sm:justify-between">
-<span class="text-on-surface-variant font-label-sm text-label-sm uppercase">Payload Size:</span>
+<span class="text-on-surface-variant font-label-sm text-label-sm uppercase">Tamanho do Payload:</span>
 <span class="text-on-surface">4.2 GiB (4,510,814,208 B)</span>
 </div>
 <div class="flex flex-col sm:flex-row sm:justify-between">
-<span class="text-on-surface-variant font-label-sm text-label-sm uppercase">Quarantined Path:</span>
+<span class="text-on-surface-variant font-label-sm text-label-sm uppercase">Caminho em Quarentena:</span>
 <span class="text-outline truncate max-w-xs text-right">/var/lib/arkhe/quarantine/48291-isolated.bin</span>
 </div>
 <div class="flex flex-col sm:flex-row sm:justify-between items-start sm:items-center pt-0.5">
-<span class="text-on-surface-variant font-label-sm text-label-sm uppercase">Leaf Hash:</span>
+<span class="text-on-surface-variant font-label-sm text-label-sm uppercase">Hash da Folha:</span>
 <div class="flex items-center gap-1 border border-surface-container-highest bg-surface-container-lowest px-1 py-0.5">
 <span class="text-error font-mono-sm text-mono-sm">0x4a7e9f2...81c9b20</span>
 <span class="material-symbols-outlined text-outline text-label-md cursor-pointer hover:text-primary" data-icon="content_copy">content_copy</span>
@@ -221,32 +221,32 @@
 <!-- Deletion Protocol Checklist -->
 <div class="border border-surface-container-highest bg-surface-container-low p-space-sm space-y-space-xs">
 <div class="flex items-center justify-between border-b border-surface-container-highest pb-space-xs">
-<span class="font-label-md text-label-md text-on-surface uppercase">Execution Specifications</span>
+<span class="font-label-md text-label-md text-on-surface uppercase">Especificações de Execução</span>
 <span class="font-label-sm text-label-sm text-primary">NIST SP 800-88 R1</span>
 </div>
 <div class="space-y-1.5 font-mono-sm text-mono-sm pt-1">
 <label class="flex items-start gap-2 cursor-pointer group">
 <span class="text-primary font-bold">[✓]</span>
 <span class="text-on-surface leading-tight">
-                Cryptographic Wipe <span class="text-outline-variant">(DoD 5220.22-M 3-Pass Overwrite + Random Entropy)</span>
+                Limpeza Criptográfica <span class="text-outline-variant">(Sobrescrita em 3 Passadas DoD 5220.22-M + Entropia Aleatória)</span>
 </span>
 </label>
 <label class="flex items-start gap-2 cursor-pointer group">
 <span class="text-primary font-bold">[✓]</span>
 <span class="text-on-surface leading-tight">
-                Invalidate Memory Allocations &amp; Flush Worker Pages <span class="text-outline-variant">(Zeroize TLB Cache)</span>
+                Invalidar Alocações de Memória e Esvaziar Páginas de Worker <span class="text-outline-variant">(Zerar Cache TLB)</span>
 </span>
 </label>
 <label class="flex items-start gap-2 cursor-pointer group">
 <span class="text-primary font-bold">[✓]</span>
 <span class="text-on-surface leading-tight">
-                Commit Revocation &amp; Quarantine Incident Leaf to WormGraph Ledger <span class="text-primary font-semibold">(#48,292)</span>
+                Registrar Revogação e Folha de Incidente de Quarentena no Livro-Razão WormGraph <span class="text-primary font-semibold">(#48,292)</span>
 </span>
 </label>
 <label class="flex items-start gap-2 cursor-pointer group opacity-75 hover:opacity-100 transition-opacity">
 <span class="text-outline font-bold">[  ]</span>
 <span class="text-on-surface-variant leading-tight">
-                Preserve Detached Incident Signature in Forensic Vault <span class="text-outline">(.sig only)</span>
+                Preservar Assinatura Destacada do Incidente no Cofre Forense <span class="text-outline">(somente .sig)</span>
 </span>
 </label>
 </div>
@@ -254,7 +254,7 @@
 <!-- Terminal Verification Prompt Simulation -->
 <div class="border border-surface-container-highest bg-surface-container-lowest p-space-sm space-y-space-xs">
 <div class="flex items-center justify-between">
-<span class="font-label-md text-label-md text-on-surface-variant uppercase">Operator Terminal Confirmation</span>
+<span class="font-label-md text-label-md text-on-surface-variant uppercase">Confirmação do Terminal do Operador</span>
 <div class="flex items-center gap-1 font-label-sm text-label-sm text-primary">
 <span class="w-1.5 h-1.5 bg-primary rounded-full animate-pulse"></span>
 <span>TTY://ADMIN_INPUT</span>
@@ -263,15 +263,15 @@
 <div class="border border-primary-container bg-surface-container-low px-space-sm py-2 flex items-center justify-between">
 <div class="flex items-center gap-2 font-mono-md text-mono-md text-on-surface flex-1">
 <span class="text-error font-bold">&gt;</span>
-<span class="text-outline">Type PURGE to authorize wipe:</span>
-<span class="bg-error-container text-on-error-container px-1.5 py-0.2 font-bold tracking-widest border border-error">PURGE</span>
+<span class="text-outline">Digite PURGE para autorizar a limpeza:</span>
+<span class="bg-error-container text-on-error-container px-1.5 py-0.2 font-bold tracking-widest border border-error">EXPURGO</span>
 <span class="inline-block w-2 h-4 bg-primary animate-pulse"></span>
 </div>
 </div>
 <div class="flex items-center justify-between pt-1">
 <span class="font-label-sm text-label-sm text-primary flex items-center gap-1">
 <span class="material-symbols-outlined text-label-md" data-icon="lock">lock</span>
-              AUTHORIZATION: VALIDATED (Ed25519 ADMIN KEY ATTESTED)
+              AUTORIZAÇÃO: VALIDADA (CHAVE ADMIN Ed25519 ATESTADA)
             </span>
 <span class="font-mono-sm text-mono-sm text-outline-variant">KEYID: 0x8F21...A01</span>
 </div>
@@ -292,9 +292,9 @@
 </div>
 <!-- 3. Modal TUI Footer Keybinding Hints -->
 <div class="bg-surface-container-low border-t border-surface-container-highest px-space-md py-1.5 flex justify-between items-center text-outline-variant font-label-sm text-label-sm">
-<span>[Enter] execute wipe</span>
-<span>[Esc] cancel</span>
-<span>[Tab] toggle options</span>
+<span>[Enter] executar limpeza</span>
+<span>[Esc] cancelar</span>
+<span>[Tab] alternar opções</span>
 </div>
 </div>
 </div>
@@ -304,13 +304,13 @@
 <!-- Overview -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-headline-sm" data-icon="dashboard">dashboard</span>
-<span>Overview</span>
+<span>Visão Geral</span>
 </a>
 <!-- Verify (Active with Alert Indicator) -->
 <a class="flex flex-col items-center justify-center text-error dark:text-error font-label-sm text-label-sm py-space-xs relative hover:text-error transition-colors duration-150" href="#">
 <span class="absolute top-0 right-2 w-2 h-2 bg-error rounded-full ring-2 ring-surface-container-lowest"></span>
 <span class="material-symbols-outlined text-headline-sm" data-icon="verified_user">verified_user</span>
-<span class="font-bold">Verify</span>
+<span class="font-bold">Verificar</span>
 </a>
 <!-- WormGraph -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
@@ -320,12 +320,12 @@
 <!-- Invariants -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-headline-sm" data-icon="rule">rule</span>
-<span>Invariants</span>
+<span>Invariantes</span>
 </a>
 <!-- Policies -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-headline-sm" data-icon="policy">policy</span>
-<span>Policies</span>
+<span>Políticas</span>
 </a>
 </nav>
 </body></html>

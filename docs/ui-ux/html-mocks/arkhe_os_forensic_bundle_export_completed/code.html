@@ -1,9 +1,9 @@
 <!DOCTYPE html>
 
-<html class="dark" lang="en"><head>
+<html class="dark" lang="pt-BR"><head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
-<title>Arkhe OS — Forensic Bundle Export Completed</title>
+<title>Arkhe OS — Exportação de Pacote Forense Concluída</title>
 <!-- Material Symbols Outlined -->
 <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
 <!-- Google Fonts: Inter & JetBrains Mono -->
@@ -158,7 +158,7 @@
 </div>
 <div class="flex items-center">
 <span class="text-label-md font-label-md px-space-xs py-0.5 rounded-none border border-outline-variant bg-surface-container text-primary font-mono tracking-wider">
-          [✓] VERIFIED
+          [✓] VERIFICADO
         </span>
 </div>
 </header>
@@ -168,9 +168,9 @@
 <span class="inline-block w-1.5 h-1.5 rounded-full bg-primary animate-pulse"></span>
 <span>DAEMON: ONLINE</span>
 <span class="text-outline-variant">·</span>
-<span>BUNDLE: SEALED</span>
+<span>PACOTE: SELADO</span>
 <span class="text-outline-variant">·</span>
-<span class="text-primary font-medium">AIRGAP READY</span>
+<span class="text-primary font-medium">PRONTO PARA AIRGAP</span>
 </div>
 <span class="text-outline font-label-sm">390px.tui</span>
 </div>
@@ -180,50 +180,50 @@
 <section class="border-l-2 border-primary bg-surface-container-low p-space-md border-y border-r border-surface-container-highest space-y-space-xs">
 <div class="flex items-center justify-between gap-space-xs">
 <span class="text-label-md font-label-md text-primary font-bold tracking-wider">
-            [ EXPORT BUNDLE DISPATCHED // SUCCESS ]
+            [ PACOTE DE EXPORTAÇÃO ENVIADO // SUCESSO ]
           </span>
 </div>
 <div class="inline-flex items-center gap-1 px-space-xs py-0.5 border border-outline-variant bg-surface-container text-primary text-label-md font-label-md">
 <span class="text-primary font-bold">[✓]</span>
-<span>200 DETERMINISTIC HASH ATTESTED</span>
+<span>200 HASH DETERMINÍSTICO ATESTADO</span>
 </div>
 <p class="text-body-sm font-body-sm text-on-surface-variant pt-space-xs leading-relaxed">
-          Forensic audit bundle for leaf <span class="font-mono-sm text-on-surface font-semibold">#1248</span> successfully written to local disk. Cryptographic checksum matches the immutable Rekor log entry.
+          Pacote de auditoria forense para a folha <span class="font-mono-sm text-on-surface font-semibold">#1248</span> gravado com sucesso no disco local. A soma de verificação criptográfica corresponde à entrada imutável no log Rekor.
         </p>
 </section>
 <!-- 2. Export Receipt & Integrity Spec Card -->
 <section class="bg-surface-container-low border border-surface-container-highest p-space-md space-y-space-sm">
 <div class="flex items-center justify-between border-b border-surface-container-highest pb-space-xs">
 <span class="text-label-md font-label-md text-on-surface-variant tracking-wider">
-            // 01 : LOCAL ARTIFACT RECEIPT
+            // 01 : RECIBO LOCAL DO ARTEFATO
           </span>
 <span class="inline-block w-2 h-2 bg-primary"></span>
 </div>
 <div class="space-y-space-xs font-mono-sm text-mono-sm">
 <div class="flex flex-col py-0.5">
-<span class="text-label-sm font-label-sm text-outline uppercase tracking-wider">FILE NAME</span>
+<span class="text-label-sm font-label-sm text-outline uppercase tracking-wider">NOME DO ARQUIVO</span>
 <span class="text-on-surface font-mono-md select-all text-primary truncate">bundle-rotation-0x4f19-leaf1248.tar.gz</span>
 </div>
 <div class="grid grid-cols-2 gap-space-xs py-0.5 border-t border-surface-container-highest">
 <div>
-<span class="text-label-sm font-label-sm text-outline uppercase tracking-wider">SIZE</span>
-<div class="text-on-surface">48.2 KB <span class="text-outline text-label-sm">(Deterministic)</span></div>
+<span class="text-label-sm font-label-sm text-outline uppercase tracking-wider">TAMANHO</span>
+<div class="text-on-surface">48.2 KB <span class="text-outline text-label-sm">(Determinístico)</span></div>
 </div>
 <div>
-<span class="text-label-sm font-label-sm text-outline uppercase tracking-wider">SIG STATUS</span>
-<div class="text-primary font-label-sm">Ed25519 [VALID]</div>
+<span class="text-label-sm font-label-sm text-outline uppercase tracking-wider">STATUS DA ASS.</span>
+<div class="text-primary font-label-sm">Ed25519 [VÁLIDO]</div>
 </div>
 </div>
 <div class="flex flex-col py-0.5 border-t border-surface-container-highest">
-<span class="text-label-sm font-label-sm text-outline uppercase tracking-wider">TARGET PATH</span>
+<span class="text-label-sm font-label-sm text-outline uppercase tracking-wider">CAMINHO ALVO</span>
 <span class="text-on-surface-variant break-all select-all font-mono-sm">/var/log/arkhe/bundles/leaf1248/</span>
 </div>
 <!-- SHA-256 Digest Block with [COPY HASH] action -->
 <div class="border border-surface-container-highest bg-surface-container-lowest p-space-xs mt-space-xs space-y-1">
 <div class="flex items-center justify-between">
-<span class="text-label-sm font-label-sm text-outline">SHA-256 DIGEST</span>
+<span class="text-label-sm font-label-sm text-outline">RESUMO SHA-256</span>
 <button class="text-label-sm font-label-sm text-primary hover:text-on-surface transition-colors cursor-pointer tracking-wider underline" onclick="navigator.clipboard.writeText('e9b421a78c187e1082c9e4720938bfac90184710c81290bb3fa10984da7'); this.innerText='COPIED!';">
-                [COPY HASH]
+                [COPIAR HASH]
               </button>
 </div>
 <div class="font-mono-sm text-mono-sm text-on-surface-variant break-all leading-tight select-all">
@@ -231,7 +231,7 @@
             </div>
 </div>
 <div class="flex items-center justify-between text-label-sm font-label-sm pt-space-xs text-outline">
-<span>REKOR UUID:</span>
+<span>UUID REKOR:</span>
 <span class="font-mono text-on-surface-variant">24296fb2...e893</span>
 </div>
 </div>
@@ -240,12 +240,12 @@
 <section class="bg-surface-container-low border border-surface-container-highest p-space-md space-y-space-sm">
 <div class="flex items-center justify-between border-b border-surface-container-highest pb-space-xs">
 <span class="text-label-md font-label-md text-on-surface-variant tracking-wider">
-            // 02 : AIRGAP VERIFICATION COMMAND (OFFLINE CLI)
+            // 02 : COMANDO DE VERIFICAÇÃO AIRGAP (CLI OFFLINE)
           </span>
-<span class="text-label-sm font-label-sm text-outline">SEC-LEVEL 4</span>
+<span class="text-label-sm font-label-sm text-outline">NÍVEL SEG. 4</span>
 </div>
 <p class="text-body-sm font-body-sm text-on-surface-variant leading-relaxed">
-          Run this deterministic command in an airgapped terminal to verify detached signatures, MMR membership, and Fulcio identity without internet access:
+          Execute este comando determinístico em um terminal airgap para verificar assinaturas destacadas, pertinência MMR e identidade Fulcio sem acesso à internet:
         </p>
 <!-- Interactive CLI Box -->
 <div class="bg-surface-container-lowest border border-surface-container-highest p-space-sm font-mono-sm text-mono-sm text-on-surface space-y-1 relative select-all">
@@ -259,24 +259,24 @@
 <!-- CLI Action Buttons -->
 <div class="grid grid-cols-1 gap-space-xs pt-space-xs">
 <button class="w-full h-8 bg-surface-container border border-surface-container-highest hover:bg-surface-container-high text-on-surface font-label-md text-label-md flex items-center justify-center gap-1.5 transition-colors active:bg-surface-container-highest" onclick="navigator.clipboard.writeText('arkhe-verify --bundle ./bundle-rotation-0x4f19-leaf1248.tar.gz --rekor-pub /etc/arkhe/rekor.pub --strict-invariants --offline'); this.innerText='[ COPIED TO CLIPBOARD ]';">
-<span>[ ⧉ COPY CLI COMMAND ]</span>
+<span>[ ⧉ COPIAR COMANDO CLI ]</span>
 </button>
 <button class="w-full h-8 bg-surface-container-lowest border border-primary text-primary hover:bg-surface-container font-label-md text-label-md flex items-center justify-center gap-1.5 transition-colors" id="simBtn" onclick="runSimulation()">
-<span>[ RUN AIRGAP TEST SIMULATION ]</span>
+<span>[ EXECUTAR SIMULAÇÃO DE TESTE AIRGAP ]</span>
 </button>
 </div>
 <!-- Terminal Output Simulation Preview Box -->
 <div class="mt-space-sm border border-surface-container-highest bg-[#06080b] p-space-xs font-mono-sm text-mono-sm space-y-1">
 <div class="flex items-center justify-between border-b border-surface-container-highest pb-1 mb-1 text-label-sm font-label-sm text-outline">
-<span>PREVIEW // LOG BUFFER</span>
+<span>PRÉ-VISUALIZAÇÃO // BUFFER DE LOG</span>
 <span class="text-primary">STDOUT</span>
 </div>
 <div class="text-on-surface-variant font-mono-sm space-y-0.5" id="simLog">
-<div class="text-primary">[+] Unpacking tarball: OK (3 files)</div>
-<div class="text-primary">[+] MMR root check (0x8f2a...): MATCHES LOCAL SEED</div>
-<div class="text-primary">[+] Cosign Ed25519 signature: VERIFIED</div>
+<div class="text-primary">[+] Descompactando tarball: OK (3 arquivos)</div>
+<div class="text-primary">[+] Verificação de raiz MMR (0x8f2a...): CORRESPONDE À SEMENTE LOCAL</div>
+<div class="text-primary">[+] Assinatura Cosign Ed25519: VERIFICADA</div>
 <div class="text-on-surface border-t border-surface-container-highest pt-0.5 font-bold">
-              [+] Result: INVARIANT INTEGRITY CONFIRMED <span class="text-primary font-normal">(EXEC: 0.18ms)</span>
+              [+] Resultado: INTEGRIDADE DO INVARIANTE CONFIRMADA <span class="text-primary font-normal">(EXEC: 0.18ms)</span>
 </div>
 </div>
 </div>
@@ -285,11 +285,11 @@
 <section class="space-y-space-xs pt-space-xs">
 <button class="w-full h-9 bg-secondary-container hover:bg-primary-container text-on-secondary-container font-label-md text-label-md flex items-center justify-center gap-2 border border-transparent transition-colors duration-150 uppercase tracking-wider">
 <span class="material-symbols-outlined text-sm">account_tree</span>
-<span>[ VIEW AUDIT TRAIL IN WORMGRAPH ]</span>
+<span>[ VER TRILHA DE AUDITORIA NO WORMGRAPH ]</span>
 </button>
 <button class="w-full h-8 bg-surface-container-low border border-surface-container-highest hover:bg-surface-container text-on-surface-variant hover:text-on-surface font-label-md text-label-md flex items-center justify-center gap-2 transition-colors duration-150 uppercase tracking-wider">
 <span class="material-symbols-outlined text-sm">history_toggle_off</span>
-<span>[ EXPORT ANOTHER LEAF PROOF ]</span>
+<span>[ EXPORTAR PROVA DE OUTRA FOLHA ]</span>
 </button>
 <div class="text-center pt-space-xs">
 <a class="text-label-md font-label-md text-outline hover:text-primary transition-colors duration-150 uppercase tracking-wider inline-flex items-center gap-1" href="#overview">
@@ -299,9 +299,9 @@
 </section>
 <!-- 5. TUI Bottom Keybindings Bar -->
 <div class="border border-surface-container-highest bg-surface-container-lowest px-space-sm py-1.5 text-center font-label-sm text-label-sm text-outline select-none">
-<span class="text-primary">[c]</span> copy CLI  · 
+<span class="text-primary">[c]</span> copiar CLI · 
         <span class="text-primary">[w]</span> wormgraph  · 
-        <span class="text-primary">[Esc]</span> dashboard
+        <span class="text-primary">[Esc]</span> painel
       </div>
 </main>
 <!-- 6. Bottom Navigation Bar (Constructed strictly from Shared Components JSON) -->
@@ -312,12 +312,12 @@
 <!-- Overview (Inactive) -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary dark:hover:text-primary transition-colors duration-150" href="#overview">
 <span class="material-symbols-outlined">dashboard</span>
-<span class="font-label-sm text-label-sm">Overview</span>
+<span class="font-label-sm text-label-sm">Visão Geral</span>
 </a>
 <!-- Verify (Inactive) -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary dark:hover:text-primary transition-colors duration-150" href="#verify">
 <span class="material-symbols-outlined">verified_user</span>
-<span class="font-label-sm text-label-sm">Verify</span>
+<span class="font-label-sm text-label-sm">Verificar</span>
 </a>
 <!-- WormGraph (Active - Injected style_active_navigation) -->
 <a class="flex flex-col items-center justify-center text-primary dark:text-primary font-label-sm text-label-sm py-space-xs hover:text-primary dark:hover:text-primary transition-colors duration-150" href="#wormgraph">
@@ -327,12 +327,12 @@
 <!-- Invariants (Inactive) -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary dark:hover:text-primary transition-colors duration-150" href="#invariants">
 <span class="material-symbols-outlined">rule</span>
-<span class="font-label-sm text-label-sm">Invariants</span>
+<span class="font-label-sm text-label-sm">Invariantes</span>
 </a>
 <!-- Policies (Inactive) -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary dark:hover:text-primary transition-colors duration-150" href="#policies">
 <span class="material-symbols-outlined">policy</span>
-<span class="font-label-sm text-label-sm">Policies</span>
+<span class="font-label-sm text-label-sm">Políticas</span>
 </a>
 </nav>
 </div>

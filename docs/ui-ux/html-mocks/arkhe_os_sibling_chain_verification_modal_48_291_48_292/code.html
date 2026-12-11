@@ -1,9 +1,9 @@
 <!DOCTYPE html>
 
-<html class="dark" lang="en"><head>
+<html class="dark" lang="pt-BR"><head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>Arkhe OS — Sibling Chain Verification Modal (#48,291 ↔ #48,292)</title>
+<title>Arkhe OS — Modal de Verificação da Cadeia Irmã (#48.291 ↔ #48.292)</title>
 <!-- Fonts -->
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
@@ -157,15 +157,15 @@
 </div>
 <!-- Web Navigation cluster -->
 <nav class="hidden md:flex items-center gap-space-md">
-<a class="text-on-surface-variant hover:text-primary font-mono-md text-mono-md transition-colors" href="#">Overview</a>
-<a class="text-on-surface-variant hover:text-primary font-mono-md text-mono-md transition-colors" href="#">Verify</a>
+<a class="text-on-surface-variant hover:text-primary font-mono-md text-mono-md transition-colors" href="#">Visão Geral</a>
+<a class="text-on-surface-variant hover:text-primary font-mono-md text-mono-md transition-colors" href="#">Verificar</a>
 <a class="text-primary font-mono-md text-mono-md border-b border-primary pb-0.5" href="#">WormGraph</a>
-<a class="text-on-surface-variant hover:text-primary font-mono-md text-mono-md transition-colors" href="#">Invariants</a>
-<a class="text-on-surface-variant hover:text-primary font-mono-md text-mono-md transition-colors" href="#">Policies</a>
+<a class="text-on-surface-variant hover:text-primary font-mono-md text-mono-md transition-colors" href="#">Invariantes</a>
+<a class="text-on-surface-variant hover:text-primary font-mono-md text-mono-md transition-colors" href="#">Políticas</a>
 </nav>
 <div class="flex items-center gap-space-xs">
 <span class="inline-flex items-center px-space-xs py-0.5 border border-primary-container/40 bg-surface-container-low text-primary font-label-md text-label-md">
-        [✓] VERIFIED
+        [✓] VERIFICADO
       </span>
 </div>
 </header>
@@ -173,15 +173,15 @@
 <div class="fixed top-10 left-0 w-full z-40 bg-surface-container-lowest/90 backdrop-blur-xs border-b border-surface-container-highest px-space-md py-1 flex items-center justify-between text-on-surface-variant font-mono-sm text-mono-sm">
 <div class="flex items-center gap-space-xs truncate">
 <span class="inline-block w-1.5 h-1.5 bg-primary rounded-full animate-pulse"></span>
-<span class="truncate">• SIBLING AUDIT PROTOCOL | MODE: FAIL-CLOSED | ACCUMULATOR: VALIDATED</span>
+<span class="truncate">• PROTOCOLO DE AUDITORIA IRMÃ | MODO: FAIL-CLOSED | ACUMULADOR: VALIDADO</span>
 </div>
-<span class="font-label-sm text-label-sm text-outline hidden sm:inline">EPOCH #904-DELTA</span>
+<span class="font-label-sm text-label-sm text-outline hidden sm:inline">ÉPOCA #904-DELTA</span>
 </div>
 <!-- ================= UNDERLYING WORMGRAPH LEDGER CANVAS (Dimmed/Blurred Backdrop) ================= -->
 <main class="pt-24 px-space-sm sm:px-space-md max-w-4xl mx-auto opacity-35 pointer-events-none select-none filter blur-[1px]">
 <div class="border border-surface-container-highest bg-surface-container-lowest p-space-md mb-space-md">
 <div class="flex justify-between items-center pb-space-xs border-b border-surface-container-highest font-mono-sm text-mono-sm text-outline">
-<span>LEDGER PEAK BUFFER: 0x8f2a...c48a</span>
+<span>BUFFER DE PICO DO LEDGER: 0x8f2a...c48a</span>
 <span>MMR_HEIGHT: 17</span>
 </div>
 <div class="py-space-md font-mono-sm text-mono-sm space-y-1 text-on-surface-variant">
@@ -200,17 +200,17 @@
 <div class="flex items-center justify-between">
 <div class="flex items-center gap-space-xs">
 <span class="text-tertiary-container font-label-md text-label-md tracking-wider">
-              [ FORENSIC COMPARATIVE AUDIT // SIBLING CHAIN #48,291 ↔ #48,292 ]
+              [ AUDITORIA COMPARATIVA FORENSE // CADEIA IRMÃ #48.291 ↔ #48.292 ]
             </span>
 </div>
 <button class="px-space-xs py-0.5 border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-high text-on-surface font-mono-sm text-mono-sm transition-colors cursor-pointer" onclick="window.history.back()">
-            [ESC] CLOSE
+            [ESC] FECHAR
           </button>
 </div>
 <div class="flex flex-wrap items-center justify-between gap-space-xs pt-1">
 <span class="inline-flex items-center gap-1 font-label-sm text-label-sm border border-error-container bg-error-container/20 text-error px-space-xs py-0.5">
 <span class="w-1.5 h-1.5 bg-error rounded-full"></span>
-            SEVERED BRANCH // TOMBSTONE ATTESTED
+            RAMO SECCIONADO // LÁPIDE ATESTADA
           </span>
 <span class="font-mono-sm text-mono-sm text-outline">
             TREE_INDEX: MMR_LEAF_PAIR_DUAL
@@ -227,37 +227,37 @@
 <div class="pl-space-xs space-y-space-xs">
 <div class="flex items-center justify-between border-b border-surface-container-highest pb-space-xs">
 <span class="font-label-md text-label-md text-error bg-error-container/25 border border-error-container px-space-xs py-0.5">
-                  [!] MMR_FAIL (TAINTED SIBLING)
+                  [!] FALHA_MMR (IRMÃO CONTAMINADO)
                 </span>
 <span class="font-mono-sm text-mono-sm text-outline">#48,291</span>
 </div>
 <div class="space-y-1 font-mono-sm text-mono-sm pt-1">
 <div class="flex justify-between text-on-surface-variant">
-<span class="text-outline">ROLE:</span>
-<span class="text-on-surface text-right">Ingestion Failure Target</span>
+<span class="text-outline">PAPEL:</span>
+<span class="text-on-surface text-right">Alvo da Falha de Ingestão</span>
 </div>
 <div class="flex justify-between items-center text-on-surface-variant">
 <span class="text-outline">CID:</span>
-<span class="text-error font-mono-sm bg-surface-container px-1 cursor-pointer hover:border hover:border-outline" title="Click to copy hash">
+<span class="text-error font-mono-sm bg-surface-container px-1 cursor-pointer hover:border hover:border-outline" title="Clique para copiar o hash">
                     0x4a7e9f2a...81c9b20
                   </span>
 </div>
 <div class="flex justify-between text-on-surface-variant">
-<span class="text-outline">FAULT:</span>
-<span class="text-error text-right font-semibold">L2 Hash Drift (+4 bytes tampering)</span>
+<span class="text-outline">FALHA:</span>
+<span class="text-error text-right font-semibold">Deriva de Hash L2 (+4 bytes de adulteração)</span>
 </div>
 <div class="flex justify-between text-on-surface-variant">
-<span class="text-outline">INVARIANT:</span>
-<span class="text-error">INV-WORM-03 BROKEN</span>
+<span class="text-outline">INVARIANTE:</span>
+<span class="text-error">INV-WORM-03 VIOLADA</span>
 </div>
 <div class="flex justify-between text-on-surface-variant">
-<span class="text-outline">TREE POS:</span>
-<span>Pos 48291 (Left Sibling)</span>
+<span class="text-outline">POS. NA ÁRVORE:</span>
+<span>Pos. 48291 (Irmão Esquerdo)</span>
 </div>
 </div>
 </div>
 <div class="mt-space-sm pl-space-xs pt-space-xs border-t border-surface-container-highest/60 font-mono-sm text-mono-sm text-outline flex items-center justify-between">
-<span>STATE:</span>
+<span>ESTADO:</span>
 <span class="text-error font-mono-sm">[✕] Severed &amp; Quarantined</span>
 </div>
 </div>
@@ -267,38 +267,38 @@
 <div class="pl-space-xs space-y-space-xs">
 <div class="flex items-center justify-between border-b border-surface-container-highest pb-space-xs">
 <span class="font-label-md text-label-md text-primary bg-primary-container/20 border border-primary/50 px-space-xs py-0.5">
-                  [⊗] TAINT_REVOKED
+                  [⊗] CONTAMINAÇÃO_REVOGADA
                 </span>
 <span class="font-mono-sm text-mono-sm text-outline">#48,292</span>
 </div>
 <div class="space-y-1 font-mono-sm text-mono-sm pt-1">
 <div class="flex justify-between text-on-surface-variant">
-<span class="text-outline">ROLE:</span>
+<span class="text-outline">PAPEL:</span>
 <span class="text-on-surface text-right">NIST SP 800-88 Zeroization</span>
 </div>
 <div class="flex justify-between items-center text-on-surface-variant">
 <span class="text-outline">CID:</span>
-<span class="text-primary font-mono-sm bg-surface-container px-1 cursor-pointer hover:border hover:border-outline" title="Click to copy hash">
+<span class="text-primary font-mono-sm bg-surface-container px-1 cursor-pointer hover:border hover:border-outline" title="Clique para copiar o hash">
                     0x9e2a87bc...4b01
                   </span>
 </div>
 <div class="flex justify-between text-on-surface-variant">
-<span class="text-outline">CONSENSUS:</span>
-<span class="text-primary font-mono-sm font-semibold">6/6 Byzantine Quorum</span>
+<span class="text-outline">CONSENSO:</span>
+<span class="text-primary font-mono-sm font-semibold">Quórum Bizantino 6/6</span>
 </div>
 <div class="flex justify-between text-on-surface-variant">
-<span class="text-outline">PARENT REF:</span>
-<span class="text-outline-variant font-mono-sm">Leaf #48,291 [MMR_FAIL]</span>
+<span class="text-outline">REF. PAI:</span>
+<span class="text-outline-variant font-mono-sm">Folha #48.291 [FALHA_MMR]</span>
 </div>
 <div class="flex justify-between text-on-surface-variant">
-<span class="text-outline">TREE POS:</span>
-<span>Pos 48292 (Right Sibling)</span>
+<span class="text-outline">POS. NA ÁRVORE:</span>
+<span>Pos. 48292 (Irmão Direito)</span>
 </div>
 </div>
 </div>
 <div class="mt-space-sm pl-space-xs pt-space-xs border-t border-surface-container-highest/60 font-mono-sm text-mono-sm text-outline flex items-center justify-between">
-<span>EPOCH:</span>
-<span class="text-primary font-mono-sm">[✓] Finalized in Epoch #904</span>
+<span>ÉPOCA:</span>
+<span class="text-primary font-mono-sm">[✓] Finalizado na Época #904</span>
 </div>
 </div>
 </div>
@@ -306,7 +306,7 @@
 <div class="border border-surface-container-highest bg-surface-container-lowest p-space-sm">
 <div class="flex items-center justify-between border-b border-surface-container-highest pb-space-xs mb-space-xs">
 <span class="font-label-md text-label-md text-primary">
-              MMR BRANCH SEVERING TOPOLOGY PROOF
+              PROVA TOPOLÓGICA DE SECCIONAMENTO DE RAMO MMR
             </span>
 <span class="font-label-sm text-label-sm text-outline">
               CANONICAL_PEAK_01
@@ -324,12 +324,12 @@
 <div class="flex items-start gap-space-xs text-on-surface">
 <span class="text-primary font-bold text-mono-md">⊢</span>
 <p class="text-on-surface-variant font-mono-sm text-mono-sm">
-<span class="text-outline">Mathematical Assertion:</span> Hash(Leaf #48,291) is cryptographically invalidated and superseded by Tombstone Leaf #48,292 in accumulator root.
+<span class="text-outline">Asserção Matemática:</span> Hash(Folha #48.291) foi criptograficamente invalidado e substituído pela Folha Lápide #48.292 na raiz do acumulador.
               </p>
 </div>
 <div class="flex items-center justify-between px-space-xs py-1 bg-surface-container border border-surface-container-highest">
-<span class="text-outline">Hardware Attestation:</span>
-<span class="text-primary font-label-md text-label-md">[PASS] SGX-v2 Ed25519 Nonce Match</span>
+<span class="text-outline">Atestação de Hardware:</span>
+<span class="text-primary font-label-md text-label-md">[APROVADO] Correspondência de Nonce Ed25519 SGX-v2</span>
 </div>
 </div>
 </div>
@@ -338,7 +338,7 @@
 <!-- Dual-leaf status banner -->
 <div class="p-space-xs border border-primary/40 bg-surface-container flex items-center justify-between">
 <span class="font-label-md text-label-md text-primary truncate">
-              [✓] CHAIN CONSISTENCY PROVEN: FAIL-CLOSED REMEDIATION COMPLETE
+              [✓] CONSISTÊNCIA DA CADEIA PROVADA: REMEDIAÇÃO FAIL-CLOSED CONCLUÍDA
             </span>
 <span class="font-mono-sm text-mono-sm text-outline pl-2">0.42ms</span>
 </div>
@@ -348,9 +348,9 @@
 <span class="text-primary font-bold">&gt;</span>
 <code class="text-on-surface select-all truncate">arkhe-audit-ledger --verify-sibling-chain --leaf-a 48291 --leaf-b 48292</code>
 </div>
-<button class="px-space-xs py-0.5 border border-outline-variant bg-surface-container text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high font-mono-sm text-mono-sm transition-colors shrink-0 flex items-center gap-1" title="Copy CLI Command">
+<button class="px-space-xs py-0.5 border border-outline-variant bg-surface-container text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high font-mono-sm text-mono-sm transition-colors shrink-0 flex items-center gap-1" title="Copiar Comando CLI">
 <span class="material-symbols-outlined text-[13px]" data-icon="content_copy">content_copy</span>
-<span>COPY</span>
+<span>COPIAR</span>
 </button>
 </div>
 </div>
@@ -358,15 +358,15 @@
 <div class="pt-space-xs space-y-space-xs">
 <div class="grid grid-cols-1 sm:grid-cols-2 gap-space-xs">
 <button class="w-full h-8 px-space-md border border-transparent bg-primary-container text-on-primary-container font-mono-sm text-mono-sm font-semibold hover:bg-primary-fixed transition-colors flex items-center justify-center gap-1 active:bg-secondary-container">
-<span>[ ⤓ EXPORT DUAL-LEAF ATTESTATION (.JSON) ]</span>
+<span>[ ⤓ EXPORTAR ATESTAÇÃO DE FOLHA DUPLA (.JSON) ]</span>
 </button>
 <button class="w-full h-8 px-space-md border border-outline-variant bg-surface-container text-on-surface font-mono-sm text-mono-sm hover:bg-surface-container-high hover:border-outline transition-colors flex items-center justify-center gap-1">
-<span>[ ⬡ RE-EVALUATE ACCUMULATOR PEAKS ]</span>
+<span>[ ⬡ REAVALIAR PICOS DO ACUMULADOR ]</span>
 </button>
 </div>
 <!-- Footer Text Shortcut Hints -->
 <div class="text-center font-mono-sm text-mono-sm text-outline pt-1">
-            [Esc] close · [e] export dual proof · [c] copy CLI
+            [Esc] fechar · [e] exportar prova dupla · [c] copiar CLI
           </div>
 </div>
 </div>
@@ -378,12 +378,12 @@
 <!-- Item 0: Overview -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors" href="#">
 <span class="material-symbols-outlined" data-icon="dashboard">dashboard</span>
-<span>Overview</span>
+<span>Visão Geral</span>
 </a>
 <!-- Item 1: Verify -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors" href="#">
 <span class="material-symbols-outlined" data-icon="verified_user">verified_user</span>
-<span>Verify</span>
+<span>Verificar</span>
 </a>
 <!-- Item 2: WormGraph (ACTIVE) -->
 <a class="flex flex-col items-center justify-center text-primary font-label-sm text-label-sm py-space-xs" href="#">
@@ -393,12 +393,12 @@
 <!-- Item 3: Invariants -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors" href="#">
 <span class="material-symbols-outlined" data-icon="rule">rule</span>
-<span>Invariants</span>
+<span>Invariantes</span>
 </a>
 <!-- Item 4: Policies -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors" href="#">
 <span class="material-symbols-outlined" data-icon="policy">policy</span>
-<span>Policies</span>
+<span>Políticas</span>
 </a>
 </nav>
 <!-- Interactive Hotkeys Script -->

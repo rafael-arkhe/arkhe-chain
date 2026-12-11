@@ -1,9 +1,9 @@
 <!DOCTYPE html>
 
-<html class="dark" lang="en"><head>
+<html class="dark" lang="pt-BR"><head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
-<title>Arkhe OS — Verification Failure (G3 MMR Mismatch / Fail-Closed Violation)</title>
+<title>Arkhe OS — Falha de Verificação (Divergência MMR G3 / Violação Fail-Closed)</title>
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
@@ -129,7 +129,7 @@
 <div class="flex items-center gap-space-xs">
 <span class="font-mono-sm text-label-sm border border-error bg-error-container/30 text-error px-space-xs py-0.5 rounded flex items-center gap-1 font-semibold animate-pulse">
 <span class="material-symbols-outlined text-xs" data-icon="gpp_bad">gpp_bad</span>
-        [!] VIOLATION: FAIL-CLOSED
+        [!] VIOLAÇÃO: FAIL-CLOSED
       </span>
 </div>
 </header>
@@ -141,13 +141,13 @@
         SYS:ALERT
       </span>
 <span class="text-outline-variant">|</span>
-<span class="text-error font-medium">MODE:FAIL-CLOSED</span>
+<span class="text-error font-medium">MODO: FAIL-CLOSED</span>
 <span class="text-outline-variant">|</span>
-<span>LATENCY: 54ms</span>
+<span>LATÊNCIA: 54ms</span>
 </div>
 <div class="pl-space-sm flex items-center">
 <span class="text-error font-bold tracking-tight bg-error/10 border border-error/40 px-1 py-0.2 rounded-sm text-[10px]">
-        QUARANTINE: ACTIVE
+        QUARENTENA: ATIVA
       </span>
 </div>
 </div>
@@ -161,16 +161,16 @@
 <div class="flex items-center justify-between">
 <span class="font-mono-sm text-label-md text-error font-bold flex items-center gap-1.5">
 <span class="material-symbols-outlined text-sm" data-icon="report">report</span>
-          [ G3 VERIFICATION HALTED // INVARIANT BROKEN ]
+          [ VERIFICAÇÃO G3 INTERROMPIDA // INVARIANTE VIOLADO ]
         </span>
 <span class="text-label-sm font-mono-sm bg-error text-on-error px-1 py-0.5 rounded font-bold text-[10px]">
           FAIL-CLOSED
         </span>
 </div>
 <div class="font-mono-sm text-label-sm text-on-surface space-y-0.5 pt-1">
-<p class="text-error font-semibold tracking-wide">VIOLATION CODE: ERR_MMR_PEAK_MISMATCH_INV03</p>
-<p class="text-on-surface-variant">SEVERITY: <span class="text-error font-bold">CRITICAL (UNTRUSTED ARTIFACT)</span></p>
-<p class="text-outline text-label-sm pt-0.5">Automated containment triggered: System locks memory pointers, revokes write-locks, and purges worker caches.</p>
+<p class="text-error font-semibold tracking-wide">CÓDIGO DE VIOLAÇÃO: ERR_MMR_PEAK_MISMATCH_INV03</p>
+<p class="text-on-surface-variant">SEVERIDADE: <span class="text-error font-bold">CRÍTICO (ARTEFATO NÃO CONFIÁVEL)</span></p>
+<p class="text-outline text-label-sm pt-0.5">Contenção automática acionada: o sistema bloqueia ponteiros de memória, revoga travas de escrita e expurga caches de trabalhadores.</p>
 </div>
 </section>
 <!-- ARTIFACT INFO BOX & PIPELINE PROGRESS -->
@@ -184,19 +184,19 @@
 </div>
 <div class="grid grid-cols-2 gap-space-xs font-mono-sm text-label-sm pt-0.5">
 <div>
-<span class="text-outline block text-[10px]">DOMAIN</span>
+<span class="text-outline block text-[10px]">DOMÍNIO</span>
 <span class="text-on-surface-variant font-medium">prod.strict-invariants</span>
 </div>
 <div class="text-right">
-<span class="text-outline block text-[10px]">ARTIFACT STATUS</span>
+<span class="text-outline block text-[10px]">STATUS DO ARTEFATO</span>
 <span class="text-error font-bold">[ QUARANTINED &amp; ISOLATED ]</span>
 </div>
 </div>
 <!-- PROGRESS INDICATOR -->
 <div class="space-y-1 pt-space-xs">
 <div class="flex justify-between font-mono-sm text-label-sm">
-<span class="text-on-surface-variant">PIPELINE EXECUTION</span>
-<span class="text-error font-semibold">75% [3/4 GATES — G3 ABORTED]</span>
+<span class="text-on-surface-variant">EXECUÇÃO DO PIPELINE</span>
+<span class="text-error font-semibold">75% [3/4 PORTÕES — G3 ABORTADO]</span>
 </div>
 <!-- Progress Bar Terminal Style -->
 <div class="w-full bg-surface-container-highest h-2 rounded-sm overflow-hidden flex">
@@ -209,15 +209,15 @@
 <span>[G0 ✓]</span>
 <span>[G1 ✓]</span>
 <span>[G2 ✓]</span>
-<span class="text-error font-bold">[G3 ✗ FAIL]</span>
+<span class="text-error font-bold">[G3 ✗ FALHOU]</span>
 </div>
 </div>
 </section>
 <!-- CRYPTOGRAPHIC INGESTION GATES INSPECTION (ALL 4 GATES) -->
 <section class="space-y-space-xs">
 <div class="flex items-center justify-between px-space-xs">
-<h2 class="font-mono-sm text-label-md text-outline tracking-wider uppercase font-semibold">Verification Gates Inspection</h2>
-<span class="font-mono-sm text-label-sm text-error">1 REJECTION DETECTED</span>
+<h2 class="font-mono-sm text-label-md text-outline tracking-wider uppercase font-semibold">Inspeção dos Portões de Verificação</h2>
+<span class="font-mono-sm text-label-sm text-error">1 REJEIÇÃO DETECTADA</span>
 </div>
 <!-- G0 Card -->
 <div class="border border-surface-container-highest bg-surface-container-low rounded p-space-sm flex items-center justify-between">
@@ -227,11 +227,11 @@
           </span>
 <div>
 <div class="font-mono-sm text-mono-sm text-on-surface font-medium">Sanitization &amp; AST Check</div>
-<div class="font-mono-sm text-label-sm text-outline">Lexical scanner validation · Memory safety</div>
+<div class="font-mono-sm text-label-sm text-outline">Validação de scanner léxico · Segurança de memória</div>
 </div>
 </div>
 <div class="text-right font-mono-sm text-label-sm">
-<span class="text-primary font-medium">MATCH</span>
+<span class="text-primary font-medium">CORRESPONDENTE</span>
 <span class="text-outline block text-[10px]">32ms</span>
 </div>
 </div>
@@ -242,12 +242,12 @@
             [✓] G1
           </span>
 <div>
-<div class="font-mono-sm text-mono-sm text-on-surface font-medium">SHA-256 Content Digest</div>
+<div class="font-mono-sm text-mono-sm text-on-surface font-medium">Resumo de Conteúdo SHA-256</div>
 <div class="font-mono-sm text-label-sm text-outline">0x4a7e9f2...81c9b20 · Manifest align</div>
 </div>
 </div>
 <div class="text-right font-mono-sm text-label-sm">
-<span class="text-primary font-medium">MATCH</span>
+<span class="text-primary font-medium">CORRESPONDENTE</span>
 <span class="text-outline block text-[10px]">142ms</span>
 </div>
 </div>
@@ -258,12 +258,12 @@
             [✓] G2
           </span>
 <div>
-<div class="font-mono-sm text-mono-sm text-on-surface font-medium">Sigstore Bundle Signature</div>
-<div class="font-mono-sm text-label-sm text-outline">Fulcio CA cert · Rekor root trusted</div>
+<div class="font-mono-sm text-mono-sm text-on-surface font-medium">Assinatura do Pacote Sigstore</div>
+<div class="font-mono-sm text-label-sm text-outline">Cert. CA Fulcio · Raiz Rekor confiável</div>
 </div>
 </div>
 <div class="text-right font-mono-sm text-label-sm">
-<span class="text-primary font-medium">MATCH</span>
+<span class="text-primary font-medium">CORRESPONDENTE</span>
 <span class="text-outline block text-[10px]">88ms</span>
 </div>
 </div>
@@ -276,24 +276,24 @@
               [!] G3
             </span>
 <div>
-<div class="font-mono-sm text-mono-sm text-error font-bold">WormGraph Inclusion Proof</div>
-<div class="font-mono-sm text-label-sm text-error/80">Merkle Mountain Range verification</div>
+<div class="font-mono-sm text-mono-sm text-error font-bold">Prova de Inclusão WormGraph</div>
+<div class="font-mono-sm text-label-sm text-error/80">Verificação Merkle Mountain Range</div>
 </div>
 </div>
 <div class="text-right font-mono-sm text-label-sm">
-<span class="text-error font-bold tracking-wider">FAILED</span>
+<span class="text-error font-bold tracking-wider">FALHOU</span>
 <span class="text-outline block text-[10px]">189ms [ABORT]</span>
 </div>
 </div>
 <!-- DETAILED G3 FAILURE DIAGNOSTICS -->
 <div class="bg-surface-container-lowest border border-error/40 rounded p-space-sm space-y-space-xs font-mono-sm text-label-sm">
 <div class="flex justify-between items-center text-outline">
-<span>REKOR MMR LEAF:</span>
+<span>FOLHA MMR REKOR:</span>
 <span class="text-on-surface font-semibold">#48,291</span>
 </div>
 <div class="space-y-0.5 pt-1">
 <div class="flex justify-between items-center text-outline text-[11px]">
-<span>CLAIMED ROOT:</span>
+<span>RAIZ DECLARADA:</span>
 <span class="text-outline-variant font-mono-sm">0x8f2a...c48a</span>
 </div>
 <div class="text-on-surface font-mono-sm break-all text-[11px] bg-surface-container-high/40 p-1 rounded border border-surface-container-highest">
@@ -302,7 +302,7 @@
 </div>
 <div class="space-y-0.5 pt-1">
 <div class="flex justify-between items-center text-error text-[11px]">
-<span class="font-semibold">COMPUTED MMR ROOT (ACTUAL):</span>
+<span class="font-semibold">RAIZ MMR CALCULADA (REAL):</span>
 <span class="text-error font-mono-sm">0x3d91...ab21</span>
 </div>
 <div class="text-error font-mono-sm break-all text-[11px] bg-error-container/20 p-1 rounded border border-error/30">
@@ -312,10 +312,10 @@
 <div class="mt-2 pt-2 border-t border-surface-container-highest space-y-1">
 <div class="text-error font-semibold flex items-start gap-1">
 <span class="material-symbols-outlined text-xs mt-0.5" data-icon="difference">difference</span>
-<span>DELTA / DIFF: [!] SIBLING L2 HASH DRIFT (+4 bytes tampering detected or uncommitted ledger fork)</span>
+<span>DELTA / DIFF: [!] DERIVA DE HASH IRMÃO L2 (+4 bytes de adulteração detectados ou fork de ledger não confirmado)</span>
 </div>
 <div class="text-on-surface-variant text-[11px] pl-4">
-              INVARIANT ASSERTION: <span class="text-error font-bold">INV-WORM-03 BROKEN</span> (Cold-Path MMR inclusion verification rejected)
+              ASSERÇÃO DE INVARIANTE: <span class="text-error font-bold">INV-WORM-03 VIOLADA</span> (Verificação de inclusão MMR de caminho frio rejeitada)
             </div>
 </div>
 </div>
@@ -326,15 +326,15 @@
 <div class="flex items-center justify-between border-b border-surface-container-highest pb-1">
 <span class="font-mono-sm text-label-sm text-outline flex items-center gap-1 font-semibold">
 <span class="material-symbols-outlined text-xs" data-icon="terminal">terminal</span>
-          STDOUT // ENFORCEMENT AUDIT BUFFER
+          STDOUT // BUFFER DE AUDITORIA DE APLICAÇÃO
         </span>
-<span class="font-mono-sm text-[10px] text-outline">STREAM: FAIL-CLOSED</span>
+<span class="font-mono-sm text-[10px] text-outline">FLUXO: FAIL-CLOSED</span>
 </div>
 <div class="font-mono-sm text-[11px] leading-relaxed space-y-1 text-on-surface-variant overflow-x-auto whitespace-pre font-normal pt-1">
-<div class="text-outline">[00:00.384] G3: Computing sibling path for Leaf #48291...</div>
-<div class="text-error font-semibold">[00:00.573] [FATAL] MMR Peak hash disparity detected!</div>
-<div class="text-error">[00:00.574] SYS: Invariant INV-WORM-03 tripped. Executing immediate Fail-Closed quarantine.</div>
-<div class="text-primary-container">[00:00.575] CACHE: Payload purged from worker memory; isolated in /var/log/arkhe/quarantine/48291f0.quarantine</div>
+<div class="text-outline">[00:00.384] G3: Calculando caminho irmão para a Folha #48291...</div>
+<div class="text-error font-semibold">[00:00.573] [FATAL] Disparidade de hash de pico MMR detectada!</div>
+<div class="text-error">[00:00.574] SYS: Invariante INV-WORM-03 violado. Executando quarentena Fail-Closed imediata.</div>
+<div class="text-primary-container">[00:00.575] CACHE: Payload expurgado da memória do trabalhador; isolado em /var/log/arkhe/quarantine/48291f0.quarantine</div>
 </div>
 </section>
 <!-- TERMINAL INSPECTION SHORTCUT -->
@@ -343,7 +343,7 @@
 <span class="text-primary font-mono-sm select-none">&gt;</span>
 <code class="font-mono-sm text-label-sm text-on-surface truncate">arkhe quarantine inspect --leaf 48291 --diff</code>
 </div>
-<button class="text-outline hover:text-primary transition-colors flex items-center p-1 rounded" title="Copy command">
+<button class="text-outline hover:text-primary transition-colors flex items-center p-1 rounded" title="Copiar comando">
 <span class="material-symbols-outlined text-sm" data-icon="content_copy">content_copy</span>
 </button>
 </div>
@@ -355,12 +355,12 @@
       </button>
 <button class="w-full bg-surface-container-low hover:bg-surface-container border border-surface-container-highest text-on-surface py-space-sm px-space-md rounded font-mono-sm text-label-md font-semibold tracking-wide flex items-center justify-center gap-2 transition-colors">
 <span class="material-symbols-outlined text-sm text-primary" data-icon="archive">archive</span>
-        [ ⧉ EXPORT FORENSIC INCIDENT BUNDLE (.TAR) ]
+        [ ⧉ EXPORTAR PACOTE FORENSE DE INCIDENTE (.TAR) ]
       </button>
 </section>
 <!-- TUI KEYMAP HINT BAR -->
 <div class="text-center font-mono-sm text-[10px] text-outline tracking-wider py-space-xs pb-4 border-t border-surface-container-highest">
-      [Esc] return to verify  ·  [^p] purge cache  ·  [d] inspect diff
+      [Esc] voltar para verificar · [^p] expurgar cache · [d] inspecionar diff
     </div>
 </main>
 <!-- SHARED BOTTOM NAVIGATION BAR -->
@@ -369,12 +369,12 @@
 <!-- Overview -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-xl" data-icon="dashboard">dashboard</span>
-<span>Overview</span>
+<span>Visão Geral</span>
 </a>
 <!-- Verify (ACTIVE TAB) -->
 <a class="flex flex-col items-center justify-center text-primary font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150 relative" href="#">
 <span class="material-symbols-outlined text-xl" data-icon="verified_user">verified_user</span>
-<span class="font-bold">Verify</span>
+<span class="font-bold">Verificar</span>
 <!-- Alert indicator dot for failure context -->
 <span class="absolute top-1 right-2 w-1.5 h-1.5 bg-error rounded-full ring-2 ring-surface-container-lowest"></span>
 </a>
@@ -386,12 +386,12 @@
 <!-- Invariants -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-xl" data-icon="rule">rule</span>
-<span>Invariants</span>
+<span>Invariantes</span>
 </a>
 <!-- Policies -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-xl" data-icon="policy">policy</span>
-<span>Policies</span>
+<span>Políticas</span>
 </a>
 </nav>
 </body></html>

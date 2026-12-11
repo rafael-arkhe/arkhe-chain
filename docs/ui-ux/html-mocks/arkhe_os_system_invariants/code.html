@@ -1,9 +1,9 @@
 <!DOCTYPE html>
 
-<html class="dark" lang="en"><head>
+<html class="dark" lang="pt-BR"><head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>ARKHE OS // Invariants</title>
+<title>ARKHE OS // Invariantes</title>
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
@@ -128,14 +128,14 @@
 <div class="flex items-center gap-1.5">
 <span class="text-headline-sm font-mono-lg tracking-wider text-primary font-bold">ARKHE OS</span>
 <span class="font-mono-sm text-mono-sm text-outline-variant">//</span>
-<span class="font-mono-sm text-mono-sm text-on-surface font-semibold tracking-wide">INVARIANTS</span>
+<span class="font-mono-sm text-mono-sm text-on-surface font-semibold tracking-wide">INVARIANTES</span>
 </div>
-<span class="font-label-sm text-label-sm text-outline tracking-wider">FAIL-CLOSED VERIFIER V4.2</span>
+<span class="font-label-sm text-label-sm text-outline tracking-wider">VERIFICADOR FAIL-CLOSED V4.2</span>
 </div>
 </div>
 <div class="flex items-center gap-space-xs">
 <span class="font-label-md text-label-md px-space-xs py-0.5 border border-primary text-primary bg-surface-container-high transition-colors duration-150 active:bg-surface-container-highest">
-        [✓] VERIFIED
+        [✓] VERIFICADO
       </span>
 </div>
 </header>
@@ -145,12 +145,12 @@
 <section class="border border-surface-container-highest bg-surface-container-low p-space-md">
 <div class="flex justify-between items-start mb-space-xs">
 <div>
-<span class="font-label-md text-label-md text-outline uppercase tracking-wider block">Coverage Formal Proofs</span>
-<span class="font-mono-lg text-mono-lg text-on-surface font-semibold">8/10 passing (80%)</span>
+<span class="font-label-md text-label-md text-outline uppercase tracking-wider block">Cobertura de Provas Formais</span>
+<span class="font-mono-lg text-mono-lg text-on-surface font-semibold">8/10 aprovados (80%)</span>
 </div>
 <div class="flex items-center gap-1.5 bg-surface-container px-space-xs py-0.5 border border-surface-container-highest">
 <span class="w-1.5 h-1.5 rounded-full bg-primary animate-pulse"></span>
-<span class="font-label-sm text-label-sm text-primary tracking-widest uppercase">ENFORCED</span>
+<span class="font-label-sm text-label-sm text-primary tracking-widest uppercase">APLICADO</span>
 </div>
 </div>
 <!-- Segmented Bar (10 discrete segments for 10 invariants) -->
@@ -177,21 +177,21 @@
 </div>
 </section>
 <!-- Filter Strip -->
-<nav aria-label="Invariant Category Filter" class="flex gap-1.5 overflow-x-auto pb-1 no-scrollbar">
+<nav aria-label="Filtro de Categoria de Invariante" class="flex gap-1.5 overflow-x-auto pb-1 no-scrollbar">
 <button class="px-space-sm py-1 font-label-md text-label-md border border-primary text-primary bg-surface-container font-semibold whitespace-nowrap">
-        ALL (10)
+        TODOS (10)
       </button>
 <button class="px-space-sm py-1 font-label-md text-label-md border border-surface-container-highest text-on-surface-variant hover:text-on-surface bg-surface-container-lowest hover:bg-surface-container-low transition-colors whitespace-nowrap">
-        SAFETY (3)
+        SEGURANÇA (3)
       </button>
 <button class="px-space-sm py-1 font-label-md text-label-md border border-surface-container-highest text-on-surface-variant hover:text-on-surface bg-surface-container-lowest hover:bg-surface-container-low transition-colors whitespace-nowrap">
-        AUDIT (3)
+        AUDITORIA (3)
       </button>
 <button class="px-space-sm py-1 font-label-md text-label-md border border-surface-container-highest text-on-surface-variant hover:text-on-surface bg-surface-container-lowest hover:bg-surface-container-low transition-colors whitespace-nowrap">
-        GOVERNANCE (2)
+        GOVERNANÇA (2)
       </button>
 <button class="px-space-sm py-1 font-label-md text-label-md border border-surface-container-highest text-on-surface-variant hover:text-on-surface bg-surface-container-lowest hover:bg-surface-container-low transition-colors whitespace-nowrap">
-        CRYPTO (2)
+        CRIPTO (2)
       </button>
 </nav>
 <!-- Invariants List -->
@@ -201,31 +201,31 @@
 <header class="flex justify-between items-center border-b border-surface-container-highest pb-space-xs mb-space-xs">
 <div class="flex items-center gap-space-xs">
 <span class="font-mono-lg text-mono-lg text-primary font-bold">INV-UI-01</span>
-<span class="font-label-sm text-label-sm text-outline border border-surface-container-highest px-1 py-0.2 bg-surface-container-lowest">SAFETY</span>
+<span class="font-label-sm text-label-sm text-outline border border-surface-container-highest px-1 py-0.2 bg-surface-container-lowest">SEGURANÇA</span>
 </div>
 <span class="font-label-md text-label-md px-space-xs py-0.5 border border-primary text-primary bg-surface-container-highest">
-            [✓] VERIFIED
+            [✓] VERIFICADO
           </span>
 </header>
 <p class="font-body-md text-body-md text-on-surface mb-space-sm">
-          Dashboard shows honest global status; fails closed if any gate fails
+          O painel exibe o estado global honesto; falha de forma fechada (fail-closed) se qualquer portão falhar
         </p>
 <!-- Cryptographic Attestation Block -->
 <div class="bg-surface-container-lowest border border-surface-container-highest p-space-xs space-y-1 font-mono-sm text-mono-sm text-on-surface-variant mb-space-sm">
 <div class="flex items-center justify-between">
-<span class="text-outline">FALSIFIER:</span>
+<span class="text-outline">FALSIFICADOR:</span>
 <span class="text-secondary font-mono-sm">falsifier_ui_verdict_consistency()</span>
 </div>
 <div class="flex items-center justify-between border-t border-surface-container-highest pt-1">
-<span class="text-outline">EVIDENCE:</span>
-<span class="text-on-surface font-mono-sm">100% · 24 runs clean</span>
+<span class="text-outline">EVIDÊNCIA:</span>
+<span class="text-on-surface font-mono-sm">100% · 24 execuções limpas</span>
 </div>
 </div>
 <div class="flex justify-between items-center pt-space-xs border-t border-surface-container-highest">
 <span class="font-label-sm text-label-sm text-outline">ED25519: e812..9d01</span>
 <button class="px-space-md py-1 font-label-md text-label-md border border-outline-variant bg-surface-container hover:bg-surface-container-high text-on-surface transition-colors active:bg-surface-container-highest flex items-center gap-1">
 <span class="material-symbols-outlined text-mono-sm" data-icon="play_arrow">play_arrow</span>
-<span>Run Falsifier</span>
+<span>Executar Falsificador</span>
 </button>
 </div>
 </article>
@@ -234,31 +234,31 @@
 <header class="flex justify-between items-center border-b border-surface-container-highest pb-space-xs mb-space-xs">
 <div class="flex items-center gap-space-xs">
 <span class="font-mono-lg text-mono-lg text-primary font-bold">INV-UI-02</span>
-<span class="font-label-sm text-label-sm text-outline border border-surface-container-highest px-1 py-0.2 bg-surface-container-lowest">SAFETY</span>
+<span class="font-label-sm text-label-sm text-outline border border-surface-container-highest px-1 py-0.2 bg-surface-container-lowest">SEGURANÇA</span>
 </div>
 <span class="font-label-md text-label-md px-space-xs py-0.5 border border-primary text-primary bg-surface-container-highest">
-            [✓] VERIFIED
+            [✓] VERIFICADO
           </span>
 </header>
 <p class="font-body-md text-body-md text-on-surface mb-space-sm">
-          Pipeline view strictly presents all 4 gates (G0..G3) without omission
+          A visão do pipeline apresenta estritamente todos os 4 portões (G0..G3) sem omissões
         </p>
 <!-- Cryptographic Attestation Block -->
 <div class="bg-surface-container-lowest border border-surface-container-highest p-space-xs space-y-1 font-mono-sm text-mono-sm text-on-surface-variant mb-space-sm">
 <div class="flex items-center justify-between">
-<span class="text-outline">FALSIFIER:</span>
+<span class="text-outline">FALSIFICADOR:</span>
 <span class="text-secondary font-mono-sm">falsifier_gate_completeness()</span>
 </div>
 <div class="flex items-center justify-between border-t border-surface-container-highest pt-1">
-<span class="text-outline">EVIDENCE:</span>
-<span class="text-on-surface font-mono-sm">100% · 12 runs clean</span>
+<span class="text-outline">EVIDÊNCIA:</span>
+<span class="text-on-surface font-mono-sm">100% · 12 execuções limpas</span>
 </div>
 </div>
 <div class="flex justify-between items-center pt-space-xs border-t border-surface-container-highest">
 <span class="font-label-sm text-label-sm text-outline">ED25519: c77a..3192</span>
 <button class="px-space-md py-1 font-label-md text-label-md border border-outline-variant bg-surface-container hover:bg-surface-container-high text-on-surface transition-colors active:bg-surface-container-highest flex items-center gap-1">
 <span class="material-symbols-outlined text-mono-sm" data-icon="play_arrow">play_arrow</span>
-<span>Run Falsifier</span>
+<span>Executar Falsificador</span>
 </button>
 </div>
 </article>
@@ -267,31 +267,31 @@
 <header class="flex justify-between items-center border-b border-surface-container-highest pb-space-xs mb-space-xs">
 <div class="flex items-center gap-space-xs">
 <span class="font-mono-lg text-mono-lg text-secondary font-bold">INV-UI-04</span>
-<span class="font-label-sm text-label-sm text-outline border border-surface-container-highest px-1 py-0.2 bg-surface-container-lowest">AUDIT</span>
+<span class="font-label-sm text-label-sm text-outline border border-surface-container-highest px-1 py-0.2 bg-surface-container-lowest">AUDITORIA</span>
 </div>
 <span class="font-label-md text-label-md px-space-xs py-0.5 border border-secondary-container text-secondary bg-surface-container-high">
-            [!] PARTIAL
+            [!] PARCIAL
           </span>
 </header>
 <p class="font-body-md text-body-md text-on-surface mb-space-sm">
-          Invariants show real state; no INV without passing falsifier passes
+          Os invariantes exibem o estado real; nenhum INV sem falsificador aprovado passa
         </p>
 <!-- Cryptographic Attestation Block -->
 <div class="bg-surface-container-lowest border border-surface-container-highest p-space-xs space-y-1 font-mono-sm text-mono-sm text-on-surface-variant mb-space-sm">
 <div class="flex items-center justify-between">
-<span class="text-outline">FALSIFIER:</span>
+<span class="text-outline">FALSIFICADOR:</span>
 <span class="text-secondary font-mono-sm">falsifier_null_proof_rejection()</span>
 </div>
 <div class="flex items-center justify-between border-t border-surface-container-highest pt-1">
-<span class="text-outline">COVERAGE:</span>
-<span class="text-secondary-fixed-dim font-mono-sm italic">Falsifier pending automated CI run</span>
+<span class="text-outline">COBERTURA:</span>
+<span class="text-secondary-fixed-dim font-mono-sm italic">Falsificador aguardando execução automatizada em CI</span>
 </div>
 </div>
 <div class="flex justify-between items-center pt-space-xs border-t border-surface-container-highest">
 <span class="font-label-sm text-label-sm text-outline">STAGING_REV: b0031a</span>
 <button class="px-space-md py-1 font-label-md text-label-md border border-secondary-container bg-surface-container text-secondary hover:bg-surface-container-high transition-colors active:bg-surface-container-highest flex items-center gap-1">
 <span class="material-symbols-outlined text-mono-sm" data-icon="play_arrow">play_arrow</span>
-<span>Run Falsifier</span>
+<span>Executar Falsificador</span>
 </button>
 </div>
 </article>
@@ -300,25 +300,25 @@
 <header class="flex justify-between items-center border-b border-surface-container-highest pb-space-xs mb-space-xs">
 <div class="flex items-center gap-space-xs">
 <span class="font-mono-lg text-mono-lg text-error font-bold">INV-UI-05</span>
-<span class="font-label-sm text-label-sm text-error border border-error px-1 py-0.2 bg-error-container">GOVERNANCE</span>
+<span class="font-label-sm text-label-sm text-error border border-error px-1 py-0.2 bg-error-container">GOVERNANÇA</span>
 </div>
 <span class="font-label-md text-label-md px-space-xs py-0.5 border border-error text-error bg-surface-container-lowest">
-            [✗] FAILED
+            [✗] FALHOU
           </span>
 </header>
 <p class="font-body-md text-body-md text-on-surface mb-space-sm">
-          YAML editor strictly enforces fail_mode: closed
+          O editor YAML impõe estritamente fail_mode: closed
         </p>
 <!-- Cryptographic Attestation Block with Diagnostic Details -->
 <div class="bg-surface-container-lowest border border-error p-space-xs space-y-1 font-mono-sm text-mono-sm text-on-surface-variant mb-space-sm">
 <div class="flex items-center justify-between">
-<span class="text-outline">FALSIFIER:</span>
+<span class="text-outline">FALSIFICADOR:</span>
 <span class="text-error font-mono-sm">falsifier_policy_fail_mode_leak()</span>
 </div>
 <div class="border-t border-surface-container-highest pt-1">
-<span class="text-error font-label-sm text-label-sm block uppercase tracking-wider mb-0.5">VIOLATION DETECTED</span>
+<span class="text-error font-label-sm text-label-sm block uppercase tracking-wider mb-0.5">VIOLAÇÃO DETECTADA</span>
 <p class="text-on-surface-variant font-mono-sm text-mono-sm leading-tight">
-              Found loose policy <code class="text-error bg-surface-container px-1 py-0.5">staging-loose.yaml</code> with open fail mode
+              Política permissiva encontrada <code class="text-error bg-surface-container px-1 py-0.5">staging-loose.yaml</code> com modo de falha aberto
             </p>
 </div>
 </div>
@@ -326,7 +326,7 @@
 <span class="font-label-sm text-label-sm text-error">ERR_SEV: CRITICAL_ASSERT</span>
 <button class="px-space-md py-1 font-label-md text-label-md border border-error bg-surface-container-lowest text-error hover:bg-surface-container transition-colors active:bg-error-container active:text-on-error flex items-center gap-1">
 <span class="material-symbols-outlined text-mono-sm" data-icon="bug_report">bug_report</span>
-<span>Inspect Failure</span>
+<span>Inspecionar Falha</span>
 </button>
 </div>
 </article>
@@ -335,22 +335,22 @@
 <div class="border border-surface-container-highest bg-surface-container-lowest p-space-sm font-mono-sm text-mono-sm flex items-center justify-between text-outline">
 <span class="flex items-center gap-1">
 <span class="w-2 h-2 bg-error inline-block"></span>
-        FAIL-CLOSED LOCK ENGAGED
+        BLOQUEIO FAIL-CLOSED ACIONADO
       </span>
-<span>REVISION: 948a-inv</span>
+<span>REVISÃO: 948a-inv</span>
 </div>
 </main>
 <!-- Bottom Navigation Bar (Shared Components Anchor Execution) -->
-<nav aria-label="System Ecosystem Navigation" class="fixed bottom-0 left-0 w-full z-50 flex justify-around items-center px-space-xs py-space-xs bg-surface-container-lowest border-t border-surface-container-highest">
+<nav aria-label="Navegação do Ecossistema do Sistema" class="fixed bottom-0 left-0 w-full z-50 flex justify-around items-center px-space-xs py-space-xs bg-surface-container-lowest border-t border-surface-container-highest">
 <!-- Tab 1: Overview (Inactive) -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#overview">
 <span class="material-symbols-outlined" data-icon="dashboard">dashboard</span>
-<span class="mt-0.5">Overview</span>
+<span class="mt-0.5">Visão Geral</span>
 </a>
 <!-- Tab 2: Verify (Inactive) -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#verify">
 <span class="material-symbols-outlined" data-icon="verified_user">verified_user</span>
-<span class="mt-0.5">Verify</span>
+<span class="mt-0.5">Verificar</span>
 </a>
 <!-- Tab 3: WormGraph (Inactive) -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#wormgraph">
@@ -360,12 +360,12 @@
 <!-- Tab 4: Invariants (ACTIVE - Exact semantic lock) -->
 <a aria-current="page" class="flex flex-col items-center justify-center text-primary font-label-sm text-label-sm py-space-xs" href="#invariants">
 <span class="material-symbols-outlined" data-icon="rule" data-weight="fill" style="font-variation-settings: 'FILL' 1;">rule</span>
-<span class="mt-0.5 font-bold">Invariants</span>
+<span class="mt-0.5 font-bold">Invariantes</span>
 </a>
 <!-- Tab 5: Policies (Inactive) -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#policies">
 <span class="material-symbols-outlined" data-icon="policy">policy</span>
-<span class="mt-0.5">Policies</span>
+<span class="mt-0.5">Políticas</span>
 </a>
 </nav>
 </body></html>

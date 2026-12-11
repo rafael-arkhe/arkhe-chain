@@ -1,9 +1,9 @@
 <!DOCTYPE html>
 
-<html class="dark" lang="en"><head>
+<html class="dark" lang="pt-BR"><head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
-<title>Arkhe OS — Verifying Integrity Pipeline</title>
+<title>Arkhe OS — Verificando Pipeline de Integridade</title>
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
@@ -153,7 +153,7 @@
 <span class="text-label-sm font-label-sm text-outline-variant px-1 border border-outline-variant bg-surface-container-low hidden xs:inline">v2.4.9</span>
 </div>
 <div class="flex items-center gap-space-xs">
-<span class="text-label-sm font-label-sm px-1.5 py-0.5 border border-primary text-primary bg-primary/10 tracking-widest">[✓] VERIFIED</span>
+<span class="text-label-sm font-label-sm px-1.5 py-0.5 border border-primary text-primary bg-primary/10 tracking-widest">[✓] VERIFICADO</span>
 </div>
 </header>
 <!-- SECONDARY PERSISTENT STATUS SUB-BAR (DAEMON TELEMETRY) -->
@@ -162,10 +162,10 @@
 <span class="w-1.5 h-1.5 rounded-full bg-primary animate-pulse"></span>
 <span class="text-primary font-bold">SYS:ONLINE</span>
 <span class="text-outline-variant">|</span>
-<span>MODE:<span class="text-error font-semibold">STRICT</span></span>
+<span>MODO:<span class="text-error font-semibold">ESTRITO</span></span>
 </div>
 <div class="flex items-center gap-space-xs text-outline">
-<span>LATENCY:<span class="text-on-surface font-mono-sm">42ms</span></span>
+<span>LATÊNCIA:<span class="text-on-surface font-mono-sm">42ms</span></span>
 <span>TICK:#8921</span>
 </div>
 </div>
@@ -176,7 +176,7 @@
 <div class="flex items-center justify-between border-b border-surface-container-highest pb-space-xs mb-space-xs">
 <div class="flex items-center gap-1.5">
 <span class="material-symbols-outlined text-primary-container text-mono-sm" data-icon="memory">memory</span>
-<span class="text-label-md font-label-md text-primary tracking-wide">TARGET ARTIFACT STREAM</span>
+<span class="text-label-md font-label-md text-primary tracking-wide">FLUXO DO ARTEFATO ALVO</span>
 </div>
 <span class="text-label-sm font-label-sm text-outline font-mono-sm tracking-wider">FAIL-CLOSED</span>
 </div>
@@ -186,11 +186,11 @@
 </div>
 <div class="grid grid-cols-2 gap-space-xs text-label-sm font-label-sm pt-space-xs">
 <div class="border border-surface-container-highest bg-surface-container-low px-2 py-1">
-<span class="text-outline block">PAYLOAD SIZE</span>
+<span class="text-outline block">TAMANHO DO PAYLOAD</span>
 <span class="text-on-surface font-bold">4.2 GiB (4,510,814,208 B)</span>
 </div>
 <div class="border border-surface-container-highest bg-surface-container-low px-2 py-1">
-<span class="text-outline block">POLICY DOMAIN</span>
+<span class="text-outline block">DOMÍNIO DE POLÍTICA</span>
 <span class="text-primary font-bold">prod.strict-invariants</span>
 </div>
 </div>
@@ -199,18 +199,18 @@
 <div class="flex justify-between items-center text-label-sm font-label-sm mb-1">
 <span class="text-on-surface flex items-center gap-1">
 <span class="text-primary-container animate-spin inline-block">⟳</span>
-              G3 MMR PROOF EVALUATION
+              AVALIAÇÃO DE PROVA MMR G3
             </span>
-<span class="text-primary font-bold">75% [3/4 GATES]</span>
+<span class="text-primary font-bold">75% [3/4 PORTÕES]</span>
 </div>
 <!-- ASCII Visual Progress Bar -->
 <div class="bg-surface-container-low border border-surface-container-highest p-1 text-label-sm font-label-sm text-primary tracking-widest font-mono-sm overflow-x-hidden whitespace-nowrap">
             [██████████████████░░░░░░]
           </div>
 <div class="flex justify-between text-label-sm font-label-sm text-outline mt-1 font-mono-sm">
-<span>START: T+0.000s</span>
+<span>INÍCIO: T+0,000s</span>
 <span>ELAPSED: 0.384s</span>
-<span>ACTIVE WORKERS: 4</span>
+<span>TRABALHADORES ATIVOS: 4</span>
 </div>
 </div>
 </div>
@@ -220,9 +220,9 @@
 <div class="flex items-center justify-between text-label-md font-label-md px-1 text-outline">
 <span class="flex items-center gap-1">
 <span class="material-symbols-outlined text-mono-sm" data-icon="lock">lock</span>
-          CRYPTOGRAPHIC INGESTION GATES
+          PORTÕES DE INGESTÃO CRIPTOGRÁFICA
         </span>
-<span class="text-primary font-mono-sm">ORCHESTRATOR: ACTIVE</span>
+<span class="text-primary font-mono-sm">ORQUESTRADOR: ATIVO</span>
 </div>
 <!-- GATE 0 -->
 <article class="border border-surface-container-highest bg-surface-container-lowest p-space-sm border-l-2 border-l-[#3FB950]">
@@ -236,10 +236,10 @@
 <span class="text-label-sm font-label-sm text-outline font-mono-sm">32ms</span>
 </div>
 <div class="mt-space-xs text-label-sm font-label-sm text-on-surface-variant grid grid-cols-2 gap-x-2 gap-y-1 bg-surface-container-low/60 p-space-xs border border-surface-container-highest/60 mt-1.5">
-<div><span class="text-outline">HEADER:</span> GGUF Magic (0x46554747)</div>
-<div><span class="text-outline">CVE SINK:</span> 0 detected (clean)</div>
-<div><span class="text-outline">TENSOR SHAPE:</span> Sanitized [n=291]</div>
-<div><span class="text-outline">BYTECODE:</span> Null bytecode safe</div>
+<div><span class="text-outline">CABEÇALHO:</span> GGUF Magic (0x46554747)</div>
+<div><span class="text-outline">CVE SINK:</span> 0 detectados (limpo)</div>
+<div><span class="text-outline">FORMATO DO TENSOR:</span> Sanitizado [n=291]</div>
+<div><span class="text-outline">BYTECODE:</span> Bytecode nulo seguro</div>
 </div>
 </article>
 <!-- GATE 1 -->
@@ -249,18 +249,18 @@
 <span class="text-label-md font-label-md px-1.5 py-0.5 bg-[#238636]/20 border border-[#238636] text-[#3FB950] font-mono-sm">
               [✓] G1
             </span>
-<span class="font-bold text-on-surface text-mono-md">SHA-256 Content Digest</span>
+<span class="font-bold text-on-surface text-mono-md">Resumo de Conteúdo SHA-256</span>
 </div>
 <span class="text-label-sm font-label-sm text-outline font-mono-sm">142ms</span>
 </div>
 <div class="mt-space-xs space-y-1 bg-surface-container-low/60 p-space-xs border border-surface-container-highest/60 mt-1.5 text-label-sm font-label-sm">
 <div class="flex justify-between items-center text-outline">
-<span>CHUNKED DIGEST ACCUMULATOR</span>
-<span class="text-[#3FB950] font-bold">MATCH</span>
+<span>ACUMULADOR DE RESUMO EM BLOCOS</span>
+<span class="text-[#3FB950] font-bold">CORRESPONDENTE</span>
 </div>
 <div class="font-mono-sm text-on-surface truncate bg-surface-container-lowest px-1.5 py-0.5 border border-surface-container-highest flex items-center justify-between">
 <span class="truncate">sha256:9f2c417da2018b848e1bf9a2007d4c2b9a84</span>
-<button class="ml-1 text-primary hover:text-white" title="Copy digest">
+<button class="ml-1 text-primary hover:text-white" title="Copiar resumo">
 <span class="material-symbols-outlined text-mono-sm" data-icon="content_copy">content_copy</span>
 </button>
 </div>
@@ -273,18 +273,18 @@
 <span class="text-label-md font-label-md px-1.5 py-0.5 bg-[#238636]/20 border border-[#238636] text-[#3FB950] font-mono-sm">
               [✓] G2
             </span>
-<span class="font-bold text-on-surface text-mono-md">Sigstore Bundle Signature</span>
+<span class="font-bold text-on-surface text-mono-md">Assinatura do Pacote Sigstore</span>
 </div>
 <span class="text-label-sm font-label-sm text-outline font-mono-sm">88ms</span>
 </div>
 <div class="mt-space-xs space-y-1 bg-surface-container-low/60 p-space-xs border border-surface-container-highest/60 mt-1.5 text-label-sm font-label-sm">
 <div class="flex justify-between">
-<span class="text-outline">CERT ISSUER:</span>
-<span class="text-on-surface">Fulcio CA Root v2 (Public)</span>
+<span class="text-outline">EMISSOR DO CERT:</span>
+<span class="text-on-surface">Raiz CA Fulcio v2 (Pública)</span>
 </div>
 <div class="flex justify-between">
-<span class="text-outline">SIGNER SUBJ:</span>
-<span class="text-primary font-bold truncate">dev@arkhe.ai [OIDC verified]</span>
+<span class="text-outline">SUJEITO ASSINANTE:</span>
+<span class="text-primary font-bold truncate">dev@arkhe.ai [OIDC verificado]</span>
 </div>
 <div class="flex justify-between">
 <span class="text-outline">ENVELOPE:</span>
@@ -299,21 +299,21 @@
 <span class="text-label-md font-label-md px-1.5 py-0.5 bg-secondary-container/20 border border-primary-container text-primary font-mono-sm flex items-center gap-1">
 <span class="animate-spin text-label-sm">⟳</span> [~] G3
             </span>
-<span class="font-bold text-primary text-mono-md">WormGraph Inclusion Proof</span>
+<span class="font-bold text-primary text-mono-md">Prova de Inclusão WormGraph</span>
 </div>
-<span class="text-label-sm font-label-sm text-primary font-mono-sm animate-pulse">EVALUATING</span>
+<span class="text-label-sm font-label-sm text-primary font-mono-sm animate-pulse">AVALIANDO</span>
 </div>
 <div class="mt-space-xs space-y-1.5 bg-surface-container-low p-space-xs border border-surface-container-highest mt-1.5 text-label-sm font-label-sm">
 <div class="flex justify-between items-center">
-<span class="text-outline">REKOR MMR LEAF:</span>
+<span class="text-outline">FOLHA MMR REKOR:</span>
 <span class="text-primary font-mono-sm font-bold">#48,291</span>
 </div>
 <div class="flex justify-between items-center">
-<span class="text-outline">ROOT ANCHOR:</span>
+<span class="text-outline">ÂNCORA RAIZ:</span>
 <span class="text-on-surface font-mono-sm">Tree#1193854 [Ed25519]</span>
 </div>
 <div class="text-on-surface-variant font-mono-sm text-label-sm bg-surface-container-lowest p-1.5 border border-surface-container-highest">
-<span class="text-secondary block mb-0.5">&gt; Sibling Path Verification:</span>
+<span class="text-secondary block mb-0.5">&gt; Verificação de Caminho Irmão:</span>
 <div class="text-outline truncate">L0: 0x4a9fb2...88a1 [OK]</div>
 <div class="text-outline truncate">L1: 0x192bcf...7e04 [OK]</div>
 <div class="text-primary animate-pulse truncate">&gt; L2: H(L1, sibling_48290) -&gt; computing MMR root...</div>
@@ -326,24 +326,24 @@
 <div class="flex items-center justify-between px-space-sm py-space-xs border-b border-surface-container-highest bg-surface-container-low">
 <div class="flex items-center gap-1.5">
 <span class="material-symbols-outlined text-outline text-mono-sm" data-icon="terminal">terminal</span>
-<span class="text-label-md font-label-md text-on-surface font-bold">STDOUT / DAEMON LOG STREAM</span>
+<span class="text-label-md font-label-md text-on-surface font-bold">STDOUT / FLUXO DE LOG DO DAEMON</span>
 </div>
 <div class="flex items-center gap-2">
 <span class="inline-block w-2 h-2 rounded-full bg-[#3FB950]"></span>
-<span class="text-label-sm font-label-sm text-outline font-mono-sm">LIVE BUFFER</span>
+<span class="text-label-sm font-label-sm text-outline font-mono-sm">BUFFER AO VIVO</span>
 </div>
 </div>
 <!-- TERMINAL LOG ROWS -->
 <div class="p-space-sm font-mono-sm text-label-sm space-y-1 leading-relaxed bg-[#0a0e14] overflow-x-auto max-h-48 border-t border-surface-container-highest/40 font-mono-sm">
-<div class="text-outline-variant">[00:00.001] <span class="text-on-surface">SYS: Ingestion pipeline initiated for UUID: 48291f0</span></div>
+<div class="text-outline-variant">[00:00.001] <span class="text-on-surface">SYS: Pipeline de ingestão iniciado para UUID: 48291f0</span></div>
 <div class="text-outline-variant">[00:00.032] <span class="text-[#3FB950]">G0:</span> <span class="text-on-surface">ELF/GGUF header parse: VALID magic (0x46554747)</span></div>
-<div class="text-outline-variant">[00:00.068] <span class="text-[#3FB950]">G0:</span> <span class="text-on-surface">Tensor topology verified: 291 layers, 0 malformed dimensions</span></div>
-<div class="text-outline-variant">[00:00.174] <span class="text-[#3FB950]">G1:</span> <span class="text-on-surface">Digest computation complete: 9f2c417da2018... MATCH</span></div>
-<div class="text-outline-variant">[00:00.262] <span class="text-[#3FB950]">G2:</span> <span class="text-on-surface">Fulcio leaf cert CN=dev@arkhe.ai verified against roots</span></div>
-<div class="text-outline-variant">[00:00.298] <span class="text-[#3FB950]">G2:</span> <span class="text-on-surface">Cosign signature envelope verified with public key</span></div>
-<div class="text-outline-variant">[00:00.310] <span class="text-primary-container">G3:</span> <span class="text-on-surface">Fetching MMR proof path from Rekor tree #1193854...</span></div>
+<div class="text-outline-variant">[00:00.068] <span class="text-[#3FB950]">G0:</span> <span class="text-on-surface">Topologia de tensores verificada: 291 camadas, 0 dimensões malformadas</span></div>
+<div class="text-outline-variant">[00:00.174] <span class="text-[#3FB950]">G1:</span> <span class="text-on-surface">Cálculo de resumo concluído: 9f2c417da2018... CORRESPONDENTE</span></div>
+<div class="text-outline-variant">[00:00.262] <span class="text-[#3FB950]">G2:</span> <span class="text-on-surface">Cert. folha Fulcio CN=dev@arkhe.ai verificado contra as raízes</span></div>
+<div class="text-outline-variant">[00:00.298] <span class="text-[#3FB950]">G2:</span> <span class="text-on-surface">Envelope de assinatura Cosign verificado com chave pública</span></div>
+<div class="text-outline-variant">[00:00.310] <span class="text-primary-container">G3:</span> <span class="text-on-surface">Obtendo caminho de prova MMR da árvore Rekor #1193854...</span></div>
 <div class="text-outline-variant">[00:00.342] <span class="text-primary-container">G3:</span> <span class="text-on-surface">Evaluating hash chain: H(leaf, sibling_48290) -&gt; accumulator</span></div>
-<div class="text-outline-variant">[00:00.384] <span class="text-secondary">G3:</span> <span class="text-primary font-bold">Verifying Merkle consistency against immutable epoch #48...</span><span class="inline-block w-1.5 h-3 bg-primary ml-1 cursor-blink align-middle"></span></div>
+<div class="text-outline-variant">[00:00.384] <span class="text-secondary">G3:</span> <span class="text-primary font-bold">Verificando consistência Merkle contra a época imutável #48...</span><span class="inline-block w-1.5 h-3 bg-primary ml-1 cursor-blink align-middle"></span></div>
 </div>
 <div class="px-space-sm py-1 border-t border-surface-container-highest bg-surface-container-low text-label-sm font-label-sm text-outline flex justify-between">
 <span>STDOUT_PIPE: /dev/arkhe/audit_0x4f</span>
@@ -356,7 +356,7 @@
 <span class="text-primary font-bold">&gt;</span>
 <span class="text-on-surface-variant font-mono-sm truncate">arkhe verify --inspect-live --stream</span>
 </div>
-<button class="text-primary hover:text-white shrink-0 ml-2" title="Copy CLI Command">
+<button class="text-primary hover:text-white shrink-0 ml-2" title="Copiar Comando CLI">
 <span class="material-symbols-outlined text-mono-sm" data-icon="copy_all">copy_all</span>
 </button>
 </div>
@@ -365,15 +365,15 @@
 <!-- PENDING PRIMARY BUTTON -->
 <button class="w-full h-8 bg-surface-container border border-primary-container/40 text-primary font-mono-sm flex items-center justify-center gap-2 cursor-wait opacity-90 select-none" disabled="">
 <span class="animate-spin text-label-sm">⟳</span>
-<span>VERIFYING IN PROGRESS... (3/4 GATES)</span>
+<span>VERIFICAÇÃO EM ANDAMENTO... (3/4 PORTÕES)</span>
 </button>
 <!-- FAIL-CLOSED EMERGENCY HALT ACTION -->
 <button class="w-full h-8 bg-[#210E14] hover:bg-[#2e131b] active:bg-[#3d1a24] text-[#F85149] border border-[#F85149] font-mono-sm flex items-center justify-center gap-2 transition-colors">
 <span class="material-symbols-outlined text-mono-sm" data-icon="cancel">cancel</span>
-<span>[!] ABORT PIPELINE (EMERGENCY HALT)</span>
+<span>[!] ABORTAR PIPELINE (PARADA DE EMERGÊNCIA)</span>
 </button>
 <p class="text-center text-label-sm font-label-sm text-outline pt-1">
-        POLICY: ABORT IMMEDIATELY PURGES ARTIFACT FROM INGESTION CACHE
+        POLÍTICA: ABORTAR EXPURGA IMEDIATAMENTE O ARTEFATO DO CACHE DE INGESTÃO
       </p>
 </div>
 </main>
@@ -382,12 +382,12 @@
 <!-- Tab 0: Overview -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#overview">
 <span class="material-symbols-outlined mb-0.5" data-icon="dashboard">dashboard</span>
-<span>Overview</span>
+<span>Visão Geral</span>
 </a>
 <!-- Tab 1: Verify (ACTIVE AS REQUIRED BY SEMANTIC MAPPING & PROMPT) -->
 <a class="flex flex-col items-center justify-center text-primary font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#verify">
 <span class="material-symbols-outlined mb-0.5" data-icon="verified_user" style="font-variation-settings: 'FILL' 1;">verified_user</span>
-<span class="font-bold underline decoration-primary underline-offset-4">Verify</span>
+<span class="font-bold underline decoration-primary underline-offset-4">Verificar</span>
 </a>
 <!-- Tab 2: WormGraph -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#wormgraph">
@@ -397,12 +397,12 @@
 <!-- Tab 3: Invariants -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#invariants">
 <span class="material-symbols-outlined mb-0.5" data-icon="rule">rule</span>
-<span>Invariants</span>
+<span>Invariantes</span>
 </a>
 <!-- Tab 4: Policies -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#policies">
 <span class="material-symbols-outlined mb-0.5" data-icon="policy">policy</span>
-<span>Policies</span>
+<span>Políticas</span>
 </a>
 </nav>
 <!-- MICRO INTERACTION SIMULATION SCRIPT -->

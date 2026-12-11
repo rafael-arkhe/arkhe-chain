@@ -135,94 +135,94 @@ spacing:
   space-xl: 1.5rem
 ---
 
-## Brand & Style
-The design system embodies an uncompromising, fail-closed ethos. Designed for security architects, verification engineers, and autonomous agent supervisors, the UI operates under an "evidence-first" premise: every assertion, state transition, and cryptographic payload must be deterministically visible and auditable.
+## Marca e Estilo
+O sistema de design incorpora um ethos intransigente e *fail-closed*. Projetado para arquitetos de segurança, engenheiros de verificação e supervisores de agentes autônomos, a interface opera sob a premissa "evidência em primeiro lugar": cada asserção, transição de estado e payload criptográfico deve ser deterministicamente visível e auditável.
 
-The visual style merges the focused utility of GitHub Dark Mode with the surgical density of high-precision terminal user interfaces (TUIs). It rejects skeuomorphism, ambient glows, decorative gradients, and atmospheric lighting. Instead, it relies strictly on functional 1px structural framing, monospace precision, and distinct state signaling. The aesthetic is austere, deliberate, and mathematically disciplined—conveying absolute operational integrity and low-latency system feedback.
+O estilo visual combina a utilidade focada do GitHub Dark Mode com a densidade cirúrgica de interfaces de terminal de alta precisão (TUIs). Ele rejeita esqueuomorfismo, brilhos ambientais, gradientes decorativos e iluminação atmosférica. Em vez disso, apoia-se estritamente em enquadramento estrutural funcional de 1px, precisão monoespaçada e sinalização de estado distinta. A estética é austera, deliberada e matematicamente disciplinada — transmitindo integridade operacional absoluta e retorno de sistema de baixa latência.
 
-## Colors
-The color architecture enforces a high-contrast dark state designed to prevent visual fatigue while prioritizing rapid, error-free scanning of verification outcomes.
+## Cores
+A arquitetura de cores impõe um tema escuro de alto contraste projetado para evitar fadiga visual, priorizando a leitura rápida e livre de erros dos resultados de verificação.
 
-### Functional Palette
-- **Canvas Base (`#0A0A1A`):** The foundational substrate representing the secure core execution environment.
-- **Surface Panels (`#0D1117`):** Elevated structural containers, audit logs, and component surfaces.
-- **Subtle Border (`#1C2128`):** Baseline structural delimiter providing 1px separation between non-colliding UI regions.
-- **Active Border (`#30363D`):** Applied to active panels, focused interactive nodes, and hover-state triggers.
-- **Text Primary (`#E6EDF3`):** High-readability primary foreground for critical labels, headers, and values.
-- **Text Secondary (`#8B949E`):** De-emphasized labels, property keys, and contextual descriptions.
-- **Text Dim / Tertiary (`#484F58`):** Disabled actions, structural metadata, timestamps, and bracket enclosures.
+### Paleta Funcional
+- **Base do Canvas (`#0A0A1A`):** O substrato fundamental que representa o ambiente de execução seguro do núcleo.
+- **Painéis de Superfície (`#0D1117`):** Contêineres estruturais elevados, logs de auditoria e superfícies de componentes.
+- **Borda Sutil (`#1C2128`):** Delimitador estrutural de linha de base que fornece separação de 1px entre regiões de interface não colidentes.
+- **Borda Ativa (`#30363D`):** Aplicada a painéis ativos, nós interativos em foco e acionadores em estado de hover.
+- **Texto Primário (`#E6EDF3`):** Primeiro plano de alta legibilidade para rótulos críticos, cabeçalhos e valores.
+- **Texto Secundário (`#8B949E`):** Rótulos atenuados, chaves de propriedade e descrições contextuais.
+- **Texto Atenuado / Terciário (`#484F58`):** Ações desabilitadas, metadados estruturais, timestamps e delimitadores entre colchetes.
 
-### Cryptographic Status & Accent Tokens
-- **Verified / Success (`#3FB950`):** Deterministic signature validity, matched zero-knowledge proofs, and authenticated artifacts.
-- **Partial / Warning (`#D29922`):** Unverified side-effects, non-critical attestation delays, or stale state locks.
-- **Failed / Danger (`#F85149`):** Hash mismatch, unauthorized model mutation, or immediate fail-closed shutdown.
-- **Pending / Info (`#58A6FF`):** In-flight consensus, pipelined verification jobs, or non-terminal telemetry.
-- **Blocked (`#A371F7`):** Quarantined agents, halted execution paths, and cryptographic access denial.
-- **Accent (`#79C0FF`):** Focus rings, interactive highlights, and terminal command paths.
+### Tokens de Status Criptográfico e Destaque
+- **Verificado / Sucesso (`#3FB950`):** Validade determinística de assinatura, provas de conhecimento zero correspondentes e artefatos autenticados.
+- **Parcial / Aviso (`#D29922`):** Efeitos colaterais não verificados, atrasos de atestação não críticos ou bloqueios de estado defasados.
+- **Falhou / Perigo (`#F85149`):** Divergência de hash, mutação não autorizada de modelo ou desligamento imediato *fail-closed*.
+- **Pendente / Informação (`#58A6FF`):** Consenso em andamento, jobs de verificação em pipeline ou telemetria não terminal.
+- **Bloqueado (`#A371F7`):** Agentes em quarentena, caminhos de execução interrompidos e negação criptográfica de acesso.
+- **Destaque (`#79C0FF`):** Anéis de foco, realces interativos e caminhos de comando de terminal.
 
-## Typography
-The system enforces a dual-typeface protocol:
-1. **Inter:** Used exclusively for high-level structure, panel titles, human-authored documentation, and administrative controls. It provides neutral, unopinionated structure without distracting from the data.
-2. **JetBrains Mono:** The primary interface voice for technical and verification contexts. Applied to cryptographic hashes, Merkle roots, sequence numbers, Content Identifiers (CIDs), runtime arguments, and status badges.
+## Tipografia
+O sistema impõe um protocolo de duas famílias tipográficas:
+1. **Inter:** Usada exclusivamente para estrutura de alto nível, títulos de painéis, documentação redigida por humanos e controles administrativos. Fornece uma estrutura neutra e sem distrações sobre os dados.
+2. **JetBrains Mono:** A voz principal da interface para contextos técnicos e de verificação. Aplicada a hashes criptográficos, raízes Merkle, números de sequência, Identificadores de Conteúdo (CIDs), argumentos de runtime e selos de status.
 
-All label typography defaults to tabular figures (`font-variant-numeric: tabular-nums`) to prevent layout shifting during high-frequency data streams. Cryptographic strings exceeding panel constraints must truncate mid-string (e.g., `0x71a2…e4b1`) rather than wrap arbitrarily.
+Toda tipografia de rótulo adota numerais tabulares por padrão (`font-variant-numeric: tabular-nums`) para evitar deslocamento de layout durante fluxos de dados de alta frequência. Cadeias criptográficas que excedam os limites do painel devem ser truncadas no meio (por exemplo, `0x71a2…e4b1`) em vez de quebrar arbitrariamente.
 
-## Layout & Spacing
-The layout operates on a compact 4px structural grid optimized for information density and multi-pane observation.
+## Layout e Espaçamento
+O layout opera em uma grade estrutural compacta de 4px, otimizada para densidade informacional e observação multipainel.
 
-### Grid & Density
-- **Desktop (≥ 1280px):** Multi-pane split architecture with a fixed verification inspector rail (360px), collapsible process tree sidebar (240px), and fluid telemetry workspace spanning the remaining width.
-- **Tablet (768px – 1279px):** Inspector transitions into a bottom drawer or tabbed panel; secondary metrics collapse into secondary tabs.
-- **Mobile (< 768px):** Single-column stacked layout with persistent top status bar indicating the global integrity state.
+### Grade e Densidade
+- **Desktop (≥ 1280px):** Arquitetura dividida em múltiplos painéis com trilho fixo do inspetor de verificação (360px), barra lateral recolhível da árvore de processos (240px) e área fluida de telemetria ocupando a largura restante.
+- **Tablet (768px – 1279px):** O inspetor transita para uma gaveta inferior ou painel em abas; métricas secundárias recolhem-se em abas secundárias.
+- **Mobile (< 768px):** Layout empilhado em coluna única com barra superior de status persistente indicando o estado global de integridade.
 
-Layout containers preserve visual density by minimizing internal padding: panels use `space-md` or `space-lg`, while data tables and raw stream buffers utilize tight vertical increments of `space-xs` and `space-sm` to maximize visible evidence per viewport.
+Os contêineres de layout preservam a densidade visual minimizando o preenchimento interno: painéis usam `space-md` ou `space-lg`, enquanto tabelas de dados e buffers brutos de fluxo utilizam incrementos verticais reduzidos de `space-xs` e `space-sm` para maximizar a evidência visível por viewport.
 
-## Elevation & Depth
-Depth in this design system is achieved strictly through tonal layering and razor-sharp border boundaries. Shadows are absent by default; zero-blur drop shadows and glow effects are banned to ensure terminal-like legibility and zero visual noise.
+## Elevação e Profundidade
+A profundidade neste sistema de design é alcançada estritamente por camadas tonais e bordas nítidas. Sombras são ausentes por padrão; sombras projetadas sem desfoque e efeitos de brilho são proibidos para garantir legibilidade de terminal e zero ruído visual.
 
-### Layering Hierarchy
-- **Level 0 (Canvas Base):** `#0A0A1A` — The foundational backdrop for the entire viewport.
-- **Level 1 (Panels & Tables):** `#0D1117` — Enclosed in a solid 1px `#1C2128` perimeter.
-- **Level 2 (Active Inspections / Modals):** `#161B22` — Enclosed in 1px `#30363D` with an optional 1px inset border (`#30363D`) for focus.
-- **Focus & Selection:** Active elements use a 1px outline or border transition to `#79C0FF` or the corresponding status color (`#3FB950`, `#F85149`), maintaining absolute geometric crispness without blur.
+### Hierarquia de Camadas
+- **Nível 0 (Base do Canvas):** `#0A0A1A` — O plano de fundo fundamental de toda a viewport.
+- **Nível 1 (Painéis e Tabelas):** `#0D1117` — Envolvido em um perímetro sólido de 1px `#1C2128`.
+- **Nível 2 (Inspeções Ativas / Modais):** `#161B22` — Envolvido em 1px `#30363D` com borda interna opcional de 1px (`#30363D`) para foco.
+- **Foco e Seleção:** Elementos ativos usam contorno de 1px ou transição de borda para `#79C0FF` ou para a cor de status correspondente (`#3FB950`, `#F85149`), mantendo nitidez geométrica absoluta sem desfoque.
 
-## Shapes
-To align with high-precision instruments and command-line environments, shape geometry is kept nearly flat.
-- Elements employ a strict `0.25rem` (4px) corner radius for primary cards, buttons, and inputs.
-- Micro-elements such as cryptographic chips, tags, and inline key-value blocks utilize a compact `0.125rem` (2px) corner radius.
-- System notifications, verification pill markers, and circular nodes do not use full pill rounding; they remain squared or slightly softened (`rounded-sm`) to reinforce a rigid, mechanical aesthetic.
+## Formas
+Para se alinhar a instrumentos de alta precisão e ambientes de linha de comando, a geometria das formas é mantida quase plana.
+- Os elementos empregam um raio de canto estrito de `0.25rem` (4px) para cartões primários, botões e campos de entrada.
+- Microelementos como chips criptográficos, tags e blocos chave-valor em linha utilizam um raio compacto de `0.125rem` (2px).
+- Notificações do sistema, marcadores de verificação e nós circulares não usam arredondamento completo em pílula; permanecem quadrados ou levemente suavizados (`rounded-sm`) para reforçar uma estética rígida e mecânica.
 
-## Components
+## Componentes
 
-### Buttons & Interactive Controls
-- **Primary:** Background `#1F6FEB`, foreground `#FFFFFF`, border 1px solid transparent. Active: `#388BFD`. Focus: 1px outline `#79C0FF` with 2px offset.
-- **Secondary / Ghost:** Background `#0D1117`, foreground `#C9D1D9`, border 1px solid `#30363D`. Hover: Background `#161B22`, border `#8B949E`.
-- **Destructive / Fail-Closed:** Background `#210E14`, foreground `#F85149`, border 1px solid `#F85149`. Triggers immediate cryptographic state invalidation.
-- Sizing: Standard height is 28px for micro actions, 32px for primary actions. Typography is set to `mono-sm` or `body-sm`.
+### Botões e Controles Interativos
+- **Primário:** Fundo `#1F6FEB`, texto `#FFFFFF`, borda 1px sólida transparente. Ativo: `#388BFD`. Foco: contorno 1px `#79C0FF` com deslocamento de 2px.
+- **Secundário / Fantasma:** Fundo `#0D1117`, texto `#C9D1D9`, borda 1px sólida `#30363D`. Hover: fundo `#161B22`, borda `#8B949E`.
+- **Destrutivo / Fail-Closed:** Fundo `#210E14`, texto `#F85149`, borda 1px sólida `#F85149`. Aciona invalidação imediata do estado criptográfico.
+- Dimensionamento: Altura padrão de 28px para microações e 32px para ações primárias. Tipografia definida como `mono-sm` ou `body-sm`.
 
-### Chips & Status Badges
-- Constructed exclusively with `JetBrains Mono` at `label-md` or `label-sm`.
-- Capitalized or uppercase representation with leading deterministic glyphs (e.g., `[✓] VERIFIED`, `[!] FAILED`, `[~] PENDING`).
-- **Success Chip:** Border 1px solid `#238636`, background `rgba(46, 160, 67, 0.15)`, text `#3FB950`.
-- **Fail Chip:** Border 1px solid `#DA3633`, background `rgba(248, 81, 73, 0.15)`, text `#F85149`.
-- **CID / Hash Chip:** Border 1px solid `#30363D`, background `#161B22`, text `#8B949E`. Includes inline one-click hash copy trigger.
+### Chips e Selos de Status
+- Construídos exclusivamente com `JetBrains Mono` em `label-md` ou `label-sm`.
+- Representação capitalizada ou em maiúsculas com glifos determinísticos iniciais (por exemplo, `[✓] VERIFICADO`, `[!] FALHOU`, `[~] PENDENTE`).
+- **Chip de Sucesso:** Borda 1px sólida `#238636`, fundo `rgba(46, 160, 67, 0.15)`, texto `#3FB950`.
+- **Chip de Falha:** Borda 1px sólida `#DA3633`, fundo `rgba(248, 81, 73, 0.15)`, texto `#F85149`.
+- **Chip de CID / Hash:** Borda 1px sólida `#30363D`, fundo `#161B22`, texto `#8B949E`. Inclui acionador em linha de cópia de hash com um clique.
 
-### Data Tables & Log Streams
-- Compact rows with 32px maximum height. Alternating rows rely on subtle hover states (`#161B22`) rather than zebra striping.
-- Explicit column dividers using 1px solid `#1C2128`.
-- Cell alignment: Monospace numbers and hashes right-aligned; entity identifiers and timestamps left-aligned.
+### Tabelas de Dados e Fluxos de Log
+- Linhas compactas com altura máxima de 32px. Linhas alternadas dependem de estados sutis de hover (`#161B22`) em vez de listras zebradas.
+- Divisores explícitos de coluna usando 1px sólido `#1C2128`.
+- Alinhamento de células: números monoespaçados e hashes alinhados à direita; identificadores de entidade e timestamps alinhados à esquerda.
 
-### Input Fields & Terminal Consoles
-- Background `#0A0A1A`, border 1px solid `#30363D`, text `#E6EDF3`.
-- Placeholder text in `#484F58` with command prompt indicator `> ` prepended.
-- Focused state: Border snaps immediately to `#79C0FF` without glowing ambient drop shadows.
+### Campos de Entrada e Consoles de Terminal
+- Fundo `#0A0A1A`, borda 1px sólida `#30363D`, texto `#E6EDF3`.
+- Texto de espaço reservado em `#484F58` com indicador de prompt `> ` prefixado.
+- Estado em foco: a borda muda imediatamente para `#79C0FF` sem sombras ambientais brilhantes.
 
-### Cards & Evidence Containers
-- Surface `#0D1117`, enclosed in a 1px solid `#1C2128` perimeter.
-- Structured header containing an uppercase label (`label-md`), hash manifest indicator, and state indicator dot.
-- Content separated by 1px horizontal rule (`#1C2128`).
+### Cartões e Contêineres de Evidência
+- Superfície `#0D1117`, envolvido em perímetro sólido de 1px `#1C2128`.
+- Cabeçalho estruturado contendo rótulo em maiúsculas (`label-md`), indicador de manifesto de hash e ponto indicador de estado.
+- Conteúdo separado por linha horizontal de 1px (`#1C2128`).
 
-### Specialized Component: Cryptographic Attestation Block
-- Dedicated inspector block rendering zero-knowledge proofs and digital signatures.
-- Left-edge accent border (2px) indicating system state: `#3FB950` for cryptographically proven, `#F85149` for invalid signature.
-- Monospace breakdown of public key, algorithm (`Ed25519` / `ECDSA`), block height, and timestamp.
+### Componente Especializado: Bloco de Atestação Criptográfica
+- Bloco inspetor dedicado para renderização de provas de conhecimento zero e assinaturas digitais.
+- Borda lateral esquerda de destaque (2px) indicando o estado do sistema: `#3FB950` para provado criptograficamente, `#F85149` para assinatura inválida.
+- Detalhamento monoespaçado de chave pública, algoritmo (`Ed25519` / `ECDSA`), altura do bloco e timestamp.

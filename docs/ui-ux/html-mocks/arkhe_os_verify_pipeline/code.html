@@ -1,9 +1,9 @@
 <!DOCTYPE html>
 
-<html class="dark" lang="en"><head>
+<html class="dark" lang="pt-BR"><head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
-<title>ARKHE OS // VERIFY</title>
+<title>ARKHE OS // VERIFICAR</title>
 <!-- Fonts -->
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
@@ -157,24 +157,24 @@
 <!-- Top App Bar (Shared Component Anchor) -->
 <header class="flex justify-between items-center w-full px-space-md py-space-xs fixed top-0 left-0 z-50 bg-surface-container-lowest dark:bg-surface-container-lowest border-b border-surface-container-highest dark:border-surface-container-highest">
 <div class="flex items-center gap-space-xs">
-<button aria-label="Navigate Back" class="flex items-center justify-center p-1 text-on-surface-variant hover:text-primary transition-colors duration-150">
+<button aria-label="Voltar" class="flex items-center justify-center p-1 text-on-surface-variant hover:text-primary transition-colors duration-150">
 <span class="material-symbols-outlined" data-icon="terminal">terminal</span>
 </button>
 <div class="flex items-center gap-1.5">
 <span class="text-headline-sm font-mono-lg tracking-wider text-primary dark:text-primary font-bold">ARKHE OS</span>
 <span class="text-outline font-mono-sm text-mono-sm">//</span>
-<span class="text-on-surface font-mono-md text-mono-md font-semibold tracking-tight">VERIFY</span>
+<span class="text-on-surface font-mono-md text-mono-md font-semibold tracking-tight">VERIFICAR</span>
 </div>
 </div>
 <div class="flex items-center gap-2">
 <!-- Active policy pill -->
 <div class="inline-flex items-center px-1.5 py-0.5 rounded border border-hard bg-subpanel text-on-surface-variant font-label-sm text-label-sm">
-<span class="text-primary font-medium mr-1">policy:</span>
-<span class="text-on-surface">prod (strict)</span>
+<span class="text-primary font-medium mr-1">política:</span>
+<span class="text-on-surface">prod (estrito)</span>
 </div>
 <!-- Trailing action from JSON -->
 <span class="font-label-md text-label-md text-terminal-green bg-terminal-green-15 border border-terminal-green px-1.5 py-0.5 rounded hidden sm:inline-block">
-        [✓] VERIFIED
+        [✓] VERIFICADO
       </span>
 </div>
 </header>
@@ -187,8 +187,8 @@
 <span>DAEMON: ONLINE</span>
 </div>
 <div class="flex items-center gap-2">
-<span>FAIL-CLOSED: ON</span>
-<span>LATENCY: 12ms</span>
+<span>FAIL-CLOSED: ATIVO</span>
+<span>LATÊNCIA: 12ms</span>
 </div>
 </div>
 <!-- Drop Zone & Input Area -->
@@ -199,16 +199,16 @@
 </div>
 <!-- Headers -->
 <h2 class="font-headline-sm text-headline-sm text-on-surface font-semibold tracking-tight">
-        Drop .gguf, .safetensors, or .onnx artifact
+        Arraste um artefato .gguf, .safetensors ou .onnx
       </h2>
 <p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">
-        Cryptographic custody inspection &amp; Cosign check
+        Inspeção de custódia criptográfica e verificação Cosign
       </p>
 <!-- Action Button -->
 <div class="mt-space-sm mb-space-sm">
 <button class="inline-flex items-center gap-1.5 px-3 py-1 rounded border border-outline-variant bg-panel text-on-surface font-mono-sm text-mono-sm hover:bg-subpanel hover:border-outline transition-colors duration-150 active:bg-surface-container-highest">
 <span class="material-symbols-outlined" data-icon="folder_open">folder_open</span>
-<span>Browse Files</span>
+<span>Selecionar Arquivos</span>
 </button>
 </div>
 <!-- Selected File Pill -->
@@ -218,15 +218,15 @@
 <span class="font-mono-sm text-mono-sm text-on-surface truncate">arkhe-deepseek-8b-v1.gguf</span>
 <span class="font-label-sm text-label-sm text-outline shrink-0">(4.2 GiB)</span>
 </div>
-<button class="shrink-0 ml-2 p-1 text-primary hover:text-on-surface transition-colors" title="Re-scan artifact">
+<button class="shrink-0 ml-2 p-1 text-primary hover:text-on-surface transition-colors" title="Reescanear artefato">
 <span class="material-symbols-outlined" data-icon="sync">sync</span>
 </button>
 </div>
 </section>
 <!-- Pipeline Stepper Header -->
 <div class="flex items-center justify-between px-space-xs pt-1">
-<span class="font-label-md text-label-md uppercase text-outline tracking-wider">PIPELINE VERIFICATION GATES</span>
-<span class="font-label-sm text-label-sm text-terminal-green">[ 4 / 4 PASSED ]</span>
+<span class="font-label-md text-label-md uppercase text-outline tracking-wider">PORTÕES DE VERIFICAÇÃO DO PIPELINE</span>
+<span class="font-label-sm text-label-sm text-terminal-green">[ 4 / 4 APROVADOS ]</span>
 </div>
 <!-- Pipeline Stepper (G0 -> G1 -> G2 -> G3) -->
 <section class="space-y-space-xs">
@@ -235,15 +235,15 @@
 <div class="flex items-center justify-between">
 <div class="flex items-center gap-2">
 <span class="font-mono-md text-mono-md font-semibold text-primary">G0</span>
-<span class="font-body-md text-body-md font-medium text-on-surface">Sanitization</span>
+<span class="font-body-md text-body-md font-medium text-on-surface">Sanitização</span>
 </div>
 <span class="font-label-md text-label-md text-terminal-green bg-terminal-green-15 border border-terminal-green px-1.5 py-0.5 rounded">
-            [✓] PASSED
+            [✓] APROVADO
           </span>
 </div>
 <div class="mt-1 font-mono-sm text-mono-sm text-on-surface-variant flex items-center gap-1">
 <span class="text-outline">&gt;</span>
-<span>Structure OK · Format valid · CVE signatures: 0 detected</span>
+<span>Estrutura OK · Formato válido · Assinaturas CVE: 0 detectadas</span>
 </div>
 </div>
 <!-- Connector line -->
@@ -253,10 +253,10 @@
 <div class="flex items-center justify-between">
 <div class="flex items-center gap-2">
 <span class="font-mono-md text-mono-md font-semibold text-primary">G1</span>
-<span class="font-body-md text-body-md font-medium text-on-surface">SHA-256 Digest</span>
+<span class="font-body-md text-body-md font-medium text-on-surface">Resumo SHA-256</span>
 </div>
 <span class="font-label-md text-label-md text-terminal-green bg-terminal-green-15 border border-terminal-green px-1.5 py-0.5 rounded">
-            [✓] PASSED
+            [✓] APROVADO
           </span>
 </div>
 <div class="mt-1 font-mono-sm text-mono-sm text-on-surface-variant flex items-center justify-between">
@@ -264,7 +264,7 @@
 <span class="text-outline">&gt;</span>
 <span class="truncate">sha256: 9f2c417d...8e1b</span>
 </div>
-<span class="font-label-sm text-label-sm text-outline shrink-0 ml-1">4.2 GiB verified (1.4s)</span>
+<span class="font-label-sm text-label-sm text-outline shrink-0 ml-1">4,2 GiB verificados (1,4s)</span>
 </div>
 </div>
 <!-- Connector line -->
@@ -274,15 +274,15 @@
 <div class="flex items-center justify-between">
 <div class="flex items-center gap-2">
 <span class="font-mono-md text-mono-md font-semibold text-primary">G2</span>
-<span class="font-body-md text-body-md font-medium text-on-surface">Sigstore Signature</span>
+<span class="font-body-md text-body-md font-medium text-on-surface">Assinatura Sigstore</span>
 </div>
 <span class="font-label-md text-label-md text-terminal-green bg-terminal-green-15 border border-terminal-green px-1.5 py-0.5 rounded">
-            [✓] PASSED
+            [✓] APROVADO
           </span>
 </div>
 <div class="mt-1 font-mono-sm text-mono-sm text-on-surface-variant flex items-center gap-1">
 <span class="text-outline">&gt;</span>
-<span>Bundle v0.3 · Fulcio root OK · Subject: dev@arkhe.ai</span>
+<span>Pacote v0.3 · Raiz Fulcio OK · Sujeito: dev@arkhe.ai</span>
 </div>
 </div>
 <!-- Connector line -->
@@ -292,15 +292,15 @@
 <div class="flex items-center justify-between">
 <div class="flex items-center gap-2">
 <span class="font-mono-md text-mono-md font-semibold text-primary">G3</span>
-<span class="font-body-md text-body-md font-medium text-on-surface">Inclusion Proof (WormGraph)</span>
+<span class="font-body-md text-body-md font-medium text-on-surface">Prova de Inclusão (WormGraph)</span>
 </div>
 <span class="font-label-md text-label-md text-terminal-green bg-terminal-green-15 border border-terminal-green px-1.5 py-0.5 rounded">
-            [✓] PASSED
+            [✓] APROVADO
           </span>
 </div>
 <div class="mt-1 font-mono-sm text-mono-sm text-on-surface-variant flex items-center gap-1">
 <span class="text-outline">&gt;</span>
-<span>SET OK · Merkle inclusion confirmed · Log index #48291</span>
+<span>CONJUNTO OK · Inclusão Merkle confirmada · Índice de log #48291</span>
 </div>
 </div>
 </section>
@@ -311,7 +311,7 @@
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-terminal-green" data-icon="verified">verified</span>
 <h3 class="font-headline-sm text-headline-sm font-bold tracking-tight text-on-surface">
-              VERDICT: VERIFIED
+              VEREDICTO: VERIFICADO
             </h3>
 </div>
 <p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">
@@ -327,18 +327,18 @@
 <span class="font-mono-sm text-mono-sm text-on-surface font-medium truncate">b3:9a1f48e2390a...c07</span>
 </div>
 <button class="ml-2 px-2 py-0.5 rounded border border-hard bg-subpanel text-outline hover:text-on-surface font-label-sm text-label-sm tracking-wide transition-colors uppercase shrink-0" onclick="navigator.clipboard.writeText('b3:9a1f48e2390a072f8c5b912a77ef42d93e1b0c07'); this.innerText='COPIED';">
-          Copy
+          Copiar
         </button>
 </div>
 <!-- Dual Actions -->
 <div class="grid grid-cols-2 gap-space-xs pt-1">
 <button class="flex items-center justify-center gap-1.5 px-3 py-1.5 rounded border border-outline-variant bg-subpanel text-on-surface font-mono-sm text-mono-sm hover:border-outline hover:text-primary transition-colors">
 <span class="material-symbols-outlined" data-icon="account_tree">account_tree</span>
-<span>View in WormGraph</span>
+<span>Ver no WormGraph</span>
 </button>
 <button class="flex items-center justify-center gap-1.5 px-3 py-1.5 rounded bg-primary text-on-primary font-mono-sm text-mono-sm hover:bg-primary-container transition-colors font-medium">
 <span class="material-symbols-outlined" data-icon="download">download</span>
-<span>Export Attestation</span>
+<span>Exportar Atestação</span>
 </button>
 </div>
 </section>
@@ -357,12 +357,12 @@
 <!-- Overview -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
 <span class="material-symbols-outlined" data-icon="dashboard">dashboard</span>
-<span>Overview</span>
+<span>Visão Geral</span>
 </a>
 <!-- Verify (ACTIVE) -->
 <a class="flex flex-col items-center justify-center text-primary dark:text-primary font-label-sm text-label-sm py-space-xs" href="#">
 <span class="material-symbols-outlined" data-icon="verified_user" style="font-variation-settings: 'FILL' 1;">verified_user</span>
-<span class="font-bold">Verify</span>
+<span class="font-bold">Verificar</span>
 </a>
 <!-- WormGraph -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
@@ -372,12 +372,12 @@
 <!-- Invariants -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
 <span class="material-symbols-outlined" data-icon="rule">rule</span>
-<span>Invariants</span>
+<span>Invariantes</span>
 </a>
 <!-- Policies -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
 <span class="material-symbols-outlined" data-icon="policy">policy</span>
-<span>Policies</span>
+<span>Políticas</span>
 </a>
 </nav>
 </body></html>
