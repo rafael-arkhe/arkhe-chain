@@ -149,6 +149,7 @@ fn license_pco_and_affine_eval_learner_behave_deterministically() {
     let input = LicenseInput {
         spdx_json: r#"{"spdxVersion":"SPDX-2.3"}"#.into(),
         artifact: b"binary-bytes".to_vec(),
+        sbom_signatures: vec![],
     };
     let out = propose_output(&input);
     assert!(out.compatible);

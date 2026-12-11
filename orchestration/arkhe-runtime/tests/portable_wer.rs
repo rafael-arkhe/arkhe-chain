@@ -26,6 +26,7 @@ impl Fixture {
         let log_key = SigningKey::from_bytes(&[18; 32]);
         let trust = WerTrust {
             worker_public_key: worker_key.verifying_key().to_bytes(),
+            worker_keys: vec![],
             checkpoint: CheckpointTrust {
                 log_id: [19; 32],
                 public_key: log_key.verifying_key().to_bytes(),

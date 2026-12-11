@@ -119,6 +119,9 @@ impl LicensePolicy {
 pub struct LicenseInput {
     pub spdx_json: String,
     pub artifact: Vec<u8>,
+    /// Authenticated issuer signatures over `sbom_origin_message()`.
+    #[serde(default)]
+    pub sbom_signatures: Vec<SbomIssuerSignature>,
 }
 impl LicenseInput {
     pub fn digest(&self) -> Digest32 {
@@ -129,6 +132,13 @@ impl LicenseInput {
     }
     pub fn artifact_digest(&self) -> Digest32 {
         Digest32::blake3(b"AKG:LICENSE:ARTIFACT:v1\0", &self.artifact)
+    }
+    pub fn sbom_origin_message(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(SBOM_ORIGIN_DOMAIN.len() + 64);
+        out.extend_from_slice(SBOM_ORIGIN_DOMAIN);
+        out.extend_from_slice(&self.sbom_digest().0);
+        out.extend_from_slice(&self.artifact_digest().0);
+        out
     }
 }
 

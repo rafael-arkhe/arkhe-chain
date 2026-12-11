@@ -2,6 +2,7 @@
 //! Not legal advice, full SPDX conformance validation, SBOM completeness or proof of fulfillment.
 use crate::{hash::sha256, spdx_zk};
 use arkhe_core::{formal_proof::*, work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -35,6 +36,13 @@ struct Creation {
     created: String,
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PackageVerificationCode {
+    package_verification_code_value: String,
+    #[serde(default)]
+    package_verification_code_excluded_files: Vec<String>,
+}
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Package {
     #[serde(rename = "SPDXID")]
@@ -42,6 +50,8 @@ struct Package {
     name: String,
     download_location: String,
     files_analyzed: bool,
+    #[serde(default)]
+    package_verification_code: Option<PackageVerificationCode>,
     license_concluded: String,
     license_declared: String,
     copyright_text: String,
@@ -97,6 +107,7 @@ pub fn evaluate_spdx_document(
     {
         return Err("license input or policy outside bounds");
     }
+    verify_sbom_origin(input, policy)?;
     // Struct deserialization rejects duplicate recognized fields. This parser
     // intentionally supports a strict subset, not arbitrary SPDX documents.
     let doc: Document =
@@ -129,7 +140,23 @@ pub fn evaluate_spdx_document(
             || p.files_analyzed
             || !expression_allowed(&p.license_concluded, obligations, permitted_obligations)?
         {
-            return Err("package license obligations rejected or unsupported analyzed package");
+            return Err("package license obligations rejected");
+        }
+        if p.files_analyzed {
+            let Some(pvc) = &p.package_verification_code else {
+                return Err("filesAnalyzed=true package missing packageVerificationCode");
+            };
+            if !is_valid_sha1_hex(&pvc.package_verification_code_value)
+                || pvc.package_verification_code_excluded_files.len() > 256
+                || pvc
+                    .package_verification_code_excluded_files
+                    .iter()
+                    .any(|f| f.trim().is_empty())
+            {
+                return Err("invalid packageVerificationCode");
+            }
+        } else if p.package_verification_code.is_some() {
+            return Err("packageVerificationCode forbidden when filesAnalyzed is false");
         }
         if p.id == doc.document_describes[0] {
             let sums: Vec<_> = p

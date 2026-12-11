@@ -6,7 +6,13 @@ use arkhe_core::{
     worker::*,
     Digest32,
 };
-use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
+use arkhe_governance::{
+    license_policy::{
+        adopted_obligation_table, load_verified_license_policy, sign_license_policy_bundle,
+    },
+    policy_bundle::TrustStore,
+    EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict,
+};
 use arkhe_kernel::{AuthorizationDecision, ContainmentGate};
 use arkhe_verify_core::{
     hash::sha256,
@@ -15,7 +21,7 @@ use arkhe_verify_core::{
 };
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Clone)]
 struct Policy {
