@@ -28,6 +28,14 @@ pub use gateway::{
 pub enum BcbError {
     #[error(transparent)]
     Certificate(#[from] certificates::CertificateError),
+    #[error(transparent)]
+    Signer(#[from] signer::SignerError),
+    #[error(transparent)]
+    Transport(#[from] psp::TransportError),
+    #[error("invalid PSP request: {0}")]
+    InvalidRequest(String),
+    #[error("invalid PSP response: {0}")]
+    InvalidResponse(String),
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
     #[error("psp credentials missing")]
