@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "canonical_locale": "pt-BR",
+  "mirror_locale": "en",
+  "mode": "warn",
+  "pairs": [
+    {
+      "canonical": "docs/admissao.md",
+      "mirror": "docs/en/protocol/admissao.md"
+    },
+    {
+      "canonical": "docs/atestados.md",
+      "mirror": "docs/en/protocol/atestados.md"
+    },
+    {
+      "canonical": "docs/consenso.md",
+      "mirror": "docs/en/protocol/consenso.md"
+    },
+    {
+      "canonical": "docs/erros.md",
+      "mirror": "docs/en/protocol/erros.md"
+    },
+    {
+      "canonical": "docs/estado.md",
+      "mirror": "docs/en/protocol/estado.md"
+    },
+    {
+      "canonical": "docs/homologacao.md",
+      "mirror": "docs/en/protocol/homologacao.md"
+    },
+    {
+      "canonical": "docs/liquidacao.md",
+      "mirror": "docs/en/protocol/liquidacao.md"
+    },
+    {
+      "canonical": "docs/regras.md",
+      "mirror": "docs/en/protocol/regras.md"
+    },
+    {
+      "canonical": "docs/seguranca_chaves.md",
+      "mirror": "docs/en/protocol/seguranca_chaves.md"
+    },
+    {
+      "canonical": "docs/sincronizacao.md",
+      "mirror": "docs/en/protocol/sincronizacao.md"
+    },
+    {
+      "canonical": "docs/testnet.md",
+      "mirror": "docs/en/protocol/testnet.md"
+    }
+  ]
+}
