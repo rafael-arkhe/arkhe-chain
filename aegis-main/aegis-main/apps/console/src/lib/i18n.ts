@@ -3,9 +3,10 @@
 // English, so a partial pack can ship the day it has one string.
 import { en, localeChoices, locales, type LocaleKey, type LocalePack } from "@/locales";
 
-/** "zh-Hant-TW" → exact tag, then "zh-hant", then "zh", then "en". Pure, for tests. */
+/** "zh-Hant-TW" → exact tag, then "zh-hant", then "zh", then "pt-br". Pure, for tests. */
 export function resolveLocale(tag: string | undefined, available: ReadonlySet<string>): string {
-  if (!tag) return "en";
+  const fallback = available.has("pt-br") ? "pt-br" : "en";
+  if (!tag) return fallback;
   let candidate = tag.toLowerCase();
   while (candidate) {
     if (available.has(candidate)) return candidate;
@@ -13,7 +14,7 @@ export function resolveLocale(tag: string | undefined, available: ReadonlySet<st
     if (separator < 0) break;
     candidate = candidate.slice(0, separator);
   }
-  return "en";
+  return fallback;
 }
 
 // None of the shipped packs is right-to-left; these are here so adding one
@@ -25,10 +26,10 @@ const RTL_LANGUAGES = new Set(["ar", "fa", "he", "ur"]);
  * is read live, so a pack registered after boot is immediately reachable. */
 export function setLocale(tag: string | undefined): string {
   const resolved = resolveLocale(tag, new Set(Object.keys(locales)));
-  activePack = locales[resolved] ?? en;
+  activePack = locales[resolved] ?? locales["pt-br"] ?? en;
   active = resolved;
   // Screen readers choose pronunciation from <html lang>; index.html ships
-  // "en", so without this a German page is read out with English rules.
+  // "pt-BR", so switching locales keeps pronunciation aligned with the active pack.
   const root = typeof document === "undefined" ? undefined : document?.documentElement;
   if (root) {
     root.lang = documentLanguage(resolved);
@@ -60,8 +61,8 @@ export function activeLocale(): string {
   return active;
 }
 
-let active = "en";
-let activePack: LocalePack = en;
+let active = "pt-br";
+let activePack: LocalePack = locales["pt-br"] ?? en;
 setLocale(globalThis.navigator?.language);
 
 /** Translate a key the server chose rather than the renderer — the note a

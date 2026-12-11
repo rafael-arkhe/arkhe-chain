@@ -11,7 +11,7 @@ use arkhe_kernel::{AuthorizationDecision, ContainmentGate};
 use arkhe_verify_core::{
     hash::sha256,
     mmr::{build_root_and_proof, profile::PROFILE_DIGEST_HEX},
-    payment,
+    payment, spdx_zk,
 };
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey};
@@ -138,19 +138,10 @@ async fn allowed(i: &WorkIntent, w: &WorkerExecutionRecord, p: &Policy, s: &Stor
         AuthorizationDecision::Allow { .. }
     )
 }
-fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, Store) {
-    let artifact = b"test artifact".to_vec();
-    let checksum: String = sha256(&artifact)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let json = serde_json::json!({"spdxVersion":"SPDX-2.3","dataLicense":"CC0-1.0","SPDXID":"SPDXRef-DOCUMENT","name":"test","documentNamespace":"https://example.test/spdx/1","creationInfo":{"creators":["Tool: test"],"created":"2026-10-22T00:00:00Z"},"documentDescribes":["SPDXRef-root"],"packages":[{"SPDXID":"SPDXRef-root","name":"test","downloadLocation":"NOASSERTION","filesAnalyzed":false,"licenseConcluded":expr,"licenseDeclared":expr,"copyrightText":"test copyright","checksums":[{"algorithm":"SHA256","checksumValue":checksum}]}]});
-    let input = LicenseInput {
-        spdx_json: json.to_string(),
-        artifact,
-    };
-    let spec = LicensePolicy {
+fn governance_signed_registry(gov_key: &SigningKey) -> SignedLicensePolicyRegistry {
+    let unsigned = SignedLicensePolicyRegistry {
         version: 1,
+        registry_id: "arkhe-governance-spdx-registry-v1".into(),
         obligations: BTreeMap::from([
             (
                 "MIT".into(),
@@ -163,7 +154,32 @@ fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, St
             ("GPL-3.0-only".into(), BTreeSet::from(["source".into()])),
         ]),
         permitted_obligations: BTreeSet::from(["attribution".into(), "license-copy".into()]),
+        governance_public_key: [0u8; 32],
+        signature_hex: String::new(),
+    };
+    spdx_zk::sign_policy_registry(unsigned, gov_key)
+}
+
+fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, Store) {
+    let artifact = b"test artifact".to_vec();
+    let checksum: String = sha256(&artifact)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let json = serde_json::json!({"spdxVersion":"SPDX-2.3","dataLicense":"CC0-1.0","SPDXID":"SPDXRef-DOCUMENT","name":"test","documentNamespace":"https://example.test/spdx/1","creationInfo":{"creators":["Tool: test"],"created":"2026-10-22T00:00:00Z"},"documentDescribes":["SPDXRef-root"],"packages":[{"SPDXID":"SPDXRef-root","name":"test","downloadLocation":"NOASSERTION","filesAnalyzed":false,"licenseConcluded":expr,"licenseDeclared":expr,"copyrightText":"test copyright","checksums":[{"algorithm":"SHA256","checksumValue":checksum}]}]});
+    let input = LicenseInput {
+        spdx_json: json.to_string(),
+        artifact,
+    };
+    let gov_key = SigningKey::from_bytes(&[51u8; 32]);
+    let registry = governance_signed_registry(&gov_key);
+    spdx_zk::verify_policy_registry(&registry, &gov_key.verifying_key().to_bytes()).unwrap();
+    let spec = LicensePolicy {
+        version: 1,
+        obligations: registry.obligations,
+        permitted_obligations: registry.permitted_obligations,
         require_zk: false,
+        zk_config: None,
     };
     let output = license_pco::propose_output(&input);
     let (i, w) = base(
@@ -173,6 +189,62 @@ fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, St
         vec![input.sbom_digest()],
     );
     let proof = license_pco::prove_license(input, &spec, binding().policy_digest, &i, &w);
+    let p = Policy {
+        spec: FormalPredicate::License(spec),
+        deny: false,
+    };
+    let s = Store {
+        worker: w.clone(),
+        proof: Some(proof),
+        admitted: true,
+    };
+    (i, w, p, s)
+}
+
+fn zk_license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, Store) {
+    let artifact = b"confidential enterprise artifact".to_vec();
+    let checksum: String = sha256(&artifact)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let json = serde_json::json!({"spdxVersion":"SPDX-2.3","dataLicense":"CC0-1.0","SPDXID":"SPDXRef-DOCUMENT","name":"confidential-sbom","documentNamespace":"https://supplier.example/spdx/zk-1","creationInfo":{"creators":["Organization: Enterprise Supplier"],"created":"2026-12-11T00:00:00Z"},"documentDescribes":["SPDXRef-root"],"packages":[{"SPDXID":"SPDXRef-root","name":"confidential-pkg","downloadLocation":"NOASSERTION","filesAnalyzed":false,"licenseConcluded":expr,"licenseDeclared":expr,"copyrightText":"Copyright 2026 Supplier","checksums":[{"algorithm":"SHA256","checksumValue":checksum}]}]});
+    let input = LicenseInput {
+        spdx_json: json.to_string(),
+        artifact,
+    };
+    let gov_key = SigningKey::from_bytes(&[51u8; 32]);
+    let issuer_key = SigningKey::from_bytes(&[52u8; 32]);
+    let prover_key = SigningKey::from_bytes(&[53u8; 32]);
+    let registry = governance_signed_registry(&gov_key);
+    let spec = LicensePolicy {
+        version: 1,
+        obligations: registry.obligations.clone(),
+        permitted_obligations: registry.permitted_obligations.clone(),
+        require_zk: true,
+        zk_config: Some(ZkLicenseConfig {
+            pinned_image_id: spdx_zk::guest_image_id(),
+            prover_public_key: prover_key.verifying_key().to_bytes(),
+            sbom_issuer_public_key: issuer_key.verifying_key().to_bytes(),
+            governance_public_key: gov_key.verifying_key().to_bytes(),
+            policy_registry_digest: registry.digest(),
+        }),
+    };
+    let sbom_sig = spdx_zk::sign_sbom_digest(input.sbom_digest(), &issuer_key);
+    let witness = spdx_zk::SpdxZkGuestWitness {
+        input: input.clone(),
+        sbom_issuer_signature_hex: sbom_sig,
+        policy_registry: registry,
+        blinding_salt: [0xA5u8; 32],
+    };
+    let receipt = spdx_zk::prove_spdx_zk(&witness, &spec, &prover_key).unwrap();
+    let output = license_pco::propose_output(&input);
+    let (i, w) = base(
+        receipt.journal_digest,
+        output.digest(),
+        output.artifact_digest,
+        vec![output.sbom_digest],
+    );
+    let proof = license_pco::package_license_zk(receipt, &spec, binding().policy_digest, &i, &w);
     let p = Policy {
         spec: FormalPredicate::License(spec),
         deny: false,
@@ -208,7 +280,7 @@ async fn license_tampering_policy_swap_and_replay_are_rejected() {
     let Some(ProofCarryingOutput::License(proof)) = &mut s.proof else {
         unreachable!()
     };
-    proof.input.artifact[0] ^= 1;
+    proof.input.as_mut().unwrap().artifact[0] ^= 1;
     assert!(!allowed(&i, &w, &p, &s).await);
     let (i, w, mut p, s) = license_fixture("MIT");
     let FormalPredicate::License(spec) = &mut p.spec else {
@@ -246,6 +318,48 @@ async fn zk_requirement_and_governance_denial_cannot_be_bypassed() {
         unreachable!()
     };
     proof.spec_digest = spec.digest();
+    assert!(!allowed(&i, &w, &p, &s).await);
+}
+
+#[tokio::test]
+async fn containment_gate_accepts_valid_zk_spdx_proof_and_rejects_tampering_or_unpinned_image() {
+    let (i, w, p, s) = zk_license_fixture("MIT AND BSD-2-Clause");
+    // Proof payload discloses no raw SBOM or artifact bytes.
+    let Some(ProofCarryingOutput::License(lp)) = &s.proof else {
+        unreachable!()
+    };
+    assert!(lp.input.is_none());
+    assert!(lp.zk_receipt.is_some());
+    assert!(allowed(&i, &w, &p, &s).await);
+
+    // Tampered public inputs are rejected.
+    let (i, w, p, mut s) = zk_license_fixture("MIT");
+    let Some(ProofCarryingOutput::License(lp)) = &mut s.proof else {
+        unreachable!()
+    };
+    lp.zk_receipt
+        .as_mut()
+        .unwrap()
+        .public_inputs
+        .policy_registry_digest
+        .0[0] ^= 1;
+    assert!(!allowed(&i, &w, &p, &s).await);
+
+    // Unpinned guest image ID is rejected.
+    let (i, w, mut p, s) = zk_license_fixture("MIT");
+    let FormalPredicate::License(spec) = &mut p.spec else {
+        unreachable!()
+    };
+    spec.zk_config.as_mut().unwrap().pinned_image_id[0] ^= 1;
+    assert!(!allowed(&i, &w, &p, &s).await);
+
+    // Untrusted prover key is rejected.
+    let (i, w, mut p, s) = zk_license_fixture("MIT");
+    let FormalPredicate::License(spec) = &mut p.spec else {
+        unreachable!()
+    };
+    spec.zk_config.as_mut().unwrap().prover_public_key =
+        SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
     assert!(!allowed(&i, &w, &p, &s).await);
 }
 

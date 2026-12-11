@@ -35,7 +35,7 @@ import { PipelineService } from '../services/pipeline.service';
               </span>
             </div>
             <p class="text-xs text-slate-400 hidden sm:block truncate">
-              Forensic Musicology & Melodic Similarity Lab · {{ activePreset().name }}
+              Laboratório de Musicologia Forense e Similaridade Melódica · {{ activePreset().name }}
             </p>
           </div>
         </div>
@@ -63,7 +63,7 @@ import { PipelineService } from '../services/pipeline.service';
             type="button"
             (click)="viewScript.emit()"
             class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-800 bg-slate-900/80 hover:bg-slate-800 text-slate-300 hover:text-white text-xs font-mono transition"
-            title="Inspect arkhe_melodic_pipeline.py Python source code"
+            title="Inspecionar código-fonte Python arkhe_melodic_pipeline.py"
           >
             <mat-icon class="text-sm text-amber-400">code</mat-icon>
             <span class="hidden md:inline">arkhe_pipeline.py</span>
@@ -76,7 +76,7 @@ import { PipelineService } from '../services/pipeline.service';
             class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 text-xs font-medium transition"
           >
             <mat-icon class="text-sm">verified</mat-icon>
-            <span>Report & Hashes</span>
+            <span>Relatório e Hashes</span>
           </button>
         </div>
       </div>

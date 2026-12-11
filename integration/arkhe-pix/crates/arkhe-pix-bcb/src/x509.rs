@@ -1,0 +1,955 @@
+//! Native X.509 ICP-Brasil certificate validation and CRL/OCSP revocation verification.
+//!
+//! All parsing, cryptographic chain validation, key-usage segregation, and
+//! revocation freshness checks fail closed.
+
+use crate::certificates::{
+    CertificateError, Environment, Purpose, Registration, RevocationCheckInput, RevocationChecker,
+    RevocationDecision,
+};
+use const_oid::db::rfc5280::{
+    ID_CE_BASIC_CONSTRAINTS, ID_CE_CERTIFICATE_POLICIES, ID_CE_EXT_KEY_USAGE, ID_CE_KEY_USAGE,
+    ID_KP_CLIENT_AUTH, ID_KP_OCSP_SIGNING,
+};
+use const_oid::db::rfc5912::{
+    ECDSA_WITH_SHA_256, ECDSA_WITH_SHA_384, SHA_256_WITH_RSA_ENCRYPTION,
+    SHA_384_WITH_RSA_ENCRYPTION, SHA_512_WITH_RSA_ENCRYPTION,
+};
+use const_oid::ObjectIdentifier;
+use der::{Decode, DecodePem, Encode};
+use sha1::Sha1;
+use sha2::{Digest, Sha256, Sha384, Sha512};
+use signature::Verifier;
+use std::collections::HashMap;
+use std::sync::Arc;
+use x509_cert::crl::CertificateList;
+use x509_cert::ext::pkix::{
+    BasicConstraints, CertificatePolicies, ExtendedKeyUsage, KeyUsage, KeyUsages,
+};
+use x509_cert::time::Time;
+use x509_cert::Certificate;
+use x509_ocsp::{BasicOcspResponse, CertStatus, OcspResponse, OcspResponseStatus};
+
+/// Default ICP-Brasil certificate policy OID prefix (`2.16.76.1.`, ITI/ICP-Brasil arc).
+pub const ICP_BRASIL_POLICY_OID_PREFIX: &str = "2.16.76.1.";
+
+/// `id-pkix-ocsp-basic` OID (`1.3.6.1.5.5.7.48.1.1`).
+const ID_PKIX_OCSP_BASIC: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1.1");
+/// `id-sha1` OID (`1.3.14.3.2.26`).
+const ID_SHA1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.14.3.2.26");
+/// `id-sha256` OID (`2.16.840.1.101.3.4.2.1`).
+const ID_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
+
+/// Policy controls for ICP-Brasil Pix certificate verification.
+#[derive(Debug, Clone)]
+pub struct IcpBrasilPolicy {
+    /// Required policy OID prefix in the leaf certificate's `CertificatePolicies` extension.
+    /// Defaults to `"2.16.76.1."` (ICP-Brasil arc).
+    pub required_policy_oid_prefix: Option<String>,
+    /// Enforces strict BCB Informe SPI 007/2026 segregation between CERTPIC and CERTPIA
+    /// Key Usage and Extended Key Usage extensions.
+    pub strict_purpose_segregation: bool,
+    /// Maximum intermediate chain depth allowed between leaf and pinned root.
+    pub max_chain_depth: usize,
+}
+
+impl Default for IcpBrasilPolicy {
+    fn default() -> Self {
+        Self {
+            required_policy_oid_prefix: Some(ICP_BRASIL_POLICY_OID_PREFIX.to_string()),
+            strict_purpose_segregation: true,
+            max_chain_depth: 6,
+        }
+    }
+}
+
+/// Parsed certificate along with its canonical DER encoding.
+#[derive(Debug, Clone)]
+pub struct ParsedCertificate {
+    pub cert: Certificate,
+    pub der: Vec<u8>,
+}
+
+/// Parses a single X.509 certificate from either PEM or DER bytes.
+/// Fails closed on empty, truncated, trailing-garbage, or malformed inputs.
+pub fn parse_certificate(input: &[u8]) -> Result<ParsedCertificate, CertificateError> {
+    let trimmed = trim_ascii_whitespace(input);
+    if trimmed.is_empty() {
+        return Err(CertificateError::ParseError(
+            "empty certificate input".into(),
+        ));
+    }
+    let cert = if trimmed.starts_with(b"-----BEGIN ") {
+        let text = std::str::from_utf8(trimmed)
+            .map_err(|err| CertificateError::ParseError(format!("invalid PEM UTF-8: {err}")))?;
+        Certificate::from_pem(text)
+            .map_err(|err| CertificateError::ParseError(format!("invalid PEM X.509: {err}")))?
+    } else {
+        Certificate::from_der(input)
+            .map_err(|err| CertificateError::ParseError(format!("invalid DER X.509: {err}")))?
+    };
+    let der = cert
+        .to_der()
+        .map_err(|err| CertificateError::ParseError(format!("re-encode DER: {err}")))?;
+    Ok(ParsedCertificate { cert, der })
+}
+
+pub fn certificate_sha256(der: &[u8]) -> [u8; 32] {
+    Sha256::digest(der).into()
+}
+
+pub fn public_key_sha256(cert: &Certificate) -> Result<[u8; 32], CertificateError> {
+    let spki_der = cert
+        .tbs_certificate
+        .subject_public_key_info
+        .to_der()
+        .map_err(|err| CertificateError::ParseError(format!("encode SPKI DER: {err}")))?;
+    Ok(Sha256::digest(&spki_der).into())
+}
+
+pub fn extract_validity_timestamps(cert: &Certificate) -> Result<(u64, u64), CertificateError> {
+    let valid_from = time_to_unix(&cert.tbs_certificate.validity.not_before)?;
+    let valid_until = time_to_unix(&cert.tbs_certificate.validity.not_after)?;
+    if valid_from >= valid_until {
+        return Err(CertificateError::ParseError(
+            "certificate notBefore >= notAfter".into(),
+        ));
+    }
+    Ok((valid_from, valid_until))
+}
+
+/// Operator-pinned ICP-Brasil root and intermediate CA certificates.
+#[derive(Debug, Default, Clone)]
+pub struct TrustAnchorStore {
+    roots: Vec<ParsedCertificate>,
+    intermediates: Vec<ParsedCertificate>,
+}
+
+impl TrustAnchorStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_root_ca(&mut self, bytes: &[u8]) -> Result<&mut Self, CertificateError> {
+        let parsed = parse_certificate(bytes)?;
+        ensure_ca_extensions(&parsed.cert, true)?;
+        if parsed.cert.tbs_certificate.subject != parsed.cert.tbs_certificate.issuer {
+            return Err(CertificateError::UntrustedChain(
+                "root CA must be self-issued".into(),
+            ));
+        }
+        verify_cert_signature(&parsed.cert, &parsed.cert)?;
+        self.roots.push(parsed);
+        Ok(self)
+    }
+
+    pub fn add_intermediate_ca(&mut self, bytes: &[u8]) -> Result<&mut Self, CertificateError> {
+        let parsed = parse_certificate(bytes)?;
+        ensure_ca_extensions(&parsed.cert, false)?;
+        self.intermediates.push(parsed);
+        Ok(self)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+}
+
+/// Parses, cryptographically verifies, and checks revocation for an X.509 certificate,
+/// producing a verified [`Registration`] strictly from authenticated certificate fields.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_certificate_for_registration(
+    certificate_bytes: &[u8],
+    intermediate_chain: &[&[u8]],
+    purpose: Purpose,
+    environment: Environment,
+    anchors: &TrustAnchorStore,
+    policy: &IcpBrasilPolicy,
+    revocation: &dyn RevocationChecker,
+    now: u64,
+) -> Result<Registration, CertificateError> {
+    if environment != Environment::Pix {
+        return Err(CertificateError::WrongEnvironment);
+    }
+    if anchors.is_empty() {
+        return Err(CertificateError::UntrustedChain(
+            "no pinned ICP-Brasil root trust anchors configured".into(),
+        ));
+    }
+
+    let leaf = parse_certificate(certificate_bytes)?;
+    let cert_fp = certificate_sha256(&leaf.der);
+    let pubkey_fp = public_key_sha256(&leaf.cert)?;
+    let (valid_from, valid_until) = extract_validity_timestamps(&leaf.cert)?;
+
+    if now < valid_from || now >= valid_until {
+        return Err(CertificateError::InactiveCertificate);
+    }
+
+    // Leaf must not be a CA or self-signed.
+    if is_ca_certificate(&leaf.cert)? {
+        return Err(CertificateError::UntrustedChain(
+            "end-entity certificate must not have BasicConstraints CA=true".into(),
+        ));
+    }
+    if leaf.cert.tbs_certificate.subject == leaf.cert.tbs_certificate.issuer {
+        return Err(CertificateError::UntrustedChain(
+            "self-signed leaf certificates are rejected".into(),
+        ));
+    }
+
+    // Enforce ICP-Brasil policy OID and CERTPIC/CERTPIA key-usage segregation.
+    validate_icp_brasil_policy(&leaf.cert, policy)?;
+    validate_purpose_key_usage(&leaf.cert, purpose, policy.strict_purpose_segregation)?;
+
+    // Parse caller-supplied intermediates and combine with pinned intermediates.
+    let mut candidate_intermediates = anchors.intermediates.clone();
+    for raw in intermediate_chain {
+        let parsed = parse_certificate(raw)?;
+        ensure_ca_extensions(&parsed.cert, false)?;
+        candidate_intermediates.push(parsed);
+    }
+
+    // Verify full chain up to a pinned root CA and capture the immediate issuer DER for revocation.
+    let issuer = verify_chain_to_root(
+        &leaf,
+        &candidate_intermediates,
+        &anchors.roots,
+        now,
+        policy.max_chain_depth,
+    )?;
+
+    // Verify revocation status via CRL or OCSP (fails closed).
+    let revocation_input = RevocationCheckInput {
+        certificate_sha256: cert_fp,
+        certificate_der: &leaf.der,
+        issuer_der: &issuer.der,
+        now,
+    };
+    let decision = revocation.check_revocation(&revocation_input)?;
+    if decision.revoked {
+        return Err(CertificateError::InactiveCertificate);
+    }
+    if decision.good_until <= now {
+        return Err(CertificateError::TrustNotChecked);
+    }
+
+    Ok(Registration {
+        certificate_sha256: cert_fp,
+        public_key_sha256: pubkey_fp,
+        purpose,
+        environment: Environment::Pix,
+        valid_from,
+        valid_until,
+        chain_checked: true,
+        revocation_good_until: Some(decision.good_until),
+        revoked: false,
+    })
+}
+
+fn verify_chain_to_root<'a>(
+    leaf: &ParsedCertificate,
+    intermediates: &'a [ParsedCertificate],
+    roots: &'a [ParsedCertificate],
+    now: u64,
+    max_depth: usize,
+) -> Result<&'a ParsedCertificate, CertificateError> {
+    let mut current: &ParsedCertificate = leaf;
+    let mut immediate_issuer: Option<&'a ParsedCertificate> = None;
+    let mut intermediates_traversed: usize = 0;
+
+    for depth in 0..=max_depth {
+        // First check if `current` is directly issued by a pinned root CA.
+        for root in roots {
+            if current.cert.tbs_certificate.issuer == root.cert.tbs_certificate.subject
+                && verify_cert_signature(&current.cert, &root.cert).is_ok()
+            {
+                check_validity_at(&root.cert, now)?;
+                check_path_len(&root.cert, intermediates_traversed)?;
+                return Ok(immediate_issuer.unwrap_or(root));
+            }
+        }
+
+        if depth == max_depth {
+            break;
+        }
+
+        // Otherwise search intermediates for a valid issuer.
+        let mut next_issuer: Option<&'a ParsedCertificate> = None;
+        for inter in intermediates {
+            if inter.der == current.der {
+                continue;
+            }
+            if current.cert.tbs_certificate.issuer == inter.cert.tbs_certificate.subject
+                && verify_cert_signature(&current.cert, &inter.cert).is_ok()
+            {
+                check_validity_at(&inter.cert, now)?;
+                check_path_len(&inter.cert, intermediates_traversed)?;
+                next_issuer = Some(inter);
+                break;
+            }
+        }
+
+        let Some(issuer) = next_issuer else {
+            return Err(CertificateError::UntrustedChain(
+                "certificate does not chain to any pinned ICP-Brasil trust anchor".into(),
+            ));
+        };
+        if immediate_issuer.is_none() {
+            immediate_issuer = Some(issuer);
+        }
+        intermediates_traversed += 1;
+        current = issuer;
+    }
+
+    Err(CertificateError::UntrustedChain(
+        "certificate chain exceeds maximum depth without reaching a pinned root".into(),
+    ))
+}
+
+fn check_validity_at(cert: &Certificate, now: u64) -> Result<(), CertificateError> {
+    let (from, until) = extract_validity_timestamps(cert)?;
+    if now < from || now >= until {
+        return Err(CertificateError::InactiveCertificate);
+    }
+    Ok(())
+}
+
+fn is_ca_certificate(cert: &Certificate) -> Result<bool, CertificateError> {
+    let Some(ext) = find_extension(cert, ID_CE_BASIC_CONSTRAINTS) else {
+        return Ok(false);
+    };
+    let bc = BasicConstraints::from_der(ext.extn_value.as_bytes()).map_err(|err| {
+        CertificateError::ParseError(format!("invalid BasicConstraints extension: {err}"))
+    })?;
+    Ok(bc.ca)
+}
+
+fn ensure_ca_extensions(cert: &Certificate, is_root: bool) -> Result<(), CertificateError> {
+    let ext = find_extension(cert, ID_CE_BASIC_CONSTRAINTS).ok_or_else(|| {
+        CertificateError::UntrustedChain("CA certificate missing BasicConstraints".into())
+    })?;
+    let bc = BasicConstraints::from_der(ext.extn_value.as_bytes()).map_err(|err| {
+        CertificateError::ParseError(format!("invalid CA BasicConstraints: {err}"))
+    })?;
+    if !bc.ca {
+        return Err(CertificateError::UntrustedChain(
+            "CA certificate has BasicConstraints CA=false".into(),
+        ));
+    }
+
+    let ku_ext = find_extension(cert, ID_CE_KEY_USAGE).ok_or_else(|| {
+        CertificateError::UntrustedChain(format!(
+            "{} CA certificate missing KeyUsage extension",
+            if is_root { "root" } else { "intermediate" }
+        ))
+    })?;
+    let ku = KeyUsage::from_der(ku_ext.extn_value.as_bytes())
+        .map_err(|err| CertificateError::ParseError(format!("invalid CA KeyUsage: {err}")))?;
+    if !ku.0.contains(KeyUsages::KeyCertSign) {
+        return Err(CertificateError::UntrustedChain(
+            "CA certificate missing keyCertSign KeyUsage".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_path_len(
+    ca_cert: &Certificate,
+    intermediates_below: usize,
+) -> Result<(), CertificateError> {
+    let Some(ext) = find_extension(ca_cert, ID_CE_BASIC_CONSTRAINTS) else {
+        return Ok(());
+    };
+    let bc = BasicConstraints::from_der(ext.extn_value.as_bytes())
+        .map_err(|err| CertificateError::ParseError(format!("invalid BasicConstraints: {err}")))?;
+    if let Some(limit) = bc.path_len_constraint {
+        if intermediates_below > usize::from(limit) {
+            return Err(CertificateError::UntrustedChain(
+                "CA pathLenConstraint exceeded".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_icp_brasil_policy(
+    cert: &Certificate,
+    policy: &IcpBrasilPolicy,
+) -> Result<(), CertificateError> {
+    let Some(prefix) = &policy.required_policy_oid_prefix else {
+        return Ok(());
+    };
+    let ext = find_extension(cert, ID_CE_CERTIFICATE_POLICIES).ok_or_else(|| {
+        CertificateError::InvalidPolicy("missing CertificatePolicies extension".into())
+    })?;
+    let policies = CertificatePolicies::from_der(ext.extn_value.as_bytes()).map_err(|err| {
+        CertificateError::ParseError(format!("invalid CertificatePolicies extension: {err}"))
+    })?;
+    let has_icp_brasil = policies
+        .0
+        .iter()
+        .any(|info| info.policy_identifier.to_string().starts_with(prefix));
+    if !has_icp_brasil {
+        return Err(CertificateError::InvalidPolicy(format!(
+            "certificate does not contain required ICP-Brasil policy OID prefix {prefix}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_purpose_key_usage(
+    cert: &Certificate,
+    purpose: Purpose,
+    strict: bool,
+) -> Result<(), CertificateError> {
+    let ku_ext = find_extension(cert, ID_CE_KEY_USAGE).ok_or_else(|| {
+        CertificateError::InvalidKeyUsage("leaf certificate missing KeyUsage extension".into())
+    })?;
+    let ku = KeyUsage::from_der(ku_ext.extn_value.as_bytes())
+        .map_err(|err| CertificateError::ParseError(format!("invalid KeyUsage: {err}")))?;
+
+    let eku: Option<ExtendedKeyUsage> = match find_extension(cert, ID_CE_EXT_KEY_USAGE) {
+        Some(ext) => Some(
+            ExtendedKeyUsage::from_der(ext.extn_value.as_bytes()).map_err(|err| {
+                CertificateError::ParseError(format!("invalid ExtendedKeyUsage: {err}"))
+            })?,
+        ),
+        None => None,
+    };
+
+    let has_client_auth = eku
+        .as_ref()
+        .is_some_and(|list| list.0.contains(&ID_KP_CLIENT_AUTH));
+
+    match purpose {
+        Purpose::CertpicChannel => {
+            if !ku.0.contains(KeyUsages::DigitalSignature) {
+                return Err(CertificateError::InvalidKeyUsage(
+                    "CERTPIC requires digitalSignature KeyUsage".into(),
+                ));
+            }
+            if !has_client_auth {
+                return Err(CertificateError::InvalidKeyUsage(
+                    "CERTPIC requires id-kp-clientAuth ExtendedKeyUsage".into(),
+                ));
+            }
+            if strict && ku.0.contains(KeyUsages::NonRepudiation) {
+                return Err(CertificateError::InvalidKeyUsage(
+                    "CERTPIC must not carry nonRepudiation/contentCommitment KeyUsage".into(),
+                ));
+            }
+        }
+        Purpose::CertpiaMessage => {
+            if !ku.0.contains(KeyUsages::DigitalSignature)
+                || !ku.0.contains(KeyUsages::NonRepudiation)
+            {
+                return Err(CertificateError::InvalidKeyUsage(
+                    "CERTPIA requires digitalSignature and nonRepudiation KeyUsage".into(),
+                ));
+            }
+            if strict && has_client_auth {
+                return Err(CertificateError::InvalidKeyUsage(
+                    "CERTPIA must not carry id-kp-clientAuth ExtendedKeyUsage".into(),
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn find_extension(cert: &Certificate, oid: ObjectIdentifier) -> Option<&x509_cert::ext::Extension> {
+    cert.tbs_certificate
+        .extensions
+        .as_ref()?
+        .iter()
+        .find(|ext| ext.extn_id == oid)
+}
+
+fn verify_cert_signature(cert: &Certificate, issuer: &Certificate) -> Result<(), CertificateError> {
+    let tbs_der = cert
+        .tbs_certificate
+        .to_der()
+        .map_err(|err| CertificateError::ParseError(format!("encode TBS DER: {err}")))?;
+    let sig_bytes = cert.signature.as_bytes().ok_or_else(|| {
+        CertificateError::ParseError("certificate signature bitstring is not byte-aligned".into())
+    })?;
+    verify_signature_with_spki(
+        &tbs_der,
+        &cert.signature_algorithm.oid,
+        sig_bytes,
+        &issuer.tbs_certificate.subject_public_key_info,
+    )
+}
+
+fn verify_signature_with_spki(
+    message: &[u8],
+    alg_oid: &ObjectIdentifier,
+    signature_bytes: &[u8],
+    spki: &x509_cert::spki::SubjectPublicKeyInfoOwned,
+) -> Result<(), CertificateError> {
+    let spki_der = spki
+        .to_der()
+        .map_err(|err| CertificateError::ParseError(format!("encode issuer SPKI: {err}")))?;
+
+    if *alg_oid == ECDSA_WITH_SHA_256 {
+        use p256::ecdsa::{DerSignature, VerifyingKey};
+        use p256::pkcs8::DecodePublicKey;
+
+        let verifying_key = VerifyingKey::from_public_key_der(&spki_der).map_err(|err| {
+            CertificateError::UntrustedChain(format!("invalid P-256 issuer key: {err}"))
+        })?;
+        let sig = DerSignature::from_bytes(signature_bytes).map_err(|err| {
+            CertificateError::UntrustedChain(format!("invalid ECDSA P-256 signature: {err}"))
+        })?;
+        verifying_key
+            .verify(message, &sig)
+            .map_err(|_| CertificateError::UntrustedChain("ECDSA P-256 signature mismatch".into()))
+    } else if *alg_oid == ECDSA_WITH_SHA_384 {
+        use p384::ecdsa::{DerSignature, VerifyingKey};
+        use p384::pkcs8::DecodePublicKey;
+
+        let verifying_key = VerifyingKey::from_public_key_der(&spki_der).map_err(|err| {
+            CertificateError::UntrustedChain(format!("invalid P-384 issuer key: {err}"))
+        })?;
+        let sig = DerSignature::from_bytes(signature_bytes).map_err(|err| {
+            CertificateError::UntrustedChain(format!("invalid ECDSA P-384 signature: {err}"))
+        })?;
+        verifying_key
+            .verify(message, &sig)
+            .map_err(|_| CertificateError::UntrustedChain("ECDSA P-384 signature mismatch".into()))
+    } else if *alg_oid == SHA_256_WITH_RSA_ENCRYPTION {
+        use rsa::pkcs1v15::{Signature, VerifyingKey};
+        use rsa::pkcs8::DecodePublicKey;
+        use rsa::RsaPublicKey;
+
+        let public_key = RsaPublicKey::from_public_key_der(&spki_der).map_err(|err| {
+            CertificateError::UntrustedChain(format!("invalid RSA issuer key: {err}"))
+        })?;
+        let verifying_key = VerifyingKey::<Sha256>::new(public_key);
+        let sig = Signature::try_from(signature_bytes).map_err(|err| {
+            CertificateError::UntrustedChain(format!("invalid RSA signature: {err}"))
+        })?;
+        verifying_key
+            .verify(message, &sig)
+            .map_err(|_| CertificateError::UntrustedChain("RSA-SHA256 signature mismatch".into()))
+    } else if *alg_oid == SHA_384_WITH_RSA_ENCRYPTION {
+        use rsa::pkcs1v15::{Signature, VerifyingKey};
+        use rsa::pkcs8::DecodePublicKey;
+        use rsa::RsaPublicKey;
+
+        let public_key = RsaPublicKey::from_public_key_der(&spki_der).map_err(|err| {
+            CertificateError::UntrustedChain(format!("invalid RSA issuer key: {err}"))
+        })?;
+        let verifying_key = VerifyingKey::<Sha384>::new(public_key);
+        let sig = Signature::try_from(signature_bytes).map_err(|err| {
+            CertificateError::UntrustedChain(format!("invalid RSA signature: {err}"))
+        })?;
+        verifying_key
+            .verify(message, &sig)
+            .map_err(|_| CertificateError::UntrustedChain("RSA-SHA384 signature mismatch".into()))
+    } else if *alg_oid == SHA_512_WITH_RSA_ENCRYPTION {
+        use rsa::pkcs1v15::{Signature, VerifyingKey};
+        use rsa::pkcs8::DecodePublicKey;
+        use rsa::RsaPublicKey;
+
+        let public_key = RsaPublicKey::from_public_key_der(&spki_der).map_err(|err| {
+            CertificateError::UntrustedChain(format!("invalid RSA issuer key: {err}"))
+        })?;
+        let verifying_key = VerifyingKey::<Sha512>::new(public_key);
+        let sig = Signature::try_from(signature_bytes).map_err(|err| {
+            CertificateError::UntrustedChain(format!("invalid RSA signature: {err}"))
+        })?;
+        verifying_key
+            .verify(message, &sig)
+            .map_err(|_| CertificateError::UntrustedChain("RSA-SHA512 signature mismatch".into()))
+    } else {
+        Err(CertificateError::UntrustedChain(format!(
+            "unsupported signature algorithm OID: {alg_oid}"
+        )))
+    }
+}
+
+fn time_to_unix(time: &Time) -> Result<u64, CertificateError> {
+    let dt = match time {
+        Time::UtcTime(utc) => utc.to_date_time(),
+        Time::GeneralTime(gt) => gt.to_date_time(),
+    };
+    Ok(dt.unix_duration().as_secs())
+}
+
+fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Raw CRL or OCSP proof supplied to [`CrlOcspRevocationChecker`].
+#[derive(Debug, Clone)]
+pub enum RevocationEvidence {
+    CrlDer(Vec<u8>),
+    OcspDer(Vec<u8>),
+}
+
+/// Source that retrieves raw CRL or OCSP responses for a certificate.
+pub trait RevocationSource: Send + Sync {
+    fn fetch_evidence(
+        &self,
+        input: &RevocationCheckInput<'_>,
+    ) -> Result<RevocationEvidence, CertificateError>;
+}
+
+/// Deterministic in-memory revocation source for offline tests and pre-fetched bundles.
+#[derive(Debug, Default)]
+pub struct InMemoryRevocationSource {
+    by_cert_fingerprint: HashMap<[u8; 32], RevocationEvidence>,
+    default_evidence: Option<RevocationEvidence>,
+}
+
+impl InMemoryRevocationSource {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_default_crl(mut self, crl_der: Vec<u8>) -> Self {
+        self.default_evidence = Some(RevocationEvidence::CrlDer(crl_der));
+        self
+    }
+
+    pub fn with_cert_evidence(
+        mut self,
+        certificate_sha256: [u8; 32],
+        evidence: RevocationEvidence,
+    ) -> Self {
+        self.by_cert_fingerprint
+            .insert(certificate_sha256, evidence);
+        self
+    }
+}
+
+impl RevocationSource for InMemoryRevocationSource {
+    fn fetch_evidence(
+        &self,
+        input: &RevocationCheckInput<'_>,
+    ) -> Result<RevocationEvidence, CertificateError> {
+        if let Some(evidence) = self.by_cert_fingerprint.get(&input.certificate_sha256) {
+            return Ok(evidence.clone());
+        }
+        self.default_evidence.clone().ok_or_else(|| {
+            CertificateError::RevocationCheckFailed("no CRL or OCSP evidence available".into())
+        })
+    }
+}
+
+/// Default fail-closed CRL and OCSP [`RevocationChecker`] implementation.
+pub struct CrlOcspRevocationChecker {
+    source: Arc<dyn RevocationSource>,
+}
+
+impl CrlOcspRevocationChecker {
+    pub fn new(source: Arc<dyn RevocationSource>) -> Self {
+        Self { source }
+    }
+}
+
+impl RevocationChecker for CrlOcspRevocationChecker {
+    fn check_revocation(
+        &self,
+        input: &RevocationCheckInput<'_>,
+    ) -> Result<RevocationDecision, CertificateError> {
+        let leaf = Certificate::from_der(input.certificate_der)
+            .map_err(|err| CertificateError::ParseError(format!("leaf DER: {err}")))?;
+        let issuer = Certificate::from_der(input.issuer_der)
+            .map_err(|err| CertificateError::ParseError(format!("issuer DER: {err}")))?;
+
+        match self.source.fetch_evidence(input)? {
+            RevocationEvidence::CrlDer(crl_der) => verify_crl(&crl_der, &leaf, &issuer, input.now),
+            RevocationEvidence::OcspDer(ocsp_der) => {
+                verify_ocsp(&ocsp_der, &leaf, &issuer, input.now)
+            }
+        }
+    }
+}
+
+/// Cryptographically verifies a DER-encoded X.509 CRL against the issuer certificate.
+pub fn verify_crl(
+    crl_der: &[u8],
+    leaf: &Certificate,
+    issuer: &Certificate,
+    now: u64,
+) -> Result<RevocationDecision, CertificateError> {
+    let crl = CertificateList::from_der(crl_der).map_err(|err| {
+        CertificateError::RevocationCheckFailed(format!("invalid CRL DER: {err}"))
+    })?;
+
+    if crl.tbs_cert_list.issuer != issuer.tbs_certificate.subject {
+        return Err(CertificateError::RevocationCheckFailed(
+            "CRL issuer does not match certificate issuer".into(),
+        ));
+    }
+
+    let tbs_der = crl.tbs_cert_list.to_der().map_err(|err| {
+        CertificateError::RevocationCheckFailed(format!("encode CRL TBS DER: {err}"))
+    })?;
+    let sig_bytes = crl.signature.as_bytes().ok_or_else(|| {
+        CertificateError::RevocationCheckFailed("CRL signature bitstring not byte-aligned".into())
+    })?;
+    verify_signature_with_spki(
+        &tbs_der,
+        &crl.signature_algorithm.oid,
+        sig_bytes,
+        &issuer.tbs_certificate.subject_public_key_info,
+    )
+    .map_err(|err| {
+        CertificateError::RevocationCheckFailed(format!("CRL signature invalid: {err}"))
+    })?;
+
+    let this_update = time_to_unix(&crl.tbs_cert_list.this_update)?;
+    if now < this_update {
+        return Err(CertificateError::TrustNotChecked);
+    }
+    let next_update_time = crl
+        .tbs_cert_list
+        .next_update
+        .as_ref()
+        .ok_or(CertificateError::TrustNotChecked)?;
+    let next_update = time_to_unix(next_update_time)?;
+    if now >= next_update {
+        return Err(CertificateError::TrustNotChecked);
+    }
+
+    let target_serial = &leaf.tbs_certificate.serial_number;
+    let revoked = crl
+        .tbs_cert_list
+        .revoked_certificates
+        .as_ref()
+        .is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| &entry.serial_number == target_serial)
+        });
+
+    Ok(RevocationDecision {
+        revoked,
+        good_until: next_update,
+    })
+}
+
+/// Cryptographically verifies a DER-encoded OCSP response against the issuer certificate.
+pub fn verify_ocsp(
+    ocsp_der: &[u8],
+    leaf: &Certificate,
+    issuer: &Certificate,
+    now: u64,
+) -> Result<RevocationDecision, CertificateError> {
+    let response = OcspResponse::from_der(ocsp_der).map_err(|err| {
+        CertificateError::RevocationCheckFailed(format!("invalid OCSP response DER: {err}"))
+    })?;
+
+    if response.response_status != OcspResponseStatus::Successful {
+        return Err(CertificateError::RevocationCheckFailed(format!(
+            "OCSP response status not successful: {:?}",
+            response.response_status
+        )));
+    }
+
+    let resp_bytes = response.response_bytes.ok_or_else(|| {
+        CertificateError::RevocationCheckFailed("OCSP response missing responseBytes".into())
+    })?;
+    if resp_bytes.response_type != ID_PKIX_OCSP_BASIC {
+        return Err(CertificateError::RevocationCheckFailed(
+            "unsupported OCSP response type (expected id-pkix-ocsp-basic)".into(),
+        ));
+    }
+
+    let basic = BasicOcspResponse::from_der(resp_bytes.response.as_bytes()).map_err(|err| {
+        CertificateError::RevocationCheckFailed(format!("invalid BasicOcspResponse DER: {err}"))
+    })?;
+
+    // Resolve signing key: either issuer directly or a delegated responder cert signed by issuer.
+    let signer_cert = select_ocsp_signer(&basic, issuer, now)?;
+
+    let tbs_der = basic.tbs_response_data.to_der().map_err(|err| {
+        CertificateError::RevocationCheckFailed(format!("encode OCSP TBS DER: {err}"))
+    })?;
+    let sig_bytes = basic.signature.as_bytes().ok_or_else(|| {
+        CertificateError::RevocationCheckFailed("OCSP signature bitstring not byte-aligned".into())
+    })?;
+    verify_signature_with_spki(
+        &tbs_der,
+        &basic.signature_algorithm.oid,
+        sig_bytes,
+        &signer_cert.tbs_certificate.subject_public_key_info,
+    )
+    .map_err(|err| {
+        CertificateError::RevocationCheckFailed(format!("OCSP signature invalid: {err}"))
+    })?;
+
+    let issuer_name_der =
+        issuer.tbs_certificate.subject.to_der().map_err(|err| {
+            CertificateError::ParseError(format!("encode issuer subject DER: {err}"))
+        })?;
+    let issuer_key_bytes = issuer
+        .tbs_certificate
+        .subject_public_key_info
+        .subject_public_key
+        .raw_bytes();
+
+    let single = basic
+        .tbs_response_data
+        .responses
+        .iter()
+        .find(|sr| {
+            sr.cert_id.serial_number == leaf.tbs_certificate.serial_number
+                && cert_id_hashes_match(&sr.cert_id, &issuer_name_der, issuer_key_bytes)
+        })
+        .ok_or_else(|| {
+            CertificateError::RevocationCheckFailed(
+                "OCSP response contains no matching CertID for certificate".into(),
+            )
+        })?;
+
+    let this_update = single
+        .this_update
+        .0
+        .to_date_time()
+        .unix_duration()
+        .as_secs();
+    if now < this_update {
+        return Err(CertificateError::TrustNotChecked);
+    }
+    let next_update = single
+        .next_update
+        .as_ref()
+        .ok_or(CertificateError::TrustNotChecked)?
+        .0
+        .to_date_time()
+        .unix_duration()
+        .as_secs();
+    if now >= next_update {
+        return Err(CertificateError::TrustNotChecked);
+    }
+
+    match single.cert_status {
+        CertStatus::Good(_) => Ok(RevocationDecision {
+            revoked: false,
+            good_until: next_update,
+        }),
+        CertStatus::Revoked(_) => Ok(RevocationDecision {
+            revoked: true,
+            good_until: next_update,
+        }),
+        CertStatus::Unknown(_) => Err(CertificateError::TrustNotChecked),
+    }
+}
+
+fn select_ocsp_signer<'a>(
+    basic: &'a BasicOcspResponse,
+    issuer: &'a Certificate,
+    now: u64,
+) -> Result<&'a Certificate, CertificateError> {
+    if let Some(certs) = &basic.certs {
+        for candidate in certs {
+            if candidate.tbs_certificate.subject == issuer.tbs_certificate.subject {
+                return Ok(issuer);
+            }
+            if candidate.tbs_certificate.issuer == issuer.tbs_certificate.subject
+                && verify_cert_signature(candidate, issuer).is_ok()
+                && check_validity_at(candidate, now).is_ok()
+            {
+                let has_ocsp_signing = find_extension(candidate, ID_CE_EXT_KEY_USAGE)
+                    .and_then(|ext| ExtendedKeyUsage::from_der(ext.extn_value.as_bytes()).ok())
+                    .is_some_and(|eku| eku.0.contains(&ID_KP_OCSP_SIGNING));
+                if has_ocsp_signing {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    Ok(issuer)
+}
+
+fn cert_id_hashes_match(
+    cert_id: &x509_ocsp::CertId,
+    issuer_name_der: &[u8],
+    issuer_key_bytes: &[u8],
+) -> bool {
+    let alg = &cert_id.hash_algorithm.oid;
+    if *alg == ID_SHA256 {
+        let name_hash: [u8; 32] = Sha256::digest(issuer_name_der).into();
+        let key_hash: [u8; 32] = Sha256::digest(issuer_key_bytes).into();
+        cert_id.issuer_name_hash.as_bytes() == name_hash
+            && cert_id.issuer_key_hash.as_bytes() == key_hash
+    } else if *alg == ID_SHA1 {
+        let name_hash: [u8; 20] = Sha1::digest(issuer_name_der).into();
+        let key_hash: [u8; 20] = Sha1::digest(issuer_key_bytes).into();
+        cert_id.issuer_name_hash.as_bytes() == name_hash
+            && cert_id.issuer_key_hash.as_bytes() == key_hash
+    } else {
+        false
+    }
+}
+
+/// Live HTTP CRL fetcher (`x509` + `psp-http` features) with strict timeouts and
+/// fail-closed error handling.
+#[cfg(feature = "psp-http")]
+pub struct HttpCrlRevocationSource {
+    crl_url: String,
+    agent: ureq::Agent,
+}
+
+#[cfg(feature = "psp-http")]
+impl HttpCrlRevocationSource {
+    pub fn new(
+        crl_url: impl Into<String>,
+        timeout: std::time::Duration,
+    ) -> Result<Self, CertificateError> {
+        let crl_url = crl_url.into();
+        if timeout.is_zero() {
+            return Err(CertificateError::RevocationCheckFailed(
+                "CRL HTTP timeout must be non-zero".into(),
+            ));
+        }
+        if !crl_url.starts_with("http://") && !crl_url.starts_with("https://") {
+            return Err(CertificateError::RevocationCheckFailed(
+                "CRL URL must use http:// or https://".into(),
+            ));
+        }
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .build();
+        Ok(Self {
+            crl_url,
+            agent: ureq::Agent::new_with_config(config),
+        })
+    }
+}
+
+#[cfg(feature = "psp-http")]
+impl RevocationSource for HttpCrlRevocationSource {
+    fn fetch_evidence(
+        &self,
+        _input: &RevocationCheckInput<'_>,
+    ) -> Result<RevocationEvidence, CertificateError> {
+        let mut response = self.agent.get(&self.crl_url).call().map_err(|err| {
+            CertificateError::RevocationCheckFailed(format!("CRL HTTP fetch failed: {err}"))
+        })?;
+        let der = response.body_mut().read_to_vec().map_err(|err| {
+            CertificateError::RevocationCheckFailed(format!("CRL HTTP read failed: {err}"))
+        })?;
+        Ok(RevocationEvidence::CrlDer(der))
+    }
+}

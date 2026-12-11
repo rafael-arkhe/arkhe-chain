@@ -1,0 +1,120 @@
+name: formal
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  detinfer-tlapm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      TLAPM_VERSION: "1.6.0-pre"
+      TLAPM_TARBALL: "tlapm-1.6.0-pre-x86_64-linux-gnu.tar.gz"
+      TLAPM_SHA256: "738f25a594747e5d5dfe709d705843c0a1fbb31d4ac943c462743b861933b0a5"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Cache pinned tlapm tarball
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/arkhe-formal/tlapm
+          key: tlapm-${{ runner.os }}-${{ runner.arch }}-1.6.0-pre-738f25a5
+      - name: Download, verify SHA-256, and extract pinned tlapm
+        run: |
+          set -euo pipefail
+          DL="$HOME/.cache/arkhe-formal/tlapm"
+          PREFIX="$HOME/tlaps"
+          mkdir -p "$DL" "$PREFIX"
+          if [ ! -f "$DL/$TLAPM_TARBALL" ]; then
+            curl --fail --location --silent --show-error --retry 3 \
+              "https://github.com/tlaplus/tlapm/releases/download/${TLAPM_VERSION}/${TLAPM_TARBALL}" \
+              -o "$DL/$TLAPM_TARBALL"
+          fi
+          echo "${TLAPM_SHA256}  $DL/$TLAPM_TARBALL" | sha256sum --check
+          tar -xzf "$DL/$TLAPM_TARBALL" -C "$PREFIX"
+          "$PREFIX/tlapm/bin/tlapm" --version
+      - name: Prove DetInferProof.tla with --cleanfp
+        run: |
+          set -euo pipefail
+          PREFIX="$HOME/tlaps" DL="$HOME/.cache/arkhe-formal/tlapm" \
+            bash formal/proof/detinfer/run_tlapm.sh
+      - name: Upload tlapm.out artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: formal-detinfer-tlapm-${{ github.run_attempt }}
+          path: formal/proof/detinfer/tlapm.out
+          if-no-files-found: warn
+          retention-days: 30
+
+  detinfer-tlc-and-sany:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      TLA2TOOLS_VERSION: "v1.7.4"
+      TLA2TOOLS_SHA256: "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Cache pinned tla2tools.jar
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/arkhe-formal/tla2tools
+          key: tla2tools-${{ runner.os }}-v1.7.4-936a2620
+      - name: Download and verify SHA-256 of pinned tla2tools.jar
+        run: |
+          set -euo pipefail
+          JAR_DIR="$HOME/.cache/arkhe-formal/tla2tools"
+          JAR="$JAR_DIR/tla2tools.jar"
+          mkdir -p "$JAR_DIR"
+          if [ ! -f "$JAR" ]; then
+            curl --fail --location --silent --show-error --retry 3 \
+              "https://github.com/tlaplus/tlaplus/releases/download/${TLA2TOOLS_VERSION}/tla2tools.jar" \
+              -o "$JAR"
+          fi
+          echo "${TLA2TOOLS_SHA256}  $JAR" | sha256sum --check
+      - name: Run TLC on DetInferMC.tla
+        run: |
+          set -euo pipefail
+          mkdir -p docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
+          JAR="$HOME/.cache/arkhe-formal/tla2tools/tla2tools.jar"
+          LOG="$PWD/docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/tlc-detinfer.log"
+          (
+            cd formal/proof/detinfer
+            java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC \
+              -workers auto \
+              -metadir /tmp/tlc-metadir \
+              -config DetInferMC.cfg \
+              DetInferMC.tla
+          ) 2>&1 | tee "$LOG"
+          grep -q "Model checking completed. No error has been found." "$LOG"
+          grep -q "209410 distinct states found" "$LOG"
+      - name: Run SANY syntax checks on formal/spec/*.tla
+        run: |
+          set -euo pipefail
+          mkdir -p docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
+          JAR="$HOME/.cache/arkhe-formal/tla2tools/tla2tools.jar"
+          LOG="$PWD/docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/sany-spec.log"
+          : > "$LOG"
+          for spec in formal/spec/admit.tla formal/spec/decide.tla formal/spec/resume.tla; do
+            echo "=== SANY $spec ===" | tee -a "$LOG"
+            java -cp "$JAR" tla2sany.SANY "$spec" 2>&1 | tee -a "$LOG"
+          done
+      - name: Upload TLC and SANY logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: formal-detinfer-tlc-sany-${{ github.run_attempt }}
+          path: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/
+          if-no-files-found: warn
+          retention-days: 30

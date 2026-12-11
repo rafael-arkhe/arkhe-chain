@@ -5,10 +5,13 @@
 //! builds without a database because the SQL is a runtime string, not a
 //! compile-time query.
 
+pub mod cloud;
+pub use cloud::{CloudState, MetricsRegistry};
+
 use arkhe_flow::{
     verify, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust, Verdict, VerifyInput,
 };
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::{extract::State, routing::{get, post}, Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -17,7 +20,8 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::Ordering;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const TENANT_ROSTERS_SCHEMA: &str = "arkhe-tenant-rosters/v1";
 
@@ -64,27 +68,30 @@ CREATE TABLE IF NOT EXISTS provenance_observations (\
   receipt_sha256 text NOT NULL\
 );";
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct AppState {
     pub pool: Option<PgPool>,
     pub platform: Option<arkhe_platform::Platform>,
     pub caller_auth: Option<arkhe_platform::CallerAuthKey>,
     pub tenant_rosters: Option<TenantRosters>,
+    pub cloud: CloudState,
 }
 
 pub fn router(pool: Option<PgPool>) -> Router {
     router_with(AppState {
         pool,
-        platform: None,
-        caller_auth: None,
-        tenant_rosters: None,
+        ..AppState::default()
     })
 }
 
 pub fn router_with(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/readyz", get(cloud::readyz))
+        .route("/metrics", get(cloud::metrics_http))
         .route("/v1/verify", post(verify_http))
+        .route("/v1/auth/revoke", post(cloud::revoke_token_http))
+        .route("/v1/billing/webhooks/stripe", post(cloud::stripe_webhook_http))
         .with_state(state)
 }
 
@@ -347,14 +354,147 @@ pub fn judge_with_rosters(
 }
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
+    let auth_mode = if state.cloud.oidc.is_some() {
+        "oidc-jwt"
+    } else if state.cloud.kms_keyring.is_some() {
+        "kms-keyring"
+    } else if state.caller_auth.is_some() {
+        "operator-signed-token"
+    } else {
+        "absent"
+    };
     Json(json!({
         "service": "arkhe-provenance-mcp",
         "verify": "ready",
-        "auth": if state.caller_auth.is_some() { "operator-signed-token" } else { "absent" },
+        "auth": auth_mode,
         "postgres": if state.pool.is_some() { "ready" } else { "absent" },
         "seats": if state.platform.is_some() { "enforced" } else { "absent" },
-        "meter": if state.platform.is_some() { "directory" } else { "absent" },
-        "tenant_rosters": if state.tenant_rosters.is_some() { "enforced" } else { "absent" }
+        "meter": if state.cloud.billing_ledger.is_some() {
+            "ledger"
+        } else if state.platform.is_some() {
+            "directory"
+        } else {
+            "absent"
+        },
+        "tenant_rosters": if state.tenant_rosters.is_some() { "enforced" } else { "absent" },
+        "rate_limiter": if state.cloud.rate_limiter.is_some() { "enforced" } else { "absent" },
+        "stripe_billing": if state.cloud.stripe_billing.is_some() { "configured" } else { "absent" }
+    }))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AuthenticatedCaller {
+    pub seat: String,
+    pub tenant: Option<String>,
+}
+
+pub(crate) fn authenticate_request(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<AuthenticatedCaller>, (StatusCode, &'static str)> {
+    let auth_enabled = state.cloud.oidc.is_some()
+        || state.cloud.kms_keyring.is_some()
+        || state.caller_auth.is_some();
+    if !auth_enabled {
+        return Ok(None);
+    }
+    let Some(auth_header) = header_text(headers, "authorization") else {
+        state
+            .cloud
+            .metrics
+            .auth_rejected_missing
+            .fetch_add(1, Ordering::Relaxed);
+        return Err((StatusCode::UNAUTHORIZED, "caller authentication required"));
+    };
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    // 1. Try OIDC EdDSA JWT if configured and bearer looks like a 3-segment JWT.
+    if let Some(oidc_cfg) = &state.cloud.oidc {
+        if let Some(raw) = auth_header.strip_prefix("Bearer ").map(str::trim) {
+            if raw.split('.').count() == 3 {
+                let claims = arkhe_platform::verify_oidc_jwt(raw, oidc_cfg, now_unix).map_err(|_| {
+                    state
+                        .cloud
+                        .metrics
+                        .auth_rejected_invalid
+                        .fetch_add(1, Ordering::Relaxed);
+                    (StatusCode::UNAUTHORIZED, "oidc jwt verification failed")
+                })?;
+                if state
+                    .cloud
+                    .revocations
+                    .as_ref()
+                    .is_some_and(|r| r.is_revoked(&claims.jti, now_unix))
+                {
+                    state
+                        .cloud
+                        .metrics
+                        .auth_rejected_revoked
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err((StatusCode::UNAUTHORIZED, "caller token has been revoked"));
+                }
+                return Ok(Some(AuthenticatedCaller {
+                    seat: claims.seat,
+                    tenant: Some(claims.tenant),
+                }));
+            }
+        }
+    }
+
+    // 2. Operator-signed CallerToken verified via KMS KeyRing or legacy CallerAuthKey.
+    if state.cloud.kms_keyring.is_none() && state.caller_auth.is_none() {
+        state
+            .cloud
+            .metrics
+            .auth_rejected_invalid
+            .fetch_add(1, Ordering::Relaxed);
+        return Err((StatusCode::UNAUTHORIZED, "invalid caller credential format"));
+    }
+    let token = arkhe_platform::parse_bearer_caller_token(&auth_header).map_err(|_| {
+        state
+            .cloud
+            .metrics
+            .auth_rejected_invalid
+            .fetch_add(1, Ordering::Relaxed);
+        (StatusCode::UNAUTHORIZED, "invalid caller credential format")
+    })?;
+    if state
+        .cloud
+        .revocations
+        .as_ref()
+        .is_some_and(|r| r.is_revoked(&token.nonce, now_unix))
+    {
+        state
+            .cloud
+            .metrics
+            .auth_rejected_revoked
+            .fetch_add(1, Ordering::Relaxed);
+        return Err((StatusCode::UNAUTHORIZED, "caller token has been revoked"));
+    }
+    let verified = if let Some(ring) = &state.cloud.kms_keyring {
+        ring.verify_caller_token(&token, now_unix).is_ok()
+    } else if let Some(auth_key) = &state.caller_auth {
+        arkhe_platform::verify_caller_token(&token, auth_key, now_unix).is_ok()
+    } else {
+        false
+    };
+    if !verified {
+        state
+            .cloud
+            .metrics
+            .auth_rejected_invalid
+            .fetch_add(1, Ordering::Relaxed);
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "caller credential verification failed",
+        ));
+    }
+    Ok(Some(AuthenticatedCaller {
+        seat: token.seat,
+        tenant: None,
     }))
 }
 
@@ -365,41 +505,84 @@ async fn verify_http(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
-    // P-03: Authenticate caller strictly BEFORE seat checks and BEFORE any verdict calculation.
-    let authenticated_seat = if let Some(auth_key) = &state.caller_auth {
-        let Some(auth_header) = header_text(&headers, "authorization") else {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error": "caller authentication required"})),
+    let started = Instant::now();
+    let traceparent = cloud::resolve_traceparent(&headers);
+
+    // P-03 / Cloud IAM: Authenticate caller strictly BEFORE rate limit, seat checks, and verdict.
+    let caller = match authenticate_request(&state, &headers) {
+        Ok(c) => c,
+        Err((status, msg)) => {
+            let mut resp = (status, Json(json!({"error": msg}))).into_response();
+            if let Ok(hv) = HeaderValue::from_str(&traceparent) {
+                resp.headers_mut().insert("traceparent", hv);
+            }
+            return resp;
+        }
+    };
+
+    // Enforce per-tenant token-bucket rate limiting BEFORE verdict or metering.
+    let mut rate_limit_remaining: Option<u64> = None;
+    if let Some(limiter) = &state.cloud.rate_limiter {
+        let bucket_key = caller
+            .as_ref()
+            .and_then(|c| c.tenant.clone())
+            .or_else(|| request.tenant.clone())
+            .or_else(|| caller.as_ref().map(|c| c.seat.clone()))
+            .or_else(|| header_text(&headers, "x-arkhe-seat"))
+            .unwrap_or_else(|| "default".to_string());
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let decision = limiter.check_at(&bucket_key, now_ms);
+        if !decision.allowed {
+            state
+                .cloud
+                .metrics
+                .rate_limit_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": "tenant rate limit exceeded",
+                    "retry_after_seconds": decision.retry_after_seconds
+                })),
             )
                 .into_response();
-        };
-        let token = match arkhe_platform::parse_bearer_caller_token(&auth_header) {
-            Ok(t) => t,
-            Err(_) => {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({"error": "invalid caller credential format"})),
-                )
-                    .into_response();
+            if let Ok(hv) = HeaderValue::from_str(&decision.retry_after_seconds.to_string()) {
+                resp.headers_mut().insert("retry-after", hv);
             }
-        };
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        if arkhe_platform::verify_caller_token(&token, auth_key, now_unix).is_err() {
+            if let Ok(hv) = HeaderValue::from_str("0") {
+                resp.headers_mut().insert("x-ratelimit-remaining", hv);
+            }
+            if let Ok(hv) = HeaderValue::from_str(&traceparent) {
+                resp.headers_mut().insert("traceparent", hv);
+            }
+            return resp;
+        }
+        rate_limit_remaining = Some(decision.remaining);
+    }
+
+    // OIDC tenant binding: if token carries a tenant claim, request tenant cannot spoof another tenant.
+    if let (Some(token_tenant), Some(req_tenant)) = (
+        caller.as_ref().and_then(|c| c.tenant.as_deref()),
+        request.tenant.as_deref(),
+    ) {
+        if token_tenant != req_tenant {
+            state
+                .cloud
+                .metrics
+                .auth_rejected_cross_seat
+                .fetch_add(1, Ordering::Relaxed);
             return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error": "caller credential verification failed"})),
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "caller credential tenant does not match requested tenant"})),
             )
                 .into_response();
         }
-        Some(token.seat)
-    } else {
-        None
-    };
+    }
 
+    let authenticated_seat = caller.as_ref().map(|c| c.seat.clone());
     if let Some(platform) = &state.platform {
         let seat = header_text(&headers, "x-arkhe-seat");
         if seat.is_none() || header_text(&headers, "idempotency-key").is_none() {
@@ -409,6 +592,11 @@ async fn verify_http(
         // P-03: Credential issued for seat A cannot meter against seat B.
         if let Some(token_seat) = &authenticated_seat {
             if token_seat != &seat {
+                state
+                    .cloud
+                    .metrics
+                    .auth_rejected_cross_seat
+                    .fetch_add(1, Ordering::Relaxed);
                 return (
                     StatusCode::FORBIDDEN,
                     Json(json!({"error": "caller credential seat does not match X-Arkhe-Seat"})),
@@ -425,10 +613,72 @@ async fn verify_http(
     verdict.persistence = match &state.pool {
         None => "NOT_PERFORMED".to_string(),
         Some(pool) => match record(pool, &verdict, &digest).await {
-            Ok(()) => "RECORDED".to_string(),
-            Err(_) => "UNAVAILABLE".to_string(),
+            Ok(()) => {
+                state
+                    .cloud
+                    .metrics
+                    .pg_obs_recorded
+                    .fetch_add(1, Ordering::Relaxed);
+                "RECORDED".to_string()
+            }
+            Err(_) => {
+                state
+                    .cloud
+                    .metrics
+                    .pg_obs_unavailable
+                    .fetch_add(1, Ordering::Relaxed);
+                "UNAVAILABLE".to_string()
+            }
         },
     };
+    if let Some(ledger) = &state.cloud.billing_ledger {
+        let seat = header_text(&headers, "x-arkhe-seat")
+            .or_else(|| authenticated_seat.clone())
+            .unwrap_or_else(|| "default".to_string());
+        let tenant_id = caller
+            .as_ref()
+            .and_then(|c| c.tenant.clone())
+            .or_else(|| request.tenant.clone())
+            .unwrap_or_else(|| seat.clone());
+        if let Some(key) = header_text(&headers, "idempotency-key") {
+            let ev = arkhe_platform::LedgerMeterEvent::new_now(
+                tenant_id,
+                seat,
+                key,
+                verdict.receipt_id.clone(),
+                verdict.overall.clone(),
+            );
+            match ledger.record_event(ev) {
+                Ok(arkhe_platform::MeterOutcome::Appended) => {
+                    state
+                        .cloud
+                        .metrics
+                        .meter_appended
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(arkhe_platform::MeterOutcome::Replay) => {
+                    state
+                        .cloud
+                        .metrics
+                        .meter_replayed
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                Err(error) => {
+                    state
+                        .cloud
+                        .metrics
+                        .meter_conflict
+                        .fetch_add(1, Ordering::Relaxed);
+                    let status = if error.to_string().contains("another receipt") {
+                        StatusCode::CONFLICT
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    };
+                    return (status, Json(json!({"error": error.to_string()}))).into_response();
+                }
+            }
+        }
+    }
     if let Some(platform) = &state.platform {
         let seat = header_text(&headers, "x-arkhe-seat").unwrap();
         let key = header_text(&headers, "idempotency-key").unwrap();
@@ -440,16 +690,58 @@ async fn verify_http(
             overall: verdict.overall.clone(),
             units: 1,
         };
-        if let Err(error) = arkhe_platform::record(&platform.meter_dir, &event) {
-            let status = if error.to_string().contains("another receipt") {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            return (status, Json(json!({"error": error.to_string()}))).into_response();
+        match arkhe_platform::record(&platform.meter_dir, &event) {
+            Ok(arkhe_platform::MeterOutcome::Appended) => {
+                state
+                    .cloud
+                    .metrics
+                    .meter_appended
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(arkhe_platform::MeterOutcome::Replay) => {
+                state
+                    .cloud
+                    .metrics
+                    .meter_replayed
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Err(error) => {
+                state
+                    .cloud
+                    .metrics
+                    .meter_conflict
+                    .fetch_add(1, Ordering::Relaxed);
+                let status = if error.to_string().contains("another receipt") {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                return (status, Json(json!({"error": error.to_string()}))).into_response();
+            }
         }
     }
-    Json(verdict).into_response()
+    let elapsed_us = started.elapsed().as_micros() as u64;
+    state
+        .cloud
+        .metrics
+        .record_verify(&verdict.overall, elapsed_us);
+    tracing::info!(
+        traceparent = %traceparent,
+        receipt_id = %verdict.receipt_id,
+        overall = %verdict.overall,
+        elapsed_us,
+        "verified receipt"
+    );
+    let mut resp = Json(verdict).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&traceparent) {
+        resp.headers_mut().insert("traceparent", hv);
+    }
+    if let Some(rem) = rate_limit_remaining {
+        if let Ok(hv) = HeaderValue::from_str(&rem.to_string()) {
+            resp.headers_mut().insert("x-ratelimit-remaining", hv);
+        }
+    }
+    resp
 }
 
 fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -690,6 +982,7 @@ mod tests {
             }),
             caller_auth: Some(auth_key),
             tenant_rosters: None,
+            cloud: CloudState::default(),
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -962,5 +1255,235 @@ mod tests {
         let mcp_bad = mcp_call("2.0.0");
         assert_eq!(mcp_bad["overall"], "FAIL");
         assert_eq!(mcp_bad["components"]["llm_output"], "FAIL");
+    }
+
+    #[tokio::test]
+    async fn cloud_oidc_revocation_rate_limit_stripe_webhook_and_prometheus_metrics() {
+        use std::sync::Arc;
+
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("arkhe-cloud-http-{stamp}"));
+        emit_gate0(&dir).unwrap();
+
+        let idp_seed = [0x55u8; 32];
+        let idp_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&idp_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let oidc = arkhe_platform::OidcConfig {
+            schema: arkhe_platform::OIDC_CONFIG_SCHEMA.into(),
+            issuer: "https://idp.arkhe.cloud".into(),
+            audience: "arkhe-verify-api".into(),
+            clock_skew_seconds: 30,
+            jwks: vec![arkhe_platform::JwkEd25519 {
+                kid: "idp-1".into(),
+                public_key_hex: idp_pub,
+                active: true,
+            }],
+        };
+        let stripe_cfg = arkhe_platform::StripeBillingConfig {
+            stripe_account_id: "acct_live_1".into(),
+            meter_event_name: "arkhe_verify_units".into(),
+            webhook_secret: "whsec_cloud_test_999".into(),
+            currency: "USD".into(),
+            unit_price_minor: 50,
+            webhook_tolerance_seconds: 300,
+        };
+        let state = AppState {
+            pool: None,
+            platform: None,
+            caller_auth: None,
+            tenant_rosters: None,
+            cloud: CloudState {
+                oidc: Some(oidc.clone()),
+                kms_keyring: None,
+                revocations: Some(Arc::new(arkhe_platform::RevocationList::new())),
+                rate_limiter: Some(Arc::new(arkhe_platform::TenantRateLimiter::new(2, 1).unwrap())),
+                stripe_billing: Some(stripe_cfg.clone()),
+                billing_ledger: Some(Arc::new(arkhe_platform::BillingLedger::new())),
+                metrics: Arc::new(MetricsRegistry::default()),
+            },
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router_with(state)).await.unwrap();
+        });
+
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let claims_a = arkhe_platform::OidcClaims {
+            iss: oidc.issuer.clone(),
+            aud: oidc.audience.clone(),
+            sub: "svc-acme".into(),
+            jti: "jti-acme-1".into(),
+            iat: now - 10,
+            nbf: Some(now - 10),
+            exp: now + 600,
+            tenant: "acme".into(),
+            seat: "acme-prod".into(),
+            roles: vec!["verifier".into()],
+        };
+        let claims_b = arkhe_platform::OidcClaims {
+            sub: "svc-beta".into(),
+            jti: "jti-beta-1".into(),
+            tenant: "beta".into(),
+            seat: "beta-prod".into(),
+            ..claims_a.clone()
+        };
+        let jwt_a = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-1", &claims_a, idp_seed).unwrap()
+        );
+        let jwt_b = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-1", &claims_b, idp_seed).unwrap()
+        );
+
+        let receipt: Value = arkhe_flow::read_json(&dir.join("admission.json")).unwrap();
+        let trust: Value = arkhe_flow::read_json(&dir.join("trust.json")).unwrap();
+        let payload = serde_json::to_vec(&json!({
+            "receipt": receipt,
+            "trust": trust,
+            "expect_purpose": GATE0_PURPOSE,
+            "subject_sha256": sha256_hex(GATE0_SUBJECT),
+            "policy_sha256": sha256_hex(&policy_bytes()),
+        }))
+        .unwrap();
+
+        // 1. Traceparent propagation + OIDC auth + metering (2 requests consume tenant A capacity).
+        let incoming_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let (s1, t1) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[
+                ("Authorization", &jwt_a),
+                ("Idempotency-Key", "k-a-1"),
+                ("traceparent", incoming_tp),
+            ],
+            &payload,
+        )
+        .await;
+        assert_eq!(s1, 200, "{t1}");
+        assert!(t1.contains(incoming_tp), "expected traceparent echo: {t1}");
+        assert!(t1.contains("\"overall\":\"PASS\""));
+
+        let (s2, _) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[("Authorization", &jwt_a), ("Idempotency-Key", "k-a-2")],
+            &payload,
+        )
+        .await;
+        assert_eq!(s2, 200);
+
+        // 2. Third burst request for tenant A -> 429 Too Many Requests.
+        let (s3, t3) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[("Authorization", &jwt_a), ("Idempotency-Key", "k-a-3")],
+            &payload,
+        )
+        .await;
+        assert_eq!(s3, 429, "{t3}");
+        assert!(t3.to_ascii_lowercase().contains("retry-after:"));
+
+        // Tenant B is NOT rate-limited by tenant A.
+        let (sb, _) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[("Authorization", &jwt_b), ("Idempotency-Key", "k-b-1")],
+            &payload,
+        )
+        .await;
+        assert_eq!(sb, 200);
+
+        // 3. Revoke tenant B's token via POST /v1/auth/revoke -> subsequent request gets 401.
+        let revoke_body = serde_json::to_vec(&json!({
+            "token_id": "jti-beta-1",
+            "expires_at": now + 600
+        }))
+        .unwrap();
+        let (sr, tr) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/revoke",
+            &[("Authorization", &jwt_a)],
+            &revoke_body,
+        )
+        .await;
+        assert_eq!(sr, 200, "{tr}");
+
+        let (sb_revoked, _) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[("Authorization", &jwt_b), ("Idempotency-Key", "k-b-2")],
+            &payload,
+        )
+        .await;
+        assert_eq!(sb_revoked, 401);
+
+        // 4. Stripe webhook settlement: 2 metered units for acme @ 50 minor = 100 minor.
+        let wh_body = serde_json::to_vec(&json!({
+            "id": "evt_live_paid_1",
+            "type": "invoice.paid",
+            "data": {
+                "stripe_invoice_id": "in_live_1",
+                "stripe_customer_id": "cus_acme",
+                "stripe_payment_intent_id": "pi_live_1",
+                "tenant_id": "acme",
+                "currency": "USD",
+                "amount_paid_minor": 100
+            }
+        }))
+        .unwrap();
+        // Bad signature -> 401.
+        let (sw_bad, _) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/billing/webhooks/stripe",
+            &[("Stripe-Signature", "t=1,v1=deadbeef")],
+            &wh_body,
+        )
+        .await;
+        assert_eq!(sw_bad, 401);
+
+        // Valid signature -> 200 with collects_payment: true and status: paid.
+        let sig = arkhe_platform::sign_stripe_webhook_payload(
+            &stripe_cfg.webhook_secret,
+            now,
+            &wh_body,
+        );
+        let (sw_ok, tw_ok) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/billing/webhooks/stripe",
+            &[("Stripe-Signature", &sig)],
+            &wh_body,
+        )
+        .await;
+        assert_eq!(sw_ok, 200, "{tw_ok}");
+        assert!(tw_ok.contains("\"collects_payment\":true"), "{tw_ok}");
+        assert!(tw_ok.contains("\"status\":\"paid\""), "{tw_ok}");
+
+        // 5. Prometheus /metrics & /readyz report live counters.
+        let (sr_ready, tr_ready) = raw_http_request(addr, "GET", "/readyz", &[], b"").await;
+        assert_eq!(sr_ready, 200);
+        assert!(tr_ready.contains("\"ready\":true"));
+
+        let (sm, tm) = raw_http_request(addr, "GET", "/metrics", &[], b"").await;
+        assert_eq!(sm, 200);
+        assert!(tm.contains("arkhe_verify_requests_total{overall=\"PASS\"} 3"), "{tm}");
+        assert!(tm.contains("arkhe_rate_limit_rejections_total 1"), "{tm}");
+        assert!(tm.contains("arkhe_auth_rejections_total{reason=\"revoked\"} 1"), "{tm}");
+        assert!(tm.contains("arkhe_stripe_webhooks_total{status=\"accepted\"} 1"), "{tm}");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

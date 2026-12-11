@@ -1,0 +1,19 @@
+# AWS EKS staging overlay for ClusterImagePolicy and release promotion.
+cloud: aws
+admissionPolicy:
+  enabled: true
+  name: arkhe-signed-images-aws-staging
+  environment: staging-aws
+  mode: enforce
+  images:
+    - glob: "ghcr.io/rafael-arkhe/arkhe-provenance-mcp@sha256:*"
+    - glob: "ghcr.io/rafael-arkhe/arkhe-ask@sha256:*"
+  authorities:
+    - name: github-actions-arkhe-verify-release-eks-staging
+      keyless:
+        url: https://fulcio.sigstore.dev
+        identities:
+          - issuer: https://token.actions.githubusercontent.com
+            subject: https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/arkhe-verify-release.yml@refs/heads/main
+      ctlog:
+        url: https://rekor.sigstore.dev

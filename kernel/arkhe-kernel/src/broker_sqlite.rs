@@ -278,6 +278,12 @@ impl SqliteDispatchJournal {
             resolution_digest BLOB NOT NULL,
             resolution_json TEXT NOT NULL,
             reconciled_at INTEGER NOT NULL,
+            PRIMARY KEY(caller, operation));
+          CREATE TABLE IF NOT EXISTS broker_manual_reconciliation_requests(
+            caller TEXT NOT NULL,
+            operation BLOB NOT NULL,
+            reason TEXT NOT NULL,
+            created_at_ns INTEGER NOT NULL,
             PRIMARY KEY(caller, operation));",
             )
             .map_err(|e| e.to_string())?;
@@ -528,15 +534,18 @@ impl SqliteDispatchJournal {
         self.disengage_global_kill_switch_as(&verified, reason, now_ns)
     }
 
-    /// List all persisted `UNCERTAIN` dispatch slots awaiting operator reconciliation.
+    /// List all persisted `UNCERTAIN` dispatch slots awaiting reconciliation
+    /// that have not been escalated to manual reconciliation.
     pub fn list_uncertain(&self) -> Result<Vec<UncertainDispatch>, String> {
         let mut stmt = self
             .connection
             .prepare(
-                "SELECT caller, operation, binding, owner
-                 FROM broker_dispatch
-                 WHERE status = 'UNCERTAIN'
-                 ORDER BY caller ASC, operation ASC",
+                "SELECT d.caller, d.operation, d.binding, d.owner
+                 FROM broker_dispatch d
+                 LEFT JOIN broker_manual_reconciliation_requests m
+                   ON m.caller = d.caller AND m.operation = d.operation
+                 WHERE d.status = 'UNCERTAIN' AND m.operation IS NULL
+                 ORDER BY d.caller ASC, d.operation ASC",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -769,8 +778,9 @@ impl DispatchJournal for SqliteDispatchJournal {
         operation: Digest32,
         binding: Digest32,
         closed: Digest32,
+        nonce: Option<Digest32>,
     ) -> Result<Reservation, String> {
-        self.reserve_inner(caller, operation, binding, Some(closed), None)
+        self.reserve_inner(caller, operation, binding, Some(closed), nonce)
     }
     fn complete(
         &mut self,
@@ -800,5 +810,106 @@ impl DispatchJournal for SqliteDispatchJournal {
         }
         self.owners.remove(&slot);
         Ok(())
+    }
+}
+
+/// Escalated manual reconciliation record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualReconciliationRecord {
+    pub caller: String,
+    pub operation: Digest32,
+    pub reason: String,
+    pub created_at_ns: i64,
+}
+
+impl SqliteDispatchJournal {
+    /// Resolve an `UNCERTAIN` entry to `COMPLETED` after an upstream provider
+    /// idempotency query confirms the effect already succeeded. Does not require
+    /// the original in-memory owner handle so it works across daemon restarts.
+    pub fn reconcile_complete(
+        &mut self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        receipt: &[u8],
+    ) -> Result<bool, String> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let n = tx
+            .execute(
+                "UPDATE broker_dispatch SET status='COMPLETED', receipt=?4
+                 WHERE caller=?1 AND operation=?2 AND binding=?3 AND status='UNCERTAIN'",
+                params![caller, &operation.0[..], &binding.0[..], receipt],
+            )
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        self.owners.remove(&(caller.into(), operation));
+        Ok(n == 1)
+    }
+
+    /// Escalate an unresolved `UNCERTAIN` entry to manual reconciliation.
+    /// Idempotent on `(caller, operation)` and leaves the dispatch `UNCERTAIN`
+    /// so it is never automatically re-dispatched.
+    pub fn reconcile_escalate(
+        &mut self,
+        caller: &str,
+        operation: Digest32,
+        reason: &str,
+        now_ns: i64,
+    ) -> Result<(), String> {
+        if reason.trim().is_empty() {
+            return Err("reconciliation escalation reason required".into());
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT OR IGNORE INTO broker_manual_reconciliation_requests(caller, operation, reason, created_at_ns)
+             VALUES(?1, ?2, ?3, ?4)",
+            params![caller, &operation.0[..], reason, now_ns],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// List escalated manual reconciliation requests.
+    pub fn list_manual_reconciliations(&self) -> Result<Vec<ManualReconciliationRecord>, String> {
+        let mut stmt = self
+            .connection
+            .prepare(
+                "SELECT caller, operation, reason, created_at_ns
+                 FROM broker_manual_reconciliation_requests
+                 ORDER BY created_at_ns ASC, caller ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (caller, op_raw, reason, created_at_ns) = row.map_err(|e| e.to_string())?;
+            let operation =
+                Digest32(op_raw.try_into().map_err(|_| {
+                    "corrupted operation digest in manual reconciliation".to_owned()
+                })?);
+            out.push(ManualReconciliationRecord {
+                caller,
+                operation,
+                reason,
+                created_at_ns,
+            });
+        }
+        Ok(out)
     }
 }

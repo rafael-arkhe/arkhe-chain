@@ -1,0 +1,25 @@
+[profile.ci-postgres-full]
+# Unified local and CI profile selecting all 21 executable ignored PostgreSQL,
+# pgvector, and Kafka tests plus feature-gated postgres-integration tests across
+# arkhe-ask, arkhe-wormgraph, arkhe-runtime, arkhe-bugbounty, and arkhe-sql.
+#
+# Deliberately excludes:
+# - The 2 Azure OpenAI tests in apps/arkhe-ask/tests/providers.rs (require external LLM credentials)
+# - transactional_preview_outbox_and_real_cli in arkhe-runtime (requires trust-auth preview DB in kernel-and-contracts)
+default-filter = """
+(
+  package(arkhe-ask)
+  | package(arkhe-wormgraph)
+  | package(arkhe-runtime)
+  | package(arkhe-bugbounty)
+  | package(arkhe-sql)
+)
+- test(azure_generate_returns_text)
+- test(full_pipeline_real_llm_rejects_hallucination)
+- test(transactional_preview_outbox_and_real_cli)
+"""
+
+[profile.ci-postgres-full.junit]
+path = "junit-ci-postgres-full.xml"
+store-success-output = false
+store-failure-output = true
