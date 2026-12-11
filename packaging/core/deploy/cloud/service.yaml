@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: arkhe-verify-api
+  namespace: arkhe-verify-cloud
+  labels:
+    app: arkhe-verify-api
+spec:
+  type: ClusterIP
+  selector:
+    app: arkhe-verify-api
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP

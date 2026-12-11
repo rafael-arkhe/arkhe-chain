@@ -25,6 +25,22 @@ for v in data["vectors"]:
             assert all(re.fullmatch(r"[0-9a-f]{64}", h) for h in hs)
             assert all(x in ("left","right") for x in ds)
             assert all(x in ("node","bag") for x in ks)
+    elif v["component"] == "C2PA Manifest Parsing":
+        assert v["status"] == "READY", f"C2PA vector must be READY: {v['id']}"
+        if v["id"] == "C2PA-001":
+            cose = v.get("standard_cose_sign1")
+            assert isinstance(cose, dict), "C2PA-001 missing standard_cose_sign1"
+            assert cose.get("profile") == "c2pa-cose-sign1-x509-v1"
+            assert cose["positive"]["expected_status"] == "SIGNATURE_VALID"
+            assert cose["positive"]["expected_c2pa_standard_validation"] == "COSE_SIGN1_X509_VERIFIED"
+            assert cose["positive"]["expected_authority"] is False
+            assert cose["negative"]["expected_status"] == "SIGNATURE_INVALID"
+            assert cose["negative"]["expected_c2pa_standard_validation"] == "FAILED"
+            assert cose["negative"]["expected_authority"] is False
+
+c2pa_file = json.loads((root/"vectors/c2pa/valid-minimal.json").read_text())
+assert c2pa_file["id"] == "C2PA-001" and c2pa_file["status"] == "READY", "valid-minimal.json must be READY"
+assert "standard_cose_sign1" in c2pa_file, "valid-minimal.json missing standard_cose_sign1"
 
 print("PASS: static golden-vector contract")
 print("vectors:", len(data["vectors"]))

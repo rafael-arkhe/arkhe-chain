@@ -112,13 +112,26 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         }
         let request =
             serde_json::from_slice(&bytes).map_err(|_| "invalid authenticated policy JSON")?;
-        arkhe_verify_core::policy::verify_legacy(
-            &request,
-            &ctx,
-            intent,
-            worker,
-            policy.policy_digest,
-        )?;
+        if matches!(
+            self.resolver.required_formal_predicate(intent, policy),
+            Some(arkhe_core::formal_proof::FormalPredicate::PaymentMandate(_))
+        ) {
+            arkhe_verify_core::policy::verify_payment_legacy(
+                &request,
+                &ctx,
+                intent,
+                worker,
+                policy.policy_digest,
+            )?;
+        } else {
+            arkhe_verify_core::policy::verify_legacy(
+                &request,
+                &ctx,
+                intent,
+                worker,
+                policy.policy_digest,
+            )?;
+        }
         Ok(Some(request))
     }
     /// Read-only governance signal for escalation; it never grants authorization.

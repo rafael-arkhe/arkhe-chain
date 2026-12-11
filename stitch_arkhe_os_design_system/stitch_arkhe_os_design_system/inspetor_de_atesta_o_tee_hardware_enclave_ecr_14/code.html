@@ -1,134 +1,219 @@
 <!DOCTYPE html>
-
-<html lang="pt-BR"><head>
+<html lang="pt-BR">
+<head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
 <title>Arkhe Protocol Engine — Inspetor de Atestação Remota TEE e Enclave de Hardware</title>
+<!-- Material Symbols Outlined -->
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<!-- Fonts -->
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<!-- Tailwind CSS -->
 <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
 <script id="tailwind-config">
     tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          "colors": {
-            "primary-container": "#131b2e",
-            "surface-container-high": "#eae7e9",
-            "primary-fixed": "#dae2fd",
-            "tertiary-fixed": "#fcdeb5",
-            "status-pending-text": "#334155",
-            "on-tertiary": "#ffffff",
-            "on-error": "#ffffff",
-            "tertiary-fixed-dim": "#dec29a",
-            "status-fail-border": "#FECDD3",
-            "border-subtle": "#E5E7EB",
-            "status-pass-border": "#A7F3D0",
-            "inverse-surface": "#303032",
-            "on-surface": "#1b1b1d",
-            "on-error-container": "#93000a",
-            "surface-tint": "#565e74",
-            "surface-container-low": "#f6f3f5",
-            "on-primary-container": "#7c839b",
-            "status-warning-bg": "#FFFBEB",
-            "text-tertiary": "#6B7280",
-            "status-fail-text": "#BE123C",
-            "on-secondary-fixed": "#00174b",
-            "on-secondary-fixed-variant": "#003ea8",
-            "status-pending-bg": "#F1F5F9",
-            "status-fail-bg": "#FFF1F2",
-            "on-secondary-container": "#fefcff",
-            "secondary": "#0051d5",
-            "outline": "#76777d",
-            "error": "#ba1a1a",
-            "on-primary": "#ffffff",
-            "surface-container-lowest": "#ffffff",
-            "background": "#fcf8fa",
-            "on-secondary": "#ffffff",
-            "surface-variant": "#e4e2e4",
-            "surface": "#fcf8fa",
-            "primary-fixed-dim": "#bec6e0",
-            "surface-dim": "#dcd9db",
-            "secondary-container": "#316bf3",
-            "tertiary-container": "#271901",
-            "on-tertiary-container": "#98805d",
-            "on-surface-variant": "#45464d",
-            "inverse-on-surface": "#f3f0f2",
-            "text-primary": "#111827",
-            "inverse-primary": "#bec6e0",
-            "surface-container-highest": "#e4e2e4",
-            "border-muted": "#E2E8F0",
-            "tertiary": "#000000",
-            "surface-container": "#f0edef",
-            "error-container": "#ffdad6",
-            "canvas-base": "#FFFFFF",
-            "on-background": "#1b1b1d",
-            "status-warning-border": "#FDE68A",
-            "primary": "#000000",
-            "secondary-fixed": "#dbe1ff",
-            "status-pass-bg": "#ECFDF5",
-            "on-tertiary-fixed-variant": "#574425",
-            "surface-bright": "#fcf8fa",
-            "status-warning-text": "#B45309",
-            "on-tertiary-fixed": "#271901",
-            "status-pending-border": "#CBD5E1",
-            "text-secondary": "#4B5563",
-            "secondary-fixed-dim": "#b4c5ff",
-            "canvas-subtle": "#F9FAFB",
-            "outline-variant": "#c6c6cd",
-            "status-pass-text": "#047857",
-            "on-primary-fixed-variant": "#3f465c",
-            "on-primary-fixed": "#131b2e"
-          },
-          "borderRadius": {
-            "DEFAULT": "0.125rem",
-            "lg": "0.25rem",
-            "xl": "0.5rem",
-            "full": "0.75rem"
-          },
-          "spacing": {
-            "gutter-dense": "0.5rem",
-            "gutter": "1rem",
-            "space-2xl": "2rem",
-            "space-xl": "1.5rem",
-            "margin": "1.5rem",
-            "space-sm": "0.5rem",
-            "space-xs": "0.25rem",
-            "margin-compact": "1rem",
-            "space-md": "0.75rem",
-            "space-lg": "1rem"
-          },
-          "fontFamily": {
-            "label-sm": ["JetBrains Mono"],
-            "label-md": ["JetBrains Mono"],
-            "body-lg": ["Inter"],
-            "body-sm": ["Inter"],
-            "code-inline": ["JetBrains Mono"],
-            "headline-md": ["Inter"],
-            "headline-xl": ["Inter"],
-            "headline-sm": ["Inter"],
-            "headline-lg": ["Inter"],
-            "body-md": ["Inter"]
-          },
-          "fontSize": {
-            "label-sm": ["11px", { "lineHeight": "16px", "fontWeight": "500" }],
-            "label-md": ["13px", { "lineHeight": "18px", "fontWeight": "500" }],
-            "body-lg": ["16px", { "lineHeight": "24px", "fontWeight": "400" }],
-            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
-            "code-inline": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
-            "headline-md": ["20px", { "lineHeight": "28px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
-            "headline-xl": ["32px", { "lineHeight": "40px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
-            "headline-sm": ["16px", { "lineHeight": "24px", "fontWeight": "600" }],
-            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
-            "body-md": ["14px", { "lineHeight": "20px", "fontWeight": "400" }]
+  "darkMode": "class",
+  "theme": {
+    "extend": {
+      "borderRadius": {
+        "DEFAULT": "0.125rem",
+        "full": "0.75rem",
+        "lg": "0.25rem",
+        "xl": "0.5rem"
+      },
+      "colors": {
+        "background": "#fcf8fa",
+        "border-muted": "#E2E8F0",
+        "border-subtle": "#E5E7EB",
+        "canvas-base": "#FFFFFF",
+        "canvas-subtle": "#F9FAFB",
+        "error": "#ba1a1a",
+        "error-container": "#ffdad6",
+        "inverse-on-surface": "#f3f0f2",
+        "inverse-primary": "#bec6e0",
+        "inverse-surface": "#303032",
+        "on-background": "#1b1b1d",
+        "on-error": "#ffffff",
+        "on-error-container": "#93000a",
+        "on-primary": "#ffffff",
+        "on-primary-container": "#7c839b",
+        "on-primary-fixed": "#131b2e",
+        "on-primary-fixed-variant": "#3f465c",
+        "on-secondary": "#ffffff",
+        "on-secondary-container": "#fefcff",
+        "on-secondary-fixed": "#00174b",
+        "on-secondary-fixed-variant": "#003ea8",
+        "on-surface": "#1b1b1d",
+        "on-surface-variant": "#45464d",
+        "on-tertiary": "#ffffff",
+        "on-tertiary-container": "#98805d",
+        "on-tertiary-fixed": "#271901",
+        "on-tertiary-fixed-variant": "#574425",
+        "outline": "#76777d",
+        "outline-variant": "#c6c6cd",
+        "primary": "#000000",
+        "primary-container": "#131b2e",
+        "primary-fixed": "#dae2fd",
+        "primary-fixed-dim": "#bec6e0",
+        "secondary": "#0051d5",
+        "secondary-container": "#316bf3",
+        "secondary-fixed": "#dbe1ff",
+        "secondary-fixed-dim": "#b4c5ff",
+        "status-fail-bg": "#FFF1F2",
+        "status-fail-border": "#FECDD3",
+        "status-fail-text": "#BE123C",
+        "status-pass-bg": "#ECFDF5",
+        "status-pass-border": "#A7F3D0",
+        "status-pass-text": "#047857",
+        "status-pending-bg": "#F1F5F9",
+        "status-pending-border": "#CBD5E1",
+        "status-pending-text": "#334155",
+        "status-warning-bg": "#FFFBEB",
+        "status-warning-border": "#FDE68A",
+        "status-warning-text": "#B45309",
+        "surface": "#fcf8fa",
+        "surface-bright": "#fcf8fa",
+        "surface-container": "#f0edef",
+        "surface-container-high": "#eae7e9",
+        "surface-container-highest": "#e4e2e4",
+        "surface-container-low": "#f6f3f5",
+        "surface-container-lowest": "#ffffff",
+        "surface-dim": "#dcd9db",
+        "surface-tint": "#565e74",
+        "surface-variant": "#e4e2e4",
+        "tertiary": "#000000",
+        "tertiary-container": "#271901",
+        "tertiary-fixed": "#fcdeb5",
+        "tertiary-fixed-dim": "#dec29a",
+        "text-primary": "#111827",
+        "text-secondary": "#4B5563",
+        "text-tertiary": "#6B7280"
+      },
+      "fontFamily": {
+        "body-lg": [
+          "Inter"
+        ],
+        "body-md": [
+          "Inter"
+        ],
+        "body-sm": [
+          "Inter"
+        ],
+        "code-inline": [
+          "JetBrains Mono"
+        ],
+        "headline-lg": [
+          "Inter"
+        ],
+        "headline-md": [
+          "Inter"
+        ],
+        "headline-sm": [
+          "Inter"
+        ],
+        "headline-xl": [
+          "Inter"
+        ],
+        "label-md": [
+          "JetBrains Mono"
+        ],
+        "label-sm": [
+          "JetBrains Mono"
+        ]
+      },
+      "fontSize": {
+        "body-lg": [
+          "16px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "24px"
           }
-        }
+        ],
+        "body-md": [
+          "14px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "20px"
+          }
+        ],
+        "body-sm": [
+          "12px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "16px"
+          }
+        ],
+        "code-inline": [
+          "12px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "16px"
+          }
+        ],
+        "headline-lg": [
+          "24px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.015em",
+            "lineHeight": "32px"
+          }
+        ],
+        "headline-md": [
+          "20px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "28px"
+          }
+        ],
+        "headline-sm": [
+          "16px",
+          {
+            "fontWeight": "600",
+            "lineHeight": "24px"
+          }
+        ],
+        "headline-xl": [
+          "32px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "40px"
+          }
+        ],
+        "label-md": [
+          "13px",
+          {
+            "fontWeight": "500",
+            "lineHeight": "18px"
+          }
+        ],
+        "label-sm": [
+          "11px",
+          {
+            "fontWeight": "500",
+            "lineHeight": "16px"
+          }
+        ]
+      },
+      "spacing": {
+        "gutter": "1rem",
+        "gutter-dense": "0.5rem",
+        "margin": "1.5rem",
+        "margin-compact": "1rem",
+        "space-2xl": "2rem",
+        "space-lg": "1rem",
+        "space-md": "0.75rem",
+        "space-sm": "0.5rem",
+        "space-xl": "1.5rem",
+        "space-xs": "0.25rem"
       }
     }
-  </script>
+  }
+};
+</script>
 </head>
 <body class="bg-background text-text-primary antialiased font-body-sm selection:bg-border-muted">
 <!-- TOP APP BAR -->
@@ -599,4 +684,5 @@
 </div>
 </footer>
 </main>
-</body></html>
+</body>
+</html>

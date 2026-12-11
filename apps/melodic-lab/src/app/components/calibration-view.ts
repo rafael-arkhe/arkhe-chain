@@ -13,16 +13,16 @@ import { PipelineService } from '../services/pipeline.service';
         <div>
           <h2 class="text-base font-bold text-white flex items-center gap-2">
             <mat-icon class="text-purple-400 text-lg">science</mat-icon>
-            Conformal Calibration Test Bench (<code class="text-purple-300 font-mono text-sm">calibrate_threshold</code>)
+            Bancada de Calibração Conformal (<code class="text-purple-300 font-mono text-sm">calibrate_threshold</code>)
           </h2>
           <p class="text-xs text-slate-400">
-            Finite-sample false-positive guarantee via empirical negative null distribution (conformal quantiles).
+            Garantia de falsos positivos em amostra finita via distribuição nula empírica de negativos (quantis conformais).
           </p>
         </div>
 
         <div class="flex items-center space-x-2 text-xs font-mono">
           <span class="px-2.5 py-1 rounded-lg border" [class]="cal().calibration_valid ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30' : 'bg-rose-500/10 text-rose-300 border-rose-500/30'">
-            {{ cal().calibration_valid ? 'CALIBRATION VALID (ALPHA GUARANTEED)' : 'UNCALIBRATED' }}
+            {{ cal().calibration_valid ? 'CALIBRAÇÃO VÁLIDA (ALFA GARANTIDO)' : 'NÃO CALIBRADO' }}
           </span>
         </div>
       </div>
@@ -31,10 +31,10 @@ import { PipelineService } from '../services/pipeline.service';
       <div class="p-4 rounded-xl bg-slate-950/70 border border-slate-800 text-xs text-slate-300 space-y-2">
         <div class="flex items-center space-x-2 font-bold text-white">
           <mat-icon class="text-purple-400 text-base">balance</mat-icon>
-          <span>Conformal Method of Negatives & Empirical Null Distribution</span>
+          <span>Método Conformal de Negativos e Distribuição Nula Empírica</span>
         </div>
         <p class="leading-relaxed text-slate-400">
-          In copyright forensics, choosing an arbitrary similarity threshold (like 0.50) is legally indefensible. The Arkhe pipeline uses <strong class="text-slate-200">conformal prediction over negative pairs</strong>: unrelated pairs define the null distribution. The threshold is set to the <code class="text-amber-300 font-mono">k = ceil((n_cal + 1)(1 - &alpha;))</code>-th order statistic. Under exchangeability, this provides a distribution-free mathematical guarantee that the false positive rate will not exceed <strong class="text-purple-300">&alpha; ({{ (pipeline.alpha() * 100).toFixed(0) }}%)</strong>.
+          Na perícia de direitos autorais, escolher um limiar arbitrário de similaridade (como 0,50) é juridicamente indefensável. O pipeline Arkhe utiliza <strong class="text-slate-200">predição conformal sobre pares negativos</strong>: pares não relacionados definem a distribuição nula. O limiar é definido na estatística de ordem <code class="text-amber-300 font-mono">k = ceil((n_cal + 1)(1 - &alpha;))</code>. Sob permutabilidade, isso fornece uma garantia matemática livre de distribuição de que a taxa de falsos positivos não excederá <strong class="text-purple-300">&alpha; ({{ (pipeline.alpha() * 100).toFixed(0) }}%)</strong>.
         </p>
       </div>
 
@@ -43,7 +43,7 @@ import { PipelineService } from '../services/pipeline.service';
         <!-- Target Alpha -->
         <div class="space-y-1">
           <div class="flex justify-between text-slate-400">
-            <span>TARGET &alpha; (MAX FPR):</span>
+            <span>&alpha; ALVO (FPR MÁX.):</span>
             <span class="text-purple-300 font-bold">{{ (pipeline.alpha() * 100).toFixed(1) }}%</span>
           </div>
           <input
@@ -60,7 +60,7 @@ import { PipelineService } from '../services/pipeline.service';
         <!-- Calibration Fraction -->
         <div class="space-y-1">
           <div class="flex justify-between text-slate-400">
-            <span>CALIBRATION FRACTION:</span>
+            <span>FRAÇÃO DE CALIBRAÇÃO:</span>
             <span class="text-amber-300 font-bold">{{ (pipeline.calibrationFraction() * 100).toFixed(0) }}%</span>
           </div>
           <input
@@ -77,7 +77,7 @@ import { PipelineService } from '../services/pipeline.service';
         <!-- Random Seed -->
         <div class="space-y-1">
           <div class="flex justify-between text-slate-400">
-            <span>SHUFFLE SEED:</span>
+            <span>SEMENTE DE EMBARALHAMENTO:</span>
             <span class="text-sky-300 font-bold">{{ pipeline.randomSeed() }}</span>
           </div>
           <button
@@ -86,7 +86,7 @@ import { PipelineService } from '../services/pipeline.service';
             class="w-full py-1.5 rounded-lg border border-slate-800 bg-slate-900 hover:bg-slate-800 text-slate-300 text-xs font-mono flex items-center justify-center gap-1.5 transition"
           >
             <mat-icon class="text-sm text-sky-400">shuffle</mat-icon>
-            <span>Re-shuffle Negatives</span>
+            <span>Reembaralhar Negativos</span>
           </button>
         </div>
       </div>
@@ -94,37 +94,37 @@ import { PipelineService } from '../services/pipeline.service';
       <!-- Forensic Confusion Matrix & Metrics -->
       <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3 text-xs font-mono">
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
-          <span class="text-slate-500 block text-[10px]">CALIBRATED &tau;</span>
+          <span class="text-slate-500 block text-[10px]">&tau; CALIBRADO</span>
           <span class="text-base font-bold text-purple-400">{{ (cal().threshold * 100).toFixed(1) }}%</span>
-          <span class="text-[10px] text-slate-400">Decision Cutoff</span>
+          <span class="text-[10px] text-slate-400">Limiar de Decisão</span>
         </div>
 
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
-          <span class="text-slate-500 block text-[10px]">EMPIRICAL FPR</span>
+          <span class="text-slate-500 block text-[10px]">FPR EMPÍRICO</span>
           <span class="text-base font-bold text-emerald-400">{{ (cal().fpr * 100).toFixed(1) }}%</span>
-          <span class="text-[10px] text-slate-400">&le; {{ (cal().alpha * 100).toFixed(0) }}% bounded</span>
+          <span class="text-[10px] text-slate-400">&le; {{ (cal().alpha * 100).toFixed(0) }}% limitado</span>
         </div>
 
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
-          <span class="text-slate-500 block text-[10px]">RECALL (TPR)</span>
+          <span class="text-slate-500 block text-[10px]">REVOCAÇÃO (TPR)</span>
           <span class="text-base font-bold text-sky-400">{{ (cal().recall * 100).toFixed(1) }}%</span>
-          <span class="text-[10px] text-slate-400">{{ cal().tp }} / {{ cal().n_positives }} detected</span>
+          <span class="text-[10px] text-slate-400">{{ cal().tp }} / {{ cal().n_positives }} detectados</span>
         </div>
 
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
-          <span class="text-slate-500 block text-[10px]">PRECISION</span>
+          <span class="text-slate-500 block text-[10px]">PRECISÃO</span>
           <span class="text-base font-bold text-amber-400">{{ (cal().precision * 100).toFixed(1) }}%</span>
-          <span class="text-[10px] text-slate-400">Positive Predictive</span>
+          <span class="text-[10px] text-slate-400">Preditivo Positivo</span>
         </div>
 
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
-          <span class="text-slate-500 block text-[10px]">F1 SCORE</span>
+          <span class="text-slate-500 block text-[10px]">ESCORE F1</span>
           <span class="text-base font-bold text-white">{{ (cal().f1 * 100).toFixed(1) }}%</span>
-          <span class="text-[10px] text-slate-400">Harmonic Mean</span>
+          <span class="text-[10px] text-slate-400">Média Harmônica</span>
         </div>
 
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800">
-          <span class="text-slate-500 block text-[10px]">PAIRS BENCHMARK</span>
+          <span class="text-slate-500 block text-[10px]">PARES DE BENCHMARK</span>
           <span class="text-base font-bold text-slate-200">{{ cal().n_positives + cal().n_negatives }}</span>
           <span class="text-[10px] text-slate-400">{{ cal().n_positives }} Pos &bull; {{ cal().n_negatives }} Neg</span>
         </div>
@@ -133,8 +133,8 @@ import { PipelineService } from '../services/pipeline.service';
       <!-- Null Distribution Visual Spectrum -->
       <div class="space-y-2 pt-2">
         <div class="flex justify-between items-center text-xs font-mono text-slate-400">
-          <span>Similarity Distribution: Null Negatives vs. Benchmark Precedents</span>
-          <span class="text-purple-400 font-bold">Cutoff &tau; = {{ (cal().threshold * 100).toFixed(1) }}%</span>
+          <span>Distribuição de Similaridade: Negativos Nulos vs. Precedentes de Benchmark</span>
+          <span class="text-purple-400 font-bold">Limiar &tau; = {{ (cal().threshold * 100).toFixed(1) }}%</span>
         </div>
 
         <div class="relative bg-slate-950 rounded-xl border border-slate-800 p-4 h-24 flex items-center select-none overflow-hidden">
@@ -155,7 +155,7 @@ import { PipelineService } from '../services/pipeline.service';
             [style.left.%]="pipeline.similarityResult().normalizedScore * 100"
           >
             <span class="px-2 py-0.5 rounded-full bg-emerald-500 text-slate-950 font-mono text-[10px] font-extrabold shadow-lg shadow-emerald-500/50 flex items-center gap-1">
-              <mat-icon class="text-xs">flag</mat-icon> Active Case: {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%
+              <mat-icon class="text-xs">flag</mat-icon> Caso Ativo: {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%
             </span>
             <div class="w-1 h-12 bg-emerald-400"></div>
           </div>
@@ -172,9 +172,9 @@ import { PipelineService } from '../services/pipeline.service';
         </div>
 
         <div class="flex justify-between items-center text-[10px] font-mono text-slate-500">
-          <span>0.0% (Unrelated Null Works)</span>
-          <span class="text-purple-400 font-bold">&larr; Permissible Non-Infringing | Infringing Domain &rarr;</span>
-          <span>100.0% (Identical Motif)</span>
+          <span>0,0% (Obras Nulas Não Relacionadas)</span>
+          <span class="text-purple-400 font-bold">&larr; Faixa Sem Infração | Domínio de Infração &rarr;</span>
+          <span>100,0% (Motivo Idêntico)</span>
         </div>
       </div>
     </div>

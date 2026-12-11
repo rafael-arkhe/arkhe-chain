@@ -25,7 +25,7 @@ export default function CockpitCatalogue() {
         <section className="flex flex-col gap-3">
           <h2 className="m-0 text-ck-title text-ck-text">TriadGauge</h2>
           <div className="grid gap-4 md:grid-cols-3">
-            <TriadGauge kind="integrity" have={108} need={108} tau="LEMMA" detail="Ficheiros reconstruídos iguais aos digests esperados." />
+            <TriadGauge kind="integrity" have={108} need={108} tau="LEMMA" detail="Arquivos reconstruídos iguais aos digests esperados." />
             <TriadGauge kind="authority" have={2} need={3} tau="LEMMA" detail="Afirmado LEMMA com 2/3: o componente rebaixa para CONJECTURE." />
             <TriadGauge kind="availability" have={1} need={3} tau="PENDING" detail="Um operador de disponibilidade observado." />
           </div>
