@@ -53,7 +53,15 @@ reports failure before creating jobs. Its blob is unchanged from the original
 base commit, as recorded in verification.json. This result certifies the observed
 AGI environment execution only; it does not mark every repository workflow green.
 
-C2PA-001 remains CANDIDATE. Cosign publication, real Kubernetes admission and
-production conformance remain unexecuted. B.0.2 and the distributed architecture
-remain unfrozen. Factual model validity and AGI are not demonstrated by these tests.
-The [earlier local execution](EXECUTION.md) remains a separate historical record.
+C2PA-001 has been promoted to READY with native Rust standard C2PA COSE_Sign1
+(ES256/EdDSA) and offline X.509 certificate chain validation (`c2pa-cose-sign1-x509-v1`)
+exposed across `arkhe-verify-core`, `arkhe-verify-wasm`, `arkhe-verify-cli`, and
+`integrations/verify-mcp`, enforced by `verification/scripts/verify-vectors.py`.
+Keyless Cosign OCI publication and post-publication offline Rekor bundle verification
+are wired in `.github/workflows/arkhe-verify-release.yml` (preserving zero checkout
+in `sign-and-attest-release`), and parameterized fail-closed `ClusterImagePolicy`
+rendering plus ephemeral `kind` Sigstore Policy Controller admission gates are wired
+in `.github/workflows/multicloud-validate.yml`. Live cloud cluster provisioning,
+Argo CD sync, hardware HSM custody, B.0.2, and the distributed architecture remain
+out of scope / unfrozen. Factual model validity and AGI are not demonstrated by
+these tests. The [earlier local execution](EXECUTION.md) remains a separate historical record.
