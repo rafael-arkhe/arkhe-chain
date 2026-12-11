@@ -1,6 +1,8 @@
-//! On-prem seats, a file meter, a draft invoice, and an operator probe report.
+//! On-prem seats, a file meter, draft & commercial invoicing, and operator/customer SLA reports.
 //!
-//! Nothing here collects money or certifies an SLA. A draft invoice is not revenue.
+//! Draft invoices never collect payment (`collects_payment: false`). Commercial invoices
+//! (`status: "issued"`, `collects_payment: true`) require a published `commercial` price book,
+//! passing meter/DB reconciliation, and a verifiable payment reference / settlement adapter.
 
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -14,6 +16,13 @@ pub const CALLER_TOKEN_SCHEMA: &str = "arkhe-caller-token/v1";
 pub const CALLER_AUTH_KEY_SCHEMA: &str = "arkhe-caller-auth-key/v1";
 pub const CALLER_TOKEN_DOMAIN: &[u8] = b"ARKHE-CALLER-TOKEN-V1\n";
 pub const RECONCILE_SCHEMA: &str = "arkhe-reconcile/v1";
+pub const PRICE_BOOK_SCHEMA: &str = "arkhe-price-book/v1";
+pub const PRICE_BOOK_STATUS_OPERATOR: &str = "operator-supplied";
+pub const PRICE_BOOK_STATUS_COMMERCIAL: &str = "commercial";
+pub const INVOICE_DRAFT_SCHEMA: &str = "arkhe-invoice-draft/v1";
+pub const INVOICE_ISSUED_SCHEMA: &str = "arkhe-invoice/v1";
+pub const SIGNED_SLA_WINDOW_SCHEMA: &str = "arkhe-sla-window/v1";
+pub const SIGNED_SLA_WINDOW_DOMAIN: &[u8] = b"ARKHE-SLA-WINDOW-V1\n";
 
 /// Operator public key used to verify signed caller identity tokens (P-03).
 /// Separate from `X-Arkhe-Seat` (which remains strictly a metering unit).
@@ -323,29 +332,53 @@ pub enum MeterOutcome {
 pub struct PriceBook {
     pub schema: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_book_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_from: Option<DateTime<Utc>>,
     pub currency: String,
     pub unit_price_minor: i64,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+/// Verified settlement metadata required to issue a finalized commercial invoice.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CommercialIssuance {
+    pub invoice_id: String,
+    pub payment_reference: String,
+    pub settlement_adapter: String,
+    pub reconciliation_ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InvoiceDraft {
     pub schema: String,
     pub status: String,
     pub collects_payment: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invoice_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_book_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_reference: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_adapter: Option<String>,
     pub currency: String,
     pub unit_price_minor: i64,
     pub lines: Vec<InvoiceLine>,
     pub total_minor: i64,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub type Invoice = InvoiceDraft;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InvoiceLine {
     pub seat: String,
     pub units: u64,
     pub amount_minor: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SlaSpec {
     pub schema: String,
@@ -355,11 +388,34 @@ pub struct SlaSpec {
     pub max_failed_probes: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Probe {
     pub at: DateTime<Utc>,
     pub ok: bool,
+}
+
+/// Signed service window authorizing customer-facing SLA reporting when backed
+/// by external synthetic probes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SignedSlaWindow {
+    pub schema: String,
+    pub customer_id: String,
+    pub spec: SlaSpec,
+    pub external_probe_source: String,
+    pub signature: String,
+}
+
+/// Synthetic probe observation with explicit provenance (`external: true` required
+/// for customer-facing commitment reports).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalProbe {
+    pub at: DateTime<Utc>,
+    pub ok: bool,
+    pub probe_source: String,
+    pub external: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -436,9 +492,9 @@ pub fn record(dir: &Path, event: &MeterEvent) -> anyhow::Result<MeterOutcome> {
     Ok(MeterOutcome::Appended)
 }
 
-pub fn bill(dir: &Path, book: &PriceBook) -> anyhow::Result<InvoiceDraft> {
-    if book.schema != "arkhe-price-book/v1" || book.status != "operator-supplied" {
-        anyhow::bail!("price book must be operator-supplied arkhe-price-book/v1");
+fn validate_price_book_common(book: &PriceBook) -> anyhow::Result<()> {
+    if book.schema != PRICE_BOOK_SCHEMA {
+        anyhow::bail!("price book schema must be {PRICE_BOOK_SCHEMA}");
     }
     if book.currency.len() != 3 || !book.currency.chars().all(|char| char.is_ascii_uppercase()) {
         anyhow::bail!("currency must be three uppercase letters");
@@ -446,6 +502,16 @@ pub fn bill(dir: &Path, book: &PriceBook) -> anyhow::Result<InvoiceDraft> {
     if book.unit_price_minor < 0 {
         anyhow::bail!("unit price cannot be negative");
     }
+    if book.status == PRICE_BOOK_STATUS_COMMERCIAL {
+        match book.price_book_id.as_deref() {
+            Some(id) if valid_key(id) => {}
+            _ => anyhow::bail!("commercial price book requires a valid price_book_id"),
+        }
+    }
+    Ok(())
+}
+
+fn compute_invoice_lines(dir: &Path, unit_price_minor: i64) -> anyhow::Result<(Vec<InvoiceLine>, i64)> {
     let mut units_by_seat: BTreeMap<String, u64> = BTreeMap::new();
     for event in read_events(&dir.join("events.jsonl"))? {
         let total = units_by_seat.entry(event.seat).or_insert(0);
@@ -456,15 +522,30 @@ pub fn bill(dir: &Path, book: &PriceBook) -> anyhow::Result<InvoiceDraft> {
     for (seat, units) in units_by_seat {
         let amount = i64::try_from(units)
             .ok()
-            .and_then(|count| count.checked_mul(book.unit_price_minor))
+            .and_then(|count| count.checked_mul(unit_price_minor))
             .ok_or_else(|| anyhow::anyhow!("amount overflow"))?;
         total_minor = total_minor.checked_add(amount).ok_or_else(|| anyhow::anyhow!("amount overflow"))?;
         lines.push(InvoiceLine { seat, units, amount_minor: amount });
     }
+    Ok((lines, total_minor))
+}
+
+/// Emit a non-collecting draft invoice (`status: "draft"`, `collects_payment: false`).
+/// Accepts both `"operator-supplied"` and published `"commercial"` price books for draft preview.
+pub fn bill(dir: &Path, book: &PriceBook) -> anyhow::Result<InvoiceDraft> {
+    if book.status != PRICE_BOOK_STATUS_OPERATOR && book.status != PRICE_BOOK_STATUS_COMMERCIAL {
+        anyhow::bail!("price book status must be {PRICE_BOOK_STATUS_OPERATOR} or {PRICE_BOOK_STATUS_COMMERCIAL}");
+    }
+    validate_price_book_common(book)?;
+    let (lines, total_minor) = compute_invoice_lines(dir, book.unit_price_minor)?;
     Ok(InvoiceDraft {
-        schema: "arkhe-invoice-draft/v1".to_string(),
+        schema: INVOICE_DRAFT_SCHEMA.to_string(),
         status: "draft".to_string(),
         collects_payment: false,
+        invoice_id: None,
+        price_book_id: book.price_book_id.clone(),
+        payment_reference: None,
+        settlement_adapter: None,
         currency: book.currency.clone(),
         unit_price_minor: book.unit_price_minor,
         lines,
@@ -472,17 +553,66 @@ pub fn bill(dir: &Path, book: &PriceBook) -> anyhow::Result<InvoiceDraft> {
     })
 }
 
-pub fn observe_sla(spec: &SlaSpec, probes: &[Probe]) -> anyhow::Result<SlaReport> {
+/// Emit a finalized commercial invoice (`status: "issued"`, `collects_payment: true`).
+/// Requires a published `commercial` price book, passing reconciliation (`reconciliation_ok: true`),
+/// non-zero billable usage, and a verifiable payment reference / settlement adapter.
+pub fn bill_commercial(
+    dir: &Path,
+    book: &PriceBook,
+    issuance: &CommercialIssuance,
+) -> anyhow::Result<Invoice> {
+    if book.status != PRICE_BOOK_STATUS_COMMERCIAL {
+        anyhow::bail!("finalized commercial invoicing requires price book status {PRICE_BOOK_STATUS_COMMERCIAL}");
+    }
+    validate_price_book_common(book)?;
+    if book.unit_price_minor <= 0 {
+        anyhow::bail!("commercial price book unit_price_minor must be positive");
+    }
+    if !issuance.reconciliation_ok {
+        anyhow::bail!("cannot issue commercial invoice before meter/database reconciliation passes");
+    }
+    if !valid_key(&issuance.invoice_id) {
+        anyhow::bail!("invoice_id is out of range");
+    }
+    if !valid_key(&issuance.payment_reference) {
+        anyhow::bail!("payment_reference is out of range");
+    }
+    if !valid_id(&issuance.settlement_adapter) {
+        anyhow::bail!("settlement_adapter is out of range");
+    }
+    let (lines, total_minor) = compute_invoice_lines(dir, book.unit_price_minor)?;
+    if lines.is_empty() || total_minor <= 0 {
+        anyhow::bail!("cannot issue commercial invoice with zero billable usage");
+    }
+    Ok(InvoiceDraft {
+        schema: INVOICE_ISSUED_SCHEMA.to_string(),
+        status: "issued".to_string(),
+        collects_payment: true,
+        invoice_id: Some(issuance.invoice_id.clone()),
+        price_book_id: book.price_book_id.clone(),
+        payment_reference: Some(issuance.payment_reference.clone()),
+        settlement_adapter: Some(issuance.settlement_adapter.clone()),
+        currency: book.currency.clone(),
+        unit_price_minor: book.unit_price_minor,
+        lines,
+        total_minor,
+    })
+}
+
+fn validate_sla_spec(spec: &SlaSpec) -> anyhow::Result<()> {
     if spec.schema != "arkhe-sla/v1" {
         anyhow::bail!("sla schema is not arkhe-sla/v1");
     }
     if spec.window_end <= spec.window_start || spec.probe_interval_seconds == 0 || spec.probe_interval_seconds > 86_400 {
         anyhow::bail!("sla window or interval is out of range");
     }
-    let mut notes = vec!["this report is the operator's own probes, not a commitment sold to a customer".into()];
+    Ok(())
+}
+
+fn evaluate_probes(spec: &SlaSpec, probes: &[Probe], notes: &mut Vec<String>) -> (&'static str, u64) {
     if probes.is_empty() {
         notes.push("no probes in the window".into());
-        return Ok(report("INCONCLUSIVE", 0, notes));
+        return ("INCONCLUSIVE", 0);
     }
     let mut ordered = probes.to_vec();
     ordered.sort_by_key(|probe| probe.at);
@@ -490,27 +620,146 @@ pub fn observe_sla(spec: &SlaSpec, probes: &[Probe]) -> anyhow::Result<SlaReport
     let gap = |left: DateTime<Utc>, right: DateTime<Utc>| (right - left).num_seconds() > interval;
     if gap(spec.window_start, ordered[0].at) || gap(ordered[ordered.len() - 1].at, spec.window_end) {
         notes.push("probes do not cover the window".into());
-        return Ok(report("INCONCLUSIVE", ordered.iter().filter(|probe| !probe.ok).count() as u64, notes));
+        return ("INCONCLUSIVE", ordered.iter().filter(|probe| !probe.ok).count() as u64);
     }
     for pair in ordered.windows(2) {
         if gap(pair[0].at, pair[1].at) {
             notes.push("probes leave a gap inside the window".into());
-            return Ok(report("INCONCLUSIVE", ordered.iter().filter(|probe| !probe.ok).count() as u64, notes));
+            return ("INCONCLUSIVE", ordered.iter().filter(|probe| !probe.ok).count() as u64);
         }
     }
     let failed = ordered.iter().filter(|probe| !probe.ok).count() as u64;
     if failed > spec.max_failed_probes {
         notes.push("failed probes exceed the operator threshold".into());
-        return Ok(report("FAIL", failed, notes));
+        return ("FAIL", failed);
     }
-    Ok(report("COVERED", failed, notes))
+    ("COVERED", failed)
 }
 
-fn report(observed: &str, failed: u64, notes: Vec<String>) -> SlaReport {
+pub fn observe_sla(spec: &SlaSpec, probes: &[Probe]) -> anyhow::Result<SlaReport> {
+    validate_sla_spec(spec)?;
+    let mut notes = vec!["this report is the operator's own probes, not a commitment sold to a customer".into()];
+    let (observed, failed) = evaluate_probes(spec, probes, &mut notes);
+    Ok(report_with(observed, false, failed, notes))
+}
+
+fn is_internal_probe_source(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    lower.is_empty() || lower == "internal" || lower.starts_with("internal-") || lower.contains("operator-internal")
+}
+
+fn sla_window_preimage(window: &SignedSlaWindow) -> Vec<u8> {
+    let body = serde_json::json!({
+        "customer_id": window.customer_id,
+        "external_probe_source": window.external_probe_source,
+        "schema": window.schema,
+        "spec": {
+            "max_failed_probes": window.spec.max_failed_probes,
+            "probe_interval_seconds": window.spec.probe_interval_seconds,
+            "schema": window.spec.schema,
+            "window_end": window.spec.window_end.to_rfc3339(),
+            "window_start": window.spec.window_start.to_rfc3339(),
+        },
+    });
+    let mut out = SIGNED_SLA_WINDOW_DOMAIN.to_vec();
+    out.extend_from_slice(serde_json::to_string(&body).expect("json").as_bytes());
+    out
+}
+
+/// Sign a service window for opt-in customer-facing SLA reporting.
+pub fn sign_sla_window(
+    customer_id: &str,
+    spec: SlaSpec,
+    external_probe_source: &str,
+    seed: [u8; 32],
+) -> anyhow::Result<SignedSlaWindow> {
+    if !valid_id(customer_id) {
+        anyhow::bail!("customer_id is out of range");
+    }
+    validate_sla_spec(&spec)?;
+    if !valid_key(external_probe_source) || is_internal_probe_source(external_probe_source) {
+        anyhow::bail!("external_probe_source must name a non-internal synthetic probe source");
+    }
+    let mut window = SignedSlaWindow {
+        schema: SIGNED_SLA_WINDOW_SCHEMA.to_string(),
+        customer_id: customer_id.to_string(),
+        spec,
+        external_probe_source: external_probe_source.to_string(),
+        signature: String::new(),
+    };
+    let key = SigningKey::from_bytes(&seed);
+    let sig = key.sign(&sla_window_preimage(&window));
+    window.signature = hex::encode(sig.to_bytes());
+    Ok(window)
+}
+
+/// Verify a [`SignedSlaWindow`] against the operator's Ed25519 public key.
+pub fn verify_sla_window(window: &SignedSlaWindow, auth_key: &CallerAuthKey) -> anyhow::Result<()> {
+    if window.schema != SIGNED_SLA_WINDOW_SCHEMA {
+        anyhow::bail!("signed sla window schema is not {SIGNED_SLA_WINDOW_SCHEMA}");
+    }
+    if !valid_id(&window.customer_id) {
+        anyhow::bail!("customer_id is out of range");
+    }
+    validate_sla_spec(&window.spec)?;
+    if !valid_key(&window.external_probe_source) || is_internal_probe_source(&window.external_probe_source) {
+        anyhow::bail!("external_probe_source must name a non-internal synthetic probe source");
+    }
+    let vk = validate_caller_auth_key(auth_key)?;
+    let sig_bytes = hex::decode(&window.signature)?;
+    let sig = Signature::from_slice(&sig_bytes)
+        .map_err(|_| anyhow::anyhow!("signed sla window signature length invalid"))?;
+    vk.verify_strict(&sla_window_preimage(window), &sig)
+        .map_err(|_| anyhow::anyhow!("signed sla window signature verification failed"))?;
+    Ok(())
+}
+
+/// Evaluate a customer-facing SLA report backed by a verified [`SignedSlaWindow`]
+/// and external synthetic probes. Internal probes are always marked
+/// `customer_commitment: false`.
+pub fn observe_customer_sla(
+    window: &SignedSlaWindow,
+    auth_key: &CallerAuthKey,
+    probes: &[ExternalProbe],
+) -> anyhow::Result<SlaReport> {
+    verify_sla_window(window, auth_key)?;
+    let mut notes = Vec::new();
+    if probes.is_empty() {
+        notes.push("no external synthetic probes in the window; customer_commitment remains false".into());
+        return Ok(report_with("INCONCLUSIVE", false, 0, notes));
+    }
+    let mut has_internal = false;
+    let mut raw_probes = Vec::with_capacity(probes.len());
+    for probe in probes {
+        if !probe.external || is_internal_probe_source(&probe.probe_source) {
+            has_internal = true;
+        } else if probe.probe_source != window.external_probe_source {
+            anyhow::bail!(
+                "external probe source {} does not match signed service window source {}",
+                probe.probe_source,
+                window.external_probe_source
+            );
+        }
+        raw_probes.push(Probe { at: probe.at, ok: probe.ok });
+    }
+    let customer_commitment = !has_internal;
+    if has_internal {
+        notes.push("internal probes detected; customer_commitment remains false".into());
+    } else {
+        notes.push(format!(
+            "backed by signed service window for customer {} and external synthetic probes ({})",
+            window.customer_id, window.external_probe_source
+        ));
+    }
+    let (observed, failed) = evaluate_probes(&window.spec, &raw_probes, &mut notes);
+    Ok(report_with(observed, customer_commitment, failed, notes))
+}
+
+fn report_with(observed: &str, customer_commitment: bool, failed: u64, notes: Vec<String>) -> SlaReport {
     SlaReport {
         schema: "arkhe-sla-report/v1".to_string(),
         observed: observed.to_string(),
-        customer_commitment: false,
+        customer_commitment,
         failed_probes: failed,
         notes,
     }
@@ -588,6 +837,8 @@ mod tests {
         let book = PriceBook {
             schema: "arkhe-price-book/v1".into(),
             status: "operator-supplied".into(),
+            price_book_id: None,
+            effective_from: None,
             currency: "USD".into(),
             unit_price_minor: 100,
         };
@@ -598,6 +849,106 @@ mod tests {
         let adopted = PriceBook { status: "not-adopted".into(), ..book };
         assert!(bill(&dir, &adopted).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commercial_billing_supports_draft_and_issued_states_with_reconciliation_gate() {
+        let dir = std::env::temp_dir().join(format!("arkhe-commercial-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        record(&dir, &event("k-c1")).unwrap();
+        record(&dir, &event("k-c2")).unwrap();
+
+        let commercial_book = PriceBook {
+            schema: PRICE_BOOK_SCHEMA.into(),
+            status: PRICE_BOOK_STATUS_COMMERCIAL.into(),
+            price_book_id: Some("pb-onprem-2026-v1".into()),
+            effective_from: Some(Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap()),
+            currency: "USD".into(),
+            unit_price_minor: 50,
+        };
+
+        // Draft preview from commercial price book still does not collect payment.
+        let draft = bill(&dir, &commercial_book).unwrap();
+        assert_eq!(draft.status, "draft");
+        assert!(!draft.collects_payment);
+        assert_eq!(draft.total_minor, 100);
+
+        let issuance = CommercialIssuance {
+            invoice_id: "inv-2026-0001".into(),
+            payment_reference: "wire-ref-998877".into(),
+            settlement_adapter: "wire-transfer".into(),
+            reconciliation_ok: true,
+        };
+        let issued = bill_commercial(&dir, &commercial_book, &issuance).unwrap();
+        assert_eq!(issued.schema, INVOICE_ISSUED_SCHEMA);
+        assert_eq!(issued.status, "issued");
+        assert!(issued.collects_payment);
+        assert_eq!(issued.total_minor, 100);
+        assert_eq!(issued.invoice_id.as_deref(), Some("inv-2026-0001"));
+        assert_eq!(issued.price_book_id.as_deref(), Some("pb-onprem-2026-v1"));
+        assert_eq!(issued.payment_reference.as_deref(), Some("wire-ref-998877"));
+        assert_eq!(issued.settlement_adapter.as_deref(), Some("wire-transfer"));
+
+        // Must refuse commercial issuance if reconciliation failed.
+        let un_reconciled = CommercialIssuance { reconciliation_ok: false, ..issuance.clone() };
+        assert!(bill_commercial(&dir, &commercial_book, &un_reconciled).is_err());
+
+        // Must refuse commercial issuance with operator-supplied price book.
+        let operator_book = PriceBook { status: PRICE_BOOK_STATUS_OPERATOR.into(), ..commercial_book };
+        assert!(bill_commercial(&dir, &operator_book, &issuance).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn customer_sla_requires_signed_window_and_external_probes() {
+        let seed = [0x77u8; 32];
+        let pub_hex = hex::encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+        let auth_key = CallerAuthKey {
+            schema: CALLER_AUTH_KEY_SCHEMA.into(),
+            public_key_hex: pub_hex,
+        };
+        let start = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        let spec = SlaSpec {
+            schema: "arkhe-sla/v1".into(),
+            window_start: start,
+            window_end: start + chrono::Duration::minutes(2),
+            probe_interval_seconds: 60,
+            max_failed_probes: 0,
+        };
+        let window = sign_sla_window("partner-acme", spec.clone(), "synthetic-external-v1", seed).unwrap();
+
+        // External probes with valid signed window -> customer_commitment: true.
+        let external_probes = vec![
+            ExternalProbe { at: start, ok: true, probe_source: "synthetic-external-v1".into(), external: true },
+            ExternalProbe { at: start + chrono::Duration::seconds(60), ok: true, probe_source: "synthetic-external-v1".into(), external: true },
+            ExternalProbe { at: spec.window_end, ok: true, probe_source: "synthetic-external-v1".into(), external: true },
+        ];
+        let report = observe_customer_sla(&window, &auth_key, &external_probes).unwrap();
+        assert_eq!(report.observed, "COVERED");
+        assert!(report.customer_commitment);
+
+        // Internal probes always stay customer_commitment: false.
+        let mut mixed_probes = external_probes.clone();
+        mixed_probes[1].external = false;
+        let internal_report = observe_customer_sla(&window, &auth_key, &mixed_probes).unwrap();
+        assert_eq!(internal_report.observed, "COVERED");
+        assert!(!internal_report.customer_commitment);
+
+        // Empty probes stay INCONCLUSIVE and customer_commitment: false.
+        let empty_report = observe_customer_sla(&window, &auth_key, &[]).unwrap();
+        assert_eq!(empty_report.observed, "INCONCLUSIVE");
+        assert!(!empty_report.customer_commitment);
+
+        // Tampered signed window is rejected.
+        let mut tampered = window.clone();
+        tampered.customer_id = "other-partner".into();
+        assert!(observe_customer_sla(&tampered, &auth_key, &external_probes).is_err());
+
+        // Mismatched external probe source is rejected.
+        let mut wrong_source = external_probes;
+        wrong_source[0].probe_source = "other-external-probe".into();
+        assert!(observe_customer_sla(&window, &auth_key, &wrong_source).is_err());
     }
 
     #[test]
