@@ -13,6 +13,8 @@ missing = required - set(ids)
 assert not missing, f"missing vectors: {sorted(missing)}"
 
 for v in data["vectors"]:
+    if v["component"] == "C2PA Manifest Parsing":
+        assert v["status"] == "READY", f"C2PA vector must be READY: {v['id']} ({v['status']})"
     if v["component"] == "WormGraph MMR":
         assert v["status"] == "READY", v["id"]
         proofs = v["expected_output"]["proofs"]
@@ -41,6 +43,9 @@ for v in data["vectors"]:
 c2pa_file = json.loads((root/"vectors/c2pa/valid-minimal.json").read_text())
 assert c2pa_file["id"] == "C2PA-001" and c2pa_file["status"] == "READY", "valid-minimal.json must be READY"
 assert "standard_cose_sign1" in c2pa_file, "valid-minimal.json missing standard_cose_sign1"
+
+c2pa_minimal = json.loads((root/"vectors/c2pa/valid-minimal.json").read_text())
+assert c2pa_minimal["id"] == "C2PA-001" and c2pa_minimal["status"] == "READY", "valid-minimal.json must be READY"
 
 print("PASS: static golden-vector contract")
 print("vectors:", len(data["vectors"]))

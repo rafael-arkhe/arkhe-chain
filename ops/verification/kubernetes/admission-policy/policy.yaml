@@ -8,7 +8,11 @@ apiVersion: policy.sigstore.dev/v1beta1
 kind: ClusterImagePolicy
 metadata:
   name: arkhe-signed-images
+  annotations:
+    arkhe.io/overlay-source: ops/multicloud/charts/arkhe-service
+    arkhe.io/fail-closed-webhook-policy: Fail
 spec:
+  mode: enforce
   images:
     - glob: "ghcr.io/rafael-arkhe/arkhe-provenance-mcp@*"
   authorities:

@@ -152,6 +152,11 @@ jobs:
       - name: Push arkhe-provenance-mcp to GHCR and record immutable OCI digest
         id: publish
         shell: bash
+        env:
+          OWNER: ${{ github.repository_owner }}
+          SHA: ${{ github.sha }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           OWNER_LOWER=$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
@@ -208,6 +213,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Flatten release assets and verify consolidated checksums
+        id: release_image
         shell: bash
         run: |
           set -euo pipefail
@@ -245,6 +251,7 @@ jobs:
             signed-bundle/oci-image-ref.txt
             signed-bundle/trusted_root.json
             ${{ steps.attest.outputs.bundle-path }}
+            ${{ steps.attest_image.outputs.bundle-path }}
           if-no-files-found: error
           retention-days: 30
 

@@ -81,6 +81,16 @@ jobs:
             helm template arkhe-ask "$chart" -f "$chart/values-$cloud.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime > "/tmp/arkhe-$cloud.yaml"
             grep -q "kind: ClusterImagePolicy" "/tmp/arkhe-$cloud.yaml"
           done
+          # Negative check: base values.yaml with empty authorities MUST fail helm lint
+          if helm lint "$chart" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime >/dev/null 2>&1; then
+            echo "FAIL: helm lint unexpectedly passed with empty authorities" >&2
+            exit 1
+          fi
+          # Negative check: wildcard identity MUST fail helm template
+          if helm template arkhe-ask "$chart" -f "$chart/values-aws.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set 'admissionPolicy.authorities[0].keyless.identities[0].subject=https://github.com/rafael-arkhe/*' >/dev/null 2>&1; then
+            echo "FAIL: helm template unexpectedly accepted wildcard identity" >&2
+            exit 1
+          fi
       - uses: hashicorp/setup-terraform@v3
         with: { terraform_version: 1.10.5 }
       - run: terraform fmt -recursive -check ops/multicloud/infra
