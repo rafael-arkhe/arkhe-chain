@@ -635,6 +635,10 @@
     {
       "path": "packaging/core",
       "reason": "Core empacotado das semanas 0 a 6: recibo, armazenamento em diretório e endpoint de verificação. Workspace e lock próprios. Não substitui o runtime nem o verify-core."
+    },
+    {
+      "path": "verification/c2pa-sidecar",
+      "reason": "Sidecar nativo isolado baseado em c2pa-rs para validação padrão COSE_Sign1, X.509 e JUMBF offline; mantém arkhe-verify-core e o bundle WASM livres de dependências X.509."
     }
   ]
 }

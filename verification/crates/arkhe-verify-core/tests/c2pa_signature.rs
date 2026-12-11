@@ -244,3 +244,63 @@ fn envelope_deserialization_rejects_unknown_fields() {
     let parsed: Result<Envelope, _> = serde_json::from_str(raw);
     assert!(parsed.is_err());
 }
+
+#[test]
+fn sidecar_standard_verdict_binds_valid_and_rejects_untrusted_or_mismatched() {
+    use arkhe_verify_core::c2pa::signature::{verify_with_sidecar_verdict, SIDECAR_PROFILE};
+
+    let claim = claim();
+    let signature = signed(&claim, "signer-1", "arkhe.test", "Ed25519");
+    let env = envelope(&claim, "signer-1", "arkhe.test", "Ed25519", &signature);
+    let root_json = roots(active_root());
+
+    // Local-only mode when sidecar verdict is None
+    let local = verify_with_sidecar_verdict(&env, &root_json, None).unwrap();
+    assert_eq!(local.c2pa_standard_validation, "NOT_PERFORMED");
+    assert!(local.findings.iter().any(|f| f.contains("local-only")));
+
+    let valid_sidecar = json!({
+        "schema": 1,
+        "profile": SIDECAR_PROFILE,
+        "status": "C2PA_STANDARD_VALID",
+        "c2pa_standard_validation": "VALID",
+        "provenance_verification": "VERIFIED",
+        "asset_sha256": "a".repeat(64),
+        "trust_anchors_sha256": "b".repeat(64),
+        "claim_canonical_sha256": local.claim_canonical_sha256,
+        "manifest_label": "urn:uuid:test-manifest",
+        "trust_chain_valid": true,
+        "ocsp_network_disabled": true,
+        "authority": false,
+        "findings": ["standard C2PA COSE_Sign1 verified offline"]
+    });
+    let merged =
+        verify_with_sidecar_verdict(&env, &root_json, Some(&valid_sidecar.to_string())).unwrap();
+    assert_eq!(merged.status, "SIGNATURE_VALID");
+    assert_eq!(merged.signature_verified, true);
+    assert_eq!(merged.c2pa_standard_validation, "VALID");
+    assert_eq!(merged.provenance_verification, "VERIFIED");
+    assert!(!merged.authority);
+
+    // Untrusted sidecar verdict fails closed even if local Ed25519 verified
+    let mut untrusted = valid_sidecar.clone();
+    untrusted["status"] = json!("TRUST_ROOT_REJECTED");
+    untrusted["c2pa_standard_validation"] = json!("UNTRUSTED");
+    untrusted["provenance_verification"] = json!("FAILED");
+    untrusted["trust_chain_valid"] = json!(false);
+    let rejected =
+        verify_with_sidecar_verdict(&env, &root_json, Some(&untrusted.to_string())).unwrap();
+    assert_eq!(rejected.status, "TRUST_ROOT_REJECTED");
+    assert!(!rejected.signature_verified);
+    assert_eq!(rejected.c2pa_standard_validation, "UNTRUSTED");
+
+    // Claim digest mismatch is an error
+    let mut mismatched = valid_sidecar.clone();
+    mismatched["claim_canonical_sha256"] = json!("0".repeat(64));
+    assert!(verify_with_sidecar_verdict(&env, &root_json, Some(&mismatched.to_string())).is_err());
+
+    // Sidecar verdict without offline/OCSP-disabled flag is rejected
+    let mut online = valid_sidecar.clone();
+    online["ocsp_network_disabled"] = json!(false);
+    assert!(verify_with_sidecar_verdict(&env, &root_json, Some(&online.to_string())).is_err());
+}

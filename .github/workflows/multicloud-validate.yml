@@ -48,15 +48,40 @@ jobs:
           cargo test --locked -p arkhe-wormgraph --test fencing_postgres -- --ignored
       - uses: azure/setup-helm@v4.3.0
         with: { version: v3.17.3 }
-      - name: Render both clouds with validation-only image
+      - name: Render both clouds with validation-only image and enforce non-empty ClusterImagePolicy authorities
         shell: bash
         run: |
           set -euo pipefail
           chart=ops/multicloud/charts/arkhe-service
           for cloud in aws azure; do
             helm lint "$chart" -f "$chart/values-$cloud.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime
-            helm template arkhe-ask "$chart" -f "$chart/values-$cloud.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime > "/tmp/arkhe-$cloud.yaml"
+            helm lint "$chart" -f "$chart/values-$cloud.yaml" -f "$chart/values-$cloud-staging.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime
+            helm template arkhe-ask "$chart" -f "$chart/values-$cloud.yaml" -f "$chart/values-$cloud-staging.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime > "/tmp/arkhe-$cloud.yaml"
+            python3 - "/tmp/arkhe-$cloud.yaml" <<'PY'
+          import re, sys
+          text = open(sys.argv[1], encoding="utf-8").read()
+          assert "kind: ClusterImagePolicy" in text, "missing ClusterImagePolicy"
+          assert "mode: enforce" in text, "ClusterImagePolicy must use mode: enforce"
+          assert "authorities: []" not in text, "authorities must be non-empty"
+          assert "issuerRegExp" not in text and "subjectRegExp" not in text, "regex identities forbidden"
+          issuers = re.findall(r"^\s*-?\s*issuer:\s*([^\s#]+)", text, flags=re.MULTILINE)
+          subjects = re.findall(r"^\s*-?\s*subject:\s*([^\s#]+)", text, flags=re.MULTILINE)
+          assert issuers and subjects, "exact issuer and subject required"
+          for val in issuers + subjects:
+              assert "*" not in val, f"wildcard identity forbidden: {val}"
+          print("PASS ClusterImagePolicy rendered for", sys.argv[1])
+          PY
           done
+          # Negative check: base values.yaml with empty authorities MUST fail helm lint
+          if helm lint "$chart" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime >/dev/null 2>&1; then
+            echo "FAIL: helm lint unexpectedly passed with empty authorities" >&2
+            exit 1
+          fi
+          # Negative check: wildcard identity MUST fail helm template
+          if helm template arkhe-ask "$chart" -f "$chart/values-aws.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set 'admissionPolicy.authorities[0].keyless.identities[0].subject=https://github.com/rafael-arkhe/*' >/dev/null 2>&1; then
+            echo "FAIL: helm template unexpectedly accepted wildcard identity" >&2
+            exit 1
+          fi
       - uses: hashicorp/setup-terraform@v3
         with: { terraform_version: 1.10.5 }
       - run: terraform fmt -recursive -check ops/multicloud/infra

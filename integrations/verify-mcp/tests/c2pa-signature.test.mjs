@@ -65,3 +65,43 @@ test("malformed envelopes and oversized tool input are rejected", async () => {
   }));
   await assert.rejects(verifyC2paSignature({ envelopeJson: "x".repeat(65537), trustRootsJson: "{}" }));
 });
+
+test("local-only Ed25519 profile is explicitly labeled LOCAL_ONLY_ED25519 and sidecar mode validates standard inputs", async () => {
+  const local = await verifyC2paSignature({
+    envelopeJson: JSON.stringify(envelope(claim())),
+    trustRootsJson: JSON.stringify(roots()),
+  });
+  assert.equal(local.verification_scope, "LOCAL_ONLY_ED25519");
+  assert.equal(local.c2pa_standard_validation, "NOT_PERFORMED");
+
+  // Standard mode without sidecar binary path fails closed
+  await assert.rejects(
+    verifyC2paSignature({
+      assetBase64: Buffer.from("not-a-jpeg").toString("base64"),
+      assetMimeType: "image/jpeg",
+      trustAnchorsPem: "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+    }),
+    /sidecarBinaryPath/,
+  );
+
+  // Standard mode invoking the compiled native arkhe-c2pa-sidecar returns structured INVALID verdict for non-C2PA bytes
+  const sidecarPath = new URL(
+    "../../../verification/c2pa-sidecar/target/debug/arkhe-c2pa-sidecar",
+    import.meta.url,
+  );
+  const { existsSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const binPath = fileURLToPath(sidecarPath);
+  if (existsSync(binPath)) {
+    const verdict = await verifyC2paSignature({
+      assetBase64: Buffer.from("not-a-c2pa-asset").toString("base64"),
+      assetMimeType: "image/jpeg",
+      trustAnchorsPem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+      sidecarBinaryPath: binPath,
+    });
+    assert.equal(verdict.verification_scope, "STANDARD_C2PA_SIDECAR");
+    assert.equal(verdict.c2pa_standard_validation, "INVALID");
+    assert.equal(verdict.ocsp_network_disabled, true);
+    assert.equal(verdict.authority, false);
+  }
+});

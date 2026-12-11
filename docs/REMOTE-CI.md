@@ -53,7 +53,16 @@ reports failure before creating jobs. Its blob is unchanged from the original
 base commit, as recorded in verification.json. This result certifies the observed
 AGI environment execution only; it does not mark every repository workflow green.
 
-C2PA-001 remains CANDIDATE. Cosign publication, real Kubernetes admission and
-production conformance remain unexecuted. B.0.2 and the distributed architecture
-remain unfrozen. Factual model validity and AGI are not demonstrated by these tests.
-The [earlier local execution](EXECUTION.md) remains a separate historical record.
+C2PA-001 has been promoted to `READY` and verified offline via the decoupled
+`verification/c2pa-sidecar` (`c2pa-rs`) native binary performing standard COSE_Sign1,
+X.509, and JUMBF validation with OCSP/network disabled while keeping `arkhe-verify-core`
+and `arkhe-verify-wasm` free of X.509/JUMBF crates. `.github/workflows/arkhe-verify-release.yml`
+now pushes `arkhe-provenance-mcp` by digest to GHCR, signs with keyless Cosign OIDC, and
+publishes persistent DSSE attestations (`create-storage-record: true`), paired with DSSE
+policy binding in `integrations/cosign`. `ClusterImagePolicy` overlays for AWS EKS and
+Azure AKS (`ops/multicloud/charts/arkhe-service`) and the gated
+`.github/workflows/staging-promotion.yml` admission-probe workflow are enforced in CI;
+live cloud cluster execution awaits protected release/manual environment approval.
+B.0.2 and the distributed architecture remain unfrozen. Factual model validity and AGI
+are not demonstrated by these tests. The [earlier local execution](EXECUTION.md) remains
+a separate historical record.

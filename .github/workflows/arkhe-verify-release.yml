@@ -81,6 +81,9 @@ jobs:
     name: build-docker-image
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -137,16 +140,48 @@ jobs:
                       raise
                   time.sleep(1)
           '
-      - name: Export Docker image digest
+      - name: Log in to GHCR
+        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push arkhe-provenance-mcp to GHCR and export immutable digest
         shell: bash
+        env:
+          OWNER: ${{ github.repository_owner }}
+          SHA: ${{ github.sha }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           mkdir -p packaging/core/dist
-          docker image inspect --format '{{.Id}}' arkhe-provenance-mcp:local > packaging/core/dist/docker-image-digest.txt
-          cat packaging/core/dist/docker-image-digest.txt
+          REPO="ghcr.io/$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')/arkhe-provenance-mcp"
+          TAG_SHA="${REPO}:sha-${SHA}"
+          docker tag arkhe-provenance-mcp:local "$TAG_SHA"
+          docker push "$TAG_SHA"
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG_REL="${REPO}:${REF_NAME}"
+            docker tag arkhe-provenance-mcp:local "$TAG_REL"
+            docker push "$TAG_REL"
+          fi
+          REPO_DIGEST="$(docker image inspect --format '{{index .RepoDigests 0}}' "$TAG_SHA")"
+          DIGEST="${REPO_DIGEST##*@}"
+          if [[ ! "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "Invalid pushed OCI image digest: $REPO_DIGEST" >&2
+            exit 1
+          fi
+          printf '%s\n' "$DIGEST" > packaging/core/dist/docker-image-digest.txt
+          printf '%s\n' "$REPO" > packaging/core/dist/docker-image-name.txt
+          printf '%s@%s\n' "$REPO" "$DIGEST" > packaging/core/dist/docker-image-ref.txt
+          cat packaging/core/dist/docker-image-ref.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arkhe-verify-docker-digest
-          path: packaging/core/dist/docker-image-digest.txt
+          path: |
+            packaging/core/dist/docker-image-digest.txt
+            packaging/core/dist/docker-image-name.txt
+            packaging/core/dist/docker-image-ref.txt
           retention-days: 30
 
   sign-and-attest-release:
@@ -159,6 +194,7 @@ jobs:
       actions: read
       id-token: write
       attestations: write
+      packages: write
     steps:
       # Zero checkout and zero execution of repository scripts in signing job.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -167,14 +203,40 @@ jobs:
           path: release-assets
           merge-multiple: false
       - name: Flatten release assets and verify consolidated checksums
+        id: release_image
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p signed-bundle
-          find release-assets -type f \( -name '*.zip' -o -name 'docker-image-digest.txt' \) -exec cp {} signed-bundle/ \;
+          find release-assets -type f \( -name '*.zip' -o -name 'docker-image-digest.txt' -o -name 'docker-image-name.txt' -o -name 'docker-image-ref.txt' \) -exec cp {} signed-bundle/ \;
           cd signed-bundle
-          sha256sum *.zip docker-image-digest.txt | tee RELEASE-SHA256SUMS
+          IMAGE_NAME="$(tr -d '[:space:]' < docker-image-name.txt)"
+          IMAGE_DIGEST="$(tr -d '[:space:]' < docker-image-digest.txt)"
+          IMAGE_REF="$(tr -d '[:space:]' < docker-image-ref.txt)"
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "Invalid image digest in artifact: $IMAGE_DIGEST" >&2
+            exit 1
+          fi
+          echo "name=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "digest=${IMAGE_DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "ref=${IMAGE_REF}" >> "$GITHUB_OUTPUT"
+          sha256sum *.zip docker-image-digest.txt docker-image-ref.txt | tee RELEASE-SHA256SUMS
           sha256sum --check --strict RELEASE-SHA256SUMS
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@3454372f433991a30290665c0495405953c305e8 # v3.8.1
+      - name: Log in to GHCR for keyless Cosign signing
+        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Sign pushed OCI image digest with keyless Cosign OIDC
+        shell: bash
+        env:
+          IMAGE_REF: ${{ steps.release_image.outputs.ref }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes --bundle signed-bundle/image.cosign.sigstore.json "$IMAGE_REF"
       - name: Attest release archives and checksums via Sigstore OIDC
         id: attest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
@@ -182,12 +244,23 @@ jobs:
           subject-path: |
             signed-bundle/RELEASE-SHA256SUMS
             signed-bundle/*.zip
-          create-storage-record: false
+          create-storage-record: true
+      - name: Attest pushed OCI image digest via Sigstore OIDC DSSE
+        id: attest_image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ steps.release_image.outputs.name }}
+          subject-digest: ${{ steps.release_image.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arkhe-verify-release-attestation
           path: |
             signed-bundle/RELEASE-SHA256SUMS
+            signed-bundle/docker-image-ref.txt
+            signed-bundle/image.cosign.sigstore.json
             ${{ steps.attest.outputs.bundle-path }}
+            ${{ steps.attest_image.outputs.bundle-path }}
           if-no-files-found: error
           retention-days: 30

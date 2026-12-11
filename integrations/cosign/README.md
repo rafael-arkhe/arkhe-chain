@@ -86,10 +86,13 @@ GGUF completo; os digests adicionais são derivados localmente desses bytes.
 
 ## Limites demonstrados
 
-São aceitos bundles protobuf Sigstore `messageSignature` com certificado X.509.
-Bundles com chave pública simples, envelopes DSSE/in-toto e o bundle Ed25519
-próprio de `arkhe-gguf-lab@1` são rejeitados. DSSE exigiria política adicional
-para vincular os subjects da atestação ao modelo.
+São aceitos bundles protobuf Sigstore `messageSignature` (`verify-blob`, `verify-gguf`)
+e envelopes DSSE/in-toto (`verify-dsse` / `verify-attestation`) com certificado X.509
+Fulcio. Para DSSE, a política exige `predicateType` exato (e opcionalmente
+`expectedSubjectName` exato) e vincula o digest SHA-256 do artefato ou imagem OCI
+(`--digest sha256:...`) aos `subject` do statement `application/vnd.in-toto+json`.
+Bundles com chave pública simples e o bundle Ed25519 próprio de `arkhe-gguf-lab@1`
+continuam rejeitados.
 
 A execução positiva real foi feita sobre a fixture pública `hello, world!`.
 O caminho GGUF foi testado com parsing válido e rejeição de assinatura
