@@ -1,4 +1,4 @@
-# Arkhe OS — Sistema Operativo Zero-Trust & Servidor MCP de IA
+# Arkhe OS — Sistema Operacional Zero-Trust & Servidor MCP de IA
 
 [![Rust](https://img.shields.io/badge/Rust-1.87.0-orange.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
@@ -24,7 +24,7 @@ O Arkhe é estruturado de forma modular e hierárquica para garantir isolamento 
 │ Camada 2 — Servidor MCP de IA (Fail-Closed)                     │
 │ (ai-core, ai-context, ai-routing, ai-verify, ai-mcp)             │
 ├─────────────────────────────────────────────────────────────────┤
-│ Camada 1 — Sistema Operativo                                   │
+│ Camada 1 — Sistema Operacional                                 │
 │ (os-core, os-config, os-modules, os-build, os-boot, os-verify)  │
 ├─────────────────────────────────────────────────────────────────┤
 │ Camada 0 — Fundamentos Criptográficos                           │
@@ -35,7 +35,7 @@ O Arkhe é estruturado de forma modular e hierárquica para garantir isolamento 
 | Camada | Descrição | Principais Componentes |
 |---|---|---|
 | **Camada 0 — Fundamentos** | Primitivas criptográficas puras sem dependências do Arkhe OS. | BLAKE3, Groth16 (BLS12-381), Shamir SS (GF256), IPv7 wire protocol. |
-| **Camada 1 — Sistema Operativo** | Orquestrador do SO, integridade, atestação hardware e boot. | `arkhe-os-core`, `arkhe-os-verify`, `arkhe-consensus-tpm`, `arkhe-iso`. |
+| **Camada 1 — Sistema Operacional** | Orquestrador do SO, integridade, atestação hardware e boot. | `arkhe-os-core`, `arkhe-os-verify`, `arkhe-consensus-tpm`, `arkhe-iso`. |
 | **Camada 2 — Servidor MCP IA** | Engine de contexto de IA com garantia de segurança *fail-closed*. | `arkhe-ai-core`, `arkhe-ai-mcp`, `arkhe-ai-context`, `arkhe-ai-routing`. |
 | **Camada 3 — Extensões** | Módulos de aplicação, interop e bindings multiplataforma. | `arkhe-mobile` (C-ABI/FFI), `arkhe-ffi`, `arkhe-web4`, `arkhe-code-review`, `arkhe-dotnet`. |
 | **Camada 4 — Experimentos** | Protótipos e utilitários de boot USB / machine learning edge. | `arkhe-ventoy`, `arkhe-hubble-ml`, `arkhe-experiments`. |
@@ -44,7 +44,7 @@ O Arkhe é estruturado de forma modular e hierárquica para garantir isolamento 
 
 ## 🔒 Garantias de Segurança e Performance
 
-- **Verificação fechada**: um artefacto só passa nos quatro gates com BLAKE3 conferido, assinatura Ed25519 e caminho de inclusão. Bytes sem essa prova falham.
+- **Verificação fechada**: um artefato só passa nos quatro gates com BLAKE3 conferido, assinatura Ed25519 e caminho de inclusão. Bytes sem essa prova falham.
 - **ZK e TPM**: uma prova Groth16 sem chave de verificação não é aceite. Um PCR sem quote medido não passa.
 - **MCP**: `POST /mcp` fala JSON-RPC (`initialize`, `tools/list`, `tools/call` de `arkhe_status`). `GET /health` só diz que o processo está de pé. `GET /status` na porta 8080 lista o que esta revisão realmente faz.
 - **ISO**: `arkhe-iso` grava um volume ISO 9660 com identificador `CD001`. Não é uma imagem bootável.

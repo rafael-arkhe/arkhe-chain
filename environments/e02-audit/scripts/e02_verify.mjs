@@ -186,10 +186,10 @@ function verifyReferenceUnchecked({
     observation_warning: OBSERVATION_WARNING,
     observed,
     statement:
-      `O pagador da transação referenciou o artefacto ${artifact.value.artifact}; ` +
+      `O pagador da transação referenciou o artefato ${artifact.value.artifact}; ` +
       `${artifact.value.artifact} está incluído na root ${observed.root} (n=${observed.n}); ` +
       `a root foi publicada pelo pagador ${observed.anchor_payer} no slot ${observed.anchor_slot}; ` +
-      'o dataset recomputa a root. Isto não prova quem produziu o artefacto nem que ele é verdadeiro.',
+      'o dataset recomputa a root. Isto não prova quem produziu o artefato nem que ele é verdadeiro.',
   };
 }
 

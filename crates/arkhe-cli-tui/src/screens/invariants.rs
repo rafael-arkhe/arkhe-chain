@@ -67,10 +67,7 @@ pub fn render_detail(frame: &mut Frame<'_>, area: Rect, inv: &Invariant) {
 
     let lines = vec![
         ratatui::text::Line::from(vec![
-            ratatui::text::Span::styled(
-                arkhe_l10n::t("tui.invariants.detail.id"),
-                Palette::dim(),
-            ),
+            ratatui::text::Span::styled(arkhe_l10n::t("tui.invariants.detail.id"), Palette::dim()),
             ratatui::text::Span::styled(inv.id.clone(), Palette::accent()),
         ]),
         ratatui::text::Line::from(vec![

@@ -198,10 +198,7 @@ fn render_output(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
             Line::from(result.output.clone()),
             Line::from(""),
             Line::from(vec![
-                ratatui::text::Span::styled(
-                    arkhe_l10n::t("tui.infer.label.model"),
-                    Palette::dim(),
-                ),
+                ratatui::text::Span::styled(arkhe_l10n::t("tui.infer.label.model"), Palette::dim()),
                 ratatui::text::Span::raw(result.model_id.clone()),
             ]),
             Line::from(vec![
@@ -215,10 +212,7 @@ fn render_output(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
                 ),
             ]),
             Line::from(vec![
-                ratatui::text::Span::styled(
-                    arkhe_l10n::t("tui.infer.label.cost"),
-                    Palette::dim(),
-                ),
+                ratatui::text::Span::styled(arkhe_l10n::t("tui.infer.label.cost"), Palette::dim()),
                 ratatui::text::Span::raw(format!("{:.6}", result.cost)),
             ]),
         ]

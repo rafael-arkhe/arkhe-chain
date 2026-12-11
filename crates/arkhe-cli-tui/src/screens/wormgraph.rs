@@ -67,24 +67,15 @@ pub fn render_detail(frame: &mut Frame<'_>, area: Rect, event: &WormEvent) {
     let cid_full = HashChip::full(event.cid.clone()).render();
     let mut lines = vec![
         ratatui::text::Line::from(vec![
-            ratatui::text::Span::styled(
-                arkhe_l10n::t("tui.wormgraph.detail.seq"),
-                Palette::dim(),
-            ),
+            ratatui::text::Span::styled(arkhe_l10n::t("tui.wormgraph.detail.seq"), Palette::dim()),
             ratatui::text::Span::raw(event.sequence.to_string()),
         ]),
         ratatui::text::Line::from(vec![
-            ratatui::text::Span::styled(
-                arkhe_l10n::t("tui.wormgraph.detail.kind"),
-                Palette::dim(),
-            ),
+            ratatui::text::Span::styled(arkhe_l10n::t("tui.wormgraph.detail.kind"), Palette::dim()),
             ratatui::text::Span::styled(event.kind.code().to_string(), Palette::accent()),
         ]),
         ratatui::text::Line::from(vec![
-            ratatui::text::Span::styled(
-                arkhe_l10n::t("tui.wormgraph.detail.cid"),
-                Palette::dim(),
-            ),
+            ratatui::text::Span::styled(arkhe_l10n::t("tui.wormgraph.detail.cid"), Palette::dim()),
             ratatui::text::Span::raw(cid_full),
         ]),
         ratatui::text::Line::from(vec![

@@ -13,17 +13,17 @@ import { PipelineService } from '../services/pipeline.service';
         <div>
           <h2 class="text-base font-bold text-white flex items-center gap-2">
             <mat-icon class="text-rose-500 text-lg">play_circle_filled</mat-icon>
-            Official Master Recordings on YouTube Music &bull; Auditory Forensic Proof
+            Gravações Oficiais no YouTube Music &bull; Prova Auditiva Forense
           </h2>
           <p class="text-xs text-slate-400">
-            Compare the original master recordings on YouTube Music with precise cue timestamps pointing to the disputed melodic hooks.
+            Compare as gravações originais no YouTube Music com marcações de tempo precisas apontando para os ganchos melódicos disputados.
           </p>
         </div>
 
         <div class="flex items-center space-x-2">
           <span class="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono bg-rose-500/10 text-rose-300 border border-rose-500/20">
             <mat-icon class="text-xs mr-1 text-rose-400">headphones</mat-icon>
-            YouTube Music Audio Proof
+            Prova Auditiva YouTube Music
           </span>
         </div>
       </div>
@@ -37,7 +37,7 @@ import { PipelineService } from '../services/pipeline.service';
             (input)="searchQuery.set($any($event.target).value)"
             (keydown.enter)="openCustomSearch()"
             class="w-full bg-slate-900 border border-slate-700 rounded-lg pl-9 pr-3 py-2 text-slate-200 text-xs font-mono focus:ring-2 focus:ring-rose-500 outline-none"
-            [placeholder]="'Search track or artist on YouTube Music (e.g. ' + targetA().artist + ' ' + targetA().title + ' vs ' + targetB().artist + ' ' + targetB().title + ')...'"
+            [placeholder]="'Buscar faixa ou artista no YouTube Music (ex.: ' + targetA().artist + ' ' + targetA().title + ' vs ' + targetB().artist + ' ' + targetB().title + ')...'"
           />
           <mat-icon class="text-slate-500 absolute left-2.5 top-2.5 text-base">search</mat-icon>
         </div>
@@ -48,7 +48,7 @@ import { PipelineService } from '../services/pipeline.service';
           class="w-full sm:w-auto px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-mono text-xs font-bold transition flex items-center justify-center gap-1.5 shrink-0 shadow-lg shadow-rose-600/20"
         >
           <mat-icon class="text-sm">open_in_new</mat-icon>
-          <span>Search YT Music</span>
+          <span>Buscar no YT Music</span>
         </button>
       </div>
 
@@ -59,27 +59,27 @@ import { PipelineService } from '../services/pipeline.service';
           <div>
             <div class="flex items-center justify-between">
               <span class="px-2 py-0.5 rounded text-[10px] bg-amber-500/20 text-amber-300 border border-amber-500/30 font-bold">
-                TARGET A &bull; ORIGINAL WORK ({{ targetA().year }})
+                ALVO A &bull; OBRA ORIGINAL ({{ targetA().year }})
               </span>
               <span class="text-slate-400 text-[11px]">{{ targetA().originalKey }} &bull; {{ targetA().bpm }} BPM</span>
             </div>
 
             <h3 class="text-base font-bold text-white mt-2">{{ targetA().title }}</h3>
-            <p class="text-xs text-amber-400 font-medium">{{ targetA().artist }} &mdash; Album: {{ targetA().album || 'Original Release' }}</p>
+            <p class="text-xs text-amber-400 font-medium">{{ targetA().artist }} &mdash; Álbum: {{ targetA().album || 'Lançamento Original' }}</p>
 
             <!-- Hook timestamp highlight -->
             <div class="mt-3 p-3 rounded-lg bg-slate-900 border border-amber-500/20 space-y-1">
               <div class="flex items-center justify-between text-amber-300 font-bold text-[11px]">
                 <span class="flex items-center gap-1">
-                  <mat-icon class="text-sm">schedule</mat-icon> Hook Cue Point:
+                  <mat-icon class="text-sm">schedule</mat-icon> Ponto de Referência do Gancho:
                 </span>
-                <span class="px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-200">{{ targetA().hookTimestamp || 'Melodic Entry' }}</span>
+                <span class="px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-200">{{ targetA().hookTimestamp || 'Entrada Melódica' }}</span>
               </div>
               <p class="text-slate-300 italic text-[11px]">
-                "{{ targetA().hookLyrics || 'Main motif melody' }}"
+                "{{ targetA().hookLyrics || 'Melodia do motivo principal' }}"
               </p>
               <p class="text-[10px] text-slate-500">
-                Key / Tonality: {{ targetA().originalKey }} &bull; {{ targetA().notes.length }} notes analyzed
+                Tonalidade: {{ targetA().originalKey }} &bull; {{ targetA().notes.length }} notas analisadas
               </p>
             </div>
           </div>
@@ -93,7 +93,7 @@ import { PipelineService } from '../services/pipeline.service';
               class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 font-bold transition"
             >
               <mat-icon class="text-sm text-rose-500">music_note</mat-icon>
-              <span>Open in YouTube Music</span>
+              <span>Abrir no YouTube Music</span>
               <mat-icon class="text-xs text-slate-400">open_in_new</mat-icon>
             </a>
 
@@ -103,7 +103,7 @@ import { PipelineService } from '../services/pipeline.service';
               rel="noopener noreferrer"
               class="text-slate-400 hover:text-white transition text-[11px]"
             >
-              Search on YouTube
+              Buscar no YouTube
             </a>
           </div>
         </div>
@@ -113,27 +113,27 @@ import { PipelineService } from '../services/pipeline.service';
           <div>
             <div class="flex items-center justify-between">
               <span class="px-2 py-0.5 rounded text-[10px] bg-rose-500/20 text-rose-300 border border-rose-500/30 font-bold">
-                TARGET B &bull; ALLEGED DERIVATION ({{ targetB().year }})
+                ALVO B &bull; SUPOSTA DERIVAÇÃO ({{ targetB().year }})
               </span>
               <span class="text-slate-400 text-[11px]">{{ targetB().originalKey }} &bull; {{ targetB().bpm }} BPM</span>
             </div>
 
             <h3 class="text-base font-bold text-white mt-2">{{ targetB().title }}</h3>
-            <p class="text-xs text-rose-400 font-medium">{{ targetB().artist }} &mdash; Album: {{ targetB().album || 'Alleged Infringement' }}</p>
+            <p class="text-xs text-rose-400 font-medium">{{ targetB().artist }} &mdash; Álbum: {{ targetB().album || 'Suposta Infração' }}</p>
 
             <!-- Hook timestamp highlight -->
             <div class="mt-3 p-3 rounded-lg bg-slate-900 border border-rose-500/20 space-y-1">
               <div class="flex items-center justify-between text-rose-300 font-bold text-[11px]">
                 <span class="flex items-center gap-1">
-                  <mat-icon class="text-sm">schedule</mat-icon> Hook Cue Point:
+                  <mat-icon class="text-sm">schedule</mat-icon> Ponto de Referência do Gancho:
                 </span>
-                <span class="px-1.5 py-0.2 rounded bg-rose-500/20 text-rose-200">{{ targetB().hookTimestamp || 'Disputed section' }}</span>
+                <span class="px-1.5 py-0.2 rounded bg-rose-500/20 text-rose-200">{{ targetB().hookTimestamp || 'Trecho disputado' }}</span>
               </div>
               <p class="text-slate-300 italic text-[11px]">
-                "{{ targetB().hookLyrics || 'Disputed melodic response' }}"
+                "{{ targetB().hookLyrics || 'Resposta melódica disputada' }}"
               </p>
               <p class="text-[10px] text-slate-500">
-                Key / Tonality: {{ targetB().originalKey }} &bull; {{ targetB().notes.length }} notes analyzed
+                Tonalidade: {{ targetB().originalKey }} &bull; {{ targetB().notes.length }} notas analisadas
               </p>
             </div>
           </div>
@@ -147,7 +147,7 @@ import { PipelineService } from '../services/pipeline.service';
               class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-rose-300 font-bold transition"
             >
               <mat-icon class="text-sm text-rose-500">music_note</mat-icon>
-              <span>Open in YouTube Music</span>
+              <span>Abrir no YouTube Music</span>
               <mat-icon class="text-xs text-slate-400">open_in_new</mat-icon>
             </a>
 
@@ -157,7 +157,7 @@ import { PipelineService } from '../services/pipeline.service';
               rel="noopener noreferrer"
               class="text-slate-400 hover:text-white transition text-[11px]"
             >
-              Search on YouTube
+              Buscar no YouTube
             </a>
           </div>
         </div>
@@ -167,9 +167,9 @@ import { PipelineService } from '../services/pipeline.service';
       <div class="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800/80 text-xs text-slate-300 flex items-start space-x-3">
         <mat-icon class="text-rose-400 shrink-0 mt-0.5 text-base">hearing</mat-icon>
         <div class="space-y-1">
-          <p class="font-bold text-white">Forensic Musicological Auditory Guide:</p>
+          <p class="font-bold text-white">Guia Auditivo de Musicologia Forense:</p>
           <p class="text-slate-400 text-[11px] leading-relaxed">
-            When listening to <strong class="text-amber-300">{{ targetA().title }}</strong> ({{ targetA().artist }}, {{ targetA().year }}) and <strong class="text-rose-300">{{ targetB().title }}</strong> ({{ targetB().artist }}, {{ targetB().year }}), pay attention to the progression of relative interval jumps. The Smith-Waterman alignment algorithm calculates <strong>{{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}% melodic similarity</strong> (Status: {{ pipeline.decisionStatus() === 'above_threshold' ? 'Above conformal infringement threshold' : 'Below conformal threshold' }}).
+            Ao ouvir <strong class="text-amber-300">{{ targetA().title }}</strong> ({{ targetA().artist }}, {{ targetA().year }}) e <strong class="text-rose-300">{{ targetB().title }}</strong> ({{ targetB().artist }}, {{ targetB().year }}), observe a progressão dos saltos de intervalos relativos. O algoritmo de alinhamento Smith-Waterman calcula <strong>{{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}% de similaridade melódica</strong> (Status: {{ pipeline.decisionStatus() === 'above_threshold' ? 'Acima do limiar conformal de infração' : 'Abaixo do limiar conformal' }}).
           </p>
         </div>
       </div>

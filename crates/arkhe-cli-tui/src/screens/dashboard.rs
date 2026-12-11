@@ -90,7 +90,10 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
             )),
         ]),
         Line::from(vec![
-            Span::styled(arkhe_l10n::t("tui.dashboard.label.events"), Palette::muted()),
+            Span::styled(
+                arkhe_l10n::t("tui.dashboard.label.events"),
+                Palette::muted(),
+            ),
             Span::raw(state.events_total.to_string()),
         ]),
     ];
