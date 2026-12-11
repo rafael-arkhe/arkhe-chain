@@ -1,7 +1,7 @@
 # Relatório de Análise e Pesquisa Arquitectural: Arkhe vs. Paradigmas Recentes
 
 ## 1. Resumo Executivo
-O sistema **Arkhe** foi concebido como uma infraestrutura de sistema operativo e orquestrador de IA soberano, estruturado de forma rigorosa em **5 camadas com fronteiras explícitas**. Este documento analisa as escolhas arquitecturais do Arkhe, comparando-as com conceitos e arquitecturas recentes de eficácia comprovada na indústria.
+O sistema **Arkhe** foi concebido como uma infraestrutura de sistema operacional e orquestrador de IA soberano, estruturado de forma rigorosa em **5 camadas com fronteiras explícitas**. Este documento analisa as escolhas arquitecturais do Arkhe, comparando-as com conceitos e arquiteturas recentes de eficácia comprovada na indústria.
 
 ---
 
@@ -26,7 +26,7 @@ O sistema **Arkhe** foi concebido como uma infraestrutura de sistema operativo e
 
 ### 2.3. Zero-Knowledge Blending (`crates/arkhe-logos-blend`) vs. Privacy-Preserving Offloading
 - **Análise no Arkhe:**
-  Utiliza provadores e verificadores Groth16 (`ark-groth16` sobre curva `BLS12-381`) para anonimizar e provar a validade do roteamento de requisições de IA sem expor os payloads sensíveis do utilizador.
+  Utiliza provadores e verificadores Groth16 (`ark-groth16` sobre curva `BLS12-381`) para anonimizar e provar a validade do roteamento de requisições de IA sem expor os payloads sensíveis do usuário.
 - **Paradigmas Recentes:**
   - *zk-SNARKs na Indústria (Aleo, RISC Zero, Succinct Labs):* A utilização de provas Groth16/STARKs para computação off-chain verificável garante computação transparente e privada, sendo hoje o padrão da indústria para escalabilidade e privacidade distribuída.
 
@@ -45,7 +45,7 @@ O sistema **Arkhe** foi concebido como uma infraestrutura de sistema operativo e
 ---
 
 ## 3. Conclusão da Análise Arquitectural
-A arquitectura de 5 camadas do **Arkhe** integra de forma coerente e moderna:
+A arquitetura de 5 camadas do **Arkhe** integra de forma coerente e moderna:
 1. **Segurança por Design:** Fail-closed no MCP e verificações em 4 portões.
 2. **Imutabilidade e Rastreabilidade:** MMR e CIDs v1 determinísticos no Wormgraph.
 3. **Soberania e Privacidade:** ZK-Proofs Groth16 e atestação via TPM 2.0.

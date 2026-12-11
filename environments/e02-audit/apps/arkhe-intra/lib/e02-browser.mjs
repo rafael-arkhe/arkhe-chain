@@ -689,7 +689,7 @@ export function verifyE02Browser(
   };
   const checks = ['Motor WASM', 'Recibo e memo REF', 'Formato do dataset', 'Folha referenciada',
     'Root e contagem MMR', 'Prova de inclusão WASM', 'Recibo e memo ANCHOR',
-    'Digest dos bytes do dataset', 'Artefacto e OperationId'].map((label, index) =>
+    'Digest dos bytes do dataset', 'Artefato e OperationId'].map((label, index) =>
       ({ id: index, label, status: 'NOT_RUN', reason: null }));
   const proofDetails = {};
   let stage = 0;
@@ -840,10 +840,10 @@ export function verifyE02Browser(
       observation_warning: observationWarning,
       observed,
       statement:
-        `O pagador da transação referenciou o artefacto ${artifact.value.artifact}; ` +
+        `O pagador da transação referenciou o artefato ${artifact.value.artifact}; ` +
         `${artifact.value.artifact} está incluído na root ${observed.root} (n=${observed.n}); ` +
         `a root foi publicada pelo pagador ${observed.anchor_payer} no slot ${observed.anchor_slot}; ` +
-        'o dataset recomputa a root. Isto não prova quem produziu o artefacto nem que ele é verdadeiro.',
+        'o dataset recomputa a root. Isto não prova quem produziu o artefato nem que ele é verdadeiro.',
     };
   } catch {
     return failure('INVALID_INPUT');

@@ -1,0 +1,228 @@
+<body class="bg-canvas text-on-surface antialiased font-body-sm selection:bg-primary-container selection:text-on-primary-container min-h-screen pb-20">
+<!-- Top App Bar (Shared Component Anchor) -->
+<header class="flex justify-between items-center w-full px-space-md py-space-xs fixed top-0 left-0 z-50 bg-surface-container-lowest dark:bg-surface-container-lowest border-b border-surface-container-highest dark:border-surface-container-highest">
+<div class="flex items-center gap-space-xs">
+<button aria-label="{{t "common.back"}}" class="flex items-center justify-center p-1 text-on-surface-variant hover:text-primary transition-colors duration-150">
+<span class="material-symbols-outlined" data-icon="terminal">terminal</span>
+</button>
+<div class="flex items-center gap-1.5">
+<span class="text-headline-sm font-mono-lg tracking-wider text-primary dark:text-primary font-bold">{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.arkhe_os"}}</span>
+<span class="text-outline font-mono-sm text-mono-sm">//</span>
+<span class="text-on-surface font-mono-md text-mono-md font-semibold tracking-tight">{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.verificar"}}</span>
+</div>
+</div>
+<div class="flex items-center gap-2">
+<!-- Active policy pill -->
+<div class="inline-flex items-center px-1.5 py-0.5 rounded border border-hard bg-subpanel text-on-surface-variant font-label-sm text-label-sm">
+<span class="text-primary font-medium mr-1">{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.politica"}}</span>
+<span class="text-on-surface">{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.prod_estrito"}}</span>
+</div>
+<!-- Trailing action from JSON -->
+<span class="font-label-md text-label-md text-terminal-green bg-terminal-green-15 border border-terminal-green px-1.5 py-0.5 rounded hidden sm:inline-block">
+        {{t "arkhe_os_mocks.arkhe_os_verify_pipeline.verificado"}}
+      </span>
+</div>
+</header>
+<!-- Mobile Workspace Canvas -->
+<main class="w-full max-w-md mx-auto pt-14 px-space-sm space-y-space-md">
+<!-- System Telemetry Micro Bar -->
+<div class="flex items-center justify-between px-space-xs py-1 border-b border-hard font-mono-sm text-mono-sm text-outline">
+<div class="flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-terminal-green animate-pulse"></span>
+<span>{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.daemon_online"}}</span>
+</div>
+<div class="flex items-center gap-2">
+<span>{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.fail_closed_ativo"}}</span>
+<span>{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.latencia_12ms"}}</span>
+</div>
+</div>
+<!-- Drop Zone & Input Area -->
+<section class="bg-panel border-dashed-hard p-space-md rounded flex flex-col items-center justify-center text-center relative overflow-hidden group">
+<!-- Glyph Container -->
+<div class="w-10 h-10 rounded border border-hard bg-subpanel flex items-center justify-center mb-space-xs text-primary">
+<span class="material-symbols-outlined" data-icon="file_upload">file_upload</span>
+</div>
+<!-- Headers -->
+<h2 class="font-headline-sm text-headline-sm text-on-surface font-semibold tracking-tight">
+        {{t "arkhe_os_mocks.arkhe_os_verify_pipeline.arraste_um_artefato_gguf_safetensors"}}
+      </h2>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">
+        {{t "arkhe_os_mocks.arkhe_os_verify_pipeline.inspecao_de_custodia_criptografica_e"}}
+      </p>
+<!-- Action Button -->
+<div class="mt-space-sm mb-space-sm">
+<button class="inline-flex items-center gap-1.5 px-3 py-1 rounded border border-outline-variant bg-panel text-on-surface font-mono-sm text-mono-sm hover:bg-subpanel hover:border-outline transition-colors duration-150 active:bg-surface-container-highest">
+<span class="material-symbols-outlined" data-icon="folder_open">folder_open</span>
+<span>{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.selecionar_arquivos"}}</span>
+</button>
+</div>
+<!-- Selected File Pill -->
+<div class="w-full mt-space-xs pt-space-xs border-t border-hard flex items-center justify-between px-space-xs py-1 bg-canvas rounded border border-hard">
+<div class="flex items-center gap-1.5 truncate text-left">
+<span class="material-symbols-outlined text-outline" data-icon="data_object">data_object</span>
+<span class="font-mono-sm text-mono-sm text-on-surface truncate">{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.arkhe_deepseek_8b_v1_gguf"}}</span>
+<span class="font-label-sm text-label-sm text-outline shrink-0">{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.4_2_gib"}}</span>
+</div>
+<button class="shrink-0 ml-2 p-1 text-primary hover:text-on-surface transition-colors" title="{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.reescanear_artefato"}}">
+<span class="material-symbols-outlined" data-icon="sync">sync</span>
+</button>
+</div>
+</section>
+<!-- Pipeline Stepper Header -->
+<div class="flex items-center justify-between px-space-xs pt-1">
+<span class="font-label-md text-label-md uppercase text-outline tracking-wider">{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.portoes_de_verificacao_do_pipeline"}}</span>
+<span class="font-label-sm text-label-sm text-terminal-green">{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.4_4_aprovados"}}</span>
+</div>
+<!-- Pipeline Stepper (G0 -> G1 -> G2 -> G3) -->
+<section class="space-y-space-xs">
+<!-- Gate 0: Sanitization -->
+<div class="bg-panel border-hard p-space-sm rounded relative pl-space-md border-l-2 border-l-[#238636]">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="font-mono-md text-mono-md font-semibold text-primary">G0</span>
+<span class="font-body-md text-body-md font-medium text-on-surface">{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.sanitizacao"}}</span>
+</div>
+<span class="font-label-md text-label-md text-terminal-green bg-terminal-green-15 border border-terminal-green px-1.5 py-0.5 rounded">
+            {{t "arkhe_os_mocks.arkhe_os_verify_pipeline.aprovado"}}
+          </span>
+</div>
+<div class="mt-1 font-mono-sm text-mono-sm text-on-surface-variant flex items-center gap-1">
+<span class="text-outline">&gt;</span>
+<span>{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.estrutura_ok_formato_valido_assinatu"}}</span>
+</div>
+</div>
+<!-- Connector line -->
+<div class="w-px h-2 bg-outline-variant ml-4 my-0"></div>
+<!-- Gate 1: SHA-256 Digest -->
+<div class="bg-panel border-hard p-space-sm rounded relative pl-space-md border-l-2 border-l-[#238636]">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="font-mono-md text-mono-md font-semibold text-primary">G1</span>
+<span class="font-body-md text-body-md font-medium text-on-surface">{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.resumo_sha_256"}}</span>
+</div>
+<span class="font-label-md text-label-md text-terminal-green bg-terminal-green-15 border border-terminal-green px-1.5 py-0.5 rounded">
+            {{t "arkhe_os_mocks.arkhe_os_verify_pipeline.aprovado"}}
+          </span>
+</div>
+<div class="mt-1 font-mono-sm text-mono-sm text-on-surface-variant flex items-center justify-between">
+<div class="flex items-center gap-1 truncate">
+<span class="text-outline">&gt;</span>
+<span class="truncate">{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.sha256_9f2c417d_8e1b"}}</span>
+</div>
+<span class="font-label-sm text-label-sm text-outline shrink-0 ml-1">{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.4_2_gib_verificados_1_4s"}}</span>
+</div>
+</div>
+<!-- Connector line -->
+<div class="w-px h-2 bg-outline-variant ml-4 my-0"></div>
+<!-- Gate 2: Sigstore Signature -->
+<div class="bg-panel border-hard p-space-sm rounded relative pl-space-md border-l-2 border-l-[#238636]">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="font-mono-md text-mono-md font-semibold text-primary">G2</span>
+<span class="font-body-md text-body-md font-medium text-on-surface">{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.assinatura_sigstore"}}</span>
+</div>
+<span class="font-label-md text-label-md text-terminal-green bg-terminal-green-15 border border-terminal-green px-1.5 py-0.5 rounded">
+            {{t "arkhe_os_mocks.arkhe_os_verify_pipeline.aprovado"}}
+          </span>
+</div>
+<div class="mt-1 font-mono-sm text-mono-sm text-on-surface-variant flex items-center gap-1">
+<span class="text-outline">&gt;</span>
+<span>{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.pacote_v0_3_raiz_fulcio_ok_sujeito_d"}}</span>
+</div>
+</div>
+<!-- Connector line -->
+<div class="w-px h-2 bg-outline-variant ml-4 my-0"></div>
+<!-- Gate 3: Inclusion Proof (WormGraph) -->
+<div class="bg-panel border-hard p-space-sm rounded relative pl-space-md border-l-2 border-l-[#238636]">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="font-mono-md text-mono-md font-semibold text-primary">G3</span>
+<span class="font-body-md text-body-md font-medium text-on-surface">{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.prova_de_inclusao_wormgraph"}}</span>
+</div>
+<span class="font-label-md text-label-md text-terminal-green bg-terminal-green-15 border border-terminal-green px-1.5 py-0.5 rounded">
+            {{t "arkhe_os_mocks.arkhe_os_verify_pipeline.aprovado"}}
+          </span>
+</div>
+<div class="mt-1 font-mono-sm text-mono-sm text-on-surface-variant flex items-center gap-1">
+<span class="text-outline">&gt;</span>
+<span>{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.conjunto_ok_inclusao_merkle_confirma"}}</span>
+</div>
+</div>
+</section>
+<!-- Result Panel at bottom -->
+<section class="bg-panel border-hard p-space-md rounded border-l-4 border-l-[#3FB950] space-y-space-sm">
+<div class="flex items-start justify-between">
+<div>
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-terminal-green" data-icon="verified">verified</span>
+<h3 class="font-headline-sm text-headline-sm font-bold tracking-tight text-on-surface">
+              {{t "arkhe_os_mocks.arkhe_os_verify_pipeline.veredicto_verificado"}}
+            </h3>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">
+            {{t "arkhe_os_mocks.arkhe_os_verify_pipeline.artifact_authentic_tamper_free_per_p"}}
+          </p>
+</div>
+<div class="w-2.5 h-2.5 rounded-full bg-terminal-green animate-ping"></div>
+</div>
+<!-- Record Hash Container with Copy Trigger -->
+<div class="bg-canvas border border-hard p-space-xs rounded flex items-center justify-between">
+<div class="flex items-center gap-1.5 truncate">
+<span class="font-label-sm text-label-sm text-outline uppercase">{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.hash"}}</span>
+<span class="font-mono-sm text-mono-sm text-on-surface font-medium truncate">{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.b3_9a1f48e2390a_c07"}}</span>
+</div>
+<button class="ml-2 px-2 py-0.5 rounded border border-hard bg-subpanel text-outline hover:text-on-surface font-label-sm text-label-sm tracking-wide transition-colors uppercase shrink-0" onclick="navigator.clipboard.writeText('b3:9a1f48e2390a072f8c5b912a77ef42d93e1b0c07'); this.innerText='COPIED';">
+          {{t "common.copy"}}
+        </button>
+</div>
+<!-- Dual Actions -->
+<div class="grid grid-cols-2 gap-space-xs pt-1">
+<button class="flex items-center justify-center gap-1.5 px-3 py-1.5 rounded border border-outline-variant bg-subpanel text-on-surface font-mono-sm text-mono-sm hover:border-outline hover:text-primary transition-colors">
+<span class="material-symbols-outlined" data-icon="account_tree">account_tree</span>
+<span>{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.ver_no_wormgraph"}}</span>
+</button>
+<button class="flex items-center justify-center gap-1.5 px-3 py-1.5 rounded bg-primary text-on-primary font-mono-sm text-mono-sm hover:bg-primary-container transition-colors font-medium">
+<span class="material-symbols-outlined" data-icon="download">download</span>
+<span>{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.exportar_atestacao"}}</span>
+</button>
+</div>
+</section>
+<!-- Fail-Closed Terminal Diagnostic Log Drawer -->
+<div class="border-hard bg-canvas p-space-xs rounded font-mono-sm text-mono-sm text-outline space-y-0.5">
+<div class="flex justify-between items-center text-label-sm">
+<span class="uppercase text-outline font-semibold">{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.att_signature_proof"}}</span>
+<span class="text-on-surface-variant">{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.ed25519_nist_p_256"}}</span>
+</div>
+<p class="truncate text-on-surface-variant font-mono-sm">{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.sig_7a82fb9023c89b01eec9f_102a9b3d"}}</p>
+</div>
+</main>
+<!-- Bottom Navigation Bar (Shared Component Anchor) -->
+<!-- Contextual State: The user is on 'Verify', mapping directly to the 'Verify' destination -->
+<nav class="fixed bottom-0 left-0 w-full z-50 flex justify-around items-center px-space-xs py-space-xs bg-surface-container-lowest dark:bg-surface-container-lowest border-t border-surface-container-highest">
+<!-- Overview -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined" data-icon="dashboard">dashboard</span>
+<span>{{t "common.overview"}}</span>
+</a>
+<!-- Verify (ACTIVE) -->
+<a class="flex flex-col items-center justify-center text-primary dark:text-primary font-label-sm text-label-sm py-space-xs" href="#">
+<span class="material-symbols-outlined" data-icon="verified_user" style="font-variation-settings: 'FILL' 1;">verified_user</span>
+<span class="font-bold">{{t "common.verify"}}</span>
+</a>
+<!-- WormGraph -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined" data-icon="account_tree">account_tree</span>
+<span>{{t "arkhe_os_mocks.arkhe_os_verify_pipeline.wormgraph"}}</span>
+</a>
+<!-- Invariants -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined" data-icon="rule">rule</span>
+<span>{{t "common.invariants"}}</span>
+</a>
+<!-- Policies -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined" data-icon="policy">policy</span>
+<span>{{t "common.policies"}}</span>
+</a>
+</nav>
+</body>

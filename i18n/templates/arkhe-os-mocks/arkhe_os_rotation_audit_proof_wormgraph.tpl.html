@@ -1,0 +1,270 @@
+<body class="bg-surface-container-lowest text-on-surface font-mono-md antialiased selection:bg-primary selection:text-on-primary min-h-screen pb-28">
+<!-- Top App Bar (Shared Component Execution) -->
+<header class="flex justify-between items-center w-full px-space-md py-space-xs fixed top-0 left-0 z-50 bg-surface-container-lowest dark:bg-surface-container-lowest">
+<div class="flex items-center gap-space-sm">
+<span class="material-symbols-outlined text-primary text-headline-sm" data-icon="terminal">terminal</span>
+<span class="text-headline-sm font-mono-lg tracking-wider text-primary dark:text-primary font-bold">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.arkhe_os"}}</span>
+<span class="text-outline-variant font-mono-sm">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.prova_de_auditoria"}}</span>
+</div>
+<div class="flex items-center gap-space-xs">
+<span class="bg-surface-container-low px-space-xs py-0.5 border border-surface-container-highest text-primary font-label-md text-label-md">
+        {{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.verificado"}}
+      </span>
+</div>
+</header>
+<!-- Secondary Telemetry Micro-Bar -->
+<aside class="fixed top-9 left-0 w-full z-40 bg-surface-dim border-b border-surface-container-highest px-space-md py-1 flex items-center justify-between text-label-sm font-label-sm text-outline">
+<div class="flex items-center gap-space-md">
+<span class="flex items-center gap-1 text-primary">
+<span class="w-1.5 h-1.5 rounded-full bg-primary animate-pulse"></span>
+        {{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.daemon_online"}}
+      </span>
+<span>{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.ledger_somente_acrescimo"}}</span>
+</div>
+<div class="text-on-surface font-mono-sm font-semibold">
+      {{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.folha_1248"}}
+    </div>
+</aside>
+<!-- Main Content Viewport -->
+<main class="pt-16 px-space-md space-y-space-md max-w-2xl mx-auto">
+<!-- Meta / Incident Banner -->
+<section class="border border-surface-container-highest bg-surface-container-low p-space-md relative overflow-hidden">
+<div class="absolute top-0 left-0 w-1 h-full bg-primary"></div>
+<div class="flex justify-between items-start mb-space-xs">
+<div>
+<div class="text-label-sm font-label-sm text-outline-variant">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.identificador_do_evento"}}</div>
+<div class="text-mono-lg font-mono-lg text-primary font-bold">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.event_rotation_0x4f19"}}</div>
+</div>
+<div class="text-right">
+<span class="inline-block border border-surface-container-highest bg-surface-container px-space-xs py-0.5 text-label-sm font-label-sm text-on-surface-variant">
+            {{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.tipo_mutacao_de_sistema"}}
+          </span>
+</div>
+</div>
+<div class="grid grid-cols-2 gap-space-xs border-t border-surface-container-highest pt-space-xs mt-space-xs text-mono-sm">
+<div>
+<span class="text-outline text-label-sm block">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.acao_do_evento"}}</span>
+<span class="text-on-surface font-medium">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.trust_anchor_rotate"}}</span>
+</div>
+<div class="text-right">
+<span class="text-outline text-label-sm block">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.assercao_de_integridade"}}</span>
+<span class="text-primary font-bold">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.committed_sealed"}}</span>
+</div>
+</div>
+<div class="mt-space-xs pt-space-xs border-t border-surface-container-highest flex items-center justify-between text-label-sm text-outline">
+<span>{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.fail_closed_estrito"}}</span>
+<span class="font-mono-sm text-on-surface-variant">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.bloco_0x937e84b_confirmacoes_128"}}</span>
+</div>
+</section>
+<!-- Card 1: 2-Phase Rotation Ledger Summary -->
+<section class="border border-surface-container-highest bg-surface-container-low p-space-md space-y-space-sm">
+<div class="flex items-center justify-between border-b border-surface-container-highest pb-space-xs">
+<h2 class="text-label-md font-label-md text-primary tracking-wider">
+          {{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.01_recibo_de_rotacao_em_2_fases_no_l"}}
+        </h2>
+<span class="text-label-sm text-outline font-label-sm">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.recibo_7729_a"}}</span>
+</div>
+<div class="space-y-space-xs text-mono-sm">
+<!-- Previous Root -->
+<div class="bg-surface-container-lowest p-space-xs border border-surface-container-highest flex flex-col gap-0.5">
+<div class="flex justify-between items-center text-label-sm">
+<span class="text-outline">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.ancora_raiz_anterior"}}</span>
+<span class="text-error font-label-sm">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.revogado_desativado"}}</span>
+</div>
+<div class="text-on-surface-variant font-mono-sm break-all select-all">
+            {{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.did_key_z6mku7p8x9v4j2qyta9876543210"}}
+          </div>
+</div>
+<!-- New Root Anchor -->
+<div class="bg-surface-container-lowest p-space-xs border border-primary/40 flex flex-col gap-0.5 relative">
+<div class="flex justify-between items-center text-label-sm">
+<span class="text-primary font-semibold">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.nova_ancora_raiz"}}</span>
+<span class="text-primary font-label-sm">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.ativo_endurecido"}}</span>
+</div>
+<div class="text-on-surface font-mono-sm font-semibold break-all select-all">
+            {{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.did_key_z6mkt4w1q8l81k2l9op456789123"}}
+          </div>
+</div>
+<!-- Metadata Matrix -->
+<div class="grid grid-cols-1 gap-1 text-label-md font-label-md pt-1">
+<div class="flex justify-between py-1 border-b border-surface-container-highest/50">
+<span class="text-outline">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.nonce_do_enclave_hsm"}}</span>
+<span class="text-on-surface font-mono-sm">
+              {{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.0x9e4b7a11_f02a"}}
+              <span class="text-primary text-label-sm ml-1">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.ed25519_aprovado"}}</span>
+</span>
+</div>
+<div class="flex justify-between py-1 border-b border-surface-container-highest/50">
+<span class="text-outline">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.uuid_da_entrada_rekor"}}</span>
+<span class="text-on-surface font-mono-sm">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.24296fb2471101_e893"}}</span>
+</div>
+<div class="flex justify-between py-1 border-b border-surface-container-highest/50">
+<span class="text-outline">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.id_da_arvore_de_transparencia"}}</span>
+<span class="text-on-surface font-mono-sm">1193854</span>
+</div>
+<div class="flex justify-between py-1">
+<span class="text-outline">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.emissor_atestado_fulcio"}}</span>
+<span class="text-secondary font-mono-sm">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.agent_attestation_arkhe_ai"}}</span>
+</div>
+</div>
+</div>
+</section>
+<!-- Card 2: Cryptographic Inclusion Proof (MMR Tree / Merkle Path Visualization) -->
+<section class="border border-surface-container-highest bg-surface-container-low p-space-md space-y-space-sm">
+<div class="flex items-center justify-between border-b border-surface-container-highest pb-space-xs">
+<h2 class="text-label-md font-label-md text-primary tracking-wider">
+          {{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.02_prova_de_inclusao_merkle_mountain"}}
+        </h2>
+<span class="text-label-sm text-outline">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.caminho_frio_estrito"}}</span>
+</div>
+<!-- Merkle Tree Visual Chain -->
+<div class="space-y-2 font-mono-sm pt-1">
+<!-- Node 1: Leaf Node -->
+<div class="relative pl-6 pb-2 border-l border-surface-container-highest">
+<div class="absolute -left-1.5 top-0.5 w-3 h-3 bg-surface-dim border border-primary flex items-center justify-center">
+<div class="w-1 h-1 bg-primary"></div>
+</div>
+<div class="flex justify-between items-center text-label-sm">
+<span class="text-primary font-bold">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.no_folha_1248"}}</span>
+<span class="text-primary font-label-sm">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.alvo_proprio"}}</span>
+</div>
+<div class="text-on-surface break-all text-mono-sm mt-0.5 bg-surface-container-lowest p-1.5 border border-surface-container-highest">
+            {{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.sha_256_e9b421a78c187e1082c9e4720938"}}
+          </div>
+</div>
+<!-- Node 2: Sibling Node -->
+<div class="relative pl-6 pb-2 border-l border-surface-container-highest">
+<div class="absolute -left-1.5 top-0.5 w-3 h-3 bg-surface-dim border border-outline-variant flex items-center justify-center">
+<div class="w-1 h-1 bg-outline-variant"></div>
+</div>
+<div class="flex justify-between items-center text-label-sm">
+<span class="text-on-surface-variant">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.no_irmao_1247"}}</span>
+<span class="text-outline font-label-sm">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.adjacente"}}</span>
+</div>
+<div class="text-on-surface-variant break-all text-mono-sm mt-0.5 bg-surface-container-lowest p-1.5 border border-surface-container-highest">
+            {{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.sha_256_7a10a30b42c67ef88019ab921c54"}}
+          </div>
+</div>
+<!-- Node 3: Peak 1 -->
+<div class="relative pl-6 pb-2 border-l border-surface-container-highest">
+<div class="absolute -left-1.5 top-0.5 w-3 h-3 bg-surface-dim border border-secondary flex items-center justify-center">
+<div class="w-1 h-1 bg-secondary"></div>
+</div>
+<div class="flex justify-between items-center text-label-sm">
+<span class="text-secondary">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.pico_1_altura_3"}}</span>
+<span class="text-outline font-label-sm">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.acumulador_de_subarvore"}}</span>
+</div>
+<div class="text-on-surface-variant break-all text-mono-sm mt-0.5 bg-surface-container-lowest p-1.5 border border-surface-container-highest">
+            0x48f91ca973b18590c670a41764839218ab22bb10
+          </div>
+</div>
+<!-- Node 4: MMR Root -->
+<div class="relative pl-6">
+<div class="absolute -left-1.5 top-0.5 w-3 h-3 bg-surface-dim border border-primary flex items-center justify-center">
+<span class="material-symbols-outlined text-[10px] text-primary" data-icon="done">done</span>
+</div>
+<div class="flex justify-between items-center text-label-sm">
+<span class="text-primary font-bold">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.hash_da_raiz_mmr"}}</span>
+<span class="text-primary font-label-sm">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.corresponde_ao_estado_on_chain"}}</span>
+</div>
+<div class="text-primary font-bold break-all text-mono-sm mt-0.5 bg-surface-container-lowest p-1.5 border border-primary/40">
+            0x8f2a673998b3c9f0019284ba54117849102c48a
+          </div>
+</div>
+</div>
+<!-- Proof Validation Assert Formula -->
+<div class="bg-surface-container-lowest border border-surface-container-highest p-space-xs text-label-md font-label-md text-on-surface-variant">
+<span class="text-outline">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.verify"}}</span> {{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.h_leaf_siblings_peak_root"}}
+        <span class="text-primary block mt-0.5 font-bold">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.validated_exec_time_0_42ms"}}</span>
+</div>
+</section>
+<!-- Card 3: Signatures & Ephemeral Rekor Seal -->
+<section class="border border-surface-container-highest bg-surface-container-low p-space-md space-y-space-sm border-l-2 border-l-primary">
+<div class="flex items-center justify-between border-b border-surface-container-highest pb-space-xs">
+<h2 class="text-label-md font-label-md text-primary tracking-wider">
+          {{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.03_signatures_ephemeral_rekor_seal"}}
+        </h2>
+<span class="text-label-sm text-outline">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.bloco_de_atestacao"}}</span>
+</div>
+<div class="space-y-space-xs text-mono-sm">
+<div class="flex items-center justify-between text-label-sm">
+<span class="text-outline">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.envelope_de_hardware_cosign"}}</span>
+<span class="text-on-surface font-semibold">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.ed25519_fido2_kms"}}</span>
+</div>
+<!-- Hex Snippet Console -->
+<div class="bg-surface-container-lowest border border-surface-container-highest p-space-xs space-y-space-xs">
+<div class="flex justify-between items-center text-label-sm text-outline border-b border-surface-container-highest pb-1">
+<span>{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.assinatura_bruta_destacada_hex"}}</span>
+<button class="text-primary hover:text-on-surface cursor-pointer font-label-sm transition-colors duration-150" id="copy-btn" onclick="navigator.clipboard.writeText('3045022100e4811a2f6479e0998b16a24177b96e709a32c0d832961d5f2a101e479a325d9b022026d36ef55e8a71991b17923c88031d24c08479e491c1097e07a3c393bc67ef61'); document.getElementById('copy-btn').innerText='[✓] COPIED';">
+              {{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.copiar_assinatura"}}
+            </button>
+</div>
+<div class="text-outline-variant font-mono-sm text-xs leading-relaxed break-all select-all font-mono">
+            3045022100e4811a2f6479e0998b16a24177b96e709a32c0d832961d5f2a101e479a325d9b022026d36ef55e8a71991b17923c88031d24c08479e491c1097e07a3c393bc67ef61
+          </div>
+</div>
+<div class="pt-1 text-label-sm text-outline-variant space-y-1">
+<div class="flex justify-between">
+<span>{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.validade_do_cert_a_partir_de"}}</span>
+<span class="text-on-surface font-mono-sm">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.utc_2024_03_01_00_00_00"}}</span>
+</div>
+<div class="flex justify-between">
+<span>{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.validade_do_cert_ate"}}</span>
+<span class="text-on-surface font-mono-sm">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.utc_2027_03_01_00_00_00"}}</span>
+</div>
+<div class="flex justify-between">
+<span>{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.sistema_de_prova_digital"}}</span>
+<span class="text-primary font-mono-sm">{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.pertinencia_mmr_de_conhecimento_zero"}}</span>
+</div>
+</div>
+</div>
+</section>
+<!-- Action Bar / Terminal Controls -->
+<section class="space-y-space-xs pt-space-xs">
+<button class="w-full h-8 bg-surface-container text-primary border border-primary/50 hover:bg-surface-container-high transition-colors duration-150 text-label-md font-label-md uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer">
+<span class="material-symbols-outlined text-sm" data-icon="file_download">file_download</span>
+        {{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.exportar_pacote_de_auditoria_json_ta"}}
+      </button>
+<button class="w-full h-8 bg-surface-container-lowest text-on-surface border border-surface-container-highest hover:bg-surface-container-high transition-colors duration-150 text-label-md font-label-md uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer">
+<span class="material-symbols-outlined text-sm" data-icon="terminal">terminal</span>
+        {{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.verificar_via_cli_arkhe_audit_verify"}}
+      </button>
+<button class="w-full h-8 bg-surface-container-lowest text-outline hover:text-on-surface border border-surface-container-highest hover:bg-surface-container-high transition-colors duration-150 text-label-md font-label-md uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer">
+<span class="material-symbols-outlined text-sm" data-icon="arrow_back">arrow_back</span>
+        {{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.voltar_ao_ledger_wormgraph"}}
+      </button>
+</section>
+<!-- Terminal Shortcuts Micro-Helper -->
+<div class="py-space-xs text-center text-label-sm font-label-sm text-outline-variant">
+      {{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.tab_proximo_bloco_e_exportar_json_es"}}
+    </div>
+</main>
+<!-- Bottom Navigation Bar (Shared Component Execution - WormGraph Active) -->
+<nav class="fixed bottom-0 left-0 w-full z-50 flex justify-around items-center px-space-xs py-space-xs bg-surface-container-lowest dark:bg-surface-container-lowest border-t border-surface-container-highest">
+<!-- Item 1: Overview -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary dark:hover:text-primary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined" data-icon="dashboard">dashboard</span>
+<span>{{t "common.overview"}}</span>
+</a>
+<!-- Item 2: Verify -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary dark:hover:text-primary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined" data-icon="verified_user">verified_user</span>
+<span>{{t "common.verify"}}</span>
+</a>
+<!-- Item 3: WormGraph (ACTIVE SELECTION) -->
+<a class="flex flex-col items-center justify-center text-primary dark:text-primary font-label-sm text-label-sm py-space-xs" href="#">
+<span class="material-symbols-outlined" data-icon="account_tree" data-weight="fill" style="font-variation-settings: 'FILL' 1;">account_tree</span>
+<span>{{t "arkhe_os_mocks.arkhe_os_rotation_audit_proof_wormgraph.wormgraph"}}</span>
+</a>
+<!-- Item 4: Invariants -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary dark:hover:text-primary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined" data-icon="rule">rule</span>
+<span>{{t "common.invariants"}}</span>
+</a>
+<!-- Item 5: Policies -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary dark:hover:text-primary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined" data-icon="policy">policy</span>
+<span>{{t "common.policies"}}</span>
+</a>
+</nav>
+</body>

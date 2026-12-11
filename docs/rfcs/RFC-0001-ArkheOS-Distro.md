@@ -50,7 +50,7 @@ Tecnologias maduras tornam ArkheOS construível hoje:
 
 | Tecnologia | Estado | Uso em ArkheOS |
 |:---|:---|:---|
-| ostree | Maduro | Sistema de ficheiros imutável, atualizações atómicas |
+| ostree | Maduro | Sistema de arquivos imutável, atualizações atômicas |
 | mkosi | Maduro | Construção de imagens de sistema |
 | Landlock LSM | No kernel ≥5.13 | Sandbox de filesystem por processo |
 | Sigstore | Maduro | Assinatura e transparency log |
@@ -148,7 +148,7 @@ O núcleo fiduciário. Três subsistemas:
 
 **Primitivos (arkhe-core):**
 - BLAKE3 com domain separation (`0x00` leaf, `0x01` node)
-- CBOR canónico (RFC 8949 §4.2.1)
+- CBOR canônico (RFC 8949 §4.2.1)
 - Ed25519 (RFC 8032)
 - MMRProfile v1 (bagging right-to-left, prefixo de tamanho total)
 
@@ -187,7 +187,7 @@ O núcleo fiduciário. Três subsistemas:
 **Pipeline de verificação (4 gates):**
 ```
 Gate 0 — Sanitização: limites, formato, CVEs conhecidos
-Gate 1 — Hash SHA-256/BLAKE3: streaming, nunca carrega artefacto inteiro
+Gate 1 — Hash SHA-256/BLAKE3: streaming, nunca carrega artefato inteiro
 Gate 2 — Assinatura Sigstore: bundle v0.3, Fulcio, identity policy
 Gate 3 — Rekor inclusion: checkpoint, SET, Merkle proof
 ```
@@ -199,7 +199,7 @@ Gate 3 — Rekor inclusion: checkpoint, SET, Merkle proof
 | Componente | Função | Estado |
 |:---|:---|:---|
 | arkhe-cli | CLI unificada | LEMMA local |
-| arkhe-tui | Interface terminal (5 ecrãs) | PENDING |
+| arkhe-tui | Interface terminal (5 telas) | PENDING |
 | arkhe-mcp-server | Servidor MCP para agentes/LLMs | PENDING |
 | arkhe-intra | Portal web de auditoria | PENDING |
 
@@ -230,7 +230,7 @@ Gate 3 — Rekor inclusion: checkpoint, SET, Merkle proof
 | C-02 | Número de camadas | 5 vs 7 vs 9 | **7** | 5 insuficiente, 9 excessivo; 7 separa concerns corretamente |
 | C-03 | Base técnica | Debian stable vs Trixie vs Alpine vs NixOS vs Silverblue | **Debian 13 (Trixie)** | Maturidade, ecossistema, reproduzibilidade |
 | C-04 | Sistema init | systemd (75x) vs OpenRC (1x) | **systemd** | Sandboxing nativa, integração BPF LSM |
-| C-05 | Verificador | arkhe-verify.wasm (21x) vs arkhe-verify-wasm (12x) vs arkhe_verify_pqc (3x) | **arkhe-verify.wasm** (arquivo) / **arkhe-verify-wasm** (crate) | Separação clara artefacto/código |
+| C-05 | Verificador | arkhe-verify.wasm (21x) vs arkhe-verify-wasm (12x) vs arkhe_verify_pqc (3x) | **arkhe-verify.wasm** (arquivo) / **arkhe-verify-wasm** (crate) | Separação clara artefato/código |
 | C-06 | WormGraph | MMR vs WAL simples | **MMR sobre WAL** | WAL para durabilidade, MMR para provas |
 | C-07 | Metáfora do verificador | "Display server" vs "notário" | **Notário** | Verificador confirma, não renderiza |
 | C-08 | Edições vs Perfis | "Flavors" vs "Perfis de segurança" | **Perfis de segurança** | Mudam políticas do kernel, não o desktop |
@@ -307,7 +307,7 @@ Gate 3 — Rekor inclusion: checkpoint, SET, Merkle proof
 ### ADR-0006: WormGraph como Ledger Append-Only
 
 **Status:** Aceite
-**Contexto:** Registo de eventos do sistema com provas de inclusão.
+**Contexto:** Registro de eventos do sistema com provas de inclusão.
 **Decisão:** WormGraph com MMR (Merkle Mountain Range) sobre WAL.
 **Consequências:**
 - + Provas de inclusão O(log n)
@@ -334,7 +334,7 @@ Gate 3 — Rekor inclusion: checkpoint, SET, Merkle proof
 **Consequências:**
 - + Clareza sobre o que muda entre perfis
 - + Alinhado com prática SELinux
-- - Menos familiar para utilizadores de distro
+- - Menos familiar para usuários de distro
 
 ---
 
@@ -376,7 +376,7 @@ Gate 3 — Rekor inclusion: checkpoint, SET, Merkle proof
 
 ### 6.2 Falhas
 
-Qualquer gate falha → artefacto rejeitado, evento registado no WormGraph, nunca executa.
+Qualquer gate falha → artefato rejeitado, evento registrado no WormGraph, nunca executa.
 
 ### 6.3 CVE Conhecida
 
@@ -512,7 +512,7 @@ INV-OS-08: Build reproduzível bit-a-bit verificado em CI antes de release
 | SHA-256 | FIPS 180-4 | Hash de compatibilidade |
 | Ed25519 | RFC 8032 | Assinatura clássica |
 | ML-DSA-65 | FIPS 204 | Assinatura pós-quântica |
-| CBOR canónico | RFC 8949 §4.2.1 | Serialização determinística |
+| CBOR canônico | RFC 8949 §4.2.1 | Serialização determinística |
 | MMR | MMRProfile v1 | Provas de inclusão |
 
 ### Apêndice B: Referências

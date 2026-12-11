@@ -13,10 +13,10 @@ import { PipelineService } from '../services/pipeline.service';
         <div>
           <h2 class="text-base font-bold text-white flex items-center gap-2">
             <mat-icon class="text-amber-400 text-lg">audiotrack</mat-icon>
-            Forensic Audio Synthesizer & Auditory Comparison
+            Sintetizador Forense de Áudio e Comparação Auditiva
           </h2>
           <p class="text-xs text-slate-400">
-            Web Audio API Synthesizer: Auditory comparison of extracted monophonic motifs from {{ targetA().artist }} (Target A) and {{ targetB().artist }} (Target B).
+            Sintetizador Web Audio API: comparação auditiva dos motivos monofônicos extraídos de {{ targetA().artist }} (Alvo A) e {{ targetB().artist }} (Alvo B).
           </p>
         </div>
 
@@ -28,12 +28,12 @@ import { PipelineService } from '../services/pipeline.service';
             (click)="playA()"
             [disabled]="audio.isPlaying() && audio.playingSide() === 'A'"
             class="flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 font-semibold transition disabled:opacity-50"
-            [title]="'Play Target A melody (' + targetA().title + ' - ' + targetA().artist + ' · ' + targetA().bpm + ' BPM)'"
+            [title]="'Reproduzir melodia do Alvo A (' + targetA().title + ' - ' + targetA().artist + ' · ' + targetA().bpm + ' BPM)'"
           >
             <mat-icon class="text-base">
               {{ audio.isPlaying() && audio.playingSide() === 'A' ? 'volume_up' : 'play_arrow' }}
             </mat-icon>
-            <span>Play A ({{ targetA().title }})</span>
+            <span>Tocar A ({{ targetA().title }})</span>
           </button>
 
           <!-- Play B -->
@@ -42,12 +42,12 @@ import { PipelineService } from '../services/pipeline.service';
             (click)="playB()"
             [disabled]="audio.isPlaying() && audio.playingSide() === 'B'"
             class="flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 font-semibold transition disabled:opacity-50"
-            [title]="'Play Target B melody (' + targetB().title + ' - ' + targetB().artist + ' · ' + targetB().bpm + ' BPM)'"
+            [title]="'Reproduzir melodia do Alvo B (' + targetB().title + ' - ' + targetB().artist + ' · ' + targetB().bpm + ' BPM)'"
           >
             <mat-icon class="text-base">
               {{ audio.isPlaying() && audio.playingSide() === 'B' ? 'volume_up' : 'play_arrow' }}
             </mat-icon>
-            <span>Play B ({{ targetB().title }})</span>
+            <span>Tocar B ({{ targetB().title }})</span>
           </button>
 
           <!-- Play Both Simultaneous -->
@@ -56,12 +56,12 @@ import { PipelineService } from '../services/pipeline.service';
             (click)="playBoth()"
             [disabled]="audio.isPlaying() && audio.playingSide() === 'both'"
             class="flex items-center space-x-1.5 px-3.5 py-2 rounded-xl border border-purple-500/40 bg-purple-500/20 hover:bg-purple-500/30 text-purple-200 font-bold transition shadow-lg shadow-purple-500/10 disabled:opacity-50"
-            [title]="'Play both in simultaneous stereo (Left: ' + targetA().artist + ', Right: ' + targetB().artist + ')'"
+            [title]="'Reproduzir ambos em estéreo simultâneo (Esquerda: ' + targetA().artist + ', Direita: ' + targetB().artist + ')'"
           >
             <mat-icon class="text-base">
               {{ audio.isPlaying() && audio.playingSide() === 'both' ? 'graphic_eq' : 'compare_arrows' }}
             </mat-icon>
-            <span>Play Dual Stereo (L &times; R)</span>
+            <span>Tocar em Estéreo Duplo (E &times; D)</span>
           </button>
 
           <!-- Play Transposed Match -->
@@ -70,10 +70,10 @@ import { PipelineService } from '../services/pipeline.service';
             (click)="playBothTransposed()"
             [disabled]="audio.isPlaying()"
             class="flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 font-semibold transition disabled:opacity-50"
-            [title]="'Transposes Target A to the key of Target B for direct auditory alignment without scale shift'"
+            [title]="'Transpõe o Alvo A para a tonalidade do Alvo B para alinhamento auditivo direto sem deslocamento de escala'"
           >
             <mat-icon class="text-base">tune</mat-icon>
-            <span>Audition in Matching Key</span>
+            <span>Ouvir na Mesma Tonalidade</span>
           </button>
 
           <!-- Stop -->
@@ -84,7 +84,7 @@ import { PipelineService } from '../services/pipeline.service';
               class="flex items-center space-x-1 px-3 py-2 rounded-xl border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium transition"
             >
               <mat-icon class="text-base text-rose-400">stop</mat-icon>
-              <span>Stop</span>
+              <span>Parar</span>
             </button>
           }
         </div>
@@ -99,10 +99,10 @@ import { PipelineService } from '../services/pipeline.service';
               STATUS:
               @if (audio.isPlaying()) {
                 <span class="text-amber-300 font-bold uppercase animate-pulse">
-                  Playing ({{ audio.playingSide() === 'both' ? 'Dual Stereo L/R' : 'Target ' + audio.playingSide() }})
+                  Reproduzindo ({{ audio.playingSide() === 'both' ? 'Estéreo Duplo E/D' : 'Alvo ' + audio.playingSide() }})
                 </span>
               } @else {
-                <span class="text-slate-500">Idle / Ready</span>
+                <span class="text-slate-500">Inativo / Pronto</span>
               }
             </span>
             <span>{{ audio.playbackProgress().toFixed(0) }}%</span>
@@ -142,7 +142,7 @@ import { PipelineService } from '../services/pipeline.service';
 
           <!-- Tempo / BPM slider -->
           <div class="flex items-center space-x-2 text-xs font-mono text-slate-400 flex-1 w-full">
-            <span>TEMPO:</span>
+            <span>ANDAMENTO:</span>
             <input
               type="range"
               min="70"
@@ -160,14 +160,14 @@ import { PipelineService } from '../services/pipeline.service';
       <div class="flex flex-wrap items-center justify-between text-[11px] text-slate-400 bg-slate-950/50 p-2.5 rounded-xl border border-slate-800/60 font-mono gap-2">
         <span class="text-amber-300 flex items-center gap-1">
           <mat-icon class="text-xs">info</mat-icon>
-          <strong>{{ targetA().title }} ({{ targetA().artist }}):</strong> {{ targetA().originalKey }} &bull; {{ targetA().notes.length }} notes
+          <strong>{{ targetA().title }} ({{ targetA().artist }}):</strong> {{ targetA().originalKey }} &bull; {{ targetA().notes.length }} notas
         </span>
         <span class="text-rose-300 flex items-center gap-1">
           <mat-icon class="text-xs">graphic_eq</mat-icon>
-          <strong>{{ targetB().title }} ({{ targetB().artist }}):</strong> {{ targetB().originalKey }} &bull; {{ targetB().notes.length }} notes
+          <strong>{{ targetB().title }} ({{ targetB().artist }}):</strong> {{ targetB().originalKey }} &bull; {{ targetB().notes.length }} notas
         </span>
         <span class="text-emerald-300">
-          Smith-Waterman Similarity: {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%
+          Similaridade Smith-Waterman: {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%
         </span>
       </div>
     </div>
