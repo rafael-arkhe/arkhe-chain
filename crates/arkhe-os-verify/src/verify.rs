@@ -16,7 +16,7 @@ pub fn verify_4_gates(data: &[u8]) -> GateResult {
     if let GateResult::Fail(err) = gate_sanitization(data) {
         return GateResult::Fail(err);
     }
-    GateResult::Fail("Ed25519 signature and inclusion proof are required".into())
+    GateResult::Fail("Assinatura Ed25519 e prova de inclusão são obrigatórias".into())
 }
 
 pub fn verify_with_evidence(evidence: VerificationEvidence<'_>) -> GateResult {

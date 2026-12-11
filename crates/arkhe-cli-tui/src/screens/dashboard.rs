@@ -41,7 +41,7 @@ fn render_verdict(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
     lines.push(Line::from(verdict));
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
-        Span::styled("  Âncora:  ", Palette::dim()),
+        Span::styled("  Âncora:    ", Palette::dim()),
         Span::styled(
             state
                 .trust_anchor
@@ -51,7 +51,7 @@ fn render_verdict(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
         ),
     ]));
     lines.push(Line::from(vec![
-        Span::styled("  Budget:  ", Palette::dim()),
+        Span::styled("  Orçamento: ", Palette::dim()),
         Span::styled(
             format!("{:.2} / {:.2}", state.budget_used, state.budget_total),
             if state.budget_exceeded() {
@@ -107,7 +107,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
     let anchor_present = state.trust_anchor.is_some();
     let lines = vec![
         Line::from(vec![
-            Span::styled("  Trust anchor: ", Palette::muted()),
+            Span::styled("  Âncora de confiança: ", Palette::muted()),
             if anchor_present {
                 Span::styled(
                     "\u{2713} configurada",
@@ -118,7 +118,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
             },
         ]),
         Line::from(vec![
-            Span::styled("  Budget:       ", Palette::muted()),
+            Span::styled("  Orçamento:           ", Palette::muted()),
             if state.budget_exceeded() {
                 Span::styled("\u{2717} excedido", Style::default().fg(Palette::FAILED))
             } else {

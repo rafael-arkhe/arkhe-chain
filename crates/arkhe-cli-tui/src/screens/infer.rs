@@ -116,7 +116,7 @@ fn render_prompt(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
     frame.render_widget(block, area);
 
     let text = if state.prompt.is_empty() {
-        "(escreve o prompt)".into()
+        "(digite o prompt)".into()
     } else {
         state.prompt.clone()
     };
@@ -125,7 +125,7 @@ fn render_prompt(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
 
 fn render_phase_indicator(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
     let block = Block::default()
-        .title(" CAPABILITY / FASE ")
+        .title(" CAPACIDADE / FASE ")
         .borders(Borders::ALL)
         .border_style(Palette::border())
         .style(Palette::base());
@@ -133,15 +133,15 @@ fn render_phase_indicator(frame: &mut Frame<'_>, area: Rect, state: &InferState)
     frame.render_widget(block, area);
 
     let phase_text = match state.phase {
-        InferPhase::Editing => ("\u{25CF}", "editing", Palette::MUTED),
-        InferPhase::Previewing => ("\u{25D0}", "previewing", Palette::PENDING),
-        InferPhase::Executing => ("\u{25D0}", "executing", Palette::PENDING),
-        InferPhase::Done => ("\u{2713}", "done", Palette::VERIFIED),
-        InferPhase::Failed => ("\u{2717}", "failed", Palette::FAILED),
+        InferPhase::Editing => ("\u{25CF}", "editando", Palette::MUTED),
+        InferPhase::Previewing => ("\u{25D0}", "pré-visualizando", Palette::PENDING),
+        InferPhase::Executing => ("\u{25D0}", "executando", Palette::PENDING),
+        InferPhase::Done => ("\u{2713}", "concluído", Palette::VERIFIED),
+        InferPhase::Failed => ("\u{2717}", "falhou", Palette::FAILED),
     };
 
     let mut spans = vec![
-        ratatui::text::Span::styled("  capability: ", Palette::dim()),
+        ratatui::text::Span::styled("  capacidade: ", Palette::dim()),
         ratatui::text::Span::raw(state.capability.clone()),
         ratatui::text::Span::raw("   "),
         ratatui::text::Span::styled(
@@ -166,7 +166,7 @@ fn render_phase_indicator(frame: &mut Frame<'_>, area: Rect, state: &InferState)
 
 fn render_output(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
     let block = Block::default()
-        .title(" OUTPUT ")
+        .title(" SAÍDA ")
         .borders(Borders::ALL)
         .border_style(Palette::border())
         .style(Palette::base());
@@ -178,7 +178,7 @@ fn render_output(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
             Line::from(result.output.clone()),
             Line::from(""),
             Line::from(vec![
-                ratatui::text::Span::styled("model:       ", Palette::dim()),
+                ratatui::text::Span::styled("modelo:      ", Palette::dim()),
                 ratatui::text::Span::raw(result.model_id.clone()),
             ]),
             Line::from(vec![
@@ -189,7 +189,7 @@ fn render_output(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
                 ),
             ]),
             Line::from(vec![
-                ratatui::text::Span::styled("cost:        ", Palette::dim()),
+                ratatui::text::Span::styled("custo:       ", Palette::dim()),
                 ratatui::text::Span::raw(format!("{:.6}", result.cost)),
             ]),
         ]
@@ -220,8 +220,8 @@ fn render_actions(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
         InferPhase::Editing => "Enter: ver custo   Esc: sair",
         InferPhase::Previewing => "Enter: executar   Backspace: voltar a editar   Esc: sair",
         InferPhase::Executing => "...",
-        InferPhase::Done => "r: reset   Esc: sair",
-        InferPhase::Failed => "r: reset   Esc: sair",
+        InferPhase::Done => "r: reiniciar   Esc: sair",
+        InferPhase::Failed => "r: reiniciar   Esc: sair",
     };
 
     frame.render_widget(Paragraph::new(text).style(Palette::muted()), inner);

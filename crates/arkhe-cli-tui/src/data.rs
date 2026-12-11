@@ -301,8 +301,8 @@ impl MockDataSource {
             },
             Invariant {
                 id: "INV-AI-08".into(),
-                statement: "Trust anchor obrigatória".into(),
-                falsifier: "Inferência sem anchor".into(),
+                statement: "Âncora de confiança obrigatória".into(),
+                falsifier: "Inferência sem âncora".into(),
                 category: InvariantCategory::Safety,
                 status: ArkheStatus::Verified,
             },
@@ -315,30 +315,30 @@ impl MockDataSource {
             },
             Invariant {
                 id: "INV-AI-V-04".into(),
-                statement: "Gate 2 verifica identity policy".into(),
-                falsifier: "Identity divergente aceite".into(),
+                statement: "Gate 2 verifica política de identidade".into(),
+                falsifier: "Identidade divergente aceita".into(),
                 category: InvariantCategory::Cryptography,
                 status: ArkheStatus::Nonexistent,
             },
             Invariant {
                 id: "INV-EGO-01".into(),
-                statement: "Violação produz state != Coherent".into(),
-                falsifier: "observe devolve Coherent".into(),
+                statement: "Violação produz estado != Coherent".into(),
+                falsifier: "observe retorna Coherent".into(),
                 category: InvariantCategory::Safety,
                 status: ArkheStatus::Verified,
             },
             Invariant {
                 id: "INV-EXEC-04".into(),
                 statement: "Falha de criação é fail-closed".into(),
-                falsifier: "Spec inválida aceite".into(),
+                falsifier: "Especificação inválida aceita".into(),
                 category: InvariantCategory::Safety,
                 status: ArkheStatus::Verified,
             },
             Invariant {
                 id: "INV-META-01".into(),
-                statement: "Todo artefacto cujo nome declara verificação tem de poder falhar"
+                statement: "Todo artefato cujo nome declara verificação precisa poder falhar"
                     .into(),
-                falsifier: "Script de verificação passa sob input adversarial".into(),
+                falsifier: "Script de verificação passa sob entrada adversarial".into(),
                 category: InvariantCategory::Governance,
                 status: ArkheStatus::Partial,
             },

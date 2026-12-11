@@ -8,7 +8,7 @@ pub fn handle_rpc(body: &str) -> String {
             return json!({
                 "jsonrpc": "2.0",
                 "id": null,
-                "error": {"code": -32700, "message": "parse error"}
+                "error": {"code": -32700, "message": "erro de análise JSON"}
             })
             .to_string();
         }
@@ -24,7 +24,7 @@ pub fn handle_rpc(body: &str) -> String {
         "tools/list" => json!({
             "tools": [{
                 "name": "arkhe_status",
-                "description": "Report which Arkhe OS components are actually enforced in this process.",
+                "description": "Informa quais componentes do Arkhe OS estão efetivamente ativos neste processo.",
                 "inputSchema": {"type": "object", "properties": {}}
             }]
         }),
@@ -37,7 +37,7 @@ pub fn handle_rpc(body: &str) -> String {
                 return json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "error": {"code": -32602, "message": "unknown tool"}
+                    "error": {"code": -32602, "message": "ferramenta desconhecida"}
                 })
                 .to_string();
             }
@@ -54,7 +54,7 @@ pub fn handle_rpc(body: &str) -> String {
             return json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "error": {"code": -32601, "message": "method not found"}
+                "error": {"code": -32601, "message": "método não encontrado"}
             })
             .to_string();
         }

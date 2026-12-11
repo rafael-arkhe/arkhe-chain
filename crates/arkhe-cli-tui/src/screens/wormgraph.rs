@@ -35,7 +35,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, events: &[WormEvent], selected:
             ratatui::layout::Constraint::Length(28),
         ],
     )
-    .header(Row::new(vec!["SEQ", "KIND", "RESUMO", "CID"]).style(Palette::dim()))
+    .header(Row::new(vec!["SEQ", "TIPO", "RESUMO", "CID"]).style(Palette::dim()))
     .block(
         Block::default()
             .title(" WORMGRAPH ")
@@ -63,7 +63,7 @@ pub fn render_detail(frame: &mut Frame<'_>, area: Rect, event: &WormEvent) {
             ratatui::text::Span::raw(event.sequence.to_string()),
         ]),
         ratatui::text::Line::from(vec![
-            ratatui::text::Span::styled("kind:   ", Palette::dim()),
+            ratatui::text::Span::styled("tipo:   ", Palette::dim()),
             ratatui::text::Span::styled(event.kind.code().to_string(), Palette::accent()),
         ]),
         ratatui::text::Line::from(vec![
