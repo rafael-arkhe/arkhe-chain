@@ -48,10 +48,14 @@ pinned upstream binary with a fixed SHA256, avoiding repeated tool compilation.
 
 The existing arkhe-os workspace and its workflows were preserved. The AGI
 workspace is isolated under environments/agi; its root workflow is
-.github/workflows/agi-environment.yml. The pre-existing formal.yml workflow still
-reports failure before creating jobs. Its blob is unchanged from the original
-base commit, as recorded in verification.json. This result certifies the observed
-AGI environment execution only; it does not mark every repository workflow green.
+.github/workflows/agi-environment.yml. In `arkhe-chain`, `.github/workflows/formal.yml`
+now executes pinned `tlapm` (`DetInferProof.tla`, 133 obligations) and TLC
+(`DetInferMC.tla`, `admit.tla`, `decide.tla`, `resume.tla`) on push and pull request,
+while `persistent-runtime` in `.github/workflows/ci.yml` runs the unified
+`scripts/live_runtime.py` (`pgvector/pgvector:pg16` + Kafka + `.config/nextest.toml`
+`ci-postgres-full` profile) and dynamic migration/security-gate conformance
+(`scripts/postgres_conformance.py`). The historical 2026-10-17 run metadata in
+`verification.json` remains preserved as an immutable record of that earlier run.
 
 C2PA-001 remains CANDIDATE. Cosign publication, real Kubernetes admission and
 production conformance remain unexecuted. B.0.2 and the distributed architecture

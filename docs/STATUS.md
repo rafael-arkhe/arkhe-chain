@@ -244,5 +244,7 @@ in the execution ledger. Cosign/Kubernetes/production gates remain unexecuted.
 PASS for the dedicated AGI environment workflow: all three jobs and 17 recorded
 gates completed successfully at commit 241c96e9e915572367ab83143e2aecdd905b6816.
 See [REMOTE-CI](REMOTE-CI.md) for downloaded ledgers, source/log hash verification,
-two corrected startup races, and the separate pre-existing formal.yml failure.
+two corrected startup races, active `.github/workflows/formal.yml` verification
+(`tlapm` + TLC), and unified `pgvector`/Kafka database conformance via
+`scripts/live_runtime.py` and `.config/nextest.toml`.
 Cosign/Kubernetes/production and C2PA validation remain pending; no freeze is implied.
