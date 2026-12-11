@@ -1,9 +1,9 @@
 <!DOCTYPE html>
 
-<html class="dark" lang="en"><head>
+<html class="dark" lang="pt-BR"><head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>Arkhe OS // Python Type Stub &amp; Static Typing Inspector</title>
+<title>Arkhe OS // Inspetor de Type Stubs Python e Tipagem Estática</title>
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
 <link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap" rel="stylesheet"/>
@@ -158,9 +158,9 @@
 <!-- Top Nav Shared Links -->
 <nav class="hidden xl:flex items-center gap-space-md pl-space-sm">
 <a class="border-b-2 border-primary-container dark:border-primary-container text-primary dark:text-primary pb-1 font-mono-sm text-mono-sm" href="#">Monorepo Explorer</a>
-<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors" href="#">GGUF 4-Gate Pipeline</a>
-<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors" href="#">Formal Verification</a>
-<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors" href="#">ADR Matrix</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors" href="#">Pipeline GGUF de 4 Portões</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors" href="#">Verificação Formal</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors" href="#">Matriz ADR</a>
 </nav>
 </div>
 <!-- Right Trailing Actions & Telemetry status -->
@@ -182,7 +182,7 @@
 </div>
 <!-- Trailing Action Icons -->
 <div class="flex items-center gap-1 pl-1">
-<button class="p-1.5 rounded bg-surface-container hover:bg-surface-container-high hover:text-primary text-on-surface-variant border border-outline-variant transition-colors" title="Terminal View">
+<button class="p-1.5 rounded bg-surface-container hover:bg-surface-container-high hover:text-primary text-on-surface-variant border border-outline-variant transition-colors" title="Visão do Terminal">
 <span class="material-symbols-outlined">terminal</span>
 </button>
 <button class="p-1.5 rounded bg-surface-container hover:bg-surface-container-high hover:text-primary text-on-surface-variant border border-outline-variant transition-colors" title="Formal Shield">
@@ -191,7 +191,7 @@
 <button class="p-1.5 rounded bg-surface-container hover:bg-surface-container-high hover:text-primary text-on-surface-variant border border-outline-variant transition-colors" title="AST Hub">
 <span class="material-symbols-outlined">hub</span>
 </button>
-<button class="p-1.5 rounded bg-surface-container hover:bg-surface-container-high hover:text-primary text-on-surface-variant border border-outline-variant transition-colors" title="Type System Tuning">
+<button class="p-1.5 rounded bg-surface-container hover:bg-surface-container-high hover:text-primary text-on-surface-variant border border-outline-variant transition-colors" title="Ajuste do Sistema de Tipos">
 <span class="material-symbols-outlined">tune</span>
 </button>
 </div>
@@ -199,7 +199,7 @@
 <!-- Action Buttons -->
 <button class="hidden lg:flex items-center gap-1.5 px-2.5 py-1 rounded bg-surface-container border border-outline-variant hover:border-secondary hover:bg-surface-container-high text-on-surface font-mono-sm text-mono-sm transition-colors">
 <span class="material-symbols-outlined text-sm">file_download</span>
-<span>Export .pyi Stubs</span>
+<span>Exportar Stubs .pyi</span>
 </button>
 <button class="flex items-center gap-1.5 px-3 py-1 rounded bg-primary-container hover:bg-secondary text-on-primary-fixed font-mono-sm text-mono-sm font-semibold photonic-active active:opacity-80 transition-all">
 <span class="material-symbols-outlined text-sm" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
@@ -220,24 +220,24 @@
 <span class="material-symbols-outlined text-sm">fingerprint</span>
 </div>
 <div class="overflow-hidden">
-<div class="font-mono-sm text-mono-sm text-primary font-semibold truncate tracking-tight">ROOT::0x8f2a...c01d</div>
-<div class="font-label-caps text-label-caps text-tertiary-fixed-dim truncate">MMR VERIFIED // ZERO-DRIFT</div>
+<div class="font-mono-sm text-mono-sm text-primary font-semibold truncate tracking-tight">RAIZ::0x8f2a...c01d</div>
+<div class="font-label-caps text-label-caps text-tertiary-fixed-dim truncate">MMR VERIFICADO // ZERO DESVIO</div>
 </div>
 </div>
 </div>
 <!-- System Architecture Mode Bar -->
 <div class="border-b border-outline-variant bg-surface-container-lowest p-1 flex gap-1">
 <button class="flex-1 py-1 px-1.5 text-center font-label-caps text-label-caps rounded bg-surface-container text-primary-container border border-outline-variant">
-            FILE TREE
+            ÁRVORE DE ARQUIVOS
           </button>
 <button class="flex-1 py-1 px-1.5 text-center font-label-caps text-label-caps rounded hover:bg-surface-container text-on-surface-variant transition-colors">
-            TYPE GATES
+            PORTÕES DE TIPO
           </button>
 </div>
 <!-- Scrollable Crate & File Tree View -->
 <div class="p-space-sm overflow-y-auto custom-scrollbar max-h-56 border-b border-outline-variant">
 <div class="font-label-caps text-label-caps text-outline mb-1.5 px-1 flex items-center justify-between">
-<span>MONOREPO REPOSITORY TREE</span>
+<span>ÁRVORE DO REPOSITÓRIO MONOREPO</span>
 <span class="text-on-surface-variant font-mono-sm">PEP-561</span>
 </div>
 <!-- Tree Directory: python/ -->
@@ -291,8 +291,8 @@
 <!-- Static Type Safety Lemmata (5/5 PASS) -->
 <div class="p-space-sm flex-1 overflow-y-auto custom-scrollbar">
 <div class="flex items-center justify-between mb-2 px-1">
-<span class="font-label-caps text-label-caps text-outline">STATIC LEMMATA SUITE</span>
-<span class="font-label-caps text-label-caps text-tertiary-fixed-dim bg-on-tertiary-container/30 px-1.5 py-0.2 rounded border border-tertiary-fixed-dim/30">5/5 VERIFIED</span>
+<span class="font-label-caps text-label-caps text-outline">SUÍTE DE LEMAS ESTÁTICOS</span>
+<span class="font-label-caps text-label-caps text-tertiary-fixed-dim bg-on-tertiary-container/30 px-1.5 py-0.2 rounded border border-tertiary-fixed-dim/30">5/5 VERIFICADOS</span>
 </div>
 <div class="space-y-1.5">
 <!-- Lemma 1 -->
@@ -342,13 +342,13 @@
 <div class="border-t border-outline-variant bg-surface-container-lowest p-space-sm space-y-2">
 <button class="w-full py-1.5 px-2 rounded bg-surface-container-high hover:bg-surface-container border border-outline-variant text-primary font-mono-sm text-mono-sm font-semibold flex items-center justify-center gap-1.5 transition-colors">
 <span class="material-symbols-outlined text-sm">terminal</span>
-<span>EXEC MYPY HARNESS</span>
+<span>EXECUTAR HARNESS MYPY</span>
 </button>
 <!-- Footer Utility Links -->
 <div class="flex items-center justify-between pt-1 text-on-surface-variant font-mono-sm text-mono-sm px-1">
 <a class="flex items-center gap-1 hover:text-primary transition-colors" href="#">
 <span class="material-symbols-outlined text-xs">settings</span>
-<span>Settings</span>
+<span>Configurações</span>
 </a>
 <a class="flex items-center gap-1 hover:text-primary transition-colors" href="#">
 <span class="material-symbols-outlined text-xs">menu_book</span>
@@ -417,7 +417,7 @@
 <!-- Code Token Syntax Body -->
 <div class="overflow-x-auto whitespace-pre font-mono-sm text-mono-sm text-on-surface space-y-[2px] flex-1 pl-2">
 <div><span class="text-outline-variant"># python/arkhe_ffi.pyi</span></div>
-<div><span class="text-outline-variant"># Arkhe Formal Verification C-ABI Python Type Stubs (PEP 484, 561, 688)</span></div>
+<div><span class="text-outline-variant"># Arkhe Verificação Formal C-ABI Python Type Stubs (PEP 484, 561, 688)</span></div>
 <div><span class="text-outline-variant"># Generated for arkhe-verify-core v0.2.0 C-ABI contract</span></div>
 <div><span class="text-secondary">from</span> <span class="text-primary-container">__future__</span> <span class="text-secondary">import</span> <span class="text-on-surface">annotations</span></div>
 <div></div>
@@ -482,7 +482,7 @@
 <div class="flex items-center justify-between px-space-sm py-1 bg-surface-container-low border-b border-outline-variant">
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-xs text-primary-container">terminal</span>
-<span class="font-label-caps text-label-caps text-primary tracking-wider">MYPY &amp; PYRIGHT STRICT TYPE-CHECK TERMINAL // EXIT 0 // ZERO-DRIFT</span>
+<span class="font-label-caps text-label-caps text-primary tracking-wider">TERMINAL DE VERIFICAÇÃO ESTRITA MYPY E PYRIGHT // SAÍDA 0 // ZERO DESVIO</span>
 </div>
 <div class="flex items-center gap-2">
 <span class="font-mono-sm text-mono-sm text-tertiary-fixed-dim flex items-center gap-1">
@@ -512,7 +512,7 @@
 <span>0 errors, 0 warnings, 0 informations analyzed in 0.038s</span>
 </div>
 <div class="text-on-surface-variant pl-3 font-label-caps text-label-caps">
-<span>[PEP 561] Verified package distribution compliance: 'py.typed' discovered inline at package anchor root.</span>
+<span>[PEP 561] Verificado package distribution compliance: 'py.typed' discovered inline at package anchor root.</span>
 </div>
 </div>
 </section>
@@ -524,7 +524,7 @@
 <div class="flex items-center justify-between">
 <div class="flex items-center gap-1.5">
 <span class="material-symbols-outlined text-sm text-primary-container">rule</span>
-<span class="font-label-caps text-label-caps text-primary tracking-wider">TYPE INVARIANT MATRIX // PEP 561 &amp; 688</span>
+<span class="font-label-caps text-label-caps text-primary tracking-wider">MATRIZ DE INVARIANTES DE TIPO // PEP 561 E 688</span>
 </div>
 <span class="font-label-caps text-label-caps text-tertiary-fixed-dim bg-on-tertiary-container/30 px-1 rounded">SOUND</span>
 </div>
@@ -535,13 +535,13 @@
 <div class="p-3 rounded bg-surface-container border border-outline-variant hover:border-secondary transition-all">
 <div class="flex items-center justify-between">
 <div class="font-mono-sm text-mono-sm font-semibold text-primary">PEP 688 Buffer Protocol</div>
-<span class="font-label-caps text-label-caps px-1 rounded bg-surface-container-high text-primary-container">ZERO-COPY</span>
+<span class="font-label-caps text-label-caps px-1 rounded bg-surface-container-high text-primary-container">ZERO-COPIAR</span>
 </div>
 <p class="font-body-sm text-body-sm text-on-surface-variant mt-1.5">
             Accepts <code class="font-mono-sm text-primary bg-surface-container-lowest px-1 rounded">AnyBuffer</code> (<code class="font-mono-sm text-xs text-secondary-fixed">bytes</code>, <code class="font-mono-sm text-xs text-secondary-fixed">memoryview</code>, <code class="font-mono-sm text-xs text-secondary-fixed">Buffer</code>).
           </p>
 <div class="mt-2 pt-2 border-t border-outline-variant flex items-center justify-between text-mono-sm font-mono-sm">
-<span class="text-outline">Type Soundness</span>
+<span class="text-outline">Solidez de Tipos</span>
 <span class="text-tertiary-fixed-dim font-semibold">100% SOUND</span>
 </div>
 </div>
@@ -575,7 +575,7 @@
 </div>
 <!-- Card 4: Type Checker Matrix -->
 <div class="p-3 rounded bg-surface-container border border-outline-variant">
-<div class="font-mono-sm text-mono-sm font-semibold text-primary mb-2">Type Checker Engine Matrix</div>
+<div class="font-mono-sm text-mono-sm font-semibold text-primary mb-2">Matriz de Motores de Verificação de Tipos</div>
 <div class="space-y-1.5 font-mono-sm text-mono-sm">
 <div class="flex items-center justify-between p-1.5 rounded bg-surface-container-lowest">
 <span class="text-on-surface">Mypy 1.8.0 (strict)</span>
@@ -594,7 +594,7 @@
 <!-- Card 5: Benchmark & Type-Checking Latency -->
 <div class="p-3 rounded bg-surface-container border border-outline-variant">
 <div class="flex items-center justify-between text-mono-sm font-mono-sm mb-1.5">
-<span class="text-outline">Verification Latency</span>
+<span class="text-outline">Latência de Verificação</span>
 <span class="text-primary-container font-mono-lg text-mono-lg font-bold">38 ms</span>
 </div>
 <!-- Sparkline Indicator Bars -->
@@ -624,11 +624,11 @@
 <div class="grid grid-cols-2 gap-2">
 <button class="py-1 px-2 rounded bg-surface-container hover:bg-surface-container-high border border-outline-variant text-on-surface font-mono-sm text-mono-sm flex items-center justify-center gap-1 transition-colors">
 <span class="material-symbols-outlined text-xs">archive</span>
-<span>Export .pyi</span>
+<span>Exportar .pyi</span>
 </button>
 <button class="py-1 px-2 rounded bg-surface-container hover:bg-surface-container-high border border-outline-variant text-on-surface font-mono-sm text-mono-sm flex items-center justify-center gap-1 transition-colors">
 <span class="material-symbols-outlined text-xs">content_copy</span>
-<span>Copy Stubs</span>
+<span>Copiar Stubs</span>
 </button>
 </div>
 </div>

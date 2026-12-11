@@ -1,9 +1,9 @@
 <!DOCTYPE html>
 
-<html class="dark" lang="en"><head>
+<html class="dark" lang="pt-BR"><head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>ARKHE // OS - Rust FFI Bindings &amp; Cross-Language Memory Safety Inspector</title>
+<title>ARKHE // OS — Inspetor de Bindings Rust FFI e Segurança de Memória Multi-Linguagem</title>
 <!-- Material Symbols Outlined -->
 <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
 <!-- Google Fonts: Space Grotesk & JetBrains Mono -->
@@ -175,10 +175,10 @@
 <!-- Primary Navigation Links from JSON Anchor -->
 <nav class="hidden md:flex items-center gap-space-lg ml-space-md">
 <a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm hover:bg-surface-container-high transition-colors duration-150" href="#">Monorepo Explorer</a>
-<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm hover:bg-surface-container-high transition-colors duration-150" href="#">GGUF 4-Gate Pipeline</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm hover:bg-surface-container-high transition-colors duration-150" href="#">Pipeline GGUF de 4 Portões</a>
 <!-- Active Link Determined Semantically: Formal Verification -->
-<a class="border-b-2 border-primary-container dark:border-primary-container text-primary dark:text-primary pb-1 font-mono-sm text-mono-sm" href="#">Formal Verification</a>
-<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm hover:bg-surface-container-high transition-colors duration-150" href="#">ADR Matrix</a>
+<a class="border-b-2 border-primary-container dark:border-primary-container text-primary dark:text-primary pb-1 font-mono-sm text-mono-sm" href="#">Verificação Formal</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm hover:bg-surface-container-high transition-colors duration-150" href="#">Matriz ADR</a>
 </nav>
 </div>
 <!-- Center/Context Status Badges -->
@@ -197,8 +197,8 @@
 <!-- Right Controls & Actions -->
 <div class="flex items-center gap-space-sm">
 <div class="hidden lg:flex items-center gap-1.5 text-outline font-label-caps text-label-caps pr-2 border-r border-outline-variant">
-<span>ROOT::0x8f2a...c01d</span>
-<span class="px-1 bg-surface-container-high text-tertiary rounded text-[9px]">MMR VERIFIED</span>
+<span>RAIZ::0x8f2a...c01d</span>
+<span class="px-1 bg-surface-container-high text-tertiary rounded text-[9px]">MMR VERIFICADO</span>
 </div>
 <button class="px-2.5 py-1 rounded bg-surface-container border border-outline hover:border-primary-container text-primary font-mono-sm text-mono-sm flex items-center gap-1.5 transition-colors duration-150 active:opacity-80">
 <span class="material-symbols-outlined text-[14px]">memory</span>
@@ -206,7 +206,7 @@
 </button>
 <button class="px-2.5 py-1 rounded bg-primary-container hover:bg-secondary-fixed text-on-primary-container font-mono-sm text-mono-sm font-semibold flex items-center gap-1.5 transition-all duration-150 shadow-[0_0_8px_rgba(0,240,255,0.3)] active:opacity-80">
 <span class="material-symbols-outlined text-[14px]">content_copy</span>
-<span>Copy C Header</span>
+<span>Copiar Cabeçalho C</span>
 </button>
 <!-- Trailing JSON Icon Actions -->
 <div class="flex items-center gap-1 ml-1 text-on-surface-variant">
@@ -230,15 +230,15 @@
 <!-- Header Operator Identity from SideNavBar JSON -->
 <div class="px-space-sm pb-2 border-b border-outline-variant">
 <div class="flex items-center justify-between">
-<span class="text-label-caps font-label-caps text-outline">OPERATOR KEY IDENTITY</span>
+<span class="text-label-caps font-label-caps text-outline">IDENTIDADE DA CHAVE DO OPERADOR</span>
 <span class="inline-block w-2 h-2 rounded-full bg-tertiary-fixed-dim"></span>
 </div>
-<div class="text-mono-sm font-mono-sm text-primary font-bold mt-1">ROOT::0x8f2a...c01d</div>
-<div class="text-[10px] text-tertiary font-mono-sm">MMR VERIFIED // ZERO-DRIFT</div>
+<div class="text-mono-sm font-mono-sm text-primary font-bold mt-1">RAIZ::0x8f2a...c01d</div>
+<div class="text-[10px] text-tertiary font-mono-sm">MMR VERIFICADO // ZERO DESVIO</div>
 </div>
 <!-- Primary Workspace Tabs from JSON (Active: Prover Lemmata / AST) -->
 <div class="flex flex-col gap-0.5">
-<div class="px-space-sm py-1 text-label-caps font-label-caps text-outline">SYSTEM WORKBENCHES</div>
+<div class="px-space-sm py-1 text-label-caps font-label-caps text-outline">BANCADAS DO SISTEMA</div>
 <a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm" href="#">
 <span class="material-symbols-outlined">account_tree</span>
 <span>AST WormGraph</span>
@@ -254,17 +254,17 @@
 </a>
 <a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm" href="#">
 <span class="material-symbols-outlined">monitoring</span>
-<span>Telemetry Log</span>
+<span>Log de Telemetria</span>
 </a>
 <a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm" href="#">
 <span class="material-symbols-outlined">lock_clock</span>
-<span>Audit Chain</span>
+<span>Cadeia de Auditoria</span>
 </a>
 </div>
 <!-- Crate Module Tree (ABI Boundary Explorer) -->
 <div class="mt-2 flex flex-col gap-0.5 border-t border-outline-variant pt-2">
 <div class="px-space-sm py-1 flex items-center justify-between text-label-caps font-label-caps text-outline">
-<span>CRATE MODULE TREE</span>
+<span>ÁRVORE DE MÓDULOS DA CRATE</span>
 <span class="text-[9px] text-primary-fixed-dim">ABI v0.2.0</span>
 </div>
 <div class="flex flex-col">
@@ -308,9 +308,9 @@
 </div>
 <!-- Memory Safety & ABI Lemmata Checklist -->
 <div class="mt-2 px-space-sm border-t border-outline-variant pt-2 flex flex-col gap-1.5">
-<div class="text-label-caps font-label-caps text-outline mb-0.5">MEMORY SAFETY &amp; ABI LEMMATA</div>
+<div class="text-label-caps font-label-caps text-outline mb-0.5">SEGURANÇA DE MEMÓRIA E LEMAS ABI</div>
 <div class="flex items-center justify-between p-1 rounded bg-surface-container-low border border-outline-variant/60">
-<span class="text-[10px] text-on-surface font-mono-sm">L1: Zero-Copy Lifetime</span>
+<span class="text-[10px] text-on-surface font-mono-sm">L1: Zero-Copiar Lifetime</span>
 <span class="px-1 text-[9px] bg-tertiary-container/15 text-tertiary font-bold rounded">Q.E.D.</span>
 </div>
 <div class="flex items-center justify-between p-1 rounded bg-surface-container-low border border-outline-variant/60">
@@ -336,12 +336,12 @@
 <!-- CTA from JSON: "EXEC PROVER" adapted with ASAN action -->
 <button class="w-full py-1.5 px-space-sm bg-primary-container text-on-primary-container font-mono-sm text-mono-sm font-bold rounded flex items-center justify-center gap-1.5 hover:bg-secondary-fixed transition-all duration-150 shadow-[0_0_10px_rgba(0,240,255,0.25)] active:scale-[0.99]">
 <span class="material-symbols-outlined text-[15px]">security</span>
-<span>EXEC ASAN / VALGRIND SUITE</span>
+<span>EXECUTAR SUÍTE ASAN / VALGRIND</span>
 </button>
 <div class="flex items-center justify-between pt-1 text-on-surface-variant font-mono-sm text-mono-sm">
 <a class="flex items-center gap-1 hover:text-primary transition-colors" href="#">
 <span class="material-symbols-outlined text-[15px]">settings</span>
-<span>Settings</span>
+<span>Configurações</span>
 </a>
 <a class="flex items-center gap-1 hover:text-primary transition-colors" href="#">
 <span class="material-symbols-outlined text-[15px]">menu_book</span>
@@ -377,7 +377,7 @@
             #[no_mangle] pub extern "C"
           </span>
 <span class="px-2 py-0.5 rounded bg-tertiary/10 border border-tertiary/30 text-[10px] text-tertiary font-label-caps font-semibold">
-            ZERO-PANIC PROOF // C-ABI COMPLIANT
+            PROVA ZERO-PÂNICO // CONFORME C-ABI
           </span>
 </div>
 </div>
@@ -386,7 +386,7 @@
 <span class="material-symbols-outlined text-primary-container text-[18px] mt-0.5">verified</span>
 <div class="flex-1 text-[11px] font-mono-sm text-on-surface-variant leading-relaxed">
 <span class="text-primary font-bold">RUST C-ABI COMPATIBILITY LAYER // arkhe-verify-core v0.2.0.</span>
-          Exposes Gate 1-4 pipeline verification, RFC 8949 canonical projection, and dual-hash attestation to Python (ctypes/cffi), C/C++, and WASM runtimes without heap fragmentation or unwinding panic leakage.
+          Expõe a verificação do pipeline de Portões 1-4, projeção canônica RFC 8949 e atestação dual-hash para runtimes Python (ctypes/cffi), C/C++ e WASM sem fragmentação de heap ou vazamento de pânico.
         </div>
 </div>
 <!-- Center Code Editor with Syntax Highlighting -->
@@ -405,14 +405,14 @@
 </div>
 <!-- Code Stream -->
 <div class="flex-1 overflow-x-auto whitespace-pre">
-<span class="text-outline italic">// Arkhe Core Formal Verification C-ABI Boundary</span>
+<span class="text-outline italic">// Arkhe Core Verificação Formal C-ABI Boundary</span>
 <span class="text-secondary">use</span> std::ffi::{c_char, CString};
 <span class="text-secondary">use</span> std::panic::{catch_unwind, AssertUnwindSafe};
 <span class="text-secondary">use</span> std::slice;
 
 <span class="text-primary-container">#[repr(C)]</span>
 <span class="text-secondary">pub struct</span> <span class="text-primary font-bold">ArkheVerdict</span> {
-    <span class="text-on-surface-variant">pub status:</span> <span class="text-secondary">u32</span>,         <span class="text-outline italic">// 0: Verified, 1: ProofFail, 2: PanicIntercepted</span>
+    <span class="text-on-surface-variant">pub status:</span> <span class="text-secondary">u32</span>,         <span class="text-outline italic">// 0: Verificado, 1: ProvaFail, 2: PanicIntercepted</span>
 <span class="text-on-surface-variant">pub error_code:</span> <span class="text-secondary">i32</span>,     <span class="text-outline italic">// Negative values indicate fail-closed trap</span>
 <span class="text-on-surface-variant">pub details:</span> <span class="text-secondary">*const c_char</span>,
 }
@@ -480,8 +480,8 @@
 <div class="h-7 bg-surface-container px-space-md border-b border-outline-variant flex items-center justify-between text-label-caps font-label-caps">
 <div class="flex items-center gap-2 text-primary">
 <span class="material-symbols-outlined text-[14px]">terminal</span>
-<span>INTEGRATED FFI HARNESS &amp; VALGRIND TESTBED</span>
-<span class="text-[9px] text-tertiary bg-tertiary-container/20 px-1 rounded">ALL HARNESSES PASSING</span>
+<span>HARNESS FFI INTEGRADO E BANCADA VALGRIND</span>
+<span class="text-[9px] text-tertiary bg-tertiary-container/20 px-1 rounded">TODOS OS HARNESSES APROVADOS</span>
 </div>
 <div class="flex items-center gap-3 text-outline">
 <span class="flex items-center gap-1"><span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span> ASAN CLEAN</span>
@@ -512,7 +512,7 @@
 <div class="p-space-sm bg-surface-container-low border-b border-outline-variant flex items-center justify-between">
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-primary text-[16px]">verified</span>
-<span class="text-headline-md font-headline-md text-sm font-bold text-primary">ABI INVARIANT MATRIX</span>
+<span class="text-headline-md font-headline-md text-sm font-bold text-primary">MATRIZ DE INVARIANTES ABI</span>
 </div>
 <span class="px-1.5 py-0.5 rounded bg-surface-container text-tertiary font-label-caps text-[9px] border border-outline-variant">
           FAIL-CLOSED
@@ -564,14 +564,14 @@
 </div>
 <!-- Cross-Language Binding Status -->
 <div class="p-space-sm flex flex-col gap-2 border-b border-outline-variant">
-<span class="text-label-caps font-label-caps text-outline">CROSS-LANGUAGE HARNESS MATRIX</span>
+<span class="text-label-caps font-label-caps text-outline">MATRIZ DE HARNESS MULTI-LINGUAGEM</span>
 <div class="flex flex-col gap-1.5">
 <!-- Python ctypes -->
 <div class="p-2 rounded bg-surface-container-low border border-outline-variant/60 flex flex-col gap-1">
 <div class="flex items-center justify-between">
 <span class="text-on-surface font-semibold font-mono-sm">Python 3.11 (ctypes)</span>
 <span class="text-[10px] text-tertiary flex items-center gap-1">
-<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span> Active
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span> Ativo
               </span>
 </div>
 <div class="flex items-center justify-between text-[10px] text-outline">
@@ -584,7 +584,7 @@
 <div class="flex items-center justify-between">
 <span class="text-on-surface font-semibold font-mono-sm">C99 Standalone</span>
 <span class="text-[10px] text-tertiary flex items-center gap-1">
-<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span> Zero-Copy
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span> Zero-Copiar
               </span>
 </div>
 <div class="flex items-center justify-between text-[10px] text-outline">
@@ -601,7 +601,7 @@
               </span>
 </div>
 <div class="flex items-center justify-between text-[10px] text-outline">
-<span>Signatures: <span class="text-primary">Verified</span></span>
+<span>Assinaturas: <span class="text-primary">Verificado</span></span>
 <span>Stack: <span class="text-primary">Isolated</span></span>
 </div>
 </div>
@@ -610,7 +610,7 @@
 <!-- C-ABI Header Preview Snippet -->
 <div class="flex-1 p-space-sm flex flex-col min-h-40 border-b border-outline-variant">
 <div class="flex items-center justify-between mb-1">
-<span class="text-label-caps font-label-caps text-outline">C HEADER PREVIEW (include/arkhe_verify.h)</span>
+<span class="text-label-caps font-label-caps text-outline">PRÉ-VISUALIZAÇÃO DO CABEÇALHO C (include/arkhe_verify.h)</span>
 <span class="material-symbols-outlined text-[13px] text-outline cursor-pointer hover:text-primary">open_in_new</span>
 </div>
 <div class="flex-1 p-2 rounded bg-surface border border-outline-variant font-mono-sm text-[10px] text-on-surface-variant overflow-x-auto leading-4">
@@ -656,7 +656,7 @@
 </div>
 <button class="w-full py-1.5 bg-primary-container text-on-primary-container font-mono-sm text-mono-sm font-semibold rounded flex items-center justify-center gap-1.5 hover:bg-secondary-fixed transition-colors active:opacity-80">
 <span class="material-symbols-outlined text-[15px]">download</span>
-<span>EXPORT C/C++ HEADER (.H)</span>
+<span>EXPORTAR CABEÇALHO C/C++ (.H)</span>
 </button>
 </div>
 </aside>

@@ -1,9 +1,9 @@
 <!DOCTYPE html>
 
-<html class="dark" lang="en"><head>
+<html class="dark" lang="pt-BR"><head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>ARKHE // OS - C-ABI Specification Inspector (include/arkhe_verify.h)</title>
+<title>ARKHE // OS — Inspetor de Especificação C-ABI (include/arkhe_verify.h)</title>
 <!-- Material Symbols & Typography -->
 <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
@@ -166,13 +166,13 @@
 <span class="material-symbols-outlined text-sm">account_tree</span> Monorepo Explorer
       </a>
 <a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm" href="#">
-        GGUF 4-Gate Pipeline
+        Pipeline GGUF de 4 Portões
       </a>
 <a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm" href="#">
-        Formal Verification
+        Verificação Formal
       </a>
 <a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm" href="#">
-        ADR Matrix
+        Matriz ADR
       </a>
 </nav>
 <!-- Trailing Actions Cluster -->
@@ -212,7 +212,7 @@
           ZERO-ALLOC BORROWING
         </span>
 <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-label-caps font-label-caps bg-surface-container-low border border-outline-variant text-on-surface-variant">
-          MMR VERIFIED // ZERO-DRIFT
+          MMR VERIFICADO // ZERO DESVIO
         </span>
 </div>
 </div>
@@ -220,7 +220,7 @@
 <div class="flex items-center gap-2">
 <button class="px-2.5 py-1 bg-surface-container hover:bg-surface-container-high border border-outline-variant hover:border-secondary text-primary font-mono-sm rounded flex items-center gap-1.5 transition-colors">
 <span class="material-symbols-outlined text-sm">download</span>
-<span>Export C Header (.h)</span>
+<span>Exportar Cabeçalho C (.h)</span>
 </button>
 <button class="px-2.5 py-1 bg-primary-container text-on-primary-container hover:bg-secondary font-mono-sm font-semibold rounded flex items-center gap-1.5 transition-colors">
 <span class="material-symbols-outlined text-sm">fact_check</span>
@@ -237,7 +237,7 @@
 <div>
 <div class="flex items-center justify-between pb-1.5 mb-2 border-b border-outline-variant text-label-caps font-label-caps text-outline">
 <span>PEER REPOSITORY TOPOLOGY</span>
-<span class="text-primary-container font-mono-sm">4 FILES</span>
+<span class="text-primary-container font-mono-sm">4 ARQUIVOS</span>
 </div>
 <div class="space-y-1">
 <div class="flex items-center justify-between px-2 py-1.5 rounded bg-surface-container-low border-l-2 border-primary-container text-primary font-mono-sm">
@@ -315,7 +315,7 @@
 <!-- Struct 4 -->
 <div class="p-2 rounded bg-surface-container border border-outline-variant hover:border-primary-container transition-colors">
 <div class="flex items-center justify-between text-primary font-semibold">
-<span class="text-primary-container font-mono-md">ArkhePolicyConstraints</span>
+<span class="text-primary-container font-mono-md">ArkhePolíticaConstraints</span>
 <span class="text-label-caps font-label-caps text-outline">40 BYTES</span>
 </div>
 <div class="text-on-surface-variant text-xs mt-1 space-y-0.5 border-l border-outline-variant pl-2 ml-1">
@@ -329,7 +329,7 @@
 <!-- Memory Safety Lemmata & ABI Guard Checklist -->
 <div>
 <div class="flex items-center justify-between pb-1.5 mb-2 border-b border-outline-variant text-label-caps font-label-caps text-outline">
-<span>SAFETY LEMMATA &amp; ABI GUARDS</span>
+<span>LEMAS DE SEGURANÇA E GUARDAS ABI</span>
 <span class="text-tertiary-container font-mono-sm">5/5 PASS</span>
 </div>
 <div class="space-y-1.5 text-xs">
@@ -374,11 +374,11 @@
 <!-- Left Panel Bottom Operator Key Anchor -->
 <div class="p-3 border-t border-outline-variant bg-surface-container">
 <div class="flex items-center justify-between mb-1">
-<span class="text-label-caps font-label-caps text-outline">CRYPTOGRAPHIC ROOT</span>
+<span class="text-label-caps font-label-caps text-outline">RAIZ CRIPTOGRÁFICA</span>
 <span class="w-2 h-2 rounded-full bg-tertiary-container"></span>
 </div>
-<div class="text-primary font-mono-sm font-semibold truncate">ROOT::0x8f2a...c01d</div>
-<div class="text-on-surface-variant text-label-caps font-label-caps text-xs">ED25519 VERIFIED HOST KEY</div>
+<div class="text-primary font-mono-sm font-semibold truncate">RAIZ::0x8f2a...c01d</div>
+<div class="text-on-surface-variant text-label-caps font-label-caps text-xs">CHAVE DE HOST ED25519 VERIFICADA</div>
 </div>
 </aside>
 <!-- CENTER MAIN COLUMN: C Header Viewer & Clang Terminal (Fluid) -->
@@ -463,7 +463,7 @@
 <div class="pl-4"><span class="text-secondary">size_t</span> <span class="text-on-surface">len</span>;</div>
 <div class="pl-4"><span class="text-secondary">size_t</span> <span class="text-on-surface">cap</span>;</div>
 <div>} <span class="text-primary font-semibold">ArkheByteBuffer</span>;</div>
-<div class="mt-4 text-outline italic">/* Function Prototypes with Zero-Copy Borrow Semantics */</div>
+<div class="mt-4 text-outline italic">/* Function Prototypes with Zero-Copiar Borrow Semantics */</div>
 <div class="mt-1"><span class="text-primary font-semibold">ArkheVerdict</span> <span class="text-primary-container font-semibold">arkhe_verify_gguf</span>(</div>
 <div class="pl-4"><span class="text-primary-container">const</span> <span class="text-secondary">uint8_t</span>* <span class="text-on-surface">model_bytes</span>, <span class="text-secondary">size_t</span> <span class="text-on-surface">model_len</span>,</div>
 <div class="pl-4"><span class="text-primary-container">const</span> <span class="text-secondary">uint8_t</span>* <span class="text-on-surface">policy_bytes</span>, <span class="text-secondary">size_t</span> <span class="text-on-surface">policy_len</span>);</div>
@@ -486,7 +486,7 @@
 <div class="flex items-center justify-between px-3 py-1 bg-surface-container border-b border-outline-variant text-label-caps font-label-caps text-outline">
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-xs text-primary-container">terminal</span>
-<span>CLANG 17.0.6 SYNTAX &amp; ABI EMISSION TERMINAL</span>
+<span>TERMINAL DE SINTAXE E EMISSÃO ABI CLANG 17.0.6</span>
 <span class="text-tertiary-container bg-tertiary-container/10 px-1 rounded">EXIT 0</span>
 </div>
 <div class="flex items-center gap-2">
@@ -523,7 +523,7 @@
 <div class="p-3 space-y-4">
 <!-- Section Header -->
 <div class="flex items-center justify-between pb-1.5 border-b border-outline-variant text-label-caps font-label-caps text-outline">
-<span>ABI CONTRACT INVARIANTS</span>
+<span>INVARIANTES DO CONTRATO ABI</span>
 <span class="text-primary-container font-mono-sm">AMD64 / ARM64</span>
 </div>
 <!-- Invariant Defense Cards (Asymmetric Bento style) -->
@@ -579,7 +579,7 @@
 <!-- Foreign Runtime Cross-Check Matrix -->
 <div>
 <div class="flex items-center justify-between pb-1.5 mb-2 border-b border-outline-variant text-label-caps font-label-caps text-outline">
-<span>FOREIGN RUNTIME MATRIX</span>
+<span>MATRIZ DE RUNTIMES ESTRANGEIROS</span>
 <span class="text-secondary font-mono-sm">4 BINDINGS</span>
 </div>
 <div class="space-y-1.5 font-mono-sm text-xs">
@@ -589,7 +589,7 @@
 <span class="text-primary font-semibold">C99 Direct Bindings</span>
 <span class="text-tertiary-container text-label-caps font-label-caps">18.4 ns</span>
 </div>
-<div class="text-outline mt-0.5">Zero overhead, 0 heap allocs in proof hot-path</div>
+<div class="text-outline mt-0.5">Zero sobrecarga, 0 alocações de heap no caminho crítico de prova</div>
 </div>
 <!-- Binding 2 -->
 <div class="p-2 rounded bg-surface-container-low border border-outline-variant">
@@ -603,7 +603,7 @@
 <div class="p-2 rounded bg-surface-container-low border border-outline-variant">
 <div class="flex items-center justify-between">
 <span class="text-primary font-semibold">Python ctypes / cffi</span>
-<span class="text-primary-container text-label-caps font-label-caps">ZERO COPY</span>
+<span class="text-primary-container text-label-caps font-label-caps">ZERO COPIAR</span>
 </div>
 <div class="text-outline mt-0.5">POINTER(ArkheVerdict) directly mapped in-memory</div>
 </div>
@@ -622,7 +622,7 @@
 <div class="p-3 border-t border-outline-variant bg-surface-container space-y-2">
 <button class="w-full py-1.5 bg-surface-container-high hover:bg-surface-bright text-primary border border-outline-variant font-mono-sm rounded flex items-center justify-center gap-1.5 transition-colors">
 <span class="material-symbols-outlined text-sm">content_copy</span>
-<span>Copy Header to Clipboard</span>
+<span>Copiar Cabeçalho para a Área de Transferência</span>
 </button>
 <div class="grid grid-cols-2 gap-1.5">
 <button class="py-1 bg-surface-container hover:bg-surface-container-high text-on-surface-variant hover:text-on-surface border border-outline-variant font-mono-sm rounded text-xs flex items-center justify-center gap-1">

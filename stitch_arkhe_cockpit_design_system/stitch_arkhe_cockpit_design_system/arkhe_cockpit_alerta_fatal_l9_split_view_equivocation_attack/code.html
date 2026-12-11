@@ -1,9 +1,9 @@
 <!DOCTYPE html>
 
-<html class="dark" lang="en"><head>
+<html class="dark" lang="pt-BR"><head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>ARKHE // COCKPIT - Byzantine Split-View Equivocation Incident</title>
+<title>ARKHE // COCKPIT — Incidente de Equivocação Bizantina (Visão Dividida)</title>
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
@@ -149,7 +149,7 @@
 </div>
 <div class="crimson-alarm flex items-center space-x-space-xs px-space-sm py-1 bg-status-refuted/15 border border-status-refuted/40 text-status-refuted rounded-DEFAULT">
 <span class="w-2 h-2 rounded-full bg-status-refuted animate-ping"></span>
-<span class="text-label-mono-sm font-label-mono-sm font-bold tracking-wider">[FATAL: SPLIT-VIEW DETECTED] // FAIL-CLOSED ENGAGED</span>
+<span class="text-label-mono-sm font-label-mono-sm font-bold tracking-wider">[FATAL: VISÃO DIVIDIDA DETECTADA] // FAIL-CLOSED ATIVADO</span>
 </div>
 <div class="hidden xl:flex items-center space-x-space-xs text-text-muted text-label-mono-sm font-label-mono-sm bg-surface-base px-space-sm py-1 border border-border-subtle">
 <span class="text-text-subtle">EPOCH:</span>
@@ -161,25 +161,25 @@
 </div>
 <!-- Navigation links from TopNavBar Component -->
 <nav class="hidden lg:flex items-center space-x-space-lg h-full">
-<a class="text-on-surface-variant font-label-mono-md hover:text-on-surface transition-colors duration-150" href="#">Telemetry</a>
+<a class="text-on-surface-variant font-label-mono-md hover:text-on-surface transition-colors duration-150" href="#">Telemetria</a>
 <a class="text-primary border-b-2 border-primary font-label-mono-md pb-1" href="#">Stratum L0-L9</a>
-<a class="text-on-surface-variant font-label-mono-md hover:text-on-surface transition-colors duration-150" href="#">Triad Triangulation</a>
-<a class="text-on-surface-variant font-label-mono-md hover:text-on-surface transition-colors duration-150" href="#">Audit Proofs</a>
+<a class="text-on-surface-variant font-label-mono-md hover:text-on-surface transition-colors duration-150" href="#">Triangulação da Tríade</a>
+<a class="text-on-surface-variant font-label-mono-md hover:text-on-surface transition-colors duration-150" href="#">Provas de Auditoria</a>
 </nav>
 <!-- Top Action Cluster: Disabled Fail-Closed Triggers & Emergency Forensics -->
 <div class="flex items-center space-x-space-sm">
-<button class="hidden sm:inline-flex items-center space-x-space-xs bg-surface-elevated hover:bg-surface-container border border-border-subtle text-on-surface font-label-mono-sm px-space-sm py-1.5 transition-colors cursor-pointer" title="Export cryptographic CBOR proof bundle">
+<button class="hidden sm:inline-flex items-center space-x-space-xs bg-surface-elevated hover:bg-surface-container border border-border-subtle text-on-surface font-label-mono-sm px-space-sm py-1.5 transition-colors cursor-pointer" title="Exportar pacote criptográfico de provas CBOR">
 <span class="material-symbols-outlined text-[16px] text-secondary">file_download</span>
-<span>[EXPORT EQUIVOCATION FORENSICS (.cbor)]</span>
+<span>[EXPORTAR FORENSE DE EQUIVOCAÇÃO (.cbor)]</span>
 </button>
 <button class="inline-flex items-center space-x-space-xs bg-status-refuted/20 hover:bg-status-refuted/30 border border-status-refuted text-status-refuted font-label-mono-sm px-space-md py-1.5 transition-colors cursor-pointer shadow-[0_0_10px_rgba(244,63,94,0.3)]">
 <span class="material-symbols-outlined text-[16px] text-status-refuted">gavel</span>
 <span>[EMERGENCY QUORUM SUMMONS]</span>
 </button>
 <!-- Fail-Closed Primary Lockout Button from JSON CTA requirement -->
-<button class="inline-flex items-center space-x-space-xs bg-surface-container-high border border-border-subtle text-text-subtle font-label-mono-sm px-space-md py-1.5 cursor-not-allowed opacity-60" disabled="" title="Primary action blocked by Byzantine containment">
+<button class="inline-flex items-center space-x-space-xs bg-surface-container-high border border-border-subtle text-text-subtle font-label-mono-sm px-space-md py-1.5 cursor-not-allowed opacity-60" disabled="" title="Ação primária bloqueada por contenção bizantina">
 <span class="material-symbols-outlined text-[16px]">lock</span>
-<span>[LOCKED: PIPELINE HALTED]</span>
+<span>[BLOQUEADO: PIPELINE INTERROMPIDO]</span>
 </button>
 <div class="h-6 w-px bg-border-subtle mx-1"></div>
 <div class="flex items-center space-x-1 text-text-muted">
@@ -220,9 +220,9 @@
 <div class="flex items-center justify-between px-space-md py-space-sm bg-surface-elevated/40 border-l-2 border-text-muted text-text-muted font-label-mono-sm opacity-60">
 <div class="flex items-center space-x-space-sm">
 <span class="material-symbols-outlined text-[16px]">lock</span>
-<span>L2-L3 Sealed Vaults</span>
+<span>Cofres Selados L2-L3</span>
 </div>
-<span class="text-code-dense px-1 bg-surface-base border border-border-subtle text-text-subtle">SEALED</span>
+<span class="text-code-dense px-1 bg-surface-base border border-border-subtle text-text-subtle">SELADO</span>
 </div>
 <!-- L4-L7 Protocol Strata -->
 <div class="flex items-center justify-between px-space-md py-space-sm bg-surface-elevated/40 border-l-2 border-text-muted text-text-muted font-label-mono-sm opacity-60">
@@ -236,7 +236,7 @@
 <div class="flex items-center justify-between px-space-md py-space-sm bg-surface-elevated/40 border-l-2 border-status-conjecture text-status-conjecture font-label-mono-sm">
 <div class="flex items-center space-x-space-sm">
 <span class="material-symbols-outlined text-[16px] text-status-conjecture animate-spin">hub</span>
-<span>L8 Consensus Beacon</span>
+<span>Beacon de Consenso L8</span>
 </div>
 <span class="text-code-dense px-1 bg-status-conjecture/10 border border-status-conjecture/40 text-status-conjecture">DESYNC</span>
 </div>
@@ -244,7 +244,7 @@
 <div class="flex items-center justify-between px-space-md py-space-sm bg-status-refuted/15 border-l-2 border-status-refuted text-status-refuted font-label-mono-sm font-bold shadow-[inset_0_0_12px_rgba(244,63,94,0.15)]">
 <div class="flex items-center space-x-space-sm">
 <span class="material-symbols-outlined text-[16px] text-status-refuted animate-pulse">shield</span>
-<span>L9 Outer Boundary</span>
+<span>Fronteira Externa L9</span>
 </div>
 <span class="text-code-dense px-1 bg-status-refuted/30 border border-status-refuted text-status-refuted animate-pulse font-bold">CRITICAL</span>
 </div>
@@ -264,7 +264,7 @@
 <span>BYZANTINE BARRIER</span>
 </div>
 <p class="text-code-dense text-text-muted mt-1 leading-tight">
-            CAT-4 Fail-Safe Rule: 0-tolerance for MMR equivocation. 2 conflicting witness branches logged.
+            Regra Fail-Safe CAT-4: tolerância zero para equivocação MMR. 2 ramos de testemunhas conflitantes registrados.
           </p>
 <div class="mt-2 text-code-dense font-code-dense text-status-refuted bg-surface-base px-2 py-1 border border-status-refuted/30">
             VETO_MASK: 0xFF00_LOCK
@@ -283,13 +283,13 @@
 <div class="flex items-center justify-between px-space-sm text-label-mono-sm text-text-muted hover:text-on-surface cursor-pointer">
 <div class="flex items-center space-x-space-xs">
 <span class="material-symbols-outlined text-[16px]">terminal</span>
-<span>Terminal Shell</span>
+<span>Shell de Terminal</span>
 </div>
 <span class="text-code-dense text-secondary font-bold">READY</span>
 </div>
 <!-- Lockout Status Box -->
 <div class="mt-space-xs py-2 px-space-sm bg-status-refuted/20 border border-status-refuted text-center">
-<span class="text-label-mono-sm font-bold text-status-refuted tracking-wider">[Emergency Isolation Active]</span>
+<span class="text-label-mono-sm font-bold text-status-refuted tracking-wider">[Isolamento de Emergência Ativo]</span>
 </div>
 </div>
 </aside>
@@ -310,17 +310,17 @@
 <span class="text-code-dense text-text-muted hidden md:inline">TIMESTAMP: 2025-02-23T14:32:09.412Z</span>
 </div>
 <h1 class="text-headline-lg font-headline-lg text-on-surface tracking-tight flex items-center gap-2">
-<span class="text-status-refuted">CRITICAL INVARIANT VIOLATION:</span> BYZANTINE SPLIT-VIEW DETECTED (EQUIVOCATION ATTACK)
+<span class="text-status-refuted">CRITICAL INVARIANT VIOLATION:</span> VISÃO DIVIDIDA BIZANTINA DETECTADA (ATAQUE DE EQUIVOCAÇÃO)
             </h1>
 <p class="text-body-md font-body-md text-on-surface-variant max-w-5xl">
-              Log Operator or Malicious Observer presented two divergent Merkle roots for Epoch <span class="font-label-mono-sm text-secondary font-semibold">0x4F92</span> Checkpoint <span class="font-label-mono-sm text-status-refuted font-semibold">#14,029</span>. All pipeline operations and release propagation are mathematically frozen (Fail-Closed Enforcement).
+              O Operador do Log ou um Observador Malicioso apresentou duas raízes Merkle divergentes para a Época <span class="font-label-mono-sm text-secondary font-semibold">0x4F92</span> Checkpoint <span class="font-label-mono-sm text-status-refuted font-semibold">#14,029</span>. Todas as operações de pipeline e propagação de release estão matematicamente congeladas (Aplicação Fail-Closed).
             </p>
 </div>
 <!-- Epistemic Badge & Fast Emergency Recovery Call -->
 <div class="flex lg:flex-col items-end justify-center space-y-2 shrink-0">
 <div class="flex items-center space-x-2">
 <span class="px-2.5 py-1 text-label-mono-sm font-label-mono-sm font-bold text-status-refuted bg-status-refuted/20 border border-status-refuted">
-                τ STATUS: REFUTED
+                STATUS τ: REFUTADO
               </span>
 <span class="px-2.5 py-1 text-label-mono-sm font-label-mono-sm font-bold text-primary bg-primary/10 border border-primary/30">
                 L0-L8 SAFE
@@ -336,7 +336,7 @@
 <div class="flex items-center space-x-2 text-code-dense font-code-dense">
 <span class="text-status-refuted font-bold select-none">[kernel-panic::arkhe-stratum]</span>
 <code class="text-status-refuted break-all">
-              Refuted{SplitViewEquivocationProof(epoch=0x4F92, view_alpha="0x9f2c6104e7...88e14b", view_beta="0x7a4199c01d...33d29f", conflicting_witnesses=2, containment=FAIL_CLOSED_HARD_LOCK, observer_quorum_halt=true)}
+              Refuted{SplitViewEquivocationProva(epoch=0x4F92, view_alpha="0x9f2c6104e7...88e14b", view_beta="0x7a4199c01d...33d29f", conflicting_witnesses=2, containment=FAIL_CLOSED_HARD_LOCK, observer_quorum_halt=true)}
             </code>
 </div>
 </div>
@@ -350,10 +350,10 @@
 <div class="p-space-md border-b border-border-subtle bg-surface-container-low flex items-center justify-between">
 <div class="flex items-center space-x-2">
 <span class="w-2.5 h-2.5 rounded-full bg-status-verified"></span>
-<span class="text-label-mono-md font-label-mono-md text-primary font-bold">VIEW ALPHA (CANONICAL BASELINE)</span>
+<span class="text-label-mono-md font-label-mono-md text-primary font-bold">VISÃO ALFA (LINHA DE BASE CANÔNICA)</span>
 </div>
 <span class="px-2 py-0.5 text-code-dense font-label-mono-sm font-semibold text-status-verified bg-status-verified/15 border border-status-verified/30 rounded-DEFAULT">
-                VALID MERKLE TREE
+                ÁRVORE MERKLE VÁLIDA
               </span>
 </div>
 <div class="p-space-lg space-y-space-md flex-1">
@@ -373,13 +373,13 @@
 <span class="text-code-dense text-status-verified block mt-0.5">[Committed 11m ago]</span>
 </div>
 <div class="bg-surface-base p-space-sm border border-border-subtle">
-<span class="text-code-dense font-code-dense text-text-muted block">REPORTING NODES</span>
-<span class="text-label-mono-lg font-label-mono-lg text-on-surface font-semibold">46 Observer Nodes</span>
+<span class="text-code-dense font-code-dense text-text-muted block">NÓS REPORTANDO</span>
+<span class="text-label-mono-lg font-label-mono-lg text-on-surface font-semibold">46 Nós Observadores</span>
 <span class="text-code-dense text-text-muted block mt-0.5">Anchors: ISL-01, CHE-02</span>
 </div>
 </div>
 <div>
-<span class="text-code-dense font-code-dense text-text-muted block uppercase mb-1">Authenticated Witness Signatures (5 Valid)</span>
+<span class="text-code-dense font-code-dense text-text-muted block uppercase mb-1">Assinaturas Autenticadas de Testemunhas (5 Válidas)</span>
 <div class="space-y-1">
 <div class="flex items-center justify-between px-2 py-1 bg-surface-base border border-border-subtle text-code-dense font-code-dense">
 <span class="text-on-surface">1. Interlegis Parliamentary Anchor</span>
@@ -405,8 +405,8 @@
 </div>
 </div>
 <div class="p-space-md border-t border-border-subtle bg-surface-base/80 flex items-center justify-between text-code-dense font-code-dense">
-<span class="text-text-muted">STATE EVALUATION: CANONICAL BASELINE</span>
-<span class="text-status-verified font-bold">CONSISTENCY PROOF VALID</span>
+<span class="text-text-muted">AVALIAÇÃO DE ESTADO: LINHA DE BASE CANÔNICA</span>
+<span class="text-status-verified font-bold">PROVA DE CONSISTÊNCIA VÁLIDA</span>
 </div>
 </div>
 <!-- VIEW BETA: EQUIVOCATED BRANCH -->
@@ -414,16 +414,16 @@
 <div class="p-space-md border-b border-status-refuted/40 bg-status-refuted/15 flex items-center justify-between">
 <div class="flex items-center space-x-2">
 <span class="w-2.5 h-2.5 rounded-full bg-status-refuted animate-ping"></span>
-<span class="text-label-mono-md font-label-mono-md text-status-refuted font-bold">VIEW BETA (EQUIVOCATED / TAINTED BRANCH)</span>
+<span class="text-label-mono-md font-label-mono-md text-status-refuted font-bold">VISÃO BETA (RAMO EQUIVOCADO / CONTAMINADO)</span>
 </div>
 <span class="px-2 py-0.5 text-code-dense font-label-mono-sm font-bold text-status-refuted bg-status-refuted/30 border border-status-refuted rounded-DEFAULT">
-                DIVERGENCE DETECTED
+                DIVERGÊNCIA DETECTADA
               </span>
 </div>
 <div class="p-space-lg space-y-space-md flex-1">
 <div>
 <div class="flex items-center justify-between">
-<span class="text-code-dense font-code-dense text-status-refuted block uppercase font-bold">Altered MMR Root (128-Bit Drift)</span>
+<span class="text-code-dense font-code-dense text-status-refuted block uppercase font-bold">Raiz MMR Alterada (Desvio de 128 Bits)</span>
 <span class="text-code-dense font-code-dense text-status-refuted font-bold">[FORGERY ARTIFACT]</span>
 </div>
 <div class="flex items-center justify-between mt-1 bg-surface-base p-space-sm border border-status-refuted">
@@ -437,7 +437,7 @@
 <div class="bg-surface-base p-space-sm border border-status-refuted/40">
 <span class="text-code-dense font-code-dense text-text-muted block">REKOR LEAF INDEX</span>
 <span class="text-label-mono-lg font-label-mono-lg text-status-refuted font-semibold">#1,409,281 (COLLISION)</span>
-<span class="text-code-dense text-status-refuted block mt-0.5">Identical Leaf, Altered Hash!</span>
+<span class="text-code-dense text-status-refuted block mt-0.5">Folha Idêntica, Hash Alterado!</span>
 </div>
 <div class="bg-surface-base p-space-sm border border-border-subtle">
 <span class="text-code-dense font-code-dense text-text-muted block">FLAGGING SENTINELS</span>
@@ -446,19 +446,19 @@
 </div>
 </div>
 <div>
-<span class="text-code-dense font-code-dense text-status-refuted block uppercase mb-1 font-bold">Suspect Node Signature &amp; Proof of Equivocation</span>
+<span class="text-code-dense font-code-dense text-status-refuted block uppercase mb-1 font-bold">Assinatura do Nó Suspeito e Prova de Equivocação</span>
 <div class="space-y-1">
 <div class="p-2 bg-surface-base border border-status-refuted/50 text-code-dense font-code-dense space-y-1">
 <div class="flex justify-between items-center text-status-refuted">
-<span>SUSPECT: Rogue Log Mirror Gateway</span>
+<span>SUSPEITO: Gateway Espelho de Log Malicioso</span>
 <span class="font-bold">did:key:z6Mkq_rogue_9941a8</span>
 </div>
 <p class="text-text-muted text-[10px] leading-tight">
-                      Log key produced two distinct tree head commitments for identical sequence height. Timestamp difference: +14.2ms. Both proofs carry verifiable ECDSA signature from registered Log Maintainer key.
+                      A chave do log produziu dois compromissos distintos de topo de árvore para a mesma altura de sequência. Diferença de carimbo de tempo: +14,2ms. Ambas as provas carregam assinatura ECDSA verificável da chave registrada do Mantenedor do Log.
                     </p>
 <div class="pt-1 flex items-center justify-between text-[11px] text-status-refuted font-semibold">
-<span>EVIDENCE STATUS: UNDENIABLE FORGERY</span>
-<span>HASH COLLISION: REFUTED</span>
+<span>STATUS DA EVIDÊNCIA: FALSIFICAÇÃO INCONTESTÁVEL</span>
+<span>COLISÃO DE HASH: REFUTADA</span>
 </div>
 </div>
 </div>
@@ -478,7 +478,7 @@
 <div>
 <div class="flex items-center space-x-2">
 <span class="material-symbols-outlined text-secondary text-[20px]">public</span>
-<h2 class="text-headline-md font-headline-md text-on-surface">Global Public Observer Watchdog Mesh (Stratum L9)</h2>
+<h2 class="text-headline-md font-headline-md text-on-surface">Malha Global de Vigilância de Observadores Públicos (Estrato L9)</h2>
 </div>
 <p class="text-code-dense font-code-dense text-text-muted mt-0.5">
                   Decentralized sentinel verification network monitoring Log Equivocation. Tolerated f &lt; n/3, Fail-Closed on 1.
@@ -486,7 +486,7 @@
 </div>
 <div class="flex items-center space-x-2 font-label-mono-sm text-code-dense">
 <span class="px-2 py-1 bg-primary/10 border border-primary/30 text-primary">46 CANONICAL</span>
-<span class="px-2 py-1 bg-status-refuted/20 border border-status-refuted text-status-refuted animate-pulse">2 ATTACK VECTORS</span>
+<span class="px-2 py-1 bg-status-refuted/20 border border-status-refuted text-status-refuted animate-pulse">2 VETORES DE ATAQUE</span>
 </div>
 </div>
 <!-- Stylized Minimalist Sentinel Grid Map -->
@@ -521,7 +521,7 @@
 <span class="text-code-dense font-bold text-status-refuted">JPN-02 (Tokyo)</span>
 <span class="w-2.5 h-2.5 rounded-full bg-status-refuted animate-ping"></span>
 </div>
-<p class="text-[10px] text-status-refuted mt-1 font-label-mono-sm font-semibold">[EQUIVOCATION DETECTED]</p>
+<p class="text-[10px] text-status-refuted mt-1 font-label-mono-sm font-semibold">[EQUIVOCAÇÃO DETECTADA]</p>
 <p class="text-code-dense text-status-refuted mt-0.5 font-code-dense">Root: 0x7a41...33d2</p>
 <span class="text-[9px] text-status-refuted font-bold">Observed: 14ms ago</span>
 </div>
@@ -531,7 +531,7 @@
 <span class="text-code-dense font-bold text-status-refuted">BRA-03 (Brasilia)</span>
 <span class="w-2.5 h-2.5 rounded-full bg-status-refuted animate-ping"></span>
 </div>
-<p class="text-[10px] text-status-refuted mt-1 font-label-mono-sm font-semibold">[EQUIVOCATION DETECTED]</p>
+<p class="text-[10px] text-status-refuted mt-1 font-label-mono-sm font-semibold">[EQUIVOCAÇÃO DETECTADA]</p>
 <p class="text-code-dense text-status-refuted mt-0.5 font-code-dense">Root: 0x7a41...33d2</p>
 <span class="text-[9px] text-status-refuted font-bold">Observed: 18ms ago</span>
 </div>
@@ -539,18 +539,18 @@
 <!-- Topology Status Ribbon -->
 <div class="relative z-10 mt-space-md pt-2 border-t border-border-subtle flex flex-wrap items-center justify-between text-code-dense font-code-dense">
 <div class="flex items-center space-x-3 text-text-muted">
-<span>P2P Observer Topology: <span class="text-on-surface">Kademlia DHT</span></span>
-<span>Gossip Latency: <span class="text-secondary">42ms avg</span></span>
-<span>Total Mesh Observers: <span class="text-on-surface">48 nodes</span></span>
+<span>Topologia P2P de Observadores: <span class="text-on-surface">Kademlia DHT</span></span>
+<span>Latência de Gossip: <span class="text-secondary">42ms avg</span></span>
+<span>Total de Observadores na Malha: <span class="text-on-surface">48 nós</span></span>
 </div>
 <div class="text-status-refuted font-bold">
-                  Byzantine Quorum Status: UNCONVERGED (SPLIT DETECTED)
+                  Status do Quórum Bizantino: NÃO CONVERGIDO (DIVISÃO DETECTADA)
                 </div>
 </div>
 </div>
 <!-- Consensus Failure Math Note -->
 <div class="p-space-sm bg-surface-base border border-border-subtle flex items-center justify-between text-code-dense font-code-dense">
-<span class="text-text-muted">Formal Verification: ∀ t ∈ Epoch, MMR_Head(t) must be uniquely defined by the log key.</span>
+<span class="text-text-muted">Verificação Formal: ∀ t ∈ Epoch, MMR_Head(t) must be uniquely defined by the log key.</span>
 <span class="text-status-refuted font-bold">Invariant Violated: ∃ s₁, s₂ ∈ Heads, s₁ ≠ s₂</span>
 </div>
 </div>
@@ -560,9 +560,9 @@
 <div class="flex items-center justify-between">
 <div class="flex items-center space-x-1.5">
 <span class="material-symbols-outlined text-status-refuted text-[20px]">rule</span>
-<span class="text-headline-md font-headline-md text-on-surface">7-Gate Verifier</span>
+<span class="text-headline-md font-headline-md text-on-surface">Verificador de 7 Portões</span>
 </div>
-<span class="text-code-dense font-code-dense text-status-refuted font-bold">HALT AT GATE 2</span>
+<span class="text-code-dense font-code-dense text-status-refuted font-bold">PARADA NO PORTÃO 2</span>
 </div>
 <p class="text-code-dense font-code-dense text-text-muted mt-1">Binary Verification Pipeline (arkhe-verify 0.9.4)</p>
 </div>
@@ -580,14 +580,14 @@
 <div class="p-2 bg-status-refuted/20 border-2 border-status-refuted flex items-center justify-between crimson-alarm">
 <div class="flex items-center space-x-2">
 <span class="text-status-refuted font-bold">[✖] Gate 2: MMR Uniqueness</span>
-<span class="text-status-refuted font-semibold">SPLIT-VIEW DETECTED</span>
+<span class="text-status-refuted font-semibold">VISÃO DIVIDIDA DETECTADA</span>
 </div>
 <span class="text-status-refuted font-bold">ABORT</span>
 </div>
 <!-- Gate 3: FATAL REFUTATION -->
 <div class="p-2 bg-status-refuted/10 border border-status-refuted/50 flex items-center justify-between">
 <div class="flex items-center space-x-2">
-<span class="text-status-refuted font-bold">[✖] Gate 3: Consistency Proof</span>
+<span class="text-status-refuted font-bold">[✖] Gate 3: Consistency Prova</span>
 <span class="text-text-muted">Two conflicting roots</span>
 </div>
 <span class="text-status-refuted font-bold">REFUTED</span>
@@ -602,7 +602,7 @@
 <span class="text-text-subtle">SKIPPED</span>
 </div>
 <div class="p-2 bg-surface-base/50 border border-border-subtle flex items-center justify-between opacity-50">
-<span class="text-text-subtle">[LOCKED] Gate 6: Deterministic Build Attest</span>
+<span class="text-text-subtle">[LOCKED] Gate 6: Build Determinístico Attest</span>
 <span class="text-text-subtle">SKIPPED</span>
 </div>
 <div class="p-2 bg-surface-base/50 border border-border-subtle flex items-center justify-between opacity-50">
@@ -617,7 +617,7 @@
 <span class="text-status-refuted font-bold">DISAVOWED &amp; HALTED</span>
 </div>
 <p class="text-code-dense text-text-muted mt-1 leading-tight">
-                Execution interrupted. Containment guarantees no client or deployment pipeline accepts Epoch 0x4F92.
+                Execução interrompida. A contenção garante que nenhum cliente ou pipeline de implantação aceite a Época 0x4F92.
               </p>
 </div>
 </div>
@@ -633,7 +633,7 @@
                 </span>
 </div>
 <p class="text-body-sm font-body-sm text-on-surface-variant">
-                Manual Delegate Intervention Required: Keysets A &amp; B must convene emergency out-of-band ratchet rotation and emit <span class="font-label-mono-sm text-primary font-semibold">Leaf #894</span> on WormGraph to blacklist Rogue Mirror <code class="font-code-dense text-status-refuted">did:key:z6Mkq_rogue_9941a8</code>.
+                Intervenção Manual dos Delegados Necessária: os conjuntos de chaves A e B devem convocar rotação de ratchet de emergência fora de banda e emitir <span class="font-label-mono-sm text-primary font-semibold">Leaf #894</span> on WormGraph to blacklist Rogue Mirror <code class="font-code-dense text-status-refuted">did:key:z6Mkq_rogue_9941a8</code>.
               </p>
 </div>
 <div class="flex items-center space-x-space-sm shrink-0">
@@ -643,7 +643,7 @@
 </button>
 <button class="px-space-md py-space-sm bg-primary/10 border border-primary/40 hover:bg-primary/20 text-primary font-label-mono-sm flex items-center space-x-1.5 transition-colors">
 <span class="material-symbols-outlined text-[16px]">terminal</span>
-<span>Launch Quorum Terminal</span>
+<span>Abrir Terminal de Quórum</span>
 </button>
 </div>
 </div>
@@ -655,9 +655,9 @@
 <footer class="h-8 bg-surface-container-lowest border-t border-status-refuted/60 px-space-lg flex items-center justify-between shrink-0 text-code-dense font-code-dense z-50">
 <div class="flex items-center space-x-3 text-status-refuted">
 <span class="w-2 h-2 rounded-full bg-status-refuted animate-ping"></span>
-<span class="font-bold tracking-wide">L9 SPLIT-VIEW ALERT :: HARD FAIL-CLOSED ACTIVE</span>
+<span class="font-bold tracking-wide">ALERTA DE VISÃO DIVIDIDA L9 :: FAIL-CLOSED RÍGIDO ATIVO</span>
 <span class="text-border-subtle">|</span>
-<span class="text-text-muted">INCIDENT ID: <span class="text-status-refuted font-bold">0xDEAD-SPLITVIEW-4F92</span></span>
+<span class="text-text-muted">ID DO INCIDENTE: <span class="text-status-refuted font-bold">0xDEAD-SPLITVIEW-4F92</span></span>
 <span class="text-border-subtle hidden md:inline">|</span>
 <span class="text-text-muted hidden md:inline">COMPLIANCE: <span class="text-on-surface font-semibold">ISO/IEC 29128 CAT-4 FAIL-SAFE</span></span>
 </div>

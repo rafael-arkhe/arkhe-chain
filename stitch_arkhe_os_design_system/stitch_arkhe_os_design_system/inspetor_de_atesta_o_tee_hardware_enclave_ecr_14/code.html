@@ -1,9 +1,9 @@
 <!DOCTYPE html>
 
-<html lang="pt"><head>
+<html lang="pt-BR"><head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>Arkhe Protocol Engine - Inspetor de Atestação Remota TEE &amp; Hardware Enclave</title>
+<title>Arkhe Protocol Engine — Inspetor de Atestação Remota TEE e Enclave de Hardware</title>
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
@@ -141,11 +141,11 @@
 <div class="h-4 w-[1px] bg-border-subtle hidden md:block"></div>
 <!-- Navigation Links from JSON Anchor -->
 <nav class="hidden md:flex items-center gap-5 text-label-md font-label-md">
-<a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">Audit Trail</a>
-<a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">Inclusion Proofs</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">Trilha de Auditoria</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">Provas de Inclusão</a>
 <a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">WormGraph</a>
-<a class="text-text-primary font-semibold border-b-2 border-primary pb-1" href="#">Hardware Enclaves</a>
-<a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">Revocation Registry</a>
+<a class="text-text-primary font-semibold border-b-2 border-primary pb-1" href="#">Enclaves de Hardware</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">Registro de Revogação</a>
 </nav>
 </div>
 <!-- Actions & User Profile -->
@@ -177,15 +177,15 @@
 <nav class="flex flex-col gap-1">
 <a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-[18px]">verified_user</span>
-<span>Proof Explorer</span>
+<span>Explorador de Provas</span>
 </a>
 <a class="flex items-center gap-3 px-3 py-2 text-text-primary bg-canvas-base border-l-2 border-primary font-medium text-body-sm" href="#">
 <span class="material-symbols-outlined text-[18px]">memory</span>
-<span>Enclave Attestation</span>
+<span>Atestação de Enclave</span>
 </a>
 <a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-[18px]">hub</span>
-<span>Rekor Anchor</span>
+<span>Âncora Rekor</span>
 </a>
 <a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-[18px]">fact_check</span>
@@ -193,11 +193,11 @@
 </a>
 <a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-[18px]">key</span>
-<span>Ed25519 Keys</span>
+<span>Chaves Ed25519</span>
 </a>
 <a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-[18px]">history</span>
-<span>Epoch Root Log</span>
+<span>Log de Raiz de Época</span>
 </a>
 </nav>
 </div>
@@ -225,17 +225,17 @@
 <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
 <div>
 <div class="flex items-center gap-2 text-label-sm font-label-sm text-text-tertiary mb-1">
-<span>Hardware Enclaves</span>
+<span>Enclaves de Hardware</span>
 <span>&gt;</span>
 <span>Inspeção Forense</span>
 <span>&gt;</span>
-<span class="text-text-primary font-semibold">Ecrã 14</span>
+<span class="text-text-primary font-semibold">Tela 14</span>
 </div>
 <div class="flex flex-wrap items-center gap-3">
 <h1 class="text-headline-md font-headline-md text-text-primary">Inspetor de Atestação Remota TEE &amp; Enclave Hardware</h1>
 <div class="inline-flex items-center gap-1.5 px-2 py-0.5 bg-status-pass-bg border border-status-pass-border text-status-pass-text text-label-sm font-label-sm">
 <span class="w-1.5 h-1.5 rounded-full bg-status-pass-text"></span>
-              ATTESTATION: VERIFIED // PCR-0 CONSISTENTE
+              ATESTAÇÃO: VERIFICADA // PCR-0 CONSISTENTE
             </div>
 </div>
 <p class="text-body-sm font-body-sm text-text-secondary mt-1 max-w-4xl">
@@ -274,12 +274,12 @@
 <!-- Card 2 -->
 <div class="bg-canvas-base border border-border-subtle p-3.5 flex flex-col justify-between">
 <div class="flex items-center justify-between">
-<span class="text-label-sm font-label-sm text-text-secondary">Medição PCR-0 (Build Canónico)</span>
+<span class="text-label-sm font-label-sm text-text-secondary">Medição PCR-0 (Build Canônico)</span>
 <span class="px-1.5 py-0.2 bg-status-pass-bg border border-status-pass-border text-status-pass-text text-label-sm font-label-sm">MATCH 100%</span>
 </div>
 <div class="my-2">
 <div class="text-code-inline font-code-inline text-headline-sm font-semibold text-text-primary tracking-wide">7f8c...3e19</div>
-<div class="text-label-sm font-label-sm text-text-secondary mt-0.5">Hash canónico SHA-384 / Ed25519</div>
+<div class="text-label-sm font-label-sm text-text-secondary mt-0.5">Hash canônico SHA-384 / Ed25519</div>
 </div>
 <div class="pt-2 border-t border-border-subtle flex items-center justify-between text-body-sm font-body-sm text-text-tertiary">
 <span>Compilação reproduzível idêntica</span>
@@ -418,7 +418,7 @@
 </div>
 <div class="text-label-sm font-label-sm text-text-secondary mt-0.5">AMD SEV-SNP (16 GB RAM Encrypted)</div>
 </div>
-<span class="px-1.5 py-0.5 bg-status-warning-bg border border-status-warning-border text-status-warning-text text-label-sm font-label-sm font-medium">PENDING RE-ATTESTATION</span>
+<span class="px-1.5 py-0.5 bg-status-warning-bg border border-status-warning-border text-status-warning-text text-label-sm font-label-sm font-medium">REATESTAÇÃO PENDENTE</span>
 </div>
 <div class="mt-2 grid grid-cols-2 gap-2 text-label-sm font-label-sm text-text-tertiary">
 <div>Alerta: <span class="text-status-warning-text">Nonce Expirado (90s)</span></div>
@@ -514,7 +514,7 @@
 <div class="border border-border-subtle">
 <div class="bg-canvas-subtle px-3 py-2 border-b border-border-subtle flex items-center justify-between">
 <span class="text-label-md font-label-md font-semibold text-text-primary">Validação da Cadeia de Confiança Criptográfica (AMD KDS)</span>
-<span class="px-1.5 py-0.5 bg-status-pass-bg border border-status-pass-border text-status-pass-text text-label-sm font-label-sm font-medium">CHAIN VERIFIED</span>
+<span class="px-1.5 py-0.5 bg-status-pass-bg border border-status-pass-border text-status-pass-text text-label-sm font-label-sm font-medium">CADEIA VERIFICADA</span>
 </div>
 <div class="p-3 bg-canvas-base flex flex-col gap-2">
 <!-- Cert 1: Root ARK -->
@@ -558,7 +558,7 @@
 </div>
 <div class="text-right text-label-sm font-label-sm">
 <span class="text-text-secondary">Validade: 2028-12-31</span>
-<span class="text-status-pass-text font-semibold block">CRL VERIFIED (V12)</span>
+<span class="text-status-pass-text font-semibold block">CRL VERIFICADA (V12)</span>
 </div>
 </div>
 </div>
