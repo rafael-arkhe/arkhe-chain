@@ -67,7 +67,7 @@ pub fn render_detail(frame: &mut Frame<'_>, area: Rect, inv: &Invariant) {
             ratatui::text::Span::raw(inv.statement.clone()),
         ]),
         ratatui::text::Line::from(vec![
-            ratatui::text::Span::styled("falsifier: ", Palette::dim()),
+            ratatui::text::Span::styled("falsificador: ", Palette::dim()),
             ratatui::text::Span::styled(
                 inv.falsifier.clone(),
                 ratatui::style::Style::default().fg(Palette::PARTIAL),

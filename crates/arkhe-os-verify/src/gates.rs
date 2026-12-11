@@ -3,9 +3,9 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
 pub fn gate_sanitization(input: &[u8]) -> GateResult {
     if input.is_empty() {
-        GateResult::Fail("Empty input".into())
+        GateResult::Fail("Entrada vazia".into())
     } else if input.len() > 16 * 1024 * 1024 {
-        GateResult::Fail("Input exceeds 16 MiB".into())
+        GateResult::Fail("Entrada excede 16 MiB".into())
     } else {
         GateResult::Pass
     }
@@ -16,19 +16,19 @@ pub fn gate_hash(input: &[u8], expected: &[u8; 32]) -> GateResult {
     if digest.as_bytes() == expected {
         GateResult::Pass
     } else {
-        GateResult::Fail("BLAKE3 digest does not match".into())
+        GateResult::Fail("Digest BLAKE3 não confere".into())
     }
 }
 
 pub fn gate_signature(input: &[u8], verifying_key: &[u8; 32], signature: &[u8; 64]) -> GateResult {
     let key = match VerifyingKey::from_bytes(verifying_key) {
         Ok(key) => key,
-        Err(_) => return GateResult::Fail("Ed25519 verifying key is invalid".into()),
+        Err(_) => return GateResult::Fail("Chave de verificação Ed25519 inválida".into()),
     };
     let signature = Signature::from_bytes(signature);
     match key.verify(input, &signature) {
         Ok(()) => GateResult::Pass,
-        Err(_) => GateResult::Fail("Ed25519 signature rejected".into()),
+        Err(_) => GateResult::Fail("Assinatura Ed25519 rejeitada".into()),
     }
 }
 
@@ -40,7 +40,7 @@ pub fn gate_inclusion(
 ) -> GateResult {
     match merkle_root(artifact, leaf_index, siblings) {
         Some(computed) if computed == *root => GateResult::Pass,
-        _ => GateResult::Fail("inclusion proof does not reach the stated root".into()),
+        _ => GateResult::Fail("A prova de inclusão não reconstrói a raiz declarada".into()),
     }
 }
 
