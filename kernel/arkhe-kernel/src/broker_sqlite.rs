@@ -593,8 +593,9 @@ impl DispatchJournal for SqliteDispatchJournal {
         operation: Digest32,
         binding: Digest32,
         closed: Digest32,
+        nonce: Option<Digest32>,
     ) -> Result<Reservation, String> {
-        self.reserve_inner(caller, operation, binding, Some(closed), None)
+        self.reserve_inner(caller, operation, binding, Some(closed), nonce)
     }
     fn reserve_payment_authenticated(
         &mut self,

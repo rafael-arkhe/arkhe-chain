@@ -29,6 +29,7 @@ uuid.workspace = true
 reqwest.workspace = true
 
 [features]
+default = ["sqlite-dispatch"]
 sqlite-dispatch = ["arkhe-kernel/sqlite-broker"]
 sqlite-activation = ["arkhe-kernel/sqlite-activation"]
 postgres-integration = []
@@ -41,6 +42,11 @@ required-features = ["sqlite-activation"]
 [[bin]]
 name = "arkhe-broker"
 path = "src/bin/arkhe-broker.rs"
+
+[[bin]]
+name = "arkhe-capability-broker"
+path = "src/bin/arkhe-capability-broker.rs"
+required-features = ["sqlite-dispatch"]
 
 [dev-dependencies]
 uuid.workspace = true

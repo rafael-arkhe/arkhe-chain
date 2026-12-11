@@ -209,9 +209,9 @@ Detalhada na §3 e §4. Componentes:
 
 | Componente | Onde | τ |
 |---|---|---|
-| Publicação pública Git via Hashtree/Blossom + anúncio Nostr | `docs/evidence/2026-10-23-e02-hashtree/` | `LEMMA` (leitor limpo: 155 objetos, 101 ficheiros, 109 testes) |
+| Publicação pública Git via Hashtree/Blossom + anúncio Nostr | `docs/evidence/2026-10-23-e02-hashtree/` | `LEMMA` (leitor limpo: 155 objetos, 101 arquivos, 109 testes) |
 | `DualVerifier`, `BaoVerifier`, `BlossomTransport`, `NostrDiscovery` | `integration/arkhe-p2p` | `LEMMA` local (18 testes + doctest) |
-| `HashtreeVerifier` (árvore, CHK, ficheiros fragmentados) + `htree-mirror` | `integration/arkhe-p2p` | `LEMMA` local e de rede: 108 ficheiros E02 iguais ao Git; mirror público sem chave do publicador (2026-10-29) |
+| `HashtreeVerifier` (árvore, CHK, arquivos fragmentados) + `htree-mirror` | `integration/arkhe-p2p` | `LEMMA` local e de rede: 108 arquivos E02 iguais ao Git; mirror público sem chave do publicador (2026-10-29) |
 | `ReleaseManifest` v1 (`AKG:RELEASE:v1`) | `kernel/arkhe-core/src/release.rs`, `specs/release/` | `LEMMA` para codificação: 23 vetores Python/Rust; assinaturas `PENDING` |
 | Radicle como forge P2P | — | `PENDING`; bloqueado pelo advisory de 2026-09-23 (§3.2) |
 | `IdentityBinding` (Arkhe ↔ Nostr/Radicle, revogação, envelope) | `evidence/arkhe-wormgraph/src/binding.rs` | `LEMMA` com chaves de TESTE; nenhuma chave real provisionada |
@@ -229,7 +229,7 @@ Detalhada na §3 e §4. Componentes:
 
 Descentralização da descoberta: além de DNS (que depende de registrar e
 DNSSEC), publicar o mesmo cartão como evento Nostr assinado pela chave
-vinculada e como ficheiro no root Hashtree. O agente que descobre por
+vinculada e como arquivo no root Hashtree. O agente que descobre por
 qualquer canal verifica a assinatura contra o `IdentityBinding` ancorado.
 
 ---
@@ -238,7 +238,7 @@ qualquer canal verifica a assinatura contra o `IdentityBinding` ancorado.
 
 ### 3.1 Hashtree
 
-O que é: sistema de ficheiros endereçado por conteúdo sobre Nostr. Árvore
+O que é: sistema de arquivos endereçado por conteúdo sobre Nostr. Árvore
 Merkle SHA-256, CHK opcional, roots mutáveis publicadas por `npub`, blobs em
 servidores Blossom; `git-remote-htree` dá remotes `htree://npub…/repo`.
 
@@ -278,7 +278,7 @@ Advisory de [2026-09-23](https://radicle.dev/2026/09/23/disclosure-of-vulnerabil
 | Integridade de código público | refs assinadas; preservada mesmo com o advisory | `LEMMA` |
 | Confidencialidade | quebrada em todas as versões atuais | `LEMMA` |
 | Autoridade por delegados + limiar | modelo nativo útil: espelha o limiar do Arkhe | `LEMMA` (design Radicle); integração `PENDING` |
-| "Hostile takeover" por fork popular | um fork tem outro RID; o risco é social (utilizadores seguirem o RID errado), não forja de refs. A proposta anterior exagerava a falha | `CONJECTURE` (corrige texto anterior) |
+| "Hostile takeover" por fork popular | um fork tem outro RID; o risco é social (usuários seguirem o RID errado), não forja de refs. A proposta anterior exagerava a falha | `CONJECTURE` (corrige texto anterior) |
 | Colaboração (patches, issues) P2P | diferencial real face ao Hashtree | `LEMMA` |
 | Estabilidade do protocolo | mudança de transporte iminente e incompatível | `LEMMA` (risco) |
 
@@ -464,7 +464,7 @@ antes de inventar um próprio). Cada testemunha é um `IdentityBinding` com
   meta ≥ 3 operadores distintos, sem partilhar ASN.
 - Espelho GitHub mantido como **mais um transporte não confiável**, não como
   origem.
-- Bao/iroh só para artefactos grandes ou retomada por ranges, depois de
+- Bao/iroh só para artefatos grandes ou retomada por ranges, depois de
   medida a necessidade (decisão já registrada na revisão P2P).
 - DHT própria, PoW, erasure coding: adiados. Não há evidência de necessidade.
 
@@ -492,7 +492,7 @@ Os três últimos não existem.
 
 D0 e D1 concluídos em 2026-10-29: 23 vetores `ReleaseManifest` idênticos entre
 Python e Rust, todas as 2 × 725 alterações de byte do manifesto E02
-rejeitadas; 108 ficheiros E02 reconstruídos do Hashtree iguais ao Git, mirror
+rejeitadas; 108 arquivos E02 reconstruídos do Hashtree iguais ao Git, mirror
 público em diretório novo sem chave do publicador e rejeição de cada bloco
 danificado. Reprodução em [specs/release](../specs/release/README.md) e
 [integration/arkhe-p2p](../integration/arkhe-p2p/README.md).

@@ -1,0 +1,8 @@
+{
+  "schema": "arkhe-price-book/v1",
+  "status": "commercial",
+  "price_book_id": "pb-onprem-2026-v1",
+  "effective_from": "2026-12-01T00:00:00Z",
+  "currency": "USD",
+  "unit_price_minor": 50
+}

@@ -1,137 +1,219 @@
 <!DOCTYPE html>
-
-<html class="h-full bg-background text-text-primary" lang="pt-BR"><head>
+<html class="h-full bg-background text-text-primary" lang="pt-BR">
+<head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
 <title>Arkhe OS // MCP Servers Management</title>
+<!-- Material Symbols Outlined -->
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
 <!-- Fonts -->
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
-<!-- Material Symbols Outlined -->
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
 <!-- Tailwind CSS -->
 <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
 <script id="tailwind-config">
     tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          "colors": {
-            "background": "#fcf8fa",
-            "inverse-on-surface": "#f3f0f2",
-            "on-secondary-container": "#fefcff",
-            "outline": "#76777d",
-            "status-fail-border": "#FECDD3",
-            "primary-fixed-dim": "#bec6e0",
-            "on-secondary-fixed-variant": "#003ea8",
-            "on-tertiary-fixed": "#271901",
-            "primary": "#000000",
-            "primary-fixed": "#dae2fd",
-            "surface-tint": "#565e74",
-            "on-tertiary-container": "#98805d",
-            "status-pending-border": "#CBD5E1",
-            "on-primary-fixed-variant": "#3f465c",
-            "status-pass-bg": "#ECFDF5",
-            "status-fail-text": "#BE123C",
-            "surface-container-high": "#eae7e9",
-            "canvas-base": "#FFFFFF",
-            "surface-dim": "#dcd9db",
-            "surface-bright": "#fcf8fa",
-            "on-primary": "#ffffff",
-            "status-pass-border": "#A7F3D0",
-            "on-error": "#ffffff",
-            "surface-container-highest": "#e4e2e4",
-            "status-pass-text": "#047857",
-            "outline-variant": "#c6c6cd",
-            "status-pending-text": "#334155",
-            "on-tertiary-fixed-variant": "#574425",
-            "surface-container-low": "#f6f3f5",
-            "error": "#ba1a1a",
-            "secondary": "#0051d5",
-            "on-error-container": "#93000a",
-            "text-tertiary": "#6B7280",
-            "tertiary-container": "#271901",
-            "border-muted": "#E2E8F0",
-            "status-pending-bg": "#F1F5F9",
-            "secondary-fixed": "#dbe1ff",
-            "status-fail-bg": "#FFF1F2",
-            "secondary-container": "#316bf3",
-            "tertiary": "#000000",
-            "surface-variant": "#e4e2e4",
-            "text-primary": "#111827",
-            "on-surface": "#1b1b1d",
-            "surface-container-lowest": "#ffffff",
-            "status-warning-text": "#B45309",
-            "tertiary-fixed": "#fcdeb5",
-            "inverse-primary": "#bec6e0",
-            "secondary-fixed-dim": "#b4c5ff",
-            "surface": "#fcf8fa",
-            "on-tertiary": "#ffffff",
-            "on-secondary-fixed": "#00174b",
-            "text-secondary": "#4B5563",
-            "on-secondary": "#ffffff",
-            "inverse-surface": "#303032",
-            "primary-container": "#131b2e",
-            "error-container": "#ffdad6",
-            "on-background": "#1b1b1d",
-            "status-warning-bg": "#FFFBEB",
-            "on-primary-container": "#7c839b",
-            "status-warning-border": "#FDE68A",
-            "canvas-subtle": "#F9FAFB",
-            "surface-container": "#f0edef",
-            "on-primary-fixed": "#131b2e",
-            "on-surface-variant": "#45464d",
-            "tertiary-fixed-dim": "#dec29a",
-            "border-subtle": "#E5E7EB"
-          },
-          "borderRadius": {
-            "DEFAULT": "0.125rem",
-            "lg": "0.25rem",
-            "xl": "0.5rem",
-            "full": "0.75rem"
-          },
-          "spacing": {
-            "gutter": "1rem",
-            "space-md": "0.75rem",
-            "space-sm": "0.5rem",
-            "space-xs": "0.25rem",
-            "space-lg": "1rem",
-            "margin": "1.5rem",
-            "margin-compact": "1rem",
-            "space-2xl": "2rem",
-            "space-xl": "1.5rem",
-            "gutter-dense": "0.5rem"
-          },
-          "fontFamily": {
-            "label-md": ["JetBrains Mono"],
-            "code-inline": ["JetBrains Mono"],
-            "body-md": ["Inter"],
-            "label-sm": ["JetBrains Mono"],
-            "headline-lg": ["Inter"],
-            "headline-xl": ["Inter"],
-            "body-lg": ["Inter"],
-            "body-sm": ["Inter"],
-            "headline-md": ["Inter"],
-            "headline-sm": ["Inter"]
-          },
-          "fontSize": {
-            "label-md": ["13px", { "lineHeight": "18px", "fontWeight": "500" }],
-            "code-inline": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
-            "body-md": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
-            "label-sm": ["11px", { "lineHeight": "16px", "fontWeight": "500" }],
-            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
-            "headline-xl": ["32px", { "lineHeight": "40px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
-            "body-lg": ["16px", { "lineHeight": "24px", "fontWeight": "400" }],
-            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
-            "headline-md": ["20px", { "lineHeight": "28px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
-            "headline-sm": ["16px", { "lineHeight": "24px", "fontWeight": "600" }]
+  "darkMode": "class",
+  "theme": {
+    "extend": {
+      "borderRadius": {
+        "DEFAULT": "0.125rem",
+        "full": "0.75rem",
+        "lg": "0.25rem",
+        "xl": "0.5rem"
+      },
+      "colors": {
+        "background": "#fcf8fa",
+        "border-muted": "#E2E8F0",
+        "border-subtle": "#E5E7EB",
+        "canvas-base": "#FFFFFF",
+        "canvas-subtle": "#F9FAFB",
+        "error": "#ba1a1a",
+        "error-container": "#ffdad6",
+        "inverse-on-surface": "#f3f0f2",
+        "inverse-primary": "#bec6e0",
+        "inverse-surface": "#303032",
+        "on-background": "#1b1b1d",
+        "on-error": "#ffffff",
+        "on-error-container": "#93000a",
+        "on-primary": "#ffffff",
+        "on-primary-container": "#7c839b",
+        "on-primary-fixed": "#131b2e",
+        "on-primary-fixed-variant": "#3f465c",
+        "on-secondary": "#ffffff",
+        "on-secondary-container": "#fefcff",
+        "on-secondary-fixed": "#00174b",
+        "on-secondary-fixed-variant": "#003ea8",
+        "on-surface": "#1b1b1d",
+        "on-surface-variant": "#45464d",
+        "on-tertiary": "#ffffff",
+        "on-tertiary-container": "#98805d",
+        "on-tertiary-fixed": "#271901",
+        "on-tertiary-fixed-variant": "#574425",
+        "outline": "#76777d",
+        "outline-variant": "#c6c6cd",
+        "primary": "#000000",
+        "primary-container": "#131b2e",
+        "primary-fixed": "#dae2fd",
+        "primary-fixed-dim": "#bec6e0",
+        "secondary": "#0051d5",
+        "secondary-container": "#316bf3",
+        "secondary-fixed": "#dbe1ff",
+        "secondary-fixed-dim": "#b4c5ff",
+        "status-fail-bg": "#FFF1F2",
+        "status-fail-border": "#FECDD3",
+        "status-fail-text": "#BE123C",
+        "status-pass-bg": "#ECFDF5",
+        "status-pass-border": "#A7F3D0",
+        "status-pass-text": "#047857",
+        "status-pending-bg": "#F1F5F9",
+        "status-pending-border": "#CBD5E1",
+        "status-pending-text": "#334155",
+        "status-warning-bg": "#FFFBEB",
+        "status-warning-border": "#FDE68A",
+        "status-warning-text": "#B45309",
+        "surface": "#fcf8fa",
+        "surface-bright": "#fcf8fa",
+        "surface-container": "#f0edef",
+        "surface-container-high": "#eae7e9",
+        "surface-container-highest": "#e4e2e4",
+        "surface-container-low": "#f6f3f5",
+        "surface-container-lowest": "#ffffff",
+        "surface-dim": "#dcd9db",
+        "surface-tint": "#565e74",
+        "surface-variant": "#e4e2e4",
+        "tertiary": "#000000",
+        "tertiary-container": "#271901",
+        "tertiary-fixed": "#fcdeb5",
+        "tertiary-fixed-dim": "#dec29a",
+        "text-primary": "#111827",
+        "text-secondary": "#4B5563",
+        "text-tertiary": "#6B7280"
+      },
+      "fontFamily": {
+        "body-lg": [
+          "Inter"
+        ],
+        "body-md": [
+          "Inter"
+        ],
+        "body-sm": [
+          "Inter"
+        ],
+        "code-inline": [
+          "JetBrains Mono"
+        ],
+        "headline-lg": [
+          "Inter"
+        ],
+        "headline-md": [
+          "Inter"
+        ],
+        "headline-sm": [
+          "Inter"
+        ],
+        "headline-xl": [
+          "Inter"
+        ],
+        "label-md": [
+          "JetBrains Mono"
+        ],
+        "label-sm": [
+          "JetBrains Mono"
+        ]
+      },
+      "fontSize": {
+        "body-lg": [
+          "16px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "24px"
           }
-        }
+        ],
+        "body-md": [
+          "14px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "20px"
+          }
+        ],
+        "body-sm": [
+          "12px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "16px"
+          }
+        ],
+        "code-inline": [
+          "12px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "16px"
+          }
+        ],
+        "headline-lg": [
+          "24px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.015em",
+            "lineHeight": "32px"
+          }
+        ],
+        "headline-md": [
+          "20px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "28px"
+          }
+        ],
+        "headline-sm": [
+          "16px",
+          {
+            "fontWeight": "600",
+            "lineHeight": "24px"
+          }
+        ],
+        "headline-xl": [
+          "32px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "40px"
+          }
+        ],
+        "label-md": [
+          "13px",
+          {
+            "fontWeight": "500",
+            "lineHeight": "18px"
+          }
+        ],
+        "label-sm": [
+          "11px",
+          {
+            "fontWeight": "500",
+            "lineHeight": "16px"
+          }
+        ]
+      },
+      "spacing": {
+        "gutter": "1rem",
+        "gutter-dense": "0.5rem",
+        "margin": "1.5rem",
+        "margin-compact": "1rem",
+        "space-2xl": "2rem",
+        "space-lg": "1rem",
+        "space-md": "0.75rem",
+        "space-sm": "0.5rem",
+        "space-xl": "1.5rem",
+        "space-xs": "0.25rem"
       }
     }
-  </script>
+  }
+};
+</script>
 </head>
 <body class="h-full flex flex-col overflow-hidden bg-background text-text-primary antialiased font-body-md text-body-md selection:bg-primary-fixed selection:text-text-primary">
 <!-- TOP NAV BAR (Shared Component Execution) -->
@@ -764,10 +846,10 @@
 <div class="mt-2.5">
 <div class="text-[11px] font-label-sm text-text-tertiary mb-1">Input Arguments (JSON Schema Draft-07):</div>
 <pre class="p-2 bg-canvas-subtle border border-border-subtle rounded font-code-inline text-[11px] text-text-secondary overflow-x-auto leading-relaxed">{
-  "contract_address": "0x...",
-  "chain_id": 1,
-  "compiler_version": "v0.8.24+commit.e11b9ed9",
-  "optimization": true
+  &quot;contract_address&quot;: &quot;0x...&quot;,
+  &quot;chain_id&quot;: 1,
+  &quot;compiler_version&quot;: &quot;v0.8.24+commit.e11b9ed9&quot;,
+  &quot;optimization&quot;: true
 }</pre>
 </div>
 <div class="mt-2 pt-2 border-t border-border-subtle flex items-center justify-between text-[11px] font-label-sm">
@@ -817,15 +899,15 @@
 <span class="font-code-inline text-[10px] text-text-tertiary">mcp/initialize</span>
 </div>
 <pre class="p-2 bg-canvas-subtle border border-border-subtle rounded font-code-inline text-[10px] text-text-secondary overflow-x-auto leading-relaxed">{
-  "protocolVersion": "2024-11-05",
-  "capabilities": {
-    "tools": { "listChanged": true },
-    "resources": { "subscribe": true },
-    "logging": {}
+  &quot;protocolVersion&quot;: &quot;2024-11-05&quot;,
+  &quot;capabilities&quot;: {
+    &quot;tools&quot;: { &quot;listChanged&quot;: true },
+    &quot;resources&quot;: { &quot;subscribe&quot;: true },
+    &quot;logging&quot;: {}
   },
-  "serverInfo": {
-    "name": "HackenProof-L1-Bridge",
-    "version": "2.4.1"
+  &quot;serverInfo&quot;: {
+    &quot;name&quot;: &quot;HackenProof-L1-Bridge&quot;,
+    &quot;version&quot;: &quot;2.4.1&quot;
   }
 }</pre>
 </div>
@@ -845,4 +927,5 @@
 </div>
 </main>
 </div>
-</body></html>
+</body>
+</html>

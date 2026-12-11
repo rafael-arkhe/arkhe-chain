@@ -1,4 +1,9 @@
-import {buildSandboxArguments, DEFAULT_SECCOMP_PROFILE, DEFAULT_SECCOMP_DIGEST} from './sandbox-policy.mjs';
+import {
+  buildSandboxArguments,
+  PINNED_SECCOMP_PROFILE_RELPATH,
+  PINNED_SECCOMP_PROFILE_SHA256,
+  verifySeccompProfileDigest,
+} from './sandbox-policy.mjs';
 import { randomUUID, createHash } from 'node:crypto';
 import { readFileSync, readdirSync, lstatSync, mkdirSync, writeFileSync, mkdtempSync } from 'node:fs';
 import { resolve, join, dirname } from 'node:path';
@@ -88,31 +93,41 @@ export function sourceSnapshot(destination) {
   return baseline;
 }
 function engine() { return ['--connection', process.env.ARKHE_SANDBOX_CONNECTION || configuration.connection || 'arkhe-runtime']; }
-function seccompConfig() {
-  const profile = process.env.ARKHE_SANDBOX_SECCOMP_PROFILE || configuration.seccompProfile || resolve(sourceRoot, DEFAULT_SECCOMP_PROFILE);
-  const digest = process.env.ARKHE_SANDBOX_SECCOMP_DIGEST || configuration.seccompDigest || DEFAULT_SECCOMP_DIGEST;
-  return { seccompProfile: profile, seccompDigest: digest };
+export function verifyPinnedSeccompProfile() {
+  const seccompPath = resolve(
+    process.env.ARKHE_SANDBOX_SECCOMP_PROFILE ||
+      configuration.seccompProfile ||
+      join(sourceRoot, PINNED_SECCOMP_PROFILE_RELPATH),
+  );
+  const expectedSha256 =
+    process.env.ARKHE_SANDBOX_SECCOMP_DIGEST ||
+    configuration.seccompDigest ||
+    PINNED_SECCOMP_PROFILE_SHA256;
+  let bytes;
+  try {
+    bytes = readFileSync(seccompPath);
+  } catch {
+    demand(false, 503, 'Perfil seccomp fixado ausente: ' + seccompPath);
+  }
+  const actualSha256 = sha(bytes);
+  verifySeccompProfileDigest(actualSha256, expectedSha256);
+  return { path: seccompPath, sha256: actualSha256, expectedSha256 };
 }
 export function sandboxArguments(image, name, snapshot, module) {
-  const { seccompProfile, seccompDigest } = seccompConfig();
+  const seccomp = verifyPinnedSeccompProfile();
   return buildSandboxArguments(image, name, snapshot, module, {
     connection: engine()[1],
     cgroupParent: process.env.ARKHE_SANDBOX_CGROUP_PARENT,
-    seccompProfile,
-    seccompDigest,
+    seccompProfile: seccomp.path,
+    seccompSha256: seccomp.sha256,
+    expectedSeccompSha256: seccomp.expectedSha256,
+    seccompDigest: seccomp.expectedSha256,
   });
 }
 export async function sandboxReady() {
   const image = sandboxImage();
-  const { seccompProfile, seccompDigest } = seccompConfig();
+  verifyPinnedSeccompProfile();
   sandboxArguments(image, 'check', '/unused', { id: 'check' });
-  let seccompBytes;
-  try {
-    seccompBytes = readFileSync(seccompProfile);
-  } catch {
-    demand(false, 503, 'Perfil seccomp fixado ausente ou ilegível: ' + seccompProfile);
-  }
-  demand(sha(seccompBytes) === seccompDigest, 503, 'Digest SHA-256 do perfil seccomp não confere com o valor fixado.');
   let rootlessOut;
   try {
     ({ stdout: rootlessOut } = await execute('podman', [...engine(), 'info', '--format', '{{.Host.Security.Rootless}}'], { windowsHide: true, timeout: 15000 }));
@@ -147,7 +162,7 @@ export async function sandboxReady() {
   const name = 'arkhe-preflight-' + randomUUID();
   const args = sandboxArguments(image, name, '/unused', { id: 'check' });
   args.splice(args.indexOf('--volume'), 2);
-  args.splice(args.indexOf('-c') + 1, 3, 'test "$(id -u)" = 10001 && test "$(cat /sys/fs/cgroup/memory.max)" = 1610612736 && test "$(cat /sys/fs/cgroup/pids.max)" = 128 && test "$(cat /sys/fs/cgroup/cpu.max)" = "200000 100000"');
+  args.splice(args.indexOf('-c') + 1, 3, 'test "$(id -u)" = 10001 && grep -q "^Seccomp:[[:space:]]*2$" /proc/self/status && test "$(cat /sys/fs/cgroup/memory.max)" = 1610612736 && test "$(cat /sys/fs/cgroup/pids.max)" = 128 && test "$(cat /sys/fs/cgroup/cpu.max)" = "200000 100000"');
   try { await execute('podman', args, { windowsHide: true, timeout: 20000, maxBuffer: 65536 }); }
   catch { demand(false, 503, 'Preflight da sandbox gVisor (runsc) falhou.'); }
   finally { try { await execute('podman', [...engine(), 'rm', '-f', name], { windowsHide: true, timeout: 15000 }); } catch { /* best-effort cleanup */ } }

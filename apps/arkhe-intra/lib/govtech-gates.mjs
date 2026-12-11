@@ -12,7 +12,7 @@ export const pilotCriteria = [
   { id: 'problem', title: 'Problema e processo público', detail: 'Definir órgão parceiro, processo, usuários e indicadores de sucesso.', bound: 'SEAD, SEFAZ e SECTI são escopos sintéticos desta instalação. Não há órgão parceiro, usuários externos nem indicador de sucesso.' },
   { id: 'identity', title: 'Identidade e poderes', detail: 'Qualificar mandato, cadeia ICP-Brasil e separação de responsabilidades.', bound: 'O autor não aprova a própria proposta. A assinatura é Ed25519 local. A cadeia ICP-Brasil não está qualificada.' },
   { id: 'connector', title: 'Conector e efeito autorizado', detail: 'Validar API oficial, mTLS, idempotência e reconciliação no destino.', bound: 'O efeito corre no simulador e o recibo repete o mesmo operationId. externalEffect fica falso. API oficial e mTLS não estão validados.' },
-  { id: 'data', title: 'Dados e custódia de evidências', detail: 'Definir minimização, retenção, acessos e checkpoint independente.', bound: 'O pacote exporta a cadeia local e o verificador pede um checkpoint colado. Não há prazo de retenção nem checkpoint retido fora do ficheiro.' },
+  { id: 'data', title: 'Dados e custódia de evidências', detail: 'Definir minimização, retenção, acessos e checkpoint independente.', bound: 'O pacote exporta a cadeia local e o verificador pede um checkpoint colado. Não há prazo de retenção nem checkpoint retido fora do arquivo.' },
   { id: 'recovery', title: 'Operação e recuperação', detail: 'Exercitar backup, restauração, incidentes e responsáveis operacionais.', bound: 'O journal local permanece na mesma base SQLite. Não há ensaio de backup, restauração nem incidente.' },
 ];
 
