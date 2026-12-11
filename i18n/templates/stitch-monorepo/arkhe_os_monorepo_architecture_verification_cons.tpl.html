@@ -1,0 +1,809 @@
+<body class="bg-surface-container-lowest text-on-surface font-body-md antialiased min-h-screen flex flex-col selection:bg-primary-container selection:text-on-primary">
+<!-- ==================== TOP NAVIGATION BAR (SHARED COMPONENT) ==================== -->
+<header class="flex justify-between items-center w-full px-space-md h-12 bg-surface border-b border-outline-variant fixed top-0 left-0 right-0 z-50">
+<!-- Brand Anchor & Search -->
+<div class="flex items-center gap-space-md">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary-container" style="font-variation-settings: 'FILL' 1;">security</span>
+<span class="text-headline-md font-headline-md font-bold tracking-tight text-primary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.arkhe_os"}}</span>
+</div>
+<div class="h-4 w-px bg-outline-variant hidden sm:block"></div>
+<!-- Search Input on Left -->
+<div class="relative hidden lg:flex items-center">
+<span class="material-symbols-outlined absolute left-2 text-outline text-sm">search</span>
+<input class="bg-surface-container-lowest border border-outline-variant rounded px-2 pl-7 py-1 text-mono-sm font-mono-sm text-on-surface focus:outline-none focus:border-primary-container focus:ring-1 focus:ring-primary-container w-64 placeholder:text-outline" placeholder="{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.buscar_invariante_lema_gguf_ctrl_k"}}" type="text"/>
+<span class="absolute right-1.5 text-label-caps font-label-caps text-outline bg-surface-container px-1 py-0.5 rounded border border-outline-variant">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.hex"}}</span>
+</div>
+</div>
+<!-- Top Links (Desktop) -->
+<nav class="hidden md:flex items-center gap-space-lg">
+<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#monorepo-explorer">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.monorepo_explorer"}}</a>
+<a class="border-b-2 border-primary-container text-primary pb-1 font-mono-sm text-mono-sm" href="#pipeline-workbench">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.pipeline_gguf_de_4_portoes"}}</a>
+<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#formal-matrix">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.verificacao_formal"}}</a>
+<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#adr-matrix">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.matriz_adr"}}</a>
+</nav>
+<!-- Trailing Actions & Status Badges -->
+<div class="flex items-center gap-space-sm">
+<div class="hidden xl:flex items-center gap-2">
+<span class="px-2 py-0.5 rounded text-label-caps font-label-caps bg-error-container text-on-error-container border border-error flex items-center gap-1.5 glow-crimson">
+<span class="w-1.5 h-1.5 rounded-full bg-error animate-ping"></span>
+          {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.fail_closed_armed"}}
+        </span>
+<span class="px-2 py-0.5 rounded text-label-caps font-label-caps bg-surface-container border border-outline-variant text-on-surface-variant">
+          {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.v0_1_0"}}
+        </span>
+</div>
+<div class="flex items-center gap-1 text-on-surface-variant">
+<button class="p-1.5 rounded hover:bg-surface-container-high hover:text-primary transition-colors duration-150" title="{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.leitura_do_terminal"}}">
+<span class="material-symbols-outlined text-sm">terminal</span>
+</button>
+<button class="p-1.5 rounded hover:bg-surface-container-high hover:text-primary transition-colors duration-150" title="{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.zero_knowledge_shield"}}">
+<span class="material-symbols-outlined text-sm">shield</span>
+</button>
+<button class="p-1.5 rounded hover:bg-surface-container-high hover:text-primary transition-colors duration-150" title="{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.hub_de_atestacao_tee"}}">
+<span class="material-symbols-outlined text-sm">hub</span>
+</button>
+<button class="p-1.5 rounded hover:bg-surface-container-high hover:text-primary transition-colors duration-150" title="{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.kernel_parameters"}}">
+<span class="material-symbols-outlined text-sm">tune</span>
+</button>
+</div>
+</div>
+</header>
+<!-- ==================== SIDE NAVIGATION BAR (SHARED COMPONENT) ==================== -->
+<aside class="fixed left-0 top-12 bottom-0 w-64 flex flex-col justify-between py-space-sm bg-surface-container-lowest border-r border-outline-variant z-40 hidden md:flex">
+<!-- SideNav Header Operator Identity -->
+<div class="px-space-md pb-space-sm border-b border-outline-variant">
+<div class="flex items-center gap-2 mb-1.5">
+<div class="w-7 h-7 rounded border border-primary-container bg-surface-container flex items-center justify-center text-primary-container">
+<span class="material-symbols-outlined text-base">fingerprint</span>
+</div>
+<div class="overflow-hidden">
+<div class="text-label-caps font-label-caps text-primary truncate" title="{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.raiz_0x8f2a_c01d"}}">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.raiz_0x8f2a_c01d"}}</div>
+<div class="text-[9px] font-mono-sm text-tertiary-container tracking-wider">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.mmr_verificado_zero_desvio"}}</div>
+</div>
+</div>
+<!-- Exec CTA -->
+<button class="w-full mt-2 bg-primary-container text-on-primary py-1.5 px-3 rounded text-mono-sm font-mono-sm font-semibold flex items-center justify-center gap-2 hover:bg-primary-fixed-dim transition-colors glow-cyan">
+<span class="material-symbols-outlined text-sm" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
+        {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.exec_prover"}}
+      </button>
+</div>
+<!-- Primary Nav Items -->
+<div class="flex-1 py-space-sm flex flex-col gap-1 overflow-y-auto custom-scrollbar">
+<div class="px-space-sm py-1 text-label-caps font-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.workspace_views"}}</div>
+<a class="flex items-center gap-2 px-space-sm py-1.5 border-l-2 border-primary-container bg-surface-container-low text-primary font-mono-sm text-mono-sm" href="#pipeline-workbench">
+<span class="material-symbols-outlined text-sm">account_tree</span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.ast_wormgraph"}}</span>
+</a>
+<a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm transition-colors" href="#pipeline-workbench">
+<span class="material-symbols-outlined text-sm">verified_user</span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.gguf_gates"}}</span>
+</a>
+<a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm transition-colors" href="#formal-matrix">
+<span class="material-symbols-outlined text-sm">rule</span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.prover_lemmata"}}</span>
+</a>
+<a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm transition-colors" href="#terminal-audit">
+<span class="material-symbols-outlined text-sm">monitoring</span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.log_de_telemetria"}}</span>
+</a>
+<a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm transition-colors" href="#monorepo-explorer">
+<span class="material-symbols-outlined text-sm">lock_clock</span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.cadeia_de_auditoria"}}</span>
+</a>
+</div>
+<!-- SideNav Footer -->
+<div class="px-space-sm pt-space-sm border-t border-outline-variant flex flex-col gap-1">
+<a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm" href="#settings">
+<span class="material-symbols-outlined text-sm">settings</span>
+<span>{{t "common.settings"}}</span>
+</a>
+<a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm" href="#docs">
+<span class="material-symbols-outlined text-sm">menu_book</span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.docs"}}</span>
+</a>
+</div>
+</aside>
+<!-- ==================== MAIN WORKBENCH CONTENT CANVAS ==================== -->
+<main class="md:ml-64 pt-12 flex-1 flex flex-col p-space-md lg:p-space-lg gap-space-lg bg-surface-container-lowest">
+<!-- SECTION 1: HEADER & TELEMETRY CONTROLS BANNER -->
+<section class="border border-outline-variant rounded bg-surface p-space-md flex flex-col gap-space-md">
+<div class="flex flex-col lg:flex-row lg:items-center justify-between gap-space-sm">
+<div>
+<div class="flex items-center gap-2 mb-1">
+<span class="text-label-caps font-label-caps px-1.5 py-0.5 rounded bg-surface-container border border-outline-variant text-primary-container">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.fiduciary_environment"}}</span>
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.en_us_utc_0_dkg_stamp_8849201"}}</span>
+</div>
+<h1 class="text-headline-lg font-headline-lg text-primary tracking-tight">
+            {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.arkhe_os_kernel_fiduciario_criptogra"}}
+          </h1>
+<p class="text-body-sm font-body-sm text-on-surface-variant mt-0.5">
+            {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.compilador_ast_deterministico_rastre"}}
+          </p>
+</div>
+<!-- Telemetry Badges Strip -->
+<div class="flex flex-wrap items-center gap-2">
+<div class="flex items-center gap-1.5 px-2.5 py-1 rounded bg-error-container/20 border border-error text-error text-mono-sm font-mono-sm">
+<span class="material-symbols-outlined text-xs">shield_lock</span>
+            {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.fail_closed_ativo"}}
+          </div>
+<div class="flex items-center gap-1.5 px-2.5 py-1 rounded bg-surface-container-high border border-outline-variant text-tertiary-container text-mono-sm font-mono-sm">
+<span class="material-symbols-outlined text-xs">schema</span>
+            {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.mmr_raiz_0x8f2a_c01d"}}
+          </div>
+<div class="flex items-center gap-1.5 px-2.5 py-1 rounded bg-surface-container border border-outline-variant text-secondary text-mono-sm font-mono-sm">
+<span class="material-symbols-outlined text-xs">deployed_code</span>
+            {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.hybrid_2026_workspace"}}
+          </div>
+<div class="flex items-center gap-1.5 px-2.5 py-1 rounded bg-surface-container border border-outline-variant text-on-surface-variant text-mono-sm font-mono-sm">
+<span class="material-symbols-outlined text-xs">tag</span>
+            {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.versao_v0_1_0_alpha"}}
+          </div>
+</div>
+</div>
+<!-- Quick Action Controls Row -->
+<div class="pt-space-sm border-t border-outline-variant flex flex-wrap items-center justify-between gap-space-sm">
+<div class="flex flex-wrap items-center gap-2">
+<button class="bg-surface-container-high hover:bg-surface-bright border border-outline-variant text-on-surface px-3 py-1.5 rounded text-mono-sm font-mono-sm flex items-center gap-1.5 transition-colors" id="btn-cargo-check" onclick="triggerConsoleAction('cargo check --workspace --all-targets', 'Checking crates: 14 ok, 0 warnings (unwrap_used = deny)')">
+<span class="material-symbols-outlined text-sm text-primary-container">build_circle</span>
+            {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.run_cargo_check"}}
+          </button>
+<button class="bg-surface-container-high hover:bg-surface-bright border border-outline-variant text-on-surface px-3 py-1.5 rounded text-mono-sm font-mono-sm flex items-center gap-1.5 transition-colors" id="btn-verify-vectors" onclick="triggerConsoleAction('cargo test -p arkhe-verify-core --test golden_vectors', 'Verified 4096-bit test vectors: 12/12 THEOREMS SATISFIED in 4.18ms')">
+<span class="material-symbols-outlined text-sm text-tertiary-container">verified</span>
+            {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.verify_golden_vectors"}}
+          </button>
+<button class="bg-surface-container-high hover:bg-surface-bright border border-outline-variant text-on-surface px-3 py-1.5 rounded text-mono-sm font-mono-sm flex items-center gap-1.5 transition-colors" id="btn-export-intoto" onclick="triggerConsoleAction('arkhe-mcp bundle --format intoto-v1 --sign ed25519', 'Wrote payload: ./target/bundles/provenance-attestation-0x8f2a.intoto.json')">
+<span class="material-symbols-outlined text-sm text-secondary">file_export</span>
+            {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.exportar_pacote_in_toto"}}
+          </button>
+</div>
+<!-- Node Selector & Attestation State -->
+<div class="flex items-center gap-2">
+<span class="text-label-caps font-label-caps text-outline hidden sm:inline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.motor_de_execucao"}}</span>
+<button class="bg-surface-container-lowest border border-primary-container text-primary px-3 py-1.5 rounded text-mono-sm font-mono-sm flex items-center gap-2 hover:bg-surface-container-low transition-colors glow-cyan">
+<span class="w-2 h-2 rounded-full bg-primary-container animate-pulse"></span>
+            {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.alternar_no_h100_atestado_por_tee"}}
+            <span class="material-symbols-outlined text-xs">expand_more</span>
+</button>
+</div>
+</div>
+</section>
+<!-- SECTION 3: INTERACTIVE GGUF 4-GATE FAIL-CLOSED PIPELINE WORKBENCH -->
+<section class="border border-outline-variant rounded bg-surface p-space-md flex flex-col gap-space-md" id="pipeline-workbench">
+<div class="flex flex-col md:flex-row md:items-center justify-between gap-space-sm">
+<div>
+<div class="flex items-center gap-2">
+<span class="text-headline-md font-headline-md text-primary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.pipeline_fail_closed_gguf_de_4_porto"}}</span>
+<span class="text-label-caps font-label-caps bg-surface-container border border-outline-variant px-2 py-0.5 rounded text-primary-container">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.rfc_8949_rfc_6962_compliant"}}</span>
+</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant">
+            {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.pipeline_deterministico_de_ingestao"}}
+          </p>
+</div>
+<!-- Interactive Test Scenario Switcher -->
+<div class="flex items-center gap-2 bg-surface-container-lowest p-1 border border-outline-variant rounded">
+<label class="text-label-caps font-label-caps text-outline pl-1.5" for="scenario-select">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.simulate_scenario"}}</label>
+<select class="bg-surface-container border border-outline-variant rounded text-mono-sm font-mono-sm text-primary py-1 px-2 focus:ring-0 focus:outline-none" id="scenario-select" onchange="applyScenario(this.value)">
+<option value="valid">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.normal_valid_fixture_12_12_pass"}}</option>
+<option value="weight_swap">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.troca_de_pesos_pelo_atacante_diverge"}}</option>
+<option value="unauthorized_key">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.reassinado_com_chave_nao_autorizada"}}</option>
+<option value="truncated">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.cabecalho_truncado_de_6_bytes_aborta"}}</option>
+<option value="misaligned">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.misaligned_buffer_alignment_viol"}}</option>
+</select>
+</div>
+</div>
+<!-- Pipeline Timeline Nodes -->
+<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-space-sm relative">
+<!-- Gate 1: Structural Parser -->
+<div class="border border-outline-variant bg-surface-container-low p-space-sm rounded flex flex-col justify-between transition-all duration-300" id="gate-1-card">
+<div>
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.portao_01_parser"}}</span>
+<span class="px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-tertiary-container/10 border border-tertiary-container text-tertiary-container flex items-center gap-1" id="gate-1-badge">
+<span class="w-1 h-1 rounded-full bg-tertiary-container"></span>
+                {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.theorem_passed_12_12"}}
+              </span>
+</div>
+<div class="text-mono-md font-mono-md text-on-surface font-semibold mb-1">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.structural_parser"}}</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant mb-2">
+              {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.24_byte_fixture_validation_bounds_ch"}}
+            </p>
+</div>
+<div class="pt-2 border-t border-outline-variant flex items-center justify-between text-mono-sm font-mono-sm text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.latency"}} <strong class="text-primary-container">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.0_32_ms"}}</strong></span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.offset_0x00000018"}}</span>
+</div>
+</div>
+<!-- Gate 2: AKG-CBOR Projection & Merkle Root -->
+<div class="border border-outline-variant bg-surface-container-low p-space-sm rounded flex flex-col justify-between transition-all duration-300" id="gate-2-card">
+<div>
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.portao_02_canonico"}}</span>
+<span class="px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-secondary/10 border border-secondary text-secondary flex items-center gap-1" id="gate-2-badge">
+<span class="w-1 h-1 rounded-full bg-secondary"></span>
+                {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.lemma_canonical"}}
+              </span>
+</div>
+<div class="text-mono-md font-mono-md text-on-surface font-semibold mb-1">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.deterministic_projection"}}</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant mb-2">
+              {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.rfc_8949_4_2_1_deterministic_key_sor"}}
+            </p>
+</div>
+<div class="pt-2 border-t border-outline-variant flex items-center justify-between text-mono-sm font-mono-sm text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.profundidade_da_arvore"}} <strong class="text-primary-container">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.16_levels"}}</strong></span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.leaves_288_tensors"}}</span>
+</div>
+</div>
+<!-- Gate 3: In-toto v1 & Attestation -->
+<div class="border border-outline-variant bg-surface-container-low p-space-sm rounded flex flex-col justify-between transition-all duration-300" id="gate-3-card">
+<div>
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.portao_03_cripto"}}</span>
+<span class="px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-tertiary-container/10 border border-tertiary-container text-tertiary-container flex items-center gap-1" id="gate-3-badge">
+<span class="w-1 h-1 rounded-full bg-tertiary-container"></span>
+                {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.teorema_verificado"}}
+              </span>
+</div>
+<div class="text-mono-md font-mono-md text-on-surface font-semibold mb-1">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.atestacao_criptografica_in_toto"}}</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant mb-2">
+              {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.dual_hash_blake3_sha_256_over_raw_st"}}
+            </p>
+</div>
+<div class="pt-2 border-t border-outline-variant flex items-center justify-between text-mono-sm font-mono-sm text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.sig_ed25519_dalek"}}</span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.blake3_32b_ok"}}</span>
+</div>
+</div>
+<!-- Gate 4: Lineage & Policy Admission -->
+<div class="border border-primary-container bg-surface-container-low p-space-sm rounded flex flex-col justify-between glow-cyan transition-all duration-300" id="gate-4-card">
+<div>
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-caps font-label-caps text-primary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.portao_04_admissao"}}</span>
+<span class="px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-tertiary-container text-on-tertiary font-bold flex items-center gap-1" id="gate-4-badge">
+<span class="material-symbols-outlined text-xs">gavel</span>
+                {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.pass_admitted"}}
+              </span>
+</div>
+<div class="text-mono-md font-mono-md text-on-surface font-semibold mb-1">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.linhagem_e_admissao_de_politica"}}</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant mb-2">
+              {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.wormgraph_mmr_inclusion_check_tee_re"}} <strong class="text-error">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.pendente_nunca_e_aprovado"}}</strong>.
+            </p>
+</div>
+<div class="pt-2 border-t border-outline-variant flex items-center justify-between text-mono-sm font-mono-sm text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.mmr_leaf_104_291"}}</span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.tee_nitro_v3"}}</span>
+</div>
+</div>
+</div>
+<!-- Realtime Invariant Inspection Bar -->
+<div class="bg-surface-container-lowest border border-outline-variant rounded p-space-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 text-mono-sm font-mono-sm">
+<div class="flex items-center gap-2">
+<span class="text-label-caps font-label-caps text-primary-container">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.current_digest"}}</span>
+<span class="text-on-surface selection:bg-primary-container" id="active-model-hash">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.blake3_9f8e21a48c7d012e873bc3_09fbc2"}}</span>
+</div>
+<div class="flex items-center gap-3 text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.in_toto_predicate"}} <code class="text-secondary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.https_in_toto_io_attestation_link_v0"}}</code></span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.zero_drift"}} <span class="text-tertiary-container">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.synced"}}</span></span>
+</div>
+</div>
+</section>
+<!-- SECTION 2: EXECUTIVE TRADEMARK REPLACEMENT & MONOREPO ALIGNMENT MATRIX -->
+<section class="grid grid-cols-1 xl:grid-cols-12 gap-space-md" id="formal-matrix">
+<!-- Table: Trademarked Identifier -> Descriptive Replacement (7 Cols) -->
+<div class="xl:col-span-7 border border-outline-variant rounded bg-surface p-space-md flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between mb-space-sm">
+<div>
+<div class="flex items-center gap-2">
+<span class="text-headline-md font-headline-md text-primary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.matriz_de_substituicao_e_alinhamento"}}</span>
+<span class="text-label-caps font-label-caps bg-surface-container-high border border-outline-variant px-1.5 py-0.5 rounded text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.conforme_auditoria_2026"}}</span>
+</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant">
+                {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.aplicando_descritores_funcionais_des"}}
+              </p>
+</div>
+<span class="material-symbols-outlined text-outline">verified</span>
+</div>
+<!-- Comparative Table -->
+<div class="overflow-x-auto custom-scrollbar border border-outline-variant rounded">
+<table class="w-full text-left text-mono-sm font-mono-sm">
+<thead class="bg-surface-container text-on-surface-variant border-b border-outline-variant text-label-caps font-label-caps">
+<tr>
+<th class="py-2 px-3">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.original_identifier"}}</th>
+<th class="py-2 px-3 text-primary-container">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.proposed_replacement"}}</th>
+<th class="py-2 px-3">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.fundamentacao_juridica_e_de_seguranc"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-outline-variant bg-surface-container-lowest">
+<tr class="hover:bg-surface-container transition-colors">
+<td class="py-2 px-3 text-error line-through">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.jules"}}</td>
+<td class="py-2 px-3 text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.coding_agent"}}</td>
+<td class="py-2 px-3 text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.descritor_neutro_de_papel_agentico_e"}}</td>
+</tr>
+<tr class="hover:bg-surface-container transition-colors">
+<td class="py-2 px-3 text-error line-through">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.nras"}}</td>
+<td class="py-2 px-3 text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.gpu_attest"}}</td>
+<td class="py-2 px-3 text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.servico_de_atestacao_remota_agnostic"}}</td>
+</tr>
+<tr class="hover:bg-surface-container transition-colors">
+<td class="py-2 px-3 text-error line-through">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.ppcie"}}</td>
+<td class="py-2 px-3 text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.multi_gpu_isolation"}}</td>
+<td class="py-2 px-3 text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.invariante_explicito_de_seguranca_de"}}</td>
+</tr>
+<tr class="hover:bg-surface-container transition-colors">
+<td class="py-2 px-3 text-error line-through">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.rekor"}}</td>
+<td class="py-2 px-3 text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.transparency_log"}}</td>
+<td class="py-2 px-3 text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.standardized_rfc_6962_append_only_le"}}</td>
+</tr>
+<tr class="hover:bg-surface-container transition-colors">
+<td class="py-2 px-3 text-error line-through">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.sigstore"}}</td>
+<td class="py-2 px-3 text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.artifact_signing"}}</td>
+<td class="py-2 px-3 text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.abstracao_funcional_de_primitiva_cri"}}</td>
+</tr>
+<tr class="hover:bg-surface-container transition-colors">
+<td class="py-2 px-3 text-error line-through">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.c2pa"}}</td>
+<td class="py-2 px-3 text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.content_provenance"}}</td>
+<td class="py-2 px-3 text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.descriptive_metadata_manifest_wrappe"}}</td>
+</tr>
+<tr class="hover:bg-surface-container transition-colors">
+<td class="py-2 px-3 text-error line-through">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.arbitrum"}}</td>
+<td class="py-2 px-3 text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.community_licensing"}}</td>
+<td class="py-2 px-3 text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.desacopla_o_consenso_comercial_de_li"}}</td>
+</tr>
+<tr class="hover:bg-surface-container transition-colors">
+<td class="py-2 px-3 text-error line-through">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.slsa"}}</td>
+<td class="py-2 px-3 text-primary font-semibold">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.build_provenance"}}</td>
+<td class="py-2 px-3 text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.descritor_de_integridade_da_cadeia_d"}}</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+<div class="mt-3 text-label-caps font-label-caps text-outline flex items-center justify-between">
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.8_trademarks_normalized"}}</span>
+<span class="text-tertiary-container flex items-center gap-1"><span class="w-1.5 h-1.5 rounded-full bg-tertiary-container"></span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.zero_tokens_proprietarios_nao_resolv"}}</span>
+</div>
+</div>
+<!-- Monorepo Topology Overview: 6-Layer Architecture (5 Cols) -->
+<div class="xl:col-span-5 border border-outline-variant rounded bg-surface p-space-md flex flex-col justify-between" id="monorepo-explorer">
+<div>
+<div class="flex items-center justify-between mb-space-sm">
+<div>
+<div class="flex items-center gap-2">
+<span class="text-headline-md font-headline-md text-primary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.monorepo_topology"}}</span>
+<span class="text-label-caps font-label-caps bg-surface-container-high border border-outline-variant px-1.5 py-0.5 rounded text-secondary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.6_layer_deep"}}</span>
+</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant">
+                {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.strict_unilateral_dependency_dag_ups"}}
+              </p>
+</div>
+<span class="material-symbols-outlined text-primary-container">account_tree</span>
+</div>
+<!-- 6 Layers Stack -->
+<div class="flex flex-col gap-2">
+<div class="p-2 rounded bg-surface-container-lowest border border-outline-variant flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="text-label-caps font-label-caps text-outline bg-surface-container px-1 py-0.5 rounded">L6</span>
+<div>
+<div class="text-mono-sm font-mono-sm font-semibold text-primary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.arkhe_mcp_cli_shell"}}</div>
+<div class="text-[11px] text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.ferramentas_model_context_protocol_e"}}</div>
+</div>
+</div>
+<span class="text-label-caps font-label-caps text-tertiary-container">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.top"}}</span>
+</div>
+<div class="p-2 rounded bg-surface-container-lowest border border-outline-variant flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="text-label-caps font-label-caps text-outline bg-surface-container px-1 py-0.5 rounded">L5</span>
+<div>
+<div class="text-mono-sm font-mono-sm font-semibold text-primary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.arkhe_governance"}}</div>
+<div class="text-[11px] text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.8_2_dynamic_fee_splits_treasury_escr"}}</div>
+</div>
+</div>
+<span class="text-label-caps font-label-caps text-secondary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.zk_ledger"}}</span>
+</div>
+<div class="p-2 rounded bg-surface-container-lowest border border-outline-variant flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="text-label-caps font-label-caps text-outline bg-surface-container px-1 py-0.5 rounded">L4</span>
+<div>
+<div class="text-mono-sm font-mono-sm font-semibold text-primary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.arkhe_coding_agent_arkhe_depin"}}</div>
+<div class="text-[11px] text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.adaptadores_de_workers_autonomos_e_h"}}</div>
+</div>
+</div>
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.cognition"}}</span>
+</div>
+<div class="p-2 rounded bg-surface-container-lowest border border-outline-variant flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="text-label-caps font-label-caps text-outline bg-surface-container px-1 py-0.5 rounded">L3</span>
+<div>
+<div class="text-mono-sm font-mono-sm font-semibold text-primary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.arkhe_kernel"}}</div>
+<div class="text-[11px] text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.invariantes_de_maquina_de_estados_e"}}</div>
+</div>
+</div>
+<span class="text-label-caps font-label-caps text-error">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.fail_closed"}}</span>
+</div>
+<div class="p-2 rounded bg-surface-container-lowest border border-outline-variant flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="text-label-caps font-label-caps text-outline bg-surface-container px-1 py-0.5 rounded">L2</span>
+<div>
+<div class="text-mono-sm font-mono-sm font-semibold text-primary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.arkhe_verify_core"}}</div>
+<div class="text-[11px] text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.rfc_8949_cbor_sort_merkle_tree_in_to"}}</div>
+</div>
+</div>
+<span class="text-label-caps font-label-caps text-tertiary-container">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.verify"}}</span>
+</div>
+<div class="p-2 rounded bg-surface-container-lowest border border-outline-variant flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="text-label-caps font-label-caps text-outline bg-surface-container px-1 py-0.5 rounded">L1</span>
+<div>
+<div class="text-mono-sm font-mono-sm font-semibold text-primary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.arkhe_core"}}</div>
+<div class="text-[11px] text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.zero_allocation_byte_primitives_endi"}}</div>
+</div>
+</div>
+<span class="text-label-caps font-label-caps text-primary-container">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.base"}}</span>
+</div>
+</div>
+</div>
+<div class="mt-3 pt-2 border-t border-outline-variant text-label-caps font-label-caps text-outline flex items-center justify-between">
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.zero_dependencias_circulares_detecta"}}</span>
+<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.cargo_tree_resolver_2"}}</span>
+</div>
+</div>
+</section>
+<!-- SECTION 4: DUAL-PANE CODE & AUDIT TERMINAL WORKBENCH -->
+<section class="grid grid-cols-1 lg:grid-cols-12 gap-space-md" id="terminal-audit">
+<!-- Left Pane: Workspace Tree Explorer (4 Cols) -->
+<div class="lg:col-span-4 border border-outline-variant rounded bg-surface flex flex-col h-[460px]">
+<div class="p-space-sm border-b border-outline-variant flex items-center justify-between bg-surface-container">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-sm text-primary-container">folder_open</span>
+<span class="text-mono-sm font-mono-sm font-semibold text-primary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.arvore_de_crates_do_workspace"}}</span>
+</div>
+<span class="text-label-caps font-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.edition_2024"}}</span>
+</div>
+<!-- File Tree -->
+<div class="p-space-sm flex-1 overflow-y-auto custom-scrollbar font-mono-sm text-mono-sm text-on-surface-variant flex flex-col gap-1 select-none">
+<div class="flex items-center gap-1.5 text-on-surface font-semibold py-0.5">
+<span class="material-symbols-outlined text-xs text-outline">expand_more</span>
+<span class="material-symbols-outlined text-xs text-primary-container">folder</span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.arkhe_monorepo"}}</span>
+</div>
+<!-- Cargo.toml Root -->
+<div class="ml-5 flex items-center justify-between py-1 px-1.5 rounded bg-surface-container-low border-l-2 border-primary-container text-primary">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-xs">description</span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.cargo_toml"}}</span>
+</div>
+<span class="text-[10px] text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.resolver_2"}}</span>
+</div>
+<!-- Lints config -->
+<div class="ml-5 flex items-center justify-between py-0.5 px-1.5 text-outline">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-xs">tune</span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.workspace_lints_clippy"}}</span>
+</div>
+<span class="text-[10px] text-error font-mono-sm">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.unwrap_used_deny"}}</span>
+</div>
+<!-- Crates Root -->
+<div class="ml-5 flex items-center gap-1.5 text-on-surface py-0.5">
+<span class="material-symbols-outlined text-xs text-outline">expand_more</span>
+<span class="material-symbols-outlined text-xs text-outline">folder</span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.crates"}}</span>
+</div>
+<!-- Crate arkhe-core -->
+<div class="ml-9 flex items-center justify-between py-0.5 hover:text-on-surface">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-xs text-outline">folder</span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.arkhe_core_2"}}</span>
+</div>
+<span class="text-[10px] text-tertiary-container">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.no_std_safe"}}</span>
+</div>
+<!-- Crate arkhe-verify-core -->
+<div class="ml-9 flex items-center justify-between py-1 px-1.5 rounded bg-surface-container border border-outline-variant text-primary font-medium">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-xs text-primary-container">folder_special</span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.arkhe_verify_core_2"}}</span>
+</div>
+<span class="text-[10px] text-primary-container">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.auditoria_ativa"}}</span>
+</div>
+<!-- Files inside verify-core -->
+<div class="ml-14 flex items-center gap-1.5 py-0.5 text-outline">
+<span class="material-symbols-outlined text-xs">code</span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.src_gguf_parser_rs"}}</span>
+</div>
+<div class="ml-14 flex items-center gap-1.5 py-0.5 text-outline">
+<span class="material-symbols-outlined text-xs">code</span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.src_canonical_cbor_rs"}}</span>
+</div>
+<div class="ml-14 flex items-center gap-1.5 py-0.5 text-outline">
+<span class="material-symbols-outlined text-xs">code</span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.src_merkle_tensor_rs"}}</span>
+</div>
+<div class="ml-14 flex items-center gap-1.5 py-0.5 text-outline">
+<span class="material-symbols-outlined text-xs">science</span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.tests_golden_vectors_rs"}}</span>
+</div>
+<!-- Crate arkhe-kernel -->
+<div class="ml-9 flex items-center justify-between py-0.5 hover:text-on-surface">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-xs text-outline">folder</span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.arkhe_kernel_2"}}</span>
+</div>
+<span class="text-[10px] text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.fail_closed_v1"}}</span>
+</div>
+<!-- JS / MCP package boundary -->
+<div class="ml-5 flex items-center justify-between py-0.5 px-1.5 text-outline">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-xs">javascript</span>
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.pnpm_workspace_yaml"}}</span>
+</div>
+<span class="text-[10px] text-secondary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.crates_pkg"}}</span>
+</div>
+</div>
+<!-- Tree Status Footer -->
+<div class="p-space-sm border-t border-outline-variant bg-surface-container text-label-caps font-label-caps flex items-center justify-between text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.zeroize_resolved_2024"}}</span>
+<span class="text-tertiary-container">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.clipped_strict"}}</span>
+</div>
+</div>
+<!-- Right Pane: Live Test & Benchmark Console + τ-Classification Table (8 Cols) -->
+<div class="lg:col-span-8 border border-outline-variant rounded bg-surface flex flex-col h-[460px]">
+<!-- Terminal Header Tabs -->
+<div class="p-space-sm border-b border-outline-variant flex items-center justify-between bg-surface-container">
+<div class="flex items-center gap-space-sm">
+<div class="flex items-center gap-1.5">
+<span class="w-2.5 h-2.5 rounded-full bg-error"></span>
+<span class="w-2.5 h-2.5 rounded-full bg-amber-500"></span>
+<span class="w-2.5 h-2.5 rounded-full bg-tertiary-container"></span>
+</div>
+<span class="text-mono-sm font-mono-sm font-semibold text-primary ml-2">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.harness_cargo_test_e_invariantes"}}</span>
+</div>
+<!-- Switchable Views -->
+<div class="flex items-center gap-2">
+<button class="px-2 py-0.5 rounded text-label-caps font-label-caps bg-surface-container-high border border-outline-variant text-primary" id="tab-log" onclick="switchConsoleTab('terminal')">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.log_do_terminal"}}</button>
+<button class="px-2 py-0.5 rounded text-label-caps font-label-caps bg-surface-container-lowest border border-outline-variant text-on-surface-variant hover:text-on-surface" id="tab-tau" onclick="switchConsoleTab('tau')">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.classification"}}</button>
+</div>
+</div>
+<!-- Terminal Output View -->
+<div class="p-space-sm flex-1 overflow-y-auto custom-scrollbar font-mono-sm text-mono-sm bg-surface-container-lowest text-on-surface flex flex-col gap-1 leading-5" id="terminal-view">
+<div class="text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.executing_formal_proof_test_runner_w"}}</div>
+<div class="text-primary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.cargo_test_workspace_nocapture"}}</div>
+<div class="text-on-surface-variant">    {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.compiling_zeroize_v1_8_1_edition_202"}}</div>
+<div class="text-on-surface-variant">    {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.compiling_arkhe_core_v0_1_0_alpha_cr"}}</div>
+<div class="text-on-surface-variant">    {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.compiling_arkhe_verify_core_v0_1_0_a"}}</div>
+<div class="text-on-surface-variant">     {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.running_tests_golden_vectors_rs_targ"}}</div>
+<div class="py-1">
+<div class="text-tertiary-container flex items-center justify-between">
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.test_tests_gate1_fixture_24b_bounds"}}</span>
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.0_08ms"}}</span>
+</div>
+<div class="text-tertiary-container flex items-center justify-between">
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.test_tests_gate1_endianness_checked"}}</span>
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.0_11ms"}}</span>
+</div>
+<div class="text-tertiary-container flex items-center justify-between">
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.test_tests_gate1_alignment_power_of"}}</span>
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.0_04ms"}}</span>
+</div>
+<div class="text-tertiary-container flex items-center justify-between">
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.test_tests_gate2_rfc8949_cbor_key_or"}}</span>
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.0_42ms"}}</span>
+</div>
+<div class="text-tertiary-container flex items-center justify-between">
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.test_tests_gate2_ieee754_bit_exact_f"}}</span>
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.0_29ms"}}</span>
+</div>
+<div class="text-tertiary-container flex items-center justify-between">
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.test_tests_gate2_rfc6962_merkle_leaf"}}</span>
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.0_65ms"}}</span>
+</div>
+<div class="text-tertiary-container flex items-center justify-between">
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.test_tests_gate3_blake3_sha256_dual"}}</span>
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.1_02ms"}}</span>
+</div>
+<div class="text-tertiary-container flex items-center justify-between">
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.test_tests_gate3_ed25519_canonical_a"}}</span>
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.0_74ms"}}</span>
+</div>
+<div class="text-tertiary-container flex items-center justify-between">
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.test_tests_gate4_wormgraph_mmr_inclu"}}</span>
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.0_51ms"}}</span>
+</div>
+<div class="text-tertiary-container flex items-center justify-between">
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.test_tests_gate4_tee_quote_measureme"}}</span>
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.0_22ms"}}</span>
+</div>
+<div class="text-tertiary-container flex items-center justify-between">
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.test_tests_gate4_constitution_fail_c"}}</span>
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.0_09ms"}}</span>
+</div>
+<div class="text-tertiary-container flex items-center justify-between">
+<span>{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.test_tests_invariant_pending_is_neve"}}</span>
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.0_01ms"}}</span>
+</div>
+</div>
+<div class="border-t border-outline-variant pt-1 text-primary-container font-semibold">
+            {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.test_result_ok_12_passed_0_failed_0"}}
+          </div>
+<div class="text-secondary mt-1" id="dynamic-log-injection">
+            {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.fiduciary_check_passed_merkle_root_0"}}
+          </div>
+</div>
+<!-- τ-Classification Status Table View (Initially Hidden) -->
+<div class="p-space-sm flex-1 overflow-y-auto custom-scrollbar font-mono-sm text-mono-sm bg-surface-container-lowest text-on-surface hidden" id="tau-view">
+<div class="mb-2 text-label-caps font-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.hierarquia_de_disciplina_de_prova_fo"}}</div>
+<table class="w-full text-left text-mono-sm font-mono-sm border border-outline-variant">
+<thead class="bg-surface-container text-on-surface-variant border-b border-outline-variant text-label-caps font-label-caps">
+<tr>
+<th class="p-2">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.invariance_tier"}}</th>
+<th class="p-2">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.symbol"}}</th>
+<th class="p-2">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.invariante_alvo"}}</th>
+<th class="p-2">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.estado_atual_da_prova"}}</th>
+<th class="p-2">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.admissibility"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-outline-variant">
+<tr>
+<td class="p-2 text-tertiary-container font-semibold">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.theorem"}}</td>
+<td class="p-2 text-primary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.1"}}</td>
+<td class="p-2">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.structural_parser_bounds_endian_soun"}}</td>
+<td class="p-2 text-tertiary-container">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.formally_discharged_z3_smt"}}</td>
+<td class="p-2"><span class="px-1.5 py-0.5 rounded text-[10px] bg-tertiary-container/10 border border-tertiary-container text-tertiary-container">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.unconditional"}}</span></td>
+</tr>
+<tr>
+<td class="p-2 text-secondary font-semibold">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.lemma"}}</td>
+<td class="p-2 text-primary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.2"}}</td>
+<td class="p-2">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.rfc_8949_deterministic_sort_key_orde"}}</td>
+<td class="p-2 text-secondary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.inductive_step_proven"}}</td>
+<td class="p-2"><span class="px-1.5 py-0.5 rounded text-[10px] bg-secondary/10 border border-secondary text-secondary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.canonical"}}</span></td>
+</tr>
+<tr>
+<td class="p-2 text-amber-400 font-semibold">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.conjecture"}}</td>
+<td class="p-2 text-primary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.3"}}</td>
+<td class="p-2">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.multi_node_tee_remote_quote_byzantin"}}</td>
+<td class="p-2 text-amber-400">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.under_fuzzing_100k_cycles"}}</td>
+<td class="p-2"><span class="px-1.5 py-0.5 rounded text-[10px] bg-amber-400/10 border border-amber-400 text-amber-400">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.conditional"}}</span></td>
+</tr>
+<tr>
+<td class="p-2 text-error font-semibold">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.pendente"}}</td>
+<td class="p-2 text-primary">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.4"}}</td>
+<td class="p-2">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.8_2_dynamic_liquidity_escrow_re_entr"}}</td>
+<td class="p-2 text-error">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.execucao_do_provador_pendente"}}</td>
+<td class="p-2"><span class="px-1.5 py-0.5 rounded text-[10px] bg-error-container border border-error text-error">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.fail_closed_blocked"}}</span></td>
+</tr>
+</tbody>
+</table>
+</div>
+<!-- Terminal Footer Bar -->
+<div class="p-space-sm border-t border-outline-variant bg-surface-container flex items-center justify-between text-mono-sm font-mono-sm">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-tertiary-container"></span>
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.atestacao_tee"}}</span>
+<span class="text-tertiary-container font-semibold">{{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.pck_valid_enclave_id_0xfa91"}}</span>
+</div>
+<div class="text-outline">
+            {{t "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.12_12_testes_dourados_verificados_em"}}
+          </div>
+</div>
+</div>
+</section>
+</main>
+<!-- ==================== VANILLA INTERACTIVE LOGIC ==================== -->
+<script>
+    // Console tab switcher
+    function switchConsoleTab(tab) {
+      const termView = document.getElementById('terminal-view');
+      const tauView = document.getElementById('tau-view');
+      const tabLog = document.getElementById('tab-log');
+      const tabTau = document.getElementById('tab-tau');
+
+      if (tab === 'terminal') {
+        termView.classList.remove('hidden');
+        tauView.classList.add('hidden');
+        tabLog.className = 'px-2 py-0.5 rounded text-label-caps font-label-caps bg-surface-container-high border border-outline-variant text-primary';
+        tabTau.className = 'px-2 py-0.5 rounded text-label-caps font-label-caps bg-surface-container-lowest border border-outline-variant text-on-surface-variant hover:text-on-surface';
+      } else {
+        termView.classList.add('hidden');
+        tauView.classList.remove('hidden');
+        tabTau.className = 'px-2 py-0.5 rounded text-label-caps font-label-caps bg-surface-container-high border border-outline-variant text-primary';
+        tabLog.className = 'px-2 py-0.5 rounded text-label-caps font-label-caps bg-surface-container-lowest border border-outline-variant text-on-surface-variant hover:text-on-surface';
+      }
+    }
+
+    // Interactive Action triggers into terminal
+    function triggerConsoleAction(cmd, result) {
+      switchConsoleTab('terminal');
+      const logBox = document.getElementById('terminal-view');
+      const newEntry = document.createElement('div');
+      newEntry.className = 'mt-2 pt-2 border-t border-outline-variant';
+      newEntry.innerHTML = `
+        <div class="text-primary-container font-mono-sm">$ ${cmd}</div>
+        <div class="text-tertiary-container font-mono-sm">&gt;&gt; ${result}</div>
+      `;
+      logBox.appendChild(newEntry);
+      logBox.scrollTop = logBox.scrollHeight;
+    }
+
+    // Dynamic Scenario Switcher for the GGUF 4-Gate Pipeline
+    function applyScenario(scenario) {
+      const g1Card = document.getElementById('gate-1-card');
+      const g1Badge = document.getElementById('gate-1-badge');
+      const g2Card = document.getElementById('gate-2-card');
+      const g2Badge = document.getElementById('gate-2-badge');
+      const g3Card = document.getElementById('gate-3-card');
+      const g3Badge = document.getElementById('gate-3-badge');
+      const g4Card = document.getElementById('gate-4-card');
+      const g4Badge = document.getElementById('gate-4-badge');
+      const hashSpan = document.getElementById('active-model-hash');
+      const logInjection = document.getElementById('dynamic-log-injection');
+
+      // Reset to clean states
+      [g1Card, g2Card, g3Card, g4Card].forEach(c => {
+        c.className = "border border-outline-variant bg-surface-container-low p-space-sm rounded flex flex-col justify-between transition-all duration-300";
+      });
+
+      if (scenario === 'valid') {
+        g1Badge.innerHTML = `<span class="w-1 h-1 rounded-full bg-tertiary-container"></span>THEOREM [PASSED (12/12)]`;
+        g1Badge.className = "px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-tertiary-container/10 border border-tertiary-container text-tertiary-container flex items-center gap-1";
+
+        g2Badge.innerHTML = `<span class="w-1 h-1 rounded-full bg-secondary"></span>LEMMA [CANONICAL]`;
+        g2Badge.className = "px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-secondary/10 border border-secondary text-secondary flex items-center gap-1";
+
+        g3Badge.innerHTML = `<span class="w-1 h-1 rounded-full bg-tertiary-container"></span>THEOREM [VERIFIED]`;
+        g3Badge.className = "px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-tertiary-container/10 border border-tertiary-container text-tertiary-container flex items-center gap-1";
+
+        g4Card.className = "border border-primary-container bg-surface-container-low p-space-sm rounded flex flex-col justify-between glow-cyan transition-all duration-300";
+        g4Badge.innerHTML = `<span class="material-symbols-outlined text-xs">gavel</span>PASS (ADMITTED)`;
+        g4Badge.className = "px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-tertiary-container text-on-tertiary font-bold flex items-center gap-1";
+
+        hashSpan.innerText = "blake3:9f8e21a48c7d012e873bc3...09fbc21a4";
+        logInjection.innerHTML = `<span class="text-tertiary-container">// [OK] Scenario "Normal Valid Fixture" -> All 4 Gates Satisfied. WormGraph MMR admitted.</span>`;
+      } 
+      else if (scenario === 'weight_swap') {
+        g1Card.classList.add('border-outline-variant');
+        g2Card.classList.add('border-error');
+        g2Badge.innerHTML = `<span class="w-1 h-1 rounded-full bg-error"></span>REJECT [MERKLE MISMATCH]`;
+        g2Badge.className = "px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-error-container border border-error text-error flex items-center gap-1";
+
+        g4Card.classList.add('border-error', 'glow-crimson');
+        g4Badge.innerHTML = `<span class="material-symbols-outlined text-xs">block</span>FAIL-CLOSED [ABORTED]`;
+        g4Badge.className = "px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-error-container text-on-error font-bold flex items-center gap-1";
+
+        hashSpan.innerText = "blake3:e3b0c44298fc1c149afbf4...UNTRUSTED";
+        logInjection.innerHTML = `<span class="text-error">// [ALERT] Scenario "Attacker Weight Swap" -> Gate 2 Root Mismatch. WormGraph Pipeline Halts immediately (Fail-Closed).</span>`;
+      }
+      else if (scenario === 'unauthorized_key') {
+        g3Card.classList.add('border-error');
+        g3Badge.innerHTML = `<span class="w-1 h-1 rounded-full bg-error"></span>KEY REJECTED`;
+        g3Badge.className = "px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-error-container border border-error text-error flex items-center gap-1";
+
+        g4Card.classList.add('border-error', 'glow-crimson');
+        g4Badge.innerHTML = `<span class="material-symbols-outlined text-xs">block</span>FAIL-CLOSED [NO TRUST]`;
+        g4Badge.className = "px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-error-container text-on-error font-bold flex items-center gap-1";
+
+        logInjection.innerHTML = `<span class="text-error">// [CRITICAL] Scenario "Re-signed Unauthorized Key" -> Gate 3 In-toto Identity Policy Check failed: Key not in trusted operator quorum.</span>`;
+      }
+      else if (scenario === 'truncated') {
+        g1Card.classList.add('border-error', 'glow-crimson');
+        g1Badge.innerHTML = `<span class="w-1 h-1 rounded-full bg-error"></span>HEADER &lt; 24 BYTES`;
+        g1Badge.className = "px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-error-container border border-error text-error flex items-center gap-1";
+
+        g4Card.classList.add('border-error');
+        g4Badge.innerHTML = `<span class="material-symbols-outlined text-xs">block</span>PARSE ABORT`;
+        g4Badge.className = "px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-error-container text-on-error font-bold flex items-center gap-1";
+
+        logInjection.innerHTML = `<span class="text-error">// [FAIL] Scenario "Truncated 6-Byte Header" -> Gate 1 Short-circuit. Invalid magic header. Memory zeroized.</span>`;
+      }
+      else if (scenario === 'misaligned') {
+        g1Card.classList.add('border-amber-400');
+        g1Badge.innerHTML = `<span class="w-1 h-1 rounded-full bg-amber-400"></span>ALIGNMENT NON-POT`;
+        g1Badge.className = "px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-amber-400/10 border border-amber-400 text-amber-400 flex items-center gap-1";
+
+        g4Card.classList.add('border-error');
+        g4Badge.innerHTML = `<span class="material-symbols-outlined text-xs">block</span>POLICY REJECT`;
+        g4Badge.className = "px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-error-container text-on-error font-bold flex items-center gap-1";
+
+        logInjection.innerHTML = `<span class="text-amber-400">// [WARN] Scenario "Misaligned Buffer" -> GGUF general.alignment=7 is not power of 2. Rejected by invariant tau-1.</span>`;
+      }
+    }
+  </script>
+</body>

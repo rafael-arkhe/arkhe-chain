@@ -651,16 +651,21 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "blake3",
+ "const-oid",
+ "der",
  "ed25519-dalek",
  "fips204",
  "hex",
+ "p256",
  "proptest",
  "serde",
  "serde_json",
  "sha2",
  "sha3",
  "spdx",
+ "spki",
  "thiserror 2.0.21",
+ "x509-cert",
 ]
 
 [[package]]
@@ -671,6 +676,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-verify-core",
  "ed25519-dalek",
+ "getrandom 0.2.17",
  "hex",
  "serde_json",
  "wasm-bindgen",

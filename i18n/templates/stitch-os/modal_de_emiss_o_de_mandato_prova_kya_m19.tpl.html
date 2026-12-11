@@ -1,0 +1,336 @@
+<body class="bg-background text-text-primary font-body-md antialiased overflow-hidden min-h-screen">
+<!-- Underlying Operational Canvas (TopNav & SideNav persistent backdrop) -->
+<div class="relative w-full h-screen flex flex-col pointer-events-none select-none filter blur-[1.5px] opacity-40">
+<!-- Institutional TopNavBar -->
+<header class="w-full px-6 h-14 flex items-center justify-between border-b border-border-subtle bg-canvas-base max-w-full">
+<div class="flex items-center gap-6">
+<div class="flex items-center gap-2">
+<span class="text-headline-sm font-headline-sm font-semibold tracking-tight text-primary">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.arkhe_protocol_engine"}}</span>
+<span class="font-label-sm text-label-sm text-text-secondary bg-surface-container-high px-1.5 py-0.5 rounded">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.mainnet_node_01"}}</span>
+</div>
+<div class="relative w-64">
+<span class="material-symbols-outlined absolute left-2.5 top-2 text-text-tertiary text-[18px]">search</span>
+<input class="w-full pl-8 pr-3 py-1 text-body-sm bg-canvas-subtle border border-border-subtle rounded text-text-primary" disabled="" placeholder="{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.buscar_root_hash_digest"}}" type="text"/>
+</div>
+<nav class="hidden lg:flex items-center gap-5">
+<a class="text-text-secondary font-body-sm hover:text-text-primary">{{t "common.audit_trail"}}</a>
+<a class="text-text-primary font-semibold border-b-2 border-primary pb-1 font-body-sm">{{t "common.inclusion_proofs"}}</a>
+<a class="text-text-secondary font-body-sm">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.wormgraph"}}</a>
+<a class="text-text-secondary font-body-sm">{{t "common.hardware_enclaves"}}</a>
+<a class="text-text-secondary font-body-sm">{{t "common.revocation_registry"}}</a>
+</nav>
+</div>
+<div class="flex items-center gap-3">
+<button class="px-2.5 py-1 text-body-sm border border-border-subtle rounded font-body-sm bg-canvas-base text-text-primary">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.exportar_jcs"}}</button>
+<button class="px-2.5 py-1 text-body-sm bg-primary text-on-primary rounded font-body-sm">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.verificar_offline_wasm"}}</button>
+</div>
+</header>
+<!-- Operational Split -->
+<div class="flex-1 flex overflow-hidden">
+<aside class="w-64 border-r border-border-subtle bg-canvas-subtle p-3 flex flex-col justify-between">
+<div class="space-y-4">
+<div class="border-b border-border-subtle pb-3">
+<div class="font-headline-sm text-headline-sm font-bold text-text-primary">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.arkhe_kernel_v4_2"}}</div>
+<div class="font-label-sm text-label-sm text-text-tertiary">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.mmr_checkpoint_849_204"}}</div>
+</div>
+<div class="space-y-1">
+<div class="flex items-center gap-3 px-3 py-2 text-text-primary bg-canvas-base border-l-2 border-primary font-medium font-body-sm text-body-sm">
+<span class="material-symbols-outlined text-[18px]">verified_user</span> {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.proof_explorer"}}
+            </div>
+<div class="flex items-center gap-3 px-3 py-2 text-text-secondary font-body-sm text-body-sm">
+<span class="material-symbols-outlined text-[18px]">memory</span> {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.enclave_attestation"}}
+            </div>
+<div class="flex items-center gap-3 px-3 py-2 text-text-secondary font-body-sm text-body-sm">
+<span class="material-symbols-outlined text-[18px]">hub</span> {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.rekor_anchor"}}
+            </div>
+<div class="flex items-center gap-3 px-3 py-2 text-text-secondary font-body-sm text-body-sm">
+<span class="material-symbols-outlined text-[18px]">fact_check</span> {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.status_list_v1_0"}}
+            </div>
+</div>
+</div>
+</aside>
+<main class="flex-1 bg-background p-6">
+<div class="h-full border border-border-subtle rounded bg-canvas-base p-6">
+<div class="h-6 w-48 bg-surface-container-high rounded mb-4"></div>
+<div class="h-96 w-full bg-canvas-subtle border border-dashed border-border-subtle rounded"></div>
+</div>
+</main>
+</div>
+</div>
+<!-- Institutional Modal Backdrop (Light, Sober Institutional Overlay) -->
+<div aria-labelledby="modal-title" aria-modal="true" class="fixed inset-0 z-50 bg-primary/20 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-4 overflow-y-auto" role="dialog">
+<!-- Modal Window Container (Rigid, Flat 1px Border Architecture) -->
+<div class="bg-canvas-base border border-border-subtle rounded shadow-[0_4px_6px_-1px_rgba(0,0,0,0.05),0_2px_4px_-2px_rgba(0,0,0,0.05)] w-full max-w-6xl my-auto flex flex-col max-h-[942px] overflow-hidden">
+<!-- Modal Header -->
+<div class="px-5 py-4 border-b border-border-subtle bg-canvas-subtle flex items-start justify-between relative">
+<div class="space-y-1">
+<div class="flex items-center gap-2">
+<span class="inline-flex items-center px-1.5 py-0.5 rounded text-label-sm font-label-sm bg-surface-container-high text-status-pending-text border border-status-pending-border">
+              {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.governanca_de_agentes_kya_v1_0"}}
+            </span>
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-label-sm font-label-sm bg-status-pass-bg text-status-pass-text border border-status-pass-border">
+<span class="w-1.5 h-1.5 rounded-full bg-status-pass-text"></span> {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.canonical_form_rfc_8785"}}
+            </span>
+</div>
+<h1 class="text-headline-md font-headline-md text-text-primary tracking-tight" id="modal-title">
+            {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.emissao_assinatura_de_mandato_cripto"}}
+          </h1>
+<p class="text-body-sm font-body-sm text-text-secondary max-w-3xl">
+            {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.configuracao_formal_de_limites_finan"}}
+          </p>
+</div>
+<!-- Close Affordance -->
+<button aria-label="{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.fechar_modal"}}" class="text-text-secondary hover:text-text-primary p-1.5 rounded hover:bg-surface-container-high transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary" type="button">
+<span class="material-symbols-outlined text-[20px]">close</span>
+</button>
+</div>
+<!-- Modal Body (Two-Column Tabular Density Layout) -->
+<div class="p-5 overflow-y-auto grid grid-cols-1 lg:grid-cols-12 gap-5 bg-canvas-base">
+<!-- COLUMN 1: Configuração do Mandato & Limites de Operação (7 cols) -->
+<div class="lg:col-span-7 space-y-4">
+<!-- Seção de Entidades & Identidade Soberana -->
+<div class="border border-border-subtle rounded p-3.5 bg-canvas-subtle space-y-3">
+<div class="flex items-center justify-between border-b border-border-subtle pb-2">
+<span class="text-label-sm font-label-sm uppercase tracking-wider text-text-secondary flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px]">fingerprint</span> {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.sujeitos_do_mandato_criptografico"}}
+              </span>
+<span class="text-label-sm font-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-1.5 py-0.2 rounded">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.did_arkhe_validado"}}</span>
+</div>
+<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+<div>
+<label class="block text-label-sm font-label-sm text-text-secondary mb-1">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.agente_alvo_sujeto_operacional"}}</label>
+<div class="bg-canvas-base border border-border-subtle rounded px-2.5 py-1.5">
+<div class="font-headline-sm text-[13px] text-text-primary font-semibold">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.liquidator_auto_settler_v1_4"}}</div>
+<div class="font-code-inline text-label-sm text-text-tertiary truncate">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.did_arkhe_ag_9941"}}</div>
+</div>
+</div>
+<div>
+<label class="block text-label-sm font-label-sm text-text-secondary mb-1">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.operador_responsavel_titular_juridic"}}</label>
+<div class="bg-canvas-base border border-border-subtle rounded px-2.5 py-1.5">
+<div class="font-headline-sm text-[13px] text-text-primary font-semibold truncate">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.banco_santander_brasil_s_a"}}</div>
+<div class="font-code-inline text-label-sm text-text-tertiary">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.e_cnpj_00_360_305_0001_04"}}</div>
+</div>
+</div>
+</div>
+</div>
+<!-- Limites Financeiros & Alçadas -->
+<div class="border border-border-subtle rounded p-3.5 bg-canvas-base space-y-3">
+<div class="flex items-center justify-between border-b border-border-subtle pb-2">
+<span class="text-label-sm font-label-sm uppercase tracking-wider text-text-secondary flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px]">account_balance</span> {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.parametros_de_liquidez_e_risco"}}
+              </span>
+<span class="text-label-sm font-label-sm text-text-tertiary font-code-inline">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.iso_4217_brl"}}</span>
+</div>
+<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+<div>
+<label class="block text-label-sm font-label-sm text-text-primary mb-1">
+                  {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.limite_de_operacao_singular_r"}}
+                </label>
+<div class="relative">
+<input class="w-full bg-canvas-subtle border border-border-subtle rounded px-2.5 py-1.5 text-body-sm font-code-inline text-text-primary focus:border-primary focus:ring-1 focus:ring-primary" type="text" value="R$ 50.000,00"/>
+</div>
+<p class="text-label-sm font-label-sm text-text-tertiary mt-1">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.teto_unitario_sem_intervencao_humana"}}</p>
+</div>
+<div>
+<label class="block text-label-sm font-label-sm text-text-primary mb-1">
+                  {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.teto_diario_agregado_r"}}
+                </label>
+<div class="relative">
+<input class="w-full bg-canvas-subtle border border-border-subtle rounded px-2.5 py-1.5 text-body-sm font-code-inline text-text-primary focus:border-primary focus:ring-1 focus:ring-primary" type="text" value="R$ 100.000,00"/>
+</div>
+<p class="text-label-sm font-label-sm text-text-tertiary mt-1">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.janela_continua_utc_00_00_23_59_59"}}</p>
+</div>
+</div>
+<div class="pt-1">
+<label class="block text-label-sm font-label-sm text-text-primary mb-1">
+                {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.quorum_para_transgressao_de_alcada"}}
+              </label>
+<div class="relative">
+<select class="w-full bg-canvas-subtle border border-border-subtle rounded px-2.5 py-1.5 text-body-sm text-text-primary focus:border-primary focus:ring-1 focus:ring-primary pr-8 appearance-none">
+<option selected="">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.2_de_3_chaves_obrigatorio_1_assinant"}}</option>
+<option>{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.3_de_3_chaves_quorum_pleno_com_diret"}}</option>
+<option>{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.1_de_1_chave_apenas_modo_sandbox_tes"}}</option>
+</select>
+<span class="material-symbols-outlined absolute right-2.5 top-2 text-text-secondary pointer-events-none text-[18px]">expand_more</span>
+</div>
+<p class="text-label-sm font-label-sm text-text-secondary mt-1">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.exige_assinatura_secundaria_via_hard"}}</p>
+</div>
+</div>
+<!-- Whitelist MCP Autorizadas -->
+<div class="border border-border-subtle rounded p-3.5 bg-canvas-subtle space-y-2.5">
+<div class="flex items-center justify-between border-b border-border-subtle pb-2">
+<span class="text-label-sm font-label-sm uppercase tracking-wider text-text-secondary flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px]">security</span> {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.whitelist_de_ferramentas_mcp_autoriz"}}
+              </span>
+<span class="text-label-sm font-label-sm text-text-secondary font-code-inline">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.3_5_habilitadas"}}</span>
+</div>
+<div class="space-y-1.5">
+<!-- MCP 1 -->
+<label class="flex items-start gap-2.5 p-2 rounded bg-canvas-base border border-border-subtle cursor-pointer hover:bg-canvas-subtle transition-colors">
+<input checked="" class="mt-0.5 rounded-sm border-border-subtle text-primary focus:ring-primary h-4 w-4" type="checkbox"/>
+<div class="flex-1">
+<div class="flex items-center justify-between">
+<span class="font-code-inline text-label-md text-text-primary font-semibold">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.pix_settlement_execute"}}</span>
+<span class="text-label-sm font-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-1 rounded">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.ativo"}}</span>
+</div>
+<div class="text-body-sm font-body-sm text-text-secondary">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.api_banco_central_spi_liquidacao_ime"}}</div>
+</div>
+</label>
+<!-- MCP 2 -->
+<label class="flex items-start gap-2.5 p-2 rounded bg-canvas-base border border-border-subtle cursor-pointer hover:bg-canvas-subtle transition-colors">
+<input checked="" class="mt-0.5 rounded-sm border-border-subtle text-primary focus:ring-primary h-4 w-4" type="checkbox"/>
+<div class="flex-1">
+<div class="flex items-center justify-between">
+<span class="font-code-inline text-label-md text-text-primary font-semibold">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.wormgraph_anchor_leaf"}}</span>
+<span class="text-label-sm font-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-1 rounded">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.ativo"}}</span>
+</div>
+<div class="text-body-sm font-body-sm text-text-secondary">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.insercao_de_nos_no_dag_canonico_comm"}}</div>
+</div>
+</label>
+<!-- MCP 3 -->
+<label class="flex items-start gap-2.5 p-2 rounded bg-canvas-base border border-border-subtle cursor-pointer hover:bg-canvas-subtle transition-colors">
+<input checked="" class="mt-0.5 rounded-sm border-border-subtle text-primary focus:ring-primary h-4 w-4" type="checkbox"/>
+<div class="flex-1">
+<div class="flex items-center justify-between">
+<span class="font-code-inline text-label-md text-text-primary font-semibold">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.rekor_submit_receipt"}}</span>
+<span class="text-label-sm font-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-1 rounded">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.ativo"}}</span>
+</div>
+<div class="text-body-sm font-body-sm text-text-secondary">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.registro_de_transparencia_publica_tr"}}</div>
+</div>
+</label>
+<!-- MCP 4 - Bloqueado -->
+<label class="flex items-start gap-2.5 p-2 rounded bg-canvas-subtle border border-border-subtle opacity-60 cursor-not-allowed">
+<input class="mt-0.5 rounded-sm border-border-subtle text-outline h-4 w-4" disabled="" type="checkbox"/>
+<div class="flex-1">
+<div class="flex items-center justify-between">
+<span class="font-code-inline text-label-md text-text-secondary line-through">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.emergency_halt_trigger"}}</span>
+<span class="text-label-sm font-label-sm text-status-fail-text bg-status-fail-bg border border-status-fail-border px-1 rounded">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.restrito"}}</span>
+</div>
+<div class="text-body-sm font-body-sm text-text-tertiary">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.desabilitado_reservado_a_admin_e_ofi"}}</div>
+</div>
+</label>
+<!-- MCP 5 - Bloqueado E02-13 -->
+<label class="flex items-start gap-2.5 p-2 rounded bg-canvas-subtle border border-border-subtle opacity-60 cursor-not-allowed">
+<input class="mt-0.5 rounded-sm border-border-subtle text-outline h-4 w-4" disabled="" type="checkbox"/>
+<div class="flex-1">
+<div class="flex items-center justify-between">
+<span class="font-code-inline text-label-md text-text-secondary line-through">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.mcp_hot_reload"}}</span>
+<span class="text-label-sm font-label-sm text-status-fail-text bg-status-fail-bg border border-status-fail-border px-1 rounded">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.violacao_e02_13"}}</span>
+</div>
+<div class="text-body-sm font-body-sm text-text-tertiary">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.desabilitado_viola_e02_13_imutabilid"}}</div>
+</div>
+</label>
+</div>
+</div>
+</div>
+<!-- COLUMN 2: Vínculo Criptográfico, Modelo & Assinatura (5 cols) -->
+<div class="lg:col-span-5 space-y-4">
+<!-- Eixos de Ancoragem Criptográfica -->
+<div class="border border-border-subtle rounded p-3.5 bg-canvas-subtle space-y-3">
+<div class="flex items-center justify-between border-b border-border-subtle pb-2">
+<span class="text-label-sm font-label-sm uppercase tracking-wider text-text-secondary flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px]">lock</span> {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.vinculos_criptograficos_verificaveis"}}
+              </span>
+<span class="text-label-sm font-label-sm text-text-secondary font-code-inline">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.sig_ed25519"}}</span>
+</div>
+<!-- Eixo 1 -->
+<div class="bg-canvas-base border border-border-subtle rounded p-2.5 space-y-1">
+<div class="flex items-center justify-between">
+<span class="text-label-sm font-label-sm text-text-secondary font-semibold">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.eixo_1_atestacao_de_binario_modelo_d"}}</span>
+<span class="text-label-sm font-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-1 rounded">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.amd_sev_snp"}}</span>
+</div>
+<div class="text-body-sm font-body-sm text-text-primary">
+                {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.modelo_gguf"}} <span class="font-code-inline text-label-sm font-medium">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.qwen2_5_coder_7b_instruct_q4_k_m_ggu"}}</span>
+</div>
+<div class="flex items-center justify-between pt-0.5">
+<span class="text-label-sm font-label-sm text-text-tertiary">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.sha_256_digest"}}</span>
+<div class="flex items-center gap-1">
+<span class="font-code-inline text-label-sm bg-surface-container-high px-1 py-0.5 rounded text-text-primary">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.0x7a4192bce_89a"}}</span>
+<button aria-label="{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.copiar_hash"}}" class="text-text-secondary hover:text-text-primary p-0.5 rounded hover:bg-surface-container-high" type="button">
+<span class="material-symbols-outlined text-[14px]">content_copy</span>
+</button>
+</div>
+</div>
+</div>
+<!-- Eixo 2 -->
+<div class="bg-canvas-base border border-border-subtle rounded p-2.5 space-y-1">
+<div class="flex items-center justify-between">
+<span class="text-label-sm font-label-sm text-text-secondary font-semibold">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.eixo_2_bitstring_status_list_allocat"}}</span>
+<span class="text-label-sm font-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-1 rounded">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.list_v1_0"}}</span>
+</div>
+<div class="flex items-center justify-between text-body-sm font-body-sm">
+<span class="text-text-secondary text-label-sm font-label-sm">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.posicao_alocada_no_vetor"}}</span>
+<span class="font-code-inline text-label-sm font-semibold text-text-primary">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.indice_4_912"}}</span>
+</div>
+<div class="text-label-sm font-label-sm text-text-tertiary truncate">
+                {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.uri"}} <span class="font-code-inline text-text-secondary">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.https_arkhe_santander_com_br_status"}}</span>
+</div>
+</div>
+<!-- Eixo 3 -->
+<div class="bg-canvas-base border border-border-subtle rounded p-2.5 space-y-1">
+<div class="flex items-center justify-between">
+<span class="text-label-sm font-label-sm text-text-secondary font-semibold">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.eixo_3_identificador_da_chave_ed2551"}}</span>
+<span class="text-label-sm font-label-sm text-text-tertiary font-code-inline">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.curve25519"}}</span>
+</div>
+<div class="flex items-center justify-between gap-1 pt-0.5">
+<span class="font-code-inline text-label-sm bg-surface-container-high px-1.5 py-0.5 rounded text-text-primary truncate max-w-[280px]">
+                  {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.ed25519_pub_73a1fe0c8901be339d481f90"}}
+                </span>
+<button aria-label="{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.copiar_chave_publica"}}" class="text-text-secondary hover:text-text-primary p-0.5 rounded hover:bg-surface-container-high" type="button">
+<span class="material-symbols-outlined text-[14px]">content_copy</span>
+</button>
+</div>
+</div>
+</div>
+<!-- Pré-visualização do JCS Canônico (RFC 8785) -->
+<div class="border border-border-subtle rounded p-3 bg-canvas-base space-y-2">
+<div class="flex items-center justify-between">
+<span class="text-label-sm font-label-sm uppercase tracking-wider text-text-secondary flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px]">data_object</span> {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.pre_visualizacao_jcs_canonico_rfc_87"}}
+              </span>
+<button class="text-label-sm font-label-sm text-text-secondary hover:text-text-primary flex items-center gap-1 hover:underline">
+<span class="material-symbols-outlined text-[14px]">terminal</span> {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.validar_parser"}}
+              </button>
+</div>
+<div class="bg-primary-container text-surface-container-high p-2.5 rounded font-code-inline text-[11px] leading-relaxed overflow-x-auto max-h-40 border border-primary-container">
+<pre><code>{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.context_https_w3id_org_security_v2_h"}}</code></pre>
+</div>
+<div class="flex items-center justify-between text-label-sm font-label-sm text-text-tertiary pt-0.5">
+<span>{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.digest_sha_256_do_jcs"}} <code class="text-text-secondary">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.0x48e1_bf20"}}</code></span>
+<span class="text-status-pass-text">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.canonico"}}</span>
+</div>
+</div>
+</div>
+</div>
+<!-- Modal Footer (High-Density Governance Actions) -->
+<div class="px-5 py-3.5 border-t border-border-subtle bg-canvas-subtle flex flex-col sm:flex-row items-center justify-between gap-3">
+<!-- Hardware Token Status Indicator -->
+<div class="flex items-center gap-2 self-start sm:self-center">
+<span class="flex h-2 w-2 relative">
+<span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-status-pass-text opacity-75"></span>
+<span class="relative inline-flex rounded-full h-2 w-2 bg-status-pass-text"></span>
+</span>
+<div class="flex items-center gap-1.5 text-body-sm font-body-sm text-text-primary">
+<span class="material-symbols-outlined text-[16px] text-text-secondary">usb</span>
+<span class="font-medium">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.yubikey_5_fips_slot_9a_detetado_pron"}}</span>
+</div>
+<span class="text-label-sm font-label-sm text-text-tertiary">{{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.pkcs_11_v2_40"}}</span>
+</div>
+<!-- Action Cluster -->
+<div class="flex items-center gap-2.5 w-full sm:w-auto justify-end">
+<button class="px-3 py-1.5 border border-border-subtle rounded text-body-sm font-body-sm text-text-secondary hover:text-text-primary hover:bg-canvas-base transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary" type="button">
+            {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.cancelar_e_descartar_rascunho"}}
+          </button>
+<button class="px-3 py-1.5 border border-border-subtle rounded text-body-sm font-body-sm text-text-primary bg-canvas-base hover:bg-canvas-subtle transition-colors flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary" type="button">
+<span class="material-symbols-outlined text-[16px] text-text-secondary">download</span>
+            {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.exportar_rascunho_jcs_sem_assinatura"}}
+          </button>
+<button class="px-4 py-1.5 bg-primary text-on-primary rounded text-body-sm font-body-sm font-medium hover:bg-primary-container transition-colors flex items-center gap-2 shadow-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1" type="button">
+<span class="material-symbols-outlined text-[16px]">key</span>
+            {{t "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.assinar_mandato_com_chave_institucio"}}
+          </button>
+</div>
+</div>
+</div>
+</div>
+</body>

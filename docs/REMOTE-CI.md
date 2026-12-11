@@ -48,16 +48,26 @@ pinned upstream binary with a fixed SHA256, avoiding repeated tool compilation.
 
 The existing arkhe-os workspace and its workflows were preserved. The AGI
 workspace is isolated under environments/agi; its root workflow is
-.github/workflows/agi-environment.yml. In `arkhe-chain`, `.github/workflows/formal.yml`
-now executes pinned `tlapm` (`DetInferProof.tla`, 133 obligations) and TLC
-(`DetInferMC.tla`, `admit.tla`, `decide.tla`, `resume.tla`) on push and pull request,
-while `persistent-runtime` in `.github/workflows/ci.yml` runs the unified
-`scripts/live_runtime.py` (`pgvector/pgvector:pg16` + Kafka + `.config/nextest.toml`
-`ci-postgres-full` profile) and dynamic migration/security-gate conformance
-(`scripts/postgres_conformance.py`). The historical 2026-10-17 run metadata in
-`verification.json` remains preserved as an immutable record of that earlier run.
+.github/workflows/agi-environment.yml. In `arkhe-chain`, `.github/workflows/ci.yml`
+now includes modular database and messaging integration jobs (`postgres-wormgraph-runtime`
+against `postgres:16`, `ask-postgres-kafka` against `pgvector/pgvector:pg16` and
+`apache/kafka:3.9.1`, and `persistent-runtime` scoped to `arkhe-runtime`,
+`arkhe-bugbounty`, and `arkhe-sql`), and `.github/workflows/formal.yml` actively
+runs pinned `tlapm` (133 obligations in `DetInferProof.tla`), TLC (`DetInferMC.tla`),
+and SANY syntax validation on `formal/spec/{admit,decide,resume}.tla` on push,
+pull request, and manual dispatch. The historical 2026-10-17 AGI run record above
+is preserved verbatim as an earlier checkpoint (when the inherited `formal.yml`
+failed before creating jobs).
 
-C2PA-001 remains CANDIDATE. Cosign publication, real Kubernetes admission and
-production conformance remain unexecuted. B.0.2 and the distributed architecture
-remain unfrozen. Factual model validity and AGI are not demonstrated by these tests.
-The [earlier local execution](EXECUTION.md) remains a separate historical record.
+C2PA-001 has been promoted to READY with native Rust standard C2PA COSE_Sign1
+(ES256/EdDSA) and offline X.509 certificate chain validation (`c2pa-cose-sign1-x509-v1`)
+exposed across `arkhe-verify-core`, `arkhe-verify-wasm`, `arkhe-verify-cli`, and
+`integrations/verify-mcp`, enforced by `verification/scripts/verify-vectors.py`.
+Keyless Cosign OCI publication and post-publication offline Rekor bundle verification
+are wired in `.github/workflows/arkhe-verify-release.yml` (preserving zero checkout
+in `sign-and-attest-release`), and parameterized fail-closed `ClusterImagePolicy`
+rendering plus ephemeral `kind` Sigstore Policy Controller admission gates are wired
+in `.github/workflows/multicloud-validate.yml`. Live cloud cluster provisioning,
+Argo CD sync, hardware HSM custody, B.0.2, and the distributed architecture remain
+out of scope / unfrozen. Factual model validity and AGI are not demonstrated by
+these tests. The [earlier local execution](EXECUTION.md) remains a separate historical record.

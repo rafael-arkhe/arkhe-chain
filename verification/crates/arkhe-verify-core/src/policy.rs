@@ -34,6 +34,29 @@ pub fn verify_legacy(
     }
     Ok(())
 }
+
+/// Variant of `verify_legacy` for AP2 payment intents where `intent.parameters_digest`
+/// commits to `PaymentExecution::digest()` and `request.action.payload` carries
+/// those exact 32 digest bytes.
+pub fn verify_payment_legacy(
+    request: &Request,
+    ctx: &Context,
+    intent: &arkhe_core::work::WorkIntent,
+    worker: &arkhe_core::worker::WorkerExecutionRecord,
+    binding: arkhe_core::Digest32,
+) -> Result<(), String> {
+    evaluate(request, ctx).map_err(|e| e.to_string())?;
+    if request.signed_intent.intent.principal_id != intent.requested_by
+        || request.action.operation_id != intent.operation_id().to_hex()
+        || request.action.module_id != worker.module_id
+        || request.action.module_version != worker.module_version
+        || request.action.payload.as_slice() != intent.parameters_digest.0.as_slice()
+        || binding.0 != ctx.policy.digest()
+    {
+        return Err("authenticated payment action does not bind intent/worker/policy".into());
+    }
+    Ok(())
+}
 fn hash(bytes: &[u8]) -> Hash {
     Sha256::digest(bytes).into()
 }

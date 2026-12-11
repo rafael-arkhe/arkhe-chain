@@ -1,0 +1,576 @@
+<body class="bg-surface-base text-on-surface antialiased min-h-screen flex flex-col font-body-md overflow-x-hidden selection:bg-primary selection:text-surface-base">
+<!-- ================= TOP NAV BAR (SHARED COMPONENT) ================= -->
+<header class="flex justify-between items-center w-full px-space-lg h-14 bg-surface-container border-b border-border-subtle shrink-0 sticky top-0 z-50">
+<!-- Brand Anchor & Search / Badges -->
+<div class="flex items-center gap-space-md">
+<div class="flex items-center gap-space-sm">
+<span class="text-label-mono-lg font-label-mono-lg font-bold tracking-wider text-primary dark:text-primary">
+          {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.arkhe_cockpit"}}
+        </span>
+<span class="px-1.5 py-0.5 border border-primary/40 bg-primary/10 text-primary font-label-mono-sm text-label-mono-sm rounded">
+          {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.l0_verificado_deterministico"}}
+        </span>
+</div>
+<!-- Quick Search input -->
+<div class="hidden lg:flex items-center bg-surface-base border border-border-subtle px-2 py-1 rounded gap-1.5">
+<span class="material-symbols-outlined text-text-muted text-sm" data-icon="terminal">terminal</span>
+<input class="bg-transparent border-none p-0 text-label-mono-sm font-label-mono-sm text-on-surface-variant focus:ring-0 w-64 cursor-default" readonly="" type="text" value="store: /nix/store/...arkhe-core-v1.4.2.drv"/>
+</div>
+</div>
+<!-- Navigation Links -->
+<nav class="hidden md:flex items-center gap-space-lg">
+<a class="text-on-surface-variant dark:text-on-surface-variant font-label-mono-md hover:text-on-surface transition-colors duration-150" href="#">
+        {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.telemetria"}}
+      </a>
+<a class="text-primary dark:text-primary border-b-2 border-primary font-label-mono-md pb-1" href="#">
+        {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.stratum_l0_l9"}}
+      </a>
+<a class="text-on-surface-variant dark:text-on-surface-variant font-label-mono-md hover:text-on-surface transition-colors duration-150" href="#">
+        {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.triangulacao_da_triade"}}
+      </a>
+<a class="text-on-surface-variant dark:text-on-surface-variant font-label-mono-md hover:text-on-surface transition-colors duration-150" href="#">
+        {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.provas_de_auditoria"}}
+      </a>
+</nav>
+<!-- Global State Badge & Trailing Actions -->
+<div class="flex items-center gap-space-md">
+<!-- State Indicator Tag -->
+<div class="hidden xl:flex items-center gap-1.5 px-2 py-1 bg-surface-elevated border border-primary/30 rounded">
+<span class="w-2 h-2 rounded-full bg-status-verified animate-pulse"></span>
+<span class="font-label-mono-sm text-label-mono-sm text-primary">
+          {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.reprodutibilidade_reconciliada_100_e"}}
+        </span>
+</div>
+<!-- Action Cluster -->
+<div class="flex items-center gap-space-sm">
+<button class="px-space-md py-1 border border-border-subtle bg-surface-elevated text-on-surface hover:text-primary hover:border-primary/50 font-label-mono-sm text-label-mono-sm rounded transition-all cursor-pointer">
+          {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.propose_patch"}}
+        </button>
+<button class="px-space-md py-1 border border-primary/40 bg-primary/10 text-primary hover:bg-primary hover:text-surface-base font-label-mono-sm text-label-mono-sm rounded luminescent-glow-sm transition-all flex items-center gap-1 cursor-pointer">
+<span class="material-symbols-outlined text-sm" data-icon="lock_open">lock_open</span>
+          {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.sign_releasemanifest"}}
+        </button>
+</div>
+<!-- Trailing Status Icons -->
+<div class="flex items-center border-l border-border-subtle pl-space-md gap-2 text-text-muted">
+<span class="material-symbols-outlined text-primary hover:text-primary cursor-pointer" data-icon="verified_user">verified_user</span>
+<span class="material-symbols-outlined hover:text-primary cursor-pointer" data-icon="lock">lock</span>
+<span class="material-symbols-outlined hover:text-primary cursor-pointer" data-icon="sensors">sensors</span>
+<span class="material-symbols-outlined hover:text-primary cursor-pointer" data-icon="terminal">terminal</span>
+</div>
+</div>
+</header>
+<!-- ================= COCKPIT BODY WRAPPER ================= -->
+<div class="flex flex-1 overflow-hidden">
+<!-- ================= SIDE NAV BAR (SHARED COMPONENT) ================= -->
+<aside class="flex flex-col justify-between w-64 h-[calc(100vh-3.5rem)] border-r border-border-subtle bg-surface-base py-space-md px-space-sm shrink-0 select-none">
+<!-- Stratum Navigator Header & Items -->
+<div class="space-y-space-md">
+<!-- Strata Title -->
+<div class="px-space-md py-space-xs border-b border-border-subtle/60 pb-space-sm">
+<div class="flex items-center justify-between">
+<span class="text-label-mono-md font-label-mono-md text-primary dark:text-primary uppercase tracking-widest">
+              {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.stratum_l0_l9_2"}}
+            </span>
+<span class="w-1.5 h-1.5 rounded-full bg-status-verified"></span>
+</div>
+<p class="font-code-dense text-code-dense text-text-muted mt-0.5">
+            {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.epoch_0x4f92_synced"}}
+          </p>
+</div>
+<!-- Layer List (L0 is Active) -->
+<nav class="space-y-1">
+<!-- L0-L1 Foundation (Active) -->
+<a class="bg-surface-elevated dark:bg-surface-elevated text-primary dark:text-primary border-l-2 border-primary font-label-mono-sm px-space-md py-space-sm flex items-center justify-between rounded-r transition-transform duration-100 active:scale-[0.99]" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-base" data-icon="deployed_code">deployed_code</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.l0_l1_foundation"}}</span>
+</div>
+<span class="font-code-dense text-code-dense px-1 py-0.5 bg-primary/10 text-primary border border-primary/30 rounded">
+              {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.lemma"}}
+            </span>
+</a>
+<!-- L2-L3 Sealed Vaults -->
+<a class="text-text-muted dark:text-text-muted font-label-mono-sm px-space-md py-space-sm hover:text-on-surface hover:bg-surface-container dark:hover:bg-surface-container hover:text-primary dark:hover:text-primary transition-all duration-150 flex items-center justify-between rounded" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-base" data-icon="lock">lock</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.cofres_selados_l2_l3"}}</span>
+</div>
+<span class="font-code-dense text-code-dense text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.unlocked"}}</span>
+</a>
+<!-- L4-L7 Protocol Strata -->
+<a class="text-text-muted dark:text-text-muted font-label-mono-sm px-space-md py-space-sm hover:text-on-surface hover:bg-surface-container dark:hover:bg-surface-container hover:text-primary dark:hover:text-primary transition-all duration-150 flex items-center justify-between rounded" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-base" data-icon="layers">layers</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.l4_l7_protocol_strata"}}</span>
+</div>
+<span class="font-code-dense text-code-dense text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.ready"}}</span>
+</a>
+<!-- L8 Consensus Beacon -->
+<a class="text-text-muted dark:text-text-muted font-label-mono-sm px-space-md py-space-sm hover:text-on-surface hover:bg-surface-container dark:hover:bg-surface-container hover:text-primary dark:hover:text-primary transition-all duration-150 flex items-center justify-between rounded" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-base" data-icon="hub">hub</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.beacon_de_consenso_l8"}}</span>
+</div>
+<span class="font-code-dense text-code-dense text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.online"}}</span>
+</a>
+<!-- L9 Outer Boundary -->
+<a class="text-text-muted dark:text-text-muted font-label-mono-sm px-space-md py-space-sm hover:text-on-surface hover:bg-surface-container dark:hover:bg-surface-container hover:text-primary dark:hover:text-primary transition-all duration-150 flex items-center justify-between rounded" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-base" data-icon="shield">shield</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.fronteira_externa_l9"}}</span>
+</div>
+<span class="font-code-dense text-code-dense text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.standby"}}</span>
+</a>
+<!-- Checkpoint Ledger -->
+<a class="text-text-muted dark:text-text-muted font-label-mono-sm px-space-md py-space-sm hover:text-on-surface hover:bg-surface-container dark:hover:bg-surface-container hover:text-primary dark:hover:text-primary transition-all duration-150 flex items-center justify-between rounded" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-base" data-icon="account_tree">account_tree</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.checkpoint_ledger"}}</span>
+</div>
+<span class="font-code-dense text-code-dense text-primary/80">0x4F92</span>
+</a>
+</nav>
+<!-- CTA Action in SideNav -->
+<div class="pt-2 px-space-md">
+<button class="w-full py-1.5 px-2 bg-surface-elevated hover:bg-surface-container border border-border-subtle hover:border-primary text-on-surface hover:text-primary font-label-mono-sm text-label-mono-sm rounded flex items-center justify-center gap-1.5 transition-colors cursor-pointer">
+<span class="material-symbols-outlined text-sm" data-icon="bookmark">bookmark</span>
+            {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.anchor_checkpoint"}}
+          </button>
+</div>
+</div>
+<!-- SideNav Footer Tabs -->
+<div class="border-t border-border-subtle pt-space-sm space-y-1">
+<a class="text-text-muted dark:text-text-muted font-label-mono-sm px-space-md py-space-sm hover:text-on-surface hover:bg-surface-container flex items-center justify-between rounded transition-colors" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-base" data-icon="tune">tune</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.diagnostics"}}</span>
+</div>
+<span class="font-code-dense text-code-dense text-status-verified">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.0_faults"}}</span>
+</a>
+<a class="text-text-muted dark:text-text-muted font-label-mono-sm px-space-md py-space-sm hover:text-on-surface hover:bg-surface-container flex items-center justify-between rounded transition-colors" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-base text-primary" data-icon="terminal">terminal</span>
+<span class="text-primary">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.shell_de_terminal"}}</span>
+</div>
+<span class="font-code-dense text-code-dense px-1 bg-surface-container text-text-muted border border-border-subtle rounded">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.tty0"}}</span>
+</a>
+</div>
+</aside>
+<!-- ================= MAIN CONTENT CANVAS ================= -->
+<main class="flex-1 overflow-y-auto custom-scrollbar p-space-xl space-y-space-xl bg-surface-base">
+<!-- ================= 1. EPISTEMIC SUCCESS BANNER (L0 LEMMA) ================= -->
+<section class="bg-surface-container border border-primary/40 rounded p-space-lg luminescent-emerald relative overflow-hidden">
+<div class="absolute -right-12 -top-12 w-48 h-48 bg-primary/5 rounded-full blur-2xl pointer-events-none"></div>
+<div class="flex flex-col lg:flex-row lg:items-start justify-between gap-space-md relative z-10">
+<div class="space-y-space-sm">
+<div class="flex flex-wrap items-center gap-2">
+<span class="px-2 py-0.5 rounded font-label-mono-sm text-label-mono-sm bg-primary/15 text-primary border border-primary/30 flex items-center gap-1.5">
+<span class="material-symbols-outlined text-sm" data-icon="check_circle">check_circle</span>
+                {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.critical_l0_invariant_attained_deter"}}
+              </span>
+<span class="px-2 py-0.5 rounded font-label-mono-sm text-label-mono-sm bg-primary/20 text-primary border border-primary/40">
+                {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.lema_verificado"}}
+              </span>
+<span class="px-2 py-0.5 rounded font-label-mono-sm text-label-mono-sm bg-surface-elevated text-secondary border border-border-subtle">
+                {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.patch_pr_409_applied"}}
+              </span>
+</div>
+<h1 class="font-headline-lg text-headline-lg text-on-surface tracking-tight">
+              {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.reconciliacao_canonica_de_reprodutib"}}
+            </h1>
+<p class="font-body-md text-body-md text-on-surface-variant max-w-4xl">
+              {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.o_patch"}} <code class="font-code-dense text-primary bg-surface-base px-1.5 py-0.5 border border-border-subtle rounded">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.source_date_epoch"}}</code> {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.pr_409_foi_aplicado_com_sucesso_em_s"}} <code class="font-code-dense text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.cgroups_v2"}}</code>{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.re_execucao_paralela_em_builder_alph"}}
+            </p>
+</div>
+<!-- Status Metrics Tag -->
+<div class="flex flex-col sm:flex-row lg:flex-col gap-2 shrink-0">
+<div class="bg-surface-base border border-border-subtle p-space-sm rounded">
+<span class="block font-label-mono-sm text-label-mono-sm text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.hermeticity_factor"}}</span>
+<span class="font-label-mono-lg text-label-mono-lg font-bold text-primary">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.100_0_pure"}}</span>
+</div>
+<div class="bg-surface-base border border-border-subtle p-space-sm rounded">
+<span class="block font-label-mono-sm text-label-mono-sm text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.bit_drift_offset"}}</span>
+<span class="font-label-mono-lg text-label-mono-lg font-bold text-primary">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.0_bytes_0_000"}}</span>
+</div>
+</div>
+</div>
+<!-- Typed Lemma Payload Card -->
+<div class="mt-space-md pt-space-sm border-t border-border-subtle">
+<div class="flex items-center justify-between mb-1">
+<span class="font-code-dense text-code-dense text-text-muted flex items-center gap-1">
+<span class="material-symbols-outlined text-xs text-primary" data-icon="data_object">data_object</span>
+              {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.carga_de_atestacao_epistemica_formal"}}
+            </span>
+<button class="font-code-dense text-code-dense text-primary hover:underline flex items-center gap-1 cursor-pointer">
+<span class="material-symbols-outlined text-xs" data-icon="content_copy">content_copy</span>
+              {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.copiar_lema"}}
+            </button>
+</div>
+<div class="bg-surface-base border border-border-subtle p-space-sm rounded overflow-x-auto">
+<pre class="font-code-dense text-code-dense text-primary/90 whitespace-pre">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.lemma_reproduciblebuild_drv_nix_stor"}}</pre>
+</div>
+</div>
+</section>
+<!-- ================= 2. RECONCILED BUILDERS COMPARATOR ================= -->
+<section class="space-y-space-sm">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary" data-icon="compare">compare</span>
+<h2 class="font-headline-md text-headline-md text-on-surface">
+              {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.comparador_de_isomorfismo_dos_builde"}}
+            </h2>
+</div>
+<span class="font-label-mono-sm text-label-mono-sm text-text-muted">
+            {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.alvo"}} <span class="text-on-surface font-code-dense">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.arkhe_core_v1_4_2"}}</span>
+</span>
+</div>
+<!-- 3-Column Layout: Builder Alpha | Bitwise Match Pivot | Builder Beta -->
+<div class="grid grid-cols-1 lg:grid-cols-12 gap-space-md items-stretch">
+<!-- Builder Alpha Panel -->
+<div class="lg:col-span-5 bg-surface-container border border-border-subtle p-space-lg rounded flex flex-col justify-between space-y-space-md">
+<div>
+<div class="flex items-center justify-between border-b border-border-subtle pb-space-sm">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary" data-icon="dns">dns</span>
+<span class="font-label-mono-md text-label-mono-md font-bold text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.builder_alpha"}}</span>
+</div>
+<span class="px-2 py-0.5 rounded font-label-mono-sm text-label-mono-sm bg-surface-elevated text-primary border border-primary/30">
+                  {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.x86_64_linux"}}
+                </span>
+</div>
+<div class="mt-space-md space-y-space-sm font-label-mono-sm text-label-mono-sm">
+<div>
+<span class="text-text-muted block text-code-dense font-code-dense">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.identidade_do_no"}}</span>
+<span class="text-on-surface font-code-dense">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.alpha_nix_community_org"}}</span>
+</div>
+<div>
+<span class="text-text-muted block text-code-dense font-code-dense">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.canonical_narhash"}}</span>
+<div class="bg-surface-base border border-primary/30 p-1.5 rounded mt-0.5">
+<span class="font-code-dense text-code-dense text-primary break-all">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.sha256_47deqpj8hbsa_timw_5jceuqerkm5"}}</span>
+</div>
+</div>
+<div>
+<span class="text-text-muted block text-code-dense font-code-dense">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.caminho_de_saida_nix_store"}}</span>
+<div class="bg-surface-base border border-border-subtle p-1.5 rounded mt-0.5">
+<span class="font-code-dense text-code-dense text-on-surface-variant break-all">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.nix_store_1a7b889e4c029dfa189f_arkhe"}}</span>
+</div>
+</div>
+<div>
+<span class="text-text-muted block text-code-dense font-code-dense">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.execution_metadata"}}</span>
+<ul class="text-code-dense font-code-dense text-on-surface-variant space-y-0.5 mt-0.5">
+<li>{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.source_date_epoch_1_1970_01_01_00_00"}}</li>
+<li>{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.host_isolation_hermetic_sandbox_cgro"}}</li>
+<li>{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.tar_archive_ustar_format_with_zeroed"}}</li>
+</ul>
+</div>
+</div>
+</div>
+<div class="pt-space-sm border-t border-border-subtle flex items-center justify-between">
+<span class="font-code-dense text-code-dense text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.status"}}</span>
+<span class="px-2 py-0.5 rounded font-label-mono-sm text-label-mono-sm bg-primary/10 text-primary border border-primary/30 flex items-center gap-1">
+<span class="material-symbols-outlined text-xs" data-icon="check">check</span>
+                {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.canonical_match"}}
+              </span>
+</div>
+</div>
+<!-- Central Pivot: Bitwise Identity Lock -->
+<div class="lg:col-span-2 bg-surface-elevated border border-primary/50 p-space-md rounded flex flex-col items-center justify-center text-center space-y-space-md luminescent-emerald">
+<div class="w-12 h-12 rounded-full bg-primary/20 border border-primary flex items-center justify-center text-primary">
+<span class="material-symbols-outlined text-2xl" data-icon="lock">lock</span>
+</div>
+<div class="space-y-1">
+<span class="font-label-mono-md text-label-mono-md font-bold text-primary block tracking-wide">
+                {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.identidade_bit_a_bit"}}
+              </span>
+<span class="font-code-dense text-code-dense text-text-muted block">
+                {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.0_bytes_drift_0_000"}}
+              </span>
+</div>
+<div class="w-full border-t border-border-subtle pt-space-xs space-y-1">
+<div class="px-2 py-1 bg-surface-base border border-primary/30 rounded text-center">
+<span class="font-code-dense text-code-dense text-primary font-bold">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.100_match"}}</span>
+</div>
+<span class="font-code-dense text-code-dense text-text-muted block">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.canonical_nar_signed"}}</span>
+</div>
+</div>
+<!-- Builder Beta Panel -->
+<div class="lg:col-span-5 bg-surface-container border border-border-subtle p-space-lg rounded flex flex-col justify-between space-y-space-md">
+<div>
+<div class="flex items-center justify-between border-b border-border-subtle pb-space-sm">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-secondary" data-icon="dns">dns</span>
+<span class="font-label-mono-md text-label-mono-md font-bold text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.builder_beta_re_run"}}</span>
+</div>
+<span class="px-2 py-0.5 rounded font-label-mono-sm text-label-mono-sm bg-surface-elevated text-secondary border border-secondary/30">
+                  {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.aarch64_linux_cross"}}
+                </span>
+</div>
+<div class="mt-space-md space-y-space-sm font-label-mono-sm text-label-mono-sm">
+<div>
+<span class="text-text-muted block text-code-dense font-code-dense">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.identidade_do_no"}}</span>
+<span class="text-on-surface font-code-dense">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.beta_infra_arkhe_io"}}</span>
+</div>
+<div>
+<span class="text-text-muted block text-code-dense font-code-dense">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.canonical_narhash"}}</span>
+<div class="bg-surface-base border border-primary/30 p-1.5 rounded mt-0.5">
+<span class="font-code-dense text-code-dense text-primary break-all">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.sha256_47deqpj8hbsa_timw_5jceuqerkm5"}}</span>
+</div>
+</div>
+<div>
+<span class="text-text-muted block text-code-dense font-code-dense">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.caminho_de_saida_nix_store"}}</span>
+<div class="bg-surface-base border border-border-subtle p-1.5 rounded mt-0.5">
+<span class="font-code-dense text-code-dense text-on-surface-variant break-all">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.nix_store_1a7b889e4c029dfa189f_arkhe"}}</span>
+</div>
+</div>
+<div>
+<span class="text-text-muted block text-code-dense font-code-dense">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.execution_metadata"}}</span>
+<ul class="text-code-dense font-code-dense text-on-surface-variant space-y-0.5 mt-0.5">
+<li>{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.source_date_epoch_1_enforce_via_ld_p"}}</li>
+<li>{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.neutralized_hostname_nix_build_sandb"}}</li>
+<li>{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.tar_archive_ustar_format_with_zeroed"}}</li>
+</ul>
+</div>
+</div>
+</div>
+<div class="pt-space-sm border-t border-border-subtle flex items-center justify-between">
+<span class="font-code-dense text-code-dense text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.status"}}</span>
+<span class="px-2 py-0.5 rounded font-label-mono-sm text-label-mono-sm bg-primary/10 text-primary border border-primary/30 flex items-center gap-1">
+<span class="material-symbols-outlined text-xs" data-icon="check">check</span>
+                {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.canonical_match"}}
+              </span>
+</div>
+</div>
+</div>
+</section>
+<!-- ================= 3. PATCH DIFF & DIFFOSCOPE RECONCILED ================= -->
+<section class="grid grid-cols-1 lg:grid-cols-12 gap-space-md">
+<!-- Left: Applied Patch Code Preview (6 cols) -->
+<div class="lg:col-span-6 bg-surface-container border border-border-subtle rounded p-space-md space-y-space-sm flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between border-b border-border-subtle pb-space-xs mb-space-sm">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-base" data-icon="difference">difference</span>
+<span class="font-label-mono-md text-label-mono-md font-semibold text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.patch_aplicado_0002_enforce_source_d"}}</span>
+</div>
+<span class="font-code-dense text-code-dense text-status-verified">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.pr_409_merged"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-text-muted mb-space-sm">
+              {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.injecao_deterministica_de_epocas_de"}}
+            </p>
+<!-- Diff Box -->
+<div class="bg-surface-base border border-border-subtle p-space-sm rounded font-code-dense text-code-dense overflow-x-auto space-y-1">
+<div class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.a_pkgs_core_arkhe_derivation_nix"}}</div>
+<div class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.b_pkgs_core_arkhe_derivation_nix"}}</div>
+<div class="text-secondary">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.44_7_44_11_stdenv_mkderivation_rec"}}</div>
+<div class="text-text-muted">   {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.pname_arkhe_core"}}</div>
+<div class="text-text-muted">   {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.version_1_4_2"}}</div>
+<div class="text-primary bg-primary/10 px-1 py-0.5 rounded font-semibold">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.export_source_date_epoch_1"}}</div>
+<div class="text-primary bg-primary/10 px-1 py-0.5 rounded font-semibold">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.export_ld_preload_pkgs_libfaketime_l"}}</div>
+<div class="text-primary bg-primary/10 px-1 py-0.5 rounded font-semibold">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.postfixup_find_out_exec_touch_h_d_1"}}</div>
+<div class="text-primary bg-primary/10 px-1 py-0.5 rounded font-semibold">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.striphostmetadata_true"}}</div>
+<div class="text-text-muted">   {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.buildinputs_openssl_zlib"}}</div>
+</div>
+</div>
+<div class="pt-space-xs flex items-center justify-between text-code-dense font-code-dense text-text-muted">
+<span>{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.hash_8e49a03b_190e"}}</span>
+<span class="text-primary">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.todos_os_artefatos_normalizados_1"}}</span>
+</div>
+</div>
+<!-- Right: Diffoscope "Zero Divergences" Panel (6 cols) -->
+<div class="lg:col-span-6 bg-surface-container border border-border-subtle rounded p-space-md space-y-space-sm flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between border-b border-border-subtle pb-space-xs mb-space-sm">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-status-verified text-base" data-icon="search_check">search_check</span>
+<span class="font-label-mono-md text-label-mono-md font-semibold text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.inspetor_diffoscope_zero_divergencia"}}</span>
+</div>
+<span class="px-1.5 py-0.5 bg-primary/10 text-primary border border-primary/30 rounded font-code-dense text-code-dense">
+                {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.identical_0_delta"}}
+              </span>
+</div>
+<!-- Divergences Table -->
+<div class="border border-border-subtle rounded overflow-hidden">
+<table class="w-full text-left font-label-mono-sm text-label-mono-sm">
+<thead class="bg-surface-elevated text-text-muted text-code-dense font-code-dense uppercase border-b border-border-subtle">
+<tr>
+<th class="py-1 px-2.5">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.secao_segmento"}}</th>
+<th class="py-1 px-2.5">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.offset_examinado"}}</th>
+<th class="py-1 px-2.5 text-right">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.conformidade"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-border-subtle bg-surface-base font-code-dense text-code-dense">
+<tr>
+<td class="py-1.5 px-2.5 text-on-surface flex items-center gap-1.5">
+<span class="text-primary">[✔]</span> {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.rodata_const_string_pool"}}
+                    </td>
+<td class="py-1.5 px-2.5 text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.0x00401000_0x00404000"}}</td>
+<td class="py-1.5 px-2.5 text-right text-primary font-bold">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.match_0_bytes"}}</td>
+</tr>
+<tr>
+<td class="py-1.5 px-2.5 text-on-surface flex items-center gap-1.5">
+<span class="text-primary">[✔]</span> {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.strtab_symtab"}}
+                    </td>
+<td class="py-1.5 px-2.5 text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.0x00812000_0x00819800"}}</td>
+<td class="py-1.5 px-2.5 text-right text-primary font-bold">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.match_0_bytes"}}</td>
+</tr>
+<tr>
+<td class="py-1.5 px-2.5 text-on-surface flex items-center gap-1.5">
+<span class="text-primary">[✔]</span> {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.tar_header_metadata_mtime_gid"}}
+                    </td>
+<td class="py-1.5 px-2.5 text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.header_block_0x0_0x200"}}</td>
+<td class="py-1.5 px-2.5 text-right text-primary font-bold">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.match_mtime_1"}}</td>
+</tr>
+<tr>
+<td class="py-1.5 px-2.5 text-on-surface flex items-center gap-1.5">
+<span class="text-primary">[✔]</span> {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.elf_dt_runpath_host_flags"}}
+                    </td>
+<td class="py-1.5 px-2.5 text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.dynamic_tag_offset_0x18"}}</td>
+<td class="py-1.5 px-2.5 text-right text-primary font-bold">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.stripped_pure"}}</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p class="font-code-dense text-code-dense text-on-surface-variant mt-2 bg-surface-elevated/40 p-2 border border-border-subtle rounded">
+<span class="text-primary font-bold">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.diff_offset"}}</span> {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.nenhum_offset_divergente_detectado_e"}}
+            </p>
+</div>
+<div class="pt-space-xs flex items-center justify-between text-code-dense font-code-dense text-text-muted">
+<span>{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.tool_diffoscope_v264"}}</span>
+<span class="text-primary">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.exit_code_0_ok"}}</span>
+</div>
+</div>
+</section>
+<!-- ================= 4. UNLOCKED PIPELINE PROGRESSION ACTIONS ================= -->
+<section class="bg-surface-elevated border border-primary/30 p-space-lg rounded space-y-space-md">
+<div class="flex flex-col sm:flex-row sm:items-center justify-between gap-space-sm border-b border-border-subtle pb-space-sm">
+<div>
+<h3 class="font-headline-md text-headline-md text-on-surface flex items-center gap-2">
+<span class="material-symbols-outlined text-primary" data-icon="verified">verified</span>
+              {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.acoes_de_avanco_do_pipeline_desbloqu"}}
+            </h3>
+<p class="font-body-sm text-body-sm text-text-muted">
+              {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.com_o_axioma_l0_restabelecido_os_est"}}
+            </p>
+</div>
+<span class="px-2 py-1 bg-primary/10 text-primary border border-primary/30 rounded font-label-mono-sm text-label-mono-sm self-start">
+            {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.status_do_gateway_permissivo"}}
+          </span>
+</div>
+<div class="grid grid-cols-1 md:grid-cols-3 gap-space-md">
+<!-- Action 1: Advance to L1-L2 -->
+<button class="bg-primary/15 hover:bg-primary border border-primary/50 text-primary hover:text-surface-base p-space-md rounded flex flex-col justify-between text-left transition-all duration-150 luminescent-glow-sm group cursor-pointer">
+<div class="flex items-center justify-between mb-space-sm">
+<span class="material-symbols-outlined text-2xl group-hover:scale-110 transition-transform" data-icon="key">key</span>
+<span class="font-code-dense text-code-dense px-1.5 py-0.5 bg-primary/20 group-hover:bg-surface-base group-hover:text-primary rounded">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.acao_01"}}</span>
+</div>
+<div>
+<span class="font-label-mono-md text-label-mono-md font-bold block mb-1">
+                {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.avancar_para_l1_l2"}}
+              </span>
+<span class="font-body-sm text-body-sm opacity-80 block">
+                {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.atestacao_de_enclave_de_hardware_e_s"}}
+              </span>
+</div>
+</button>
+<!-- Action 2: Sign ReleaseManifest -->
+<button class="bg-surface-base hover:bg-surface-container border border-border-subtle hover:border-primary text-on-surface hover:text-primary p-space-md rounded flex flex-col justify-between text-left transition-all duration-150 group cursor-pointer">
+<div class="flex items-center justify-between mb-space-sm">
+<span class="material-symbols-outlined text-2xl text-secondary group-hover:scale-110 transition-transform" data-icon="edit_document">edit_document</span>
+<span class="font-code-dense text-code-dense px-1.5 py-0.5 bg-surface-elevated text-text-muted rounded">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.acao_02"}}</span>
+</div>
+<div>
+<span class="font-label-mono-md text-label-mono-md font-bold block mb-1">
+                {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.assinar_releasemanifest"}}
+              </span>
+<span class="font-body-sm text-body-sm text-text-muted block">
+                {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.desbloqueado_com_chave_de_assinatura"}}
+              </span>
+</div>
+</button>
+<!-- Action 3: Export Attestation -->
+<button class="bg-surface-base hover:bg-surface-container border border-border-subtle hover:border-secondary text-on-surface hover:text-secondary p-space-md rounded flex flex-col justify-between text-left transition-all duration-150 group cursor-pointer">
+<div class="flex items-center justify-between mb-space-sm">
+<span class="material-symbols-outlined text-2xl text-primary group-hover:scale-110 transition-transform" data-icon="file_download">file_download</span>
+<span class="font-code-dense text-code-dense px-1.5 py-0.5 bg-surface-elevated text-text-muted rounded">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.acao_03"}}</span>
+</div>
+<div>
+<span class="font-label-mono-md text-label-mono-md font-bold block mb-1">
+                {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.exportar_atestacao_in_toto"}}
+              </span>
+<span class="font-body-sm text-body-sm text-text-muted block">
+                {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.slsa_level_4_provenance_json_com_ass"}}
+              </span>
+</div>
+</button>
+</div>
+</section>
+<!-- ================= 5. LIVE NIX DAEMON RECONCILED AUDIT STREAM ================= -->
+<section class="bg-surface-container border border-border-subtle rounded p-space-md space-y-space-sm">
+<div class="flex items-center justify-between border-b border-border-subtle pb-space-xs">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-status-verified animate-ping"></span>
+<span class="font-label-mono-md text-label-mono-md font-semibold text-on-surface">
+              {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.fluxo_de_auditoria_do_nix_daemon_reg"}}
+            </span>
+</div>
+<span class="font-code-dense text-code-dense text-text-muted">
+            {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.buffer_6_6_events_committed"}}
+          </span>
+</div>
+<div class="bg-surface-base border border-border-subtle p-space-md rounded font-code-dense text-code-dense space-y-1.5 overflow-x-auto">
+<div class="text-text-muted flex items-start gap-2">
+<span class="text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.14_32_01_014z"}}</span>
+<span class="text-secondary font-bold">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.nix_rebuild"}}</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.derivation_re_evaluated_with_patch_p"}}</span>
+</div>
+<div class="text-text-muted flex items-start gap-2">
+<span class="text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.14_34_12_890z"}}</span>
+<span class="text-secondary font-bold">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.builder_beta"}}</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.compilation_complete_in_3m_48s_faket"}}</span>
+</div>
+<div class="text-primary flex items-start gap-2">
+<span class="text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.14_34_13_205z"}}</span>
+<span class="text-primary font-bold">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.nar_hash_verify"}}</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.sha256_47deqpj8_sha256_47deqpj8_bitw"}}</span>
+</div>
+<div class="text-primary flex items-start gap-2">
+<span class="text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.14_34_13_210z"}}</span>
+<span class="text-primary font-bold">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.invariant_check"}}</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.axiom_v1_deterministic_bitwise_purit"}}</span>
+</div>
+<div class="text-on-surface flex items-start gap-2">
+<span class="text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.14_34_13_215z"}}</span>
+<span class="text-status-verified font-bold">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.fail_closed_sentinel"}}</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.bloqueio_removido_pipeline_retomado"}}</span>
+</div>
+<div class="text-text-muted flex items-start gap-2">
+<span class="text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.14_34_13_220z"}}</span>
+<span class="text-secondary font-bold">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.attestation_emitted"}}</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.in_toto_reproducibility_attestation"}}</span>
+</div>
+</div>
+</section>
+</main>
+</div>
+<!-- ================= TELEMETRY & COMPLIANCE FOOTER ================= -->
+<footer class="h-8 bg-surface-dim border-t border-border-subtle px-space-lg flex items-center justify-between text-code-dense font-code-dense text-text-muted shrink-0 z-40 select-none">
+<div class="flex items-center gap-space-lg">
+<div class="flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-status-verified"></span>
+<span class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.estado_do_sistema_estavel_bit_a_bit"}}</span>
+</div>
+<div class="hidden md:block">
+        {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.id_de_auditoria"}} <span class="text-primary">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.0x9f1a_reproducible_pass"}}</span>
+</div>
+</div>
+<div class="flex items-center gap-space-lg">
+<div class="hidden sm:block">
+        {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.compliance"}} <span class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.iso_iec_29128_cat_4"}}</span> {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.reproducible_builds_spec_v1_0"}}
+      </div>
+<div>
+        {{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.bitwise_purity"}} <span class="text-primary font-bold">{{t "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.lemma_100_stable"}}</span>
+</div>
+</div>
+</footer>
+</body>

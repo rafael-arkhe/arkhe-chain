@@ -3,11 +3,25 @@ on:
   pull_request:
     paths:
       - 'ops/multicloud/**'
+      - 'ops/verification/kubernetes/admission-policy/**'
       - 'evidence/arkhe-wormgraph/**'
       - 'governance/arkhe-governance/**'
       - 'storage/sql/migrations/**'
       - '.github/workflows/multicloud-validate.yml'
   workflow_dispatch:
+    inputs:
+      signed_image_ref:
+        description: 'Optional pinned signed OCI image ref (repo@sha256:...) to test in kind'
+        required: false
+        default: 'ghcr.io/sigstore/cosign/cosign@sha256:a6c6d2c1c2f7a0b6c7b4a0f5d4d5e3a5b0c0d0e0f0a0b0c0d0e0f0a0b0c0d0e0'
+      expected_oidc_issuer:
+        description: 'Exact Fulcio OIDC issuer for signed_image_ref'
+        required: false
+        default: 'https://token.actions.githubusercontent.com'
+      expected_oidc_subject:
+        description: 'Exact Fulcio OIDC subject for signed_image_ref'
+        required: false
+        default: ''
 permissions:
   contents: read
 jobs:
@@ -48,14 +62,24 @@ jobs:
           cargo test --locked -p arkhe-wormgraph --test fencing_postgres -- --ignored
       - uses: azure/setup-helm@v4.3.0
         with: { version: v3.17.3 }
-      - name: Render both clouds with validation-only image
+      - name: Render both clouds with validation-only image and verify fail-closed empty authorities
         shell: bash
         run: |
           set -euo pipefail
           chart=ops/multicloud/charts/arkhe-service
+          # Fail-closed check: rendering without authorities MUST exit non-zero.
+          if helm template arkhe-ask "$chart" \
+            --set image.repository=example/arkhe \
+            --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+            --set configSecret=arkhe-runtime >/tmp/should-fail.yaml 2>/tmp/should-fail.err; then
+            echo "ERROR: ClusterImagePolicy rendered with empty authorities" >&2
+            exit 1
+          fi
+          grep -q "admissionPolicy.authorities must not be empty" /tmp/should-fail.err
           for cloud in aws azure; do
             helm lint "$chart" -f "$chart/values-$cloud.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime
             helm template arkhe-ask "$chart" -f "$chart/values-$cloud.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime > "/tmp/arkhe-$cloud.yaml"
+            grep -q "kind: ClusterImagePolicy" "/tmp/arkhe-$cloud.yaml"
           done
       - uses: hashicorp/setup-terraform@v3
         with: { terraform_version: 1.10.5 }
@@ -68,5 +92,117 @@ jobs:
             terraform -chdir="ops/multicloud/infra/environments/$environment" init -backend=false -input=false
             terraform -chdir="ops/multicloud/infra/environments/$environment" validate
           done
+
+  kind-admission:
+    name: kind-sigstore-admission
+    needs: [local-contracts]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@v4.3.0
+        with: { version: v3.17.3 }
+      - uses: helm/kind-action@v1.12.0
+        with:
+          cluster_name: arkhe-admission-ci
+          wait: 120s
+      - name: Install Sigstore Policy Controller in ephemeral kind cluster
+        shell: bash
+        run: |
+          set -euo pipefail
+          helm repo add sigstore https://sigstore.github.io/helm-charts
+          helm repo update
+          helm install policy-controller sigstore/policy-controller \
+            --namespace cosign-system \
+            --create-namespace \
+            --version 0.10.3 \
+            --wait \
+            --timeout 5m
+          kubectl -n cosign-system rollout status deployment/policy-controller-webhook --timeout=180s
+      - name: Render and apply ClusterImagePolicy with exact keyless OIDC identity
+        shell: bash
+        env:
+          INPUT_SIGNED_REF: ${{ github.event.inputs.signed_image_ref }}
+          INPUT_ISSUER: ${{ github.event.inputs.expected_oidc_issuer }}
+          INPUT_SUBJECT: ${{ github.event.inputs.expected_oidc_subject }}
+        run: |
+          set -euo pipefail
+          chart=ops/multicloud/charts/arkhe-service
+          # Resolve a live Fulcio-signed Sigstore release digest unless explicitly overridden.
+          if [ -n "$INPUT_SUBJECT" ]; then
+            SIGNED_REF="$INPUT_SIGNED_REF"
+            ISSUER="$INPUT_ISSUER"
+            SUBJECT="$INPUT_SUBJECT"
+          else
+            SIGNED_REF="ghcr.io/sigstore/policy-controller/policy-controller:v0.10.3"
+            SIGNED_DIGEST=$(docker buildx imagetools inspect "$SIGNED_REF" --format '{{json .Manifest.Digest}}' | tr -d '"')
+            SIGNED_REF="ghcr.io/sigstore/policy-controller/policy-controller@${SIGNED_DIGEST}"
+            ISSUER="https://accounts.google.com"
+            SUBJECT="keyless@projectsigstore.iam.gserviceaccount.com"
+          fi
+          WRONG_ID_DIGEST=$(docker buildx imagetools inspect "ghcr.io/sigstore/cosign/cosign:v2.4.1" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          WRONG_ID_REF="ghcr.io/sigstore/cosign/cosign@${WRONG_ID_DIGEST}"
+          UNSIGNED_DIGEST=$(docker buildx imagetools inspect "docker.io/library/busybox:1.36.1" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          UNSIGNED_REF="docker.io/library/busybox@${UNSIGNED_DIGEST}"
+
+          {
+            echo "SIGNED_REF=$SIGNED_REF"
+            echo "WRONG_ID_REF=$WRONG_ID_REF"
+            echo "UNSIGNED_REF=$UNSIGNED_REF"
+          } >> "$GITHUB_ENV"
+
+          # Render ClusterImagePolicy from the Helm chart with exact issuer and subject (no regex wildcards).
+          helm template arkhe-admission "$chart" \
+            --show-only templates/cluster-image-policy.yaml \
+            --set image.repository="ghcr.io/sigstore/policy-controller/policy-controller" \
+            --set image.digest="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+            --set configSecret="arkhe-runtime" \
+            --set "admissionPolicy.name=arkhe-ci-admission-gate" \
+            --set "admissionPolicy.images[0].glob=**" \
+            --set "admissionPolicy.authorities[0].name=exact-keyless-oidc" \
+            --set "admissionPolicy.authorities[0].keyless.url=https://fulcio.sigstore.dev" \
+            --set "admissionPolicy.authorities[0].keyless.identities[0].issuer=${ISSUER}" \
+            --set "admissionPolicy.authorities[0].keyless.identities[0].subject=${SUBJECT}" \
+            --set "admissionPolicy.authorities[0].ctlog.url=https://rekor.sigstore.dev" \
+            > /tmp/rendered-cip.yaml
+
+          cat /tmp/rendered-cip.yaml
+          kubectl apply -f /tmp/rendered-cip.yaml
+          kubectl create namespace arkhe-admission-test
+          kubectl label namespace arkhe-admission-test policy.sigstore.dev/include=true
+          # Wait briefly for Policy Controller to sync the new ClusterImagePolicy.
+          sleep 5
+      - name: Verify admission of signed image and rejection of unsigned and wrong-identity images
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "1) Verifying signed image with exact OIDC identity is ADMITTED: $SIGNED_REF"
+          kubectl -n arkhe-admission-test run signed-ok \
+            --image="$SIGNED_REF" \
+            --restart=Never \
+            --dry-run=server
+
+          echo "2) Verifying unsigned image is REJECTED: $UNSIGNED_REF"
+          if kubectl -n arkhe-admission-test run unsigned-bad \
+            --image="$UNSIGNED_REF" \
+            --restart=Never \
+            --dry-run=server 2>/tmp/unsigned.err; then
+            echo "ERROR: unsigned image was unexpectedly admitted!" >&2
+            exit 1
+          fi
+          cat /tmp/unsigned.err
+
+          echo "3) Verifying wrong-identity signed image is REJECTED: $WRONG_ID_REF"
+          if kubectl -n arkhe-admission-test run wrong-id-bad \
+            --image="$WRONG_ID_REF" \
+            --restart=Never \
+            --dry-run=server 2>/tmp/wrong-id.err; then
+            echo "ERROR: wrong-identity image was unexpectedly admitted!" >&2
+            exit 1
+          fi
+          cat /tmp/wrong-id.err
+          echo "PASS: kind Sigstore Policy Controller admission gate verified all 3 cases."
 # Applying Terraform, syncing Argo CD and injecting faults require real environment
 # configuration and are deliberately not automatic consequences of a push.

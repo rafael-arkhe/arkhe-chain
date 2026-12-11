@@ -81,6 +81,12 @@ jobs:
     name: build-docker-image
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      oci_image_ref: ${{ steps.publish.outputs.oci_image_ref }}
+      oci_image_digest: ${{ steps.publish.outputs.oci_image_digest }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -137,16 +143,42 @@ jobs:
                       raise
                   time.sleep(1)
           '
-      - name: Export Docker image digest
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push arkhe-provenance-mcp to GHCR and record immutable OCI digest
+        id: publish
         shell: bash
         run: |
+          set -euo pipefail
+          OWNER_LOWER=$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          REPO="ghcr.io/${OWNER_LOWER}/arkhe-provenance-mcp"
+          SHA_TAG="${REPO}:sha-${GITHUB_SHA::12}"
+          docker tag arkhe-provenance-mcp:local "$SHA_TAG"
+          docker push "$SHA_TAG"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            RELEASE_TAG="${REPO}:${GITHUB_REF#refs/tags/}"
+            docker tag arkhe-provenance-mcp:local "$RELEASE_TAG"
+            docker push "$RELEASE_TAG"
+          fi
+          OCI_REF=$(docker image inspect --format '{{index .RepoDigests 0}}' "$SHA_TAG")
+          OCI_DIGEST="${OCI_REF#*@}"
+          [[ "$OCI_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           mkdir -p packaging/core/dist
-          docker image inspect --format '{{.Id}}' arkhe-provenance-mcp:local > packaging/core/dist/docker-image-digest.txt
-          cat packaging/core/dist/docker-image-digest.txt
+          printf '%s\n' "$OCI_DIGEST" > packaging/core/dist/docker-image-digest.txt
+          printf '%s\n' "$OCI_REF" > packaging/core/dist/oci-image-ref.txt
+          echo "oci_image_ref=$OCI_REF" >> "$GITHUB_OUTPUT"
+          echo "oci_image_digest=$OCI_DIGEST" >> "$GITHUB_OUTPUT"
+          cat packaging/core/dist/oci-image-ref.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arkhe-verify-docker-digest
-          path: packaging/core/dist/docker-image-digest.txt
+          path: |
+            packaging/core/dist/docker-image-digest.txt
+            packaging/core/dist/oci-image-ref.txt
           retention-days: 30
 
   sign-and-attest-release:
@@ -159,6 +191,7 @@ jobs:
       actions: read
       id-token: write
       attestations: write
+      packages: write
     steps:
       # Zero checkout and zero execution of repository scripts in signing job.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -166,15 +199,35 @@ jobs:
           pattern: arkhe-verify-*
           path: release-assets
           merge-multiple: false
+      - uses: sigstore/cosign-installer@v3.7.0
+        with:
+          cosign-release: "v2.4.1"
+      - uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Flatten release assets and verify consolidated checksums
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p signed-bundle
-          find release-assets -type f \( -name '*.zip' -o -name 'docker-image-digest.txt' \) -exec cp {} signed-bundle/ \;
+          find release-assets -type f \( -name '*.zip' -o -name 'docker-image-digest.txt' -o -name 'oci-image-ref.txt' \) -exec cp {} signed-bundle/ \;
           cd signed-bundle
-          sha256sum *.zip docker-image-digest.txt | tee RELEASE-SHA256SUMS
+          sha256sum *.zip docker-image-digest.txt oci-image-ref.txt | tee RELEASE-SHA256SUMS
           sha256sum --check --strict RELEASE-SHA256SUMS
+      - name: Sign published OCI image digest and RELEASE-SHA256SUMS via keyless Cosign OIDC
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE_REF=$(tr -d '\r\n' < signed-bundle/oci-image-ref.txt)
+          [[ "$IMAGE_REF" =~ ^ghcr\.io/[a-z0-9._-]+/arkhe-provenance-mcp@sha256:[0-9a-f]{64}$ ]]
+          cosign initialize
+          cosign sign --yes "$IMAGE_REF"
+          cosign sign-blob --yes --new-bundle-format \
+            --bundle signed-bundle/RELEASE-SHA256SUMS.sigstore.json \
+            signed-bundle/RELEASE-SHA256SUMS
+          cp "$HOME/.sigstore/root/targets/trusted_root.json" signed-bundle/trusted_root.json
       - name: Attest release archives and checksums via Sigstore OIDC
         id: attest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
@@ -182,12 +235,79 @@ jobs:
           subject-path: |
             signed-bundle/RELEASE-SHA256SUMS
             signed-bundle/*.zip
-          create-storage-record: false
+          create-storage-record: ${{ startsWith(github.ref, 'refs/tags/') }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arkhe-verify-release-attestation
           path: |
             signed-bundle/RELEASE-SHA256SUMS
+            signed-bundle/RELEASE-SHA256SUMS.sigstore.json
+            signed-bundle/oci-image-ref.txt
+            signed-bundle/trusted_root.json
             ${{ steps.attest.outputs.bundle-path }}
           if-no-files-found: error
           retention-days: 30
+
+  verify-published-release:
+    name: verify-published-release
+    needs: [sign-and-attest-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: arkhe-verify-release-attestation
+          path: verified-release
+      - uses: sigstore/cosign-installer@v3.7.0
+        with:
+          cosign-release: "v2.4.1"
+      - uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify published OCI image Cosign signature against exact workflow OIDC identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE_REF=$(tr -d '\r\n' < verified-release/oci-image-ref.txt)
+          EXPECTED_IDENTITY="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/arkhe-verify-release.yml@${GITHUB_REF}"
+          cosign verify "$IMAGE_REF" \
+            --certificate-identity "$EXPECTED_IDENTITY" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22.22.2"
+      - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4
+        with:
+          version: "11.25.0"
+      - name: Verify Rekor bundle offline via integrations/cosign/cli.mjs
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --filter @arkhe/sigstore-verifier
+          ROOT_SHA256=$(sha256sum verified-release/trusted_root.json | awk '{print $1}')
+          NOW=$(date +%s)
+          EARLIEST=$((NOW - 3600))
+          LATEST=$((NOW + 300))
+          EXPECTED_IDENTITY="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/arkhe-verify-release.yml@${GITHUB_REF}"
+          cat > /tmp/release-cosign-policy.json <<EOF
+          {
+            "certificateIdentity": "${EXPECTED_IDENTITY}",
+            "certificateOidcIssuer": "https://token.actions.githubusercontent.com",
+            "trustedRootSha256": "${ROOT_SHA256}",
+            "earliestSigningTime": ${EARLIEST},
+            "latestSigningTime": ${LATEST}
+          }
+          EOF
+          node integrations/cosign/cli.mjs verify-blob \
+            verified-release/RELEASE-SHA256SUMS \
+            --bundle verified-release/RELEASE-SHA256SUMS.sigstore.json \
+            --trusted-root verified-release/trusted_root.json \
+            --policy /tmp/release-cosign-policy.json

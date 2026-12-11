@@ -1,0 +1,533 @@
+<body class="h-full bg-canvas-subtle text-text-primary antialiased font-body-md text-body-md selection:bg-primary selection:text-on-primary">
+<!-- ================= TOP NAV BAR (Institutional Header) ================= -->
+<header class="w-full px-6 h-14 flex items-center justify-between border-b border-border-subtle bg-canvas-base max-w-full fixed top-0 left-0 right-0 z-50">
+<div class="flex items-center gap-6">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[20px]" data-icon="terminal">terminal</span>
+<span class="text-headline-sm font-headline-sm font-semibold tracking-tight text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.arkhe_protocol_engine"}}</span>
+</div>
+<div class="relative w-64 hidden xl:block">
+<span class="material-symbols-outlined absolute left-2.5 top-1/2 -translate-y-1/2 text-text-tertiary text-[18px]" data-icon="search">search</span>
+<input class="w-full pl-8 pr-3 py-1 bg-canvas-subtle border border-border-subtle rounded text-body-sm font-body-sm text-text-primary placeholder:text-text-tertiary focus:outline-none focus:ring-1 focus:ring-primary" placeholder="{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.procurar_rotina_cron_ou_hash"}}" type="text"/>
+</div>
+<!-- Navigation Links from JSON Anchor -->
+<nav class="hidden lg:flex items-center gap-5">
+<a class="text-text-primary font-semibold border-b-2 border-primary pb-1 font-label-md text-label-md" href="#">{{t "common.audit_trail"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150 font-label-md text-label-md" href="#">{{t "common.inclusion_proofs"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150 font-label-md text-label-md" href="#">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.wormgraph"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150 font-label-md text-label-md" href="#">{{t "common.hardware_enclaves"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150 font-label-md text-label-md" href="#">{{t "common.revocation_registry"}}</a>
+</nav>
+</div>
+<!-- Actions & Operational Controls -->
+<div class="flex items-center gap-2.5">
+<button class="px-2.5 py-1 text-body-sm font-body-sm font-medium border border-border-muted bg-canvas-base text-text-primary hover:bg-canvas-subtle transition-colors duration-150 flex items-center gap-1.5 focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 active:scale-[0.99]">
+<span class="material-symbols-outlined text-[16px]" data-icon="add">add</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.novo_agendamento"}}</span>
+</button>
+<button class="px-2.5 py-1 text-body-sm font-body-sm font-medium border border-status-fail-border bg-status-fail-bg text-status-fail-text hover:bg-red-100 transition-colors duration-150 flex items-center gap-1.5 focus-visible:ring-2 focus-visible:ring-error">
+<span class="material-symbols-outlined text-[16px]" data-icon="pause_circle">pause_circle</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.pausar_scheduler_fail_closed"}}</span>
+</button>
+<button class="px-2.5 py-1 text-body-sm font-body-sm font-medium border border-border-muted bg-canvas-base text-text-primary hover:bg-canvas-subtle transition-colors duration-150 flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px]" data-icon="download">download</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.exportar_agenda_jcs"}}</span>
+</button>
+<div class="h-4 w-px bg-border-subtle mx-1"></div>
+<div class="flex items-center gap-1.5 text-text-secondary">
+<button class="p-1.5 hover:bg-canvas-subtle rounded text-text-secondary hover:text-text-primary transition-colors" title="{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.copiar_hash_de_estado"}}">
+<span class="material-symbols-outlined text-[18px]" data-icon="content_copy">content_copy</span>
+</button>
+<button class="p-1.5 hover:bg-canvas-subtle rounded text-text-secondary hover:text-text-primary transition-colors" title="{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.linha_de_comandos_rpc"}}">
+<span class="material-symbols-outlined text-[18px]" data-icon="terminal">terminal</span>
+</button>
+</div>
+<div class="flex items-center pl-2 border-l border-border-subtle">
+<span class="w-7 h-7 rounded bg-primary-container text-canvas-base flex items-center justify-center font-code-inline text-label-sm font-semibold" title="{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.operador_criptografico_credenciado"}}">OP</span>
+</div>
+</div>
+</header>
+<!-- ================= SIDEBAR (Dense Audit Nav) ================= -->
+<aside class="fixed top-14 left-0 bottom-0 w-64 flex flex-col justify-between p-3 border-r border-border-subtle bg-canvas-subtle z-40">
+<div class="space-y-4">
+<!-- Header Badge -->
+<div class="p-2 border border-border-subtle bg-canvas-base rounded">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[20px]" data-icon="shield">shield</span>
+<div>
+<div class="text-headline-sm font-headline-sm font-bold text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.arkhe_kernel_v4_2"}}</div>
+<div class="text-label-sm font-label-sm text-text-tertiary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.mmr_checkpoint_849_204"}}</div>
+</div>
+</div>
+<div class="mt-2 pt-2 border-t border-border-subtle flex items-center justify-between text-body-sm font-body-sm">
+<span class="text-text-secondary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.estado_tee"}}</span>
+<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-label-sm font-semibold bg-status-pass-bg border border-status-pass-border text-status-pass-text">
+            {{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.hardened"}}
+          </span>
+</div>
+</div>
+<!-- Navigation Tabs (from JSON specification) -->
+<nav class="space-y-0.5">
+<a class="flex items-center gap-3 px-3 py-2 text-text-primary bg-canvas-base border-l-2 border-primary font-medium text-body-sm" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="verified_user">verified_user</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.explorador_de_provas"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="memory">memory</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.atestacao_de_enclave"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="hub">hub</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.ancora_rekor"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="fact_check">fact_check</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.status_list_v1_0"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="key">key</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.chaves_ed25519"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="history">history</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.log_de_raiz_de_epoca"}}</span>
+</a>
+</nav>
+</div>
+<!-- Sidebar Footer -->
+<div class="pt-3 border-t border-border-subtle space-y-2">
+<button class="w-full py-1.5 px-3 bg-primary text-on-primary text-body-sm font-body-sm font-semibold rounded hover:bg-neutral-800 transition-colors flex items-center justify-center gap-1.5">
+<span class="material-symbols-outlined text-[16px]" data-icon="anchor">anchor</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.ancorar_estado"}}</span>
+</button>
+<div class="space-y-0.5 pt-1">
+<a class="flex items-center gap-2.5 px-2 py-1 text-text-secondary hover:text-text-primary text-body-sm" href="#">
+<span class="material-symbols-outlined text-[16px]" data-icon="terminal">terminal</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.diagnostico_do_sistema"}}</span>
+</a>
+<a class="flex items-center gap-2.5 px-2 py-1 text-text-secondary hover:text-text-primary text-body-sm" href="#">
+<span class="material-symbols-outlined text-[16px]" data-icon="menu_book">menu_book</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.documentacao_da_api"}}</span>
+</a>
+</div>
+</div>
+</aside>
+<!-- ================= MAIN VIEWPORT CONTENT ================= -->
+<main class="pl-64 pt-14 min-h-screen">
+<div class="p-6 space-y-6 max-w-[1720px] mx-auto">
+<!-- Screen Header with Subtitle & Epoch Indicator -->
+<div class="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-border-subtle">
+<div>
+<div class="flex items-center gap-2">
+<h1 class="text-headline-lg font-headline-lg text-text-primary tracking-tight">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.scheduled_runs_calendar"}}</h1>
+<span class="px-2 py-0.5 rounded text-[11px] font-label-sm bg-status-pass-bg border border-status-pass-border text-status-pass-text font-semibold">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.cron_daemon_online"}}</span>
+</div>
+<p class="text-text-secondary text-body-sm font-body-sm mt-0.5">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.calendario_deterministico_de_orquest"}}</p>
+</div>
+<div class="flex items-center gap-3 font-code-inline text-label-sm">
+<div class="bg-canvas-base border border-border-subtle px-3 py-1.5 rounded flex items-center gap-2">
+<span class="text-text-tertiary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.sync_epoch"}}</span>
+<span class="font-semibold text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.1_402_delta"}}</span>
+<span class="inline-block w-2 h-2 rounded-full bg-status-pass-text"></span>
+</div>
+<div class="bg-canvas-base border border-border-subtle px-3 py-1.5 rounded text-text-secondary">
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.utc_14_26_18"}}</span>
+</div>
+</div>
+</div>
+<!-- 1. PAINEL DE STATUS DO SCHEDULER (4 Actionable Institutional Cards) -->
+<section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+<!-- Card 1: Cron de Execuções Ativo -->
+<div class="bg-canvas-base border border-border-subtle p-4 rounded flex flex-col justify-between">
+<div class="flex items-center justify-between">
+<span class="text-text-secondary text-body-sm font-body-sm">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.cron_de_execucoes_ativo"}}</span>
+<span class="material-symbols-outlined text-text-tertiary text-[18px]" data-icon="schedule">schedule</span>
+</div>
+<div class="my-3">
+<div class="text-headline-xl font-headline-xl text-text-primary tracking-tight">18 <span class="text-headline-sm font-headline-sm font-normal text-text-secondary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.rotinas_ativas"}}</span></div>
+<div class="text-label-sm font-label-sm text-status-pass-text flex items-center gap-1 mt-1">
+<span class="material-symbols-outlined text-[14px]" data-icon="check_circle">check_circle</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.100_integridade_dos_jobs_wasm"}}</span>
+</div>
+</div>
+<div class="pt-2 border-t border-border-subtle flex items-center justify-between text-label-sm font-label-sm">
+<span class="text-text-tertiary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.mecanismo_isolated_v8_tee"}}</span>
+<button class="text-primary hover:underline font-semibold flex items-center gap-0.5">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.gerir_cron"}}</button>
+</div>
+</div>
+<!-- Card 2: Próxima Ancoragem WormGraph -->
+<div class="bg-canvas-base border border-border-subtle p-4 rounded flex flex-col justify-between">
+<div class="flex items-center justify-between">
+<span class="text-text-secondary text-body-sm font-body-sm">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.proxima_ancoragem_wormgraph"}}</span>
+<span class="material-symbols-outlined text-text-tertiary text-[18px]" data-icon="hub">hub</span>
+</div>
+<div class="my-3">
+<div class="text-headline-xl font-headline-xl text-text-primary tracking-tight font-code-inline">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.03m_42s"}}</div>
+<div class="text-label-sm font-label-sm text-text-secondary mt-1">
+              {{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.alvo"}} <span class="font-code-inline text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.checkpoint_849_205"}}</span>
+</div>
+</div>
+<div class="pt-2 border-t border-border-subtle flex items-center justify-between text-label-sm font-label-sm">
+<span class="text-text-tertiary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.recorrencia_15_min"}}</span>
+<button class="text-primary hover:underline font-semibold flex items-center gap-0.5">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.forcar_agora"}}</button>
+</div>
+</div>
+<!-- Card 3: Janela de Reconciliação PIX -->
+<div class="bg-canvas-base border border-border-subtle p-4 rounded flex flex-col justify-between">
+<div class="flex items-center justify-between">
+<span class="text-text-secondary text-body-sm font-body-sm">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.janela_de_reconciliacao_pix"}}</span>
+<span class="material-symbols-outlined text-text-tertiary text-[18px]" data-icon="payments">payments</span>
+</div>
+<div class="my-3">
+<div class="text-headline-xl font-headline-xl text-text-primary tracking-tight font-code-inline">23:59 <span class="text-headline-sm font-headline-sm font-normal text-text-secondary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.utc"}}</span></div>
+<div class="text-label-sm font-label-sm text-text-secondary mt-1">
+              {{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.protocolo"}} <span class="font-medium text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.mandatos_kya_spi_bacen"}}</span>
+</div>
+</div>
+<div class="pt-2 border-t border-border-subtle flex items-center justify-between text-label-sm font-label-sm">
+<span class="text-text-tertiary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.quorum_santander_3_4"}}</span>
+<button class="text-primary hover:underline font-semibold flex items-center gap-0.5">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.regras_mandato"}}</button>
+</div>
+</div>
+<!-- Card 4: Fila de Execuções Pendentes -->
+<div class="bg-canvas-base border border-border-subtle p-4 rounded flex flex-col justify-between">
+<div class="flex items-center justify-between">
+<span class="text-text-secondary text-body-sm font-body-sm">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.fila_de_execucoes_pendentes"}}</span>
+<span class="material-symbols-outlined text-text-tertiary text-[18px]" data-icon="pending_actions">pending_actions</span>
+</div>
+<div class="my-3">
+<div class="text-headline-xl font-headline-xl text-text-primary tracking-tight">0 <span class="text-headline-sm font-headline-sm text-text-tertiary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.atrasos"}}</span> / <span class="text-status-warning-text font-bold">1</span> <span class="text-headline-sm font-headline-sm text-status-warning-text font-normal">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.retida"}}</span></div>
+<div class="text-label-sm font-label-sm text-status-warning-text flex items-center gap-1 mt-1 font-semibold">
+<span class="material-symbols-outlined text-[14px]" data-icon="warning">warning</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.requer_aprovacao_humana_hold_m24"}}</span>
+</div>
+</div>
+<div class="pt-2 border-t border-border-subtle flex items-center justify-between text-label-sm font-label-sm">
+<span class="text-text-tertiary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.fila_ativa_12_tarefas"}}</span>
+<button class="text-status-warning-text hover:underline font-semibold flex items-center gap-0.5">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.auditar_hold"}}</button>
+</div>
+</div>
+</section>
+<!-- 2. CONTROLES DE VISUALIZAÇÃO E FILTRAGEM -->
+<section class="bg-canvas-base border border-border-subtle p-3 rounded flex flex-wrap items-center justify-between gap-4">
+<!-- Toggle de Vistas -->
+<div class="flex items-center border border-border-muted rounded p-0.5 bg-canvas-subtle">
+<button class="px-3 py-1 bg-canvas-base text-text-primary border border-border-subtle rounded text-body-sm font-body-sm font-medium flex items-center gap-1.5 shadow-sm">
+<span class="material-symbols-outlined text-[16px]" data-icon="calendar_month">calendar_month</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.vista_de_calendario"}}</span>
+</button>
+<button class="px-3 py-1 text-text-secondary hover:text-text-primary text-body-sm font-body-sm flex items-center gap-1.5 transition-colors">
+<span class="material-symbols-outlined text-[16px]" data-icon="timeline">timeline</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.timeline_cronologica"}}</span>
+</button>
+<button class="px-3 py-1 text-text-secondary hover:text-text-primary text-body-sm font-body-sm flex items-center gap-1.5 transition-colors">
+<span class="material-symbols-outlined text-[16px]" data-icon="table_rows">table_rows</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.tabela_densa"}}</span>
+</button>
+</div>
+<!-- Filtros Rápidos por Agente -->
+<div class="flex flex-wrap items-center gap-1.5 text-body-sm">
+<span class="text-text-tertiary text-label-sm font-label-sm mr-1">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.filtrar"}}</span>
+<button class="px-2.5 py-1 rounded border border-primary bg-primary text-on-primary font-medium text-body-sm">
+            {{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.todos_os_agentes_18"}}
+          </button>
+<button class="px-2.5 py-1 rounded border border-border-muted bg-canvas-base text-text-secondary hover:text-text-primary hover:bg-canvas-subtle transition-colors">
+            {{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.liquidator_v1_4"}}
+          </button>
+<button class="px-2.5 py-1 rounded border border-border-muted bg-canvas-base text-text-secondary hover:text-text-primary hover:bg-canvas-subtle transition-colors">
+            {{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.hackenproof_crawler"}}
+          </button>
+<button class="px-2.5 py-1 rounded border border-border-muted bg-canvas-base text-text-secondary hover:text-text-primary hover:bg-canvas-subtle transition-colors">
+            {{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.rekor_witness_anchor"}}
+          </button>
+<button class="px-2.5 py-1 rounded border border-border-muted bg-canvas-base text-text-secondary hover:text-text-primary hover:bg-canvas-subtle transition-colors">
+            {{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.enclave_auditor"}}
+          </button>
+</div>
+<!-- Date Range Controller -->
+<div class="flex items-center gap-2 border-l border-border-subtle pl-4 text-body-sm font-body-sm">
+<button class="p-1 border border-border-muted rounded text-text-secondary hover:text-text-primary">
+<span class="material-symbols-outlined text-[16px]" data-icon="chevron_left">chevron_left</span>
+</button>
+<span class="font-code-inline text-label-md font-medium text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.hoje_24_outubro_2025"}}</span>
+<button class="p-1 border border-border-muted rounded text-text-secondary hover:text-text-primary">
+<span class="material-symbols-outlined text-[16px]" data-icon="chevron_right">chevron_right</span>
+</button>
+</div>
+</section>
+<!-- 3. SEÇÃO PRINCIPAL (Split-View: Institutional Calendar Grid + Detail Panel) -->
+<section class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+<!-- CALENDÁRIO / SLOTS DE EXECUÇÃO DETERMINÍSTICA (Col 7 / 8) -->
+<div class="lg:col-span-8 bg-canvas-base border border-border-subtle rounded divide-y divide-border-subtle">
+<!-- Calendar Header Bar -->
+<div class="px-4 py-3 bg-canvas-subtle flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-secondary text-[18px]" data-icon="alarm">alarm</span>
+<span class="font-headline-sm text-headline-sm text-text-primary font-semibold">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.linha_de_execucao_de_tarefas_horario"}}</span>
+</div>
+<div class="text-label-sm font-label-sm text-text-tertiary">
+              {{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.resolucao_de_slot"}} <span class="font-code-inline text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.15_minutos"}}</span> {{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.tolerancia_de_drift"}} <span class="font-code-inline text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.120ms"}}</span>
+</div>
+</div>
+<!-- Time Grid / Slots List -->
+<div class="divide-y divide-border-subtle">
+<!-- Slot 1: 14:00 UTC (Sucesso) -->
+<div class="p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 hover:bg-canvas-subtle transition-colors">
+<div class="flex items-start gap-4">
+<div class="w-16 font-code-inline text-label-md font-bold text-text-primary pt-0.5">14:00</div>
+<div class="space-y-1">
+<div class="flex items-center gap-2">
+<span class="font-semibold text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.ancoragem_de_epoca_wormgraph"}}</span>
+<span class="px-1.5 py-0.2 rounded text-[11px] font-label-sm font-bold bg-status-pass-bg border border-status-pass-border text-status-pass-text">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.theorem_pass"}}</span>
+<span class="text-label-sm font-label-sm text-text-tertiary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.recorrente_a_cada_15_min"}}</span>
+</div>
+<div class="text-body-sm font-body-sm text-text-secondary flex items-center gap-3">
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.agente"}} <span class="font-code-inline text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.wormgraph_anchor_daemon"}}</span></span>
+<span>•</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.hash_ancorado"}} <span class="font-code-inline text-text-tertiary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.0x8fbc_92c0"}}</span></span>
+<span>•</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.duracao"}} <span class="font-code-inline text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.1_420ms"}}</span></span>
+</div>
+</div>
+</div>
+<div class="flex items-center gap-2 self-end md:self-center">
+<button class="px-2 py-1 text-label-sm font-label-sm border border-border-muted bg-canvas-base rounded text-text-primary hover:bg-surface-variant flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]" data-icon="receipt_long">receipt_long</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.ver_recibo_rekor"}}</span>
+</button>
+</div>
+</div>
+<!-- Slot 2: 14:15 UTC (Sucesso) -->
+<div class="p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 hover:bg-canvas-subtle transition-colors">
+<div class="flex items-start gap-4">
+<div class="w-16 font-code-inline text-label-md font-bold text-text-primary pt-0.5">14:15</div>
+<div class="space-y-1">
+<div class="flex items-center gap-2">
+<span class="font-semibold text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.varredura_de_revogacao_bitstring_sta"}}</span>
+<span class="px-1.5 py-0.2 rounded text-[11px] font-label-sm font-bold bg-status-pass-bg border border-status-pass-border text-status-pass-text">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.theorem_pass"}}</span>
+<span class="text-label-sm font-label-sm text-text-tertiary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.w3c_vc_spec"}}</span>
+</div>
+<div class="text-body-sm font-body-sm text-text-secondary flex items-center gap-3">
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.agente"}} <span class="font-code-inline text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.statuslist_crawler_agent"}}</span></span>
+<span>•</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.entradas_validadas"}} <span class="font-code-inline text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.1_048_576_bits"}}</span></span>
+<span>•</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.revogacoes"}} <span class="font-code-inline text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.0_detectadas"}}</span></span>
+</div>
+</div>
+</div>
+<div class="flex items-center gap-2 self-end md:self-center">
+<button class="px-2 py-1 text-label-sm font-label-sm border border-border-muted bg-canvas-base rounded text-text-primary hover:bg-surface-variant flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]" data-icon="verified">verified</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.prova_de_inclusao"}}</span>
+</button>
+</div>
+</div>
+<!-- Slot 3: 14:30 UTC (Agendado - Próximo) -->
+<div class="p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 bg-blue-50/30 border-l-4 border-l-secondary">
+<div class="flex items-start gap-4">
+<div class="w-16 font-code-inline text-label-md font-bold text-secondary pt-0.5">14:30</div>
+<div class="space-y-1">
+<div class="flex items-center gap-2">
+<span class="font-semibold text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.proxima_ancoragem_de_epoca_wormgraph"}}</span>
+<span class="px-1.5 py-0.2 rounded text-[11px] font-label-sm font-bold bg-blue-100 border border-blue-200 text-secondary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.agendado_proximo"}}</span>
+<span class="text-label-sm font-label-sm text-secondary font-medium">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.executa_em_03m_42s"}}</span>
+</div>
+<div class="text-body-sm font-body-sm text-text-secondary flex items-center gap-3">
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.checkpoint_mmr"}} <span class="font-code-inline text-text-primary">#849,205</span></span>
+<span>•</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.ambiente"}} <span class="font-code-inline text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.tee_hardware_enclave_nitro_01"}}</span></span>
+</div>
+</div>
+</div>
+<div class="flex items-center gap-2 self-end md:self-center">
+<button class="px-2.5 py-1 text-body-sm font-body-sm bg-primary text-on-primary rounded font-medium hover:bg-neutral-800 transition-colors">
+                  {{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.disparar_antecipadamente"}}
+                </button>
+</div>
+</div>
+<!-- Slot 4: 15:00 UTC (Agendado Enclaves) -->
+<div class="p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 hover:bg-canvas-subtle transition-colors">
+<div class="flex items-start gap-4">
+<div class="w-16 font-code-inline text-label-md font-bold text-text-secondary pt-0.5">15:00</div>
+<div class="space-y-1">
+<div class="flex items-center gap-2">
+<span class="font-semibold text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.atestacao_heterogenea_de_enclaves_te"}}</span>
+<span class="px-1.5 py-0.2 rounded text-[11px] font-label-sm font-bold bg-status-pending-bg border border-status-pending-border text-status-pending-text">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.conjectura_pendente"}}</span>
+<span class="text-label-sm font-label-sm text-text-tertiary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.recorrencia_horaria"}}</span>
+</div>
+<div class="text-body-sm font-body-sm text-text-secondary flex items-center gap-3">
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.nos_alvo"}} <span class="font-code-inline text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.intel_sgx_amd_sev_snp_aws_nitro"}}</span></span>
+<span>•</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.quorum_minimo"}} <span class="font-code-inline text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.3_de_3_nos"}}</span></span>
+</div>
+</div>
+</div>
+<div class="flex items-center gap-2 self-end md:self-center">
+<button class="px-2 py-1 text-label-sm font-label-sm border border-border-muted bg-canvas-base rounded text-text-primary hover:bg-surface-variant flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]" data-icon="settings">settings</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.configurar_pcrs"}}</span>
+</button>
+</div>
+</div>
+<!-- Slot 5: 16:00 UTC (Retido para Aprovação Humana M24) - SELECIONADO -->
+<div class="p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 bg-amber-50/40 border-l-4 border-l-status-warning-text">
+<div class="flex items-start gap-4">
+<div class="w-16 font-code-inline text-label-md font-bold text-status-warning-text pt-0.5">16:00</div>
+<div class="space-y-1">
+<div class="flex items-center gap-2">
+<span class="font-semibold text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.reconciliacao_de_quorum_liquidatech"}}</span>
+<span class="px-1.5 py-0.2 rounded text-[11px] font-label-sm font-bold bg-status-warning-bg border border-status-warning-border text-status-warning-text">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.hold_m24_aprovacao"}}</span>
+<span class="text-label-sm font-label-sm text-status-warning-text font-medium">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.intervencao_exigida"}}</span>
+</div>
+<div class="text-body-sm font-body-sm text-text-secondary flex items-center gap-3">
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.agente"}} <span class="font-code-inline text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.liquidator_auto_settler_v1_4"}}</span></span>
+<span>•</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.volume_contido"}} <span class="font-code-inline text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.r_1_480_000_00"}}</span></span>
+<span>•</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.chaves_faltantes"}} <span class="font-code-inline text-status-warning-text font-semibold">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.1_de_4"}}</span></span>
+</div>
+</div>
+</div>
+<div class="flex items-center gap-2 self-end md:self-center">
+<button class="px-2.5 py-1 text-body-sm font-body-sm border border-status-warning-border bg-status-warning-bg text-status-warning-text rounded font-medium hover:bg-amber-100 transition-colors flex items-center gap-1">
+<span class="material-symbols-outlined text-[16px]" data-icon="lock_open">lock_open</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.liberar_hold_m24"}}</span>
+</button>
+</div>
+</div>
+</div>
+<!-- Bottom Calendar Toolbar -->
+<div class="p-3 bg-canvas-subtle flex items-center justify-between text-body-sm font-body-sm text-text-secondary">
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.visualizando_slots_de"}} <span class="font-code-inline text-text-primary">14:00</span> a <span class="font-code-inline text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.23_59_utc"}}</span></span>
+<div class="flex items-center gap-2">
+<button class="px-2 py-0.5 border border-border-muted bg-canvas-base rounded hover:text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.carregar_execucoes_passadas"}}</button>
+<button class="px-2 py-0.5 border border-border-muted bg-canvas-base rounded hover:text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.ver_proximas_24_horas"}}</button>
+</div>
+</div>
+</div>
+<!-- PAINEL LATERAL DE DETALHES DA ROTINA SELECIONADA (Col 5 / 4) -->
+<div class="lg:col-span-4 bg-canvas-base border border-border-subtle rounded p-4 space-y-5">
+<!-- Header do Painel Lateral -->
+<div class="pb-3 border-b border-border-subtle flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-status-warning-text text-[20px]" data-icon="account_tree">account_tree</span>
+<span class="font-headline-sm text-headline-sm text-text-primary font-bold">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.ficha_de_rotina_tecnica"}}</span>
+</div>
+<span class="text-label-sm font-label-sm px-2 py-0.5 rounded bg-surface-variant text-text-secondary font-code-inline">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.id_sch_8921"}}</span>
+</div>
+<!-- Metadados Principais -->
+<div class="space-y-3">
+<div>
+<span class="text-label-sm font-label-sm text-text-tertiary uppercase">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.nome_da_rotina"}}</span>
+<div class="font-headline-sm text-headline-sm font-bold text-text-primary mt-0.5">
+                {{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.reconciliacao_periodica_de_quorum_pi"}}
+              </div>
+</div>
+<div>
+<span class="text-label-sm font-label-sm text-text-tertiary uppercase">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.agente_responsavel"}}</span>
+<div class="flex items-center gap-2 mt-1">
+<span class="font-medium text-body-sm text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.liquidator_auto_settler_v1_4"}}</span>
+<span class="font-code-inline text-label-sm px-1.5 py-0.5 bg-canvas-subtle border border-border-subtle rounded text-text-secondary">
+                  {{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.did_arkhe_ag_9941"}}
+                </span>
+<button class="text-text-tertiary hover:text-text-primary" title="{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.copiar_did"}}">
+<span class="material-symbols-outlined text-[14px]" data-icon="content_copy">content_copy</span>
+</button>
+</div>
+</div>
+<div class="grid grid-cols-2 gap-3 pt-2">
+<div class="p-2.5 bg-canvas-subtle border border-border-subtle rounded">
+<span class="text-label-sm font-label-sm text-text-tertiary block">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.expressao_cron_canonica"}}</span>
+<span class="font-code-inline text-label-md font-bold text-text-primary block mt-0.5">0 */1 * * *</span>
+<span class="text-body-sm font-body-sm text-text-secondary block mt-0.5">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.a_cada_60_min"}}</span>
+</div>
+<div class="p-2.5 bg-canvas-subtle border border-border-subtle rounded">
+<span class="text-label-sm font-label-sm text-text-tertiary block">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.limite_de_custo_estimado"}}</span>
+<span class="font-code-inline text-label-md font-bold text-text-primary block mt-0.5">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.r_0_00"}}</span>
+<span class="text-body-sm font-body-sm text-text-secondary block mt-0.5">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.wasm_local_gas_ancoragem"}}</span>
+</div>
+</div>
+<div>
+<span class="text-label-sm font-label-sm text-text-tertiary uppercase">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.politica_de_integridade_criptografic"}}</span>
+<div class="mt-1 p-2.5 border border-border-muted bg-canvas-subtle rounded space-y-1 font-code-inline text-body-sm">
+<div class="flex items-center justify-between">
+<span class="text-text-secondary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.canonica"}}</span>
+<span class="text-text-primary font-medium">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.e02_09_jcs_rfc_8785"}}</span>
+</div>
+<div class="flex items-center justify-between">
+<span class="text-text-secondary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.mandato_financeiro"}}</span>
+<span class="text-primary font-medium">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.pol_br_2025_08"}}</span>
+</div>
+<div class="flex items-center justify-between">
+<span class="text-text-secondary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.assinatura_exigida"}}</span>
+<span class="text-text-primary font-medium">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.ed25519_dilithium5_hybrid"}}</span>
+</div>
+</div>
+</div>
+</div>
+<!-- Histórico Recente de Execuções -->
+<div class="pt-2">
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-sm font-label-sm text-text-tertiary uppercase">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.historico_recente_de_execucoes"}}</span>
+<span class="text-label-sm font-label-sm text-text-secondary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.latencia_media"}} <strong>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.412ms"}}</strong></span>
+</div>
+<div class="border border-border-subtle rounded divide-y divide-border-subtle text-body-sm font-body-sm">
+<div class="p-2 flex items-center justify-between hover:bg-canvas-subtle">
+<div class="flex items-center gap-2">
+<span class="px-1.5 py-0.5 text-[10px] font-label-sm font-bold bg-status-pass-bg border border-status-pass-border text-status-pass-text rounded">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.verificado"}}</span>
+<span class="font-code-inline text-label-sm text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.15_00_utc_ontem"}}</span>
+</div>
+<div class="font-code-inline text-label-sm text-text-secondary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.384ms"}}</div>
+</div>
+<div class="p-2 flex items-center justify-between hover:bg-canvas-subtle">
+<div class="flex items-center gap-2">
+<span class="px-1.5 py-0.5 text-[10px] font-label-sm font-bold bg-status-pass-bg border border-status-pass-border text-status-pass-text rounded">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.verificado"}}</span>
+<span class="font-code-inline text-label-sm text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.16_00_utc_ontem"}}</span>
+</div>
+<div class="font-code-inline text-label-sm text-text-secondary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.420ms"}}</div>
+</div>
+<div class="p-2 flex items-center justify-between hover:bg-canvas-subtle">
+<div class="flex items-center gap-2">
+<span class="px-1.5 py-0.5 text-[10px] font-label-sm font-bold bg-status-warning-bg border border-status-warning-border text-status-warning-text rounded">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.hold_m24"}}</span>
+<span class="font-code-inline text-label-sm text-text-primary">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.hoje_16_00_agendado"}}</span>
+</div>
+<div class="font-code-inline text-label-sm text-status-warning-text font-bold">{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.pendente"}}</div>
+</div>
+</div>
+</div>
+<!-- Ações Primárias da Rotina -->
+<div class="pt-3 border-t border-border-subtle space-y-2">
+<button class="w-full py-2 px-3 bg-primary text-on-primary font-body-sm font-semibold rounded hover:bg-neutral-800 transition-colors flex items-center justify-center gap-2">
+<span class="material-symbols-outlined text-[16px]" data-icon="play_arrow">play_arrow</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.executar_imediatamente"}}</span>
+</button>
+<div class="grid grid-cols-2 gap-2">
+<button class="py-1.5 px-2 border border-border-muted bg-canvas-base text-text-primary font-body-sm font-medium rounded hover:bg-canvas-subtle transition-colors flex items-center justify-center gap-1.5">
+<span class="material-symbols-outlined text-[15px]" data-icon="edit_calendar">edit_calendar</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.modificar_cron"}}</span>
+</button>
+<button class="py-1.5 px-2 border border-status-fail-border bg-status-fail-bg text-status-fail-text font-body-sm font-medium rounded hover:bg-red-100 transition-colors flex items-center justify-center gap-1.5">
+<span class="material-symbols-outlined text-[15px]" data-icon="block">block</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.suspender"}}</span>
+</button>
+</div>
+</div>
+</div>
+</section>
+<!-- Institutional Footer Note -->
+<footer class="pt-6 pb-4 border-t border-border-subtle flex flex-col md:flex-row items-center justify-between gap-2 text-label-sm font-label-sm text-text-tertiary">
+<div class="flex items-center gap-4">
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.arkhe_protocol_engine_v4_2_stable"}}</span>
+<span>•</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.deterministic_scheduler_engine_w3c_v"}}</span>
+<span>•</span>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.audit_authority_independent_tee_encl"}}</span>
+</div>
+<div>
+<span>{{t "stitch_os.execu_es_agendadas_calend_rio_ecr_63.todos_os_carimbos_temporais_estao_ri"}}</span>
+</div>
+</footer>
+</div>
+</main>
+</body>

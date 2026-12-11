@@ -7,6 +7,7 @@ export interface ArkheWasm {
   canonicalize_c2pa_json(input: string): string;
   c2pa_claim_signing_payload(claimJson: string, kid: string, issuer: string, alg: string): string;
   verify_c2pa_claim_signature(envelopeJson: string, trustRootsJson: string): string;
+  verify_c2pa_standard_signature(envelopeJson: string, trustRootsJson: string): string;
   verify_mmr(leaf: Uint8Array, leafCount: number, proofJson: string, root: Uint8Array): boolean;
 }
 let loaded: Promise<ArkheWasm> | undefined;

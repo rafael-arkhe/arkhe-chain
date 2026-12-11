@@ -2,6 +2,34 @@ import {parseFrame,reconnectDelay,mmrPeaks} from './protocol.js';
 'use strict';
 
 // ═══════════════════════════════════════════════════════════════
+// I18N — external pt-BR catalog loaded from build bundle
+// ═══════════════════════════════════════════════════════════════
+const i18nMessages = Object.create(null);
+
+function t(key, params) {
+  let msg = Object.prototype.hasOwnProperty.call(i18nMessages, key) ? i18nMessages[key] : key;
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      msg = msg.replaceAll(`{${k}}`, String(v));
+    }
+  }
+  return msg;
+}
+
+async function loadI18nBundle() {
+  try {
+    const response = await fetch('i18n/pt-BR.json', { signal: AbortSignal.timeout(4000) });
+    if (!response.ok) return;
+    const bundle = await response.json();
+    if (bundle && bundle.messages && typeof bundle.messages === 'object') {
+      for (const [k, v] of Object.entries(bundle.messages)) {
+        if (typeof v === 'string') i18nMessages[k] = v;
+      }
+    }
+  } catch {}
+}
+
+// ═══════════════════════════════════════════════════════════════
 // STATE — centralized, observable, validated
 // ═══════════════════════════════════════════════════════════════
 const state = {
@@ -519,8 +547,8 @@ function connect() {
     state.connection = 'connected';
 
     updateConnectionUI();
-    addLog('Conectado ao barramento Telegraph + tópicos Cathedral v27.0', 'success');
-    toast('Conectado ao Telegraph', 'success', 2000);
+    addLog(t('chladni.runtime.log_connected'), 'success');
+    toast(t('chladni.runtime.toast_connected'), 'success', 2000);
     // Subscribe to topics
     const subs = [
       { action: 'subscribe', topic: '/cathedral/control' },
@@ -565,19 +593,19 @@ function connect() {
       else if(msg.type==='error'){addLog(msg.message,'error');toast(msg.message,'error');}
     } catch (e) {
       // Ignore malformed messages, but log
-      addLog(`Mensagem malformada: ${e.message}`, 'error');
+      addLog(t('chladni.runtime.log_malformed', { error: e.message }), 'error');
     }
   };
 
   ws.onerror = () => {
-    addLog('Erro de WebSocket', 'error');
+    addLog(t('chladni.runtime.log_ws_error'), 'error');
   };
 
   ws.onclose = (evt) => {
     if(socket!==ws)return;
     clearTimeout(connectDeadline);clearInterval(probeTimer);probeStartedAt=null;
     state.connection = 'disconnected';updateConnectionUI();renderGateObservation();
-    if(!intentionalClose){addLog(`Desconectado (${evt.code}). Reconectando...`, 'warn');scheduleReconnect();}
+    if(!intentionalClose){addLog(t('chladni.runtime.log_disconnected', { code: evt.code }), 'warn');scheduleReconnect();}
   };
 }
 
@@ -587,7 +615,7 @@ function scheduleReconnect(reason) {
   const delay = reconnectDelay(state.reconnectAttempts);
   state.connection = 'reconnecting';
   updateConnectionUI();
-  if (reason) addLog(`Reconectar em ${delay / 1000}s: ${reason}`, 'warn');
+  if (reason) addLog(t('chladni.runtime.log_reconnect_in', { seconds: delay / 1000, reason }), 'warn');
   reconnectTimer = setTimeout(connect, delay);
 }
 
@@ -599,10 +627,10 @@ function updateConnectionUI() {
   dot.className = 'status-dot ' + (state.connection === 'connected' ? 'active' :
     state.connection === 'reconnecting' ? 'reconnecting' : 'inactive');
   label.textContent = {
-    connected: 'Conectado',
-    connecting: 'Conectando...',
-    reconnecting: `Reconectando (${state.reconnectAttempts})`,
-    disconnected: 'Desconectado',
+    connected: t('common.connected'),
+    connecting: t('common.connecting'),
+    reconnecting: t('chladni.runtime.conn_reconnecting', { attempts: state.reconnectAttempts }),
+    disconnected: t('common.disconnected'),
   }[state.connection] || state.connection;
 }
 
@@ -625,10 +653,10 @@ function updateStatus(msg) {
   const chainBlocks = msg.topics.reduce((s, t) => s + (t.signalCount || 0), 0);
   document.getElementById('chainBlocks').textContent = chainBlocks;
   const chainValid = document.getElementById('chainValid');
-  chainValid.textContent = msg.chainValid ? 'relatado: válido' : 'relatado: inválido';
+  chainValid.textContent = msg.chainValid ? t('chladni.runtime.chain_valid') : t('chladni.runtime.chain_invalid');
   chainValid.style.color = msg.chainValid ? 'var(--success)' : 'var(--danger)';
   const chainStatus = document.getElementById('chainStatus');
-  chainStatus.textContent = topicCount > 0 ? 'ATIVO' : 'EM ESPERA';
+  chainStatus.textContent = topicCount > 0 ? t('chladni.runtime.chain_active') : t('chladni.runtime.chain_standby');
   chainStatus.className = 'value ' + (topicCount > 0 ? 'green' : 'yellow');
 }
 
@@ -647,7 +675,10 @@ function updateSignal(data) {
         const r = typeof data.value === 'number' ? data.value : 0.5;
         viz.r = r;
         document.getElementById('rDSA').textContent = r.toFixed(4);
-        document.getElementById('topicDSA').textContent = `r_DSA = ${r.toFixed(4)} · origem: ${data.timestamp ? new Date(data.timestamp).toLocaleTimeString() : 'sem timestamp'}`;
+        document.getElementById('topicDSA').textContent = t('chladni.runtime.dsa_origin', {
+          value: r.toFixed(4),
+          origin: data.timestamp ? new Date(data.timestamp).toLocaleTimeString() : t('chladni.runtime.no_timestamp'),
+        });
         pushHistory(state.dsaHistory, r);
         renderSparkline(document.getElementById('dsaSparkline'), state.dsaHistory, { min: 0, max: 1 });
       }
@@ -657,7 +688,9 @@ function updateSignal(data) {
         if (typeof data.value === 'number') {
           viz.phi = data.value;
           document.getElementById('phiInterop').textContent = data.value.toFixed(4);
-          document.getElementById('phiUpdated').textContent='Origem: '+(data.timestamp?new Date(data.timestamp).toLocaleTimeString():'sem timestamp');
+          document.getElementById('phiUpdated').textContent = t('chladni.runtime.phi_origin', {
+            origin: data.timestamp ? new Date(data.timestamp).toLocaleTimeString() : t('chladni.runtime.no_timestamp'),
+          });
           pushHistory(state.phiHistory, data.value);
           renderSparkline(document.getElementById('phiSparkline'), state.phiHistory, { min: 0, max: 1 });
         }
@@ -677,7 +710,7 @@ function updateSignal(data) {
         const respDiv = document.getElementById('controlResponse');
         const text = typeof data.value === 'object' ? JSON.stringify(data.value, null, 2) : String(data.value);
         respDiv.replaceChildren();
-        const copy=document.createElement('button');copy.id='copyResponse';copy.textContent='📋 Copiar';copy.addEventListener('click',copyResponse);
+        const copy=document.createElement('button');copy.id='copyResponse';copy.textContent=`📋 ${t('common.copy')}`;copy.addEventListener('click',copyResponse);
         const label=document.createElement('div');label.textContent=data.metric+':';
         const pre=document.createElement('pre');pre.textContent=text;respDiv.append(copy,label,pre);
       }
@@ -795,7 +828,7 @@ function handleEvidenceSignal(data) {
       break;
     case 'wer_linked':
       state.evidence.linked = v;
-      el('werLinked').textContent = v ? 'reportado: ligado (não verificado)' : 'reportado: não ligado';
+      el('werLinked').textContent = v ? t('chladni.runtime.wer_linked_yes') : t('chladni.runtime.wer_linked_no');
       el('werLinked').style.color = v ? 'var(--success)' : 'var(--danger)';
       break;
     case 'mmr_root':
@@ -817,9 +850,9 @@ function handleEvidenceSignal(data) {
 function renderGateObservation(){
   const fresh=state.connection==='connected' && state.gate.updatedAt>0 && Date.now()-state.gate.updatedAt<30000;
   const indicator=document.getElementById('failClosedIndicator');indicator.classList.toggle('fail-closed',!fresh || ['FAIL_CLOSED','REJECTED','DENIED'].includes(state.gate.status));
-  document.getElementById('gateStatus').textContent=fresh?'Reportado: '+state.gate.status:'DESCONHECIDO';
-  indicator.querySelector('span:last-child').textContent=fresh?'Telemetria do gate; não constitui autorização':'Sem observação atual — nenhuma autorização demonstrada';
-  document.getElementById('gateReason').textContent=fresh?state.gate.reason:'Gate não reportado ou dados antigos';
+  document.getElementById('gateStatus').textContent=fresh?t('chladni.runtime.gate_reported', { status: state.gate.status }):t('chladni.runtime.gate_unknown');
+  indicator.querySelector('span:last-child').textContent=fresh?t('chladni.runtime.gate_fresh_indicator'):t('chladni.runtime.gate_stale_indicator');
+  document.getElementById('gateReason').textContent=fresh?state.gate.reason:t('chladni.runtime.gate_stale_reason');
 }
 function handleGateSignal(data) {
   if(data.metric==='gate_status'){state.gate.status=data.value;state.gate.updatedAt=Date.now();}
@@ -833,7 +866,7 @@ function handleCathedralEvent(data) {
     if (v.id) document.getElementById('lastExecId').textContent = v.id;
     if (v.policy_compliant !== undefined) {
       const el = document.getElementById('lastExecCompliance');
-      el.textContent = v.policy_compliant ? 'reportado: conforme' : 'reportado: não conforme';
+      el.textContent = v.policy_compliant ? t('chladni.runtime.exec_compliant') : t('chladni.runtime.exec_noncompliant');
       el.style.color = v.policy_compliant ? 'var(--success)' : 'var(--danger)';
     }
   }
@@ -843,7 +876,7 @@ function handleCathedralEvent(data) {
     if (v.rashomon_capacity !== undefined) document.getElementById('multRashomon').textContent = v.rashomon_capacity.toFixed(4);
     if (v.passed !== undefined) {
       const el = document.getElementById('multStatus');
-      el.textContent = v.passed ? 'reportado: passou' : 'reportado: falhou';
+      el.textContent = v.passed ? t('chladni.runtime.mult_passed') : t('chladni.runtime.mult_failed');
       el.style.color = v.passed ? 'var(--success)' : 'var(--danger)';
     }
   }
@@ -855,41 +888,41 @@ function handleCathedralEvent(data) {
     }
     if (v.passed !== undefined) {
       const el = document.getElementById('identityVerified');
-      el.textContent = v.passed ? 'reportado: sim' : 'reportado: não';
+      el.textContent = v.passed ? t('chladni.runtime.identity_yes') : t('chladni.runtime.identity_no');
       el.style.color = v.passed ? 'var(--success)' : 'var(--danger)';
     }
     if (v.tpm_anchor) {
       const tpm = v.tpm_anchor;
       const el = document.getElementById('identityTpm');
       if (tpm.available && tpm.fingerprint) {
-        el.textContent = 'SRK reportada ' + tpm.fingerprint.substring(0, 12) + '…';
+        el.textContent = t('chladni.runtime.tpm_reported', { fingerprint: tpm.fingerprint.substring(0, 12) });
         el.style.color = 'var(--success)';
       } else {
-        el.textContent = '✖ não selado';
+        el.textContent = t('chladni.runtime.tpm_unsealed');
         el.style.color = 'var(--danger)';
       }
     }
     // Hardware attestation badge
     const badge = document.getElementById('identityHwBadge');
     if (badge && v.tpm_signature_verified === true && v.tpm_signature) {
-      badge.textContent = 'TPM: ASSINATURA REPORTADA — NÃO VERIFICADA NESTA UI';
+      badge.textContent = t('chladni.runtime.hw_badge_sig');
       badge.style.borderColor = 'var(--success)';
       badge.style.color = 'var(--success)';
       badge.style.background = 'rgba(46,204,113,0.08)';
     } else if (badge && v.tpm_anchor && v.tpm_anchor.available) {
-      badge.textContent = 'TPM REPORTADO — SEM VERIFICAÇÃO LOCAL';
+      badge.textContent = t('chladni.runtime.hw_badge_reported');
       badge.style.borderColor = 'var(--warning)';
       badge.style.color = 'var(--warning)';
       badge.style.background = 'rgba(241,196,15,0.08)';
     } else if (badge) {
-      badge.textContent = 'SEM ATESTAÇÃO DE HARDWARE RECEBIDA';
+      badge.textContent = t('chladni.runtime.hw_badge_none');
       badge.style.borderColor = 'var(--danger)';
       badge.style.color = 'var(--danger)';
       badge.style.background = 'rgba(231,76,60,0.08)';
     }
   }
   if (m === 'security_event' && v && v.details) {
-    addLog(`Segurança: ${v.details}`, 'warn');
+    addLog(t('chladni.runtime.log_security_event', { details: v.details }), 'warn');
   }
 }
 
@@ -927,7 +960,7 @@ function renderStats(s) {
     renderSparkline(el('latencySparkline'), state.latencyHistory, { invertColor: true });
   }
   if (s.safety_approved !== undefined) {
-    el('cathSafety').textContent = s.safety_approved ? '✓ APROVADO' : '✖ BLOQUEADO';
+    el('cathSafety').textContent = s.safety_approved ? t('chladni.runtime.safety_approved') : t('chladni.runtime.safety_blocked');
     el('cathSafety').className = 'value ' + (s.safety_approved ? 'green' : 'red');
   }
   if (s.safety_reason) el('cathSafetyReason').textContent = s.safety_reason;
@@ -968,7 +1001,7 @@ function renderStats(s) {
     el('multRashomon').style.color = s.multiplicity_rashomon_capacity < 0.4 ? 'var(--success)' : s.multiplicity_rashomon_capacity < 0.6 ? 'var(--warning)' : 'var(--danger)';
   }
   if (s.multiplicity_passed !== undefined) {
-    el('multStatus').textContent = s.multiplicity_passed ? '✓ APROVADO' : '✖ REPROVADO';
+    el('multStatus').textContent = s.multiplicity_passed ? t('chladni.runtime.mult_stats_passed') : t('chladni.runtime.mult_stats_failed');
     el('multStatus').style.color = s.multiplicity_passed ? 'var(--success)' : 'var(--danger)';
   }
   if (s.biometric_status) {
@@ -976,18 +1009,18 @@ function renderStats(s) {
     el('secBiometric').style.color = s.biometric_status === 'active' ? 'var(--success)' : 'var(--danger)';
   }
   if (s.deadman_active !== undefined) {
-    el('secDeadman').textContent = s.deadman_active ? '⚠ ATIVO' : 'INATIVO';
+    el('secDeadman').textContent = s.deadman_active ? t('chladni.runtime.deadman_active') : t('chladni.runtime.deadman_inactive');
     el('secDeadman').style.color = s.deadman_active ? 'var(--danger)' : 'var(--text-dim)';
   }
   if (s.r2 !== undefined && s.r2 !== null) {
     el('cathR2').textContent = (s.r2 * 100).toFixed(2) + '%';
-    el('cathR2Verdict').textContent = s.r2 > 0.9 ? 'AUDITORIA: passa' : s.r2 > 0.7 ? 'AUDITORIA: atenção' : 'AUDITORIA: reprova';
+    el('cathR2Verdict').textContent = s.r2 > 0.9 ? t('chladni.runtime.r2_pass') : s.r2 > 0.7 ? t('chladni.runtime.r2_warn') : t('chladni.runtime.r2_fail');
     el('cathR2').className = 'value ' + (s.r2 > 0.9 ? 'green' : s.r2 > 0.7 ? 'yellow' : 'red');
   }
   if (s.r_dsa !== undefined && s.r_dsa !== null) {
     viz.r = s.r_dsa;
     el('rDSA').textContent = s.r_dsa.toFixed(4);
-    el('topicDSA').innerHTML = `r_DSA = ${s.r_dsa.toFixed(4)} (última leitura)`;
+    el('topicDSA').textContent = t('chladni.runtime.dsa_latest', { value: s.r_dsa.toFixed(4) });
     pushHistory(state.dsaHistory, s.r_dsa);
     renderSparkline(el('dsaSparkline'), state.dsaHistory, { min: 0, max: 1 });
   }
@@ -1046,7 +1079,7 @@ function animate() {
     const el = document.getElementById('sceneFps');
     if (el) el.textContent = `| ${fpsAcc} fps`;
     renderGateObservation();
-    if(state.connection==='connected' && state.lastMessageAt && Date.now()-state.lastMessageAt>20000){document.getElementById('connLatency').textContent='· dados antigos';}
+    if(state.connection==='connected' && state.lastMessageAt && Date.now()-state.lastMessageAt>20000){document.getElementById('connLatency').textContent=t('chladni.runtime.stale_data');}
     fpsAcc = 0;
     fpsLast = now;
   }
@@ -1116,15 +1149,15 @@ function exportState() {
   a.download = `arkhe-dashboard-state-${Date.now()}.json`;
   document.body.appendChild(a);a.click();a.remove();
   setTimeout(()=>URL.revokeObjectURL(url),1000);
-  toast('Estado exportado', 'success', 2000);
+  toast(t('chladni.runtime.export_success'), 'success', 2000);
 }
 
 function copyResponse() {
   const pre = document.querySelector('#controlResponse pre');
   if (!pre) return;
   navigator.clipboard.writeText(pre.textContent).then(
-    () => toast('Copiado para a área de transferência', 'success', 1500),
-    () => toast('Falha ao copiar', 'error', 1500)
+    () => toast(t('chladni.runtime.copy_success'), 'success', 1500),
+    () => toast(t('chladni.runtime.copy_failed'), 'error', 1500)
   );
 }
 
@@ -1142,7 +1175,7 @@ try {
 // BOOT
 // ═══════════════════════════════════════════════════════════════
 document.getElementById('themeToggle').addEventListener('click', toggleTheme);
-document.getElementById('themeToggle').setAttribute('aria-label','Alternar tema');
+document.getElementById('themeToggle').setAttribute('aria-label', t('chladni.runtime.theme_toggle_aria'));
 document.querySelectorAll('[data-control]').forEach(button=>button.addEventListener('click',()=>sendControl(button.dataset.control,JSON.parse(button.dataset.value))));
 document.querySelectorAll('[data-ui]').forEach(button=>button.addEventListener('click',()=>({exportState,copyResponse})[button.dataset.ui]?.()));
 window.addEventListener('pagehide',()=>{intentionalClose=true;clearTimeout(connectDeadline);clearTimeout(reconnectTimer);clearInterval(probeTimer);clearInterval(staleTimer);cancelAnimationFrame(animFrame);ws?.close();});
@@ -1150,10 +1183,14 @@ async function refreshIntegration(){
   try{
     const response=await fetch('/api/integration-health',{signal:AbortSignal.timeout(4000)});if(!response.ok)throw new Error();
     const health=await response.json();
-    document.getElementById("deploymentNote").textContent=health.deployment==="installed"?"Serviço v27 instalado · UI de observação sem autoridade":"Pré-visualização v27 em 7475 · serviço 7473/7474 ainda aguarda aplicação por Administrador";
-    document.getElementById('integrationStatus').textContent=`Modo: ${health.deployment} · Telegraph legado: ${health.legacy.status} · Kernel Rust: ${health.kernel.status} · Prova criptográfica: não executada · MMR: não integrado`;
-  }catch{document.getElementById('integrationStatus').textContent='Integração indisponível · verificação criptográfica não executada';}
+    document.getElementById("deploymentNote").textContent=health.deployment==="installed"?t('chladni.runtime.deployment_installed'):t('chladni.runtime.deployment_preview_port');
+    document.getElementById('integrationStatus').textContent=t('chladni.runtime.integration_status', { deployment: health.deployment, legacy: health.legacy.status, kernel: health.kernel.status });
+  }catch{document.getElementById('integrationStatus').textContent=t('chladni.runtime.integration_unavailable');}
 }
-refreshIntegration();staleTimer=setInterval(refreshIntegration,15000);
-connect();
+loadI18nBundle().finally(() => {
+  document.getElementById('themeToggle').setAttribute('aria-label', t('chladni.runtime.theme_toggle_aria'));
+  refreshIntegration();
+  staleTimer=setInterval(refreshIntegration,15000);
+  connect();
+});
 animate();
