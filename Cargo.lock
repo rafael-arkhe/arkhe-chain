@@ -243,6 +243,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-governance",
  "arkhe-kernel",
+ "arkhe-l10n",
  "arkhe-verify-core",
  "async-trait",
  "base64 0.22.1",
@@ -367,6 +368,10 @@ dependencies = [
  "tokio",
  "uuid",
 ]
+
+[[package]]
+name = "arkhe-l10n"
+version = "0.1.0"
 
 [[package]]
 name = "arkhe-learning"

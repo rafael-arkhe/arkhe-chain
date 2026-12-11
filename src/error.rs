@@ -95,3 +95,78 @@ pub enum ChainError {
     #[error("FAIL_CLOSED: SNAPSHOT")]
     Snapshot,
 }
+
+impl ChainError {
+    /// Código estruturado e estável do erro, independente do idioma selecionado.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::MempoolEmpty => "MEMPOOL_EMPTY",
+            Self::MempoolFull => "MEMPOOL_FULL",
+            Self::EmptyValidators => "EMPTY_VALIDATORS",
+            Self::NotProposer => "NOT_PROPOSER",
+            Self::BadProposerKey => "BAD_PROPOSER_KEY",
+            Self::BadProposerSignature => "BAD_PROPOSER_SIGNATURE",
+            Self::BadAccount => "BAD_ACCOUNT",
+            Self::BadTimestamp => "BAD_TIMESTAMP",
+            Self::BadSignatureLength => "BAD_SIGNATURE_LENGTH",
+            Self::UnverifiedSignature => "UNVERIFIED_SIGNATURE",
+            Self::Admission(_) => "ADMISSION",
+            Self::Attest(_) => "ATTEST",
+            Self::BadNonce => "BAD_NONCE",
+            Self::SelfTransfer => "SELF_TRANSFER",
+            Self::InsufficientBalance => "INSUFFICIENT_BALANCE",
+            Self::Overflow => "OVERFLOW",
+            Self::Mmr => "MMR",
+            Self::Malformed => "MALFORMED",
+            Self::ParentMismatch => "PARENT_MISMATCH",
+            Self::Fork => "FORK",
+            Self::QuorumAbsent => "QUORUM_ABSENT",
+            Self::CommitGap => "COMMIT_GAP",
+            Self::RoundRegression => "ROUND_REGRESSION",
+            Self::BadPartSet => "PART_SET",
+            Self::ChainId => "CHAIN_ID",
+            Self::Genesis => "GENESIS",
+            Self::Busy => "BUSY",
+            Self::Equivocation => "EQUIVOCATION",
+            Self::StateMismatch => "STATE_MISMATCH",
+            Self::UnknownBlock => "UNKNOWN_BLOCK",
+            Self::LockPoisoned => "LOCK_POISONED",
+            Self::AnchorAddress => "ANCHOR_ADDRESS",
+            Self::EthereumHeader => "ETHEREUM_HEADER",
+            Self::EthereumConflict => "ETHEREUM_CONFLICT",
+            Self::CircuitConfig => "CIRCUIT_CONFIG",
+            Self::ProofRejected => "PROOF_REJECTED",
+            Self::InvalidSelector => "INVALID_SELECTOR",
+            Self::InvalidSealLength { .. } => "INVALID_SEAL_LENGTH",
+            Self::InvalidAnchorPrefix => "INVALID_ANCHOR_PREFIX",
+            Self::VerifierAbsent => "VERIFIER_ABSENT",
+            Self::RpcAbsent => "RPC_ABSENT",
+            Self::RpcTimeout => "RPC_TIMEOUT",
+            Self::RpcUnavailable => "RPC_UNAVAILABLE",
+            Self::EmergencyHalt => "EMERGENCY_HALT",
+            Self::HaltConfig => "HALT_CONFIG",
+            Self::P2p(_) => "P2P",
+            Self::Snapshot => "SNAPSHOT",
+        }
+    }
+
+    /// Mensagem humana localizada para o idioma informado (`pt-BR` por padrão, `en-US` opcional).
+    pub fn localized_message(&self, locale: arkhe_l10n::Locale) -> String {
+        let key = format!("chain.error.{}", self.code());
+        match self {
+            Self::Admission(detail) | Self::Attest(detail) | Self::P2p(detail) => {
+                arkhe_l10n::t_fmt_for(locale, &key, &[("detail", detail)])
+            }
+            Self::InvalidSealLength { expected, got } => {
+                let expected_str = expected.to_string();
+                let got_str = got.to_string();
+                arkhe_l10n::t_fmt_for(
+                    locale,
+                    &key,
+                    &[("expected", &expected_str), ("got", &got_str)],
+                )
+            }
+            _ => arkhe_l10n::t_for(locale, &key).to_string(),
+        }
+    }
+}
