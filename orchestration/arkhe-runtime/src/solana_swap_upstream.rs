@@ -344,28 +344,31 @@ impl SolanaRpcReadOnlyClient {
         url: &str,
         alt_pubkey: &str,
     ) -> Result<(String, u64, u64, Vec<String>), String> {
-        let genesis_hash = match &self.expected_genesis_hash {
-            Some(g) => g.clone(),
-            None => self
-                .rpc_call_at(url, "getGenesisHash", json!([]))
-                .await?
-                .as_str()
-                .map(ToString::to_string)
-                .ok_or_else(|| "getGenesisHash did not return a string".to_string())?,
+        let account_info_fut = self.rpc_call_at(
+            url,
+            "getAccountInfo",
+            json!([
+                alt_pubkey,
+                {
+                    "encoding": "base64",
+                    "commitment": "finalized"
+                }
+            ]),
+        );
+        let (genesis_hash, res) = match &self.expected_genesis_hash {
+            Some(g) => (g.clone(), account_info_fut.await?),
+            None => {
+                let genesis_fut = async {
+                    self.rpc_call_at(url, "getGenesisHash", json!([]))
+                        .await?
+                        .as_str()
+                        .map(ToString::to_string)
+                        .ok_or_else(|| "getGenesisHash did not return a string".to_string())
+                };
+                let (genesis_res, account_res) = tokio::join!(genesis_fut, account_info_fut);
+                (genesis_res?, account_res?)
+            }
         };
-        let res = self
-            .rpc_call_at(
-                url,
-                "getAccountInfo",
-                json!([
-                    alt_pubkey,
-                    {
-                        "encoding": "base64",
-                        "commitment": "finalized"
-                    }
-                ]),
-            )
-            .await?;
         let slot = res
             .pointer("/context/slot")
             .and_then(Value::as_u64)
@@ -395,14 +398,39 @@ impl SolanaRpcReadOnlyClient {
         &self,
         alt_pubkey: &str,
     ) -> Result<AddressLookupTableSnapshot, String> {
-        let mut observations: Vec<(String, u64, u64, Vec<String>)> = Vec::new();
+        let provider_count = self.rpc_urls.len();
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, url) in self.rpc_urls.iter().cloned().enumerate() {
+            let client = self.clone();
+            let key = alt_pubkey.to_string();
+            join_set.spawn(async move {
+                let res = client.fetch_single_rpc_alt(&url, &key).await;
+                (idx, res)
+            });
+        }
+
+        let mut ordered_results: Vec<Option<Result<(String, u64, u64, Vec<String>), String>>> =
+            (0..provider_count).map(|_| None).collect();
+        let mut join_errors: Vec<String> = Vec::new();
+        // Wait for every configured quorum provider so a slower disagreeing provider still
+        // triggers fail-closed ALT_QUORUM_DIVERGENCE.
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((idx, res)) => ordered_results[idx] = Some(res),
+                Err(e) => join_errors.push(format!("ALT quorum provider task failed: {e}")),
+            }
+        }
+
+        let mut observations: Vec<(String, u64, u64, Vec<String>)> =
+            Vec::with_capacity(provider_count);
         let mut errors: Vec<String> = Vec::new();
-        for url in &self.rpc_urls {
-            match self.fetch_single_rpc_alt(url, alt_pubkey).await {
+        for res in ordered_results.into_iter().flatten() {
+            match res {
                 Ok(obs) => observations.push(obs),
                 Err(e) => errors.push(e),
             }
         }
+        errors.extend(join_errors);
         if observations.len() < self.min_alt_quorum {
             return Err(format!(
                 "ALT_QUORUM_NOT_MET: only {} of {} required RPC providers returned ALT '{alt_pubkey}' (errors: {})",
