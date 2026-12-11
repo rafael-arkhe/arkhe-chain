@@ -2967,3 +2967,589 @@ async fn test_full_stack_guard_wrap_settler_evaluate_vm_and_confirm() {
     verify_solana_swap_confirmation_receipt(&signed_conf, &receipt_signer().verifying_key())
         .expect("full-stack guarded Settler confirmation verifies offline");
 }
+
+#[tokio::test]
+async fn test_shadow_quote_parallel_multi_alt_quorum_and_blockhash_latency() {
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::time::{Duration, Instant};
+
+    const SECRET_API_KEY: &str = "parallel-quorum-0x-key";
+    const RPC_DELAY_MS: u64 = 120;
+
+    let sc = TestScenario::new();
+    let blockhash = base58_encode(&[91u8; 32]);
+    let token_prog_bytes = base58_decode_32(TOKEN_PROGRAM_ID).unwrap();
+
+    // Three distinct ALTs so the swap references multiple lookup tables plus a duplicate key.
+    let alt1_key = base58_encode(&sc.alt_key);
+    let alt2_key = base58_encode(&key_bytes(82));
+    let alt3_key = base58_encode(&key_bytes(83));
+
+    let alt1_b64 = base64_encode(&encode_solana_alt_account_bytes(
+        u64::MAX,
+        &[sc.pool_in, sc.pool_out],
+    ));
+    let alt2_b64 = base64_encode(&encode_solana_alt_account_bytes(
+        u64::MAX,
+        &[sc.input_mint, sc.output_mint],
+    ));
+    let alt3_b64 = base64_encode(&encode_solana_alt_account_bytes(
+        u64::MAX,
+        &[token_prog_bytes],
+    ));
+    let alt3_bad_b64 = base64_encode(&encode_solana_alt_account_bytes(
+        u64::MAX,
+        &[key_bytes(254)],
+    ));
+
+    // Mock 0x API returning 3 unique ALTs + 1 duplicate ALT key.
+    let mock_0x_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_0x_addr = mock_0x_listener.local_addr().unwrap();
+    let mock_0x_authority = format!("127.0.0.1:{}", mock_0x_addr.port());
+    let alt_list = vec![
+        alt1_key.clone(),
+        alt2_key.clone(),
+        alt1_key.clone(), // duplicate key to verify deduplication
+        alt3_key.clone(),
+    ];
+    let taker_s = base58_encode(&sc.taker);
+    let in_ata_s = base58_encode(&sc.taker_in_ata);
+    let dest_ata_s = base58_encode(&sc.auth_dest_ata);
+    let in_mint_s = base58_encode(&sc.input_mint);
+    let out_mint_s = base58_encode(&sc.output_mint);
+    let prog_s = base58_encode(&sc.swap_program);
+    let pool_in_s = base58_encode(&sc.pool_in);
+    let pool_out_s = base58_encode(&sc.pool_out);
+
+    let mock_0x_app = Router::new().route(
+        "/solana/swap-instructions",
+        post(move |body: axum::body::Bytes| {
+            let authority = mock_0x_authority.clone();
+            let alts = alt_list.clone();
+            let taker = taker_s.clone();
+            let in_ata = in_ata_s.clone();
+            let dest_ata = dest_ata_s.clone();
+            let in_mint = in_mint_s.clone();
+            let out_mint = out_mint_s.clone();
+            let swap_prog = prog_s.clone();
+            let pool_in = pool_in_s.clone();
+            let pool_out = pool_out_s.clone();
+            async move {
+                let req_json: Value = serde_json::from_slice(&body).unwrap();
+                let amount_in = req_json["amount_in"].as_u64().unwrap();
+                let mut swap_data = Vec::new();
+                swap_data.extend_from_slice(&DISC);
+                swap_data.extend_from_slice(&amount_in.to_le_bytes());
+                swap_data.extend_from_slice(&96_000_000u64.to_le_bytes());
+
+                let payload = Raw0xSwapPayload {
+                    network: Some("solana-mainnet-beta".to_string()),
+                    genesis_hash: Some(GENESIS.to_string()),
+                    address_lookup_table_addresses: alts,
+                    instructions: vec![Raw0xInstruction {
+                        program_id: swap_prog,
+                        accounts: vec![
+                            Raw0xAccountMeta {
+                                pubkey: taker,
+                                is_signer: true,
+                                is_writable: true,
+                            },
+                            Raw0xAccountMeta {
+                                pubkey: in_ata,
+                                is_signer: false,
+                                is_writable: true,
+                            },
+                            Raw0xAccountMeta {
+                                pubkey: dest_ata,
+                                is_signer: false,
+                                is_writable: true,
+                            },
+                            Raw0xAccountMeta {
+                                pubkey: in_mint,
+                                is_signer: false,
+                                is_writable: false,
+                            },
+                            Raw0xAccountMeta {
+                                pubkey: out_mint,
+                                is_signer: false,
+                                is_writable: false,
+                            },
+                            Raw0xAccountMeta {
+                                pubkey: pool_in,
+                                is_signer: false,
+                                is_writable: true,
+                            },
+                            Raw0xAccountMeta {
+                                pubkey: pool_out,
+                                is_signer: false,
+                                is_writable: true,
+                            },
+                            Raw0xAccountMeta {
+                                pubkey: TOKEN_PROGRAM_ID.to_string(),
+                                is_signer: false,
+                                is_writable: false,
+                            },
+                        ],
+                        data: base64_encode(&swap_data),
+                    }],
+                };
+                let res_bytes = serde_json::to_vec(&payload).unwrap();
+                let (_, signed_res) = sign_0x_http_response(
+                    HttpRequestEvidence {
+                        method: "POST".to_string(),
+                        authority,
+                        path: "/solana/swap-instructions".to_string(),
+                        query: Some("?".to_string()),
+                        headers: BTreeMap::new(),
+                        body_base64: base64_encode(&body),
+                    },
+                    HttpResponseEvidence {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body_base64: base64_encode(&res_bytes),
+                    },
+                    &test_0x_signer(),
+                    TEST_0X_KEY_ID,
+                    FIXED_CREATED,
+                )
+                .unwrap();
+
+                let mut resp_builder = axum::response::Response::builder().status(StatusCode::OK);
+                for (k, v) in signed_res.headers {
+                    resp_builder = resp_builder.header(k, v);
+                }
+                resp_builder.body(Body::from(res_bytes)).unwrap()
+            }
+        }),
+    );
+    let mock_0x_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_0x_listener, mock_0x_app).await;
+    });
+
+    // Two independent Solana RPC servers with artificial per-request delay.
+    let rpc1_account_calls = Arc::new(AtomicUsize::new(0));
+    let rpc2_account_calls = Arc::new(AtomicUsize::new(0));
+    let rpc2_diverge = Arc::new(AtomicBool::new(false));
+
+    let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = l1.local_addr().unwrap();
+    let r1_calls = rpc1_account_calls.clone();
+    let r1_bh = blockhash.clone();
+    let r1_a1 = (alt1_key.clone(), alt1_b64.clone());
+    let r1_a2 = (alt2_key.clone(), alt2_b64.clone());
+    let r1_a3 = (alt3_key.clone(), alt3_b64.clone());
+    let rpc1_task = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/",
+            post(move |Json(req): Json<Value>| {
+                let calls = r1_calls.clone();
+                let bh = r1_bh.clone();
+                let a1 = r1_a1.clone();
+                let a2 = r1_a2.clone();
+                let a3 = r1_a3.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(RPC_DELAY_MS)).await;
+                    let method = req["method"].as_str().unwrap_or("");
+                    let result = match method {
+                        "getGenesisHash" => json!(GENESIS),
+                        "getLatestBlockhash" => json!({
+                            "context": { "slot": 310_000_010u64 },
+                            "value": { "blockhash": bh, "lastValidBlockHeight": 290_000_000u64 }
+                        }),
+                        "getAccountInfo" => {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            let key = req["params"][0].as_str().unwrap_or("");
+                            let data = if key == a1.0 {
+                                a1.1
+                            } else if key == a2.0 {
+                                a2.1
+                            } else if key == a3.0 {
+                                a3.1
+                            } else {
+                                panic!("unexpected ALT key {key}");
+                            };
+                            json!({
+                                "context": { "slot": 310_000_010u64 },
+                                "value": {
+                                    "owner": ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
+                                    "data": [data, "base64"],
+                                    "executable": false,
+                                    "lamports": 2_000_000u64
+                                }
+                            })
+                        }
+                        other => panic!("unexpected rpc1 method {other}"),
+                    };
+                    Json(json!({ "jsonrpc": "2.0", "id": 1, "result": result }))
+                }
+            }),
+        );
+        let _ = axum::serve(l1, app).await;
+    });
+
+    let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = l2.local_addr().unwrap();
+    let r2_calls = rpc2_account_calls.clone();
+    let r2_div = rpc2_diverge.clone();
+    let r2_a1 = (alt1_key.clone(), alt1_b64.clone());
+    let r2_a2 = (alt2_key.clone(), alt2_b64.clone());
+    let r2_a3 = (alt3_key.clone(), alt3_b64.clone(), alt3_bad_b64.clone());
+    let rpc2_task = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/",
+            post(move |Json(req): Json<Value>| {
+                let calls = r2_calls.clone();
+                let div = r2_div.clone();
+                let a1 = r2_a1.clone();
+                let a2 = r2_a2.clone();
+                let a3 = r2_a3.clone();
+                async move {
+                    let diverge_now = div.load(Ordering::SeqCst);
+                    let extra_ms = if diverge_now { 80 } else { 0 };
+                    tokio::time::sleep(Duration::from_millis(RPC_DELAY_MS + extra_ms)).await;
+                    let method = req["method"].as_str().unwrap_or("");
+                    let result = match method {
+                        "getGenesisHash" => json!(GENESIS),
+                        "getAccountInfo" => {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            let key = req["params"][0].as_str().unwrap_or("");
+                            let data = if key == a1.0 {
+                                a1.1
+                            } else if key == a2.0 {
+                                a2.1
+                            } else if key == a3.0 {
+                                if diverge_now {
+                                    a3.2
+                                } else {
+                                    a3.1
+                                }
+                            } else {
+                                panic!("unexpected ALT key {key}");
+                            };
+                            json!({
+                                "context": { "slot": 310_000_005u64 },
+                                "value": {
+                                    "owner": ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
+                                    "data": [data, "base64"],
+                                    "executable": false,
+                                    "lamports": 2_000_000u64
+                                }
+                            })
+                        }
+                        other => panic!("unexpected rpc2 method {other}"),
+                    };
+                    Json(json!({ "jsonrpc": "2.0", "id": 1, "result": result }))
+                }
+            }),
+        );
+        let _ = axum::serve(l2, app).await;
+    });
+
+    // expected_genesis_hash = None exercises concurrent getGenesisHash + getAccountInfo.
+    let quorum_rpc = SolanaRpcReadOnlyClient::new_with_quorum(
+        vec![format!("http://{addr1}"), format!("http://{addr2}")],
+        2,
+        "solana-mainnet-beta",
+        None,
+        Some(AltObserverSigner {
+            key_id: TEST_ALT_KEY_ID.to_string(),
+            signing_key: alt_attester_signer(),
+        }),
+    )
+    .expect("2-of-2 quorum RPC client");
+
+    let tmp = TestTempDir::new("parallel-shadow-quote");
+    let clock = Arc::new(AtomicI64::new(FIXED_NOW));
+    let mut keys = BTreeMap::new();
+    keys.insert(
+        TEST_0X_KEY_ID.to_string(),
+        test_0x_signer().verifying_key().to_bytes(),
+    );
+    let store = SqliteSolanaSwapStore::open(tmp.db_path()).unwrap();
+    let clock_c = clock.clone();
+    let state = Arc::new(
+        SolanaSwapGatewayState::new(
+            store,
+            TOKEN,
+            sc.policy.clone(),
+            keys,
+            "auth-key-1",
+            auth_signer(),
+            "receipt-key-1",
+            receipt_signer(),
+            "checkpoint-key-1",
+            checkpoint_signer(),
+            Arc::new(move || clock_c.load(Ordering::SeqCst)),
+        )
+        .with_zerox_client(
+            ZeroXSwapClient::new(format!("http://{mock_0x_addr}"), SECRET_API_KEY).unwrap(),
+        )
+        .with_solana_rpc(quorum_rpc),
+    );
+    let app = router(state);
+
+    // Sequential cost would be 3 ALTs * 2 providers * 2 RPCs + 1 blockhash = 13 * 120ms = 1560ms.
+    let started = Instant::now();
+    let (ok_st, ok_json) = post_json(
+        &app,
+        "/v1/solana/swap/shadow-quote-and-evaluate",
+        &json!({ "caseId": "parallel-multi-alt", "amountIn": 80_000_000 }),
+        Some(TOKEN),
+    )
+    .await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(ok_st, StatusCode::OK, "response: {ok_json}");
+    let eval_resp: EvaluateSwapResponse = serde_json::from_value(ok_json).unwrap();
+    assert_eq!(eval_resp.policy_verdict, "ELEGÍVEL");
+    assert_eq!(
+        rpc1_account_calls.load(Ordering::SeqCst),
+        3,
+        "duplicate ALT key must be deduplicated on rpc1"
+    );
+    assert_eq!(
+        rpc2_account_calls.load(Ordering::SeqCst),
+        3,
+        "duplicate ALT key must be deduplicated on rpc2"
+    );
+    let sequential_floor = Duration::from_millis(RPC_DELAY_MS * 13);
+    assert!(
+        elapsed < Duration::from_millis(750),
+        "expected parallel multi-ALT quorum + blockhash to finish well below sequential sum ({sequential_floor:?}), took {elapsed:?}"
+    );
+
+    // Flip slower provider #2 to diverge -> must still wait for provider #2 and fail closed.
+    rpc2_diverge.store(true, Ordering::SeqCst);
+    let (div_st, div_json) = post_json(
+        &app,
+        "/v1/solana/swap/shadow-quote-and-evaluate",
+        &json!({ "caseId": "parallel-multi-alt-diverge", "amountIn": 79_000_000 }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(div_st, StatusCode::BAD_GATEWAY);
+    let err_msg = div_json["error"].as_str().unwrap_or("");
+    assert!(
+        err_msg.contains("ALT_QUORUM_DIVERGENCE"),
+        "expected ALT_QUORUM_DIVERGENCE, got: {err_msg}"
+    );
+
+    mock_0x_task.abort();
+    rpc1_task.abort();
+    rpc2_task.abort();
+}
+
+#[tokio::test]
+async fn test_reconcile_pending_once_bounded_parallel_latency() {
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    const RPC_DELAY_MS: u64 = 120;
+    const TOTAL_PENDING: usize = 12;
+    const FINALIZED_COUNT: usize = 10;
+
+    let sc = TestScenario::new();
+    let sig_to_msg: Arc<Mutex<BTreeMap<String, Option<String>>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_addr = listener.local_addr().unwrap();
+    let map_c = sig_to_msg.clone();
+    let cur_c = in_flight.clone();
+    let max_c = max_in_flight.clone();
+    let pol = sc.policy.clone();
+    let p_in = base58_encode(&sc.pool_in);
+    let p_out = base58_encode(&sc.pool_out);
+
+    let rpc_task = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/",
+            post(move |Json(req): Json<Value>| {
+                let map = map_c.clone();
+                let cur = cur_c.clone();
+                let max = max_c.clone();
+                let pol = pol.clone();
+                let p_in = p_in.clone();
+                let p_out = p_out.clone();
+                async move {
+                    let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                    max.fetch_max(active, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(RPC_DELAY_MS)).await;
+                    cur.fetch_sub(1, Ordering::SeqCst);
+
+                    let method = req["method"].as_str().unwrap_or("");
+                    assert_eq!(method, "getTransaction");
+                    let sig = req["params"][0].as_str().unwrap_or("");
+                    let maybe_msg = map.lock().unwrap().get(sig).cloned().flatten();
+                    let result = match maybe_msg {
+                        Some(msg_b64) => {
+                            let msg_bytes = base64_decode_strict(&msg_b64).unwrap();
+                            let mut tx_bytes = Vec::with_capacity(1 + 64 + msg_bytes.len());
+                            tx_bytes.push(1u8);
+                            tx_bytes.extend_from_slice(&[0xcd; 64]);
+                            tx_bytes.extend_from_slice(&msg_bytes);
+                            json!({
+                                "slot": 310_000_060u64,
+                                "blockTime": FIXED_NOW + 6,
+                                "transaction": [base64_encode(&tx_bytes), "base64"],
+                                "meta": {
+                                    "err": null,
+                                    "fee": 5000u64,
+                                    "preBalances":  [1_000_000_000u64, 2_039_280, 2_039_280, 1, 2_039_280, 2_039_280, 1, 1, 1],
+                                    "postBalances": [  999_995_000u64, 2_039_280, 2_039_280, 1, 2_039_280, 2_039_280, 1, 1, 1],
+                                    "preTokenBalances": [
+                                        { "accountIndex": 1, "mint": pol.input_mint, "owner": pol.taker, "uiTokenAmount": { "amount": "200000000" } },
+                                        { "accountIndex": 2, "mint": pol.output_mint, "owner": pol.authorized_recipient, "uiTokenAmount": { "amount": "10000000" } }
+                                    ],
+                                    "postTokenBalances": [
+                                        { "accountIndex": 1, "mint": pol.input_mint, "owner": pol.taker, "uiTokenAmount": { "amount": "120000000" } },
+                                        { "accountIndex": 2, "mint": pol.output_mint, "owner": pol.authorized_recipient, "uiTokenAmount": { "amount": "109000000" } }
+                                    ],
+                                    "loadedAddresses": {
+                                        "writable": [p_in, p_out],
+                                        "readonly": [pol.input_mint, pol.output_mint, TOKEN_PROGRAM_ID]
+                                    }
+                                }
+                            })
+                        }
+                        None => Value::Null,
+                    };
+                    Json(json!({ "jsonrpc": "2.0", "id": 1, "result": result }))
+                }
+            }),
+        );
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TestTempDir::new("parallel-reconcile");
+    let clock = Arc::new(AtomicI64::new(FIXED_NOW));
+    let mut keys = BTreeMap::new();
+    keys.insert(
+        TEST_0X_KEY_ID.to_string(),
+        test_0x_signer().verifying_key().to_bytes(),
+    );
+    let store = SqliteSolanaSwapStore::open(tmp.db_path()).unwrap();
+    let clock_c = clock.clone();
+    let state = Arc::new(
+        SolanaSwapGatewayState::new(
+            store,
+            TOKEN,
+            sc.policy.clone(),
+            keys,
+            "auth-key-1",
+            auth_signer(),
+            "receipt-key-1",
+            receipt_signer(),
+            "checkpoint-key-1",
+            checkpoint_signer(),
+            Arc::new(move || clock_c.load(Ordering::SeqCst)),
+        )
+        .with_solana_rpc(
+            SolanaRpcReadOnlyClient::new(
+                format!("http://{rpc_addr}"),
+                "solana-mainnet-beta",
+                Some(GENESIS.to_string()),
+                None,
+            )
+            .unwrap(),
+        ),
+    );
+    let app = router(state.clone());
+
+    let mut finalized_receipt_ids = Vec::new();
+    for i in 0..TOTAL_PENDING {
+        let (req_ev, res_ev, wire) = sc.build_signed_exchange(
+            80_000_000,
+            96_000_000,
+            sc.auth_dest_ata,
+            &format!("par-rec-{i}"),
+        );
+        let wire_b64 = base64_encode(&wire);
+        let (ev_st, ev_json) = post_json(
+            &app,
+            "/v1/solana/swap/evaluate",
+            &json!({
+                "caseId": format!("parallel-reconcile-{i}"),
+                "provenance": "test-fixture",
+                "request": req_ev,
+                "response": res_ev,
+                "compiledMessageBase64": wire_b64,
+                "addressLookupTables": [sc.alt_snapshot],
+            }),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(ev_st, StatusCode::OK);
+        let eval_resp: EvaluateSwapResponse = serde_json::from_value(ev_json).unwrap();
+
+        let tx_sig =
+            format!("5ParallelReconcileSig{i:02}11111111111111111111111111111111111111111");
+        if i < FINALIZED_COUNT {
+            sig_to_msg
+                .lock()
+                .unwrap()
+                .insert(tx_sig.clone(), Some(wire_b64));
+            finalized_receipt_ids.push(eval_resp.receipt_id.clone());
+        } else {
+            sig_to_msg.lock().unwrap().insert(tx_sig.clone(), None);
+        }
+
+        let (tr_st, _) = post_json(
+            &app,
+            &format!("/v1/solana/swap/receipts/{}/track-tx", eval_resp.receipt_id),
+            &json!({ "txSignature": tx_sig }),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(tr_st, StatusCode::ACCEPTED);
+    }
+
+    // Sequential cost would be 12 * 120ms = 1440ms; with concurrency cap 8, 2 waves ~= 240ms.
+    let started = Instant::now();
+    let summary = reconcile_pending_once(&state).await.unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(summary.checked, TOTAL_PENDING);
+    assert_eq!(summary.completed, FINALIZED_COUNT);
+    assert_eq!(summary.deferred, TOTAL_PENDING - FINALIZED_COUNT);
+
+    let peak_concurrency = max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        peak_concurrency > 1 && peak_concurrency <= 8,
+        "expected bounded parallel in-flight RPCs in 2..=8, observed {peak_concurrency}"
+    );
+    let sequential_floor = Duration::from_millis(RPC_DELAY_MS * TOTAL_PENDING as u64);
+    assert!(
+        elapsed < Duration::from_millis(850),
+        "expected bounded-parallel reconcile_pending_once to finish well below sequential sum ({sequential_floor:?}), took {elapsed:?}"
+    );
+
+    let (pend_st, pend_json) =
+        get_json(&app, "/v1/solana/swap/reconciliations/pending", Some(TOKEN)).await;
+    assert_eq!(pend_st, StatusCode::OK);
+    assert_eq!(pend_json["count"], TOTAL_PENDING - FINALIZED_COUNT);
+
+    for receipt_id in finalized_receipt_ids {
+        let (conf_st, conf_json) = get_json(
+            &app,
+            &format!("/v1/solana/swap/receipts/{receipt_id}/confirmation"),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(conf_st, StatusCode::OK);
+        let conf: SignedConfirmationReceipt = serde_json::from_value(conf_json).unwrap();
+        assert_eq!(
+            conf.receipt.reconciliation.status,
+            "CONFIRMED_WITHIN_POLICY"
+        );
+    }
+
+    rpc_task.abort();
+}

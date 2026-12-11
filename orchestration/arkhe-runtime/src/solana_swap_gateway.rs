@@ -55,6 +55,7 @@ const AUTH_DOMAIN: &[u8] = b"ARKHE:SOLANA-SWAP-AUTH:v1\0";
 const RECEIPT_DOMAIN: &[u8] = b"ARKHE:ZEROX-DECISION-RECEIPT:v1\0";
 const CHECKPOINT_DOMAIN: &[u8] = b"ARKHE:SOLANA-SWAP-CHECKPOINT:v1\0";
 const CONFIRMATION_DOMAIN: &[u8] = b"ARKHE:SOLANA-SWAP-CONFIRMATION:v1\0";
+const MAX_CONCURRENT_SOLANA_RPC_REQUESTS: usize = 8;
 
 pub const SWAP_AUTH_SCHEMA: &str = "arkhe-solana-swap-auth/v1";
 pub const SWAP_RECEIPT_SCHEMA: &str = "arkhe-zerox-decision-receipt/v1";
@@ -1769,48 +1770,114 @@ async fn shadow_quote_and_evaluate(
             )
         })?;
 
-    // Collect caller-supplied ALTs and optionally fetch referenced ALTs from read-only Solana RPC.
+    // Collect caller-supplied ALTs and deduplicate missing referenced ALTs in original order
+    // before running read-only Solana RPC calls concurrently.
     let mut alts = req.address_lookup_tables;
     let fetch_alts = req.fetch_alts.unwrap_or(state.solana_rpc.is_some());
-    if fetch_alts {
-        if let Some(rpc) = &state.solana_rpc {
-            if let Ok(raw_bytes) = base64_decode_strict(&exchange.response.body_base64) {
-                if let Ok(raw_json) = serde_json::from_slice::<Value>(&raw_bytes) {
-                    if let Ok(normalized) = normalize_raw_0x_payload(&raw_json) {
-                        for alt_key in normalized.address_lookup_table_addresses {
-                            if alts.iter().any(|a| a.key == alt_key) {
-                                continue;
-                            }
-                            let snap = rpc.fetch_alt_snapshot(&alt_key).await.map_err(|e| {
-                                (
-                                    StatusCode::BAD_GATEWAY,
-                                    Json(json!({
-                                        "error": format!("Solana RPC ALT fetch failed for {alt_key}: {e}")
-                                    })),
-                                )
-                            })?;
-                            alts.push(snap);
+    let mut missing_alt_keys: Vec<String> = Vec::new();
+    if fetch_alts && state.solana_rpc.is_some() {
+        if let Ok(raw_bytes) = base64_decode_strict(&exchange.response.body_base64) {
+            if let Ok(raw_json) = serde_json::from_slice::<Value>(&raw_bytes) {
+                if let Ok(normalized) = normalize_raw_0x_payload(&raw_json) {
+                    for alt_key in normalized.address_lookup_table_addresses {
+                        if alts.iter().any(|a| a.key == alt_key)
+                            || missing_alt_keys.iter().any(|k| k == &alt_key)
+                        {
+                            continue;
                         }
+                        missing_alt_keys.push(alt_key);
                     }
                 }
             }
         }
     }
 
-    let recent_blockhash = match req.recent_blockhash {
-        Some(bh) => Some(bh),
-        None => match &state.solana_rpc {
-            Some(rpc) => Some(rpc.get_latest_blockhash().await.map_err(|e| {
+    let alts_fut = async {
+        if missing_alt_keys.is_empty() {
+            return Ok::<Vec<AddressLookupTableSnapshot>, (StatusCode, Json<Value>)>(Vec::new());
+        }
+        let Some(rpc) = &state.solana_rpc else {
+            return Ok(Vec::new());
+        };
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(
+            MAX_CONCURRENT_SOLANA_RPC_REQUESTS,
+        ));
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, alt_key) in missing_alt_keys.iter().cloned().enumerate() {
+            let rpc_client = rpc.clone();
+            let sem = semaphore.clone();
+            join_set.spawn(async move {
+                let _permit = sem
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| format!("ALT fetch semaphore closed: {e}"));
+                let res = match _permit {
+                    Ok(_p) => rpc_client.fetch_alt_snapshot(&alt_key).await,
+                    Err(e) => Err(e),
+                };
+                (idx, alt_key, res)
+            });
+        }
+
+        let mut ordered_results: Vec<Option<(String, Result<AddressLookupTableSnapshot, String>)>> =
+            (0..missing_alt_keys.len()).map(|_| None).collect();
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((idx, alt_key, res)) => ordered_results[idx] = Some((alt_key, res)),
+                Err(e) => {
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({
+                            "error": format!("Solana RPC ALT fetch task failed: {e}")
+                        })),
+                    ));
+                }
+            }
+        }
+
+        let mut fetched = Vec::with_capacity(missing_alt_keys.len());
+        for slot in ordered_results {
+            let (alt_key, res) = slot.ok_or_else(|| {
                 (
                     StatusCode::BAD_GATEWAY,
                     Json(json!({
-                        "error": format!("Solana RPC getLatestBlockhash failed: {e}")
+                        "error": "Solana RPC ALT fetch returned incomplete results"
                     })),
                 )
-            })?),
-            None => None,
-        },
+            })?;
+            let snap = res.map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({
+                        "error": format!("Solana RPC ALT fetch failed for {alt_key}: {e}")
+                    })),
+                )
+            })?;
+            fetched.push(snap);
+        }
+        Ok(fetched)
     };
+
+    let blockhash_fut = async {
+        match req.recent_blockhash {
+            Some(bh) => Ok::<Option<String>, (StatusCode, Json<Value>)>(Some(bh)),
+            None => match &state.solana_rpc {
+                Some(rpc) => rpc.get_latest_blockhash().await.map(Some).map_err(|e| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({
+                            "error": format!("Solana RPC getLatestBlockhash failed: {e}")
+                        })),
+                    )
+                }),
+                None => Ok(None),
+            },
+        }
+    };
+
+    let (fetched_alts_res, blockhash_res) = tokio::join!(alts_fut, blockhash_fut);
+    alts.extend(fetched_alts_res?);
+    let recent_blockhash = blockhash_res?;
 
     evaluate_swap_internal(
         &state,
@@ -2425,9 +2492,40 @@ pub async fn reconcile_pending_once(
         deferred: 0,
     };
 
-    for row in pending {
+    if pending.is_empty() {
+        return Ok(summary);
+    }
+
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(
+        MAX_CONCURRENT_SOLANA_RPC_REQUESTS,
+    ));
+    let mut join_set = tokio::task::JoinSet::new();
+    for (idx, row) in pending.iter().enumerate() {
+        let rpc_client = rpc.clone();
+        let sem = semaphore.clone();
+        let tx_sig = row.tx_signature.clone();
+        join_set.spawn(async move {
+            let res = match sem.acquire_owned().await {
+                Ok(_permit) => rpc_client.fetch_transaction_confirmation(&tx_sig).await,
+                Err(e) => Err(format!("reconciliation semaphore closed: {e}")),
+            };
+            (idx, res)
+        });
+    }
+
+    let mut fetched: Vec<Option<Result<OnChainConfirmationEvidence, String>>> =
+        (0..pending.len()).map(|_| None).collect();
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((idx, res)) = joined {
+            fetched[idx] = Some(res);
+        }
+    }
+
+    for (row, fetched_res) in pending.into_iter().zip(fetched.into_iter()) {
         let now = (state.clock)();
-        match rpc.fetch_transaction_confirmation(&row.tx_signature).await {
+        let rpc_res = fetched_res
+            .unwrap_or_else(|| Err("reconciliation RPC task terminated unexpectedly".to_string()));
+        match rpc_res {
             Ok(evidence) => {
                 match confirm_receipt_internal(state, row.receipt_id.clone(), evidence) {
                     Ok((status, _)) if status == StatusCode::UNPROCESSABLE_ENTITY => {
