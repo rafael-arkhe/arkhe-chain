@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 
-<html class="dark" lang="en"><head>
+<html class="dark" lang="pt-BR"><head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
 <title>Arkhe OS — Settings &amp; Cryptographic Infrastructure</title>
@@ -159,7 +159,7 @@
 </div>
 <div class="flex items-center gap-space-xs">
 <span class="text-label-md font-label-md text-primary bg-surface-container-low border border-outline-variant px-space-xs py-0.5 rounded flex items-center gap-1 font-mono-sm">
-        [✓] VERIFIED
+        [✓] VERIFICADO
       </span>
 </div>
 </header>
@@ -169,12 +169,12 @@
 <span class="w-1.5 h-1.5 rounded-full bg-primary animate-pulse"></span>
 <span class="text-primary font-mono-sm">DAEMON: ONLINE</span>
 <span class="text-outline-variant">·</span>
-<span class="text-on-surface font-mono-sm">ROOT-OF-TRUST: HARDENED</span>
+<span class="text-on-surface font-mono-sm">RAIZ DE CONFIANÇA: ENDURECIDA</span>
 <span class="text-outline-variant">·</span>
 <span class="text-primary-fixed-dim font-mono-sm">SYNC: 100%</span>
 </div>
 <div class="text-outline font-mono-sm pl-2">
-      EPOCH #94821
+      ÉPOCA #94821
     </div>
 </aside>
 <!-- Main Viewport Content Container -->
@@ -183,14 +183,14 @@
 <section class="border-b border-surface-container py-space-xs">
 <div class="flex items-center justify-between">
 <div>
-<span class="text-label-sm font-label-sm text-outline tracking-wider">SUBSYSTEM CONFIGURATION</span>
+<span class="text-label-sm font-label-sm text-outline tracking-wider">CONFIGURAÇÃO DE SUBSISTEMAS</span>
 <h1 class="text-headline-md font-headline-md text-on-surface tracking-tight flex items-center gap-1.5">
-            ARKHE OS // SETTINGS
+            ARKHE OS // CONFIGURAÇÕES
           </h1>
 </div>
 <div class="text-right">
 <span class="px-1.5 py-0.5 text-label-sm font-mono-sm border border-primary text-primary bg-surface-container-lowest">
-            FAIL-CLOSED: ON
+            FAIL-CLOSED: ATIVO
           </span>
 </div>
 </div>
@@ -205,30 +205,30 @@
 <span class="material-symbols-outlined text-primary" data-icon="key">key</span>
 <h2 class="text-label-md font-label-md text-primary tracking-wide">01. TRUST ANCHOR &amp; KMS STATUS</h2>
 </div>
-<span class="text-label-sm font-mono-sm text-primary px-1 border border-primary">ENCLAVE: HW</span>
+<span class="text-label-sm font-mono-sm text-primary px-1 border border-primary">ENCLAVE: HARDWARE</span>
 </div>
 <!-- Specialized Cryptographic Attestation Block -->
 <div class="bg-surface-container-lowest border border-surface-container-highest p-space-sm border-l-2 border-l-primary-container space-y-space-xs font-mono-sm text-label-md">
 <div class="flex items-center justify-between">
-<span class="text-outline">HARDWARE ENCLAVE</span>
-<span class="text-on-surface font-semibold">Ed25519 Secure Enclave [FIPS 140-3 L3]</span>
+<span class="text-outline">ENCLAVE DE HARDWARE</span>
+<span class="text-on-surface font-semibold">Enclave Seguro Ed25519 [FIPS 140-3 L3]</span>
 </div>
 <div class="flex items-center justify-between pt-1 border-t border-surface-container">
-<span class="text-outline">DID IDENTIFIER</span>
+<span class="text-outline">IDENTIFICADOR DID</span>
 <div class="flex items-center gap-1 bg-surface-container px-1.5 py-0.5 rounded border border-outline-variant text-primary-fixed-dim">
 <span class="truncate max-w-[130px]">did:key:z6Mku7P8x9...91b</span>
-<button class="hover:text-primary transition-colors duration-150" title="Copy DID Key">
+<button class="hover:text-primary transition-colors duration-150" title="Copiar Chave DID">
 <span class="material-symbols-outlined text-label-sm" data-icon="content_copy">content_copy</span>
 </button>
 </div>
 </div>
 <div class="flex items-center justify-between pt-1 border-t border-surface-container">
-<span class="text-outline">KEY VALIDITY</span>
-<span class="text-on-surface">2024-03-01 00:00:00 UTC (Deterministic)</span>
+<span class="text-outline">VALIDADE DA CHAVE</span>
+<span class="text-on-surface">2024-03-01 00:00:00 UTC (Determinístico)</span>
 </div>
 <div class="flex items-center justify-between pt-1 border-t border-surface-container">
-<span class="text-outline">EXPIRY</span>
-<span class="text-primary-fixed-dim">2027-03-01 00:00:00 UTC (1082d remaining)</span>
+<span class="text-outline">EXPIRAÇÃO</span>
+<span class="text-primary-fixed-dim">2027-03-01 00:00:00 UTC (1082d restantes)</span>
 </div>
 </div>
 </section>
@@ -245,8 +245,8 @@
 <!-- Endpoint 1 -->
 <div class="bg-surface-container-lowest border border-surface-container p-space-xs flex flex-col gap-1">
 <div class="flex justify-between items-center text-label-sm font-mono-sm">
-<span class="text-outline">FULCIO CA ENDPOINT</span>
-<span class="text-primary bg-surface-container px-1 border border-outline-variant">[CONNECTED · TLS 1.3]</span>
+<span class="text-outline">ENDPOINT CA FULCIO</span>
+<span class="text-primary bg-surface-container px-1 border border-outline-variant">[CONECTADO · TLS 1.3]</span>
 </div>
 <div class="text-body-sm font-mono-sm text-on-surface truncate">
             https://fulcio.sigstore.dev
@@ -255,22 +255,22 @@
 <!-- Endpoint 2 -->
 <div class="bg-surface-container-lowest border border-surface-container p-space-xs flex flex-col gap-1">
 <div class="flex justify-between items-center text-label-sm font-mono-sm">
-<span class="text-outline">IDENTITY PROVIDER (OIDC)</span>
+<span class="text-outline">PROVEDOR DE IDENTIDADE (OIDC)</span>
 <span class="text-outline-variant font-mono-sm">OPENID-CONNECT</span>
 </div>
 <div class="text-body-sm font-mono-sm text-on-surface truncate">
             https://oauth2.sigstore.dev/auth
           </div>
 <div class="flex items-center gap-1 text-label-sm font-mono-sm text-on-surface-variant pt-1 border-t border-surface-container">
-<span class="text-outline">ISSUER:</span>
+<span class="text-outline">EMISSOR:</span>
 <span class="text-primary-container truncate">agent-attestation@arkhe.ai</span>
 </div>
 </div>
 <!-- Metric -->
 <div class="bg-surface-container-lowest border border-surface-container p-space-xs flex justify-between items-center">
-<span class="text-label-sm font-mono-sm text-outline">EPHEMERAL CERT LIFETIME</span>
+<span class="text-label-sm font-mono-sm text-outline">VIDA ÚTIL DO CERT EFÊMERO</span>
 <span class="text-label-md font-mono-sm text-on-surface bg-surface-container px-1.5 py-0.5 border border-outline-variant">
-            10m 00s (Strict short-lived)
+            10m 00s (Curta duração estrita)
           </span>
 </div>
 </div>
@@ -282,29 +282,29 @@
 <span class="material-symbols-outlined text-primary" data-icon="account_tree">account_tree</span>
 <h2 class="text-label-md font-label-md text-primary tracking-wide">03. REKOR LOG &amp; WORMGRAPH SYNC</h2>
 </div>
-<span class="text-label-sm font-mono-sm text-primary px-1 border border-primary">[✓] SYNCED</span>
+<span class="text-label-sm font-mono-sm text-primary px-1 border border-primary">[✓] SINCRONIZADO</span>
 </div>
 <div class="space-y-space-xs text-body-sm font-mono-sm">
 <div class="bg-surface-container-lowest border border-surface-container p-space-xs flex justify-between items-center">
 <div>
-<div class="text-label-sm text-outline">REKOR PUBLIC LOG</div>
+<div class="text-label-sm text-outline">LOG PÚBLICO REKOR</div>
 <div class="text-on-surface text-body-sm truncate max-w-[210px]">https://rekor.sigstore.dev</div>
 </div>
 <div class="text-right">
-<span class="text-label-sm font-mono-sm text-primary-fixed-dim bg-surface-container px-1 border border-outline-variant">TREE: 1193854</span>
-<div class="text-label-sm text-primary mt-0.5">LATENCY: 18ms</div>
+<span class="text-label-sm font-mono-sm text-primary-fixed-dim bg-surface-container px-1 border border-outline-variant">ÁRVORE: 1193854</span>
+<div class="text-label-sm text-primary mt-0.5">LATÊNCIA: 18ms</div>
 </div>
 </div>
 <div class="grid grid-cols-2 gap-space-xs">
 <div class="bg-surface-container-lowest border border-surface-container p-space-xs">
-<div class="text-label-sm text-outline">INCLUSION PROOF MODE</div>
-<div class="text-on-surface font-semibold mt-0.5">Strict Merkle MMR</div>
-<div class="text-label-sm text-outline-variant mt-0.5">Append-only ledger</div>
+<div class="text-label-sm text-outline">MODO DE PROVA DE INCLUSÃO</div>
+<div class="text-on-surface font-semibold mt-0.5">Merkle MMR Estrito</div>
+<div class="text-label-sm text-outline-variant mt-0.5">Ledger somente acréscimo</div>
 </div>
 <div class="bg-surface-container-lowest border border-surface-container p-space-xs">
 <div class="text-label-sm text-outline">HASH &amp; SIGNATURE</div>
 <div class="text-on-surface font-semibold mt-0.5">SHA-256</div>
-<div class="text-label-sm text-outline-variant mt-0.5">Ed25519 Signatures</div>
+<div class="text-label-sm text-outline-variant mt-0.5">Assinaturas Ed25519</div>
 </div>
 </div>
 </div>
@@ -321,28 +321,28 @@
 <div class="space-y-space-xs font-mono-sm text-label-md">
 <div class="bg-surface-container-lowest border border-surface-container p-space-xs flex justify-between items-center">
 <div>
-<span class="text-label-sm text-outline block">PRIMARY REGISTRY</span>
+<span class="text-label-sm text-outline block">REGISTRO PRIMÁRIO</span>
 <span class="text-on-surface text-body-sm">ghcr.io/arkhe-os/models</span>
 </div>
 <span class="text-primary bg-surface-container px-1.5 py-0.5 border border-outline-variant text-label-sm">
-            AUTHENTICATED
+            AUTENTICADO
           </span>
 </div>
 <div class="bg-surface-container-lowest border border-surface-container p-space-xs flex justify-between items-center">
-<span class="text-outline">COSIGN VERIFICATION</span>
-<span class="text-on-surface font-semibold">.sig envelope enforced</span>
+<span class="text-outline">VERIFICAÇÃO COSIGN</span>
+<span class="text-on-surface font-semibold">envelope .sig obrigatório</span>
 </div>
 <div class="bg-surface-container-lowest border border-surface-container p-space-xs flex justify-between items-center">
-<span class="text-outline">IMAGE PULL POLICY</span>
+<span class="text-outline">POLÍTICA DE PULL DE IMAGEM</span>
 <span class="text-primary bg-surface-container px-1.5 py-0.5 border border-primary text-label-sm font-bold">
-            ENFORCED (fail-mode: closed)
+            APLICADO (modo de falha: fechado)
           </span>
 </div>
 <div class="bg-surface-container-lowest border border-surface-container p-space-xs flex justify-between items-center">
-<span class="text-outline">MIRROR FALLBACK</span>
+<span class="text-outline">FALLBACK DE ESPELHO</span>
 <div class="text-right">
 <span class="text-on-surface-variant block text-label-sm">airgap-internal-cache.arkhe.local</span>
-<span class="text-outline text-label-sm">[STANDBY]</span>
+<span class="text-outline text-label-sm">[EM ESPERA]</span>
 </div>
 </div>
 </div>
@@ -352,38 +352,38 @@
 <div class="flex items-center justify-between border-b border-surface-container pb-space-xs">
 <div class="flex items-center gap-space-xs">
 <span class="material-symbols-outlined text-error" data-icon="lock">lock</span>
-<h2 class="text-label-md font-label-md text-error tracking-wide">05. CRYPTOGRAPHIC GUARDRAILS</h2>
+<h2 class="text-label-md font-label-md text-error tracking-wide">05. GUARDRAILS CRIPTOGRÁFICOS</h2>
 </div>
-<span class="text-label-sm font-mono-sm text-error bg-surface-container-lowest px-1 border border-error">DANGER ZONE</span>
+<span class="text-label-sm font-mono-sm text-error bg-surface-container-lowest px-1 border border-error">ZONA DE PERIGO</span>
 </div>
 <div class="bg-surface-container-lowest border border-surface-container p-space-xs space-y-1">
 <div class="flex items-center justify-between text-label-sm font-mono-sm">
-<span class="text-outline">FAIL-CLOSED LOCK STATE</span>
-<span class="text-primary font-bold">ENGAGED</span>
+<span class="text-outline">ESTADO DE BLOQUEIO FAIL-CLOSED</span>
+<span class="text-primary font-bold">ACIONADO</span>
 </div>
 <p class="text-label-sm font-mono-sm text-outline-variant leading-tight">
-          Strict policy active: Any missing cryptographic signature, unverified Rekor inclusion proof, or invalid leaf certificate halts autonomous agent execution immediately.
+          Política estrita ativa: qualquer assinatura criptográfica ausente, prova de inclusão Rekor não verificada ou certificado folha inválido interrompe imediatamente a execução autônoma de agentes.
         </p>
 </div>
 <!-- Action Buttons in monospace / terminal bracket style -->
 <div class="space-y-space-xs pt-1">
 <button class="w-full h-8 flex items-center justify-center gap-2 bg-surface-container border border-outline-variant hover:bg-surface-container-high hover:border-outline text-on-surface font-mono-sm text-label-md transition-colors duration-150 active:bg-surface-container-highest">
 <span class="material-symbols-outlined text-label-md text-primary" data-icon="network_check">network_check</span>
-<span>[ Ping Endpoints ]</span>
+<span>[ Testar Endpoints ]</span>
 </button>
 <button class="w-full h-8 flex items-center justify-center gap-2 bg-surface-container-lowest border border-outline-variant hover:border-primary text-primary-fixed-dim font-mono-sm text-label-md transition-colors duration-150 active:bg-surface-container">
 <span class="material-symbols-outlined text-label-md text-primary" data-icon="published_with_changes">published_with_changes</span>
-<span>[ Rotate Trust Anchor ]</span>
+<span>[ Rotacionar Âncora de Confiança ]</span>
 </button>
 <button class="w-full h-8 flex items-center justify-center gap-2 bg-surface-container-lowest border border-outline-variant hover:border-error text-error font-mono-sm text-label-md transition-colors duration-150 active:bg-surface-container-high">
 <span class="material-symbols-outlined text-label-md text-error" data-icon="cached">cached</span>
-<span>[ Reset Daemon Cache ]</span>
+<span>[ Reiniciar Cache do Daemon ]</span>
 </button>
 </div>
 </section>
 <!-- Bottom TUI Hotkey Hints Bar -->
 <div class="p-space-xs bg-surface-container-lowest border border-surface-container text-center font-mono-sm text-label-sm text-outline">
-      [Tab] next section · [^S] commit config · [q] return
+      [Tab] próxima seção · [^S] confirmar config · [q] voltar
     </div>
 </main>
 <!-- BottomNavBar (Anchored Shared Component Execution) -->
@@ -392,12 +392,12 @@
 <!-- Item 1: Overview -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-headline-sm" data-icon="dashboard">dashboard</span>
-<span class="mt-0.5">Overview</span>
+<span class="mt-0.5">Visão Geral</span>
 </a>
 <!-- Item 2: Verify -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-headline-sm" data-icon="verified_user">verified_user</span>
-<span class="mt-0.5">Verify</span>
+<span class="mt-0.5">Verificar</span>
 </a>
 <!-- Item 3: WormGraph -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
@@ -407,12 +407,12 @@
 <!-- Item 4: Invariants -->
 <a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-headline-sm" data-icon="rule">rule</span>
-<span class="mt-0.5">Invariants</span>
+<span class="mt-0.5">Invariantes</span>
 </a>
 <!-- Item 5: Policies (Active for Cryptographic Guardrails, Sigstore Rules & Settings) -->
 <a class="flex flex-col items-center justify-center text-primary font-label-sm text-label-sm py-space-xs transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-headline-sm" data-icon="policy">policy</span>
-<span class="mt-0.5 font-bold">Policies</span>
+<span class="mt-0.5 font-bold">Políticas</span>
 </a>
 </nav>
 </body></html>
