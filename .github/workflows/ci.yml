@@ -112,11 +112,64 @@ jobs:
           path: verification/crates/arkhe-verify-wasm/pkg/
           if-no-files-found: error
           retention-days: 1
+      - name: Share built Web WASM verifier with browser E2E jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: arkhe-verify-wasm-web-${{ github.run_attempt }}
+          path: apps/arkhe-intra/public/verifier/
+          if-no-files-found: error
+          retention-days: 1
       - run: python scripts/record_gate.py representation-engine -- cargo build --locked -p arkhe-wormgraph --bin arkhe-representation-anchor
       - run: python scripts/record_gate.py adapters -- pnpm build:adapters
       - run: python scripts/record_gate.py node-tests -- pnpm -r test
       - run: python scripts/record_gate.py pt-br-localization -- node scripts/check-pt-br-localization.mjs
       - run: python scripts/record_gate.py apps -- pnpm build:apps
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: execution-${{ github.job }}-${{ github.run_attempt }}
+          path: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/
+          if-no-files-found: warn
+          retention-days: 30
+  intra-playwright-e2e:
+    needs: [surfaces-and-wasm]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with: { version: 11.25.0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: "24", cache: pnpm }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Restore built Node WASM package
+        uses: actions/download-artifact@v4
+        with:
+          name: arkhe-verify-wasm-pkg-${{ github.run_attempt }}
+          path: verification/crates/arkhe-verify-wasm/pkg
+      - name: Restore built Web WASM verifier
+        uses: actions/download-artifact@v4
+        with:
+          name: arkhe-verify-wasm-web-${{ github.run_attempt }}
+          path: apps/arkhe-intra/public/verifier
+      - run: python scripts/record_gate.py node-install -- pnpm install --frozen-lockfile
+      - name: Install Playwright Chromium
+        run: pnpm --filter @arkhe/intra exec playwright install --with-deps chromium
+      - run: python scripts/record_gate.py intra-build -- pnpm build:intra
+      - run: python scripts/record_gate.py intra-playwright-e2e -- pnpm --filter @arkhe/intra test:e2e
+      - name: Upload Playwright traces on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: intra-playwright-traces-${{ github.run_attempt }}
+          path: |
+            apps/arkhe-intra/test-results/
+            apps/arkhe-intra/playwright-report/
+          if-no-files-found: warn
+          retention-days: 14
       - uses: actions/upload-artifact@v4
         if: always()
         with:
