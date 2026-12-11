@@ -24,10 +24,10 @@ import { AudioSynthService } from '../services/audio-synth.service';
         <div>
           <h2 class="text-base font-bold text-white flex items-center gap-2">
             <mat-icon class="text-amber-400 text-lg">show_chart</mat-icon>
-            D3 Melodic Contour & Skyline Motif Comparator
+            Comparador D3 de Contorno Melódico e Motivo Skyline
           </h2>
           <p class="text-xs text-slate-400">
-            Interactive continuous pitch contour visualization powered by D3.js. Easily verify the shape congruence between "{{ targetA().title }}" and "{{ targetB().title }}".
+            Visualização interativa de contorno de altura contínua com D3.js. Verifique facilmente a congruência de forma entre "{{ targetA().title }}" e "{{ targetB().title }}".
           </p>
         </div>
 
@@ -41,7 +41,7 @@ import { AudioSynthService } from '../services/audio-synth.service';
               class="px-2.5 py-1 rounded text-[11px] font-bold transition"
               [class]="viewMode() === 'superimposed' ? 'bg-amber-500 text-slate-950 shadow' : 'text-slate-400 hover:text-white'"
             >
-              Overlay
+              Sobreposto
             </button>
             <button
               type="button"
@@ -49,7 +49,7 @@ import { AudioSynthService } from '../services/audio-synth.service';
               class="px-2.5 py-1 rounded text-[11px] font-bold transition"
               [class]="viewMode() === 'split' ? 'bg-amber-500 text-slate-950 shadow' : 'text-slate-400 hover:text-white'"
             >
-              Split
+              Dividido
             </button>
             <button
               type="button"
@@ -68,7 +68,7 @@ import { AudioSynthService } from '../services/audio-synth.service';
             class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 transition"
           >
             <mat-icon class="text-sm text-sky-400">gesture</mat-icon>
-            <span>{{ isStepped() ? 'Stepped' : 'Smooth Bézier' }}</span>
+            <span>{{ isStepped() ? 'Degrau' : 'Bézier Suave' }}</span>
           </button>
         </div>
       </div>
@@ -78,12 +78,12 @@ import { AudioSynthService } from '../services/audio-synth.service';
         <div class="flex items-center space-x-4">
           <div class="flex items-center space-x-2">
             <span class="w-3.5 h-1.5 rounded bg-amber-400 inline-block shadow-sm shadow-amber-500"></span>
-            <span class="text-amber-300 font-bold">Target A: {{ targetA().title }}</span>
+            <span class="text-amber-300 font-bold">Alvo A: {{ targetA().title }}</span>
             <span class="text-slate-500">({{ targetA().artist }}, {{ targetA().year }})</span>
           </div>
           <div class="flex items-center space-x-2">
             <span class="w-3.5 h-1.5 rounded bg-rose-400 inline-block shadow-sm shadow-rose-500"></span>
-            <span class="text-rose-300 font-bold">Target B: {{ targetB().title }}</span>
+            <span class="text-rose-300 font-bold">Alvo B: {{ targetB().title }}</span>
             <span class="text-slate-500">({{ targetB().artist }}, {{ targetB().year }})</span>
           </div>
         </div>
@@ -91,8 +91,8 @@ import { AudioSynthService } from '../services/audio-synth.service';
         <div class="flex items-center space-x-2 text-[11px]">
           <span class="px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 font-bold flex items-center gap-1">
             <mat-icon class="text-xs">check_circle</mat-icon>
-            Smith-Waterman Alignment: {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%
-            (Status: {{ pipeline.decisionStatus() === 'above_threshold' ? 'Above Threshold' : 'Below Threshold' }})
+            Alinhamento Smith-Waterman: {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%
+            (Status: {{ pipeline.decisionStatus() === 'above_threshold' ? 'Acima do Limiar' : 'Abaixo do Limiar' }})
           </span>
         </div>
       </div>
@@ -108,7 +108,7 @@ import { AudioSynthService } from '../services/audio-synth.service';
             [style.left.px]="tooltipPos().x"
             [style.top.px]="tooltipPos().y"
           >
-            <div class="text-slate-400 text-[10px] mb-1">BEAT {{ hoveredData()!.beat.toFixed(2) }}</div>
+            <div class="text-slate-400 text-[10px] mb-1">TEMPO {{ hoveredData()!.beat.toFixed(2) }}</div>
             <div class="flex items-center space-x-2">
               <span class="text-amber-400 font-bold">A ({{ targetA().title }}):</span>
               <span>{{ hoveredData()!.pitchA !== null ? pitchToName(hoveredData()!.pitchA!) + ' (' + hoveredData()!.pitchA + ')' : '&mdash;' }}</span>
@@ -120,8 +120,8 @@ import { AudioSynthService } from '../services/audio-synth.service';
             <div class="mt-1 pt-1 border-t border-slate-800 text-[10px] font-bold">
               @if (hoveredData()!.pitchA !== null && hoveredData()!.pitchB !== null) {
                 <span [class]="hoveredData()!.pitchA === hoveredData()!.pitchB ? 'text-emerald-400' : 'text-amber-300'">
-                  &Delta; Difference: {{ Math.abs(hoveredData()!.pitchA! - hoveredData()!.pitchB!) }} semitones
-                  {{ hoveredData()!.pitchA === hoveredData()!.pitchB ? '(Identical Pitch)' : '' }}
+                  &Delta; Diferença: {{ Math.abs(hoveredData()!.pitchA! - hoveredData()!.pitchB!) }} semitons
+                  {{ hoveredData()!.pitchA === hoveredData()!.pitchB ? '(Altura Idêntica)' : '' }}
                 </span>
               }
             </div>
@@ -133,65 +133,65 @@ import { AudioSynthService } from '../services/audio-synth.service';
       <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs font-mono text-slate-300">
         @if (pipeline.activePresetId() === 'benjor-stewart') {
           <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-            <span class="text-amber-400 font-bold block">1. Initial Hook Descent (Measure 1)</span>
+            <span class="text-amber-400 font-bold block">1. Descida Inicial do Gancho (Compasso 1)</span>
             <p class="text-slate-400 text-[11px] leading-relaxed">
-              Jorge Ben begins on <strong class="text-slate-200">C#5 (73)</strong> descending through A4 &rarr; F#4 &rarr; D4 (minor pentatonic triad drop to tonic). Rod Stewart mirrors this starting on <strong class="text-slate-200">C5 (72)</strong> descending through A4 &rarr; F4 &rarr; D4.
+              Jorge Ben inicia em <strong class="text-slate-200">C#5 (73)</strong> descendo por A4 &rarr; F#4 &rarr; D4 (queda em tríade pentatônica menor até a tônica). Rod Stewart espelha o movimento partindo de <strong class="text-slate-200">C5 (72)</strong> descendo por A4 &rarr; F4 &rarr; D4.
             </p>
           </div>
 
           <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-            <span class="text-rose-400 font-bold block">2. Syncopated Bouncing Riff (Measure 2)</span>
+            <span class="text-rose-400 font-bold block">2. Riff Sincopado de Retorno (Compasso 2)</span>
             <p class="text-slate-400 text-[11px] leading-relaxed">
-              The characteristic return jump: <strong class="text-slate-200">F#4/F4 &rarr; D4</strong> replicates the syncopated samba-rock groove on the ARP Quadra lead synthesizer in disco rhythm.
+              O salto de retorno característico <strong class="text-slate-200">F#4/F4 &rarr; D4</strong> replica o balanço sincopado do samba-rock no sintetizador principal ARP Quadra em ritmo disco.
             </p>
           </div>
 
           <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-            <span class="text-emerald-400 font-bold block">3. Transposition Invariance (&Delta; = 1 semitone)</span>
+            <span class="text-emerald-400 font-bold block">3. Invariância à Transposição (&Delta; = 1 semitom)</span>
             <p class="text-slate-400 text-[11px] leading-relaxed">
-              When normalized by transposition, the relative interval series (-4, -3, -4, +4, -4) matches 100%, corroborating the unconscious melodic derivation documented in Stewart's autobiography.
+              Quando normalizada por transposição, a série de intervalos relativos (-4, -3, -4, +4, -4) corresponde 100%, corroborando a derivação melódica inconsciente documentada na autobiografia de Stewart.
             </p>
           </div>
         } @else if (pipeline.activePresetId() === 'chiffons-harrison') {
           <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-            <span class="text-amber-400 font-bold block">1. Motif A (G4 &rarr; E4 &rarr; D4)</span>
+            <span class="text-amber-400 font-bold block">1. Motivo A (G4 &rarr; E4 &rarr; D4)</span>
             <p class="text-slate-400 text-[11px] leading-relaxed">
-              Ronnie Mack's signature 3-note opening phrase ("Doo-lang doo-lang") is directly matched by Harrison in "My Sweet Lord" ("My sweet Lord").
+              A frase inicial característica de 3 notas de Ronnie Mack ("Doo-lang doo-lang") é reproduzida diretamente por Harrison em "My Sweet Lord" ("My sweet Lord").
             </p>
           </div>
 
           <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-            <span class="text-rose-400 font-bold block">2. Motif B (Scalar C5 &rarr; B4 &rarr; A4 &rarr; G4)</span>
+            <span class="text-rose-400 font-bold block">2. Motivo B (Escalar C5 &rarr; B4 &rarr; A4 &rarr; G4)</span>
             <p class="text-slate-400 text-[11px] leading-relaxed">
-              The descending scalar response in phrase 2 ("I really want to see you") solidifies the identical harmonic and melodic contour that Judge Owen ruled as "subconscious copying".
+              A resposta escalar descendente na frase 2 ("I really want to see you") consolida o contorno harmônico e melódico idêntico que o juiz Owen classificou como "cópia inconsciente".
             </p>
           </div>
 
           <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-            <span class="text-emerald-400 font-bold block">3. Smith-Waterman Alignment</span>
+            <span class="text-emerald-400 font-bold block">3. Alinhamento Smith-Waterman</span>
             <p class="text-slate-400 text-[11px] leading-relaxed">
-              Alignment scores {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%, well above the conformal threshold (&tau; = {{ (pipeline.calibrationResult().threshold * 100).toFixed(1) }}%).
+              O alinhamento atinge {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%, bem acima do limiar conformal (&tau; = {{ (pipeline.calibrationResult().threshold * 100).toFixed(1) }}%).
             </p>
           </div>
         } @else {
           <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-            <span class="text-amber-400 font-bold block">1. Target A: {{ targetA().title }}</span>
+            <span class="text-amber-400 font-bold block">1. Alvo A: {{ targetA().title }}</span>
             <p class="text-slate-400 text-[11px] leading-relaxed">
               {{ targetA().historicalContext }}
             </p>
           </div>
 
           <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-            <span class="text-rose-400 font-bold block">2. Target B: {{ targetB().title }}</span>
+            <span class="text-rose-400 font-bold block">2. Alvo B: {{ targetB().title }}</span>
             <p class="text-slate-400 text-[11px] leading-relaxed">
               {{ targetB().historicalContext }}
             </p>
           </div>
 
           <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-            <span class="text-emerald-400 font-bold block">3. Conformal Decision</span>
+            <span class="text-emerald-400 font-bold block">3. Decisão Conformal</span>
             <p class="text-slate-400 text-[11px] leading-relaxed">
-              True negative discrimination with alignment score {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%, confirming rigorous control over false positives (&le; {{ (pipeline.alpha() * 100).toFixed(0) }}%).
+              Discriminação de verdadeiro negativo com pontuação de alinhamento de {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%, confirmando controle rigoroso sobre falsos positivos (&le; {{ (pipeline.alpha() * 100).toFixed(0) }}%).
             </p>
           </div>
         }
@@ -378,7 +378,7 @@ export class MelodicContourD3 {
     const xAxis = d3
       .axisBottom(xScale)
       .ticks(Math.min(12, Math.ceil(maxBeat)))
-      .tickFormat((d) => `Beat ${d}`);
+      .tickFormat((d) => `Tempo ${d}`);
 
     svg
       .append('g')
@@ -546,7 +546,7 @@ export class MelodicContourD3 {
         .attr('font-size', '11px')
         .attr('font-family', 'JetBrains Mono, monospace')
         .attr('font-weight', 'bold')
-        .text('DELTA = 0 SEMITONES (100% IDENTICAL MELODIC CONTOUR)');
+        .text('DELTA = 0 SEMITONS (CONTORNO MELÓDICO 100% IDÊNTICO)');
     }
 
     // Playhead glowing lines
