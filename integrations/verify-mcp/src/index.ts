@@ -24,7 +24,7 @@ server.tool(
 
 server.tool(
   "verify_c2pa_claim_signature",
-  "Verify an Arkhe Ed25519 C2PA claim-signature envelope against caller-supplied pinned trust roots. Does not perform standard C2PA/COSE validation, prove trust-root provenance, authenticate the signer or authorize execution.",
+  "Verify a C2PA claim-signature envelope offline against caller-supplied trust roots (supports both legacy arkhe-c2pa-claim-signature-v1 Ed25519 and standard c2pa-cose-sign1-x509-v1 COSE_Sign1 + X.509 profiles). Never grants execution authority.",
   VerifyC2paSignatureInput.shape,
   async (args) => ({
     content: [{ type: "text", text: JSON.stringify(await verifyC2paSignature(args)) }]

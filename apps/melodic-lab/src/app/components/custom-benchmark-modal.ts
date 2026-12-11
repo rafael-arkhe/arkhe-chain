@@ -16,9 +16,9 @@ import { MelodicNote } from '../models/pipeline.model';
               <mat-icon class="text-xl">edit_note</mat-icon>
             </div>
             <div>
-              <h3 class="text-base font-bold text-white">Custom Melodic Comparator</h3>
+              <h3 class="text-base font-bold text-white">Comparador Melódico Personalizado</h3>
               <p class="text-xs text-slate-400">
-                Input custom note sequences or MIDI pitch numbers to test Smith-Waterman alignment
+                Informe sequências de notas personalizadas ou alturas MIDI para testar o alinhamento Smith-Waterman
               </p>
             </div>
           </div>
@@ -35,7 +35,7 @@ import { MelodicNote } from '../models/pipeline.model';
         <div class="p-5 overflow-y-auto space-y-4 text-xs font-mono">
           <!-- Target A Input -->
           <div class="space-y-2 p-3.5 rounded-xl bg-slate-950 border border-amber-500/30">
-            <span class="text-amber-400 font-bold block">TARGET A NOTES (e.g. F4 G4 A4 F4 D4 C4 D4 or 65 67 69 65 62 60 62):</span>
+            <span class="text-amber-400 font-bold block">NOTAS DO ALVO A (ex.: F4 G4 A4 F4 D4 C4 D4 ou 65 67 69 65 62 60 62):</span>
             <input
               type="text"
               [value]="notesInputA()"
@@ -49,21 +49,21 @@ import { MelodicNote } from '../models/pipeline.model';
                 [value]="titleA()"
                 (input)="titleA.set($any($event.target).value)"
                 class="w-1/2 bg-slate-900 border border-slate-800 rounded p-1.5 text-slate-300 text-xs"
-                placeholder="Title A"
+                placeholder="Título A"
               />
               <input
                 type="text"
                 [value]="artistA()"
                 (input)="artistA.set($any($event.target).value)"
                 class="w-1/2 bg-slate-900 border border-slate-800 rounded p-1.5 text-slate-300 text-xs"
-                placeholder="Artist A"
+                placeholder="Artista A"
               />
             </div>
           </div>
 
           <!-- Target B Input -->
           <div class="space-y-2 p-3.5 rounded-xl bg-slate-950 border border-rose-500/30">
-            <span class="text-rose-400 font-bold block">TARGET B NOTES (Alleged Infringement / Comparison):</span>
+            <span class="text-rose-400 font-bold block">NOTAS DO ALVO B (Suposta Infração / Comparação):</span>
             <input
               type="text"
               [value]="notesInputB()"
@@ -77,14 +77,14 @@ import { MelodicNote } from '../models/pipeline.model';
                 [value]="titleB()"
                 (input)="titleB.set($any($event.target).value)"
                 class="w-1/2 bg-slate-900 border border-slate-800 rounded p-1.5 text-slate-300 text-xs"
-                placeholder="Title B"
+                placeholder="Título B"
               />
               <input
                 type="text"
                 [value]="artistB()"
                 (input)="artistB.set($any($event.target).value)"
                 class="w-1/2 bg-slate-900 border border-slate-800 rounded p-1.5 text-slate-300 text-xs"
-                placeholder="Artist B"
+                placeholder="Artista B"
               />
             </div>
           </div>
@@ -97,14 +97,14 @@ import { MelodicNote } from '../models/pipeline.model';
             (click)="closeModal.emit()"
             class="px-4 py-2 rounded-xl border border-slate-700 bg-slate-800 text-slate-300 text-xs font-mono hover:bg-slate-700 transition"
           >
-            Cancel
+            Cancelar
           </button>
           <button
             type="button"
             (click)="applyCustom()"
             class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs font-mono transition shadow-lg shadow-amber-500/20"
           >
-            Apply to Pipeline & Run S-W
+            Aplicar ao Pipeline e Executar S-W
           </button>
         </div>
       </div>
@@ -118,12 +118,12 @@ export class CustomBenchmarkModal {
   readonly error = signal('');
 
   readonly notesInputA = signal<string>('F4 F4 G4 A4 F4 D4 F4 D4 C4 D4 F4 G4 A4 G4 F4 D4');
-  readonly titleA = signal<string>('Custom Melody A');
-  readonly artistA = signal<string>('Composer A');
+  readonly titleA = signal<string>('Melodia Personalizada A');
+  readonly artistA = signal<string>('Compositor A');
 
   readonly notesInputB = signal<string>('F4 F4 G4 A4 F4 D4 F4 D4 C4 D4 F4 G4 A4 G4 F4 D4');
-  readonly titleB = signal<string>('Custom Melody B');
-  readonly artistB = signal<string>('Composer B');
+  readonly titleB = signal<string>('Melodia Personalizada B');
+  readonly artistB = signal<string>('Compositor B');
 
   private parseNotes(str: string): MelodicNote[] {
     const tokens = str.trim().split(/\s+/).filter(Boolean);
@@ -179,15 +179,15 @@ export class CustomBenchmarkModal {
 
     this.pipeline.activeTargetA.set({
       ...curA,
-      title: this.titleA() || 'Custom A',
-      artist: this.artistA() || 'Author A',
+      title: this.titleA() || 'Personalizada A',
+      artist: this.artistA() || 'Autor A',
       notes: notesA,
     });
 
     this.pipeline.activeTargetB.set({
       ...curB,
-      title: this.titleB() || 'Custom B',
-      artist: this.artistB() || 'Author B',
+      title: this.titleB() || 'Personalizada B',
+      artist: this.artistB() || 'Autor B',
       notes: notesB,
     });
 

@@ -1,0 +1,171 @@
+name: staging-promotion
+# Gated release promotion workflow: runs ONLY on protected release branches/tags
+# or manual dispatch with GitHub Environment approval. Untrusted pull requests
+# must never trigger this workflow or access cloud OIDC cluster credentials.
+on:
+  push:
+    branches:
+      - "release/*"
+    tags:
+      - "arkhe-verify-v*"
+  workflow_dispatch:
+    inputs:
+      cloud:
+        description: "Target managed staging cluster cloud provider"
+        type: choice
+        required: true
+        default: aws
+        options:
+          - aws
+          - azure
+      image_repository:
+        description: "OCI image repository (without tag or digest)"
+        type: string
+        required: true
+        default: ghcr.io/rafael-arkhe/arkhe-provenance-mcp
+      image_digest:
+        description: "Immutable sha256 digest of the Cosign-signed release image"
+        type: string
+        required: true
+      unsigned_probe_image:
+        description: "Digest-pinned unsigned image used for negative admission probe"
+        type: string
+        required: true
+      unauthorized_probe_image:
+        description: "Digest-pinned image signed by an unauthorized identity for negative admission probe"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  promote-and-probe-staging:
+    name: staging-admission-${{ inputs.cloud || 'aws' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: staging-${{ inputs.cloud || 'aws' }}
+    permissions:
+      contents: read
+      id-token: write
+      packages: read
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - uses: azure/setup-helm@v4.3.0
+        with:
+          version: v3.17.3
+
+      - name: Validate digest-pinned candidate image reference
+        id: candidate
+        shell: bash
+        env:
+          CLOUD: ${{ inputs.cloud || 'aws' }}
+          IMAGE_REPO: ${{ inputs.image_repository || 'ghcr.io/rafael-arkhe/arkhe-provenance-mcp' }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "image_digest must match ^sha256:[a-f0-9]{64}$" >&2
+            exit 1
+          fi
+          if [[ "$IMAGE_REPO" == *"*"* ]]; then
+            echo "image_repository must not contain wildcards" >&2
+            exit 1
+          fi
+          echo "cloud=${CLOUD}" >> "$GITHUB_OUTPUT"
+          echo "image_ref=${IMAGE_REPO}@${IMAGE_DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate to AWS EKS via OIDC
+        if: ${{ steps.candidate.outputs.cloud == 'aws' }}
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502 # v4
+        with:
+          role-to-assume: ${{ vars.ARKHE_STAGING_AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ vars.ARKHE_STAGING_AWS_REGION }}
+
+      - name: Configure EKS kubeconfig
+        if: ${{ steps.candidate.outputs.cloud == 'aws' }}
+        shell: bash
+        env:
+          CLUSTER_NAME: ${{ vars.ARKHE_STAGING_EKS_CLUSTER }}
+          AWS_REGION: ${{ vars.ARKHE_STAGING_AWS_REGION }}
+        run: |
+          set -euo pipefail
+          aws eks update-kubeconfig --region "$AWS_REGION" --name "$CLUSTER_NAME"
+
+      - name: Authenticate to Azure AKS via OIDC
+        if: ${{ steps.candidate.outputs.cloud == 'azure' }}
+        uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5 # v2
+        with:
+          client-id: ${{ vars.ARKHE_STAGING_AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.ARKHE_STAGING_AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.ARKHE_STAGING_AZURE_SUBSCRIPTION_ID }}
+
+      - name: Configure AKS kubeconfig
+        if: ${{ steps.candidate.outputs.cloud == 'azure' }}
+        shell: bash
+        env:
+          RESOURCE_GROUP: ${{ vars.ARKHE_STAGING_AKS_RESOURCE_GROUP }}
+          CLUSTER_NAME: ${{ vars.ARKHE_STAGING_AKS_CLUSTER }}
+        run: |
+          set -euo pipefail
+          az aks get-credentials --resource-group "$RESOURCE_GROUP" --name "$CLUSTER_NAME" --overwrite-existing
+
+      - name: Render and reconcile ClusterImagePolicy in staging cluster
+        shell: bash
+        env:
+          CLOUD: ${{ steps.candidate.outputs.cloud }}
+          IMAGE_REPO: ${{ inputs.image_repository || 'ghcr.io/rafael-arkhe/arkhe-provenance-mcp' }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+        run: |
+          set -euo pipefail
+          chart=ops/multicloud/charts/arkhe-service
+          helm lint "$chart" -f "$chart/values-$CLOUD.yaml" -f "$chart/values-$CLOUD-staging.yaml" \
+            --set "image.repository=${IMAGE_REPO}" \
+            --set "image.digest=${IMAGE_DIGEST}" \
+            --set configSecret=arkhe-runtime
+          helm template arkhe-staging "$chart" -f "$chart/values-$CLOUD.yaml" -f "$chart/values-$CLOUD-staging.yaml" \
+            --show-only templates/cluster-image-policy.yaml \
+            --set "image.repository=${IMAGE_REPO}" \
+            --set "image.digest=${IMAGE_DIGEST}" \
+            --set configSecret=arkhe-runtime > /tmp/staging-cluster-image-policy.yaml
+          kubectl apply -f /tmp/staging-cluster-image-policy.yaml
+
+      - name: Execute fail-closed staging admission probes
+        shell: bash
+        env:
+          SIGNED_IMAGE: ${{ steps.candidate.outputs.image_ref }}
+          UNSIGNED_IMAGE: ${{ inputs.unsigned_probe_image }}
+          UNAUTHORIZED_IMAGE: ${{ inputs.unauthorized_probe_image }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence-out
+          python3 ops/multicloud/scripts/staging_admission_probe.py \
+            --namespace arkhe-system \
+            --signed-image "$SIGNED_IMAGE" \
+            --unsigned-image "$UNSIGNED_IMAGE" \
+            --unauthorized-image "$UNAUTHORIZED_IMAGE" \
+            --out evidence-out/staging-admission-evidence.json
+
+      - name: Attest staging admission probe evidence via Sigstore OIDC
+        id: attest_probe
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: evidence-out/staging-admission-evidence.json
+          create-storage-record: true
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: staging-admission-evidence-${{ steps.candidate.outputs.cloud }}
+          path: |
+            evidence-out/staging-admission-evidence.json
+            ${{ steps.attest_probe.outputs.bundle-path }}
+          if-no-files-found: error
+          retention-days: 30
