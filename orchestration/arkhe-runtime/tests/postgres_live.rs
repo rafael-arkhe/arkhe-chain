@@ -278,3 +278,557 @@ async fn no_receipt_when_evidence_store_is_unavailable() {
         Err(WorkCommitError::Storage(_))
     ));
 }
+
+#[tokio::test]
+async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
+    use arkhe_core::{
+        review::{
+            HumanReviewEvidence, HumanReviewRecord, HumanVerdict, ReviewDecision, ReviewReason,
+            ReviewVerdict,
+        },
+        work::{ContextEntry, ContextKind, RequestIdentity},
+        worker::CognitiveOperation,
+    };
+    use arkhe_governance::policy_bundle::{sign_policy_bundle, PolicyPayload, TrustStore};
+    use arkhe_kernel::{
+        active_policy::ACTIVE_POLICY_SCHEMA,
+        broker::{
+            CapabilityBroker, CapabilityExecutor, DispatchJournal, ReconciliationOutcome,
+            Reservation, UpstreamStatus,
+        },
+    };
+    use arkhe_runtime::{
+        pg_broker::PgDispatchJournal,
+        policy::RuntimePolicyResolver,
+        server::{build_router, LiveDispatchPipeline, LiveState},
+    };
+    use arkhe_verify_core::{
+        action_proof::{self, ActionProof, Checkpoint, Mandate, Trust, PROFILE},
+        mmr::{build_root_and_proof, profile::PROFILE_DIGEST_HEX},
+    };
+    use arkhe_wormgraph::retention::RetentionPolicy;
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use ed25519_dalek::{Signer, SigningKey};
+    use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Mutex;
+    use tower::ServiceExt;
+
+    let url = std::env::var("ARKHE_TEST_DATABASE_URL")
+        .expect("real non-admin PostgreSQL URL is required");
+    let tenant = format!("pg-broker-{}", uuid::Uuid::new_v4());
+    let other_tenant = format!("pg-broker-other-{}", uuid::Uuid::new_v4());
+    let store = Arc::new(PgWormGraph::connect(&url, &tenant).await.unwrap());
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let policy_signer = SigningKey::from_bytes(&[42u8; 32]);
+    let mut trust_store = TrustStore::new();
+    trust_store
+        .insert_signing("prod-policy-key", &policy_signer)
+        .unwrap();
+
+    // 1. Unsigned / empty-trust / rolled-back bundles fail closed.
+    let bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "prod-v1".into(),
+            statements: json!({
+                "schema": ACTIVE_POLICY_SCHEMA,
+                "allowed_intents": ["Publish", "ApproveExpense"],
+                "review_required_intents": ["Publish"],
+                "allowed_worker_modules": ["analyzer-v1"],
+                "allowed_worker_operations": ["Analyze"],
+                "human_review_modules": ["human-review-v1"],
+                "automatic_review_approved": false
+            }),
+        },
+        2,
+        1,
+        "arkhe-governance",
+        "prod-policy-key",
+        now - 60,
+        now + 3600,
+        &policy_signer,
+    );
+    let mut unsigned = bundle.clone();
+    unsigned.signature = None;
+    assert!(
+        RuntimePolicyResolver::from_signed_bundle(unsigned, trust_store.clone(), 2, None, now)
+            .is_err()
+    );
+    assert!(RuntimePolicyResolver::from_signed_bundle(
+        bundle.clone(),
+        TrustStore::new(),
+        2,
+        None,
+        now
+    )
+    .is_err());
+    assert!(RuntimePolicyResolver::from_signed_bundle(
+        bundle.clone(),
+        trust_store.clone(),
+        3,
+        None,
+        now
+    )
+    .is_err());
+
+    let (resolver, policy_binding) = RuntimePolicyResolver::from_signed_bundle(
+        bundle.clone(),
+        trust_store.clone(),
+        2,
+        None,
+        now,
+    )
+    .unwrap();
+
+    // 2. PgDispatchJournal: kill switch fails closed until initialized & disengaged.
+    let journal = PgDispatchJournal::connect(&url, &tenant).unwrap();
+    assert!(journal.check_global_kill_switch().is_err());
+    let halted = journal.initialize_kill_switch_halted().unwrap();
+    assert!(halted.engaged);
+    assert!(journal.check_global_kill_switch().is_err());
+    let active_ks = journal
+        .disengage_global_kill_switch("ops-lead", "verified production rollout", now)
+        .unwrap();
+    assert!(!active_ks.engaged);
+    assert_eq!(active_ks.epoch, 1);
+
+    // 3. Wire live HTTP /v1/work router with signed policy + PgDispatchJournal + executor.
+    struct CountingExecutor(Arc<AtomicUsize>);
+    impl CapabilityExecutor for CountingExecutor {
+        fn execute(&mut self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(format!("executed:{}", intent.operation_id().to_hex()).into_bytes())
+        }
+    }
+
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let token = "0123456789abcdef0123456789abcdef".to_string();
+    let app = build_router(Arc::new(LiveState {
+        runtime: Runtime {
+            gate: ContainmentGate::new(resolver),
+        },
+        store: store.clone(),
+        policy: policy_binding.clone(),
+        token: token.clone(),
+        actor: "local-operator".into(),
+        retention: RetentionPolicy::default(),
+        dispatch: Some(Arc::new(Mutex::new(LiveDispatchPipeline {
+            journal,
+            executor: Box::new(CountingExecutor(exec_calls.clone())),
+        }))),
+    }));
+
+    // Admit analysis record & human review attestation in PgWormGraph.
+    let source_hash = Digest32([10u8; 32]);
+    let params_hash = Digest32([20u8; 32]);
+    let analysis_worker = WorkerExecutionRecord {
+        classification: None,
+        operation: Some(CognitiveOperation::Analyze),
+        module_id: "analyzer-v1".into(),
+        module_version: "1.0.0".into(),
+        input_digest: source_hash,
+        output_digest: params_hash,
+        evidence_refs: vec![],
+        confidence_bps: None,
+        uncertainty_note: None,
+        execution_id: "exec-publish-1".into(),
+    };
+    store
+        .commit_verified_worker(&analysis_worker)
+        .await
+        .unwrap();
+
+    let route = ReviewDecision {
+        verdict: ReviewVerdict::ReviewRequired,
+        reasons: vec![ReviewReason::HighImpact],
+        review_policy_digest: policy_binding.policy_digest,
+    };
+    let req_id = RequestIdentity::new(uuid::Uuid::new_v4().as_bytes());
+    let mut publish_intent = WorkIntent {
+        requested_by: "local-operator".into(),
+        intent_type: WorkIntentType::Publish,
+        target: Digest32([30u8; 32]),
+        parameters_digest: params_hash,
+        context: vec![],
+        context_refs: vec![],
+        request_identity: req_id,
+        claimed_created_at: now,
+    };
+    let human_record = HumanReviewRecord {
+        reviewer: "reviewer-1".into(),
+        verdict: HumanVerdict::Approve,
+        requested_by: "local-operator".into(),
+        operation_id: publish_intent.operation_id(),
+        parameters_digest: params_hash,
+        analysis_digest: analysis_worker.digest(),
+        policy_digest: policy_binding.policy_digest,
+        routing_digest: route.digest(),
+        reviewed_at: now - 5,
+        expires_at: now + 600,
+    };
+    let human_attestation = WorkerExecutionRecord {
+        classification: None,
+        operation: Some(CognitiveOperation::Decide),
+        module_id: "human-review-v1".into(),
+        module_version: "1.0.0".into(),
+        input_digest: analysis_worker.digest(),
+        output_digest: human_record.digest(),
+        evidence_refs: vec![analysis_worker.digest()],
+        confidence_bps: None,
+        uncertainty_note: None,
+        execution_id: "human-review-exec-1".into(),
+    };
+    store
+        .commit_verified_worker(&human_attestation)
+        .await
+        .unwrap();
+
+    publish_intent.context = vec![
+        ContextEntry {
+            kind: ContextKind::SourceReport,
+            hash: source_hash,
+        },
+        ContextEntry {
+            kind: ContextKind::AnalysisRecord,
+            hash: analysis_worker.digest(),
+        },
+        ContextEntry {
+            kind: ContextKind::ReviewDecision,
+            hash: route.digest(),
+        },
+        ContextEntry {
+            kind: ContextKind::HumanReview,
+            hash: human_attestation.digest(),
+        },
+    ];
+
+    let body = json!({
+        "intent": publish_intent,
+        "worker_record": analysis_worker,
+        "review_decision": route,
+        "human_review": HumanReviewEvidence {
+            review: human_record,
+            attestation: human_attestation,
+        }
+    });
+
+    // Submit protected Publish intent via /v1/work -> 200 OK with authorization & execution receipt.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/work")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp_bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+    let resp_json: Value = serde_json::from_slice(&resp_bytes).unwrap();
+    assert!(resp_json["record_hash"].as_str().is_some());
+    let first_receipt = resp_json["execution_receipt_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+
+    // Replay identical WorkIntent -> returns persisted receipt without calling executor again.
+    let resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/work")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let resp2_bytes = axum::body::to_bytes(resp2.into_body(), 65536)
+        .await
+        .unwrap();
+    let resp2_json: Value = serde_json::from_slice(&resp2_bytes).unwrap();
+    assert_eq!(
+        resp2_json["execution_receipt_digest"].as_str().unwrap(),
+        first_receipt
+    );
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+
+    // Unlisted protected intent (SignContract) -> HTTP 403.
+    let mut unlisted_intent = publish_intent.clone();
+    unlisted_intent.intent_type = WorkIntentType::SignContract;
+    let unlisted_body = json!({
+        "intent": unlisted_intent,
+        "worker_record": analysis_worker,
+    });
+    let resp3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/work")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&unlisted_body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp3.status(), StatusCode::FORBIDDEN);
+
+    // 4. Test nonce reuse & closed AP2 mandate rejection + FORCE RLS isolation on PgDispatchJournal.
+    let mut j1 = PgDispatchJournal::connect(&url, &tenant).unwrap();
+    let op_a = Digest32([0xA1; 32]);
+    let op_b = Digest32([0xB2; 32]);
+    let bind_a = Digest32([0xC3; 32]);
+    let nonce = Digest32([0xD4; 32]);
+    assert!(matches!(
+        j1.reserve_authenticated("op-user", op_a, bind_a, nonce)
+            .unwrap(),
+        Reservation::Acquired
+    ));
+    // Reusing the same nonce on a different operation fails closed.
+    assert!(j1
+        .reserve_authenticated("op-user", op_b, bind_a, nonce)
+        .is_err());
+
+    // Closed AP2 mandate consumption fails closed on reuse across operations.
+    let op_pay1 = Digest32([0xE1; 32]);
+    let op_pay2 = Digest32([0xE2; 32]);
+    let closed_mandate = Digest32([0xF3; 32]);
+    assert!(matches!(
+        j1.reserve_payment("op-user", op_pay1, bind_a, closed_mandate)
+            .unwrap(),
+        Reservation::Acquired
+    ));
+    assert!(j1
+        .reserve_payment("op-user", op_pay2, bind_a, closed_mandate)
+        .is_err());
+
+    // Tenant isolation: another tenant cannot see tenant's uncertain dispatches.
+    let other_journal = PgDispatchJournal::connect(&url, &other_tenant).unwrap();
+    other_journal.initialize_kill_switch_open().unwrap();
+    assert!(other_journal
+        .list_uncertain_dispatches()
+        .unwrap()
+        .is_empty());
+
+    // 5. Simulate executor crash after reservation -> UNCERTAIN -> probe resolution & manual escalation.
+    let (resolver_broker, _) = RuntimePolicyResolver::from_signed_bundle(
+        bundle.clone(),
+        trust_store.clone(),
+        2,
+        None,
+        now,
+    )
+    .unwrap();
+    let expense_intent = WorkIntent {
+        requested_by: "local-operator".into(),
+        intent_type: WorkIntentType::ApproveExpense,
+        target: Digest32([0x55; 32]),
+        parameters_digest: params_hash,
+        context: vec![
+            ContextEntry {
+                kind: ContextKind::SourceReport,
+                hash: source_hash,
+            },
+            ContextEntry {
+                kind: ContextKind::AnalysisRecord,
+                hash: analysis_worker.digest(),
+            },
+        ],
+        context_refs: vec![],
+        request_identity: RequestIdentity::new(uuid::Uuid::new_v4().as_bytes()),
+        claimed_created_at: now,
+    };
+    let mkey = SigningKey::from_bytes(&[11; 32]);
+    let lkey = SigningKey::from_bytes(&[12; 32]);
+    let mandate = Mandate {
+        profile: PROFILE.into(),
+        requested_by: expense_intent.requested_by.clone(),
+        intent_type: expense_intent.intent_type.clone(),
+        operation_id: expense_intent.operation_id(),
+        target: expense_intent.target,
+        policy_digest: policy_binding.policy_digest,
+        allowed_parameters: vec![expense_intent.parameters_digest],
+        issued_at: now - 10,
+        expires_at: now + 600,
+    };
+    let mpayload = action_proof::mandate_bytes(&mandate).unwrap();
+    let (root, steps) = build_root_and_proof(std::slice::from_ref(&mpayload), 0).unwrap();
+    let checkpoint = Checkpoint {
+        profile_digest: PROFILE_DIGEST_HEX.into(),
+        root,
+        leaf_count: 1,
+        issued_at: now - 1,
+    };
+    let proof = ActionProof {
+        mandate,
+        mandate_signature: mkey.sign(&mpayload).to_bytes().to_vec(),
+        checkpoint_signature: lkey
+            .sign(&action_proof::checkpoint_bytes(&checkpoint).unwrap())
+            .to_bytes()
+            .to_vec(),
+        checkpoint: checkpoint.clone(),
+        leaf_index: 0,
+        steps,
+    };
+    let trust = Trust {
+        mandate_key: mkey.verifying_key(),
+        log_key: lkey.verifying_key(),
+        policy_digest: policy_binding.policy_digest,
+        checkpoint,
+        now,
+        max_checkpoint_age: 60,
+    };
+
+    struct CrashThenProbe {
+        calls: Arc<AtomicUsize>,
+        probe_result: Option<Result<UpstreamStatus, String>>,
+    }
+    impl CapabilityExecutor for CrashThenProbe {
+        fn execute(&mut self, _: &WorkIntent) -> Result<Vec<u8>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err("simulated crash after reservation".into())
+        }
+        fn probe_status(
+            &mut self,
+            _: &str,
+            _: Digest32,
+            _: Digest32,
+        ) -> Option<Result<UpstreamStatus, String>> {
+            self.probe_result.clone()
+        }
+    }
+
+    let crash_calls = Arc::new(AtomicUsize::new(0));
+    let mut broker = CapabilityBroker::new(
+        ContainmentGate::new(resolver_broker),
+        PgDispatchJournal::connect(&url, &tenant).unwrap(),
+        CrashThenProbe {
+            calls: crash_calls.clone(),
+            probe_result: Some(Ok(UpstreamStatus::Completed(b"pg-probed-receipt".to_vec()))),
+        },
+    );
+    assert!(broker
+        .execute(
+            &expense_intent,
+            &analysis_worker,
+            &policy_binding,
+            store.as_ref(),
+            &proof,
+            &trust,
+        )
+        .await
+        .is_err());
+    // Blind retry is blocked.
+    assert!(broker
+        .execute(
+            &expense_intent,
+            &analysis_worker,
+            &policy_binding,
+            store.as_ref(),
+            &proof,
+            &trust,
+        )
+        .await
+        .is_err());
+    assert_eq!(crash_calls.load(Ordering::SeqCst), 1);
+
+    let uncertain = broker.journal().list_uncertain_dispatches().unwrap();
+    let slot = uncertain
+        .iter()
+        .find(|u| u.operation_id == expense_intent.operation_id())
+        .expect("crashed dispatch must remain UNCERTAIN in PostgreSQL");
+    assert_eq!(slot.status, "UNCERTAIN");
+    assert_eq!(slot.fence, 1);
+
+    let reconciled = broker
+        .reconcile_uncertain(
+            &slot.caller,
+            slot.operation_id,
+            slot.binding_digest,
+            slot.fence,
+            2,
+        )
+        .unwrap();
+    assert_eq!(
+        reconciled,
+        ReconciliationOutcome::Completed(b"pg-probed-receipt".to_vec())
+    );
+    // Replay now returns the reconciled receipt without calling execute again.
+    let replayed = broker
+        .execute(
+            &expense_intent,
+            &analysis_worker,
+            &policy_binding,
+            store.as_ref(),
+            &proof,
+            &trust,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replayed, b"pg-probed-receipt");
+    assert_eq!(crash_calls.load(Ordering::SeqCst), 1);
+
+    // Escalate an indeterminate UNCERTAIN slot into manual_reconciliation_requests.
+    let (resolver_escalate, _) =
+        RuntimePolicyResolver::from_signed_bundle(bundle, trust_store, 2, None, now).unwrap();
+    let mut broker_esc = CapabilityBroker::new(
+        ContainmentGate::new(resolver_escalate),
+        PgDispatchJournal::connect(&url, &tenant).unwrap(),
+        CrashThenProbe {
+            calls: Arc::new(AtomicUsize::new(0)),
+            probe_result: Some(Ok(UpstreamStatus::Indeterminate(
+                "provider 504 timeout".into(),
+            ))),
+        },
+    );
+    let escalated = broker_esc
+        .reconcile_uncertain("op-user", op_a, bind_a, 1, 2)
+        .unwrap();
+    assert_eq!(
+        escalated,
+        ReconciliationOutcome::EscalatedToManual {
+            reason: "provider 504 timeout".into()
+        }
+    );
+
+    // Confirm row exists in manual_reconciliation_requests under FORCE RLS.
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL ROLE arkhe_read")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+        .bind(&tenant)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let manual_reason: String = sqlx::query_scalar(
+        "SELECT reason FROM manual_reconciliation_requests
+         WHERE tenant_id = $1 AND requested_by = 'op-user' AND operation_id = $2",
+    )
+    .bind(&tenant)
+    .bind(op_a.0.to_vec())
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(manual_reason, "provider 504 timeout");
+}

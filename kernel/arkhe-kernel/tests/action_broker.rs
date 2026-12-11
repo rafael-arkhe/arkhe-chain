@@ -303,3 +303,253 @@ async fn broker_requires_admission_and_never_redispatches_success_or_uncertainty
             .is_err());
     }
 }
+
+type JournalSlotValue = (Digest32, u64, String, Option<Vec<u8>>);
+
+/// Reference journal with fencing and reconciliation support for contract tests.
+#[derive(Default)]
+struct FencedJournal {
+    slots: HashMap<(String, Digest32), JournalSlotValue>,
+    manual_escalations: Vec<(String, Digest32, String)>,
+}
+
+impl DispatchJournal for FencedJournal {
+    fn reserve(
+        &mut self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+    ) -> Result<Reservation, String> {
+        let slot = (caller.into(), operation);
+        if let Some((old, _, status, receipt)) = self.slots.get(&slot) {
+            if old != &binding {
+                return Err("parameter conflict".into());
+            }
+            return Ok(match (status.as_str(), receipt) {
+                ("COMPLETED", Some(r)) => Reservation::Replay(r.clone()),
+                _ => Reservation::Uncertain,
+            });
+        }
+        self.slots
+            .insert(slot, (binding, 1, "UNCERTAIN".into(), None));
+        Ok(Reservation::Acquired)
+    }
+
+    fn complete(
+        &mut self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        receipt: &[u8],
+    ) -> Result<(), String> {
+        let (old, _, status, cached) = self
+            .slots
+            .get_mut(&(caller.into(), operation))
+            .ok_or("missing reservation")?;
+        if *old != binding || status != "UNCERTAIN" || cached.is_some() {
+            return Err("invalid transition".into());
+        }
+        *status = "COMPLETED".into();
+        *cached = Some(receipt.to_vec());
+        Ok(())
+    }
+
+    fn complete_reconciled(
+        &mut self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        expected_fence: u64,
+        receipt: &[u8],
+    ) -> Result<(), String> {
+        let (old, fence, status, cached) = self
+            .slots
+            .get_mut(&(caller.into(), operation))
+            .ok_or("missing reservation")?;
+        if *old != binding || *fence != expected_fence || status != "UNCERTAIN" {
+            return Err("stale fence or invalid reconciliation state".into());
+        }
+        *fence += 1;
+        *status = "COMPLETED".into();
+        *cached = Some(receipt.to_vec());
+        Ok(())
+    }
+
+    fn escalate_manual_reconciliation(
+        &mut self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        expected_fence: u64,
+        reason: &str,
+    ) -> Result<(), String> {
+        let (old, fence, status, _) = self
+            .slots
+            .get_mut(&(caller.into(), operation))
+            .ok_or("missing reservation")?;
+        if *old != binding || *fence != expected_fence || status != "UNCERTAIN" {
+            return Err("stale fence or invalid escalation state".into());
+        }
+        *fence += 1;
+        *status = "RECONCILIATION_REQUIRED".into();
+        self.manual_escalations
+            .push((caller.into(), operation, reason.into()));
+        Ok(())
+    }
+}
+
+struct ProbingExecutor {
+    execute_calls: Arc<AtomicUsize>,
+    probe_calls: Arc<AtomicUsize>,
+    probe_outcome: Option<Result<UpstreamStatus, String>>,
+}
+
+impl CapabilityExecutor for ProbingExecutor {
+    fn execute(&mut self, _: &WorkIntent) -> Result<Vec<u8>, String> {
+        self.execute_calls.fetch_add(1, Ordering::SeqCst);
+        Err("simulated crash after reservation".into())
+    }
+
+    fn probe_status(
+        &mut self,
+        _caller: &str,
+        _operation_id: Digest32,
+        _binding: Digest32,
+    ) -> Option<Result<UpstreamStatus, String>> {
+        self.probe_calls.fetch_add(1, Ordering::SeqCst);
+        self.probe_outcome.clone()
+    }
+}
+
+#[tokio::test]
+async fn signed_policy_dispatch_and_bounded_reconciliation() {
+    use arkhe_governance::policy_bundle::{sign_policy_bundle, PolicyPayload, TrustStore};
+    use arkhe_kernel::active_policy::{SignedPolicyResolver, ACTIVE_POLICY_SCHEMA};
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let policy_signer = SigningKey::from_bytes(&[77u8; 32]);
+    let mut trust_store = TrustStore::new();
+    trust_store
+        .insert_signing("policy-key-1", &policy_signer)
+        .unwrap();
+    let bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "signed-prod".into(),
+            statements: serde_json::json!({
+                "schema": ACTIVE_POLICY_SCHEMA,
+                "allowed_intents": ["ApproveExpense"],
+                "allowed_worker_modules": ["test"],
+                "allowed_worker_operations": ["Analyze"]
+            }),
+        },
+        1,
+        1,
+        "arkhe-governance",
+        "policy-key-1",
+        now - 60,
+        now + 3600,
+        &policy_signer,
+    );
+    let (resolver, policy) =
+        SignedPolicyResolver::from_bundle(bundle, trust_store, 1, now).unwrap();
+
+    // Build intent, worker, and action proof bound to the signed policy digest.
+    let (intent, worker, _, store, mut proof, mut trust) = fixture();
+    let key = SigningKey::from_bytes(&[11; 32]);
+    let log = SigningKey::from_bytes(&[12; 32]);
+    proof.mandate.policy_digest = policy.policy_digest;
+    let payload = mandate_bytes(&proof.mandate).unwrap();
+    let (root, steps) = build_root_and_proof(std::slice::from_ref(&payload), 0).unwrap();
+    let checkpoint = Checkpoint {
+        profile_digest: PROFILE_DIGEST_HEX.into(),
+        root,
+        leaf_count: 1,
+        issued_at: 20,
+    };
+    proof.mandate_signature = key.sign(&payload).to_bytes().to_vec();
+    proof.checkpoint_signature = log
+        .sign(&checkpoint_bytes(&checkpoint).unwrap())
+        .to_bytes()
+        .to_vec();
+    proof.checkpoint = checkpoint.clone();
+    proof.steps = steps;
+    trust.policy_digest = policy.policy_digest;
+    trust.checkpoint = checkpoint;
+
+    let mandate_digest = verify(&proof, &intent, &trust).unwrap();
+    let mut bytes = intent.parameters_digest.0.to_vec();
+    bytes.extend_from_slice(&mandate_digest.0);
+    bytes.extend_from_slice(&policy.policy_digest.0);
+    let binding = Digest32::blake3(b"AKG:BROKER:DISPATCH:v1\0", &bytes);
+
+    // 1. Crash after reservation leaves UNCERTAIN, blocks blind retry, then resolves via probe.
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let mut broker = CapabilityBroker::new(
+        ContainmentGate::new(resolver.clone()),
+        FencedJournal::default(),
+        ProbingExecutor {
+            execute_calls: exec_calls.clone(),
+            probe_calls: probe_calls.clone(),
+            probe_outcome: Some(Ok(UpstreamStatus::Completed(b"probed-receipt".to_vec()))),
+        },
+    );
+    assert!(broker
+        .execute(&intent, &worker, &policy, &store, &proof, &trust)
+        .await
+        .is_err());
+    // Blind retry is blocked; execute is not called a second time.
+    assert!(broker
+        .execute(&intent, &worker, &policy, &store, &proof, &trust)
+        .await
+        .is_err());
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+
+    let outcome = broker
+        .reconcile_uncertain(&intent.requested_by, intent.operation_id(), binding, 1, 3)
+        .unwrap();
+    assert_eq!(
+        outcome,
+        ReconciliationOutcome::Completed(b"probed-receipt".to_vec())
+    );
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+    // Subsequent replay returns the reconciled receipt without calling execute again.
+    let replayed = broker
+        .execute(&intent, &worker, &policy, &store, &proof, &trust)
+        .await
+        .unwrap();
+    assert_eq!(replayed, b"probed-receipt");
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Indeterminate probe exhausts bound and escalates to manual_reconciliation_requests.
+    let exec_calls2 = Arc::new(AtomicUsize::new(0));
+    let probe_calls2 = Arc::new(AtomicUsize::new(0));
+    let mut broker2 = CapabilityBroker::new(
+        ContainmentGate::new(resolver),
+        FencedJournal::default(),
+        ProbingExecutor {
+            execute_calls: exec_calls2.clone(),
+            probe_calls: probe_calls2.clone(),
+            probe_outcome: Some(Ok(UpstreamStatus::Indeterminate("upstream timeout".into()))),
+        },
+    );
+    assert!(broker2
+        .execute(&intent, &worker, &policy, &store, &proof, &trust)
+        .await
+        .is_err());
+    let escalated = broker2
+        .reconcile_uncertain(&intent.requested_by, intent.operation_id(), binding, 1, 2)
+        .unwrap();
+    assert_eq!(
+        escalated,
+        ReconciliationOutcome::EscalatedToManual {
+            reason: "upstream timeout".into()
+        }
+    );
+    assert_eq!(probe_calls2.load(Ordering::SeqCst), 2);
+    assert_eq!(exec_calls2.load(Ordering::SeqCst), 1);
+    assert_eq!(broker2.journal().manual_escalations.len(), 1);
+}

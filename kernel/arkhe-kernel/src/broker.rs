@@ -75,6 +75,46 @@ pub trait DispatchJournal {
         binding: Digest32,
         receipt: &[u8],
     ) -> Result<(), String>;
+    /// Finalize an `UNCERTAIN` reservation after an authenticated upstream status
+    /// probe confirms completion, advancing the monotonic fencing token.
+    fn complete_reconciled(
+        &mut self,
+        _caller: &str,
+        _operation: Digest32,
+        _binding: Digest32,
+        _expected_fence: u64,
+        _receipt: &[u8],
+    ) -> Result<(), String> {
+        Err("journal lacks fenced reconciliation completion".into())
+    }
+    /// Escalate an `UNCERTAIN` reservation that could not be resolved by bounded
+    /// upstream probes into `manual_reconciliation_requests`.
+    fn escalate_manual_reconciliation(
+        &mut self,
+        _caller: &str,
+        _operation: Digest32,
+        _binding: Digest32,
+        _expected_fence: u64,
+        _reason: &str,
+    ) -> Result<(), String> {
+        Err("journal lacks manual reconciliation escalation".into())
+    }
+}
+
+/// Result of an idempotent upstream status probe keyed by deterministic operation ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpstreamStatus {
+    /// Authenticated upstream status query confirmed the effect completed with this receipt.
+    Completed(Vec<u8>),
+    /// Upstream outcome remains indeterminate; never blindly retry.
+    Indeterminate(String),
+}
+
+/// Outcome of a bounded reconciliation pass over an `UNCERTAIN` dispatch slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconciliationOutcome {
+    Completed(Vec<u8>),
+    EscalatedToManual { reason: String },
 }
 
 /// A trusted host implements this against one configured capability. The agent
@@ -435,5 +475,76 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
         self.journal
             .complete(&intent.requested_by, id, binding, &receipt)?;
         Ok(receipt)
+    }
+
+    pub fn journal(&self) -> &J {
+        &self.journal
+    }
+
+    pub fn journal_mut(&mut self) -> &mut J {
+        &mut self.journal
+    }
+
+    /// Bounded reconciliation for an `UNCERTAIN` dispatch slot.
+    ///
+    /// Never retries `executor.execute(...)` blindly. Only transitions
+    /// `UNCERTAIN -> COMPLETED` when an authenticated upstream status probe
+    /// confirms completion with a receipt; otherwise escalates to
+    /// `manual_reconciliation_requests` after at most `max_probes` attempts.
+    pub fn reconcile_uncertain(
+        &mut self,
+        caller: &str,
+        operation_id: Digest32,
+        binding: Digest32,
+        expected_fence: u64,
+        max_probes: usize,
+    ) -> Result<ReconciliationOutcome, String> {
+        let attempts = max_probes.max(1);
+        let mut last_reason = "upstream status indeterminate".to_string();
+        for _ in 0..attempts {
+            match self.executor.probe_status(caller, operation_id, binding) {
+                None => {
+                    let reason = "executor lacks idempotent status probe".to_string();
+                    self.journal.escalate_manual_reconciliation(
+                        caller,
+                        operation_id,
+                        binding,
+                        expected_fence,
+                        &reason,
+                    )?;
+                    return Ok(ReconciliationOutcome::EscalatedToManual { reason });
+                }
+                Some(Ok(UpstreamStatus::Completed(receipt))) => {
+                    self.journal.complete_reconciled(
+                        caller,
+                        operation_id,
+                        binding,
+                        expected_fence,
+                        &receipt,
+                    )?;
+                    return Ok(ReconciliationOutcome::Completed(receipt));
+                }
+                Some(Ok(UpstreamStatus::Indeterminate(reason))) => {
+                    if !reason.trim().is_empty() {
+                        last_reason = reason;
+                    }
+                }
+                Some(Err(err)) => {
+                    if !err.trim().is_empty() {
+                        last_reason = format!("upstream probe error: {err}");
+                    }
+                }
+            }
+        }
+        self.journal.escalate_manual_reconciliation(
+            caller,
+            operation_id,
+            binding,
+            expected_fence,
+            &last_reason,
+        )?;
+        Ok(ReconciliationOutcome::EscalatedToManual {
+            reason: last_reason,
+        })
     }
 }
