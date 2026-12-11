@@ -13,6 +13,7 @@
     "test:http": "node scripts/http-smoke.mjs"
   },
   "dependencies": {
+    "@arkhe/i18n-pt-br": "workspace:*",
     "next": "15.5.28",
     "react": "18.3.1",
     "react-dom": "18.3.1",

@@ -1,14 +1,44 @@
+const I18N_FALLBACK = {};
+let I18N_MESSAGES = I18N_FALLBACK;
+
+function t(key, fallback) {
+  return I18N_MESSAGES[key] ?? fallback ?? key;
+}
+
+async function hydrateStaticI18n() {
+  document.documentElement.lang = "pt-BR";
+  try {
+    const response = await fetch("./i18n.pt-br.json", { cache: "no-store" });
+    if (response.ok) {
+      const payload = await response.json();
+      if (payload && payload.messages) {
+        I18N_MESSAGES = payload.messages;
+        for (const node of document.querySelectorAll("[data-i18n]")) {
+          const key = node.getAttribute("data-i18n");
+          if (key && I18N_MESSAGES[key]) {
+            node.textContent = I18N_MESSAGES[key];
+          }
+        }
+      }
+    }
+  } catch {
+    // Mantém os textos estáticos em pt-BR já presentes no HTML.
+  }
+}
+
+hydrateStaticI18n();
+
 const MEASURED = [
-  ["perception", "Perception"],
-  ["generation", "Generation"],
-  ["attention", "Attention"],
-  ["learning", "Learning"],
-  ["memory", "Memory"],
-  ["reasoning", "Reasoning"],
-  ["metacognition", "Metacognition"],
-  ["executive_function", "Executive function"],
-  ["problem_solving", "Problem solving"],
-  ["social_cognition", "Social cognition"],
+  ["perception", "Percepção"],
+  ["generation", "Geração"],
+  ["attention", "Atenção"],
+  ["learning", "Aprendizado"],
+  ["memory", "Memória"],
+  ["reasoning", "Raciocínio"],
+  ["metacognition", "Metacognição"],
+  ["executive_function", "Função executiva"],
+  ["problem_solving", "Resolução de problemas"],
+  ["social_cognition", "Cognição social"],
 ];
 
 function badge(text, kind) {

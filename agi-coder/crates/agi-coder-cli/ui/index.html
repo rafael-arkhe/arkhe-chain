@@ -1,59 +1,59 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="pt-BR">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>AGI</title>
+    <title>AGI — Auditoria Local</title>
     <link rel="stylesheet" href="/console.css" />
   </head>
   <body>
-    <a class="skip" href="#main">Skip to content</a>
+    <a class="skip" href="#main" data-i18n="a11y.skip">Pular para o conteúdo</a>
     <div class="shell">
       <aside class="side">
-        <p class="brand-name">AGI</p>
-        <p class="brand-meta">Local audit of this process. It does not declare AGI.</p>
-        <nav class="jumps" aria-label="On this page">
-          <a href="#step-grid">Check a grid</a>
-          <a href="#step-arc3">Interactive frame</a>
-          <a href="#step-faculties">Faculty checks</a>
-          <a href="#step-separation">Compare keys</a>
-          <a href="#step-receipt">Receipt and bundle</a>
-          <a href="#step-log">Session log</a>
-          <a href="#catalog">Pending catalog</a>
-          <a href="#step-tools">Plan and demo</a>
+        <p class="brand-name" data-i18n="brand.name">AGI</p>
+        <p class="brand-meta" data-i18n="brand.meta">Auditoria local deste processo. Não declara AGI.</p>
+        <nav class="jumps" aria-label="Nesta página">
+          <a href="#step-grid" data-i18n="nav.grid">Verificar uma grade</a>
+          <a href="#step-arc3" data-i18n="nav.arc3">Quadro interativo</a>
+          <a href="#step-faculties" data-i18n="nav.faculties">Verificações de faculdade</a>
+          <a href="#step-separation" data-i18n="nav.separation">Comparar chaves</a>
+          <a href="#step-receipt" data-i18n="nav.receipt">Recibo e pacote</a>
+          <a href="#step-log" data-i18n="nav.log">Log da sessão</a>
+          <a href="#catalog" data-i18n="nav.catalog">Catálogo pendente</a>
+          <a href="#step-tools" data-i18n="nav.tools">Plano e demonstração</a>
         </nav>
       </aside>
       <div class="workspace">
     <header class="top">
-      <p id="assessment-verdict" class="verdict" role="status">Loading this process.</p>
+      <p id="assessment-verdict" class="verdict" role="status" data-i18n="status.loadingProcess">Carregando este processo.</p>
     </header>
     <aside id="authority-banner" class="banner">
-      <p class="banner-title">This process has no authority</p>
-      <p>Authority <span id="authority-value">false</span>. Runtime verified <span id="runtime-value">false</span>. declares_agi stays false.</p>
+      <p class="banner-title" data-i18n="banner.title">Este processo não possui autoridade</p>
+      <p>Autoridade <span id="authority-value">false</span>. Runtime verificado <span id="runtime-value">false</span>. declares_agi permanece false.</p>
     </aside>
-    <p id="next-step" class="next">Loading the next action.</p>
+    <p id="next-step" class="next" data-i18n="status.loadingNext">Carregando a próxima ação.</p>
     <main id="main">
       <section id="step-grid" class="step">
         <div class="step-copy">
           <p class="step-index">1</p>
-          <h1>Check a grid</h1>
-          <p>Runs identity, transpose, flip_horizontal, or flip_vertical. This does not score ARC-AGI. Only L1 can be placed, and only after the test output matches.</p>
+          <h1 data-i18n="grid.title">Verificar uma grade</h1>
+          <p data-i18n="grid.description">Executa identity, transpose, flip_horizontal ou flip_vertical. Isto não pontua ARC-AGI. Apenas L1 pode ser posicionado, e somente após a saída de teste coincidir.</p>
         </div>
         <div class="step-body">
           <form id="arc-form">
-            <label for="arc-task">Grid task</label>
+            <label for="arc-task" data-i18n="grid.taskLabel">Tarefa de grade</label>
             <textarea id="arc-task" name="task" required rows="8">{"program":"transpose","train":[{"input":[[1,2],[3,4]],"output":[[1,3],[2,4]]}],"test_input":[[0,1],[2,3]],"test_output":[[0,2],[1,3]],"cost_micro_usd":2,"tokens":3}</textarea>
-            <p class="hint">Train pairs must already match the program. Cost and tokens are your integers. The ratio 1/(cost+tokens) appears only after a pass with both greater than zero.</p>
+            <p class="hint" data-i18n="grid.hint">Os pares de treino já devem corresponder ao programa. Custo e tokens são inteiros fornecidos por você. A razão 1/(custo+tokens) aparece apenas após aprovação com ambos maiores que zero.</p>
             <p id="grid-error" class="alert" role="alert" hidden></p>
             <div class="actions">
-              <button class="primary" type="submit">Run grid check</button>
-              <button class="secondary" id="grid-handoff" type="button">Hand this grid to the related checks</button>
+              <button class="primary" type="submit" data-i18n="grid.run">Executar verificação de grade</button>
+              <button class="secondary" id="grid-handoff" type="button" data-i18n="grid.handoff">Enviar esta grade para as verificações relacionadas</button>
             </div>
             <p id="handoff-note" class="hint"></p>
           </form>
           <div class="result-pane">
-            <p id="grid-summary" class="empty">No grid check in this process yet.</p>
-            <div id="arc-grid" class="grid" role="img" aria-label="Output grid from the latest check" hidden></div>
+            <p id="grid-summary" class="empty" data-i18n="grid.empty">Nenhuma verificação de grade neste processo ainda.</p>
+            <div id="arc-grid" class="grid" role="img" aria-label="Grade de saída da última verificação" hidden></div>
             <p id="efficiency" class="hint"></p>
             <ol id="arc-trace"></ol>
           </div>
@@ -62,25 +62,25 @@
 
       <section id="step-arc3" class="step">
         <div class="step-copy">
-          <h2>Interactive frame</h2>
-          <p>local-seek has three levels. Keys 1–5, undo, and a cell click follow the public ARC-AGI-3 turn shape. Level 3 has walls: a blocked step still counts and the marker stays. A finished level shows the steps taken over the known shortest path in this frame. That ratio is not an RHAE score. The command and this page continue observations/local-seek.json.</p>
+          <h2 data-i18n="arc3.title">Quadro interativo</h2>
+          <p>local-seek possui três níveis. As teclas 1–5, desfazer e clique em célula seguem o formato público de turno do ARC-AGI-3. O nível 3 tem paredes: um passo bloqueado ainda conta e o marcador permanece. Um nível concluído mostra os passos dados sobre o menor caminho conhecido neste quadro. Essa razão não é uma pontuação RHAE. O comando e esta página continuam observations/local-seek.json.</p>
         </div>
-        <p id="arc3-status" class="empty">No interactive frame yet.</p>
-        <div id="arc3-grid" class="grid" role="img" aria-label="Local interactive frame" hidden></div>
+        <p id="arc3-status" class="empty" data-i18n="arc3.statusEmpty">Nenhum quadro interativo ainda.</p>
+        <div id="arc3-grid" class="grid" role="img" aria-label="Quadro interativo local" hidden></div>
         <ul class="legend">
-          <li><span data-c="1"></span> Marker</li>
-          <li><span data-c="2"></span> Goal</li>
-          <li><span data-c="3"></span> Mark</li>
-          <li><span data-c="4"></span> Wall</li>
+          <li><span data-c="1"></span> <span data-i18n="arc3.legend.marker">Marcador</span></li>
+          <li><span data-c="2"></span> <span data-i18n="arc3.legend.goal">Objetivo</span></li>
+          <li><span data-c="3"></span> <span data-i18n="arc3.legend.mark">Marca</span></li>
+          <li><span data-c="4"></span> <span data-i18n="arc3.legend.wall">Parede</span></li>
         </ul>
         <div class="actions">
-          <button type="button" data-arc3="1">1 right</button>
-          <button type="button" data-arc3="2">2 left</button>
-          <button type="button" data-arc3="3">3 down</button>
-          <button type="button" data-arc3="4">4 up</button>
-          <button type="button" data-arc3="5">5 wait</button>
-          <button type="button" data-arc3="undo">Undo</button>
-          <button type="button" data-arc3="reset">Reset</button>
+          <button type="button" data-arc3="1" data-i18n="arc3.btn.right">1 direita</button>
+          <button type="button" data-arc3="2" data-i18n="arc3.btn.left">2 esquerda</button>
+          <button type="button" data-arc3="3" data-i18n="arc3.btn.down">3 baixo</button>
+          <button type="button" data-arc3="4" data-i18n="arc3.btn.up">4 cima</button>
+          <button type="button" data-arc3="5">5 aguardar</button>
+          <button type="button" data-arc3="undo">Desfazer</button>
+          <button type="button" data-arc3="reset">Reiniciar</button>
         </div>
         <form id="arc3-click">
           <label for="arc3-x">Click column</label>
