@@ -88,6 +88,19 @@ pub struct LoadedActiveBundle {
     pub activation_event_digest: String,
 }
 
+/// Durable mirror outbox entry retaining a signed governed receipt or checkpoint
+/// in local SQLite WAL until it is asynchronously mirrored into `PgWormGraph`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingMirrorEnvelope {
+    pub seq: u64,
+    pub record_hash: [u8; 32],
+    pub kind: String,
+    pub envelope_json: String,
+    pub payload_json: String,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+}
+
 struct StagedBundle {
     bundle_json: String,
     candidate_bytes: Vec<u8>,
@@ -127,14 +140,15 @@ impl SqliteActivationStore {
 
         let schema_ready: bool = conn
             .query_row(
-                "SELECT COUNT(*) = 5 FROM sqlite_master
+                "SELECT COUNT(*) = 6 FROM sqlite_master
                  WHERE type = 'table'
                    AND name IN (
                      'activation_active',
                      'activation_consumed',
                      'activation_outbox',
                      'activation_bundles',
-                     'review_approvals_consumed'
+                     'review_approvals_consumed',
+                     'governed_receipt_mirror_outbox'
                    )",
                 [],
                 |r| r.get(0),
@@ -191,6 +205,18 @@ impl SqliteActivationStore {
                     activation_event_digest TEXT NOT NULL,
                     consumed_at INTEGER NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS governed_receipt_mirror_outbox (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    record_hash BLOB NOT NULL UNIQUE,
+                    kind TEXT NOT NULL,
+                    envelope_json TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    mirrored INTEGER NOT NULL DEFAULT 0 CHECK(mirrored IN (0, 1)),
+                    last_error TEXT,
+                    created_at INTEGER NOT NULL,
+                    mirrored_at INTEGER
+                );
                 ",
             )
             .map_err(|e| format_sqlite_err(&e))?;
@@ -206,6 +232,126 @@ impl SqliteActivationStore {
     /// Arm a controlled crash point for subprocess durability tests.
     pub fn set_fault_injection(&mut self, fault: FaultInjection) {
         self.fault = fault;
+    }
+
+    /// Durably enqueue a signed receipt or checkpoint envelope in local SQLite WAL
+    /// for asynchronous mirroring into `PgWormGraph`. Idempotent on `record_hash`.
+    pub fn enqueue_mirror_envelope(
+        &mut self,
+        record_hash: &[u8; 32],
+        kind: &str,
+        envelope_json: &str,
+        payload_json: &str,
+        created_at: i64,
+    ) -> Result<u64, String> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format_sqlite_err(&e))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO governed_receipt_mirror_outbox(
+                record_hash, kind, envelope_json, payload_json, mirrored, created_at
+             ) VALUES(?1, ?2, ?3, ?4, 0, ?5)",
+            params![&record_hash[..], kind, envelope_json, payload_json, created_at],
+        )
+        .map_err(|e| format_sqlite_err(&e))?;
+        let seq: i64 = tx
+            .query_row(
+                "SELECT seq FROM governed_receipt_mirror_outbox WHERE record_hash = ?1",
+                params![&record_hash[..]],
+                |r| r.get(0),
+            )
+            .map_err(|e| format_sqlite_err(&e))?;
+        tx.commit().map_err(|e| format_sqlite_err(&e))?;
+        u64::try_from(seq).map_err(|_| "negative mirror outbox seq".to_string())
+    }
+
+    /// List pending (unmirrored) envelopes in strict FIFO order.
+    pub fn list_pending_mirror_envelopes(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<PendingMirrorEnvelope>, String> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT seq, record_hash, kind, envelope_json, payload_json, last_error, created_at
+                 FROM governed_receipt_mirror_outbox
+                 WHERE mirrored = 0
+                 ORDER BY seq ASC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format_sqlite_err(&e))?;
+        let rows = stmt
+            .query_map(params![limit_i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            })
+            .map_err(|e| format_sqlite_err(&e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (seq, hash_bytes, kind, envelope_json, payload_json, last_error, created_at) =
+                row.map_err(|e| format_sqlite_err(&e))?;
+            let hash_arr: [u8; 32] = hash_bytes
+                .try_into()
+                .map_err(|_| "corrupted record_hash in governed_receipt_mirror_outbox".to_string())?;
+            out.push(PendingMirrorEnvelope {
+                seq: u64::try_from(seq).map_err(|_| "negative mirror outbox seq".to_string())?,
+                record_hash: hash_arr,
+                kind,
+                envelope_json,
+                payload_json,
+                last_error,
+                created_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Mark a queued mirror envelope as durably mirrored into `PgWormGraph`.
+    pub fn mark_mirror_envelope_mirrored(&mut self, seq: u64, mirrored_at: i64) -> Result<(), String> {
+        let seq_i64 = i64::try_from(seq).map_err(|_| "mirror outbox seq overflow".to_string())?;
+        self.conn
+            .execute(
+                "UPDATE governed_receipt_mirror_outbox
+                 SET mirrored = 1, last_error = NULL, mirrored_at = ?2
+                 WHERE seq = ?1",
+                params![seq_i64, mirrored_at],
+            )
+            .map_err(|e| format_sqlite_err(&e))?;
+        Ok(())
+    }
+
+    /// Record the last mirror failure without dropping or re-executing the local receipt.
+    pub fn record_mirror_envelope_error(&mut self, seq: u64, err: &str) -> Result<(), String> {
+        let seq_i64 = i64::try_from(seq).map_err(|_| "mirror outbox seq overflow".to_string())?;
+        self.conn
+            .execute(
+                "UPDATE governed_receipt_mirror_outbox SET last_error = ?2 WHERE seq = ?1",
+                params![seq_i64, err],
+            )
+            .map_err(|e| format_sqlite_err(&e))?;
+        Ok(())
+    }
+
+    /// Count unmirrored envelopes still queued in local SQLite WAL.
+    pub fn pending_mirror_count(&self) -> Result<usize, String> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM governed_receipt_mirror_outbox WHERE mirrored = 0",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format_sqlite_err(&e))?;
+        usize::try_from(count).map_err(|_| "negative pending mirror count".to_string())
     }
 
     /// Atomically consume a single-use review approval bound to `(action_digest,

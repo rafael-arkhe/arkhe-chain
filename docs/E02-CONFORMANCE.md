@@ -2,7 +2,7 @@
 
 Escopo: cobertura dos requisitos de §8 e da fronteira de confiança dos recibos.
 Não mede cobertura de linhas/ramos e não constitui auditoria externa.
-Este relatório suporta o freeze local `arkhe-e02@1`, registado em
+Este relatório suporta o freeze local `arkhe-e02@1`, registrado em
 `specs/e02/README.md`; não constitui publicação de release.
 
 ## Reprodução
@@ -20,7 +20,7 @@ Os testes não regeneram fixtures e não alteram o dataset ancorado real.
 
 ## Casos obrigatórios de §8
 
-| Casos | Ficheiros (prefixos) | Resultado esperado |
+| Casos | Arquivos (prefixos) | Resultado esperado |
 |---|---|---|
 | 1–3 | `01`, `02`, `03` | `VERIFIED`, n=1/5/7, prova reconstruída validada pelo WASM Rust |
 | 4–5 | `04`, `05` | `VERIFIED`, provas pré-computadas coincidentes / proveniência assinada |
@@ -32,10 +32,10 @@ Os testes não regeneram fixtures e não alteram o dataset ancorado real.
 | 24 | `24-duplicate-json-key` | `DATASET_INVALID`, chave JSON duplicada |
 | 25 | `25-failed-transaction` | `TX_FAILED` |
 | 26 | `26-0-memos`, `26-2-memos` | `MEMO_MISSING`, `MEMO_MULTIPLE` |
-| 27 | `27` | `ARTIFACT_INVALID`, folha não canónica mas root e memos coerentes |
+| 27 | `27` | `ARTIFACT_INVALID`, folha não canônica mas root e memos coerentes |
 | 28–31 | `28`–`31` | `ANCHOR_N_MISMATCH`, `DATASET_INVALID` (1041 bytes, 33 passos, formato de proveniência) |
 
-Todos os 32 ficheiros passam pelo runner `e02_conformance.test.mjs` em Node e
+Todos os 32 arquivos passam pelo runner `e02_conformance.test.mjs` em Node e
 no motor browser, com paridade da saída completa. O caso 5 tem assinatura
 Ed25519 verificada separadamente usando a chave pública indicada por `kid`.
 Os positivos são comparados com `verify_mmr` do WASM Rust; o builder também tem
@@ -89,10 +89,10 @@ existe sob este alfabeto; não é uma lacuna de conformidade.
 | Proveniência | Formato inválido rejeitado em 31; chave desconhecida/assinatura não autenticada não é erro v1 (teste já existente `provenance is surfaced but does not change the commitment`) |
 | Timeout/erro RPC | `confirmation fails closed on error and timeout` em `e02_anchor.test.mjs`: prazo esgotado e RPC rejeitado com `TimeoutError`. O ancorador lança erro; não emite laudo de sucesso. O verificador offline não chama RPC e não produz artificialmente `RPC_UNAVAILABLE`. |
 | Exceções | API Node captura exceção de entrada; motor browser captura erro do WASM; ambos falham fechados |
-| Smoke real | Teste reproduz os três ficheiros capturados em devnet e compara Node/browser, com o aviso obrigatório. Nenhum envio adicional é necessário. |
+| Smoke real | Teste reproduz os três arquivos capturados em devnet e compara Node/browser, com o aviso obrigatório. Nenhum envio adicional é necessário. |
 
 Aceitar um limite estrutural no parser não significa aceitar uma folha arbitrária
-como artefacto válido nem uma prova arbitrária como inclusão. Cada camada valida
+como artefato válido nem uma prova arbitrária como inclusão. Cada camada valida
 o seu próprio requisito. A UI/API existente aplica ainda um limite de upload de
 256 KiB; não se afirma que a UI aceita todo dataset permitido pelo perfil.
 

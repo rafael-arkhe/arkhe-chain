@@ -18,3 +18,8 @@ ingress:
   className: ""
   host: ""
   tlsSecret: ""
+admissionPolicy:
+  enabled: true
+  name: arkhe-signed-images
+  images: []
+  authorities: []

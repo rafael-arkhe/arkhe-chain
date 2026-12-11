@@ -1,0 +1,559 @@
+<body class="bg-background text-text-primary antialiased min-h-screen flex flex-col font-body-md select-text">
+<!-- TOP APP BAR (Shared Component) -->
+<header class="w-full px-6 h-14 flex items-center justify-between border-b border-border-subtle bg-canvas-base max-w-full fixed top-0 left-0 right-0 z-50">
+<div class="flex items-center gap-6">
+<div class="flex items-center gap-2">
+<span class="w-2.5 h-2.5 bg-primary rounded-none"></span>
+<span class="text-headline-sm font-headline-sm font-semibold tracking-tight text-primary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.arkhe_protocol_engine"}}</span>
+</div>
+<div class="hidden lg:flex items-center pl-4 border-l border-border-subtle">
+<div class="relative flex items-center">
+<span class="material-symbols-outlined text-text-tertiary absolute left-2.5 text-[18px]">search</span>
+<input class="bg-canvas-subtle border border-border-subtle pl-8 pr-3 py-1 text-code-inline font-code-inline text-text-primary w-80 focus:outline-none focus:border-primary placeholder:text-text-tertiary rounded" placeholder="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.filtrar_por_merkle_leaf_hash_blake3"}}" type="text"/>
+</div>
+</div>
+</div>
+<!-- Active Navigation Logic: "Revocation Registry" Active -->
+<nav class="hidden md:flex items-center gap-6 h-full">
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150 text-body-sm font-body-sm" href="#">{{t "common.audit_trail"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150 text-body-sm font-body-sm" href="#">{{t "common.inclusion_proofs"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150 text-body-sm font-body-sm" href="#">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.wormgraph"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150 text-body-sm font-body-sm" href="#">{{t "common.hardware_enclaves"}}</a>
+<a class="text-text-primary font-semibold border-b-2 border-primary h-full flex items-center pt-0.5 text-body-sm font-body-sm" href="#">{{t "common.revocation_registry"}}</a>
+</nav>
+<div class="flex items-center gap-3">
+<button class="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 border border-border-muted text-text-primary bg-canvas-base hover:bg-canvas-subtle font-label-sm text-label-sm rounded transition-colors duration-150">
+<span class="material-symbols-outlined text-[16px]">terminal</span>
+<span>{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.exportar_jcs"}}</span>
+</button>
+<button class="inline-flex items-center gap-1.5 px-3 py-1.5 bg-primary text-on-primary font-label-sm text-label-sm rounded hover:bg-text-secondary transition-colors duration-150">
+<span class="material-symbols-outlined text-[16px]">verified_user</span>
+<span>{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.verificar_offline_wasm"}}</span>
+</button>
+<div class="flex items-center gap-1 pl-2 border-l border-border-subtle">
+<button class="p-1.5 text-text-secondary hover:text-text-primary hover:bg-canvas-subtle rounded transition-colors duration-150" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.content_copy"}}">
+<span class="material-symbols-outlined text-[18px]">content_copy</span>
+</button>
+<button class="p-1.5 text-text-secondary hover:text-text-primary hover:bg-canvas-subtle rounded transition-colors duration-150" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.download"}}">
+<span class="material-symbols-outlined text-[18px]">download</span>
+</button>
+</div>
+<div class="w-7 h-7 bg-surface-container flex items-center justify-center border border-border-subtle rounded text-text-primary font-label-sm text-label-sm" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.operador_criptografico_credenciado"}}">
+        OP
+      </div>
+</div>
+</header>
+<!-- SIDE AUDIT NAV (Shared Component) -->
+<aside class="fixed top-14 left-0 bottom-0 w-64 flex flex-col justify-between p-3 border-r border-border-subtle bg-canvas-subtle z-40">
+<div class="flex flex-col gap-4">
+<!-- Nav Header / Node State -->
+<div class="px-2 py-2 border-b border-border-subtle pb-3">
+<div class="flex items-center justify-between">
+<span class="text-headline-sm font-headline-sm font-bold text-text-primary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.arkhe_kernel_v4_2"}}</span>
+<span class="w-2 h-2 rounded-full bg-status-pass-text" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.sync_ativo"}}"></span>
+</div>
+<p class="text-code-inline font-code-inline text-text-tertiary mt-0.5">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.mmr_checkpoint_849_204"}}</p>
+<div class="mt-2.5 flex items-center justify-between text-label-sm font-label-sm bg-canvas-base border border-border-subtle px-2 py-1 rounded">
+<span class="text-text-secondary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.w3c_recommendation"}}</span>
+<span class="text-status-pass-text font-semibold">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.validated"}}</span>
+</div>
+</div>
+<!-- Main Navigation Tabs: 'Status List v1.0' matches Active intent -->
+<nav class="flex flex-col gap-0.5">
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm font-body-sm transition-colors duration-150 rounded" href="#">
+<span class="material-symbols-outlined text-[18px]">verified_user</span>
+<span>{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.explorador_de_provas"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm font-body-sm transition-colors duration-150 rounded" href="#">
+<span class="material-symbols-outlined text-[18px]">memory</span>
+<span>{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.atestacao_de_enclave"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm font-body-sm transition-colors duration-150 rounded" href="#">
+<span class="material-symbols-outlined text-[18px]">hub</span>
+<span>{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.ancora_rekor"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-primary bg-canvas-base border-l-2 border-primary font-medium text-body-sm font-body-sm rounded shadow-[0_1px_2px_rgba(0,0,0,0.02)]" href="#">
+<span class="material-symbols-outlined text-[18px]">fact_check</span>
+<span>{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.status_list_v1_0"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm font-body-sm transition-colors duration-150 rounded" href="#">
+<span class="material-symbols-outlined text-[18px]">key</span>
+<span>{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chaves_ed25519"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm font-body-sm transition-colors duration-150 rounded" href="#">
+<span class="material-symbols-outlined text-[18px]">history</span>
+<span>{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.log_de_raiz_de_epoca"}}</span>
+</a>
+</nav>
+</div>
+<!-- Nav Footer -->
+<div class="border-t border-border-subtle pt-3 flex flex-col gap-2">
+<button class="w-full py-1.5 px-3 bg-canvas-base border border-border-subtle hover:bg-surface-container-high text-text-primary text-label-sm font-label-sm rounded transition-colors duration-150 flex items-center justify-center gap-2">
+<span class="material-symbols-outlined text-[16px]">sync</span>
+<span>{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.ancorar_estado"}}</span>
+</button>
+<div class="flex flex-col gap-0.5">
+<a class="flex items-center gap-3 px-3 py-1.5 text-text-secondary hover:text-text-primary text-body-sm font-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[16px]">terminal</span>
+<span>{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.diagnostico_do_sistema"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-1.5 text-text-secondary hover:text-text-primary text-body-sm font-body-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[16px]">menu_book</span>
+<span>{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.documentacao_da_api"}}</span>
+</a>
+</div>
+</div>
+</aside>
+<!-- MAIN VIEWPORT CANVAS -->
+<main class="ml-64 mt-14 p-6 bg-surface min-h-[calc(100vh-3.5rem)] flex flex-col gap-6">
+<!-- Screen Institutional Header -->
+<div class="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-border-subtle">
+<div>
+<div class="flex items-center gap-2 text-text-tertiary text-label-sm font-label-sm">
+<span>{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.fase_f3"}}</span>
+<span>/</span>
+<span>{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.repositorio_de_attestacao_canonica"}}</span>
+<span>/</span>
+<span class="text-text-primary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.tela_29"}}</span>
+</div>
+<h1 class="text-headline-lg font-headline-lg text-text-primary mt-1">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.registro_de_revogacao_bitstring_stat"}}</h1>
+<p class="text-body-sm font-body-sm text-text-secondary mt-0.5">
+          {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.especificacao_formal_w3c_recommendat"}}
+        </p>
+</div>
+<div class="flex items-center gap-2">
+<div class="flex items-center gap-2 px-3 py-1.5 bg-canvas-base border border-border-subtle rounded text-label-sm font-label-sm">
+<span class="text-text-tertiary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.estado_canonico"}}</span>
+<span class="inline-flex items-center gap-1.5 text-status-pass-text font-semibold">
+<span class="w-1.5 h-1.5 rounded-full bg-status-pass-text"></span>
+            {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.sync_com_checkpoint"}}
+          </span>
+</div>
+<button class="px-3 py-1.5 bg-canvas-base border border-border-subtle hover:bg-canvas-subtle text-text-primary text-label-sm font-label-sm rounded transition-colors duration-150 flex items-center gap-1">
+<span class="material-symbols-outlined text-[16px]">refresh</span>
+<span>{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.recarregar_estado_do_no"}}</span>
+</button>
+</div>
+</div>
+<!-- METRICS CARDS (Section 3: High density institutional cards) -->
+<section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+<!-- Metric 1: Total Índices Alocados -->
+<div class="bg-canvas-base border border-border-subtle p-4 rounded flex flex-col justify-between">
+<div class="flex items-center justify-between text-text-secondary">
+<span class="text-label-sm font-label-sm">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.total_de_indices_alocados"}}</span>
+<span class="material-symbols-outlined text-[18px] text-text-tertiary">memory</span>
+</div>
+<div class="mt-2">
+<div class="text-headline-lg font-headline-lg text-text-primary tracking-tight">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.1_048_576_bits"}}</div>
+<div class="text-code-inline font-code-inline text-text-secondary mt-0.5">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.lista_compactada_gzip_de_128_kb"}}</div>
+</div>
+<div class="mt-3 pt-2.5 border-t border-border-subtle flex items-center justify-between text-body-sm font-body-sm">
+<span class="text-text-tertiary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.compressao_gzip_level_9"}}</span>
+<span class="text-label-sm font-label-sm text-text-primary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.131_072_octetos"}}</span>
+</div>
+</div>
+<!-- Metric 2: Credenciais Válidas (Bit 0) -->
+<div class="bg-canvas-base border border-border-subtle p-4 rounded flex flex-col justify-between">
+<div class="flex items-center justify-between text-text-secondary">
+<span class="text-label-sm font-label-sm">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.credenciais_validas_bit_0"}}</span>
+<span class="material-symbols-outlined text-[18px] text-status-pass-text">check_circle</span>
+</div>
+<div class="mt-2">
+<div class="text-headline-lg font-headline-lg text-text-primary tracking-tight">1,047,932</div>
+<div class="text-code-inline font-code-inline text-status-pass-text font-medium mt-0.5">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.99_94_em_estado_nominal"}}</div>
+</div>
+<div class="mt-3 pt-2.5 border-t border-border-subtle flex items-center justify-between text-body-sm font-body-sm">
+<span class="text-text-tertiary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.entropia_do_vetor"}}</span>
+<span class="text-label-sm font-label-sm text-text-primary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.h_0_00642"}}</span>
+</div>
+</div>
+<!-- Metric 3: Credenciais Revogadas (Bit 1) -->
+<div class="bg-canvas-base border border-border-subtle p-4 rounded flex flex-col justify-between">
+<div class="flex items-center justify-between text-text-secondary">
+<span class="text-label-sm font-label-sm">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.credenciais_revogadas_bit_1"}}</span>
+<span class="material-symbols-outlined text-[18px] text-status-fail-text">block</span>
+</div>
+<div class="mt-2">
+<div class="text-headline-lg font-headline-lg text-status-fail-text tracking-tight">644</div>
+<div class="text-code-inline font-code-inline text-text-secondary mt-0.5">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.revogacoes_ativas_permanentes"}}</div>
+</div>
+<div class="mt-3 pt-2.5 border-t border-border-subtle flex items-center justify-between text-body-sm font-body-sm">
+<span class="text-text-tertiary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.ultima_revogacao"}}</span>
+<span class="text-label-sm font-label-sm text-text-primary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.ha_14_min_epoch_849_204"}}</span>
+</div>
+</div>
+<!-- Metric 4: Prova de Integridade Causal (BLAKE3) -->
+<div class="bg-canvas-base border border-border-subtle p-4 rounded flex flex-col justify-between">
+<div class="flex items-center justify-between text-text-secondary">
+<span class="text-label-sm font-label-sm">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.prova_de_integridade_causal"}}</span>
+<span class="material-symbols-outlined text-[18px] text-text-tertiary">fingerprint</span>
+</div>
+<div class="mt-2">
+<div class="text-body-sm font-body-sm text-text-secondary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.hash_canonico_blake3"}}</div>
+<div class="font-code-inline text-code-inline text-text-primary font-medium tracking-tight bg-canvas-subtle p-1.5 border border-border-subtle rounded mt-1 truncate" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.b3_08f921e3c88019ab7d391c4d4400a98b1"}}">
+            {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.b3_08f921e3c88019ab_bca0199"}}
+          </div>
+</div>
+<div class="mt-3 pt-2.5 border-t border-border-subtle flex items-center justify-between text-body-sm font-body-sm">
+<span class="text-text-tertiary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.mmr_leaf_849_204"}}</span>
+<button class="text-label-sm font-label-sm text-primary underline hover:text-text-secondary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.ver_inclusao"}}</button>
+</div>
+</div>
+</section>
+<!-- SECTION 4: BIT INSPECTOR (Consulta e Inspeção por Índice ou DID) -->
+<section class="bg-canvas-base border border-border-subtle rounded p-5">
+<div class="flex flex-col md:flex-row md:items-center justify-between pb-4 border-b border-border-subtle gap-3">
+<div>
+<h2 class="text-headline-sm font-headline-sm text-text-primary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.ferramenta_de_consulta_e_inspecao_po"}}</h2>
+<p class="text-body-sm font-body-sm text-text-secondary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.avaliacao_deterministica_da_bitstrin"}}</p>
+</div>
+<div class="flex items-center gap-2">
+<span class="px-2 py-0.5 bg-status-pending-bg text-status-pending-text border border-status-pending-border rounded text-label-sm font-label-sm">
+            {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.statuspurpose_revocation"}}
+          </span>
+<span class="px-2 py-0.5 bg-canvas-subtle border border-border-subtle text-text-secondary rounded text-label-sm font-label-sm">
+            {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.encodedlist_base64url_gzip"}}
+          </span>
+</div>
+</div>
+<!-- Search Input Toolbar -->
+<div class="mt-4 flex flex-col md:flex-row gap-3">
+<div class="relative flex-1">
+<span class="material-symbols-outlined text-text-tertiary absolute left-3 top-2.5 text-[20px]">search</span>
+<input class="w-full bg-canvas-subtle border border-border-subtle pl-10 pr-32 py-2 text-body-md font-body-md text-text-primary rounded focus:outline-none focus:border-primary font-code-inline text-code-inline" placeholder="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.insira_o_did_did_arkhe_ou_indice_da"}}" type="text" value="did:arkhe:ag-0044"/>
+<div class="absolute right-2 top-2 flex items-center gap-1">
+<span class="px-1.5 py-0.5 text-label-sm font-label-sm bg-surface-container border border-border-subtle rounded text-text-tertiary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.enter"}}</span>
+<button class="px-2.5 py-1 bg-primary text-on-primary text-label-sm font-label-sm rounded hover:bg-text-secondary">
+              {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.auditar"}}
+            </button>
+</div>
+</div>
+<button class="px-3 py-2 bg-canvas-subtle border border-border-subtle hover:bg-surface-container text-text-primary text-label-sm font-label-sm rounded flex items-center justify-center gap-1.5">
+<span class="material-symbols-outlined text-[16px]">qr_code_scanner</span>
+<span>{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.carregar_credencial_json_ld"}}</span>
+</button>
+</div>
+<!-- Real-Time Inspection Result Panel -->
+<div class="mt-4 bg-canvas-subtle border border-border-subtle rounded p-4">
+<div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-3 border-b border-border-subtle">
+<div class="flex items-center gap-3">
+<div class="w-10 h-10 bg-status-fail-bg border border-status-fail-border text-status-fail-text flex items-center justify-center font-bold text-headline-sm rounded">
+              1
+            </div>
+<div>
+<div class="flex items-center gap-2">
+<span class="text-headline-sm font-headline-sm text-text-primary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.indice_consultado_4_912"}}</span>
+<span class="px-2 py-0.5 bg-status-fail-bg border border-status-fail-border text-status-fail-text font-label-sm text-label-sm font-semibold rounded">
+                  {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.revogado"}}
+                </span>
+<span class="text-label-sm font-label-sm text-text-tertiary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.byte_offset_614_bit_offset_0"}}</span>
+</div>
+<p class="text-body-sm font-body-sm text-text-secondary mt-0.5">
+                {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.associado_a"}} <code class="font-code-inline text-code-inline text-text-primary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.legacy_csv_batch_importer_did_arkhe"}}</code>
+</p>
+</div>
+</div>
+<div class="flex items-center gap-2">
+<button class="px-3 py-1.5 bg-canvas-base border border-border-subtle hover:bg-surface-container text-text-primary text-label-sm font-label-sm rounded flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px]">data_object</span>
+<span>{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.extrair_sub_vetor_jcs"}}</span>
+</button>
+<button class="px-3 py-1.5 bg-canvas-base border border-border-subtle hover:bg-surface-container text-text-primary text-label-sm font-label-sm rounded flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px]">content_copy</span>
+<span>{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.copiar_assercao_canonica"}}</span>
+</button>
+</div>
+</div>
+<div class="mt-3 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 text-body-sm font-body-sm">
+<div>
+<span class="text-label-sm font-label-sm text-text-tertiary block">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.motivo_formal_de_revogacao"}}</span>
+<span class="text-text-primary font-medium mt-1 block">
+              {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.depreciacao_de_modulo_inseguro_nao_a"}}
+            </span>
+</div>
+<div>
+<span class="text-label-sm font-label-sm text-text-tertiary block">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.autoridade_revogadora_quorum"}}</span>
+<span class="text-text-primary font-medium mt-1 block">
+              {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.arkhe_security_board_3_5_multi_sig"}}
+            </span>
+<span class="text-code-inline font-code-inline text-text-tertiary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.did_arkhe_sec_board_sec_key_9"}}</span>
+</div>
+<div>
+<span class="text-label-sm font-label-sm text-text-tertiary block">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.carimbo_temporal_registrado"}}</span>
+<span class="text-text-primary font-medium mt-1 block">
+              {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.2025_02_24_16_38_12_042_utc"}}
+            </span>
+<span class="text-label-sm font-label-sm text-text-tertiary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.wormgraph_epoch_849_198"}}</span>
+</div>
+<div>
+<span class="text-label-sm font-label-sm text-text-tertiary block">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.hash_de_inclusao_wormgraph"}}</span>
+<div class="mt-1 flex items-center justify-between bg-canvas-base border border-border-subtle px-2 py-1 rounded">
+<span class="font-code-inline text-code-inline text-text-primary truncate" title="0x4a8f9021cbe419827a419d883bca90124991acbc9910e82">
+                {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.0x4a8f_0e82"}}
+              </span>
+<button class="text-text-secondary hover:text-text-primary ml-1" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.copiar_hash"}}">
+<span class="material-symbols-outlined text-[16px]">content_copy</span>
+</button>
+</div>
+</div>
+</div>
+</div>
+</section>
+<!-- SECTION 5: BITSTRING CHUNK GRID (Visualizador Gráfico / Grelha Densa de Mapa de Bits) -->
+<section class="bg-canvas-base border border-border-subtle rounded p-5">
+<div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-border-subtle">
+<div>
+<h2 class="text-headline-sm font-headline-sm text-text-primary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.visualizador_grafico_bitstring_chunk"}}</h2>
+<p class="text-body-sm font-body-sm text-text-secondary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.segmentacao_dos_1_048_576_bits_em_bl"}}</p>
+</div>
+<div class="flex items-center gap-4 text-label-sm font-label-sm">
+<div class="flex items-center gap-1.5">
+<span class="w-2.5 h-2.5 bg-status-pass-bg border border-status-pass-border"></span>
+<span class="text-text-secondary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.0_revogacoes_100_valido"}}</span>
+</div>
+<div class="flex items-center gap-1.5">
+<span class="w-2.5 h-2.5 bg-status-warning-bg border border-status-warning-border"></span>
+<span class="text-text-secondary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.1_4_revogacoes"}}</span>
+</div>
+<div class="flex items-center gap-1.5">
+<span class="w-2.5 h-2.5 bg-status-fail-bg border border-status-fail-border"></span>
+<span class="text-text-secondary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.5_revogacoes"}}</span>
+</div>
+</div>
+</div>
+<!-- Controls & Chunk Navigator -->
+<div class="mt-3 flex items-center justify-between text-body-sm font-body-sm text-text-secondary">
+<div class="flex items-center gap-2">
+<span>{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.amostragem"}}</span>
+<span class="font-code-inline text-code-inline text-text-primary font-medium bg-canvas-subtle px-2 py-0.5 border border-border-subtle rounded">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.bloco_0x0000_a_0x03ff_indices_000_00"}}</span>
+</div>
+<div class="flex items-center gap-2">
+<button class="px-2 py-1 border border-border-subtle rounded bg-canvas-base hover:bg-canvas-subtle text-label-sm font-label-sm">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.anterior_64k"}}</button>
+<span class="text-label-sm font-label-sm text-text-primary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.janela_1_de_16"}}</span>
+<button class="px-2 py-1 border border-border-subtle rounded bg-canvas-base hover:bg-canvas-subtle text-label-sm font-label-sm">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.proximo_64k"}}</button>
+</div>
+</div>
+<!-- Dense Matrix Rendering (64 Chunks) -->
+<div class="mt-3 grid grid-cols-8 sm:grid-cols-16 md:grid-cols-32 gap-1.5 p-3 bg-canvas-subtle border border-border-subtle rounded overflow-x-auto">
+<!-- 64 Chunks representation -->
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x0000_0_rev"}}">00</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x0001_0_rev"}}">01</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-warning-bg border border-status-warning-border text-status-warning-text cursor-pointer hover:border-primary font-bold" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x0002_1_rev"}}">02</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x0003_0_rev"}}">03</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-fail-bg border border-status-fail-border text-status-fail-text cursor-pointer ring-1 ring-status-fail-text font-bold" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x0004_7_rev_depreciacao_tee"}}">04</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x0005_0_rev"}}">05</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x0006_0_rev"}}">06</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x0007_0_rev"}}">07</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-warning-bg border border-status-warning-border text-status-warning-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x0008_2_rev"}}">08</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x0009_0_rev"}}">09</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x000a_0_rev"}}">0A</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x000b_0_rev"}}">0B</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x000c_0_rev"}}">0C</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x000d_0_rev"}}">0D</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x000e_0_rev"}}">0E</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x000f_0_rev"}}">0F</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x0010_0_rev"}}">10</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x0011_0_rev"}}">11</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x0012_0_rev"}}">12</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-warning-bg border border-status-warning-border text-status-warning-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x0013_1_rev"}}">13</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x0014_0_rev"}}">14</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x0015_0_rev"}}">15</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x0016_0_rev"}}">16</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x0017_0_rev"}}">17</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x0018_0_rev"}}">18</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x0019_0_rev"}}">19</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x001a_0_rev"}}">1A</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x001b_0_rev"}}">1B</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-warning-bg border border-status-warning-border text-status-warning-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x001c_3_rev"}}">1C</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x001d_0_rev"}}">1D</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x001e_0_rev"}}">1E</div>
+<div class="h-6 flex items-center justify-center text-[10px] font-code-inline bg-status-pass-bg border border-status-pass-border text-status-pass-text cursor-pointer hover:border-primary" title="{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chunk_0x001f_0_rev"}}">1F</div>
+</div>
+<div class="mt-2 text-right">
+<span class="text-label-sm font-label-sm text-text-tertiary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.cada_celula_representa_1_024_posicoe"}}</span>
+</div>
+</section>
+<!-- SECTION 6: DENSE TABLE (Últimas Revogações Registradas) -->
+<section class="bg-canvas-base border border-border-subtle rounded overflow-hidden">
+<div class="p-4 border-b border-border-subtle flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+<div>
+<h2 class="text-headline-sm font-headline-sm text-text-primary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.ultimas_revogacoes_registradas_no_ke"}}</h2>
+<p class="text-body-sm font-body-sm text-text-secondary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.auditoria_forense_de_transicoes_de_b"}}</p>
+</div>
+<div class="flex items-center gap-2">
+<button class="px-2.5 py-1 text-label-sm font-label-sm border border-border-subtle rounded bg-canvas-base hover:bg-canvas-subtle text-text-primary">
+            {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.filtrar_motivo"}}
+          </button>
+<button class="px-2.5 py-1 text-label-sm font-label-sm border border-border-subtle rounded bg-canvas-base hover:bg-canvas-subtle text-text-primary">
+            {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.exportar_csv_audit"}}
+          </button>
+</div>
+</div>
+<div class="overflow-x-auto">
+<table class="w-full text-left border-collapse">
+<thead>
+<tr class="bg-canvas-subtle border-b border-border-subtle text-text-secondary text-label-sm font-label-sm">
+<th class="py-2.5 px-4 font-medium">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.timestamp_utc"}}</th>
+<th class="py-2.5 px-3 font-medium text-right">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.indice"}}</th>
+<th class="py-2.5 px-4 font-medium">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.did_do_titular_tipo"}}</th>
+<th class="py-2.5 px-4 font-medium">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.motivo_regulatorio"}}</th>
+<th class="py-2.5 px-3 font-medium">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.quorum"}}</th>
+<th class="py-2.5 px-4 font-medium">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.wormgraph_hash"}}</th>
+<th class="py-2.5 px-4 font-medium text-right">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.acao"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-border-subtle text-body-sm font-body-sm">
+<!-- Row 1: Target row queried -->
+<tr class="hover:bg-status-fail-bg/30 transition-colors duration-150">
+<td class="py-2.5 px-4 font-code-inline text-code-inline text-text-primary whitespace-nowrap">
+                2025-02-24 16:38:12
+              </td>
+<td class="py-2.5 px-3 text-right font-code-inline text-code-inline text-text-primary font-bold">
+                #4,912
+              </td>
+<td class="py-2.5 px-4">
+<div class="font-code-inline text-code-inline text-text-primary font-medium">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.did_arkhe_ag_0044"}}</div>
+<div class="text-text-tertiary text-label-sm font-label-sm">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.agente_de_integracao_csv_batch"}}</div>
+</td>
+<td class="py-2.5 px-4">
+<span class="inline-flex items-center px-2 py-0.5 rounded text-label-sm font-label-sm bg-status-fail-bg border border-status-fail-border text-status-fail-text font-medium">
+                  {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.depreciacao_de_modulo_tee"}}
+                </span>
+</td>
+<td class="py-2.5 px-3 font-code-inline text-code-inline text-text-secondary">
+                {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.3_5_ed25519"}}
+              </td>
+<td class="py-2.5 px-4 font-code-inline text-code-inline text-text-tertiary">
+<span class="truncate block max-w-[120px]" title="0x4a8f9021cbe419827a419d883bca90124991acbc9910e82">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.0x4a8f_0e82"}}</span>
+</td>
+<td class="py-2.5 px-4 text-right">
+<button class="px-2 py-1 text-label-sm font-label-sm text-text-primary border border-border-muted rounded bg-canvas-base hover:bg-canvas-subtle">
+                  {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.ver_prova_jcs"}}
+                </button>
+</td>
+</tr>
+<!-- Row 2 -->
+<tr class="hover:bg-canvas-subtle transition-colors duration-150">
+<td class="py-2.5 px-4 font-code-inline text-code-inline text-text-primary whitespace-nowrap">
+                2025-02-24 15:10:04
+              </td>
+<td class="py-2.5 px-3 text-right font-code-inline text-code-inline text-text-primary">
+                #4,911
+              </td>
+<td class="py-2.5 px-4">
+<div class="font-code-inline text-code-inline text-text-primary font-medium">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.did_arkhe_kya_node_918"}}</div>
+<div class="text-text-tertiary text-label-sm font-label-sm">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.passaporte_validador_kya_nivel_3"}}</div>
+</td>
+<td class="py-2.5 px-4">
+<span class="inline-flex items-center px-2 py-0.5 rounded text-label-sm font-label-sm bg-status-warning-bg border border-status-warning-border text-status-warning-text font-medium">
+                  {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.chave_comprometida_key_rollover"}}
+                </span>
+</td>
+<td class="py-2.5 px-3 font-code-inline text-code-inline text-text-secondary">
+                {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.4_5_ed25519"}}
+              </td>
+<td class="py-2.5 px-4 font-code-inline text-code-inline text-text-tertiary">
+<span class="truncate block max-w-[120px]" title="0x91c01bb7291a27e31b79872e4129bca0199afb21901">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.0x91c0_901"}}</span>
+</td>
+<td class="py-2.5 px-4 text-right">
+<button class="px-2 py-1 text-label-sm font-label-sm text-text-primary border border-border-muted rounded bg-canvas-base hover:bg-canvas-subtle">
+                  {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.ver_prova_jcs"}}
+                </button>
+</td>
+</tr>
+<!-- Row 3 -->
+<tr class="hover:bg-canvas-subtle transition-colors duration-150">
+<td class="py-2.5 px-4 font-code-inline text-code-inline text-text-primary whitespace-nowrap">
+                2025-02-24 14:02:49
+              </td>
+<td class="py-2.5 px-3 text-right font-code-inline text-code-inline text-text-primary">
+                #2,804
+              </td>
+<td class="py-2.5 px-4">
+<div class="font-code-inline text-code-inline text-text-primary font-medium">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.did_arkhe_enclave_sp_01"}}</div>
+<div class="text-text-tertiary text-label-sm font-label-sm">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.enclave_tee_nitro_provider"}}</div>
+</td>
+<td class="py-2.5 px-4">
+<span class="inline-flex items-center px-2 py-0.5 rounded text-label-sm font-label-sm bg-status-fail-bg border border-status-fail-border text-status-fail-text font-medium">
+                  {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.falha_de_atestacao_remota"}}
+                </span>
+</td>
+<td class="py-2.5 px-3 font-code-inline text-code-inline text-text-secondary">
+                {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.5_5_consensus"}}
+              </td>
+<td class="py-2.5 px-4 font-code-inline text-code-inline text-text-tertiary">
+<span class="truncate block max-w-[120px]" title="0x12a9bc4129bca019927e31b7987019ab7d391c4d440">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.0x12a9_d440"}}</span>
+</td>
+<td class="py-2.5 px-4 text-right">
+<button class="px-2 py-1 text-label-sm font-label-sm text-text-primary border border-border-muted rounded bg-canvas-base hover:bg-canvas-subtle">
+                  {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.ver_prova_jcs"}}
+                </button>
+</td>
+</tr>
+<!-- Row 4 -->
+<tr class="hover:bg-canvas-subtle transition-colors duration-150">
+<td class="py-2.5 px-4 font-code-inline text-code-inline text-text-primary whitespace-nowrap">
+                2025-02-23 22:45:11
+              </td>
+<td class="py-2.5 px-3 text-right font-code-inline text-code-inline text-text-primary">
+                #1,192
+              </td>
+<td class="py-2.5 px-4">
+<div class="font-code-inline text-code-inline text-text-primary font-medium">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.did_arkhe_vc_auditor_10"}}</div>
+<div class="text-text-tertiary text-label-sm font-label-sm">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.certificado_de_perito_forense"}}</div>
+</td>
+<td class="py-2.5 px-4">
+<span class="inline-flex items-center px-2 py-0.5 rounded text-label-sm font-label-sm bg-status-pending-bg border border-status-pending-border text-status-pending-text font-medium">
+                  {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.expiracao_administrativa_periodica"}}
+                </span>
+</td>
+<td class="py-2.5 px-3 font-code-inline text-code-inline text-text-secondary">
+                {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.2_3_registrar"}}
+              </td>
+<td class="py-2.5 px-4 font-code-inline text-code-inline text-text-tertiary">
+<span class="truncate block max-w-[120px]" title="0xfe89a0199ab7d391c4d4400a98b1ecf4591a27e31b7">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.0xfe89_31b7"}}</span>
+</td>
+<td class="py-2.5 px-4 text-right">
+<button class="px-2 py-1 text-label-sm font-label-sm text-text-primary border border-border-muted rounded bg-canvas-base hover:bg-canvas-subtle">
+                  {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.ver_prova_jcs"}}
+                </button>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+<!-- Table Pagination / Footer -->
+<div class="p-3 bg-canvas-subtle border-t border-border-subtle flex flex-col sm:flex-row sm:items-center justify-between text-body-sm font-body-sm text-text-secondary gap-2">
+<div class="text-label-sm font-label-sm">
+          {{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.a_exibir_4_de_644_registros_revogado"}}
+        </div>
+<div class="flex items-center gap-1">
+<button class="px-2 py-1 border border-border-subtle rounded bg-canvas-base text-label-sm font-label-sm text-text-tertiary cursor-not-allowed">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.anterior"}}</button>
+<span class="px-2 py-1 text-label-sm font-label-sm font-medium text-text-primary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.1_de_161"}}</span>
+<button class="px-2 py-1 border border-border-subtle rounded bg-canvas-base hover:bg-surface-container text-label-sm font-label-sm text-text-primary">{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.seguinte"}}</button>
+</div>
+</div>
+</section>
+<!-- SECTION 7: ACTION FOOTER (Ações Periciais) -->
+<footer class="mt-auto pt-4 pb-2 border-t border-border-subtle flex flex-col md:flex-row md:items-center justify-between gap-4">
+<div class="flex items-center gap-2 text-label-sm font-label-sm text-text-secondary">
+<span class="material-symbols-outlined text-[16px] text-text-tertiary">shield</span>
+<span>{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.padronizacao_tecnica_w3c_bitstring_s"}}</span>
+</div>
+<div class="flex flex-wrap items-center gap-2.5">
+<button class="px-3 py-1.5 bg-canvas-base border border-border-subtle hover:bg-canvas-subtle text-text-primary text-label-sm font-label-sm rounded transition-colors duration-150 flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px]">file_download</span>
+<span>{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.exportar_bitstring_canonica_rfc_8785"}}</span>
+</button>
+<button class="px-3 py-1.5 bg-canvas-base border border-border-subtle hover:bg-canvas-subtle text-text-primary text-label-sm font-label-sm rounded transition-colors duration-150 flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px]">verified</span>
+<span>{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.verificar_assinatura_ed25519_da_list"}}</span>
+</button>
+<button class="px-3 py-1.5 bg-primary text-on-primary hover:bg-text-secondary text-label-sm font-label-sm rounded transition-colors duration-150 flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px]">autorenew</span>
+<span>{{t "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.recarregar_estado_do_no"}}</span>
+</button>
+</div>
+</footer>
+</main>
+</body>

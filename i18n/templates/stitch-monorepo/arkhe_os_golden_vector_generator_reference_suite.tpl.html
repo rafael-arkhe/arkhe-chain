@@ -1,0 +1,459 @@
+<body class="bg-background text-on-surface antialiased font-mono-sm text-mono-sm selection:bg-primary-container selection:text-surface-container-lowest overflow-hidden flex flex-col h-screen">
+<!-- TOP NAV BAR (Shared Component JSON Execution) -->
+<header class="flex justify-between items-center w-full px-space-md h-12 bg-surface border-b border-outline-variant z-50 shrink-0">
+<!-- Left: Brand + Search Bar -->
+<div class="flex items-center gap-space-md">
+<div class="flex items-center gap-2">
+<span class="text-headline-md font-headline-md font-bold tracking-tight text-primary">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.arkhe_os"}}</span>
+<span class="text-label-caps font-label-caps px-1.5 py-0.5 bg-surface-container-low border border-outline-variant text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.v0_1_0"}}</span>
+</div>
+<!-- Search Bar on Left -->
+<div class="relative hidden lg:flex items-center ml-2">
+<span class="material-symbols-outlined absolute left-2 text-outline text-[16px]">terminal</span>
+<input class="bg-surface-container-lowest border border-outline-variant rounded px-2 pl-7 py-1 text-mono-sm font-mono-sm text-primary w-64 focus:outline-none focus:border-primary-container" readonly="" type="text" value="scripts/generate-gguf-vectors.py"/>
+<span class="absolute right-2 text-label-caps font-label-caps text-outline">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.ref_hash"}}</span>
+</div>
+</div>
+<!-- Center: Navigation Links -->
+<nav class="hidden md:flex items-center gap-space-lg">
+<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.monorepo_explorer"}}</a>
+<a class="border-b-2 border-primary-container text-primary pb-1 font-mono-sm text-mono-sm font-bold flex items-center gap-1.5" href="#">
+<span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.pipeline_gguf_de_4_portoes"}}</span>
+<span class="inline-block w-1.5 h-1.5 bg-primary-container rounded-full animate-pulse"></span>
+</a>
+<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.verificacao_formal"}}</a>
+<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.matriz_adr"}}</a>
+</nav>
+<!-- Right: Telemetry & Actions -->
+<div class="flex items-center gap-space-sm">
+<!-- Operator Identity -->
+<div class="hidden xl:flex flex-col text-right pr-2 border-r border-outline-variant">
+<span class="text-label-caps font-label-caps text-secondary font-semibold tracking-wide">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.raiz_0x8f2a_c01d"}}</span>
+<span class="text-[9px] font-mono-sm text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.mmr_verificado_zero_desvio"}}</span>
+</div>
+<!-- Fail-Closed Indicator -->
+<div class="flex items-center gap-1.5 px-2 py-1 bg-error-container/20 border border-error text-error text-label-caps font-label-caps rounded">
+<span class="material-symbols-outlined text-[14px] text-error" style="font-variation-settings: 'FILL' 1;">shield</span>
+<span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.fail_closed_armed"}}</span>
+</div>
+<!-- Action Buttons -->
+<button class="bg-primary-container text-surface-container-lowest font-mono-sm text-mono-sm font-semibold px-space-sm py-1 rounded flex items-center gap-1 hover:bg-secondary transition-all glow-cyan active:scale-[0.98]">
+<span class="material-symbols-outlined text-[16px]">play_arrow</span>
+<span class="hidden sm:inline">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.execute_vector_gen"}}</span>
+</button>
+<button class="border border-outline-variant text-on-surface font-mono-sm text-mono-sm px-space-sm py-1 rounded flex items-center gap-1 hover:border-primary-container hover:text-primary transition-colors">
+<span class="material-symbols-outlined text-[16px]">content_copy</span>
+<span class="hidden sm:inline">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.copiar_fixtures_hex"}}</span>
+</button>
+<!-- Trailing Icon Actions -->
+<div class="flex items-center border-l border-outline-variant pl-space-xs text-outline">
+<button class="p-1 hover:text-primary transition-colors"><span class="material-symbols-outlined text-[18px]">hub</span></button>
+<button class="p-1 hover:text-primary transition-colors"><span class="material-symbols-outlined text-[18px]">tune</span></button>
+</div>
+</div>
+</header>
+<!-- WORKBENCH BODY -->
+<div class="flex flex-1 overflow-hidden">
+<!-- LEFT SIDEBAR: Monorepo & Vector Matrix -->
+<aside class="w-64 bg-surface-container-lowest border-r border-outline-variant flex flex-col justify-between shrink-0 select-none">
+<!-- Upper Section: File Tree & Targets -->
+<div class="flex flex-col flex-1 overflow-y-auto custom-scrollbar">
+<!-- Workspace Header Banner -->
+<div class="p-space-sm border-b border-outline-variant bg-surface-container-low flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary-container text-[16px]">folder_special</span>
+<span class="text-label-caps font-label-caps text-on-surface">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.arkhe_workspace"}}</span>
+</div>
+<span class="text-[9px] font-mono-sm text-tertiary-fixed-dim bg-tertiary-container/10 border border-tertiary-fixed-dim/30 px-1 py-0.2">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.synced"}}</span>
+</div>
+<!-- Monorepo Navigation Tree -->
+<div class="py-2">
+<div class="px-space-sm pb-1 flex items-center justify-between text-label-caps font-label-caps text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.arvore_de_arquivos_do_repositorio"}}</span>
+<span class="text-[9px]">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.gguf_v3_0"}}</span>
+</div>
+<!-- Tree Items -->
+<div class="flex flex-col">
+<div class="flex items-center gap-2 px-space-sm py-1 text-on-surface-variant hover:bg-surface-container cursor-pointer font-mono-sm text-mono-sm">
+<span class="material-symbols-outlined text-outline text-[16px]">folder_open</span>
+<span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.scripts"}}</span>
+</div>
+<!-- Active Target File -->
+<div class="flex items-center justify-between px-space-sm py-1.5 border-l-2 border-primary-container bg-surface-container-low text-primary font-mono-sm text-mono-sm pl-6 cursor-pointer">
+<div class="flex items-center gap-1.5 truncate">
+<span class="material-symbols-outlined text-primary-container text-[14px]">code</span>
+<span class="truncate">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.generate_gguf_vectors_py"}}</span>
+</div>
+<span class="text-label-caps font-label-caps bg-primary-container/20 text-primary-container px-1 py-0.2 rounded border border-primary-container/30">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.128l"}}</span>
+</div>
+<div class="flex items-center gap-2 px-space-sm py-1 text-on-surface-variant hover:bg-surface-container cursor-pointer font-mono-sm text-mono-sm">
+<span class="material-symbols-outlined text-outline text-[16px]">folder</span>
+<span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.src"}}</span>
+</div>
+<div class="flex items-center gap-2 px-space-sm py-1 text-on-surface-variant/80 hover:bg-surface-container cursor-pointer font-mono-sm text-mono-sm pl-6">
+<span class="text-outline">├─</span>
+<span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.lib_rs"}}</span>
+<span class="text-[9px] text-outline ml-auto">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.core"}}</span>
+</div>
+<div class="flex items-center gap-2 px-space-sm py-1 text-on-surface-variant/80 hover:bg-surface-container cursor-pointer font-mono-sm text-mono-sm pl-6">
+<span class="text-outline">├─</span>
+<span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.gguf_rs"}}</span>
+<span class="text-[9px] text-tertiary-fixed-dim ml-auto">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.gate1"}}</span>
+</div>
+<div class="flex items-center gap-2 px-space-sm py-1 text-on-surface-variant/80 hover:bg-surface-container cursor-pointer font-mono-sm text-mono-sm pl-6">
+<span class="text-outline">├─</span>
+<span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.canon_rs"}}</span>
+<span class="text-[9px] text-tertiary-fixed-dim ml-auto">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.gate2"}}</span>
+</div>
+<div class="flex items-center gap-2 px-space-sm py-1 text-on-surface-variant/80 hover:bg-surface-container cursor-pointer font-mono-sm text-mono-sm pl-6">
+<span class="text-outline">├─</span>
+<span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.gate3_rs"}}</span>
+<span class="text-[9px] text-tertiary-fixed-dim ml-auto">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.gate3"}}</span>
+</div>
+<div class="flex items-center gap-2 px-space-sm py-1 text-on-surface-variant/80 hover:bg-surface-container cursor-pointer font-mono-sm text-mono-sm pl-6">
+<span class="text-outline">├─</span>
+<span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.gate4_rs"}}</span>
+<span class="text-[9px] text-tertiary-fixed-dim ml-auto">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.gate4"}}</span>
+</div>
+<div class="flex items-center gap-2 px-space-sm py-1 text-on-surface-variant hover:bg-surface-container cursor-pointer font-mono-sm text-mono-sm">
+<span class="material-symbols-outlined text-outline text-[16px]">folder</span>
+<span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.tests_pipeline_rs"}}</span>
+</div>
+</div>
+</div>
+<!-- Vector Target Matrix -->
+<div class="border-t border-outline-variant pt-2 mt-2">
+<div class="px-space-sm pb-1.5 flex items-center justify-between text-label-caps font-label-caps text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.matriz_de_alvos_de_vetores"}}</span>
+<span class="text-tertiary-fixed-dim font-bold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.5_5_q_e_d"}}</span>
+</div>
+<div class="space-y-1 px-space-xs">
+<!-- V1 -->
+<div class="p-1.5 bg-surface-container-low border border-outline-variant hover:border-primary-container/40 transition-colors flex items-center justify-between">
+<div class="flex flex-col">
+<span class="text-label-caps font-label-caps text-primary">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.v1_minimal_24b_fixture"}}</span>
+<span class="text-[9px] text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.0_tensors_magic_0x46554747"}}</span>
+</div>
+<span class="material-symbols-outlined text-tertiary-fixed-dim text-[16px]" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+</div>
+<!-- V2 -->
+<div class="p-1.5 bg-surface-container-low border border-outline-variant hover:border-primary-container/40 transition-colors flex items-center justify-between">
+<div class="flex flex-col">
+<span class="text-label-caps font-label-caps text-on-surface">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.v2_ggml_quantization"}}</span>
+<span class="text-[9px] text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.q4_k_m_q8_0_align_table"}}</span>
+</div>
+<span class="material-symbols-outlined text-tertiary-fixed-dim text-[16px]" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+</div>
+<!-- V3 -->
+<div class="p-1.5 bg-surface-container-low border border-outline-variant hover:border-primary-container/40 transition-colors flex items-center justify-between">
+<div class="flex flex-col">
+<span class="text-label-caps font-label-caps text-on-surface">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.v3_canonical_cbor_map"}}</span>
+<span class="text-[9px] text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.rfc_8949_4_2_1_deterministic"}}</span>
+</div>
+<span class="material-symbols-outlined text-tertiary-fixed-dim text-[16px]" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+</div>
+<!-- V4 -->
+<div class="p-1.5 bg-surface-container-low border border-outline-variant hover:border-primary-container/40 transition-colors flex items-center justify-between">
+<div class="flex flex-col">
+<span class="text-label-caps font-label-caps text-on-surface">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.v4_rfc_6962_tree_root"}}</span>
+<span class="text-[9px] text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.0x00_leaf_0x01_interior_node"}}</span>
+</div>
+<span class="material-symbols-outlined text-tertiary-fixed-dim text-[16px]" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+</div>
+<!-- V5 -->
+<div class="p-1.5 bg-surface-container-low border border-outline-variant hover:border-primary-container/40 transition-colors flex items-center justify-between">
+<div class="flex flex-col">
+<span class="text-label-caps font-label-caps text-on-surface">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.v5_in_toto_v1_dual_hash"}}</span>
+<span class="text-[9px] text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.ed25519_sha256_blake3"}}</span>
+</div>
+<span class="material-symbols-outlined text-tertiary-fixed-dim text-[16px]" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+</div>
+</div>
+</div>
+</div>
+<!-- Bottom Sidebar CTA: Python Runner -->
+<div class="p-space-sm border-t border-outline-variant bg-surface-container">
+<div class="flex items-center justify-between mb-1.5 text-label-caps font-label-caps">
+<span class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.harness_de_runtime"}}</span>
+<span class="text-secondary">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.cpython_3_11_8"}}</span>
+</div>
+<button class="w-full bg-surface-container-low border border-outline-variant hover:border-primary-container text-primary hover:bg-surface-container-high py-1.5 px-2 rounded text-label-caps font-label-caps font-semibold flex items-center justify-center gap-1.5 transition-all">
+<span class="material-symbols-outlined text-[16px] text-primary-container">terminal</span>
+<span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.gerar_todos_os_vetores"}}</span>
+</button>
+<div class="mt-2 flex items-center justify-between text-[9px] text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.determinism_100"}}</span>
+<span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.seed_0xdeadbeef"}}</span>
+</div>
+</div>
+</aside>
+<!-- CENTER PANE: Code Viewer & Terminal Output -->
+<main class="flex-1 flex flex-col min-w-0 bg-surface-container-lowest">
+<!-- File Header Bar / Tab Row -->
+<div class="flex items-center justify-between border-b border-outline-variant bg-surface px-space-md h-10 shrink-0">
+<div class="flex items-center gap-2 overflow-x-auto">
+<div class="flex items-center gap-2 border-b-2 border-primary-container bg-surface-container-low text-primary px-3 py-1 font-mono-sm text-mono-sm">
+<span class="material-symbols-outlined text-[15px] text-primary-container">data_object</span>
+<span class="font-bold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.scripts_generate_gguf_vectors_py"}}</span>
+<span class="text-label-caps font-label-caps bg-primary-container/20 text-primary-container px-1 rounded">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.py_3_11"}}</span>
+</div>
+<div class="flex items-center gap-1 text-on-surface-variant hover:text-on-surface px-2 py-1 font-mono-sm text-mono-sm cursor-pointer">
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.fixtures_vector_01_minimal_bin"}}</span>
+</div>
+<div class="flex items-center gap-1 text-on-surface-variant hover:text-on-surface px-2 py-1 font-mono-sm text-mono-sm cursor-pointer">
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.fixtures_manifest_json"}}</span>
+</div>
+</div>
+<div class="flex items-center gap-2">
+<span class="text-label-caps font-label-caps bg-surface-container-high text-tertiary-fixed-dim border border-tertiary-fixed-dim/30 px-2 py-0.5 rounded">
+            {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.zero_drift_reference"}}
+          </span>
+<span class="text-label-caps font-label-caps bg-surface-container-high text-secondary border border-secondary/30 px-2 py-0.5 rounded">
+            {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.harness_de_sintese"}}
+          </span>
+</div>
+</div>
+<!-- Invariant Callout Banner -->
+<div class="bg-surface-container-low/70 border-b border-outline-variant px-space-md py-2 flex items-start gap-3 shrink-0">
+<span class="material-symbols-outlined text-primary-container text-[20px] shrink-0 mt-0.5">verified</span>
+<div class="flex-1 text-mono-sm text-mono-sm">
+<div class="flex items-center gap-2">
+<span class="text-label-caps font-label-caps font-bold text-primary">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.invariant_generator_python_reference"}}</span>
+<span class="text-[10px] text-outline">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.rfc_8949_rfc_6962_gguf_v3_protocol_s"}}</span>
+</div>
+<p class="text-body-sm text-on-surface-variant mt-0.5">
+            {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.deterministic_synthesis_of_canonical"}} <span class="text-primary font-mono-sm">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.arkhe_verify_core"}}</span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.guarantees_bit_for_bit_parity_across"}}
+          </p>
+</div>
+<div class="flex items-center gap-1 text-label-caps font-label-caps text-secondary-fixed bg-surface-container border border-outline-variant px-2 py-1 shrink-0">
+<span class="material-symbols-outlined text-[14px]">sync_alt</span>
+<span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.paridade_do_harness_rust"}}</span>
+</div>
+</div>
+<!-- Code Workspace Area (Scrollable) -->
+<div class="flex-1 overflow-y-auto custom-scrollbar bg-surface-container-lowest font-mono-sm text-mono-sm select-text">
+<div class="flex">
+<!-- Line Numbers -->
+<div class="w-12 py-3 bg-surface-container-lowest text-right pr-3 select-none text-outline border-r border-outline-variant text-[11px] leading-6 font-mono-sm">
+            1<br/>2<br/>3<br/>4<br/>5<br/>6<br/>7<br/>8<br/>9<br/>10<br/>11<br/>12<br/>13<br/>14<br/>15<br/>16<br/>17<br/>18<br/>19<br/>20<br/>21<br/>22<br/>23<br/>24<br/>25<br/>26<br/>27<br/>28<br/>29<br/>30<br/>31<br/>32<br/>33<br/>34<br/>35<br/>36<br/>37<br/>38<br/>39<br/>40<br/>41<br/>42<br/>43<br/>44
+          </div>
+<!-- Code Content with Syntax Highlights -->
+<div class="py-3 px-4 flex-1 leading-6 overflow-x-auto text-[11px]">
+<div class="code-line"><span class="text-outline">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.usr_bin_env_python3"}}</span></div>
+<div class="code-line"><span class="text-outline">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.arkhe_os_gguf_v3_golden_vector_synth"}}</span></div>
+<div class="code-line"><span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.import"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.struct"}}</span>, <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.hashlib"}}</span>, <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.cbor2"}}</span>, <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.json"}}</span>, <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.pathlib"}}</span></div>
+<div class="code-line"><span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.import"}}</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.blake3"}}</span>, <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.cryptography_hazmat_primitives_asymm"}}</span> <span class="text-primary-container font-semibold">as</span> <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.ed25519"}}</span></div>
+<div class="code-line"> </div>
+<div class="code-line"><span class="text-secondary font-bold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.gguf_magic_le"}}</span> = <span class="text-tertiary-fixed-dim">0x46554747</span> <span class="text-outline">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.gguf_ascii_little_endian"}}</span></div>
+<div class="code-line"><span class="text-secondary font-bold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.gguf_version"}}</span>  = <span class="text-tertiary-fixed-dim">3</span> <span class="text-outline">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.arkhe_gate_1_invariant_target"}}</span></div>
+<div class="code-line"> </div>
+<div class="code-line"><span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.def"}}</span> <span class="text-secondary font-bold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.build_minimal_header"}}</span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.tensor_count"}} <span class="text-secondary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.int"}}</span> = <span class="text-tertiary-fixed-dim">0</span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.kv_count"}} <span class="text-secondary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.int"}}</span> = <span class="text-tertiary-fixed-dim">0</span>) -&gt; <span class="text-secondary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.bytes"}}</span>:</div>
+<div class="code-line pl-4"><span class="text-outline">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.vector_01_canonical_minimal_24_byte"}}</span></div>
+<div class="code-line pl-4"><span class="text-outline">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.struct_uint32_magic_uint32_version_u"}}</span></div>
+<div class="code-line pl-4"><span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.return"}}</span> {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.struct_pack"}}<span class="text-tertiary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.iiqq"}}</span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.gguf_magic_le_gguf_version_tensor_co"}}</div>
+<div class="code-line"> </div>
+<div class="code-line"><span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.def"}}</span> <span class="text-secondary font-bold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.canonical_cbor_encode"}}</span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.obj"}} <span class="text-secondary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.dict"}}</span>) -&gt; <span class="text-secondary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.bytes"}}</span>:</div>
+<div class="code-line pl-4"><span class="text-outline">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.vector_03_rfc_8949_4_2_1_determinist"}}</span></div>
+<div class="code-line pl-4"><span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.def"}}</span> <span class="text-secondary">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.sort_key"}}</span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.kv_pair"}}</div>
+<div class="code-line pl-8">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.k_bytes_cbor2_dumps_kv_pair"}}<span class="text-tertiary-fixed-dim">0</span>])</div>
+<div class="code-line pl-8"><span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.return"}}</span> {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.len_k_bytes_k_bytes"}}</div>
+<div class="code-line pl-4">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.sorted_items_sorted_obj_items_key_so"}}</div>
+<div class="code-line pl-4"><span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.return"}}</span> {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.cbor2_dumps_dict_sorted_items_canoni"}}<span class="text-primary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.true"}}</span>)</div>
+<div class="code-line"> </div>
+<div class="code-line"><span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.def"}}</span> <span class="text-secondary font-bold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.compute_rfc6962_merkle"}}</span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.tensors"}} <span class="text-secondary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.list"}}</span>[<span class="text-secondary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.bytes"}}</span>]) -&gt; <span class="text-secondary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.bytes"}}</span>:</div>
+<div class="code-line pl-4"><span class="text-outline">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.vector_04_domain_separated_merkle_tr"}}</span></div>
+<div class="code-line pl-4">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.current_level_hashlib_sha256"}}<span class="text-tertiary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.b_x00"}}</span> {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.t_digest"}} <span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.for"}}</span> t <span class="text-primary-container font-semibold">in</span> {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.tensors_2"}}</div>
+<div class="code-line pl-4"><span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.while"}}</span> {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.len_current_level"}} <span class="text-tertiary-fixed-dim">1</span>:</div>
+<div class="code-line pl-8">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.next_level"}}</div>
+<div class="code-line pl-8"><span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.for"}}</span> i <span class="text-primary-container font-semibold">in</span> {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.range"}}<span class="text-tertiary-fixed-dim">0</span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.len_current_level_2"}} <span class="text-tertiary-fixed-dim">2</span>):</div>
+<div class="code-line pl-12">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.left_current_level_i"}}</div>
+<div class="code-line pl-12">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.right_current_level_i"}}<span class="text-tertiary-fixed-dim">1</span>] <span class="text-primary-container font-semibold">if</span> {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.i"}}<span class="text-tertiary-fixed-dim">1</span> {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.len_current_level_3"}} <span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.else"}}</span> {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.left"}}</div>
+<div class="code-line pl-12">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.next_level_append_hashlib_sha256"}}<span class="text-tertiary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.b_x01"}}</span> {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.left_right_digest"}}</div>
+<div class="code-line pl-8">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.current_level_next_level"}}</div>
+<div class="code-line pl-4"><span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.return"}}</span> {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.current_level"}}<span class="text-tertiary-fixed-dim">0</span>]</div>
+<div class="code-line"> </div>
+<div class="code-line"><span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.def"}}</span> <span class="text-secondary font-bold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.generate_intoto_statement"}}</span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.payload"}} <span class="text-secondary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.bytes"}}</span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.priv_key"}} <span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.ed25519_ed25519privatekey"}}</span>) -&gt; <span class="text-secondary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.dict"}}</span>:</div>
+<div class="code-line pl-4"><span class="text-outline">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.vector_05_in_toto_v1_attestation_wit"}}</span></div>
+<div class="code-line pl-4">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.sha_digest_hashlib_sha256_payload_he"}}</div>
+<div class="code-line pl-4">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.b3_digest_blake3_blake3_payload_hexd"}}</div>
+<div class="code-line pl-4">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.statement"}}</div>
+<div class="code-line pl-8"><span class="text-tertiary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.type"}}</span>: <span class="text-tertiary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.https_in_toto_io_statement_v1"}}</span>,</div>
+<div class="code-line pl-8"><span class="text-tertiary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.subject"}}</span>: [{<span class="text-tertiary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.name"}}</span>: <span class="text-tertiary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.model_gguf"}}</span>, <span class="text-tertiary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.digest"}}</span>: {<span class="text-tertiary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.sha256"}}</span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.sha_digest"}} <span class="text-tertiary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.blake3_2"}}</span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.b3_digest"}}</div>
+<div class="code-line pl-8"><span class="text-tertiary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.predicatetype"}}</span>: <span class="text-tertiary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.https_arkhe_os_attestations_gguf_gat"}}</span></div>
+<div class="code-line pl-4">}</div>
+<div class="code-line pl-4"><span class="text-primary-container font-semibold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.return"}}</span> {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.statement_2"}}</div>
+<div class="code-line"> </div>
+<div class="code-line"><span class="text-primary-container font-semibold">if</span> {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.name_2"}} <span class="text-tertiary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.main"}}</span>:</div>
+<div class="code-line pl-4">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.manifest_synthesize_suite_out_dir_pa"}}<span class="text-tertiary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.tests_fixtures"}}</span>))</div>
+<div class="code-line pl-4">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.print_f"}}<span class="text-tertiary-fixed">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.synthesized_5_golden_vectors_parity"}}</span>)</div>
+</div>
+</div>
+</div>
+<!-- Bottom Terminal Panel (Execution Output) -->
+<div class="h-36 border-t border-outline-variant bg-surface-container-lowest flex flex-col shrink-0">
+<!-- Terminal Header -->
+<div class="px-space-md py-1 bg-surface-container border-b border-outline-variant flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-outline text-[14px]">terminal</span>
+<span class="text-label-caps font-label-caps text-on-surface">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.terminal_do_harness_verificacao_cruz"}}</span>
+</div>
+<div class="flex items-center gap-2 text-[10px]">
+<span class="text-tertiary-fixed-dim flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary-container animate-ping"></span>
+              {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.verificacao_cruzada_ativa"}}
+            </span>
+<button class="text-outline hover:text-on-surface"><span class="material-symbols-outlined text-[14px]">clear_all</span></button>
+</div>
+</div>
+<!-- Terminal Body -->
+<div class="p-space-sm font-mono-sm text-[11px] leading-5 text-on-surface-variant overflow-y-auto custom-scrollbar">
+<div class="text-outline">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.python3_scripts_generate_gguf_vector"}}</div>
+<div class="text-primary">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.synth_generating_vector_01_05_to_tes"}} <span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.done_2_41ms"}}</span></div>
+<div class="text-secondary">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.exec_ffi_invocation_target_release_l"}}</div>
+<div class="text-on-surface">
+            {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.result_v1_24b_header_match"}} <span class="text-tertiary-fixed-dim">OK</span> {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.v2_q_table_byte_parity"}} <span class="text-tertiary-fixed-dim">OK</span> {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.v3_rfc8949_sort"}} <span class="text-tertiary-fixed-dim">OK</span> {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.v4_rfc6962_tree"}} <span class="text-tertiary-fixed-dim">OK</span> {{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.v5_in_toto_v1_dual_hash_2"}} <span class="text-tertiary-fixed-dim">OK</span>
+</div>
+<div class="text-tertiary font-semibold flex items-center gap-2">
+<span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.parity_pass_synthesized_5_golden_vec"}}</span>
+</div>
+</div>
+</div>
+</main>
+<!-- RIGHT INSPECTOR PANEL: Vector Specs & Hex Dump Ledger -->
+<aside class="w-80 bg-surface-container-low border-l border-outline-variant flex flex-col justify-between shrink-0 select-none overflow-y-auto custom-scrollbar">
+<div class="p-space-sm space-y-space-md">
+<!-- Header -->
+<div class="border-b border-outline-variant pb-2">
+<div class="flex items-center justify-between">
+<span class="text-label-caps font-label-caps text-primary">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.matriz_de_verificacao_cruzada"}}</span>
+<span class="material-symbols-outlined text-primary-container text-[16px]">verified</span>
+</div>
+<span class="text-[10px] text-outline">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.gguf_v3_protocol_specification_invar"}}</span>
+</div>
+<!-- Vector Manifest Ledger Cards -->
+<div class="space-y-2">
+<!-- Vector 01 Item -->
+<div class="bg-surface-container-lowest border border-primary-container/60 p-2 rounded relative">
+<div class="flex items-center justify-between">
+<span class="text-label-caps font-label-caps text-primary font-bold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.vector_01_minimal_24b_gguf"}}</span>
+<span class="text-label-caps font-label-caps bg-tertiary-container/20 text-tertiary-fixed-dim border border-tertiary-container/30 px-1 py-0.2 rounded">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.verificado"}}</span>
+</div>
+<div class="mt-1 text-[10px] space-y-0.5 text-on-surface-variant">
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.payload_2"}}</span><span class="text-primary">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.24_bytes"}}</span></div>
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.hash"}}</span><span class="text-outline truncate w-36 text-right">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.e3b0c442_7852b855"}}</span></div>
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.rust_parser"}}</span><span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.zero_alloc_bit_parity"}}</span></div>
+</div>
+</div>
+<!-- Vector 02 Item -->
+<div class="bg-surface-container-lowest border border-outline-variant p-2 rounded hover:border-outline transition-colors">
+<div class="flex items-center justify-between">
+<span class="text-label-caps font-label-caps text-on-surface font-semibold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.vector_02_cbor_map_ordering_gguf"}}</span>
+<span class="text-label-caps font-label-caps bg-tertiary-container/20 text-tertiary-fixed-dim border border-tertiary-container/30 px-1 py-0.2 rounded">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.pass"}}</span>
+</div>
+<div class="mt-1 text-[10px] space-y-0.5 text-on-surface-variant">
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.payload_2"}}</span><span class="text-primary">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.142_bytes"}}</span></div>
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.regra"}}</span><span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.rfc_8949_4_2_1_determinism"}}</span></div>
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.ordering"}}</span><span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.lexicographic_byte_sort"}}</span></div>
+</div>
+</div>
+<!-- Vector 03 Item -->
+<div class="bg-surface-container-lowest border border-outline-variant p-2 rounded hover:border-outline transition-colors">
+<div class="flex items-center justify-between">
+<span class="text-label-caps font-label-caps text-on-surface font-semibold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.vector_03_merkle_tree_rfc6962_gguf"}}</span>
+<span class="text-label-caps font-label-caps bg-secondary/10 text-secondary border border-secondary/30 px-1 py-0.2 rounded">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.matched"}}</span>
+</div>
+<div class="mt-1 text-[10px] space-y-0.5 text-on-surface-variant">
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.size"}}</span><span class="text-primary">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.1_048_576_b_4_tensors"}}</span></div>
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.separation"}}</span><span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.0x00_leaf_0x01_interior"}}</span></div>
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.dual_hash"}}</span><span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.blake3_sha_256"}}</span></div>
+</div>
+</div>
+<!-- Vector 04 Item -->
+<div class="bg-surface-container-lowest border border-outline-variant p-2 rounded hover:border-outline transition-colors">
+<div class="flex items-center justify-between">
+<span class="text-label-caps font-label-caps text-on-surface font-semibold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.vector_04_in_toto_attestation_json"}}</span>
+<span class="text-label-caps font-label-caps bg-secondary/10 text-secondary border border-secondary/30 px-1 py-0.2 rounded">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.matched"}}</span>
+</div>
+<div class="mt-1 text-[10px] space-y-0.5 text-on-surface-variant">
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.spec"}}</span><span class="text-primary">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.in_toto_v1_statement"}}</span></div>
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.assinatura"}}</span><span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.ed25519_validated"}}</span></div>
+</div>
+</div>
+<!-- Vector 05 Item (Adversarial) -->
+<div class="bg-surface-container-lowest border border-error/50 p-2 rounded">
+<div class="flex items-center justify-between">
+<span class="text-label-caps font-label-caps text-error font-semibold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.vector_05_adversarial_mutated_gguf"}}</span>
+<span class="text-label-caps font-label-caps bg-error-container/20 text-error border border-error/30 px-1 py-0.2 rounded">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.defeated"}}</span>
+</div>
+<div class="mt-1 text-[10px] space-y-0.5 text-on-surface-variant">
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.mutation"}}</span><span class="text-error">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.byte_18_flipped_0x00_0x01"}}</span></div>
+<div class="flex justify-between"><span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.rust_gate_3"}}</span><span class="text-error">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.tampering_trapped"}}</span></div>
+</div>
+</div>
+</div>
+<!-- Binary Hex Dump Preview for Minimal Fixture -->
+<div class="border border-outline-variant bg-surface-container-lowest p-2 rounded">
+<div class="flex items-center justify-between pb-1.5 border-b border-outline-variant mb-1.5">
+<span class="text-label-caps font-label-caps text-secondary font-bold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.hex_preview_vector_01_minimal_bin"}}</span>
+<span class="text-[9px] text-outline">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.24_bytes_2"}}</span>
+</div>
+<div class="font-mono-sm text-[10px] leading-4 text-on-surface-variant space-y-0.5">
+<div class="flex justify-between text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.offset"}}</span><span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.hex_data_little_endian"}}</span><span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.ascii"}}</span>
+</div>
+<div class="flex justify-between">
+<span class="text-primary-container">0000:</span>
+<span class="text-primary font-bold">47 47 55 46</span>
+<span class="text-secondary">03 00 00 00</span>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.gguf"}}</span>
+</div>
+<div class="flex justify-between">
+<span class="text-primary-container">0008:</span>
+<span class="text-outline">00 00 00 00 00 00 00 00</span>
+<span class="text-on-surface">........</span>
+</div>
+<div class="flex justify-between">
+<span class="text-primary-container">0010:</span>
+<span class="text-outline">00 00 00 00 00 00 00 00</span>
+<span class="text-on-surface">........</span>
+</div>
+</div>
+</div>
+<!-- Parity Telemetry Readouts -->
+<div class="border-t border-outline-variant pt-2 space-y-1.5">
+<span class="text-label-caps font-label-caps text-outline block">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.telemetria_de_paridade"}}</span>
+<div class="grid grid-cols-2 gap-2 text-label-caps font-label-caps">
+<div class="p-1.5 bg-surface-container rounded border border-outline-variant">
+<span class="text-[9px] text-outline block">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.cross_lang_drift"}}</span>
+<span class="text-tertiary-fixed-dim text-mono-md font-bold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.0_000_ppm"}}</span>
+</div>
+<div class="p-1.5 bg-surface-container rounded border border-outline-variant">
+<span class="text-[9px] text-outline block">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.tempo_de_execucao"}}</span>
+<span class="text-primary-container text-mono-md font-bold">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.14_2_ms"}}</span>
+</div>
+</div>
+<div class="p-1.5 bg-surface-container rounded border border-outline-variant">
+<div class="flex justify-between text-label-caps font-label-caps text-[9px] text-outline mb-0.5">
+<span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.motor_dual_hash"}}</span>
+<span class="text-secondary">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.blake3_sha_256"}}</span>
+</div>
+<div class="w-full bg-surface-container-lowest h-1.5 rounded overflow-hidden">
+<div class="bg-primary-container h-full w-full"></div>
+</div>
+</div>
+</div>
+</div>
+<!-- Bottom Inspector Actions -->
+<div class="p-space-sm border-t border-outline-variant bg-surface-container flex flex-col gap-1.5">
+<button class="w-full bg-primary-container text-surface-container-lowest font-mono-sm text-mono-sm font-semibold py-1.5 rounded flex items-center justify-center gap-1.5 hover:bg-secondary transition-all">
+<span class="material-symbols-outlined text-[16px]">file_download</span>
+<span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.exportar_suite_de_referencia_tar_gz"}}</span>
+</button>
+<div class="flex items-center justify-between text-[9px] text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.acumulador_mmr_ativo"}}</span>
+<span class="text-primary">{{t "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.sha_256_match_100"}}</span>
+</div>
+</div>
+</aside>
+</div>
+</body>

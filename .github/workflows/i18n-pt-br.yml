@@ -1,0 +1,74 @@
+name: i18n-pt-br Validation & Publish
+
+on:
+  pull_request:
+    paths:
+      - "packages/i18n-pt-br/**"
+      - "aegis-main/aegis-main/apps/console/src/locales/**"
+      - "site/**"
+      - "apps/arkhe-intra/**"
+      - "apps/melodic-lab/**"
+      - "apps/preflight/**"
+      - "agi-coder/crates/agi-coder-cli/ui/**"
+      - ".github/workflows/i18n-pt-br.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "packages/i18n-pt-br/**"
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  validate-i18n:
+    name: Validate @arkhe/i18n-pt-br & Locale Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build @arkhe/i18n-pt-br package and static catalogs
+        run: node packages/i18n-pt-br/scripts/build.mjs
+
+      - name: Validate 100% pt-BR coverage, placeholders, and pt-PT/English guardrails
+        run: node packages/i18n-pt-br/scripts/validate-i18n.mjs
+
+      - name: Run @arkhe/i18n-pt-br unit tests
+        run: node --test packages/i18n-pt-br/tests/*.test.mjs
+
+      - name: Verify Aegis console locale catalog integrity (2,942/2,942 pt-BR)
+        run: node aegis-main/aegis-main/apps/console/scripts/generate-locale.mjs --check
+
+      - name: Verify static agi-coder catalog is synchronized
+        run: |
+          diff -u packages/i18n-pt-br/dist/static/agi-coder.pt-br.json agi-coder/crates/agi-coder-cli/ui/i18n.pt-br.json
+
+  publish-package:
+    name: Publish @arkhe/i18n-pt-br to GitHub Packages
+    needs: validate-i18n
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://npm.pkg.github.com
+          scope: "@arkhe"
+
+      - name: Build @arkhe/i18n-pt-br
+        run: node packages/i18n-pt-br/scripts/build.mjs
+
+      - name: Publish @arkhe/i18n-pt-br
+        working-directory: packages/i18n-pt-br
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npm publish
