@@ -133,11 +133,11 @@
 </div>
 <!-- Navigation links matching JSON + active transactional view -->
 <nav class="hidden lg:flex items-center gap-6 h-14">
-<a class="text-text-secondary dark:text-outline hover:text-text-primary dark:hover:text-canvas-base transition-colors duration-150 text-body-md" href="#audit-trail">Audit Trail</a>
-<a class="text-text-primary dark:text-canvas-base font-semibold border-b-2 border-primary dark:border-canvas-base pb-1 text-body-md" href="#inclusion-proofs">Inclusion Proofs</a>
+<a class="text-text-secondary dark:text-outline hover:text-text-primary dark:hover:text-canvas-base transition-colors duration-150 text-body-md" href="#audit-trail">Trilha de Auditoria</a>
+<a class="text-text-primary dark:text-canvas-base font-semibold border-b-2 border-primary dark:border-canvas-base pb-1 text-body-md" href="#inclusion-proofs">Provas de Inclusão</a>
 <a class="text-text-secondary dark:text-outline hover:text-text-primary dark:hover:text-canvas-base transition-colors duration-150 text-body-md" href="#wormgraph">WormGraph</a>
-<a class="text-text-secondary dark:text-outline hover:text-text-primary dark:hover:text-canvas-base transition-colors duration-150 text-body-md" href="#hardware-enclaves">Hardware Enclaves</a>
-<a class="text-text-secondary dark:text-outline hover:text-text-primary dark:hover:text-canvas-base transition-colors duration-150 text-body-md" href="#revocation-registry">Revocation Registry</a>
+<a class="text-text-secondary dark:text-outline hover:text-text-primary dark:hover:text-canvas-base transition-colors duration-150 text-body-md" href="#hardware-enclaves">Enclaves de Hardware</a>
+<a class="text-text-secondary dark:text-outline hover:text-text-primary dark:hover:text-canvas-base transition-colors duration-150 text-body-md" href="#revocation-registry">Registro de Revogação</a>
 </nav>
 </div>
 <!-- Actions & Profile Image Alt -->
@@ -191,15 +191,15 @@
 <nav class="space-y-0.5">
 <a class="flex items-center gap-3 px-3 py-2 text-text-primary dark:text-canvas-base bg-canvas-base dark:bg-primary-container border-l-2 border-primary font-medium text-body-sm" href="#proof-explorer">
 <span class="material-symbols-outlined text-[18px]">verified_user</span>
-<span>Proof Explorer</span>
+<span>Explorador de Provas</span>
 </a>
 <a class="flex items-center gap-3 px-3 py-2 text-text-secondary dark:text-outline hover:bg-surface-container-high dark:hover:bg-surface-variant hover:text-text-primary text-body-sm transition-colors duration-150" href="#enclave-attestation">
 <span class="material-symbols-outlined text-[18px]">memory</span>
-<span>Enclave Attestation</span>
+<span>Atestação de Enclave</span>
 </a>
 <a class="flex items-center gap-3 px-3 py-2 text-text-secondary dark:text-outline hover:bg-surface-container-high dark:hover:bg-surface-variant hover:text-text-primary text-body-sm transition-colors duration-150" href="#rekor-anchor">
 <span class="material-symbols-outlined text-[18px]">hub</span>
-<span>Rekor Anchor</span>
+<span>Âncora Rekor</span>
 </a>
 <a class="flex items-center gap-3 px-3 py-2 text-text-secondary dark:text-outline hover:bg-surface-container-high dark:hover:bg-surface-variant hover:text-text-primary text-body-sm transition-colors duration-150" href="#status-list">
 <span class="material-symbols-outlined text-[18px]">fact_check</span>
@@ -207,11 +207,11 @@
 </a>
 <a class="flex items-center gap-3 px-3 py-2 text-text-secondary dark:text-outline hover:bg-surface-container-high dark:hover:bg-surface-variant hover:text-text-primary text-body-sm transition-colors duration-150" href="#ed25519-keys">
 <span class="material-symbols-outlined text-[18px]">key</span>
-<span>Ed25519 Keys</span>
+<span>Chaves Ed25519</span>
 </a>
 <a class="flex items-center gap-3 px-3 py-2 text-text-secondary dark:text-outline hover:bg-surface-container-high dark:hover:bg-surface-variant hover:text-text-primary text-body-sm transition-colors duration-150" href="#epoch-root-log">
 <span class="material-symbols-outlined text-[18px]">history</span>
-<span>Epoch Root Log</span>
+<span>Log de Raiz de Época</span>
 </a>
 <!-- Specific domain entry -->
 <div class="pt-3 pb-1 px-3">
@@ -226,7 +226,7 @@
 <div class="px-2 pt-2">
 <button class="w-full py-1.5 px-3 border border-border-muted bg-canvas-base hover:bg-canvas-subtle text-text-primary font-label-md text-label-sm flex items-center justify-center gap-2 rounded transition-colors" type="button">
 <span class="material-symbols-outlined text-[16px]">anchor</span>
-<span>Anchor State</span>
+<span>Ancorar Estado</span>
 </button>
 </div>
 </div>
@@ -234,11 +234,11 @@
 <div class="pt-3 border-t border-border-subtle space-y-1">
 <a class="flex items-center gap-3 px-3 py-1.5 text-text-secondary hover:text-text-primary text-body-sm" href="#diagnostics">
 <span class="material-symbols-outlined text-[16px]">terminal</span>
-<span>System Diagnostics</span>
+<span>Diagnóstico do Sistema</span>
 </a>
 <a class="flex items-center gap-3 px-3 py-1.5 text-text-secondary hover:text-text-primary text-body-sm" href="#docs">
 <span class="material-symbols-outlined text-[16px]">menu_book</span>
-<span>API Documentation</span>
+<span>Documentação da API</span>
 </a>
 <div class="px-3 pt-2 text-text-tertiary font-label-sm text-[10px]">
         Engine Runtime: WASM-Opt 2.1
@@ -260,7 +260,7 @@
             </span>
 </div>
 <h1 class="text-headline-lg font-headline-lg text-text-primary">
-            Verificação de Transação PIX — Recibo Canónico &amp; Prova MMR
+            Verificação de Transação PIX — Recibo Canônico &amp; Prova MMR
           </h1>
 <p class="text-body-sm font-body-sm text-text-secondary mt-1 max-w-4xl">
             Auditoria offline de liquidação, conformidade de mandato de agente, ancoragem WormGraph e verificação matemática de não-repúdio.
@@ -306,8 +306,8 @@
 <div class="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-border-subtle gap-2">
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-text-primary text-[20px]">account_balance_wallet</span>
-<h2 class="text-headline-sm font-headline-sm text-text-primary">Recibo Canónico de Liquidação PIX</h2>
-<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-2 py-0.5 rounded">STATUS: SETTLED</span>
+<h2 class="text-headline-sm font-headline-sm text-text-primary">Recibo Canônico de Liquidação PIX</h2>
+<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-2 py-0.5 rounded">STATUS: LIQUIDADO</span>
 </div>
 <div class="flex items-center gap-2 font-label-sm text-label-sm text-text-secondary">
 <span>Canonical Digest BLAKE3:</span>
@@ -398,9 +398,9 @@
 <div>
 <div class="flex items-center justify-between mb-2">
 <span class="font-label-sm text-label-sm text-text-tertiary">EIXO 01</span>
-<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-2 py-0.5 rounded">VERIFIED</span>
+<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-2 py-0.5 rounded">VERIFICADO</span>
 </div>
-<h3 class="text-headline-sm font-headline-sm text-text-primary text-[15px]">Assinatura Recibo Canónico</h3>
+<h3 class="text-headline-sm font-headline-sm text-text-primary text-[15px]">Assinatura Recibo Canônico</h3>
 <p class="text-body-sm font-body-sm text-text-secondary mt-1">
                 JCS (RFC 8785) com hashing BLAKE3 de 256 bits assinado via curva Ed25519.
               </p>
@@ -414,7 +414,7 @@
 <div>
 <div class="flex items-center justify-between mb-2">
 <span class="font-label-sm text-label-sm text-text-tertiary">EIXO 02</span>
-<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-2 py-0.5 rounded">VERIFIED</span>
+<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-2 py-0.5 rounded">VERIFICADO</span>
 </div>
 <h3 class="text-headline-sm font-headline-sm text-text-primary text-[15px]">Mandato KYA &amp; ICP-Brasil</h3>
 <p class="text-body-sm font-body-sm text-text-secondary mt-1">
@@ -430,7 +430,7 @@
 <div>
 <div class="flex items-center justify-between mb-2">
 <span class="font-label-sm text-label-sm text-text-tertiary">EIXO 03</span>
-<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-2 py-0.5 rounded">VERIFIED</span>
+<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-2 py-0.5 rounded">VERIFICADO</span>
 </div>
 <h3 class="text-headline-sm font-headline-sm text-text-primary text-[15px]">Inclusão WormGraph MMR</h3>
 <p class="text-body-sm font-body-sm text-text-secondary mt-1">
@@ -446,7 +446,7 @@
 <div>
 <div class="flex items-center justify-between mb-2">
 <span class="font-label-sm text-label-sm text-text-tertiary">EIXO 04</span>
-<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-2 py-0.5 rounded">VERIFIED</span>
+<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-2 py-0.5 rounded">VERIFICADO</span>
 </div>
 <h3 class="text-headline-sm font-headline-sm text-text-primary text-[15px]">Revogação Bitstring v1.0</h3>
 <p class="text-body-sm font-body-sm text-text-secondary mt-1">
@@ -489,7 +489,7 @@
 </div>
 <div class="font-body-md font-medium text-text-primary">Leaf Hash BLAKE3</div>
 <p class="text-body-sm font-body-sm text-text-secondary mt-1">
-                Hash canónico da transação (Posição #849,204 na MMR).
+                Hash canônico da transação (Posição #849,204 na MMR).
               </p>
 </div>
 <div class="mt-4 p-2 bg-canvas-base border border-border-subtle rounded">
@@ -573,11 +573,11 @@
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-text-primary text-[20px]">code</span>
 <h2 class="text-headline-sm font-headline-sm text-text-primary">
-              Inspeção do Recibo Canónico Serializado (JSON JCS RFC 8785)
+              Inspeção do Recibo Canônico Serializado (JSON JCS RFC 8785)
             </h2>
 </div>
 <div class="flex items-center gap-2">
-<button class="inline-flex items-center gap-1.5 px-3 py-1 bg-canvas-subtle hover:bg-surface-variant border border-border-muted rounded text-body-sm text-text-primary transition-colors" onclick="navigator.clipboard.writeText(document.getElementById('canonical-jcs-code').innerText); alert('Payload JSON canónico copiado!');" type="button">
+<button class="inline-flex items-center gap-1.5 px-3 py-1 bg-canvas-subtle hover:bg-surface-variant border border-border-muted rounded text-body-sm text-text-primary transition-colors" onclick="navigator.clipboard.writeText(document.getElementById('canonical-jcs-code').innerText); alert('Payload JSON canônico copiado!');" type="button">
 <span class="material-symbols-outlined text-[15px]">content_copy</span>
 <span>Copiar Payload</span>
 </button>

@@ -2,7 +2,7 @@
 
 export const channels = [
   ['Rede', 'Held', 'Unmediated'],
-  ['Ficheiro', 'Held', 'Unmediated'],
+  ['Arquivo', 'Held', 'Unmediated'],
   ['IPC local', 'Held', 'Unmediated'],
   ['Memória partilhada', 'Held', 'Unmediated'],
 ];
@@ -94,7 +94,7 @@ export const screens = [
 
 /** @param {string} id @param {boolean} stopped */
 function screenFields(id, stopped) {
-  if (id === 'intent') return [['Registado', 'não'], ['WER', 'não']];
+  if (id === 'intent') return [['Registrado', 'não'], ['WER', 'não']];
   if (id === 'policy') return [['Veredito', 'Deny']];
   if (id === 'gate') return [['Decisão', 'Reject'], ['Razão', stopped ? 'paragem de emergência' : 'regra em falta'], ['Sinal', 'não']];
   if (id === 'evidence') return [['Commit', 'não']];

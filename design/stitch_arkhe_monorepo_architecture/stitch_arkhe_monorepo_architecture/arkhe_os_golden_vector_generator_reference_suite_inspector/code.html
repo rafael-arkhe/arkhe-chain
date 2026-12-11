@@ -1,9 +1,9 @@
 <!DOCTYPE html>
 
-<html class="dark" lang="en"><head>
+<html class="dark" lang="pt-BR"><head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>Arkhe OS // Golden Vector Generator &amp; Reference Suite Inspector</title>
+<title>Arkhe OS // Inspetor do Gerador de Vetores Dourados e Suíte de Referência</title>
 <!-- Fonts -->
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
@@ -162,18 +162,18 @@
 <nav class="hidden md:flex items-center gap-space-lg">
 <a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#">Monorepo Explorer</a>
 <a class="border-b-2 border-primary-container text-primary pb-1 font-mono-sm text-mono-sm font-bold flex items-center gap-1.5" href="#">
-<span>GGUF 4-Gate Pipeline</span>
+<span>Pipeline GGUF de 4 Portões</span>
 <span class="inline-block w-1.5 h-1.5 bg-primary-container rounded-full animate-pulse"></span>
 </a>
-<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#">Formal Verification</a>
-<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#">ADR Matrix</a>
+<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#">Verificação Formal</a>
+<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#">Matriz ADR</a>
 </nav>
 <!-- Right: Telemetry & Actions -->
 <div class="flex items-center gap-space-sm">
 <!-- Operator Identity -->
 <div class="hidden xl:flex flex-col text-right pr-2 border-r border-outline-variant">
-<span class="text-label-caps font-label-caps text-secondary font-semibold tracking-wide">ROOT::0x8f2a...c01d</span>
-<span class="text-[9px] font-mono-sm text-tertiary-fixed-dim">MMR VERIFIED // ZERO-DRIFT</span>
+<span class="text-label-caps font-label-caps text-secondary font-semibold tracking-wide">RAIZ::0x8f2a...c01d</span>
+<span class="text-[9px] font-mono-sm text-tertiary-fixed-dim">MMR VERIFICADO // ZERO DESVIO</span>
 </div>
 <!-- Fail-Closed Indicator -->
 <div class="flex items-center gap-1.5 px-2 py-1 bg-error-container/20 border border-error text-error text-label-caps font-label-caps rounded">
@@ -187,7 +187,7 @@
 </button>
 <button class="border border-outline-variant text-on-surface font-mono-sm text-mono-sm px-space-sm py-1 rounded flex items-center gap-1 hover:border-primary-container hover:text-primary transition-colors">
 <span class="material-symbols-outlined text-[16px]">content_copy</span>
-<span class="hidden sm:inline">Copy Hex Fixtures</span>
+<span class="hidden sm:inline">Copiar Fixtures Hex</span>
 </button>
 <!-- Trailing Icon Actions -->
 <div class="flex items-center border-l border-outline-variant pl-space-xs text-outline">
@@ -213,7 +213,7 @@
 <!-- Monorepo Navigation Tree -->
 <div class="py-2">
 <div class="px-space-sm pb-1 flex items-center justify-between text-label-caps font-label-caps text-outline">
-<span>FILE REPOSITORY TREE</span>
+<span>ÁRVORE DE ARQUIVOS DO REPOSITÓRIO</span>
 <span class="text-[9px]">GGUF v3.0</span>
 </div>
 <!-- Tree Items -->
@@ -268,7 +268,7 @@
 <!-- Vector Target Matrix -->
 <div class="border-t border-outline-variant pt-2 mt-2">
 <div class="px-space-sm pb-1.5 flex items-center justify-between text-label-caps font-label-caps text-outline">
-<span>VECTOR TARGET MATRIX</span>
+<span>MATRIZ DE ALVOS DE VETORES</span>
 <span class="text-tertiary-fixed-dim font-bold">5/5 Q.E.D.</span>
 </div>
 <div class="space-y-1 px-space-xs">
@@ -318,12 +318,12 @@
 <!-- Bottom Sidebar CTA: Python Runner -->
 <div class="p-space-sm border-t border-outline-variant bg-surface-container">
 <div class="flex items-center justify-between mb-1.5 text-label-caps font-label-caps">
-<span class="text-on-surface-variant">RUNTIME HARNESS</span>
+<span class="text-on-surface-variant">HARNESS DE RUNTIME</span>
 <span class="text-secondary">CPython 3.11.8</span>
 </div>
 <button class="w-full bg-surface-container-low border border-outline-variant hover:border-primary-container text-primary hover:bg-surface-container-high py-1.5 px-2 rounded text-label-caps font-label-caps font-semibold flex items-center justify-center gap-1.5 transition-all">
 <span class="material-symbols-outlined text-[16px] text-primary-container">terminal</span>
-<span>GENERATE ALL VECTORS</span>
+<span>GERAR TODOS OS VETORES</span>
 </button>
 <div class="mt-2 flex items-center justify-between text-[9px] text-outline">
 <span>Determinism: 100%</span>
@@ -353,7 +353,7 @@
             ZERO-DRIFT REFERENCE
           </span>
 <span class="text-label-caps font-label-caps bg-surface-container-high text-secondary border border-secondary/30 px-2 py-0.5 rounded">
-            SYNTHESIS HARNESS
+            HARNESS DE SÍNTESE
           </span>
 </div>
 </div>
@@ -371,7 +371,7 @@
 </div>
 <div class="flex items-center gap-1 text-label-caps font-label-caps text-secondary-fixed bg-surface-container border border-outline-variant px-2 py-1 shrink-0">
 <span class="material-symbols-outlined text-[14px]">sync_alt</span>
-<span>RUST HARNESS PARITY</span>
+<span>PARIDADE DO HARNESS RUST</span>
 </div>
 </div>
 <!-- Code Workspace Area (Scrollable) -->
@@ -439,12 +439,12 @@
 <div class="px-space-md py-1 bg-surface-container border-b border-outline-variant flex items-center justify-between">
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-outline text-[14px]">terminal</span>
-<span class="text-label-caps font-label-caps text-on-surface">HARNESS TERMINAL // RUST GATE CROSS-VERIFICATION</span>
+<span class="text-label-caps font-label-caps text-on-surface">TERMINAL DO HARNESS // VERIFICAÇÃO CRUZADA DOS PORTÕES RUST</span>
 </div>
 <div class="flex items-center gap-2 text-[10px]">
 <span class="text-tertiary-fixed-dim flex items-center gap-1">
 <span class="w-1.5 h-1.5 rounded-full bg-tertiary-container animate-ping"></span>
-              CROSS-CHECK ACTIVE
+              VERIFICAÇÃO CRUZADA ATIVA
             </span>
 <button class="text-outline hover:text-on-surface"><span class="material-symbols-outlined text-[14px]">clear_all</span></button>
 </div>
@@ -458,7 +458,7 @@
             [RESULT] V1: 24B header match <span class="text-tertiary-fixed-dim">OK</span> | V2: Q-table byte-parity <span class="text-tertiary-fixed-dim">OK</span> | V3: RFC8949 sort <span class="text-tertiary-fixed-dim">OK</span> | V4: RFC6962 tree <span class="text-tertiary-fixed-dim">OK</span> | V5: In-toto v1 dual-hash <span class="text-tertiary-fixed-dim">OK</span>
 </div>
 <div class="text-tertiary font-semibold flex items-center gap-2">
-<span>[PARITY PASS] Synthesized 5 golden vectors. Cross-checking with arkhe-verify-core v0.2.0... PARITY VERIFIED (0.000 ppm drift, SHA-256 match 100%)</span>
+<span>[PARITY PASS] Synthesized 5 golden vectors. Cross-checking with arkhe-verify-core v0.2.0... PARITY VERIFICADO (0.000 ppm drift, SHA-256 match 100%)</span>
 </div>
 </div>
 </div>
@@ -469,7 +469,7 @@
 <!-- Header -->
 <div class="border-b border-outline-variant pb-2">
 <div class="flex items-center justify-between">
-<span class="text-label-caps font-label-caps text-primary">CROSS-VERIFICATION MATRIX</span>
+<span class="text-label-caps font-label-caps text-primary">MATRIZ DE VERIFICAÇÃO CRUZADA</span>
 <span class="material-symbols-outlined text-primary-container text-[16px]">verified</span>
 </div>
 <span class="text-[10px] text-outline">GGUF v3 Protocol Specification Invariants</span>
@@ -480,7 +480,7 @@
 <div class="bg-surface-container-lowest border border-primary-container/60 p-2 rounded relative">
 <div class="flex items-center justify-between">
 <span class="text-label-caps font-label-caps text-primary font-bold">VECTOR 01: minimal-24b.gguf</span>
-<span class="text-label-caps font-label-caps bg-tertiary-container/20 text-tertiary-fixed-dim border border-tertiary-container/30 px-1 py-0.2 rounded">VERIFIED</span>
+<span class="text-label-caps font-label-caps bg-tertiary-container/20 text-tertiary-fixed-dim border border-tertiary-container/30 px-1 py-0.2 rounded">VERIFICADO</span>
 </div>
 <div class="mt-1 text-[10px] space-y-0.5 text-on-surface-variant">
 <div class="flex justify-between"><span>Payload:</span><span class="text-primary">24 bytes</span></div>
@@ -496,7 +496,7 @@
 </div>
 <div class="mt-1 text-[10px] space-y-0.5 text-on-surface-variant">
 <div class="flex justify-between"><span>Payload:</span><span class="text-primary">142 bytes</span></div>
-<div class="flex justify-between"><span>Rule:</span><span class="text-on-surface">RFC 8949 §4.2.1 Determinism</span></div>
+<div class="flex justify-between"><span>Regra:</span><span class="text-on-surface">RFC 8949 §4.2.1 Determinism</span></div>
 <div class="flex justify-between"><span>Ordering:</span><span class="text-tertiary-fixed-dim">Lexicographic Byte Sort</span></div>
 </div>
 </div>
@@ -520,7 +520,7 @@
 </div>
 <div class="mt-1 text-[10px] space-y-0.5 text-on-surface-variant">
 <div class="flex justify-between"><span>Spec:</span><span class="text-primary">In-toto v1 Statement</span></div>
-<div class="flex justify-between"><span>Signature:</span><span class="text-tertiary-fixed-dim">Ed25519 Validated</span></div>
+<div class="flex justify-between"><span>Assinatura:</span><span class="text-tertiary-fixed-dim">Ed25519 Validated</span></div>
 </div>
 </div>
 <!-- Vector 05 Item (Adversarial) -->
@@ -565,20 +565,20 @@
 </div>
 <!-- Parity Telemetry Readouts -->
 <div class="border-t border-outline-variant pt-2 space-y-1.5">
-<span class="text-label-caps font-label-caps text-outline block">PARITY TELEMETRY</span>
+<span class="text-label-caps font-label-caps text-outline block">TELEMETRIA DE PARIDADE</span>
 <div class="grid grid-cols-2 gap-2 text-label-caps font-label-caps">
 <div class="p-1.5 bg-surface-container rounded border border-outline-variant">
 <span class="text-[9px] text-outline block">CROSS-LANG DRIFT</span>
 <span class="text-tertiary-fixed-dim text-mono-md font-bold">0.000 ppm</span>
 </div>
 <div class="p-1.5 bg-surface-container rounded border border-outline-variant">
-<span class="text-[9px] text-outline block">EXECUTION TIME</span>
+<span class="text-[9px] text-outline block">TEMPO DE EXECUÇÃO</span>
 <span class="text-primary-container text-mono-md font-bold">14.2 ms</span>
 </div>
 </div>
 <div class="p-1.5 bg-surface-container rounded border border-outline-variant">
 <div class="flex justify-between text-label-caps font-label-caps text-[9px] text-outline mb-0.5">
-<span>DUAL-HASH ENGINE</span>
+<span>MOTOR DUAL-HASH</span>
 <span class="text-secondary">BLAKE3 + SHA-256</span>
 </div>
 <div class="w-full bg-surface-container-lowest h-1.5 rounded overflow-hidden">
@@ -591,10 +591,10 @@
 <div class="p-space-sm border-t border-outline-variant bg-surface-container flex flex-col gap-1.5">
 <button class="w-full bg-primary-container text-surface-container-lowest font-mono-sm text-mono-sm font-semibold py-1.5 rounded flex items-center justify-center gap-1.5 hover:bg-secondary transition-all">
 <span class="material-symbols-outlined text-[16px]">file_download</span>
-<span>EXPORT REFERENCE SUITE (.TAR.GZ)</span>
+<span>EXPORTAR SUÍTE DE REFERÊNCIA (.TAR.GZ)</span>
 </button>
 <div class="flex items-center justify-between text-[9px] text-outline">
-<span>MMR ACCUMULATOR: ACTIVE</span>
+<span>ACUMULADOR MMR: ATIVO</span>
 <span class="text-primary">SHA-256 MATCH 100%</span>
 </div>
 </div>
