@@ -36,10 +36,18 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, invariants: &[Invariant], selec
             Constraint::Length(16),
         ],
     )
-    .header(Row::new(vec!["ID", "ENUNCIADO", "CAT", "STATUS"]).style(Palette::dim()))
+    .header(
+        Row::new(vec![
+            arkhe_l10n::t("tui.invariants.col.id"),
+            arkhe_l10n::t("tui.invariants.col.statement"),
+            arkhe_l10n::t("tui.invariants.col.category"),
+            arkhe_l10n::t("tui.invariants.col.status"),
+        ])
+        .style(Palette::dim()),
+    )
     .block(
         Block::default()
-            .title(" INVARIANTES ")
+            .title(arkhe_l10n::t("tui.invariants.title"))
             .borders(Borders::ALL)
             .border_style(Palette::border_hi())
             .style(Palette::base()),
@@ -50,7 +58,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, invariants: &[Invariant], selec
 
 pub fn render_detail(frame: &mut Frame<'_>, area: Rect, inv: &Invariant) {
     let block = Block::default()
-        .title(" FALSIFICADOR ")
+        .title(arkhe_l10n::t("tui.invariants.detail.title"))
         .borders(Borders::ALL)
         .border_style(Palette::border_hi())
         .style(Palette::surface());
@@ -59,15 +67,24 @@ pub fn render_detail(frame: &mut Frame<'_>, area: Rect, inv: &Invariant) {
 
     let lines = vec![
         ratatui::text::Line::from(vec![
-            ratatui::text::Span::styled("id:        ", Palette::dim()),
+            ratatui::text::Span::styled(
+                arkhe_l10n::t("tui.invariants.detail.id"),
+                Palette::dim(),
+            ),
             ratatui::text::Span::styled(inv.id.clone(), Palette::accent()),
         ]),
         ratatui::text::Line::from(vec![
-            ratatui::text::Span::styled("enunciado: ", Palette::dim()),
+            ratatui::text::Span::styled(
+                arkhe_l10n::t("tui.invariants.detail.statement"),
+                Palette::dim(),
+            ),
             ratatui::text::Span::raw(inv.statement.clone()),
         ]),
         ratatui::text::Line::from(vec![
-            ratatui::text::Span::styled("falsifier: ", Palette::dim()),
+            ratatui::text::Span::styled(
+                arkhe_l10n::t("tui.invariants.detail.falsifier"),
+                Palette::dim(),
+            ),
             ratatui::text::Span::styled(
                 inv.falsifier.clone(),
                 ratatui::style::Style::default().fg(Palette::PARTIAL),

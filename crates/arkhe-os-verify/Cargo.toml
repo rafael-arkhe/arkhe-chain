@@ -5,6 +5,7 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
+arkhe-l10n = { path = "../arkhe-l10n" }
 arkhe-os-core = { path = "../arkhe-os-core" }
 blake3 = { workspace = true }
 ed25519-dalek = { workspace = true }

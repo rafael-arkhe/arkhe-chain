@@ -102,3 +102,5 @@ jobs:
           node-version: "22"
       - name: "Validate pt-BR HTML mocks"
         run: node scripts/ci/check_ptbr_localization.mjs
+      - name: "Validate i18n catalogs (pt-BR/en-US parity and pt-PT ban)"
+        run: node scripts/ci/check_i18n_catalogs.mjs

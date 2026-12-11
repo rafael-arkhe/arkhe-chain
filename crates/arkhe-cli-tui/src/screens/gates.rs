@@ -41,10 +41,18 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, gates: &[Gate]) {
             ratatui::layout::Constraint::Length(20),
         ],
     )
-    .header(Row::new(vec!["ID", "GATE", "DETALHE", "RECORD_HASH"]).style(Palette::dim()))
+    .header(
+        Row::new(vec![
+            arkhe_l10n::t("tui.gates.col.id"),
+            arkhe_l10n::t("tui.gates.col.gate"),
+            arkhe_l10n::t("tui.gates.col.detail"),
+            arkhe_l10n::t("tui.gates.col.record_hash"),
+        ])
+        .style(Palette::dim()),
+    )
     .block(
         Block::default()
-            .title(" GATES ")
+            .title(arkhe_l10n::t("tui.gates.title"))
             .borders(Borders::ALL)
             .border_style(Palette::border_hi())
             .style(Palette::base()),

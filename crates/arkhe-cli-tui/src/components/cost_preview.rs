@@ -17,9 +17,15 @@ pub fn render_cost_preview(estimate: &CostEstimate) -> CostPreviewContent {
         ("\u{2713}", Palette::VERIFIED)
     };
 
-    let text = format!(
-        "Custo: {:.6} {} / {:.2} disponível",
-        estimate.estimated_cost, estimate.unit, estimate.budget_available
+    let cost = format!("{:.6}", estimate.estimated_cost);
+    let available = format!("{:.2}", estimate.budget_available);
+    let text = arkhe_l10n::t_fmt(
+        "tui.cost_preview.summary",
+        &[
+            ("cost", &cost),
+            ("unit", estimate.unit),
+            ("available", &available),
+        ],
     );
 
     let line = Line::from(vec![
