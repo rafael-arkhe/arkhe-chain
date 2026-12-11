@@ -102,3 +102,5 @@ jobs:
           node-version: "22"
       - name: "Validate pt-BR HTML mocks"
         run: node scripts/ci/check_ptbr_localization.mjs
+      - name: "Validate pt-BR web apps"
+        run: node scripts/check-pt-br-localization.mjs

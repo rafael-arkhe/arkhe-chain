@@ -3,8 +3,8 @@
 ## 1. Âmbito e propósito
 
 Este documento formaliza o modelo de ameaça do Arkhe OS. O Arkhe OS não é um
-sistema operativo de contenção — é um sistema operativo de **verificação
-fail-closed** para artefatos de IA. O adversário não é um utilizador humano
+sistema operacional de contenção — é um sistema operacional de **verificação
+fail-closed** para artefatos de IA. O adversário não é um usuário humano
 que abre anexos maliciosos; é um **agente de IA potencialmente comprometido**
 que tenta executar um artefato não verificado.
 
@@ -131,7 +131,7 @@ Qubes OS e Arkhe OS têm modelos de ameaça complementares:
 | Dimensão | Qubes OS | Arkhe OS |
 |:---|:---|:---|
 | Modelo | Contenção | Verificação |
-| Adversário | Utilizador humano | Agente de IA |
+| Adversário | Usuário humano | Agente de IA |
 | Garantia | "Um qube comprometido não afeta o domínio" | "Um artefato não verificado não é executado" |
 | Falha | Contida no qube | Bloqueia a execução |
 

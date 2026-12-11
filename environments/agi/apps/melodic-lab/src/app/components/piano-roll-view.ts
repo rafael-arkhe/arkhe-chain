@@ -13,21 +13,21 @@ import { PipelineService } from '../services/pipeline.service';
         <div>
           <h2 class="text-base font-bold text-white flex items-center gap-2">
             <mat-icon class="text-amber-400 text-lg">piano</mat-icon>
-            Skyline Lead Monophonic Contours (Piano Roll)
+            Contornos Monofônicos Skyline Principal (Piano Roll)
           </h2>
           <p class="text-xs text-slate-400">
-            Monophonic voice filtered via <code class="text-amber-300 font-mono">extract_skyline(overlap_ratio=0.5)</code>. Notice how the melodic pitches and rhythmic contours align!
+            Voz monofônica filtrada via <code class="text-amber-300 font-mono">extract_skyline(overlap_ratio=0.5)</code>. Observe como as alturas melódicas e os contornos rítmicos se alinham!
           </p>
         </div>
 
         <div class="flex items-center space-x-3 text-xs font-mono">
           <div class="flex items-center space-x-1.5">
             <span class="w-3 h-3 rounded bg-amber-500/80 border border-amber-400"></span>
-            <span class="text-slate-300">Target A ({{ targetA().artist }})</span>
+            <span class="text-slate-300">Alvo A ({{ targetA().artist }})</span>
           </div>
           <div class="flex items-center space-x-1.5">
             <span class="w-3 h-3 rounded bg-rose-500/80 border border-rose-400"></span>
-            <span class="text-slate-300">Target B ({{ targetB().artist }})</span>
+            <span class="text-slate-300">Alvo B ({{ targetB().artist }})</span>
           </div>
         </div>
       </div>
@@ -39,9 +39,9 @@ import { PipelineService } from '../services/pipeline.service';
           <div class="flex items-center justify-between text-xs font-mono">
             <span class="text-amber-400 font-bold flex items-center gap-1.5">
               <span class="w-2 h-2 rounded-full bg-amber-400"></span>
-              TARGET A: {{ targetA().artist }} &mdash; "{{ targetA().title }}" ({{ targetA().year }})
+              ALVO A: {{ targetA().artist }} &mdash; "{{ targetA().title }}" ({{ targetA().year }})
             </span>
-            <span class="text-slate-500">{{ targetA().notes.length }} notes · Skyline Lead</span>
+            <span class="text-slate-500">{{ targetA().notes.length }} notas · Skyline Principal</span>
           </div>
 
           <div class="relative bg-slate-950/80 rounded-xl border border-slate-800/80 p-3 overflow-x-auto custom-scrollbar">
@@ -66,7 +66,7 @@ import { PipelineService } from '../services/pipeline.service';
                   [style.width.px]="durationToWidth(note.duration)"
                   [style.top.px]="pitchToY(note.pitch)"
                   [style.height.px]="pitchHeight - 2"
-                  [title]="note.pitchName + ' (' + note.pitch + ') onset: ' + note.onset + ' beats'"
+                  [title]="note.pitchName + ' (' + note.pitch + ') início: ' + note.onset + ' tempos'"
                 >
                   {{ note.pitchName }}
                 </div>
@@ -80,9 +80,9 @@ import { PipelineService } from '../services/pipeline.service';
           <div class="flex items-center justify-between text-xs font-mono">
             <span class="text-rose-400 font-bold flex items-center gap-1.5">
               <span class="w-2 h-2 rounded-full bg-rose-400"></span>
-              TARGET B: {{ targetB().artist }} &mdash; "{{ targetB().title }}" ({{ targetB().year }})
+              ALVO B: {{ targetB().artist }} &mdash; "{{ targetB().title }}" ({{ targetB().year }})
             </span>
-            <span class="text-slate-500">{{ targetB().notes.length }} notes · {{ targetB().source || 'Melodic Motif' }}</span>
+            <span class="text-slate-500">{{ targetB().notes.length }} notas · {{ targetB().source || 'Motivo Melódico' }}</span>
           </div>
 
           <div class="relative bg-slate-950/80 rounded-xl border border-slate-800/80 p-3 overflow-x-auto custom-scrollbar">
@@ -107,7 +107,7 @@ import { PipelineService } from '../services/pipeline.service';
                   [style.width.px]="durationToWidth(note.duration)"
                   [style.top.px]="pitchToY(note.pitch)"
                   [style.height.px]="pitchHeight - 2"
-                  [title]="note.pitchName + ' (' + note.pitch + ') onset: ' + note.onset + ' beats'"
+                  [title]="note.pitchName + ' (' + note.pitch + ') início: ' + note.onset + ' tempos'"
                 >
                   {{ note.pitchName }}
                 </div>

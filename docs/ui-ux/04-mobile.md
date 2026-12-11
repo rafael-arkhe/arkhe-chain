@@ -2,7 +2,7 @@
 
 ## M1 — Tela de Estado (System Status)
 
-**Descrição:** Apresenta o veredicto global do sistema, identificador da trust anchor e timestamp da última verificação. Ocupa 60% da área do ecrã para rápida visualização pelo operador móvel.
+**Descrição:** Apresenta o veredicto global do sistema, identificador da trust anchor e timestamp da última verificação. Ocupa 60% da área da tela para rápida visualização pelo operador móvel.
 
 **Wireframe ASCII:**
 ```
