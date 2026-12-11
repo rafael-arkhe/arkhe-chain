@@ -40,19 +40,35 @@ pode apontar para configuração própria. Rekor exige `ARKHE_REKOR_URL` e
 fica bloqueada; criação e assinaturas locais continuam disponíveis.
 
 Este perfil não implementa SSO, multitenancy ou checkpoint testemunhado.
-Artefatos desta versão não são assinados com certificado de editor. Atualização
-automática não está implementada. Os SDKs só são necessários para gerar o pacote.
+Releases oficiais gerados pelo workflow `.github/workflows/windows-release.yml`
+são assinados com certificado de editor em cofre de hardware em nuvem
+(Azure Trusted Signing ou DigiCert KeyLocker) cobrindo `Arkhe.exe`,
+`arkhe-cli.exe`, `bin/arkhe-ollama.exe`, `bin/arkhe-verify.exe`, o instalador
+MSI e o pacote auto-atualizável Velopack (`Setup.exe` + feed `releases.stable.json`).
+Chaves de assinatura nunca são expostas a pull requests.
+
+## Atualizações automáticas e rollback
+
+O feed de atualização publica `update-manifest.json` e `releases.stable.json`
+com digests SHA-256 e metadados do certificado de editor. Antes de substituir
+qualquer binário local, o atualizador (`arkhe-cli.exe update --check` /
+`--apply`) verifica o digest SHA-256 e a assinatura Authenticode, encerra o
+servidor local, preserva integralmente `%LOCALAPPDATA%\Arkhe\Intra` e executa
+rollback automático caso o novo binário falhe no `doctor`.
 
 ## Gerar novamente
 
-Requer Node 24, pnpm, Rust, .NET SDK 8 e WiX 5.0.2 na máquina de build.
-Prepare o WASM com `pnpm verify:wasm` e execute:
+Requer Node 24, pnpm, Rust, .NET SDK 8, WiX 5.0.2 e Velopack CLI (`vpk`) na máquina de build.
+Prepare o WASM com `pnpm ensure:wasm` e execute:
 
 ```powershell
 dotnet tool install wix --version 5.0.2 --tool-path ops/local/packaging/tools
-python packaging/windows/build.py
+dotnet tool install vpk --version 0.0.1053 --tool-path ops/local/packaging/tools
+python packaging/windows/build.py --version 0.1.0 --velopack --signing-provider azure-trusted-signing --require-signing
 ```
 
-A pasta de saída precisa estar ausente para evitar mistura de versões.
-O build gera EXE, ZIP, MSI e hashes em `dist`.
+Para build local sem assinatura (somente desenvolvimento), omita `--require-signing`
+e use `--signing-provider none`. A pasta de saída precisa estar ausente para evitar
+mistura de versões. O build gera EXE, ZIP, MSI, feed Velopack, `update-manifest.json`
+e `SHA256SUMS.json` em `dist`.
 

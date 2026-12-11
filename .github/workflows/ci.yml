@@ -102,9 +102,19 @@ jobs:
         with: { node-version: "24", cache: pnpm }
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: cargo install wasm-pack --locked
+      - name: Cache compiled WASM verifier artifacts
+        id: cache-wasm
+        uses: actions/cache@v4
+        with:
+          path: |
+            verification/crates/arkhe-verify-wasm/pkg
+            apps/arkhe-intra/public/verifier
+          key: wasm-verifier-${{ runner.os }}-${{ hashFiles('verification/crates/arkhe-verify-wasm/**', 'verification/crates/arkhe-verify-core/**', 'Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Install wasm-pack on cache miss
+        if: steps.cache-wasm.outputs.cache-hit != 'true'
+        run: cargo install wasm-pack --locked
       - run: python scripts/record_gate.py node-install -- pnpm install --frozen-lockfile
-      - run: python scripts/record_gate.py wasm -- pnpm verify:wasm
+      - run: python scripts/record_gate.py wasm -- pnpm ensure:wasm
       - name: Share built Node WASM package with downstream jobs
         uses: actions/upload-artifact@v4
         with:
@@ -131,12 +141,17 @@ jobs:
           path: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/
           if-no-files-found: warn
           retention-days: 30
-  intra-playwright-e2e:
+  playwright-e2e:
+    name: playwright-e2e-${{ matrix.browser }}
     needs: [surfaces-and-wasm]
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
     env:
-      ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
+      ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}-${{ matrix.browser }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -145,7 +160,7 @@ jobs:
         with: { node-version: "24", cache: pnpm }
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - name: Restore built Node WASM package
+      - name: Restore built Node WASM verifier package
         uses: actions/download-artifact@v4
         with:
           name: arkhe-verify-wasm-pkg-${{ github.run_attempt }}
@@ -156,25 +171,26 @@ jobs:
           name: arkhe-verify-wasm-web-${{ github.run_attempt }}
           path: apps/arkhe-intra/public/verifier
       - run: python scripts/record_gate.py node-install -- pnpm install --frozen-lockfile
-      - name: Install Playwright Chromium
-        run: pnpm --filter @arkhe/intra exec playwright install --with-deps chromium
+      - name: Install Playwright browser (${{ matrix.browser }})
+        run: pnpm --filter @arkhe/intra exec playwright install --with-deps ${{ matrix.browser }}
       - run: python scripts/record_gate.py intra-build -- pnpm build:intra
-      - run: python scripts/record_gate.py intra-playwright-e2e -- pnpm --filter @arkhe/intra test:e2e
-      - name: Upload Playwright traces on failure
-        if: failure()
+      - name: Run Playwright E2E suite (${{ matrix.browser }})
+        run: python scripts/record_gate.py playwright-e2e-${{ matrix.browser }} -- pnpm --filter @arkhe/intra exec playwright test --project=${{ matrix.browser }}
+      - name: Upload Playwright report and traces
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: intra-playwright-traces-${{ github.run_attempt }}
+          name: playwright-${{ matrix.browser }}-${{ github.run_attempt }}
           path: |
-            apps/arkhe-intra/test-results/
             apps/arkhe-intra/playwright-report/
+            apps/arkhe-intra/test-results/
           if-no-files-found: warn
           retention-days: 14
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: execution-${{ github.job }}-${{ github.run_attempt }}
-          path: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/
+          name: execution-${{ github.job }}-${{ matrix.browser }}-${{ github.run_attempt }}
+          path: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}-${{ matrix.browser }}/
           if-no-files-found: warn
           retention-days: 30
   p2p-acquisition:
