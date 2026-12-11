@@ -302,5 +302,5 @@ fn nostr_proof_never_verifies_under_the_wrong_kind() {
     m.binding.external_kind = nostr.binding.external_kind;
     m.arkhe_signature = sign_arkhe(&m.binding, &key(ARKHE_SEED));
     assert!(m.verify_signatures().is_err());
-    let _ = k256::schnorr::SigningKey::from_bytes(&NOSTR_SECRET).unwrap();
+    let _ = k256::schnorr::SigningKey::from_bytes((&NOSTR_SECRET).into()).unwrap();
 }

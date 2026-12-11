@@ -10,7 +10,7 @@ arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 blake3.workspace = true
 futures = "0.3"
-libp2p = { version = "=0.54.1", default-features = false, features = ["tokio", "tcp", "noise", "yamux", "macros", "request-response", "cbor", "dns"] }
+libp2p = { version = "0.57", default-features = false, features = ["tokio", "tcp", "noise", "yamux", "macros", "request-response", "cbor"] }
 native-tls = "0.2"
 serde.workspace = true
 serde_json.workspace = true
@@ -24,13 +24,13 @@ sha2.workspace = true
 sigstore-crypto = "=0.6.6"
 sigstore-trust-root = "=0.6.6"
 sigstore-types = "=0.6.6"
-p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8"] }
 
 [dev-dependencies]
 hex.workspace = true
 arkhe-kernel = { path = "../arkhe-kernel" }
 async-trait.workspace = true
 futures = "0.3"
-libp2p = { version = "=0.54.1", default-features = false, features = ["tokio", "tcp", "noise", "yamux", "macros", "request-response", "cbor"] }
+libp2p = { version = "0.57", default-features = false, features = ["tokio", "tcp", "noise", "yamux", "macros", "request-response", "cbor"] }
 serde.workspace = true
 tokio.workspace = true
