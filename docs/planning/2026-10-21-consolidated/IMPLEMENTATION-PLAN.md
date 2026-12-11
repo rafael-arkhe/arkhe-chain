@@ -1,14 +1,14 @@
-# Arkhe Implementation Plan
+# Plano de Implementação do Arkhe
 
-Version: 0.1 proposal. Date: October 21, 2026. Language: English (US).
+Versão: proposta 0.1. Data: 21 de outubro de 2026. Idioma: Português (BR).
 
-This plan implements the [technical specification](TECHNICAL-SPECIFICATION.md). It proposes future work; checkmarks or passing implementation results are not implied. Owners below are required roles, not assigned people. Calendar dates and estimates require staffing and environment decisions.
+Este plano implementa a [especificação técnica](TECHNICAL-SPECIFICATION.md). Ele propõe trabalho futuro; caixas marcadas ou resultados aprovados de implementação não estão implícitos. Os responsáveis abaixo são papéis necessários, não pessoas designadas. Datas de calendário e estimativas requerem decisões de equipe e ambiente.
 
-## 1. Delivery strategy
+## 1. Estratégia de entrega
 
-Deliver a durable coding workflow first. Extend existing checkpoint anchoring next. Qualify hardware and consortium integrations independently. Keep ZK policy proofs and financial enforcement outside the first pilot.
+Entregar primeiro um fluxo de trabalho de codificação durável. Estender em seguida a ancoragem de checkpoints existente. Qualificar integrações de hardware e consórcio de forma independente. Manter provas ZK de política e aplicação financeira fora do primeiro piloto.
 
-Do not rebuild working core crates merely to reproduce the attachment's directory tree. Reuse existing code where its profile, authority boundary, and evidence satisfy the target contract. Do not add empty modules to inflate completion.
+Não reconstrua crates centrais funcionais apenas para reproduzir a árvore de diretórios do anexo. Reutilize o código existente onde seu perfil, fronteira de autoridade e evidência satisfaçam o contrato alvo. Não adicione módulos vazios para inflar a conclusão.
 
 ```mermaid
 flowchart LR
@@ -30,223 +30,223 @@ flowchart LR
   P7 --> P13[WP-13 Release qualification]
 ```
 
-WP-13 operational requirements begin during WP-01; the final gate occurs after the selected pilot. WP-12 is not on the coding pilot's critical path. Institutional and DePIN releases require their additional qualification gates even if the coding pilot has passed.
+Os requisitos operacionais do WP-13 começam durante o WP-01; o gate final ocorre após o piloto selecionado. O WP-12 não está no caminho crítico do piloto de codificação. Releases institucionais e DePIN exigem seus gates adicionais de qualificação mesmo se o piloto de codificação tiver sido aprovado.
 
-## 2. Baseline and contracts
+## 2. Baseline e contratos
 
-### WP-00 — Reproducible baseline
+### WP-00 — Baseline reproduzível
 
-Owner: repository maintainer. Dependency: none.
+Responsável: mantenedor do repositório. Dependência: nenhuma.
 
-Deliverables: immutable source inventory, architecture/profile map, selected environment, retained validation logs, and a delta against the existing reports. Identify parent Arkhe, AGI Coder, B0 Besu, and workload-attestation boundaries separately.
+Entregáveis: inventário imutável de código-fonte, mapa de arquitetura/perfis, ambiente selecionado, logs de validação retidos e delta frente aos relatórios existentes. Identificar separadamente as fronteiras do Arkhe pai, AGI Coder, B0 Besu e atestação de carga de trabalho.
 
-Acceptance: run the documented Rust build/tests/lints/format checks, Python contract tests, and TypeScript build/tests for the chosen revision. Preserve skipped-test reasons and failures. Review the existing parent PostgreSQL journal before proposing a new adapter. Record unavailable hardware and services explicitly.
+Aceite: executar build/testes/lints/verificações de formatação Rust documentados, testes de contrato Python e build/testes TypeScript para a revisão escolhida. Preservar motivos de testes ignorados e falhas. Revisar o journal PostgreSQL existente do workspace pai antes de propor um novo adaptador. Registrar explicitamente hardware e serviços indisponíveis.
 
-Stop condition: an unexplained baseline failure blocks a capability promotion. Documentation can proceed while the defect is recorded; deployment qualification cannot.
+Condição de parada: uma falha inexplicada no baseline bloqueia promoção de capacidade. A documentação pode prosseguir enquanto o defeito estiver registrado; a qualificação de implantação não pode.
 
-### WP-01 — Versioned contracts and authority ADRs
+### WP-01 — Contratos versionados e ADRs de autoridade
 
-Owner: kernel maintainer with security reviewer. Dependency: WP-00.
+Responsável: mantenedor do kernel com revisor de segurança. Dependência: WP-00.
 
-Deliverables: versioned schemas for tenant-scoped intents, provider capture, verification evidence, durable authorization, effect receipts, checkpoint/trust packages, and API errors. Add ADRs for profile interoperability, dispatch versus protected-action authorization, key custody, trust-root distribution, and revocation semantics.
+Entregáveis: esquemas versionados para intenções com escopo de inquilino, captura de provedor, evidência de verificação, autorização durável, recibos de efeito, pacotes de checkpoint/confiança e erros de API. Adicionar ADRs para interoperabilidade de perfis, autorização de despacho versus ação protegida, custódia de chaves, distribuição de raízes de confiança e semântica de revogação.
 
-Acceptance: static positive/negative vectors; cross-language canonicalization where supported; rejection of unknown versions; changed tenant/requester/parameters/output/policy fails the appropriate binding test. Specify absent versus empty values, timestamp units, integer ranges, maximum sizes, and algorithm identifiers.
+Aceite: vetores estáticos positivos/negativos; canonicalização entre linguagens onde suportado; rejeição de versões desconhecidas; alteração de inquilino/solicitante/parâmetros/saída/política falha no teste de vínculo correspondente. Especificar valores ausentes versus vazios, unidades de timestamp, intervalos de inteiros, tamanhos máximos e identificadores de algoritmos.
 
-Compatibility gate: retain existing vectors and immutable migration checksums. A new profile must not masquerade as either current parent Arkhe or `AGI/*/v1`.
+Gate de compatibilidade: manter vetores existentes e checksums imutáveis de migração. Um novo perfil não deve se passar pelo Arkhe pai atual nem por `AGI/*/v1`.
 
-## 3. Durable coding workflow
+## 3. Fluxo de trabalho de codificação durável
 
-### WP-02 — Durable admission, outbox, and reconciliation
+### WP-02 — Admissão durável, outbox e reconciliação
 
-Owner: storage/runtime engineer. Dependency: WP-01.
+Responsável: engenheiro de armazenamento/runtime. Dependência: WP-01.
 
-Implementation locations: extend `agi-coder-journal` behind an explicit storage interface; evaluate `integration/arkhe-bugbounty/src/postgres.rs` for reusable semantics, not direct schema equivalence. Add migrations rather than editing published migrations.
+Locais de implementação: estender `agi-coder-journal` atrás de uma interface explícita de armazenamento; avaliar `integration/arkhe-bugbounty/src/postgres.rs` para semântica reutilizável, não equivalência direta de esquema. Adicionar migrações em vez de editar migrações publicadas.
 
-Deliverables: transactional admission/outbox, state history, worker leases/fencing, tenant isolation, recorded remote IDs, bounded dispatch policy, and authorized reconciliation commands.
+Entregáveis: admissão/outbox transacional, histórico de estados, leases/fencing de workers, isolamento de inquilinos, IDs remotos registrados, política limitada de despacho e comandos autorizados de reconciliação.
 
-Acceptance: concurrent exact retries produce one admitted dispatch; changed immutable bindings conflict; a restarted process returns the durable outcome; stale lease holders cannot complete; expired leases do not blindly resubmit ambiguous jobs. Inject crashes before/after each local commit and remote submission. Verify least-privilege database access and cross-tenant rejection.
+Aceite: retentativas exatas concorrentes produzem um único despacho admitido; vínculos imutáveis alterados geram conflito; um processo reiniciado retorna o desfecho durável; detentores de lease obsoleto não podem concluir; leases expirados não reenviam cegamente jobs ambíguos. Injetar falhas antes/depois de cada commit local e submissão remota. Verificar acesso ao banco com privilégio mínimo e rejeição entre inquilinos.
 
-No automatic resume to production effects is permitted until uncertain-write tests pass.
+Nenhuma retomada automática para efeitos em produção é permitida até que os testes de escrita incerta sejam aprovados.
 
-### WP-03 — Immutable candidate and independent verification runner
+### WP-03 — Candidato imutável e runner de verificação independente
 
-Owner: verification engineer with platform-security reviewer. Dependency: WP-01.
+Responsável: engenheiro de verificação com revisor de segurança de plataforma. Dependência: WP-01.
 
-Implementation locations: `agi-coder-verification`, `agi-coder-pipeline`, and a separately controlled runner.
+Locais de implementação: `agi-coder-verification`, `agi-coder-pipeline` e um runner controlado separadamente.
 
-Deliverables: base/candidate materialization, artifact manifest, runner-image identity, bounded execution policy, baseline/regression/property checks, caller-approved mutation campaign, captured stdout/stderr and test artifacts, and verification-envelope signing.
+Entregáveis: materialização de base/candidato, manifesto de artefatos, identidade de imagem do runner, política limitada de execução, verificações de baseline/regressão/propriedades, campanha de mutação aprovada pelo chamador, captura de stdout/stderr e artefatos de teste, e assinatura de envelope de verificação.
 
-Acceptance: substituted files or candidate commits are rejected; traversal/symlink escapes fail; malicious tests cannot read a canary secret or write outside the allowed workspace; time/output/process limits terminate the runner predictably. A failing baseline, empty suite, skipped mandatory check, or altered test artifact denies authorization. Verify the combined artifact after merging independently generated changes.
+Aceite: arquivos substituídos ou commits candidatos alterados são rejeitados; escapes por traversal/symlink falham; testes maliciosos não conseguem ler um segredo canário nem gravar fora do workspace permitido; limites de tempo/saída/processos encerram o runner de forma previsível. Baseline com falha, suíte vazia, verificação obrigatória ignorada ou artefato de teste alterado negam a autorização. Verificar o artefato combinado após mesclar alterações geradas de forma independente.
 
-Independence gate: selecting a different model name or author string alone is insufficient. Record who selected the oracle, who controlled execution, and who may sign the resulting evidence.
+Gate de independência: selecionar um nome de modelo ou string de autor diferente não é suficiente por si só. Registrar quem selecionou o oráculo, quem controlou a execução e quem pode assinar a evidência resultante.
 
-### WP-04 — Jules and local-inference adapters
+### WP-04 — Adaptadores do Jules e de inferência local
 
-Owner: provider-integration engineer. Dependencies: WP-02 and WP-03.
+Responsável: engenheiro de integração de provedores. Dependências: WP-02 e WP-03.
 
-Implementation locations: existing `agi-coder-jules`, `agi-coder-inference`, and provider-to-WER composition.
+Locais de implementação: `agi-coder-jules`, `agi-coder-inference` existentes e composição provedor-para-WER.
 
-Deliverables: complete activity pagination/capture, patch/base validation, provider request/session mapping, host-observed verification, provider-specific timeout/reconciliation rules, and deterministic replay fixtures. Keep DeepInfer proposals labeled unverified until WP-03 qualifies the artifact.
+Entregáveis: paginação/captura completa de atividades, validação de patch/base, mapeamento de requisição/sessão do provedor, verificação observada pelo host, regras específicas de timeout/reconciliação do provedor e fixtures determinísticas de replay. Manter propostas do DeepInfer rotuladas como não verificadas até que o WP-03 qualifique o artefato.
 
-Acceptance: malformed/unknown activities fail conservatively when required evidence cannot be established; incomplete pagination is detected; missing provider tests are not fabricated. A create timeout produces an uncertain outcome without duplicate submission. Perform one authorized live test in a designated repository only after local tests pass; retain provider ID, exact candidate, test artifacts, and receipt.
+Aceite: atividades malformadas/desconhecidas falham de forma conservadora quando a evidência obrigatória não puder ser estabelecida; paginação incompleta é detectada; testes ausentes do provedor não são fabricados. Um timeout de criação produz desfecho incerto sem submissão duplicada. Executar um teste ao vivo autorizado em um repositório designado apenas após os testes locais passarem; reter ID do provedor, candidato exato, artefatos de teste e recibo.
 
-External prerequisite: a scoped provider account, test repository, allowed budget, and documented permissions. Native DeepInfer qualification requires its own compatible hardware environment.
+Pré-requisito externo: conta de provedor delimitada, repositório de testes, orçamento permitido e permissões documentadas. A qualificação nativa do DeepInfer requer seu próprio ambiente de hardware compatível.
 
-### WP-05 — Protected executor and review enforcement
+### WP-05 — Executor protegido e imposição de revisão
 
-Owner: runtime engineer with repository administrator. Dependencies: WP-02, WP-03, and WP-04.
+Responsável: engenheiro de runtime com administrador do repositório. Dependências: WP-02, WP-03 e WP-04.
 
-Deliverables: one concrete protected action, such as applying a verified candidate to a designated integration branch; capability validation/consumption; fresh branch/base checks; enforced review routing; reconciliation of uncertain remote outcomes; and no-provider-credential bypass paths.
+Entregáveis: uma ação protegida concreta, como aplicar um candidato verificado a uma branch de integração designada; validação/consumo de capacidade; verificações atualizadas de branch/base; roteamento obrigatório de revisão; reconciliação de desfechos remotos incertos; e ausência de caminhos de contorno via credenciais do provedor.
 
-Acceptance: forged capabilities, changed output/base/policy, replay, revocation, and expired authorizations fail. Direct effect attempts without the executor's authorization are blocked by permissions. The exact tested candidate is the exact applied artifact. Moving the target branch during verification requires re-evaluation rather than silent merge.
+Aceite: capacidades forjadas, saída/base/política alteradas, replay, revogação e autorizações expiradas falham. Tentativas diretas de efeito sem a autorização do executor são bloqueadas por permissões. O candidato exato testado é o artefato exato aplicado. A movimentação da branch de destino durante a verificação exige reavaliação em vez de merge silencioso.
 
-Scope gate: success on an integration branch does not authorize protected-main merges, deployments, releases, or financial transactions.
+Gate de escopo: sucesso em uma branch de integração não autoriza merges em `main` protegida, implantações, releases nem transações financeiras.
 
-### WP-06 — Portable evidence and checkpoint authenticity
+### WP-06 — Evidência portável e autenticidade de checkpoint
 
-Owner: verification/SDK engineer. Dependencies: WP-01 and WP-05.
+Responsável: engenheiro de verificação/SDK. Dependências: WP-01 e WP-05.
 
-Deliverables: versioned export package, separate trust configuration, component-level verifier output, durable MMR append/checkpoint persistence, signer/key-history metadata, optional external-anchor adapter, and Rust/TypeScript parity for each supported profile.
+Entregáveis: pacote de exportação versionado, configuração separada de confiança, saída do verificador em nível de componente, persistência durável de append/checkpoint MMR, metadados de signatário/histórico de chaves, adaptador opcional de âncora externa e paridade Rust/TypeScript para cada perfil suportado.
 
-Acceptance: verify offline with independently supplied trust configuration. Alter the record, artifact, signature, checkpoint, leaf count/index, peak order, profile, or anchor reference and confirm the corresponding rejection. A self-consistent forged package with an untrusted root must fail the trust check. Restart preserves append order/checkpoints. Missing private bytes are disclosed as a verification limitation.
+Aceite: verificar offline com configuração de confiança fornecida de forma independente. Alterar registro, artefato, assinatura, checkpoint, contagem/índice de folha, ordem de picos, perfil ou referência de âncora e confirmar a rejeição correspondente. Um pacote forjado autoconsistente com raiz não confiável deve falhar na verificação de confiança. Reinicialização preserva ordem de append/checkpoints. Bytes privados omitidos são divulgados como limitação de verificação.
 
-Performance gate: publish measured append/proof/export latency and storage usage at agreed sizes. Do not assign asymptotic performance claims to an implementation that rebuilds the entire forest.
+Gate de desempenho: publicar latência medida de append/prova/exportação e uso de armazenamento em tamanhos acordados. Não atribuir alegações assintóticas de desempenho a uma implementação que reconstrói toda a floresta.
 
-### WP-07 — Bounded coding pilot and user interface
+### WP-07 — Piloto delimitado de codificação e interface de usuário
 
-Owner: application engineer with pilot operator. Dependencies: WP-02 through WP-06.
+Responsável: engenheiro de aplicação com operador do piloto. Dependências: WP-02 a WP-06.
 
-Deliverables: one end-to-end workflow, authenticated operation/status/evidence APIs, CLI or minimal dashboard, review/reconciliation views, pause/cancel semantics, and a long-horizon checkpoint/resume exercise. Optional desktop packaging follows the same APIs.
+Entregáveis: um fluxo ponta a ponta, APIs autenticadas de operação/status/evidência, CLI ou painel mínimo, visões de revisão/reconciliação, semântica de pausa/cancelamento e exercício de checkpoint/retomada de longo horizonte. Empacotamento desktop opcional segue as mesmas APIs.
 
-Acceptance: an operator can submit, inspect, resume after restart, review, apply the permitted action, and verify exported evidence independently. The UI shows estimated versus measured cost, missing checks, expired evidence, and unknown outcomes. No success badge appears for provider completion alone.
+Aceite: um operador consegue submeter, inspecionar, retomar após reinicialização, revisar, aplicar a ação permitida e verificar de forma independente a evidência exportada. A UI exibe custo estimado versus medido, verificações ausentes, evidência expirada e desfechos desconhecidos. Nenhum selo de sucesso aparece apenas pela conclusão do provedor.
 
-For existing interfaces, maintain separate scopes: Intra's native-kernel admission, Preflight's chain/finality checks, Melodic's actual audio pipeline, and Chladni's read-only observability. Prior UI test success does not imply these distinct native integrations are finished.
+Para interfaces existentes, manter escopos separados: admissão no kernel nativo do Intra, verificações de cadeia/finalidade do Preflight, pipeline real de áudio do Melodic e observabilidade somente leitura do Chladni. Sucesso anterior em testes de UI não implica que essas integrações nativas distintas estejam concluídas.
 
-Exit gate: meet the failure matrix in Section 7 and the operational targets agreed in WP-01. Publish the evidence package, known limitations, and reviewer decision.
+Gate de saída: atender à matriz de falhas na Seção 7 e às metas operacionais acordadas no WP-01. Publicar o pacote de evidências, limitações conhecidas e decisão do revisor.
 
-## 4. Besu and institutional track
+## 4. Trilha Besu e institucional
 
-### WP-08 — Qualify existing B0 anchoring
+### WP-08 — Qualificar ancoragem B0 existente
 
-Owner: EVM integration engineer. Dependencies: WP-01 and WP-06.
+Responsável: engenheiro de integração EVM. Dependências: WP-01 e WP-06.
 
-Implementation locations: existing `ops/besu`, `scripts/besu_b0.py`, checkpoint exporter, registry contract, and verification adapters.
+Locais de implementação: `ops/besu`, `scripts/besu_b0.py` existentes, exportador de checkpoint, contrato de registro e adaptadores de verificação.
 
-Deliverables: pinned source/image/contract identities, durable checkpoint/receipt records, explicit chain/genesis/registry/publisher bindings, controlled retry and reconciliation behavior, and independent receipt/read-back verification.
+Entregáveis: identidades fixadas de código-fonte/imagem/contrato, registros duráveis de checkpoint/recibo, vínculos explícitos de cadeia/gênese/registro/publicador, comportamento controlado de retentativa e reconciliação, e verificação independente de recibo/leitura de volta (read-back).
 
-Acceptance: correct checkpoint anchors once; exact retries recover the same result; conflicting checkpoint/index and unauthorized publishers fail. Wrong chain, wrong contract/code, tampered checkpoint, reverted receipt, and dishonest RPC responses cannot produce a verified-anchor result. Retain evidence without wallet secrets.
+Aceite: checkpoint correto ancora uma vez; retentativas exatas recuperam o mesmo resultado; checkpoint/índice conflitante e publicadores não autorizados falham. Cadeia errada, contrato/código errado, checkpoint adulterado, recibo revertido e respostas RPC desonestas não podem produzir resultado de âncora verificada. Reter evidências sem segredos de carteira.
 
-Local single-host validators remain a mechanics test. Do not label this gate an independent consortium or Agglayer qualification.
+Validadores locais em único host continuam sendo um teste de mecânica. Não rotule este gate como qualificação de consórcio independente ou de Agglayer.
 
-### WP-09 — One native attestation profile
+### WP-09 — Um perfil nativo de atestação
 
-Owner: confidential-computing engineer with independent security reviewer. Dependency: WP-01; may proceed alongside the coding pilot.
+Responsável: engenheiro de computação confidencial com revisor independente de segurança. Dependência: WP-01; pode prosseguir em paralelo ao piloto de codificação.
 
-Deliverables: choose one hardware/platform profile, integrate a native verifier through the existing wrapper, define accepted measurements and trust roots, implement verifier-generated freshness challenges, bind workload key/job/artifact, and document refresh/expiry enforcement.
+Entregáveis: escolher um perfil de hardware/plataforma, integrar um verificador nativo por meio do wrapper existente, definir medições aceitas e raízes de confiança, implementar desafios de frescor gerados pelo verificador, vincular chave de carga de trabalho/job/artefato e documentar a imposição de renovação/expiração.
 
-Acceptance: valid real evidence from the chosen hardware passes; wrong nonce, substituted workload key, stale/future token, disallowed debug/TCB state, changed measurements, malformed certificate/JWT, unknown issuer, and revoked roots fail. Test a refresh outage and demonstrate that future key release/protected effects stop as specified.
+Aceite: evidência real válida do hardware escolhido passa; nonce errado, chave de carga de trabalho substituída, token obsoleto/futuro, estado debug/TCB não permitido, medições alteradas, certificado/JWT malformado, emissor desconhecido e raízes revogadas falham. Testar uma indisponibilidade de renovação e demonstrar que futuras liberações de chave/efeitos protegidos param conforme especificado.
 
-Qualification gate: fixtures and a parsed token are insufficient. Retain raw evidence, validation result, hardware/firmware/configuration identity, and reviewer decision. Additional platforms require separate gates.
+Gate de qualificação: fixtures e um token analisado são insuficientes. Reter evidência bruta, resultado de validação, identidade de hardware/firmware/configuração e decisão do revisor. Plataformas adicionais requerem gates separados.
 
-### WP-10 — Institutional Besu pilot
+### WP-10 — Piloto institucional Besu
 
-Owner: consortium/platform lead. Dependencies: WP-08 and WP-09 for any attested-validator claim.
+Responsável: líder de consórcio/plataforma. Dependências: WP-08 e WP-09 para qualquer alegação de validador atestado.
 
-Deliverables: organization-to-validator/key registry, onboarding evidence policy, selected protected application contract/executor, unavoidable authorization boundary, validator-change governance, and a documented trust map for any requested cross-chain extension.
+Entregáveis: registro organização-para-validador/chave, política de evidência de onboarding, contrato/executor de aplicação protegida selecionado, fronteira inevitável de autorização, governança de troca de validadores e mapa de confiança documentado para qualquer extensão cross-chain solicitada.
 
-Acceptance: direct transaction submission cannot bypass the chosen application's policy; authorization is bound to the actual transaction fields and policy epoch. Exercise validator rotation, key revocation, quorum loss, policy outage, and unauthorized node enrollment. Checkpoint transport and validator admission are evaluated separately.
+Aceite: submissão direta de transação não consegue contornar a política da aplicação escolhida; autorização está vinculada aos campos reais da transação e à época da política. Exercitar rotação de validador, revogação de chave, perda de quórum, indisponibilidade de política e inscrição de nó não autorizado. Transporte de checkpoint e admissão de validador são avaliados separadamente.
 
-Agglayer connectivity is a separate sub-gate: pin its components/contracts and certificate policy, execute test transfers in an approved test environment, verify settlement/claim receipts, and test service interruption. Do not redeploy an existing ledger using a new-chain runbook without a reviewed migration design.
+Conectividade Agglayer é um sub-gate separado: fixar seus componentes/contratos e política de certificados, executar transferências de teste em ambiente aprovado, verificar recibos de liquidação/reivindicação e testar interrupção de serviço. Não reimplante um ledger existente usando um runbook de cadeia nova sem um design de migração revisado.
 
-## 5. DePIN and research tracks
+## 5. Trilhas DePIN e de pesquisa
 
-### WP-11 — Attested job evidence and equivocation detection
+### WP-11 — Evidência de job atestada e detecção de equivocação
 
-Owner: compute-platform engineer. Dependencies: WP-06 and WP-09.
+Responsável: engenheiro de plataforma de computação. Dependências: WP-06 e WP-09.
 
-Deliverables: one job/resource integration, authenticated metering, input/model/output commitments, attestation lease, portable evidence, checked cost accounting, and an equivocation detector that produces evidence without moving funds.
+Entregáveis: uma integração job/recurso, medição autenticada, compromissos de entrada/modelo/saída, lease de atestação, evidência portável, contabilização verificada de custo e um detector de equivocação que produz evidência sem movimentar fundos.
 
-Acceptance: transplanted hardware evidence cannot authorize another job/key/tenant; stale refresh blocks the defined next effect; output substitution fails. Two incompatible signed statements in the same canonical slot produce a reviewable conflict package. Ordinary retries, client conflicts, epoch changes, key rotation, and timeouts do not produce a penalty.
+Aceite: evidência de hardware transplantada não consegue autorizar outro job/chave/inquilino; renovação obsoleta bloqueia o próximo efeito definido; substituição de saída falha. Duas declarações assinadas incompatíveis no mesmo slot canônico produzem um pacote de conflito revisável. Retentativas comuns, conflitos de cliente, mudanças de época, rotação de chaves e timeouts não produzem penalidade.
 
-Financial enforcement remains disabled until offense definitions, adjudication, appeals, economic parameters, custody, and contracts receive separate approval and testing.
+A aplicação financeira permanece desabilitada até que definições de infração, adjudicação, apelações, parâmetros econômicos, custódia e contratos recebam aprovação e testes separados.
 
-### WP-12 — Private policy-proof feasibility
+### WP-12 — Viabilidade de provas privadas de política
 
-Owner: cryptography engineer. Dependency: WP-01.
+Responsável: engenheiro de criptografia. Dependência: WP-01.
 
-Deliverables: one narrow statement, threat/privacy model, public-input/action binding, circuit/verifier-key governance, proof-system assumptions, benchmarks, and a proceed/stop decision.
+Entregáveis: uma declaração estreita, modelo de ameaça/privacidade, vínculo entrada pública/ação, governança de circuito/chave de verificação, premissas do sistema de prova, benchmarks e decisão de prosseguir/parar.
 
-Acceptance: a valid statement verifies; changed policy epoch, action, recipient commitment, nullifier, or verifier key fails. Test replay, malformed proofs, witness substitution, and privacy leakage from public inputs. Require an independent circuit/security review before a production pilot.
+Aceite: uma declaração válida verifica; alteração de época de política, ação, compromisso de destinatário, nullifier ou chave de verificação falha. Testar replay, provas malformadas, substituição de testemunha e vazamento de privacidade por entradas públicas. Exigir revisão independente de circuito/segurança antes de um piloto em produção.
 
-No dependency on an unrelated bridge proof may stand in for application-policy soundness.
+Nenhuma dependência de uma prova de ponte não relacionada pode substituir a solidez da política da aplicação.
 
-## 6. Operational and release qualification
+## 6. Qualificação operacional e de release
 
-### WP-13 — Reproducible release and recovery
+### WP-13 — Release reproduzível e recuperação
 
-Owner: SRE/release engineer with security reviewer. Dependency: selected pilot completed; operational work starts earlier.
+Responsável: engenheiro de SRE/release com revisor de segurança. Dependência: piloto selecionado concluído; trabalho operacional inicia antes.
 
-Deliverables: pinned dependencies, SBOM, provenance, signed artifacts, least-privilege identities, explicit supply-chain policy, backup/restore and key-rotation runbooks, telemetry without secrets, upgrade/rollback procedure, measured cost report, and a signed qualification decision.
+Entregáveis: dependências fixadas, SBOM, proveniência, artefatos assinados, identidades de privilégio mínimo, política explícita de cadeia de suprimentos, runbooks de backup/restauração e rotação de chaves, telemetria sem segredos, procedimento de upgrade/rollback, relatório de custo medido e decisão assinada de qualificação.
 
-Acceptance: rerun clean build and verification against the release candidate; reject unsigned or wrong-subject artifacts; restore durable state into a separate environment; demonstrate configured RPO/RTO; exercise a crash, database outage, provider outage, lease loss, and anchor outage. Verify that rollback does not invalidate interpretation of existing evidence.
+Aceite: reexecutar build limpo e verificação contra o candidato a release; rejeitar artefatos não assinados ou de assunto incorreto; restaurar estado durável em ambiente separado; demonstrar RPO/RTO configurados; exercitar falha, indisponibilidade de banco, indisponibilidade de provedor, perda de lease e indisponibilidade de âncora. Verificar que o rollback não invalida a interpretação de evidências existentes.
 
-Release gate: no unreviewed trust roots, unsupported hardware-success claims, silent bypass paths, unexplained skipped mandatory tests, or unresolved uncertain effects. Specify the exact SLSA requirements satisfied; do not infer a level from a workflow file.
+Gate de release: nenhuma raiz de confiança não revisada, nenhuma alegação sem suporte de sucesso em hardware, nenhum caminho silencioso de contorno, nenhum teste obrigatório ignorado sem explicação e nenhum efeito incerto não resolvido. Especificar os requisitos SLSA exatos satisfeitos; não inferir um nível a partir de um arquivo de workflow.
 
-## 7. Mandatory failure matrix
+## 7. Matriz obrigatória de falhas
 
-| Test ID | Scenario | Required result | Work package |
+| ID do Teste | Cenário | Resultado obrigatório | Pacote de trabalho |
 | --- | --- | --- | --- |
-| AT-01 | Same request concurrently submitted and retried after restart | One admitted dispatch; durable replay/status | WP-02 |
-| AT-02 | Same replay slot, different tenant/requester/parameters | Isolation or conflict; no dispatch | WP-01/02 |
-| AT-03 | Provider accepted job, response lost | Reconciliation; no blind resubmission | WP-02/04 |
-| AT-04 | Lease expires while an old worker remains active | Fencing prevents protected effect | WP-02/05 |
-| AT-05 | Candidate/base/test artifact changed after verification | Denial and new verification requirement | WP-03/05 |
-| AT-06 | No tests, failing baseline, or skipped mandatory tests | No authorization | WP-03 |
-| AT-07 | Candidate attempts filesystem/network/secret escape | Contained failure with retained evidence | WP-03 |
-| AT-08 | Provider emits unsupported or truncated activity evidence | Explicit incomplete/unsupported outcome | WP-04 |
-| AT-09 | Revoked key or changed policy before effect | Denial at effect boundary | WP-05 |
-| AT-10 | Effect succeeded remotely, local acknowledgement lost | Recover existing receipt; no duplicate effect | WP-05 |
-| AT-11 | Valid structure, untrusted checkpoint signer/root | Integrity may pass; trust fails | WP-06 |
-| AT-12 | MMR/profile/count/path mutation | Verification rejection | WP-06 |
-| AT-13 | Wrong chain/registry or fabricated successful RPC receipt | No verified-anchor outcome | WP-08 |
-| AT-14 | Attestation replay, wrong workload key, stale lease | Reject key release/protected action | WP-09 |
-| AT-15 | Direct submission around the policy gateway | Protected application action fails | WP-10 |
-| AT-16 | Client conflict or benign retry mistaken for equivocation | Conflict recorded; no automatic penalty | WP-11 |
-| AT-17 | Proof reused for another action or policy epoch | Reject proof/action binding | WP-12 |
-| AT-18 | Restore or rollback changes interpretation of prior evidence | Reject incompatible change or preserve versioned verification | WP-13 |
+| AT-01 | Mesma requisição submetida concorrentemente e reenviada após reinicialização | Um despacho admitido; replay/status durável | WP-02 |
+| AT-02 | Mesmo slot de replay, inquilino/solicitante/parâmetros diferentes | Isolamento ou conflito; sem despacho | WP-01/02 |
+| AT-03 | Provedor aceitou o job, resposta perdida | Reconciliação; sem reenvio cego | WP-02/04 |
+| AT-04 | Lease expira enquanto um worker antigo permanece ativo | Fencing impede efeito protegido | WP-02/05 |
+| AT-05 | Candidato/base/artefato de teste alterado após verificação | Negação e exigência de nova verificação | WP-03/05 |
+| AT-06 | Sem testes, baseline falhando ou testes obrigatórios ignorados | Sem autorização | WP-03 |
+| AT-07 | Candidato tenta escape de sistema de arquivos/rede/segredo | Falha contida com evidência retida | WP-03 |
+| AT-08 | Provedor emite evidência de atividade não suportada ou truncada | Desfecho explícito incompleto/não suportado | WP-04 |
+| AT-09 | Chave revogada ou política alterada antes do efeito | Negação na fronteira de efeito | WP-05 |
+| AT-10 | Efeito teve sucesso remotamente, confirmação local perdida | Recuperar recibo existente; sem efeito duplicado | WP-05 |
+| AT-11 | Estrutura válida, signatário/raiz de checkpoint não confiável | Integridade pode passar; confiança falha | WP-06 |
+| AT-12 | Mutação de MMR/perfil/contagem/caminho | Rejeição na verificação | WP-06 |
+| AT-13 | Cadeia/registro errado ou recibo RPC de sucesso fabricado | Sem desfecho de âncora verificada | WP-08 |
+| AT-14 | Replay de atestação, chave de carga de trabalho errada, lease obsoleto | Rejeitar liberação de chave/ação protegida | WP-09 |
+| AT-15 | Submissão direta contornando o gateway de política | Ação protegida da aplicação falha | WP-10 |
+| AT-16 | Conflito de cliente ou retentativa benigna confundida com equivocação | Conflito registrado; sem penalidade automática | WP-11 |
+| AT-17 | Prova reutilizada para outra ação ou época de política | Rejeitar vínculo prova/ação | WP-12 |
+| AT-18 | Restauração ou rollback altera interpretação de evidência anterior | Rejeitar mudança incompatível ou preservar verificação versionada | WP-13 |
 
-Every test record must include source/configuration digests, environment, inputs, expected/actual results, exit status, logs, and reviewer. Mandatory negative tests cannot be replaced with screenshots or a successful happy path.
+Todo registro de teste deve incluir digests de código-fonte/configuração, ambiente, entradas, resultados esperados/reais, status de saída, logs e revisor. Testes negativos obrigatórios não podem ser substituídos por capturas de tela ou por um caminho feliz bem-sucedido.
 
-### Security requirement traceability
+### Rastreabilidade de requisitos de segurança
 
-| Specification requirement | Primary implementation | Acceptance scenarios |
+| Requisito da especificação | Implementação primária | Cenários de aceite |
 | --- | --- | --- |
-| SEC-01: admission before dispatch | WP-02/04 | AT-01, AT-03 |
-| SEC-02: exact replay and conflicting bindings | WP-01/02 | AT-01, AT-02 |
-| SEC-03: exact authorization context | WP-01/05 | AT-02, AT-05, AT-09 |
-| SEC-04: tested artifact equals consumed artifact | WP-03/05 | AT-05, AT-07 |
-| SEC-05: missing/invalid evidence denies | WP-03/04/06 | AT-06, AT-08, AT-11, AT-12 |
-| SEC-06: uncertain effects reconcile | WP-02/04/05 | AT-03, AT-10 |
-| SEC-07: independent trust roots | WP-06/09 | AT-11, AT-14 |
-| SEC-08: inclusion does not authorize an effect | WP-05/08/10 | AT-09, AT-13, AT-15 |
-| SEC-09: recheck revocation and policy | WP-05/09/10 | AT-09, AT-14, AT-15 |
-| SEC-10: no unsupported-success fallback | WP-04/06/09 | AT-08, AT-11, AT-14 |
+| SEC-01: admissão antes do despacho | WP-02/04 | AT-01, AT-03 |
+| SEC-02: replay exato e vínculos conflitantes | WP-01/02 | AT-01, AT-02 |
+| SEC-03: contexto exato de autorização | WP-01/05 | AT-02, AT-05, AT-09 |
+| SEC-04: artefato testado igual ao artefato consumido | WP-03/05 | AT-05, AT-07 |
+| SEC-05: evidência ausente/inválida nega | WP-03/04/06 | AT-06, AT-08, AT-11, AT-12 |
+| SEC-06: efeitos incertos reconciliam | WP-02/04/05 | AT-03, AT-10 |
+| SEC-07: raízes de confiança independentes | WP-06/09 | AT-11, AT-14 |
+| SEC-08: inclusão não autoriza efeito | WP-05/08/10 | AT-09, AT-13, AT-15 |
+| SEC-09: reverificar revogação e política | WP-05/09/10 | AT-09, AT-14, AT-15 |
+| SEC-10: sem fallback de sucesso não suportado | WP-04/06/09 | AT-08, AT-11, AT-14 |
 
-## 8. Decisions required before scheduling
+## 8. Decisões necessárias antes do cronograma
 
-| Decision | Needed for | Proposed starting position |
+| Decisão | Necessária para | Posição inicial proposta |
 | --- | --- | --- |
-| Initial repository and protected action | WP-01/05 | Designated test repository and integration branch |
-| Wire-profile interoperability | WP-01 | Explicit adapters; keep existing profiles distinct |
-| Database deployment and migration ownership | WP-02 | Reuse established PostgreSQL operational practices |
-| Isolation runtime and network allowlist | WP-03 | Dedicated runner without production credentials |
-| Provider account/budget/reconciliation support | WP-04 | One provider and bounded live pilot |
-| Key custody and review policy | WP-05/13 | Separate scoped keys and conservative review |
-| Retention, RPO/RTO, SLOs, maximum budget | WP-01/13 | Measure pilot load; approve numeric limits before qualification |
-| Besu-only anchoring versus cross-chain assets | WP-08/10 | Checkpoint anchoring first |
-| Hardware access and approved measurements | WP-09 | One native platform before multi-platform support |
-| Licensing, token, royalty, and penalty policy | Commercial/governance work | Preserve current licenses; no automatic economic changes |
+| Repositório inicial e ação protegida | WP-01/05 | Repositório de testes designado e branch de integração |
+| Interoperabilidade de wire-profile | WP-01 | Adaptadores explícitos; manter perfis existentes distintos |
+| Implantação de banco e responsabilidade de migração | WP-02 | Reutilizar práticas operacionais estabelecidas de PostgreSQL |
+| Runtime de isolamento e lista permitida de rede | WP-03 | Runner dedicado sem credenciais de produção |
+| Conta de provedor/orçamento/suporte de reconciliação | WP-04 | Um provedor e piloto ao vivo delimitado |
+| Custódia de chaves e política de revisão | WP-05/13 | Chaves delimitadas separadas e revisão conservadora |
+| Retenção, RPO/RTO, SLOs, orçamento máximo | WP-01/13 | Medir carga do piloto; aprovar limites numéricos antes da qualificação |
+| Ancoragem somente Besu versus ativos cross-chain | WP-08/10 | Ancoragem de checkpoint primeiro |
+| Acesso a hardware e medições aprovadas | WP-09 | Uma plataforma nativa antes de suporte multiplataforma |
+| Política de licenciamento, token, royalty e penalidade | Trabalho comercial/governança | Preservar licenças atuais; sem alterações econômicas automáticas |
 
-## 9. Definition of done
+## 9. Definição de pronto
 
-The selected delivery is complete only when its contracts, executable implementation, acceptance matrix, reproducible evidence, operating runbooks, and qualification decision agree on the same source revision and scope. Update the capability register with those references. Retain unresolved work as explicit backlog rather than promoting the entire platform after one successful subsystem test.
+A entrega selecionada está concluída apenas quando seus contratos, implementação executável, matriz de aceite, evidências reproduzíveis, runbooks operacionais e decisão de qualificação concordam sobre a mesma revisão de código-fonte e escopo. Atualize o registro de capacidades com essas referências. Mantenha trabalho não resolvido como backlog explícito em vez de promover toda a plataforma após um único teste bem-sucedido de subsistema.
