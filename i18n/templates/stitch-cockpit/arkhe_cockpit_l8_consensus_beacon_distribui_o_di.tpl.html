@@ -1,0 +1,581 @@
+<body class="bg-surface-base text-on-surface antialiased min-h-screen flex flex-col font-body-md text-body-md select-none">
+<!-- ========================================================================= -->
+<!-- TOP APP BAR (Shared Component JSON: Cockpit TopNavBar)                    -->
+<!-- ========================================================================= -->
+<header class="flex justify-between items-center w-full px-space-lg h-14 bg-surface-container border-b border-border-subtle z-50 shrink-0">
+<!-- Brand Anchor & Strata Context Indicator -->
+<div class="flex items-center gap-space-md">
+<div class="flex items-center gap-space-xs">
+<span class="text-primary font-label-mono-lg text-label-mono-lg font-bold tracking-wider">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.arkhe_cockpit"}}</span>
+<span class="inline-flex items-center px-1.5 py-0.5 border border-primary/30 bg-primary/10 text-primary font-label-mono-sm text-code-dense rounded-DEFAULT">
+<span class="w-1.5 h-1.5 rounded-full bg-primary animate-ping mr-1"></span>{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.l8_node"}}
+        </span>
+</div>
+<div class="hidden xl:flex items-center gap-2 pl-space-md border-l border-border-subtle">
+<span class="font-label-mono-sm text-label-mono-sm text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.estrato"}}</span>
+<span class="font-label-mono-sm text-label-mono-sm text-on-surface font-semibold">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.beacon_de_consenso_l8_difusao_distri"}}</span>
+<span class="text-border-grid">|</span>
+<span class="font-label-mono-sm text-label-mono-sm text-status-verified font-medium">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.epoca_0x4f92_consenso_ativo"}}</span>
+</div>
+</div>
+<!-- Cockpit Navigation Links (JSON Source of Truth) -->
+<nav class="hidden md:flex items-center gap-space-lg">
+<a class="text-on-surface-variant font-label-mono-md text-label-mono-md hover:text-on-surface transition-colors duration-150" href="#telemetry">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.telemetria"}}</a>
+<!-- Active Link: Stratum L0-L9 -->
+<a class="text-primary border-b-2 border-primary font-label-mono-md text-label-mono-md pb-1 font-semibold flex items-center gap-1" href="#stratum">
+<span class="material-symbols-outlined text-[16px] text-primary" data-icon="layers">layers</span>
+        {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.stratum_l0_l9"}}
+      </a>
+<a class="text-on-surface-variant font-label-mono-md text-label-mono-md hover:text-on-surface transition-colors duration-150" href="#triad">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.triangulacao_da_triade"}}</a>
+<a class="text-on-surface-variant font-label-mono-md text-label-mono-md hover:text-on-surface transition-colors duration-150" href="#audit">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.provas_de_auditoria"}}</a>
+</nav>
+<!-- Cockpit Right Tooling & Cryptographic Identity -->
+<div class="flex items-center gap-space-sm">
+<div class="hidden lg:flex items-center gap-1 pr-space-sm border-r border-border-subtle">
+<button class="p-1.5 text-text-muted hover:text-primary hover:bg-surface-elevated rounded-DEFAULT transition-colors duration-150" title="{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.sentinela_verificada"}}">
+<span class="material-symbols-outlined text-[18px]" data-icon="verified_user">verified_user</span>
+</button>
+<button class="p-1.5 text-text-muted hover:text-primary hover:bg-surface-elevated rounded-DEFAULT transition-colors duration-150" title="{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.chaveiro_bloqueado"}}">
+<span class="material-symbols-outlined text-[18px]" data-icon="lock">lock</span>
+</button>
+<button class="p-1.5 text-text-muted hover:text-primary hover:bg-surface-elevated rounded-DEFAULT transition-colors duration-150" title="{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.sensors_grid"}}">
+<span class="material-symbols-outlined text-[18px]" data-icon="sensors">sensors</span>
+</button>
+<button class="p-1.5 text-text-muted hover:text-primary hover:bg-surface-elevated rounded-DEFAULT transition-colors duration-150" title="{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.fluxo_de_terminal"}}">
+<span class="material-symbols-outlined text-[18px]" data-icon="terminal">terminal</span>
+</button>
+</div>
+<!-- Action Buttons from JSON / Context -->
+<button class="px-space-md py-1 border border-primary/40 bg-primary/10 text-primary hover:bg-primary hover:text-surface-base font-label-mono-sm text-label-mono-sm font-semibold rounded-DEFAULT transition-all duration-150 flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]" data-icon="deployed_code">deployed_code</span>
+        {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.anchor_checkpoint"}}
+      </button>
+<button class="hidden sm:flex px-space-sm py-1 border border-border-subtle bg-surface-elevated text-on-surface hover:border-primary/40 font-label-mono-sm text-label-mono-sm rounded-DEFAULT transition-all duration-150 items-center gap-1">
+<span class="material-symbols-outlined text-[14px]" data-icon="history_edu">history_edu</span>
+        {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.exportar_prova_do_beacon"}}
+      </button>
+<!-- Key Fingerprint Avatar -->
+<div class="flex items-center gap-1.5 pl-space-xs" title="{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.operator_cryptographic_key_fingerpri"}}">
+<div class="w-7 h-7 border border-primary/40 bg-surface-elevated flex items-center justify-center font-label-mono-sm text-[10px] text-primary font-bold">
+          0x4F
+        </div>
+</div>
+</div>
+</header>
+<!-- ========================================================================= -->
+<!-- MAIN WORKSPACE LAYOUT (SideNav + Dense Surgical Telemetry Canvas)          -->
+<!-- ========================================================================= -->
+<div class="flex flex-1 overflow-hidden">
+<!-- ======================================================================= -->
+<!-- SIDEBAR NAVIGATOR (Shared Component JSON: SideNavBar Stratum L0-L9)     -->
+<!-- ======================================================================= -->
+<aside class="flex flex-col justify-between w-64 h-[calc(100vh-3.5rem)] border-r border-border-subtle bg-surface-base py-space-md px-space-sm shrink-0 overflow-y-auto custom-scrollbar">
+<div>
+<!-- Stratum Layer Header -->
+<div class="px-space-sm pb-space-md border-b border-border-subtle mb-space-sm">
+<div class="flex items-center justify-between">
+<span class="font-label-mono-md text-label-mono-md text-primary uppercase tracking-widest font-bold">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.stratum_l0_l9_2"}}</span>
+<span class="w-2 h-2 rounded-full bg-status-verified glow-emerald"></span>
+</div>
+<p class="font-label-mono-sm text-code-dense text-text-muted mt-0.5">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.epoch_0x4f92_synced"}}</p>
+</div>
+<!-- 6 Tabs from JSON Specification -->
+<nav class="space-y-1">
+<!-- 0: L0-L1 Foundation -->
+<a class="flex items-center justify-between font-label-mono-sm text-label-mono-sm text-text-muted hover:text-on-surface hover:bg-surface-container px-space-md py-space-sm transition-all duration-150 rounded-DEFAULT" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-status-verified" data-icon="deployed_code">deployed_code</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.l0_l1_foundation"}}</span>
+</div>
+<span class="text-[9px] font-label-mono-sm px-1 py-0.2 bg-status-verified/10 text-status-verified border border-status-verified/20">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.lemma"}}</span>
+</a>
+<!-- 1: L2-L3 Sealed Vaults -->
+<a class="flex items-center justify-between font-label-mono-sm text-label-mono-sm text-text-muted hover:text-on-surface hover:bg-surface-container px-space-md py-space-sm transition-all duration-150 rounded-DEFAULT" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-status-verified" data-icon="lock">lock</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.cofres_selados_l2_l3"}}</span>
+</div>
+<span class="text-[9px] font-label-mono-sm px-1 py-0.2 bg-status-verified/10 text-status-verified border border-status-verified/20">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.lemma"}}</span>
+</a>
+<!-- 2: L4-L7 Protocol Strata -->
+<a class="flex items-center justify-between font-label-mono-sm text-label-mono-sm text-text-muted hover:text-on-surface hover:bg-surface-container px-space-md py-space-sm transition-all duration-150 rounded-DEFAULT" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-status-verified" data-icon="layers">layers</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.l4_l7_protocol_strata"}}</span>
+</div>
+<span class="text-[9px] font-label-mono-sm px-1 py-0.2 bg-status-verified/10 text-status-verified border border-status-verified/20">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.lemma"}}</span>
+</a>
+<!-- 3: L8 Consensus Beacon (ACTIVE SCREEN) -->
+<a class="flex items-center justify-between bg-surface-elevated text-primary border-l-2 border-primary font-label-mono-sm text-label-mono-sm px-space-md py-space-sm font-semibold glow-emerald" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-primary" data-icon="hub">hub</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.beacon_de_consenso_l8"}}</span>
+</div>
+<span class="text-[9px] font-label-mono-sm px-1.5 py-0.5 bg-primary/20 text-primary border border-primary/40 animate-pulse font-bold">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.ativo_sincronizado"}}</span>
+</a>
+<!-- 4: L9 Outer Boundary -->
+<a class="flex items-center justify-between font-label-mono-sm text-label-mono-sm text-text-muted hover:text-on-surface hover:bg-surface-container px-space-md py-space-sm transition-all duration-150 rounded-DEFAULT" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-text-muted" data-icon="shield">shield</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.fronteira_externa_l9"}}</span>
+</div>
+<span class="text-[9px] font-label-mono-sm px-1 py-0.2 bg-surface-container text-text-muted border border-border-subtle">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.standby"}}</span>
+</a>
+<!-- 5: Checkpoint Ledger -->
+<a class="flex items-center justify-between font-label-mono-sm text-label-mono-sm text-text-muted hover:text-on-surface hover:bg-surface-container px-space-md py-space-sm transition-all duration-150 rounded-DEFAULT" href="#">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-status-pending" data-icon="account_tree">account_tree</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.checkpoint_ledger"}}</span>
+</div>
+<span class="text-[9px] font-label-mono-sm px-1 py-0.2 bg-status-pending/10 text-status-pending border border-status-pending/20">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.ativo"}}</span>
+</a>
+</nav>
+<!-- CTA from JSON: Anchor Checkpoint -->
+<div class="mt-space-lg px-space-sm">
+<button class="w-full py-2 px-space-sm bg-surface-elevated hover:bg-surface-container border border-primary/40 hover:border-primary text-primary font-label-mono-sm text-label-mono-sm font-semibold rounded-DEFAULT flex items-center justify-center gap-2 transition-all duration-150">
+<span class="material-symbols-outlined text-[16px]" data-icon="anchor">anchor</span>
+            {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.anchor_checkpoint"}}
+          </button>
+</div>
+</div>
+<!-- Footer Navigation Items from JSON -->
+<div class="pt-space-md border-t border-border-subtle space-y-1">
+<a class="flex items-center gap-2 text-text-muted hover:text-on-surface font-label-mono-sm text-label-mono-sm px-space-md py-space-sm rounded-DEFAULT transition-colors" href="#diagnostics">
+<span class="material-symbols-outlined text-[16px]" data-icon="tune">tune</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.diagnostics"}}</span>
+</a>
+<a class="flex items-center gap-2 text-text-muted hover:text-on-surface font-label-mono-sm text-label-mono-sm px-space-md py-space-sm rounded-DEFAULT transition-colors" href="#terminal">
+<span class="material-symbols-outlined text-[16px]" data-icon="terminal">terminal</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.shell_de_terminal"}}</span>
+</a>
+<div class="px-space-md pt-2 text-[10px] font-label-mono-sm text-text-subtle">
+          {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.arkhe_daemon_v1_4_2_post_quantum"}}
+        </div>
+</div>
+</aside>
+<!-- ======================================================================= -->
+<!-- MAIN CONTENT CANVAS (Bento Telemetry Grid, High Data Density)          -->
+<!-- ======================================================================= -->
+<main class="flex-1 overflow-y-auto bg-surface-base p-space-md xl:p-space-lg space-y-space-md custom-scrollbar">
+<!-- 1. BANNER SUPERIOR DE ESTADO DE CONSENSO EPISTÉMICO -->
+<section class="bg-surface-container border border-border-subtle p-space-md rounded-DEFAULT space-y-space-sm relative overflow-hidden">
+<!-- Glow highlight accent line -->
+<div class="absolute top-0 left-0 right-0 h-[2px] bg-gradient-to-r from-primary via-status-verified to-transparent"></div>
+<div class="flex flex-col lg:flex-row lg:items-center justify-between gap-space-sm">
+<div>
+<div class="flex items-center gap-space-sm">
+<span class="font-label-mono-md text-label-mono-md px-1.5 py-0.5 bg-primary/10 text-primary border border-primary/30 rounded-DEFAULT">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.stratum_l8"}}</span>
+<h1 class="font-headline-md text-headline-md text-on-surface font-bold tracking-tight">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.beacon_de_consenso_l8_difusao_p2p_mu"}}</h1>
+</div>
+<p class="font-body-sm text-body-sm text-text-muted mt-1">
+              {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.difusao_gossip_autenticada_do_releas"}}<span class="font-code-dense text-secondary font-mono">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.cbor_0x9e10_4a11"}}</span>{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.e_ancoragem_canonica_de_checkpoint_c"}}
+            </p>
+</div>
+<!-- Badges Epistémicos τ Status -->
+<div class="flex flex-wrap items-center gap-2">
+<span class="font-label-mono-sm text-label-mono-sm font-semibold px-2.5 py-1 bg-status-verified/10 text-status-verified border border-status-verified/30 rounded-DEFAULT glow-emerald flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-status-verified animate-pulse"></span>
+              {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.epoca_do_beacon_0x4f92_lema_sincroni"}}
+            </span>
+<span class="font-label-mono-sm text-label-mono-sm font-semibold px-2.5 py-1 bg-status-pending/10 text-status-pending border border-status-pending/30 rounded-DEFAULT flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[14px]" data-icon="groups">groups</span>
+              {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.quorum_de_testemunhas_7_7_ativo"}}
+            </span>
+<span class="font-label-mono-sm text-label-mono-sm font-semibold px-2.5 py-1 bg-primary/10 text-primary border border-primary/30 rounded-DEFAULT">
+              {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.consensus_finality_100_immutable"}}
+            </span>
+</div>
+</div>
+<!-- Diagnóstico Formal Tipo Rust (Verification Proof Block) -->
+<div class="bg-surface-base border border-border-grid p-2.5 rounded-DEFAULT overflow-x-auto custom-scrollbar">
+<div class="flex items-center justify-between text-code-dense font-code-dense text-text-subtle mb-1">
+<span class="flex items-center gap-1">
+<span class="material-symbols-outlined text-[13px] text-primary" data-icon="terminal">terminal</span>
+              {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.formal_lemma_verification_spec"}}
+            </span>
+<span class="text-status-verified font-medium">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.canonical_consensus_verificado"}}</span>
+</div>
+<pre class="font-code-dense text-code-dense text-primary-fixed leading-tight whitespace-pre"><code>{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.lemma_consensusbeaconattained_epoch"}}</code></pre>
+</div>
+</section>
+<!-- 2. GRID PRINCIPAL: DUAS COLUNAS CENTRAIS -->
+<section class="grid grid-cols-1 lg:grid-cols-12 gap-space-md">
+<!-- COLUNA ESQUERDA (6 Cols): Pilar de Distribuição P2P Multi-Tier -->
+<div class="lg:col-span-6 bg-surface-container border border-border-subtle p-space-md rounded-DEFAULT flex flex-col justify-between space-y-space-md">
+<div>
+<div class="flex items-center justify-between border-b border-border-subtle pb-space-sm mb-space-sm">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[18px] text-secondary" data-icon="cloud_sync">cloud_sync</span>
+<h2 class="font-label-mono-md text-label-mono-md text-on-surface font-bold uppercase tracking-wider">
+                  {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.pilar_de_distribuicao_p2p_multi_tier"}}
+                </h2>
+</div>
+<span class="font-label-mono-sm text-code-dense text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.zero_single_point_of_failure"}}</span>
+</div>
+<!-- Tier 1: Hashtree Distributed Tree -->
+<div class="bg-surface-elevated border border-border-subtle p-space-sm rounded-DEFAULT mb-space-sm hover:border-secondary/40 transition-colors">
+<div class="flex items-center justify-between mb-1.5">
+<span class="font-label-mono-sm text-label-mono-sm text-on-surface font-semibold flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-status-verified"></span>
+                  {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.tier_1_hashtree_distributed_tree"}}
+                </span>
+<span class="font-label-mono-sm text-[10px] px-1.5 py-0.5 bg-status-verified/10 text-status-verified border border-status-verified/30 rounded-DEFAULT">
+                  {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.replicated_100_online"}}
+                </span>
+</div>
+<div class="grid grid-cols-1 sm:grid-cols-2 gap-2 text-code-dense font-code-dense">
+<div class="bg-surface-base p-1.5 border border-border-grid">
+<span class="text-text-muted block">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.nhash_root"}}</span>
+<span class="text-primary truncate block" title="{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.nhash_0x89abf42c8d19e0712c"}}">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.nhash_0x89abf42c8d19e0712c"}}</span>
+</div>
+<div class="bg-surface-base p-1.5 border border-border-grid">
+<span class="text-text-muted block">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.bao_iblt_chunks"}}</span>
+<span class="text-on-surface font-semibold block">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.3_412_3_412_verificados_bitwise"}}</span>
+</div>
+</div>
+<div class="mt-1.5 flex items-center justify-between text-code-dense font-code-dense text-text-muted">
+<span class="flex items-center gap-1">
+<span class="material-symbols-outlined text-[13px] text-secondary" data-icon="cell_tower">cell_tower</span>
+                  {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.peers_ativos_42_nos_em_swarm_global"}}
+                </span>
+<span class="text-secondary font-mono">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.dht_kademlia_noise"}}</span>
+</div>
+</div>
+<!-- Tier 2: Radicle Sovereign Seed Network -->
+<div class="bg-surface-elevated border border-border-subtle p-space-sm rounded-DEFAULT mb-space-sm hover:border-secondary/40 transition-colors">
+<div class="flex items-center justify-between mb-1.5">
+<span class="font-label-mono-sm text-label-mono-sm text-on-surface font-semibold flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-status-verified"></span>
+                  {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.tier_2_radicle_sovereign_seed_networ"}}
+                </span>
+<span class="font-label-mono-sm text-[10px] px-1.5 py-0.5 bg-status-verified/10 text-status-verified border border-status-verified/30 rounded-DEFAULT">
+                  {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.nos_semente_sincronizados_online"}}
+                </span>
+</div>
+<div class="grid grid-cols-1 sm:grid-cols-2 gap-2 text-code-dense font-code-dense">
+<div class="bg-surface-base p-1.5 border border-border-grid">
+<span class="text-text-muted block">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.seed_uri"}}</span>
+<span class="text-secondary truncate block" title="{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.rad_z4v9nkj2x_w8p012_ref_refs_arkhe"}}">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.rad_z4v9nkj2x_w8p012"}}</span>
+</div>
+<div class="bg-surface-base p-1.5 border border-border-grid">
+<span class="text-text-muted block">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.canonical_git_oid"}}</span>
+<span class="text-on-surface truncate block font-mono">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.git_9f1a28cb4a89e1"}}</span>
+</div>
+</div>
+<div class="mt-1.5 flex items-center justify-between text-code-dense font-code-dense text-text-muted">
+<span class="flex items-center gap-1">
+<span class="material-symbols-outlined text-[13px] text-primary" data-icon="device_hub">device_hub</span>
+                  {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.seed_relays_8_de_8_repositorios_espe"}}
+                </span>
+<span class="text-status-verified font-mono">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.assinados_via_ssh_ed25519"}}</span>
+</div>
+</div>
+<!-- Tier 3: Blossom / Nostr Blob Storage -->
+<div class="bg-surface-elevated border border-border-subtle p-space-sm rounded-DEFAULT hover:border-secondary/40 transition-colors">
+<div class="flex items-center justify-between mb-1.5">
+<span class="font-label-mono-sm text-label-mono-sm text-on-surface font-semibold flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-status-verified"></span>
+                  {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.tier_3_blossom_nostr_blob_storage"}}
+                </span>
+<span class="font-label-mono-sm text-[10px] px-1.5 py-0.5 bg-status-verified/10 text-status-verified border border-status-verified/30 rounded-DEFAULT">
+                  {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.served_across_12_servers_online"}}
+                </span>
+</div>
+<div class="bg-surface-base p-1.5 border border-border-grid text-code-dense font-code-dense mb-1.5">
+<span class="text-text-muted block">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.sha256_blob"}}</span>
+<span class="text-status-pending truncate block font-mono">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.sha256_47deqpj8hbsa_timw_5jceuqerkm5"}}</span>
+</div>
+<div class="flex items-center justify-between text-code-dense font-code-dense text-text-muted">
+<span class="flex items-center gap-1">
+<span class="material-symbols-outlined text-[13px] text-status-verified" data-icon="speed">speed</span>
+                  {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.rtt_medio_18ms"}}
+                </span>
+<span class="text-status-verified font-mono">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.integridade_http_sha256_100_pass"}}</span>
+</div>
+</div>
+</div>
+<!-- P2P Broadcast Health Status Footer -->
+<div class="p-2 border border-border-grid bg-surface-base flex items-center justify-between text-code-dense font-code-dense">
+<span class="text-text-muted flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px] text-primary" data-icon="radar">radar</span>
+              {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.gossipsub_mesh_factor_d_8_d_low_4_d"}}
+            </span>
+<span class="text-primary font-semibold">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.todas_as_camadas_verificadas_bit_a_b"}}</span>
+</div>
+</div>
+<!-- COLUNA DIREITA (6 Cols): Malha de Cossignatários do Beacon & Quórum 7/7 -->
+<div class="lg:col-span-6 bg-surface-container border border-border-subtle p-space-md rounded-DEFAULT flex flex-col justify-between space-y-space-md">
+<div>
+<div class="flex items-center justify-between border-b border-border-subtle pb-space-sm mb-space-sm">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[18px] text-primary" data-icon="fact_check">fact_check</span>
+<h2 class="font-label-mono-md text-label-mono-md text-on-surface font-bold uppercase tracking-wider">
+                  {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.malha_de_cossignatarios_ancoragem_ex"}}
+                </h2>
+</div>
+<span class="font-label-mono-sm text-code-dense text-status-verified font-bold">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.7_7_witness_quorum"}}</span>
+</div>
+<!-- Tabela / Lista Interativa de Nós Testemunhas Cossinadores -->
+<div class="space-y-1.5">
+<!-- Witness 01 -->
+<div class="flex items-center justify-between p-1.5 px-2 bg-surface-elevated border border-border-subtle rounded-DEFAULT hover:border-primary/40 transition-colors">
+<div class="flex items-center gap-2 min-w-0">
+<span class="font-code-dense text-code-dense text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.w01"}}</span>
+<div class="min-w-0">
+<span class="font-label-mono-sm text-label-mono-sm text-on-surface font-semibold block leading-tight">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.interlegis_federal_node"}}</span>
+<span class="font-code-dense text-[10px] text-text-muted truncate block">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.did_key_z6mkw_assinatura_ml_dsa_87"}}</span>
+</div>
+</div>
+<span class="font-label-mono-sm text-[10px] px-1.5 py-0.5 bg-status-verified/10 text-status-verified border border-status-verified/30 rounded-DEFAULT shrink-0">
+                  {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.co_signed"}}
+                </span>
+</div>
+<!-- Witness 02 -->
+<div class="flex items-center justify-between p-1.5 px-2 bg-surface-elevated border border-border-subtle rounded-DEFAULT hover:border-primary/40 transition-colors">
+<div class="flex items-center gap-2 min-w-0">
+<span class="font-code-dense text-code-dense text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.w02"}}</span>
+<div class="min-w-0">
+<span class="font-label-mono-sm text-label-mono-sm text-on-surface font-semibold block leading-tight">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.univ_x_sentinel_audit"}}</span>
+<span class="font-code-dense text-[10px] text-text-muted truncate block">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.did_key_z6mku_assinatura_ed25519"}}</span>
+</div>
+</div>
+<span class="font-label-mono-sm text-[10px] px-1.5 py-0.5 bg-status-verified/10 text-status-verified border border-status-verified/30 rounded-DEFAULT shrink-0">
+                  {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.co_signed"}}
+                </span>
+</div>
+<!-- Witness 03 -->
+<div class="flex items-center justify-between p-1.5 px-2 bg-surface-elevated border border-border-subtle rounded-DEFAULT hover:border-primary/40 transition-colors">
+<div class="flex items-center gap-2 min-w-0">
+<span class="font-code-dense text-code-dense text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.w03"}}</span>
+<div class="min-w-0">
+<span class="font-label-mono-sm text-label-mono-sm text-on-surface font-semibold block leading-tight">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.radicle_seed_federation"}}</span>
+<span class="font-code-dense text-[10px] text-text-muted truncate block">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.rad_node_8f92_assinatura_hibrida"}}</span>
+</div>
+</div>
+<span class="font-label-mono-sm text-[10px] px-1.5 py-0.5 bg-status-verified/10 text-status-verified border border-status-verified/30 rounded-DEFAULT shrink-0">
+                  {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.co_signed"}}
+                </span>
+</div>
+<!-- Witness 04 -->
+<div class="flex items-center justify-between p-1.5 px-2 bg-surface-elevated border border-border-subtle rounded-DEFAULT hover:border-primary/40 transition-colors">
+<div class="flex items-center gap-2 min-w-0">
+<span class="font-code-dense text-code-dense text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.w04"}}</span>
+<div class="min-w-0">
+<span class="font-label-mono-sm text-label-mono-sm text-on-surface font-semibold block leading-tight">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.log_de_transparencia_rekor"}}</span>
+<span class="font-code-dense text-[10px] text-text-muted truncate block">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.log_index_1409281_root_hash_0x7c99"}}</span>
+</div>
+</div>
+<span class="font-label-mono-sm text-[10px] px-1.5 py-0.5 bg-status-verified/10 text-status-verified border border-status-verified/30 rounded-DEFAULT shrink-0">
+                  {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.included"}}
+                </span>
+</div>
+<!-- Witness 05 -->
+<div class="flex items-center justify-between p-1.5 px-2 bg-surface-elevated border border-border-subtle rounded-DEFAULT hover:border-primary/40 transition-colors">
+<div class="flex items-center gap-2 min-w-0">
+<span class="font-code-dense text-code-dense text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.w05"}}</span>
+<div class="min-w-0">
+<span class="font-label-mono-sm text-label-mono-sm text-on-surface font-semibold block leading-tight">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.beacon_redundante_rbb"}}</span>
+<span class="font-code-dense text-[10px] text-text-muted truncate block">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.epoch_round_28190_nist_sp_800_90b"}}</span>
+</div>
+</div>
+<span class="font-label-mono-sm text-[10px] px-1.5 py-0.5 bg-status-verified/10 text-status-verified border border-status-verified/30 rounded-DEFAULT shrink-0">
+                  {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.verificado"}}
+                </span>
+</div>
+<!-- Witness 06 -->
+<div class="flex items-center justify-between p-1.5 px-2 bg-surface-elevated border border-border-subtle rounded-DEFAULT hover:border-primary/40 transition-colors">
+<div class="flex items-center gap-2 min-w-0">
+<span class="font-code-dense text-code-dense text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.w06"}}</span>
+<div class="min-w-0">
+<span class="font-label-mono-sm text-label-mono-sm text-on-surface font-semibold block leading-tight">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.cern_academic_witness"}}</span>
+<span class="font-code-dense text-[10px] text-text-muted truncate block">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.did_key_z6mkq_pqc_dilithium_3"}}</span>
+</div>
+</div>
+<span class="font-label-mono-sm text-[10px] px-1.5 py-0.5 bg-status-verified/10 text-status-verified border border-status-verified/30 rounded-DEFAULT shrink-0">
+                  {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.co_signed"}}
+                </span>
+</div>
+<!-- Witness 07 -->
+<div class="flex items-center justify-between p-1.5 px-2 bg-surface-elevated border border-border-subtle rounded-DEFAULT hover:border-primary/40 transition-colors">
+<div class="flex items-center gap-2 min-w-0">
+<span class="font-code-dense text-code-dense text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.w07"}}</span>
+<div class="min-w-0">
+<span class="font-label-mono-sm text-label-mono-sm text-on-surface font-semibold block leading-tight">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.carimbo_de_tempo_descentralizado_ots"}}</span>
+<span class="font-code-dense text-[10px] text-text-muted truncate block">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.bitcoin_block_843_912_merkle_attesta"}}</span>
+</div>
+</div>
+<span class="font-label-mono-sm text-[10px] px-1.5 py-0.5 bg-primary/20 text-primary border border-primary/40 rounded-DEFAULT shrink-0 font-bold">
+                  {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.anchored"}}
+                </span>
+</div>
+</div>
+</div>
+<!-- Indicador Visual de Quórum (Barra 100% Verde Canónico) -->
+<div class="bg-surface-base p-2 border border-border-grid rounded-DEFAULT space-y-1">
+<div class="flex items-center justify-between text-code-dense font-code-dense">
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.quorum_threshold_k_7_7_100"}}</span>
+<span class="text-status-verified font-bold">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.quorum_canonical_consensus_satisfied"}}</span>
+</div>
+<div class="w-full h-2 bg-surface-container border border-border-subtle overflow-hidden">
+<div class="h-full bg-status-verified w-full glow-emerald"></div>
+</div>
+</div>
+</div>
+</section>
+<!-- 3. SEÇÃO INFERIOR: PIPELINE DE ANCORAGEM CRIPTOGRÁFICA -->
+<section class="grid grid-cols-1 md:grid-cols-3 gap-space-md">
+<!-- Card 1: Rekor Public Transparency Log -->
+<div class="bg-surface-container border border-border-subtle p-space-md rounded-DEFAULT space-y-2 flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between border-b border-border-subtle pb-1 mb-2">
+<span class="font-label-mono-md text-label-mono-md text-on-surface font-bold flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px] text-secondary" data-icon="view_list">view_list</span>
+                {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.log_de_transparencia_rekor"}}
+              </span>
+<span class="font-label-mono-sm text-[10px] px-1.5 py-0.2 bg-status-verified/10 text-status-verified border border-status-verified/20">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.lemma_2"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-text-muted mb-2">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.inclusao_em_log_publico_imutavel_e_p"}}</p>
+<div class="space-y-1 font-code-dense text-code-dense bg-surface-base p-2 border border-border-grid">
+<div class="flex justify-between">
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.indice_da_folha_merkle"}}</span>
+<span class="text-primary font-mono font-semibold">1,409,281</span>
+</div>
+<div class="flex justify-between">
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.tamanho_da_arvore"}}</span>
+<span class="text-on-surface font-mono">84,912,042</span>
+</div>
+<div class="flex justify-between">
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.offline_mmr_inclusion"}}</span>
+<span class="text-status-verified font-mono font-semibold">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.valid_0x7c99e1"}}</span>
+</div>
+</div>
+</div>
+<button class="w-full py-1 text-center bg-surface-elevated hover:bg-surface-container-high border border-border-subtle text-secondary font-label-mono-sm text-code-dense rounded-DEFAULT transition-colors">
+            {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.inspecionar_raiz_mmr_sigstore"}}
+          </button>
+</div>
+<!-- Card 2: Nostr Relay Announcement -->
+<div class="bg-surface-container border border-border-subtle p-space-md rounded-DEFAULT space-y-2 flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between border-b border-border-subtle pb-1 mb-2">
+<span class="font-label-mono-md text-label-mono-md text-on-surface font-bold flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px] text-status-pending" data-icon="broadcast_on_personal">broadcast_on_personal</span>
+                {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.nostr_relay_announcement"}}
+              </span>
+<span class="font-label-mono-sm text-[10px] px-1.5 py-0.2 bg-status-pending/10 text-status-pending border border-status-pending/20">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.nip_01_78"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-text-muted mb-2">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.ancoragem_efemera_e_gossip_global_em"}}</p>
+<div class="space-y-1 font-code-dense text-code-dense bg-surface-base p-2 border border-border-grid">
+<div class="flex justify-between">
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.id_do_evento"}}</span>
+<span class="text-status-pending font-mono truncate max-w-[130px]">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.nostr_note1z9f4a18"}}</span>
+</div>
+<div class="flex justify-between">
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.relays_confirmados"}}</span>
+<span class="text-on-surface font-mono">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.3_3_ack"}}</span>
+</div>
+<div class="text-[10px] text-text-subtle truncate">
+                {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.wss_relay_damus_io_wss_nos_lol"}}
+              </div>
+</div>
+</div>
+<div class="text-code-dense font-code-dense text-status-verified flex items-center justify-center gap-1 py-1">
+<span class="w-1.5 h-1.5 rounded-full bg-status-verified"></span>
+            {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.difusao_gossip_confirmada"}}
+          </div>
+</div>
+<!-- Card 3: Gateway de Transição de Estrato (Action Center) -->
+<div class="bg-surface-elevated border border-primary/40 p-space-md rounded-DEFAULT flex flex-col justify-between relative overflow-hidden glow-emerald">
+<div class="space-y-2">
+<div class="flex items-center justify-between border-b border-border-subtle pb-1">
+<span class="font-label-mono-md text-label-mono-md text-primary font-bold flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[18px] text-primary" data-icon="double_arrow">double_arrow</span>
+                {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.gateway_de_transicao_l8_l9"}}
+              </span>
+<span class="text-code-dense font-label-mono-sm px-1.5 py-0.5 bg-primary/20 text-primary border border-primary/40 font-semibold">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.ready"}}</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface">
+              {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.todos_os_invariantes_de_l8_atingiram"}}
+            </p>
+</div>
+<!-- Tríade de Botões do Gateway -->
+<div class="space-y-2 pt-2">
+<!-- Botão Principal Chamativo -->
+<button class="w-full py-2 px-space-sm bg-primary hover:bg-primary-fixed text-on-primary-container font-label-mono-sm text-label-mono-sm font-bold rounded-DEFAULT transition-all duration-150 flex items-center justify-center gap-2 shadow-sm">
+<span>{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.avancar_para_l9_outer_boundary"}}</span>
+</button>
+<!-- Botões Secundário e Terciário -->
+<div class="grid grid-cols-2 gap-2">
+<button class="py-1 px-1 bg-surface-container border border-border-subtle hover:border-primary/40 text-on-surface font-label-mono-sm text-code-dense rounded-DEFAULT transition-colors truncate">
+                {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.exportar_prova_proof"}}
+              </button>
+<button class="py-1 px-1 bg-surface-container border border-border-subtle hover:border-primary/40 text-on-surface font-label-mono-sm text-code-dense rounded-DEFAULT transition-colors truncate">
+                {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.inspecionar_mmr_rekor"}}
+              </button>
+</div>
+</div>
+</div>
+</section>
+<!-- 4. TRILHA DE AUDITORIA EM TEMPO REAL (TTY0_SEC_STREAM) -->
+<section class="bg-surface-container border border-border-subtle p-space-md rounded-DEFAULT">
+<div class="flex items-center justify-between border-b border-border-subtle pb-2 mb-2">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-primary" data-icon="terminal">terminal</span>
+<span class="font-label-mono-md text-label-mono-md text-on-surface font-bold">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.fluxo_de_auditoria_de_consenso_ao_vi"}}</span>
+</div>
+<div class="flex items-center gap-2 font-code-dense text-code-dense">
+<span class="w-1.5 h-1.5 rounded-full bg-status-verified animate-ping"></span>
+<span class="text-status-verified font-medium">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.stream_live"}}</span>
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.channel_0x4f92_beacon"}}</span>
+</div>
+</div>
+<!-- Terminal Output Window -->
+<div class="bg-surface-base border border-border-grid p-2.5 rounded-DEFAULT font-code-dense text-code-dense space-y-1.5 overflow-x-auto custom-scrollbar">
+<div class="text-on-surface flex items-start gap-2">
+<span class="text-text-subtle select-none">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.0x4f92_0030"}}</span>
+<span class="text-status-verified">[✓]</span>
+<span><strong class="text-primary font-semibold">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.l8_beacon"}}</strong> {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.releasemanifest_cbor_0x9e10_4a11_sta"}} <span class="text-secondary">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.arkhe_release_v1_4_2"}}</span></span>
+</div>
+<div class="text-on-surface flex items-start gap-2">
+<span class="text-text-subtle select-none">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.0x4f92_0032"}}</span>
+<span class="text-status-verified">[✓]</span>
+<span><strong class="text-primary font-semibold">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.l8_distribute"}}</strong> {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.blocos_enviados_para_3_camadas_de_ar"}} <span class="text-status-verified">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.100_chunk_parity_confirmed"}}</span>.</span>
+</div>
+<div class="text-on-surface flex items-start gap-2">
+<span class="text-text-subtle select-none">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.0x4f92_0035"}}</span>
+<span class="text-status-verified">[✓]</span>
+<span><strong class="text-primary font-semibold">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.l8_witness"}}</strong> {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.quorum_7_7_received_valid_hybrid_pos"}}<span class="text-primary-fixed">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.ml_dsa_87_ed25519"}}</span>).</span>
+</div>
+<div class="text-on-surface flex items-start gap-2">
+<span class="text-text-subtle select-none">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.0x4f92_0038"}}</span>
+<span class="text-status-verified">[✓]</span>
+<span><strong class="text-primary font-semibold">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.l8_anchor"}}</strong> {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.rekor_log_entry"}} <span class="text-secondary">#1409281</span> {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.committed_bitcoin_ots_anchor_block_c"}}</span>
+</div>
+<div class="text-on-surface flex items-start gap-2">
+<span class="text-text-subtle select-none">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.0x4f92_0040"}}</span>
+<span class="text-status-verified">[✓]</span>
+<span><strong class="text-status-verified font-semibold">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.gateway_permissive"}}</strong> {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.finalidade_imutavel_do_estrato_l8_al"}}</span>
+</div>
+</div>
+</section>
+</main>
+</div>
+<!-- ========================================================================= -->
+<!-- SURGICAL TELEMETRY FOOTER                                                 -->
+<!-- ========================================================================= -->
+<footer class="h-8 border-t border-border-subtle bg-surface-container px-space-lg flex items-center justify-between text-code-dense font-code-dense text-text-muted z-50 shrink-0 select-none">
+<div class="flex items-center gap-space-md truncate">
+<span class="flex items-center gap-1.5 text-status-verified">
+<span class="w-1.5 h-1.5 rounded-full bg-status-verified"></span>
+        {{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.estado_do_sistema_consenso_l8_imutav"}}
+      </span>
+<span class="hidden md:inline text-border-grid">|</span>
+<span class="hidden md:inline text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.id_de_auditoria_0x9f1a_l8_beacon_fin"}}</span>
+</div>
+<div class="flex items-center gap-space-md shrink-0">
+<span class="hidden sm:inline text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.compliance"}} <strong class="text-on-surface font-medium">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.iso_iec_29128_cat_4"}}</strong></span>
+<span class="text-border-grid">|</span>
+<span class="text-primary font-bold">{{t "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.witness_integrity_7_7_canonical"}}</span>
+</div>
+</footer>
+</body>

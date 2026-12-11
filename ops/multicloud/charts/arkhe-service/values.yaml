@@ -20,7 +20,7 @@ ingress:
   tlsSecret: ""
 admissionPolicy:
   enabled: true
-  name: ""
+  name: arkhe-signed-images
   environment: staging
   mode: enforce
   images:

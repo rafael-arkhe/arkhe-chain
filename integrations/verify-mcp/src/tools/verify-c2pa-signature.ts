@@ -51,8 +51,9 @@ function invokeC2paSidecar(
  * Verifies C2PA signatures:
  * - Standard C2PA COSE_Sign1 / X.509 / JUMBF via the standalone native `arkhe-c2pa-sidecar`
  *   when `assetBase64`, `assetMimeType`, and `trustAnchorsPem` are supplied.
- * - Local-only Arkhe Ed25519 claim-signature profile via WASM when `envelopeJson` and
- *   `trustRootsJson` are supplied (explicitly labeled as local-only).
+ * - Native standard C2PA COSE_Sign1 + X.509 (`c2pa-cose-sign1-x509-v1`) or local-only
+ *   Arkhe Ed25519 claim-signature profile via WASM when `envelopeJson` and `trustRootsJson`
+ *   are supplied.
  */
 export async function verifyC2paSignature(input: unknown) {
   const args = VerifyC2paSignatureInput.parse(input);
@@ -75,7 +76,10 @@ export async function verifyC2paSignature(input: unknown) {
   if (!hasStandard) {
     return {
       ...localResult,
-      verification_scope: "LOCAL_ONLY_ED25519",
+      verification_scope:
+        localResult?.profile === "c2pa-cose-sign1-x509-v1"
+          ? "STANDARD_C2PA_COSE_X509"
+          : "LOCAL_ONLY_ED25519",
     };
   }
 
@@ -116,4 +120,14 @@ export async function verifyC2paSignature(input: unknown) {
     verification_scope: "STANDARD_C2PA_SIDECAR",
     authority: false,
   };
+}
+
+/** Verify a standard C2PA COSE_Sign1 signature and X.509 certificate chain offline. */
+export async function verifyC2paStandardSignature(input: unknown) {
+  const args = VerifyC2paSignatureInput.parse(input);
+  if (!args.envelopeJson || !args.trustRootsJson) {
+    throw new Error("Both envelopeJson and trustRootsJson are required for standard C2PA COSE_Sign1 verification");
+  }
+  const wasm = await loadVerifier();
+  return JSON.parse(wasm.verify_c2pa_standard_signature(args.envelopeJson, args.trustRootsJson));
 }

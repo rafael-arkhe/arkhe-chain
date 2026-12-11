@@ -1,10 +1,17 @@
 import json
 import re
+import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+CHART = REPO_ROOT / "ops/multicloud/charts/arkhe-service"
+POLICY_TEMPLATE = CHART / "templates/cluster-image-policy.yaml"
+STATIC_POLICY = REPO_ROOT / "ops/verification/kubernetes/admission-policy/policy.yaml"
+DUMMY_DIGEST = "sha256:" + "a" * 64
+
 sys.path.insert(0, str(REPO_ROOT / "ops" / "multicloud" / "scripts"))
 import staging_admission_probe as probe
 
@@ -33,22 +40,21 @@ class AdmissionPolicyContractTests(unittest.TestCase):
             self.assertNotIn("*", cleaned, f"{source_label} forbids wildcard identity: {cleaned}")
 
     def test_root_cluster_image_policy_has_exact_fulcio_authorities(self):
-        policy_path = REPO_ROOT / "ops/verification/kubernetes/admission-policy/policy.yaml"
-        text = policy_path.read_text(encoding="utf-8")
+        text = STATIC_POLICY.read_text(encoding="utf-8")
         self.assertIn("kind: ClusterImagePolicy", text)
-        self._assert_valid_policy_text(text, str(policy_path))
+        self._assert_valid_policy_text(text, str(STATIC_POLICY))
 
     def test_helm_overlays_supply_exact_authorities_and_base_stays_fail_closed(self):
-        chart_dir = REPO_ROOT / "ops/multicloud/charts/arkhe-service"
-        base_text = (chart_dir / "values.yaml").read_text(encoding="utf-8")
+        base_text = (CHART / "values.yaml").read_text(encoding="utf-8")
         self.assertIn("enabled: true", base_text)
         self.assertIn("mode: enforce", base_text)
         self.assertIn("authorities: []", base_text)
 
-        template_text = (chart_dir / "templates/cluster-image-policy.yaml").read_text(encoding="utf-8")
-        self.assertIn("admissionPolicy.authorities must be non-empty", template_text)
-        self.assertIn("forbids regex/wildcard identities", template_text)
-        self.assertIn("forbids wildcard '*'", template_text)
+        template_text = POLICY_TEMPLATE.read_text(encoding="utf-8")
+        self.assertIn("admissionPolicy.authorities must not be empty", template_text)
+        self.assertIn("issuerRegExp", template_text)
+        self.assertIn("subjectRegExp", template_text)
+        self.assertIn("must not contain wildcard or regex characters", template_text)
 
         for overlay in [
             "values-aws.yaml",
@@ -56,7 +62,7 @@ class AdmissionPolicyContractTests(unittest.TestCase):
             "values-aws-staging.yaml",
             "values-azure-staging.yaml",
         ]:
-            text = (chart_dir / overlay).read_text(encoding="utf-8")
+            text = (CHART / overlay).read_text(encoding="utf-8")
             self._assert_valid_policy_text(text, overlay)
 
     def test_staging_promotion_workflow_is_gated_and_never_triggers_on_pr(self):
@@ -80,7 +86,7 @@ class AdmissionPolicyContractTests(unittest.TestCase):
             image = manifest["spec"]["containers"][0]["image"]
             if image == signed:
                 return 0, "pod/arkhe-probe-signed-release-image created (server dry run)", ""
-            return 1, "", "admission webhook \"policy.sigstore.dev\" denied the request: no matching signatures"
+            return 1, "", 'admission webhook "policy.sigstore.dev" denied the request: no matching signatures'
 
         report = probe.run_admission_probes(
             namespace="arkhe-system",
@@ -123,6 +129,100 @@ class AdmissionPolicyContractTests(unittest.TestCase):
                 unauthorized_image=unauthorized,
                 runner=permissive_cluster,
             )
+
+
+class AdmissionPolicyTests(unittest.TestCase):
+    def test_static_policy_binds_exact_oidc_without_empty_authorities_or_regex(self):
+        text = STATIC_POLICY.read_text(encoding="utf-8")
+        self.assertIn("kind: ClusterImagePolicy", text)
+        self.assertNotIn("authorities: []", text)
+        self.assertNotIn("issuerRegExp", text)
+        self.assertNotIn("subjectRegExp", text)
+        self.assertIn("https://token.actions.githubusercontent.com", text)
+        self.assertIn("arkhe-verify-release.yml@", text)
+
+    def test_helm_template_contains_fail_closed_guards(self):
+        tpl = POLICY_TEMPLATE.read_text(encoding="utf-8")
+        self.assertIn("admissionPolicy.authorities must not be empty", tpl)
+        self.assertIn("issuerRegExp", tpl)
+        self.assertIn("subjectRegExp", tpl)
+        self.assertIn("must not contain wildcard or regex characters", tpl)
+
+    def test_helm_rendering_enforces_exact_authorities_when_helm_available(self):
+        helm = shutil.which("helm")
+        if not helm:
+            self.skipTest("helm binary not installed in local environment")
+
+        # 1. Valid AWS/Azure values render a concrete ClusterImagePolicy
+        for cloud in ("aws", "azure"):
+            res = subprocess.run(
+                [
+                    helm,
+                    "template",
+                    "arkhe-ask",
+                    str(CHART),
+                    "-f",
+                    str(CHART / f"values-{cloud}.yaml"),
+                    "--set",
+                    "image.repository=ghcr.io/rafael-arkhe/arkhe-provenance-mcp",
+                    "--set",
+                    f"image.digest={DUMMY_DIGEST}",
+                    "--set",
+                    "configSecret=arkhe-runtime",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("kind: ClusterImagePolicy", res.stdout)
+            self.assertIn("https://token.actions.githubusercontent.com", res.stdout)
+
+        # 2. Empty authorities must fail with non-zero exit code
+        empty_res = subprocess.run(
+            [
+                helm,
+                "template",
+                "arkhe-ask",
+                str(CHART),
+                "--set",
+                "image.repository=ghcr.io/rafael-arkhe/arkhe-provenance-mcp",
+                "--set",
+                f"image.digest={DUMMY_DIGEST}",
+                "--set",
+                "configSecret=arkhe-runtime",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(empty_res.returncode, 0, "empty authorities must fail rendering")
+        self.assertIn("admissionPolicy.authorities must not be empty", empty_res.stderr)
+
+        # 3. Wildcard subject must fail with non-zero exit code
+        wild_res = subprocess.run(
+            [
+                helm,
+                "template",
+                "arkhe-ask",
+                str(CHART),
+                "-f",
+                str(CHART / "values-aws.yaml"),
+                "--set",
+                "image.repository=ghcr.io/rafael-arkhe/arkhe-provenance-mcp",
+                "--set",
+                f"image.digest={DUMMY_DIGEST}",
+                "--set",
+                "configSecret=arkhe-runtime",
+                "--set",
+                "admissionPolicy.authorities[0].keyless.identities[0].subject=https://github.com/rafael-arkhe/*",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(wild_res.returncode, 0, "wildcard subject must fail rendering")
+        self.assertRegex(wild_res.stderr, re.compile(r"wildcard|regex"))
 
 
 if __name__ == "__main__":

@@ -1,14 +1,50 @@
 use crate::c2pa::claim::canonicalize_claim_v2;
+use crate::c2pa::cose::{
+    cose_sig_structure, parse_cose_sign1, verify_cose_and_x509, AnchorCert, MAX_CERT_DER_BYTES,
+    MAX_COSE_BYTES, MAX_TRUST_ANCHORS,
+};
 use crate::cbor::canonical::encode_json;
 use crate::error::VerifyError;
 use crate::hash::blake3_256;
+use der::Decode;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use x509_cert::Certificate;
 
 pub const PROFILE: &str = "arkhe-c2pa-claim-signature-v1";
 pub const SIDECAR_PROFILE: &str = "arkhe-c2pa-sidecar-standard-v1";
+pub const STANDARD_PROFILE: &str = "c2pa-cose-sign1-x509-v1";
 pub const DOMAIN: &[u8] = b"AKG:C2PA-CLAIM-SIG:v1\0";
+pub const MAX_STANDARD_INPUT_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StandardEnvelope {
+    pub schema: u32,
+    pub profile: String,
+    pub claim: Value,
+    pub cose_sign1_hex: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct X509TrustAnchor {
+    pub anchor_id: String,
+    pub issuer_label: String,
+    pub cert_der_hex: String,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StandardTrustRoots {
+    pub schema: u32,
+    pub profile: String,
+    pub evaluation_time_unix: u64,
+    pub anchors: Vec<X509TrustAnchor>,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,10 +160,122 @@ fn rejected(
     }
 }
 
+/// Offline, deterministic verification of a standard C2PA COSE_Sign1 signature and
+/// X.509 certificate chain against caller-supplied trust anchors.
+/// Grants no execution authority (`authority: false` always).
+pub fn verify_standard(
+    envelope_json: &str,
+    trust_roots_json: &str,
+) -> Result<SignatureVerification, VerifyError> {
+    if envelope_json.len() > MAX_STANDARD_INPUT_BYTES
+        || trust_roots_json.len() > MAX_STANDARD_INPUT_BYTES
+    {
+        return Err(VerifyError::InvalidInput(
+            "standard C2PA input exceeds maximum size limit".into(),
+        ));
+    }
+    let envelope: StandardEnvelope = serde_json::from_str(envelope_json)
+        .map_err(|_| VerifyError::InvalidInput("standard C2PA envelope is malformed".into()))?;
+    let roots: StandardTrustRoots = serde_json::from_str(trust_roots_json)
+        .map_err(|_| VerifyError::InvalidInput("standard C2PA trust roots are malformed".into()))?;
+
+    if envelope.schema != 1 || roots.schema != 1 {
+        return Err(VerifyError::InvalidInput(
+            "standard C2PA envelope and trust roots require schema 1".into(),
+        ));
+    }
+    if envelope.profile != STANDARD_PROFILE || roots.profile != STANDARD_PROFILE {
+        return Err(VerifyError::Unsupported(format!(
+            "standard C2PA profile must be {STANDARD_PROFILE}"
+        )));
+    }
+    if roots.anchors.is_empty() || roots.anchors.len() > MAX_TRUST_ANCHORS {
+        return Err(VerifyError::InvalidInput(
+            "standard C2PA trust roots must contain between 1 and 64 anchors".into(),
+        ));
+    }
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut anchors = Vec::with_capacity(roots.anchors.len());
+    for anchor in &roots.anchors {
+        if anchor.anchor_id.is_empty() || anchor.issuer_label.is_empty() {
+            return Err(VerifyError::InvalidInput(
+                "trust anchor anchor_id and issuer_label must be non-empty".into(),
+            ));
+        }
+        if !seen.insert(anchor.anchor_id.clone()) {
+            return Err(VerifyError::InvalidInput(
+                "trust roots contain a duplicate anchor_id".into(),
+            ));
+        }
+        let der_bytes = hex::decode(&anchor.cert_der_hex).map_err(|_| {
+            VerifyError::InvalidInput("trust anchor cert_der_hex is not hex".into())
+        })?;
+        if der_bytes.is_empty() || der_bytes.len() > MAX_CERT_DER_BYTES {
+            return Err(VerifyError::InvalidInput(
+                "trust anchor certificate DER is empty or exceeds size limit".into(),
+            ));
+        }
+        let cert = Certificate::from_der(&der_bytes).map_err(|_| {
+            VerifyError::InvalidInput("trust anchor certificate is malformed DER".into())
+        })?;
+        anchors.push(AnchorCert {
+            anchor_id: anchor.anchor_id.clone(),
+            issuer_label: anchor.issuer_label.clone(),
+            status: anchor.status.clone(),
+            cert,
+        });
+    }
+
+    let canonical = canonicalize_claim_v2(&envelope.claim)?;
+    let claim_digest = hex::encode(Sha256::digest(&canonical));
+
+    let cose_bytes = hex::decode(&envelope.cose_sign1_hex)
+        .map_err(|_| VerifyError::InvalidInput("cose_sign1_hex is not valid hex".into()))?;
+    if cose_bytes.is_empty() || cose_bytes.len() > MAX_COSE_BYTES {
+        return Err(VerifyError::InvalidInput(
+            "COSE_Sign1 bytes are empty or exceed size limit".into(),
+        ));
+    }
+    let parsed = parse_cose_sign1(&cose_bytes)?;
+    let sig_structure = cose_sig_structure(&parsed.protected_raw, &canonical);
+    let payload_digest = hex::encode(Sha256::digest(&sig_structure));
+
+    let outcome = verify_cose_and_x509(&parsed, &canonical, &anchors, roots.evaluation_time_unix)?;
+    Ok(SignatureVerification {
+        schema: 1,
+        profile: STANDARD_PROFILE.into(),
+        status: outcome.status,
+        signature_verified: outcome.signature_verified,
+        signer_kid: outcome.signer_subject,
+        signer_issuer: outcome.signer_issuer,
+        trust_root_status: outcome.trust_root_status,
+        claim_canonical_sha256: Some(claim_digest),
+        signed_payload_sha256: Some(payload_digest),
+        provenance_verification: outcome.provenance_verification,
+        c2pa_standard_validation: outcome.c2pa_standard_validation,
+        authority: false,
+        findings: outcome.findings,
+    })
+}
+
 pub fn verify(
     envelope_json: &str,
     trust_roots_json: &str,
 ) -> Result<SignatureVerification, VerifyError> {
+    if envelope_json.len() > MAX_STANDARD_INPUT_BYTES
+        || trust_roots_json.len() > MAX_STANDARD_INPUT_BYTES
+    {
+        return Err(VerifyError::InvalidInput(
+            "signature verification input exceeds maximum size limit".into(),
+        ));
+    }
+    if let Ok(raw) = serde_json::from_str::<Value>(envelope_json) {
+        if raw.get("profile").and_then(Value::as_str) == Some(STANDARD_PROFILE) {
+            return verify_standard(envelope_json, trust_roots_json);
+        }
+    }
+
     let envelope: Envelope = serde_json::from_str(envelope_json)
         .map_err(|_| VerifyError::InvalidInput("signature envelope is malformed".into()))?;
     let roots: TrustRoots = serde_json::from_str(trust_roots_json)

@@ -94,11 +94,15 @@ Fulcio. Para DSSE, a política exige `predicateType` exato (e opcionalmente
 Bundles com chave pública simples e o bundle Ed25519 próprio de `arkhe-gguf-lab@1`
 continuam rejeitados.
 
-A execução positiva real foi feita sobre a fixture pública `hello, world!`.
-O caminho GGUF foi testado com parsing válido e rejeição de assinatura
+A execução positiva local usa a fixture pública `hello, world!`. No pipeline
+de release (`.github/workflows/arkhe-verify-release.yml`), o job isolado
+`sign-and-attest-release` (sem checkout nem scripts do repositório) assina a
+imagem OCI publicada por digest no GHCR e o `RELEASE-SHA256SUMS` com Cosign
+OIDC keyless, e o job separado `verify-published-release` valida tanto a imagem
+OCI quanto o bundle Rekor offline via `integrations/cosign/cli.mjs` contra a
+identidade literal exata do workflow e emissor `https://token.actions.githubusercontent.com`.
+O caminho GGUF continua testado com parsing válido e rejeição de assinatura
 transplantada; não há no repositório um GGUF assinado por identidade Fulcio real.
-Assinar um modelo requer a identidade OIDC do produtor e uma publicação própria,
-que este adapter de verificação não realiza.
 
 Isso não demonstra builder isolado, SLSA L3, SBOM, ausência de comportamento
 malicioso dos pesos, consistência entre checkpoints ou revogação em tempo real.

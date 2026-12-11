@@ -48,21 +48,32 @@ pinned upstream binary with a fixed SHA256, avoiding repeated tool compilation.
 
 The existing arkhe-os workspace and its workflows were preserved. The AGI
 workspace is isolated under environments/agi; its root workflow is
-.github/workflows/agi-environment.yml. The pre-existing formal.yml workflow still
-reports failure before creating jobs. Its blob is unchanged from the original
-base commit, as recorded in verification.json. This result certifies the observed
-AGI environment execution only; it does not mark every repository workflow green.
+.github/workflows/agi-environment.yml. In `arkhe-chain`, `.github/workflows/ci.yml`
+now includes modular database and messaging integration jobs (`postgres-wormgraph-runtime`
+against `postgres:16`, `ask-postgres-kafka` against `pgvector/pgvector:pg16` and
+`apache/kafka:3.9.1`, and `persistent-runtime` scoped to `arkhe-runtime`,
+`arkhe-bugbounty`, and `arkhe-sql`), and `.github/workflows/formal.yml` actively
+runs pinned `tlapm` (133 obligations in `DetInferProof.tla`), TLC (`DetInferMC.tla`),
+and SANY syntax validation on `formal/spec/{admit,decide,resume}.tla` on push,
+pull request, and manual dispatch. The historical 2026-10-17 AGI run record above
+is preserved verbatim as an earlier checkpoint (when the inherited `formal.yml`
+failed before creating jobs).
 
-C2PA-001 has been promoted to `READY` and verified offline via the decoupled
-`verification/c2pa-sidecar` (`c2pa-rs`) native binary performing standard COSE_Sign1,
-X.509, and JUMBF validation with OCSP/network disabled while keeping `arkhe-verify-core`
-and `arkhe-verify-wasm` free of X.509/JUMBF crates. `.github/workflows/arkhe-verify-release.yml`
-now pushes `arkhe-provenance-mcp` by digest to GHCR, signs with keyless Cosign OIDC, and
-publishes persistent DSSE attestations (`create-storage-record: true`), paired with DSSE
-policy binding in `integrations/cosign`. `ClusterImagePolicy` overlays for AWS EKS and
-Azure AKS (`ops/multicloud/charts/arkhe-service`) and the gated
-`.github/workflows/staging-promotion.yml` admission-probe workflow are enforced in CI;
-live cloud cluster execution awaits protected release/manual environment approval.
-B.0.2 and the distributed architecture remain unfrozen. Factual model validity and AGI
+C2PA-001 has been promoted to `READY` with both native Rust standard C2PA COSE_Sign1
+(ES256/EdDSA) and offline X.509 certificate chain validation (`c2pa-cose-sign1-x509-v1`)
+exposed across `arkhe-verify-core`, `arkhe-verify-wasm`, `arkhe-verify-cli`, and
+`integrations/verify-mcp`, and the decoupled `verification/c2pa-sidecar` (`c2pa-rs`)
+native binary performing full COSE_Sign1, X.509, and JUMBF validation with OCSP/network
+disabled, enforced by `verification/scripts/verify-vectors.py`.
+`.github/workflows/arkhe-verify-release.yml` pushes `arkhe-provenance-mcp` by digest to
+GHCR, signs with keyless Cosign OIDC, publishes persistent DSSE attestations
+(`create-storage-record: true`), and runs post-publication offline Rekor verification
+(preserving zero checkout in `sign-and-attest-release`), paired with DSSE policy binding
+in `integrations/cosign`. Parameterized fail-closed `ClusterImagePolicy` overlays for AWS
+EKS and Azure AKS (`ops/multicloud/charts/arkhe-service`), ephemeral `kind` Sigstore
+Policy Controller admission gates (`.github/workflows/multicloud-validate.yml`), and the
+gated `.github/workflows/staging-promotion.yml` admission-probe workflow are wired in CI;
+live cloud cluster provisioning, Argo CD sync, hardware HSM custody, B.0.2, and the
+distributed architecture remain out of scope / unfrozen. Factual model validity and AGI
 are not demonstrated by these tests. The [earlier local execution](EXECUTION.md) remains
 a separate historical record.

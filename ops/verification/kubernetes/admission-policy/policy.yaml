@@ -1,3 +1,9 @@
+# Rendered reference manifest; for parameterized per-environment rendering use:
+#   helm template arkhe-service ops/multicloud/charts/arkhe-service \
+#     -f ops/multicloud/charts/arkhe-service/values-aws.yaml \
+#     --set image.repository=ghcr.io/rafael-arkhe/arkhe-provenance-mcp \
+#     --set image.digest=sha256:<digest> --set configSecret=arkhe-runtime
+# Rendering with an empty authorities list or regex wildcards fails closed.
 apiVersion: policy.sigstore.dev/v1beta1
 kind: ClusterImagePolicy
 metadata:

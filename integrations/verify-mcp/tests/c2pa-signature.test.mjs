@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createPrivateKey, createPublicKey, sign } from "node:crypto";
-import { verifyC2paSignature } from "../dist/tools/verify-c2pa-signature.js";
+import { readFileSync } from "node:fs";
+import { verifyC2paSignature, verifyC2paStandardSignature } from "../dist/tools/verify-c2pa-signature.js";
 
 const keyModule = await import("../../../verification/crates/arkhe-verify-wasm/pkg/arkhe_verify_wasm.js");
 const seed = Buffer.from("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "hex");
@@ -104,4 +105,34 @@ test("local-only Ed25519 profile is explicitly labeled LOCAL_ONLY_ED25519 and si
     assert.equal(verdict.ocsp_network_disabled, true);
     assert.equal(verdict.authority, false);
   }
+});
+
+test("standard C2PA COSE_Sign1 + X.509 vector verifies via WASM and rejects tampered COSE bytes", async () => {
+  const vector = JSON.parse(
+    readFileSync(new URL("../../../verification/vectors/c2pa/valid-minimal.json", import.meta.url), "utf8")
+  );
+  assert.equal(vector.status, "READY");
+  const posEnv = JSON.stringify(vector.standard_cose_sign1.positive.envelope);
+  const posRoots = JSON.stringify(vector.standard_cose_sign1.positive.trust_roots);
+
+  const viaStandard = await verifyC2paStandardSignature({ envelopeJson: posEnv, trustRootsJson: posRoots });
+  const viaDispatch = await verifyC2paSignature({ envelopeJson: posEnv, trustRootsJson: posRoots });
+  for (const res of [viaStandard, viaDispatch]) {
+    assert.equal(res.profile, "c2pa-cose-sign1-x509-v1");
+    assert.equal(res.status, "SIGNATURE_VALID");
+    assert.equal(res.signature_verified, true);
+    assert.equal(res.c2pa_standard_validation, "COSE_SIGN1_X509_VERIFIED");
+    assert.equal(res.provenance_verification, "OFFLINE_X509_CHAIN_VERIFIED");
+    assert.equal(res.authority, false);
+  }
+
+  const negEnv = JSON.stringify({
+    ...vector.standard_cose_sign1.positive.envelope,
+    cose_sign1_hex: vector.standard_cose_sign1.negative.tampered_cose_sign1_hex
+  });
+  const negRes = await verifyC2paStandardSignature({ envelopeJson: negEnv, trustRootsJson: posRoots });
+  assert.equal(negRes.status, "SIGNATURE_INVALID");
+  assert.equal(negRes.signature_verified, false);
+  assert.equal(negRes.c2pa_standard_validation, "FAILED");
+  assert.equal(negRes.authority, false);
 });
