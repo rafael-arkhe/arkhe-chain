@@ -10,8 +10,6 @@ import path from 'node:path';
 const ROOT = process.cwd();
 
 const HTML_LANG_TARGETS = [
-  'environments/agi/apps/melodic-lab/src/index.html',
-  'environments/agi/apps/preflight/src/index.html',
   'environments/e02-audit/apps/arkhe-intra/app/layout.tsx',
 ];
 
