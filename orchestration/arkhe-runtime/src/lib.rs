@@ -4,6 +4,7 @@ use arkhe_kernel::{AuthorizationDecision, ContainmentGate};
 
 #[cfg(feature = "sqlite-dispatch")]
 pub mod authenticated_dispatch;
+pub mod control_plane;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_gateway;
 pub mod http_routes;

@@ -3,6 +3,9 @@ name = "arkhe-state"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Resume boundary. Atomic files and the journal are not implemented."
+description = "Fenced checkpoint resume boundary supporting Kind::Atomic and Kind::Journal recovery."
 
 [dependencies]
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
