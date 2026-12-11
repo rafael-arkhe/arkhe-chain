@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="{{locale}}">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<title>{{t "chladni.page_title"}}</title>
+<link rel="stylesheet" href="dashboard.css">
+</head>
+<body>
+<header>
+  <button id="themeToggle" type="button" aria-label="{{t "chladni.header.theme_aria"}}" title="{{t "chladni.header.theme_title"}}">🌓</button>
+  <h1>⚡ {{t "chladni.header.title"}}</h1>
+  <p>{{t "chladni.header.subtitle"}}</p>
+  <div id="connStatus">
+    <span class="status-dot inactive" id="connDot"></span>
+    <span id="connLabel">{{t "common.disconnected"}}</span>
+    <span id="connLatency"></span>
+  </div>
+</header>
+<div id="toast-container" aria-live="polite"></div>
+
+<div class="container"><div id="deploymentNote" class="preview-banner" role="status">{{t "chladni.header.deployment_preview"}}</div>
+
+  <!-- ═══ CAMADA DE EVIDÊNCIAS ARKHE ═══ -->
+  <h2 class="section-header arkhe">{{t "chladni.evidence.section_header"}}</h2><p class="scope-note">{{t "chladni.evidence.scope_note"}}</p><div id="integrationStatus" class="scope-note" role="status">{{t "chladni.evidence.integration_initial"}}</div>
+  <div class="grid">
+    <div class="card">
+      <h3>🔐 {{t "common.containment_gate"}}</h3>
+      <div class="value evidence" id="gateStatus">—</div>
+      <div class="meta" id="gateReason">{{t "chladni.evidence.gate_reason_initial"}}</div>
+      <div class="fail-closed-indicator fail-closed" id="failClosedIndicator">
+        <span class="dot"></span>
+        <span style="font-size:0.8em">{{t "chladni.evidence.fail_closed_initial"}}</span>
+      </div>
+    </div>
+    <div class="card">
+      <h3>🌳 {{t "common.mmr_checkpoint"}}</h3>
+      <div class="value evidence" id="mmrRoot" style="font-size:1em;word-break:break-all">—</div>
+      <div class="meta">
+        {{t "chladni.evidence.mmr_leaves"}} <span id="mmrLeaves">—</span> | {{t "chladni.evidence.mmr_profile"}} <span id="mmrProfile">—</span>
+      </div>
+      <canvas id="mmr-canvas"></canvas>
+    </div>
+    <div class="card">
+      <h3>📜 {{t "common.evidence_chain"}}</h3>
+      <div class="evidence-row">
+        <span class="evidence-label">{{t "common.records"}}</span>
+        <span class="evidence-value" id="evidenceCount">—</span>
+      </div>
+      <div class="evidence-row">
+        <span class="evidence-label">{{t "common.verified"}}</span>
+        <span class="evidence-value" id="evidenceVerified">—</span>
+      </div>
+      <div class="evidence-row">
+        <span class="evidence-label">{{t "common.pending"}}</span>
+        <span class="evidence-value" id="evidencePending">—</span>
+      </div>
+      <div class="evidence-row">
+        <span class="evidence-label">{{t "common.rejected"}}</span>
+        <span class="evidence-value" id="evidenceRejected" style="color:var(--danger)">—</span>
+      </div>
+    </div>
+    <div class="card">
+      <h3>🧬 {{t "chladni.evidence.wer_heading"}}</h3>
+      <div class="value evidence" id="werCount">—</div>
+      <div class="meta">{{t "chladni.evidence.wer_meta"}}</div>
+      <div class="evidence-row" style="margin-top:8px">
+        <span class="evidence-label">{{t "chladni.evidence.wer_last_hash"}}</span>
+        <span class="evidence-value" id="werLastHash" style="font-size:0.85em">—</span>
+      </div>
+      <div class="evidence-row">
+        <span class="evidence-label">{{t "chladni.evidence.wer_linked"}}</span>
+        <span class="evidence-value" id="werLinked" style="color:var(--text-dim)">—</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- ═══ ROW 1: Chladni + DSA + Chain + Topics ═══ -->
+  <div class="grid">
+    <div class="card">
+      <h3>Φ_interop</h3>
+      <div class="value blue" id="phiInterop">—</div>
+      <div class="meta">{{t "chladni.telemetry.phi_meta"}} <span id="phiUpdated">{{t "chladni.telemetry.phi_no_timestamp"}}</span> <span id="sceneFps" style="color:var(--text-dim)"></span></div>
+      <canvas class="chladni-canvas" id="chladniCanvas"></canvas>
+      <svg class="sparkline" id="phiSparkline" viewBox="0 0 100 32" preserveAspectRatio="none">
+        <path class="area" d=""/><path d=""/>
+      </svg>
+      <div id="conceptTip" style="position:absolute;pointer-events:none;display:none;background:rgba(5,5,16,0.92);border:1px solid var(--accent);color:var(--accent);border-radius:4px;padding:3px 8px;font-size:0.7em;white-space:nowrap;z-index:5;top:0;left:0"></div>
+    </div>
+    <div class="card">
+      <h3>r_DSA</h3>
+      <div class="value" id="rDSA">—</div>
+      <div class="meta">{{t "chladni.telemetry.dsa_meta"}}</div>
+      <div id="topicDSA" class="signal-row" style="margin-top:10px">{{t "chladni.telemetry.dsa_waiting"}}</div>
+      <svg class="sparkline" id="dsaSparkline" viewBox="0 0 100 32" preserveAspectRatio="none">
+        <path class="area" d=""/><path d=""/>
+      </svg>
+    </div>
+    <div class="card">
+      <h3>TemporalChain</h3>
+      <div class="value blue" id="chainStatus">—</div>
+      <div class="meta">
+        <span id="chainBlocks">0</span> {{t "chladni.telemetry.chain_retained"}} |
+        <span id="chainValid">—</span>
+      </div>
+    </div>
+    <div class="card">
+      <h3>{{t "chladni.telemetry.topics_heading"}}</h3>
+      <div class="value blue" id="topicCount">0</div>
+      <div class="meta">{{t "chladni.telemetry.topics_meta"}}</div>
+      <div class="topics-list" id="topicsList"></div>
+    </div>
+  </div>
+
+  <!-- ═══ ROW 2: Métricas Principais Cathedral ═══ -->
+  <h2 class="section-header cathedral">{{t "chladni.cathedral.section_header"}}</h2>
+  <div class="grid">
+    <div class="card">
+      <h3>🔄 {{t "common.cycle"}}</h3>
+      <div class="value green" id="cathCycle">—</div>
+      <div class="meta">{{t "chladni.cathedral.cycle_meta"}}</div>
+    </div>
+    <div class="card">
+      <h3>🎯 {{t "chladni.cathedral.route_heading"}}</h3>
+      <div class="value" id="cathRoute">—</div>
+      <div class="meta">{{t "chladni.cathedral.route_meta"}}</div>
+    </div>
+    <div class="card">
+      <h3>📊 {{t "common.confidence"}}</h3>
+      <div class="value blue" id="cathConfidence">—</div>
+      <div class="meta">{{t "chladni.cathedral.confidence_meta"}}</div>
+      <div class="bar-bg"><div class="bar-fill" id="confBar" style="width:0%;background:var(--accent)"></div></div>
+      <svg class="sparkline" id="confSparkline" viewBox="0 0 100 32" preserveAspectRatio="none">
+        <path class="area" d=""/><path d=""/>
+      </svg>
+    </div>
+    <div class="card">
+      <h3>⏱ {{t "common.latency"}}</h3>
+      <div class="value yellow" id="cathLatency">—</div>
+      <div class="meta">{{t "chladni.cathedral.latency_meta"}}</div>
+      <svg class="sparkline" id="latencySparkline" viewBox="0 0 100 32" preserveAspectRatio="none">
+        <path class="area" d=""/><path d=""/>
+      </svg>
+    </div>
+    <div class="card">
+      <h3>🛡 {{t "common.security"}}</h3>
+      <div class="value" id="cathSafety">—</div>
+      <div class="meta" id="cathSafetyReason">—</div>
+    </div>
+    <div class="card">
+      <h3>🧬 {{t "chladni.cathedral.prompt_heading"}}</h3>
+      <div class="value purple" id="cathPromptVersion">—</div>
+      <div class="meta">{{t "chladni.cathedral.prompt_meta"}}</div>
+    </div>
+    <div class="card">
+      <h3>🔬 {{t "chladni.cathedral.r2_heading"}}</h3>
+      <div class="value" id="cathR2">—</div>
+      <div class="meta" id="cathR2Verdict">—</div>
+    </div>
+    <div class="card">
+      <h3>🤖 {{t "common.status"}}</h3>
+      <div class="value" id="cathStatus">—</div>
+      <div class="meta">{{t "common.orchestrator"}}</div>
+    </div>
+  </div>
+
+  <!-- ═══ ROW 3: Identidade e Multiplicidade ═══ -->
+  <h2 class="section-header" style="color:var(--accent-2)">{{t "chladni.att.section_header"}}</h2>
+  <div class="grid">
+    <div class="card">
+      <h3>🆔 {{t "chladni.att.identity_heading"}}</h3>
+      <div class="value blue" id="identityConfidence">—</div>
+      <div class="meta">{{t "chladni.att.identity_meta"}}</div>
+      <div class="bar-bg"><div class="bar-fill" id="identityBar" style="width:0%;background:var(--accent-2)"></div></div>
+      <div style="display:flex;justify-content:space-between;margin-top:8px;font-size:0.75em">
+        <span>{{t "chladni.att.verified"}} <span id="identityVerified" style="color:var(--text-dim)">—</span></span>
+        <span>{{t "chladni.att.ttl"}} <span id="identityTTL" style="color:var(--text-dim)">—</span></span>
+      </div>
+      <div style="font-size:0.72em;color:var(--text-dim);margin-top:6px">
+        {{t "chladni.att.tpm_anchor"}} <span id="identityTpm" style="color:#8a6d3b">—</span>
+      </div>
+      <div style="margin-top:8px">
+        <span id="identityHwBadge" style="display:inline-block;padding:3px 8px;border-radius:4px;font-size:0.7em;letter-spacing:0.5px;border:1px solid var(--text-dim);color:var(--text-dim);background:#111">{{t "chladni.att.hw_waiting"}}</span>
+      </div>
+    </div>
+    <div class="card">
+      <h3>📜 {{t "chladni.att.exec_heading"}}</h3>
+      <div class="value green" id="execCount">—</div>
+      <div class="meta">{{t "chladni.att.exec_meta"}}</div>
+      <div style="font-size:0.75em;color:var(--text-dim);margin-top:8px">
+        {{t "chladni.att.last_id"}} <span id="lastExecId">—</span>
+      </div>
+      <div style="font-size:0.75em;color:var(--text-dim);margin-top:4px">
+        {{t "chladni.att.policy_compliance"}} <span id="lastExecCompliance" style="color:var(--success)">—</span>
+      </div>
+    </div>
+    <div class="card">
+      <h3>🧩 {{t "chladni.att.multiplicity_heading"}}</h3>
+      <div style="display:flex;justify-content:space-between;padding:4px 0;font-size:0.8em">
+        <span>{{t "chladni.att.ambiguity"}}</span><span id="multAmbiguity" style="color:var(--warning)">—</span>
+      </div>
+      <div style="display:flex;justify-content:space-between;padding:4px 0;font-size:0.8em">
+        <span>{{t "chladni.att.discrepancy"}}</span><span id="multDiscrepancy" style="color:var(--danger)">—</span>
+      </div>
+      <div style="display:flex;justify-content:space-between;padding:4px 0;font-size:0.8em">
+        <span>{{t "chladni.att.rashomon_capacity"}}</span><span id="multRashomon" style="color:var(--accent-2)">—</span>
+      </div>
+      <div style="display:flex;justify-content:space-between;padding:4px 0;font-size:0.8em">
+        <span>{{t "chladni.att.status_label"}}</span><span id="multStatus" style="color:var(--text-dim)">—</span>
+      </div>
+    </div>
+    <div class="card">
+      <h3>🔐 {{t "chladni.att.security_module"}}</h3>
+      <div style="display:flex;justify-content:space-between;padding:4px 0;font-size:0.8em">
+        <span>{{t "chladni.att.biometric"}}</span><span id="secBiometric" style="color:var(--success)">—</span>
+      </div>
+      <div style="display:flex;justify-content:space-between;padding:4px 0;font-size:0.8em">
+        <span>{{t "chladni.att.deadman"}}</span><span id="secDeadman" style="color:var(--text-dim)">—</span>
+      </div>
+      <div style="display:flex;justify-content:space-between;padding:4px 0;font-size:0.8em">
+        <span>{{t "chladni.att.threat_level"}}</span><span id="secThreat" style="color:var(--success)">—</span>
+      </div>
+      <div style="display:flex;justify-content:space-between;padding:4px 0;font-size:0.8em">
+        <span>{{t "chladni.att.contingency"}}</span><span id="secContingency" style="color:var(--text-dim)">—</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- ═══ ROW 4: Controles + Log de Eventos ═══ -->
+  <div class="grid">
+    <div class="card span-2">
+      <h3>🎮 {{t "chladni.controls.heading"}}</h3>
+      <div class="control-group">
+        <h4>{{t "chladni.controls.lifecycle_group"}}</h4>
+        <button class="btn success" data-control="start_loop" data-value='{}'>▶ {{t "chladni.controls.start_loop"}} <kbd>{{t "chladni.controls.space_key"}}</kbd></button>
+        <button class="btn danger" data-control="stop_loop" data-value='{}'>⏹ {{t "chladni.controls.stop_loop"}}</button>
+        <button class="btn" data-control="cycle" data-value='{"count":1}'>⏭ {{t "chladni.controls.cycle_1"}} <kbd>C</kbd></button>
+        <button class="btn" data-control="cycle" data-value='{"count":10}'>⏭ {{t "chladni.controls.cycle_10"}}</button>
+        <button class="btn" data-control="reset" data-value='{}'>🔄 {{t "chladni.controls.reset"}} <kbd>Shift+R</kbd></button>
+
+        <h4>{{t "chladni.controls.evolution_group"}}</h4>
+        <button class="btn" data-control="evolve" data-value='{"trigger":"Z3_UNSAT","success":false}'>🧬 {{t "chladni.controls.evolve_z3"}}</button>
+        <button class="btn" data-control="evolve" data-value='{"trigger":"LOW_CONFIDENCE","success":false}'>🧬 {{t "chladni.controls.evolve_confidence"}}</button>
+        <button class="btn evidence" data-control="audit" data-value='{}'>🔬 {{t "common.audit"}} <kbd>A</kbd></button>
+        <button class="btn" data-control="train" data-value='{}'>🎓 {{t "chladni.controls.train_dpo"}}</button>
+
+        <h4>{{t "chladni.controls.attestation_group"}}</h4>
+        <button class="btn evidence" data-control="attest_identity" data-value='{}'>🆔 {{t "chladni.controls.attest_identity"}} <kbd>I</kbd></button>
+        <button class="btn evidence" data-control="multiplicity_check" data-value='{}'>🧩 {{t "chladni.controls.check_multiplicity"}}</button>
+        <button class="btn" data-control="status" data-value='{}'>📋 {{t "common.status"}} <kbd>S</kbd></button>
+        <button class="btn" data-ui="exportState">💾 {{t "common.export_state"}} <kbd>E</kbd></button>
+      </div>
+      <div id="controlResponse">
+        <button id="copyResponse" data-ui="copyResponse" style="display:none">📋 {{t "common.copy"}}</button>
+        <span style="color:var(--text-dim)">—</span>
+      </div>
+    </div>
+    <div class="card">
+      <h3>📡 {{t "chladni.log.heading"}}</h3>
+      <div id="event-log"><i>{{t "chladni.log.connecting_telegraph"}}</i></div>
+    </div>
+  </div>
+</div>
+
+<script src="three.min.js"></script>
+<script type="module" src="dashboard.js"></script>
+</body>
+</html>

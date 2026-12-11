@@ -48,14 +48,16 @@ pinned upstream binary with a fixed SHA256, avoiding repeated tool compilation.
 
 The existing arkhe-os workspace and its workflows were preserved. The AGI
 workspace is isolated under environments/agi; its root workflow is
-.github/workflows/agi-environment.yml. In `arkhe-chain`, `.github/workflows/formal.yml`
-now executes pinned `tlapm` (`DetInferProof.tla`, 133 obligations) and TLC
-(`DetInferMC.tla`, `admit.tla`, `decide.tla`, `resume.tla`) on push and pull request,
-while `persistent-runtime` in `.github/workflows/ci.yml` runs the unified
-`scripts/live_runtime.py` (`pgvector/pgvector:pg16` + Kafka + `.config/nextest.toml`
-`ci-postgres-full` profile) and dynamic migration/security-gate conformance
-(`scripts/postgres_conformance.py`). The historical 2026-10-17 run metadata in
-`verification.json` remains preserved as an immutable record of that earlier run.
+.github/workflows/agi-environment.yml. In `arkhe-chain`, `.github/workflows/ci.yml`
+executes disposable PostgreSQL checks in `kernel-and-contracts` and the unified
+`scripts/live_runtime.py` (`pgvector/pgvector:pg16` + `apache/kafka:3.9.1` +
+`.config/nextest.toml` `ci-postgres-full` profile) and dynamic migration/security-gate
+conformance (`scripts/postgres_conformance.py`) in `persistent-runtime`, while
+`.github/workflows/formal.yml` actively runs pinned `tlapm` (133 obligations in
+`DetInferProof.tla`), TLC (`DetInferMC.tla`, `admit.tla`, `decide.tla`, `resume.tla`),
+and SANY syntax validation on push, pull request, and manual dispatch. The historical
+2026-10-17 AGI run record above is preserved verbatim as an earlier checkpoint (when
+the inherited `formal.yml` failed before creating jobs).
 
 C2PA-001 remains CANDIDATE. Cosign publication, real Kubernetes admission and
 production conformance remain unexecuted. B.0.2 and the distributed architecture

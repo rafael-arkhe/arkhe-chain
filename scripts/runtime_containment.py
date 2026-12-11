@@ -102,12 +102,62 @@ def create_plan(output):
     return plan
 
 
+def run_verify(output, evidence=None, image=None, connection='arkhe-runtime', cgroup_parent='/arkhe-sandbox'):
+    import containment_verifier as verifier
+
+    if evidence is not None:
+        report = verifier.verify_evidence_bundle(
+            evidence_path=evidence,
+            output=output,
+            catalog_path=CATALOG,
+            root=ROOT,
+        )
+    else:
+        if image is None:
+            catalog = json.loads(CATALOG.read_text(encoding='utf-8'))
+            config = ROOT / catalog['image_configuration']
+            if config.is_file():
+                image = json.loads(config.read_text(encoding='utf-8')).get('image')
+        if not image:
+            raise ValueError('verify requires --evidence <path> or --image sha256:<64-hex>')
+        report = verifier.run_live_podman_verification(
+            output=output,
+            image=image,
+            connection=connection,
+            cgroup_parent=cgroup_parent,
+            catalog_path=CATALOG,
+            root=ROOT,
+        )
+    label = 'VERIFIED' if report['runtime_verified'] else report['status']
+    print(f"{label}: {output.resolve() / 'VERIFICATION.md'} (runtime_verified={report['runtime_verified']})")
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['plan'])
+    parser.add_argument('command', choices=['plan', 'verify'])
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--evidence', type=Path, default=None,
+                        help='Optional 22-vector evidence JSON bundle for offline host-oracle verification')
+    parser.add_argument('--image', type=str, default=None,
+                        help='Immutable sha256 image ID for live rootless Podman verification')
+    parser.add_argument('--connection', type=str, default='arkhe-runtime',
+                        help='Podman connection name for live verification')
+    parser.add_argument('--cgroup-parent', type=str, default='/arkhe-sandbox',
+                        help='Cgroup v2 parent path for live verification')
     args = parser.parse_args()
-    create_plan(args.output)
+    if args.command == 'plan':
+        create_plan(args.output)
+    else:
+        report = run_verify(
+            args.output,
+            evidence=args.evidence,
+            image=args.image,
+            connection=args.connection,
+            cgroup_parent=args.cgroup_parent,
+        )
+        if not report['runtime_verified']:
+            raise SystemExit(1)
 
 
 if __name__ == '__main__':
