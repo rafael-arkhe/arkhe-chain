@@ -14,31 +14,31 @@ const GATE_ROWS: GateRow[] = [
   {
     id: 'A1',
     status: 'logged',
-    label: 'Logged (T)',
-    detail: '236 passed · 0 failed · 15 Nov 2026',
+    label: 'Registrado (T)',
+    detail: '236 aprovados · 0 falhas · 15 nov 2026',
   },
-  { id: 'A3', status: 'pending', label: 'PENDING', detail: 'Third-person rerun on published T′' },
-  { id: 'A4', status: 'pending', label: 'PENDING', detail: 'Third-person rerun on published root' },
+  { id: 'A3', status: 'pending', label: 'PENDENTE', detail: 'Reexecução independente no T′ publicado' },
+  { id: 'A4', status: 'pending', label: 'PENDENTE', detail: 'Reexecução independente na raiz publicada' },
   {
     id: 'C2',
     status: 'partial',
-    label: 'Partial LEMMA',
-    detail: 'CanonicalVote + bft_commit tested; live wire unchanged',
+    label: 'LEMMA parcial',
+    detail: 'CanonicalVote + bft_commit testados; protocolo de rede inalterado',
   },
-  { id: 'C1', status: 'open', label: 'Open', detail: 'Sibling stays Fork; precommit does not move tip' },
-  { id: 'F1', status: 'open', label: 'Open', detail: 'Guest ELF / image_id / verification key' },
-  { id: 'F2', status: 'open', label: 'Open', detail: 'broadcast stays false' },
-  { id: 'F3', status: 'open', label: 'Open', detail: 'settled stays false' },
-  { id: 'KMS', status: 'open', label: 'Open', detail: 'No HSM custody in crate' },
-  { id: 'Testnet', status: 'scaffold', label: 'Scaffolding', detail: 'testnet/ — not homologated' },
+  { id: 'C1', status: 'open', label: 'Aberto', detail: 'Bloco irmão permanece Fork; precommit não move a ponta' },
+  { id: 'F1', status: 'open', label: 'Aberto', detail: 'Guest ELF / image_id / chave de verificação' },
+  { id: 'F2', status: 'open', label: 'Aberto', detail: 'broadcast permanece false' },
+  { id: 'F3', status: 'open', label: 'Aberto', detail: 'settled permanece false' },
+  { id: 'KMS', status: 'open', label: 'Aberto', detail: 'Sem custódia HSM na crate' },
+  { id: 'Testnet', status: 'scaffold', label: 'Estrutura inicial', detail: 'testnet/ — não homologada' },
 ]
 
 const DOCS = [
-  { href: `${GITHUB}/blob/main/docs/homologacao.md`, title: 'Gate record' },
-  { href: `${GITHUB}/blob/main/docs/admissao.md`, title: 'Admission' },
-  { href: `${GITHUB}/blob/main/docs/consenso.md`, title: 'Tip, fork, finality' },
-  { href: `${GITHUB}/blob/main/docs/seguranca_chaves.md`, title: 'Key hardening' },
-  { href: `${GITHUB}/blob/main/docs/testnet.md`, title: 'Local testnet' },
+  { href: `${GITHUB}/blob/main/docs/homologacao.md`, title: 'Registro de gates' },
+  { href: `${GITHUB}/blob/main/docs/admissao.md`, title: 'Admissão' },
+  { href: `${GITHUB}/blob/main/docs/consenso.md`, title: 'Ponta, fork e finalidade' },
+  { href: `${GITHUB}/blob/main/docs/seguranca_chaves.md`, title: 'Endurecimento de chaves' },
+  { href: `${GITHUB}/blob/main/docs/testnet.md`, title: 'Testnet local' },
 ]
 
 function App() {
@@ -73,26 +73,26 @@ function App() {
       <div className="relative z-10 mx-auto flex min-h-[100dvh] max-w-3xl flex-col justify-end px-5 pb-14 pt-28 lg:max-w-xl lg:justify-center lg:pb-0 lg:pt-20">
         <BlurReveal delay={0.08}>
           <p className="mb-3 font-mono text-[11px] uppercase tracking-[0.28em] text-ink-muted">
-            Not homologated · A3 / A4 pending
+            Não homologado · A3 / A4 pendentes
           </p>
         </BlurReveal>
         <BlurReveal delay={0.14}>
           <h1 className="font-display text-[clamp(2.1rem,5vw,3.25rem)] font-semibold leading-[1.08] tracking-tight text-ink">
-            A local node that extends a tip — and refuses what it cannot verify.
+            Um nó local que estende a ponta — e recusa o que não consegue verificar.
           </h1>
         </BlurReveal>
         <BlurReveal delay={0.22}>
           <p className="mt-5 max-w-md text-base leading-relaxed text-ink-muted">
-            Admission is <span className="font-mono text-ink">ArkheNode::ingest</span> with canonical
-            CBOR of <span className="font-mono text-ink">DecisionVerdict</span> in domain{' '}
-            <span className="font-mono text-ink">AKG:VERDICT:v1</span>. No homologation claim; gates
-            and logs are on the record.
+            A admissão ocorre via <span className="font-mono text-ink">ArkheNode::ingest</span> com
+            CBOR canônico de <span className="font-mono text-ink">DecisionVerdict</span> no domínio{' '}
+            <span className="font-mono text-ink">AKG:VERDICT:v1</span>. Sem alegação de homologação;
+            gates e registros estão documentados.
           </p>
         </BlurReveal>
         <BlurReveal delay={0.3}>
           <div className="mt-8 flex flex-wrap gap-3">
             <MagneticButton href={GITHUB} target="_blank" rel="noopener noreferrer">
-              View on GitHub
+              Ver no GitHub
             </MagneticButton>
             <MagneticButton
               href={`${GITHUB}/blob/main/docs/homologacao.md`}
@@ -100,7 +100,7 @@ function App() {
               rel="noopener noreferrer"
               className="border-ink-muted/30 bg-transparent"
             >
-              Gate record
+              Registro de gates
             </MagneticButton>
             <MagneticButton
               href={HASHTREE}
@@ -108,7 +108,7 @@ function App() {
               rel="noopener noreferrer"
               className="border-ink-muted/30 bg-transparent"
             >
-              Hashtree mirror
+              Espelho Hashtree
             </MagneticButton>
           </div>
         </BlurReveal>
@@ -118,18 +118,18 @@ function App() {
     <main className="mx-auto max-w-3xl px-5 py-20">
       <section className="border-t border-surface-line pt-16" aria-labelledby="gates-heading">
         <h2 id="gates-heading" className="font-display text-2xl font-semibold text-ink">
-          Gate status
+          Status dos gates
         </h2>
         <p className="mt-3 max-w-xl text-sm leading-relaxed text-ink-muted">
-          Summary only. Latest A1 source of truth:{' '}
+          Apenas resumo. Fonte de verdade mais recente do A1:{' '}
           <a
             className="font-mono text-accent underline-offset-2 hover:underline"
             href={`${GITHUB}/blob/main/docs/gate-2026-11-15-a1-tree.log`}
           >
             gate-2026-11-15-a1-tree.log
           </a>{' '}
-          (236/0/0 at commit <span className="font-mono text-ink">076c9459</span>). The crate is{' '}
-          <strong className="font-normal text-ink">not</strong> homologated.
+          (236/0/0 no commit <span className="font-mono text-ink">076c9459</span>). A crate{' '}
+          <strong className="font-normal text-ink">não</strong> está homologada.
         </p>
         <div className="mt-10">
           <GateStatusBars rows={GATE_ROWS} />
@@ -138,7 +138,7 @@ function App() {
 
       <section className="mt-20 border-t border-surface-line pt-16" aria-labelledby="mirrors-heading">
         <h2 id="mirrors-heading" className="font-display text-2xl font-semibold text-ink">
-          Publication mirrors
+          Espelhos de publicação
         </h2>
         <dl className="mt-8 space-y-5 font-mono text-sm">
           <div>
@@ -153,7 +153,7 @@ function App() {
             <dt className="text-ink-muted">Hashtree (Iris)</dt>
             <dd>
               <a href={HASHTREE} className="text-accent hover:underline" target="_blank" rel="noreferrer">
-                git.iris.to mirror
+                espelho git.iris.to
               </a>
             </dd>
           </div>
@@ -164,7 +164,7 @@ function App() {
                 rad:zC1r1HgkAcmHm8fLCqaNugjny8i1
               </a>
               <span className="mt-1 block text-xs text-ink-muted">
-                Lean mirror; may lag monorepo and latest A1 artifacts.
+                Espelho enxuto; pode ficar defasado em relação ao monorepo e aos artefatos A1 mais recentes.
               </span>
             </dd>
           </div>
@@ -173,30 +173,30 @@ function App() {
 
       <section className="mt-20 border-t border-surface-line pt-16" aria-labelledby="limits-heading">
         <h2 id="limits-heading" className="font-display text-2xl font-semibold text-ink">
-          What the code maintains
+          O que o código mantém
         </h2>
         <ul className="mt-6 list-none space-y-3 text-sm leading-relaxed text-ink-muted">
-          <li>Every send requires Ed25519 and ML-DSA-65; bad signatures do not move balance.</li>
+          <li>Todo envio exige Ed25519 e ML-DSA-65; assinaturas inválidas não movimentam saldo.</li>
           <li>
-            A sibling block from another proposer returns <span className="font-mono text-ink">Fork</span>{' '}
-            and does not replace the tip.
+            Um bloco irmão de outro proponente retorna <span className="font-mono text-ink">Fork</span>{' '}
+            e não substitui a ponta.
           </li>
           <li>
-            Live precommit uses <span className="font-mono text-ink">AKG:CHAIN:PRECOMMIT:v4</span>;{' '}
-            <span className="font-mono text-ink">CanonicalVote</span> is exercised under test (C2), not
-            the live wire.
+            O precommit ativo usa <span className="font-mono text-ink">AKG:CHAIN:PRECOMMIT:v4</span>;{' '}
+            <span className="font-mono text-ink">CanonicalVote</span> é exercitado sob teste (C2), não
+            no protocolo de rede ativo.
           </li>
           <li>
-            <span className="font-mono text-ink">broadcast</span> and{' '}
-            <span className="font-mono text-ink">settled</span> remain false; verifier and bridge paths
-            fail closed.
+            <span className="font-mono text-ink">broadcast</span> e{' '}
+            <span className="font-mono text-ink">settled</span> permanecem false; os caminhos de
+            verificador e ponte operam em fail-closed.
           </li>
         </ul>
       </section>
 
       <section className="mt-20 border-t border-surface-line pt-16 pb-24" aria-labelledby="docs-heading">
         <h2 id="docs-heading" className="font-display text-2xl font-semibold text-ink">
-          Documentation
+          Documentação
         </h2>
         <ul className="mt-6 flex flex-wrap gap-x-6 gap-y-2 text-sm">
           {DOCS.map((d) => (
@@ -216,7 +216,7 @@ function App() {
     </main>
 
     <footer className="border-t border-surface-line px-5 py-8 text-center font-mono text-[11px] text-ink-muted">
-      arkhe-chain · MIT · accountable engineering, no homologation claim
+      arkhe-chain · MIT · engenharia responsável, sem alegação de homologação
     </footer>
   </div>
   )
@@ -226,7 +226,7 @@ function MotionIntro({ booted }: { booted: boolean }) {
   if (booted) return null
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-surface">
-      <PulseDots label="Loading site" />
+      <PulseDots label="Carregando site" />
     </div>
   )
 }

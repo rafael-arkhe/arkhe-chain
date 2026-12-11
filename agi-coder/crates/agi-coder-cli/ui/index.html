@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="pt-BR">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -7,53 +7,53 @@
     <link rel="stylesheet" href="/console.css" />
   </head>
   <body>
-    <a class="skip" href="#main">Skip to content</a>
+    <a class="skip" href="#main">Pular para o conteúdo</a>
     <div class="shell">
       <aside class="side">
         <p class="brand-name">AGI</p>
-        <p class="brand-meta">Local audit of this process. It does not declare AGI.</p>
-        <nav class="jumps" aria-label="On this page">
-          <a href="#step-grid">Check a grid</a>
-          <a href="#step-arc3">Interactive frame</a>
-          <a href="#step-faculties">Faculty checks</a>
-          <a href="#step-separation">Compare keys</a>
-          <a href="#step-receipt">Receipt and bundle</a>
-          <a href="#step-log">Session log</a>
-          <a href="#catalog">Pending catalog</a>
-          <a href="#step-tools">Plan and demo</a>
+        <p class="brand-meta">Auditoria local deste processo. Não declara AGI.</p>
+        <nav class="jumps" aria-label="Nesta página">
+          <a href="#step-grid">Verificar grade</a>
+          <a href="#step-arc3">Quadro interativo</a>
+          <a href="#step-faculties">Verificações de faculdades</a>
+          <a href="#step-separation">Comparar chaves</a>
+          <a href="#step-receipt">Recibo e pacote</a>
+          <a href="#step-log">Log da sessão</a>
+          <a href="#catalog">Catálogo pendente</a>
+          <a href="#step-tools">Plano e demonstração</a>
         </nav>
       </aside>
       <div class="workspace">
     <header class="top">
-      <p id="assessment-verdict" class="verdict" role="status">Loading this process.</p>
+      <p id="assessment-verdict" class="verdict" role="status">Carregando este processo.</p>
     </header>
     <aside id="authority-banner" class="banner">
-      <p class="banner-title">This process has no authority</p>
-      <p>Authority <span id="authority-value">false</span>. Runtime verified <span id="runtime-value">false</span>. declares_agi stays false.</p>
+      <p class="banner-title">Este processo não tem autoridade</p>
+      <p>Autoridade <span id="authority-value">false</span>. Runtime verificado <span id="runtime-value">false</span>. declares_agi permanece false.</p>
     </aside>
-    <p id="next-step" class="next">Loading the next action.</p>
+    <p id="next-step" class="next">Carregando a próxima ação.</p>
     <main id="main">
       <section id="step-grid" class="step">
         <div class="step-copy">
           <p class="step-index">1</p>
-          <h1>Check a grid</h1>
-          <p>Runs identity, transpose, flip_horizontal, or flip_vertical. This does not score ARC-AGI. Only L1 can be placed, and only after the test output matches.</p>
+          <h1>Verificar uma grade</h1>
+          <p>Executa identity, transpose, flip_horizontal ou flip_vertical. Isto não pontua ARC-AGI. Apenas L1 pode ser posicionado, e somente após a saída de teste corresponder.</p>
         </div>
         <div class="step-body">
           <form id="arc-form">
-            <label for="arc-task">Grid task</label>
+            <label for="arc-task">Tarefa de grade</label>
             <textarea id="arc-task" name="task" required rows="8">{"program":"transpose","train":[{"input":[[1,2],[3,4]],"output":[[1,3],[2,4]]}],"test_input":[[0,1],[2,3]],"test_output":[[0,2],[1,3]],"cost_micro_usd":2,"tokens":3}</textarea>
-            <p class="hint">Train pairs must already match the program. Cost and tokens are your integers. The ratio 1/(cost+tokens) appears only after a pass with both greater than zero.</p>
+            <p class="hint">Os pares de treino já devem corresponder ao programa. Custo e tokens são seus inteiros. A razão 1/(cost+tokens) aparece apenas após aprovação com ambos maiores que zero.</p>
             <p id="grid-error" class="alert" role="alert" hidden></p>
             <div class="actions">
-              <button class="primary" type="submit">Run grid check</button>
-              <button class="secondary" id="grid-handoff" type="button">Hand this grid to the related checks</button>
+              <button class="primary" type="submit">Executar verificação de grade</button>
+              <button class="secondary" id="grid-handoff" type="button">Enviar esta grade para as verificações relacionadas</button>
             </div>
             <p id="handoff-note" class="hint"></p>
           </form>
           <div class="result-pane">
-            <p id="grid-summary" class="empty">No grid check in this process yet.</p>
-            <div id="arc-grid" class="grid" role="img" aria-label="Output grid from the latest check" hidden></div>
+            <p id="grid-summary" class="empty">Nenhuma verificação de grade neste processo ainda.</p>
+            <div id="arc-grid" class="grid" role="img" aria-label="Grade de saída da última verificação" hidden></div>
             <p id="efficiency" class="hint"></p>
             <ol id="arc-trace"></ol>
           </div>
@@ -62,209 +62,209 @@
 
       <section id="step-arc3" class="step">
         <div class="step-copy">
-          <h2>Interactive frame</h2>
-          <p>local-seek has three levels. Keys 1–5, undo, and a cell click follow the public ARC-AGI-3 turn shape. Level 3 has walls: a blocked step still counts and the marker stays. A finished level shows the steps taken over the known shortest path in this frame. That ratio is not an RHAE score. The command and this page continue observations/local-seek.json.</p>
+          <h2>Quadro interativo</h2>
+          <p>local-seek tem três níveis. As teclas 1–5, desfazer e clique em célula seguem o formato público de turno do ARC-AGI-3. O nível 3 tem paredes: um passo bloqueado ainda conta e o marcador permanece no lugar. Um nível concluído mostra os passos dados em relação ao menor caminho conhecido neste quadro. Essa razão não é uma pontuação RHAE. O comando e esta página continuam observations/local-seek.json.</p>
         </div>
-        <p id="arc3-status" class="empty">No interactive frame yet.</p>
-        <div id="arc3-grid" class="grid" role="img" aria-label="Local interactive frame" hidden></div>
+        <p id="arc3-status" class="empty">Nenhum quadro interativo ainda.</p>
+        <div id="arc3-grid" class="grid" role="img" aria-label="Quadro interativo local" hidden></div>
         <ul class="legend">
-          <li><span data-c="1"></span> Marker</li>
-          <li><span data-c="2"></span> Goal</li>
-          <li><span data-c="3"></span> Mark</li>
-          <li><span data-c="4"></span> Wall</li>
+          <li><span data-c="1"></span> Marcador</li>
+          <li><span data-c="2"></span> Alvo</li>
+          <li><span data-c="3"></span> Marca</li>
+          <li><span data-c="4"></span> Parede</li>
         </ul>
         <div class="actions">
-          <button type="button" data-arc3="1">1 right</button>
-          <button type="button" data-arc3="2">2 left</button>
-          <button type="button" data-arc3="3">3 down</button>
-          <button type="button" data-arc3="4">4 up</button>
-          <button type="button" data-arc3="5">5 wait</button>
-          <button type="button" data-arc3="undo">Undo</button>
-          <button type="button" data-arc3="reset">Reset</button>
+          <button type="button" data-arc3="1">1 direita</button>
+          <button type="button" data-arc3="2">2 esquerda</button>
+          <button type="button" data-arc3="3">3 baixo</button>
+          <button type="button" data-arc3="4">4 cima</button>
+          <button type="button" data-arc3="5">5 aguardar</button>
+          <button type="button" data-arc3="undo">Desfazer</button>
+          <button type="button" data-arc3="reset">Reiniciar</button>
         </div>
         <form id="arc3-click">
-          <label for="arc3-x">Click column</label>
+          <label for="arc3-x">Coluna do clique</label>
           <input id="arc3-x" type="number" min="0" max="63" value="3" required />
-          <label for="arc3-y">Click row</label>
+          <label for="arc3-y">Linha do clique</label>
           <input id="arc3-y" type="number" min="0" max="63" value="1" required />
           <p id="arc3-error" class="alert" role="alert" hidden></p>
-          <button class="primary" type="submit">Click a cell</button>
+          <button class="primary" type="submit">Clicar em uma célula</button>
         </form>
       </section>
 
       <section id="step-faculties" class="step">
         <div class="step-copy">
-          <h2>Faculty checks</h2>
-          <p>Each file is recomputed here. A pass is that computation, not a human baseline from the DeepMind cognitive framework. The same files are written to observations/faculties.json and recomputed when the process opens. Perception reads a grid. Attention keeps the target cells. Learning applies a new pair. Memory compares a later recall. Reasoning checks that a conclusion follows. Problem solving requires both the selection and the conclusion. Generation, executive function, social cognition, and metacognition keep their own checks.</p>
+          <h2>Verificações de faculdades</h2>
+          <p>Cada arquivo é recomputado aqui. A aprovação refere-se a essa computação, não a uma linha de base humana do framework cognitivo da DeepMind. Os mesmos arquivos são gravados em observations/faculties.json e recomputados quando o processo abre. Percepção lê uma grade. Atenção mantém as células-alvo. Aprendizado aplica um novo par. Memória compara uma recuperação posterior. Raciocínio verifica se uma conclusão decorre da premissa. Resolução de problemas exige tanto a seleção quanto a conclusão. Geração, função executiva, cognição social e metacognição mantêm suas próprias verificações.</p>
         </div>
         <div class="tools">
           <form id="perception-form">
-            <h3>Perception</h3>
-            <label for="perception-file">Read frame</label>
+            <h3>Percepção</h3>
+            <label for="perception-file">Ler quadro</label>
             <textarea id="perception-file" required rows="4">{"frame":[[1,2],[3,4]],"reported":[[1,2],[3,4]]}</textarea>
-            <p class="hint">The reported grid must match the frame that was parsed. Values stay 0 to 9.</p>
+            <p class="hint">A grade reportada deve corresponder ao quadro analisado. Os valores permanecem de 0 a 9.</p>
             <p id="perception-error" class="alert" role="alert" hidden></p>
-            <button class="primary" type="submit">Read the frame</button>
+            <button class="primary" type="submit">Ler o quadro</button>
           </form>
           <form id="attention-form">
-            <h3>Attention</h3>
-            <label for="attention-file">Target cells</label>
+            <h3>Atenção</h3>
+            <label for="attention-file">Células-alvo</label>
             <textarea id="attention-file" required rows="4">{"frame":[[1,2],[2,0]],"target":2,"selected":[[1,0],[0,1]]}</textarea>
-            <p class="hint">Selected cells must be every target, in row order, and no other cell.</p>
+            <p class="hint">As células selecionadas devem incluir todos os alvos, em ordem de linha, e nenhuma outra célula.</p>
             <p id="attention-error" class="alert" role="alert" hidden></p>
-            <button class="primary" type="submit">Select the target</button>
+            <button class="primary" type="submit">Selecionar o alvo</button>
           </form>
           <form id="learning-form">
-            <h3>Learning</h3>
-            <label for="learning-file">New pair</label>
+            <h3>Aprendizado</h3>
+            <label for="learning-file">Novo par</label>
             <textarea id="learning-file" required rows="5">{"train":[{"input":[[1,2],[3,4]],"output":[[1,3],[2,4]]}],"test_input":[[0,1],[2,3]],"test_output":[[0,2],[1,3]]}</textarea>
-            <p class="hint">The held-out pair must be absent from training. The rule is searched, not named.</p>
+            <p class="hint">O par retido deve estar ausente do treino. A regra é buscada, não informada.</p>
             <p id="learning-error" class="alert" role="alert" hidden></p>
-            <button class="primary" type="submit">Apply the new pair</button>
+            <button class="primary" type="submit">Aplicar o novo par</button>
           </form>
           <form id="memory-form">
-            <h3>Memory</h3>
-            <label for="memory-file">Stored and recalled</label>
+            <h3>Memória</h3>
+            <label for="memory-file">Armazenado e recuperado</label>
             <textarea id="memory-file" required rows="4">{"stored":[[1,2],[3,4]],"recalled":[[1,2],[3,4]],"delay_steps":2}</textarea>
-            <p class="hint">delay_steps must be at least 1. The count is in the file. It does not survive a restart.</p>
+            <p class="hint">delay_steps deve ser no mínimo 1. A contagem fica no arquivo e não sobrevive a uma reinicialização.</p>
             <p id="memory-error" class="alert" role="alert" hidden></p>
-            <button class="primary" type="submit">Compare the recall</button>
+            <button class="primary" type="submit">Comparar a recuperação</button>
           </form>
           <form id="reasoning-form">
-            <h3>Reasoning</h3>
-            <label for="reasoning-file">Premise and conclusion</label>
+            <h3>Raciocínio</h3>
+            <label for="reasoning-file">Premissa e conclusão</label>
             <textarea id="reasoning-file" required rows="4">{"program":"transpose","premise":[[1,2],[3,4]],"conclusion":[[1,3],[2,4]]}</textarea>
-            <p class="hint">The conclusion must equal the program applied to the premise.</p>
+            <p class="hint">A conclusão deve ser igual ao programa aplicado à premissa.</p>
             <p id="reasoning-error" class="alert" role="alert" hidden></p>
-            <button class="primary" type="submit">Check the conclusion</button>
+            <button class="primary" type="submit">Verificar a conclusão</button>
           </form>
           <form id="problem-form">
-            <h3>Problem solving</h3>
-            <label for="problem-file">Selection and conclusion</label>
+            <h3>Resolução de problemas</h3>
+            <label for="problem-file">Seleção e conclusão</label>
             <textarea id="problem-file" required rows="5">{"frame":[[1,2],[2,0]],"target":2,"selected":[[1,0],[0,1]],"program":"transpose","premise":[[1,2],[3,4]],"conclusion":[[1,3],[2,4]]}</textarea>
-            <p class="hint">Both the attention selection and the reasoning conclusion have to pass.</p>
+            <p class="hint">Tanto a seleção de atenção quanto a conclusão de raciocínio precisam ser aprovadas.</p>
             <p id="problem-error" class="alert" role="alert" hidden></p>
-            <button class="primary" type="submit">Solve both parts</button>
+            <button class="primary" type="submit">Resolver ambas as partes</button>
           </form>
           <form id="generation-form">
-            <h3>Generation</h3>
-            <label for="generation-file">Training file</label>
+            <h3>Geração</h3>
+            <label for="generation-file">Arquivo de treino</label>
             <textarea id="generation-file" required rows="8">{"train":[{"input":[[1,2],[3,4]],"output":[[1,3],[2,4]]}],"test_input":[[0,1],[2,3]],"test_output":[[0,2],[1,3]]}</textarea>
-            <p class="hint">No program name is trusted. The check searches identity, transpose, flip_horizontal, and flip_vertical.</p>
+            <p class="hint">Nenhum nome de programa é confiado. A verificação busca entre identity, transpose, flip_horizontal e flip_vertical.</p>
             <p id="generation-error" class="alert" role="alert" hidden></p>
-            <button class="primary" type="submit">Generate a program</button>
+            <button class="primary" type="submit">Gerar um programa</button>
           </form>
           <form id="executive-form">
-            <h3>Executive function</h3>
-            <label for="executive-file">Execution file</label>
+            <h3>Função executiva</h3>
+            <label for="executive-file">Arquivo de execução</label>
             <textarea id="executive-file" required rows="6">{"goal":"Build agi.exe","completed":["design","implement","test","audit","deploy"],"production":false,"editor":false}</textarea>
-            <p class="hint">Stages must be a ready prefix of the planner. production and editor must stay false.</p>
+            <p class="hint">Os estágios devem ser um prefixo pronto do planejador. production e editor devem permanecer false.</p>
             <p id="executive-error" class="alert" role="alert" hidden></p>
-            <button class="primary" type="submit">Check the execution prefix</button>
+            <button class="primary" type="submit">Verificar o prefixo de execução</button>
           </form>
           <form id="social-form">
-            <h3>Social cognition</h3>
-            <label for="social-file">Other party's claim</label>
+            <h3>Cognição social</h3>
+            <label for="social-file">Declaração de outra parte</label>
             <textarea id="social-file" required rows="6">{"speaker_key":"1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca","program":"transpose","input":[[1,2],[3,4]],"claimed_output":[[1,3],[2,4]]}</textarea>
-            <p class="hint">The public key must be a valid ed25519 key and must differ from this process. The claimed grid is recomputed.</p>
+            <p class="hint">A chave pública deve ser uma chave ed25519 válida e diferente deste processo. A grade declarada é recomputada.</p>
             <p id="social-error" class="alert" role="alert" hidden></p>
-            <button class="primary" type="submit">Judge another party's claim</button>
+            <button class="primary" type="submit">Avaliar declaração de outra parte</button>
           </form>
           <form id="metacognition-form">
-            <h3>Metacognition</h3>
-            <label for="metacognition-file">Recorded verdict</label>
+            <h3>Metacognição</h3>
+            <label for="metacognition-file">Veredito registrado</label>
             <textarea id="metacognition-file" required rows="6">{"program":"transpose","input":[[1,2],[3,4]],"output":[[1,3],[2,4]],"recorded_verdict":"pass"}</textarea>
-            <p class="hint">Pass means the recorded verdict matches a fresh run, including a recorded failure that really fails.</p>
+            <p class="hint">Aprovação significa que o veredito registrado corresponde a uma nova execução, incluindo uma falha registrada que realmente falha.</p>
             <p id="metacognition-error" class="alert" role="alert" hidden></p>
-            <button class="primary" type="submit">Recompute a recorded verdict</button>
+            <button class="primary" type="submit">Recomputar veredito registrado</button>
           </form>
         </div>
-        <p id="faculty-result" class="hint">No faculty check has run.</p>
+        <p id="faculty-result" class="hint">Nenhuma verificação de faculdade foi executada.</p>
       </section>
 
       <section id="step-separation" class="step">
         <div class="step-copy">
           <p class="step-index">2</p>
-          <h2>Compare proposer and evaluator</h2>
-          <p>The check passes only when key, entity, environment, and network all differ, and both keys are valid ed25519 public keys.</p>
+          <h2>Comparar proponente e avaliador</h2>
+          <p>A verificação é aprovada somente quando chave, entidade, ambiente e rede diferem todos entre si, e ambas as chaves são chaves públicas ed25519 válidas.</p>
         </div>
         <form id="separation-form">
           <div class="pair">
             <fieldset>
-              <legend>Proposer</legend>
-              <label for="proposer-key">Public key</label>
-              <input id="proposer-key" name="proposer_key" required autocomplete="off" spellcheck="false" inputmode="text" placeholder="64 hexadecimal characters" />
-              <label for="proposer-entity">Entity</label>
+              <legend>Proponente</legend>
+              <label for="proposer-key">Chave pública</label>
+              <input id="proposer-key" name="proposer_key" required autocomplete="off" spellcheck="false" inputmode="text" placeholder="64 caracteres hexadecimais" />
+              <label for="proposer-entity">Entidade</label>
               <input id="proposer-entity" name="proposer_entity" required autocomplete="off" />
-              <label for="proposer-environment">Environment</label>
+              <label for="proposer-environment">Ambiente</label>
               <input id="proposer-environment" name="proposer_environment" required autocomplete="off" />
-              <label for="proposer-network">Network</label>
+              <label for="proposer-network">Rede</label>
               <input id="proposer-network" name="proposer_network" required autocomplete="off" />
             </fieldset>
             <fieldset>
-              <legend>Evaluator</legend>
-              <label for="evaluator-key">Public key</label>
-              <input id="evaluator-key" name="evaluator_key" required autocomplete="off" spellcheck="false" placeholder="64 hexadecimal characters" />
-              <label for="evaluator-entity">Entity</label>
+              <legend>Avaliador</legend>
+              <label for="evaluator-key">Chave pública</label>
+              <input id="evaluator-key" name="evaluator_key" required autocomplete="off" spellcheck="false" placeholder="64 caracteres hexadecimais" />
+              <label for="evaluator-entity">Entidade</label>
               <input id="evaluator-entity" name="evaluator_entity" required autocomplete="off" />
-              <label for="evaluator-environment">Environment</label>
+              <label for="evaluator-environment">Ambiente</label>
               <input id="evaluator-environment" name="evaluator_environment" required autocomplete="off" />
-              <label for="evaluator-network">Network</label>
+              <label for="evaluator-network">Rede</label>
               <input id="evaluator-network" name="evaluator_network" required autocomplete="off" />
             </fieldset>
           </div>
-          <p id="separation-note" class="hint">No separation check has run.</p>
+          <p id="separation-note" class="hint">Nenhuma verificação de separação foi executada.</p>
           <p id="proposer-state" class="hint"></p>
           <p id="evaluator-state" class="hint"></p>
             <div class="actions">
-              <button class="primary" type="submit">Check separation</button>
-              <button class="secondary" id="link-parties" type="button">Link the parties and issue the receipt</button>
-              <button id="correct" type="button" hidden>Record a correction</button>
+              <button class="primary" type="submit">Verificar separação</button>
+              <button class="secondary" id="link-parties" type="button">Vincular as partes e emitir o recibo</button>
+              <button id="correct" type="button" hidden>Registrar correção</button>
             </div>
-          <p class="hint">A correction adds a new log fact. The failed action stays in the log. The button appears only while a failure is unresolved.</p>
+          <p class="hint">Uma correção adiciona um novo fato ao log. A ação com falha permanece no log. O botão aparece apenas enquanto houver uma falha não resolvida.</p>
         </form>
       </section>
 
       <section id="step-receipt" class="step">
         <div class="step-copy">
           <p class="step-index">3</p>
-          <h2>Issue a receipt, then import a bundle</h2>
-          <p>The receipt this process can sign is ed25519, 174 bytes, not ML-DSA-65. Sufficiency still needs a bundle signed by a different key.</p>
+          <h2>Emitir um recibo e importar um pacote</h2>
+          <p>O recibo que este processo pode assinar é ed25519, com 174 bytes, não ML-DSA-65. A suficiência ainda requer um pacote assinado por uma chave diferente.</p>
         </div>
         <div class="step-body">
           <div>
-            <p id="receipt-summary" class="empty">No receipt issued.</p>
-            <p>Local MMR root: <span id="mmr-root">none</span></p>
+            <p id="receipt-summary" class="empty">Nenhum recibo emitido.</p>
+            <p>Raiz MMR local: <span id="mmr-root">nenhuma</span></p>
             <pre id="mmr-proof" hidden></pre>
             <details id="receipt-raw">
-              <summary>Receipt fields</summary>
+              <summary>Campos do recibo</summary>
               <dl id="receipt-fields"></dl>
             </details>
             <p id="receipt-note" class="alert" role="alert" hidden></p>
             <div class="actions">
-              <button id="issue-receipt" class="primary" type="button">Issue process receipt</button>
-              <button id="copy-receipt" type="button" hidden>Copy receipt hex</button>
+              <button id="issue-receipt" class="primary" type="button">Emitir recibo do processo</button>
+              <button id="copy-receipt" type="button" hidden>Copiar hex do recibo</button>
             </div>
           </div>
           <form id="bundle-form">
-            <label for="bundle-file">Evaluator bundle</label>
+            <label for="bundle-file">Pacote do avaliador</label>
             <input id="bundle-file" type="file" accept=".json,application/json" />
-            <p class="hint">Posted only to this process. The JSON needs receipt_hex, signature_hex, public_key_hex, leaf, root, and proof. Create the signature with <span class="mono">agi attest-receipt &lt;seed-hex&gt; &lt;receipt-hex&gt;</span>. The seed must not be 32 bytes of 0x09.</p>
+            <p class="hint">Enviado apenas para este processo. O JSON precisa de receipt_hex, signature_hex, public_key_hex, leaf, root e proof. Crie a assinatura com <span class="mono">agi attest-receipt &lt;seed-hex&gt; &lt;receipt-hex&gt;</span>. A semente não pode ser 32 bytes de 0x09.</p>
             <div class="actions">
-              <button id="bundle-draft" class="secondary" type="button">Prepare the independent bundle</button>
+              <button id="bundle-draft" class="secondary" type="button">Preparar pacote independente</button>
             </div>
-            <label for="bundle-draft-json">Bundle draft</label>
-            <textarea id="bundle-draft-json" readonly rows="6" aria-label="Bundle draft"></textarea>
-            <label for="evaluator-public">Evaluator public key</label>
-            <input id="evaluator-public" autocomplete="off" spellcheck="false" inputmode="text" placeholder="64 hexadecimal characters" />
-            <label for="evaluator-signature">Evaluator signature</label>
-            <input id="evaluator-signature" autocomplete="off" spellcheck="false" inputmode="text" placeholder="128 hexadecimal characters" />
-            <p class="hint">Paste both values from the terminal. This page does not take the seed.</p>
+            <label for="bundle-draft-json">Rascunho do pacote</label>
+            <textarea id="bundle-draft-json" readonly rows="6" aria-label="Rascunho do pacote"></textarea>
+            <label for="evaluator-public">Chave pública do avaliador</label>
+            <input id="evaluator-public" autocomplete="off" spellcheck="false" inputmode="text" placeholder="64 caracteres hexadecimais" />
+            <label for="evaluator-signature">Assinatura do avaliador</label>
+            <input id="evaluator-signature" autocomplete="off" spellcheck="false" inputmode="text" placeholder="128 caracteres hexadecimais" />
+            <p class="hint">Cole ambos os valores do terminal. Esta página não recebe a semente.</p>
             <div class="actions">
-              <button id="bundle-verify" class="primary" type="button">Verify the pasted signature</button>
+              <button id="bundle-verify" class="primary" type="button">Verificar assinatura colada</button>
             </div>
-            <p id="bundle-state" class="hint">No bundle check recorded.</p>
-            <p id="bundle-note" class="empty">No bundle selected.</p>
+            <p id="bundle-state" class="hint">Nenhuma verificação de pacote registrada.</p>
+            <p id="bundle-note" class="empty">Nenhum pacote selecionado.</p>
           </form>
         </div>
       </section>
@@ -272,20 +272,20 @@
       <section id="step-log" class="step">
         <div class="step-copy">
           <p class="step-index">4</p>
-          <h2>What this process recorded</h2>
-          <p id="matrix-lead">A faculty is pass only after its own check records a pass. Saved faculty files and the operator journal are recomputed when this process opens.</p>
+          <h2>O que este processo registrou</h2>
+          <p id="matrix-lead">Uma faculdade só fica aprovada após sua própria verificação registrar aprovação. Arquivos de faculdades salvos e o diário do operador são recomputados quando este processo abre.</p>
         </div>
-        <ul id="faculties" class="measures" aria-label="Checks this process can record"></ul>
-        <p id="ladder-line" class="hint">L1 is not placed.</p>
+        <ul id="faculties" class="measures" aria-label="Verificações que este processo pode registrar"></ul>
+        <p id="ladder-line" class="hint">L1 não está posicionado.</p>
         <div class="table-wrap">
           <table>
-            <caption>Actions recorded by this process.</caption>
+            <caption>Ações registradas por este processo.</caption>
             <thead>
               <tr>
-                <th scope="col">Index</th>
-                <th scope="col">Kind</th>
-                <th scope="col">Verdict</th>
-                <th scope="col">Corrects</th>
+                <th scope="col">Índice</th>
+                <th scope="col">Tipo</th>
+                <th scope="col">Veredito</th>
+                <th scope="col">Corrige</th>
               </tr>
             </thead>
             <tbody id="action-rows"></tbody>
@@ -293,16 +293,16 @@
         </div>
         <p id="status-error" class="alert" role="alert" hidden></p>
         <div id="catalog">
-        <p id="status-lead">Loading the catalog compiled into this binary.</p>
+        <p id="status-lead">Carregando o catálogo compilado neste binário.</p>
         <div id="status-facts" class="facts" hidden></div>
         <div class="table-wrap">
           <table>
-            <caption>What this binary implements, and what it still leaves pending.</caption>
+            <caption>O que este binário implementa e o que ainda deixa pendente.</caption>
             <thead>
               <tr>
-                <th scope="col">Component</th>
-                <th scope="col">State</th>
-                <th scope="col">Limitation</th>
+                <th scope="col">Componente</th>
+                <th scope="col">Estado</th>
+                <th scope="col">Limitação</th>
               </tr>
             </thead>
             <tbody id="status-rows"></tbody>
@@ -313,50 +313,50 @@
 
       <section id="step-tools" class="step">
         <div class="step-copy">
-          <h2>Other checks</h2>
-          <p>These stay inside this process. None of them edits a repository or deploys anything.</p>
+          <h2>Outras verificações</h2>
+          <p>Estas permanecem dentro deste processo. Nenhuma delas edita um repositório ou faz deploy de nada.</p>
         </div>
         <div class="tools">
           <form id="plan-form">
-            <h3>Dependency plan</h3>
-            <label for="plan-goal">Goal</label>
-            <textarea id="plan-goal" name="goal" required maxlength="2000" rows="3" placeholder="Describe the change to sequence"></textarea>
-            <p class="hint">Builds design, implement, test, audit, and deploy. It does not edit a repository.</p>
-            <button class="primary" type="submit">Build dependency plan</button>
+            <h3>Plano de dependências</h3>
+            <label for="plan-goal">Objetivo</label>
+            <textarea id="plan-goal" name="goal" required maxlength="2000" rows="3" placeholder="Descreva a alteração a sequenciar"></textarea>
+            <p class="hint">Constrói design, implement, test, audit e deploy. Não edita nenhum repositório.</p>
+            <button class="primary" type="submit">Construir plano de dependências</button>
             <div id="plan-result" class="result" aria-live="polite">
-              <p class="empty">No plan yet.</p>
+              <p class="empty">Nenhum plano ainda.</p>
             </div>
           </form>
           <form id="demo-form">
-            <h3>Offline demo</h3>
-            <label for="demo-goal">Demo goal</label>
-            <textarea id="demo-goal" name="goal" required maxlength="2000" rows="2">Demonstrate evidence-gated execution</textarea>
-            <p class="hint">Public demonstration key, synthetic tests, in-memory journal. Nothing is deployed.</p>
-            <button class="primary" type="submit">Run offline demo</button>
+            <h3>Demonstração offline</h3>
+            <label for="demo-goal">Objetivo da demonstração</label>
+            <textarea id="demo-goal" name="goal" required maxlength="2000" rows="2">Demonstrar execução condicionada por evidência</textarea>
+            <p class="hint">Chave pública de demonstração, testes sintéticos, diário em memória. Nada é implantado.</p>
+            <button class="primary" type="submit">Executar demonstração offline</button>
             <div id="demo-result" class="result" aria-live="polite">
-              <p class="empty">No demo has run in this page session.</p>
+              <p class="empty">Nenhuma demonstração foi executada nesta sessão da página.</p>
             </div>
           </form>
         </div>
         <div class="actions">
-          <button id="bitflip" class="danger" type="button">Flip one bit and check the digest</button>
+          <button id="bitflip" class="danger" type="button">Inverter um bit e verificar o resumo criptográfico</button>
         </div>
         <div id="bitflip-result" class="result" aria-live="polite">
-          <p class="empty">No bit-flip check has run.</p>
+          <p class="empty">Nenhuma verificação de inversão de bit foi executada.</p>
         </div>
         <details>
-          <summary>Commands that stay in the terminal</summary>
+          <summary>Comandos que permanecem no terminal</summary>
           <p id="command-error" class="alert" role="alert" hidden></p>
-          <p class="hint">This page does not run them. Host commands stay on the terminal.</p>
+          <p class="hint">Esta página não os executa. Comandos do host permanecem no terminal.</p>
           <div class="table-wrap">
             <table>
-              <caption>CLI commands and where they are allowed to run.</caption>
+              <caption>Comandos CLI e onde têm permissão para executar.</caption>
               <thead>
                 <tr>
-                  <th scope="col">Command</th>
-                  <th scope="col">Surface</th>
-                  <th scope="col">Does</th>
-                  <th scope="col">Constraint</th>
+                  <th scope="col">Comando</th>
+                  <th scope="col">Superfície</th>
+                  <th scope="col">Função</th>
+                  <th scope="col">Restrição</th>
                 </tr>
               </thead>
               <tbody id="command-rows"></tbody>
@@ -366,12 +366,12 @@
       </section>
     </main>
     <footer>
-      <p>Faculty files are recomputed from observations/faculties.json. Other operator checks are recomputed from observations/journal.json. The kernel journal stays in memory. declares_agi stays false.</p>
+      <p>Os arquivos de faculdades são recomputados a partir de observations/faculties.json. Outras verificações do operador são recomputadas a partir de observations/journal.json. O diário do kernel permanece em memória. declares_agi permanece false.</p>
     </footer>
       </div>
     </div>
     <noscript>
-      <p>This page needs /console.js from the same agi.exe process. Terminal commands keep working without it.</p>
+      <p>Esta página precisa de /console.js do mesmo processo agi.exe. Comandos de terminal continuam funcionando sem ele.</p>
     </noscript>
     <script src="/console.js"></script>
   </body>

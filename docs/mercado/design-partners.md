@@ -86,3 +86,27 @@ Fecha com um cliente, que não é o autor, pagando por verificação em produç�
 | | | | | | |
 
 Contagem em 17/11/2026: zero. O Gate 1 está aberto. A disposição a pagar permanece a CONJECTURE do §2. Uma fatura `draft` de `packaging/core` não preenche a tabela.
+
+## 6. Ativação operacional e fechamento de Gate 1 (on-prem single-host)
+
+Antes de aceitar um cliente pagante externo no perfil single-host de `packaging/core/deploy/compose.yaml`, o operador deve cumprir o checklist em [`packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md`](../../packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md) (KMS via `--features external-signer`, rotação de segredos, alertas Prometheus, ensaio cronometrado de restore PostgreSQL e os três testes PostgreSQL sem skips no CI).
+
+Para emitir uma fatura comercial finalizada (`status: "issued"`, `collects_payment: true`) no fechamento de ciclo:
+
+1. Reconciliar o medidor de arquivo contra `provenance_observations` (saída `0`, `ok: true`):
+   ```bash
+   arkhe-platform reconcile --meter /var/arkhe/meter --observations observations.jsonl > reconcile.json
+   ```
+2. Emitir a fatura comercial usando uma tabela de preços publicada (`arkhe-price-book/v1` com `status: "commercial"`, ex.: `packaging/core/deploy/price-book.commercial.example.json`) e referência verificável de pagamento / adaptador de liquidação:
+   ```bash
+   arkhe-platform bill \
+     --meter /var/arkhe/meter \
+     --price-book price-book.commercial.json \
+     --out invoice-issued.json \
+     --issue \
+     --invoice-id inv-2026-0001 \
+     --payment-reference "<referencia-verificavel>" \
+     --settlement-adapter "<adaptador>" \
+     --reconcile-report reconcile.json
+   ```
+3. Registrar a referência de pagamento liquidado e o ID do recibo de produção (com raiz de confiança do cliente, nunca `fixtures/gate0`) na tabela do §5 acima. Somente essa evidência externa fecha o Gate 1 / M4.
