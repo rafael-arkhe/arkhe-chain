@@ -29,9 +29,11 @@ abbrev Stress := ℝ≥0
 /-- A constitutional boundary system over a state type `S`.
 
     Bundled operations + the invariants that make auditing sound:
-    * `amend_restores`      — amending always yields an invariant-satisfying state;
-    * `amend_reduces_stress`— amending never increases stress;
-    * `eject_preserves` / `inject_preserves` — ejection/injection keep a held invariant. -/
+    * `amend_restores`       — amending always yields an invariant-satisfying state;
+    * `amend_reduces_stress` — amending never increases stress;
+    * `amend_idempotent`     — amending an already-amended state is idempotent;
+    * `eject_preserves` / `inject_preserves` — ejection/injection keep a held invariant;
+    * `eject_reduces_stress` / `inject_reduces_stress` — ejection/injection never increase stress. -/
 structure BoundarySystem (S : Type*) where
   invariant : S → Prop
   stress : S → Stress
@@ -41,26 +43,35 @@ structure BoundarySystem (S : Type*) where
   project : S → ℝ × ℝ × ℝ × ℝ
   amend_restores : ∀ s, invariant (amend s)
   amend_reduces_stress : ∀ s, stress (amend s) ≤ stress s
+  amend_idempotent : ∀ s, amend (amend s) = amend s
   eject_preserves : ∀ s, invariant s → invariant (eject s)
   inject_preserves : ∀ s, invariant s → invariant (inject s)
+  eject_reduces_stress : ∀ s, stress (eject s) ≤ stress s
+  inject_reduces_stress : ∀ s, stress (inject s) ≤ stress s
 
 namespace BoundarySystem
 
 variable {S : Type*}
 
-/-- The response cycle applies the corrective `amend` action. -/
+/-- Amending twice produces the exact same observable projection as amending once. -/
+theorem amend_project_idempotent (bs : BoundarySystem S) (s : S) :
+    bs.project (bs.amend (bs.amend s)) = bs.project (bs.amend s) :=
+  congrArg bs.project (bs.amend_idempotent s)
+
+/-- The response cycle applies the corrective `amend` action and couples it
+    with `inject` to record/propagate the amended state. -/
 def response_cycle (bs : BoundarySystem S) (s : S) : S :=
-  bs.amend s
+  bs.inject (bs.amend s)
 
 /-- The response cycle always lands in an invariant-satisfying state. -/
 theorem cycle_restores_invariant (bs : BoundarySystem S) (s : S) :
     bs.invariant (bs.response_cycle s) :=
-  bs.amend_restores s
+  bs.inject_preserves (bs.amend s) (bs.amend_restores s)
 
 /-- The response cycle never increases stress. -/
 theorem cycle_reduces_stress (bs : BoundarySystem S) (s : S) :
     bs.stress (bs.response_cycle s) ≤ bs.stress s :=
-  bs.amend_reduces_stress s
+  le_trans (bs.inject_reduces_stress (bs.amend s)) (bs.amend_reduces_stress s)
 
 end BoundarySystem
 

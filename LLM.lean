@@ -250,31 +250,134 @@ theorem sgd_reduces_loss (state : TrainingState) (lr : ℝ)
 -- 8. INTEGRAÇÃO COM BOUNDARYSYSTEM (Auditoria Epistémica)
 -- ============================================================================
 
-/-- Estado de um LLM como sistema de fronteira. -/
+/-- Piso positivo fixo de entropia usado na emenda epistémica. -/
+def MIN_ENTROPY : ℝ := 1
+
+/-- Embedding nulo de dimensão `d`. -/
+def zero_embedding {d : Nat} : Embedding d := fun _ => 0
+
+/-- A curvatura proxy de um embedding nulo é 0. -/
+theorem zero_embedding_curvature {d : Nat} :
+    belief_curvature (zero_embedding (d := d)) = 0 := by
+  have hmean : mean (zero_embedding (d := d)) = 0 := by
+    unfold mean zero_embedding
+    simp
+  have hvar : variance (zero_embedding (d := d)) = 0 := by
+    unfold variance
+    rw [hmean]
+    simp [zero_embedding]
+  unfold belief_curvature
+  rw [hvar]
+  simp
+
+/-- Curvatura agregada de um conjunto de embeddings, calculada via `belief_curvature`. -/
+noncomputable def embeddings_curvature {d : Nat} (es : Array (Embedding d)) : ℝ :=
+  (es.toList.map belief_curvature).sum
+
+/-- A curvatura agregada de embeddings é sempre não-negativa. -/
+theorem embeddings_curvature_nonneg {d : Nat} (es : Array (Embedding d)) :
+    0 ≤ embeddings_curvature es := by
+  unfold embeddings_curvature
+  apply List.sum_nonneg
+  intro x hx
+  rw [List.mem_map] at hx
+  rcases hx with ⟨e, _, rfl⟩
+  exact curvature_nonneg e
+
+/-- Descartar o embedding mais antigo não aumenta a curvatura agregada. -/
+theorem embeddings_curvature_drop_le {d : Nat} (es : Array (Embedding d)) :
+    embeddings_curvature (es.drop 1) ≤ embeddings_curvature es := by
+  unfold embeddings_curvature
+  rw [Array.toList_extract, List.extract_eq_take_drop]
+  have hlen : (es.toList.drop 1).take (es.size - 1) = es.toList.drop 1 := by
+    apply List.take_of_length_le
+    simp
+  rw [hlen]
+  cases h : es.toList with
+  | nil => simp
+  | cons hd tl =>
+    simp only [List.drop_succ_cons, List.drop_zero, List.map_cons, List.sum_cons]
+    linarith [curvature_nonneg hd]
+
+/-- Adicionar um embedding nulo preserva a curvatura agregada. -/
+theorem embeddings_curvature_push_zero {d : Nat} (es : Array (Embedding d)) :
+    embeddings_curvature (es.push (zero_embedding (d := d))) = embeddings_curvature es := by
+  unfold embeddings_curvature
+  rw [Array.toList_push, List.map_append, List.sum_append]
+  simp [zero_embedding_curvature]
+
+/-- Achatar todos os embeddings para `zero_embedding` zera a curvatura agregada. -/
+theorem embeddings_curvature_map_zero {d : Nat} (es : Array (Embedding d)) :
+    embeddings_curvature (es.map (fun _ => zero_embedding (d := d))) = 0 := by
+  unfold embeddings_curvature
+  rw [Array.toList_map, List.map_map]
+  have hconst : belief_curvature ∘ (fun _ : Embedding d => zero_embedding (d := d)) = fun _ => 0 := by
+    funext _
+    exact zero_embedding_curvature
+  rw [hconst]
+  simp
+
+/-- Estado de um LLM como sistema de fronteira, com `curvature` acoplado a `embeddings`. -/
 structure LLMBoundaryState where
   embeddings : Array (Embedding DEFAULT_EMBED_DIM)
   entropy : ℝ
   curvature : ℝ
+  curvature_coupled : curvature = embeddings_curvature embeddings
 
-/-- Invariante: entropia estritamente positiva (modelo não degenerado). -/
+/-- Invariante: entropia estritamente positiva e curvatura coerente com `embeddings`. -/
 def llm_invariant (s : LLMBoundaryState) : Prop :=
-  0 < s.entropy
+  0 < s.entropy ∧ s.curvature = embeddings_curvature s.embeddings
 
 /-- Estresse: curvatura (clampada a ≥ 0). -/
 noncomputable def llm_stress (s : LLMBoundaryState) : Stress :=
   Real.toNNReal s.curvature
 
-/-- Emenda: garante entropia positiva e achata a curvatura para 0. -/
+/-- Emenda: satura a entropia em `MIN_ENTROPY`, achata os embeddings para `zero_embedding`
+    e mantém `curvature` acoplada a `embeddings_curvature`. -/
 noncomputable def llm_amend (s : LLMBoundaryState) : LLMBoundaryState :=
-  { s with entropy := max s.entropy 0 + 1, curvature := 0 }
+  let es := s.embeddings.map (fun _ => zero_embedding (d := DEFAULT_EMBED_DIM))
+  { embeddings := es,
+    entropy := max s.entropy MIN_ENTROPY,
+    curvature := embeddings_curvature es,
+    curvature_coupled := rfl }
 
-/-- Ejeção: descartar o embedding mais antigo. -/
-def llm_eject (s : LLMBoundaryState) : LLMBoundaryState :=
-  { s with embeddings := s.embeddings.drop 1 }
+/-- A emenda epistémica é idempotente. -/
+theorem llm_amend_idempotent (s : LLMBoundaryState) :
+    llm_amend (llm_amend s) = llm_amend s := by
+  cases s with
+  | mk embeddings entropy curvature coupled =>
+    have hes :
+        (embeddings.map (fun _ => zero_embedding (d := DEFAULT_EMBED_DIM))).map
+          (fun _ => zero_embedding (d := DEFAULT_EMBED_DIM)) =
+        embeddings.map (fun _ => zero_embedding (d := DEFAULT_EMBED_DIM)) := by
+      rw [Array.map_map]
+      rfl
+    have hent : max (max entropy MIN_ENTROPY) MIN_ENTROPY = max entropy MIN_ENTROPY := by
+      simp
+    simp only [llm_amend, hes, hent]
 
-/-- Injeção: adicionar um embedding nulo. -/
-def llm_inject (s : LLMBoundaryState) : LLMBoundaryState :=
-  { s with embeddings := s.embeddings.push (fun _ => 0) }
+/-- Aplicar `llm_amend` duas vezes produz a mesma entropia e mantém `curvature` acoplado. -/
+theorem llm_amend_twice_stable (s : LLMBoundaryState) :
+    (llm_amend (llm_amend s)).entropy = (llm_amend s).entropy ∧
+    (llm_amend (llm_amend s)).curvature = embeddings_curvature (llm_amend (llm_amend s)).embeddings :=
+  ⟨congrArg LLMBoundaryState.entropy (llm_amend_idempotent s),
+   (llm_amend (llm_amend s)).curvature_coupled⟩
+
+/-- Ejeção: descartar o embedding mais antigo e recalcular `curvature`. -/
+noncomputable def llm_eject (s : LLMBoundaryState) : LLMBoundaryState :=
+  let es := s.embeddings.drop 1
+  { embeddings := es,
+    entropy := s.entropy,
+    curvature := embeddings_curvature es,
+    curvature_coupled := rfl }
+
+/-- Injeção: adicionar um embedding nulo e recalcular `curvature`. -/
+noncomputable def llm_inject (s : LLMBoundaryState) : LLMBoundaryState :=
+  let es := s.embeddings.push zero_embedding
+  { embeddings := es,
+    entropy := s.entropy,
+    curvature := embeddings_curvature es,
+    curvature_coupled := rfl }
 
 /-- Projeção: (entropia, curvatura, tamanho, 0). -/
 noncomputable def llm_project (s : LLMBoundaryState) : ℝ × ℝ × ℝ × ℝ :=
@@ -290,18 +393,36 @@ noncomputable def LLMSystem : BoundarySystem LLMBoundaryState where
   project := llm_project
   amend_restores := by
     intro s
-    show 0 < max s.entropy 0 + 1
-    have : (0 : ℝ) ≤ max s.entropy 0 := le_max_right _ _
-    linarith
+    refine ⟨?_, (llm_amend s).curvature_coupled⟩
+    show 0 < max s.entropy MIN_ENTROPY
+    have hmin : (0 : ℝ) < MIN_ENTROPY := by unfold MIN_ENTROPY; norm_num
+    exact lt_of_lt_of_le hmin (le_max_right _ _)
   amend_reduces_stress := by
     intro s
     show Real.toNNReal (llm_amend s).curvature ≤ Real.toNNReal s.curvature
-    rw [show (llm_amend s).curvature = (0 : ℝ) from rfl, Real.toNNReal_zero]
+    have hzero : (llm_amend s).curvature = 0 :=
+      embeddings_curvature_map_zero s.embeddings
+    rw [hzero, Real.toNNReal_zero]
     exact zero_le
+  amend_idempotent := llm_amend_idempotent
   eject_preserves := by
-    intro s h; exact h
+    intro s h
+    exact ⟨h.1, (llm_eject s).curvature_coupled⟩
   inject_preserves := by
-    intro s h; exact h
+    intro s h
+    exact ⟨h.1, (llm_inject s).curvature_coupled⟩
+  eject_reduces_stress := by
+    intro s
+    show Real.toNNReal (llm_eject s).curvature ≤ Real.toNNReal s.curvature
+    apply Real.toNNReal_mono
+    rw [s.curvature_coupled]
+    exact embeddings_curvature_drop_le s.embeddings
+  inject_reduces_stress := by
+    intro s
+    show Real.toNNReal (llm_inject s).curvature ≤ Real.toNNReal s.curvature
+    apply Real.toNNReal_mono
+    rw [s.curvature_coupled]
+    exact le_of_eq (embeddings_curvature_push_zero s.embeddings)
 
 -- ============================================================================
 -- 9. EXEMPLOS E TESTES DE COMPILAÇÃO
