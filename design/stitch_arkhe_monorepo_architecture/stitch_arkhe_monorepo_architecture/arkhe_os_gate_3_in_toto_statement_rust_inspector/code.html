@@ -1,9 +1,9 @@
 <!DOCTYPE html>
 
-<html class="dark" lang="en"><head>
+<html class="dark" lang="pt-BR"><head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>Arkhe OS // GGUF 4-Gate Engine Source Inspector</title>
+<title>Arkhe OS // Inspetor de Código do Motor GGUF de 4 Portões</title>
 <!-- Material Symbols Outlined -->
 <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
 <!-- Fonts: Space Grotesk & JetBrains Mono -->
@@ -167,14 +167,14 @@
 <!-- Primary Scope Filter Badge -->
 <div class="flex items-center gap-1.5 px-2 py-0.5 bg-surface-container-high border border-outline-variant rounded">
 <span class="material-symbols-outlined text-secondary text-xs" data-icon="data_object">data_object</span>
-<span class="text-primary font-mono-sm text-mono-sm">Formal Verification // Rust Core</span>
+<span class="text-primary font-mono-sm text-mono-sm">Verificação Formal // Núcleo Rust</span>
 </div>
 <!-- Navigation Links from Shared Spec -->
 <nav class="hidden xl:flex items-center gap-4 ml-2">
 <a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#monorepo">Monorepo Explorer</a>
-<a class="border-b-2 border-primary-container text-primary pb-1 font-mono-sm text-mono-sm" href="#gguf">GGUF 4-Gate Pipeline</a>
-<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#formal">Formal Verification</a>
-<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#matrix">ADR Matrix</a>
+<a class="border-b-2 border-primary-container text-primary pb-1 font-mono-sm text-mono-sm" href="#gguf">Pipeline GGUF de 4 Portões</a>
+<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#formal">Verificação Formal</a>
+<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#matrix">Matriz ADR</a>
 </nav>
 </div>
 <!-- Center/Right: Micro Telemetry Tags & Armed Status -->
@@ -197,7 +197,7 @@
 <div class="flex items-center gap-2">
 <button class="px-2.5 py-1 bg-surface-container-high hover:bg-surface-bright text-on-surface border border-outline-variant rounded transition-all text-mono-sm flex items-center gap-1.5" id="btn-copy-crate">
 <span class="material-symbols-outlined text-sm" data-icon="content_copy">content_copy</span>
-<span class="hidden sm:inline">Copy Full Crate</span>
+<span class="hidden sm:inline">Copiar Crate Completa</span>
 </button>
 <button class="px-3 py-1 bg-primary-container text-on-primary-container font-semibold rounded hover:bg-primary transition-all text-mono-sm flex items-center gap-1.5 glow-cyan" id="btn-verify-cargo">
 <span class="material-symbols-outlined text-sm" data-icon="play_arrow">play_arrow</span>
@@ -206,10 +206,10 @@
 </div>
 <!-- Auxiliary Icon Actions from Shared Component Spec -->
 <div class="hidden sm:flex items-center gap-1 pl-1">
-<button class="p-1 text-on-surface-variant hover:text-primary transition-colors" title="Hub Network Topology">
+<button class="p-1 text-on-surface-variant hover:text-primary transition-colors" title="Topologia da Rede Hub">
 <span class="material-symbols-outlined" data-icon="hub">hub</span>
 </button>
-<button class="p-1 text-on-surface-variant hover:text-primary transition-colors" title="Pipeline Tuner">
+<button class="p-1 text-on-surface-variant hover:text-primary transition-colors" title="Ajuste do Pipeline">
 <span class="material-symbols-outlined" data-icon="tune">tune</span>
 </button>
 </div>
@@ -225,10 +225,10 @@
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-primary-container" data-icon="verified_user">verified_user</span>
 <div>
-<div class="text-label-caps font-label-caps text-primary tracking-wider">ROOT::0x8f2a...c01d</div>
+<div class="text-label-caps font-label-caps text-primary tracking-wider">RAIZ::0x8f2a...c01d</div>
 <div class="text-[9px] text-tertiary-container tracking-wider font-mono-sm flex items-center gap-1">
 <span class="w-1 h-1 rounded-full bg-tertiary-container"></span>
-<span>MMR VERIFIED // ZERO-DRIFT</span>
+<span>MMR VERIFICADO // ZERO DESVIO</span>
 </div>
 </div>
 </div>
@@ -239,7 +239,7 @@
 <div class="px-2 py-2 border-b border-outline-variant flex items-center justify-between text-[10px] text-on-surface-variant font-label-caps">
 <span class="flex items-center gap-1 text-primary">
 <span class="material-symbols-outlined text-xs" data-icon="rule">rule</span>
-<span>4-GATE VERIFICATION HARNESS</span>
+<span>HARNESS DE VERIFICAÇÃO DE 4 PORTÕES</span>
 </span>
 <span class="text-secondary font-mono-sm">PASS: 4/4</span>
 </div>
@@ -265,8 +265,8 @@
 <!-- File Tree Selector (Switching Rust Module Source) -->
 <div class="flex-1 overflow-y-auto custom-scrollbar py-2 text-mono-sm">
 <div class="px-space-sm mb-1.5 flex items-center justify-between text-label-caps font-label-caps text-on-surface-variant">
-<span>CRATE FILE TREE (arkhe-verify-core)</span>
-<span class="text-[10px]">6 FILES</span>
+<span>ÁRVORE DE ARQUIVOS DA CRATE (arkhe-verify-core)</span>
+<span class="text-[10px]">6 ARQUIVOS</span>
 </div>
 <nav class="space-y-0.5" id="file-nav-list">
 <!-- File 1: src/lib.rs -->
@@ -320,7 +320,7 @@
 </nav>
 <!-- Security Proof Checklist Section -->
 <div class="mt-6 px-space-sm border-t border-outline-variant pt-3">
-<div class="text-label-caps font-label-caps text-on-surface-variant mb-2">VERIFICATION LEMMAS</div>
+<div class="text-label-caps font-label-caps text-on-surface-variant mb-2">LEMAS DE VERIFICAÇÃO</div>
 <div class="space-y-1.5 text-[10px]">
 <div class="flex items-center justify-between text-on-surface">
 <span class="flex items-center gap-1.5">
@@ -361,7 +361,7 @@
 </button>
 <div class="mt-2 flex items-center justify-between text-on-surface-variant text-[10px]">
 <span class="flex items-center gap-1 hover:text-on-surface cursor-pointer">
-<span class="material-symbols-outlined text-xs" data-icon="settings">settings</span> Settings
+<span class="material-symbols-outlined text-xs" data-icon="settings">settings</span> Configurações
           </span>
 <span class="flex items-center gap-1 hover:text-on-surface cursor-pointer">
 <span class="material-symbols-outlined text-xs" data-icon="menu_book">menu_book</span> Docs
@@ -399,9 +399,9 @@
 <!-- Invariant Highlight Banner -->
 <div class="bg-surface-container/60 border-b border-outline-variant px-space-md py-1.5 flex items-center justify-between text-xs" id="invariant-banner"><div class="flex items-center gap-2">
 <span class="px-1.5 py-0.5 bg-primary-container/20 text-primary border border-primary-container/40 text-[10px] font-mono-sm rounded font-bold">INVARIANT I_3 // WEIGHT-INTEGRITY &amp; PROVENANCE BINDING</span>
-<span class="text-on-surface text-mono-sm" id="invariant-banner-text">Gate 3 verifies in-toto v1 Statement Ed25519 signature over canonical CBOR, binding computed dual-hash (BLAKE3 + SHA-256) of full model bytes to eliminate tensor weight-tampering.</span>
+<span class="text-on-surface text-mono-sm" id="invariant-banner-text">O Portão 3 verifica a assinatura Ed25519 do Statement in-toto v1 sobre CBOR canônico, vinculando o dual-hash calculado (BLAKE3 + SHA-256) de todos os bytes do modelo para eliminar adulteração de pesos de tensores.</span>
 </div>
-<span class="text-[10px] text-tertiary-container font-mono-sm font-bold bg-tertiary-container/10 px-1.5 py-0.5 rounded border border-tertiary-container/30">τ_VERIFIED: THEOREM [0-FAIL]</span></div>
+<span class="text-[10px] text-tertiary-container font-mono-sm font-bold bg-tertiary-container/10 px-1.5 py-0.5 rounded border border-tertiary-container/30">τ_VERIFICADO: THEOREM [0-FAIL]</span></div>
 <!-- Code Surface with High-Density Rust Code & Invariant Callouts -->
 <div class="flex-1 overflow-auto custom-scrollbar bg-surface-container-lowest font-mono-sm text-[12px] leading-[20px] p-0 relative" id="code-container">
 <!-- Rendered Code Content Injected via Script -->
@@ -449,14 +449,14 @@
 }
 
 #[derive(Debug, Clone)]
-<span class="text-secondary font-semibold">pub struct</span> <span class="text-primary font-semibold">Policy</span> {
+<span class="text-secondary font-semibold">pub struct</span> <span class="text-primary font-semibold">Política</span> {
     <span class="text-secondary font-semibold">pub</span> allowed_keys: <span class="text-primary-container">Vec</span>&lt;[<span class="text-primary-container">u8</span>; <span class="text-tertiary font-bold">32</span>]&gt;,
     <span class="text-secondary font-semibold">pub</span> min_version: <span class="text-primary-container">u64</span>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 <span class="text-secondary font-semibold">pub enum</span> <span class="text-primary font-semibold">Gate3Error</span> {
-    EmptyPolicy,
+    EmptyPolítica,
     KeyNotAllowed,
     BadKey,
     BadSignature,
@@ -477,16 +477,16 @@
     sig: &amp;[<span class="text-primary-container">u8</span>; <span class="text-tertiary font-bold">64</span>],
     expected_proj: &amp;<span class="text-primary-container">str</span>,
     expected_tensor_root: &amp;<span class="text-primary-container">str</span>,
-    policy: &amp;Policy,
+    policy: &amp;Política,
 ) -&gt; <span class="text-primary-container">Result</span>&lt;(), Gate3Error&gt; {
     <span class="text-outline italic">// 1. Identity Authorization: reject empty policies and unauthorized public keys</span>
-<span class="text-secondary font-semibold">if</span> policy.allowed_keys.is_empty() { <span class="text-secondary font-semibold">return</span> <span class="text-secondary font-semibold">Err</span>(Gate3Error::EmptyPolicy); }
+<span class="text-secondary font-semibold">if</span> policy.allowed_keys.is_empty() { <span class="text-secondary font-semibold">return</span> <span class="text-secondary font-semibold">Err</span>(Gate3Error::EmptyPolítica); }
     <span class="text-secondary font-semibold">if</span> !policy.allowed_keys.contains(signer) { <span class="text-secondary font-semibold">return</span> <span class="text-secondary font-semibold">Err</span>(Gate3Error::KeyNotAllowed); }
 
     <span class="text-outline italic">// 2. Strict Ed25519 signature verification over canonical CBOR statement payload</span>
 <span class="text-secondary font-semibold">let</span> vk = VerifyingKey::from_bytes(signer).map_err(|_| Gate3Error::BadKey)?;
     <span class="text-secondary font-semibold">let</span> msg = st.canonical_bytes().map_err(Gate3Error::Canon)?;
-    <span class="text-secondary font-semibold">let</span> signature = Signature::from_bytes(sig);
+    <span class="text-secondary font-semibold">let</span> signature = Assinatura::from_bytes(sig);
     vk.verify_strict(&amp;msg, &amp;signature).map_err(|_| Gate3Error::BadSignature)?;
 
     <span class="text-outline italic">// 3. Dual-hash match: SHA-256 + BLAKE3 byte-exact computation defeats weight-tampering</span>
@@ -511,10 +511,10 @@
 <div class="px-space-md py-1 bg-surface-container border-b border-outline-variant flex items-center justify-between text-label-caps text-on-surface-variant font-label-caps">
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-xs text-primary-container" data-icon="terminal">terminal</span>
-<span>CARGO TEST HARNESS OUTPUT // 12/12 UNIT TESTS PASSING</span>
+<span>SAÍDA DO HARNESS CARGO TEST // 12/12 TESTES UNITÁRIOS APROVADOS</span>
 </div>
 <div class="flex items-center gap-3">
-<span class="text-tertiary">All Gates Deterministic</span>
+<span class="text-tertiary">Todos os Portões Determinísticos</span>
 <span class="text-on-surface-variant">Time: 4.18ms</span>
 </div>
 </div>
@@ -539,7 +539,7 @@
 <div class="p-space-sm border-b border-outline-variant bg-surface-container-low flex items-center justify-between">
 <div class="flex items-center gap-1.5">
 <span class="material-symbols-outlined text-secondary" data-icon="policy">policy</span>
-<span class="font-headline-md text-headline-md font-semibold text-primary text-xs">Security Invariant Analysis</span>
+<span class="font-headline-md text-headline-md font-semibold text-primary text-xs">Análise de Invariantes de Segurança</span>
 </div>
 <span class="px-1.5 py-0.5 bg-tertiary/10 text-tertiary border border-tertiary/30 rounded text-[9px] font-mono-sm">FAIL-CLOSED</span>
 </div>
@@ -547,7 +547,7 @@
 <div class="p-space-sm border-b border-outline-variant">
 <div class="text-label-caps font-label-caps text-on-surface-variant mb-2 flex items-center justify-between">
 <span>τ-CLASSIFICATION LEDGER</span>
-<span class="text-primary-container">LEVEL 4 HIGH</span>
+<span class="text-primary-container">NÍVEL 4 ALTO</span>
 </div>
 <div class="space-y-1.5 text-[11px] font-mono-sm">
 <div class="p-2 bg-surface-container-low border border-outline-variant rounded">
@@ -566,7 +566,7 @@
 </div>
 <div class="p-2 bg-surface-container-low border border-outline-variant rounded">
 <div class="flex justify-between items-center text-primary">
-<span class="font-bold">τ₃ Attestation Identity</span>
+<span class="font-bold">τ₃ Identidade de Atestação</span>
 <span class="text-tertiary">ED25519 STRICT</span>
 </div>
 <p class="text-[10px] text-on-surface-variant mt-0.5">Dual hash binding: BLAKE3 (stream) + SHA-256 (canonical payload).</p>
@@ -576,30 +576,30 @@
 <span class="font-bold">τ₄ Combinator Non-Vacuity</span>
 <span class="text-error font-bold">ARMED REJECT</span>
 </div>
-<p class="text-[10px] text-on-surface-variant mt-0.5">PENDING state is strictly cast to INCOMPLETE/FAIL. Zero pass through assumption.</p>
+<p class="text-[10px] text-on-surface-variant mt-0.5">O estado PENDENTE é estritamente convertido para INCOMPLETO/FALHA. Zero suposição de aprovação direta.</p>
 </div>
 </div>
 </div>
 <!-- Attack Vector Defense Matrix -->
-<div class="p-space-sm border-b border-outline-variant"><div class="text-label-caps font-label-caps text-on-surface-variant mb-2">GATE 3 ATTACK VECTOR DEFENSE MATRIX</div>
+<div class="p-space-sm border-b border-outline-variant"><div class="text-label-caps font-label-caps text-on-surface-variant mb-2">MATRIZ DE DEFESA DE VETORES DE ATAQUE DO PORTÃO 3</div>
 <div class="space-y-2 text-[10px] font-mono-sm">
 <div class="p-2 bg-surface-container border border-outline-variant rounded">
 <div class="flex items-center justify-between text-on-surface">
-<span class="font-semibold text-error">Weight-Swap Attack</span>
+<span class="font-semibold text-error">Ataque de Troca de Pesos</span>
 <span class="px-1 bg-error-container/20 text-error rounded border border-error/30 font-bold">DEFEATED</span>
 </div>
-<div class="text-on-surface-variant mt-1">Full model dual-hash checked (BLAKE3 + SHA-256). Any tampered weight bytes alter stream digest and fail closed.</div>
+<div class="text-on-surface-variant mt-1">Dual-hash completo do modelo verificado (BLAKE3 + SHA-256). Qualquer byte de peso adulterado altera o resumo do fluxo e falha de forma fechada (fail-closed).</div>
 </div>
 <div class="p-2 bg-surface-container border border-outline-variant rounded">
 <div class="flex items-center justify-between text-on-surface">
-<span class="font-semibold text-error">Rogue Key Resigning</span>
+<span class="font-semibold text-error">Reassinatura com Chave Maliciosa</span>
 <span class="px-1 bg-error-container/20 text-error rounded border border-error/30 font-bold">DEFEATED</span>
 </div>
 <div class="text-on-surface-variant mt-1">Operator identity policy authorization check against <code class="text-primary-container">allowed_keys</code> prevents untrusted signers.</div>
 </div>
 <div class="p-2 bg-surface-container border border-outline-variant rounded">
 <div class="flex items-center justify-between text-on-surface">
-<span class="font-semibold text-error">Rollback Attack</span>
+<span class="font-semibold text-error">Ataque de Rollback</span>
 <span class="px-1 bg-error-container/20 text-error rounded border border-error/30 font-bold">DEFEATED</span>
 </div>
 <div class="text-on-surface-variant mt-1">Monotonic version policy check (<code class="text-primary-container">st.version &lt; policy.min_version</code>) halts replay of retired model weights.</div>
@@ -609,7 +609,7 @@
 <span class="font-semibold text-error">Malleable Hex Digest</span>
 <span class="px-1 bg-error-container/20 text-error rounded border border-error/30 font-bold">DEFEATED</span>
 </div>
-<div class="text-on-surface-variant mt-1">Strict lowercase 64-character hex encoding checked for all digests, preventing parsing malleability.</div>
+<div class="text-on-surface-variant mt-1">Codificação hexadecimal estrita de 64 caracteres minúsculos verificada para todos os resumos, prevenindo maleabilidade de análise.</div>
 </div>
 </div></div>
 <!-- Raw Bytes Canonical GGUF Header Fixture (24-byte preview) -->
@@ -639,14 +639,14 @@
 </div>
 <!-- Test Harness Micro-Telemetry -->
 <div class="p-space-sm">
-<div class="text-label-caps font-label-caps text-on-surface-variant mb-1.5">INTEGRITY TELEMETRY</div>
+<div class="text-label-caps font-label-caps text-on-surface-variant mb-1.5">TELEMETRIA DE INTEGRIDADE</div>
 <div class="grid grid-cols-2 gap-2 text-center text-[10px]">
 <div class="p-1.5 bg-surface-container border border-outline-variant rounded">
-<div class="text-on-surface-variant">Dual Hash Speed</div>
+<div class="text-on-surface-variant">Velocidade de Hash Duplo</div>
 <div class="text-primary font-bold text-xs mt-0.5">3.2 GB/s</div>
 </div>
 <div class="p-1.5 bg-surface-container border border-outline-variant rounded">
-<div class="text-on-surface-variant">Proof Drift</div>
+<div class="text-on-surface-variant">Desvio de Prova</div>
 <div class="text-tertiary font-bold text-xs mt-0.5">0.000 ppm</div>
 </div>
 </div>

@@ -1,9 +1,9 @@
 <!DOCTYPE html>
 
-<html class="dark" lang="en"><head>
+<html class="dark" lang="pt-BR"><head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>ARKHE // OS: Cryptographic Fiduciary Kernel &amp; Monorepo Console</title>
+<title>ARKHE // OS: Kernel Fiduciário Criptográfico e Console do Monorepo</title>
 <!-- Fonts -->
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
@@ -155,16 +155,16 @@
 <!-- Search Input on Left -->
 <div class="relative hidden lg:flex items-center">
 <span class="material-symbols-outlined absolute left-2 text-outline text-sm">search</span>
-<input class="bg-surface-container-lowest border border-outline-variant rounded px-2 pl-7 py-1 text-mono-sm font-mono-sm text-on-surface focus:outline-none focus:border-primary-container focus:ring-1 focus:ring-primary-container w-64 placeholder:text-outline" placeholder="GGUF Invariant / Lemma Search [Ctrl+K]..." type="text"/>
+<input class="bg-surface-container-lowest border border-outline-variant rounded px-2 pl-7 py-1 text-mono-sm font-mono-sm text-on-surface focus:outline-none focus:border-primary-container focus:ring-1 focus:ring-primary-container w-64 placeholder:text-outline" placeholder="Buscar Invariante / Lema GGUF [Ctrl+K]..." type="text"/>
 <span class="absolute right-1.5 text-label-caps font-label-caps text-outline bg-surface-container px-1 py-0.5 rounded border border-outline-variant">HEX</span>
 </div>
 </div>
 <!-- Top Links (Desktop) -->
 <nav class="hidden md:flex items-center gap-space-lg">
 <a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#monorepo-explorer">Monorepo Explorer</a>
-<a class="border-b-2 border-primary-container text-primary pb-1 font-mono-sm text-mono-sm" href="#pipeline-workbench">GGUF 4-Gate Pipeline</a>
-<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#formal-matrix">Formal Verification</a>
-<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#adr-matrix">ADR Matrix</a>
+<a class="border-b-2 border-primary-container text-primary pb-1 font-mono-sm text-mono-sm" href="#pipeline-workbench">Pipeline GGUF de 4 Portões</a>
+<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#formal-matrix">Verificação Formal</a>
+<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#adr-matrix">Matriz ADR</a>
 </nav>
 <!-- Trailing Actions & Status Badges -->
 <div class="flex items-center gap-space-sm">
@@ -178,13 +178,13 @@
         </span>
 </div>
 <div class="flex items-center gap-1 text-on-surface-variant">
-<button class="p-1.5 rounded hover:bg-surface-container-high hover:text-primary transition-colors duration-150" title="Terminal Readout">
+<button class="p-1.5 rounded hover:bg-surface-container-high hover:text-primary transition-colors duration-150" title="Leitura do Terminal">
 <span class="material-symbols-outlined text-sm">terminal</span>
 </button>
 <button class="p-1.5 rounded hover:bg-surface-container-high hover:text-primary transition-colors duration-150" title="Zero-Knowledge Shield">
 <span class="material-symbols-outlined text-sm">shield</span>
 </button>
-<button class="p-1.5 rounded hover:bg-surface-container-high hover:text-primary transition-colors duration-150" title="TEE Attestation Hub">
+<button class="p-1.5 rounded hover:bg-surface-container-high hover:text-primary transition-colors duration-150" title="Hub de Atestação TEE">
 <span class="material-symbols-outlined text-sm">hub</span>
 </button>
 <button class="p-1.5 rounded hover:bg-surface-container-high hover:text-primary transition-colors duration-150" title="Kernel Parameters">
@@ -202,8 +202,8 @@
 <span class="material-symbols-outlined text-base">fingerprint</span>
 </div>
 <div class="overflow-hidden">
-<div class="text-label-caps font-label-caps text-primary truncate" title="ROOT::0x8f2a...c01d">ROOT::0x8f2a...c01d</div>
-<div class="text-[9px] font-mono-sm text-tertiary-container tracking-wider">MMR VERIFIED // ZERO-DRIFT</div>
+<div class="text-label-caps font-label-caps text-primary truncate" title="RAIZ::0x8f2a...c01d">RAIZ::0x8f2a...c01d</div>
+<div class="text-[9px] font-mono-sm text-tertiary-container tracking-wider">MMR VERIFICADO // ZERO DESVIO</div>
 </div>
 </div>
 <!-- Exec CTA -->
@@ -229,18 +229,18 @@
 </a>
 <a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm transition-colors" href="#terminal-audit">
 <span class="material-symbols-outlined text-sm">monitoring</span>
-<span>Telemetry Log</span>
+<span>Log de Telemetria</span>
 </a>
 <a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm transition-colors" href="#monorepo-explorer">
 <span class="material-symbols-outlined text-sm">lock_clock</span>
-<span>Audit Chain</span>
+<span>Cadeia de Auditoria</span>
 </a>
 </div>
 <!-- SideNav Footer -->
 <div class="px-space-sm pt-space-sm border-t border-outline-variant flex flex-col gap-1">
 <a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm" href="#settings">
 <span class="material-symbols-outlined text-sm">settings</span>
-<span>Settings</span>
+<span>Configurações</span>
 </a>
 <a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm" href="#docs">
 <span class="material-symbols-outlined text-sm">menu_book</span>
@@ -259,21 +259,21 @@
 <span class="text-label-caps font-label-caps text-outline">EN-US UTC+0 DKG-STAMP #8849201</span>
 </div>
 <h1 class="text-headline-lg font-headline-lg text-primary tracking-tight">
-            ARKHE // OS: Cryptographic Fiduciary Kernel &amp; Monorepo Console
+            ARKHE // OS: Kernel Fiduciário Criptográfico e Console do Monorepo
           </h1>
 <p class="text-body-sm font-body-sm text-on-surface-variant mt-0.5">
-            Deterministic AST compiler, zero-knowledge lineage tracker, and formal tau-verification harness for mission-critical machine intelligence.
+            Compilador AST determinístico, rastreador de linhagem zero-knowledge e harness de verificação formal tau para inteligência de máquina de missão crítica.
           </p>
 </div>
 <!-- Telemetry Badges Strip -->
 <div class="flex flex-wrap items-center gap-2">
 <div class="flex items-center gap-1.5 px-2.5 py-1 rounded bg-error-container/20 border border-error text-error text-mono-sm font-mono-sm">
 <span class="material-symbols-outlined text-xs">shield_lock</span>
-            FAIL-CLOSED [ACTIVE]
+            FAIL-CLOSED [ATIVO]
           </div>
 <div class="flex items-center gap-1.5 px-2.5 py-1 rounded bg-surface-container-high border border-outline-variant text-tertiary-container text-mono-sm font-mono-sm">
 <span class="material-symbols-outlined text-xs">schema</span>
-            MMR ROOT: 0x8f2a...c01d
+            MMR RAIZ: 0x8f2a...c01d
           </div>
 <div class="flex items-center gap-1.5 px-2.5 py-1 rounded bg-surface-container border border-outline-variant text-secondary text-mono-sm font-mono-sm">
 <span class="material-symbols-outlined text-xs">deployed_code</span>
@@ -281,7 +281,7 @@
           </div>
 <div class="flex items-center gap-1.5 px-2.5 py-1 rounded bg-surface-container border border-outline-variant text-on-surface-variant text-mono-sm font-mono-sm">
 <span class="material-symbols-outlined text-xs">tag</span>
-            VERSION: v0.1.0-alpha
+            VERSÃO: v0.1.0-alpha
           </div>
 </div>
 </div>
@@ -298,15 +298,15 @@
           </button>
 <button class="bg-surface-container-high hover:bg-surface-bright border border-outline-variant text-on-surface px-3 py-1.5 rounded text-mono-sm font-mono-sm flex items-center gap-1.5 transition-colors" id="btn-export-intoto" onclick="triggerConsoleAction('arkhe-mcp bundle --format intoto-v1 --sign ed25519', 'Wrote payload: ./target/bundles/provenance-attestation-0x8f2a.intoto.json')">
 <span class="material-symbols-outlined text-sm text-secondary">file_export</span>
-            Export intoto Bundle
+            Exportar Pacote in-toto
           </button>
 </div>
 <!-- Node Selector & Attestation State -->
 <div class="flex items-center gap-2">
-<span class="text-label-caps font-label-caps text-outline hidden sm:inline">EXECUTION ENGINE:</span>
+<span class="text-label-caps font-label-caps text-outline hidden sm:inline">MOTOR DE EXECUÇÃO:</span>
 <button class="bg-surface-container-lowest border border-primary-container text-primary px-3 py-1.5 rounded text-mono-sm font-mono-sm flex items-center gap-2 hover:bg-surface-container-low transition-colors glow-cyan">
 <span class="w-2 h-2 rounded-full bg-primary-container animate-pulse"></span>
-            Switch Node: H100 (TEE Attested)
+            Alternar Nó: H100 (Atestado por TEE)
             <span class="material-symbols-outlined text-xs">expand_more</span>
 </button>
 </div>
@@ -317,11 +317,11 @@
 <div class="flex flex-col md:flex-row md:items-center justify-between gap-space-sm">
 <div>
 <div class="flex items-center gap-2">
-<span class="text-headline-md font-headline-md text-primary">GGUF 4-Gate Fail-Closed Pipeline</span>
+<span class="text-headline-md font-headline-md text-primary">Pipeline Fail-Closed GGUF de 4 Portões</span>
 <span class="text-label-caps font-label-caps bg-surface-container border border-outline-variant px-2 py-0.5 rounded text-primary-container">RFC 8949 &amp; RFC 6962 COMPLIANT</span>
 </div>
 <p class="text-body-sm font-body-sm text-on-surface-variant">
-            Deterministic ingestion pipeline enforcing Bit-Exact float preservation, Merkle tensor trees, and in-toto v1 cryptographic envelope.
+            Pipeline determinístico de ingestão que impõe preservação bit-exata de floats, árvores Merkle de tensores e envelope criptográfico in-toto v1.
           </p>
 </div>
 <!-- Interactive Test Scenario Switcher -->
@@ -329,9 +329,9 @@
 <label class="text-label-caps font-label-caps text-outline pl-1.5" for="scenario-select">SIMULATE SCENARIO:</label>
 <select class="bg-surface-container border border-outline-variant rounded text-mono-sm font-mono-sm text-primary py-1 px-2 focus:ring-0 focus:outline-none" id="scenario-select" onchange="applyScenario(this.value)">
 <option value="valid">Normal Valid Fixture (12/12 Pass)</option>
-<option value="weight_swap">Attacker Weight Swap (Root Mismatch)</option>
-<option value="unauthorized_key">Re-signed Unauthorized Key (Fail-Closed)</option>
-<option value="truncated">Truncated 6-Byte Header (Parser Abort)</option>
+<option value="weight_swap">Troca de Pesos pelo Atacante (Divergência de Raiz)</option>
+<option value="unauthorized_key">Reassinado com Chave Não Autorizada (Fail-Closed)</option>
+<option value="truncated">Cabeçalho Truncado de 6 Bytes (Abortamento do Parser)</option>
 <option value="misaligned">Misaligned Buffer (Alignment Viol.)</option>
 </select>
 </div>
@@ -342,7 +342,7 @@
 <div class="border border-outline-variant bg-surface-container-low p-space-sm rounded flex flex-col justify-between transition-all duration-300" id="gate-1-card">
 <div>
 <div class="flex items-center justify-between mb-2">
-<span class="text-label-caps font-label-caps text-outline">GATE 01 // PARSER</span>
+<span class="text-label-caps font-label-caps text-outline">PORTÃO 01 // PARSER</span>
 <span class="px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-tertiary-container/10 border border-tertiary-container text-tertiary-container flex items-center gap-1" id="gate-1-badge">
 <span class="w-1 h-1 rounded-full bg-tertiary-container"></span>
                 THEOREM [PASSED (12/12)]
@@ -362,7 +362,7 @@
 <div class="border border-outline-variant bg-surface-container-low p-space-sm rounded flex flex-col justify-between transition-all duration-300" id="gate-2-card">
 <div>
 <div class="flex items-center justify-between mb-2">
-<span class="text-label-caps font-label-caps text-outline">GATE 02 // CANONICAL</span>
+<span class="text-label-caps font-label-caps text-outline">PORTÃO 02 // CANÔNICO</span>
 <span class="px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-secondary/10 border border-secondary text-secondary flex items-center gap-1" id="gate-2-badge">
 <span class="w-1 h-1 rounded-full bg-secondary"></span>
                 LEMMA [CANONICAL]
@@ -374,7 +374,7 @@
             </p>
 </div>
 <div class="pt-2 border-t border-outline-variant flex items-center justify-between text-mono-sm font-mono-sm text-outline">
-<span>Tree Depth: <strong class="text-primary-container">16 Levels</strong></span>
+<span>Profundidade da Árvore: <strong class="text-primary-container">16 Levels</strong></span>
 <span>Leaves: 288 Tensors</span>
 </div>
 </div>
@@ -382,13 +382,13 @@
 <div class="border border-outline-variant bg-surface-container-low p-space-sm rounded flex flex-col justify-between transition-all duration-300" id="gate-3-card">
 <div>
 <div class="flex items-center justify-between mb-2">
-<span class="text-label-caps font-label-caps text-outline">GATE 03 // CRYPTO</span>
+<span class="text-label-caps font-label-caps text-outline">PORTÃO 03 // CRIPTO</span>
 <span class="px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-tertiary-container/10 border border-tertiary-container text-tertiary-container flex items-center gap-1" id="gate-3-badge">
 <span class="w-1 h-1 rounded-full bg-tertiary-container"></span>
-                THEOREM [VERIFIED]
+                TEOREMA [VERIFICADO]
               </span>
 </div>
-<div class="text-mono-md font-mono-md text-on-surface font-semibold mb-1">In-toto Cryptographic Attest</div>
+<div class="text-mono-md font-mono-md text-on-surface font-semibold mb-1">Atestação Criptográfica In-toto</div>
 <p class="text-body-sm font-body-sm text-on-surface-variant mb-2">
               Dual-hash BLAKE3 + SHA-256 over raw stream, canonical projection validation, and Ed25519 signature verification against identity policy.
             </p>
@@ -402,15 +402,15 @@
 <div class="border border-primary-container bg-surface-container-low p-space-sm rounded flex flex-col justify-between glow-cyan transition-all duration-300" id="gate-4-card">
 <div>
 <div class="flex items-center justify-between mb-2">
-<span class="text-label-caps font-label-caps text-primary">GATE 04 // ADMISSION</span>
+<span class="text-label-caps font-label-caps text-primary">PORTÃO 04 // ADMISSÃO</span>
 <span class="px-1.5 py-0.5 rounded text-label-caps font-label-caps bg-tertiary-container text-on-tertiary font-bold flex items-center gap-1" id="gate-4-badge">
 <span class="material-symbols-outlined text-xs">gavel</span>
                 PASS (ADMITTED)
               </span>
 </div>
-<div class="text-mono-md font-mono-md text-on-surface font-semibold mb-1">Lineage &amp; Policy Admission</div>
+<div class="text-mono-md font-mono-md text-on-surface font-semibold mb-1">Linhagem e Admissão de Política</div>
 <p class="text-body-sm font-body-sm text-on-surface-variant mb-2">
-              WormGraph MMR inclusion check + TEE remote attestation quote validation. Enforcing absolute rule: <strong class="text-error">PENDING is NEVER PASS</strong>.
+              WormGraph MMR inclusion check + TEE remote attestation quote validation. Enforcing absolute rule: <strong class="text-error">PENDENTE NUNCA É APROVADO</strong>.
             </p>
 </div>
 <div class="pt-2 border-t border-outline-variant flex items-center justify-between text-mono-sm font-mono-sm text-outline">
@@ -439,11 +439,11 @@
 <div class="flex items-center justify-between mb-space-sm">
 <div>
 <div class="flex items-center gap-2">
-<span class="text-headline-md font-headline-md text-primary">Trademark Replacement &amp; Alignment Matrix</span>
-<span class="text-label-caps font-label-caps bg-surface-container-high border border-outline-variant px-1.5 py-0.5 rounded text-outline">2026 AUDIT COMPLIANT</span>
+<span class="text-headline-md font-headline-md text-primary">Matriz de Substituição e Alinhamento de Marcas</span>
+<span class="text-label-caps font-label-caps bg-surface-container-high border border-outline-variant px-1.5 py-0.5 rounded text-outline">CONFORME AUDITORIA 2026</span>
 </div>
 <p class="text-body-sm font-body-sm text-on-surface-variant">
-                Enforcing descriptive, non-trademarked functional descriptors across all crates, MCP interfaces, and cryptographic proofs.
+                Aplicando descritores funcionais descritivos sem marcas registradas em todas as crates, interfaces MCP e provas criptográficas.
               </p>
 </div>
 <span class="material-symbols-outlined text-outline">verified</span>
@@ -455,24 +455,24 @@
 <tr>
 <th class="py-2 px-3">Original Identifier</th>
 <th class="py-2 px-3 text-primary-container">Proposed Replacement</th>
-<th class="py-2 px-3">Security &amp; Legal Rationale</th>
+<th class="py-2 px-3">Fundamentação Jurídica e de Segurança</th>
 </tr>
 </thead>
 <tbody class="divide-y divide-outline-variant bg-surface-container-lowest">
 <tr class="hover:bg-surface-container transition-colors">
 <td class="py-2 px-3 text-error line-through">jules</td>
 <td class="py-2 px-3 text-primary font-semibold">coding-agent</td>
-<td class="py-2 px-3 text-on-surface-variant">Neutral agentic role descriptor; avoids third-party AI personal naming trademark claims.</td>
+<td class="py-2 px-3 text-on-surface-variant">Descritor neutro de papel agêntico; evita reivindicações de marca registrada de nomes pessoais de IA de terceiros.</td>
 </tr>
 <tr class="hover:bg-surface-container transition-colors">
 <td class="py-2 px-3 text-error line-through">nras</td>
 <td class="py-2 px-3 text-primary font-semibold">gpu-attest</td>
-<td class="py-2 px-3 text-on-surface-variant">Vendor-agnostic remote attestation service for GPU TEE enclaves.</td>
+<td class="py-2 px-3 text-on-surface-variant">Serviço de atestação remota agnóstico de fornecedor para enclaves TEE de GPU.</td>
 </tr>
 <tr class="hover:bg-surface-container transition-colors">
 <td class="py-2 px-3 text-error line-through">ppcie</td>
 <td class="py-2 px-3 text-primary font-semibold">multi-gpu-isolation</td>
-<td class="py-2 px-3 text-on-surface-variant">Explicit hardware security invariant describing memory boundary compartmentalization.</td>
+<td class="py-2 px-3 text-on-surface-variant">Invariante explícito de segurança de hardware descrevendo compartimentalização de fronteiras de memória.</td>
 </tr>
 <tr class="hover:bg-surface-container transition-colors">
 <td class="py-2 px-3 text-error line-through">rekor</td>
@@ -482,7 +482,7 @@
 <tr class="hover:bg-surface-container transition-colors">
 <td class="py-2 px-3 text-error line-through">sigstore</td>
 <td class="py-2 px-3 text-primary font-semibold">artifact-signing</td>
-<td class="py-2 px-3 text-on-surface-variant">Functional cryptographic primitive abstraction over OIDC keyless signing protocols.</td>
+<td class="py-2 px-3 text-on-surface-variant">Abstração funcional de primitiva criptográfica sobre protocolos de assinatura sem chave OIDC.</td>
 </tr>
 <tr class="hover:bg-surface-container transition-colors">
 <td class="py-2 px-3 text-error line-through">c2pa</td>
@@ -492,12 +492,12 @@
 <tr class="hover:bg-surface-container transition-colors">
 <td class="py-2 px-3 text-error line-through">arbitrum</td>
 <td class="py-2 px-3 text-primary font-semibold">community-licensing</td>
-<td class="py-2 px-3 text-on-surface-variant">De-couples commercial ledger consensus from proprietary L2 naming rights.</td>
+<td class="py-2 px-3 text-on-surface-variant">Desacopla o consenso comercial de livro-razão de direitos de nomenclatura proprietários de L2.</td>
 </tr>
 <tr class="hover:bg-surface-container transition-colors">
 <td class="py-2 px-3 text-error line-through">slsa</td>
 <td class="py-2 px-3 text-primary font-semibold">build-provenance</td>
-<td class="py-2 px-3 text-on-surface-variant">Supply chain integrity descriptor compliant with NIST SP 800-218 requirements.</td>
+<td class="py-2 px-3 text-on-surface-variant">Descritor de integridade da cadeia de suprimentos em conformidade com os requisitos NIST SP 800-218.</td>
 </tr>
 </tbody>
 </table>
@@ -505,7 +505,7 @@
 </div>
 <div class="mt-3 text-label-caps font-label-caps text-outline flex items-center justify-between">
 <span>8 TRADEMARKS NORMALIZED</span>
-<span class="text-tertiary-container flex items-center gap-1"><span class="w-1.5 h-1.5 rounded-full bg-tertiary-container"></span>ZERO UNRESOLVED PROPRIETARY TOKENS</span>
+<span class="text-tertiary-container flex items-center gap-1"><span class="w-1.5 h-1.5 rounded-full bg-tertiary-container"></span>ZERO TOKENS PROPRIETÁRIOS NÃO RESOLVIDOS</span>
 </div>
 </div>
 <!-- Monorepo Topology Overview: 6-Layer Architecture (5 Cols) -->
@@ -530,7 +530,7 @@
 <span class="text-label-caps font-label-caps text-outline bg-surface-container px-1 py-0.5 rounded">L6</span>
 <div>
 <div class="text-mono-sm font-mono-sm font-semibold text-primary">arkhe-mcp // CLI Shell</div>
-<div class="text-[11px] text-on-surface-variant">Model Context Protocol tools &amp; operator terminal</div>
+<div class="text-[11px] text-on-surface-variant">Ferramentas Model Context Protocol e terminal do operador</div>
 </div>
 </div>
 <span class="text-label-caps font-label-caps text-tertiary-container">TOP</span>
@@ -550,7 +550,7 @@
 <span class="text-label-caps font-label-caps text-outline bg-surface-container px-1 py-0.5 rounded">L4</span>
 <div>
 <div class="text-mono-sm font-mono-sm font-semibold text-primary">arkhe-coding-agent &amp; arkhe-depin</div>
-<div class="text-[11px] text-on-surface-variant">Autonomous worker adapters &amp; hardware attestation harness</div>
+<div class="text-[11px] text-on-surface-variant">Adaptadores de workers autônomos e harness de atestação de hardware</div>
 </div>
 </div>
 <span class="text-label-caps font-label-caps text-outline">COGNITION</span>
@@ -560,7 +560,7 @@
 <span class="text-label-caps font-label-caps text-outline bg-surface-container px-1 py-0.5 rounded">L3</span>
 <div>
 <div class="text-mono-sm font-mono-sm font-semibold text-primary">arkhe-kernel</div>
-<div class="text-[11px] text-on-surface-variant">State machine invariants &amp; fail-closed execution guards</div>
+<div class="text-[11px] text-on-surface-variant">Invariantes de máquina de estados e guardas de execução fail-closed</div>
 </div>
 </div>
 <span class="text-label-caps font-label-caps text-error">FAIL-CLOSED</span>
@@ -588,7 +588,7 @@
 </div>
 </div>
 <div class="mt-3 pt-2 border-t border-outline-variant text-label-caps font-label-caps text-outline flex items-center justify-between">
-<span>NO CIRCULAR DEPS DETECTED</span>
+<span>ZERO DEPENDÊNCIAS CIRCULARES DETECTADAS</span>
 <span class="text-primary-container">CARGO TREE // RESOLVER=2</span>
 </div>
 </div>
@@ -600,7 +600,7 @@
 <div class="p-space-sm border-b border-outline-variant flex items-center justify-between bg-surface-container">
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-sm text-primary-container">folder_open</span>
-<span class="text-mono-sm font-mono-sm font-semibold text-primary">WORKSPACE CRATES TREE</span>
+<span class="text-mono-sm font-mono-sm font-semibold text-primary">ÁRVORE DE CRATES DO WORKSPACE</span>
 </div>
 <span class="text-label-caps font-label-caps text-outline">EDITION 2024</span>
 </div>
@@ -647,7 +647,7 @@
 <span class="material-symbols-outlined text-xs text-primary-container">folder_special</span>
 <span>arkhe-verify-core/</span>
 </div>
-<span class="text-[10px] text-primary-container">ACTIVE AUDIT</span>
+<span class="text-[10px] text-primary-container">AUDITORIA ATIVA</span>
 </div>
 <!-- Files inside verify-core -->
 <div class="ml-14 flex items-center gap-1.5 py-0.5 text-outline">
@@ -699,11 +699,11 @@
 <span class="w-2.5 h-2.5 rounded-full bg-amber-500"></span>
 <span class="w-2.5 h-2.5 rounded-full bg-tertiary-container"></span>
 </div>
-<span class="text-mono-sm font-mono-sm font-semibold text-primary ml-2">CARGO TEST HARNESS &amp; τ-INVARIANTS</span>
+<span class="text-mono-sm font-mono-sm font-semibold text-primary ml-2">HARNESS CARGO TEST E INVARIANTES τ</span>
 </div>
 <!-- Switchable Views -->
 <div class="flex items-center gap-2">
-<button class="px-2 py-0.5 rounded text-label-caps font-label-caps bg-surface-container-high border border-outline-variant text-primary" id="tab-log" onclick="switchConsoleTab('terminal')">TERMINAL LOG</button>
+<button class="px-2 py-0.5 rounded text-label-caps font-label-caps bg-surface-container-high border border-outline-variant text-primary" id="tab-log" onclick="switchConsoleTab('terminal')">LOG DO TERMINAL</button>
 <button class="px-2 py-0.5 rounded text-label-caps font-label-caps bg-surface-container-lowest border border-outline-variant text-on-surface-variant hover:text-on-surface" id="tab-tau" onclick="switchConsoleTab('tau')">τ-CLASSIFICATION</button>
 </div>
 </div>
@@ -774,14 +774,14 @@
 </div>
 <!-- τ-Classification Status Table View (Initially Hidden) -->
 <div class="p-space-sm flex-1 overflow-y-auto custom-scrollbar font-mono-sm text-mono-sm bg-surface-container-lowest text-on-surface hidden" id="tau-view">
-<div class="mb-2 text-label-caps font-label-caps text-outline">FORMAL PROOF DISCIPLINE HIERARCHY (τ-CLASSIFICATION)</div>
+<div class="mb-2 text-label-caps font-label-caps text-outline">HIERARQUIA DE DISCIPLINA DE PROVA FORMAL (CLASSIFICAÇÃO τ)</div>
 <table class="w-full text-left text-mono-sm font-mono-sm border border-outline-variant">
 <thead class="bg-surface-container text-on-surface-variant border-b border-outline-variant text-label-caps font-label-caps">
 <tr>
 <th class="p-2">Invariance Tier</th>
 <th class="p-2">Symbol</th>
-<th class="p-2">Target Invariant</th>
-<th class="p-2">Current Proof State</th>
+<th class="p-2">Invariante Alvo</th>
+<th class="p-2">Estado Atual da Prova</th>
 <th class="p-2">Admissibility</th>
 </tr>
 </thead>
@@ -808,10 +808,10 @@
 <td class="p-2"><span class="px-1.5 py-0.5 rounded text-[10px] bg-amber-400/10 border border-amber-400 text-amber-400">CONDITIONAL</span></td>
 </tr>
 <tr>
-<td class="p-2 text-error font-semibold">PENDING</td>
+<td class="p-2 text-error font-semibold">PENDENTE</td>
 <td class="p-2 text-primary">τ-4</td>
 <td class="p-2">8%+2% Dynamic Liquidity Escrow Re-entrancy</td>
-<td class="p-2 text-error">Pending Prover Run</td>
+<td class="p-2 text-error">Execução do Provador Pendente</td>
 <td class="p-2"><span class="px-1.5 py-0.5 rounded text-[10px] bg-error-container border border-error text-error">FAIL-CLOSED (BLOCKED)</span></td>
 </tr>
 </tbody>
@@ -821,11 +821,11 @@
 <div class="p-space-sm border-t border-outline-variant bg-surface-container flex items-center justify-between text-mono-sm font-mono-sm">
 <div class="flex items-center gap-2">
 <span class="w-2 h-2 rounded-full bg-tertiary-container"></span>
-<span class="text-outline">TEE ATTESTATION:</span>
+<span class="text-outline">ATESTAÇÃO TEE:</span>
 <span class="text-tertiary-container font-semibold">PCK VALID (ENCLAVE ID #0xFA91)</span>
 </div>
 <div class="text-outline">
-            12/12 Golden Tests Verified in 4.18ms
+            12/12 Testes Dourados Verificados em 4,18ms
           </div>
 </div>
 </div>

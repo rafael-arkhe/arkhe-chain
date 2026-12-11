@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 
-<html class="h-full bg-background" lang="pt-PT"><head>
+<html class="h-full bg-background" lang="pt-BR"><head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
 <title>Arkhe Protocol Engine — WormGraph Checkpoints</title>
@@ -182,12 +182,12 @@
 </div>
 <!-- Navigation Links -->
 <nav class="hidden md:flex items-center gap-5 ml-2">
-<a class="text-text-secondary hover:text-text-primary transition-colors duration-150 text-body-sm font-body-sm" href="#">Audit Trail</a>
-<a class="text-text-secondary hover:text-text-primary transition-colors duration-150 text-body-sm font-body-sm" href="#">Inclusion Proofs</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150 text-body-sm font-body-sm" href="#">Trilha de Auditoria</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150 text-body-sm font-body-sm" href="#">Provas de Inclusão</a>
 <!-- Active destination -->
 <a class="text-text-primary font-semibold border-b-2 border-primary pb-1 text-body-sm font-body-sm" href="#">WormGraph</a>
-<a class="text-text-secondary hover:text-text-primary transition-colors duration-150 text-body-sm font-body-sm" href="#">Hardware Enclaves</a>
-<a class="text-text-secondary hover:text-text-primary transition-colors duration-150 text-body-sm font-body-sm" href="#">Revocation Registry</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150 text-body-sm font-body-sm" href="#">Enclaves de Hardware</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150 text-body-sm font-body-sm" href="#">Registro de Revogação</a>
 </nav>
 </div>
 <!-- Trailing Actions & Credential Badge -->
@@ -212,7 +212,7 @@
 </div>
 <div class="hidden xl:flex flex-col text-left">
 <span class="text-label-sm font-label-sm font-medium text-text-primary leading-none">Op#7192 (ECDSA+Ed25519)</span>
-<span class="text-[10px] font-code-inline text-status-pass-text leading-tight mt-0.5">Enclave SecQ: Verified</span>
+<span class="text-[10px] font-code-inline text-status-pass-text leading-tight mt-0.5">Enclave SecQ: Verificado</span>
 </div>
 </div>
 </div>
@@ -235,15 +235,15 @@
 <nav class="flex flex-col gap-0.5">
 <a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm font-body-sm rounded transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-text-secondary">verified_user</span>
-<span>Proof Explorer</span>
+<span>Explorador de Provas</span>
 </a>
 <a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm font-body-sm rounded transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-text-secondary">memory</span>
-<span>Enclave Attestation</span>
+<span>Atestação de Enclave</span>
 </a>
 <a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm font-body-sm rounded transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-text-secondary">hub</span>
-<span>Rekor Anchor</span>
+<span>Âncora Rekor</span>
 </a>
 <a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm font-body-sm rounded transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-text-secondary">fact_check</span>
@@ -251,12 +251,12 @@
 </a>
 <a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm font-body-sm rounded transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-text-secondary">key</span>
-<span>Ed25519 Keys</span>
+<span>Chaves Ed25519</span>
 </a>
 <!-- Active Tab: Epoch Root Log (mapped to WormGraph checkpoint manager) -->
 <a class="flex items-center gap-3 px-3 py-2 text-text-primary bg-canvas-base border-l-2 border-primary font-medium text-body-sm font-body-sm rounded shadow-[0_1px_2px_rgba(0,0,0,0.03)]" href="#">
 <span class="material-symbols-outlined text-primary">history</span>
-<span>Epoch Root Log</span>
+<span>Log de Raiz de Época</span>
 </a>
 </nav>
 <!-- Context Action Button -->
@@ -271,11 +271,11 @@
 <div class="border-t border-border-subtle pt-3 flex flex-col gap-1">
 <a class="flex items-center gap-2.5 px-3 py-1.5 text-text-secondary hover:text-text-primary hover:bg-surface-container-high text-body-sm font-body-sm rounded transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-text-secondary" style="font-size: 16px;">terminal</span>
-<span>System Diagnostics</span>
+<span>Diagnóstico do Sistema</span>
 </a>
 <a class="flex items-center gap-2.5 px-3 py-1.5 text-text-secondary hover:text-text-primary hover:bg-surface-container-high text-body-sm font-body-sm rounded transition-colors duration-150" href="#">
 <span class="material-symbols-outlined text-text-secondary" style="font-size: 16px;">menu_book</span>
-<span>API Documentation</span>
+<span>Documentação da API</span>
 </a>
 <div class="mt-2 px-3 py-1.5 bg-canvas-base border border-border-subtle rounded text-[10px] font-code-inline text-text-tertiary">
         BLAKE3-256 Engine · Rekor v0.9.1<br/>
@@ -322,7 +322,7 @@
 <div class="bg-canvas-base p-4 border border-border-subtle rounded flex flex-col justify-between">
 <div class="flex items-center justify-between">
 <span class="text-body-sm font-body-sm font-medium text-text-secondary">Último Checkpoint Ancorado</span>
-<span class="px-1.5 py-0.5 rounded text-label-sm font-label-sm bg-status-pass-bg text-status-pass-text border border-status-pass-border">VERIFIED</span>
+<span class="px-1.5 py-0.5 rounded text-label-sm font-label-sm bg-status-pass-bg text-status-pass-text border border-status-pass-border">VERIFICADO</span>
 </div>
 <div class="my-3">
 <div class="flex items-baseline gap-2">
@@ -735,7 +735,7 @@
 <p class="text-on-primary-container leading-relaxed">
               [14:32:08.192] <span class="text-canvas-base">CHECKPOINT_COMMITTED</span>: root=<span class="text-secondary-fixed">0x7f4b89e21dae6c8914b43690d79432095f87b89a</span> size=849204 peaks=[0, 1]<br/>
               [14:32:08.204] <span class="text-status-pass-text">REKOR_SET_RECEIVED</span>: entry_id="1193052028-14092" signed_entry_timestamp=ok log_index=14092<br/>
-              [14:32:08.210] <span class="text-status-pass-text">WITNESS_QUORUM_OK</span>: 5/5 valid multi-signatures verified against enclave public keys
+              [14:32:08.210] <span class="text-status-pass-text">WITNESS_QUORUM_OK</span>: 5/5 multiassinaturas válidas verificadas contra chaves públicas do enclave
             </p>
 </div>
 </div>

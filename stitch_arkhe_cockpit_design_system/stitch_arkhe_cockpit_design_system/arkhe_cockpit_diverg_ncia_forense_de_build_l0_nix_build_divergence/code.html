@@ -1,9 +1,9 @@
 <!DOCTYPE html>
 
-<html class="dark" lang="en"><head>
+<html class="dark" lang="pt-BR"><head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>Arkhe Cockpit - Análise Forense de Divergência de Build (L0 Nix)</title>
+<title>Arkhe Cockpit — Análise Forense de Divergência de Build (L0 Nix)</title>
 <!-- Fonts -->
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
@@ -153,31 +153,31 @@
 <div class="flex items-center gap-2">
 <span class="text-label-mono-lg font-label-mono-lg font-bold tracking-wider text-primary">ARKHE // COCKPIT</span>
 <span class="px-1.5 py-0.5 bg-status-refuted/10 border border-status-refuted/40 text-status-refuted font-label-mono-sm text-[10px] tracking-widest font-semibold uppercase">
-          [L0 FORENSIC ENGINE]
+          [MOTOR FORENSE L0]
         </span>
 </div>
 <div class="h-4 w-px bg-border-subtle hidden lg:block"></div>
 <div class="hidden lg:flex items-center gap-2 font-label-mono-sm text-text-muted">
-<span class="text-on-surface-variant">STRATUM:</span>
+<span class="text-on-surface-variant">ESTRATO:</span>
 <span class="text-on-surface font-semibold">L0-L1 Foundation</span>
 <span class="text-text-subtle">//</span>
-<span>REPRODUCIBILITY VERIFICATION</span>
+<span>VERIFICAÇÃO DE REPRODUTIBILIDADE</span>
 </div>
 </div>
 <!-- Center Telemetry Alert Strip -->
 <div class="flex items-center gap-3">
 <div class="flex items-center gap-2 px-space-md py-1 bg-surface-base border border-status-refuted/40 text-status-refuted rounded-DEFAULT shadow-[0_0_12px_rgba(244,63,94,0.15)]">
 <span class="w-2 h-2 rounded-full bg-status-refuted animate-pulse"></span>
-<span class="font-label-mono-sm font-semibold tracking-wider">FAIL-CLOSED: BUILD DIVERGENCE DETECTED [τ: REFUTED]</span>
+<span class="font-label-mono-sm font-semibold tracking-wider">FAIL-CLOSED: DIVERGÊNCIA DE BUILD DETECTADA [τ: REFUTADO]</span>
 </div>
 <div class="hidden xl:flex items-center px-2 py-1 bg-surface-elevated border border-border-subtle font-label-mono-sm text-text-muted">
-<span>EPOCH 0x4F92 :: HALTED AT L0 BUILD</span>
+<span>ÉPOCA 0x4F92 :: INTERROMPIDA NO BUILD L0</span>
 </div>
 </div>
 <!-- Trailing Action Controls -->
 <div class="flex items-center gap-2">
 <!-- Locked Action: Sign ReleaseManifest -->
-<button class="flex items-center gap-1.5 px-3 py-1.5 bg-surface-elevated/40 border border-border-subtle text-text-subtle font-label-mono-sm cursor-not-allowed opacity-50" disabled="" title="Fail-Closed active: Release signing blocked">
+<button class="flex items-center gap-1.5 px-3 py-1.5 bg-surface-elevated/40 border border-border-subtle text-text-subtle font-label-mono-sm cursor-not-allowed opacity-50" disabled="" title="Fail-Closed ativo: Assinatura de release bloqueada">
 <span class="material-symbols-outlined text-text-subtle text-[14px]">lock</span>
 <span>Sign ReleaseManifest</span>
 <span class="text-[9px] px-1 bg-status-refuted/20 text-status-refuted font-mono uppercase">LOCKED</span>
@@ -191,7 +191,7 @@
 <!-- Primary Permitted Diagnostic Action -->
 <button class="flex items-center gap-1.5 px-3 py-1.5 bg-status-pending/10 hover:bg-status-pending/20 border border-status-pending/40 text-status-pending font-label-mono-sm cursor-pointer transition-colors duration-150 active:scale-[0.99]">
 <span class="material-symbols-outlined text-status-pending text-[14px]">file_download</span>
-<span>Export Diff (.drvdump)</span>
+<span>Exportar Diff (.drvdump)</span>
 </button>
 <div class="h-4 w-px bg-border-subtle mx-1"></div>
 <!-- Operator Key Fingerprint -->
@@ -231,7 +231,7 @@
 <div class="flex items-center justify-between text-text-muted font-label-mono-sm px-space-md py-space-sm opacity-60 cursor-not-allowed">
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-text-subtle text-[16px]">lock</span>
-<span>L2-L3 Sealed Vaults</span>
+<span>Cofres Selados L2-L3</span>
 </div>
 <span class="text-[8px] text-text-subtle uppercase">FROZEN</span>
 </div>
@@ -247,7 +247,7 @@
 <div class="flex items-center justify-between text-text-muted font-label-mono-sm px-space-md py-space-sm opacity-60 cursor-not-allowed">
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-text-subtle text-[16px]">hub</span>
-<span>L8 Consensus Beacon</span>
+<span>Beacon de Consenso L8</span>
 </div>
 <span class="text-[8px] text-text-subtle uppercase">BLOCKED</span>
 </div>
@@ -255,7 +255,7 @@
 <div class="flex items-center justify-between text-text-muted font-label-mono-sm px-space-md py-space-sm opacity-60 cursor-not-allowed">
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-text-subtle text-[16px]">shield</span>
-<span>L9 Outer Boundary</span>
+<span>Fronteira Externa L9</span>
 </div>
 <span class="text-[8px] text-text-subtle uppercase">BLOCKED</span>
 </div>
@@ -288,7 +288,7 @@
 <button class="w-full flex items-center justify-between text-text-muted font-label-mono-sm px-space-md py-1.5 hover:bg-surface-container hover:text-on-surface transition-colors">
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-[15px]">terminal</span>
-<span>Terminal Shell</span>
+<span>Shell de Terminal</span>
 </div>
 <span class="text-[9px] font-mono text-text-subtle">[AIR-GAP]</span>
 </button>
@@ -367,7 +367,7 @@
 <span class="text-on-surface">cgroups-v2 hermetic</span>
 </div>
 <div>
-<span class="text-text-muted block">BUILD TIME:</span>
+<span class="text-text-muted block">TEMPO DE BUILD:</span>
 <span class="text-on-surface">4m 12s (32 Cores)</span>
 </div>
 </div>
@@ -381,7 +381,7 @@
 </div>
 </div>
 <div class="flex flex-col">
-<span class="text-[10px] font-label-mono-sm text-text-muted uppercase">Output Path:</span>
+<span class="text-[10px] font-label-mono-sm text-text-muted uppercase">Caminho de Saída:</span>
 <div class="p-1.5 bg-surface-base border border-border-subtle font-code-dense text-on-surface text-[11px] break-all">
                   /nix/store/1a7b889e4c029dfa189f-arkhe-core-v1.4.2
                 </div>
@@ -393,7 +393,7 @@
 <span class="text-primary font-bold">100% Hermetic / Bit-Stable</span>
 </div>
 <div class="flex justify-between items-center text-[11px] font-label-mono-sm">
-<span class="text-text-muted">Hardware Key:</span>
+<span class="text-text-muted">Chave de Hardware:</span>
 <span class="text-on-surface font-code-dense">did:key:z6MkaAlphaHardware92F (Signed)</span>
 </div>
 </div>
@@ -448,7 +448,7 @@
 <span class="text-on-surface">microVM isolated</span>
 </div>
 <div>
-<span class="text-text-muted block">BUILD TIME:</span>
+<span class="text-text-muted block">TEMPO DE BUILD:</span>
 <span class="text-on-surface">4m 38s (16 Cores)</span>
 </div>
 </div>
@@ -462,7 +462,7 @@
 </div>
 </div>
 <div class="flex flex-col">
-<span class="text-[10px] font-label-mono-sm text-text-muted uppercase">Output Path:</span>
+<span class="text-[10px] font-label-mono-sm text-text-muted uppercase">Caminho de Saída:</span>
 <div class="p-1.5 bg-surface-base border border-border-subtle font-code-dense text-on-surface text-[11px] break-all">
                   /nix/store/9k8c291fa04812be40aa-arkhe-core-v1.4.2
                 </div>
@@ -474,7 +474,7 @@
 <span class="text-status-refuted font-bold">Unreproducible Output</span>
 </div>
 <div class="flex justify-between items-center text-[11px] font-label-mono-sm">
-<span class="text-text-muted">Hardware Key:</span>
+<span class="text-text-muted">Chave de Hardware:</span>
 <span class="text-on-surface font-code-dense">did:key:z6MkbBetaHardware11K (Signed)</span>
 </div>
 </div>
@@ -490,7 +490,7 @@
 <div class="p-space-md border-b border-border-subtle flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-surface-elevated/30">
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-status-conjecture text-[18px]">terminal</span>
-<span class="font-label-mono-md font-bold text-on-surface tracking-wider">DIFFOSCOPE DEEP INSPECTION ENGINE</span>
+<span class="font-label-mono-md font-bold text-on-surface tracking-wider">MOTOR DE INSPEÇÃO PROFUNDA DIFFOSCOPE</span>
 <span class="text-code-dense text-text-muted">[Offset: 0x0041F9A0]</span>
 </div>
 <!-- Filter Navigation Tabs -->
@@ -575,12 +575,12 @@
 <!-- Diff Summary Bar -->
 <div class="p-2 bg-surface-container-high border-t border-border-subtle flex flex-wrap items-center justify-between font-label-mono-sm text-[11px] px-space-md">
 <div class="flex items-center gap-4 text-text-muted">
-<span>Root Cause: <strong class="text-status-conjecture">Compilador Clang/Rustc capturou gettimeofday() no microVM</strong></span>
+<span>Causa Raiz: <strong class="text-status-conjecture">Compilador Clang/Rustc capturou gettimeofday() no microVM</strong></span>
 <span>Offset Range: <strong class="text-on-surface">0x0041F9A0 - 0x0041FA58</strong></span>
 </div>
 <div class="flex items-center gap-2">
 <span class="text-text-muted">Verdict:</span>
-<span class="text-status-refuted font-bold uppercase">Determinism Violation Verified</span>
+<span class="text-status-refuted font-bold uppercase">Violação de Determinismo Verificada</span>
 </div>
 </div>
 </section>
@@ -594,7 +594,7 @@
             </h2>
 </div>
 <span class="font-code-dense text-status-refuted text-[11px] font-semibold bg-status-refuted/10 px-2 py-0.5 border border-status-refuted/30">
-            POLICY: ZERO-TOLERANCE NON-REPRODUCIBLE ARTIFACTS
+            POLÍTICA: TOLERÂNCIA ZERO PARA ARTEFATOS NÃO REPRODUTÍVEIS
           </span>
 </div>
 <div class="grid grid-cols-1 md:grid-cols-3 gap-space-md">
@@ -663,7 +663,7 @@
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-status-pending text-[16px]">sensors</span>
 <span class="font-label-mono-sm font-bold text-on-surface uppercase tracking-wider">
-              NIX_DAEMON REPRODUCIBILITY AUDIT STREAM [AUDIT TRAIL]
+              FLUXO DE AUDITORIA DE REPRODUTIBILIDADE NIX_DAEMON [TRILHA DE AUDITORIA]
             </span>
 </div>
 <div class="flex items-center gap-3 text-text-muted font-label-mono-sm text-[10px]">
@@ -696,10 +696,10 @@
 <div class="flex items-center gap-3">
 <div class="flex items-center gap-1.5 text-status-refuted font-semibold">
 <span class="w-2 h-2 rounded-full bg-status-refuted animate-ping"></span>
-<span>SYSTEM STATE: FAIL-CLOSED ACTIVE :: STRATUM L0 NON-REPRODUCIBLE LOCKOUT</span>
+<span>ESTADO DO SISTEMA: FAIL-CLOSED ATIVO :: BLOQUEIO NÃO REPRODUTÍVEL DO ESTRATO L0</span>
 </div>
 <div class="h-3 w-px bg-border-subtle hidden md:block"></div>
-<span class="text-text-muted hidden md:inline">AUDIT ID: 0x9F1A-DIVERGE-CAT4</span>
+<span class="text-text-muted hidden md:inline">ID DE AUDITORIA: 0x9F1A-DIVERGE-CAT4</span>
 </div>
 <div class="flex items-center gap-4">
 <div class="flex items-center gap-2 text-text-muted">

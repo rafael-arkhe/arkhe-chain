@@ -472,7 +472,7 @@ function escapeHtml(s) {
 
 function sendControl(metric, value) {
   if (!ws || ws.readyState !== WebSocket.OPEN) {
-    toast('Not connected — cannot send command', 'error');
+    toast('Não conectado — não é possível enviar comando', 'error');
     return;
   }
   try {
@@ -487,11 +487,11 @@ function sendControl(metric, value) {
         timestamp: new Date().toISOString(),
       },
     }));
-    addLog(`Comando enviado, a aguardar resposta: ${metric}`);
+    addLog(`Comando enviado, aguardando resposta: ${metric}`);
     toast('Comando enviado; execução ainda não confirmada', 'info', 2000);
   } catch (e) {
-    addLog(`Send failed: ${e.message}`, 'error');
-    toast('Send failed: ' + e.message, 'error');
+    addLog(`Falha ao enviar: ${e.message}`, 'error');
+    toast('Falha ao enviar: ' + e.message, 'error');
   }
 }
 
@@ -500,7 +500,7 @@ function connect() {
   clearTimeout(reconnectTimer);
   state.connection = state.reconnectAttempts > 0 ? 'reconnecting' : 'connecting';
   updateConnectionUI();
-  addLog('Connecting to Telegraph...');
+  addLog('Conectando ao Telegraph...');
 
   try {
     const host=location.hostname;
@@ -519,8 +519,8 @@ function connect() {
     state.connection = 'connected';
 
     updateConnectionUI();
-    addLog('Connected to Telegraph bus + Cathedral v27.0 topics', 'success');
-    toast('Connected to Telegraph', 'success', 2000);
+    addLog('Conectado ao barramento Telegraph + tópicos Cathedral v27.0', 'success');
+    toast('Conectado ao Telegraph', 'success', 2000);
     // Subscribe to topics
     const subs = [
       { action: 'subscribe', topic: '/cathedral/control' },
@@ -565,19 +565,19 @@ function connect() {
       else if(msg.type==='error'){addLog(msg.message,'error');toast(msg.message,'error');}
     } catch (e) {
       // Ignore malformed messages, but log
-      addLog(`Malformed message: ${e.message}`, 'error');
+      addLog(`Mensagem malformada: ${e.message}`, 'error');
     }
   };
 
   ws.onerror = () => {
-    addLog('WebSocket error', 'error');
+    addLog('Erro de WebSocket', 'error');
   };
 
   ws.onclose = (evt) => {
     if(socket!==ws)return;
     clearTimeout(connectDeadline);clearInterval(probeTimer);probeStartedAt=null;
     state.connection = 'disconnected';updateConnectionUI();renderGateObservation();
-    if(!intentionalClose){addLog(`Disconnected (${evt.code}). Reconnecting...`, 'warn');scheduleReconnect();}
+    if(!intentionalClose){addLog(`Desconectado (${evt.code}). Reconectando...`, 'warn');scheduleReconnect();}
   };
 }
 
@@ -587,7 +587,7 @@ function scheduleReconnect(reason) {
   const delay = reconnectDelay(state.reconnectAttempts);
   state.connection = 'reconnecting';
   updateConnectionUI();
-  if (reason) addLog(`Reconnect in ${delay / 1000}s: ${reason}`, 'warn');
+  if (reason) addLog(`Reconectar em ${delay / 1000}s: ${reason}`, 'warn');
   reconnectTimer = setTimeout(connect, delay);
 }
 
@@ -599,10 +599,10 @@ function updateConnectionUI() {
   dot.className = 'status-dot ' + (state.connection === 'connected' ? 'active' :
     state.connection === 'reconnecting' ? 'reconnecting' : 'inactive');
   label.textContent = {
-    connected: 'Connected',
-    connecting: 'Connecting...',
-    reconnecting: `Reconnecting (${state.reconnectAttempts})`,
-    disconnected: 'Disconnected',
+    connected: 'Conectado',
+    connecting: 'Conectando...',
+    reconnecting: `Reconectando (${state.reconnectAttempts})`,
+    disconnected: 'Desconectado',
   }[state.connection] || state.connection;
 }
 
@@ -628,7 +628,7 @@ function updateStatus(msg) {
   chainValid.textContent = msg.chainValid ? 'relatado: válido' : 'relatado: inválido';
   chainValid.style.color = msg.chainValid ? 'var(--success)' : 'var(--danger)';
   const chainStatus = document.getElementById('chainStatus');
-  chainStatus.textContent = topicCount > 0 ? 'ACTIVE' : 'STANDBY';
+  chainStatus.textContent = topicCount > 0 ? 'ATIVO' : 'EM ESPERA';
   chainStatus.className = 'value ' + (topicCount > 0 ? 'green' : 'yellow');
 }
 
@@ -677,7 +677,7 @@ function updateSignal(data) {
         const respDiv = document.getElementById('controlResponse');
         const text = typeof data.value === 'object' ? JSON.stringify(data.value, null, 2) : String(data.value);
         respDiv.replaceChildren();
-        const copy=document.createElement('button');copy.id='copyResponse';copy.textContent='📋 Copy';copy.addEventListener('click',copyResponse);
+        const copy=document.createElement('button');copy.id='copyResponse';copy.textContent='📋 Copiar';copy.addEventListener('click',copyResponse);
         const label=document.createElement('div');label.textContent=data.metric+':';
         const pre=document.createElement('pre');pre.textContent=text;respDiv.append(copy,label,pre);
       }
@@ -889,7 +889,7 @@ function handleCathedralEvent(data) {
     }
   }
   if (m === 'security_event' && v && v.details) {
-    addLog(`Security: ${v.details}`, 'warn');
+    addLog(`Segurança: ${v.details}`, 'warn');
   }
 }
 
@@ -968,7 +968,7 @@ function renderStats(s) {
     el('multRashomon').style.color = s.multiplicity_rashomon_capacity < 0.4 ? 'var(--success)' : s.multiplicity_rashomon_capacity < 0.6 ? 'var(--warning)' : 'var(--danger)';
   }
   if (s.multiplicity_passed !== undefined) {
-    el('multStatus').textContent = s.multiplicity_passed ? '✓ PASSED' : '✖ FAILED';
+    el('multStatus').textContent = s.multiplicity_passed ? '✓ APROVADO' : '✖ REPROVADO';
     el('multStatus').style.color = s.multiplicity_passed ? 'var(--success)' : 'var(--danger)';
   }
   if (s.biometric_status) {
@@ -976,7 +976,7 @@ function renderStats(s) {
     el('secBiometric').style.color = s.biometric_status === 'active' ? 'var(--success)' : 'var(--danger)';
   }
   if (s.deadman_active !== undefined) {
-    el('secDeadman').textContent = s.deadman_active ? '⚠ ACTIVE' : 'INACTIVE';
+    el('secDeadman').textContent = s.deadman_active ? '⚠ ATIVO' : 'INATIVO';
     el('secDeadman').style.color = s.deadman_active ? 'var(--danger)' : 'var(--text-dim)';
   }
   if (s.r2 !== undefined && s.r2 !== null) {
@@ -1116,15 +1116,15 @@ function exportState() {
   a.download = `arkhe-dashboard-state-${Date.now()}.json`;
   document.body.appendChild(a);a.click();a.remove();
   setTimeout(()=>URL.revokeObjectURL(url),1000);
-  toast('State exported', 'success', 2000);
+  toast('Estado exportado', 'success', 2000);
 }
 
 function copyResponse() {
   const pre = document.querySelector('#controlResponse pre');
   if (!pre) return;
   navigator.clipboard.writeText(pre.textContent).then(
-    () => toast('Copied to clipboard', 'success', 1500),
-    () => toast('Copy failed', 'error', 1500)
+    () => toast('Copiado para a área de transferência', 'success', 1500),
+    () => toast('Falha ao copiar', 'error', 1500)
   );
 }
 

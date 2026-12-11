@@ -1,9 +1,9 @@
 <!DOCTYPE html>
 
-<html class="dark" lang="en"><head>
+<html class="dark" lang="pt-BR"><head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>ARKHE // COCKPIT - AUDITOR VERIFICATION SUITE</title>
+<title>ARKHE // COCKPIT — SUÍTE DE VERIFICAÇÃO DO AUDITOR</title>
 <!-- Fonts -->
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
@@ -154,11 +154,11 @@
 </div>
 <!-- Top Nav Links with Semantic Active State mapping to 'Audit Proofs' -->
 <nav class="hidden md:flex items-center gap-space-lg">
-<a class="text-on-surface-variant font-label-mono-md hover:text-on-surface transition-colors duration-150" href="#">Telemetry</a>
+<a class="text-on-surface-variant font-label-mono-md hover:text-on-surface transition-colors duration-150" href="#">Telemetria</a>
 <a class="text-on-surface-variant font-label-mono-md hover:text-on-surface transition-colors duration-150" href="#">Stratum L0-L9</a>
-<a class="text-on-surface-variant font-label-mono-md hover:text-on-surface transition-colors duration-150" href="#">Triad Triangulation</a>
+<a class="text-on-surface-variant font-label-mono-md hover:text-on-surface transition-colors duration-150" href="#">Triangulação da Tríade</a>
 <a class="text-primary border-b-2 border-primary font-label-mono-md pb-1 flex items-center gap-1.5" href="#">
-<span>Audit Proofs</span>
+<span>Provas de Auditoria</span>
 <span class="inline-block w-1.5 h-1.5 rounded-full bg-status-verified shadow-[0_0_8px_#10b981]"></span>
 </a>
 </nav>
@@ -203,7 +203,7 @@
 </button>
 <!-- Trailing Icon Actions -->
 <div class="flex items-center border-l border-border-subtle ml-2 pl-2 gap-1 text-text-muted">
-<button class="p-1 hover:text-primary transition-colors" title="Lock State"><span class="material-symbols-outlined" data-icon="lock">lock</span></button>
+<button class="p-1 hover:text-primary transition-colors" title="Estado de Bloqueio"><span class="material-symbols-outlined" data-icon="lock">lock</span></button>
 <button class="p-1 hover:text-primary transition-colors" title="Sensor Mesh"><span class="material-symbols-outlined" data-icon="sensors">sensors</span></button>
 <button class="p-1 hover:text-primary transition-colors" title="Terminal"><span class="material-symbols-outlined" data-icon="terminal">terminal</span></button>
 <div class="w-6 h-6 ml-1.5 border border-primary/50 bg-surface-container-high flex items-center justify-center" title="Operator cryptographic key fingerprint avatar">
@@ -236,7 +236,7 @@
 <a class="flex items-center justify-between text-text-muted font-label-mono-sm px-space-md py-space-sm hover:bg-surface-container hover:text-on-surface transition-all" href="#">
 <span class="flex items-center gap-2">
 <span class="material-symbols-outlined text-xs" data-icon="lock">lock</span>
-<span>L2-L3 Sealed Vaults</span>
+<span>Cofres Selados L2-L3</span>
 </span>
 <span class="material-symbols-outlined text-xs text-status-verified" data-icon="lock">lock</span>
 </a>
@@ -246,19 +246,19 @@
 <span class="material-symbols-outlined text-xs text-primary" data-icon="layers">layers</span>
 <span>L4-L7 Protocol Strata</span>
 </span>
-<span class="text-code-dense font-code-dense bg-primary/20 text-primary px-1">L5 AUDIT</span>
+<span class="text-code-dense font-code-dense bg-primary/20 text-primary px-1">AUDITORIA L5</span>
 </a>
 <a class="flex items-center justify-between text-text-muted font-label-mono-sm px-space-md py-space-sm hover:bg-surface-container hover:text-on-surface transition-all" href="#">
 <span class="flex items-center gap-2">
 <span class="material-symbols-outlined text-xs" data-icon="hub">hub</span>
-<span>L8 Consensus Beacon</span>
+<span>Beacon de Consenso L8</span>
 </span>
 <span class="w-1.5 h-1.5 rounded-full bg-status-pending animate-pulse"></span>
 </a>
 <a class="flex items-center justify-between text-text-muted font-label-mono-sm px-space-md py-space-sm hover:bg-surface-container hover:text-on-surface transition-all" href="#">
 <span class="flex items-center gap-2">
 <span class="material-symbols-outlined text-xs" data-icon="shield">shield</span>
-<span>L9 Outer Boundary</span>
+<span>Fronteira Externa L9</span>
 </span>
 <span class="material-symbols-outlined text-xs text-text-muted" data-icon="key">key</span>
 </a>
@@ -284,7 +284,7 @@
 </a>
 <a class="flex items-center gap-2 text-text-muted hover:text-on-surface font-label-mono-sm px-space-md py-1 transition-colors" href="#">
 <span class="material-symbols-outlined text-xs" data-icon="terminal">terminal</span>
-<span>Terminal Shell</span>
+<span>Shell de Terminal</span>
 </a>
 </div>
 </div>
@@ -297,7 +297,7 @@
 <div class="flex items-center gap-1.5 text-text-muted">
 <a class="hover:text-primary flex items-center gap-1" href="#"><span class="material-symbols-outlined text-xs" data-icon="home">home</span> Arkhe Cockpit</a>
 <span>/</span>
-<a class="hover:text-primary" href="#">L5 Protocol Strata &amp; Verification</a>
+<a class="hover:text-primary" href="#">Estratos de Protocolo L5 e Verificação</a>
 <span>/</span>
 <a class="text-secondary" href="#">arkhe-verify WASM Sandbox</a>
 <span>/</span>
@@ -370,7 +370,7 @@
 <div class="flex flex-wrap items-center gap-4 text-code-dense font-code-dense">
 <label class="flex items-center gap-1.5 cursor-pointer text-text-muted hover:text-on-surface">
 <input checked="" class="w-3.5 h-3.5 bg-surface-base border-border-subtle text-primary rounded-none focus:ring-0 focus:ring-offset-0" type="checkbox"/>
-<span>Air-Gapped Sandbox (Zero Network)</span>
+<span>Sandbox Air-Gapped (Rede Zero)</span>
 </label>
 <label class="flex items-center gap-1.5 cursor-pointer text-text-muted hover:text-on-surface">
 <input checked="" class="w-3.5 h-3.5 bg-surface-base border-border-subtle text-primary rounded-none focus:ring-0 focus:ring-offset-0" type="checkbox"/>
@@ -378,7 +378,7 @@
 </label>
 <label class="flex items-center gap-1.5 cursor-pointer text-text-muted hover:text-on-surface">
 <input class="w-3.5 h-3.5 bg-surface-base border-border-subtle text-primary rounded-none focus:ring-0 focus:ring-offset-0" type="checkbox"/>
-<span>Verbose Trajectory Logs</span>
+<span>Logs Detalhados de Trajetória</span>
 </label>
 </div>
 </div>
@@ -388,7 +388,7 @@
 <div class="lg:col-span-6 space-y-2">
 <div class="flex items-center justify-between text-label-mono-sm font-label-mono-sm">
 <label class="text-text-muted flex items-center gap-1">
-<span>RELEASE MANIFEST (RFC 8949 CBOR / HEX DUMP)</span>
+<span>MANIFESTO DE RELEASE (RFC 8949 CBOR / DUMP HEX)</span>
 <span class="text-status-verified text-code-dense">[CARREGADO]</span>
 </label>
 <div class="flex items-center gap-2">
@@ -400,7 +400,7 @@
             <input accept=".cbor,.json,.bin" class="hidden" type="file"/>
 </label>
 <button class="text-text-muted hover:text-error text-code-dense font-code-dense flex items-center gap-0.5">
-<span class="material-symbols-outlined text-xs" data-icon="restart_alt">restart_alt</span> Reset
+<span class="material-symbols-outlined text-xs" data-icon="restart_alt">restart_alt</span> Redefinir
           </button>
 </div>
 </div>
@@ -444,7 +444,7 @@
 <!-- Root Commitment Output Display -->
 <div class="space-y-1">
 <div class="flex items-center justify-between text-code-dense font-code-dense">
-<span class="text-text-muted">ROOT COMMITMENT ANCHOR (ON-CHAIN):</span>
+<span class="text-text-muted">RAIZ COMMITMENT ANCHOR (ON-CHAIN):</span>
 <span class="text-status-verified flex items-center gap-0.5"><span class="material-symbols-outlined text-[10px]" data-icon="check">check</span> CONFERE COM O QUÓRUM</span>
 </div>
 <div class="relative flex items-center">
@@ -521,7 +521,7 @@
 <!-- Slider 2: Memory Heap Limit -->
 <div class="lg:col-span-3 space-y-1">
 <div class="flex justify-between text-code-dense font-code-dense">
-<span class="text-text-muted">Memory Heap Limit:</span>
+<span class="text-text-muted">Limite de Heap de Memória:</span>
 <span class="text-secondary font-bold">32.0 MB</span>
 </div>
 <input class="w-full accent-secondary bg-surface-container h-1.5 rounded-none cursor-pointer" max="64" min="16" step="4" type="range" value="32"/>
@@ -547,7 +547,7 @@
 <div class="flex items-center gap-2">
 <span class="bg-status-verified text-on-primary font-label-mono-md font-bold px-2 py-0.5 flex items-center gap-1 shadow-[0_0_8px_#10b981]">
 <span class="material-symbols-outlined text-sm font-bold" data-icon="verified">verified</span>
-<span>VERDICT: VerifiedRelease</span>
+<span>VERDICT: VerificadoRelease</span>
 </span>
 <span class="text-label-mono-sm font-label-mono-sm text-primary tracking-wider uppercase">CERTIFICADO DETERMINÍSTICO FORMAL</span>
 </div>
@@ -589,7 +589,7 @@
 </div>
 <div class="p-2 border border-border-subtle bg-surface-container/60 hover:border-primary/40 transition-colors">
 <div class="text-text-muted flex items-center justify-between">
-<span>BLAKE3 ROOT DIGEST</span>
+<span>BLAKE3 RAIZ DIGEST</span>
 <button class="hover:text-primary" title="Copiar Hash"><span class="material-symbols-outlined text-xs" data-icon="content_copy">content_copy</span></button>
 </div>
 <div class="text-status-verified font-mono mt-1 break-all">b3_8f29c01824ef78d910a34b9281c72f...91823abce0411fa023</div>
@@ -603,7 +603,7 @@
 </div>
 <div class="p-2 border border-border-subtle bg-surface-container/60 hover:border-primary/40 transition-colors">
 <div class="text-text-muted flex items-center justify-between">
-<span>WITNESS QUORUM ATTESTATION</span>
+<span>ATESTAÇÃO DO QUÓRUM DE TESTEMUNHAS</span>
 <span class="text-status-verified font-semibold">[2/3 VALID]</span>
 </div>
 <div class="text-on-surface font-mono mt-1">INTERLEGIS + UNIVERSIDADE X</div>
@@ -635,7 +635,7 @@
 <span class="material-symbols-outlined text-xs" data-icon="check">check</span>
 </span>
 <span class="text-label-mono-sm font-label-mono-sm text-on-surface font-semibold">Passo 1: Checkpoint obtido de 3 fontes independentes</span>
-<span class="text-[10px] font-code-dense text-status-verified bg-status-verified/10 px-1 border border-status-verified/20">τ=LEMMA: CONSENSUS_ROOT_PROVED</span>
+<span class="text-[10px] font-code-dense text-status-verified bg-status-verified/10 px-1 border border-status-verified/20">τ=LEMMA: CONSENSUS_RAIZ_PROVED</span>
 </div>
 <div class="flex items-center gap-2">
 <span class="text-code-dense font-code-dense text-text-muted hidden sm:inline">Nostr + Rekor + RBB</span>
@@ -647,7 +647,7 @@
           Relays Nostr (<code class="text-secondary font-code-dense">wss://relay.damus.io</code> + 2 outros), Entrada Rekor <code class="text-on-surface font-code-dense">#8921049</code> e beacon distribuído RBB. Todas as raízes coincidiram de forma determinística.
         </p>
 <div class="bg-surface-container-low border border-border-grid p-2 font-code-dense text-code-dense text-text-muted space-y-1">
-<div>Rekor Log ID: <span class="text-on-surface font-mono">c66c3c54848d7083...f021e102</span> | Nostr Event ID: <span class="text-on-surface font-mono">note189f72c...88a1</span></div>
+<div>Rekor Log ID: <span class="text-on-surface font-mono">c66c3c54848d7083...f021e102</span> | Nostr ID do Evento: <span class="text-on-surface font-mono">note189f72c...88a1</span></div>
 <div class="text-status-verified flex items-center gap-1">
 <span class="material-symbols-outlined text-xs" data-icon="done_all">done_all</span>
 <span>3/3 Root Hash Concordância Independente: <span class="font-mono">0x9a834b68ef21...b820</span> (Latência: 1.2ms)</span>
@@ -694,7 +694,7 @@
 <span class="material-symbols-outlined text-xs" data-icon="check">check</span>
 </span>
 <span class="text-label-mono-sm font-label-mono-sm text-on-surface font-semibold">Passo 3: Inclusão MMR provada offline (arkhe-verify-core)</span>
-<span class="text-[10px] font-code-dense text-status-verified bg-status-verified/10 px-1 border border-status-verified/20">τ=LEMMA: MMR_INCLUSION_VERIFIED</span>
+<span class="text-[10px] font-code-dense text-status-verified bg-status-verified/10 px-1 border border-status-verified/20">τ=LEMMA: MMR_INCLUSION_VERIFICADO</span>
 </div>
 <div class="flex items-center gap-2">
 <span class="text-code-dense font-code-dense text-text-muted hidden sm:inline">Leaf #14,029</span>
@@ -738,7 +738,7 @@
 </div>
 <div class="flex items-center justify-between">
 <span class="text-text-muted">Chave C (Hardware Enclave): <span class="text-on-surface font-mono">did:key:z6Mkw9xZ1...11a0</span></span>
-<span class="text-status-conjecture">[PENDING_ESCROW / HSM]</span>
+<span class="text-status-conjecture">[PENDENTE_ESCROW / HSM]</span>
 </div>
 </div>
 </div>
@@ -866,12 +866,12 @@
 <tr class="hover:bg-surface-base/50 transition-colors">
 <td class="p-2 text-on-surface font-semibold flex items-center gap-1.5">
 <span class="w-2 h-2 rounded-full bg-status-conjecture"></span>
-            Hardware Enclave HSM
+            Enclave de Hardware HSM
           </td>
 <td class="p-2 text-text-muted">Ed25519-HSM (FIPS 140-3)</td>
 <td class="p-2 font-mono text-text-muted truncate max-w-[150px]">did:key:z6Mkw9xZ1...11a0</td>
 <td class="p-2 text-text-muted">--</td>
-<td class="p-2"><span class="px-1.5 py-0.2 bg-status-conjecture/10 text-status-conjecture border border-status-conjecture/20 font-bold">PENDING_ESCROW</span></td>
+<td class="p-2"><span class="px-1.5 py-0.2 bg-status-conjecture/10 text-status-conjecture border border-status-conjecture/20 font-bold">PENDENTE_ESCROW</span></td>
 </tr>
 </tbody>
 </table>
@@ -893,7 +893,7 @@
 <div class="flex items-center justify-between border-b border-border-subtle pb-2">
 <div class="flex items-center gap-1.5">
 <span class="material-symbols-outlined text-sm text-secondary" data-icon="vpn_key">vpn_key</span>
-<span class="text-label-mono-md font-label-mono-md font-semibold text-on-surface">SIGNATURE DECOMPOSITION</span>
+<span class="text-label-mono-md font-label-mono-md font-semibold text-on-surface">DECOMPOSIÇÃO DE ASSINATURA</span>
 </div>
 <span class="text-code-dense font-code-dense text-status-verified">[PQC-DUAL]</span>
 </div>
@@ -944,22 +944,22 @@
 <div class="text-text-muted font-code-dense text-xs">=</div>
 <div class="flex flex-col items-center">
 <div class="px-2 h-8 rounded-none bg-primary/20 border border-status-verified flex items-center justify-center text-status-verified font-code-dense text-code-dense font-bold">
-                    ROOT
+                    RAIZ
                   </div>
 <span class="text-[9px] font-code-dense text-status-verified mt-1">0x9a834...</span>
 </div>
 </div>
 <div class="text-code-dense font-code-dense text-text-muted border-t border-border-subtle pt-2 space-y-1">
 <div class="flex justify-between">
-<span>Peak Bagging Hash:</span>
+<span>Hash de Peak Bagging:</span>
 <span class="text-on-surface font-mono">0x9a834b68e...</span>
 </div>
 <div class="flex justify-between">
-<span>Sibling Path Count:</span>
-<span class="text-on-surface">14 nodes</span>
+<span>Contagem de Caminhos Irmãos:</span>
+<span class="text-on-surface">14 nós</span>
 </div>
 <div class="flex justify-between">
-<span>Pruning State:</span>
+<span>Estado de Poda:</span>
 <span class="text-status-verified">Deterministic Match</span>
 </div>
 </div>
@@ -977,7 +977,7 @@
 <div class="space-y-1.5 text-code-dense font-code-dense">
 <div class="flex items-center justify-between p-1.5 bg-surface-base border border-border-subtle">
 <span class="text-text-muted">Satisfied Lemmas:</span>
-<span class="text-status-verified font-bold">6 of 6 REQUIRED</span>
+<span class="text-status-verified font-bold">6 de 6 OBRIGATÓRIOS</span>
 </div>
 <div class="flex items-center justify-between p-1.5 bg-surface-base border border-border-subtle">
 <span class="text-text-muted">Refuted Axioms:</span>
@@ -985,16 +985,16 @@
 </div>
 <div class="flex items-center justify-between p-1.5 bg-surface-base border border-border-subtle">
 <span class="text-text-muted">Unverified Conjectures:</span>
-<span class="text-status-conjecture font-bold">1 (NON-FATAL OPTIONAL)</span>
+<span class="text-status-conjecture font-bold">1 (OPCIONAL NÃO FATAL)</span>
 </div>
 </div>
 <div class="mt-space-sm pt-space-sm border-t border-border-subtle">
 <div class="text-label-mono-sm font-label-mono-sm text-text-muted mb-1 flex items-center gap-1">
 <span class="material-symbols-outlined text-xs" data-icon="data_usage">data_usage</span>
-<span>WASM SANDBOX TELEMETRY</span>
+<span>TELEMETRIA DO SANDBOX WASM</span>
 </div>
 <p class="text-code-dense font-code-dense text-text-muted bg-surface-base p-2 border border-border-subtle">
-<code>arkhe-verify-core</code> ran in isolated WebWorker memory sandbox (<strong class="text-on-surface">18.4 MB heap</strong>, <strong class="text-status-verified">34ms total execution time</strong>). Network sockets disabled by Content Security Policy.
+<code>arkhe-verify-core</code> ran in isolated WebWorker memory sandbox (<strong class="text-on-surface">18.4 MB heap</strong>, <strong class="text-status-verified">34ms de tempo total de execução</strong>). Sockets de rede desabilitados pela Política de Segurança de Conteúdo (CSP).
               </p>
 </div>
 </div>

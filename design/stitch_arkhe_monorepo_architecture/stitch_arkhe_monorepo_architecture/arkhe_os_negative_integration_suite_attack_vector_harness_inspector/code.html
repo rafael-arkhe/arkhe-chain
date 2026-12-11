@@ -1,9 +1,9 @@
 <!DOCTYPE html>
 
-<html class="dark" lang="en"><head>
+<html class="dark" lang="pt-BR"><head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>ARKHE // OS - Negative Integration Suite &amp; Attack Vector Harness</title>
+<title>ARKHE // OS — Suíte de Integração Negativa e Harness de Vetores de Ataque</title>
 <!-- Material Symbols Outlined -->
 <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
 <!-- Fonts: Space Grotesk & JetBrains Mono & Geist -->
@@ -163,12 +163,12 @@
 <!-- Navigation Links -->
 <nav class="hidden md:flex items-center gap-4 ml-2">
 <a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#">Monorepo Explorer</a>
-<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#">GGUF 4-Gate Pipeline</a>
+<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#">Pipeline GGUF de 4 Portões</a>
 <a class="border-b-2 border-primary-container text-primary pb-1 font-mono-sm text-mono-sm flex items-center gap-1" href="#">
-<span>Formal Verification</span>
+<span>Verificação Formal</span>
 <span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span>
 </a>
-<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#">ADR Matrix</a>
+<a class="text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm transition-colors duration-150" href="#">Matriz ADR</a>
 </nav>
 </div>
 <!-- Trailing Action Controls -->
@@ -187,9 +187,9 @@
 <span>UTF-8 // Rust 1.78</span>
 </div>
 <!-- Quick Action Buttons -->
-<button class="px-2 py-1 bg-surface-container-high border border-outline-variant hover:bg-surface-bright hover:border-primary-container text-on-surface font-mono-sm text-mono-sm rounded transition-colors flex items-center gap-1" title="Copy Full Crate Path">
+<button class="px-2 py-1 bg-surface-container-high border border-outline-variant hover:bg-surface-bright hover:border-primary-container text-on-surface font-mono-sm text-mono-sm rounded transition-colors flex items-center gap-1" title="Copiar Caminho Completo da Crate">
 <span class="material-symbols-outlined text-xs">content_copy</span>
-<span class="hidden sm:inline">Copy Full Crate</span>
+<span class="hidden sm:inline">Copiar Crate Completa</span>
 </button>
 <button class="px-2.5 py-1 bg-primary-container text-surface-container-lowest font-mono-sm text-mono-sm font-semibold rounded hover:bg-secondary-fixed transition-colors flex items-center gap-1 glow-cyan">
 <span class="material-symbols-outlined text-xs" style="font-variation-settings: 'FILL' 1;">bolt</span>
@@ -197,10 +197,10 @@
 </button>
 <!-- Trailing Icon Cluster -->
 <div class="flex items-center border-l border-outline-variant pl-2 ml-1 gap-1 text-on-surface-variant">
-<button class="p-1 hover:text-primary transition-colors" title="Terminal Console"><span class="material-symbols-outlined text-sm">terminal</span></button>
-<button class="p-1 hover:text-primary transition-colors" title="Security Boundary"><span class="material-symbols-outlined text-sm">shield</span></button>
-<button class="p-1 hover:text-primary transition-colors" title="Graph Hub"><span class="material-symbols-outlined text-sm">hub</span></button>
-<button class="p-1 hover:text-primary transition-colors" title="Engine Settings"><span class="material-symbols-outlined text-sm">tune</span></button>
+<button class="p-1 hover:text-primary transition-colors" title="Console de Terminal"><span class="material-symbols-outlined text-sm">terminal</span></button>
+<button class="p-1 hover:text-primary transition-colors" title="Fronteira de Segurança"><span class="material-symbols-outlined text-sm">shield</span></button>
+<button class="p-1 hover:text-primary transition-colors" title="Hub de Grafo"><span class="material-symbols-outlined text-sm">hub</span></button>
+<button class="p-1 hover:text-primary transition-colors" title="Configurações do Motor"><span class="material-symbols-outlined text-sm">tune</span></button>
 </div>
 </div>
 </header>
@@ -215,16 +215,16 @@
 <div class="flex items-center justify-between mb-1">
 <span class="text-on-surface-variant font-label-caps text-label-caps tracking-wider flex items-center gap-1">
 <span class="material-symbols-outlined text-xs text-primary-container">lock_clock</span>
-              OPERATOR KEY
+              CHAVE DO OPERADOR
             </span>
 <span class="w-1.5 h-1.5 rounded-full bg-tertiary-container animate-ping"></span>
 </div>
-<div class="text-primary font-mono-sm text-mono-sm font-semibold tracking-wide">ROOT::0x8f2a...c01d</div>
-<div class="text-tertiary-fixed-dim font-label-caps text-label-caps tracking-wider mt-0.5">MMR VERIFIED // ZERO-DRIFT</div>
+<div class="text-primary font-mono-sm text-mono-sm font-semibold tracking-wide">RAIZ::0x8f2a...c01d</div>
+<div class="text-tertiary-fixed-dim font-label-caps text-label-caps tracking-wider mt-0.5">MMR VERIFICADO // ZERO DESVIO</div>
 </div>
 <!-- Pipeline Gates Switcher -->
 <div class="p-2 border-b border-outline-variant">
-<div class="text-on-surface-variant font-label-caps text-label-caps mb-1.5 px-1">PIPELINE GATES</div>
+<div class="text-on-surface-variant font-label-caps text-label-caps mb-1.5 px-1">PORTÕES DO PIPELINE</div>
 <div class="grid grid-cols-5 gap-1">
 <button class="py-1 text-center bg-surface-container-high border border-outline-variant hover:border-primary-container text-on-surface-variant hover:text-primary font-mono-sm text-mono-sm rounded">G1</button>
 <button class="py-1 text-center bg-surface-container-high border border-outline-variant hover:border-primary-container text-on-surface-variant hover:text-primary font-mono-sm text-mono-sm rounded">G2</button>
@@ -249,11 +249,11 @@
 </a>
 <a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm" href="#">
 <span class="material-symbols-outlined text-sm">monitoring</span>
-<span>Telemetry Log</span>
+<span>Log de Telemetria</span>
 </a>
 <a class="flex items-center gap-2 px-space-sm py-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface font-mono-sm text-mono-sm" href="#">
 <span class="material-symbols-outlined text-sm">lock_clock</span>
-<span>Audit Chain</span>
+<span>Cadeia de Auditoria</span>
 </a>
 </div>
 <!-- Crate File Explorer -->
@@ -311,7 +311,7 @@
 <!-- Invariant / Proof Lemmata Summary -->
 <div class="p-2.5">
 <div class="text-on-surface-variant font-label-caps text-label-caps mb-2 px-1 flex items-center justify-between">
-<span>VERIFICATION LEMMATA</span>
+<span>LEMAS DE VERIFICAÇÃO</span>
 <span class="text-tertiary-fixed-dim">Q.E.D.</span>
 </div>
 <div class="space-y-1.5">
@@ -335,7 +335,7 @@
 </div>
 <div class="p-1.5 bg-surface-container-high/50 border border-outline-variant/60 rounded">
 <div class="flex justify-between items-center text-mono-sm">
-<span class="text-on-surface">G3 Cryptographic Attacks</span>
+<span class="text-on-surface">Ataques Criptográficos G3</span>
 <span class="text-tertiary-fixed-dim font-bold">8 Q.E.D.</span>
 </div>
 <div class="w-full bg-surface-container-lowest h-1 rounded mt-1 overflow-hidden">
@@ -353,7 +353,7 @@
 </div>
 </div>
 <div class="mt-2 pt-2 border-t border-outline-variant/50 flex justify-between text-label-caps text-on-surface-variant px-1">
-<span>TOTAL SUITE:</span>
+<span>SUÍTE TOTAL:</span>
 <span class="text-tertiary-fixed font-bold">20/20 PASS (100%)</span>
 </div>
 </div>
@@ -368,7 +368,7 @@
 <div class="flex items-center justify-around mt-2 pt-2 border-t border-outline-variant/40 text-on-surface-variant font-mono-sm text-mono-sm">
 <a class="flex items-center gap-1 hover:text-on-surface" href="#">
 <span class="material-symbols-outlined text-xs">settings</span>
-<span>Settings</span>
+<span>Configurações</span>
 </a>
 <a class="flex items-center gap-1 hover:text-on-surface" href="#">
 <span class="material-symbols-outlined text-xs">menu_book</span>
@@ -397,7 +397,7 @@
             THEOREM PROVED
           </span>
 <span class="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 bg-primary-container/10 border border-primary-container/30 text-primary rounded font-label-caps text-label-caps">
-            NEGATIVE HARNESS: 100% REJECTION
+            HARNESS NEGATIVO: 100% DE REJEIÇÃO
           </span>
 <span class="hidden md:inline-flex items-center gap-1 px-2 py-0.5 bg-surface-container-high border border-outline-variant text-on-surface-variant rounded font-label-caps text-label-caps">
             DETERMINISTIC FIXTURES
@@ -412,13 +412,13 @@
 <div class="flex-1">
 <div class="flex items-center justify-between">
 <h2 class="text-primary font-headline-md text-headline-md tracking-tight flex items-center gap-2">
-<span>INVARIANT SUITE // NEGATIVE ADVERSARIAL INTEGRATION TESTS</span>
+<span>SUÍTE DE INVARIANTES // TESTES ADVERSARIAIS DE INTEGRAÇÃO NEGATIVA</span>
 <span class="text-on-surface-variant text-mono-sm font-normal">[tests/pipeline.rs]</span>
 </h2>
 <span class="text-tertiary-fixed-dim font-label-caps text-label-caps px-2 py-0.5 bg-surface-container rounded border border-outline-variant">FAIL-CLOSED PROTOCOL</span>
 </div>
 <p class="text-on-surface-variant font-body-sm text-body-sm mt-1 leading-relaxed">
-            Adversarial tests codify fail-closed guarantees into executable invariants: malformed magic, integer overflow, byte-encoded order divergence, weight-swap tampering (dual-hash invalidation), rogue Ed25519 resignation, and pending-to-pass state promotion attacks are deterministically defeated.
+            Testes adversariais codificam garantias fail-closed em invariantes executáveis: magic malformado, estouro de inteiro, divergência de ordem de bytes codificados, adulteração por troca de pesos (invalidação dual-hash), reassinatura maliciosa Ed25519 e ataques de promoção de pendente para aprovado são derrotados deterministicamente.
           </p>
 </div>
 </div>
@@ -521,7 +521,7 @@
 <div class="text-outline select-none text-right pr-3 font-mono-sm text-mono-sm opacity-60">45</div>
 <div class="code-line pl-4">tampered[<span class="text-secondary-fixed">128</span>] ^= <span class="text-secondary-fixed">0xFF</span>; <span class="text-outline">// Invert single tensor weight byte</span></div>
 <div class="text-outline select-none text-right pr-3 font-mono-sm text-mono-sm opacity-60">46</div>
-<div class="code-line pl-4"><span class="text-secondary">let</span> verdict = Gate3Crypt::verify(&amp;tampered, &amp;LegitimatePolicy::strict());</div>
+<div class="code-line pl-4"><span class="text-secondary">let</span> verdict = Gate3Crypt::verify(&amp;tampered, &amp;LegitimatePolítica::strict());</div>
 <div class="text-outline select-none text-right pr-3 font-mono-sm text-mono-sm opacity-60">47</div>
 <div class="code-line pl-4"><span class="text-primary">assert_eq!</span>(verdict, <span class="text-error font-semibold">Err(Gate3Error::Sha256Mismatch)</span>);</div>
 <div class="text-outline select-none text-right pr-3 font-mono-sm text-mono-sm opacity-60">48</div>
@@ -537,7 +537,7 @@
 <div class="text-outline select-none text-right pr-3 font-mono-sm text-mono-sm opacity-60">53</div>
 <div class="code-line pl-4"><span class="text-secondary">let</span> resigned = <span class="text-primary">B::sample</span>().signed(&amp;attacker_key);</div>
 <div class="text-outline select-none text-right pr-3 font-mono-sm text-mono-sm opacity-60">54</div>
-<div class="code-line pl-4"><span class="text-secondary">let</span> policy = LegitimatePolicy::allowed_keys(&amp;[<span class="text-primary">B::key</span>(<span class="text-secondary-fixed">1</span>).verifying_key()]);</div>
+<div class="code-line pl-4"><span class="text-secondary">let</span> policy = LegitimatePolítica::allowed_keys(&amp;[<span class="text-primary">B::key</span>(<span class="text-secondary-fixed">1</span>).verifying_key()]);</div>
 <div class="text-outline select-none text-right pr-3 font-mono-sm text-mono-sm opacity-60">55</div>
 <div class="code-line pl-4"><span class="text-primary">assert_eq!</span>(Gate3Crypt::verify(&amp;resigned, &amp;policy), <span class="text-error font-semibold">Err(Gate3Error::KeyNotAllowed)</span>);</div>
 <div class="text-outline select-none text-right pr-3 font-mono-sm text-mono-sm opacity-60">56</div>
@@ -546,13 +546,13 @@
 <div class="code-line"></div>
 <!-- Gate 4 Tests -->
 <div class="text-outline select-none text-right pr-3 font-mono-sm text-mono-sm opacity-60">58</div>
-<div class="code-line text-outline">// --- GATE 4: COMBINATOR VERDICTS // NO PENDING PASS ALLOWANCE ---</div>
+<div class="code-line text-outline">// --- GATE 4: COMBINATOR VERDICTS // NO PENDENTE PASS ALLOWANCE ---</div>
 <div class="text-outline select-none text-right pr-3 font-mono-sm text-mono-sm opacity-60">59</div>
 <div class="code-line"><span class="text-tertiary-fixed-dim">#[test]</span></div>
 <div class="text-outline select-none text-right pr-3 font-mono-sm text-mono-sm opacity-60">60</div>
 <div class="code-line"><span class="text-secondary">fn</span> <span class="text-primary font-semibold">verdict_pending_is_never_pass</span>() {</div>
 <div class="text-outline select-none text-right pr-3 font-mono-sm text-mono-sm opacity-60">61</div>
-<div class="code-line pl-4"><span class="text-secondary">let</span> pipe = PipelineState { g1: Pass, g2: Pass, g3: Pass, g4: Pending };</div>
+<div class="code-line pl-4"><span class="text-secondary">let</span> pipe = PipelineState { g1: Pass, g2: Pass, g3: Pass, g4: Pendente };</div>
 <div class="text-outline select-none text-right pr-3 font-mono-sm text-mono-sm opacity-60">62</div>
 <div class="code-line pl-4"><span class="text-primary">assert_eq!</span>(pipe.finalize(), <span class="text-error">Verdict::Incomplete</span>);</div>
 <div class="text-outline select-none text-right pr-3 font-mono-sm text-mono-sm opacity-60">63</div>
@@ -567,13 +567,13 @@
 <div class="flex items-center justify-between px-3 py-1 bg-surface-container border-b border-outline-variant h-7">
 <div class="flex items-center gap-2">
 <span class="material-symbols-outlined text-xs text-primary-container">terminal</span>
-<span class="text-on-surface font-mono-sm text-mono-sm font-semibold">INTEGRATED CARGO HARNESS</span>
+<span class="text-on-surface font-mono-sm text-mono-sm font-semibold">HARNESS CARGO INTEGRADO</span>
 <span class="text-outline font-label-caps text-label-caps">$ cargo test --test pipeline -- --nocapture</span>
 </div>
 <div class="flex items-center gap-2">
 <span class="text-tertiary-fixed-dim font-label-caps text-label-caps flex items-center gap-1">
 <span class="w-1.5 h-1.5 rounded-full bg-tertiary-container"></span>
-              20 PASSED / 0 FAILED (0.08ms)
+              20 APROVADOS / 0 FALHAS (0,08ms)
             </span>
 <span class="material-symbols-outlined text-xs text-outline hover:text-on-surface cursor-pointer">keyboard_arrow_down</span>
 </div>
@@ -624,7 +624,7 @@
 <div>
 <div class="text-primary font-headline-md text-headline-md tracking-tight flex items-center gap-1.5">
 <span class="material-symbols-outlined text-sm text-primary-container">security</span>
-<span>ATTACK DEFENSE MATRIX</span>
+<span>MATRIZ DE DEFESA CONTRA ATAQUES</span>
 </div>
 <div class="text-outline font-label-caps text-label-caps">EXECUTABLE INVARIANTS // FAIL-CLOSED</div>
 </div>
@@ -635,15 +635,15 @@
 <!-- Real-Time Defense Telemetry Stats -->
 <div class="p-3 border-b border-outline-variant grid grid-cols-2 gap-2 bg-surface-container-lowest">
 <div class="p-2 bg-surface-container border border-outline-variant rounded">
-<div class="text-outline font-label-caps text-label-caps">NEGATIVE ASSERTIONS</div>
+<div class="text-outline font-label-caps text-label-caps">ASSERÇÕES NEGATIVAS</div>
 <div class="text-primary font-mono-lg text-mono-lg font-bold">48 Checked</div>
 </div>
 <div class="p-2 bg-surface-container border border-outline-variant rounded">
-<div class="text-outline font-label-caps text-label-caps">REJECTION LATENCY</div>
+<div class="text-outline font-label-caps text-label-caps">LATÊNCIA DE REJEIÇÃO</div>
 <div class="text-tertiary-fixed-dim font-mono-lg text-mono-lg font-bold">0.08 ms</div>
 </div>
 <div class="p-2 bg-surface-container border border-outline-variant rounded">
-<div class="text-outline font-label-caps text-label-caps">PROOF DRIFT</div>
+<div class="text-outline font-label-caps text-label-caps">DESVIO DE PROVA</div>
 <div class="text-tertiary-fixed font-mono-lg text-mono-lg font-bold">0.000 ppm</div>
 </div>
 <div class="p-2 bg-surface-container border border-outline-variant rounded">
@@ -656,7 +656,7 @@
 <!-- Attack Card 1 -->
 <div class="p-2.5 bg-surface-container border border-outline-variant hover:border-primary-container transition-colors rounded">
 <div class="flex items-center justify-between mb-1">
-<span class="text-on-surface font-semibold text-mono-sm">1. Weight-Swap Under Static Header</span>
+<span class="text-on-surface font-semibold text-mono-sm">1. Troca de Pesos sob Cabeçalho Estático</span>
 <span class="px-1.5 py-0.2 bg-tertiary-container/15 text-tertiary-fixed-dim font-label-caps text-label-caps rounded">DEFEATED</span>
 </div>
 <div class="text-on-surface-variant font-body-sm text-body-sm text-xs leading-normal">
@@ -664,7 +664,7 @@
           </div>
 <div class="mt-1.5 pt-1 border-t border-outline-variant/40 flex justify-between text-label-caps text-outline">
 <span>TEST: g3_ATTACK_swap_weights</span>
-<span class="text-tertiary-fixed">LATENCY: 0.03ms</span>
+<span class="text-tertiary-fixed">LATÊNCIA: 0.03ms</span>
 </div>
 </div>
 <!-- Attack Card 2 -->
@@ -678,7 +678,7 @@
           </div>
 <div class="mt-1.5 pt-1 border-t border-outline-variant/40 flex justify-between text-label-caps text-outline">
 <span>TEST: g3_attacker_resigns</span>
-<span class="text-tertiary-fixed">LATENCY: 0.02ms</span>
+<span class="text-tertiary-fixed">LATÊNCIA: 0.02ms</span>
 </div>
 </div>
 <!-- Attack Card 3 -->
@@ -692,7 +692,7 @@
           </div>
 <div class="mt-1.5 pt-1 border-t border-outline-variant/40 flex justify-between text-label-caps text-outline">
 <span>TEST: cbor_map_order</span>
-<span class="text-tertiary-fixed">LATENCY: 0.02ms</span>
+<span class="text-tertiary-fixed">LATÊNCIA: 0.02ms</span>
 </div>
 </div>
 <!-- Attack Card 4 -->
@@ -706,21 +706,21 @@
           </div>
 <div class="mt-1.5 pt-1 border-t border-outline-variant/40 flex justify-between text-label-caps text-outline">
 <span>TEST: g1_dim_overflow</span>
-<span class="text-tertiary-fixed">LATENCY: 0.01ms</span>
+<span class="text-tertiary-fixed">LATÊNCIA: 0.01ms</span>
 </div>
 </div>
 <!-- Attack Card 5 -->
 <div class="p-2.5 bg-surface-container border border-outline-variant hover:border-primary-container transition-colors rounded">
 <div class="flex items-center justify-between mb-1">
-<span class="text-on-surface font-semibold text-mono-sm">5. Offline Pending State Promotion</span>
+<span class="text-on-surface font-semibold text-mono-sm">5. Promoção de Estado Pendente Offline</span>
 <span class="px-1.5 py-0.2 bg-tertiary-container/15 text-tertiary-fixed-dim font-label-caps text-label-caps rounded">DEFEATED</span>
 </div>
 <div class="text-on-surface-variant font-body-sm text-body-sm text-xs leading-normal">
-            Combinator invariant: Gate 4 converts unverified <code class="text-primary font-mono-sm">Pending</code> states to <code class="text-error font-mono-sm">Incomplete</code> verdicts without execution access.
+            Combinator invariant: Gate 4 converts unverified <code class="text-primary font-mono-sm">Pendente</code> states to <code class="text-error font-mono-sm">Incomplete</code> verdicts without execution access.
           </div>
 <div class="mt-1.5 pt-1 border-t border-outline-variant/40 flex justify-between text-label-caps text-outline">
 <span>TEST: verdict_pending</span>
-<span class="text-tertiary-fixed">LATENCY: 0.01ms</span>
+<span class="text-tertiary-fixed">LATÊNCIA: 0.01ms</span>
 </div>
 </div>
 <!-- Attack Card 6 -->
@@ -730,18 +730,18 @@
 <span class="px-1.5 py-0.2 bg-tertiary-container/15 text-tertiary-fixed-dim font-label-caps text-label-caps rounded">DEFEATED</span>
 </div>
 <div class="text-on-surface-variant font-body-sm text-body-sm text-xs leading-normal">
-            Bit-exact IEEE-754 projection preservation halts float representation mutation across heterogeneous target architectures.
+            A preservação de projeção IEEE-754 bit-exata impede mutação de representação de ponto flutuante entre arquiteturas-alvo heterogêneas.
           </div>
 <div class="mt-1.5 pt-1 border-t border-outline-variant/40 flex justify-between text-label-caps text-outline">
 <span>TEST: projection_preserves_float</span>
-<span class="text-tertiary-fixed">LATENCY: 0.01ms</span>
+<span class="text-tertiary-fixed">LATÊNCIA: 0.01ms</span>
 </div>
 </div>
 </div>
 <!-- Telemetry Status Footer -->
 <div class="p-2.5 bg-surface-container border-t border-outline-variant text-center">
 <div class="text-on-surface-variant font-label-caps text-label-caps">
-          CRYPTO ENCLAVE ATTESTATION: <span class="text-primary-container">SYNCHRONIZED</span>
+          ATESTAÇÃO DE ENCLAVE CRIPTOGRÁFICO: <span class="text-primary-container">SYNCHRONIZED</span>
 </div>
 </div>
 </aside>
