@@ -1,0 +1,44 @@
+{
+  "date_utc": "2026-12-11",
+  "base_commit": "f5d158358d75ed7f69af53750737911335a1133a",
+  "postgres_image": "postgres:16",
+  "postgres_image_digest": "sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a",
+  "postgres_version": "PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1) on x86_64-pc-linux-gnu",
+  "rust_toolchain": "1.96.0",
+  "disposable_cluster_removed": true,
+  "production_readiness_claimed": false,
+  "gates": {
+    "transactional_preview_outbox_and_real_cli": {
+      "status": "PASS",
+      "exit_code": 0,
+      "duration_seconds": 8.04,
+      "log": "01-preview-postgres.log",
+      "sha256": "f74dbb1016258ec1491414729585545d081aac25f47c1dd6c91f7a90d4a34a72"
+    },
+    "real_postgres_commit_kill_reopen_rollback_and_tenant_isolation": {
+      "status": "PASS",
+      "exit_code": 0,
+      "duration_seconds": 5.75,
+      "log": "02-memo-postgres.log",
+      "sha256": "8f0478e36211e3ab814f1ea0bd152822a0099f5da68f301b9c969891c143aa69"
+    },
+    "postgres_source_and_anchored_checkpoint_round_trip": {
+      "status": "PASS",
+      "exit_code": 0,
+      "duration_seconds": 0.13,
+      "log": "03-postgres-regenerate.log",
+      "sha256": "59461b20b4b87321f8d02593defff98beefa83e90eba184fe6e18c3241621092"
+    },
+    "arkhe_sql_migrate_audits": {
+      "status": "PASS",
+      "exit_code": 0,
+      "subcommands": ["migrate", "checksum-verify", "rls-audit", "append-only-audit"],
+      "log": "04-sql-migrate-audits.log",
+      "sha256": "596e00cb12be2dbb4a8f4b83cfed53b832eaf1292c94e39c63189e3a8726ba5c"
+    }
+  },
+  "external_gates": {
+    "M1_gate0": "OPEN",
+    "M4_gate1": "OPEN"
+  }
+}

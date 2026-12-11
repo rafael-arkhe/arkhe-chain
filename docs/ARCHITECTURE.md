@@ -48,7 +48,7 @@ Cosign permanecem adapters; um resultado de verificação não concede
 autorização de transição. A cognição depende de contratos do core e não
 recebe chave de assinatura nem dependência direta do WormGraph. A
 especificação em `formal/spec` mantém `Unmediated` e não introduz `Released`.
-O ficheiro `eval/verifiers/FROZEN` continua fora do write set do agente.
+O arquivo `eval/verifiers/FROZEN` continua fora do write set do agente.
 
 O fluxo operacional é proposta → WER → política → gate → commit de evidência.
 `commit_proposed_work` grava WorkIntent, WER e envelope numa transação e
@@ -92,7 +92,7 @@ ou o consenso de produção sejam o gate. O consenso pode referir o gate só em
 dependência de teste. O cliente em `models/pins` não assina. A tarefa em
 `eval/tasks` permanece por congelar. `formal/proof/NONE` passou a registar um
 teorema aceite: `DetInferProof.SpecSafety`, 133 obrigações descarregadas pelo
-`tlapm`, não-limitado. O que o ficheiro continua a negar é a ponte
+`tlapm`, não-limitado. O que o arquivo continua a negar é a ponte
 modelo↔hardware — `HashInjective` é um `ASSUME`, a pureza de `Infer` é uma
 `CONJECTURE` — e é essa negação que `must_contain` fixa. A bancada recusa
 evoluir um crate do esqueleto.

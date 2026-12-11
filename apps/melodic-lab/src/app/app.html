@@ -3,7 +3,7 @@
     href="#melodic-main"
     class="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:px-4 focus:py-2 focus:rounded-lg focus:bg-amber-500 focus:text-slate-950 focus:font-bold"
   >
-    Skip to main content
+    Pular para o conteúdo principal
   </a>
 
   <!-- Application Header -->
@@ -19,7 +19,7 @@
 
     <!-- Navigation Tabs Bar -->
     <div class="flex items-center justify-between border-b border-slate-800 pb-2 overflow-x-auto text-xs font-mono">
-      <div class="flex items-center space-x-1 sm:space-x-2" role="tablist" aria-label="Melodic Lab views">
+      <div class="flex items-center space-x-1 sm:space-x-2" role="tablist" aria-label="Visualizações do Laboratório Melódico">
         <button
           type="button"
           role="tab"
@@ -29,7 +29,7 @@
           [class]="activeTab() === 'workbench' ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'"
         >
           <mat-icon class="text-base text-amber-400" aria-hidden="true">graphic_eq</mat-icon>
-          <span>Forensic Workbench</span>
+          <span>Bancada Forense</span>
         </button>
 
         <button
@@ -41,7 +41,7 @@
           [class]="activeTab() === 'calibration' ? 'bg-purple-500/15 text-purple-300 border border-purple-500/30' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'"
         >
           <mat-icon class="text-base text-purple-400" aria-hidden="true">tune</mat-icon>
-          <span>Conformal Calibration</span>
+          <span>Calibração Conformal</span>
         </button>
 
         <button
@@ -53,7 +53,7 @@
           [class]="activeTab() === 'report' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'"
         >
           <mat-icon class="text-base text-emerald-400" aria-hidden="true">verified</mat-icon>
-          <span>Cryptographic Report & Hashes</span>
+          <span>Relatório Criptográfico e Hashes</span>
         </button>
 
         <button
@@ -65,7 +65,7 @@
           [class]="activeTab() === 'cases' ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'"
         >
           <mat-icon class="text-base text-sky-400" aria-hidden="true">folder_special</mat-icon>
-          <span>Case Benchmark Library</span>
+          <span>Biblioteca de Casos</span>
         </button>
 
         <button
@@ -84,12 +84,12 @@
       <!-- Quick Custom Melodic Comparator Button -->
       <button
         type="button"
-        aria-label="Open Custom Input Comparator"
+        aria-label="Abrir Comparador de Entrada Personalizada"
         (click)="showCustomModal.set(true)"
         class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-800 bg-slate-900 hover:bg-slate-800 text-slate-300 text-xs font-mono transition ml-2 shrink-0"
       >
         <mat-icon class="text-sm text-amber-400" aria-hidden="true">edit_note</mat-icon>
-        <span class="hidden sm:inline">Custom Input Comparator</span>
+        <span class="hidden sm:inline">Comparador Personalizado</span>
       </button>
     </div>
 
@@ -110,7 +110,7 @@
           <app-melodic-contour-d3 />
         } @placeholder {
           <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
-            Loading melodic contour visualization…
+            Carregando visualização de contorno melódico…
           </div>
         }
 
@@ -119,7 +119,7 @@
           <app-smith-waterman-view />
         } @placeholder {
           <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
-            Loading Smith-Waterman alignment matrix…
+            Carregando matriz de alinhamento Smith-Waterman…
           </div>
         }
 
@@ -131,7 +131,7 @@
           <app-youtube-music-explorer />
         } @placeholder {
           <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
-            Scroll to load YouTube Music comparative references…
+            Role para carregar referências comparativas do YouTube Music…
           </div>
         }
       </div>
@@ -144,7 +144,7 @@
           <app-calibration-view />
         } @placeholder {
           <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
-            Loading conformal calibration view…
+            Carregando visualização de calibração conformal…
           </div>
         }
 
@@ -154,14 +154,14 @@
             <div>
               <h3 class="text-base font-bold text-white flex items-center gap-2">
                 <mat-icon class="text-amber-400 text-lg" aria-hidden="true">dataset</mat-icon>
-                Empirical Calibration Benchmark Pairs (Positives & Negatives)
+                Pares Empíricos de Benchmark de Calibração (Positivos e Negativos)
               </h3>
               <p class="text-xs text-slate-400">
-                Ground truth dataset used to estimate null distribution without assuming normal distributions.
+                Conjunto de dados de referência usado para estimar a distribuição nula sem assumir distribuições normais.
               </p>
             </div>
             <span class="text-xs font-mono text-purple-400">
-              Cutoff: {{ (pipeline.calibrationResult().threshold * 100).toFixed(1) }}%
+              Limiar: {{ (pipeline.calibrationResult().threshold * 100).toFixed(1) }}%
             </span>
           </div>
 
@@ -173,16 +173,16 @@
               >
                 <div>
                   <span class="text-[10px] uppercase font-bold px-1.5 py-0.5 rounded mr-2" [class]="pair.label === 'positive' ? 'bg-rose-500/20 text-rose-300' : 'bg-slate-800 text-slate-400'">
-                    {{ pair.label }}
+                    {{ pair.label === 'positive' ? 'positivo' : 'negativo' }}
                   </span>
-                  <span class="text-slate-200">{{ pair.name || 'Benchmark Pair' }}</span>
+                  <span class="text-slate-200">{{ pair.name || 'Par de Benchmark' }}</span>
                 </div>
                 <div class="text-right">
                   <span class="font-bold text-sm block" [class]="pair.score > pipeline.calibrationResult().threshold ? 'text-rose-400' : 'text-emerald-400'">
                     {{ (pair.score * 100).toFixed(1) }}%
                   </span>
                   <span class="text-[10px] text-slate-500">
-                    {{ pair.score > pipeline.calibrationResult().threshold ? 'Above &tau;' : 'Below &tau;' }}
+                    {{ pair.score > pipeline.calibrationResult().threshold ? 'Acima de &tau;' : 'Abaixo de &tau;' }}
                   </span>
                 </div>
               </div>
@@ -199,7 +199,7 @@
           <app-report-export-view />
         } @placeholder {
           <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
-            Loading cryptographic report…
+            Carregando relatório criptográfico…
           </div>
         }
       </div>
@@ -212,10 +212,10 @@
           <div>
             <h3 class="text-base font-bold text-white flex items-center gap-2">
               <mat-icon class="text-sky-400 text-lg" aria-hidden="true">history_edu</mat-icon>
-              Landmark Musicological Copyright Precedents
+              Precedentes Históricos de Musicologia e Direitos Autorais
             </h3>
             <p class="text-xs text-slate-400">
-              Select any historical precedent to inspect its melodic skyline, Smith-Waterman alignment, and forensic metrics.
+              Selecione qualquer precedente histórico para inspecionar seu skyline melódico, alinhamento Smith-Waterman e métricas forenses.
             </p>
           </div>
 
@@ -231,7 +231,7 @@
                   <div class="flex items-center justify-between text-[10px] text-slate-400">
                     <span>{{ preset.yearA }} &times; {{ preset.yearB }}</span>
                     @if (pipeline.activePresetId() === preset.id) {
-                      <span class="text-amber-400 font-bold">ACTIVE</span>
+                      <span class="text-amber-400 font-bold">ATIVO</span>
                     }
                   </div>
                   <h4 class="text-sm font-bold text-white mt-1">{{ preset.name }}</h4>
@@ -259,7 +259,7 @@
           <app-youtube-music-explorer />
         } @placeholder {
           <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
-            Loading YouTube Music explorer…
+            Carregando explorador do YouTube Music…
           </div>
         }
       </div>
@@ -283,14 +283,14 @@
   <footer class="border-t border-slate-900 bg-slate-950 py-6 text-center text-xs text-slate-500 font-mono">
     <div class="max-w-7xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-2">
       <p>
-        Arkhe Melodic Pipeline v11 &bull; Active Case: {{ activePreset().name }} (2026)
+        Pipeline Melódico Arkhe v11 &bull; Caso Ativo: {{ activePreset().name }} (2026)
       </p>
       <div class="flex items-center space-x-3 text-[11px]">
         <span>JSON com chaves ordenadas</span>
         <span>&bull;</span>
         <span>Demucs &times; basic-pitch &times; Smith-Waterman</span>
         <span>&bull;</span>
-        <span>Conformal Calibration</span>
+        <span>Calibração Conformal</span>
       </div>
     </div>
   </footer>
