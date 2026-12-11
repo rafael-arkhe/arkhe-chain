@@ -125,6 +125,72 @@ impl<R: PolicyResolver, X: CapabilityExecutor>
             .disengage_global_kill_switch(operator, reason, now_ns)
     }
 
+    pub fn kill_switch_audit_log(
+        &self,
+    ) -> Result<Vec<crate::broker_sqlite::KillSwitchAuditEntry>, String> {
+        self.journal.kill_switch_audit_log()
+    }
+
+    pub fn check_global_kill_switch(&self) -> Result<(), String> {
+        self.journal.check_global_kill_switch()
+    }
+
+    pub fn list_uncertain(&self) -> Result<Vec<crate::broker_sqlite::UncertainDispatch>, String> {
+        self.journal.list_uncertain()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconcile_uncertain(
+        &mut self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        verdict: crate::broker_sqlite::ReconciliationVerdictKind,
+        operator: &crate::broker_sqlite::AuthenticatedOperator,
+        resolution_digest: Digest32,
+        resolution_json: &str,
+        receipt_bytes: &[u8],
+        reconciled_at: i64,
+    ) -> Result<crate::broker_sqlite::ReconciledDispatch, String> {
+        self.journal.reconcile_uncertain(
+            caller,
+            operation,
+            binding,
+            verdict,
+            operator,
+            resolution_digest,
+            resolution_json,
+            receipt_bytes,
+            reconciled_at,
+        )
+    }
+
+    /// Reserve a dispatch slot in the durable SQLite WAL journal before invoking an external effect.
+    pub fn reserve_dispatch(
+        &mut self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+    ) -> Result<Reservation, String> {
+        self.journal.reserve(caller, operation, binding)
+    }
+
+    /// Mark an owned `UNCERTAIN` dispatch slot as `COMPLETED` after external execution succeeds.
+    pub fn complete_dispatch(
+        &mut self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        receipt: &[u8],
+    ) -> Result<(), String> {
+        self.journal.complete(caller, operation, binding, receipt)
+    }
+
+    /// Execute an intent through the host-configured allowlisted `CapabilityExecutor`.
+    pub fn execute_via_executor(&mut self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
+        self.executor.execute(intent)
+    }
+
     /// Local SQLite effects only. External effects must use reserve-before-send
     /// and preserve uncertainty, or an actual provider idempotency contract.
     #[allow(clippy::too_many_arguments)]
