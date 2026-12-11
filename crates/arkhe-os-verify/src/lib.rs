@@ -40,5 +40,24 @@ mod tests {
             root: &root,
         });
         assert_eq!(result, GateResult::Pass);
+        assert_eq!(result.code(), "GATE_PASS");
+    }
+
+    #[test]
+    fn test_gate_structured_codes_and_localization() {
+        use arkhe_l10n::Locale;
+        let mismatch = super::gates::gate_hash(b"payload", &[0u8; 32]);
+        assert_eq!(mismatch.code(), "GATE_HASH_MISMATCH");
+        assert!(mismatch
+            .localized_message(Locale::PtBr)
+            .contains("não confere"));
+        assert!(mismatch
+            .localized_message(Locale::EnUs)
+            .contains("does not match"));
+
+        let empty = super::gates::gate_sanitization(b"");
+        assert_eq!(empty.code(), "GATE_EMPTY_INPUT");
+        assert_eq!(empty.localized_message(Locale::PtBr), "Entrada vazia.");
+        assert_eq!(empty.localized_message(Locale::EnUs), "Empty input.");
     }
 }

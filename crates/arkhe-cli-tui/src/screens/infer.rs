@@ -108,7 +108,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
 
 fn render_prompt(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
     let block = Block::default()
-        .title(" PROMPT ")
+        .title(arkhe_l10n::t("tui.infer.title.prompt"))
         .borders(Borders::ALL)
         .border_style(Palette::border_hi())
         .style(Palette::base());
@@ -182,7 +182,10 @@ fn render_output(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
                 ratatui::text::Span::raw(result.model_id.clone()),
             ]),
             Line::from(vec![
-                ratatui::text::Span::styled("record_hash: ", Palette::dim()),
+                ratatui::text::Span::styled(
+                    arkhe_l10n::t("tui.infer.label.record_hash"),
+                    Palette::dim(),
+                ),
                 ratatui::text::Span::styled(
                     HashChip::full(hex::encode(result.record_hash)).render(),
                     Palette::accent(),
@@ -200,7 +203,7 @@ fn render_output(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
         ))]
     } else {
         vec![Line::from(ratatui::text::Span::styled(
-            "(sem resultado)",
+            arkhe_l10n::t("tui.infer.empty_result"),
             Palette::dim(),
         ))]
     };

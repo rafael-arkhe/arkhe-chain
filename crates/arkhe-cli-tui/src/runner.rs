@@ -41,7 +41,10 @@ fn run_loop<B: ratatui::backend::Backend>(
     app: &mut App,
     infer_state: &mut screens::InferState,
     data: &dyn DataSource,
-) -> io::Result<()> {
+) -> io::Result<()>
+where
+    io::Error: From<B::Error>,
+{
     loop {
         terminal.draw(|f| draw(f, app, infer_state, data))?;
 

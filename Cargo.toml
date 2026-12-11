@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     # Camada 0 — Fundamentos
+    "crates/arkhe-l10n",
     "crates/arkhe-crypto-sharing",
     "crates/arkhe-logos-blend",
     "crates/arkhe-ipv7",

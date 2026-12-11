@@ -25,7 +25,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
 
 fn render_verdict(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
     let block = Block::default()
-        .title(" ARKHE ")
+        .title(arkhe_l10n::t("tui.dashboard.title.verdict"))
         .borders(Borders::ALL)
         .border_style(Palette::border_hi())
         .style(Palette::base());
@@ -46,7 +46,7 @@ fn render_verdict(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
             state
                 .trust_anchor
                 .clone()
-                .unwrap_or_else(|| "(ausente)".into()),
+                .unwrap_or_else(|| arkhe_l10n::t("tui.dashboard.value.missing_parens").into()),
             Palette::accent(),
         ),
     ]));
@@ -67,7 +67,7 @@ fn render_verdict(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
 
 fn render_metrics(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
     let block = Block::default()
-        .title(" MÉTRICAS ")
+        .title(arkhe_l10n::t("tui.dashboard.title.metrics"))
         .borders(Borders::ALL)
         .border_style(Palette::border())
         .style(Palette::base());
@@ -76,18 +76,24 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
 
     let lines = vec![
         Line::from(vec![
-            Span::styled("  Gates:        ", Palette::muted()),
+            Span::styled(arkhe_l10n::t("tui.dashboard.label.gates"), Palette::muted()),
             Span::raw(format!("{}/{}", state.gates_ok, state.gates_total)),
         ]),
         Line::from(vec![
-            Span::styled("  Invariantes:  ", Palette::muted()),
+            Span::styled(
+                arkhe_l10n::t("tui.dashboard.label.invariants"),
+                Palette::muted(),
+            ),
             Span::raw(format!(
                 "{}/{}",
                 state.invariants_ok, state.invariants_total
             )),
         ]),
         Line::from(vec![
-            Span::styled("  Eventos:      ", Palette::muted()),
+            Span::styled(
+                arkhe_l10n::t("tui.dashboard.label.events"),
+                Palette::muted(),
+            ),
             Span::raw(state.events_total.to_string()),
         ]),
     ];
@@ -97,7 +103,7 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
     let block = Block::default()
-        .title(" ESTADO ")
+        .title(arkhe_l10n::t("tui.dashboard.title.state"))
         .borders(Borders::ALL)
         .border_style(Palette::border())
         .style(Palette::base());
@@ -110,19 +116,28 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &GlobalState) {
             Span::styled("  Âncora de confiança: ", Palette::muted()),
             if anchor_present {
                 Span::styled(
-                    "\u{2713} configurada",
+                    arkhe_l10n::t("tui.dashboard.value.configured"),
                     Style::default().fg(Palette::VERIFIED),
                 )
             } else {
-                Span::styled("\u{2717} ausente", Style::default().fg(Palette::FAILED))
+                Span::styled(
+                    arkhe_l10n::t("tui.dashboard.value.missing"),
+                    Style::default().fg(Palette::FAILED),
+                )
             },
         ]),
         Line::from(vec![
             Span::styled("  Orçamento:           ", Palette::muted()),
             if state.budget_exceeded() {
-                Span::styled("\u{2717} excedido", Style::default().fg(Palette::FAILED))
+                Span::styled(
+                    arkhe_l10n::t("tui.dashboard.value.exceeded"),
+                    Style::default().fg(Palette::FAILED),
+                )
             } else {
-                Span::styled("\u{2713} OK", Style::default().fg(Palette::VERIFIED))
+                Span::styled(
+                    arkhe_l10n::t("tui.dashboard.value.ok"),
+                    Style::default().fg(Palette::VERIFIED),
+                )
             },
         ]),
     ];

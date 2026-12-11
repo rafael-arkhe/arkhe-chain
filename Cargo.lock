@@ -322,6 +322,7 @@ name = "arkhe-ai-mcp"
 version = "0.1.0"
 dependencies = [
  "arkhe-ai-core",
+ "arkhe-l10n",
  "arkhe-os-core",
  "axum",
  "postcard",
@@ -361,6 +362,7 @@ dependencies = [
 name = "arkhe-cli-tui"
 version = "0.1.0"
 dependencies = [
+ "arkhe-l10n",
  "crossterm",
  "hex",
  "ratatui",
@@ -497,6 +499,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-l10n"
+version = "0.1.0"
+
+[[package]]
 name = "arkhe-logos-blend"
 version = "0.1.0"
 dependencies = [
@@ -559,6 +565,7 @@ dependencies = [
 name = "arkhe-os-core"
 version = "0.1.0"
 dependencies = [
+ "arkhe-l10n",
  "axum",
  "blake3",
  "serde",
@@ -579,6 +586,7 @@ dependencies = [
 name = "arkhe-os-verify"
 version = "0.1.0"
 dependencies = [
+ "arkhe-l10n",
  "arkhe-os-core",
  "blake3",
  "ed25519-dalek",

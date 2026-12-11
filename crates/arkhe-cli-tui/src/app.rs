@@ -19,12 +19,16 @@ impl Screen {
     ];
 
     pub fn title(self) -> &'static str {
+        self.title_for(arkhe_l10n::Locale::active())
+    }
+
+    pub fn title_for(self, locale: arkhe_l10n::Locale) -> &'static str {
         match self {
-            Screen::Dashboard => "Dashboard",
-            Screen::Gates => "Gates",
-            Screen::WormGraph => "WormGraph",
-            Screen::Invariants => "Invariantes",
-            Screen::Infer => "Inferir",
+            Screen::Dashboard => arkhe_l10n::t_for(locale, "tui.screen.dashboard"),
+            Screen::Gates => arkhe_l10n::t_for(locale, "tui.screen.gates"),
+            Screen::WormGraph => arkhe_l10n::t_for(locale, "tui.screen.wormgraph"),
+            Screen::Invariants => arkhe_l10n::t_for(locale, "tui.screen.invariants"),
+            Screen::Infer => arkhe_l10n::t_for(locale, "tui.screen.infer"),
         }
     }
 
