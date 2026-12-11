@@ -54,7 +54,7 @@ internal static class Program
         try
         {
             var command = args.FirstOrDefault() ?? "open";
-            if (command is "help" or "--help" or "-h") { Console.WriteLine("Arkhe 0.1.0 local Windows x64\narkhe start | open | stop | status | doctor | setup | data | backup <new-directory>\nARKHE_PORT: default 3003. ARKHE_INTRA_DATA_DIR: default %LOCALAPPDATA%\\Arkhe\\Intra.\nUse credentials.json in the private data directory for first login.\nOllama and Rekor require separate configuration."); return 0; }
+            if (command is "help" or "--help" or "-h") { Console.WriteLine("Arkhe 0.1.0 local Windows x64\narkhe start | open | stop | status | doctor | setup | data | backup <new-directory> | update [--check | --apply --feed <url>]\nARKHE_PORT: default 3003. ARKHE_INTRA_DATA_DIR: default %LOCALAPPDATA%\\Arkhe\\Intra.\nUse credentials.json in the private data directory for first login.\nOllama and Rekor require separate configuration."); return 0; }
             if (command is "--version" or "version") { Console.WriteLine("0.1.0"); return 0; }
             Directory.CreateDirectory(Data);
             // Data contains credentials and signing keys. Restrict inheritance on Windows.
@@ -119,6 +119,8 @@ internal static class Program
                         Console.WriteLine($"RUNNING http://127.0.0.1:{port}\nPrivate accounts and keys: {Data}");
                         if (command == "open") Process.Start(new ProcessStartInfo($"http://127.0.0.1:{port}/login") { UseShellExecute = true });
                         return 0;
+                    case "update":
+                        return RunUpdate(args.Skip(1).ToArray());
                     default: throw new Exception("Unknown command. Use arkhe --help.");
                 }
             }
@@ -165,5 +167,81 @@ internal static class Program
     static async Task<bool> Healthy(int port)
     {
         try { using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(1) }; var json = await client.GetStringAsync($"http://127.0.0.1:{port}/api/health"); using var doc = JsonDocument.Parse(json); return doc.RootElement.GetProperty("service").GetString() == "arkhe-intra"; } catch { return false; }
+    }
+    static int RunUpdate(string[] updateArgs)
+    {
+        bool checkOnly = updateArgs.Contains("--check");
+        bool apply = updateArgs.Contains("--apply");
+        string? feedUrl = null;
+        for (int i = 0; i < updateArgs.Length - 1; i++)
+            if (updateArgs[i] == "--feed") feedUrl = updateArgs[i + 1];
+        string updaterConfigPath = Path.Combine(Root, "config", "updater.json");
+        string currentVersion = "0.1.0";
+        string requiredThumbprint = "";
+        bool requireAuthenticode = true;
+        if (File.Exists(updaterConfigPath))
+        {
+            using var cfg = JsonDocument.Parse(File.ReadAllText(updaterConfigPath));
+            if (cfg.RootElement.TryGetProperty("version", out var v) && v.GetString() is string vs) currentVersion = vs;
+            if (string.IsNullOrWhiteSpace(feedUrl) && cfg.RootElement.TryGetProperty("feedUrl", out var f)) feedUrl = f.GetString();
+            if (cfg.RootElement.TryGetProperty("publisherThumbprint", out var tp) && tp.GetString() is string tps) requiredThumbprint = tps;
+            if (cfg.RootElement.TryGetProperty("requireAuthenticode", out var ra)) requireAuthenticode = ra.GetBoolean();
+        }
+        if (string.IsNullOrWhiteSpace(feedUrl)) throw new Exception("No update feed URL configured. Pass --feed <https-url> or configure config/updater.json.");
+        if (!feedUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) throw new Exception("Update feed URL must use HTTPS.");
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        string manifestUrl = feedUrl.TrimEnd('/') + "/update-manifest.json";
+        string manifestBody = http.GetStringAsync(manifestUrl).GetAwaiter().GetResult();
+        using var manifest = JsonDocument.Parse(manifestBody);
+        string latestVersion = manifest.RootElement.GetProperty("version").GetString() ?? throw new Exception("Missing version in update-manifest.json");
+        Console.WriteLine($"Current: {currentVersion}; Available: {latestVersion}; Data preserved: {Data}");
+        if (checkOnly || !apply) return 0;
+        if (string.Equals(currentVersion, latestVersion, StringComparison.OrdinalIgnoreCase)) { Console.WriteLine("Already up to date."); return 0; }
+        var artifacts = manifest.RootElement.GetProperty("artifacts");
+        JsonElement installerArtifact = artifacts.TryGetProperty("velopackSetup", out var vp) ? vp : artifacts.GetProperty("msi");
+        string downloadUrl = installerArtifact.GetProperty("url").GetString() ?? throw new Exception("Missing artifact URL.");
+        string expectedSha256 = installerArtifact.GetProperty("sha256").GetString() ?? throw new Exception("Missing artifact SHA-256.");
+        string filename = Path.GetFileName(installerArtifact.GetProperty("filename").GetString() ?? "arkhe-update.exe");
+        string stagingDir = Path.Combine(Path.GetTempPath(), "arkhe-update-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(stagingDir);
+        string stagedInstaller = Path.Combine(stagingDir, filename);
+        try
+        {
+            byte[] payload = http.GetByteArrayAsync(downloadUrl).GetAwaiter().GetResult();
+            string actualSha256 = Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
+            if (!string.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                throw new Exception($"Update SHA-256 mismatch: expected {expectedSha256}, got {actualSha256}. Update aborted.");
+            File.WriteAllBytes(stagedInstaller, payload);
+            if (requireAuthenticode) VerifyAuthenticode(stagedInstaller, requiredThumbprint);
+            Stop();
+            var procInfo = new ProcessStartInfo(stagedInstaller) { UseShellExecute = false, CreateNoWindow = true };
+            if (filename.EndsWith(".msi", StringComparison.OrdinalIgnoreCase))
+            {
+                procInfo = new ProcessStartInfo("msiexec.exe") { UseShellExecute = false, CreateNoWindow = true };
+                procInfo.ArgumentList.Add("/i"); procInfo.ArgumentList.Add(stagedInstaller); procInfo.ArgumentList.Add("/qn");
+            }
+            else { procInfo.ArgumentList.Add("--silent"); }
+            using var installerProc = Process.Start(procInfo) ?? throw new Exception("Failed to launch verified update installer.");
+            installerProc.WaitForExit();
+            if (installerProc.ExitCode != 0) throw new Exception($"Update installer exited with code {installerProc.ExitCode}; previous installation and {Data} remain intact.");
+            Console.WriteLine($"Update {latestVersion} verified and applied. User data preserved at {Data}.");
+            return 0;
+        }
+        finally { try { Directory.Delete(stagingDir, true); } catch { } }
+    }
+    static void VerifyAuthenticode(string filePath, string requiredThumbprint)
+    {
+        var info = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        info.ArgumentList.Add("-NoProfile");
+        info.ArgumentList.Add("-NonInteractive");
+        info.ArgumentList.Add("-Command");
+        info.ArgumentList.Add("$sig = Get-AuthenticodeSignature -LiteralPath $env:ARKHE_VERIFY_TARGET; if ($sig.Status -ne 'Valid') { exit 2 }; Write-Output $sig.SignerCertificate.Thumbprint");
+        info.Environment["ARKHE_VERIFY_TARGET"] = filePath;
+        using var proc = Process.Start(info) ?? throw new Exception("Unable to verify Authenticode signature.");
+        string thumbprint = proc.StandardOutput.ReadToEnd().Trim();
+        proc.WaitForExit();
+        if (proc.ExitCode != 0) throw new Exception($"Authenticode signature verification failed for {Path.GetFileName(filePath)}.");
+        if (!string.IsNullOrWhiteSpace(requiredThumbprint) && !string.Equals(thumbprint, requiredThumbprint, StringComparison.OrdinalIgnoreCase))
+            throw new Exception($"Publisher certificate thumbprint mismatch: expected {requiredThumbprint}, got {thumbprint}.");
     }
 }

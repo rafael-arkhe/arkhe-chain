@@ -1,11 +1,83 @@
 use crate::regenerate::{AnchorError, CheckpointAnchor, CheckpointBinding};
-use arkhe_core::canonical::encode_value;
+use arkhe_core::{canonical::encode_value, Digest32};
+use arkhe_verify_core::release_keyset::{admit_with_domain, message_with_domain, DelegateSignature};
 use async_trait::async_trait;
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
 
 const CHECKPOINT_DOMAIN: &[u8] = b"AKG:WORMGRAPH:CHECKPOINT:v1\0";
+const WITNESS_DIGEST_DOMAIN: &[u8] = b"AKG:WORMGRAPH:WITNESS-DIGEST:v1\0";
+pub const WITNESS_SIG_DOMAIN: &[u8] = b"AKG:WORMGRAPH:WITNESS:v1\0";
+const TIMESTAMP_DOMAIN: &[u8] = b"AKG:WORMGRAPH:TIMESTAMP:v1\0";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WitnessCosignature {
+    pub public_key: [u8; 32],
+    pub signature_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WitnessQuorumTrust {
+    pub witness_public_keys: Vec<[u8; 32]>,
+    pub threshold: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalTimestampProof {
+    pub tsa_id: String,
+    pub tsa_public_key: [u8; 32],
+    pub checkpoint_digest: [u8; 32],
+    pub timestamp_secs: u64,
+    pub nonce: [u8; 32],
+    pub signature_hex: String,
+}
+
+impl ExternalTimestampProof {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut bytes = TIMESTAMP_DOMAIN.to_vec();
+        bytes.extend(encode_value(&json!({
+            "tsa_id": &self.tsa_id,
+            "tsa_public_key": hex::encode(self.tsa_public_key),
+            "checkpoint_digest": hex::encode(self.checkpoint_digest),
+            "timestamp_secs": self.timestamp_secs,
+            "nonce": hex::encode(self.nonce),
+        })));
+        bytes
+    }
+
+    pub fn sign(
+        tsa_id: String,
+        checkpoint_digest: [u8; 32],
+        timestamp_secs: u64,
+        nonce: [u8; 32],
+        tsa_key: &SigningKey,
+    ) -> Self {
+        let mut proof = Self {
+            tsa_id,
+            tsa_public_key: tsa_key.verifying_key().to_bytes(),
+            checkpoint_digest,
+            timestamp_secs,
+            nonce,
+            signature_hex: String::new(),
+        };
+        let sig = tsa_key.sign(&proof.signing_bytes());
+        proof.signature_hex = hex::encode(sig.to_bytes());
+        proof
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimestampTrust {
+    pub allowed_tsa_keys: Vec<[u8; 32]>,
+    pub max_clock_skew_secs: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +90,10 @@ pub struct CheckpointTrust {
     pub maximum_leaf_count: u64,
     pub earliest_issued_at: u64,
     pub latest_issued_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness_quorum: Option<WitnessQuorumTrust>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_trust: Option<TimestampTrust>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +110,10 @@ pub struct SignedCheckpoint {
     pub log_id: [u8; 32],
     pub issued_at: u64,
     pub signature_hex: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub witness_signatures: Vec<WitnessCosignature>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_timestamp: Option<ExternalTimestampProof>,
 }
 
 impl SignedCheckpoint {
@@ -55,7 +135,41 @@ impl SignedCheckpoint {
             log_id,
             issued_at,
             signature_hex,
+            witness_signatures: Vec::new(),
+            external_timestamp: None,
         }
+    }
+
+    /// Canonical 32-byte digest of this checkpoint cosigned by external witnesses and TSAs.
+    pub fn checkpoint_digest(&self) -> [u8; 32] {
+        Digest32::blake3(WITNESS_DIGEST_DOMAIN, &self.signing_bytes()).0
+    }
+
+    /// Produce an external witness cosignature over this checkpoint's digest.
+    pub fn sign_witness(&self, witness_key: &SigningKey) -> WitnessCosignature {
+        let msg = message_with_domain(WITNESS_SIG_DOMAIN, &self.checkpoint_digest());
+        let sig = witness_key.sign(&msg);
+        WitnessCosignature {
+            public_key: witness_key.verifying_key().to_bytes(),
+            signature_hex: hex::encode(sig.to_bytes()),
+        }
+    }
+
+    /// Produce an external trusted timestamp proof over this checkpoint's digest.
+    pub fn sign_timestamp(
+        &self,
+        tsa_id: String,
+        timestamp_secs: u64,
+        nonce: [u8; 32],
+        tsa_key: &SigningKey,
+    ) -> ExternalTimestampProof {
+        ExternalTimestampProof::sign(
+            tsa_id,
+            self.checkpoint_digest(),
+            timestamp_secs,
+            nonce,
+            tsa_key,
+        )
     }
 
     pub fn binding(&self) -> CheckpointBinding {
@@ -78,7 +192,7 @@ impl SignedCheckpoint {
     pub fn signing_bytes(&self) -> Vec<u8> {
         let peaks: Vec<String> = self.peaks.iter().map(hex::encode).collect();
         let mut bytes = CHECKPOINT_DOMAIN.to_vec();
-        bytes.extend(encode_value(&json!({
+        let mut value = json!({
             "profile": "arkhe-mmr@1",
             "tenant_id": &self.tenant_id,
             "stream_id": &self.stream_id,
@@ -90,8 +204,192 @@ impl SignedCheckpoint {
             "covered_up_to": hex::encode(self.covered_up_to),
             "log_id": hex::encode(self.log_id),
             "issued_at": self.issued_at
-        })));
+        });
+        if let Some(ref key_id) = self.key_id {
+            value
+                .as_object_mut()
+                .expect("json object")
+                .insert("key_id".into(), json!(key_id));
+        }
+        bytes.extend(encode_value(&value));
         bytes
+    }
+
+    /// SHA-256 imprint over the canonical checkpoint signing bytes for RFC 3161 timestamping.
+    pub fn timestamp_imprint(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(self.signing_bytes());
+        hasher.finalize().into()
+    }
+
+    /// Domain-separated payload signed by an independent witness cosigning the checkpoint root.
+    pub fn witness_signing_bytes(&self, timestamp: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(WITNESS_TIMESTAMP_DOMAIN.len() + 80);
+        out.extend_from_slice(WITNESS_TIMESTAMP_DOMAIN);
+        out.extend_from_slice(&self.root);
+        out.extend_from_slice(&self.log_id);
+        out.extend_from_slice(&self.leaf_count.to_be_bytes());
+        out.extend_from_slice(&timestamp.to_be_bytes());
+        out
+    }
+
+    /// Domain-separated payload signed by a pinned TSA verifying key over an RFC 3161 DER token.
+    pub fn rfc3161_signing_bytes(token_der: &[u8]) -> Vec<u8> {
+        let mut hasher = Sha256::new();
+        hasher.update(token_der);
+        let digest: [u8; 32] = hasher.finalize().into();
+        let mut out = Vec::with_capacity(RFC3161_ATTESTATION_DOMAIN.len() + 32);
+        out.extend_from_slice(RFC3161_ATTESTATION_DOMAIN);
+        out.extend_from_slice(&digest);
+        out
+    }
+
+    fn verify_log_signature(&self, trust: &CheckpointTrust) -> Result<(), AnchorError> {
+        let raw = hex::decode(&self.signature_hex)
+            .map_err(|_| AnchorError("invalid signature hex".into()))?;
+        let signature = Signature::from_slice(&raw)
+            .map_err(|_| AnchorError("invalid signature length".into()))?;
+        let payload = self.signing_bytes();
+
+        if !trust.rotated_keys.is_empty() {
+            if trust.rotated_keys.len() > MAX_ROTATED_KEYS {
+                return Err(AnchorError("rotated keyset exceeds bounds".into()));
+            }
+            let mut seen_ids = HashSet::with_capacity(trust.rotated_keys.len());
+            for entry in &trust.rotated_keys {
+                entry.validate()?;
+                if !seen_ids.insert(entry.key_id.as_str()) {
+                    return Err(AnchorError("duplicate key_id in rotated_keys".into()));
+                }
+            }
+            if let Some(ref kid) = self.key_id {
+                let entry = trust
+                    .rotated_keys
+                    .iter()
+                    .find(|k| k.key_id == *kid)
+                    .ok_or_else(|| AnchorError("unknown checkpoint key_id".into()))?;
+                if !entry.is_active_at(self.issued_at) {
+                    return Err(AnchorError(
+                        "checkpoint signing key expired or revoked for issued_at".into(),
+                    ));
+                }
+                let key = entry.validate()?;
+                return key
+                    .verify_strict(&payload, &signature)
+                    .map_err(|_| AnchorError("checkpoint signature rejected".into()));
+            }
+            for entry in &trust.rotated_keys {
+                if !entry.is_active_at(self.issued_at) {
+                    continue;
+                }
+                let key = entry.validate()?;
+                if key.verify_strict(&payload, &signature).is_ok() {
+                    return Ok(());
+                }
+            }
+            return Err(AnchorError(
+                "checkpoint signature rejected or key expired/revoked".into(),
+            ));
+        }
+
+        if trust.public_key == [0; 32] {
+            return Err(AnchorError(
+                "checkpoint trust binding or bounds rejected".into(),
+            ));
+        }
+        let key = VerifyingKey::from_bytes(&trust.public_key)
+            .map_err(|_| AnchorError("invalid trust key".into()))?;
+        if key.is_weak() {
+            return Err(AnchorError("weak trust key".into()));
+        }
+        key.verify_strict(&payload, &signature)
+            .map_err(|_| AnchorError("checkpoint signature rejected".into()))
+    }
+
+    fn verify_timestamp(&self, trust: &CheckpointTrust) -> Result<(), AnchorError> {
+        let Some(ref ts_trust) = trust.timestamp_authority else {
+            return Ok(());
+        };
+        if ts_trust.trusted_authorities.is_empty()
+            || ts_trust.trusted_authorities.len() > MAX_AUTHORITIES
+        {
+            return Err(AnchorError("invalid timestamp authority trust set".into()));
+        }
+        let Some(ref proof) = self.timestamp_proof else {
+            if ts_trust.required {
+                return Err(AnchorError(
+                    "required external timestamp proof missing".into(),
+                ));
+            }
+            return Ok(());
+        };
+
+        let check_authority_key = |id: &str| -> Result<VerifyingKey, AnchorError> {
+            let key_bytes = ts_trust
+                .trusted_authorities
+                .get(id)
+                .ok_or_else(|| AnchorError("untrusted timestamp authority".into()))?;
+            let key = VerifyingKey::from_bytes(key_bytes)
+                .map_err(|_| AnchorError("invalid timestamp authority key".into()))?;
+            if key.is_weak() {
+                return Err(AnchorError("weak timestamp authority key".into()));
+            }
+            Ok(key)
+        };
+
+        let check_time_bounds = |external_ts: u64| -> Result<(), AnchorError> {
+            if external_ts < trust.earliest_issued_at || external_ts > trust.latest_issued_at {
+                return Err(AnchorError(
+                    "external timestamp outside checkpoint trust window".into(),
+                ));
+            }
+            if external_ts.abs_diff(self.issued_at) > ts_trust.max_skew_secs {
+                return Err(AnchorError(
+                    "external timestamp exceeds allowed clock skew".into(),
+                ));
+            }
+            Ok(())
+        };
+
+        match proof {
+            TimestampProof::WitnessCosignature {
+                witness_id,
+                timestamp,
+                signature_hex,
+            } => {
+                check_time_bounds(*timestamp)?;
+                let key = check_authority_key(witness_id)?;
+                let raw = hex::decode(signature_hex)
+                    .map_err(|_| AnchorError("invalid witness signature hex".into()))?;
+                let sig = Signature::from_slice(&raw)
+                    .map_err(|_| AnchorError("invalid witness signature length".into()))?;
+                key.verify_strict(&self.witness_signing_bytes(*timestamp), &sig)
+                    .map_err(|_| AnchorError("witness cosignature rejected".into()))
+            }
+            TimestampProof::Rfc3161Token {
+                tsa_id,
+                token_der_hex,
+                gen_time,
+                message_imprint_hex,
+                tsa_signature_hex,
+            } => {
+                check_time_bounds(*gen_time)?;
+                let expected_imprint = self.timestamp_imprint();
+                if *message_imprint_hex != hex::encode(expected_imprint) {
+                    return Err(AnchorError("RFC 3161 message_imprint_hex mismatch".into()));
+                }
+                let der = hex::decode(token_der_hex)
+                    .map_err(|_| AnchorError("invalid RFC 3161 DER hex".into()))?;
+                verify_rfc3161_der(&der, &expected_imprint, *gen_time)?;
+                let key = check_authority_key(tsa_id)?;
+                let raw = hex::decode(tsa_signature_hex)
+                    .map_err(|_| AnchorError("invalid TSA signature hex".into()))?;
+                let sig = Signature::from_slice(&raw)
+                    .map_err(|_| AnchorError("invalid TSA signature length".into()))?;
+                key.verify_strict(&Self::rfc3161_signing_bytes(&der), &sig)
+                    .map_err(|_| AnchorError("RFC 3161 TSA signature rejected".into()))
+            }
+        }
     }
 
     pub fn verify(
@@ -110,7 +408,6 @@ impl SignedCheckpoint {
 
         if trust.log_id == [0; 32]
             || self.log_id != trust.log_id
-            || trust.public_key == [0; 32]
             || trust.tenant_id != binding.tenant_id
             || trust.stream_id != binding.stream_id
             || trust.minimum_leaf_count == 0
@@ -138,7 +435,69 @@ impl SignedCheckpoint {
         let signature = Signature::from_slice(&raw)
             .map_err(|_| AnchorError("invalid signature length".into()))?;
         key.verify_strict(&self.signing_bytes(), &signature)
-            .map_err(|_| AnchorError("checkpoint signature rejected".into()))
+            .map_err(|_| AnchorError("checkpoint signature rejected".into()))?;
+
+        let checkpoint_digest = self.checkpoint_digest();
+
+        // Verify k-of-n external witness cosignatures using shared release_keyset threshold logic.
+        if let Some(quorum) = &trust.witness_quorum {
+            let mut delegates = Vec::with_capacity(self.witness_signatures.len());
+            for vote in &self.witness_signatures {
+                let raw_sig = hex::decode(&vote.signature_hex)
+                    .map_err(|_| AnchorError("invalid witness signature hex".into()))?;
+                let sig_bytes: [u8; 64] = raw_sig
+                    .try_into()
+                    .map_err(|_| AnchorError("invalid witness signature length".into()))?;
+                delegates.push(DelegateSignature {
+                    public_key: vote.public_key,
+                    signature: sig_bytes,
+                });
+            }
+            admit_with_domain(
+                WITNESS_SIG_DOMAIN,
+                &checkpoint_digest,
+                &quorum.witness_public_keys,
+                quorum.threshold,
+                &delegates,
+            )
+            .map_err(|reason| AnchorError(format!("external witness quorum rejected: {reason}")))?;
+        }
+
+        // Verify external trusted timestamp proof if required by trust policy.
+        if let Some(ts_trust) = &trust.timestamp_trust {
+            if ts_trust.allowed_tsa_keys.is_empty() {
+                return Err(AnchorError("empty allowed TSA keyset".into()));
+            }
+            let ts = self
+                .external_timestamp
+                .as_ref()
+                .ok_or_else(|| AnchorError("missing external timestamp proof".into()))?;
+            if ts.tsa_id.trim().is_empty()
+                || ts.checkpoint_digest != checkpoint_digest
+                || !ts_trust.allowed_tsa_keys.contains(&ts.tsa_public_key)
+                || ts.timestamp_secs < trust.earliest_issued_at
+                || ts.timestamp_secs > trust.latest_issued_at
+                || ts.timestamp_secs.abs_diff(self.issued_at) > ts_trust.max_clock_skew_secs
+            {
+                return Err(AnchorError(
+                    "external timestamp binding or clock skew rejected".into(),
+                ));
+            }
+            let tsa_vk = VerifyingKey::from_bytes(&ts.tsa_public_key)
+                .map_err(|_| AnchorError("invalid TSA public key".into()))?;
+            if tsa_vk.is_weak() {
+                return Err(AnchorError("weak TSA public key".into()));
+            }
+            let raw_ts_sig = hex::decode(&ts.signature_hex)
+                .map_err(|_| AnchorError("invalid TSA signature hex".into()))?;
+            let ts_sig = Signature::from_slice(&raw_ts_sig)
+                .map_err(|_| AnchorError("invalid TSA signature length".into()))?;
+            tsa_vk
+                .verify_strict(&ts.signing_bytes(), &ts_sig)
+                .map_err(|_| AnchorError("external timestamp signature rejected".into()))?;
+        }
+
+        Ok(())
     }
 }
 
@@ -217,6 +576,8 @@ mod tests {
             maximum_leaf_count: 1000,
             earliest_issued_at: 1_000,
             latest_issued_at: 2_000,
+            witness_quorum: None,
+            timestamp_trust: None,
         }
     }
 
@@ -261,9 +622,209 @@ mod tests {
         assert!(checkpoint.verify(&binding(), &trust()).is_err());
     }
 
+    #[test]
+    fn rfc3161_timestamp_token_verifies_and_rejects_tampering() {
+        let tsa_key = SigningKey::from_bytes(&[88u8; 32]);
+        let mut checkpoint = signed();
+        let imprint = checkpoint.timestamp_imprint();
+        let gen_time = 1_505;
+        let der = build_rfc3161_tst_info_der(&imprint, 42, gen_time);
+        let tsa_sig = tsa_key.sign(&SignedCheckpoint::rfc3161_signing_bytes(&der));
+        checkpoint.timestamp_proof = Some(TimestampProof::Rfc3161Token {
+            tsa_id: "tsa-prod-1".into(),
+            token_der_hex: hex::encode(&der),
+            gen_time,
+            message_imprint_hex: hex::encode(imprint),
+            tsa_signature_hex: hex::encode(tsa_sig.to_bytes()),
+        });
+
+        let mut t = trust();
+        t.timestamp_authority = Some(TimestampTrust {
+            trusted_authorities: BTreeMap::from([(
+                "tsa-prod-1".into(),
+                tsa_key.verifying_key().to_bytes(),
+            )]),
+            max_skew_secs: 60,
+            required: true,
+        });
+
+        assert!(checkpoint.verify(&binding(), &t).is_ok());
+
+        // Missing required timestamp is rejected.
+        let mut missing = checkpoint.clone();
+        missing.timestamp_proof = None;
+        assert!(missing.verify(&binding(), &t).is_err());
+
+        // Skew exceeding max_skew_secs is rejected.
+        let mut skewed = checkpoint.clone();
+        let bad_time = 1_700;
+        let bad_der = build_rfc3161_tst_info_der(&imprint, 43, bad_time);
+        let bad_sig = tsa_key.sign(&SignedCheckpoint::rfc3161_signing_bytes(&bad_der));
+        skewed.timestamp_proof = Some(TimestampProof::Rfc3161Token {
+            tsa_id: "tsa-prod-1".into(),
+            token_der_hex: hex::encode(&bad_der),
+            gen_time: bad_time,
+            message_imprint_hex: hex::encode(imprint),
+            tsa_signature_hex: hex::encode(bad_sig.to_bytes()),
+        });
+        assert!(skewed.verify(&binding(), &t).is_err());
+
+        // Tampered DER is rejected.
+        let mut tampered_der = der;
+        tampered_der[4] ^= 0xff;
+        let mut bad_cp = checkpoint;
+        bad_cp.timestamp_proof = Some(TimestampProof::Rfc3161Token {
+            tsa_id: "tsa-prod-1".into(),
+            token_der_hex: hex::encode(&tampered_der),
+            gen_time,
+            message_imprint_hex: hex::encode(imprint),
+            tsa_signature_hex: hex::encode(tsa_sig.to_bytes()),
+        });
+        assert!(bad_cp.verify(&binding(), &t).is_err());
+    }
+
+    #[test]
+    fn witness_cosignature_verifies_and_rejects_untrusted_witness() {
+        let witness_key = SigningKey::from_bytes(&[89u8; 32]);
+        let mut checkpoint = signed();
+        let witness_ts = 1_502;
+        let sig = witness_key.sign(&checkpoint.witness_signing_bytes(witness_ts));
+        checkpoint.timestamp_proof = Some(TimestampProof::WitnessCosignature {
+            witness_id: "witness-eu-1".into(),
+            timestamp: witness_ts,
+            signature_hex: hex::encode(sig.to_bytes()),
+        });
+        let mut t = trust();
+        t.timestamp_authority = Some(TimestampTrust {
+            trusted_authorities: BTreeMap::from([(
+                "witness-eu-1".into(),
+                witness_key.verifying_key().to_bytes(),
+            )]),
+            max_skew_secs: 30,
+            required: true,
+        });
+        assert!(checkpoint.verify(&binding(), &t).is_ok());
+
+        // Wrong witness key rejected.
+        t.timestamp_authority = Some(TimestampTrust {
+            trusted_authorities: BTreeMap::from([(
+                "witness-eu-1".into(),
+                SigningKey::from_bytes(&[90u8; 32])
+                    .verifying_key()
+                    .to_bytes(),
+            )]),
+            max_skew_secs: 30,
+            required: true,
+        });
+        assert!(checkpoint.verify(&binding(), &t).is_err());
+    }
+
+    #[test]
+    fn rotated_log_keys_reject_expired_or_revoked_while_preserving_historical_window() {
+        let old_key = SigningKey::from_bytes(&[71u8; 32]);
+        let new_key = SigningKey::from_bytes(&[72u8; 32]);
+        let mut t = trust();
+        t.public_key = [0; 32];
+        t.earliest_issued_at = 1_000;
+        t.latest_issued_at = 3_000;
+        t.rotated_keys = vec![
+            TrustedKey {
+                key_id: "log-v1".into(),
+                public_key: old_key.verifying_key().to_bytes(),
+                valid_from: 1_000,
+                valid_until: 2_000,
+                revoked_at: Some(1_800),
+            },
+            TrustedKey {
+                key_id: "log-v2".into(),
+                public_key: new_key.verifying_key().to_bytes(),
+                valid_from: 1_750,
+                valid_until: 3_000,
+                revoked_at: None,
+            },
+        ];
+
+        // Historical checkpoint signed by log-v1 BEFORE revocation (1500 < 1800) verifies.
+        let mut historical =
+            SignedCheckpoint::from_binding(&binding(), [9u8; 32], 1_500, String::new());
+        historical.key_id = Some("log-v1".into());
+        historical.signature_hex =
+            hex::encode(old_key.sign(&historical.signing_bytes()).to_bytes());
+        assert!(historical.verify(&binding(), &t).is_ok());
+
+        // Checkpoint signed by log-v1 AT/AFTER revocation (1800 >= 1800) is rejected.
+        let mut revoked_cp =
+            SignedCheckpoint::from_binding(&binding(), [9u8; 32], 1_800, String::new());
+        revoked_cp.key_id = Some("log-v1".into());
+        revoked_cp.signature_hex =
+            hex::encode(old_key.sign(&revoked_cp.signing_bytes()).to_bytes());
+        assert!(revoked_cp.verify(&binding(), &t).is_err());
+
+        // Checkpoint signed by log-v2 after rotation verifies.
+        let mut rotated_cp =
+            SignedCheckpoint::from_binding(&binding(), [9u8; 32], 2_200, String::new());
+        rotated_cp.key_id = Some("log-v2".into());
+        rotated_cp.signature_hex =
+            hex::encode(new_key.sign(&rotated_cp.signing_bytes()).to_bytes());
+        assert!(rotated_cp.verify(&binding(), &t).is_ok());
+    }
+
     #[tokio::test]
     async fn signed_anchor_wraps_verified_checkpoint() {
         let anchor = SignedCheckpointAnchor::new(trust(), signed());
         assert!(anchor.verify(&binding()).await.is_ok());
+    }
+
+    #[test]
+    fn signed_checkpoint_verifies_witness_quorum_and_external_timestamp() {
+        let w1 = SigningKey::from_bytes(&[71u8; 32]);
+        let w2 = SigningKey::from_bytes(&[72u8; 32]);
+        let w3 = SigningKey::from_bytes(&[73u8; 32]);
+        let tsa = SigningKey::from_bytes(&[74u8; 32]);
+
+        let mut cp = signed();
+        cp.witness_signatures = vec![cp.sign_witness(&w1), cp.sign_witness(&w2)];
+        cp.external_timestamp = Some(cp.sign_timestamp(
+            "arkhe-tsa-1".into(),
+            1_505,
+            [0x22u8; 32],
+            &tsa,
+        ));
+
+        let mut t = trust();
+        t.witness_quorum = Some(WitnessQuorumTrust {
+            witness_public_keys: vec![
+                w1.verifying_key().to_bytes(),
+                w2.verifying_key().to_bytes(),
+                w3.verifying_key().to_bytes(),
+            ],
+            threshold: 2,
+        });
+        t.timestamp_trust = Some(TimestampTrust {
+            allowed_tsa_keys: vec![tsa.verifying_key().to_bytes()],
+            max_clock_skew_secs: 30,
+        });
+
+        assert!(cp.verify(&binding(), &t).is_ok());
+
+        // Fewer than k witnesses rejected.
+        let mut short = cp.clone();
+        short.witness_signatures.pop();
+        assert!(short.verify(&binding(), &t).is_err());
+
+        // Excessive clock skew rejected.
+        let mut skewed = cp.clone();
+        skewed.external_timestamp = Some(skewed.sign_timestamp(
+            "arkhe-tsa-1".into(),
+            1_600,
+            [0x22u8; 32],
+            &tsa,
+        ));
+        assert!(skewed.verify(&binding(), &t).is_err());
+
+        // Missing external timestamp rejected when required.
+        let mut no_ts = cp;
+        no_ts.external_timestamp = None;
+        assert!(no_ts.verify(&binding(), &t).is_err());
     }
 }

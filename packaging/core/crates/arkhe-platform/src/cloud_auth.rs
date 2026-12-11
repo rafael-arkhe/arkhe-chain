@@ -1,0 +1,574 @@
+//! Multi-tenant cloud IAM, OIDC/SSO EdDSA JWT verification, distributed token
+//! revocation, KMS/HSM operator key custody with rotation, and per-tenant
+//! token-bucket rate limiting.
+//!
+//! Guardrail: KMS/HSM key rings manage **operator** platform keys (caller auth
+//! signing and verification). Customer receipt signing private keys are NEVER
+//! stored or handled here; customers own their `trust.json` trust roots.
+
+use crate::{valid_id, valid_key, CallerAuthKey, CallerToken};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::Mutex;
+
+pub const KMS_KEYRING_SCHEMA: &str = "arkhe-kms-keyring/v1";
+pub const OIDC_CONFIG_SCHEMA: &str = "arkhe-oidc-config/v1";
+
+/// Lifecycle status of a KMS/HSM-managed operator key version.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum KmsKeyStatus {
+    /// Used to sign new tokens and verify existing tokens.
+    Active,
+    /// Accepted for verification during zero-downtime rotation grace window.
+    VerifyOnly,
+    /// Rejected for both signing and verification.
+    Retired,
+}
+
+/// One versioned operator public key backed by a cloud KMS/HSM key ARN.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct KmsKeyVersion {
+    pub kid: String,
+    pub kms_key_arn: String,
+    pub public_key_hex: String,
+    pub status: KmsKeyStatus,
+    pub created_at: i64,
+    pub rotates_at: i64,
+    pub expires_at: i64,
+}
+
+/// Operator-only KMS/HSM key ring supporting zero-downtime key rotation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct KmsKeyRing {
+    pub schema: String,
+    /// Explicitly records that customer signing private keys are out of scope.
+    pub custody_scope: String,
+    pub keys: Vec<KmsKeyVersion>,
+}
+
+impl KmsKeyRing {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let ring: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        ring.validate()?;
+        Ok(ring)
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.schema != KMS_KEYRING_SCHEMA {
+            anyhow::bail!("kms keyring schema is not {KMS_KEYRING_SCHEMA}");
+        }
+        if self.custody_scope != "operator-auth-only" {
+            anyhow::bail!("kms keyring custody_scope must be 'operator-auth-only'");
+        }
+        if self.keys.is_empty() {
+            anyhow::bail!("kms keyring must contain at least one key version");
+        }
+        let mut active_count = 0usize;
+        let mut seen_kids = BTreeMap::new();
+        for key in &self.keys {
+            if !valid_key(&key.kid) || key.kms_key_arn.trim().is_empty() {
+                anyhow::bail!("kms key kid or kms_key_arn is invalid");
+            }
+            if seen_kids.insert(key.kid.clone(), ()).is_some() {
+                anyhow::bail!("duplicate kms key id {}", key.kid);
+            }
+            if key.expires_at <= key.created_at || key.rotates_at <= key.created_at {
+                anyhow::bail!("kms key {} timestamps are invalid", key.kid);
+            }
+            parse_ed25519_pub(&key.public_key_hex)?;
+            if key.status == KmsKeyStatus::Active {
+                active_count += 1;
+            }
+        }
+        if active_count != 1 {
+            anyhow::bail!("kms keyring must have exactly one active key version");
+        }
+        Ok(())
+    }
+
+    /// Return all key versions currently valid for verification at `now_unix`.
+    pub fn verification_keys(&self, now_unix: i64) -> Vec<&KmsKeyVersion> {
+        self.keys
+            .iter()
+            .filter(|k| {
+                matches!(k.status, KmsKeyStatus::Active | KmsKeyStatus::VerifyOnly)
+                    && now_unix >= k.created_at
+                    && now_unix < k.expires_at
+            })
+            .collect()
+    }
+
+    /// Returns true if the active key has reached or passed `rotates_at`.
+    pub fn needs_rotation(&self, now_unix: i64) -> bool {
+        self.keys
+            .iter()
+            .find(|k| k.status == KmsKeyStatus::Active)
+            .is_some_and(|k| now_unix >= k.rotates_at)
+    }
+
+    /// Verify an operator-signed [`CallerToken`] against any non-retired,
+    /// non-expired key version in the ring.
+    pub fn verify_caller_token(&self, token: &CallerToken, now_unix: i64) -> anyhow::Result<String> {
+        for key in self.verification_keys(now_unix) {
+            let auth_key = CallerAuthKey {
+                schema: crate::CALLER_AUTH_KEY_SCHEMA.to_string(),
+                public_key_hex: key.public_key_hex.clone(),
+            };
+            if crate::verify_caller_token(token, &auth_key, now_unix).is_ok() {
+                return Ok(key.kid.clone());
+            }
+        }
+        anyhow::bail!("caller token did not verify against any active or grace-period KMS key")
+    }
+}
+
+/// Ed25519 JWK entry for OIDC/SSO JWT verification.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct JwkEd25519 {
+    pub kid: String,
+    pub public_key_hex: String,
+    #[serde(default = "default_true")]
+    pub active: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// OIDC/SSO verifier configuration for multi-tenant cloud JWTs (EdDSA / Ed25519).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OidcConfig {
+    pub schema: String,
+    pub issuer: String,
+    pub audience: String,
+    #[serde(default)]
+    pub clock_skew_seconds: i64,
+    pub jwks: Vec<JwkEd25519>,
+}
+
+impl OidcConfig {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let cfg: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.schema != OIDC_CONFIG_SCHEMA {
+            anyhow::bail!("oidc config schema is not {OIDC_CONFIG_SCHEMA}");
+        }
+        if self.issuer.trim().is_empty() || self.audience.trim().is_empty() {
+            anyhow::bail!("oidc issuer and audience must be non-empty");
+        }
+        if self.clock_skew_seconds < 0 || self.clock_skew_seconds > 300 {
+            anyhow::bail!("oidc clock_skew_seconds must be 0..=300");
+        }
+        if self.jwks.is_empty() {
+            anyhow::bail!("oidc config must contain at least one JWK");
+        }
+        for jwk in &self.jwks {
+            if !valid_key(&jwk.kid) {
+                anyhow::bail!("invalid jwk kid");
+            }
+            parse_ed25519_pub(&jwk.public_key_hex)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct JwtHeader {
+    alg: String,
+    typ: String,
+    kid: String,
+}
+
+/// Verified OIDC/SSO JWT claims bound to a tenant and metering seat.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OidcClaims {
+    pub iss: String,
+    pub aud: String,
+    pub sub: String,
+    pub jti: String,
+    pub iat: i64,
+    #[serde(default)]
+    pub nbf: Option<i64>,
+    pub exp: i64,
+    pub tenant: String,
+    pub seat: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
+/// Sign an EdDSA (Ed25519) OIDC JWT for testing or operator issuance.
+pub fn sign_oidc_jwt(kid: &str, claims: &OidcClaims, seed: [u8; 32]) -> anyhow::Result<String> {
+    if !valid_key(kid) || !valid_id(&claims.tenant) || !valid_id(&claims.seat) || !valid_key(&claims.jti) {
+        anyhow::bail!("oidc jwt fields out of range");
+    }
+    let header = JwtHeader {
+        alg: "EdDSA".to_string(),
+        typ: "JWT".to_string(),
+        kid: kid.to_string(),
+    };
+    let h_b64 = b64url_encode(&serde_json::to_vec(&header)?);
+    let p_b64 = b64url_encode(&serde_json::to_vec(claims)?);
+    let signing_input = format!("{h_b64}.{p_b64}");
+    let key = SigningKey::from_bytes(&seed);
+    let sig = key.sign(signing_input.as_bytes());
+    let s_b64 = b64url_encode(&sig.to_bytes());
+    Ok(format!("{signing_input}.{s_b64}"))
+}
+
+/// Verify an EdDSA (Ed25519) OIDC JWT against [`OidcConfig`] at `now_unix`.
+pub fn verify_oidc_jwt(
+    jwt: &str,
+    config: &OidcConfig,
+    now_unix: i64,
+) -> anyhow::Result<OidcClaims> {
+    let parts: Vec<&str> = jwt.split('.').collect();
+    if parts.len() != 3 {
+        anyhow::bail!("jwt must have three dot-separated segments");
+    }
+    let header_bytes = b64url_decode(parts[0])?;
+    let payload_bytes = b64url_decode(parts[1])?;
+    let sig_bytes = b64url_decode(parts[2])?;
+
+    let header: JwtHeader = serde_json::from_slice(&header_bytes)?;
+    if header.alg != "EdDSA" || header.typ != "JWT" {
+        anyhow::bail!("unsupported jwt alg or typ");
+    }
+    let jwk = config
+        .jwks
+        .iter()
+        .find(|j| j.kid == header.kid && j.active)
+        .ok_or_else(|| anyhow::anyhow!("unknown or inactive jwk kid {}", header.kid))?;
+    let vk = parse_ed25519_pub(&jwk.public_key_hex)?;
+    let sig = Signature::from_slice(&sig_bytes)
+        .map_err(|_| anyhow::anyhow!("invalid jwt signature length"))?;
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    vk.verify_strict(signing_input.as_bytes(), &sig)
+        .map_err(|_| anyhow::anyhow!("jwt signature verification failed"))?;
+
+    let claims: OidcClaims = serde_json::from_slice(&payload_bytes)?;
+    if claims.iss != config.issuer || claims.aud != config.audience {
+        anyhow::bail!("jwt issuer or audience mismatch");
+    }
+    if !valid_id(&claims.tenant) || !valid_id(&claims.seat) || !valid_key(&claims.jti) || claims.sub.is_empty() {
+        anyhow::bail!("jwt claims out of range");
+    }
+    let skew = config.clock_skew_seconds;
+    if now_unix - skew >= claims.exp {
+        anyhow::bail!("jwt is expired");
+    }
+    if let Some(nbf) = claims.nbf {
+        if now_unix + skew < nbf {
+            anyhow::bail!("jwt is not yet valid");
+        }
+    }
+    if now_unix + skew < claims.iat {
+        anyhow::bail!("jwt issued in the future");
+    }
+    Ok(claims)
+}
+
+/// Distributed-sync token revocation list keyed by `jti` or `nonce`.
+#[derive(Debug, Default)]
+pub struct RevocationList {
+    entries: Mutex<HashMap<String, i64>>,
+}
+
+impl RevocationList {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Revoke a token identifier (`jti` or `nonce`) until `expires_at` unix seconds.
+    pub fn revoke(&self, token_id: &str, expires_at: i64) -> anyhow::Result<()> {
+        if !valid_key(token_id) {
+            anyhow::bail!("invalid revocation token id");
+        }
+        let mut guard = self.entries.lock().expect("revocation lock");
+        guard.insert(token_id.to_string(), expires_at);
+        Ok(())
+    }
+
+    /// Returns true if `token_id` is currently revoked at `now_unix`.
+    pub fn is_revoked(&self, token_id: &str, now_unix: i64) -> bool {
+        let guard = self.entries.lock().expect("revocation lock");
+        guard
+            .get(token_id)
+            .is_some_and(|exp| *exp == 0 || now_unix < *exp)
+    }
+
+    /// Prune expired revocation entries to bound memory.
+    pub fn prune_expired(&self, now_unix: i64) -> usize {
+        let mut guard = self.entries.lock().expect("revocation lock");
+        let before = guard.len();
+        guard.retain(|_, exp| *exp == 0 || now_unix < *exp);
+        before - guard.len()
+    }
+}
+
+/// Decision returned by [`TenantRateLimiter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimitDecision {
+    pub allowed: bool,
+    pub remaining: u64,
+    pub retry_after_seconds: u64,
+}
+
+#[derive(Debug, Clone)]
+struct Bucket {
+    tokens: f64,
+    last_refill_ms: u64,
+}
+
+/// Per-tenant token-bucket rate limiter ensuring strict tenant isolation:
+/// exhausting tenant A's bucket never throttles tenant B.
+#[derive(Debug)]
+pub struct TenantRateLimiter {
+    capacity: f64,
+    refill_per_second: f64,
+    buckets: Mutex<HashMap<String, Bucket>>,
+}
+
+impl TenantRateLimiter {
+    pub fn new(capacity: u64, refill_per_second: u64) -> anyhow::Result<Self> {
+        if capacity == 0 || refill_per_second == 0 {
+            anyhow::bail!("rate limit capacity and refill_per_second must be >= 1");
+        }
+        Ok(Self {
+            capacity: capacity as f64,
+            refill_per_second: refill_per_second as f64,
+            buckets: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Consume 1 token for `tenant_key` at `now_ms` (milliseconds since epoch).
+    pub fn check_at(&self, tenant_key: &str, now_ms: u64) -> RateLimitDecision {
+        let mut guard = self.buckets.lock().expect("rate limiter lock");
+        let bucket = guard.entry(tenant_key.to_string()).or_insert(Bucket {
+            tokens: self.capacity,
+            last_refill_ms: now_ms,
+        });
+        if now_ms > bucket.last_refill_ms {
+            let elapsed_secs = (now_ms - bucket.last_refill_ms) as f64 / 1000.0;
+            bucket.tokens = (bucket.tokens + elapsed_secs * self.refill_per_second).min(self.capacity);
+            bucket.last_refill_ms = now_ms;
+        }
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            RateLimitDecision {
+                allowed: true,
+                remaining: bucket.tokens.floor() as u64,
+                retry_after_seconds: 0,
+            }
+        } else {
+            let needed = 1.0 - bucket.tokens;
+            let retry_after = (needed / self.refill_per_second).ceil().max(1.0) as u64;
+            RateLimitDecision {
+                allowed: false,
+                remaining: 0,
+                retry_after_seconds: retry_after,
+            }
+        }
+    }
+}
+
+fn parse_ed25519_pub(hex_str: &str) -> anyhow::Result<VerifyingKey> {
+    let bytes = hex::decode(hex_str)?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("ed25519 public key must be 32 bytes"))?;
+    Ok(VerifyingKey::from_bytes(&arr)?)
+}
+
+/// RFC 4648 base64url encoding without padding.
+pub fn b64url_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// RFC 4648 base64url decoding without padding.
+pub fn b64url_decode(input: &str) -> anyhow::Result<Vec<u8>> {
+    fn val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    if bytes.len() % 4 == 1 {
+        anyhow::bail!("invalid base64url length");
+    }
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    for chunk in bytes.chunks(4) {
+        let mut vals = [0u32; 4];
+        for (i, &b) in chunk.iter().enumerate() {
+            vals[i] = val(b).ok_or_else(|| anyhow::anyhow!("invalid base64url byte"))?;
+        }
+        let n = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
+        out.push(((n >> 16) & 0xff) as u8);
+        if chunk.len() > 2 {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push((n & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oidc_jwt_sign_verify_and_reject_tamper_or_expiry() {
+        let seed = [0x33u8; 32];
+        let pub_hex = hex::encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+        let cfg = OidcConfig {
+            schema: OIDC_CONFIG_SCHEMA.into(),
+            issuer: "https://idp.arkhe.cloud".into(),
+            audience: "arkhe-verify-api".into(),
+            clock_skew_seconds: 30,
+            jwks: vec![JwkEd25519 {
+                kid: "idp-2026-q4".into(),
+                public_key_hex: pub_hex,
+                active: true,
+            }],
+        };
+        cfg.validate().unwrap();
+        let claims = OidcClaims {
+            iss: cfg.issuer.clone(),
+            aud: cfg.audience.clone(),
+            sub: "user-123".into(),
+            jti: "jti-abc-1".into(),
+            iat: 1_700_000_000,
+            nbf: Some(1_700_000_000),
+            exp: 1_700_003_600,
+            tenant: "acme".into(),
+            seat: "acme-prod".into(),
+            roles: vec!["verifier".into()],
+        };
+        let token = sign_oidc_jwt("idp-2026-q4", &claims, seed).unwrap();
+        let verified = verify_oidc_jwt(&token, &cfg, 1_700_000_100).unwrap();
+        assert_eq!(verified, claims);
+
+        // Expired past clock skew -> rejected.
+        assert!(verify_oidc_jwt(&token, &cfg, 1_700_003_700).is_err());
+
+        // Tampered payload -> rejected.
+        let mut parts: Vec<String> = token.split('.').map(str::to_owned).collect();
+        let mut bad_claims = claims.clone();
+        bad_claims.tenant = "other".into();
+        parts[1] = b64url_encode(&serde_json::to_vec(&bad_claims).unwrap());
+        let tampered = parts.join(".");
+        assert!(verify_oidc_jwt(&tampered, &cfg, 1_700_000_100).is_err());
+    }
+
+    #[test]
+    fn kms_keyring_supports_zero_downtime_rotation_and_rejects_retired() {
+        let seed_v1 = [0x11u8; 32];
+        let seed_v2 = [0x22u8; 32];
+        let seed_v0 = [0x01u8; 32];
+        let pub_hex = |s: [u8; 32]| hex::encode(SigningKey::from_bytes(&s).verifying_key().to_bytes());
+        let ring = KmsKeyRing {
+            schema: KMS_KEYRING_SCHEMA.into(),
+            custody_scope: "operator-auth-only".into(),
+            keys: vec![
+                KmsKeyVersion {
+                    kid: "k-v0".into(),
+                    kms_key_arn: "arn:aws:kms:us-east-1:111122223333:key/v0".into(),
+                    public_key_hex: pub_hex(seed_v0),
+                    status: KmsKeyStatus::Retired,
+                    created_at: 1_600_000_000,
+                    rotates_at: 1_650_000_000,
+                    expires_at: 1_800_000_000,
+                },
+                KmsKeyVersion {
+                    kid: "k-v1".into(),
+                    kms_key_arn: "arn:aws:kms:us-east-1:111122223333:key/v1".into(),
+                    public_key_hex: pub_hex(seed_v1),
+                    status: KmsKeyStatus::VerifyOnly,
+                    created_at: 1_690_000_000,
+                    rotates_at: 1_700_000_000,
+                    expires_at: 1_710_000_000,
+                },
+                KmsKeyVersion {
+                    kid: "k-v2".into(),
+                    kms_key_arn: "arn:aws:kms:us-east-1:111122223333:key/v2".into(),
+                    public_key_hex: pub_hex(seed_v2),
+                    status: KmsKeyStatus::Active,
+                    created_at: 1_700_000_000,
+                    rotates_at: 1_720_000_000,
+                    expires_at: 1_740_000_000,
+                },
+            ],
+        };
+        ring.validate().unwrap();
+        assert!(!ring.needs_rotation(1_700_000_100));
+        assert!(ring.needs_rotation(1_720_000_000));
+
+        let t0 = crate::sign_caller_token("lab", "svc", 1_700_000_000, 1_700_003_600, "n0", seed_v0).unwrap();
+        let t1 = crate::sign_caller_token("lab", "svc", 1_700_000_000, 1_700_003_600, "n1", seed_v1).unwrap();
+        let t2 = crate::sign_caller_token("lab", "svc", 1_700_000_000, 1_700_003_600, "n2", seed_v2).unwrap();
+
+        assert!(ring.verify_caller_token(&t0, 1_700_000_100).is_err());
+        assert_eq!(ring.verify_caller_token(&t1, 1_700_000_100).unwrap(), "k-v1");
+        assert_eq!(ring.verify_caller_token(&t2, 1_700_000_100).unwrap(), "k-v2");
+    }
+
+    #[test]
+    fn rate_limiter_isolates_tenants_and_refills() {
+        let limiter = TenantRateLimiter::new(2, 1).unwrap();
+        assert!(limiter.check_at("tenant-a", 1_000).allowed);
+        assert!(limiter.check_at("tenant-a", 1_000).allowed);
+        let denied = limiter.check_at("tenant-a", 1_000);
+        assert!(!denied.allowed);
+        assert_eq!(denied.retry_after_seconds, 1);
+
+        // Tenant B is completely unaffected by tenant A exhaustion.
+        assert!(limiter.check_at("tenant-b", 1_000).allowed);
+
+        // After 1000ms, tenant A refills 1 token.
+        assert!(limiter.check_at("tenant-a", 2_000).allowed);
+    }
+
+    #[test]
+    fn revocation_list_blocks_and_prunes_expired() {
+        let list = RevocationList::new();
+        list.revoke("jti-1", 1_000).unwrap();
+        assert!(list.is_revoked("jti-1", 999));
+        assert!(!list.is_revoked("jti-1", 1_000));
+        assert_eq!(list.prune_expired(1_000), 1);
+    }
+}

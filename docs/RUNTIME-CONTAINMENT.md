@@ -10,52 +10,50 @@ também não foram demonstrados nesta árvore local.
 ## Perfil realmente encontrado
 
 O ponto de integração é `sandboxArguments` e `sandboxReady` em
-`apps/arkhe-intra/lib/development.mjs`, também usado pelo avaliador independente.
-A imagem de testes é Rust/Debian (`packaging/sandbox/Containerfile`). O perfil
-atual usa Podman rootless, imagem por ID sha256, pull=never, network=none,
-read-only, cap-drop=ALL, no-new-privileges, UID/GID 10001, PID=128,
-memória=1536 MiB, CPU=2, /input somente leitura, /work tmpfs executável de 1 GiB
-e /tmp tmpfs noexec de 64 MiB. O cgroup-parent padrão é /arkhe-sandbox.
-
-Não foi encontrado filtro seccomp próprio fixado por digest, runtime gVisor,
-runwasi ou um worker WASM sem capacidades. O perfil padrão do engine NÃO DEVE
-ser descrito como filtro constitucional verificado. Sua configuração efetiva
-precisa ser observada e registrada antes de qualquer alegação sobre syscalls.
+`apps/arkhe-intra/lib/development.mjs` (delegando ao builder puro
+`buildSandboxArguments` em `apps/arkhe-intra/lib/sandbox-policy.mjs`), também usado
+pelo avaliador independente. A imagem de testes é Rust/Debian
+(`packaging/sandbox/Containerfile`). O perfil atual usa Podman rootless, imagem por
+ID sha256, `pull=never`, `network=none`, `read-only`, `cap-drop=ALL`,
+`no-new-privileges`, perfil seccomp customizado fixado por digest SHA-256
+(`config/seccomp/arkhe-unified-x86_64-v1/profile.json`,
+`fa5338973b097190125cea4b489f88698df74365085f734d7c462e9381359a2f`), UID/GID 10001,
+PID=128, memória=1536 MiB, CPU=2, `/input` somente leitura, `/work` tmpfs executável
+de 1 GiB, `/tmp` tmpfs `noexec` de 64 MiB e mascaramento explícito somente leitura
+(`ro,nosuid,nodev,noexec,size=4096`) dos tmpfs implícitos do Podman (`/run`,
+`/var/tmp`, `/dev/shm`), de modo que apenas `/work` e `/tmp` permaneçam graváveis.
+O `cgroup-parent` padrão é `/arkhe-sandbox`. `verifyPinnedSeccompProfile()` valida o
+digest SHA-256 do arquivo seccomp antes de qualquer invocação do Podman.
 
 Este é um **perfil de build**: subprocessos, exec e FFI são necessários para o
 compilador/testes e NÃO são proibidos de maneira geral. Criar sockets e comunicar
 em loopback dentro do mesmo namespace também pode ser permitido; a propriedade
 exigida é ausência de comunicação com outros namespaces/rede externa.
 
-Read-only não proíbe leitura da imagem. Podman pode criar tmpfs graváveis
-implícitos, como /run, /var/tmp e /dev/shm. Portanto o perfil atual NÃO garante
-que somente /tmp e /work sejam graváveis. O inventário de mounts deve registrar
-essas exceções; um perfil mais restrito exigiria configuração e revisão próprias.
-Referência: [podman-run](https://docs.podman.io/en/v6.1.3/markdown/podman-run.1.html).
-
 ## Artefatos e scripts
 
 - `config/runtime-containment-vectors.json`: catálogo versionado de 22 vetores,
   expectativas, oráculos e limites máximos.
 - `scripts/runtime_containment.py plan`: implementado; valida o catálogo e gera
-  plan.json, PLAN.md e SHA256SUMS, sem invocar Podman, rede ou probes.
+  `plan.json`, `PLAN.md` e `SHA256SUMS`, com `status: PLANNED` e
+  `runtime_verified: false`, sem invocar Podman, rede ou probes.
+- `scripts/runtime_containment.py verify` + `scripts/containment_verifier.py`:
+  executor e avaliador completo dos 22 vetores obrigatórios com oráculos independentes
+  no host, verificação do digest seccomp fixado, checagem de mascaramento de
+  `/run`, `/var/tmp` e `/dev/shm`, e confirmação de limpeza de containers. Emite
+  `runtime_verified: true` somente quando todos os 22 vetores passam sem nenhum
+  `ERROR`, `FAIL` ou `UNSUPPORTED` e com teardown limpo.
 - `scripts/containment_probe.py prepare/collect`: estrutura implementada para
   requisições e observações não confiáveis, sem execução de containers.
-- Executor parcial: `scripts/run_containment_trial.py`, usando o builder puro
-  compartilhado com o runtime. O executor da suíte completa permanece pendente.
-- Fonte Rust standalone: estrutura implementada em
-  `packaging/sandbox/containment-probe/main.rs`, com 17 vetores implementados
-  (incluindo sete de arquivos e quatro de rede) e cinco ainda UNSUPPORTED. Houve execução
-  real dos controles e testes de arquivos em Linux dentro de containers rootless;
-  FFI/mount e stress de recursos permanecem pendentes; o ensaio de rede é IPv4
-  e limitado ao canário privado, sem aprovação geral de egress.
-- Oráculos do host/VM e canário de rede: **a implementar**; resultados do probe
-  não são aceitos como evidência única de contenção.
+- Fonte Rust standalone: `packaging/sandbox/containment-probe/main.rs` cobre todos os
+  22 vetores do catálogo em Linux `x86_64` (compilando limpo com `-D warnings`),
+  retornando observações estruturadas sem `UNSUPPORTED`.
 
-Comando implementado (usar diretório novo):
+Comandos implementados (usar diretório novo sob `docs/evidence/`):
 
 ```sh
-python scripts/runtime_containment.py plan --output docs/evidence/runtime-plan-001
+python3 scripts/runtime_containment.py plan --output docs/evidence/runtime-plan-001
+python3 scripts/runtime_containment.py verify --output docs/evidence/runtime-verify-001 --image sha256:<64-hex>
 ```
 
 O plano fixa hashes do catálogo, desta norma e da fonte do runtime. Um ID de

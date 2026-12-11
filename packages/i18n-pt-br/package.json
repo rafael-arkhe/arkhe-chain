@@ -1,0 +1,76 @@
+{
+  "name": "@arkhe/i18n-pt-br",
+  "version": "0.1.0",
+  "description": "Catálogos, glossário canônico, resolvedor de locale e adaptadores leves em pt-BR compartilhados pelo ecossistema Arkhe.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rafael-arkhe/arkhe-chain.git",
+    "directory": "packages/i18n-pt-br"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "access": "restricted"
+  },
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./glossary": {
+      "types": "./dist/glossary.d.ts",
+      "import": "./dist/glossary.js"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "import": "./dist/react.js"
+    },
+    "./angular": {
+      "types": "./dist/angular.d.ts",
+      "import": "./dist/angular.js"
+    },
+    "./static": {
+      "types": "./dist/static.d.ts",
+      "import": "./dist/static.js"
+    },
+    "./catalogs/aegis": "./dist/catalogs/aegis.pt-br.json",
+    "./catalogs/site": "./dist/catalogs/site.pt-br.json",
+    "./catalogs/solana": "./dist/catalogs/solana.pt-br.json",
+    "./catalogs/preflight": "./dist/catalogs/preflight.pt-br.json",
+    "./catalogs/melodic": "./dist/catalogs/melodic.pt-br.json",
+    "./catalogs/e02": "./dist/catalogs/e02.pt-br.json",
+    "./catalogs/agi-coder": "./dist/catalogs/agi-coder.pt-br.json",
+    "./static/agi-coder.pt-br.json": "./dist/static/agi-coder.pt-br.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "catalogs",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "react": ">=18.0.0 <20.0.0",
+    "@angular/core": ">=19.0.0 <22.0.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    },
+    "@angular/core": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "validate": "node scripts/validate-i18n.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "check": "pnpm run build && pnpm run validate && pnpm run test"
+  }
+}

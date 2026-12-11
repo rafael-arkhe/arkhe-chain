@@ -1,0 +1,21 @@
+{
+  "meta.title": "Arkhe Preflight v23 — Verificador de Proveniência",
+  "meta.description": "Verificador criptográfico de proveniência de áudio com validação de manifesto C2PA, provas de inclusão Merkle Mountain Range (MMR), ancoragem na blockchain Solana, vínculo de política de confiança e calibração estatística Clopper-Pearson.",
+  "a11y.skipToMain": "Pular para o conteúdo principal",
+  "header.title": "Arkhe Preflight Studio",
+  "header.subtitle": "Verificador Criptográfico de Proveniência Musical · C2PA · MMR · Solana",
+  "mode.release": "RELEASE",
+  "mode.sanity": "SANIDADE",
+  "actions.runVerification": "Executar Verificação",
+  "actions.running": "Verificando...",
+  "actions.copyJson": "Copiar JSON",
+  "actions.downloadReport": "Baixar Relatório",
+  "actions.anchorSolana": "Ancorar na Solana",
+  "status.pass": "APROVADO",
+  "status.fail": "REPROVADO",
+  "status.pending": "PENDENTE",
+  "toast.copied": "Conteúdo copiado para a área de transferência.",
+  "error.invalidPubkey": "Chave pública Solana ou blockhash inválido.",
+  "error.memoTooLarge": "O memo excede o limite máximo da transação.",
+  "error.invalidSignature": "Assinatura Ed25519 inválida."
+}

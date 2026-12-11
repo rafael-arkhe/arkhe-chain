@@ -34,7 +34,8 @@ pub trait DispatchJournal {
     ) -> Result<Reservation, String> {
         Err("journal lacks atomic authenticated nonce consumption".into())
     }
-    /// Atomic reservation plus unique closed-mandate consumption across operations.
+    /// Atomic reservation plus unique closed-mandate consumption across operations,
+    /// with optional authenticated caller nonce consumption in the same transaction.
     /// Older journals fail closed until this capability is explicitly implemented.
     fn reserve_payment(
         &mut self,
@@ -42,8 +43,24 @@ pub trait DispatchJournal {
         _operation: Digest32,
         _binding: Digest32,
         _closed_mandate: Digest32,
+        _nonce: Option<Digest32>,
     ) -> Result<Reservation, String> {
         Err("journal lacks atomic closed-mandate consumption".into())
+    }
+    /// Atomic reservation plus unique closed-mandate AND authenticated-nonce
+    /// consumption across operations in a single transaction.
+    fn reserve_payment_authenticated(
+        &mut self,
+        _caller: &str,
+        _operation: Digest32,
+        _binding: Digest32,
+        _closed_mandate: Digest32,
+        _nonce: Digest32,
+    ) -> Result<Reservation, String> {
+        Err(
+            "journal lacks atomic combined closed-mandate and authenticated-nonce consumption"
+                .into(),
+        )
     }
     fn reserve(
         &mut self,
@@ -72,6 +89,16 @@ pub trait CapabilityExecutor {
         _action: &arkhe_verify_core::policy::Action,
     ) -> Result<Vec<u8>, String> {
         Err("executor lacks authenticated parameter adapter".into())
+    }
+    /// Executes an AP2 payment strictly from the gate-verified `PaymentExecution`
+    /// fields (`network`, `payee`, `currency`, `amount_minor`, `instrument_digest`)
+    /// rather than raw agent parameters.
+    fn execute_payment(
+        &mut self,
+        intent: &WorkIntent,
+        _execution: &arkhe_core::formal_proof::PaymentExecution,
+    ) -> Result<Vec<u8>, String> {
+        self.execute(intent)
     }
 }
 
@@ -267,8 +294,10 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
     pub fn set_emergency_stop(&mut self, enabled: bool) {
         self.gate.set_emergency_stop(enabled);
     }
-    /// AP2-role-validated path. The required Payment predicate is checked by the
+    /// AP2-validated path. The required Payment predicate is checked by the
     /// gate; no local mandate is substituted for AP2 protocol validation.
+    /// When an authenticated profile is active, closed-mandate and caller-nonce
+    /// consumption are enforced atomically in a single journal transaction.
     pub async fn execute_payment<E: EvidenceReader>(
         &mut self,
         intent: &WorkIntent,
@@ -277,28 +306,24 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
         evidence: &E,
     ) -> Result<Vec<u8>, String> {
         self.journal.check_global_kill_switch()?;
-        if self
-            .gate
-            .resolver
-            .authenticated_context(intent, policy)
-            .is_some()
-        {
-            return Err("AP2 needs combined mandate/nonce journal support; authenticated profile cannot bypass it".into());
-        }
         if !matches!(
             self.gate.resolver.required_formal_predicate(intent, policy),
             Some(arkhe_core::formal_proof::FormalPredicate::PaymentMandate(_))
         ) {
             return Err("payment capability requires AP2 formal predicate".into());
         }
+        let authenticated = self
+            .gate
+            .authenticated_request(intent, worker, policy, evidence)
+            .await?;
         // The same credential may have multiple SD-JWT presentations. Never use
         // raw presentation bytes as its single-use identity. A later gate read
         // must authenticate the SAME role digest bound by this worker record.
-        let consumption = match evidence.formal_proof(worker.digest()).await? {
+        let (consumption, execution) = match evidence.formal_proof(worker.digest()).await? {
             Some(arkhe_core::formal_proof::ProofCarryingOutput::PaymentMandate(proof))
                 if proof.role.digest() == worker.input_digest =>
             {
-                proof.role.closed_mandate_id
+                (proof.role.closed_mandate_id, proof.role.execution)
             }
             _ => return Err("payment consumption identity unavailable or unbound".into()),
         };
@@ -313,11 +338,19 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
         let mut bytes = intent.parameters_digest.0.to_vec();
         bytes.extend_from_slice(&intent.target.0);
         bytes.extend_from_slice(&policy.policy_digest.0);
+        if let Some(request) = &authenticated {
+            bytes.extend_from_slice(&request.signed_intent.intent.policy_digest);
+        }
         let binding = Digest32::blake3(b"AKG:BROKER:AP2:DISPATCH:v1\0", &bytes);
+        let nonce = authenticated.as_ref().map(|_| {
+            let mut n = intent.requested_by.as_bytes().to_vec();
+            n.extend_from_slice(&intent.request_identity.0 .0);
+            Digest32::blake3(b"AKG:BROKER:AUTH-NONCE:v1\0", &n)
+        });
         let id = intent.operation_id();
         match self
             .journal
-            .reserve_payment(&intent.requested_by, id, binding, consumption)?
+            .reserve_payment(&intent.requested_by, id, binding, consumption, nonce)?
         {
             Reservation::Replay(receipt) => return Ok(receipt),
             Reservation::Uncertain => {
@@ -325,7 +358,7 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
             }
             Reservation::Acquired => {}
         }
-        let receipt = self.executor.execute(intent)?;
+        let receipt = self.executor.execute_payment(intent, &execution)?;
         self.journal
             .complete(&intent.requested_by, id, binding, &receipt)?;
         Ok(receipt)

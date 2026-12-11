@@ -1,0 +1,806 @@
+<body class="bg-background text-on-surface antialiased overflow-hidden h-screen flex flex-col font-mono-sm select-none">
+<!-- TOP NAVIGATION BAR (Exact to TopNavBar JSON Anchor) -->
+<header class="flex justify-between items-center w-full px-space-md h-12 bg-surface dark:bg-surface border-b border-outline-variant z-50 shrink-0">
+<!-- Brand + Breadcrumbs -->
+<div class="flex items-center gap-space-md">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary-container text-xl" data-icon="terminal">terminal</span>
+<span class="text-headline-md font-headline-md font-bold tracking-tight text-primary dark:text-primary">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.arkhe_os"}}</span>
+</div>
+<div class="h-4 w-px bg-outline-variant"></div>
+<!-- Navigation Links from JSON Anchor -->
+<nav class="hidden md:flex items-center gap-space-md">
+<a class="border-b-2 border-primary-container dark:border-primary-container text-primary dark:text-primary pb-1 font-mono-sm text-mono-sm" href="#">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.monorepo_explorer"}}</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm hover:bg-surface-container-high transition-colors duration-150" href="#">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.pipeline_gguf_de_4_portoes"}}</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm hover:bg-surface-container-high transition-colors duration-150" href="#">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.verificacao_formal"}}</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant hover:text-on-surface pb-1 font-mono-sm text-mono-sm hover:bg-surface-container-high transition-colors duration-150" href="#">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.matriz_adr"}}</a>
+</nav>
+<div class="h-4 w-px bg-outline-variant"></div>
+<!-- Current Context Inspection Target Tag -->
+<div class="flex items-center gap-2 px-2 py-0.5 rounded bg-surface-container-low border border-outline-variant">
+<span class="text-primary font-mono-sm">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.python_arkhe_ffi_py"}}</span>
+<span class="text-label-caps font-label-caps px-1 rounded bg-secondary-container/20 text-secondary border border-secondary/30">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.ctypes_bindings"}}</span>
+<span class="text-label-caps font-label-caps text-on-surface-variant hidden lg:inline">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.python_3_10_compatible"}}</span>
+<span class="text-label-caps font-label-caps text-tertiary-fixed-dim hidden xl:inline">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.mmr_verificado_zero_desvio"}}</span>
+</div>
+</div>
+<!-- Actions & Status Cluster -->
+<div class="flex items-center gap-space-sm">
+<div class="flex items-center gap-1.5 px-2 py-1 rounded bg-error-container/20 border border-error text-error text-mono-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-error animate-pulse"></span>
+<span class="font-mono-sm font-semibold">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.fail_closed_armed"}}</span>
+</div>
+<button class="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded bg-surface-container hover:bg-surface-container-high border border-outline-variant text-on-surface text-mono-sm transition-colors duration-150">
+<span class="material-symbols-outlined text-sm" data-icon="file_download">file_download</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.exportar_modulo_python_py"}}</span>
+</button>
+<button class="flex items-center gap-1.5 px-3 py-1 rounded bg-primary-container text-surface-container-lowest font-mono-sm font-semibold hover:bg-secondary-fixed transition-colors shadow-[0_0_8px_rgba(0,240,255,0.3)]">
+<span class="material-symbols-outlined text-sm" data-icon="play_arrow">play_arrow</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.executar_harness_pytest_ctypes"}}</span>
+</button>
+<div class="h-4 w-px bg-outline-variant hidden sm:block"></div>
+<!-- Trailing Action Icons -->
+<div class="hidden lg:flex items-center gap-1 text-on-surface-variant">
+<button class="p-1 rounded hover:bg-surface-container hover:text-primary transition-colors" title="{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.terminal_de_auditoria"}}">
+<span class="material-symbols-outlined text-lg" data-icon="terminal">terminal</span>
+</button>
+<button class="p-1 rounded hover:bg-surface-container hover:text-primary transition-colors" title="{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.envelope_de_seguranca"}}">
+<span class="material-symbols-outlined text-lg" data-icon="shield">shield</span>
+</button>
+<button class="p-1 rounded hover:bg-surface-container hover:text-primary transition-colors" title="{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.hub_de_nos"}}">
+<span class="material-symbols-outlined text-lg" data-icon="hub">hub</span>
+</button>
+<button class="p-1 rounded hover:bg-surface-container hover:text-primary transition-colors" title="{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.fine_tune"}}">
+<span class="material-symbols-outlined text-lg" data-icon="tune">tune</span>
+</button>
+</div>
+<span class="text-label-caps font-label-caps px-1.5 py-0.5 rounded bg-surface-container-high text-on-surface-variant border border-outline-variant">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.v0_1_0"}}</span>
+</div>
+</header>
+<!-- SECONDARY SUB-BAR / TAB STRIP -->
+<section class="h-9 w-full bg-surface-container-lowest border-b border-outline-variant flex items-center justify-between px-space-md shrink-0">
+<div class="flex items-center h-full">
+<!-- Active Tab -->
+<div class="flex items-center gap-2 h-full px-3 bg-surface-container-low border-r border-outline-variant border-t-2 border-t-primary-container text-primary font-mono-sm">
+<span class="material-symbols-outlined text-xs text-secondary" data-icon="data_object">data_object</span>
+<span class="font-medium">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.python_arkhe_ffi_py"}}</span>
+<span class="text-label-caps font-label-caps text-on-surface-variant bg-surface-container px-1 rounded">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.118_lines"}}</span>
+<span class="material-symbols-outlined text-xs text-on-surface-variant hover:text-on-surface cursor-pointer" data-icon="close">close</span>
+</div>
+<!-- Peer Tabs -->
+<div class="flex items-center gap-2 h-full px-3 border-r border-outline-variant text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors cursor-pointer font-mono-sm">
+<span class="material-symbols-outlined text-xs" data-icon="integration_instructions">integration_instructions</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.include_arkhe_verify_h"}}</span>
+</div>
+<div class="flex items-center gap-2 h-full px-3 border-r border-outline-variant text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors cursor-pointer font-mono-sm">
+<span class="material-symbols-outlined text-xs" data-icon="code_blocks">code_blocks</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.src_ffi_rs"}}</span>
+</div>
+<div class="flex items-center gap-2 h-full px-3 border-r border-outline-variant text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors cursor-pointer font-mono-sm">
+<span class="material-symbols-outlined text-xs" data-icon="fact_check">fact_check</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.tests_test_ffi_py"}}</span>
+</div>
+</div>
+<!-- Telemetry Runtime Pill Badges -->
+<div class="hidden lg:flex items-center gap-2">
+<div class="flex items-center gap-1.5 px-2 py-0.5 rounded bg-surface-container border border-outline-variant text-label-caps font-label-caps text-on-surface">
+<span class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.so"}}</span>
+<span class="text-secondary font-mono-sm">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.libarkhe_verify_core_so"}}</span>
+</div>
+<div class="flex items-center gap-1.5 px-2 py-0.5 rounded bg-surface-container border border-outline-variant text-label-caps font-label-caps text-on-surface">
+<span class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.runtime"}}</span>
+<span class="text-primary font-mono-sm">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.cpython_3_11_pypy3"}}</span>
+</div>
+<div class="flex items-center gap-1.5 px-2 py-0.5 rounded bg-tertiary-container/10 border border-tertiary-fixed-dim/30 text-label-caps font-label-caps text-tertiary-fixed-dim">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary-fixed-dim"></span>
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.gc_defense_lifetime_pinned"}}</span>
+</div>
+<div class="flex items-center gap-1.5 px-2 py-0.5 rounded bg-surface-container border border-outline-variant text-label-caps font-label-caps text-on-surface">
+<span class="text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.latencia_ffi"}}</span>
+<span class="text-primary-container font-mono-sm font-semibold">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.0_12_ms"}}</span>
+</div>
+</div>
+</section>
+<!-- WORKBENCH BODY: 3-PANE ASYMMETRIC GRID -->
+<main class="flex-1 flex overflow-hidden">
+<!-- LEFT SIDEBAR: Ctypes Explorer & Formal GC Lemmata (260px) -->
+<aside class="w-64 xl:w-72 bg-surface-container-lowest border-r border-outline-variant flex flex-col shrink-0 overflow-y-auto">
+<!-- Operator Identity & Identity Lock (From Shared Spec) -->
+<div class="p-space-sm border-b border-outline-variant bg-surface-container-low">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-secondary" data-icon="key">key</span>
+<div>
+<div class="text-mono-sm font-semibold text-primary">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.raiz_0x8f2a_c01d"}}</div>
+<div class="text-label-caps font-label-caps text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.mmr_verificado_zero_desvio"}}</div>
+</div>
+</div>
+<span class="w-2 h-2 rounded-full bg-tertiary-fixed-dim shadow-[0_0_6px_#4edea3]"></span>
+</div>
+<button class="w-full mt-2 py-1 px-2 rounded bg-surface-container-high hover:bg-surface-container-highest border border-outline-variant text-primary font-label-caps text-center transition-colors flex items-center justify-center gap-1">
+<span class="material-symbols-outlined text-xs" data-icon="bolt">bolt</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.exec_prover"}}</span>
+</button>
+</div>
+<!-- Section: Ctypes Structure & Mapping Explorer -->
+<div class="p-space-sm border-b border-outline-variant">
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-caps font-label-caps text-on-surface-variant font-semibold">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.ctypes_mapping_explorer"}}</span>
+<span class="text-label-caps font-label-caps text-primary">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.abi_v0_2_0"}}</span>
+</div>
+<div class="space-y-2">
+<!-- Structure 1: ArkheVerdict -->
+<div class="p-2 rounded bg-surface-container-low border border-outline-variant/60 hover:border-primary-container transition-all">
+<div class="flex items-center justify-between mb-1">
+<span class="text-mono-sm font-semibold text-secondary">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.arkheverdict"}}</span>
+<span class="text-label-caps font-label-caps px-1 rounded bg-surface-container-high text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.16b_aligned"}}</span>
+</div>
+<div class="text-label-caps font-label-caps text-on-surface-variant mb-1.5">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.class_arkheverdict_ctypes_structure"}}</div>
+<div class="space-y-0.5 border-t border-outline-variant/40 pt-1 text-mono-sm">
+<div class="flex justify-between text-on-surface-variant text-[10px]">
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.status"}}</span>
+<span class="text-secondary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.c_uint32_4b"}}</span>
+</div>
+<div class="flex justify-between text-on-surface-variant text-[10px]">
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.error_code"}}</span>
+<span class="text-secondary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.c_int32_4b"}}</span>
+</div>
+<div class="flex justify-between text-on-surface-variant text-[10px]">
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.details"}}</span>
+<span class="text-secondary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.c_char_p_8b_ptr"}}</span>
+</div>
+</div>
+</div>
+<!-- Structure 2: ArkheByteBuffer -->
+<div class="p-2 rounded bg-surface-container-low border border-outline-variant/60 hover:border-primary-container transition-all">
+<div class="flex items-center justify-between mb-1">
+<span class="text-mono-sm font-semibold text-secondary">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.arkhebytebuffer"}}</span>
+<span class="text-label-caps font-label-caps px-1 rounded bg-surface-container-high text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.24b_slice"}}</span>
+</div>
+<div class="text-label-caps font-label-caps text-on-surface-variant mb-1.5">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.class_arkhebytebuffer_ctypes_structu"}}</div>
+<div class="space-y-0.5 border-t border-outline-variant/40 pt-1 text-mono-sm">
+<div class="flex justify-between text-on-surface-variant text-[10px]">
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.data"}}</span>
+<span class="text-secondary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.pointer_c_uint8"}}</span>
+</div>
+<div class="flex justify-between text-on-surface-variant text-[10px]">
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.len"}}</span>
+<span class="text-secondary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.c_size_t_8b"}}</span>
+</div>
+<div class="flex justify-between text-on-surface-variant text-[10px]">
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.cap"}}</span>
+<span class="text-secondary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.c_size_t_8b"}}</span>
+</div>
+</div>
+</div>
+<!-- Enum 3: ArkheError Exception Hierarchy -->
+<div class="p-2 rounded bg-surface-container-low border border-outline-variant/60">
+<div class="flex items-center justify-between mb-1">
+<span class="text-mono-sm font-semibold text-secondary">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.arkheerror"}}</span>
+<span class="text-label-caps font-label-caps text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.intenum_map"}}</span>
+</div>
+<div class="text-label-caps font-label-caps text-on-surface-variant mb-1">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.typed_exceptions"}}</div>
+<div class="space-y-0.5 text-[10px]">
+<div class="flex items-center justify-between text-on-surface">
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.1_arkhemagicerror"}}</span>
+<span class="text-error">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.sig_invalid"}}</span>
+</div>
+<div class="flex items-center justify-between text-on-surface">
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.2_arkheoverflowerror"}}</span>
+<span class="text-error">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.cap_bound"}}</span>
+</div>
+<div class="flex items-center justify-between text-on-surface">
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.3_arkheshamismatcherror"}}</span>
+<span class="text-error">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.hash_drift"}}</span>
+</div>
+<div class="flex items-center justify-between text-on-surface">
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.4_arkhepanictraperror"}}</span>
+<span class="text-error">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.rust_panic"}}</span>
+</div>
+</div>
+</div>
+</div>
+</div>
+<!-- Section: Safety & Python GC Lemmata (5/5 PASS) -->
+<div class="p-space-sm flex-1">
+<div class="flex items-center justify-between mb-2">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-xs text-tertiary-fixed-dim" data-icon="verified">verified</span>
+<span class="text-label-caps font-label-caps text-on-surface-variant font-semibold">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.gc_lemmata_enforcement"}}</span>
+</div>
+<span class="text-label-caps font-label-caps px-1 rounded bg-tertiary-container/20 text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.5_5_pass"}}</span>
+</div>
+<div class="space-y-2">
+<!-- Lemma 1 -->
+<div class="p-2 rounded bg-surface-container border-l-2 border-primary-container border border-outline-variant/40">
+<div class="flex items-center justify-between">
+<span class="text-mono-sm font-semibold text-primary">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.l1_pointer_pinning"}}</span>
+<span class="text-label-caps font-label-caps text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.verificado"}}</span>
+</div>
+<p class="text-[10px] text-on-surface-variant mt-1">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.buffer_lifetime_ffi_invocation_durat"}}</p>
+</div>
+<!-- Lemma 2 -->
+<div class="p-2 rounded bg-surface-container border-l-2 border-primary-container border border-outline-variant/40">
+<div class="flex items-center justify-between">
+<span class="text-mono-sm font-semibold text-primary">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.l2_zero_copiar_view"}}</span>
+<span class="text-label-caps font-label-caps text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.zero_alloc"}}</span>
+</div>
+<p class="text-[10px] text-on-surface-variant mt-1"><code class="text-secondary font-mono-sm">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.memoryview_buf"}}</code> {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.backed_by_native_heap_with_determini"}} <code class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.del"}}</code> {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.deallocation_caller"}}</p>
+</div>
+<!-- Lemma 3 -->
+<div class="p-2 rounded bg-surface-container border-l-2 border-primary-container border border-outline-variant/40">
+<div class="flex items-center justify-between">
+<span class="text-mono-sm font-semibold text-primary">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.l3_panic_trap_guard"}}</span>
+<span class="text-label-caps font-label-caps text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.enforced"}}</span>
+</div>
+<p class="text-[10px] text-on-surface-variant mt-1">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.foreign_ffi_unwind_caught_at_boundar"}} <code class="text-secondary">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.arkhepanictraperror"}}</code>.</p>
+</div>
+<!-- Lemma 4 -->
+<div class="p-2 rounded bg-surface-container border-l-2 border-primary-container border border-outline-variant/40">
+<div class="flex items-center justify-between">
+<span class="text-mono-sm font-semibold text-primary">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.l4_pre_deref_filter"}}</span>
+<span class="text-label-caps font-label-caps text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.pre_deref"}}</span>
+</div>
+<p class="text-[10px] text-on-surface-variant mt-1">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.rejects"}} <code class="text-secondary font-mono-sm">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.none"}}</code> {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.or_null_buffers_before_invoking_fore"}}</p>
+</div>
+<!-- Lemma 5 -->
+<div class="p-2 rounded bg-surface-container border-l-2 border-primary-container border border-outline-variant/40">
+<div class="flex items-center justify-between">
+<span class="text-mono-sm font-semibold text-primary">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.l5_abi_version_guard"}}</span>
+<span class="text-label-caps font-label-caps text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.strict_v0_2_0"}}</span>
+</div>
+<p class="text-[10px] text-on-surface-variant mt-1"><code class="text-secondary font-mono-sm">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.arkhe_abi_version"}}</code> {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.verified_at_python_import_time_halts"}}</p>
+</div>
+</div>
+</div>
+<!-- Footer Action Tabs from JSON Blueprint -->
+<div class="p-space-sm border-t border-outline-variant flex items-center justify-between text-on-surface-variant bg-surface-container-lowest">
+<button class="flex items-center gap-1.5 text-mono-sm hover:text-primary transition-colors">
+<span class="material-symbols-outlined text-sm" data-icon="settings">settings</span>
+<span>{{t "common.settings"}}</span>
+</button>
+<button class="flex items-center gap-1.5 text-mono-sm hover:text-primary transition-colors">
+<span class="material-symbols-outlined text-sm" data-icon="menu_book">menu_book</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.docs"}}</span>
+</button>
+</div>
+</aside>
+<!-- CENTER PANE: High-Fidelity Code Viewer & Test Trace Execution (Fluid) -->
+<section class="flex-1 flex flex-col bg-surface-container-low min-w-0">
+<!-- Code Editor Action Strip -->
+<div class="h-8 px-space-md bg-surface-container border-b border-outline-variant flex items-center justify-between shrink-0">
+<div class="flex items-center gap-3">
+<div class="flex items-center gap-1.5 text-label-caps font-label-caps text-on-surface-variant">
+<span class="w-2 h-2 rounded-full bg-secondary"></span>
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.python_ctypes_view_utf_8_lf"}}</span>
+</div>
+<span class="text-label-caps font-label-caps text-outline">|</span>
+<span class="text-label-caps font-label-caps text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.sha256_3c9d_e19f"}}</span>
+<span class="text-label-caps font-label-caps text-outline">|</span>
+<span class="text-label-caps font-label-caps text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.fatias_de_memoria_imutaveis"}}</span>
+</div>
+<div class="flex items-center gap-2">
+<span class="text-label-caps font-label-caps text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.cursor_ln_42_col_1"}}</span>
+<button class="p-1 text-on-surface-variant hover:text-primary transition-colors" title="{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.format_buffer"}}">
+<span class="material-symbols-outlined text-xs" data-icon="code">code</span>
+</button>
+<button class="p-1 text-on-surface-variant hover:text-primary transition-colors" title="{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.copiar_codigo_bruto"}}">
+<span class="material-symbols-outlined text-xs" data-icon="content_copy">content_copy</span>
+</button>
+</div>
+</div>
+<!-- Main Monospaced Code Viewer with Line Numbers -->
+<div class="flex-1 overflow-y-auto p-3 font-mono-md text-[12px] leading-5 bg-[#090D14]">
+<table class="w-full border-collapse">
+<tbody>
+<!-- Docstring & Imports -->
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">1</td>
+<td class="syntax-token-comment">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.arkhe_verificacao_formal_c_abi_pytho"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">2</td>
+<td class="syntax-token-comment">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.visualizacoes_de_buffer_zero_copy_e"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">3</td>
+<td class="syntax-token-comment">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.mmr_verificado_prova_circuit_strict"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">4</td>
+<td class="syntax-token-comment">"""</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">5</td>
+<td> </td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">6</td>
+<td><span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.import"}}</span> {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.ctypes"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">7</td>
+<td><span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.from"}}</span> {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.ctypes"}} <span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.import"}}</span> (</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">8</td>
+<td class="pl-4">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.c_uint32_c_int32_c_size_t_c_char_p_p"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">9</td>
+<td>)</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">10</td>
+<td><span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.from"}}</span> {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.enum"}} <span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.import"}}</span> {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.intenum"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">11</td>
+<td><span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.import"}}</span> {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.os_sys"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">12</td>
+<td> </td>
+</tr>
+<!-- Dynamic Linker Resolution -->
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">13</td>
+<td class="syntax-token-comment">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.dynamic_core_loader_with_cross_platf"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">14</td>
+<td><span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.def"}}</span> <span class="syntax-token-fn">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.load_core_dylib"}}</span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.cdll"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">15</td>
+<td class="pl-4">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.lib_name"}} <span class="syntax-token-str">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.libarkhe_verify_core_so_2"}}</span> <span class="syntax-token-kw">if</span> {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.sys_platform"}} <span class="syntax-token-str">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.darwin"}}</span> <span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.else"}}</span> <span class="syntax-token-str">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.libarkhe_verify_core_dylib"}}</span></td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">16</td>
+<td class="pl-4">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.target_path_os_getenv"}}<span class="syntax-token-str">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.arkhe_lib_path"}}</span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.os_path_join_os_path_dirname_file"}} <span class="syntax-token-str">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.target_release"}}</span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.lib_name_2"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">17</td>
+<td class="pl-4"><span class="syntax-token-kw">if</span> <span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.not"}}</span> {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.os_path_exists_target_path"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">18</td>
+<td class="pl-8"><span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.raise"}}</span> {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.filenotfounderror"}}<span class="syntax-token-str">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.f_native_arkhe_engine_binary_not_fou"}}</span>)</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">19</td>
+<td class="pl-4"><span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.return"}}</span> {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.ctypes_cdll_target_path"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">20</td>
+<td> </td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">21</td>
+<td>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.lib_load_core_dylib"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">22</td>
+<td> </td>
+</tr>
+<!-- ABI Version Guard -->
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">23</td>
+<td class="syntax-token-comment">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.invariant_l5_enforce_strict_abi_vers"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">24</td>
+<td>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.lib_arkhe_abi_version_restype_c_uint"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">25</td>
+<td><span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.assert"}}</span> {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.lib_arkhe_abi_version"}} <span class="syntax-token-num">0x000200</span>, <span class="syntax-token-str">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.incompatible_arkhe_abi_version_expec"}}</span></td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">26</td>
+<td> </td>
+</tr>
+<!-- Struct Declarations -->
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">27</td>
+<td><span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.class"}}</span> <span class="syntax-token-type">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.arkheverdict"}}</span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.structure"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">28</td>
+<td class="pl-4">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.fields"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">29</td>
+<td class="pl-8">(<span class="syntax-token-str">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.status_2"}}</span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.c_uint32"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">30</td>
+<td class="pl-8">(<span class="syntax-token-str">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.error_code_2"}}</span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.c_int32"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">31</td>
+<td class="pl-8">(<span class="syntax-token-str">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.details_2"}}</span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.c_char_p"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">32</td>
+<td class="pl-4">]</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">33</td>
+<td> </td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">34</td>
+<td><span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.class"}}</span> <span class="syntax-token-type">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.arkhebytebuffer"}}</span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.structure"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">35</td>
+<td class="pl-4">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.fields"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">36</td>
+<td class="pl-8">(<span class="syntax-token-str">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.data_2"}}</span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.pointer_ctypes_c_uint8"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">37</td>
+<td class="pl-8">(<span class="syntax-token-str">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.len_2"}}</span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.c_size_t"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">38</td>
+<td class="pl-8">(<span class="syntax-token-str">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.cap_2"}}</span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.c_size_t_2"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">39</td>
+<td class="pl-4">]</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">40</td>
+<td> </td>
+</tr>
+<!-- RAII Buffer Wrapper -->
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">41</td>
+<td class="pl-4"><span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.def"}}</span> <span class="syntax-token-fn">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.to_bytes"}}</span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.self_bytes"}}</td>
+</tr>
+<tr class="bg-primary-container/5 border-l-2 border-primary-container">
+<td class="text-right pr-4 text-primary select-none w-10">42</td>
+<td class="pl-8"><span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.return"}}</span> {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.bytes_ctypes_cast_self_data_pointer"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">43</td>
+<td> </td>
+</tr>
+<!-- Prototype Bindings -->
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">44</td>
+<td class="syntax-token-comment">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.strict_calling_convention_prototypes"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">45</td>
+<td>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.lib_arkhe_verify_gguf_argtypes_point"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">46</td>
+<td>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.lib_arkhe_verify_gguf_restype_arkhev"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">47</td>
+<td>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.lib_arkhe_free_verdict_argtypes_arkh"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">48</td>
+<td>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.lib_arkhe_free_verdict_restype"}} <span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.none"}}</span></td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">49</td>
+<td> </td>
+</tr>
+<!-- High-Level Pythonic Wrapper -->
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">50</td>
+<td><span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.def"}}</span> <span class="syntax-token-fn">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.verify_gguf"}}</span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.model_buffer_bytes_bytearray_memoryv"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">51</td>
+<td class="pl-4"><span class="syntax-token-comment">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.high_level_pythonic_wrapper_with_aut"}}</span></td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">52</td>
+<td class="pl-4"><span class="syntax-token-kw">if</span> {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.model_buffer"}} <span class="syntax-token-kw">is</span> <span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.none"}}</span> <span class="syntax-token-kw">or</span> {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.policy_buffer"}} <span class="syntax-token-kw">is</span> <span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.none"}}</span>:</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">53</td>
+<td class="pl-8"><span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.raise"}}</span> {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.valueerror"}}<span class="syntax-token-str">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.buffer_operands_cannot_be_none"}}</span>)</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">54</td>
+<td> </td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">55</td>
+<td class="pl-4"><span class="syntax-token-comment">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.zero_copy_memoryview_pinning"}}</span></td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">56</td>
+<td class="pl-4">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.m_view_memoryview_model_buffer"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">57</td>
+<td class="pl-4">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.p_view_memoryview_policy_buffer"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">58</td>
+<td class="pl-4">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.m_ptr_ctypes_c_uint8_len_m_view_from"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">59</td>
+<td class="pl-4">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.p_ptr_ctypes_c_uint8_len_p_view_from"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">60</td>
+<td> </td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">61</td>
+<td class="pl-4">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.verdict_lib_arkhe_verify_gguf_m_ptr"}}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">62</td>
+<td class="pl-4"><span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.try"}}</span>:</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">63</td>
+<td class="pl-8"><span class="syntax-token-kw">if</span> {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.verdict_status"}} <span class="syntax-token-num">2</span>:</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">64</td>
+<td class="pl-12"><span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.raise"}}</span> {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.runtimeerror"}}<span class="syntax-token-str">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.f_rust_ffi_panic_trapped_verdict_det"}}</span>)</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">65</td>
+<td class="pl-8"><span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.return"}}</span> {<span class="syntax-token-str">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.verified"}}</span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.verdict_status_2"}} <span class="syntax-token-num">0</span>, <span class="syntax-token-str">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.code"}}</span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.verdict_error_code"}} <span class="syntax-token-str">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.info"}}</span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.verdict_details_decode"}}<span class="syntax-token-str">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.utf_8"}}</span>)}</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">66</td>
+<td class="pl-4"><span class="syntax-token-kw">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.finally"}}</span>:</td>
+</tr>
+<tr>
+<td class="text-right pr-4 text-outline-variant select-none w-10">67</td>
+<td class="pl-8">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.lib_arkhe_free_verdict_verdict"}}</td>
+</tr>
+</tbody>
+</table>
+</div>
+<!-- Integrated Verification Terminal & Harness Output -->
+<div class="h-44 bg-surface-container-lowest border-t border-outline-variant flex flex-col shrink-0">
+<!-- Terminal Header -->
+<div class="h-7 px-space-md bg-surface-container flex items-center justify-between border-b border-outline-variant">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-xs text-primary-container" data-icon="terminal">terminal</span>
+<span class="text-label-caps font-label-caps text-on-surface font-semibold">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.benchmark_de_testes_e_execucao_do_ha"}}</span>
+<span class="text-label-caps font-label-caps px-1 rounded bg-tertiary-container/20 text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.8_passed_0_04s"}}</span>
+</div>
+<div class="flex items-center gap-3 text-label-caps font-label-caps text-on-surface-variant">
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.ram_leaks_0_000_b"}}</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.pointer_drift_0_000_ppm"}}</span>
+<button class="hover:text-primary transition-colors">
+<span class="material-symbols-outlined text-xs" data-icon="refresh">refresh</span>
+</button>
+</div>
+</div>
+<!-- Terminal Output -->
+<div class="flex-1 p-2.5 overflow-y-auto text-[11px] font-mono-sm space-y-1 bg-[#05080e] text-on-surface-variant">
+<div class="flex items-center gap-2">
+<span class="text-primary-container">$</span>
+<span class="text-on-surface font-semibold">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.pytest_tests_test_python_ffi_py_v_be"}}</span>
+</div>
+<div class="text-outline">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.rootdir_arkhe_runtime_configfile_pyp"}}</div>
+<div class="space-y-0.5 pt-1">
+<div class="flex justify-between">
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.tests_test_python_ffi_py_test_abi_ve"}}</span>
+<span class="text-tertiary-fixed-dim font-bold">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.passed_12"}}</span>
+</div>
+<div class="flex justify-between">
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.tests_test_python_ffi_py_test_zero_c"}}</span>
+<span class="text-tertiary-fixed-dim font-bold">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.passed_25"}}</span>
+</div>
+<div class="flex justify-between">
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.tests_test_python_ffi_py_test_foreig"}}</span>
+<span class="text-tertiary-fixed-dim font-bold">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.passed_37"}}</span>
+</div>
+<div class="flex justify-between">
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.tests_test_python_ffi_py_test_null_d"}}</span>
+<span class="text-tertiary-fixed-dim font-bold">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.passed_50"}}</span>
+</div>
+<div class="flex justify-between">
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.tests_test_python_ffi_py_test_gguf_t"}}</span>
+<span class="text-tertiary-fixed-dim font-bold">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.passed_62"}}</span>
+</div>
+<div class="flex justify-between">
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.tests_test_python_ffi_py_test_gguf_n"}}</span>
+<span class="text-tertiary-fixed-dim font-bold">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.passed_75"}}</span>
+</div>
+<div class="flex justify-between">
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.tests_test_python_ffi_py_test_raii_h"}}</span>
+<span class="text-tertiary-fixed-dim font-bold">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.passed_87"}}</span>
+</div>
+<div class="flex justify-between">
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.tests_test_python_ffi_py_test_parall"}}</span>
+<span class="text-tertiary-fixed-dim font-bold">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.passed_100"}}</span>
+</div>
+</div>
+<div class="pt-1.5 border-t border-outline-variant/40 flex items-center justify-between text-on-surface">
+<span class="text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.8_passed_0_warnings_in_0_04s"}}</span>
+<span class="text-outline">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.benchmark_mean_0_121_ms_stddev_0_003"}}</span>
+</div>
+</div>
+</div>
+</section>
+<!-- RIGHT SIDEBAR: Invariant Telemetry & Memory Matrix (320px) -->
+<aside class="w-80 bg-surface-container-lowest border-l border-outline-variant flex flex-col shrink-0 overflow-y-auto">
+<!-- Panel Header -->
+<div class="p-space-sm border-b border-outline-variant bg-surface-container-low flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-sm text-primary-container" data-icon="memory">memory</span>
+<span class="text-label-caps font-label-caps text-primary font-bold">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.interop_invariants"}}</span>
+</div>
+<span class="text-label-caps font-label-caps text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.amd64_abi_c"}}</span>
+</div>
+<!-- Invariants Breakdown Cards -->
+<div class="p-space-sm space-y-3 border-b border-outline-variant">
+<!-- Invariant 1 -->
+<div class="p-2.5 rounded bg-surface-container border border-outline-variant">
+<div class="flex items-center justify-between mb-1">
+<span class="text-mono-sm font-semibold text-secondary">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.calling_convention"}}</span>
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary-fixed-dim"></span>
+</div>
+<p class="text-[11px] text-on-surface-variant leading-4">
+            {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.explicit"}} <code class="text-primary font-mono-sm">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.argtypes"}}</code> &amp; <code class="text-primary font-mono-sm">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.restype"}}</code> {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.bindings_prohibit_64_bit_integer_tru"}}
+          </p>
+<div class="mt-2 pt-1.5 border-t border-outline-variant/40 flex justify-between text-[10px] text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.register_overflow"}}</span>
+<span class="text-primary-container font-mono-sm">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.0_00_guarded"}}</span>
+</div>
+</div>
+<!-- Invariant 2 -->
+<div class="p-2.5 rounded bg-surface-container border border-outline-variant">
+<div class="flex items-center justify-between mb-1">
+<span class="text-mono-sm font-semibold text-secondary">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.buffer_protocol_pep_3118"}}</span>
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary-fixed-dim"></span>
+</div>
+<p class="text-[11px] text-on-surface-variant leading-4">
+            {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.accepts_raw"}} <code class="text-primary font-mono-sm">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.bytes"}}</code>, <code class="text-primary font-mono-sm">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.bytearray"}}</code>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.or_numpy_arrays_with_zero_intermedia"}}
+          </p>
+<div class="mt-2 pt-1.5 border-t border-outline-variant/40 flex justify-between text-[10px] text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.extra_allocations"}}</span>
+<span class="text-tertiary-fixed-dim font-mono-sm">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.0_bytes"}}</span>
+</div>
+</div>
+<!-- Invariant 3 -->
+<div class="p-2.5 rounded bg-surface-container border border-outline-variant">
+<div class="flex items-center justify-between mb-1">
+<span class="text-mono-sm font-semibold text-secondary">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.raii_auto_finalizer"}}</span>
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary-fixed-dim"></span>
+</div>
+<p class="text-[11px] text-on-surface-variant leading-4">
+            {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.deterministic_deallocation_invokes"}} <code class="text-primary font-mono-sm">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.arkhe_free_verdict"}}</code> {{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.upon_cpython_gc_finalizer_pass_witho"}}
+          </p>
+<div class="mt-2 pt-1.5 border-t border-outline-variant/40 flex justify-between text-[10px] text-outline">
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.leak_probability"}}</span>
+<span class="text-tertiary-fixed-dim font-mono-sm">&lt; 10⁻¹²</span>
+</div>
+</div>
+</div>
+<!-- Cross-Language Verification Matrix -->
+<div class="p-space-sm flex-1">
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-caps font-label-caps text-on-surface-variant font-semibold">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.matriz_multi_linguagem"}}</span>
+<span class="text-label-caps font-label-caps text-secondary">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.multi_target"}}</span>
+</div>
+<div class="space-y-2">
+<!-- Python 3.11 -->
+<div class="p-2 rounded bg-surface-container border border-outline-variant flex items-center justify-between">
+<div>
+<div class="text-mono-sm font-semibold text-on-surface">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.python_3_11_ctypes"}}</div>
+<div class="text-[10px] text-outline">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.drift_0_000_ppm_cpython_standard"}}</div>
+</div>
+<div class="text-right">
+<span class="text-primary-container font-mono-sm font-semibold">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.0_12_ms"}}</span>
+<div class="text-[9px] text-tertiary-fixed-dim">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.ativo"}}</div>
+</div>
+</div>
+<!-- PyPy 7.3 -->
+<div class="p-2 rounded bg-surface-container border border-outline-variant flex items-center justify-between">
+<div>
+<div class="text-mono-sm font-semibold text-on-surface">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.pypy_7_3_cffi_jit"}}</div>
+<div class="text-[10px] text-outline">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.jit_compiled_ffi_stubs"}}</div>
+</div>
+<div class="text-right">
+<span class="text-primary font-mono-sm font-semibold">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.0_04_ms"}}</span>
+<div class="text-[9px] text-secondary">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.benched"}}</div>
+</div>
+</div>
+<!-- Cython 3.0 -->
+<div class="p-2 rounded bg-surface-container border border-outline-variant flex items-center justify-between">
+<div>
+<div class="text-mono-sm font-semibold text-on-surface">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.cython_3_0"}}</div>
+<div class="text-[10px] text-outline">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.typed_memoryview_slice"}}</div>
+</div>
+<div class="text-right">
+<span class="text-primary font-mono-sm font-semibold">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.0_02_ms"}}</span>
+<div class="text-[9px] text-on-surface-variant">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.compatible"}}</div>
+</div>
+</div>
+</div>
+<!-- Telemetry Graph Preview / Micro Trace -->
+<div class="mt-4 p-2.5 rounded bg-surface-container-high border border-outline-variant">
+<div class="flex items-center justify-between text-label-caps font-label-caps text-on-surface-variant mb-2">
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.invocation_jitter_profile"}}</span>
+<span class="text-primary">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.1000_iter"}}</span>
+</div>
+<!-- Mini CSS Bar Chart -->
+<div class="flex items-end gap-1 h-12 w-full pt-1 px-1">
+<div class="flex-1 bg-primary-container/40 hover:bg-primary-container transition-all h-[40%] rounded-t-sm"></div>
+<div class="flex-1 bg-primary-container/40 hover:bg-primary-container transition-all h-[45%] rounded-t-sm"></div>
+<div class="flex-1 bg-primary-container/40 hover:bg-primary-container transition-all h-[38%] rounded-t-sm"></div>
+<div class="flex-1 bg-primary-container/40 hover:bg-primary-container transition-all h-[50%] rounded-t-sm"></div>
+<div class="flex-1 bg-primary-container/40 hover:bg-primary-container transition-all h-[42%] rounded-t-sm"></div>
+<div class="flex-1 bg-primary-container hover:bg-secondary-fixed transition-all h-[44%] rounded-t-sm shadow-[0_0_6px_#00f0ff]"></div>
+<div class="flex-1 bg-primary-container/40 hover:bg-primary-container transition-all h-[41%] rounded-t-sm"></div>
+<div class="flex-1 bg-primary-container/40 hover:bg-primary-container transition-all h-[39%] rounded-t-sm"></div>
+<div class="flex-1 bg-primary-container/40 hover:bg-primary-container transition-all h-[46%] rounded-t-sm"></div>
+<div class="flex-1 bg-primary-container/40 hover:bg-primary-container transition-all h-[43%] rounded-t-sm"></div>
+<div class="flex-1 bg-primary-container/40 hover:bg-primary-container transition-all h-[40%] rounded-t-sm"></div>
+<div class="flex-1 bg-primary-container/40 hover:bg-primary-container transition-all h-[42%] rounded-t-sm"></div>
+</div>
+<div class="flex justify-between text-[9px] text-outline mt-1 font-mono-sm">
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.min_0_118_ms"}}</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.avg_0_121_ms"}}</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.max_0_134_ms"}}</span>
+</div>
+</div>
+</div>
+<!-- Quick Action Buttons -->
+<div class="p-space-sm border-t border-outline-variant space-y-2 bg-surface-container-lowest">
+<button class="w-full py-1.5 px-3 rounded bg-surface-container hover:bg-surface-container-high border border-outline-variant text-primary font-mono-sm text-left flex items-center justify-between transition-colors">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-sm text-primary-container" data-icon="play_circle">play_circle</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.executar_suite_de_testes_python_ffi"}}</span>
+</div>
+<span class="text-[10px] text-outline">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.r"}}</span>
+</button>
+<button class="w-full py-1.5 px-3 rounded bg-surface-container hover:bg-surface-container-high border border-outline-variant text-on-surface font-mono-sm text-left flex items-center justify-between transition-colors">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-sm text-secondary" data-icon="file_copy">file_copy</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.copiar_python_arkhe_ffi_py"}}</span>
+</div>
+<span class="text-[10px] text-outline">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.c"}}</span>
+</button>
+<button class="w-full py-1.5 px-3 rounded bg-surface-container hover:bg-surface-container-high border border-outline-variant text-on-surface font-mono-sm text-left flex items-center justify-between transition-colors">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-sm text-tertiary-fixed-dim" data-icon="terminal">terminal</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.gerar_type_stubs_pyi"}}</span>
+</div>
+<span class="text-[10px] text-outline">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.stub"}}</span>
+</button>
+</div>
+</aside>
+</main>
+<!-- BOTTOM STATUS / TELEMETRY DOCK -->
+<footer class="h-6 w-full bg-surface-container-lowest border-t border-outline-variant px-space-md flex items-center justify-between text-[10px] text-on-surface-variant shrink-0">
+<div class="flex items-center gap-4">
+<div class="flex items-center gap-1.5 text-tertiary-fixed-dim">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary-fixed-dim"></span>
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.arkhe_ffi_bridge_online"}}</span>
+</div>
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.kernel_linux_6_8_0_arkhe_hardened_x8"}}</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.mmr_raiz_0x981fca72901cbe"}}</span>
+</div>
+<div class="flex items-center gap-4">
+<span class="text-primary-container">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.zero_copiar_ativo_pep_3118"}}</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.utf_8_lf"}}</span>
+<span>{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.tab_size_4"}}</span>
+<span class="text-on-surface">{{t "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.arkhe_os_v0_1_0_strict"}}</span>
+</div>
+</footer>
+</body>
