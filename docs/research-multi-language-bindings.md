@@ -14,12 +14,12 @@ A pesquisa identifica três ferramentas principais para expor código Rust a mú
 
 **Diplomat** é o mais relevante para Arkhe porque:
 - Foi desenhado para **bibliotecas Rust expostas a múltiplas linguagens** (caso de uso exacto do Arkhe)
-- Usa **proc-macros** em vez de IDL externo (menos ficheiros, mais coerência com o corpus)
+- Usa **proc-macros** em vez de IDL externo (menos arquivos, mais coerência com o corpus)
 - Tem **backends maduros** para C, C++, JS/TS, Kotlin, Python
 - É **extensível** — novos backends podem ser escritos sem modificar os existentes
 
 **UniFFI** é alternativa viável mas:
-- Requer UDL (Interface Definition Language) — mais um ficheiro para manter
+- Requer UDL (Interface Definition Language) — mais um arquivo para manter
 - Foi desenhado para Firefox mobile/desktop — caso de uso diferente
 - C# e Go são 3rd party — menos maduro
 
@@ -96,7 +96,7 @@ Com base na pesquisa, a recomendação é:
 | **Gerar bindings via Diplomat/FFI Bridge** | ✅ Sim | Uma bridge crate, múltiplos backends |
 | **Gerar bindings via UniFFI** | ⚠️ Talvez | Se Kotlin/Swift forem prioritários |
 
-### 3.2 Arquitectura implementada
+### 3.2 Arquitetura implementada
 
 ```text
 arkhe/

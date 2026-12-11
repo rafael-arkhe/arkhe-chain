@@ -28,6 +28,6 @@ export async function POST(request: Request) {
   } catch (cause) {
     if (cause instanceof E02InputError) return json({ error: cause.message }, 400);
     console.error('e02 verify failed', cause);
-    return json({ error: 'Falha ao verificar os ficheiros.' }, 500);
+    return json({ error: 'Falha ao verificar os arquivos.' }, 500);
   }
 }
