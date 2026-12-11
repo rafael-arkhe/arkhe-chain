@@ -1,11 +1,22 @@
+# Rendered reference manifest; for parameterized per-environment rendering use:
+#   helm template arkhe-service ops/multicloud/charts/arkhe-service \
+#     -f ops/multicloud/charts/arkhe-service/values-aws.yaml \
+#     --set image.repository=ghcr.io/rafael-arkhe/arkhe-provenance-mcp \
+#     --set image.digest=sha256:<digest> --set configSecret=arkhe-runtime
+# Rendering with an empty authorities list or regex wildcards fails closed.
 apiVersion: policy.sigstore.dev/v1beta1
 kind: ClusterImagePolicy
 metadata:
   name: arkhe-signed-images
 spec:
   images:
-    - glob: "**"
-  authorities: []
-# Intentionally incomplete.
-# Production authorities/identities MUST be filled from deployment policy.
-# An empty authority set MUST NOT be treated as a passing Arkhe policy.
+    - glob: "ghcr.io/rafael-arkhe/arkhe-provenance-mcp@*"
+  authorities:
+    - name: arkhe-release-keyless
+      keyless:
+        url: "https://fulcio.sigstore.dev"
+        identities:
+          - issuer: "https://token.actions.githubusercontent.com"
+            subject: "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/arkhe-verify-release.yml@refs/heads/main"
+      ctlog:
+        url: "https://rekor.sigstore.dev"
