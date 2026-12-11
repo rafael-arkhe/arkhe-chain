@@ -3,8 +3,9 @@ name = "arkhe-state"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Resume boundary. Journal resume reads active fenced PostgreSQL dispatch state; atomic store is not implemented."
+description = "Fenced checkpoint resume boundary supporting Kind::Atomic and Kind::Journal recovery."
 
 [dependencies]
-sqlx.workspace = true
-tokio.workspace = true
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true

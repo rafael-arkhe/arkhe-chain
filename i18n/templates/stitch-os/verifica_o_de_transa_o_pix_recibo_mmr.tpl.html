@@ -1,0 +1,492 @@
+<body class="bg-background text-text-primary antialiased font-body-md selection:bg-primary selection:text-white">
+<!-- ================= TOP NAVIGATION (TopNavBar from JSON) ================= -->
+<header class="w-full px-6 h-14 flex items-center justify-between border-b border-border-subtle dark:border-outline-variant bg-canvas-base dark:bg-primary-container max-w-full fixed top-0 left-0 right-0 z-50">
+<div class="flex items-center gap-8">
+<!-- Brand Anchor -->
+<div class="flex items-center gap-3">
+<span class="material-symbols-outlined text-text-primary text-[20px]">terminal</span>
+<span class="text-headline-sm font-headline-sm font-semibold tracking-tight text-primary dark:text-surface-container-lowest">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.arkhe_protocol_engine"}}</span>
+<span class="font-label-sm text-label-sm bg-canvas-subtle border border-border-subtle px-1.5 py-0.5 rounded text-text-secondary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.v4_2_prod"}}</span>
+</div>
+<!-- Navigation links matching JSON + active transactional view -->
+<nav class="hidden lg:flex items-center gap-6 h-14">
+<a class="text-text-secondary dark:text-outline hover:text-text-primary dark:hover:text-canvas-base transition-colors duration-150 text-body-md" href="#audit-trail">{{t "common.audit_trail"}}</a>
+<a class="text-text-primary dark:text-canvas-base font-semibold border-b-2 border-primary dark:border-canvas-base pb-1 text-body-md" href="#inclusion-proofs">{{t "common.inclusion_proofs"}}</a>
+<a class="text-text-secondary dark:text-outline hover:text-text-primary dark:hover:text-canvas-base transition-colors duration-150 text-body-md" href="#wormgraph">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.wormgraph"}}</a>
+<a class="text-text-secondary dark:text-outline hover:text-text-primary dark:hover:text-canvas-base transition-colors duration-150 text-body-md" href="#hardware-enclaves">{{t "common.hardware_enclaves"}}</a>
+<a class="text-text-secondary dark:text-outline hover:text-text-primary dark:hover:text-canvas-base transition-colors duration-150 text-body-md" href="#revocation-registry">{{t "common.revocation_registry"}}</a>
+</nav>
+</div>
+<!-- Actions & Profile Image Alt -->
+<div class="flex items-center gap-3">
+<div class="flex items-center gap-1 border border-border-subtle rounded p-0.5 bg-canvas-subtle mr-2">
+<button class="p-1.5 text-text-secondary hover:text-text-primary rounded hover:bg-canvas-base transition-colors" onclick="navigator.clipboard.writeText('0x04d1668e1b3490aa897120e981bc92a8b340192e10c78f192b3a8849c00b9bb4'); alert('Hash do Checkpoint copiado!');" title="{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.copiar_checkpoint"}}" type="button">
+<span class="material-symbols-outlined text-[18px]">content_copy</span>
+</button>
+<button class="p-1.5 text-text-secondary hover:text-text-primary rounded hover:bg-canvas-base transition-colors" title="{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.download_state"}}" type="button">
+<span class="material-symbols-outlined text-[18px]">download</span>
+</button>
+<button class="p-1.5 text-text-secondary hover:text-text-primary rounded hover:bg-canvas-base transition-colors" title="{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.console_rpc"}}" type="button">
+<span class="material-symbols-outlined text-[18px]">terminal</span>
+</button>
+</div>
+<button class="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-body-sm font-medium bg-canvas-base border border-border-muted hover:bg-canvas-subtle transition-colors text-text-primary" type="button">
+<span class="material-symbols-outlined text-[16px]">data_object</span>
+<span>{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.exportar_jcs"}}</span>
+</button>
+<button class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-body-sm font-medium bg-primary text-on-primary hover:bg-text-secondary transition-colors shadow-none" type="button">
+<span class="material-symbols-outlined text-[16px]">memory</span>
+<span>{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.verificar_offline_wasm"}}</span>
+</button>
+<!-- Profile Avatar -->
+<div class="ml-2 pl-3 border-l border-border-subtle flex items-center gap-2">
+<div class="w-8 h-8 rounded border border-border-muted bg-canvas-subtle flex items-center justify-center font-label-sm text-text-primary" title="{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.operador_criptografico_credenciado"}}">
+          OP
+        </div>
+<div class="hidden xl:flex flex-col text-left">
+<span class="font-body-sm text-[12px] font-semibold text-text-primary leading-tight">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.secop_4902"}}</span>
+<span class="font-label-sm text-[10px] text-text-secondary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.icp_brasil_a1"}}</span>
+</div>
+</div>
+</div>
+</header>
+<!-- ================= SIDEBAR NAVIGATION (SideNavBar from JSON) ================= -->
+<aside class="fixed top-14 left-0 bottom-0 w-64 flex flex-col justify-between p-3 border-r border-border-subtle dark:border-outline-variant bg-canvas-subtle dark:bg-inverse-surface z-40 hidden md:flex">
+<div class="space-y-4">
+<!-- Header side branding -->
+<div class="px-3 py-2 border-b border-border-subtle">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-primary text-[18px]">shield</span>
+<span class="text-headline-sm font-headline-sm font-bold text-text-primary dark:text-surface-bright tracking-tight">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.arkhe_kernel_v4_2"}}</span>
+</div>
+<div class="flex items-center justify-between mt-1">
+<span class="font-label-sm text-label-sm text-text-secondary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.mmr_checkpoint_849_204"}}</span>
+<span class="w-2 h-2 rounded-full bg-status-pass-text"></span>
+</div>
+</div>
+<!-- Navigation Tabs strictly adhering to JSON labels and icons -->
+<nav class="space-y-0.5">
+<a class="flex items-center gap-3 px-3 py-2 text-text-primary dark:text-canvas-base bg-canvas-base dark:bg-primary-container border-l-2 border-primary font-medium text-body-sm" href="#proof-explorer">
+<span class="material-symbols-outlined text-[18px]">verified_user</span>
+<span>{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.explorador_de_provas"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary dark:text-outline hover:bg-surface-container-high dark:hover:bg-surface-variant hover:text-text-primary text-body-sm transition-colors duration-150" href="#enclave-attestation">
+<span class="material-symbols-outlined text-[18px]">memory</span>
+<span>{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.atestacao_de_enclave"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary dark:text-outline hover:bg-surface-container-high dark:hover:bg-surface-variant hover:text-text-primary text-body-sm transition-colors duration-150" href="#rekor-anchor">
+<span class="material-symbols-outlined text-[18px]">hub</span>
+<span>{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.ancora_rekor"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary dark:text-outline hover:bg-surface-container-high dark:hover:bg-surface-variant hover:text-text-primary text-body-sm transition-colors duration-150" href="#status-list">
+<span class="material-symbols-outlined text-[18px]">fact_check</span>
+<span>{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.status_list_v1_0"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary dark:text-outline hover:bg-surface-container-high dark:hover:bg-surface-variant hover:text-text-primary text-body-sm transition-colors duration-150" href="#ed25519-keys">
+<span class="material-symbols-outlined text-[18px]">key</span>
+<span>{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.chaves_ed25519"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary dark:text-outline hover:bg-surface-container-high dark:hover:bg-surface-variant hover:text-text-primary text-body-sm transition-colors duration-150" href="#epoch-root-log">
+<span class="material-symbols-outlined text-[18px]">history</span>
+<span>{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.log_de_raiz_de_epoca"}}</span>
+</a>
+<!-- Specific domain entry -->
+<div class="pt-3 pb-1 px-3">
+<span class="font-label-sm text-[10px] tracking-wider text-text-tertiary uppercase">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.dominio_de_liquidacao"}}</span>
+</div>
+<a class="flex items-center gap-3 px-3 py-2 text-text-primary font-medium text-body-sm bg-canvas-base border border-border-muted rounded" href="#pix-verification">
+<span class="material-symbols-outlined text-[18px]">receipt_long</span>
+<span>{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.recibos_pix_jcs_mmr"}}</span>
+</a>
+</nav>
+<!-- Side CTA -->
+<div class="px-2 pt-2">
+<button class="w-full py-1.5 px-3 border border-border-muted bg-canvas-base hover:bg-canvas-subtle text-text-primary font-label-md text-label-sm flex items-center justify-center gap-2 rounded transition-colors" type="button">
+<span class="material-symbols-outlined text-[16px]">anchor</span>
+<span>{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.ancorar_estado"}}</span>
+</button>
+</div>
+</div>
+<!-- SideNavBar Footer Items from JSON -->
+<div class="pt-3 border-t border-border-subtle space-y-1">
+<a class="flex items-center gap-3 px-3 py-1.5 text-text-secondary hover:text-text-primary text-body-sm" href="#diagnostics">
+<span class="material-symbols-outlined text-[16px]">terminal</span>
+<span>{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.diagnostico_do_sistema"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-1.5 text-text-secondary hover:text-text-primary text-body-sm" href="#docs">
+<span class="material-symbols-outlined text-[16px]">menu_book</span>
+<span>{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.documentacao_da_api"}}</span>
+</a>
+<div class="px-3 pt-2 text-text-tertiary font-label-sm text-[10px]">
+        {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.engine_runtime_wasm_opt_2_1"}}
+      </div>
+</div>
+</aside>
+<!-- ================= MAIN CONTENT CANVAS ================= -->
+<main class="md:ml-64 pt-14 pb-16 min-h-screen">
+<div class="p-6 max-w-7xl mx-auto space-y-6">
+<!-- 1. Institutional Header Banner -->
+<div class="flex flex-col lg:flex-row lg:items-center justify-between pb-4 border-b border-border-subtle gap-4">
+<div>
+<div class="flex items-center gap-2 mb-1">
+<span class="font-label-sm text-label-sm bg-canvas-subtle border border-border-subtle text-text-secondary px-2 py-0.5 rounded">
+              {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.arbitragem_auditoria_de_pagamentos"}}
+            </span>
+<span class="font-label-sm text-label-sm text-text-tertiary">
+              {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.mmr_leaf_index_849_204"}}
+            </span>
+</div>
+<h1 class="text-headline-lg font-headline-lg text-text-primary">
+            {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.verificacao_de_transacao_pix_recibo"}}
+          </h1>
+<p class="text-body-sm font-body-sm text-text-secondary mt-1 max-w-4xl">
+            {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.auditoria_offline_de_liquidacao_conf"}}
+          </p>
+</div>
+<!-- Top Actions -->
+<div class="flex flex-wrap items-center gap-2">
+<button class="inline-flex items-center gap-2 px-3 py-2 bg-canvas-base border border-border-muted text-text-primary font-body-sm rounded hover:bg-canvas-subtle transition-colors" type="button">
+<span class="material-symbols-outlined text-[16px]">file_upload</span>
+<span>{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.validar_novo_recibo_json"}}</span>
+</button>
+<button class="inline-flex items-center gap-2 px-3 py-2 bg-canvas-base border border-border-muted text-text-primary font-body-sm rounded hover:bg-canvas-subtle transition-colors" type="button">
+<span class="material-symbols-outlined text-[16px]">description</span>
+<span>{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.exportar_laudo_pdf_jcs"}}</span>
+</button>
+<button class="inline-flex items-center gap-2 px-3 py-2 bg-primary text-on-primary font-body-sm font-medium rounded hover:bg-text-secondary transition-colors" type="button">
+<span class="material-symbols-outlined text-[16px]">offline_bolt</span>
+<span>{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.verificar_offline_no_browser_wasm"}}</span>
+</button>
+</div>
+</div>
+<!-- Institutional Integrity Verdict Badges -->
+<div class="flex flex-wrap items-center gap-3">
+<div class="inline-flex items-center gap-2 px-3 py-1.5 bg-status-pass-bg border border-status-pass-border rounded">
+<span class="material-symbols-outlined text-[18px] text-status-pass-text">check_circle</span>
+<span class="font-label-sm text-label-sm text-status-pass-text font-semibold">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.veredicto_verificado_pass"}}</span>
+</div>
+<div class="inline-flex items-center gap-2 px-3 py-1.5 bg-canvas-base border border-border-subtle rounded text-text-secondary">
+<span class="material-symbols-outlined text-[18px] text-text-secondary">policy</span>
+<span class="font-label-sm text-label-sm font-medium">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.politica_bacen_br_pix_v2_4_kya_manda"}}</span>
+</div>
+<div class="inline-flex items-center gap-2 px-3 py-1.5 bg-canvas-base border border-border-subtle rounded text-text-secondary">
+<span class="material-symbols-outlined text-[18px] text-text-secondary">speed</span>
+<span class="font-label-sm text-label-sm">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.latencia_auditoria_0_14_ms_local_was"}}</span>
+</div>
+<div class="inline-flex items-center gap-2 px-3 py-1.5 bg-status-pending-bg border border-status-pending-border rounded text-status-pending-text">
+<span class="material-symbols-outlined text-[18px]">verified</span>
+<span class="font-label-sm text-label-sm">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.rekor_inclusion_log_14_092"}}</span>
+</div>
+</div>
+<!-- 2. Transaction Canonical Receipt Overview (Card) -->
+<section class="bg-canvas-base border border-border-subtle rounded p-5 space-y-4">
+<div class="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-border-subtle gap-2">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-primary text-[20px]">account_balance_wallet</span>
+<h2 class="text-headline-sm font-headline-sm text-text-primary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.recibo_canonico_de_liquidacao_pix"}}</h2>
+<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-2 py-0.5 rounded">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.status_liquidado"}}</span>
+</div>
+<div class="flex items-center gap-2 font-label-sm text-label-sm text-text-secondary">
+<span>{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.canonical_digest_blake3"}}</span>
+<span class="font-code-inline text-code-inline bg-canvas-subtle px-2 py-0.5 border border-border-muted rounded text-text-primary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.0xe3b0c442_98fc1c"}}</span>
+</div>
+</div>
+<!-- Transaction Data Grid -->
+<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+<!-- Item 1: EndToEndId -->
+<div class="p-3 bg-canvas-subtle border border-border-muted rounded">
+<div class="text-body-sm font-body-sm text-text-secondary mb-1">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.endtoendid_bacen_spi"}}</div>
+<div class="flex items-center justify-between">
+<span class="font-code-inline text-code-inline font-medium text-text-primary">E00038166202610241432A9812401B2</span>
+<button class="p-1 hover:bg-canvas-base rounded text-text-secondary hover:text-text-primary" onclick="navigator.clipboard.writeText('E00038166202610241432A9812401B2'); alert('EndToEndId copiado com sucesso.');" title="{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.copiar_id"}}" type="button">
+<span class="material-symbols-outlined text-[16px]">content_copy</span>
+</button>
+</div>
+</div>
+<!-- Item 2: Liquidation Value -->
+<div class="p-3 bg-canvas-subtle border border-border-muted rounded">
+<div class="text-body-sm font-body-sm text-text-secondary mb-1">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.valor_liquidador"}}</div>
+<div class="flex items-baseline justify-between">
+<span class="text-headline-md font-headline-md text-text-primary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.r_48_500_00"}}</span>
+<span class="font-label-sm text-label-sm text-text-secondary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.brl_iso_4217"}}</span>
+</div>
+</div>
+<!-- Item 3: Timestamp -->
+<div class="p-3 bg-canvas-subtle border border-border-muted rounded">
+<div class="text-body-sm font-body-sm text-text-secondary mb-1">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.data_hora_da_liquidacao"}}</div>
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[18px] text-text-secondary">schedule</span>
+<span class="font-code-inline text-code-inline text-text-primary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.2026_10_24_14_32_08_utc"}}</span>
+</div>
+</div>
+<!-- Item 4: Payer (Origem) -->
+<div class="p-3 bg-canvas-subtle border border-border-muted rounded">
+<div class="text-body-sm font-body-sm text-text-secondary mb-1">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.pagador_instituicao_e_cnpj"}}</div>
+<div class="font-body-md font-medium text-text-primary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.banco_santander_brasil_s_a"}}</div>
+<div class="font-label-sm text-label-sm text-text-secondary mt-0.5">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.cnpj_00_360_305_0001_04_icp_brasil_a"}}</div>
+</div>
+<!-- Item 5: Receiver (Destino) -->
+<div class="p-3 bg-canvas-subtle border border-border-muted rounded">
+<div class="text-body-sm font-body-sm text-text-secondary mb-1">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.recebedor_destinatario_dlt"}}</div>
+<div class="font-body-md font-medium text-text-primary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.liquidatech_solucoes_dlt_ltda"}}</div>
+<div class="font-code-inline text-code-inline text-text-secondary mt-0.5">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.chave_pix_liquid_arkhe_network"}}</div>
+</div>
+<!-- Item 6: KYA Agent Mandate -->
+<div class="p-3 bg-canvas-subtle border border-border-muted rounded">
+<div class="text-body-sm font-body-sm text-text-secondary mb-1">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.agente_autorizador_kya_mandato"}}</div>
+<div class="font-body-md font-medium text-text-primary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.liquidator_auto_settler_v1_4"}}</div>
+<div class="font-code-inline text-code-inline text-text-secondary mt-0.5">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.did_arkhe_ag_9941_submetido"}}</div>
+</div>
+</div>
+<!-- Mandate Limits and Drift Banner -->
+<div class="p-3 bg-canvas-base border border-border-muted rounded flex flex-col md:flex-row md:items-center justify-between gap-3 text-body-sm">
+<div class="flex items-center gap-3">
+<span class="material-symbols-outlined text-text-secondary">verified_user</span>
+<div>
+<span class="font-medium text-text-primary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.mandato_criptografico"}}</span>
+<span class="font-code-inline text-code-inline text-text-secondary ml-1">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.purpose_hash_0x4a92e10c78f19_bb4"}}</span>
+</div>
+</div>
+<div class="flex items-center gap-4">
+<div class="text-right">
+<span class="text-text-secondary text-body-sm">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.consumo_de_teto_diario"}}</span>
+<span class="font-medium text-text-primary ml-1">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.r_48_500_00_de_r_100_000_00"}}</span>
+</div>
+<div class="w-24 bg-border-subtle h-2 rounded overflow-hidden">
+<div class="bg-primary h-full" style="width: 48.5%;"></div>
+</div>
+<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-1.5 py-0.5 rounded">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.48_5_pass"}}</span>
+</div>
+</div>
+</section>
+<!-- 3. Four Institutional Verification Pillars (4 Eixos Institucionais) -->
+<section class="space-y-3">
+<div class="flex items-center justify-between">
+<h2 class="text-headline-sm font-headline-sm text-text-primary">
+            {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.quatro_eixos_institucionais_de_nao_r"}}
+          </h2>
+<span class="font-label-sm text-label-sm text-text-tertiary">
+            {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.conformidade_criptografica_determini"}}
+          </span>
+</div>
+<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+<!-- Pillar 1 -->
+<div class="p-4 bg-canvas-base border border-border-subtle rounded flex flex-col justify-between space-y-3">
+<div>
+<div class="flex items-center justify-between mb-2">
+<span class="font-label-sm text-label-sm text-text-tertiary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.eixo_01"}}</span>
+<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-2 py-0.5 rounded">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.verificado"}}</span>
+</div>
+<h3 class="text-headline-sm font-headline-sm text-text-primary text-[15px]">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.assinatura_recibo_canonico"}}</h3>
+<p class="text-body-sm font-body-sm text-text-secondary mt-1">
+                {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.jcs_rfc_8785_com_hashing_blake3_de_2"}}
+              </p>
+</div>
+<div class="pt-2 border-t border-border-subtle font-code-inline text-[11px] text-text-secondary truncate">
+              {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.chave_ed25519_pub_73a1fe0c_9a2"}}
+            </div>
+</div>
+<!-- Pillar 2 -->
+<div class="p-4 bg-canvas-base border border-border-subtle rounded flex flex-col justify-between space-y-3">
+<div>
+<div class="flex items-center justify-between mb-2">
+<span class="font-label-sm text-label-sm text-text-tertiary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.eixo_02"}}</span>
+<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-2 py-0.5 rounded">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.verificado"}}</span>
+</div>
+<h3 class="text-headline-sm font-headline-sm text-text-primary text-[15px]">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.mandato_kya_icp_brasil"}}</h3>
+<p class="text-body-sm font-body-sm text-text-secondary mt-1">
+                {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.certificado_e_cnpj_a1_serpro_v5_vali"}}
+              </p>
+</div>
+<div class="pt-2 border-t border-border-subtle font-code-inline text-[11px] text-text-secondary truncate">
+              {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.ac_serpro_v5_serial_492810aa"}}
+            </div>
+</div>
+<!-- Pillar 3 -->
+<div class="p-4 bg-canvas-base border border-border-subtle rounded flex flex-col justify-between space-y-3">
+<div>
+<div class="flex items-center justify-between mb-2">
+<span class="font-label-sm text-label-sm text-text-tertiary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.eixo_03"}}</span>
+<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-2 py-0.5 rounded">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.verificado"}}</span>
+</div>
+<h3 class="text-headline-sm font-headline-sm text-text-primary text-[15px]">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.inclusao_wormgraph_mmr"}}</h3>
+<p class="text-body-sm font-body-sm text-text-secondary mt-1">
+                {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.transacao_inserida_no_checkpoint_849"}}
+              </p>
+</div>
+<div class="pt-2 border-t border-border-subtle font-code-inline text-[11px] text-text-secondary truncate">
+              {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.mmr_checkpoint_849_204_2"}}
+            </div>
+</div>
+<!-- Pillar 4 -->
+<div class="p-4 bg-canvas-base border border-border-subtle rounded flex flex-col justify-between space-y-3">
+<div>
+<div class="flex items-center justify-between mb-2">
+<span class="font-label-sm text-label-sm text-text-tertiary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.eixo_04"}}</span>
+<span class="font-label-sm text-label-sm text-status-pass-text bg-status-pass-bg border border-status-pass-border px-2 py-0.5 rounded">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.verificado"}}</span>
+</div>
+<h3 class="text-headline-sm font-headline-sm text-text-primary text-[15px]">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.revogacao_bitstring_v1_0"}}</h3>
+<p class="text-body-sm font-body-sm text-text-secondary mt-1">
+                {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.consulta_em_lista_bitstring_w3c_stat"}}
+              </p>
+</div>
+<div class="pt-2 border-t border-border-subtle font-code-inline text-[11px] text-text-secondary truncate">
+              {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.statuslist_bit_4912_0x0"}}
+            </div>
+</div>
+</div>
+</section>
+<!-- 4. Interactive MMR Proof Path Visualizer -->
+<section class="bg-canvas-base border border-border-subtle rounded p-5 space-y-5">
+<div class="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-border-subtle gap-2">
+<div>
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-primary text-[20px]">account_tree</span>
+<h2 class="text-headline-sm font-headline-sm text-text-primary">
+                {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.caminho_da_prova_de_inclusao_mmr_mer"}}
+              </h2>
+</div>
+<p class="text-body-sm font-body-sm text-text-secondary mt-0.5">
+              {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.trajetoria_deterministica_de_colapso"}}
+            </p>
+</div>
+<div class="flex items-center gap-2">
+<span class="w-2.5 h-2.5 rounded-full bg-status-pass-text"></span>
+<span class="font-label-sm text-label-sm font-medium text-text-primary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.wasm_proof_verifier_100_ok"}}</span>
+</div>
+</div>
+<!-- Flow Steps in Bento Grid Style -->
+<div class="grid grid-cols-1 md:grid-cols-4 gap-4 relative">
+<!-- Step 1 -->
+<div class="p-4 bg-canvas-subtle border border-border-muted rounded relative flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between mb-2">
+<span class="font-label-sm text-label-sm text-text-tertiary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.passo_1_folha"}}</span>
+<span class="material-symbols-outlined text-text-secondary text-[16px]">pin</span>
+</div>
+<div class="font-body-md font-medium text-text-primary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.leaf_hash_blake3"}}</div>
+<p class="text-body-sm font-body-sm text-text-secondary mt-1">
+                {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.hash_canonico_da_transacao_posicao_8"}}
+              </p>
+</div>
+<div class="mt-4 p-2 bg-canvas-base border border-border-subtle rounded">
+<div class="font-label-sm text-[10px] text-text-tertiary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.leaf_hash"}}</div>
+<div class="font-code-inline text-[11px] text-text-primary truncate">
+                0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+              </div>
+</div>
+</div>
+<!-- Step 2 -->
+<div class="p-4 bg-canvas-subtle border border-border-muted rounded relative flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between mb-2">
+<span class="font-label-sm text-label-sm text-text-tertiary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.passo_2_picos"}}</span>
+<span class="material-symbols-outlined text-text-secondary text-[16px]">landscape</span>
+</div>
+<div class="font-body-md font-medium text-text-primary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.picos_mmr_do_checkpoint"}}</div>
+<p class="text-body-sm font-body-sm text-text-secondary mt-1">
+                {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.peak_0_altura_19_no_1_048_575_e_peak"}}
+              </p>
+</div>
+<div class="mt-4 p-2 bg-canvas-base border border-border-subtle rounded space-y-1">
+<div class="font-label-sm text-[10px] text-text-tertiary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.p0"}} <span class="font-code-inline text-text-secondary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.0x7f9a88_c112"}}</span></div>
+<div class="font-label-sm text-[10px] text-text-tertiary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.p1"}} <span class="font-code-inline text-text-secondary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.0x81b0a2_fe89"}}</span></div>
+</div>
+</div>
+<!-- Step 3 -->
+<div class="p-4 bg-canvas-subtle border border-border-muted rounded relative flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between mb-2">
+<span class="font-label-sm text-label-sm text-text-tertiary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.passo_3_fusao"}}</span>
+<span class="material-symbols-outlined text-text-secondary text-[16px]">merge</span>
+</div>
+<div class="font-body-md font-medium text-text-primary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.bagging_right_fold"}}</div>
+<p class="text-body-sm font-body-sm text-text-secondary mt-1">
+                {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.convolucao_deterministica_h_p0_p1_co"}}
+              </p>
+</div>
+<div class="mt-4 p-2 bg-canvas-base border border-border-subtle rounded">
+<div class="font-label-sm text-[10px] text-text-tertiary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.bagging_digest"}}</div>
+<div class="font-code-inline text-[11px] text-text-primary truncate">
+                {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.0x9102ca11082ef_481b2"}}
+              </div>
+</div>
+</div>
+<!-- Step 4 -->
+<div class="p-4 bg-canvas-subtle border border-border-muted rounded relative flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between mb-2">
+<span class="font-label-sm text-label-sm text-text-tertiary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.passo_4_root_anchor"}}</span>
+<span class="material-symbols-outlined text-text-secondary text-[16px]">lock</span>
+</div>
+<div class="font-body-md font-medium text-text-primary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.mmr_checkpoint_root"}}</div>
+<p class="text-body-sm font-body-sm text-text-secondary mt-1">
+                {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.assinado_com_ed25519_e_ancorado_na_r"}}
+              </p>
+</div>
+<div class="mt-4 p-2 bg-status-pass-bg border border-status-pass-border rounded">
+<div class="font-label-sm text-[10px] text-status-pass-text font-semibold">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.root_confirmada"}}</div>
+<div class="font-code-inline text-[11px] text-status-pass-text truncate font-semibold">
+                {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.0x04d1668e1b3490aa"}}
+              </div>
+</div>
+</div>
+</div>
+<!-- Offline Zero-Network Attestation Box -->
+<div class="p-3 bg-canvas-subtle border border-border-subtle rounded flex items-center justify-between text-body-sm">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-status-pass-text text-[20px]">offline_pin</span>
+<span class="text-text-primary font-medium">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.garantia_criptografica_de_privacidad"}}</span>
+<span class="text-text-secondary">{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.verificado_localmente_via_webassembl"}}</span>
+</div>
+<button class="px-2.5 py-1 bg-canvas-base border border-border-muted hover:bg-canvas-subtle text-text-primary text-body-sm font-medium rounded transition-colors" onclick="alert('Recalculando árvore MMR com semente estrita...');" type="button">
+            {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.re_executar_verificador_wasm"}}
+          </button>
+</div>
+</section>
+<!-- 5. Canonical JSON Inspector (JCS RFC 8785) & Submissions -->
+<section class="bg-canvas-base border border-border-subtle rounded p-5 space-y-4">
+<div class="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-border-subtle gap-2">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-primary text-[20px]">code</span>
+<h2 class="text-headline-sm font-headline-sm text-text-primary">
+              {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.inspecao_do_recibo_canonico_serializ"}}
+            </h2>
+</div>
+<div class="flex items-center gap-2">
+<button class="inline-flex items-center gap-1.5 px-3 py-1 bg-canvas-subtle hover:bg-surface-variant border border-border-muted rounded text-body-sm text-text-primary transition-colors" onclick="navigator.clipboard.writeText(document.getElementById('canonical-jcs-code').innerText); alert('Payload JSON canônico copiado!');" type="button">
+<span class="material-symbols-outlined text-[15px]">content_copy</span>
+<span>{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.copiar_payload"}}</span>
+</button>
+<button class="inline-flex items-center gap-1.5 px-3 py-1 bg-canvas-subtle hover:bg-surface-variant border border-border-muted rounded text-body-sm text-text-primary transition-colors" type="button">
+<span class="material-symbols-outlined text-[15px]">download</span>
+<span>{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.baixar_arkhe"}}</span>
+</button>
+</div>
+</div>
+<!-- Code Block -->
+<div class="relative bg-canvas-subtle border border-border-muted rounded p-4 overflow-x-auto">
+<pre class="font-code-inline text-code-inline text-text-primary leading-relaxed" id="canonical-jcs-code"><code>{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.protocol_arkhe_settlement_pix_v2_4_r"}}</code></pre>
+</div>
+<!-- Compliance & Regulatory Submission Buttons -->
+<div class="flex flex-wrap items-center justify-between pt-2 gap-3">
+<div class="flex items-center gap-2 text-body-sm text-text-secondary">
+<span class="material-symbols-outlined text-[16px] text-text-tertiary">shield_lock</span>
+<span>{{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.documento_apto_para_instrucao_judici"}}</span>
+</div>
+<div class="flex items-center gap-2">
+<button class="px-3 py-1.5 bg-canvas-base border border-border-muted hover:bg-canvas-subtle text-text-primary text-body-sm font-medium rounded transition-colors" type="button">
+              {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.submeter_a_rbb_anbima"}}
+            </button>
+<button class="px-3 py-1.5 bg-canvas-base border border-border-muted hover:bg-canvas-subtle text-text-primary text-body-sm font-medium rounded transition-colors" type="button">
+              {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.notificar_bacen_spi"}}
+            </button>
+<button class="px-3 py-1.5 bg-primary text-on-primary text-body-sm font-medium rounded hover:bg-text-secondary transition-colors" type="button">
+              {{t "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.emitir_certificado_pericial"}}
+            </button>
+</div>
+</div>
+</section>
+</div>
+</main>
+</body>

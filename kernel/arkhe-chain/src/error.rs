@@ -104,3 +104,186 @@ pub enum ChainError {
     #[error("FAIL_CLOSED: SNAPSHOT")]
     Snapshot,
 }
+
+impl ChainError {
+    /// Código estruturado e estável do erro, independente do idioma selecionado.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::MempoolEmpty => "MEMPOOL_EMPTY",
+            Self::MempoolFull => "MEMPOOL_FULL",
+            Self::EmptyValidators => "EMPTY_VALIDATORS",
+            Self::NotProposer => "NOT_PROPOSER",
+            Self::BadProposerKey => "BAD_PROPOSER_KEY",
+            Self::BadProposerSignature => "BAD_PROPOSER_SIGNATURE",
+            Self::BadAccount => "BAD_ACCOUNT",
+            Self::BadTimestamp => "BAD_TIMESTAMP",
+            Self::BadSignatureLength => "BAD_SIGNATURE_LENGTH",
+            Self::UnverifiedSignature => "UNVERIFIED_SIGNATURE",
+            Self::Admission(_) => "ADMISSION",
+            Self::Attest(_) => "ATTEST",
+            Self::BadNonce => "BAD_NONCE",
+            Self::SelfTransfer => "SELF_TRANSFER",
+            Self::InsufficientBalance => "INSUFFICIENT_BALANCE",
+            Self::Overflow => "OVERFLOW",
+            Self::Mmr => "MMR",
+            Self::Malformed => "MALFORMED",
+            Self::ParentMismatch => "PARENT_MISMATCH",
+            Self::Fork => "FORK",
+            Self::QuorumAbsent => "QUORUM_ABSENT",
+            Self::CommitGap => "COMMIT_GAP",
+            Self::RoundRegression => "ROUND_REGRESSION",
+            Self::BadPartSet => "PART_SET",
+            Self::ChainId => "CHAIN_ID",
+            Self::Genesis => "GENESIS",
+            Self::Busy => "BUSY",
+            Self::Equivocation => "EQUIVOCATION",
+            Self::StateMismatch => "STATE_MISMATCH",
+            Self::UnknownBlock => "UNKNOWN_BLOCK",
+            Self::LockPoisoned => "LOCK_POISONED",
+            Self::AnchorAddress => "ANCHOR_ADDRESS",
+            Self::EthereumHeader => "ETHEREUM_HEADER",
+            Self::EthereumConflict => "ETHEREUM_CONFLICT",
+            Self::CircuitConfig => "CIRCUIT_CONFIG",
+            Self::ProofRejected => "PROOF_REJECTED",
+            Self::InvalidSelector => "INVALID_SELECTOR",
+            Self::InvalidSealLength { .. } => "INVALID_SEAL_LENGTH",
+            Self::InvalidAnchorPrefix => "INVALID_ANCHOR_PREFIX",
+            Self::AuditBundle(_) => "AUDIT_BUNDLE",
+            Self::ExternalAnchorAbsent => "EXTERNAL_ANCHOR_ABSENT",
+            Self::ExternalAnchorStub => "EXTERNAL_ANCHOR_STUB",
+            Self::ExternalAnchorRekor(_) => "EXTERNAL_ANCHOR_REKOR",
+            Self::VerifierAbsent => "VERIFIER_ABSENT",
+            Self::RpcAbsent => "RPC_ABSENT",
+            Self::RpcTimeout => "RPC_TIMEOUT",
+            Self::RpcUnavailable => "RPC_UNAVAILABLE",
+            Self::EmergencyHalt => "EMERGENCY_HALT",
+            Self::HaltConfig => "HALT_CONFIG",
+            Self::P2p(_) => "P2P",
+            Self::Snapshot => "SNAPSHOT",
+        }
+    }
+
+    /// Mensagem humana localizada para o idioma solicitado, preservando o código estruturado separadamente.
+    pub fn localized_message(&self, locale: arkhe_l10n::Locale) -> String {
+        let key = format!("chain.error.{}", self.code());
+        match self {
+            Self::Admission(detail)
+            | Self::Attest(detail)
+            | Self::AuditBundle(detail)
+            | Self::ExternalAnchorRekor(detail)
+            | Self::P2p(detail) => arkhe_l10n::t_fmt_for(locale, &key, &[("detail", detail)]),
+            Self::InvalidSealLength { expected, got } => {
+                let expected_str = expected.to_string();
+                let got_str = got.to_string();
+                arkhe_l10n::t_fmt_for(
+                    locale,
+                    &key,
+                    &[("expected", &expected_str), ("got", &got_str)],
+                )
+            }
+            _ => arkhe_l10n::t_for(locale, &key).to_string(),
+        }
+    }
+
+    /// Mensagem humana no idioma ativo (`ARKHE_LANG` -> `LANG` -> `pt-BR`).
+    pub fn message(&self) -> String {
+        self.localized_message(arkhe_l10n::Locale::active())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_l10n::Locale;
+
+    #[test]
+    fn display_preserves_fail_closed_prefix_and_code_is_locale_independent() {
+        let err = ChainError::VerifierAbsent;
+        assert_eq!(err.code(), "VERIFIER_ABSENT");
+        assert_eq!(err.to_string(), "FAIL_CLOSED: VERIFIER_ABSENT");
+        assert!(err.localized_message(Locale::PtBr).contains("Verificador"));
+        assert!(err.localized_message(Locale::EnUs).contains("Proof verifier"));
+
+        let seal = ChainError::InvalidSealLength {
+            expected: 260,
+            got: 12,
+        };
+        assert_eq!(seal.code(), "INVALID_SEAL_LENGTH");
+        assert_eq!(
+            seal.to_string(),
+            "FAIL_CLOSED: INVALID_SEAL_LENGTH expected 260 got 12"
+        );
+        assert!(seal.localized_message(Locale::PtBr).contains("esperado 260"));
+        assert!(seal.localized_message(Locale::EnUs).contains("expected 260"));
+    }
+
+    #[test]
+    fn every_chain_error_variant_has_catalog_entry_in_both_locales() {
+        let samples = [
+            ChainError::MempoolEmpty,
+            ChainError::MempoolFull,
+            ChainError::EmptyValidators,
+            ChainError::NotProposer,
+            ChainError::BadProposerKey,
+            ChainError::BadProposerSignature,
+            ChainError::BadAccount,
+            ChainError::BadTimestamp,
+            ChainError::BadSignatureLength,
+            ChainError::UnverifiedSignature,
+            ChainError::Admission("policy"),
+            ChainError::Attest("bad_quote"),
+            ChainError::BadNonce,
+            ChainError::SelfTransfer,
+            ChainError::InsufficientBalance,
+            ChainError::Overflow,
+            ChainError::Mmr,
+            ChainError::Malformed,
+            ChainError::ParentMismatch,
+            ChainError::Fork,
+            ChainError::QuorumAbsent,
+            ChainError::CommitGap,
+            ChainError::RoundRegression,
+            ChainError::BadPartSet,
+            ChainError::ChainId,
+            ChainError::Genesis,
+            ChainError::Busy,
+            ChainError::Equivocation,
+            ChainError::StateMismatch,
+            ChainError::UnknownBlock,
+            ChainError::LockPoisoned,
+            ChainError::AnchorAddress,
+            ChainError::EthereumHeader,
+            ChainError::EthereumConflict,
+            ChainError::CircuitConfig,
+            ChainError::ProofRejected,
+            ChainError::InvalidSelector,
+            ChainError::InvalidSealLength {
+                expected: 64,
+                got: 32,
+            },
+            ChainError::InvalidAnchorPrefix,
+            ChainError::AuditBundle("corrupt"),
+            ChainError::ExternalAnchorAbsent,
+            ChainError::ExternalAnchorStub,
+            ChainError::ExternalAnchorRekor("timeout"),
+            ChainError::VerifierAbsent,
+            ChainError::RpcAbsent,
+            ChainError::RpcTimeout,
+            ChainError::RpcUnavailable,
+            ChainError::EmergencyHalt,
+            ChainError::HaltConfig,
+            ChainError::P2p("disconnected"),
+            ChainError::Snapshot,
+        ];
+
+        for err in samples {
+            let key = format!("chain.error.{}", err.code());
+            assert!(arkhe_l10n::contains_key(&key), "missing key {key}");
+            assert!(err.to_string().starts_with("FAIL_CLOSED: "));
+            let pt = err.localized_message(Locale::PtBr);
+            let en = err.localized_message(Locale::EnUs);
+            assert!(!pt.is_empty() && pt != key);
+            assert!(!en.is_empty() && en != key);
+        }
+    }
+}

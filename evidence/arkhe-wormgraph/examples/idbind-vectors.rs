@@ -26,7 +26,7 @@ fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests");
     let arkhe = SigningKey::from_bytes(&ARKHE_SEED);
     let radicle = SigningKey::from_bytes(&RADICLE_SEED);
-    let nostr = k256::schnorr::SigningKey::from_bytes(&NOSTR_SECRET).unwrap();
+    let nostr = k256::schnorr::SigningKey::from_bytes((&NOSTR_SECRET).into()).unwrap();
 
     let publisher = IdentityBinding {
         version: 1,

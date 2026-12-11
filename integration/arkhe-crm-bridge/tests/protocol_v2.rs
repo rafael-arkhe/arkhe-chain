@@ -256,7 +256,7 @@ fn failed_commit_rolls_back_replay_key_and_policy_pin() {
         .is_err());
     assert_eq!(
         sql.query_row("SELECT count(*) FROM bridge_meta", [], |r| r
-            .get::<_, u64>(0))
+            .get::<_, i64>(0))
             .unwrap(),
         0
     );

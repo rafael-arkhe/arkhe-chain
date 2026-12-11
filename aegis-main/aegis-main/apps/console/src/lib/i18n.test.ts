@@ -23,16 +23,22 @@ describe("resolveLocale", () => {
     expect(resolveLocale("zh-Hant-TW", available)).toBe("zh-hant");
   });
 
-  it("falls back to English for unknown or missing tags", () => {
-    expect(resolveLocale("fr-FR", available)).toBe("en");
-    expect(resolveLocale(undefined, available)).toBe("en");
-    expect(resolveLocale("", available)).toBe("en");
+  it("falls back to pt-BR for unknown or missing tags", () => {
+    expect(resolveLocale("fr-FR", available)).toBe("pt-br");
+    expect(resolveLocale(undefined, available)).toBe("pt-br");
+    expect(resolveLocale("", available)).toBe("pt-br");
   });
 });
 
 describe("t", () => {
-  it("returns the English catalog value by default", () => {
+  it("returns the English catalog value when English is selected", () => {
+    setLocale("en");
     expect(t("engines.cloud")).toBe("Cloud");
+  });
+
+  it("returns the pt-br catalog value by default", () => {
+    setLocale(undefined);
+    expect(t("engines.cloud")).toBe(locales["pt-br"]["engines.cloud"]);
   });
 
   it("keeps new team lifecycle labels available in partial packs, with interpolated names and counts", () => {
@@ -48,9 +54,9 @@ describe("t", () => {
     // a shipped base pack catches its regional variants…
     expect(setLocale("de-AT")).toBe("de");
     expect(t("engines.local")).toBe("Lokal");
-    // …and a genuinely unknown tag falls back to English
-    expect(setLocale("xx-YY")).toBe("en");
-    expect(t("engines.local")).toBe("Local");
+    // …and a genuinely unknown tag falls back to pt-BR
+    expect(setLocale("xx-YY")).toBe("pt-br");
+    expect(t("engines.local")).toBe(locales["pt-br"]["engines.local"]);
   });
 
   it("resolves every registered locale to itself", () => {
@@ -201,9 +207,9 @@ describe("page language", () => {
     expect(root.lang).toBe("zh-TW");
     setLocale("ja");
     expect(root.lang).toBe("ja");
-    // an unknown language shows English, so the page says English
+    // an unknown language falls back to pt-BR, so the page says pt-BR
     setLocale("xx-YY");
-    expect(root.lang).toBe("en");
+    expect(root.lang).toBe("pt-BR");
   });
 
   it("tags the page from the system language the moment the module loads", async () => {

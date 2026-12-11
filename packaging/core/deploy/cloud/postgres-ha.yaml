@@ -1,0 +1,50 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: arkhe-postgres
+  namespace: arkhe-verify-cloud
+spec:
+  instances: 3
+  imageName: ghcr.io/cloudnative-pg/postgresql:16.4
+  primaryUpdateStrategy: unsupervised
+  enableSuperuserAccess: false
+  postgresql:
+    parameters:
+      ssl: "on"
+      log_connections: "on"
+      log_disconnections: "on"
+      shared_preload_libraries: "pg_stat_statements"
+      max_connections: "200"
+  bootstrap:
+    initdb:
+      database: arkhe
+      owner: arkhe_app
+      secret:
+        name: arkhe-postgres-app
+  storage:
+    size: 100Gi
+    storageClass: gp3-encrypted
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: topology.kubernetes.io/zone
+  backup:
+    retentionPolicy: "35d"
+    barmanObjectStore:
+      destinationPath: s3://arkhe-verify-pg-backups/prod
+      wal:
+        compression: gzip
+        maxParallel: 4
+      data:
+        compression: gzip
+        encryption: AES256
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: arkhe-postgres-daily-backup
+  namespace: arkhe-verify-cloud
+spec:
+  schedule: "0 0 2 * * *"
+  backupOwnerReference: self
+  cluster:
+    name: arkhe-postgres

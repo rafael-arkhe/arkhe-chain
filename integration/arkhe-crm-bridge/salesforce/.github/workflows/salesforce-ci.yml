@@ -48,6 +48,21 @@ jobs:
         with: {python-version: '3.12'}
       - name: Install Salesforce CLI
         run: npm install --global @salesforce/cli@2.155.7
+      - name: Verify required Salesforce environment credentials
+        env:
+          SF_JWT_KEY: ${{ secrets.SF_JWT_KEY }}
+          SF_CLIENT_ID: ${{ secrets.SF_CLIENT_ID }}
+          SF_USERNAME: ${{ secrets.SF_USERNAME }}
+          SF_INSTANCE_URL: ${{ vars.SF_INSTANCE_URL }}
+        run: |
+          python -c "
+          import os, sys
+          missing = [k for k in ('SF_JWT_KEY', 'SF_CLIENT_ID', 'SF_USERNAME', 'SF_INSTANCE_URL') if not os.environ.get(k, '').strip()]
+          if missing:
+              sys.stderr.write('Missing Salesforce validation-qa environment configuration: ' + ', '.join(missing) + '\n')
+              sys.stderr.write('Configure secrets/vars in GitHub Environment validation-qa and verify via python scripts/provision_github_governance.py --verify-only\n')
+              sys.exit(1)
+          "
       - name: Authenticate dedicated validation principal
         env:
           SF_JWT_KEY: ${{ secrets.SF_JWT_KEY }}
@@ -67,3 +82,64 @@ jobs:
       - name: Remove session
         if: always()
         run: sf org logout --target-org validate-sandbox --no-prompt
+  sandbox-probes:
+    # Run concurrency and security probes in a strictly separate window after
+    # Apex coverage validation finishes to avoid Salesforce compile locks.
+    needs: [sandbox]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: integration-qa
+    concurrency:
+      group: salesforce-qa-org
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: '24'}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Install Salesforce CLI
+        run: npm install --global @salesforce/cli@2.155.7
+      - name: Authenticate issuer principal
+        env:
+          SF_JWT_KEY: ${{ secrets.SF_JWT_KEY }}
+          SF_CLIENT_ID: ${{ secrets.SF_CLIENT_ID }}
+          SF_USERNAME: ${{ secrets.SF_USERNAME }}
+          SF_INSTANCE_URL: ${{ vars.SF_INSTANCE_URL }}
+        run: python scripts/login_jwt.py --alias probe-issuer
+      - name: Run concurrent race probe in separate window
+        run: python scripts/race-sandbox.py --org probe-issuer --evidence evidence/probes/race.json
+      - name: Run API security probe when unprivileged principal is configured
+        env:
+          SF_JWT_KEY: ${{ secrets.SF_UNPRIVILEGED_JWT_KEY }}
+          SF_CLIENT_ID: ${{ secrets.SF_CLIENT_ID }}
+          SF_USERNAME: ${{ secrets.SF_UNPRIVILEGED_USERNAME }}
+          SF_INSTANCE_URL: ${{ vars.SF_INSTANCE_URL }}
+        run: |
+          if [ -z "$SF_JWT_KEY" ] || [ -z "$SF_USERNAME" ]; then
+            echo "Unprivileged probe secrets not configured; skipping security-probe.py."
+            exit 0
+          fi
+          python scripts/login_jwt.py --alias probe-unprivileged
+          LEAD_ID=$(python -c "import json; print(json.load(open('evidence/probes/race.json'))['lead_id'])")
+          APPROVAL_ID=$(python -c "import json; print(json.load(open('evidence/probes/race.json'))['approval_id'])")
+          python scripts/security-probe.py --issuer-org probe-issuer --unprivileged-org probe-unprivileged --lead-id "$LEAD_ID" --approval-id "$APPROVAL_ID" --evidence evidence/probes/security.json
+      - name: Export recent Apex debug logs for correlation
+        if: always()
+        run: |
+          mkdir -p evidence/probes/apex-logs
+          sf apex list log --target-org probe-issuer --json > evidence/probes/apex-logs/index.json || true
+          sf apex get log --target-org probe-issuer --number 5 --output-dir evidence/probes/apex-logs || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sandbox-probes-${{ github.sha }}-${{ github.run_attempt }}
+          path: evidence/probes/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Remove sessions
+        if: always()
+        run: |
+          sf org logout --target-org probe-issuer --no-prompt || true
+          sf org logout --target-org probe-unprivileged --no-prompt || true

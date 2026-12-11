@@ -15,6 +15,7 @@ pub fn dns_query(nonce: &str) -> Vec<u8> {
     packet.extend_from_slice(&[0, 0, 1, 0, 1]);
     packet
 }
+#[allow(dead_code)]
 pub fn query_nonce(packet: &[u8]) -> Option<String> {
     if packet.len() != 97 || packet[12] != 32 || packet[45] != 32 {
         return None;
@@ -25,6 +26,7 @@ pub fn query_nonce(packet: &[u8]) -> Option<String> {
     }
     Some(nonce)
 }
+#[allow(dead_code)]
 pub fn dns_reply(query: &[u8]) -> Vec<u8> {
     let mut reply = query.to_vec();
     reply[2] = 0x84;

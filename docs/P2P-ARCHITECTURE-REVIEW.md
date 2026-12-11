@@ -9,7 +9,7 @@ de uma rede nova nem prova de resistência a Sybil/eclipse.
   inspecionados não implementam obtenção de dataset por IPFS.
 - O repositório E02 foi publicado via Hashtree/Blossom e anunciado em Nostr.
   Um leitor com cache novo e sem chave do publicador recuperou 155 objetos Git,
-  verificou os 101 ficheiros do manifest e executou 109 testes com sucesso.
+  verificou os 101 arquivos do manifest e executou 109 testes com sucesso.
   Evidência: `docs/evidence/2026-10-23-e02-hashtree/`.
 - Esse clone demonstra distribuição pública observada via servidores Blossom;
   não demonstra transferência direta entre peers, DHT própria, Bao, diversidade
@@ -36,10 +36,10 @@ peer e compará-los demonstra apenas consistência com a alegação desse peer.
 
 | Tipo | Semântica |
 |---|---|
-| `HashtreeCid` | SHA-256 dos bytes armazenados e chave CHK opcional; nós de árvore e ciphertext não são o ficheiro lógico reconstruído |
-| `BlobDigest` | BLAKE3 dos bytes exatos do artefacto/dataset reconstruído que o consumidor espera |
+| `HashtreeCid` | SHA-256 dos bytes armazenados e chave CHK opcional; nós de árvore e ciphertext não são o arquivo lógico reconstruído |
+| `BlobDigest` | BLAKE3 dos bytes exatos do artefato/dataset reconstruído que o consumidor espera |
 | `MmrRoot` | Root calculada sob domínios, bagging e contagem de `arkhe-mmr@1` |
-| `ProviderIdentity` | Identidade específica do protocolo de distribuição; não autoridade sobre a veracidade do artefacto |
+| `ProviderIdentity` | Identidade específica do protocolo de distribuição; não autoridade sobre a veracidade do artefato |
 
 HTS-01 exige SHA-256; não substituir esse algoritmo por BLAKE3 no adaptador.
 Verificar a árvore/transporte nativos, reconstruir os bytes lógicos e então
@@ -48,13 +48,13 @@ Nostr usa identidade secp256k1/Schnorr; um `PeerId` Ed25519/libp2p não represen
 automaticamente o publicador Nostr. Preservar namespaces e tipos distintos.
 
 IPFS é compatibilidade futura, não dependência inicial. A verificação deve seguir
-o multihash/codec e a estrutura do CID usados pelo perfil; “SHA-256 do ficheiro”
-não descreve universalmente um CID IPFS de ficheiro UnixFS fragmentado.
+o multihash/codec e a estrutura do CID usados pelo perfil; “SHA-256 do arquivo”
+não descreve universalmente um CID IPFS de arquivo UnixFS fragmentado.
 
 ### 3. Discovery, transporte e aceitação
 
 Discovery devolve candidatos e o estado da observação, nunca a validade do conteúdo.
-Separar consulta de publicação. Uma publicação futura precisa de um registo
+Separar consulta de publicação. Uma publicação futura precisa de um registro
 assinado com domínio/versão, digest e algoritmo, fornecedor, locator, validade e
 regras de replay; `sign(hash)` isolado não especifica esse contrato.
 
@@ -159,7 +159,7 @@ Validação local: 13 testes de integração aprovados, um doctest `compile_fail
 impedindo construção direta de `VerifiedBlob`, rustfmt e Clippy sem avisos.
 O teste de composição usa relay e HTTP em loopback, os bytes preservados do
 dataset do smoke devnet e o CLI E02 existente, com resultado `VERIFIED` e aviso
-RPC presente. O manifest de 101 ficheiros de `arkhe-e02@1` continua íntegro.
+RPC presente. O manifest de 101 arquivos de `arkhe-e02@1` continua íntegro.
 Detalhes e reprodução em `integration/arkhe-p2p/README.md`.
 
 Essa evolução não demonstra descoberta em relays públicos, download deste novo
@@ -179,16 +179,16 @@ a etapa anterior, não o estado atual.
 `blossom-rs 0.6.1` foi inspecionado e não adotado: o download público da API
 acumula o corpo sem teto parametrizável e requer signer. Os advisories citados
 afetam `nostr-relay-pool`, ausente do lockfile desta crate. A avaliação e o aviso
-de manutenção transitivo encontrado por `cargo audit` estão registados em
+de manutenção transitivo encontrado por `cargo audit` estão registrados em
 `integration/arkhe-p2p/DEPENDENCY-REVIEW.md`.
 
 ## Evolução posterior — verificação de árvore Hashtree (D1), 2026-10-29
 
 `integration/arkhe-p2p` ganhou `hashtree::HashtreeVerifier`: SHA-256 por bloco,
 CHK com verificação da chave convergente, nós MessagePack estritos e
-reconstrução de ficheiros fragmentados, com a regra desta revisão mantida
+reconstrução de arquivos fragmentados, com a regra desta revisão mantida
 (`HashtreeCid` e `BlobDigest` verificados cada um no seu protocolo, BLAKE3
-esperado vindo do chamador). Os 108 ficheiros da publicação E02 reconstroem os
+esperado vindo do chamador). Os 108 arquivos da publicação E02 reconstroem os
 bytes do commit Git; o mirror público `htree-mirror` obteve os 435 blocos de
 `upload.iris.to` sem chave do publicador. Total: 25 testes de integração e um
 doctest. Continua sem DHT, sem resolução da root mutável e sem prova de
