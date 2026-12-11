@@ -80,6 +80,44 @@ pub struct KillSwitchAuditEntry {
     pub updated_at_ns: i64,
 }
 
+/// Persisted `UNCERTAIN` dispatch slot awaiting authenticated operator reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UncertainDispatch {
+    pub caller: String,
+    pub operation: Digest32,
+    pub binding: Digest32,
+    pub owner: String,
+}
+
+/// Terminal operator reconciliation verdict for an `UNCERTAIN` dispatch slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReconciliationVerdictKind {
+    Completed,
+    Failed,
+}
+
+impl ReconciliationVerdictKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Completed => "COMPLETED",
+            Self::Failed => "FAILED",
+        }
+    }
+}
+
+/// Audit record persisted when an operator reconciles an `UNCERTAIN` dispatch slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconciledDispatch {
+    pub caller: String,
+    pub operation: Digest32,
+    pub binding: Digest32,
+    pub verdict: ReconciliationVerdictKind,
+    pub operator: String,
+    pub resolution_digest: Digest32,
+    pub reconciled_at: i64,
+}
+
 fn format_kill_switch_error(reason: &str) -> String {
     if reason.trim().is_empty() {
         "kill_switch_engaged".into()
@@ -485,6 +523,123 @@ impl SqliteDispatchJournal {
         let verified = AuthenticatedOperator::from_verified_boundary(operator)?;
         self.disengage_global_kill_switch_as(&verified, reason, now_ns)
     }
+
+    /// List all persisted `UNCERTAIN` dispatch slots awaiting operator reconciliation.
+    pub fn list_uncertain(&self) -> Result<Vec<UncertainDispatch>, String> {
+        let mut stmt = self
+            .connection
+            .prepare(
+                "SELECT caller, operation, binding, owner
+                 FROM broker_dispatch
+                 WHERE status = 'UNCERTAIN'
+                 ORDER BY caller ASC, operation ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let (caller, op_bytes, bind_bytes, owner) = row.map_err(|e| e.to_string())?;
+            let op_arr: [u8; 32] = op_bytes
+                .try_into()
+                .map_err(|_| "corrupted operation digest in broker_dispatch".to_string())?;
+            let bind_arr: [u8; 32] = bind_bytes
+                .try_into()
+                .map_err(|_| "corrupted binding digest in broker_dispatch".to_string())?;
+            entries.push(UncertainDispatch {
+                caller,
+                operation: Digest32(op_arr),
+                binding: Digest32(bind_arr),
+                owner,
+            });
+        }
+        Ok(entries)
+    }
+
+    /// Atomically close an `UNCERTAIN` dispatch slot with an authenticated operator verdict.
+    ///
+    /// Succeeds even while the global kill switch is engaged so operators can reconcile
+    /// in-flight incidents while new dispatches remain halted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconcile_uncertain(
+        &mut self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        verdict: ReconciliationVerdictKind,
+        operator: &AuthenticatedOperator,
+        resolution_digest: Digest32,
+        resolution_json: &str,
+        receipt_bytes: &[u8],
+        reconciled_at: i64,
+    ) -> Result<ReconciledDispatch, String> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let existing: Option<(Vec<u8>, String)> = tx
+            .query_row(
+                "SELECT binding, status FROM broker_dispatch WHERE caller=?1 AND operation=?2",
+                params![caller, &operation.0[..]],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((stored_binding, status)) = existing else {
+            return Err("uncertain dispatch slot not found".into());
+        };
+        if stored_binding != binding.0 {
+            return Err("reconciliation binding mismatch".into());
+        }
+        if status != "UNCERTAIN" {
+            return Err("dispatch slot is not uncertain".into());
+        }
+        let updated = tx
+            .execute(
+                "UPDATE broker_dispatch SET status='COMPLETED', receipt=?4
+                 WHERE caller=?1 AND operation=?2 AND binding=?3 AND status='UNCERTAIN'",
+                params![caller, &operation.0[..], &binding.0[..], receipt_bytes],
+            )
+            .map_err(|e| e.to_string())?;
+        if updated != 1 {
+            return Err("failed to update uncertain dispatch slot".into());
+        }
+        tx.execute(
+            "INSERT INTO broker_reconciliation_log(
+                caller, operation, binding, verdict, operator, resolution_digest, resolution_json, reconciled_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                caller,
+                &operation.0[..],
+                &binding.0[..],
+                verdict.as_str(),
+                operator.as_str(),
+                &resolution_digest.0[..],
+                resolution_json,
+                reconciled_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        self.owners.remove(&(caller.into(), operation));
+        Ok(ReconciledDispatch {
+            caller: caller.into(),
+            operation,
+            binding,
+            verdict,
+            operator: operator.as_str().into(),
+            resolution_digest,
+            reconciled_at,
+        })
+    }
     fn reserve_inner(
         &mut self,
         caller: &str,
@@ -543,6 +698,17 @@ impl SqliteDispatchJournal {
                 }
                 let result = match old {
                     Some((_, status, Some(receipt))) if status == "COMPLETED" => {
+                        let reconciled_verdict: Option<String> = tx
+                            .query_row(
+                                "SELECT verdict FROM broker_reconciliation_log WHERE caller=?1 AND operation=?2",
+                                params![caller, &operation.0[..]],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .map_err(|e| e.to_string())?;
+                        if reconciled_verdict.as_deref() == Some("FAILED") {
+                            return Err("dispatch slot reconciled as failed".into());
+                        }
                         Reservation::Replay(receipt)
                     }
                     Some((_, status, None)) if status == "UNCERTAIN" => Reservation::Uncertain,

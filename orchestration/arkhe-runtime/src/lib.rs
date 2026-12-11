@@ -8,6 +8,8 @@ pub mod authenticated_dispatch;
 #[cfg(feature = "sqlite-dispatch")]
 pub mod capability_broker_daemon;
 #[cfg(feature = "sqlite-activation")]
+pub mod governed_executor;
+#[cfg(feature = "sqlite-activation")]
 pub mod governed_gateway;
 pub mod http_routes;
 pub mod pg_broker;

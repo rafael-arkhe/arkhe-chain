@@ -276,6 +276,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     };
     let api_token_for_mount = token.clone();
+    let actor_for_mount = actor.clone();
+    let store_for_mount = store.clone();
     let state = Arc::new(LiveState {
         runtime: Runtime {
             gate: ContainmentGate::new(DevPolicyResolver),
@@ -312,6 +314,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         None => app,
     };
+
+    #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
+    let app = match arkhe_runtime::governed_gateway::build_router_from_env(
+        &api_token_for_mount,
+        &actor_for_mount,
+        Some(store_for_mount as Arc<dyn arkhe_core::evidence::EvidenceCommitter>),
+    )
+    .map_err(std::io::Error::other)?
+    {
+        Some((gov_state, gov_router)) => {
+            println!(
+                "Mounted /v1/governed/* single-node SQLite gateway (killSwitchEngaged={}; OS process isolation remains a deployment obligation)",
+                gov_state.is_kill_switch_engaged().unwrap_or(true)
+            );
+            let _mirror_worker =
+                arkhe_runtime::governed_gateway::spawn_mirror_replay_worker(Arc::clone(&gov_state));
+            app.merge(gov_router)
+        }
+        None => app,
+    };
+    #[cfg(not(all(feature = "sqlite-activation", feature = "sqlite-dispatch")))]
+    let _ = (&actor_for_mount, &store_for_mount);
     #[cfg(not(feature = "sqlite-activation"))]
     let _ = api_token_for_mount;
 
