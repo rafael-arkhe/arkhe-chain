@@ -1,126 +1,213 @@
 <!DOCTYPE html>
-
-<html class="dark" lang="pt-BR"><head>
+<html class="dark" lang="pt-BR">
+<head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
 <title>ARKHE // COCKPIT — SUÍTE DE VERIFICAÇÃO DO AUDITOR</title>
+<!-- Material Symbols Outlined -->
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
 <!-- Fonts -->
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
 <!-- Tailwind CSS -->
 <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
 <script id="tailwind-config">
     tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          "colors": {
-            "background": "#101419",
-            "surface-container": "#121820",
-            "text-subtle": "#475569",
-            "secondary-fixed": "#c9e6ff",
-            "surface-bright": "#36393f",
-            "surface-dim": "#101419",
-            "text-muted": "#64748b",
-            "on-primary-fixed-variant": "#005236",
-            "on-primary": "#003824",
-            "on-secondary-fixed-variant": "#004c6e",
-            "secondary-fixed-dim": "#89ceff",
-            "tertiary": "#ffb95f",
-            "on-surface": "#e0e2ea",
-            "secondary": "#89ceff",
-            "on-tertiary-fixed": "#2a1700",
-            "border-subtle": "#1e293b",
-            "error-container": "#93000a",
-            "on-secondary-container": "#00344e",
-            "on-tertiary-container": "#523200",
-            "on-secondary": "#00344d",
-            "surface-container-high": "#262a30",
-            "surface-container-low": "#181c21",
-            "outline-variant": "#3c4a42",
-            "status-verified": "#10b981",
-            "primary-fixed-dim": "#4edea3",
-            "on-tertiary-fixed-variant": "#653e00",
-            "status-pending": "#0ea5e9",
-            "on-error-container": "#ffdad6",
-            "on-primary-container": "#00422b",
-            "inverse-primary": "#006c49",
-            "on-tertiary": "#472a00",
-            "surface": "#101419",
-            "surface-variant": "#31353b",
-            "surface-base": "#0b0f14",
-            "surface-elevated": "#182230",
-            "on-secondary-fixed": "#001e2f",
-            "tertiary-fixed-dim": "#ffb95f",
-            "error": "#ffb4ab",
-            "tertiary-container": "#e29100",
-            "status-refuted": "#f43f5e",
-            "on-background": "#e0e2ea",
-            "inverse-surface": "#e0e2ea",
-            "secondary-container": "#00a2e6",
-            "on-surface-variant": "#bbcabf",
-            "on-primary-fixed": "#002113",
-            "primary": "#4edea3",
-            "inverse-on-surface": "#2d3136",
-            "on-error": "#690005",
-            "surface-container-highest": "#31353b",
-            "border-grid": "#1f2937",
-            "status-conjecture": "#f59e0b",
-            "tertiary-fixed": "#ffddb8",
-            "primary-container": "#10b981",
-            "surface-container-lowest": "#0a0e13",
-            "primary-fixed": "#6ffbbe",
-            "surface-tint": "#4edea3",
-            "outline": "#86948a"
-          },
-          "borderRadius": {
-            "DEFAULT": "0.125rem",
-            "lg": "0.25rem",
-            "xl": "0.5rem",
-            "full": "0.75rem"
-          },
-          "spacing": {
-            "space-lg": "1rem",
-            "space-sm": "0.5rem",
-            "margin": "1.5rem",
-            "space-xs": "0.25rem",
-            "space-md": "0.75rem",
-            "gutter-dense": "0.5rem",
-            "margin-sm": "1rem",
-            "space-xl": "1.5rem",
-            "gutter": "1rem"
-          },
-          "fontFamily": {
-            "body-sm": ["Inter"],
-            "headline-lg": ["Inter"],
-            "label-mono-md": ["JetBrains Mono"],
-            "label-mono-sm": ["JetBrains Mono"],
-            "label-mono-lg": ["JetBrains Mono"],
-            "code-dense": ["JetBrains Mono"],
-            "body-lg": ["Inter"],
-            "headline-md": ["Inter"],
-            "headline-xl": ["Inter"],
-            "body-md": ["Inter"]
-          },
-          "fontSize": {
-            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
-            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
-            "label-mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.04em", "fontWeight": "500" }],
-            "label-mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.06em", "fontWeight": "500" }],
-            "label-mono-lg": ["14px", { "lineHeight": "20px", "letterSpacing": "0.02em", "fontWeight": "500" }],
-            "code-dense": ["10px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "400" }],
-            "body-lg": ["16px", { "lineHeight": "24px", "fontWeight": "400" }],
-            "headline-md": ["20px", { "lineHeight": "28px", "letterSpacing": "-0.01em", "fontWeight": "500" }],
-            "headline-xl": ["32px", { "lineHeight": "40px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
-            "body-md": ["14px", { "lineHeight": "20px", "fontWeight": "400" }]
+  "darkMode": "class",
+  "theme": {
+    "extend": {
+      "borderRadius": {
+        "DEFAULT": "0.125rem",
+        "full": "0.75rem",
+        "lg": "0.25rem",
+        "xl": "0.5rem"
+      },
+      "colors": {
+        "background": "#101419",
+        "border-grid": "#1f2937",
+        "border-subtle": "#1e293b",
+        "error": "#ffb4ab",
+        "error-container": "#93000a",
+        "inverse-on-surface": "#2d3136",
+        "inverse-primary": "#006c49",
+        "inverse-surface": "#e0e2ea",
+        "on-background": "#e0e2ea",
+        "on-error": "#690005",
+        "on-error-container": "#ffdad6",
+        "on-primary": "#003824",
+        "on-primary-container": "#00422b",
+        "on-primary-fixed": "#002113",
+        "on-primary-fixed-variant": "#005236",
+        "on-secondary": "#00344d",
+        "on-secondary-container": "#00344e",
+        "on-secondary-fixed": "#001e2f",
+        "on-secondary-fixed-variant": "#004c6e",
+        "on-surface": "#e0e2ea",
+        "on-surface-variant": "#bbcabf",
+        "on-tertiary": "#472a00",
+        "on-tertiary-container": "#523200",
+        "on-tertiary-fixed": "#2a1700",
+        "on-tertiary-fixed-variant": "#653e00",
+        "outline": "#86948a",
+        "outline-variant": "#3c4a42",
+        "primary": "#4edea3",
+        "primary-container": "#10b981",
+        "primary-fixed": "#6ffbbe",
+        "primary-fixed-dim": "#4edea3",
+        "secondary": "#89ceff",
+        "secondary-container": "#00a2e6",
+        "secondary-fixed": "#c9e6ff",
+        "secondary-fixed-dim": "#89ceff",
+        "status-conjecture": "#f59e0b",
+        "status-pending": "#0ea5e9",
+        "status-refuted": "#f43f5e",
+        "status-verified": "#10b981",
+        "surface": "#101419",
+        "surface-base": "#0b0f14",
+        "surface-bright": "#36393f",
+        "surface-container": "#121820",
+        "surface-container-high": "#262a30",
+        "surface-container-highest": "#31353b",
+        "surface-container-low": "#181c21",
+        "surface-container-lowest": "#0a0e13",
+        "surface-dim": "#101419",
+        "surface-elevated": "#182230",
+        "surface-tint": "#4edea3",
+        "surface-variant": "#31353b",
+        "tertiary": "#ffb95f",
+        "tertiary-container": "#e29100",
+        "tertiary-fixed": "#ffddb8",
+        "tertiary-fixed-dim": "#ffb95f",
+        "text-muted": "#64748b",
+        "text-subtle": "#475569"
+      },
+      "fontFamily": {
+        "body-lg": [
+          "Inter"
+        ],
+        "body-md": [
+          "Inter"
+        ],
+        "body-sm": [
+          "Inter"
+        ],
+        "code-dense": [
+          "JetBrains Mono"
+        ],
+        "headline-lg": [
+          "Inter"
+        ],
+        "headline-md": [
+          "Inter"
+        ],
+        "headline-xl": [
+          "Inter"
+        ],
+        "label-mono-lg": [
+          "JetBrains Mono"
+        ],
+        "label-mono-md": [
+          "JetBrains Mono"
+        ],
+        "label-mono-sm": [
+          "JetBrains Mono"
+        ]
+      },
+      "fontSize": {
+        "body-lg": [
+          "16px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "24px"
           }
-        }
+        ],
+        "body-md": [
+          "14px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "20px"
+          }
+        ],
+        "body-sm": [
+          "12px",
+          {
+            "fontWeight": "400",
+            "lineHeight": "16px"
+          }
+        ],
+        "code-dense": [
+          "10px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "0.02em",
+            "lineHeight": "14px"
+          }
+        ],
+        "headline-lg": [
+          "24px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "32px"
+          }
+        ],
+        "headline-md": [
+          "20px",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "28px"
+          }
+        ],
+        "headline-xl": [
+          "32px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "40px"
+          }
+        ],
+        "label-mono-lg": [
+          "14px",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "0.02em",
+            "lineHeight": "20px"
+          }
+        ],
+        "label-mono-md": [
+          "12px",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "0.04em",
+            "lineHeight": "16px"
+          }
+        ],
+        "label-mono-sm": [
+          "11px",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "0.06em",
+            "lineHeight": "14px"
+          }
+        ]
+      },
+      "spacing": {
+        "gutter": "1rem",
+        "gutter-dense": "0.5rem",
+        "margin": "1.5rem",
+        "margin-sm": "1rem",
+        "space-lg": "1rem",
+        "space-md": "0.75rem",
+        "space-sm": "0.5rem",
+        "space-xl": "1.5rem",
+        "space-xs": "0.25rem"
       }
-    };
-  </script>
+    }
+  }
+};
+</script>
 <style>
     .material-symbols-outlined {
       font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
@@ -742,4 +829,5 @@
 <span class="text-primary font-semibold">ISO/IEC 29128 CAT-4 AUDITED</span>
 </div>
 </footer>
-</body></html>
+</body>
+</html>

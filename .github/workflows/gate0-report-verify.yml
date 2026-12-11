@@ -1,0 +1,62 @@
+name: gate0-report-verify
+on:
+  pull_request:
+    paths:
+      - "docs/evidence/**/GATE0-REPORT-*.md"
+      - "packaging/core/scripts/verify_gate0_report.py"
+      - "scripts/tests/test_gate0_report_verify.py"
+      - ".github/workflows/gate0-report-verify.yml"
+  push:
+    branches:
+      - "main"
+    paths:
+      - "docs/evidence/**/GATE0-REPORT-*.md"
+      - "packaging/core/scripts/verify_gate0_report.py"
+      - "scripts/tests/test_gate0_report_verify.py"
+      - ".github/workflows/gate0-report-verify.yml"
+  workflow_dispatch:
+    inputs:
+      report_path:
+        description: "Path to a submitted third-party GATE0-REPORT-*.md file"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  validate-gate0-reports:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Run Gate 0 report validator unit tests
+        run: python -m unittest discover -s scripts/tests -p "test_gate0_report_verify.py" -v
+      - name: Validate submitted third-party Gate 0 reports
+        shell: bash
+        env:
+          INPUT_REPORT_PATH: ${{ inputs.report_path }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_REPORT_PATH" ]; then
+            python packaging/core/scripts/verify_gate0_report.py --report "$INPUT_REPORT_PATH" --json
+            exit 0
+          fi
+          found=0
+          while IFS= read -r -d '' report; do
+            base="$(basename "$report")"
+            if [ "$base" = "GATE0-REPORT-TEMPLATE.md" ]; then
+              continue
+            fi
+            found=1
+            echo "Validating submitted Gate 0 report: $report"
+            python packaging/core/scripts/verify_gate0_report.py --report "$report" --json
+          done < <(find docs/evidence -type f -name 'GATE0-REPORT-*.md' -print0)
+          if [ "$found" -eq 0 ]; then
+            echo "No submitted third-party GATE0-REPORT-*.md files found (blank template skipped). M1 remains open."
+          fi

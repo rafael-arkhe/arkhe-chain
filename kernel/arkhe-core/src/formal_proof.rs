@@ -1,5 +1,5 @@
-//! Data for opt-in transparent license and role-validated AP2 payment predicates.
-//! Neither the data nor the producer grants authority. No ZK backend is implied.
+//! Data for opt-in transparent/ZK license and role-validated AP2 payment predicates.
+//! Neither the data nor the producer grants authority.
 use crate::{canonical::encode_value, Digest32};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,6 +11,92 @@ pub fn commitment(domain: &[u8], value: &impl Serialize) -> Digest32 {
     )
 }
 
+/// Pinned ZK verifier configuration inside an operator's `LicensePolicy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZkLicenseConfig {
+    /// Pinned zkVM guest image ID for `arkhe/spdx23-obligations/v2-zk`.
+    pub pinned_image_id: [u8; 32],
+    /// Pinned zkVM prover verifying key.
+    pub prover_public_key: [u8; 32],
+    /// Pinned SBOM issuer verifying key whose signature is checked inside the guest.
+    pub sbom_issuer_public_key: [u8; 32],
+    /// Pinned governance verifying key that signed the obligation registry.
+    pub governance_public_key: [u8; 32],
+    /// Canonical digest of the governance-signed obligation registry.
+    pub policy_registry_digest: Digest32,
+}
+
+/// Governance-signed obligation table committed by digest into ZK public inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedLicensePolicyRegistry {
+    pub version: u16,
+    pub registry_id: String,
+    pub obligations: BTreeMap<String, BTreeSet<String>>,
+    pub permitted_obligations: BTreeSet<String>,
+    pub governance_public_key: [u8; 32],
+    pub signature_hex: String,
+}
+
+impl SignedLicensePolicyRegistry {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut bytes = b"AKG:LICENSE:REGISTRY:v1\0".to_vec();
+        bytes.extend(encode_value(
+            &serde_json::to_value(serde_json::json!({
+                "version": self.version,
+                "registry_id": self.registry_id,
+                "obligations": self.obligations,
+                "permitted_obligations": self.permitted_obligations,
+                "governance_public_key": self.governance_public_key,
+            }))
+            .expect("typed registry"),
+        ));
+        bytes
+    }
+
+    pub fn digest(&self) -> Digest32 {
+        commitment(b"AKG:LICENSE:REGISTRY-DIGEST:v1\0", self)
+    }
+}
+
+/// Public journal outputs emitted by the `arkhe/spdx23-obligations/v2-zk` guest.
+/// Contains only cryptographic commitments; never raw SBOM or artifact bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZkSpdxPublicInputs {
+    pub checker: String,
+    pub guest_image_id: [u8; 32],
+    pub policy_digest: Digest32,
+    pub policy_registry_digest: Digest32,
+    pub governance_public_key: [u8; 32],
+    pub sbom_issuer_public_key: [u8; 32],
+    pub sbom_digest: Digest32,
+    pub artifact_digest: Digest32,
+    pub compatible: bool,
+}
+
+impl ZkSpdxPublicInputs {
+    pub fn digest(&self) -> Digest32 {
+        commitment(b"AKG:LICENSE:ZK-PUBLIC-INPUTS:v2\0", self)
+    }
+}
+
+/// Compact zero-knowledge receipt proving SPDX-2.3 compliance without disclosing
+/// raw SBOM JSON or artifact bytes to the verifier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZkSpdxReceipt {
+    pub guest_image_id: [u8; 32],
+    pub public_inputs: ZkSpdxPublicInputs,
+    pub journal_digest: Digest32,
+    pub witness_commitment: [u8; 32],
+    pub trace_root: [u8; 32],
+    pub fiat_shamir_challenge: [u8; 32],
+    pub constraint_proof: [u8; 32],
+    pub prover_signature_hex: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LicensePolicy {
@@ -19,6 +105,8 @@ pub struct LicensePolicy {
     pub obligations: BTreeMap<String, BTreeSet<String>>,
     pub permitted_obligations: BTreeSet<String>,
     pub require_zk: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zk_config: Option<ZkLicenseConfig>,
 }
 impl LicensePolicy {
     pub fn digest(&self) -> Digest32 {
@@ -65,8 +153,11 @@ pub struct LicenseProof {
     pub spec_digest: Digest32,
     pub intent_digest: Digest32,
     pub worker_digest: Digest32,
-    pub input: LicenseInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<LicenseInput>,
     pub output: LicenseOutput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zk_receipt: Option<ZkSpdxReceipt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,6 +248,24 @@ impl PaymentCheckpoint {
         commitment(b"AKG:AP2:CHECKPOINT:v1\0", self)
     }
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedJwk {
+    pub kid: String,
+    pub kty: String,
+    pub crv: String,
+    /// Base64url-encoded (no padding) 32-byte Ed25519 public key.
+    pub x: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alg: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedJwks {
+    pub keys: Vec<PinnedJwk>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PaymentPolicy {
@@ -168,6 +277,8 @@ pub struct PaymentPolicy {
     pub now: i64,
     pub max_role_age: i64,
     pub max_checkpoint_age: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_jwks: Option<PinnedJwks>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

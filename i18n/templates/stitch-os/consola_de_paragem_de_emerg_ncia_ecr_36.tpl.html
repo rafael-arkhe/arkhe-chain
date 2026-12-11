@@ -1,0 +1,606 @@
+<body class="bg-background text-text-primary antialiased font-body-md min-h-screen selection:bg-border-muted">
+<!-- TopNavBar (Shared Component from JSON) -->
+<header class="w-full px-6 h-14 flex items-center justify-between border-b border-border-subtle bg-canvas-base max-w-full fixed top-0 left-0 right-0 z-50">
+<div class="flex items-center gap-6">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-primary text-xl">shield_locked</span>
+<span class="text-headline-sm font-headline-sm font-semibold tracking-tight text-primary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.arkhe_protocol_engine"}}</span>
+</div>
+<!-- Search on left -->
+<div class="relative hidden lg:block w-72">
+<span class="material-symbols-outlined absolute left-2.5 top-2 text-text-secondary text-sm">search</span>
+<input class="w-full pl-8 pr-3 py-1 bg-canvas-subtle border border-border-subtle rounded text-body-sm text-text-primary placeholder:text-text-tertiary focus:outline-none focus:ring-1 focus:ring-primary focus:border-primary" placeholder="{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.pesquisar_invariante_ed25519_ou_raiz"}}" type="text"/>
+</div>
+<!-- Navigation Links from JSON -->
+<nav class="hidden xl:flex items-center gap-5 text-label-md font-label-md">
+<a class="text-text-primary font-semibold border-b-2 border-primary pb-1" href="#">{{t "common.audit_trail"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">{{t "common.inclusion_proofs"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.wormgraph"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">{{t "common.hardware_enclaves"}}</a>
+<a class="text-text-secondary hover:text-text-primary transition-colors duration-150" href="#">{{t "common.revocation_registry"}}</a>
+</nav>
+</div>
+<!-- Trailing Actions & Credentials Profile -->
+<div class="flex items-center gap-3">
+<div class="hidden sm:flex items-center gap-1 border border-border-subtle rounded bg-canvas-subtle p-0.5">
+<button class="p-1 text-text-secondary hover:text-text-primary hover:bg-canvas-base rounded transition-colors duration-150" title="{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.content_copy"}}">
+<span class="material-symbols-outlined text-sm">content_copy</span>
+</button>
+<button class="p-1 text-text-secondary hover:text-text-primary hover:bg-canvas-base rounded transition-colors duration-150" title="{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.download"}}">
+<span class="material-symbols-outlined text-sm">download</span>
+</button>
+<button class="p-1 text-text-secondary hover:text-text-primary hover:bg-canvas-base rounded transition-colors duration-150" title="{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.terminal"}}">
+<span class="material-symbols-outlined text-sm">terminal</span>
+</button>
+</div>
+<button class="hidden md:inline-flex items-center gap-1.5 px-3 py-1.5 border border-border-subtle bg-canvas-base text-text-primary hover:bg-canvas-subtle rounded text-label-sm font-label-sm transition-colors duration-150">
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.exportar_jcs"}}</span>
+</button>
+<button class="inline-flex items-center gap-1.5 px-3 py-1.5 bg-primary text-on-primary hover:bg-inverse-surface rounded text-label-sm font-label-sm transition-colors duration-150">
+<span class="material-symbols-outlined text-sm">verified</span>
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.verificar_offline_wasm"}}</span>
+</button>
+<div class="h-5 w-px bg-border-subtle mx-1"></div>
+<!-- Credentialed Operator Profile Anchor -->
+<div class="flex items-center gap-2">
+<div class="w-8 h-8 rounded border border-border-subtle bg-canvas-subtle flex items-center justify-center text-text-primary font-label-sm font-semibold">
+          OC
+        </div>
+<div class="hidden 2xl:flex flex-col text-left">
+<span class="text-label-sm font-label-sm font-semibold text-text-primary leading-tight">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.operador_criptografico_credenciado"}}</span>
+<span class="text-label-sm font-label-sm text-text-tertiary text-[10px]">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.id_0x9b_e021_tier_1"}}</span>
+</div>
+</div>
+</div>
+</header>
+<div class="flex pt-14">
+<!-- SideNavBar (Shared Component from JSON) -->
+<aside class="fixed top-14 left-0 bottom-0 w-64 flex flex-col justify-between p-3 border-r border-border-subtle bg-canvas-subtle z-40">
+<div class="space-y-4">
+<!-- Kernel Header -->
+<div class="px-3 py-2 border-b border-border-subtle bg-canvas-base rounded">
+<div class="flex items-center justify-between">
+<span class="text-headline-sm font-headline-sm font-bold text-text-primary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.arkhe_kernel_v4_2"}}</span>
+<span class="w-2 h-2 rounded-full bg-status-pass-text"></span>
+</div>
+<div class="text-label-sm font-label-sm text-text-secondary mt-0.5">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.mmr_checkpoint_849_204"}}</div>
+<div class="mt-2 pt-2 border-t border-border-subtle flex items-center justify-between">
+<span class="text-[10px] font-label-sm text-text-tertiary uppercase">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.invariante_causal"}}</span>
+<span class="px-1.5 py-0.2 bg-status-pass-bg border border-status-pass-border text-status-pass-text text-[10px] font-label-sm rounded">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.conforme"}}</span>
+</div>
+</div>
+<!-- Primary Navigation Links from JSON -->
+<nav class="space-y-1">
+<a class="flex items-center gap-3 px-3 py-2 text-text-primary bg-canvas-base border-l-2 border-primary font-medium text-body-sm rounded-r" href="#">
+<span class="material-symbols-outlined text-base">verified_user</span>
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.explorador_de_provas"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150 rounded" href="#">
+<span class="material-symbols-outlined text-base">memory</span>
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.atestacao_de_enclave"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150 rounded" href="#">
+<span class="material-symbols-outlined text-base">hub</span>
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.ancora_rekor"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150 rounded" href="#">
+<span class="material-symbols-outlined text-base">fact_check</span>
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.status_list_v1_0"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150 rounded" href="#">
+<span class="material-symbols-outlined text-base">key</span>
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.chaves_ed25519"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-text-secondary hover:bg-surface-container-high hover:text-text-primary text-body-sm transition-colors duration-150 rounded" href="#">
+<span class="material-symbols-outlined text-base">history</span>
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.log_de_raiz_de_epoca"}}</span>
+</a>
+</nav>
+</div>
+<!-- Footer & Action CTA -->
+<div class="space-y-2 pt-3 border-t border-border-subtle">
+<button class="w-full py-2 px-3 bg-canvas-base border border-border-muted hover:border-text-primary text-text-primary text-label-sm font-label-sm font-semibold rounded flex items-center justify-center gap-2 transition-colors duration-150">
+<span class="material-symbols-outlined text-sm">anchor</span>
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.ancorar_estado"}}</span>
+</button>
+<nav class="space-y-0.5">
+<a class="flex items-center gap-3 px-3 py-1.5 text-text-secondary hover:text-text-primary text-body-sm rounded transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-sm">terminal</span>
+<span class="text-body-sm font-body-sm">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.diagnostico_do_sistema"}}</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-1.5 text-text-secondary hover:text-text-primary text-body-sm rounded transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-sm">menu_book</span>
+<span class="text-body-sm font-body-sm">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.documentacao_da_api"}}</span>
+</a>
+</nav>
+<div class="text-[10px] font-label-sm text-text-tertiary px-3 pt-1">
+          {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.arkhe_enclave_t_4091_tls_1_3_strict"}}
+        </div>
+</div>
+</aside>
+<!-- Main Content Canvas -->
+<main class="ml-64 flex-1 p-6 space-y-6 max-w-[1440px]">
+<!-- Alert & Status Header -->
+<section class="bg-canvas-base border border-border-muted rounded p-5">
+<div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-border-subtle">
+<div class="space-y-1">
+<div class="flex items-center gap-2">
+<span class="px-2 py-0.5 text-label-sm font-label-sm rounded bg-status-fail-bg text-status-fail-text border border-status-fail-border uppercase font-semibold">
+                {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.controle_critico"}}
+              </span>
+<span class="text-label-sm font-label-sm text-text-tertiary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.modulo_de_auditoria_forense_sec_036"}}</span>
+</div>
+<h1 class="text-headline-lg font-headline-lg text-text-primary tracking-tight">
+              {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.console_de_parada_de_emergencia_cont"}}
+            </h1>
+<p class="text-body-md font-body-md text-text-secondary max-w-4xl">
+              {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.mecanismo_de_corte_deterministico_mu"}}
+            </p>
+</div>
+<!-- Status Indicator Pill -->
+<div class="flex flex-col items-start lg:items-end justify-center bg-canvas-subtle p-3 rounded border border-border-subtle shrink-0">
+<div class="flex items-center gap-2">
+<span class="inline-block w-2.5 h-2.5 rounded-full bg-status-pass-text"></span>
+<span class="text-label-sm font-label-sm font-semibold text-text-primary">
+                {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.estado_atual_operacao_nominal_fail_c"}}
+              </span>
+</div>
+<div class="text-[11px] font-label-sm text-text-tertiary mt-1">
+              {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.ultimo_checkpoint_causal"}} <span class="text-text-primary font-mono">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.0x4f12_bc90"}}</span> {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.ha_38s"}}
+            </div>
+</div>
+</div>
+<!-- Quick Summary Bar -->
+<div class="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-4 text-body-sm font-body-sm">
+<div>
+<div class="text-text-tertiary text-[11px] font-label-sm">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.politica_de_rejeicao"}}</div>
+<div class="font-semibold text-text-primary mt-0.5">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.recusa_invariante_strict"}}</div>
+</div>
+<div>
+<div class="text-text-tertiary text-[11px] font-label-sm">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.consenso_wal"}}</div>
+<div class="font-semibold text-text-primary mt-0.5">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.sincronizacao_bit_a_bit"}}</div>
+</div>
+<div>
+<div class="text-text-tertiary text-[11px] font-label-sm">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.chaves_de_quorum_registradas"}}</div>
+<div class="font-semibold text-text-primary mt-0.5">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.3_enclaves_ed25519_ativos"}}</div>
+</div>
+<div>
+<div class="text-text-tertiary text-[11px] font-label-sm">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.conformidade_regulatoria"}}</div>
+<div class="font-semibold text-text-primary mt-0.5">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.bacen_resolucao_bcb_n_1_2020"}}</div>
+</div>
+</div>
+</section>
+<!-- Painel de 3 Níveis de Parada de Emergência (Kill-Switches Granulares) -->
+<section class="space-y-3">
+<div class="flex items-center justify-between">
+<div>
+<h2 class="text-headline-sm font-headline-sm text-text-primary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.niveis_de_interrupcao_kill_switches"}}</h2>
+<p class="text-body-sm font-body-sm text-text-secondary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.selecione_o_escopo_operacional_de_mi"}}</p>
+</div>
+<span class="text-label-sm font-label-sm text-text-tertiary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.padrao_de_execucao_invariante_iso_27"}}</span>
+</div>
+<div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+<!-- Nível 1 -->
+<div class="bg-canvas-base border border-border-muted rounded p-4 flex flex-col justify-between relative hover:border-outline-variant transition-colors">
+<div>
+<div class="flex items-center justify-between mb-2">
+<span class="px-2 py-0.5 text-[11px] font-label-sm font-semibold rounded bg-status-warning-bg border border-status-warning-border text-status-warning-text">
+                  {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.nivel_1_suspensao_logica"}}
+                </span>
+<span class="material-symbols-outlined text-text-tertiary text-lg">smart_toy</span>
+</div>
+<h3 class="text-headline-sm font-headline-sm text-text-primary font-semibold mb-1">
+                {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.interrupcao_de_agentes_autonomos"}}
+              </h3>
+<p class="text-body-sm font-body-sm text-text-secondary mb-4">
+                {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.suspende_imediatamente_as_rotinas_do"}} <span class="font-code-inline text-code-inline text-text-primary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.liquidator_auto_settler_v1_4"}}</span> {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.e_outros_orquestradores_de_arbitrage"}}
+              </p>
+<div class="bg-canvas-subtle p-2.5 rounded border border-border-subtle space-y-1 text-label-sm font-label-sm mb-4">
+<div class="flex justify-between text-text-secondary">
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.quorum_minimo"}}</span>
+<span class="font-semibold text-text-primary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.1_de_2_operadores"}}</span>
+</div>
+<div class="flex justify-between text-text-secondary">
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.impacto_na_rede"}}</span>
+<span class="text-text-primary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.sub_modulos_off_chain"}}</span>
+</div>
+<div class="flex justify-between text-text-secondary">
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.tempo_de_propagacao"}}</span>
+<span class="text-status-pass-text font-semibold">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.150_ms"}}</span>
+</div>
+</div>
+</div>
+<div class="pt-3 border-t border-border-subtle flex items-center justify-between">
+<label class="flex items-center gap-2 cursor-pointer">
+<input class="w-4 h-4 text-primary focus:ring-primary border-border-subtle" name="kill_switch_level" type="radio"/>
+<span class="text-label-sm font-label-sm font-medium text-text-primary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.selecionar_nivel_1"}}</span>
+</label>
+<span class="text-label-sm font-label-sm text-text-tertiary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.standby"}}</span>
+</div>
+</div>
+<!-- Nível 2 -->
+<div class="bg-canvas-base border border-border-muted rounded p-4 flex flex-col justify-between relative hover:border-outline-variant transition-colors">
+<div>
+<div class="flex items-center justify-between mb-2">
+<span class="px-2 py-0.5 text-[11px] font-label-sm font-semibold rounded bg-status-warning-bg border border-status-warning-border text-status-warning-text">
+                  {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.nivel_2_isolamento_perimetral"}}
+                </span>
+<span class="material-symbols-outlined text-text-tertiary text-lg">lan</span>
+</div>
+<h3 class="text-headline-sm font-headline-sm text-text-primary font-semibold mb-1">
+                {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.isolamento_de_gateways_externos"}}
+              </h3>
+<p class="text-body-sm font-body-sm text-text-secondary mb-4">
+                {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.corta_ativamente_pontes_mcp_webhooks"}}
+              </p>
+<div class="bg-canvas-subtle p-2.5 rounded border border-border-subtle space-y-1 text-label-sm font-label-sm mb-4">
+<div class="flex justify-between text-text-secondary">
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.quorum_minimo"}}</span>
+<span class="font-semibold text-text-primary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.2_de_3_operadores"}}</span>
+</div>
+<div class="flex justify-between text-text-secondary">
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.impacto_na_rede"}}</span>
+<span class="text-text-primary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.i_o_externo_interrompido"}}</span>
+</div>
+<div class="flex justify-between text-text-secondary">
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.tempo_de_propagacao"}}</span>
+<span class="text-status-pass-text font-semibold">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.300_ms"}}</span>
+</div>
+</div>
+</div>
+<div class="pt-3 border-t border-border-subtle flex items-center justify-between">
+<label class="flex items-center gap-2 cursor-pointer">
+<input class="w-4 h-4 text-primary focus:ring-primary border-border-subtle" name="kill_switch_level" type="radio"/>
+<span class="text-label-sm font-label-sm font-medium text-text-primary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.selecionar_nivel_2"}}</span>
+</label>
+<span class="text-label-sm font-label-sm text-text-tertiary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.standby"}}</span>
+</div>
+</div>
+<!-- Nível 3 (Fail-Closed Absoluto) -->
+<div class="bg-canvas-base border-2 border-status-fail-border rounded p-4 flex flex-col justify-between relative bg-status-fail-bg/10">
+<div>
+<div class="flex items-center justify-between mb-2">
+<span class="px-2 py-0.5 text-[11px] font-label-sm font-semibold rounded bg-status-fail-bg border border-status-fail-border text-status-fail-text">
+                  {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.nivel_3_critico_absoluto"}}
+                </span>
+<span class="material-symbols-outlined text-status-fail-text text-lg">dangerous</span>
+</div>
+<h3 class="text-headline-sm font-headline-sm text-status-fail-text font-bold mb-1">
+                {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.parada_total_do_no_fail_closed"}}
+              </h3>
+<p class="text-body-sm font-body-sm text-text-secondary mb-4">
+                {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.trava_deterministica_do_no_arkhe_per"}} <span class="font-code-inline text-code-inline text-status-fail-text font-semibold">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.recusa_invariante"}}</span>.
+              </p>
+<div class="bg-canvas-base p-2.5 rounded border border-status-fail-border/50 space-y-1 text-label-sm font-label-sm mb-4">
+<div class="flex justify-between text-text-secondary">
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.quorum_qualificado"}}</span>
+<span class="font-semibold text-status-fail-text">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.3_de_3_assinaturas"}}</span>
+</div>
+<div class="flex justify-between text-text-secondary">
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.auditor_externo"}}</span>
+<span class="font-semibold text-text-primary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.obrigatorio_hackenproof"}}</span>
+</div>
+<div class="flex justify-between text-text-secondary">
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.efeito_em_memoria"}}</span>
+<span class="text-text-primary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.flush_enclave_halt"}}</span>
+</div>
+</div>
+</div>
+<div class="pt-3 border-t border-status-fail-border flex items-center justify-between">
+<label class="flex items-center gap-2 cursor-pointer">
+<input checked="" class="w-4 h-4 text-status-fail-text focus:ring-status-fail-text border-status-fail-border" name="kill_switch_level" type="radio"/>
+<span class="text-label-sm font-label-sm font-bold text-status-fail-text">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.selecionar_fail_closed"}}</span>
+</label>
+<span class="text-label-sm font-label-sm text-status-fail-text font-semibold">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.armado"}}</span>
+</div>
+</div>
+</div>
+</section>
+<!-- Seção de Procedimento de Acionamento e Quórum de Assinatura -->
+<div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+<!-- Painel de Quórum dos Signatários (7 colunas) -->
+<div class="lg:col-span-7 bg-canvas-base border border-border-muted rounded p-5 space-y-4">
+<div class="flex items-center justify-between pb-3 border-b border-border-subtle">
+<div>
+<h2 class="text-headline-sm font-headline-sm text-text-primary font-semibold">
+                {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.quorum_de_assinatura_criptografica_e"}}
+              </h2>
+<p class="text-body-sm font-body-sm text-text-secondary">
+                {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.o_cancelamento_e_parada_de_nivel_3_e"}}
+              </p>
+</div>
+<div class="px-2 py-1 bg-canvas-subtle border border-border-subtle rounded text-label-sm font-label-sm text-text-primary font-mono">
+              {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.quorum_atual"}} <span class="font-bold text-text-primary">1 / 3</span>
+</div>
+</div>
+<!-- Tabela de Signatários -->
+<div class="overflow-x-auto">
+<table class="w-full text-left border-collapse">
+<thead>
+<tr class="border-b border-border-subtle text-[11px] font-label-sm text-text-tertiary uppercase">
+<th class="py-2 px-3">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.autoridade_entidade"}}</th>
+<th class="py-2 px-3">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.chave_ed25519_hash"}}</th>
+<th class="py-2 px-3">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.estado_da_assinatura"}}</th>
+<th class="py-2 px-3 text-right">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.acao"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-border-subtle text-body-sm font-body-sm">
+<!-- Signatário 1 -->
+<tr class="hover:bg-canvas-subtle/50 transition-colors">
+<td class="py-3 px-3">
+<div class="font-medium text-text-primary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.operador_santander_primario"}}</div>
+<div class="text-[11px] font-label-sm text-text-tertiary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.chave_local_do_no_ark_01"}}</div>
+</td>
+<td class="py-3 px-3">
+<div class="font-code-inline text-code-inline text-text-primary flex items-center gap-1">
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.0x73a1fe_89bc"}}</span>
+<button class="text-text-tertiary hover:text-text-primary" title="{{t "common.copy"}}">
+<span class="material-symbols-outlined text-xs">content_copy</span>
+</button>
+</div>
+<div class="text-[10px] font-label-sm text-text-tertiary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.assinado_em_2025_05_18_14_02_11_utc"}}</div>
+</td>
+<td class="py-3 px-3">
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-label-sm font-label-sm bg-status-pass-bg border border-status-pass-border text-status-pass-text font-semibold">
+<span class="material-symbols-outlined text-xs">check_circle</span>
+                      {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.assinado"}}
+                    </span>
+</td>
+<td class="py-3 px-3 text-right">
+<button class="px-2 py-1 text-label-sm font-label-sm border border-border-subtle rounded hover:bg-canvas-subtle text-text-secondary">
+                      {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.ver_prova"}}
+                    </button>
+</td>
+</tr>
+<!-- Signatário 2 -->
+<tr class="hover:bg-canvas-subtle/50 transition-colors">
+<td class="py-3 px-3">
+<div class="font-medium text-text-primary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.auditor_hackenproof_externo"}}</div>
+<div class="text-[11px] font-label-sm text-text-tertiary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.credencial_tee_externa_hkp_88"}}</div>
+</td>
+<td class="py-3 px-3">
+<div class="font-code-inline text-code-inline text-text-tertiary flex items-center gap-1">
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.0xe41b8a_c031"}}</span>
+<button class="text-text-tertiary hover:text-text-primary" title="{{t "common.copy"}}">
+<span class="material-symbols-outlined text-xs">content_copy</span>
+</button>
+</div>
+<div class="text-[10px] font-label-sm text-text-tertiary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.desafio_de_nonce_emitido"}}</div>
+</td>
+<td class="py-3 px-3">
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-label-sm font-label-sm bg-status-pending-bg border border-status-pending-border text-status-pending-text font-medium">
+<span class="material-symbols-outlined text-xs">schedule</span>
+                      {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.pendente"}}
+                    </span>
+</td>
+<td class="py-3 px-3 text-right">
+<button class="px-2 py-1 text-label-sm font-label-sm bg-primary text-on-primary rounded hover:bg-inverse-surface">
+                      {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.assinar_hsm"}}
+                    </button>
+</td>
+</tr>
+<!-- Signatário 3 -->
+<tr class="hover:bg-canvas-subtle/50 transition-colors">
+<td class="py-3 px-3">
+<div class="font-medium text-text-primary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.oficial_de_compliance_bacen"}}</div>
+<div class="text-[11px] font-label-sm text-text-tertiary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.icp_brasil_mp_2_200_2_2001"}}</div>
+</td>
+<td class="py-3 px-3">
+<div class="font-code-inline text-code-inline text-text-tertiary flex items-center gap-1">
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.0x90ca5f_3319"}}</span>
+<button class="text-text-tertiary hover:text-text-primary" title="{{t "common.copy"}}">
+<span class="material-symbols-outlined text-xs">content_copy</span>
+</button>
+</div>
+<div class="text-[10px] font-label-sm text-text-tertiary">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.canal_regulatorio_ativo"}}</div>
+</td>
+<td class="py-3 px-3">
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-label-sm font-label-sm bg-status-pending-bg border border-status-pending-border text-status-pending-text font-medium">
+<span class="material-symbols-outlined text-xs">schedule</span>
+                      {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.pendente"}}
+                    </span>
+</td>
+<td class="py-3 px-3 text-right">
+<button class="px-2 py-1 text-label-sm font-label-sm border border-border-subtle rounded hover:bg-canvas-subtle text-text-secondary">
+                      {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.solicitar_otp"}}
+                    </button>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+<div class="p-3 bg-canvas-subtle border border-border-subtle rounded flex items-center justify-between text-body-sm font-body-sm">
+<div class="flex items-center gap-2 text-text-secondary">
+<span class="material-symbols-outlined text-sm text-text-tertiary">info</span>
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.para_acionar_o_nivel_3_o_no_aguarda"}}</span>
+</div>
+<button class="text-label-sm font-label-sm text-secondary hover:underline font-semibold">
+              {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.reenviar_desafios"}}
+            </button>
+</div>
+</div>
+<!-- Justificação Pericial e Digest do Protocolo (5 colunas) -->
+<div class="lg:col-span-5 bg-canvas-base border border-border-muted rounded p-5 flex flex-col justify-between space-y-4">
+<div class="space-y-4">
+<div class="pb-3 border-b border-border-subtle">
+<h2 class="text-headline-sm font-headline-sm text-text-primary font-semibold">
+                {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.justificacao_pericial_evidencia"}}
+              </h2>
+<p class="text-body-sm font-body-sm text-text-secondary">
+                {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.registro_compulsorio_no_wormgraph_pa"}}
+              </p>
+</div>
+<!-- Campo de Motivo Formal -->
+<div class="space-y-1.5">
+<label class="block text-label-sm font-label-sm font-semibold text-text-primary">
+                {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.motivo_formal_do_acionamento_gravado"}}
+              </label>
+<textarea class="w-full p-2.5 bg-canvas-subtle border border-border-subtle rounded text-body-sm font-body-sm text-text-primary focus:outline-none focus:ring-1 focus:ring-primary focus:border-primary font-mono text-xs leading-relaxed" placeholder="{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.ex_anomalia_de_drift_em_inferencia_t"}}" rows="3">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.anomalia_de_drift_temporal_detectada"}}</textarea>
+<span class="text-[11px] font-label-sm text-text-tertiary block text-right">
+                {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.198_500_caracteres_assinado_canonica"}}
+              </span>
+</div>
+<!-- Digest Canônico -->
+<div class="p-3 bg-canvas-subtle border border-border-subtle rounded space-y-2">
+<div class="flex items-center justify-between text-label-sm font-label-sm">
+<span class="text-text-tertiary uppercase">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.digest_canonico_do_protocolo_de_abor"}}</span>
+<span class="text-text-primary font-semibold">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.blake3_256"}}</span>
+</div>
+<div class="flex items-center justify-between bg-canvas-base p-2 border border-border-subtle rounded">
+<span class="font-code-inline text-code-inline text-text-primary truncate">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.b3_89a1c028e33fbc761a2988d400192eab5"}}</span>
+<button class="ml-2 text-text-secondary hover:text-text-primary" title="{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.copiar_hash"}}">
+<span class="material-symbols-outlined text-sm">content_copy</span>
+</button>
+</div>
+<div class="text-[11px] font-label-sm text-text-tertiary">
+                {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.certificacao_registrado_sob_o_invari"}}
+              </div>
+</div>
+</div>
+<!-- Confirmação de Segurança -->
+<div class="pt-3 border-t border-border-subtle space-y-2">
+<label class="flex items-start gap-2 cursor-pointer">
+<input class="mt-0.5 rounded border-border-subtle text-primary focus:ring-primary" type="checkbox"/>
+<span class="text-body-sm font-body-sm text-text-secondary leading-snug">
+                {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.declaro_perante_o_banco_central_do_b"}}
+              </span>
+</label>
+</div>
+</div>
+</div>
+<!-- Histórico de Acionamentos e Testes de Fail-Closed -->
+<section class="bg-canvas-base border border-border-muted rounded p-5 space-y-4">
+<div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-border-subtle">
+<div>
+<h2 class="text-headline-sm font-headline-sm text-text-primary font-semibold">
+              {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.historico_de_acionamentos_simulacoes"}}
+            </h2>
+<p class="text-body-sm font-body-sm text-text-secondary">
+              {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.registro_permanente_e_imutavel_de_te"}}
+            </p>
+</div>
+<div class="flex items-center gap-2">
+<button class="px-2.5 py-1.5 border border-border-subtle bg-canvas-subtle hover:bg-canvas-base rounded text-label-sm font-label-sm text-text-primary flex items-center gap-1.5 transition-colors">
+<span class="material-symbols-outlined text-sm">filter_list</span>
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.filtrar_registros"}}</span>
+</button>
+<button class="px-2.5 py-1.5 border border-border-subtle bg-canvas-subtle hover:bg-canvas-base rounded text-label-sm font-label-sm text-text-primary flex items-center gap-1.5 transition-colors">
+<span class="material-symbols-outlined text-sm">file_download</span>
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.exportar_csv"}}</span>
+</button>
+</div>
+</div>
+<div class="overflow-x-auto">
+<table class="w-full text-left border-collapse">
+<thead>
+<tr class="border-b border-border-subtle text-[11px] font-label-sm text-text-tertiary uppercase">
+<th class="py-2.5 px-3">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.data_hora_utc"}}</th>
+<th class="py-2.5 px-3">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.nivel_de_parada"}}</th>
+<th class="py-2.5 px-3">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.motivo_tipo_de_intervencao"}}</th>
+<th class="py-2.5 px-3">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.tempo_ate_restauracao"}}</th>
+<th class="py-2.5 px-3">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.quorum_utilizado"}}</th>
+<th class="py-2.5 px-3 text-right">{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.recibo_wal_criptografico"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-border-subtle text-body-sm font-body-sm">
+<!-- Registro 1 -->
+<tr class="hover:bg-canvas-subtle/50 transition-colors">
+<td class="py-3 px-3 font-code-inline text-code-inline text-text-primary">
+                  2025-04-12 03:14:08
+                </td>
+<td class="py-3 px-3">
+<span class="px-2 py-0.5 rounded text-label-sm font-label-sm bg-status-warning-bg border border-status-warning-border text-status-warning-text font-semibold">
+                    {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.nivel_1_simulado"}}
+                  </span>
+</td>
+<td class="py-3 px-3 text-text-secondary">
+                  {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.teste_de_resiliencia_semestral_desat"}}
+                </td>
+<td class="py-3 px-3 font-mono text-xs text-text-primary">
+                  {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.00h_14m_22s"}}
+                </td>
+<td class="py-3 px-3 text-label-sm font-label-sm text-text-primary">
+                  {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.1_2_operador_primario"}}
+                </td>
+<td class="py-3 px-3 text-right">
+<span class="font-code-inline text-code-inline text-text-secondary hover:text-text-primary cursor-pointer underline">
+                    {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.0x8a99_f102"}}
+                  </span>
+</td>
+</tr>
+<!-- Registro 2 -->
+<tr class="hover:bg-canvas-subtle/50 transition-colors">
+<td class="py-3 px-3 font-code-inline text-code-inline text-text-primary">
+                  2025-01-20 18:45:33
+                </td>
+<td class="py-3 px-3">
+<span class="px-2 py-0.5 rounded text-label-sm font-label-sm bg-status-warning-bg border border-status-warning-border text-status-warning-text font-semibold">
+                    {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.nivel_2_isolamento"}}
+                  </span>
+</td>
+<td class="py-3 px-3 text-text-secondary">
+                  {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.degradacao_de_latencia_em_webhook_do"}}
+                </td>
+<td class="py-3 px-3 font-mono text-xs text-text-primary">
+                  {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.01h_02m_19s"}}
+                </td>
+<td class="py-3 px-3 text-label-sm font-label-sm text-text-primary">
+                  {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.2_3_santander_hacken"}}
+                </td>
+<td class="py-3 px-3 text-right">
+<span class="font-code-inline text-code-inline text-text-secondary hover:text-text-primary cursor-pointer underline">
+                    {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.0xbc21_009a"}}
+                  </span>
+</td>
+</tr>
+<!-- Registro 3 -->
+<tr class="hover:bg-canvas-subtle/50 transition-colors">
+<td class="py-3 px-3 font-code-inline text-code-inline text-text-primary">
+                  2024-11-04 09:12:00
+                </td>
+<td class="py-3 px-3">
+<span class="px-2 py-0.5 rounded text-label-sm font-label-sm bg-status-fail-bg border border-status-fail-border text-status-fail-text font-bold">
+                    {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.nivel_3_fail_closed"}}
+                  </span>
+</td>
+<td class="py-3 px-3 text-text-secondary">
+                  {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.auditoria_regulatoria_bacen_teste_de"}}
+                </td>
+<td class="py-3 px-3 font-mono text-xs text-text-primary">
+                  {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.03h_45m_00s"}}
+                </td>
+<td class="py-3 px-3 text-label-sm font-label-sm text-text-primary">
+                  {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.3_3_quorum_pleno_tripartite"}}
+                </td>
+<td class="py-3 px-3 text-right">
+<span class="font-code-inline text-code-inline text-text-secondary hover:text-text-primary cursor-pointer underline">
+                    {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.0xde44_77bc"}}
+                  </span>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<!-- Rodapé de Ações Institucionais e Execução Crítica -->
+<footer class="bg-canvas-base border border-border-muted rounded p-4 flex flex-col sm:flex-row items-center justify-between gap-4 shadow-sm">
+<div class="flex items-center gap-3 text-body-sm font-body-sm text-text-secondary">
+<span class="material-symbols-outlined text-status-fail-text text-xl">gavel</span>
+<span>
+            {{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.acoes_de_nivel_3_sao_registradas_irr"}}
+          </span>
+</div>
+<div class="flex items-center gap-3 w-full sm:w-auto">
+<button class="flex-1 sm:flex-none px-4 py-2 border border-border-subtle bg-canvas-base hover:bg-canvas-subtle text-text-primary rounded text-label-md font-label-md font-semibold transition-colors duration-150 flex items-center justify-center gap-2">
+<span class="material-symbols-outlined text-base">account_balance</span>
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.exportar_relatorio_de_auditoria_para"}}</span>
+</button>
+<button class="flex-1 sm:flex-none px-5 py-2 bg-status-fail-text hover:bg-error text-on-error rounded text-label-md font-label-md font-bold transition-colors duration-150 flex items-center justify-center gap-2 shadow-sm">
+<span class="material-symbols-outlined text-base">emergency_home</span>
+<span>{{t "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.acionar_parada_de_emergencia_quorum"}}</span>
+</button>
+</div>
+</footer>
+</main>
+</div>
+</body>

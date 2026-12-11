@@ -24,7 +24,8 @@ ACCEPTED
 NOT ACCEPTED
 
   Nothing else in this directory is an accepted theorem. formal/spec holds
-  skeletons that no checker has read.
+  TLC-checked finite state-transition models (admit.tla, decide.tla,
+  resume.tla); Rust-to-TLA+ refinement remains unproved.
 
   No checker has accepted the hardware bridge. SpecSafety is conditional on
   two premises, and no formal tool discharges either:
