@@ -102,3 +102,12 @@ jobs:
           node-version: "22"
       - name: "Validate pt-BR HTML mocks"
         run: node scripts/ci/check_ptbr_localization.mjs
+
+  ptbr-hygiene:
+    name: "pt-BR hygiene"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: "Run pt-BR hygiene checker"
+        run: python3 tools/scripts/check_ptbr_hygiene.py
