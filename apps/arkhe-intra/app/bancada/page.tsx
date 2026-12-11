@@ -116,7 +116,7 @@ export default function Bench() {
           )}
         </section>
 
-        <section className="panel bench-column" aria-label="Artefacto">
+        <section className="panel bench-column" aria-label="Artefato">
           <div className="bench-col-head">
             <h2>Proposta</h2>
             <span className="bench-status" data-tone="pending">
@@ -126,7 +126,7 @@ export default function Bench() {
           {current ? (
             <>
               <p className="bench-pin">
-                Registada às {current.createdAt} · {current.text.length} caracteres · não aplicada
+                Registrada às {current.createdAt} · {current.text.length} caracteres · não aplicada
                 ao workspace
               </p>
               <pre className="bench-artifact">{current.text}</pre>

@@ -1,0 +1,569 @@
+<body class="bg-surface-base text-on-surface min-h-screen flex flex-col font-body-md antialiased select-none overflow-x-hidden">
+<!-- ================= TOP NAV BAR (COCKPIT HEADER) ================= -->
+<header class="flex justify-between items-center w-full px-space-lg h-14 bg-surface-container border-b border-border-subtle z-50 shrink-0">
+<!-- Brand Anchor & Strata Location -->
+<div class="flex items-center gap-space-md">
+<div class="flex items-center gap-2">
+<span class="text-label-mono-lg font-label-mono-lg font-bold tracking-wider text-primary">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.arkhe_cockpit"}}</span>
+<span class="px-1.5 py-0.5 bg-status-refuted/10 border border-status-refuted/40 text-status-refuted font-label-mono-sm text-[10px] tracking-widest font-semibold uppercase">
+          {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.motor_forense_l0"}}
+        </span>
+</div>
+<div class="h-4 w-px bg-border-subtle hidden lg:block"></div>
+<div class="hidden lg:flex items-center gap-2 font-label-mono-sm text-text-muted">
+<span class="text-on-surface-variant">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.estrato"}}</span>
+<span class="text-on-surface font-semibold">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.l0_l1_foundation"}}</span>
+<span class="text-text-subtle">//</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.verificacao_de_reprodutibilidade"}}</span>
+</div>
+</div>
+<!-- Center Telemetry Alert Strip -->
+<div class="flex items-center gap-3">
+<div class="flex items-center gap-2 px-space-md py-1 bg-surface-base border border-status-refuted/40 text-status-refuted rounded-DEFAULT shadow-[0_0_12px_rgba(244,63,94,0.15)]">
+<span class="w-2 h-2 rounded-full bg-status-refuted animate-pulse"></span>
+<span class="font-label-mono-sm font-semibold tracking-wider">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.fail_closed_divergencia_de_build_det"}}</span>
+</div>
+<div class="hidden xl:flex items-center px-2 py-1 bg-surface-elevated border border-border-subtle font-label-mono-sm text-text-muted">
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.epoca_0x4f92_interrompida_no_build_l"}}</span>
+</div>
+</div>
+<!-- Trailing Action Controls -->
+<div class="flex items-center gap-2">
+<!-- Locked Action: Sign ReleaseManifest -->
+<button class="flex items-center gap-1.5 px-3 py-1.5 bg-surface-elevated/40 border border-border-subtle text-text-subtle font-label-mono-sm cursor-not-allowed opacity-50" disabled="" title="{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.fail_closed_ativo_assinatura_de_rele"}}">
+<span class="material-symbols-outlined text-text-subtle text-[14px]">lock</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.sign_releasemanifest"}}</span>
+<span class="text-[9px] px-1 bg-status-refuted/20 text-status-refuted font-mono uppercase">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.locked"}}</span>
+</button>
+<!-- Locked Action: Propose Patch -->
+<button class="flex items-center gap-1.5 px-3 py-1.5 bg-surface-elevated/40 border border-border-subtle text-text-subtle font-label-mono-sm cursor-not-allowed opacity-50" disabled="" title="{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.direct_patching_frozen_until_drvdump"}}">
+<span class="material-symbols-outlined text-text-subtle text-[14px]">shield</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.propose_patch"}}</span>
+<span class="text-[9px] px-1 bg-status-refuted/20 text-status-refuted font-mono uppercase">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.locked"}}</span>
+</button>
+<!-- Primary Permitted Diagnostic Action -->
+<button class="flex items-center gap-1.5 px-3 py-1.5 bg-status-pending/10 hover:bg-status-pending/20 border border-status-pending/40 text-status-pending font-label-mono-sm cursor-pointer transition-colors duration-150 active:scale-[0.99]">
+<span class="material-symbols-outlined text-status-pending text-[14px]">file_download</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.exportar_diff_drvdump"}}</span>
+</button>
+<div class="h-4 w-px bg-border-subtle mx-1"></div>
+<!-- Operator Key Fingerprint -->
+<div class="flex items-center gap-1.5 px-2 py-1 bg-surface-base border border-border-subtle" title="{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.operator_cryptographic_key_fingerpri"}}">
+<span class="material-symbols-outlined text-primary text-[16px]">verified_user</span>
+<span class="font-code-dense text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.0x4f_e92a"}}</span>
+</div>
+</div>
+</header>
+<!-- ================= MAIN BODY CONTAINER ================= -->
+<div class="flex flex-1 overflow-hidden relative">
+<!-- ================= SIDE NAV BAR (VERTICAL LAYER NAVIGATOR) ================= -->
+<aside class="flex flex-col justify-between w-64 shrink-0 border-r border-border-subtle bg-surface-base py-space-md px-space-sm z-40 overflow-y-auto custom-scrollbar">
+<div class="flex flex-col gap-space-md">
+<!-- Strata Header -->
+<div class="px-space-md py-space-sm border-b border-border-subtle pb-space-sm">
+<div class="flex items-center justify-between">
+<span class="text-label-mono-md font-label-mono-md text-primary uppercase tracking-widest font-bold">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.stratum_l0_l9"}}</span>
+<span class="material-symbols-outlined text-status-refuted text-[16px]">warning</span>
+</div>
+<div class="mt-1 flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-status-refuted animate-ping"></span>
+<span class="font-code-dense text-status-refuted tracking-wider font-semibold">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.epoch_0x4f92_l0_refuted"}}</span>
+</div>
+</div>
+<!-- Strata List -->
+<nav class="flex flex-col space-y-1">
+<!-- L0-L1 Foundation (Active Divergent View) -->
+<div class="flex items-center justify-between bg-surface-elevated text-status-refuted border-l-2 border-status-refuted font-label-mono-sm px-space-md py-space-sm cursor-pointer shadow-[inset_0_0_12px_rgba(244,63,94,0.06)]">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-status-refuted text-[16px]">deployed_code</span>
+<span class="font-bold">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.l0_l1_foundation"}}</span>
+</div>
+<span class="text-[9px] px-1 bg-status-refuted/20 text-status-refuted border border-status-refuted/30 uppercase">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.refuted"}}</span>
+</div>
+<!-- L2-L3 Sealed Vaults -->
+<div class="flex items-center justify-between text-text-muted font-label-mono-sm px-space-md py-space-sm opacity-60 cursor-not-allowed">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-subtle text-[16px]">lock</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.cofres_selados_l2_l3"}}</span>
+</div>
+<span class="text-[8px] text-text-subtle uppercase">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.frozen"}}</span>
+</div>
+<!-- L4-L7 Protocol Strata -->
+<div class="flex items-center justify-between text-text-muted font-label-mono-sm px-space-md py-space-sm opacity-60 cursor-not-allowed">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-subtle text-[16px]">layers</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.l4_l7_protocol_strata"}}</span>
+</div>
+<span class="text-[8px] text-text-subtle uppercase">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.blocked"}}</span>
+</div>
+<!-- L8 Consensus Beacon -->
+<div class="flex items-center justify-between text-text-muted font-label-mono-sm px-space-md py-space-sm opacity-60 cursor-not-allowed">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-subtle text-[16px]">hub</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.beacon_de_consenso_l8"}}</span>
+</div>
+<span class="text-[8px] text-text-subtle uppercase">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.blocked"}}</span>
+</div>
+<!-- L9 Outer Boundary -->
+<div class="flex items-center justify-between text-text-muted font-label-mono-sm px-space-md py-space-sm opacity-60 cursor-not-allowed">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-subtle text-[16px]">shield</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.fronteira_externa_l9"}}</span>
+</div>
+<span class="text-[8px] text-text-subtle uppercase">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.blocked"}}</span>
+</div>
+<!-- Checkpoint Ledger -->
+<div class="flex items-center justify-between text-text-muted font-label-mono-sm px-space-md py-space-sm opacity-60 cursor-not-allowed">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-text-subtle text-[16px]">account_tree</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.checkpoint_ledger"}}</span>
+</div>
+<span class="text-[8px] text-text-subtle uppercase">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.waiting"}}</span>
+</div>
+</nav>
+</div>
+<!-- SideNav Action & Footer -->
+<div class="flex flex-col gap-space-sm pt-space-md border-t border-border-subtle">
+<!-- Disabled CTA Anchor -->
+<button class="w-full py-1.5 px-2 bg-surface-elevated border border-border-subtle text-text-subtle font-label-mono-sm flex items-center justify-center gap-1 cursor-not-allowed opacity-40" disabled="">
+<span class="material-symbols-outlined text-[14px]">anchor</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.anchor_checkpoint"}}</span>
+</button>
+<!-- Footer Diagnostic Tabs -->
+<div class="flex flex-col space-y-1">
+<button class="w-full flex items-center justify-between text-status-refuted font-label-mono-sm px-space-md py-1.5 hover:bg-surface-container transition-colors">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[15px]">tune</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.diagnostics"}}</span>
+</div>
+<span class="text-[9px] font-mono text-status-refuted">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.fail_closed"}}</span>
+</button>
+<button class="w-full flex items-center justify-between text-text-muted font-label-mono-sm px-space-md py-1.5 hover:bg-surface-container hover:text-on-surface transition-colors">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[15px]">terminal</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.shell_de_terminal"}}</span>
+</div>
+<span class="text-[9px] font-mono text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.air_gap"}}</span>
+</button>
+</div>
+<div class="px-space-md pt-2 border-t border-border-subtle/50">
+<div class="text-[9px] font-code-dense text-text-subtle leading-tight">
+            {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.nix_daemon_v2_18_1"}}<br/>
+            {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.isolation_chroot_cgroups_v2"}}<br/>
+            {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.awareness_strict_fail_closed"}}
+          </div>
+</div>
+</div>
+</aside>
+<!-- ================= MAIN FORENSIC CANVAS WORKSPACE ================= -->
+<main class="flex-1 overflow-y-auto bg-surface-base p-space-lg space-y-space-md custom-scrollbar">
+<!-- ================= A. ALERT HEADER BANNER ================= -->
+<section class="bg-surface-container border border-status-refuted/50 p-space-md shadow-[0_0_16px_rgba(244,63,94,0.12)]">
+<div class="flex flex-col lg:flex-row lg:items-start justify-between gap-space-md">
+<div class="space-y-1.5 flex-1">
+<div class="flex items-center gap-2">
+<span class="px-2 py-0.5 bg-status-refuted text-surface-base font-label-mono-sm font-bold tracking-widest text-[11px] uppercase">
+                {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.critical_l0_invariant_refuted"}}
+              </span>
+<span class="text-status-refuted font-label-mono-sm font-bold tracking-wider">
+                {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.non_deterministic_build_divergence"}}
+              </span>
+<span class="px-1.5 py-0.2 bg-status-refuted/10 border border-status-refuted/40 text-status-refuted font-label-mono-sm text-[10px]">
+                {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.refuted_2"}}
+              </span>
+</div>
+<p class="text-body-md font-body-md text-on-surface-variant max-w-5xl leading-relaxed">
+              {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.dois_builders_independentes_hermetic"}}<code class="font-code-dense text-on-surface bg-surface-base px-1.5 py-0.5 border border-border-subtle">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.nix_store_arkhe_core_drv"}}</code>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.em_ambientes_isolados_e_produziram_s"}}
+            </p>
+</div>
+<div class="flex items-center gap-3 shrink-0">
+<div class="px-3 py-2 bg-surface-base border border-border-subtle text-right">
+<div class="text-label-mono-sm text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.status_do_pipeline"}}</div>
+<div class="text-label-mono-md font-bold text-status-refuted flex items-center gap-1.5 justify-end">
+<span class="w-2 h-2 rounded-full bg-status-refuted"></span>
+                {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.hard_lockout_l0"}}
+              </div>
+</div>
+</div>
+</div>
+<!-- Golden Rule: Typed Error Box -->
+<div class="mt-3 p-space-md bg-surface-base border border-border-grid font-code-dense text-status-refuted text-[12px] leading-relaxed overflow-x-auto whitespace-pre-wrap select-text">
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.golden_rule_verification_failure_pay"}}</span>
+<span class="font-bold text-status-refuted">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.refuted_builddivergence"}}</span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.drv"}}<span class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.nix_store_9f1a28cb4081efbc9a28_arkhe"}}</span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.builder_a"}}<span class="text-primary">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.alpha_x86_64"}}</span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.narhash_a"}}<span class="text-primary">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.sha256_47deqpj8hbsa_timw_5jceuqerkm5"}}</span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.builder_b"}}<span class="text-status-refuted">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.beta_aarch64"}}</span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.narhash_b"}}<span class="text-status-refuted">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.sha256_7x90pqm3zklc_rumx_1abceqerkm5"}}</span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.byte_offset"}}<span class="text-status-conjecture">0x0041F9A0</span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.diff_type"}}<span class="text-status-conjecture">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.timestamps_or_inlined_pointer_drift"}}</span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.delta_bytes"}}<span class="text-status-refuted">184</span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.nar_hash_mismatch"}}<span class="text-status-refuted font-bold">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.true"}}</span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.status"}}<span class="text-status-refuted font-bold">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.halted"}}</span><span class="font-bold text-status-refuted">)}</span>
+</div>
+</section>
+<!-- ================= B. SIDE-BY-SIDE BUILDER COMPARISON MATRIX ================= -->
+<section class="grid grid-cols-1 xl:grid-cols-11 gap-space-md items-stretch">
+<!-- Card Builder Alpha -->
+<div class="xl:col-span-5 bg-surface-container border border-primary/40 flex flex-col justify-between shadow-[0_0_12px_rgba(16,185,129,0.08)]">
+<div class="p-space-md border-b border-border-subtle flex justify-between items-center bg-surface-elevated/40">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[18px]">dns</span>
+<div>
+<span class="font-label-mono-md font-bold text-primary">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.builder_alpha"}}</span>
+<span class="font-code-dense text-text-muted ml-2">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.builder_alpha_nix_community_org"}}</span>
+</div>
+</div>
+<span class="px-2 py-0.5 bg-primary/10 border border-primary/30 text-primary font-label-mono-sm text-[10px] uppercase">
+              {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.valid_determinism_a"}}
+            </span>
+</div>
+<div class="p-space-md space-y-space-sm text-body-sm font-body-sm flex-1">
+<!-- Hardware / Environment specs -->
+<div class="grid grid-cols-3 gap-2 pb-2 border-b border-border-subtle text-[11px] font-label-mono-sm">
+<div>
+<span class="text-text-muted block">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.arch"}}</span>
+<span class="text-on-surface font-semibold">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.x86_64_linux"}}</span>
+</div>
+<div>
+<span class="text-text-muted block">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.sandbox"}}</span>
+<span class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.cgroups_v2_hermetic"}}</span>
+</div>
+<div>
+<span class="text-text-muted block">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.tempo_de_build"}}</span>
+<span class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.4m_12s_32_cores"}}</span>
+</div>
+</div>
+<!-- Hash & Output Path -->
+<div class="space-y-1.5 pt-1">
+<div class="flex flex-col">
+<span class="text-[10px] font-label-mono-sm text-text-muted uppercase">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.narhash_nix_archive_checksum"}}</span>
+<div class="flex items-center justify-between p-1.5 bg-surface-base border border-primary/30 font-code-dense text-primary text-[11px] break-all">
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.sha256_47deqpj8hbsa_timw_5jceuqerkm5"}}</span>
+<span class="material-symbols-outlined text-primary text-[14px] ml-1">check_circle</span>
+</div>
+</div>
+<div class="flex flex-col">
+<span class="text-[10px] font-label-mono-sm text-text-muted uppercase">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.caminho_de_saida"}}</span>
+<div class="p-1.5 bg-surface-base border border-border-subtle font-code-dense text-on-surface text-[11px] break-all">
+                  {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.nix_store_1a7b889e4c029dfa189f_arkhe"}}
+                </div>
+</div>
+</div>
+<!-- Attestation and Purity -->
+<div class="pt-2 flex justify-between items-center text-[11px] font-label-mono-sm border-t border-border-subtle">
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.purity_metric"}}</span>
+<span class="text-primary font-bold">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.100_hermetic_bit_stable"}}</span>
+</div>
+<div class="flex justify-between items-center text-[11px] font-label-mono-sm">
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.chave_de_hardware"}}</span>
+<span class="text-on-surface font-code-dense">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.did_key_z6mkaalphahardware92f_signed"}}</span>
+</div>
+</div>
+<div class="p-2 bg-surface-base border-t border-border-subtle flex items-center justify-between font-label-mono-sm text-[10px] text-text-muted">
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.epoch_1_compliant"}}</span>
+<span class="text-primary">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.no_host_contamination"}}</span>
+</div>
+</div>
+<!-- Center Divider & Metric Drift -->
+<div class="xl:col-span-1 flex flex-col justify-center items-center py-2 px-1 bg-surface-container border border-border-subtle text-center">
+<div class="w-8 h-8 rounded-full bg-status-refuted/10 border border-status-refuted flex items-center justify-center mb-2">
+<span class="material-symbols-outlined text-status-refuted text-[18px]">compare_arrows</span>
+</div>
+<div class="font-label-mono-sm font-bold text-status-refuted text-[11px] leading-tight mb-2 uppercase">
+            {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.narhash_mismatch"}}
+          </div>
+<div class="w-full h-px bg-status-refuted/30 my-2"></div>
+<div class="text-[10px] font-label-mono-sm text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.bit_drift"}}</div>
+<div class="text-label-mono-md font-bold text-status-refuted">0.002%</div>
+<div class="w-full h-px bg-border-subtle my-2"></div>
+<div class="text-[9px] font-code-dense text-on-surface-variant leading-tight">
+<span class="text-status-refuted font-bold">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.184_bytes"}}</span><br/>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.divergentes_em_42_8_mb"}}
+          </div>
+<div class="w-full h-px bg-border-subtle my-2"></div>
+<div class="text-[9px] font-code-dense text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.first_offset"}}</div>
+<div class="text-[10px] font-code-dense text-status-conjecture font-semibold">0x0041F9A0</div>
+<div class="text-[8px] font-code-dense text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.elf_rodata"}}</div>
+</div>
+<!-- Card Builder Beta -->
+<div class="xl:col-span-5 bg-surface-container border border-status-refuted/40 flex flex-col justify-between shadow-[0_0_12px_rgba(244,63,94,0.08)]">
+<div class="p-space-md border-b border-border-subtle flex justify-between items-center bg-surface-elevated/40">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-status-refuted text-[18px]">dns</span>
+<div>
+<span class="font-label-mono-md font-bold text-status-refuted">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.builder_beta"}}</span>
+<span class="font-code-dense text-text-muted ml-2">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.builder_beta_infra_arkhe_io"}}</span>
+</div>
+</div>
+<span class="px-2 py-0.5 bg-status-refuted/10 border border-status-refuted/40 text-status-refuted font-label-mono-sm text-[10px] uppercase">
+              {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.divergent_output_b"}}
+            </span>
+</div>
+<div class="p-space-md space-y-space-sm text-body-sm font-body-sm flex-1">
+<!-- Hardware / Environment specs -->
+<div class="grid grid-cols-3 gap-2 pb-2 border-b border-border-subtle text-[11px] font-label-mono-sm">
+<div>
+<span class="text-text-muted block">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.arch"}}</span>
+<span class="text-on-surface font-semibold">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.aarch64_linux_darwin"}}</span>
+</div>
+<div>
+<span class="text-text-muted block">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.sandbox"}}</span>
+<span class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.microvm_isolated"}}</span>
+</div>
+<div>
+<span class="text-text-muted block">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.tempo_de_build"}}</span>
+<span class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.4m_38s_16_cores"}}</span>
+</div>
+</div>
+<!-- Hash & Output Path -->
+<div class="space-y-1.5 pt-1">
+<div class="flex flex-col">
+<span class="text-[10px] font-label-mono-sm text-text-muted uppercase">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.narhash_nix_archive_checksum"}}</span>
+<div class="flex items-center justify-between p-1.5 bg-surface-base border border-status-refuted/40 font-code-dense text-status-refuted text-[11px] break-all">
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.sha256_7x90pqm3zklc_rumx_1abceqerkm5"}}</span>
+<span class="material-symbols-outlined text-status-refuted text-[14px] ml-1">cancel</span>
+</div>
+</div>
+<div class="flex flex-col">
+<span class="text-[10px] font-label-mono-sm text-text-muted uppercase">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.caminho_de_saida"}}</span>
+<div class="p-1.5 bg-surface-base border border-border-subtle font-code-dense text-on-surface text-[11px] break-all">
+                  {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.nix_store_9k8c291fa04812be40aa_arkhe"}}
+                </div>
+</div>
+</div>
+<!-- Attestation and Purity -->
+<div class="pt-2 flex justify-between items-center text-[11px] font-label-mono-sm border-t border-border-subtle">
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.purity_metric"}}</span>
+<span class="text-status-refuted font-bold">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.unreproducible_output"}}</span>
+</div>
+<div class="flex justify-between items-center text-[11px] font-label-mono-sm">
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.chave_de_hardware"}}</span>
+<span class="text-on-surface font-code-dense">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.did_key_z6mkbbetahardware11k_signed"}}</span>
+</div>
+</div>
+<div class="p-2 bg-surface-base border-t border-border-subtle flex items-center justify-between font-label-mono-sm text-[10px] text-text-muted">
+<span class="text-status-refuted">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.suspect_timestamp_contamination"}}</span>
+<span class="text-status-refuted">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.quarantine_candidate"}}</span>
+</div>
+</div>
+</section>
+<!-- ================= C. HEXDUMP & DIFF INSPECTION PANEL ================= -->
+<section class="bg-surface-container border border-border-subtle flex flex-col">
+<!-- Diff Header & Tab Navigation -->
+<div class="p-space-md border-b border-border-subtle flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-surface-elevated/30">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-status-conjecture text-[18px]">terminal</span>
+<span class="font-label-mono-md font-bold text-on-surface tracking-wider">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.motor_de_inspecao_profunda_diffoscop"}}</span>
+<span class="text-code-dense text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.offset_0x0041f9a0"}}</span>
+</div>
+<!-- Filter Navigation Tabs -->
+<div class="flex items-center gap-1 font-label-mono-sm">
+<button class="px-2.5 py-1 bg-surface-base border-b-2 border-primary text-primary font-semibold">
+              {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.diffoscope_unified"}}
+            </button>
+<button class="px-2.5 py-1 text-text-muted hover:text-on-surface hover:bg-surface-elevated transition-colors">
+              {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.elf_headers_rodata"}}
+            </button>
+<button class="px-2.5 py-1 text-text-muted hover:text-on-surface hover:bg-surface-elevated transition-colors">
+              {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.archive_tarball_tar_zst"}}
+            </button>
+<button class="px-2.5 py-1 text-text-muted hover:text-on-surface hover:bg-surface-elevated transition-colors">
+              {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.environment_dump"}}
+            </button>
+</div>
+</div>
+<!-- Split Terminal Hexdump Pane -->
+<div class="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-border-subtle bg-surface-base font-code-dense text-[11px] overflow-x-auto">
+<!-- Left: Builder Alpha Clean Hermetic Hex Dump -->
+<div class="p-space-md space-y-1">
+<div class="flex items-center justify-between pb-2 border-b border-border-subtle text-primary font-label-mono-sm">
+<span class="font-bold flex items-center gap-1">
+<span class="w-2 h-2 rounded-full bg-primary"></span>
+                {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.alpha_bin_arkhe_core_hermetic_epoch"}}
+              </span>
+<span class="text-text-muted text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.section_rodata"}}</span>
+</div>
+<div class="space-y-0.5 text-on-surface-variant select-text pt-2 leading-tight">
+<div class="text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.0x0041f980_7f45_4c46_0201_0100_0000"}}</div>
+<div class="text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.0x0041f990_0300_3e00_0100_0000_d091"}}</div>
+<!-- Divergence Line 1 (Clean Timestamp) -->
+<div class="bg-primary/10 border-l-2 border-primary px-1 text-on-surface font-semibold py-0.5">
+                {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.0x0041f9a0"}} <span class="text-primary font-bold">0000 0001</span> {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.4e49_585f_4255_494c_445f_5449_nix_bu"}}
+              </div>
+<div class="bg-primary/10 border-l-2 border-primary px-1 text-on-surface font-semibold py-0.5">
+                {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.0x0041f9b0_4d45_3d31_3937_302d_3031"}}
+              </div>
+<div class="bg-primary/10 border-l-2 border-primary px-1 text-on-surface font-semibold py-0.5">
+                {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.0x0041f9c0_3a30_303a_3031_5a00_0000"}}
+              </div>
+<div class="text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.0x0041f9d0_4883_ec08_e85b_ffff_ffe8"}}</div>
+<div class="text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.0x0041f9e0_c408_c390_9090_9090_9090"}}</div>
+</div>
+<div class="mt-3 p-1.5 bg-surface-elevated border border-primary/20 text-primary text-[10px] flex items-center justify-between">
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.timestamp_assertion_source_date_epoc"}}</span>
+<span class="material-symbols-outlined text-primary text-[14px]">verified</span>
+</div>
+</div>
+<!-- Right: Builder Beta Contaminated Hex Dump -->
+<div class="p-space-md space-y-1">
+<div class="flex items-center justify-between pb-2 border-b border-border-subtle text-status-refuted font-label-mono-sm">
+<span class="font-bold flex items-center gap-1">
+<span class="w-2 h-2 rounded-full bg-status-refuted animate-pulse"></span>
+                {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.beta_bin_arkhe_core_host_leak_diverg"}}
+              </span>
+<span class="text-status-refuted text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.section_rodata_drift_detected"}}</span>
+</div>
+<div class="space-y-0.5 text-on-surface-variant select-text pt-2 leading-tight">
+<div class="text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.0x0041f980_7f45_4c46_0201_0100_0000"}}</div>
+<div class="text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.0x0041f990_0300_3e00_0100_0000_d091"}}</div>
+<!-- Divergent Line 1 (Host Wall-Clock Timestamp Leak) -->
+<div class="bg-status-refuted/15 border-l-2 border-status-refuted px-1 text-on-surface font-semibold py-0.5">
+                {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.0x0041f9a0"}} <span class="text-status-refuted font-bold">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.6829_3c4f"}}</span> {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.4e49_585f_4255_494c_445f_5449_h_onix"}}
+              </div>
+<div class="bg-status-refuted/15 border-l-2 border-status-refuted px-1 text-on-surface font-semibold py-0.5">
+                {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.0x0041f9b0"}} <span class="text-status-refuted font-bold">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.4d45_3d32_3032_352d_3035_2d31_3854_3"}}</span>  {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.me_2025_05_18t14"}}
+              </div>
+<div class="bg-status-refuted/15 border-l-2 border-status-refuted px-1 text-on-surface font-semibold py-0.5">
+                {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.0x0041f9c0"}} <span class="text-status-refuted font-bold">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.3a32_363a_3031_5a00"}}</span> {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.686f_7374_2d62_6574_26_01z_host_bet"}}
+              </div>
+<div class="text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.0x0041f9d0_4883_ec08_e85b_ffff_ffe8"}}</div>
+<div class="text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.0x0041f9e0_c408_c390_9090_9090_9090"}}</div>
+</div>
+<div class="mt-3 p-1.5 bg-status-refuted/10 border border-status-refuted/30 text-status-refuted text-[10px] flex items-center justify-between">
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.host_clock_leak_2025_05_18t14_26_01z"}}</span>
+<span class="material-symbols-outlined text-status-refuted text-[14px]">error</span>
+</div>
+</div>
+</div>
+<!-- Diff Summary Bar -->
+<div class="p-2 bg-surface-container-high border-t border-border-subtle flex flex-wrap items-center justify-between font-label-mono-sm text-[11px] px-space-md">
+<div class="flex items-center gap-4 text-text-muted">
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.causa_raiz"}} <strong class="text-status-conjecture">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.compilador_clang_rustc_capturou_gett"}}</strong></span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.offset_range"}} <strong class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.0x0041f9a0_0x0041fa58"}}</strong></span>
+</div>
+<div class="flex items-center gap-2">
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.verdict"}}</span>
+<span class="text-status-refuted font-bold uppercase">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.violacao_de_determinismo_verificada"}}</span>
+</div>
+</div>
+</section>
+<!-- ================= D. REMEDIATION & FAIL-CLOSED PROTOCOLS ================= -->
+<section class="bg-surface-container border border-border-subtle p-space-md space-y-space-md">
+<div class="flex items-center justify-between border-b border-border-subtle pb-space-sm">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-status-refuted text-[18px]">gavel</span>
+<h2 class="font-label-mono-md font-bold text-on-surface uppercase tracking-wider">
+              {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.remediacao_strict_fail_closed_nenhum"}}
+            </h2>
+</div>
+<span class="font-code-dense text-status-refuted text-[11px] font-semibold bg-status-refuted/10 px-2 py-0.5 border border-status-refuted/30">
+            {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.politica_tolerancia_zero_para_artefa"}}
+          </span>
+</div>
+<div class="grid grid-cols-1 md:grid-cols-3 gap-space-md">
+<!-- Action 1: Isolate Builder Beta -->
+<div class="bg-surface-base border border-border-subtle p-space-md flex flex-col justify-between hover:border-status-pending transition-colors group">
+<div class="space-y-2">
+<div class="flex items-center justify-between">
+<span class="px-1.5 py-0.5 bg-status-pending/10 text-status-pending font-label-mono-sm text-[10px] font-semibold">
+                  {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.acao_01_forensics"}}
+                </span>
+<span class="material-symbols-outlined text-text-muted group-hover:text-status-pending text-[16px]">fingerprint</span>
+</div>
+<h3 class="font-label-mono-md font-bold text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.isolar_builder_beta_coletar_drvdump"}}</h3>
+<p class="text-body-sm text-text-muted leading-relaxed">
+                {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.exporta_o_dump_forense_das_variaveis"}}
+              </p>
+</div>
+<button class="mt-4 w-full py-2 px-3 bg-surface-elevated hover:bg-status-pending/20 border border-border-subtle hover:border-status-pending/50 text-status-pending font-label-mono-sm flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-[0.99]">
+<span class="material-symbols-outlined text-[15px]">archive</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.executar_quarentena_e_drvdump"}}</span>
+</button>
+</div>
+<!-- Action 2: Enforce SOURCE_DATE_EPOCH Patch -->
+<div class="bg-surface-base border border-border-subtle p-space-md flex flex-col justify-between hover:border-primary transition-colors group">
+<div class="space-y-2">
+<div class="flex items-center justify-between">
+<span class="px-1.5 py-0.5 bg-primary/10 text-primary font-label-mono-sm text-[10px] font-semibold">
+                  {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.acao_02_sanitizacao"}}
+                </span>
+<span class="material-symbols-outlined text-text-muted group-hover:text-primary text-[16px]">build_circle</span>
+</div>
+<h3 class="font-label-mono-md font-bold text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.enforce_source_date_epoch_patch"}}</h3>
+<p class="text-body-sm text-text-muted leading-relaxed">
+                {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.aplica_patch_estrito_na_derivacao_ni"}}<code class="font-code-dense text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.arkhe_core_drv"}}</code>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.para_forcar_ld_preload_faketime_ou_s"}}
+              </p>
+</div>
+<button class="mt-4 w-full py-2 px-3 bg-surface-elevated hover:bg-primary/20 border border-border-subtle hover:border-primary/50 text-primary font-label-mono-sm flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-[0.99]">
+<span class="material-symbols-outlined text-[15px]">rebase_edit</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.gerar_patch_deterministico"}}</span>
+</button>
+</div>
+<!-- Action 3: Third Tie-Breaker Builder -->
+<div class="bg-surface-base border border-border-subtle p-space-md flex flex-col justify-between hover:border-status-conjecture transition-colors group">
+<div class="space-y-2">
+<div class="flex items-center justify-between">
+<span class="px-1.5 py-0.5 bg-status-conjecture/10 text-status-conjecture font-label-mono-sm text-[10px] font-semibold">
+                  {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.acao_03_consenso"}}
+                </span>
+<span class="material-symbols-outlined text-text-muted group-hover:text-status-conjecture text-[16px]">how_to_reg</span>
+</div>
+<h3 class="font-label-mono-md font-bold text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.solicitar_builder_gamma_quorum_2_de"}}</h3>
+<p class="text-body-sm text-text-muted leading-relaxed">
+                {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.despacha_a_mesma_derivacao_para_buil"}}
+              </p>
+</div>
+<button class="mt-4 w-full py-2 px-3 bg-surface-elevated hover:bg-status-conjecture/20 border border-border-subtle hover:border-status-conjecture/50 text-status-conjecture font-label-mono-sm flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-[0.99]">
+<span class="material-symbols-outlined text-[15px]">send_time_extension</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.despachar_tie_breaker_build"}}</span>
+</button>
+</div>
+</div>
+</section>
+<!-- ================= E. LIVE NIX BUILD STREAM TELEMETRY ================= -->
+<section class="bg-surface-container border border-border-subtle">
+<div class="p-space-md border-b border-border-subtle flex items-center justify-between bg-surface-elevated/20">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-status-pending text-[16px]">sensors</span>
+<span class="font-label-mono-sm font-bold text-on-surface uppercase tracking-wider">
+              {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.fluxo_de_auditoria_de_reprodutibilid"}}
+            </span>
+</div>
+<div class="flex items-center gap-3 text-text-muted font-label-mono-sm text-[10px]">
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.filter_error_invariant_refute"}}</span>
+<span class="w-1.5 h-1.5 rounded-full bg-status-refuted"></span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.stream_frozen_on_halt"}}</span>
+</div>
+</div>
+<div class="p-space-md bg-surface-base font-code-dense text-[11px] leading-relaxed text-on-surface-variant overflow-x-auto space-y-1 select-text">
+<div class="text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.14_25_58_210z"}} <span class="text-status-pending">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.nix_scheduler"}}</span> {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.dispatched_derivation_nix_store_9f1a"}}</div>
+<div class="text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.14_26_01_004z"}} <span class="text-primary">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.alpha_builder"}}</span> {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.build_complete_output_nix_store_1a7b"}}</div>
+<div class="text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.14_26_04_980z"}} <span class="text-status-pending">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.beta_builder"}}</span> {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.build_complete_output_nix_store_9k8c"}}</div>
+<div class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.14_26_05_102z"}} <span class="text-status-pending font-semibold">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.nix_check"}}</span> {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.comparing_narhash_of_nix_store_1a7b"}}</div>
+<div class="bg-status-refuted/10 text-status-refuted font-bold px-1 border-l-2 border-status-refuted">
+            {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.14_26_05_118z_fail_closed_l0_hash_di"}}
+          </div>
+<div class="text-status-refuted font-semibold px-1">
+            {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.14_26_05_120z_invariant_check_axiom"}}
+          </div>
+<div class="bg-status-refuted text-surface-base font-bold px-1 inline-block">
+            {{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.14_26_05_122z_governance_lock_auto_a"}}
+          </div>
+<div class="text-text-subtle pt-1">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.14_26_05_125z_sentinel_lockout_subsy"}}</div>
+</div>
+</section>
+</main>
+</div>
+<!-- ================= BOTTOM TELEMETRY STATUS BAR ================= -->
+<footer class="h-9 w-full bg-surface-container border-t border-border-subtle flex items-center justify-between px-space-lg font-label-mono-sm text-[11px] z-50 shrink-0">
+<div class="flex items-center gap-3">
+<div class="flex items-center gap-1.5 text-status-refuted font-semibold">
+<span class="w-2 h-2 rounded-full bg-status-refuted animate-ping"></span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.estado_do_sistema_fail_closed_ativo"}}</span>
+</div>
+<div class="h-3 w-px bg-border-subtle hidden md:block"></div>
+<span class="text-text-muted hidden md:inline">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.id_de_auditoria_0x9f1a_diverge_cat4"}}</span>
+</div>
+<div class="flex items-center gap-4">
+<div class="flex items-center gap-2 text-text-muted">
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.compliance"}}</span>
+<span class="text-on-surface font-semibold">{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.iso_iec_29128_cat_4_reproducible_bui"}}</span>
+</div>
+<div class="h-3 w-px bg-border-subtle"></div>
+<div class="flex items-center gap-1.5 text-status-refuted font-bold">
+<span class="w-1.5 h-1.5 rounded-full bg-status-refuted"></span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.bitwise_purity_refuted"}}</span>
+</div>
+</div>
+</footer>
+</body>

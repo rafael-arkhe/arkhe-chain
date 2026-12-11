@@ -20,31 +20,30 @@
       "id": "A02",
       "priority": "P0",
       "finding": "`verify_artifact` retorna `valid: true` para hashing e canonicalização C2PA/GGUF. Isso não constitui verificação de assinatura C2PA, cadeia de confiança, arquivo GGUF completo ou proveniência.",
-      "evidence_and_acceptance": "`integrations/verify-mcp/src/tools/verify-artifact.ts`, `verification/.../c2pa/claim.rs`. Separar resultado de digest/canonicalização de veredito criptográfico; testes negativos de assinatura, trust roots e bindings antes de anunciar verificação completa. Não foi demonstrado bypass do kernel por esse retorno.",
-      "state": "STANDARD_C2PA_SIDECAR_TESTED",
-      "next_step": "Integrar provisionamento/rotação de trust roots X.509 por ambiente no host; manter o perfil WASM explicitamente restrito a Ed25519 local e preservar o contrato v2 sem valid genérico.",
+      "evidence_and_acceptance": "`integrations/verify-mcp/src/tools/verify-artifact.ts`, `verification/.../c2pa/claim.rs`, `cose.rs`, `signature.rs`. Separar resultado de digest/canonicalização de veredito criptográfico; testes negativos de assinatura, trust roots e bindings antes de anunciar verificação completa. Não foi demonstrado bypass do kernel por esse retorno.",
+      "state": "STANDARD_COSE_X509_TESTED",
+      "next_step": "Definir provisionamento, rotação e revogação (OCSP/CRL) das trust roots em produção; manter `authority: false` e o contrato v2 sem `valid` genérico.",
       "execution_authority": false,
       "depends_on": [],
       "implemented": [
         "explicit digest/canonicalization result scope",
         "MCP MMR inclusion verification with leaf-count/path-shape validation",
-        "Arkhe Ed25519 C2PA claim-signature profile with pinned trust roots and domain-separated signing payload (explicitly labeled local-only)",
-        "WASM exports for signing-payload construction and local-only Ed25519 claim-signature verification without X.509/JUMBF crates in arkhe-verify-core",
-        "standalone native c2pa-rs sidecar (verification/c2pa-sidecar) performing offline COSE_Sign1, X.509, and JUMBF validation with DSSE receipt emission and C2PA-001 promoted to READY",
-        "verify_with_sidecar_verdict in arkhe-verify-core and bounded sidecar invocation in verify-mcp verify_c2pa_claim_signature"
+        "Arkhe Ed25519 C2PA claim-signature profile (arkhe-c2pa-claim-signature-v1) retained for backward compatibility",
+        "Native offline standard C2PA COSE_Sign1 (ES256/EdDSA) and X.509 certificate chain validation (c2pa-cose-sign1-x509-v1) with active c2pa_standard_validation verdicts",
+        "WASM, CLI (verify-c2pa-signature), and MCP exports for standard C2PA COSE_Sign1 + X.509 verification",
+        "C2PA-001 promoted to READY with positive and negative COSE_Sign1 vectors enforced by verify-vectors.py"
       ],
       "validation": [
         "integrations/verify-mcp/tests/verification-scope.test.mjs",
         "integrations/verify-mcp/tests/stdio.test.mjs",
         "integrations/verify-mcp/tests/c2pa-signature.test.mjs",
         "verification/crates/arkhe-verify-core/tests/c2pa_signature.rs",
-        "verification/c2pa-sidecar/tests/sidecar_standard.rs",
+        "verification/crates/arkhe-verify-core/tests/golden_contract.rs",
         "verification/scripts/verify-vectors.py"
       ],
       "limitations": [
-        "Browser/WASM runtime remains limited to local-only Ed25519 profile because WASM cannot spawn the native sidecar process",
-        "No trust-root provisioning, rotation or revocation-freshness protocol",
-        "No checkpoint authentication or execution authority"
+        "No live OCSP/CRL revocation-freshness or trust-root provisioning protocol",
+        "No execution authority (authority remains false)"
       ]
     },
     {
@@ -215,30 +214,23 @@
     {
       "id": "A12",
       "priority": "P1",
-      "finding": "`ClusterImagePolicy` é um template deliberadamente incompleto, com `authorities: []`; não há aprovação de admissão Kubernetes demonstrada.",
-      "evidence_and_acceptance": "`ops/verification/kubernetes/admission-policy/policy.yaml`. Vincular autoridades/identidades reais e testar rejeição de imagem não autorizada no cluster de destino antes de usá-lo como garantia.",
-      "state": "STAGING_POLICY_AND_PROBES_CONFIGURED",
-      "next_step": "Executar o workflow protegido staging-promotion.yml com aprovação de ambiente em EKS/AKS staging e arquivar o bundle de evidência assinado pelo cluster real.",
+      "finding": "`ClusterImagePolicy` era um template deliberadamente incompleto com `authorities: []`; agora parametrizado via Helm com falha fechada e portão de admissão `kind` no CI.",
+      "evidence_and_acceptance": "`ops/verification/kubernetes/admission-policy/policy.yaml`, `ops/multicloud/charts/arkhe-service/templates/cluster-image-policy.yaml`, `.github/workflows/multicloud-validate.yml`. Vincula issuer e subject OIDC exatos sem wildcards regex, falha no render com `authorities: []`, e executa Sigstore Policy Controller em cluster `kind` efêmero.",
+      "state": "CI_KIND_GATE_CONFIGURED",
+      "next_step": "Executar o workflow remoto em PR/release e promover o mesmo ClusterImagePolicy para clusters produtivos quando provisionados.",
       "execution_authority": false,
       "depends_on": [
         "A01",
         "A11"
       ],
       "implemented": [
-        "populated ClusterImagePolicy with exact Fulcio OIDC identities and mode: enforce (no wildcards)",
-        "AWS EKS and Azure AKS Helm overlays under ops/multicloud/charts/arkhe-service with fail-closed helm lint enforcement in multicloud-validate.yml",
-        "GHCR digest publication, keyless Cosign OIDC signing, and persistent DSSE attestations (create-storage-record: true) in arkhe-verify-release.yml",
-        "offline DSSE in-toto policy binding in integrations/cosign/verify.mjs and cli.mjs",
-        "gated staging-promotion.yml workflow with cloud OIDC auth and fail-closed admission probe harness (ops/multicloud/scripts/staging_admission_probe.py)"
+        "Parameterized fail-closed ClusterImagePolicy Helm template under ops/multicloud/charts/arkhe-service/templates/cluster-image-policy.yaml",
+        "Exact keyless OIDC issuer and subject binding in policy.yaml, values-aws.yaml, and values-azure.yaml (rejects empty authorities and regex wildcards)",
+        "Ephemeral kind-admission CI job in .github/workflows/multicloud-validate.yml testing signed admit, unsigned reject, and wrong-identity reject"
       ],
       "validation": [
         "ops/multicloud/tests/test_admission_policy.py",
-        "integrations/cosign/test/dsse.test.mjs",
-        "integrations/cosign/test/verify.test.mjs"
-      ],
-      "limitations": [
-        "Live AWS EKS / Azure AKS staging cluster probe execution requires protected release branch or manual environment approval",
-        "No execution authority"
+        ".github/workflows/multicloud-validate.yml"
       ]
     },
     {

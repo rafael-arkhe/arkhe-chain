@@ -1,0 +1,922 @@
+<body class="bg-surface-base text-on-surface antialiased overflow-x-hidden min-h-screen flex flex-col font-body-md select-none">
+<!-- TOP NAV BAR (Cockpit Header) -->
+<header class="flex justify-between items-center w-full px-space-lg h-14 bg-surface-container border-b border-border-subtle z-50 sticky top-0">
+<!-- Brand / Status Anchor -->
+<div class="flex items-center gap-space-md">
+<div class="flex items-center gap-space-sm">
+<span class="text-label-mono-lg font-label-mono-lg font-bold tracking-wider text-primary">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.arkhe_cockpit"}}</span>
+<span class="bg-surface-elevated text-primary border border-border-subtle text-code-dense font-code-dense px-space-xs py-0.5 rounded">
+        {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.visao_do_mantenedor"}}
+      </span>
+</div>
+<div class="h-4 w-px bg-border-subtle hidden md:block"></div>
+<!-- Epoch / Sync Status -->
+<div class="hidden sm:flex items-center gap-1.5 text-code-dense font-code-dense text-text-muted">
+<span class="inline-block w-2 h-2 rounded-full bg-status-verified pulse-subtle"></span>
+<span class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.epoch_0x4f92"}}</span>
+<span class="text-text-subtle">::</span>
+<span class="text-status-verified font-medium">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.synced"}}</span>
+</div>
+<!-- Quick Mesh Status Badges -->
+<div class="hidden lg:flex items-center gap-space-xs text-code-dense font-code-dense ml-2">
+<div class="has-tooltip flex items-center gap-1 bg-surface-base px-2 py-0.5 border border-border-subtle rounded cursor-help">
+<span class="w-1.5 h-1.5 rounded-full bg-status-verified"></span>
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.hashtree"}}</span>
+<div class="tooltip-content bg-surface-elevated text-on-surface border border-border-subtle text-[11px] p-2 rounded shadow-xl">
+          {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.content_addressed_via_blake3_bao_tre"}}
+        </div>
+</div>
+<div class="has-tooltip flex items-center gap-1 bg-surface-base px-2 py-0.5 border border-border-subtle rounded cursor-help">
+<span class="w-1.5 h-1.5 rounded-full bg-status-verified"></span>
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.radicle"}}</span>
+<div class="tooltip-content bg-surface-elevated text-on-surface border border-border-subtle text-[11px] p-2 rounded shadow-xl">
+          {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.seed_node_rad_git_z3m4_connected_syn"}}
+        </div>
+</div>
+<div class="has-tooltip flex items-center gap-1 bg-surface-base px-2 py-0.5 border border-border-subtle rounded cursor-help">
+<span class="w-1.5 h-1.5 rounded-full bg-status-pending"></span>
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.blossom_64"}}</span>
+<div class="tooltip-content bg-surface-elevated text-on-surface border border-border-subtle text-[11px] p-2 rounded shadow-xl">
+          {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.iblt_blob_chunk_replication_in_progr"}}
+        </div>
+</div>
+<div class="flex items-center gap-1 bg-surface-elevated text-status-conjecture px-2 py-0.5 border border-border-subtle rounded">
+<span class="material-symbols-outlined text-[13px]">verified_user</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.witnesses_2_3"}}</span>
+</div>
+</div>
+</div>
+<!-- Center Navigation Links -->
+<nav class="hidden xl:flex items-center gap-space-lg text-label-mono-md font-label-mono-md">
+<a class="text-primary border-b-2 border-primary pb-1 cursor-pointer" href="#">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.telemetria"}}</a>
+<a class="text-on-surface-variant hover:text-on-surface cursor-pointer transition-colors duration-150" href="#">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.stratum_l0_l9"}}</a>
+<a class="text-on-surface-variant hover:text-on-surface cursor-pointer transition-colors duration-150" href="#">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.triangulacao_da_triade"}}</a>
+<a class="text-on-surface-variant hover:text-on-surface cursor-pointer transition-colors duration-150" href="#">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.provas_de_auditoria"}}</a>
+</nav>
+<!-- Header Actions (Maintainer Primary Trailing Triggers) -->
+<div class="flex items-center gap-space-sm">
+<button class="bg-primary/10 border border-primary/40 text-primary hover:bg-primary hover:text-on-primary transition-all duration-150 text-label-mono-sm font-label-mono-sm px-space-md py-1.5 rounded flex items-center gap-1.5 glow-verified active:scale-[0.98]">
+<span class="material-symbols-outlined text-[14px]">lock</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.sign_releasemanifest"}}</span>
+<span class="bg-primary/20 text-primary hover:text-on-primary px-1 text-[9px] rounded font-code-dense font-bold ml-0.5">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.k_2_3"}}</span>
+</button>
+<button class="bg-surface-elevated border border-border-subtle text-on-surface hover:text-primary hover:border-primary/50 transition-all duration-150 text-label-mono-sm font-label-mono-sm px-space-sm py-1.5 rounded hidden sm:flex items-center gap-1 active:scale-[0.98]">
+<span class="material-symbols-outlined text-[14px]">terminal</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.propose_patch"}}</span>
+</button>
+<!-- Maintainer Key Identity Avatar -->
+<div class="has-tooltip h-8 w-8 rounded bg-surface-elevated border border-border-subtle flex items-center justify-center text-status-verified font-code-dense text-[11px] font-bold ml-1 cursor-pointer">
+      0x4F
+      <div class="tooltip-content bg-surface-elevated text-on-surface border border-border-subtle text-[11px] p-2 rounded shadow-xl">
+        {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.operator_did_did_key_z6mku4f92_ativo"}}
+      </div>
+</div>
+</div>
+</header>
+<!-- MAIN COCKPIT VIEWPORT -->
+<div class="flex-1 flex overflow-hidden">
+<!-- VERTICAL LAYER NAVIGATOR (SideNavBar Shared Component) -->
+<aside class="flex flex-col justify-between w-64 h-[calc(100vh-3.5rem)] border-r border-border-subtle bg-surface-base py-space-md px-space-sm hidden md:flex shrink-0">
+<div>
+<!-- SideNav Header with Synchronous Badge -->
+<div class="px-space-md pb-space-md mb-space-sm border-b border-border-subtle">
+<div class="text-label-mono-md font-label-mono-md text-primary uppercase tracking-widest flex items-center justify-between">
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.stratum_l0_l9_2"}}</span>
+<span class="material-symbols-outlined text-primary text-[14px]">sensors</span>
+</div>
+<div class="text-code-dense font-code-dense text-text-muted mt-1 flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-status-verified"></span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.epoch_0x4f92_synced"}}</span>
+</div>
+</div>
+<!-- Vertical Stratum Layer Anchors -->
+<nav class="space-y-1">
+<button class="w-full flex items-center justify-between bg-surface-elevated text-primary border-l-2 border-primary font-label-mono-sm px-space-md py-space-sm text-left transition-transform active:scale-[0.99]">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px]">deployed_code</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.l0_l1_foundation"}}</span>
+</div>
+<span class="text-status-verified text-[10px] font-code-dense">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.verificado"}}</span>
+</button>
+<button class="w-full flex items-center justify-between text-text-muted font-label-mono-sm px-space-md py-space-sm hover:text-on-surface hover:bg-surface-container transition-all text-left">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px]">lock</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.cofres_selados_l2_l3"}}</span>
+</div>
+<span class="text-text-subtle text-[10px] font-code-dense">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.locked"}}</span>
+</button>
+<button class="w-full flex items-center justify-between text-text-muted font-label-mono-sm px-space-md py-space-sm hover:text-on-surface hover:bg-surface-container transition-all text-left">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px]">layers</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.l4_l7_protocol_strata"}}</span>
+</div>
+<span class="text-status-conjecture text-[10px] font-code-dense">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.k_2_3"}}</span>
+</button>
+<button class="w-full flex items-center justify-between text-text-muted font-label-mono-sm px-space-md py-space-sm hover:text-on-surface hover:bg-surface-container transition-all text-left">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px]">hub</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.beacon_de_consenso_l8"}}</span>
+</div>
+<span class="text-status-pending text-[10px] font-code-dense">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.p2p_3"}}</span>
+</button>
+<button class="w-full flex items-center justify-between text-text-muted font-label-mono-sm px-space-md py-space-sm hover:text-on-surface hover:bg-surface-container transition-all text-left">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px]">shield</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.fronteira_externa_l9"}}</span>
+</div>
+<span class="text-status-verified text-[10px] font-code-dense">OK</span>
+</button>
+<button class="w-full flex items-center justify-between text-text-muted font-label-mono-sm px-space-md py-space-sm hover:text-on-surface hover:bg-surface-container transition-all text-left">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px]">account_tree</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.checkpoint_ledger"}}</span>
+</div>
+<span class="text-text-muted text-[10px] font-code-dense">0x8f2a</span>
+</button>
+</nav>
+</div>
+<!-- SideNav Footer Actions & Diagnostics -->
+<div class="space-y-space-sm pt-space-sm border-t border-border-subtle">
+<button class="w-full bg-surface-container hover:bg-surface-elevated border border-border-subtle text-primary font-label-mono-sm py-2 px-space-md rounded flex items-center justify-center gap-1.5 active:scale-[0.99] transition-all">
+<span class="material-symbols-outlined text-[14px]">anchor</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.anchor_checkpoint"}}</span>
+</button>
+<div class="flex items-center justify-between px-space-md text-code-dense font-code-dense text-text-muted">
+<div class="flex items-center gap-1 hover:text-primary cursor-pointer">
+<span class="material-symbols-outlined text-[13px]">tune</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.diagnostics"}}</span>
+</div>
+<div class="flex items-center gap-1 hover:text-primary cursor-pointer">
+<span class="material-symbols-outlined text-[13px]">terminal</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.shell_de_terminal"}}</span>
+</div>
+</div>
+</div>
+</aside>
+<!-- MAIN SCROLLABLE DASHBOARD CANVAS -->
+<main class="flex-1 overflow-y-auto bg-surface-base p-space-lg lg:p-space-xl space-y-space-lg">
+<!-- 1. NAVIGATION & BREADCRUMBS STRIP -->
+<nav aria-label="{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.breadcrumbs"}}" class="flex flex-wrap items-center justify-between gap-2 text-code-dense font-code-dense text-text-muted">
+<div class="flex items-center gap-1.5">
+<span class="text-text-subtle hover:text-primary cursor-pointer">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.arkhe_cockpit_2"}}</span>
+<span>/</span>
+<span class="text-text-subtle hover:text-primary cursor-pointer">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.visao_do_mantenedor_2"}}</span>
+<span>/</span>
+<span class="text-primary font-semibold">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.epoch_0x4f92_2"}}</span>
+<span>/</span>
+<span class="text-on-surface bg-surface-elevated px-1.5 py-0.5 rounded border border-border-subtle">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.visao_geral_e_triade"}}</span>
+</div>
+<div class="flex items-center gap-2">
+<span class="text-[10px] text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.latencia"}}</span>
+<span class="text-status-verified font-medium">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.18ms"}}</span>
+<span class="text-text-subtle">·</span>
+<span class="text-[10px] text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.ring_integrity"}}</span>
+<span class="text-status-verified font-medium">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.ok_iso_iec_29128_cat_4"}}</span>
+</div>
+</nav>
+<!-- INFORMATIVE SYSTEM DIALOG / ALERT BANNER (DISMISSIBLE / EVIDENCE ACCORDION) -->
+<div class="border border-status-verified/40 bg-status-verified/5 px-space-md py-2.5 rounded flex flex-wrap items-center justify-between gap-2 text-code-dense font-code-dense relative">
+<div class="flex items-center gap-2 text-on-surface">
+<span class="inline-flex items-center justify-center w-5 h-5 bg-status-verified/10 text-status-verified border border-status-verified/30 rounded shrink-0">
+<span class="material-symbols-outlined text-[14px]">verified</span>
+</span>
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.mathematical_invariant"}}</span>
+<span class="text-status-verified font-medium">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.fronteira_fail_closed_ativa"}}</span>
+<span class="text-text-muted hidden md:inline">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.se_l0_build_deterministico_ou_l2_ker"}}</span>
+</div>
+<div class="flex items-center gap-3">
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.blake3_raiz"}} <span class="text-on-surface text-code-dense">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.e7d1_09ac"}}</span></span>
+<span class="text-status-verified bg-status-verified/10 px-1.5 py-0.5 rounded border border-status-verified/30">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.l0_l2_locked"}}</span>
+<button class="text-text-muted hover:text-on-surface" onclick="this.parentElement.parentElement.style.display='none'" title="{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.dispensar_alerta"}}">
+<span class="material-symbols-outlined text-[14px]">close</span>
+</button>
+</div>
+</div>
+<!-- 2. COCKPIT CONTROLS TRAY: SEARCH, INPUT CONTROLS, FILTERS, TOGGLES, SLIDERS & DATE-TIME -->
+<section class="bg-surface-container border border-border-subtle rounded p-space-md space-y-space-md">
+<!-- Top Row: Deep Search Bar + Dropdowns + Date/Time Picker -->
+<div class="grid grid-cols-1 md:grid-cols-12 gap-space-sm items-center">
+<!-- Cryptographic Search Input with keyboard shortcut and clear trigger -->
+<div class="md:col-span-5 relative">
+<div class="relative flex items-center">
+<span class="material-symbols-outlined absolute left-2.5 text-text-muted text-[16px] pointer-events-none">search</span>
+<input class="w-full bg-surface-base border border-border-subtle focus:border-primary text-on-surface text-code-dense font-code-dense pl-8 pr-16 py-1.5 rounded placeholder-text-subtle focus:ring-0 outline-none transition-colors" id="crypto-search" placeholder="{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.buscar_blake3_hash_bao_root_did_ou_c"}}" type="text" value="b3_8f29c01824ef78d9b1a039f824e8912ba09e13d98a87b64f9812904cf72"/>
+<div class="absolute right-2 flex items-center gap-1">
+<span class="text-[9px] font-code-dense text-text-subtle bg-surface-elevated border border-border-subtle px-1 rounded">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.ctrl_k"}}</span>
+<button class="text-text-muted hover:text-on-surface transition-colors" onclick="document.getElementById('crypto-search').value=''" title="{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.limpar"}}">
+<span class="material-symbols-outlined text-[13px]">backspace</span>
+</button>
+</div>
+</div>
+</div>
+<!-- Filter Dropdown 1: Seleção de Época -->
+<div class="md:col-span-2">
+<div class="relative">
+<select class="w-full bg-surface-base border border-border-subtle text-on-surface text-code-dense font-code-dense py-1.5 px-2 rounded appearance-none focus:border-primary focus:ring-0 outline-none cursor-pointer">
+<option selected="">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.epoca_0x4f92_atual"}}</option>
+<option>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.epoca_0x4f91_1"}}</option>
+<option>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.epoca_0x4f90_2"}}</option>
+<option>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.epoca_0x4e80_checkpoint_l0"}}</option>
+</select>
+<span class="material-symbols-outlined absolute right-2 top-2 text-text-muted text-[14px] pointer-events-none">expand_more</span>
+</div>
+</div>
+<!-- Filter Dropdown 2: Filtro de Camada L0-L9 -->
+<div class="md:col-span-2">
+<div class="relative">
+<select class="w-full bg-surface-base border border-border-subtle text-on-surface text-code-dense font-code-dense py-1.5 px-2 rounded appearance-none focus:border-primary focus:ring-0 outline-none cursor-pointer">
+<option selected="">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.todas_as_camadas_l0_l9"}}</option>
+<option>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.apenas_raiz_l0_l1"}}</option>
+<option>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.apenas_enclaves_l2_l3"}}</option>
+<option>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.apenas_quorum_l4_l8"}}</option>
+</select>
+<span class="material-symbols-outlined absolute right-2 top-2 text-text-muted text-[14px] pointer-events-none">filter_alt</span>
+</div>
+</div>
+<!-- Seletor de Data/Hora Cirúrgico Compacto -->
+<div class="md:col-span-3">
+<div class="flex items-center gap-1.5 bg-surface-base border border-border-subtle py-1 px-2 rounded">
+<span class="material-symbols-outlined text-text-muted text-[14px]">calendar_today</span>
+<input class="bg-transparent border-0 text-on-surface text-code-dense font-code-dense p-0 focus:ring-0 outline-none w-full" type="datetime-local" value="2025-05-18T14:22"/>
+<button class="text-text-muted hover:text-primary" title="{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.historico_da_epoca"}}">
+<span class="material-symbols-outlined text-[13px]">history</span>
+</button>
+</div>
+</div>
+</div>
+<!-- Bottom Row: Toggle Switches, Radio/Checkboxes e Sliders de Tolerância -->
+<div class="pt-space-sm border-t border-border-subtle flex flex-wrap items-center justify-between gap-y-3 gap-x-6 text-code-dense font-code-dense">
+<!-- Interactive Toggle Switches -->
+<div class="flex items-center flex-wrap gap-4">
+<!-- Toggle 1: Fail-Closed Strict Mode -->
+<label class="flex items-center gap-2 cursor-pointer">
+<span class="relative inline-flex items-center">
+<input checked="" class="sr-only peer" type="checkbox"/>
+<div class="w-7 h-4 bg-surface-elevated border border-border-subtle peer-checked:bg-status-verified/30 peer-checked:border-status-verified rounded-full transition-colors"></div>
+<div class="w-2.5 h-2.5 bg-text-muted peer-checked:bg-status-verified rounded-full absolute left-0.5 peer-checked:translate-x-3 transition-transform"></div>
+</span>
+<span class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.fail_closed_strict"}} <span class="text-status-verified font-medium">ON</span></span>
+</label>
+<!-- Toggle 2: Auto-Sync Gossip -->
+<label class="flex items-center gap-2 cursor-pointer">
+<span class="relative inline-flex items-center">
+<input checked="" class="sr-only peer" type="checkbox"/>
+<div class="w-7 h-4 bg-surface-elevated border border-border-subtle peer-checked:bg-status-verified/30 peer-checked:border-status-verified rounded-full transition-colors"></div>
+<div class="w-2.5 h-2.5 bg-text-muted peer-checked:bg-status-verified rounded-full absolute left-0.5 peer-checked:translate-x-3 transition-transform"></div>
+</span>
+<span class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.auto_sync_gossip"}} <span class="text-status-verified font-medium">ON</span></span>
+</label>
+<!-- Toggle 3: Ephemeral Verbose -->
+<label class="flex items-center gap-2 cursor-pointer">
+<span class="relative inline-flex items-center">
+<input class="sr-only peer" type="checkbox"/>
+<div class="w-7 h-4 bg-surface-elevated border border-border-subtle peer-checked:bg-status-pending/30 peer-checked:border-status-pending rounded-full transition-colors"></div>
+<div class="w-2.5 h-2.5 bg-text-subtle peer-checked:bg-status-pending rounded-full absolute left-0.5 peer-checked:translate-x-3 transition-transform"></div>
+</span>
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.ephemeral_verbose"}} <span class="text-text-subtle font-medium">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.off"}}</span></span>
+</label>
+</div>
+<!-- Granular Status Filter Checkboxes -->
+<div class="flex items-center gap-3">
+<span class="text-text-subtle text-[10px] uppercase tracking-wider">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.filtro_de_status"}}</span>
+<label class="flex items-center gap-1 cursor-pointer text-status-verified">
+<input checked="" class="rounded-none border-border-subtle bg-surface-base text-status-verified focus:ring-0 w-3 h-3" type="checkbox"/>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.lemma"}}</span>
+</label>
+<label class="flex items-center gap-1 cursor-pointer text-status-conjecture">
+<input checked="" class="rounded-none border-border-subtle bg-surface-base text-status-conjecture focus:ring-0 w-3 h-3" type="checkbox"/>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.conjecture"}}</span>
+</label>
+<label class="flex items-center gap-1 cursor-pointer text-status-pending">
+<input checked="" class="rounded-none border-border-subtle bg-surface-base text-status-pending focus:ring-0 w-3 h-3" type="checkbox"/>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.pendente"}}</span>
+</label>
+<label class="flex items-center gap-1 cursor-pointer text-status-refuted">
+<input class="rounded-none border-border-subtle bg-surface-base text-status-refuted focus:ring-0 w-3 h-3" type="checkbox"/>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.refuted"}}</span>
+</label>
+</div>
+<!-- Sliders: Witness Quorum & Peer Latency Tolerance -->
+<div class="flex items-center gap-4 flex-wrap">
+<div class="flex items-center gap-2">
+<span class="text-text-muted text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.quorum_threshold"}}</span>
+<input class="w-20 h-1.5 bg-surface-base rounded appearance-none cursor-pointer accent-primary" max="100" min="50" type="range" value="67"/>
+<span class="text-status-conjecture font-bold text-[10px]">2/3 (67%)</span>
+</div>
+<div class="flex items-center gap-2">
+<span class="text-text-muted text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.max_latencia"}}</span>
+<input class="w-16 h-1.5 bg-surface-base rounded appearance-none cursor-pointer accent-primary" max="500" min="20" type="range" value="120"/>
+<span class="text-primary font-bold text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.120ms"}}</span>
+</div>
+</div>
+</div>
+</section>
+<!-- 3. WORKBENCH TABS (ABAS DE VISUALIZAÇÃO) -->
+<div class="flex items-center justify-between border-b border-border-subtle font-label-mono-md text-label-mono-md">
+<div class="flex items-center gap-space-lg">
+<button class="text-primary border-b-2 border-primary pb-2 flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px]">verified_user</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.triade_de_garantias_strata"}}</span>
+<span class="bg-primary/20 text-primary text-[10px] px-1 rounded font-code-dense">{{t "common.active"}}</span>
+</button>
+<button class="text-text-muted hover:text-on-surface pb-2 flex items-center gap-1.5 transition-colors">
+<span class="material-symbols-outlined text-[15px]">layers</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.pilha_l0_l9_detalhada"}}</span>
+</button>
+<button class="text-text-muted hover:text-on-surface pb-2 flex items-center gap-1.5 transition-colors">
+<span class="material-symbols-outlined text-[15px]">shield_person</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.quorum_de_delegados_wormgraph"}}</span>
+<span class="bg-status-conjecture/20 text-status-conjecture text-[10px] px-1 rounded font-code-dense">2/3</span>
+</button>
+<button class="text-text-muted hover:text-on-surface pb-2 flex items-center gap-1.5 transition-colors">
+<span class="material-symbols-outlined text-[15px]">bug_report</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.log_de_incidentes_auditoria"}}</span>
+</button>
+</div>
+<div class="text-code-dense font-code-dense text-text-muted hidden sm:flex items-center gap-2">
+<span class="w-1.5 h-1.5 rounded-full bg-status-verified pulse-subtle"></span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.modo_de_inspecao_cirurgico"}}</span>
+</div>
+</div>
+<!-- SECTION: A TRÍADE (THE TRIAD GAUGES WITH PROGRESS BARS & TOOLTIPS) -->
+<section>
+<div class="flex items-center justify-between mb-space-sm">
+<div class="flex items-center gap-2">
+<h2 class="text-headline-md font-headline-md text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.verificacao_da_triade_criptografica"}}</h2>
+<span class="text-code-dense font-code-dense text-text-muted tracking-wider">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.triangulacao_independente_de_vetores"}}</span>
+</div>
+<span class="text-code-dense font-code-dense text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.iso_iec_29128_cat_4_compliant"}}</span>
+</div>
+<div class="grid grid-cols-1 md:grid-cols-3 gap-space-lg">
+<!-- TRIAD 1: INTEGRITY (VERDE #10b981 - LEMMA) -->
+<div class="bg-surface-container border border-border-subtle p-space-lg rounded flex flex-col justify-between relative overflow-hidden group hover:border-status-verified/40 transition-colors">
+<div class="flex items-center justify-between mb-space-md">
+<span class="text-label-mono-sm font-label-mono-sm text-text-muted uppercase tracking-wider">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.triade_01_compromisso"}}</span>
+<div class="has-tooltip">
+<span class="bg-status-verified/10 text-status-verified border border-status-verified/30 text-code-dense font-code-dense px-2 py-0.5 rounded font-bold cursor-help">
+                {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.lema_verificado"}}
+              </span>
+<div class="tooltip-content bg-surface-elevated text-on-surface border border-border-subtle text-[11px] p-2 rounded shadow-xl">
+                {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.lemma_indica_certeza_matematica_inva"}}
+              </div>
+</div>
+</div>
+<div class="flex items-center gap-space-lg py-2">
+<!-- Circular SVG Ring Gauge -->
+<div class="relative w-24 h-24 shrink-0 flex items-center justify-center">
+<svg class="w-full h-full -rotate-90" viewbox="0 0 36 36">
+<path class="text-surface-elevated stroke-current" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" fill="none" stroke-width="3"></path>
+<path class="text-status-verified stroke-current" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" fill="none" stroke-dasharray="100, 100" stroke-linecap="round" stroke-width="3.2"></path>
+</svg>
+<div class="absolute flex flex-col items-center justify-center text-center">
+<span class="text-headline-md font-label-mono-lg font-bold text-status-verified leading-none">100%</span>
+<span class="text-[9px] font-code-dense text-text-muted mt-0.5">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.match"}}</span>
+</div>
+</div>
+<!-- Metrics & Guarantee -->
+<div class="space-y-1 text-code-dense font-code-dense flex-1">
+<div class="text-headline-md font-headline-md text-on-surface font-semibold">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.integrity"}}</div>
+<div class="text-status-verified">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.bytes_match_commitment"}}</div>
+<div class="text-text-muted text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.blake3_root_verificado_na_memoria_ra"}}</div>
+<!-- Linear Progress Bar -->
+<div class="w-full bg-surface-elevated h-1.5 rounded-full overflow-hidden mt-1">
+<div class="bg-status-verified h-full w-full"></div>
+</div>
+</div>
+</div>
+<!-- Guarantee Footer Details -->
+<div class="mt-space-md pt-space-sm border-t border-border-subtle flex items-center justify-between text-code-dense font-code-dense text-text-muted">
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.raiz"}} <span class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.b3_8f29c_aa4"}}</span></span>
+<span class="text-status-verified">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.2_builders_coincidem"}}</span>
+</div>
+</div>
+<!-- TRIAD 2: AUTHORITY (AMARELO #f59e0b - CONJECTURE / ESCALATE) -->
+<div class="bg-surface-container border border-border-subtle p-space-lg rounded flex flex-col justify-between relative overflow-hidden group hover:border-status-conjecture/40 transition-colors">
+<div class="flex items-center justify-between mb-space-md">
+<span class="text-label-mono-sm font-label-mono-sm text-text-muted uppercase tracking-wider">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.triade_02_governanca"}}</span>
+<div class="has-tooltip">
+<span class="bg-status-conjecture/10 text-status-conjecture border border-status-conjecture/30 text-code-dense font-code-dense px-2 py-0.5 rounded font-bold cursor-help">
+                {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.conjecture_2_3"}}
+              </span>
+<div class="tooltip-content bg-surface-elevated text-on-surface border border-border-subtle text-[11px] p-2 rounded shadow-xl">
+                {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.conjecture_requer_assinatura_final_d"}}
+              </div>
+</div>
+</div>
+<div class="flex items-center gap-space-lg py-2">
+<!-- Circular SVG Ring Gauge (66% = 2/3) -->
+<div class="relative w-24 h-24 shrink-0 flex items-center justify-center">
+<svg class="w-full h-full -rotate-90" viewbox="0 0 36 36">
+<path class="text-surface-elevated stroke-current" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" fill="none" stroke-width="3"></path>
+<path class="text-status-conjecture stroke-current" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" fill="none" stroke-dasharray="66.6, 100" stroke-linecap="round" stroke-width="3.2"></path>
+</svg>
+<div class="absolute flex flex-col items-center justify-center text-center">
+<span class="text-headline-md font-label-mono-lg font-bold text-status-conjecture leading-none">2/3</span>
+<span class="text-[9px] font-code-dense text-text-muted mt-0.5">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.quorum"}}</span>
+</div>
+</div>
+<!-- Metrics & Delegates State with Progress Indicator -->
+<div class="space-y-1 text-code-dense font-code-dense flex-1">
+<div class="text-headline-md font-headline-md text-on-surface font-semibold">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.autoridade"}}</div>
+<div class="text-status-conjecture">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.aguardando_quorum_k_2_3"}}</div>
+<div class="w-full bg-surface-elevated h-1.5 rounded-full overflow-hidden mt-1 relative">
+<div class="bg-status-conjecture h-full w-[67%]"></div>
+<!-- Threshold indicator marker -->
+<div class="absolute top-0 bottom-0 left-[66.6%] w-0.5 bg-on-surface"></div>
+</div>
+<div class="text-[10px] space-y-0.5 mt-1">
+<div class="text-text-muted flex items-center gap-1"><span class="text-status-verified">[✔]</span> {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.del_a"}} <span class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.signed"}}</span></div>
+<div class="text-text-muted flex items-center gap-1"><span class="text-status-verified">[✔]</span> {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.del_b"}} <span class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.signed"}}</span></div>
+<div class="text-text-muted flex items-center gap-1"><span class="text-status-conjecture">[!]</span> {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.del_c"}} <span class="text-status-conjecture">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.pendente_did_key_z6mku"}}</span></div>
+</div>
+</div>
+</div>
+<!-- Guarantee Footer Details -->
+<div class="mt-space-md pt-space-sm border-t border-border-subtle flex items-center justify-between text-code-dense font-code-dense text-text-muted">
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.wormgraph_892"}}</span>
+<span class="text-status-conjecture">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.aguardando_delegado_final"}}</span>
+</div>
+</div>
+<!-- TRIAD 3: AVAILABILITY (AZUL #0ea5e9 - PENDING / IDENTITY BINDING) -->
+<div class="bg-surface-container border border-border-subtle p-space-lg rounded flex flex-col justify-between relative overflow-hidden group hover:border-status-pending/40 transition-colors">
+<div class="flex items-center justify-between mb-space-md">
+<span class="text-label-mono-sm font-label-mono-sm text-text-muted uppercase tracking-wider">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.triade_03_propagacao"}}</span>
+<div class="has-tooltip">
+<span class="bg-status-pending/10 text-status-pending border border-status-pending/30 text-code-dense font-code-dense px-2 py-0.5 rounded font-bold cursor-help">
+                {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.pendente_espelhos"}}
+              </span>
+<div class="tooltip-content bg-surface-elevated text-on-surface border border-border-subtle text-[11px] p-2 rounded shadow-xl">
+                {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.replicacao_nos_espelhos_distribuidos"}}
+              </div>
+</div>
+</div>
+<div class="flex items-center gap-space-lg py-2">
+<!-- Circular SVG Ring Gauge (75% Availability) -->
+<div class="relative w-24 h-24 shrink-0 flex items-center justify-center">
+<svg class="w-full h-full -rotate-90" viewbox="0 0 36 36">
+<path class="text-surface-elevated stroke-current" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" fill="none" stroke-width="3"></path>
+<path class="text-status-pending stroke-current" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" fill="none" stroke-dasharray="78, 100" stroke-linecap="round" stroke-width="3.2"></path>
+</svg>
+<div class="absolute flex flex-col items-center justify-center text-center">
+<span class="text-headline-md font-label-mono-lg font-bold text-status-pending leading-none">2/3</span>
+<span class="text-[9px] font-code-dense text-text-muted mt-0.5">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.nos"}}</span>
+</div>
+</div>
+<!-- Nodes Telemetry with Progress Bar -->
+<div class="space-y-1 text-code-dense font-code-dense flex-1">
+<div class="text-headline-md font-headline-md text-on-surface font-semibold">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.availability"}}</div>
+<div class="text-status-pending">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.distribuido_via_espelhos_p2p"}}</div>
+<div class="w-full bg-surface-elevated h-1.5 rounded-full overflow-hidden mt-1">
+<div class="bg-status-pending h-full w-[78%]"></div>
+</div>
+<div class="text-[10px] space-y-0.5 mt-1">
+<div class="text-text-muted flex items-center gap-1"><span class="text-status-verified">[✔]</span> {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.hashtree_2"}} <span class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.100_pinned"}}</span></div>
+<div class="text-text-muted flex items-center gap-1"><span class="text-status-verified">[✔]</span> {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.radicle_2"}} <span class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.ok_seed_node_1"}}</span></div>
+<div class="text-text-muted flex items-center gap-1"><span class="text-status-pending">[⟳]</span> {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.blossom"}} <span class="text-status-pending">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.sincronizando_64"}}</span></div>
+</div>
+</div>
+</div>
+<!-- Guarantee Footer Details -->
+<div class="mt-space-md pt-space-sm border-t border-border-subtle flex items-center justify-between text-code-dense font-code-dense text-text-muted">
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.peers_18_conectados"}}</span>
+<span class="text-status-pending">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.sincronizacao_dht_iblt"}}</span>
+</div>
+</div>
+</div>
+</section>
+<!-- TWO-COLUMN WORKBENCH: L0-L9 ACCORDION STACK (LEFT) + AUDIT INSPECTOR & WITNESS TABLE (RIGHT) -->
+<div class="grid grid-cols-1 lg:grid-cols-12 gap-space-lg items-start">
+<!-- LEFT WORKBENCH (7 COLS): PROTOCOL LAYER STACK WITH EXPANDABLE ACCORDIONS -->
+<div class="lg:col-span-7 bg-surface-container border border-border-subtle rounded overflow-hidden">
+<div class="px-space-md py-space-sm bg-surface-elevated border-b border-border-subtle flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[16px]">layers</span>
+<span class="text-label-mono-md font-label-mono-md text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.protocol_layer_stack_strata_l0_l9_ac"}}</span>
+</div>
+<div class="flex items-center gap-2 text-code-dense font-code-dense text-text-muted">
+<span class="w-2 h-2 rounded-full bg-status-verified"></span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.fail_closed_ativo"}}</span>
+</div>
+</div>
+<!-- Vertical Stratum Stack Rows (Descendente: L9 até L0) -->
+<div class="divide-y divide-border-subtle font-code-dense text-code-dense">
+<!-- L9: Outer Boundary (Expandable Accordion) -->
+<details class="group p-space-sm hover:bg-surface-elevated/40 transition-colors">
+<summary class="flex items-center justify-between cursor-pointer list-none">
+<div class="flex items-center gap-3">
+<span class="px-1.5 py-0.5 bg-surface-base text-text-muted border border-border-subtle rounded font-bold">L9</span>
+<div>
+<div class="font-medium text-on-surface flex items-center gap-1.5">
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.fronteira_externa_gateway_de_observa"}}</span>
+<span class="text-text-muted text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.reverse_proxy_tls_1_3"}}</span>
+</div>
+<div class="text-text-muted text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.egress_channels_quarantined_behind_s"}}</div>
+</div>
+</div>
+<div class="flex items-center gap-2">
+<span class="bg-status-verified/10 text-status-verified border border-status-verified/30 px-2 py-0.5 rounded text-[10px]">
+                  {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.nominal"}}
+                </span>
+<span class="material-symbols-outlined text-text-muted text-[14px] group-open:rotate-180 transition-transform">expand_more</span>
+</div>
+</summary>
+<div class="mt-2 pt-2 border-t border-border-subtle/50 text-text-muted text-[11px] pl-8 space-y-1">
+<div>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.fixacao_de_certificado"}} <span class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.sha256_4f8e_90a1"}}</span> {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.rotacao_em_14_dias"}}</div>
+<div>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.rate_limiting_token_bucket_500_req_s"}}</div>
+</div>
+</details>
+<!-- L8: Distribution & Blobs -->
+<details class="group p-space-sm hover:bg-surface-elevated/40 transition-colors">
+<summary class="flex items-center justify-between cursor-pointer list-none">
+<div class="flex items-center gap-3">
+<span class="px-1.5 py-0.5 bg-surface-base text-text-muted border border-border-subtle rounded font-bold">L8</span>
+<div>
+<div class="font-medium text-on-surface flex items-center gap-1.5">
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.distribution_blobs"}}</span>
+<span class="w-1.5 h-1.5 rounded-full bg-status-pending pulse-subtle inline-block"></span>
+</div>
+<div class="text-text-muted text-[10px]">
+                    {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.hashtree"}} <span class="text-status-pending">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.nhash_0x8f2a_d01"}}</span> {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.radicle_ok_blossom_sync_64"}}
+                  </div>
+</div>
+</div>
+<div class="flex items-center gap-2">
+<span class="bg-status-pending/10 text-status-pending border border-status-pending/30 px-2 py-0.5 rounded text-[10px]">
+                  {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.replicating_2_3"}}
+                </span>
+<span class="material-symbols-outlined text-text-muted text-[14px] group-open:rotate-180 transition-transform">expand_more</span>
+</div>
+</summary>
+<div class="mt-2 pt-2 border-t border-border-subtle/50 text-text-muted text-[11px] pl-8 space-y-1.5">
+<div class="flex items-center justify-between">
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.iblt_chunk_synchronization"}}</span>
+<span class="text-status-pending">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.1_280_2_000_chunks_64"}}</span>
+</div>
+<div class="w-full bg-surface-base h-1.5 rounded overflow-hidden">
+<div class="bg-status-pending h-full w-[64%]"></div>
+</div>
+<div class="text-[10px] text-text-subtle">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.blossom_seed_peer_nostr_pubkey_3bf9"}}</div>
+</div>
+</details>
+<!-- L7: Packaging & Release Pipeline -->
+<div class="p-space-sm hover:bg-surface-elevated/50 transition-colors flex items-center justify-between">
+<div class="flex items-center gap-3">
+<span class="px-1.5 py-0.5 bg-surface-base text-text-muted border border-border-subtle rounded font-bold">L7</span>
+<div>
+<div class="font-medium text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.pipeline_de_empacotamento_e_release"}}</div>
+<div class="text-text-muted text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.v1_4_2_in_staging_tarball_reproducib"}}</div>
+</div>
+</div>
+<span class="bg-surface-base text-on-surface border border-border-subtle px-2 py-0.5 rounded text-[10px]">
+              {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.v1_4_2_staging"}}
+            </span>
+</div>
+<!-- L6: Cognition / Proof Synthesis -->
+<div class="p-space-sm hover:bg-surface-elevated/50 transition-colors flex items-center justify-between">
+<div class="flex items-center gap-3">
+<span class="px-1.5 py-0.5 bg-surface-base text-text-muted border border-border-subtle rounded font-bold">L6</span>
+<div>
+<div class="font-medium text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.cognicao_sintese_de_provas"}}</div>
+<div class="text-text-muted text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.avaliacao_de_sintese_formal_logica_d"}}</div>
+</div>
+</div>
+<span class="bg-status-conjecture/15 text-status-conjecture border border-status-conjecture/40 px-2 py-0.5 rounded text-[10px] font-bold tracking-wider">
+              {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.evidence_not_approval"}}
+            </span>
+</div>
+<!-- L5: Audit Verification -->
+<div class="p-space-sm hover:bg-surface-elevated/50 transition-colors flex items-center justify-between">
+<div class="flex items-center gap-3">
+<span class="px-1.5 py-0.5 bg-surface-base text-text-muted border border-border-subtle rounded font-bold">L5</span>
+<div>
+<div class="font-medium text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.verificacao_de_auditoria"}}</div>
+<div class="text-text-muted text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.inclusao_mmr_confirmada_e_verificaca"}}</div>
+</div>
+</div>
+<span class="bg-status-verified/10 text-status-verified border border-status-verified/30 px-2 py-0.5 rounded text-[10px]">
+              {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.mmr_confirmed"}}
+            </span>
+</div>
+<!-- L4: Witness Co-signing -->
+<div class="p-space-sm hover:bg-surface-elevated/50 transition-colors flex items-center justify-between">
+<div class="flex items-center gap-3">
+<span class="px-1.5 py-0.5 bg-surface-base text-text-muted border border-border-subtle rounded font-bold">L4</span>
+<div>
+<div class="font-medium text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.witness_co_signing"}}</div>
+<div class="text-text-muted text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.interlegis_universidade_x_confirmed"}}</div>
+</div>
+</div>
+<span class="bg-status-verified/10 text-status-verified border border-status-verified/30 px-2 py-0.5 rounded text-[10px]">
+              {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.2_2_witnesses_ok"}}
+            </span>
+</div>
+<!-- L3: Governance / Keyset - FIXED & LOCKED -->
+<div class="p-space-sm bg-surface-base/60 border-l-2 border-status-verified flex items-center justify-between">
+<div class="flex items-center gap-3">
+<span class="px-1.5 py-0.5 bg-status-verified/20 text-status-verified border border-status-verified/40 rounded font-bold">L3</span>
+<div>
+<div class="font-medium text-on-surface flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[13px] text-status-verified">lock</span>
+<span class="text-status-verified">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.governance_keyset"}}</span>
+<span class="text-[10px] text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.cadeado_fixo_bloqueado"}}</span>
+</div>
+<div class="text-text-muted text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.wormgraph_folha_892_ratchet_state_lo"}}</div>
+</div>
+</div>
+<span class="bg-surface-elevated text-status-verified border border-border-subtle px-2 py-0.5 rounded text-[10px] font-bold">
+              {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.locked_wormgraph_892"}}
+            </span>
+</div>
+<!-- L2: Kernel / Containment - FIXED & LOCKED -->
+<div class="p-space-sm bg-surface-base/60 border-l-2 border-status-verified flex items-center justify-between">
+<div class="flex items-center gap-3">
+<span class="px-1.5 py-0.5 bg-status-verified/20 text-status-verified border border-status-verified/40 rounded font-bold">L2</span>
+<div>
+<div class="font-medium text-on-surface flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[13px] text-status-verified">lock</span>
+<span class="text-status-verified">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.kernel_containment"}}</span>
+<span class="text-[10px] text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.cadeado_fixo_bloqueado"}}</span>
+</div>
+<div class="text-text-muted text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.invariantes_v1_v4_intactos_wasm_sand"}}</div>
+</div>
+</div>
+<span class="bg-surface-elevated text-status-verified border border-border-subtle px-2 py-0.5 rounded text-[10px] font-bold">
+              {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.invariants_v1_v4_intact"}}
+            </span>
+</div>
+<!-- L1: Content Addressing & Merkle Trees -->
+<div class="p-space-sm hover:bg-surface-elevated/50 transition-colors flex items-center justify-between">
+<div class="flex items-center gap-3">
+<span class="px-1.5 py-0.5 bg-surface-base text-text-muted border border-border-subtle rounded font-bold">L1</span>
+<div>
+<div class="font-medium text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.enderecamento_de_conteudo_e_arvores"}}</div>
+<div class="text-text-muted text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.dag_depth_14_131_072_leaves_verified"}}</div>
+</div>
+</div>
+<span class="bg-status-verified/10 text-status-verified border border-status-verified/30 px-2 py-0.5 rounded text-[10px]">
+              {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.dag_intact"}}
+            </span>
+</div>
+<!-- L0: Deterministic Build -->
+<div class="p-space-sm hover:bg-surface-elevated/50 transition-colors flex items-center justify-between">
+<div class="flex items-center gap-3">
+<span class="px-1.5 py-0.5 bg-surface-base text-text-muted border border-border-subtle rounded font-bold">L0</span>
+<div>
+<div class="font-medium text-on-surface flex items-center gap-1.5">
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.build_deterministico_fundacao_raiz"}}</span>
+<span class="text-status-verified text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.nix_flake"}}</span>
+</div>
+<div class="text-text-muted text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.narhash_verificado_e_identico_em_2_b"}}</div>
+</div>
+</div>
+<span class="bg-status-verified/10 text-status-verified border border-status-verified/30 px-2 py-0.5 rounded text-[10px]">
+              {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.correspondencia_bit_a_bit"}}
+            </span>
+</div>
+</div>
+<!-- Fail-Closed Cascade Principle Note (Footer do card) -->
+<div class="p-space-sm bg-surface-base border-t border-border-subtle text-code-dense font-code-dense text-text-subtle flex items-center justify-between">
+<span class="flex items-center gap-1">
+<span class="material-symbols-outlined text-[13px] text-text-muted">shield</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.continuous_integrity_watchdog_poll_5"}}</span>
+</span>
+<span class="text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.aplicacao_fail_closed_de_subestrato"}}</span>
+</div>
+</div>
+<!-- RIGHT WORKBENCH (5 COLS): PROOF COMMITMENTS, WITNESS TELEMETRY TABLE & LIVE VERIFICATION LEDGER -->
+<div class="lg:col-span-5 space-y-space-lg">
+<!-- HASH & CRYPTOGRAPHIC COMMITMENT INSPECTOR -->
+<div class="bg-surface-container border border-border-subtle rounded p-space-md space-y-space-sm">
+<div class="flex items-center justify-between border-b border-border-subtle pb-space-sm">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-primary text-[15px]">key</span>
+<span class="text-label-mono-sm font-label-mono-sm text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.compromissos_de_prova_criptografica"}}</span>
+</div>
+<span class="text-code-dense font-code-dense text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.read_only"}}</span>
+</div>
+<!-- Hashes com botão interativo de cópia e tooltips de integridade -->
+<div class="space-y-space-xs font-code-dense text-code-dense">
+<!-- BLAKE3 Root -->
+<div class="bg-surface-base p-2 border border-border-subtle rounded">
+<div class="flex items-center justify-between text-text-muted mb-0.5">
+<span class="text-[10px] text-primary">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.blake3_release_raiz"}}</span>
+<button class="text-text-muted hover:text-primary transition-colors flex items-center gap-0.5 text-[10px]" onclick="navigator.clipboard.writeText('b3_8f29c01824ef78d9b1a039f824e8912ba09e13d98a87b64f9812904cf72');">
+<span class="material-symbols-outlined text-[12px]">content_copy</span>
+<span>{{t "common.copy"}}</span>
+</button>
+</div>
+<div class="text-on-surface truncate">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.b3_8f29c01824ef78d9b1a039f824e8912ba"}}</div>
+</div>
+<!-- narHash -->
+<div class="bg-surface-base p-2 border border-border-subtle rounded">
+<div class="flex items-center justify-between text-text-muted mb-0.5">
+<span class="text-[10px] text-primary">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.nix_narhash_l0_verificado"}}</span>
+<button class="text-text-muted hover:text-primary transition-colors flex items-center gap-0.5 text-[10px]" onclick="navigator.clipboard.writeText('sha256-4Yt9y+6yQfQ9zP4rZ5W2pX5h8pE3gK8vK9vR8f7fB0=');">
+<span class="material-symbols-outlined text-[12px]">content_copy</span>
+<span>{{t "common.copy"}}</span>
+</button>
+</div>
+<div class="text-on-surface truncate">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.sha256_4yt9y_6yqfq9zp4rz5w2px5h8pe3g"}}</div>
+</div>
+<!-- MMR Root -->
+<div class="bg-surface-base p-2 border border-border-subtle rounded">
+<div class="flex items-center justify-between text-text-muted mb-0.5">
+<span class="text-[10px] text-primary">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.mmr_raiz_leaf_14_029"}}</span>
+<button class="text-text-muted hover:text-primary transition-colors flex items-center gap-0.5 text-[10px]" onclick="navigator.clipboard.writeText('0x9a834b68e98b049382103fca9183b028491039840294bca910384910283');">
+<span class="material-symbols-outlined text-[12px]">content_copy</span>
+<span>{{t "common.copy"}}</span>
+</button>
+</div>
+<div class="text-on-surface truncate">0x9a834b68e98b049382103fca9183b028491039840294bca910384910283</div>
+</div>
+</div>
+</div>
+<!-- WITNESS NODES TELEMETRY TABLE (TABELA DETALHADA COM STATUS & BADGES) -->
+<div class="bg-surface-container border border-border-subtle rounded p-space-md space-y-space-sm overflow-x-auto">
+<div class="flex items-center justify-between border-b border-border-subtle pb-space-sm">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-primary text-[15px]">sensors</span>
+<span class="text-label-mono-sm font-label-mono-sm text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.malha_de_telemetria_de_testemunhas"}}</span>
+</div>
+<span class="text-code-dense font-code-dense text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.quorum_k_2_3"}}</span>
+</div>
+<table class="w-full text-left font-code-dense text-code-dense">
+<thead>
+<tr class="text-text-subtle border-b border-border-subtle text-[10px] uppercase">
+<th class="py-1">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.node_did"}}</th>
+<th class="py-1">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.funcao"}}</th>
+<th class="py-1">{{t "common.latency"}}</th>
+<th class="py-1 text-right">{{t "common.status"}}</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-border-subtle/50 text-text-muted">
+<tr class="hover:bg-surface-base/50">
+<td class="py-1.5 text-on-surface font-medium flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-status-verified"></span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.interlegis_witness_1"}}</span>
+</td>
+<td class="py-1.5">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.ed25519_anchor"}}</td>
+<td class="py-1.5 text-status-verified">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.14ms"}}</td>
+<td class="py-1.5 text-right">
+<span class="bg-status-verified/10 text-status-verified px-1.5 py-0.5 rounded text-[9px] border border-status-verified/30">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.co_signed"}}</span>
+</td>
+</tr>
+<tr class="hover:bg-surface-base/50">
+<td class="py-1.5 text-on-surface font-medium flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-status-verified"></span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.universidade_x_node"}}</span>
+</td>
+<td class="py-1.5">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.mmr_witness"}}</td>
+<td class="py-1.5 text-status-verified">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.22ms"}}</td>
+<td class="py-1.5 text-right">
+<span class="bg-status-verified/10 text-status-verified px-1.5 py-0.5 rounded text-[9px] border border-status-verified/30">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.co_signed"}}</span>
+</td>
+</tr>
+<tr class="hover:bg-surface-base/50">
+<td class="py-1.5 text-status-conjecture font-medium flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-status-conjecture"></span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.delegado_0x3_z6mku"}}</span>
+</td>
+<td class="py-1.5">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.secp256k1_key"}}</td>
+<td class="py-1.5 text-status-conjecture">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.timeout_escrow"}}</td>
+<td class="py-1.5 text-right">
+<span class="bg-status-conjecture/10 text-status-conjecture px-1.5 py-0.5 rounded text-[9px] border border-status-conjecture/30">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.pendente"}}</span>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+<!-- LIVE VERIFICATION LEDGER COM PAGINAÇÃO INTERATIVA -->
+<div class="bg-surface-container border border-border-subtle rounded p-space-md space-y-space-sm">
+<div class="flex items-center justify-between border-b border-border-subtle pb-space-sm">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-primary text-[15px]">list_alt</span>
+<span class="text-label-mono-sm font-label-mono-sm text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.livro_razao_de_verificacao_ao_vivo"}}</span>
+</div>
+<div class="flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-status-verified pulse-subtle"></span>
+<span class="text-code-dense font-code-dense text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.streaming"}}</span>
+</div>
+</div>
+<!-- Ledger Feed Items -->
+<div class="space-y-2 font-code-dense text-code-dense max-h-56 overflow-y-auto pr-1">
+<!-- Ledger Event 1 -->
+<div class="p-2 bg-surface-base border border-border-subtle rounded space-y-1">
+<div class="flex items-center justify-between">
+<span class="text-text-muted text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.14_22_09_112_utc"}}</span>
+<span class="bg-status-verified/10 text-status-verified border border-status-verified/30 text-[10px] px-1.5 py-0.2 rounded font-bold">
+                  {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.lemma_2"}}
+                </span>
+</div>
+<div class="text-on-surface font-medium">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.interlegis_witness_signature_committ"}}</div>
+<div class="text-text-muted text-[10px] truncate">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.sig_ed25519_0x892a0e4_verified_by_an"}}</div>
+</div>
+<!-- Ledger Event 2 -->
+<div class="p-2 bg-surface-base border border-border-subtle rounded space-y-1">
+<div class="flex items-center justify-between">
+<span class="text-text-muted text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.14_20_44_890_utc"}}</span>
+<span class="bg-status-conjecture/10 text-status-conjecture border border-status-conjecture/30 text-[10px] px-1.5 py-0.2 rounded font-bold">
+                  {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.conjecture_2"}}
+                </span>
+</div>
+<div class="text-on-surface font-medium">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.delegate_keyset_signature_threshold"}}</div>
+<div class="text-status-conjecture text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.aguardando_did_key_z6mku_tempo_limit"}}</div>
+</div>
+<!-- Ledger Event 3 -->
+<div class="p-2 bg-surface-base border border-border-subtle rounded space-y-1">
+<div class="flex items-center justify-between">
+<span class="text-text-muted text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.14_18_12_301_utc"}}</span>
+<span class="bg-status-pending/10 text-status-pending border border-status-pending/30 text-[10px] px-1.5 py-0.2 rounded font-bold">
+                  {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.pendente_2"}}
+                </span>
+</div>
+<div class="text-on-surface font-medium">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.blossom_blob_replication_chunk_0x14"}}</div>
+<div class="text-text-muted text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.peer_blossom_node_04_acknowledgment"}}</div>
+</div>
+<!-- Ledger Event 4 -->
+<div class="p-2 bg-surface-base border border-border-subtle rounded space-y-1">
+<div class="flex items-center justify-between">
+<span class="text-text-muted text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.14_12_00_001_utc"}}</span>
+<span class="bg-status-verified/10 text-status-verified border border-status-verified/30 text-[10px] px-1.5 py-0.2 rounded font-bold">
+                  {{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.lemma_2"}}
+                </span>
+</div>
+<div class="text-on-surface font-medium">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.l0_nix_flake_narhash_matched_builder"}}</div>
+<div class="text-text-muted text-[10px]">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.determinism_delta_0_bytes_strict_her"}}</div>
+</div>
+</div>
+<!-- Pagination Bar for Ledger -->
+<div class="pt-space-sm border-t border-border-subtle flex items-center justify-between text-code-dense font-code-dense text-text-muted">
+<div class="flex items-center gap-1">
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.linhas"}}</span>
+<select class="bg-surface-base border border-border-subtle text-on-surface py-0.5 px-1 rounded text-[10px] focus:ring-0 outline-none">
+<option selected="">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.4_pag"}}</option>
+<option>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.10_pag"}}</option>
+<option>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.25_pag"}}</option>
+</select>
+</div>
+<div class="flex items-center gap-1">
+<button class="px-2 py-0.5 bg-surface-base border border-border-subtle rounded text-text-subtle cursor-not-allowed" disabled="">&lt;</button>
+<button class="px-2 py-0.5 bg-primary/20 text-primary border border-primary/40 rounded font-bold">1</button>
+<button class="px-2 py-0.5 bg-surface-base border border-border-subtle hover:text-on-surface rounded">2</button>
+<button class="px-2 py-0.5 bg-surface-base border border-border-subtle hover:text-on-surface rounded">3</button>
+<button class="px-2 py-0.5 bg-surface-base border border-border-subtle hover:text-on-surface rounded">&gt;</button>
+</div>
+</div>
+</div>
+<!-- MAINTAINER QUICK ACTION TRAY (FAIL-CLOSED GATES) -->
+<div class="bg-surface-container border border-border-subtle rounded p-space-md space-y-space-sm">
+<div class="text-label-mono-sm font-label-mono-sm text-on-surface flex items-center justify-between border-b border-border-subtle pb-space-sm">
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.despacho_de_acao_do_mantenedor"}}</span>
+<span class="text-code-dense font-code-dense text-status-verified">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.fail_closed_protocol"}}</span>
+</div>
+<div class="space-y-2">
+<!-- Action 1: Sign Ready Release -->
+<button class="w-full bg-surface-elevated hover:bg-primary/10 border border-primary/40 hover:border-primary text-primary transition-all p-2 rounded flex items-center justify-between text-label-mono-sm font-label-mono-sm active:scale-[0.99]">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px]">verified_user</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.authorize_releasemanifest_v1_4_2"}}</span>
+</div>
+<span class="text-code-dense font-code-dense bg-primary/20 text-primary px-1.5 py-0.5 rounded">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.ready_k_2_3"}}</span>
+</button>
+<!-- Action 2: Trigger Witness Poll -->
+<button class="w-full bg-surface-base hover:bg-surface-elevated border border-border-subtle text-on-surface-variant hover:text-on-surface transition-all p-2 rounded flex items-center justify-between text-label-mono-sm font-label-mono-sm active:scale-[0.99]">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px]">sensors</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.consultar_delegado_offline_did_key_z"}}</span>
+</div>
+<span class="text-code-dense font-code-dense text-text-muted">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.retry_3"}}</span>
+</button>
+<!-- Action 3: Inviolable / Fail-closed Gateway (Simulated Locked State) -->
+<button class="w-full bg-surface-base/50 border border-border-subtle/50 text-text-muted cursor-not-allowed opacity-50 p-2 rounded flex items-center justify-between text-label-mono-sm font-label-mono-sm" disabled="">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px]">lock_clock</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.bypass_consensus_quorum"}}</span>
+</div>
+<span class="text-code-dense font-code-dense text-status-refuted bg-status-refuted/10 px-1 rounded">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.fail_closed_locked"}}</span>
+</button>
+</div>
+</div>
+</div>
+</div>
+<!-- BOTTOM AUDIT PROOF TELEMETRY STRIP -->
+<footer class="border-t border-border-subtle pt-space-md pb-space-sm flex flex-wrap items-center justify-between gap-4 text-code-dense font-code-dense text-text-muted">
+<div class="flex items-center gap-4 flex-wrap">
+<span class="text-on-surface font-semibold">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.arkhe_protocol_sentinel_v4_19"}}</span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.epoch"}} <span class="text-on-surface">0x4F92</span></span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.wormgraph_height"}} <span class="text-on-surface">#14,029</span></span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.entropy_pool"}} <span class="text-status-verified">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.256_bit_constant"}}</span></span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.standards"}} <span class="text-on-surface">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.iso_iec_29128_cat_4"}}</span></span>
+</div>
+<div class="flex items-center gap-3">
+<span class="flex items-center gap-1 text-status-verified">
+<span class="w-1.5 h-1.5 rounded-full bg-status-verified"></span>
+<span>{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.auditoria_do_sistema_aprovada"}}</span>
+</span>
+<span class="text-text-subtle">|</span>
+<span class="text-on-surface-variant hover:text-primary cursor-pointer transition-colors">{{t "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.baixar_pacote_de_auditoria_assinado"}}</span>
+</div>
+</footer>
+</main>
+</div>
+</body>

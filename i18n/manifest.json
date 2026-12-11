@@ -1,0 +1,678 @@
+{
+  "schemaVersion": "1.0.0",
+  "locale": "pt-BR",
+  "checkUnusedKeysDomains": [
+    "stitch-cockpit",
+    "stitch-monorepo",
+    "stitch-os"
+  ],
+  "targets": [
+    {
+      "id": "chladni:index",
+      "shell": "standalone",
+      "template": "templates/chladni/index.tpl.html",
+      "output": "apps/chladni-dashboard/public/index.html",
+      "catalogs": [
+        "common",
+        "chladni"
+      ]
+    },
+    {
+      "id": "stitch-monorepo:arkhe_os_c_header_specification_c_abi_contract_i",
+      "shell": "stitch",
+      "template": "templates/stitch-monorepo/arkhe_os_c_header_specification_c_abi_contract_i.tpl.html",
+      "output": "design/stitch_arkhe_monorepo_architecture/stitch_arkhe_monorepo_architecture/arkhe_os_c_header_specification_c_abi_contract_inspector_include_arkhe_verify.h/code.html",
+      "catalogs": [
+        "common",
+        "stitch-monorepo"
+      ],
+      "theme": "stitch-monorepo-2eefac7a",
+      "titleKey": "stitch_monorepo.arkhe_os_c_header_specification_c_abi_contract_i.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;\n      font-size: 16px;\n      line-height: 1;\n    }\n    /* Technical scrollbars */\n    ::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    ::-webkit-scrollbar-track {\n      background: #0a0e15;\n    }\n    ::-webkit-scrollbar-thumb {\n      background: #1c2027;\n      border: 1px solid #3b494b;\n    }\n    ::-webkit-scrollbar-thumb:hover {\n      background: #00f0ff;\n    }\n    .grid-lines {\n      background-size: 24px 24px;\n      background-image: \n        linear-gradient(to right, rgba(59, 73, 75, 0.12) 1px, transparent 1px),\n        linear-gradient(to bottom, rgba(59, 73, 75, 0.12) 1px, transparent 1px);\n    }\n    .neon-glow {\n      box-shadow: 0 0 12px rgba(0, 240, 255, 0.22);\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-monorepo:arkhe_os_gate_2_deterministic_cbor_canonical_pro",
+      "shell": "stitch",
+      "template": "templates/stitch-monorepo/arkhe_os_gate_2_deterministic_cbor_canonical_pro.tpl.html",
+      "output": "design/stitch_arkhe_monorepo_architecture/stitch_arkhe_monorepo_architecture/arkhe_os_gate_2_deterministic_cbor_canonical_projection_inspector/code.html",
+      "catalogs": [
+        "common",
+        "stitch-monorepo"
+      ],
+      "theme": "stitch-monorepo-e0e88f2e",
+      "titleKey": "stitch_monorepo.arkhe_os_gate_2_deterministic_cbor_canonical_pro.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;\n      font-size: 16px;\n      line-height: 1;\n    }\n    .custom-scrollbar::-webkit-scrollbar {\n      width: 5px;\n      height: 5px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-track {\n      background: #0a0e15;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb {\n      background: #1e293b;\n      border-radius: 2px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb:hover {\n      background: #334155;\n    }\n    .glow-cyan {\n      box-shadow: 0 0 10px rgba(0, 240, 255, 0.25);\n    }\n    .hairline-border {\n      border: 1px solid #1e293b;\n    }\n    .active-border-notch {\n      position: relative;\n    }\n    .active-border-notch::before {\n      content: '';\n      position: absolute;\n      left: 0;\n      top: 0;\n      bottom: 0;\n      width: 2px;\n      background-color: #00f0ff;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-monorepo:arkhe_os_gate_3_in_toto_statement_rust_inspector",
+      "shell": "stitch",
+      "template": "templates/stitch-monorepo/arkhe_os_gate_3_in_toto_statement_rust_inspector.tpl.html",
+      "output": "design/stitch_arkhe_monorepo_architecture/stitch_arkhe_monorepo_architecture/arkhe_os_gate_3_in_toto_statement_rust_inspector/code.html",
+      "catalogs": [
+        "common",
+        "stitch-monorepo"
+      ],
+      "theme": "stitch-monorepo-e0e88f2e",
+      "titleKey": "stitch_monorepo.arkhe_os_gate_3_in_toto_statement_rust_inspector.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;\n      font-size: 16px;\n      line-height: 1;\n    }\n    .custom-scrollbar::-webkit-scrollbar {\n      width: 5px;\n      height: 5px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-track {\n      background: #0a0e15;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb {\n      background: #1e293b;\n      border-radius: 2px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb:hover {\n      background: #334155;\n    }\n    .glow-cyan {\n      box-shadow: 0 0 10px rgba(0, 240, 255, 0.25);\n    }\n    .hairline-border {\n      border: 1px solid #1e293b;\n    }\n    .active-border-notch {\n      position: relative;\n    }\n    .active-border-notch::before {\n      content: '';\n      position: absolute;\n      left: 0;\n      top: 0;\n      bottom: 0;\n      width: 2px;\n      background-color: #00f0ff;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-monorepo:arkhe_os_gate_4_verdict_combinator_fail_closed_l",
+      "shell": "stitch",
+      "template": "templates/stitch-monorepo/arkhe_os_gate_4_verdict_combinator_fail_closed_l.tpl.html",
+      "output": "design/stitch_arkhe_monorepo_architecture/stitch_arkhe_monorepo_architecture/arkhe_os_gate_4_verdict_combinator_fail_closed_logic_inspector/code.html",
+      "catalogs": [
+        "common",
+        "stitch-monorepo"
+      ],
+      "theme": "stitch-monorepo-2eefac7a",
+      "titleKey": "stitch_monorepo.arkhe_os_gate_4_verdict_combinator_fail_closed_l.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600&amp;family=JetBrains+Mono:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    /* Custom scanline and glow utilities for cybernetic terminal aesthetic */\n    .terminal-scrollbar::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    .terminal-scrollbar::-webkit-scrollbar-track {\n      background: #0a0e15;\n    }\n    .terminal-scrollbar::-webkit-scrollbar-thumb {\n      background: #1c2027;\n      border-radius: 1px;\n    }\n    .terminal-scrollbar::-webkit-scrollbar-thumb:hover {\n      background: #3b494b;\n    }\n    .glow-cyan {\n      box-shadow: 0 0 12px rgba(0, 240, 255, 0.25);\n    }\n    .pulse-dot {\n      animation: pulse-ring 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;\n    }\n    @keyframes pulse-ring {\n      0%, 100% { opacity: 1; }\n      50% { opacity: 0.35; }\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-monorepo:arkhe_os_gguf_4_gate_rust_source_invariant_inspe",
+      "shell": "stitch",
+      "template": "templates/stitch-monorepo/arkhe_os_gguf_4_gate_rust_source_invariant_inspe.tpl.html",
+      "output": "design/stitch_arkhe_monorepo_architecture/stitch_arkhe_monorepo_architecture/arkhe_os_gguf_4_gate_rust_source_invariant_inspector/code.html",
+      "catalogs": [
+        "common",
+        "stitch-monorepo"
+      ],
+      "theme": "stitch-monorepo-e0e88f2e",
+      "titleKey": "stitch_monorepo.arkhe_os_gguf_4_gate_rust_source_invariant_inspe.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;\n      font-size: 16px;\n      line-height: 1;\n    }\n    .custom-scrollbar::-webkit-scrollbar {\n      width: 5px;\n      height: 5px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-track {\n      background: #0a0e15;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb {\n      background: #1e293b;\n      border-radius: 2px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb:hover {\n      background: #334155;\n    }\n    .glow-cyan {\n      box-shadow: 0 0 10px rgba(0, 240, 255, 0.25);\n    }\n    .hairline-border {\n      border: 1px solid #1e293b;\n    }\n    .active-border-notch {\n      position: relative;\n    }\n    .active-border-notch::before {\n      content: '';\n      position: absolute;\n      left: 0;\n      top: 0;\n      bottom: 0;\n      width: 2px;\n      background-color: #00f0ff;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-monorepo:arkhe_os_golden_vector_generator_reference_suite",
+      "shell": "stitch",
+      "template": "templates/stitch-monorepo/arkhe_os_golden_vector_generator_reference_suite.tpl.html",
+      "output": "design/stitch_arkhe_monorepo_architecture/stitch_arkhe_monorepo_architecture/arkhe_os_golden_vector_generator_reference_suite_inspector/code.html",
+      "catalogs": [
+        "common",
+        "stitch-monorepo"
+      ],
+      "theme": "stitch-monorepo-2eefac7a",
+      "titleKey": "stitch_monorepo.arkhe_os_golden_vector_generator_reference_suite.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;\n      display: inline-block;\n      vertical-align: middle;\n      line-height: 1;\n    }\n    .custom-scrollbar::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-track {\n      background: #0a0e15;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb {\n      background: #3b494b;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb:hover {\n      background: #00f0ff;\n    }\n    .glow-cyan {\n      box-shadow: 0 0 12px rgba(0, 240, 255, 0.25);\n    }\n    .code-line:hover {\n      background: rgba(0, 240, 255, 0.04);\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-monorepo:arkhe_os_master_verification_matrix_global_monor",
+      "shell": "stitch",
+      "template": "templates/stitch-monorepo/arkhe_os_master_verification_matrix_global_monor.tpl.html",
+      "output": "design/stitch_arkhe_monorepo_architecture/stitch_arkhe_monorepo_architecture/arkhe_os_master_verification_matrix_global_monorepo_inspector/code.html",
+      "catalogs": [
+        "common",
+        "stitch-monorepo"
+      ],
+      "theme": "stitch-monorepo-2eefac7a",
+      "titleKey": "stitch_monorepo.arkhe_os_master_verification_matrix_global_monor.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    /* Custom Scrollbar for Mission Critical Console */\n    ::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    ::-webkit-scrollbar-track {\n      background: #0a0e15;\n    }\n    ::-webkit-scrollbar-thumb {\n      background: #3b494b;\n      border-radius: 2px;\n    }\n    ::-webkit-scrollbar-thumb:hover {\n      background: #00f0ff;\n    }\n    .active-cyan-glow {\n      box-shadow: 0 0 14px rgba(0, 240, 255, 0.22);\n    }\n    .active-dot-pulse {\n      animation: pulseDot 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;\n    }\n    @keyframes pulseDot {\n      0%, 100% { opacity: 1; transform: scale(1); }\n      50% { opacity: 0.4; transform: scale(0.85); }\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-monorepo:arkhe_os_monorepo_architecture_verification_cons",
+      "shell": "stitch",
+      "template": "templates/stitch-monorepo/arkhe_os_monorepo_architecture_verification_cons.tpl.html",
+      "output": "design/stitch_arkhe_monorepo_architecture/stitch_arkhe_monorepo_architecture/arkhe_os_monorepo_architecture_verification_console/code.html",
+      "catalogs": [
+        "common",
+        "stitch-monorepo"
+      ],
+      "theme": "stitch-monorepo-2eefac7a",
+      "titleKey": "stitch_monorepo.arkhe_os_monorepo_architecture_verification_cons.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600&amp;family=JetBrains+Mono:wght@300;400;500;600;700&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    /* Custom scanline and telemetry glows */\n    .glow-cyan {\n      box-shadow: 0 0 12px rgba(0, 240, 255, 0.25);\n    }\n    .glow-emerald {\n      box-shadow: 0 0 10px rgba(101, 242, 181, 0.2);\n    }\n    .glow-crimson {\n      box-shadow: 0 0 12px rgba(239, 68, 68, 0.35);\n    }\n    .custom-scrollbar::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-track {\n      background: #0a0e15;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb {\n      background: #3b494b;\n      border-radius: 2px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb:hover {\n      background: #00f0ff;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-monorepo:arkhe_os_negative_integration_suite_attack_vecto",
+      "shell": "stitch",
+      "template": "templates/stitch-monorepo/arkhe_os_negative_integration_suite_attack_vecto.tpl.html",
+      "output": "design/stitch_arkhe_monorepo_architecture/stitch_arkhe_monorepo_architecture/arkhe_os_negative_integration_suite_attack_vector_harness_inspector/code.html",
+      "catalogs": [
+        "common",
+        "stitch-monorepo"
+      ],
+      "theme": "stitch-monorepo-2eefac7a",
+      "titleKey": "stitch_monorepo.arkhe_os_negative_integration_suite_attack_vecto.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600&amp;family=JetBrains+Mono:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;\n      display: inline-block;\n      vertical-align: middle;\n      line-height: 1;\n    }\n    .custom-scrollbar::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-track {\n      background: #0a0e15;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb {\n      background: #3b494b;\n      border-radius: 2px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb:hover {\n      background: #00f0ff;\n    }\n    .glow-cyan {\n      box-shadow: 0 0 12px rgba(0, 240, 255, 0.22);\n    }\n    .code-line:hover {\n      background-color: rgba(0, 240, 255, 0.04);\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-monorepo:arkhe_os_python_ctypes_bindings_zero_copy_ffi_in",
+      "shell": "stitch",
+      "template": "templates/stitch-monorepo/arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.tpl.html",
+      "output": "design/stitch_arkhe_monorepo_architecture/stitch_arkhe_monorepo_architecture/arkhe_os_python_ctypes_bindings_zero_copy_ffi_inspector_python_arkhe_ffi.py/code.html",
+      "catalogs": [
+        "common",
+        "stitch-monorepo"
+      ],
+      "theme": "stitch-monorepo-2eefac7a",
+      "titleKey": "stitch_monorepo.arkhe_os_python_ctypes_bindings_zero_copy_ffi_in.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600&amp;family=JetBrains+Mono:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    /* Custom scanline and precise scrollbar rules */\n    ::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    ::-webkit-scrollbar-track {\n      background: #0a0e15;\n    }\n    ::-webkit-scrollbar-thumb {\n      background: #1c2027;\n      border-radius: 2px;\n    }\n    ::-webkit-scrollbar-thumb:hover {\n      background: #00f0ff;\n    }\n    .syntax-token-kw { color: #ff7b72; }\n    .syntax-token-fn { color: #d2a8ff; }\n    .syntax-token-str { color: #a5d6ff; }\n    .syntax-token-comment { color: #849495; font-style: italic; }\n    .syntax-token-type { color: #7df4ff; }\n    .syntax-token-num { color: #79c0ff; }\n    .syntax-token-dec { color: #ffa657; }\n  </style>"
+    },
+    {
+      "id": "stitch-monorepo:arkhe_os_python_type_stubs_static_typing_inspect",
+      "shell": "stitch",
+      "template": "templates/stitch-monorepo/arkhe_os_python_type_stubs_static_typing_inspect.tpl.html",
+      "output": "design/stitch_arkhe_monorepo_architecture/stitch_arkhe_monorepo_architecture/arkhe_os_python_type_stubs_static_typing_inspector_python_arkhe_ffi.pyi/code.html",
+      "catalogs": [
+        "common",
+        "stitch-monorepo"
+      ],
+      "theme": "stitch-monorepo-2eefac7a",
+      "titleKey": "stitch_monorepo.arkhe_os_python_type_stubs_static_typing_inspect.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;\n      font-size: 16px;\n      line-height: 1;\n      display: inline-block;\n      vertical-align: middle;\n    }\n    .custom-scrollbar::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-track {\n      background: #0a0e15;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb {\n      background: #3b494b;\n      border-radius: 2px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb:hover {\n      background: #00f0ff;\n    }\n    .photonic-active {\n      box-shadow: 0 0 10px rgba(0, 240, 255, 0.25);\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-monorepo:arkhe_os_rust_ffi_bindings_cross_language_memory",
+      "shell": "stitch",
+      "template": "templates/stitch-monorepo/arkhe_os_rust_ffi_bindings_cross_language_memory.tpl.html",
+      "output": "design/stitch_arkhe_monorepo_architecture/stitch_arkhe_monorepo_architecture/arkhe_os_rust_ffi_bindings_cross_language_memory_safety_inspector/code.html",
+      "catalogs": [
+        "common",
+        "stitch-monorepo"
+      ],
+      "theme": "stitch-monorepo-e0e88f2e",
+      "titleKey": "stitch_monorepo.arkhe_os_rust_ffi_bindings_cross_language_memory.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-family: 'Material Symbols Outlined';\n      font-weight: normal;\n      font-style: normal;\n      font-size: 16px;\n      line-height: 1;\n      letter-spacing: normal;\n      text-transform: none;\n      display: inline-block;\n      white-space: nowrap;\n      word-wrap: normal;\n      direction: ltr;\n      -webkit-font-feature-settings: 'liga';\n      -webkit-font-smoothing: antialiased;\n      vertical-align: middle;\n    }\n    \n    /* Precision scrollbars */\n    ::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    ::-webkit-scrollbar-track {\n      background: #0a0e15;\n    }\n    ::-webkit-scrollbar-thumb {\n      background: #3b494b;\n      border-radius: 2px;\n    }\n    ::-webkit-scrollbar-thumb:hover {\n      background: #00f0ff;\n    }\n\n    /* Subtle CRT grid & pulse animations */\n    @keyframes pulse-dot {\n      0%, 100% { opacity: 1; transform: scale(1); }\n      50% { opacity: 0.4; transform: scale(0.85); }\n    }\n    .status-pulse {\n      animation: pulse-dot 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-cockpit:arkhe_cockpit_alerta_fatal_fail_closed_split_vie",
+      "shell": "stitch",
+      "template": "templates/stitch-cockpit/arkhe_cockpit_alerta_fatal_fail_closed_split_vie.tpl.html",
+      "output": "stitch_arkhe_cockpit_design_system/stitch_arkhe_cockpit_design_system/arkhe_cockpit_alerta_fatal_fail_closed_split_view_detected/code.html",
+      "catalogs": [
+        "common",
+        "stitch-cockpit"
+      ],
+      "theme": "stitch-cockpit-23a5d121",
+      "titleKey": "stitch_cockpit.arkhe_cockpit_alerta_fatal_fail_closed_split_vie.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-family: 'Material Symbols Outlined';\n      font-weight: normal;\n      font-style: normal;\n      font-size: 18px;\n      line-height: 1;\n      letter-spacing: normal;\n      text-transform: none;\n      display: inline-block;\n      white-space: nowrap;\n      word-wrap: normal;\n      direction: ltr;\n      -webkit-font-feature-settings: 'liga';\n      -webkit-font-smoothing: antialiased;\n    }\n    \n    @keyframes alert-pulse {\n      0%, 100% { opacity: 1; box-shadow: 0 0 15px rgba(244, 63, 94, 0.45); }\n      50% { opacity: 0.65; box-shadow: 0 0 4px rgba(244, 63, 94, 0.15); }\n    }\n    .animate-fatal-pulse {\n      animation: alert-pulse 1.8s infinite ease-in-out;\n    }\n\n    /* Surgical Scanline Overlay */\n    .failclosed-scanlines {\n      background: linear-gradient(\n        rgba(244, 63, 94, 0.03) 50%, \n        rgba(11, 15, 20, 0.25) 50%\n      );\n      background-size: 100% 4px;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-cockpit:arkhe_cockpit_alerta_fatal_l9_split_view_equivoc",
+      "shell": "stitch",
+      "template": "templates/stitch-cockpit/arkhe_cockpit_alerta_fatal_l9_split_view_equivoc.tpl.html",
+      "output": "stitch_arkhe_cockpit_design_system/stitch_arkhe_cockpit_design_system/arkhe_cockpit_alerta_fatal_l9_split_view_equivocation_attack/code.html",
+      "catalogs": [
+        "common",
+        "stitch-cockpit"
+      ],
+      "theme": "stitch-cockpit-23a5d121",
+      "titleKey": "stitch_cockpit.arkhe_cockpit_alerta_fatal_l9_split_view_equivoc.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    @keyframes pulse-crimson {\n      0%, 100% { opacity: 1; box-shadow: 0 0 16px rgba(244, 63, 94, 0.4); }\n      50% { opacity: 0.75; box-shadow: 0 0 4px rgba(244, 63, 94, 0.15); }\n    }\n    .crimson-alarm {\n      animation: pulse-crimson 2s infinite ease-in-out;\n    }\n    .custom-scroll::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    .custom-scroll::-webkit-scrollbar-track {\n      background: #0b0f14;\n    }\n    .custom-scroll::-webkit-scrollbar-thumb {\n      background: #1e293b;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-cockpit:arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni",
+      "shell": "stitch",
+      "template": "templates/stitch-cockpit/arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.tpl.html",
+      "output": "stitch_arkhe_cockpit_design_system/stitch_arkhe_cockpit_design_system/arkhe_cockpit_diverg_ncia_forense_de_build_l0_nix_build_divergence/code.html",
+      "catalogs": [
+        "common",
+        "stitch-cockpit"
+      ],
+      "theme": "stitch-cockpit-3a1413e1",
+      "titleKey": "stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;\n      font-size: 16px;\n      line-height: 1;\n      display: inline-block;\n      vertical-align: middle;\n    }\n    .custom-scrollbar::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-track {\n      background: #0b0f14;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb {\n      background: #1e293b;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb:hover {\n      background: #334155;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-cockpit:arkhe_cockpit_ecr_de_verifica_o_do_auditor_l5_co",
+      "shell": "stitch",
+      "template": "templates/stitch-cockpit/arkhe_cockpit_ecr_de_verifica_o_do_auditor_l5_co.tpl.html",
+      "output": "stitch_arkhe_cockpit_design_system/stitch_arkhe_cockpit_design_system/arkhe_cockpit_ecr_de_verifica_o_do_auditor_l5_componentes_aprimorados/code.html",
+      "catalogs": [
+        "common",
+        "stitch-cockpit"
+      ],
+      "theme": "stitch-cockpit-3a1413e1",
+      "titleKey": "stitch_cockpit.arkhe_cockpit_ecr_de_verifica_o_do_auditor_l5_co.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;\n      font-size: 16px;\n      line-height: 1;\n      display: inline-block;\n      vertical-align: middle;\n    }\n    .custom-scrollbar::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-track {\n      background: #0b0f14;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb {\n      background: #1e293b;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb:hover {\n      background: #4edea3;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-cockpit:arkhe_cockpit_ecr_de_verifica_o_do_auditor_l5",
+      "shell": "stitch",
+      "template": "templates/stitch-cockpit/arkhe_cockpit_ecr_de_verifica_o_do_auditor_l5.tpl.html",
+      "output": "stitch_arkhe_cockpit_design_system/stitch_arkhe_cockpit_design_system/arkhe_cockpit_ecr_de_verifica_o_do_auditor_l5/code.html",
+      "catalogs": [
+        "common",
+        "stitch-cockpit"
+      ],
+      "theme": "stitch-cockpit-3a1413e1",
+      "titleKey": "stitch_cockpit.arkhe_cockpit_ecr_de_verifica_o_do_auditor_l5.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;\n      font-size: 16px;\n      line-height: 1;\n      display: inline-block;\n      vertical-align: middle;\n    }\n    .custom-scrollbar::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-track {\n      background: #0b0f14;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb {\n      background: #1e293b;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb:hover {\n      background: #4edea3;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-cockpit:arkhe_cockpit_grafo_de_governan_a_e_autoridade_l",
+      "shell": "stitch",
+      "template": "templates/stitch-cockpit/arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.tpl.html",
+      "output": "stitch_arkhe_cockpit_design_system/stitch_arkhe_cockpit_design_system/arkhe_cockpit_grafo_de_governan_a_e_autoridade_l3/code.html",
+      "catalogs": [
+        "common",
+        "stitch-cockpit"
+      ],
+      "theme": "stitch-cockpit-3a1413e1",
+      "titleKey": "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_e_autoridade_l.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-size: 16px;\n      line-height: 1;\n      display: inline-block;\n      vertical-align: middle;\n    }\n    /* Millimeter grid backdrop for authority canvas */\n    .bg-grid-tech {\n      background-size: 24px 24px, 24px 24px, 120px 120px, 120px 120px;\n      background-image: \n        linear-gradient(to right, rgba(31, 41, 55, 0.45) 1px, transparent 1px),\n        linear-gradient(to bottom, rgba(31, 41, 55, 0.45) 1px, transparent 1px),\n        linear-gradient(to right, rgba(14, 165, 233, 0.12) 1px, transparent 1px),\n        linear-gradient(to bottom, rgba(14, 165, 233, 0.12) 1px, transparent 1px);\n    }\n    /* Pulsing glow keyframes */\n    @keyframes pulse-emerald {\n      0%, 100% { box-shadow: 0 0 10px rgba(16, 185, 129, 0.35); }\n      50% { box-shadow: 0 0 18px rgba(16, 185, 129, 0.65); }\n    }\n    @keyframes pulse-amber {\n      0%, 100% { box-shadow: 0 0 10px rgba(245, 158, 11, 0.35); }\n      50% { box-shadow: 0 0 20px rgba(245, 158, 11, 0.7); }\n    }\n    .glow-active-lemma {\n      animation: pulse-emerald 3s infinite ease-in-out;\n    }\n    .glow-active-conjecture {\n      animation: pulse-amber 2s infinite ease-in-out;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-cockpit:arkhe_cockpit_grafo_de_governan_a_l3_revoga_o_do",
+      "shell": "stitch",
+      "template": "templates/stitch-cockpit/arkhe_cockpit_grafo_de_governan_a_l3_revoga_o_do.tpl.html",
+      "output": "stitch_arkhe_cockpit_design_system/stitch_arkhe_cockpit_design_system/arkhe_cockpit_grafo_de_governan_a_l3_revoga_o_do_delegado_c_no_wormgraph/code.html",
+      "catalogs": [
+        "common",
+        "stitch-cockpit"
+      ],
+      "theme": "stitch-cockpit-3a1413e1",
+      "titleKey": "stitch_cockpit.arkhe_cockpit_grafo_de_governan_a_l3_revoga_o_do.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-size: 16px;\n      line-height: 1;\n      display: inline-block;\n      vertical-align: middle;\n    }\n    /* Millimeter grid backdrop for authority canvas */\n    .bg-grid-tech {\n      background-size: 24px 24px, 24px 24px, 120px 120px, 120px 120px;\n      background-image: \n        linear-gradient(to right, rgba(31, 41, 55, 0.45) 1px, transparent 1px),\n        linear-gradient(to bottom, rgba(31, 41, 55, 0.45) 1px, transparent 1px),\n        linear-gradient(to right, rgba(14, 165, 233, 0.12) 1px, transparent 1px),\n        linear-gradient(to bottom, rgba(14, 165, 233, 0.12) 1px, transparent 1px);\n    }\n    /* Pulsing glow keyframes */\n    @keyframes pulse-emerald {\n      0%, 100% { box-shadow: 0 0 10px rgba(16, 185, 129, 0.35); }\n      50% { box-shadow: 0 0 18px rgba(16, 185, 129, 0.65); }\n    }\n    @keyframes pulse-amber {\n      0%, 100% { box-shadow: 0 0 10px rgba(245, 158, 11, 0.35); }\n      50% { box-shadow: 0 0 20px rgba(245, 158, 11, 0.7); }\n    }\n    .glow-active-lemma {\n      animation: pulse-emerald 3s infinite ease-in-out;\n    }\n    .glow-active-conjecture {\n      animation: pulse-amber 2s infinite ease-in-out;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-cockpit:arkhe_cockpit_inspe_o_forense_tar_zst_internal_f",
+      "shell": "stitch",
+      "template": "templates/stitch-cockpit/arkhe_cockpit_inspe_o_forense_tar_zst_internal_f.tpl.html",
+      "output": "stitch_arkhe_cockpit_design_system/stitch_arkhe_cockpit_design_system/arkhe_cockpit_inspe_o_forense_tar.zst_internal_file_diff/code.html",
+      "catalogs": [
+        "common",
+        "stitch-cockpit"
+      ],
+      "theme": "stitch-cockpit-3a1413e1",
+      "titleKey": "stitch_cockpit.arkhe_cockpit_inspe_o_forense_tar_zst_internal_f.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;\n      font-size: 16px;\n      line-height: 1;\n      display: inline-block;\n      vertical-align: middle;\n    }\n    .custom-scrollbar::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-track {\n      background: #0b0f14;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb {\n      background: #1e293b;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb:hover {\n      background: #334155;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-cockpit:arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit",
+      "shell": "stitch",
+      "template": "templates/stitch-cockpit/arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.tpl.html",
+      "output": "stitch_arkhe_cockpit_design_system/stitch_arkhe_cockpit_design_system/arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit_stable/code.html",
+      "catalogs": [
+        "common",
+        "stitch-cockpit"
+      ],
+      "theme": "stitch-cockpit-23a5d121",
+      "titleKey": "stitch_cockpit.arkhe_cockpit_l0_reproducibilidade_alcan_ada_bit.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;\n      display: inline-block;\n      vertical-align: middle;\n      line-height: 1;\n    }\n    .custom-scrollbar::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-track {\n      background: #0b0f14;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb {\n      background: #1e293b;\n      border-radius: 2px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb:hover {\n      background: #334155;\n    }\n    .luminescent-emerald {\n      box-shadow: 0 0 16px rgba(16, 185, 129, 0.2);\n    }\n    .luminescent-glow-sm {\n      box-shadow: 0 0 8px rgba(78, 222, 163, 0.25);\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-cockpit:arkhe_cockpit_l1_l2_hardware_enclave_sealed_vaul",
+      "shell": "stitch",
+      "template": "templates/stitch-cockpit/arkhe_cockpit_l1_l2_hardware_enclave_sealed_vaul.tpl.html",
+      "output": "stitch_arkhe_cockpit_design_system/stitch_arkhe_cockpit_design_system/arkhe_cockpit_l1_l2_hardware_enclave_sealed_vaults/code.html",
+      "catalogs": [
+        "common",
+        "stitch-cockpit"
+      ],
+      "theme": "stitch-cockpit-23a5d121",
+      "titleKey": "stitch_cockpit.arkhe_cockpit_l1_l2_hardware_enclave_sealed_vaul.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-family: 'Material Symbols Outlined';\n      font-weight: normal;\n      font-style: normal;\n      font-size: 16px;\n      line-height: 1;\n      display: inline-block;\n      text-transform: none;\n      letter-spacing: normal;\n      word-wrap: normal;\n      white-space: nowrap;\n      direction: ltr;\n      vertical-align: middle;\n    }\n    .custom-scroll::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    .custom-scroll::-webkit-scrollbar-track {\n      background: #0b0f14;\n    }\n    .custom-scroll::-webkit-scrollbar-thumb {\n      background: #1e293b;\n      border-radius: 2px;\n    }\n    .custom-scroll::-webkit-scrollbar-thumb:hover {\n      background: #334155;\n    }\n    .hairline-grid {\n      background-size: 24px 24px;\n      background-image: \n        linear-gradient(to right, rgba(31, 41, 55, 0.4) 1px, transparent 1px),\n        linear-gradient(to bottom, rgba(31, 41, 55, 0.4) 1px, transparent 1px);\n    }\n    .glow-emerald {\n      box-shadow: 0 0 12px rgba(16, 185, 129, 0.22);\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-cockpit:arkhe_cockpit_l4_l7_protocol_strata_triad_triang",
+      "shell": "stitch",
+      "template": "templates/stitch-cockpit/arkhe_cockpit_l4_l7_protocol_strata_triad_triang.tpl.html",
+      "output": "stitch_arkhe_cockpit_design_system/stitch_arkhe_cockpit_design_system/arkhe_cockpit_l4_l7_protocol_strata_triad_triangulation/code.html",
+      "catalogs": [
+        "common",
+        "stitch-cockpit"
+      ],
+      "theme": "stitch-cockpit-3a1413e1",
+      "titleKey": "stitch_cockpit.arkhe_cockpit_l4_l7_protocol_strata_triad_triang.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;\n      font-size: 16px;\n      line-height: 1;\n    }\n    .custom-scrollbar::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-track {\n      background: #0b0f14;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb {\n      background: #1e293b;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb:hover {\n      background: #334155;\n    }\n    .glow-emerald {\n      box-shadow: 0 0 12px rgba(16, 185, 129, 0.25);\n    }\n    .glow-cyan {\n      box-shadow: 0 0 12px rgba(14, 165, 233, 0.25);\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-cockpit:arkhe_cockpit_l8_consensus_beacon_distribui_o_di",
+      "shell": "stitch",
+      "template": "templates/stitch-cockpit/arkhe_cockpit_l8_consensus_beacon_distribui_o_di.tpl.html",
+      "output": "stitch_arkhe_cockpit_design_system/stitch_arkhe_cockpit_design_system/arkhe_cockpit_l8_consensus_beacon_distribui_o_distribu_da/code.html",
+      "catalogs": [
+        "common",
+        "stitch-cockpit"
+      ],
+      "theme": "stitch-cockpit-23a5d121",
+      "titleKey": "stitch_cockpit.arkhe_cockpit_l8_consensus_beacon_distribui_o_di.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    /* Custom Surgical Terminal Enhancements */\n    body {\n      background-color: #0b0f14;\n      color: #e0e2ea;\n      font-feature-settings: \"cv02\", \"cv03\", \"cv04\", \"cv11\";\n      overflow-x: hidden;\n    }\n    .custom-scrollbar::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-track {\n      background: #0b0f14;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb {\n      background: #1e293b;\n      border-radius: 2px;\n    }\n    .custom-scrollbar::-webkit-scrollbar-thumb:hover {\n      background: #334155;\n    }\n    .glow-emerald {\n      box-shadow: 0 0 12px rgba(16, 185, 129, 0.22);\n    }\n    .glow-cyan {\n      box-shadow: 0 0 10px rgba(14, 165, 233, 0.25);\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-cockpit:arkhe_cockpit_l9_outer_boundary_observador_p_bli",
+      "shell": "stitch",
+      "template": "templates/stitch-cockpit/arkhe_cockpit_l9_outer_boundary_observador_p_bli.tpl.html",
+      "output": "stitch_arkhe_cockpit_design_system/stitch_arkhe_cockpit_design_system/arkhe_cockpit_l9_outer_boundary_observador_p_blico/code.html",
+      "catalogs": [
+        "common",
+        "stitch-cockpit"
+      ],
+      "theme": "stitch-cockpit-3a1413e1",
+      "titleKey": "stitch_cockpit.arkhe_cockpit_l9_outer_boundary_observador_p_bli.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;\n      display: inline-block;\n      vertical-align: middle;\n      line-height: 1;\n    }\n    .glow-emerald {\n      box-shadow: 0 0 14px rgba(16, 185, 129, 0.28);\n    }\n    .glow-cyan {\n      box-shadow: 0 0 12px rgba(14, 165, 233, 0.22);\n    }\n    .scanline {\n      background: repeating-linear-gradient(0deg, rgba(0, 0, 0, 0.15), rgba(0, 0, 0, 0.15) 1px, transparent 1px, transparent 2px);\n      pointer-events: none;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-cockpit:arkhe_cockpit_observador_e_transpar_ncia_p_blica",
+      "shell": "stitch",
+      "template": "templates/stitch-cockpit/arkhe_cockpit_observador_e_transpar_ncia_p_blica.tpl.html",
+      "output": "stitch_arkhe_cockpit_design_system/stitch_arkhe_cockpit_design_system/arkhe_cockpit_observador_e_transpar_ncia_p_blica_l9/code.html",
+      "catalogs": [
+        "common",
+        "stitch-cockpit"
+      ],
+      "theme": "stitch-cockpit-3a1413e1",
+      "titleKey": "stitch_cockpit.arkhe_cockpit_observador_e_transpar_ncia_p_blica.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    /* Custom scrollbar and terminal glow adjustments */\n    ::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    ::-webkit-scrollbar-track {\n      background: #0b0f14;\n    }\n    ::-webkit-scrollbar-thumb {\n      background: #1e293b;\n      border-radius: 2px;\n    }\n    ::-webkit-scrollbar-thumb:hover {\n      background: #334155;\n    }\n    .sentinel-pulse {\n      box-shadow: 0 0 10px rgba(16, 185, 129, 0.35);\n    }\n    .alert-glow {\n      box-shadow: 0 0 12px rgba(244, 63, 94, 0.4);\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-cockpit:arkhe_cockpit_release_pipeline_l7_l8",
+      "shell": "stitch",
+      "template": "templates/stitch-cockpit/arkhe_cockpit_release_pipeline_l7_l8.tpl.html",
+      "output": "stitch_arkhe_cockpit_design_system/stitch_arkhe_cockpit_design_system/arkhe_cockpit_release_pipeline_l7_l8/code.html",
+      "catalogs": [
+        "common",
+        "stitch-cockpit"
+      ],
+      "theme": "stitch-cockpit-23a5d121",
+      "titleKey": "stitch_cockpit.arkhe_cockpit_release_pipeline_l7_l8.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    /* Custom scanline and hairline scrollbars */\n    ::-webkit-scrollbar {\n      width: 4px;\n      height: 4px;\n    }\n    ::-webkit-scrollbar-track {\n      background: #0b0f14;\n    }\n    ::-webkit-scrollbar-thumb {\n      background: #1e293b;\n      border-radius: 0px;\n    }\n    ::-webkit-scrollbar-thumb:hover {\n      background: #4edea3;\n    }\n    .grid-bg-overlay {\n      background-image: linear-gradient(to right, rgba(31, 41, 55, 0.25) 1px, transparent 1px),\n                        linear-gradient(to bottom, rgba(31, 41, 55, 0.25) 1px, transparent 1px);\n      background-size: 24px 24px;\n    }\n    .pulse-glow-emerald {\n      box-shadow: 0 0 10px rgba(16, 185, 129, 0.35);\n    }\n    .pulse-glow-cyan {\n      box-shadow: 0 0 10px rgba(14, 165, 233, 0.35);\n    }\n    .pulse-glow-amber {\n      box-shadow: 0 0 10px rgba(245, 158, 11, 0.35);\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-cockpit:arkhe_cockpit_vis_o_do_maintainer_1",
+      "shell": "stitch",
+      "template": "templates/stitch-cockpit/arkhe_cockpit_vis_o_do_maintainer_1.tpl.html",
+      "output": "stitch_arkhe_cockpit_design_system/stitch_arkhe_cockpit_design_system/arkhe_cockpit_vis_o_do_maintainer_1/code.html",
+      "catalogs": [
+        "common",
+        "stitch-cockpit"
+      ],
+      "theme": "stitch-cockpit-3a1413e1",
+      "titleKey": "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_1.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-size: 16px;\n      line-height: 1;\n      display: inline-block;\n      vertical-align: middle;\n    }\n    /* Ambient Glow Utilities matching design specs */\n    .glow-verified {\n      box-shadow: 0 0 12px rgba(16, 185, 129, 0.25);\n    }\n    .glow-conjecture {\n      box-shadow: 0 0 12px rgba(245, 158, 11, 0.22);\n    }\n    .glow-pending {\n      box-shadow: 0 0 12px rgba(14, 165, 233, 0.22);\n    }\n    .pulse-subtle {\n      animation: pulseSubtle 2.5s infinite ease-in-out;\n    }\n    @keyframes pulseSubtle {\n      0%, 100% { opacity: 1; }\n      50% { opacity: 0.45; }\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-cockpit:arkhe_cockpit_vis_o_do_maintainer_2",
+      "shell": "stitch",
+      "template": "templates/stitch-cockpit/arkhe_cockpit_vis_o_do_maintainer_2.tpl.html",
+      "output": "stitch_arkhe_cockpit_design_system/stitch_arkhe_cockpit_design_system/arkhe_cockpit_vis_o_do_maintainer_2/code.html",
+      "catalogs": [
+        "common",
+        "stitch-cockpit"
+      ],
+      "theme": "stitch-cockpit-3a1413e1",
+      "titleKey": "stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.page_title",
+      "htmlAttrs": "class=\"dark\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-size: 16px;\n      line-height: 1;\n      display: inline-block;\n      vertical-align: middle;\n    }\n    .glow-verified {\n      box-shadow: 0 0 12px rgba(16, 185, 129, 0.25);\n    }\n    .glow-conjecture {\n      box-shadow: 0 0 12px rgba(245, 158, 11, 0.22);\n    }\n    .glow-pending {\n      box-shadow: 0 0 12px rgba(14, 165, 233, 0.22);\n    }\n    .pulse-subtle {\n      animation: pulseSubtle 2.5s infinite ease-in-out;\n    }\n    @keyframes pulseSubtle {\n      0%, 100% { opacity: 1; }\n      50% { opacity: 0.45; }\n    }\n    /* Tooltip Helper */\n    .has-tooltip {\n      position: relative;\n    }\n    .has-tooltip:hover .tooltip-content {\n      visibility: visible;\n      opacity: 1;\n      transform: translateY(0);\n    }\n    .tooltip-content {\n      visibility: hidden;\n      opacity: 0;\n      transform: translateY(4px);\n      transition: opacity 0.15s ease, transform 0.15s ease;\n      position: absolute;\n      bottom: calc(100% + 6px);\n      left: 50%;\n      transform: translateX(-50%);\n      z-index: 60;\n      white-space: nowrap;\n      pointer-events: none;\n    }\n    /* Custom Slider & Checkbox styling */\n    input[type=range]::-webkit-slider-thumb {\n      height: 14px;\n      width: 14px;\n      border-radius: 2px;\n      background: #4edea3;\n      cursor: pointer;\n      -webkit-appearance: none;\n      box-shadow: 0 0 8px rgba(78, 222, 163, 0.6);\n    }\n    details summary::-webkit-details-marker {\n      display:none;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-os:consola_de_paragem_de_emerg_ncia_ecr_36",
+      "shell": "stitch",
+      "template": "templates/stitch-os/consola_de_paragem_de_emerg_ncia_ecr_36.tpl.html",
+      "output": "stitch_arkhe_os_design_system/stitch_arkhe_os_design_system/consola_de_paragem_de_emerg_ncia_ecr_36/code.html",
+      "catalogs": [
+        "common",
+        "stitch-os"
+      ],
+      "theme": "stitch-os-e477ab0b",
+      "titleKey": "stitch_os.consola_de_paragem_de_emerg_ncia_ecr_36.page_title",
+      "htmlAttrs": "class=\"light\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap"
+    },
+    {
+      "id": "stitch-os:desktop_shell_command_palette_ecr_3",
+      "shell": "stitch",
+      "template": "templates/stitch-os/desktop_shell_command_palette_ecr_3.tpl.html",
+      "output": "stitch_arkhe_os_design_system/stitch_arkhe_os_design_system/desktop_shell_command_palette_ecr_3/code.html",
+      "catalogs": [
+        "common",
+        "stitch-os"
+      ],
+      "theme": "stitch-os-e477ab0b",
+      "titleKey": "stitch_os.desktop_shell_command_palette_ecr_3.page_title",
+      "htmlAttrs": "class=\"h-full bg-canvas-subtle\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap"
+    },
+    {
+      "id": "stitch-os:execu_es_agendadas_calend_rio_ecr_63",
+      "shell": "stitch",
+      "template": "templates/stitch-os/execu_es_agendadas_calend_rio_ecr_63.tpl.html",
+      "output": "stitch_arkhe_os_design_system/stitch_arkhe_os_design_system/execu_es_agendadas_calend_rio_ecr_63/code.html",
+      "catalogs": [
+        "common",
+        "stitch-os"
+      ],
+      "theme": "stitch-os-e477ab0b",
+      "titleKey": "stitch_os.execu_es_agendadas_calend_rio_ecr_63.page_title",
+      "htmlAttrs": "class=\"h-full bg-canvas-subtle\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap"
+    },
+    {
+      "id": "stitch-os:first_run_wizard_ecr_1",
+      "shell": "stitch",
+      "template": "templates/stitch-os/first_run_wizard_ecr_1.tpl.html",
+      "output": "stitch_arkhe_os_design_system/stitch_arkhe_os_design_system/first_run_wizard_ecr_1/code.html",
+      "catalogs": [
+        "common",
+        "stitch-os"
+      ],
+      "theme": "stitch-os-67e52d83",
+      "titleKey": "stitch_os.first_run_wizard_ecr_1.page_title",
+      "htmlAttrs": "class=\"h-full bg-background\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap"
+    },
+    {
+      "id": "stitch-os:galeria_de_artefactos_grafo_de_mem_ria_ecr_62",
+      "shell": "stitch",
+      "template": "templates/stitch-os/galeria_de_artefactos_grafo_de_mem_ria_ecr_62.tpl.html",
+      "output": "stitch_arkhe_os_design_system/stitch_arkhe_os_design_system/galeria_de_artefactos_grafo_de_mem_ria_ecr_62/code.html",
+      "catalogs": [
+        "common",
+        "stitch-os"
+      ],
+      "theme": "stitch-os-e477ab0b",
+      "titleKey": "stitch_os.galeria_de_artefactos_grafo_de_mem_ria_ecr_62.page_title",
+      "htmlAttrs": "class=\"h-full\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap"
+    },
+    {
+      "id": "stitch-os:gest_o_de_servidores_mcp_ecr_61",
+      "shell": "stitch",
+      "template": "templates/stitch-os/gest_o_de_servidores_mcp_ecr_61.tpl.html",
+      "output": "stitch_arkhe_os_design_system/stitch_arkhe_os_design_system/gest_o_de_servidores_mcp_ecr_61/code.html",
+      "catalogs": [
+        "common",
+        "stitch-os"
+      ],
+      "theme": "stitch-os-e477ab0b",
+      "titleKey": "stitch_os.gest_o_de_servidores_mcp_ecr_61.page_title",
+      "htmlAttrs": "class=\"h-full bg-background text-text-primary\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap"
+    },
+    {
+      "id": "stitch-os:hist_rico_de_checkpoints_do_wormgraph",
+      "shell": "stitch",
+      "template": "templates/stitch-os/hist_rico_de_checkpoints_do_wormgraph.tpl.html",
+      "output": "stitch_arkhe_os_design_system/stitch_arkhe_os_design_system/hist_rico_de_checkpoints_do_wormgraph/code.html",
+      "catalogs": [
+        "common",
+        "stitch-os"
+      ],
+      "theme": "stitch-os-e477ab0b",
+      "titleKey": "stitch_os.hist_rico_de_checkpoints_do_wormgraph.page_title",
+      "htmlAttrs": "class=\"h-full bg-background\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-family: 'Material Symbols Outlined';\n      font-weight: normal;\n      font-style: normal;\n      font-size: 18px;\n      line-height: 1;\n      display: inline-block;\n      white-space: nowrap;\n      word-wrap: normal;\n      direction: ltr;\n      -webkit-font-smoothing: antialiased;\n      vertical-align: middle;\n    }\n    /* Subtle custom scrollbar for dense tables */\n    ::-webkit-scrollbar {\n      width: 6px;\n      height: 6px;\n    }\n    ::-webkit-scrollbar-track {\n      background: #F9FAFB;\n    }\n    ::-webkit-scrollbar-thumb {\n      background: #CBD5E1;\n      border-radius: 2px;\n    }\n    ::-webkit-scrollbar-thumb:hover {\n      background: #94A3B8;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-os:inspetor_de_atesta_o_tee_hardware_enclave_ecr_14",
+      "shell": "stitch",
+      "template": "templates/stitch-os/inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.tpl.html",
+      "output": "stitch_arkhe_os_design_system/stitch_arkhe_os_design_system/inspetor_de_atesta_o_tee_hardware_enclave_ecr_14/code.html",
+      "catalogs": [
+        "common",
+        "stitch-os"
+      ],
+      "theme": "stitch-os-e477ab0b",
+      "titleKey": "stitch_os.inspetor_de_atesta_o_tee_hardware_enclave_ecr_14.page_title",
+      "htmlAttrs": "",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap"
+    },
+    {
+      "id": "stitch-os:lock_screen_desbloqueio_do_n_ecr_2",
+      "shell": "stitch",
+      "template": "templates/stitch-os/lock_screen_desbloqueio_do_n_ecr_2.tpl.html",
+      "output": "stitch_arkhe_os_design_system/stitch_arkhe_os_design_system/lock_screen_desbloqueio_do_n_ecr_2/code.html",
+      "catalogs": [
+        "common",
+        "stitch-os"
+      ],
+      "theme": "stitch-os-e477ab0b",
+      "titleKey": "stitch_os.lock_screen_desbloqueio_do_n_ecr_2.page_title",
+      "htmlAttrs": "class=\"h-full bg-background\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap"
+    },
+    {
+      "id": "stitch-os:modal_de_aprova_o_de_execu_o_m24",
+      "shell": "stitch",
+      "template": "templates/stitch-os/modal_de_aprova_o_de_execu_o_m24.tpl.html",
+      "output": "stitch_arkhe_os_design_system/stitch_arkhe_os_design_system/modal_de_aprova_o_de_execu_o_m24/code.html",
+      "catalogs": [
+        "common",
+        "stitch-os"
+      ],
+      "theme": "stitch-os-e477ab0b",
+      "titleKey": "stitch_os.modal_de_aprova_o_de_execu_o_m24.page_title",
+      "htmlAttrs": "class=\"h-full\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap"
+    },
+    {
+      "id": "stitch-os:modal_de_emiss_o_de_mandato_prova_kya_m19",
+      "shell": "stitch",
+      "template": "templates/stitch-os/modal_de_emiss_o_de_mandato_prova_kya_m19.tpl.html",
+      "output": "stitch_arkhe_os_design_system/stitch_arkhe_os_design_system/modal_de_emiss_o_de_mandato_prova_kya_m19/code.html",
+      "catalogs": [
+        "common",
+        "stitch-os"
+      ],
+      "theme": "stitch-os-67e52d83",
+      "titleKey": "stitch_os.modal_de_emiss_o_de_mandato_prova_kya_m19.page_title",
+      "htmlAttrs": "",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap"
+    },
+    {
+      "id": "stitch-os:modal_de_resultado_de_verifica_o_m3_m20",
+      "shell": "stitch",
+      "template": "templates/stitch-os/modal_de_resultado_de_verifica_o_m3_m20.tpl.html",
+      "output": "stitch_arkhe_os_design_system/stitch_arkhe_os_design_system/modal_de_resultado_de_verifica_o_m3_m20/code.html",
+      "catalogs": [
+        "common",
+        "stitch-os"
+      ],
+      "theme": "stitch-os-e477ab0b",
+      "titleKey": "stitch_os.modal_de_resultado_de_verifica_o_m3_m20.page_title",
+      "htmlAttrs": "",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap",
+      "extraHead": "<style>\n    .material-symbols-outlined {\n      font-family: 'Material Symbols Outlined';\n      font-weight: normal;\n      font-style: normal;\n      font-size: 18px;\n      line-height: 1;\n      letter-spacing: normal;\n      text-transform: none;\n      display: inline-block;\n      white-space: nowrap;\n      word-wrap: normal;\n      direction: ltr;\n      -webkit-font-feature-settings: 'liga';\n      -webkit-font-smoothing: antialiased;\n    }\n    /* Tabular numeric alignment */\n    .tabular-nums {\n      font-variant-numeric: tabular-nums;\n    }\n    /* Restrained scrollbar */\n    ::-webkit-scrollbar {\n      width: 6px;\n      height: 6px;\n    }\n    ::-webkit-scrollbar-track {\n      background: #F9FAFB;\n    }\n    ::-webkit-scrollbar-thumb {\n      background: #CBD5E1;\n      border-radius: 2px;\n    }\n    ::-webkit-scrollbar-thumb:hover {\n      background: #94A3B8;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-os:registo_de_agentes_passaporte_kya_ecr_19_20",
+      "shell": "stitch",
+      "template": "templates/stitch-os/registo_de_agentes_passaporte_kya_ecr_19_20.tpl.html",
+      "output": "stitch_arkhe_os_design_system/stitch_arkhe_os_design_system/registo_de_agentes_passaporte_kya_ecr_19_20/code.html",
+      "catalogs": [
+        "common",
+        "stitch-os"
+      ],
+      "theme": "stitch-os-e477ab0b",
+      "titleKey": "stitch_os.registo_de_agentes_passaporte_kya_ecr_19_20.page_title",
+      "htmlAttrs": "class=\"light\"",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap",
+      "extraHead": "<style>\n    body {\n      background-color: #fcf8fa;\n      color: #111827;\n      font-family: 'Inter', sans-serif;\n      -webkit-font-smoothing: antialiased;\n    }\n    .material-symbols-outlined {\n      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;\n      font-size: 18px;\n      line-height: 1;\n      display: inline-block;\n      vertical-align: middle;\n    }\n    .font-mono-code {\n      font-family: 'JetBrains Mono', monospace;\n    }\n  </style>"
+    },
+    {
+      "id": "stitch-os:registo_de_revoga_o_bitstring_status_list_ecr_29",
+      "shell": "stitch",
+      "template": "templates/stitch-os/registo_de_revoga_o_bitstring_status_list_ecr_29.tpl.html",
+      "output": "stitch_arkhe_os_design_system/stitch_arkhe_os_design_system/registo_de_revoga_o_bitstring_status_list_ecr_29/code.html",
+      "catalogs": [
+        "common",
+        "stitch-os"
+      ],
+      "theme": "stitch-os-e477ab0b",
+      "titleKey": "stitch_os.registo_de_revoga_o_bitstring_status_list_ecr_29.page_title",
+      "htmlAttrs": "",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap"
+    },
+    {
+      "id": "stitch-os:verifica_o_de_transa_o_pix_recibo_mmr",
+      "shell": "stitch",
+      "template": "templates/stitch-os/verifica_o_de_transa_o_pix_recibo_mmr.tpl.html",
+      "output": "stitch_arkhe_os_design_system/stitch_arkhe_os_design_system/verifica_o_de_transa_o_pix_recibo_mmr/code.html",
+      "catalogs": [
+        "common",
+        "stitch-os"
+      ],
+      "theme": "stitch-os-b1f4031c",
+      "titleKey": "stitch_os.verifica_o_de_transa_o_pix_recibo_mmr.page_title",
+      "htmlAttrs": "",
+      "fontHref": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap"
+    }
+  ],
+  "bundles": [
+    {
+      "output": "apps/chladni-dashboard/public/i18n/pt-BR.json",
+      "catalogs": [
+        "common",
+        "chladni"
+      ]
+    }
+  ]
+}

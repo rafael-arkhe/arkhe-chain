@@ -245,62 +245,295 @@ fn envelope_deserialization_rejects_unknown_fields() {
     assert!(parsed.is_err());
 }
 
-#[test]
-fn sidecar_standard_verdict_binds_valid_and_rejects_untrusted_or_mismatched() {
-    use arkhe_verify_core::c2pa::signature::{verify_with_sidecar_verdict, SIDECAR_PROFILE};
+fn build_es256_fixture(
+    claim_value: &Value,
+    not_before: u64,
+    not_after: u64,
+    ca_flag: bool,
+) -> (String, String, String) {
+    use arkhe_verify_core::c2pa::claim::canonicalize_claim_v2;
+    use arkhe_verify_core::c2pa::cose::{
+        build_p256_cert_der, cose_sig_structure, encode_cose_protected_header, encode_cose_sign1,
+        COSE_ALG_ES256,
+    };
+    use arkhe_verify_core::c2pa::signature::STANDARD_PROFILE;
+    use p256::ecdsa::{signature::Signer as _, Signature as P256Signature, SigningKey as P256Key};
 
-    let claim = claim();
-    let signature = signed(&claim, "signer-1", "arkhe.test", "Ed25519");
-    let env = envelope(&claim, "signer-1", "arkhe.test", "Ed25519", &signature);
-    let root_json = roots(active_root());
+    let ca_key = P256Key::from_slice(&[0x11u8; 32]).unwrap();
+    let leaf_key = P256Key::from_slice(&[0x22u8; 32]).unwrap();
+    let ca_der = build_p256_cert_der(
+        1,
+        "Arkhe C2PA Test Root CA",
+        "Arkhe C2PA Test Root CA",
+        not_before,
+        not_after,
+        ca_key.verifying_key(),
+        &ca_key,
+        ca_flag,
+    )
+    .unwrap();
+    let leaf_der = build_p256_cert_der(
+        2,
+        "Arkhe C2PA Signer",
+        "Arkhe C2PA Test Root CA",
+        not_before,
+        not_after,
+        leaf_key.verifying_key(),
+        &ca_key,
+        false,
+    )
+    .unwrap();
 
-    // Local-only mode when sidecar verdict is None
-    let local = verify_with_sidecar_verdict(&env, &root_json, None).unwrap();
-    assert_eq!(local.c2pa_standard_validation, "NOT_PERFORMED");
-    assert!(local.findings.iter().any(|f| f.contains("local-only")));
+    let canonical = canonicalize_claim_v2(claim_value).unwrap();
+    let protected = encode_cose_protected_header(COSE_ALG_ES256, std::slice::from_ref(&leaf_der));
+    let sig_structure = cose_sig_structure(&protected, &canonical);
+    let sig: P256Signature = leaf_key.sign(&sig_structure);
+    let cose_bytes = encode_cose_sign1(
+        COSE_ALG_ES256,
+        std::slice::from_ref(&leaf_der),
+        &sig.to_bytes()[..],
+    );
 
-    let valid_sidecar = json!({
+    let env_json = serde_json::to_string(&json!({
         "schema": 1,
-        "profile": SIDECAR_PROFILE,
-        "status": "C2PA_STANDARD_VALID",
-        "c2pa_standard_validation": "VALID",
-        "provenance_verification": "VERIFIED",
-        "asset_sha256": "a".repeat(64),
-        "trust_anchors_sha256": "b".repeat(64),
-        "claim_canonical_sha256": local.claim_canonical_sha256,
-        "manifest_label": "urn:uuid:test-manifest",
-        "trust_chain_valid": true,
-        "ocsp_network_disabled": true,
-        "authority": false,
-        "findings": ["standard C2PA COSE_Sign1 verified offline"]
-    });
-    let merged =
-        verify_with_sidecar_verdict(&env, &root_json, Some(&valid_sidecar.to_string())).unwrap();
-    assert_eq!(merged.status, "SIGNATURE_VALID");
-    assert_eq!(merged.signature_verified, true);
-    assert_eq!(merged.c2pa_standard_validation, "VALID");
-    assert_eq!(merged.provenance_verification, "VERIFIED");
-    assert!(!merged.authority);
+        "profile": STANDARD_PROFILE,
+        "claim": claim_value,
+        "cose_sign1_hex": hex::encode(&cose_bytes),
+    }))
+    .unwrap();
+    let roots_json = serde_json::to_string(&json!({
+        "schema": 1,
+        "profile": STANDARD_PROFILE,
+        "evaluation_time_unix": 1770000000u64,
+        "anchors": [{
+            "anchor_id": "arkhe-c2pa-root-1",
+            "issuer_label": "Arkhe C2PA Test Root CA",
+            "cert_der_hex": hex::encode(&ca_der),
+            "status": "active",
+        }],
+    }))
+    .unwrap();
+    (env_json, roots_json, hex::encode(&cose_bytes))
+}
 
-    // Untrusted sidecar verdict fails closed even if local Ed25519 verified
-    let mut untrusted = valid_sidecar.clone();
-    untrusted["status"] = json!("TRUST_ROOT_REJECTED");
-    untrusted["c2pa_standard_validation"] = json!("UNTRUSTED");
-    untrusted["provenance_verification"] = json!("FAILED");
-    untrusted["trust_chain_valid"] = json!(false);
-    let rejected =
-        verify_with_sidecar_verdict(&env, &root_json, Some(&untrusted.to_string())).unwrap();
-    assert_eq!(rejected.status, "TRUST_ROOT_REJECTED");
-    assert!(!rejected.signature_verified);
-    assert_eq!(rejected.c2pa_standard_validation, "UNTRUSTED");
+#[test]
+fn standard_cose_es256_x509_chain_verifies_offline() {
+    use arkhe_verify_core::c2pa::signature::{verify_standard, STANDARD_PROFILE};
 
-    // Claim digest mismatch is an error
-    let mut mismatched = valid_sidecar.clone();
-    mismatched["claim_canonical_sha256"] = json!("0".repeat(64));
-    assert!(verify_with_sidecar_verdict(&env, &root_json, Some(&mismatched.to_string())).is_err());
+    let document: Value =
+        serde_json::from_str(include_str!("../../../vectors/c2pa/valid-minimal.json")).unwrap();
+    let (env_json, roots_json, _) =
+        build_es256_fixture(&document["input"]["claim_v2"], 1700000000, 1900000000, true);
 
-    // Sidecar verdict without offline/OCSP-disabled flag is rejected
-    let mut online = valid_sidecar.clone();
-    online["ocsp_network_disabled"] = json!(false);
-    assert!(verify_with_sidecar_verdict(&env, &root_json, Some(&online.to_string())).is_err());
+    let via_standard = verify_standard(&env_json, &roots_json).unwrap();
+    let via_dispatch = verify(&env_json, &roots_json).unwrap();
+    for res in [via_standard, via_dispatch] {
+        assert_eq!(res.profile, STANDARD_PROFILE);
+        assert_eq!(res.status, "SIGNATURE_VALID");
+        assert!(res.signature_verified);
+        assert_eq!(res.trust_root_status, "ACTIVE");
+        assert_eq!(res.c2pa_standard_validation, "COSE_SIGN1_X509_VERIFIED");
+        assert_eq!(res.provenance_verification, "OFFLINE_X509_CHAIN_VERIFIED");
+        assert!(!res.authority);
+        assert_eq!(res.signer_kid.as_deref(), Some("Arkhe C2PA Signer"));
+        assert_eq!(
+            res.signer_issuer.as_deref(),
+            Some("Arkhe C2PA Test Root CA")
+        );
+    }
+}
+
+#[test]
+fn standard_cose_eddsa_three_cert_chain_with_intermediate_verifies() {
+    use arkhe_verify_core::c2pa::claim::canonicalize_claim_v2;
+    use arkhe_verify_core::c2pa::cose::{
+        build_ed25519_cert_der, cose_sig_structure, encode_cose_protected_header,
+        encode_cose_sign1, COSE_ALG_EDDSA,
+    };
+    use arkhe_verify_core::c2pa::signature::{verify_standard, STANDARD_PROFILE};
+
+    let root_key = SigningKey::from_bytes(&[0x31u8; 32]);
+    let inter_key = SigningKey::from_bytes(&[0x32u8; 32]);
+    let leaf_key = SigningKey::from_bytes(&[0x33u8; 32]);
+
+    let root_der = build_ed25519_cert_der(
+        1,
+        "Arkhe Ed25519 Root CA",
+        "Arkhe Ed25519 Root CA",
+        1700000000,
+        1900000000,
+        &root_key.verifying_key(),
+        &root_key,
+        true,
+    )
+    .unwrap();
+    let inter_der = build_ed25519_cert_der(
+        2,
+        "Arkhe Ed25519 Intermediate CA",
+        "Arkhe Ed25519 Root CA",
+        1700000000,
+        1900000000,
+        &inter_key.verifying_key(),
+        &root_key,
+        true,
+    )
+    .unwrap();
+    let leaf_der = build_ed25519_cert_der(
+        3,
+        "Arkhe Ed25519 Leaf Signer",
+        "Arkhe Ed25519 Intermediate CA",
+        1700000000,
+        1900000000,
+        &leaf_key.verifying_key(),
+        &inter_key,
+        false,
+    )
+    .unwrap();
+
+    let claim_val = claim();
+    let canonical = canonicalize_claim_v2(&claim_val).unwrap();
+    let chain = vec![leaf_der, inter_der];
+    let protected = encode_cose_protected_header(COSE_ALG_EDDSA, &chain);
+    let sig_structure = cose_sig_structure(&protected, &canonical);
+    let sig = leaf_key.sign(&sig_structure);
+    let cose_bytes = encode_cose_sign1(COSE_ALG_EDDSA, &chain, &sig.to_bytes());
+
+    let env_json = serde_json::to_string(&json!({
+        "schema": 1,
+        "profile": STANDARD_PROFILE,
+        "claim": claim_val,
+        "cose_sign1_hex": hex::encode(&cose_bytes),
+    }))
+    .unwrap();
+    let roots_json = serde_json::to_string(&json!({
+        "schema": 1,
+        "profile": STANDARD_PROFILE,
+        "evaluation_time_unix": 1770000000u64,
+        "anchors": [{
+            "anchor_id": "arkhe-ed25519-root",
+            "issuer_label": "Arkhe Ed25519 Root CA",
+            "cert_der_hex": hex::encode(&root_der),
+            "status": "active",
+        }],
+    }))
+    .unwrap();
+
+    let res = verify_standard(&env_json, &roots_json).unwrap();
+    assert_eq!(res.status, "SIGNATURE_VALID");
+    assert!(res.signature_verified);
+    assert_eq!(res.c2pa_standard_validation, "COSE_SIGN1_X509_VERIFIED");
+    assert_eq!(res.provenance_verification, "OFFLINE_X509_CHAIN_VERIFIED");
+    assert!(!res.authority);
+}
+
+#[test]
+fn standard_cose_rejects_tampered_claim_and_tampered_signature() {
+    use arkhe_verify_core::c2pa::signature::verify_standard;
+
+    let orig_claim = claim();
+    let (env_json, roots_json, cose_hex) =
+        build_es256_fixture(&orig_claim, 1700000000, 1900000000, true);
+
+    // Tampered claim
+    let mut env_val: Value = serde_json::from_str(&env_json).unwrap();
+    env_val["claim"]["instanceID"] = json!("urn:arkhe:tampered");
+    let res = verify_standard(&env_val.to_string(), &roots_json).unwrap();
+    assert_eq!(res.status, "SIGNATURE_INVALID");
+    assert!(!res.signature_verified);
+    assert_eq!(res.c2pa_standard_validation, "FAILED");
+    assert!(!res.authority);
+
+    // Tampered signature byte (flip last byte of COSE_Sign1)
+    let mut cose_bytes = hex::decode(&cose_hex).unwrap();
+    let last = cose_bytes.len() - 1;
+    cose_bytes[last] ^= 0xff;
+    let mut env_sig: Value = serde_json::from_str(&env_json).unwrap();
+    env_sig["cose_sign1_hex"] = json!(hex::encode(&cose_bytes));
+    let res2 = verify_standard(&env_sig.to_string(), &roots_json).unwrap();
+    assert_eq!(res2.status, "SIGNATURE_INVALID");
+    assert!(!res2.signature_verified);
+    assert_eq!(res2.c2pa_standard_validation, "FAILED");
+    assert!(!res2.authority);
+}
+
+#[test]
+fn standard_cose_rejects_expired_revoked_untrusted_and_non_ca_chains() {
+    use arkhe_verify_core::c2pa::signature::verify_standard;
+
+    let orig_claim = claim();
+    let (env_json, roots_json, _) = build_es256_fixture(&orig_claim, 1700000000, 1800000000, true);
+
+    // Expired at evaluation_time_unix
+    let mut expired_roots: Value = serde_json::from_str(&roots_json).unwrap();
+    expired_roots["evaluation_time_unix"] = json!(1850000000u64);
+    let res_exp = verify_standard(&env_json, &expired_roots.to_string()).unwrap();
+    assert_eq!(res_exp.status, "CERTIFICATE_INVALID");
+    assert!(!res_exp.signature_verified);
+    assert_eq!(res_exp.c2pa_standard_validation, "FAILED");
+
+    // Revoked anchor
+    let mut revoked_roots: Value = serde_json::from_str(&roots_json).unwrap();
+    revoked_roots["anchors"][0]["status"] = json!("revoked");
+    let res_rev = verify_standard(&env_json, &revoked_roots.to_string()).unwrap();
+    assert_eq!(res_rev.status, "TRUST_ROOT_REJECTED");
+    assert_eq!(res_rev.trust_root_status, "REVOKED");
+    assert!(!res_rev.signature_verified);
+
+    // Non-CA anchor rejected
+    let (non_ca_env, non_ca_roots, _) =
+        build_es256_fixture(&orig_claim, 1700000000, 1900000000, false);
+    let res_non_ca = verify_standard(&non_ca_env, &non_ca_roots).unwrap();
+    assert_eq!(res_non_ca.status, "TRUST_ROOT_REJECTED");
+    assert!(!res_non_ca.signature_verified);
+}
+
+#[test]
+fn standard_cose_rejects_oversize_input_and_unsupported_alg() {
+    use arkhe_verify_core::c2pa::cose::{build_p256_cert_der, encode_cose_sign1};
+    use arkhe_verify_core::c2pa::signature::{
+        verify_standard, MAX_STANDARD_INPUT_BYTES, STANDARD_PROFILE,
+    };
+    use p256::ecdsa::SigningKey as P256Key;
+
+    let huge = " ".repeat(MAX_STANDARD_INPUT_BYTES + 1);
+    assert!(verify_standard(&huge, "{}").is_err());
+
+    let ca_key = P256Key::from_slice(&[0x11u8; 32]).unwrap();
+    let ca_der = build_p256_cert_der(
+        1,
+        "Arkhe Root",
+        "Arkhe Root",
+        1700000000,
+        1900000000,
+        ca_key.verifying_key(),
+        &ca_key,
+        true,
+    )
+    .unwrap();
+    // Unsupported COSE alg -37 (PS256)
+    let cose_bytes = encode_cose_sign1(-37, std::slice::from_ref(&ca_der), &[0u8; 64]);
+    let env_json = serde_json::to_string(&json!({
+        "schema": 1,
+        "profile": STANDARD_PROFILE,
+        "claim": claim(),
+        "cose_sign1_hex": hex::encode(&cose_bytes),
+    }))
+    .unwrap();
+    let roots_json = serde_json::to_string(&json!({
+        "schema": 1,
+        "profile": STANDARD_PROFILE,
+        "evaluation_time_unix": 1770000000u64,
+        "anchors": [{
+            "anchor_id": "root-1",
+            "issuer_label": "Arkhe Root",
+            "cert_der_hex": hex::encode(&ca_der),
+            "status": "active",
+        }],
+    }))
+    .unwrap();
+    let res = verify_standard(&env_json, &roots_json).unwrap();
+    assert_eq!(res.status, "SIGNATURE_UNSUPPORTED");
+    assert!(!res.signature_verified);
+    assert_eq!(res.c2pa_standard_validation, "UNSUPPORTED");
+    assert!(!res.authority);
 }

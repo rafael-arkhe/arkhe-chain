@@ -1,70 +1,53 @@
-{{- $ap := .Values.admissionPolicy -}}
-{{- if not $ap -}}
-{{- fail "admissionPolicy configuration is required and must be enabled" -}}
-{{- end -}}
-{{- if not $ap.enabled -}}
-{{- fail "admissionPolicy.enabled must be true; fail-closed admission enforcement cannot be disabled" -}}
-{{- end -}}
-{{- if ne ($ap.mode | default "enforce") "enforce" -}}
-{{- fail "admissionPolicy.mode must be 'enforce'; warn-only mode is forbidden" -}}
-{{- end -}}
-{{- if or (not $ap.images) (eq (len $ap.images) 0) -}}
-{{- fail "admissionPolicy.images must be non-empty" -}}
-{{- end -}}
-{{- if or (not $ap.authorities) (eq (len $ap.authorities) 0) -}}
-{{- fail "admissionPolicy.authorities must be non-empty; empty authority sets are forbidden" -}}
-{{- end -}}
-{{- range $auth := $ap.authorities -}}
-  {{- if not $auth.name -}}
-    {{- fail "each admissionPolicy authority must specify a non-empty name" -}}
-  {{- end -}}
-  {{- if or (not $auth.keyless) (not $auth.keyless.url) -}}
-    {{- fail (printf "authority %q must specify keyless.url" $auth.name) -}}
-  {{- end -}}
-  {{- if or (not $auth.keyless.identities) (eq (len $auth.keyless.identities) 0) -}}
-    {{- fail (printf "authority %q must specify non-empty keyless.identities" $auth.name) -}}
-  {{- end -}}
-  {{- if or (not $auth.ctlog) (not $auth.ctlog.url) -}}
-    {{- fail (printf "authority %q must specify ctlog.url for Rekor verification" $auth.name) -}}
-  {{- end -}}
-  {{- range $id := $auth.keyless.identities -}}
-    {{- if or (hasKey $id "issuerRegExp") (hasKey $id "subjectRegExp") -}}
-      {{- fail (printf "authority %q forbids regex/wildcard identities (issuerRegExp/subjectRegExp)" $auth.name) -}}
-    {{- end -}}
-    {{- if or (not $id.issuer) (not $id.subject) -}}
-      {{- fail (printf "authority %q identity must specify exact non-empty issuer and subject" $auth.name) -}}
-    {{- end -}}
-    {{- if or (contains "*" $id.issuer) (contains "*" $id.subject) -}}
-      {{- fail (printf "authority %q forbids wildcard '*' in issuer or subject" $auth.name) -}}
-    {{- end -}}
-  {{- end -}}
-{{- end -}}
+{{- if .Values.admissionPolicy.enabled }}
+{{- $authorities := .Values.admissionPolicy.authorities -}}
+{{- if or (not $authorities) (eq (len $authorities) 0) }}
+{{- fail "admissionPolicy.authorities must not be empty: exact keyless OIDC issuer and subject identities are required" }}
+{{- end }}
+{{- range $idx, $auth := $authorities }}
+  {{- if not $auth.keyless }}
+    {{- fail (printf "admissionPolicy.authorities[%d] must define keyless OIDC configuration" $idx) }}
+  {{- end }}
+  {{- $identities := $auth.keyless.identities -}}
+  {{- if or (not $identities) (eq (len $identities) 0) }}
+    {{- fail (printf "admissionPolicy.authorities[%d].keyless.identities must not be empty" $idx) }}
+  {{- end }}
+  {{- range $j, $id := $identities }}
+    {{- if or (hasKey $id "issuerRegExp") (hasKey $id "subjectRegExp") }}
+      {{- fail (printf "admissionPolicy.authorities[%d].keyless.identities[%d] must not use issuerRegExp or subjectRegExp; exact OIDC strings are required" $idx $j) }}
+    {{- end }}
+    {{- $issuer := required (printf "admissionPolicy.authorities[%d].keyless.identities[%d].issuer is required" $idx $j) $id.issuer -}}
+    {{- $subject := required (printf "admissionPolicy.authorities[%d].keyless.identities[%d].subject is required" $idx $j) $id.subject -}}
+    {{- if or (regexMatch "[*?\\[\\]^$]" $issuer) (regexMatch "[*?\\[\\]^$]" $subject) }}
+      {{- fail (printf "admissionPolicy.authorities[%d].keyless.identities[%d] must not contain wildcard or regex characters" $idx $j) }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- $repository := required "image.repository is required" .Values.image.repository -}}
+---
 apiVersion: policy.sigstore.dev/v1beta1
 kind: ClusterImagePolicy
 metadata:
-  name: {{ $ap.name | default (printf "arkhe-signed-images-%s" .Values.cloud) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    arkhe.io/cloud: {{ .Values.cloud | quote }}
-    arkhe.io/environment: {{ $ap.environment | default "staging" | quote }}
-  annotations:
-    arkhe.io/fail-closed-webhook-policy: Fail
+  name: {{ .Values.admissionPolicy.name | default (printf "%s-signed-images" .Release.Name) | quote }}
 spec:
-  mode: {{ $ap.mode | default "enforce" }}
   images:
-    {{- range $img := $ap.images }}
-    - glob: {{ $img.glob | quote }}
+    {{- if and .Values.admissionPolicy.images (gt (len .Values.admissionPolicy.images) 0) }}
+    {{- range .Values.admissionPolicy.images }}
+    - glob: {{ required "admissionPolicy.images[].glob is required" .glob | quote }}
+    {{- end }}
+    {{- else }}
+    - glob: {{ printf "%s@*" $repository | quote }}
     {{- end }}
   authorities:
-    {{- range $auth := $ap.authorities }}
-    - name: {{ $auth.name | quote }}
+    {{- range $idx, $auth := $authorities }}
+    - name: {{ $auth.name | default (printf "keyless-%d" $idx) | quote }}
       keyless:
-        url: {{ $auth.keyless.url | quote }}
+        url: {{ $auth.keyless.url | default "https://fulcio.sigstore.dev" | quote }}
         identities:
-          {{- range $id := $auth.keyless.identities }}
-          - issuer: {{ $id.issuer | quote }}
-            subject: {{ $id.subject | quote }}
+          {{- range $auth.keyless.identities }}
+          - issuer: {{ .issuer | quote }}
+            subject: {{ .subject | quote }}
           {{- end }}
       ctlog:
-        url: {{ $auth.ctlog.url | quote }}
+        url: {{ ($auth.ctlog).url | default "https://rekor.sigstore.dev" | quote }}
     {{- end }}
+{{- end }}

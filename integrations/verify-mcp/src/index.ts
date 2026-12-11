@@ -24,7 +24,7 @@ server.tool(
 
 server.tool(
   "verify_c2pa_claim_signature",
-  "Verify either a local-only Arkhe Ed25519 C2PA claim-signature envelope (via WASM) or a standard C2PA COSE_Sign1/X.509/JUMBF asset offline via the standalone arkhe-c2pa-sidecar binary. Never grants execution authority.",
+  "Verify a C2PA claim-signature envelope offline against caller-supplied trust roots (supports both legacy arkhe-c2pa-claim-signature-v1 Ed25519 and standard c2pa-cose-sign1-x509-v1 COSE_Sign1 + X.509 profiles). Never grants execution authority.",
   VerifyC2paSignatureInput.shape,
   async (args) => ({
     content: [{ type: "text", text: JSON.stringify(await verifyC2paSignature(args)) }]

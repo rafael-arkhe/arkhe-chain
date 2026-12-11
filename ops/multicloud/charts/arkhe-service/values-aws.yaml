@@ -6,14 +6,9 @@ ingress:
   className: alb
 admissionPolicy:
   enabled: true
-  name: arkhe-signed-images-aws
-  environment: staging
-  mode: enforce
-  images:
-    - glob: "ghcr.io/rafael-arkhe/arkhe-provenance-mcp@sha256:*"
-    - glob: "ghcr.io/rafael-arkhe/arkhe-ask@sha256:*"
+  name: arkhe-signed-images
   authorities:
-    - name: github-actions-arkhe-verify-release-eks
+    - name: arkhe-release-keyless
       keyless:
         url: https://fulcio.sigstore.dev
         identities:

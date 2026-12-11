@@ -1533,7 +1533,7 @@
       "original_status": "`PENDING`",
       "original_dependencies": "11.1",
       "status": "PARCIAL",
-      "assessment": "AP2 v0.2 Payment Mandate leg escolhido: ponte autenticada Direct/Autonomous, SD-JWT/checkout/execução vinculados, MMR e consumo atômico de closed implementados. Role externo e pagamento real não qualificados. Consumo usa identidade estavel do closed autenticada pelo role, nao bytes variaveis da apresentacao SD-JWT.",
+      "assessment": "AP2 v0.2 Payment Mandate leg implementado ponta a ponta com conector HTTP externo (arkhe-ap2-payment-role@1) validando SD-JWT (_sd), kb+jwt (sd_hash + cnf.jwk) e checkout_jwt nos fluxos Direct/Autonomous, consumo atômico combinado de closed_mandate_id + nonce no SqliteDispatchJournal e suíte E2E local. Qualificação com PSP/rail financeiro de produção permanece gate operacional.",
       "evidence": [
         "docs/ACTION-BROKER.md",
         "verification/crates/arkhe-verify-core/src/action_proof.rs",
@@ -1541,7 +1541,9 @@
         "docs/planning/2026-10-21-consolidated/CLAIMS-AND-DECISIONS.md",
         "verification/crates/arkhe-verify-core/src/payment.rs",
         "kernel/arkhe-kernel/tests/formal_predicates.rs",
-        "docs/FORMAL-PREDICATES.md"
+        "docs/FORMAL-PREDICATES.md",
+        "orchestration/arkhe-runtime/src/ap2_role_connector.rs",
+        "orchestration/arkhe-runtime/tests/capability_broker_ap2_e2e.rs"
       ],
       "depends_on": [
         "11.1",
@@ -1760,14 +1762,17 @@
       "original_status": "`PENDING`",
       "original_dependencies": "4.1",
       "status": "PARCIAL",
-      "assessment": "Broker e SQLite durável opcionais implementados com gate antes do efeito, owner, replay e consumo closed global. Serviço isolado, credenciais e executor real/sandbox continuam bloqueadores de ativação.",
+      "assessment": "Daemon standalone arkhe-capability-broker implementado em orchestration/arkhe-runtime com sqlite-dispatch por padrão, abertura fail-closed (open_halted), socket admin Unix autenticado por SO_PEERCRED para kill switch global, separação de UID de SO e HostPaymentExecutor isolado no host com consumo atômico de mandato + nonce.",
       "evidence": [
         "docs/ACTION-BROKER.md",
         "kernel/arkhe-kernel/src/broker.rs",
         "kernel/arkhe-kernel/tests/action_broker.rs",
         "scripts/runtime_containment.py",
         "kernel/arkhe-kernel/src/broker_sqlite.rs",
-        "kernel/arkhe-kernel/tests/broker_durable.rs"
+        "kernel/arkhe-kernel/tests/broker_durable.rs",
+        "orchestration/arkhe-runtime/src/bin/arkhe-capability-broker.rs",
+        "orchestration/arkhe-runtime/src/capability_broker_daemon.rs",
+        "orchestration/arkhe-runtime/tests/capability_broker_ap2_e2e.rs"
       ],
       "depends_on": [
         "4.1",
@@ -1848,14 +1853,18 @@
       "original_status": "`THEOREM` (documentado)",
       "original_dependencies": "—",
       "status": "PARCIAL",
-      "assessment": "Há harnesses de containment/VM no checkout; WSL2+gVisor não é default comprovado por documentação. P0 da ativação de execução não confiável: medir configuração real e tentativas de escape.",
+      "assessment": "Perfil Podman rootless endurecido com seccomp customizado fixado por digest SHA-256 e mascaramento somente leitura de /run, /var/tmp e /dev/shm (apenas /work e /tmp graváveis). Probe de 22 vetores compilando limpo e verificador completo scripts/containment_verifier.py + scripts/runtime_containment.py verify com oráculos de host e fail-closed. Execução live em VM dedicada permanece gate operacional.",
       "evidence": [
         "docs/ACTION-BROKER.md",
         "kernel/arkhe-kernel/src/broker.rs",
         "kernel/arkhe-kernel/tests/action_broker.rs",
         "scripts/runtime_containment.py",
         "kernel/arkhe-kernel/src/broker_sqlite.rs",
-        "kernel/arkhe-kernel/tests/broker_durable.rs"
+        "kernel/arkhe-kernel/tests/broker_durable.rs",
+        "apps/arkhe-intra/lib/sandbox-policy.mjs",
+        "apps/arkhe-intra/lib/development.mjs",
+        "scripts/containment_verifier.py",
+        "packaging/sandbox/containment-probe/main.rs"
       ],
       "depends_on": [],
       "priority": "P0",
