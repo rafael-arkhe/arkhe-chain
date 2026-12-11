@@ -42,10 +42,34 @@ test('development boundaries: catalog, source isolation and strict proposals', a
   assert.equal(readFileSync(join(destination,'Cargo.lock'),'utf8'),readFileSync(new URL('../../../Cargo.lock',import.meta.url),'utf8'));
   assert.throws(() => sandboxArguments('rust:latest','n','C:/snapshot',module));
   const args = sandboxArguments('sha256:'+'a'.repeat(64),'n','C:/snapshot',module);
-  for (const flag of ['--network=none','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges','--pull=never','--user=10001:10001','--pids-limit=128']) assert.ok(args.includes(flag));
+  for (const flag of ['--runtime=runsc','--network=none','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges','--pull=never','--user=10001:10001','--pids-limit=128']) assert.ok(args.includes(flag));
+  assert.ok(args.some(flag => flag.startsWith('--security-opt=seccomp=')));
   assert.ok(args.includes('C:/snapshot:/input:ro'));
   await assert.rejects(startRun(owner,{moduleId:module.id,objective:'Add a regression test'}),/ARKHE_SANDBOX_IMAGE/);
   assert.equal(overview(owner).runs.length,0);
+});
+test('sandboxReady fails closed with HTTP 503 when pinned seccomp or gVisor runsc is missing', async () => {
+  const { sandboxReady } = await import('../lib/development.mjs');
+  const prevImage = process.env.ARKHE_SANDBOX_IMAGE;
+  const prevProfile = process.env.ARKHE_SANDBOX_SECCOMP_PROFILE;
+  const prevDigest = process.env.ARKHE_SANDBOX_SECCOMP_DIGEST;
+  try {
+    process.env.ARKHE_SANDBOX_IMAGE = 'sha256:' + 'a'.repeat(64);
+    process.env.ARKHE_SANDBOX_SECCOMP_PROFILE = '/nonexistent/seccomp/profile.json';
+    await assert.rejects(() => sandboxReady(), err => err.status === 503);
+
+    delete process.env.ARKHE_SANDBOX_SECCOMP_PROFILE;
+    process.env.ARKHE_SANDBOX_SECCOMP_DIGEST = '0'.repeat(64);
+    await assert.rejects(() => sandboxReady(), err => err.status === 503);
+
+    delete process.env.ARKHE_SANDBOX_SECCOMP_DIGEST;
+    // Without podman/runsc in this environment, sandboxReady must fail closed with HTTP 503.
+    await assert.rejects(() => sandboxReady(), err => err.status === 503);
+  } finally {
+    if (prevImage === undefined) delete process.env.ARKHE_SANDBOX_IMAGE; else process.env.ARKHE_SANDBOX_IMAGE = prevImage;
+    if (prevProfile === undefined) delete process.env.ARKHE_SANDBOX_SECCOMP_PROFILE; else process.env.ARKHE_SANDBOX_SECCOMP_PROFILE = prevProfile;
+    if (prevDigest === undefined) delete process.env.ARKHE_SANDBOX_SECCOMP_DIGEST; else process.env.ARKHE_SANDBOX_SECCOMP_DIGEST = prevDigest;
+  }
 });
 test('development decisions bind baseline, proposal and evidence; no implicit incorporation', () => {
   overview(owner);

@@ -35,11 +35,15 @@ revogação ensaiadas. O runner usa chave temporária com permissão 0600 e apag
 o diretório no encerramento normal. Não usar o usuário administrativo pessoal.
 
 O workflow de promoção verifica pela API do GitHub a existência de reviewers
-obrigatórios e um job QA bem-sucedido para o SHA exato de `main`. A disponibilidade
-dessas proteções depende do plano/configuração GitHub: se a API não comprovar
-proteção, a promoção falha. O YAML sozinho não cria Environment nem proteção.
-Produção também exige `SF_PRODUCTION_ACCEPTED_COMMIT` igual ao SHA revisado.
-Não configurar esse aceite antes dos ensaios operacionais abaixo.
+obrigatórios, a proteção ativa da branch `main` e um job QA bem-sucedido para o
+SHA exato de `main`. Use `scripts/provision_github_governance.py` para provisionar
+ou auditar (`--verify-only`) a proteção de `main`, os três environments e os secrets
+(`SF_JWT_KEY`, `SF_CLIENT_ID`, `SF_USERNAME`) e variável (`SF_INSTANCE_URL`).
+A disponibilidade dessas proteções depende do plano/configuração GitHub (HTTP 422
+em repositórios privados sem plano suportado; HTTP 403 com token sem permissão de
+administração): se a API não comprovar proteção, a promoção falha. O YAML sozinho
+não cria Environment nem proteção. Produção também exige `SF_PRODUCTION_ACCEPTED_COMMIT`
+igual ao SHA revisado. Não configurar esse aceite antes dos ensaios operacionais abaixo.
 
 `salesforce-ci.yml`: parser Apex, XML estrutural, testes Python/Rust, Clippy e
 check-only QA com RunLocalTests. `salesforce-promote.yml`: acionamento manual,
@@ -109,8 +113,12 @@ do DML local exige retry idempotente.
 Contrato: POST `/v1/receipts`, JSON `{schema:1,events:[{event_id,request_hash,
 checkpoint_hash,consumed_at}]}`. HTTP 204 significa aceite durável de TODOS os
 eventos. Qualquer outro status ou timeout mantém retry/Dead. O receptor não
-recebe valores de Lead nem tokens no payload. O serviço receptor OAuth e sua
-operação não são provisionados aqui; mocks não validam autenticação real.
+recebe valores de Lead nem tokens no payload. Uma implementação de referência
+leve em Python (`receipt-receiver/server.py`, com `POST /oauth/token`,
+`POST /v1/receipts`, persistência SQLite e deduplicação idempotente HTTP 204 por
+`event_id` com verificação de conflito de hashes) está disponível no repositório;
+o provisionamento de host HTTPS/TLS e segredos de org continua responsabilidade
+operacional do ambiente alvo.
 
 Configurar External Credential OAuth 2.0 com principal dedicado e grant
 adequado ao provedor (preferencialmente client credentials quando suportado),

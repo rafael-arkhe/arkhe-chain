@@ -86,6 +86,7 @@
     "control-plane:dry-run": "pnpm --filter @openmausbot/control-plane dry-run"
   },
   "dependencies": {
+    "@arkhe/i18n-pt-br": "file:../../../../packages/i18n-pt-br",
     "@clack/prompts": "1.7.0",
     "@hpke/core": "1.9.0",
     "@trycua/cua-driver": "0.28.2",

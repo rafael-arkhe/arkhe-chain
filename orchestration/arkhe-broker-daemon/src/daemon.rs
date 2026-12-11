@@ -1,0 +1,416 @@
+//! Core isolated broker daemon execution loop.
+//!
+//! Enforces every trust boundary before executing an external effect:
+//! 1. Global kill switch (`KillSwitchController::check`)
+//! 2. Fenced lease claim (`FOR UPDATE SKIP LOCKED`, monotonic fence)
+//! 3. Secondary fail-closed capability check (`arkhe_gate::Gate::decide`)
+//! 4. Mediated OS barrier channel check (`arkhe_barrier::admit_mediated`)
+//! 5. Fenced checkpoint persistence (`arkhe_state::persist_checkpoint`)
+//! 6. Post-dispatch preemption -> `UNCERTAIN` (never claiming undo)
+//! 7. Ed25519 receipt signing (key held exclusively by the broker daemon)
+
+use crate::{
+    config::BrokerDaemonConfig,
+    kill_switch::KillSwitchController,
+    queue::{BrokerDispatchStore, BrokerJobOutcome, LeasedBrokerJob},
+};
+use arkhe_barrier::{
+    admit_mediated,
+    preempt::{preempt_target, PreemptionDriver, PreemptionPhase, PreemptionTarget},
+    Channel, HoldReason, MediatedGrant, Release,
+};
+use arkhe_gate::{Decision, DenyReason};
+use arkhe_state::{atomic::Step, persist_checkpoint, CheckpointStatus, FencedCheckpoint};
+use async_trait::async_trait;
+use ed25519_dalek::{Signer, SigningKey};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::sync::Arc;
+
+/// Signed operational receipt produced exclusively by the broker daemon after
+/// a mediated external effect completes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedBrokerReceipt {
+    pub operation_id: String,
+    pub requested_by: String,
+    pub fence: i64,
+    pub action: String,
+    pub scope: String,
+    pub provider_receipt_hex: String,
+    pub completed_at_unix: i64,
+    pub broker_public_key_hex: String,
+    pub signature_hex: String,
+}
+
+impl SignedBrokerReceipt {
+    pub fn sign(
+        job: &LeasedBrokerJob,
+        provider_receipt: &[u8],
+        completed_at_unix: i64,
+        signing_key: &SigningKey,
+    ) -> Self {
+        let mut receipt = Self {
+            operation_id: job.operation_id.to_hex(),
+            requested_by: job.requested_by.clone(),
+            fence: job.fence,
+            action: job.action.clone(),
+            scope: job.scope.clone(),
+            provider_receipt_hex: hex::encode(provider_receipt),
+            completed_at_unix,
+            broker_public_key_hex: hex::encode(signing_key.verifying_key().to_bytes()),
+            signature_hex: String::new(),
+        };
+        let bytes = receipt.signing_bytes();
+        let sig = signing_key.sign(&bytes);
+        receipt.signature_hex = hex::encode(sig.to_bytes());
+        receipt
+    }
+
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut v = serde_json::to_value(self).expect("serializable receipt");
+        v.as_object_mut().unwrap().remove("signature_hex");
+        let mut bytes = b"AKG:BROKER:RECEIPT:v1\0".to_vec();
+        bytes.extend(serde_json::to_vec(&v).expect("canonical json"));
+        bytes
+    }
+}
+
+/// Credentialed external effect executor held exclusively by the broker daemon.
+#[async_trait]
+pub trait BrokerEffectExecutor: Send + Sync {
+    async fn execute(
+        &self,
+        job: &LeasedBrokerJob,
+        grants: &[MediatedGrant],
+    ) -> Result<Vec<u8>, String>;
+}
+
+/// Outcome of a single [`BrokerDaemon::process_one`] invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessOutcome {
+    Idle,
+    BlockedByKillSwitch(String),
+    DeniedByGate {
+        operation_id: String,
+        reason: DenyReason,
+    },
+    HeldByBarrier {
+        operation_id: String,
+        channel: Channel,
+        reason: HoldReason,
+    },
+    Succeeded {
+        operation_id: String,
+        fence: i64,
+        receipt: SignedBrokerReceipt,
+    },
+    Uncertain {
+        operation_id: String,
+        fence: i64,
+        reason: String,
+    },
+}
+
+/// Isolated broker daemon instance.
+pub struct BrokerDaemon<S: BrokerDispatchStore, X: BrokerEffectExecutor> {
+    pub config: BrokerDaemonConfig,
+    pub store: Arc<S>,
+    pub kill_switch: Arc<KillSwitchController>,
+    pub executor: Arc<X>,
+    pub preemption_driver: Arc<dyn PreemptionDriver>,
+    signing_key: SigningKey,
+}
+
+impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
+    pub fn new(
+        config: BrokerDaemonConfig,
+        store: Arc<S>,
+        kill_switch: Arc<KillSwitchController>,
+        executor: Arc<X>,
+        preemption_driver: Arc<dyn PreemptionDriver>,
+        signing_key: SigningKey,
+    ) -> Self {
+        Self {
+            config,
+            store,
+            kill_switch,
+            executor,
+            preemption_driver,
+            signing_key,
+        }
+    }
+
+    /// Claim and process at most one fenced dispatch job.
+    pub async fn process_one(&self, now: i64) -> Result<ProcessOutcome, String> {
+        // 1. Fail-closed global kill-switch check before claiming.
+        if let Err(reason) = self.kill_switch.check() {
+            return Ok(ProcessOutcome::BlockedByKillSwitch(reason));
+        }
+
+        // 2. Claim a leased job with monotonic fencing token.
+        let Some(job) = self.store.claim(self.config.lease_seconds).await? else {
+            return Ok(ProcessOutcome::Idle);
+        };
+        let op_hex = job.operation_id.to_hex();
+
+        // 3. Secondary fail-closed capability gate (`arkhe-gate::Gate::decide`).
+        let gate = self.config.build_gate();
+        let now_u64 = u64::try_from(now).unwrap_or(0);
+        if let Decision::Deny { reason } =
+            gate.decide(&job.requested_by, &job.action, &job.scope, now_u64)
+        {
+            let msg = format!("arkhe-gate denied capability: {reason:?}");
+            let _ = self
+                .store
+                .finish(&job, BrokerJobOutcome::Failed { reason: msg })
+                .await?;
+            return Ok(ProcessOutcome::DeniedByGate {
+                operation_id: op_hex,
+                reason,
+            });
+        }
+
+        // 4. Mediated OS barrier check (`arkhe-barrier::admit_mediated`) for all
+        // required channels (defaulting to Network if unspecified so no effect
+        // bypasses the barrier).
+        let channels: Vec<Channel> = if job.required_channels.is_empty() {
+            vec![Channel::Network]
+        } else {
+            job.required_channels.clone()
+        };
+        let mut grants = Vec::with_capacity(channels.len());
+        for channel in channels {
+            match admit_mediated(
+                &job.operation_id.0,
+                channel,
+                self.config.channel_binding.as_ref(),
+                self.config.qualification.as_ref(),
+                &self.config.qualification_key,
+                self.config.observed_engine,
+                self.config.observed_binary,
+                now,
+            ) {
+                Release::Held(reason) => {
+                    let msg = format!("arkhe-barrier held channel {channel:?}: {reason:?}");
+                    let _ = self
+                        .store
+                        .finish(&job, BrokerJobOutcome::Failed { reason: msg })
+                        .await?;
+                    return Ok(ProcessOutcome::HeldByBarrier {
+                        operation_id: op_hex,
+                        channel,
+                        reason,
+                    });
+                }
+                Release::Mediated(grant) => grants.push(*grant),
+            }
+        }
+
+        // Re-check kill switch right before persisting checkpoint & starting.
+        if let Err(reason) = self.kill_switch.check() {
+            let _ = self
+                .store
+                .finish(
+                    &job,
+                    BrokerJobOutcome::Retry {
+                        reason: format!("kill switch engaged pre-dispatch: {reason}"),
+                    },
+                )
+                .await?;
+            return Ok(ProcessOutcome::BlockedByKillSwitch(reason));
+        }
+
+        // 5. Persist Prepared checkpoint to `arkhe-state`.
+        let prepared_cp = FencedCheckpoint::new(
+            &op_hex,
+            &job.requested_by,
+            job.fence as u64,
+            Step(1),
+            CheckpointStatus::Prepared,
+            job.admission_digest.to_hex(),
+            None,
+            Some("capability gate and barrier passed".into()),
+            now,
+        );
+        persist_checkpoint(
+            self.config.state_kind,
+            &self.config.state_path,
+            &prepared_cp,
+        )
+        .map_err(|e| e.to_string())?;
+
+        // 6. Transition LEASED -> RUNNING before external dispatch.
+        if !self.store.mark_running(&job).await? {
+            return Err("fenced transition LEASED->RUNNING rejected (lease lost)".into());
+        }
+
+        // 7. Register in-flight preemption handle and persist Dispatched checkpoint.
+        let target = PreemptionTarget::Custom(format!("broker-job-{op_hex}-fence-{}", job.fence));
+        self.kill_switch.register_in_flight(
+            job.operation_id,
+            target.clone(),
+            PreemptionPhase::PostDispatch,
+        );
+
+        let dispatched_cp = FencedCheckpoint::new(
+            &op_hex,
+            &job.requested_by,
+            job.fence as u64,
+            Step(2),
+            CheckpointStatus::Dispatched,
+            job.admission_digest.to_hex(),
+            None,
+            Some("external effect dispatch started".into()),
+            now,
+        );
+        persist_checkpoint(
+            self.config.state_kind,
+            &self.config.state_path,
+            &dispatched_cp,
+        )
+        .map_err(|e| e.to_string())?;
+
+        // 8. Execute effect, racing against kill-switch preemption notification.
+        let exec_result = tokio::select! {
+            res = self.executor.execute(&job, &grants) => Some(res),
+            _ = self.kill_switch.notified_preempt() => None,
+        };
+        self.kill_switch.unregister_in_flight(job.operation_id);
+
+        // 9. Handle outcome: any preemption, kill-switch engagement mid-flight,
+        // or post-dispatch error MUST transition to UNCERTAIN (never undone!).
+        match exec_result {
+            None => {
+                let preempt_outcome = preempt_target(
+                    &target,
+                    PreemptionPhase::PostDispatch,
+                    &*self.preemption_driver,
+                );
+                debug_assert!(preempt_outcome.requires_reconciliation());
+                let reason = format!("preempted mid-execution ({preempt_outcome:?})");
+                let cp = FencedCheckpoint::new(
+                    &op_hex,
+                    &job.requested_by,
+                    job.fence as u64,
+                    Step(3),
+                    CheckpointStatus::Preempted,
+                    job.admission_digest.to_hex(),
+                    None,
+                    Some(reason.clone()),
+                    now,
+                );
+                persist_checkpoint(self.config.state_kind, &self.config.state_path, &cp)
+                    .map_err(|e| e.to_string())?;
+                let _ = self
+                    .store
+                    .finish(
+                        &job,
+                        BrokerJobOutcome::Uncertain {
+                            reason: reason.clone(),
+                        },
+                    )
+                    .await?;
+                Ok(ProcessOutcome::Uncertain {
+                    operation_id: op_hex,
+                    fence: job.fence,
+                    reason,
+                })
+            }
+            Some(Err(err)) => {
+                let reason = format!("post-dispatch execution error (outcome uncertain): {err}");
+                let cp = FencedCheckpoint::new(
+                    &op_hex,
+                    &job.requested_by,
+                    job.fence as u64,
+                    Step(3),
+                    CheckpointStatus::Uncertain,
+                    job.admission_digest.to_hex(),
+                    None,
+                    Some(reason.clone()),
+                    now,
+                );
+                persist_checkpoint(self.config.state_kind, &self.config.state_path, &cp)
+                    .map_err(|e| e.to_string())?;
+                let _ = self
+                    .store
+                    .finish(
+                        &job,
+                        BrokerJobOutcome::Uncertain {
+                            reason: reason.clone(),
+                        },
+                    )
+                    .await?;
+                Ok(ProcessOutcome::Uncertain {
+                    operation_id: op_hex,
+                    fence: job.fence,
+                    reason,
+                })
+            }
+            Some(Ok(provider_receipt)) => {
+                if self.kill_switch.is_engaged() {
+                    let reason =
+                        "kill switch engaged during dispatch; outcome uncertain".to_owned();
+                    let cp = FencedCheckpoint::new(
+                        &op_hex,
+                        &job.requested_by,
+                        job.fence as u64,
+                        Step(3),
+                        CheckpointStatus::Uncertain,
+                        job.admission_digest.to_hex(),
+                        None,
+                        Some(reason.clone()),
+                        now,
+                    );
+                    persist_checkpoint(self.config.state_kind, &self.config.state_path, &cp)
+                        .map_err(|e| e.to_string())?;
+                    let _ = self
+                        .store
+                        .finish(
+                            &job,
+                            BrokerJobOutcome::Uncertain {
+                                reason: reason.clone(),
+                            },
+                        )
+                        .await?;
+                    return Ok(ProcessOutcome::Uncertain {
+                        operation_id: op_hex,
+                        fence: job.fence,
+                        reason,
+                    });
+                }
+
+                let signed =
+                    SignedBrokerReceipt::sign(&job, &provider_receipt, now, &self.signing_key);
+                let receipt_bytes = serde_json::to_vec(&signed).map_err(|e| e.to_string())?;
+                let cp = FencedCheckpoint::new(
+                    &op_hex,
+                    &job.requested_by,
+                    job.fence as u64,
+                    Step(3),
+                    CheckpointStatus::Completed,
+                    job.admission_digest.to_hex(),
+                    Some(receipt_bytes.clone()),
+                    None,
+                    now,
+                );
+                persist_checkpoint(self.config.state_kind, &self.config.state_path, &cp)
+                    .map_err(|e| e.to_string())?;
+                let _ = self
+                    .store
+                    .finish(
+                        &job,
+                        BrokerJobOutcome::Succeeded {
+                            receipt: receipt_bytes,
+                            details: json!({"receipt": signed}),
+                        },
+                    )
+                    .await?;
+                Ok(ProcessOutcome::Succeeded {
+                    operation_id: op_hex,
+                    fence: job.fence,
+                    receipt: signed,
+                })
+            }
+        }
+    }
+}

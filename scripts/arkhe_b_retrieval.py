@@ -26,10 +26,21 @@ def retrieval_call(executable, payload, broker):
 
 
 def seal_evidence(executable, output, evidence, broker):
-    command = [str(executable.resolve()), "seal", "--native", str((output/"native-evidence.json").resolve()),
-        "--output", str((output/"portable-wer.json").resolve())]
-    for name in ("trust", "worker_key_file", "log_key_file", "journal"):
-        command.extend(["--"+name.replace("_", "-"), str(Path(evidence[name]).resolve())])
+    if evidence.get("mode") == "tee":
+        command = [str(executable.resolve()), "seal-tee",
+            "--native", str((output/"native-evidence.json").resolve()),
+            "--trust", str(Path(evidence["trust"]).resolve()),
+            "--tee-platform", evidence["tee_platform"],
+            "--measurement-pcr", evidence["measurement_pcr"],
+            "--model-digest", evidence["model_digest"],
+            "--output", str((output/"portable-wer.json").resolve())]
+        for replica in evidence["worm_replicas"]:
+            command.extend(["--worm-replica", str(Path(replica).resolve())])
+    else:
+        command = [str(executable.resolve()), "seal", "--native", str((output/"native-evidence.json").resolve()),
+            "--output", str((output/"portable-wer.json").resolve())]
+        for name in ("trust", "worker_key_file", "log_key_file", "journal"):
+            command.extend(["--"+name.replace("_", "-"), str(Path(evidence[name]).resolve())])
     process = subprocess.run(command, capture_output=True, check=True, timeout=broker.remaining_seconds(),
         creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
     broker.remaining_seconds()
@@ -37,14 +48,15 @@ def seal_evidence(executable, output, evidence, broker):
 
 
 def run(config, corpus, query, bridge, retrieval_bridge, output, limits, output_cap=256, python_crosscheck=False,
-        allow_observed_total=False, evidence=None):
+        allow_observed_total=False, evidence=None, device_placement=None):
     output.mkdir(parents=True,exist_ok=False)
+    placement = device_placement or config.get("device_placement", "cpu")
     def persist(name,value):
         with (output/name).open("x",encoding="utf-8") as stream:
             json.dump(value,stream,indent=2,allow_nan=False)
             stream.write("\n")
     source={"phase":"B_live_retrieval_smoke","config":config,"corpus":corpus,"query":query,
-        "limits":limits,"output_cap":output_cap,"placement":"cpu",
+        "limits":limits,"output_cap":output_cap,"placement":placement,
         "bridge_sha256":hashlib.sha256(bridge.read_bytes()).hexdigest(),
         "retrieval_bridge_sha256":hashlib.sha256(retrieval_bridge.read_bytes()).hexdigest()}
     source["python_crosscheck"]={"enabled":python_crosscheck,"profile":"ASCII_LEXICAL_AND_UNSIGNED_EXPORT_V1",
@@ -57,7 +69,7 @@ def run(config, corpus, query, bridge, retrieval_bridge, output, limits, output_
     source["evidence"] = None if evidence is None else {
         "trust_sha256": hashlib.sha256(Path(evidence["trust"]).read_bytes()).hexdigest(),
         "executable_sha256": hashlib.sha256(Path(evidence["executable"]).read_bytes()).hexdigest(),
-        "profile": "LOCAL_SIGNED_WER_AND_MMR_V1"}
+        "profile": "TEE_ATTESTED_WORM_WITNESS_MMR_V2" if evidence.get("mode") == "tee" else "LOCAL_SIGNED_WER_AND_MMR_V1"}
     persist("source-manifest.json",source)
     broker=ToolBroker(limits)
     timings={}
@@ -65,7 +77,8 @@ def run(config, corpus, query, bridge, retrieval_bridge, output, limits, output_
         "claims_origin":"MODEL_GENERATED","grading":"NOT_PERFORMED","capability_demonstrated":False,
         "semantic_entailment":"NOT_MEASURED","sandbox":"NOT_QUALIFIED",
         "total_token_cap":"NOT_EXECUTED","native_wer":"NOT_CREATED",
-        "wormgraph_anchor":"NOT_INTEGRATED","memory_origin":"RETRIEVAL_CONTEXT_NOT_LEARNED"}
+        "wormgraph_anchor":"NOT_INTEGRATED","memory_origin":"RETRIEVAL_CONTEXT_NOT_LEARNED",
+        "model_attestation":"NOT_VERIFIED","trusted_timestamp":"NOT_VERIFIED"}
     def timed(name,function,*args,**kwargs):
         start=time.monotonic()
         try: return function(*args,**kwargs)
@@ -96,7 +109,7 @@ def run(config, corpus, query, bridge, retrieval_bridge, output, limits, output_
             "evidence_id":{"type":"string","enum":ids}},"required":["text","evidence_id"],
             "additionalProperties":False}}},"required":["claims"],"additionalProperties":False}
         frozen={**source,"prompt_sha256":digest(prompt),"memory_sha256":digest(memory),
-            "response_format_sha256":digest(schema),"device_placement_requested":"cpu",
+            "response_format_sha256":digest(schema),"device_placement_requested":placement,
             "sampling":{"seed":SAMPLING_SEED,"temperature":SAMPLING_TEMPERATURE,
                         "num_ctx":config["context_tokens"],"raw_prompt":True}}
         persist("manifest.json",frozen)
@@ -111,7 +124,7 @@ def run(config, corpus, query, bridge, retrieval_bridge, output, limits, output_
         record["generation_status"] = "ATTEMPTED"
         record["total_token_cap"] = "PRECHECK_AND_POSTCHECK" if provider == "llama_cpp" else "POSTCHECK_ONLY"
         generated=timed("generation_seconds",generator,config,prompt,broker,output_cap=output_cap,
-            require_hard_total_cap=not allow_observed_total,device_placement="cpu",response_format=schema)
+            require_hard_total_cap=not allow_observed_total,device_placement=placement,response_format=schema)
         check_matches_manifest(generated,frozen)
         record.update(generated)
         record["generation_status"] = "RETURNED_AND_MANIFEST_CHECKED"
@@ -143,9 +156,15 @@ def run(config, corpus, query, bridge, retrieval_bridge, output, limits, output_
                 raise ValueError("signer executable or trust policy changed after manifest freeze")
             sealed = timed("evidence_sealing_seconds", seal_evidence, Path(evidence["executable"]), output, evidence, broker)
             persist("evidence-receipt.json", sealed)
-            record.update(native_wer="CANONICAL_SIGNED_HOST_OBSERVATION", worker_signature=sealed["worker_signature"],
-                artifact_authenticity=sealed["artifact_authenticity"], wormgraph_anchor=sealed["wormgraph_anchor"],
-                signed_record_hash=sealed["record_hash"])
+            record.update(
+                native_wer="CANONICAL_SIGNED_TEE_ENCLAVE" if evidence.get("mode") == "tee" else "CANONICAL_SIGNED_HOST_OBSERVATION",
+                worker_signature=sealed["worker_signature"],
+                artifact_authenticity=sealed["artifact_authenticity"],
+                wormgraph_anchor=sealed["wormgraph_anchor"],
+                signed_record_hash=sealed["record_hash"],
+                model_attestation=sealed.get("model_attestation", record["model_attestation"]),
+                trusted_timestamp=sealed.get("trusted_timestamp", record["trusted_timestamp"]),
+            )
         record.update(execution_status="COMPLETED_UNGRADED",citation_verification=verification["status"],
             citation_report=verification,native_evidence=native,
             B_live_retrieval_adapter="LOCAL_BM25_MODEL_CLAIMS_LEXICAL_INTEGRATED",usage=broker.finish())
@@ -171,19 +190,54 @@ if __name__=="__main__":
     parser.add_argument("--config",type=Path,default=Path(__file__).resolve().parents[1]/"config/ollama.json")
     parser.add_argument("--allow-observed-total",action="store_true")
     parser.add_argument("--python-crosscheck",action="store_true")
+    parser.add_argument("--max-wall-clock",type=int,default=600)
+    parser.add_argument("--n-threads",type=int)
+    parser.add_argument("--device-placement",choices=("cpu","confidential_gpu"))
+    parser.add_argument("--tee-profile",type=Path)
     parser.add_argument("--evidence-exe",type=Path)
     parser.add_argument("--wer-trust",type=Path)
     parser.add_argument("--worker-key-file",type=Path)
     parser.add_argument("--log-key-file",type=Path)
+    parser.add_argument("--worker-kms-url")
+    parser.add_argument("--worker-key-id")
+    parser.add_argument("--worker-public-key-hex")
+    parser.add_argument("--worker-kms-token-env")
+    parser.add_argument("--log-kms-url")
+    parser.add_argument("--log-key-id")
+    parser.add_argument("--log-public-key-hex")
+    parser.add_argument("--log-kms-token-env")
+    parser.add_argument("--tsa-url")
+    parser.add_argument("--tsa-token-env")
+    parser.add_argument("--database-url")
     parser.add_argument("--journal",type=Path)
+    parser.add_argument("--worm-replica",type=Path,action="append")
     args=parser.parse_args()
-    options = [args.evidence_exe,args.wer_trust,args.worker_key_file,args.log_key_file,args.journal]
-    if any(options) and not all(options): parser.error("all five signed-evidence options are required together")
-    evidence = None if not any(options) else dict(executable=args.evidence_exe,trust=args.wer_trust,
-        worker_key_file=args.worker_key_file,log_key_file=args.log_key_file,journal=args.journal)
     config=json.loads(args.config.read_text(encoding="utf-8"))
+    if args.n_threads is not None:
+        config["n_threads"] = args.n_threads
+    if args.tee_profile is not None:
+        config["tee_profile"] = json.loads(args.tee_profile.read_text(encoding="utf-8"))
+    evidence = None
+    if args.worm_replica:
+        if not (args.evidence_exe and args.wer_trust and config.get("tee_profile")):
+            parser.error("TEE WORM sealing requires --evidence-exe, --wer-trust, --tee-profile, and >= 2 --worm-replica")
+        evidence = dict(
+            mode="tee",
+            executable=args.evidence_exe,
+            trust=args.wer_trust,
+            tee_platform=config["tee_profile"]["platform"],
+            measurement_pcr=config["tee_profile"]["measurement_pcr"],
+            model_digest=config["model_digest"],
+            worm_replicas=args.worm_replica,
+        )
+    else:
+        options = [args.evidence_exe,args.wer_trust,args.worker_key_file,args.log_key_file,args.journal]
+        if any(options) and not all(options): parser.error("all five signed-evidence options are required together")
+        evidence = None if not any(options) else dict(executable=args.evidence_exe,trust=args.wer_trust,
+            worker_key_file=args.worker_key_file,log_key_file=args.log_key_file,journal=args.journal)
     corpus=json.loads(args.corpus.read_text(encoding="utf-8"))
+    wall_clock = config.get("max_wall_clock", args.max_wall_clock)
     result=run(config,corpus,args.query,args.bridge_exe.resolve(strict=True),args.retrieval_exe.resolve(strict=True),
-               args.output_dir,{"max_tokens":4096,"max_tool_calls":0,"max_wall_clock":180},python_crosscheck=args.python_crosscheck,
-               allow_observed_total=args.allow_observed_total,evidence=evidence)
+               args.output_dir,{"max_tokens":4096,"max_tool_calls":0,"max_wall_clock":wall_clock},python_crosscheck=args.python_crosscheck,
+               allow_observed_total=args.allow_observed_total,evidence=evidence,device_placement=args.device_placement)
     raise SystemExit(0 if result["execution_status"]=="COMPLETED_UNGRADED" else 2)

@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MAX_ARTIFACT_BYTES, sha256, verifySigstoreBlob } from './verify.mjs';
+import { MAX_ARTIFACT_BYTES, sha256, verifySigstoreBlob, verifySigstoreDsse } from './verify.mjs';
 
 async function readBounded(path, maximum) {
   const file = await open(path, 'r');
@@ -22,18 +22,31 @@ async function readBounded(path, maximum) {
 export async function main(args = process.argv.slice(2)) {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
     bundle: { type: 'string' }, 'trusted-root': { type: 'string' }, policy: { type: 'string' },
-    'arkhe-verifier': { type: 'string' },
+    'arkhe-verifier': { type: 'string' }, digest: { type: 'string' },
   } });
   const [command, path] = positionals;
-  if (!['verify-blob', 'verify-gguf'].includes(command) || positionals.length !== 2
+  const isDsse = command === 'verify-dsse' || command === 'verify-attestation';
+  const validPositionalCount = isDsse
+    ? ((positionals.length === 2 && !values.digest) || (positionals.length === 1 && Boolean(values.digest)))
+    : positionals.length === 2;
+  if (!['verify-blob', 'verify-gguf', 'verify-dsse', 'verify-attestation'].includes(command)
+    || !validPositionalCount
     || !values.bundle || !values['trusted-root'] || !values.policy
     || (command === 'verify-gguf' && !values['arkhe-verifier'])) {
-    throw new Error('usage: node cli.mjs verify-blob|verify-gguf <artifact> --bundle <bundle.json> --trusted-root <root.json> --policy <policy.json> [--arkhe-verifier <absolute-path-to-arkhe-verify>]');
+    throw new Error('usage: node cli.mjs verify-blob|verify-gguf|verify-dsse <artifact> --bundle <bundle.json> --trusted-root <root.json> --policy <policy.json> [--arkhe-verifier <absolute-path-to-arkhe-verify>] [--digest sha256:<hex>]');
   }
-  const [artifact, bundleBytes, rootBytes, policyBytes] = await Promise.all([
-    readBounded(path, MAX_ARTIFACT_BYTES), readBounded(values.bundle, 1024 * 1024),
-    readBounded(values['trusted-root'], 1024 * 1024), readBounded(values.policy, 16384),
+  const [bundleBytes, rootBytes, policyBytes] = await Promise.all([
+    readBounded(values.bundle, 1024 * 1024),
+    readBounded(values['trusted-root'], 1024 * 1024),
+    readBounded(values.policy, 16384),
   ]);
+  if (isDsse) {
+    const subjectInput = values.digest ? values.digest : await readBounded(path, MAX_ARTIFACT_BYTES);
+    const report = verifySigstoreDsse(subjectInput, JSON.parse(bundleBytes), rootBytes, JSON.parse(policyBytes));
+    console.log(JSON.stringify(report, null, 2));
+    return report;
+  }
+  const artifact = await readBounded(path, MAX_ARTIFACT_BYTES);
   let inspection;
   if (command === 'verify-gguf') {
     // Send the exact same in-memory snapshot to Rust and Sigstore, avoiding a

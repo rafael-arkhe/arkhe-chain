@@ -14,8 +14,10 @@ def main():
     args=parser.parse_args()
     cli=shutil.which("sf")
     values={name:os.environ.get(name,"") for name in ["SF_JWT_KEY","SF_CLIENT_ID","SF_USERNAME","SF_INSTANCE_URL"]}
-    if not cli or not all(values.values()):
-        raise SystemExit("Salesforce CLI and four SF authentication settings are required")
+    missing=[name for name,value in values.items() if not value]
+    if not cli or missing:
+        detail=f" Missing env vars: {', '.join(missing)}" if missing else ""
+        raise SystemExit("Salesforce CLI and four SF authentication settings are required." + detail)
     url=urlparse(values["SF_INSTANCE_URL"])
     if url.scheme!="https" or not url.hostname or not (url.hostname.endswith(".salesforce.com") or url.hostname.endswith(".force.com")) or url.username or url.password:
         raise SystemExit("Explicit Salesforce HTTPS instance URL required")

@@ -17,7 +17,14 @@
 //!   disallowed intent, invalid/mismatched/consumed approval; zero external
 //!   effects, with auditable `Rejected` receipt in MMR for execution attempts).
 //! - `400 BAD_REQUEST` / `401 UNAUTHORIZED` / `422 UNPROCESSABLE_ENTITY` / `503 SERVICE_UNAVAILABLE`.
+//!
+//! Single-node deployment note:
+//! - Local SQLite WAL (`SqliteActivationStore` and `SqliteDispatchJournal`) serializes writes
+//!   on one host and does not replace PostgreSQL for multi-replica scaling.
+//! - `arkhe-barrier` and `arkhe-state` remain fail-closed; OS-level process/UID isolation is
+//!   a deployment obligation.
 
+use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope};
 use arkhe_core::work::{RequestIdentity, WorkIntent, WorkIntentType};
 use arkhe_core::{CanonicalEncode, Digest32};
 use arkhe_governance::activation::ActivationError;
@@ -33,10 +40,192 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[cfg(feature = "sqlite-dispatch")]
+use arkhe_governance::authenticated::AuthenticatedResolver;
+#[cfg(feature = "sqlite-dispatch")]
+use arkhe_governance::DevPolicyResolver;
+#[cfg(feature = "sqlite-dispatch")]
+use arkhe_kernel::broker::{CapabilityBroker, Reservation};
+#[cfg(feature = "sqlite-dispatch")]
+use arkhe_kernel::broker_sqlite::{
+    AuthenticatedOperator, GlobalKillSwitchState, ReconciledDispatch, ReconciliationVerdictKind,
+    SqliteDispatchJournal,
+};
+#[cfg(feature = "sqlite-dispatch")]
+use arkhe_kernel::governed_execution::EXECUTION_RECEIPT_SCHEMA;
+#[cfg(feature = "sqlite-dispatch")]
+use std::path::PathBuf;
+#[cfg(feature = "sqlite-dispatch")]
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(feature = "sqlite-dispatch")]
+pub type MountedCapabilityBroker = CapabilityBroker<
+    AuthenticatedResolver<DevPolicyResolver>,
+    SqliteDispatchJournal,
+    crate::governed_executor::AllowlistedCapabilityExecutor,
+>;
+
+/// Summary returned by [`replay_pending_mirrors`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorReplaySummary {
+    pub attempted: usize,
+    pub mirrored: usize,
+    pub failed: usize,
+}
+
+/// Schema version for Ed25519-signed operator reconciliation verdicts.
+pub const DISPATCH_RECONCILIATION_SCHEMA: &str = "arkhe.kernel.dispatch-reconciliation/1";
+
+/// Terminal outcome declared by an authenticated operator after external verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ReconciliationVerdictOutcome {
+    Completed {
+        external_reference: String,
+        output_hex: String,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
+/// Signed operator verdict closing an `UNCERTAIN` dispatch slot in `SqliteDispatchJournal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedReconciliationVerdict {
+    pub schema: String,
+    pub caller: String,
+    pub operation_hex: String,
+    pub binding_hex: String,
+    pub outcome: ReconciliationVerdictOutcome,
+    pub reconciled_at: i64,
+    pub operator_key_id: String,
+    pub signature_hex: String,
+}
+
+impl CanonicalEncode for SignedReconciliationVerdict {
+    const DOMAIN_OBJECT: &'static [u8] = b"AKG:DISPATCH:RECONCILIATION:v1\0";
+
+    fn unsigned_projection(&self) -> Value {
+        json!({
+            "schema": self.schema,
+            "caller": self.caller,
+            "operation_hex": self.operation_hex,
+            "binding_hex": self.binding_hex,
+            "outcome": self.outcome,
+            "reconciled_at": self.reconciled_at,
+            "operator_key_id": self.operator_key_id,
+        })
+    }
+}
+
+impl SignedReconciliationVerdict {
+    pub fn sign(&mut self, signer: &SigningKey) {
+        let sig = signer.sign(&self.canonical_bytes());
+        self.signature_hex = hex::encode(sig.to_bytes());
+    }
+
+    pub fn verify(&self, trust: &TrustStore) -> Result<(), String> {
+        if self.schema != DISPATCH_RECONCILIATION_SCHEMA {
+            return Err(format!(
+                "unknown dispatch reconciliation schema {:?}",
+                self.schema
+            ));
+        }
+        if self.caller.trim().is_empty() {
+            return Err("reconciliation caller is required".into());
+        }
+        if parse_hex32(&self.operation_hex).is_none() {
+            return Err("operation_hex must be 64 hex characters".into());
+        }
+        if parse_hex32(&self.binding_hex).is_none() {
+            return Err("binding_hex must be 64 hex characters".into());
+        }
+        match &self.outcome {
+            ReconciliationVerdictOutcome::Completed {
+                external_reference,
+                output_hex,
+            } => {
+                if external_reference.trim().is_empty() {
+                    return Err("external_reference is required for Completed verdict".into());
+                }
+                if hex::decode(output_hex).is_err() {
+                    return Err("output_hex must be valid hex".into());
+                }
+            }
+            ReconciliationVerdictOutcome::Failed { reason } => {
+                if reason.trim().is_empty() {
+                    return Err("reason is required for Failed verdict".into());
+                }
+            }
+        }
+        if trust.is_empty() {
+            return Err("operator trust store is empty".into());
+        }
+        let sig_bytes: [u8; 64] = hex::decode(&self.signature_hex)
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| "malformed reconciliation signature".to_string())?;
+        let key = trust
+            .get(&self.operator_key_id)
+            .ok_or_else(|| format!("unknown operator key {}", self.operator_key_id))?;
+        key.verify_strict(&self.canonical_bytes(), &Signature::from_bytes(&sig_bytes))
+            .map_err(|_| "invalid reconciliation signature".to_string())
+    }
+}
+
+fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+    let stripped = s.strip_prefix("blake3:").unwrap_or(s);
+    hex::decode(stripped).ok()?.try_into().ok()
+}
+
+/// Convert a signed [`ExecutionReceipt`] into an append-only [`EvidenceEnvelope`]
+/// keyed by its canonical MMR leaf hash so `/v1/evidence/{digest}` can serve it.
+pub fn receipt_to_evidence_envelope(receipt: &ExecutionReceipt) -> EvidenceEnvelope {
+    let record_hash = Digest32(receipt.leaf_hash());
+    let subject = parse_blake3_digest(&receipt.intent_digest)
+        .map(Digest32)
+        .unwrap_or(record_hash);
+    let policy_digest = receipt
+        .active_candidate_digest
+        .as_deref()
+        .and_then(parse_blake3_digest)
+        .map(Digest32);
+    EvidenceEnvelope {
+        record_hash,
+        kind: "governed-execution-receipt".into(),
+        subject,
+        payload_digest: receipt.object_digest(),
+        policy_digest,
+        causal_parents: vec![],
+    }
+}
+
+/// Convert a signed [`MmrCheckpoint`] into an append-only [`EvidenceEnvelope`]
+/// linked causally to the triggering receipt when present.
+pub fn checkpoint_to_evidence_envelope(
+    checkpoint: &MmrCheckpoint,
+    causal_receipt: Option<Digest32>,
+) -> EvidenceEnvelope {
+    let record_hash = checkpoint.object_digest();
+    let subject = parse_hex32(&checkpoint.root_hex)
+        .map(Digest32)
+        .unwrap_or(record_hash);
+    EvidenceEnvelope {
+        record_hash,
+        kind: "governed-mmr-checkpoint".into(),
+        subject,
+        payload_digest: record_hash,
+        policy_digest: None,
+        causal_parents: causal_receipt.into_iter().collect(),
+    }
+}
 
 pub type EffectFn = dyn Fn(&WorkIntent, &[u8]) -> Result<Vec<u8>, String> + Send + Sync;
 pub type ClockFn = dyn Fn() -> i64 + Send + Sync;
@@ -70,12 +259,18 @@ pub struct GovernedGatewayState {
     pub contester_trust: TrustStore,
     pub corrector_trust: TrustStore,
     pub resolver_trust: TrustStore,
+    pub operator_trust: TrustStore,
+    pub operator_token: String,
+    pub operator_id: String,
     pub receipt_key_id: String,
     pub receipt_signer: SigningKey,
     pub checkpoint_key_id: String,
     pub checkpoint_signer: SigningKey,
     pub clock: Arc<ClockFn>,
     pub effect: Arc<EffectFn>,
+    pub evidence_mirror: Option<Arc<dyn EvidenceCommitter>>,
+    #[cfg(feature = "sqlite-dispatch")]
+    dispatch_broker: Option<Arc<Mutex<MountedCapabilityBroker>>>,
 }
 
 impl GovernedGatewayState {
@@ -93,24 +288,34 @@ impl GovernedGatewayState {
         clock: Arc<ClockFn>,
         effect: Arc<EffectFn>,
     ) -> Self {
+        let token = token.into();
+        let actor = actor.into();
+        let operator_token = token.clone();
+        let operator_id = format!("operator:{actor}");
         Self {
             core: Mutex::new(GovernedCore {
                 store,
                 mmr: MmrLog::new(),
             }),
-            token: token.into(),
-            actor: actor.into(),
+            token,
+            actor,
             policy_trust,
             reviewer_trust,
             contester_trust: TrustStore::new(),
             corrector_trust: TrustStore::new(),
             resolver_trust: TrustStore::new(),
+            operator_trust: TrustStore::new(),
+            operator_token,
+            operator_id,
             receipt_key_id: receipt_key_id.into(),
             receipt_signer,
             checkpoint_key_id: checkpoint_key_id.into(),
             checkpoint_signer,
             clock,
             effect,
+            evidence_mirror: None,
+            #[cfg(feature = "sqlite-dispatch")]
+            dispatch_broker: None,
         }
     }
 
@@ -130,6 +335,60 @@ impl GovernedGatewayState {
     pub fn with_resolver_trust(mut self, trust: TrustStore) -> Self {
         self.resolver_trust = trust;
         self
+    }
+
+    /// Configure the trust store of authorized operator reconciliation signers.
+    pub fn with_operator_trust(mut self, trust: TrustStore) -> Self {
+        self.operator_trust = trust;
+        self
+    }
+
+    /// Configure dedicated operator bearer token and server-verified operator identity.
+    pub fn with_operator_credentials(
+        mut self,
+        operator_token: impl Into<String>,
+        operator_id: impl Into<String>,
+    ) -> Self {
+        self.operator_token = operator_token.into();
+        self.operator_id = operator_id.into();
+        self
+    }
+
+    /// Attach an append-only [`EvidenceCommitter`] (e.g., `PgWormGraph`) to mirror signed
+    /// receipts, checkpoints, and reconciliation records asynchronously.
+    pub fn with_evidence_mirror(mut self, mirror: Arc<dyn EvidenceCommitter>) -> Self {
+        self.evidence_mirror = Some(mirror);
+        self
+    }
+
+    /// Attach a fail-closed [`MountedCapabilityBroker`] opened via `authenticated_dispatch::open`
+    /// (`SqliteDispatchJournal::open_halted`) to enforce global kill-switch gating, durable
+    /// `UNCERTAIN` reservations, and operator reconciliation.
+    #[cfg(feature = "sqlite-dispatch")]
+    pub fn with_dispatch_broker(mut self, broker: MountedCapabilityBroker) -> Self {
+        self.dispatch_broker = Some(Arc::new(Mutex::new(broker)));
+        self
+    }
+
+    /// Query whether the attached SQLite dispatch kill switch is currently engaged (fail-closed).
+    #[cfg(feature = "sqlite-dispatch")]
+    pub fn is_kill_switch_engaged(&self) -> Result<bool, String> {
+        let Some(broker) = &self.dispatch_broker else {
+            return Ok(false);
+        };
+        let guard = broker
+            .lock()
+            .map_err(|_| "dispatch broker lock poisoned".to_string())?;
+        Ok(guard.global_kill_switch_state()?.engaged)
+    }
+
+    /// Count signed receipt/checkpoint envelopes still pending mirror delivery to `PgWormGraph`.
+    pub fn pending_mirror_count(&self) -> Result<usize, String> {
+        let core = self
+            .core
+            .lock()
+            .map_err(|_| "governed core lock poisoned".to_string())?;
+        core.store.pending_mirror_count()
     }
 
     /// Snapshot counts of MMR leaves by kind (for audits and integration tests).
@@ -203,16 +462,134 @@ impl GovernedGatewayState {
 }
 
 /// Build the Axum router for the governed policy activation, execution, contestation,
-/// superseding correction, and dispute resolution routes.
+/// superseding correction, dispute resolution, and (when `sqlite-dispatch` is enabled)
+/// authenticated operator kill-switch and reconciliation routes.
 pub fn router(state: Arc<GovernedGatewayState>) -> Router {
-    Router::new()
+    let base = Router::new()
         .route("/v1/policies/activate", post(activate_policy))
         .route("/v1/governed/execute", post(governed_execute))
         .route("/v1/governed/contest", post(governed_contest))
         .route("/v1/governed/correct", post(governed_correct))
         .route("/v1/governed/resolve", post(governed_resolve))
-        .route("/v1/governed/checkpoint", get(governed_checkpoint))
-        .with_state(state)
+        .route("/v1/governed/checkpoint", get(governed_checkpoint));
+
+    #[cfg(feature = "sqlite-dispatch")]
+    let base = base
+        .route("/v1/governed/admin/kill-switch", get(admin_kill_switch_get))
+        .route(
+            "/v1/governed/admin/kill-switch/disengage",
+            post(admin_kill_switch_disengage),
+        )
+        .route(
+            "/v1/governed/admin/kill-switch/engage",
+            post(admin_kill_switch_engage),
+        )
+        .route(
+            "/v1/governed/admin/reconciliations/uncertain",
+            get(admin_list_uncertain),
+        )
+        .route(
+            "/v1/governed/admin/reconciliations/resolve",
+            post(admin_reconcile_uncertain),
+        );
+
+    base.with_state(state)
+}
+
+/// Replay any locally retained SQLite receipt/checkpoint mirror envelopes into the
+/// configured [`EvidenceCommitter`] (`PgWormGraph`) in strict FIFO order without
+/// ever re-executing external effects.
+pub async fn replay_pending_mirrors(
+    state: &GovernedGatewayState,
+) -> Result<MirrorReplaySummary, String> {
+    let Some(mirror) = &state.evidence_mirror else {
+        return Ok(MirrorReplaySummary::default());
+    };
+    let pending = {
+        let core = state
+            .core
+            .lock()
+            .map_err(|_| "governed core lock poisoned".to_string())?;
+        core.store.list_pending_mirror_envelopes(64)?
+    };
+
+    let mut summary = MirrorReplaySummary::default();
+    for item in pending {
+        summary.attempted += 1;
+        let envelope: EvidenceEnvelope = serde_json::from_str(&item.envelope_json)
+            .map_err(|e| format!("corrupted queued mirror envelope: {e}"))?;
+        match mirror.append_verified(envelope).await {
+            Ok(_) => {
+                let now = (state.clock)();
+                let mut core = state
+                    .core
+                    .lock()
+                    .map_err(|_| "governed core lock poisoned".to_string())?;
+                core.store.mark_mirror_envelope_mirrored(item.seq, now)?;
+                summary.mirrored += 1;
+            }
+            Err(err) => {
+                let mut core = state
+                    .core
+                    .lock()
+                    .map_err(|_| "governed core lock poisoned".to_string())?;
+                core.store.record_mirror_envelope_error(item.seq, &err)?;
+                summary.failed += 1;
+                // Stop on first failure to preserve FIFO causal-parent ordering.
+                break;
+            }
+        }
+    }
+    Ok(summary)
+}
+
+/// Spawn a background worker that periodically replays any failed `PgWormGraph`
+/// mirror writes retained in local SQLite WAL without re-executing external effects.
+pub fn spawn_mirror_replay_worker(
+    state: Arc<GovernedGatewayState>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let _ = replay_pending_mirrors(&state).await;
+        }
+    })
+}
+
+fn enqueue_receipt_and_checkpoint_for_mirror(
+    store: &mut SqliteActivationStore,
+    receipt: &ExecutionReceipt,
+    checkpoint: &MmrCheckpoint,
+    now: i64,
+) -> Result<(), String> {
+    let receipt_env = receipt_to_evidence_envelope(receipt);
+    let receipt_env_json =
+        serde_json::to_string(&receipt_env).map_err(|e| format!("serialize receipt env: {e}"))?;
+    let receipt_payload_json =
+        serde_json::to_string(receipt).map_err(|e| format!("serialize receipt: {e}"))?;
+    store.enqueue_mirror_envelope(
+        &receipt_env.record_hash.0,
+        &receipt_env.kind,
+        &receipt_env_json,
+        &receipt_payload_json,
+        now,
+    )?;
+
+    let cp_env = checkpoint_to_evidence_envelope(checkpoint, Some(receipt_env.record_hash));
+    let cp_env_json =
+        serde_json::to_string(&cp_env).map_err(|e| format!("serialize checkpoint env: {e}"))?;
+    let cp_payload_json =
+        serde_json::to_string(checkpoint).map_err(|e| format!("serialize checkpoint: {e}"))?;
+    store.enqueue_mirror_envelope(
+        &cp_env.record_hash.0,
+        &cp_env.kind,
+        &cp_env_json,
+        &cp_payload_json,
+        now,
+    )?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -473,121 +850,335 @@ async fn governed_execute(
         claimed_created_at: req.claimed_created_at,
     };
 
-    let mut core = state.core.lock().map_err(|_| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "governed store lock poisoned" })),
-        )
-    })?;
+    // Fail-closed global kill-switch check before consuming approvals or executing effects.
+    #[cfg(feature = "sqlite-dispatch")]
+    if let Some(broker) = &state.dispatch_broker {
+        let ks_check = {
+            let guard = broker.lock().map_err(|_| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": "dispatch broker lock poisoned" })),
+                )
+            })?;
+            guard.check_global_kill_switch()
+        };
+        if let Err(ks_reason) = ks_check {
+            let (receipt, receipt_proof, checkpoint) = {
+                let mut core = state.core.lock().map_err(|_| {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "error": "governed store lock poisoned" })),
+                    )
+                })?;
+                let mut receipt = ExecutionReceipt {
+                    schema: EXECUTION_RECEIPT_SCHEMA.into(),
+                    policy_id: req.policy_id.clone(),
+                    policy_version: None,
+                    policy_bundle_digest: None,
+                    active_candidate_digest: None,
+                    activation_event_digest: None,
+                    intent_digest: format!("blake3:{}", intent.digest().to_hex()),
+                    action_input_digest: format!("blake3:{}", intent.parameters_digest.to_hex()),
+                    outcome: ReceiptOutcome::Rejected {
+                        reason: ks_reason.clone(),
+                    },
+                    executed_at: now,
+                    signer_key_id: state.receipt_key_id.clone(),
+                    signature_hex: String::new(),
+                };
+                receipt.sign(&state.receipt_signer);
+                let leaf_idx = core
+                    .mmr
+                    .append_receipt_with_target(
+                        &receipt,
+                        MmrLeafKind::ExecutionReceiptRejected,
+                        Some(intent.target),
+                    )
+                    .map_err(|e| {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "error": format!("mmr append rejected receipt failed: {e:?}") })),
+                        )
+                    })?;
+                let receipt_proof = core.mmr.prove(leaf_idx).map_err(|e| {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "error": format!("mmr prove receipt failed: {e}") })),
+                    )
+                })?;
+                let checkpoint = core
+                    .mmr
+                    .sign_checkpoint(now, &state.checkpoint_key_id, &state.checkpoint_signer)
+                    .map_err(|e| {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "error": format!("mmr checkpoint failed: {e}") })),
+                        )
+                    })?;
+                let _ = enqueue_receipt_and_checkpoint_for_mirror(
+                    &mut core.store,
+                    &receipt,
+                    &checkpoint,
+                    now,
+                );
+                (receipt, receipt_proof, checkpoint)
+            };
+            let _ = replay_pending_mirrors(&state).await;
+            return Ok((
+                StatusCode::FORBIDDEN,
+                Json(GovernedExecuteResponse {
+                    decision: "HALTED".into(),
+                    reason: Some(ks_reason),
+                    action_digest: None,
+                    policy_digest: None,
+                    activation_event_digest: None,
+                    contested_receipt_digest: None,
+                    contestation_digest: None,
+                    output_hex: None,
+                    receipt,
+                    receipt_proof,
+                    activation_leaf_hex: None,
+                    activation_proof: None,
+                    checkpoint,
+                }),
+            ));
+        }
+    }
 
-    let effect = Arc::clone(&state.effect);
-    let core_ref = &mut *core;
-    let outcome = execute_governed_with_review(
-        &mut core_ref.store,
-        &mut core_ref.mmr,
-        &req.policy_id,
-        &intent,
-        &action_input,
-        req.approval.as_ref(),
-        &state.policy_trust,
-        &state.reviewer_trust,
-        &state.receipt_key_id,
-        &state.receipt_signer,
-        now,
-        |i, data| (effect)(i, data),
-    )
-    .map_err(|reason| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "decision": "STORAGE_ERROR", "reason": reason })),
-        )
-    })?;
+    #[cfg(feature = "sqlite-dispatch")]
+    enum DispatchEffectFailure {
+        AlreadyUncertain { operation_id: String },
+        EffectUncertain { operation_id: String, reason: String },
+        Conflict(String),
+    }
 
-    let receipt_proof = core_ref
-        .mmr
-        .prove(outcome.receipt_leaf_index)
-        .map_err(|e| {
+    #[cfg(feature = "sqlite-dispatch")]
+    let mut dispatch_failure: Option<DispatchEffectFailure> = None;
+
+    let (status, body) = {
+        let mut core = state.core.lock().map_err(|_| {
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": format!("mmr prove receipt failed: {e}") })),
+                Json(json!({ "error": "governed store lock poisoned" })),
             )
         })?;
 
-    let (activation_leaf_hex, activation_proof) = match outcome.activation_leaf_index {
-        Some(idx) => {
-            let leaf = core_ref
-                .mmr
-                .entries()
-                .get(usize::try_from(idx).unwrap_or(usize::MAX))
-                .map(|e| hex::encode(e.record));
-            let proof = core_ref.mmr.prove(idx).ok();
-            (leaf, proof)
-        }
-        None => (None, None),
-    };
+        let effect = Arc::clone(&state.effect);
+        #[cfg(feature = "sqlite-dispatch")]
+        let broker_opt = state.dispatch_broker.clone();
+        let core_ref = &mut *core;
+        let outcome = execute_governed_with_review(
+            &mut core_ref.store,
+            &mut core_ref.mmr,
+            &req.policy_id,
+            &intent,
+            &action_input,
+            req.approval.as_ref(),
+            &state.policy_trust,
+            &state.reviewer_trust,
+            &state.receipt_key_id,
+            &state.receipt_signer,
+            now,
+            |i, data| {
+                #[cfg(feature = "sqlite-dispatch")]
+                if let Some(broker) = &broker_opt {
+                    let mut binding_bytes = Vec::with_capacity(64);
+                    binding_bytes.extend_from_slice(&i.digest().0);
+                    binding_bytes.extend_from_slice(&i.parameters_digest.0);
+                    let binding =
+                        Digest32::blake3(b"AKG:GOVERNED:DISPATCH:BINDING:v1\0", &binding_bytes);
+                    let op_id = i.operation_id();
+                    let op_hex = op_id.to_hex();
+                    let reservation = {
+                        let mut guard = broker
+                            .lock()
+                            .map_err(|_| "dispatch broker lock poisoned".to_string())?;
+                        guard.reserve_dispatch(&i.requested_by, op_id, binding)
+                    };
+                    match reservation {
+                        Ok(Reservation::Replay(receipt)) => return Ok(receipt),
+                        Ok(Reservation::Uncertain) => {
+                            dispatch_failure = Some(DispatchEffectFailure::AlreadyUncertain {
+                                operation_id: op_hex,
+                            });
+                            return Err(
+                                "manual reconciliation required; dispatch not repeated".into()
+                            );
+                        }
+                        Err(err) => {
+                            dispatch_failure = Some(DispatchEffectFailure::Conflict(err.clone()));
+                            return Err(err);
+                        }
+                        Ok(Reservation::Acquired) => {}
+                    }
+                    // External effect runs strictly OUTSIDE any SQLite transaction.
+                    let output = match (effect)(i, data) {
+                        Ok(out) => out,
+                        Err(err) => {
+                            // Intentionally leave slot UNCERTAIN across restarts for operator reconciliation.
+                            dispatch_failure = Some(DispatchEffectFailure::EffectUncertain {
+                                operation_id: op_hex,
+                                reason: err.clone(),
+                            });
+                            return Err(err);
+                        }
+                    };
+                    let mut guard = broker
+                        .lock()
+                        .map_err(|_| "dispatch broker lock poisoned".to_string())?;
+                    guard.complete_dispatch(&i.requested_by, op_id, binding, &output)?;
+                    return Ok(output);
+                }
+                (effect)(i, data)
+            },
+        );
 
-    let checkpoint = core_ref
-        .mmr
-        .sign_checkpoint(now, &state.checkpoint_key_id, &state.checkpoint_signer)
+        let outcome = match outcome {
+            Ok(o) => o,
+            Err(reason) => {
+                #[cfg(feature = "sqlite-dispatch")]
+                if let Some(failure) = dispatch_failure {
+                    return match failure {
+                        DispatchEffectFailure::AlreadyUncertain { operation_id } => Err((
+                            StatusCode::CONFLICT,
+                            Json(json!({
+                                "decision": "UNCERTAIN",
+                                "operation_id": operation_id,
+                                "reason": "manual reconciliation required; dispatch not repeated",
+                            })),
+                        )),
+                        DispatchEffectFailure::EffectUncertain {
+                            operation_id,
+                            reason,
+                        } => Err((
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({
+                                "decision": "UNCERTAIN",
+                                "operation_id": operation_id,
+                                "reason": reason,
+                            })),
+                        )),
+                        DispatchEffectFailure::Conflict(reason) => Err((
+                            StatusCode::CONFLICT,
+                            Json(json!({
+                                "decision": "DISPATCH_CONFLICT",
+                                "reason": reason,
+                            })),
+                        )),
+                    };
+                }
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "decision": "STORAGE_ERROR", "reason": reason })),
+                ));
+            }
+        };
+
+        let receipt_proof = core_ref
+            .mmr
+            .prove(outcome.receipt_leaf_index)
+            .map_err(|e| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": format!("mmr prove receipt failed: {e}") })),
+                )
+            })?;
+
+        let (activation_leaf_hex, activation_proof) = match outcome.activation_leaf_index {
+            Some(idx) => {
+                let leaf = core_ref
+                    .mmr
+                    .entries()
+                    .get(usize::try_from(idx).unwrap_or(usize::MAX))
+                    .map(|e| hex::encode(e.record));
+                let proof = core_ref.mmr.prove(idx).ok();
+                (leaf, proof)
+            }
+            None => (None, None),
+        };
+
+        let checkpoint = core_ref
+            .mmr
+            .sign_checkpoint(now, &state.checkpoint_key_id, &state.checkpoint_signer)
+            .map_err(|e| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": format!("mmr checkpoint failed: {e}") })),
+                )
+            })?;
+
+        // Retain signed receipt & checkpoint durably in local SQLite WAL before async PgWormGraph mirror.
+        enqueue_receipt_and_checkpoint_for_mirror(
+            &mut core_ref.store,
+            &outcome.receipt,
+            &checkpoint,
+            now,
+        )
         .map_err(|e| {
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": format!("mmr checkpoint failed: {e}") })),
+                Json(json!({ "decision": "STORAGE_ERROR", "reason": e })),
             )
         })?;
 
-    let mut reason = None;
-    let mut action_digest = None;
-    let mut policy_digest = None;
-    let mut activation_event_digest = None;
-    let mut contested_receipt_digest = None;
-    let mut contestation_digest = None;
+        let mut reason = None;
+        let mut action_digest = None;
+        let mut policy_digest = None;
+        let mut activation_event_digest = None;
+        let mut contested_receipt_digest = None;
+        let mut contestation_digest = None;
 
-    let (status, decision) = match &outcome.receipt.outcome {
-        ReceiptOutcome::Executed { .. } => (StatusCode::OK, "ALLOWED"),
-        ReceiptOutcome::ReviewRequired {
-            action_digest: ad,
-            policy_digest: pd,
-            activation_event_digest: aed,
-            reason: r,
-        } => {
-            reason = Some(r.clone());
-            action_digest = Some(ad.clone());
-            policy_digest = Some(pd.clone());
-            activation_event_digest = Some(aed.clone());
-            (StatusCode::CONFLICT, "REVIEW_REQUIRED")
-        }
-        ReceiptOutcome::ContestedBlocked {
-            contested_receipt_digest: crd,
-            contestation_digest: cd,
-            reason: r,
-        } => {
-            reason = Some(r.clone());
-            contested_receipt_digest = Some(crd.clone());
-            contestation_digest = Some(cd.clone());
-            (StatusCode::CONFLICT, "CONTESTATION_ACTIVE")
-        }
-        ReceiptOutcome::Rejected { reason: r } => {
-            reason = Some(r.clone());
-            (StatusCode::FORBIDDEN, "DENIED")
-        }
+        let (status, decision) = match &outcome.receipt.outcome {
+            ReceiptOutcome::Executed { .. } => (StatusCode::OK, "ALLOWED"),
+            ReceiptOutcome::ReviewRequired {
+                action_digest: ad,
+                policy_digest: pd,
+                activation_event_digest: aed,
+                reason: r,
+            } => {
+                reason = Some(r.clone());
+                action_digest = Some(ad.clone());
+                policy_digest = Some(pd.clone());
+                activation_event_digest = Some(aed.clone());
+                (StatusCode::CONFLICT, "REVIEW_REQUIRED")
+            }
+            ReceiptOutcome::ContestedBlocked {
+                contested_receipt_digest: crd,
+                contestation_digest: cd,
+                reason: r,
+            } => {
+                reason = Some(r.clone());
+                contested_receipt_digest = Some(crd.clone());
+                contestation_digest = Some(cd.clone());
+                (StatusCode::CONFLICT, "CONTESTATION_ACTIVE")
+            }
+            ReceiptOutcome::Rejected { reason: r } => {
+                reason = Some(r.clone());
+                (StatusCode::FORBIDDEN, "DENIED")
+            }
+        };
+
+        let body = GovernedExecuteResponse {
+            decision: decision.into(),
+            reason,
+            action_digest,
+            policy_digest,
+            activation_event_digest,
+            contested_receipt_digest,
+            contestation_digest,
+            output_hex: outcome.output.map(hex::encode),
+            receipt: outcome.receipt,
+            receipt_proof,
+            activation_leaf_hex,
+            activation_proof,
+            checkpoint,
+        };
+        (status, body)
     };
 
-    let body = GovernedExecuteResponse {
-        decision: decision.into(),
-        reason,
-        action_digest,
-        policy_digest,
-        activation_event_digest,
-        contested_receipt_digest,
-        contestation_digest,
-        output_hex: outcome.output.map(hex::encode),
-        receipt: outcome.receipt,
-        receipt_proof,
-        activation_leaf_hex,
-        activation_proof,
-        checkpoint,
-    };
+    // Attempt immediate mirror write; on PgWormGraph failure the receipt remains safely
+    // queued in local SQLite WAL and will be replayed asynchronously without re-executing.
+    let _ = replay_pending_mirrors(&state).await;
 
     Ok((status, Json(body)))
 }
@@ -1123,4 +1714,588 @@ async fn governed_checkpoint(
             )
         })?;
     Ok(Json(cp))
+}
+
+#[cfg(feature = "sqlite-dispatch")]
+fn authenticate_operator(
+    headers: &HeaderMap,
+    state: &GovernedGatewayState,
+) -> Result<AuthenticatedOperator, (StatusCode, Json<Value>)> {
+    let expected = format!("Bearer {}", state.operator_token);
+    if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(expected.as_str()) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "operator authentication required" })),
+        ));
+    }
+    AuthenticatedOperator::from_verified_boundary(state.operator_id.clone()).map_err(|e| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": format!("invalid operator identity: {e}") })),
+        )
+    })
+}
+
+#[cfg(feature = "sqlite-dispatch")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KillSwitchToggleRequest {
+    pub reason: String,
+}
+
+#[cfg(feature = "sqlite-dispatch")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UncertainDispatchDto {
+    pub caller: String,
+    pub operation_hex: String,
+    pub binding_hex: String,
+    pub owner: String,
+    pub status: String,
+}
+
+#[cfg(feature = "sqlite-dispatch")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconcileUncertainRequest {
+    pub verdict: SignedReconciliationVerdict,
+}
+
+#[cfg(feature = "sqlite-dispatch")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReconcileUncertainResponse {
+    pub decision: String,
+    pub verdict_digest: String,
+    pub reconciled: ReconciledDispatch,
+}
+
+#[cfg(feature = "sqlite-dispatch")]
+async fn admin_kill_switch_get(
+    State(state): State<Arc<GovernedGatewayState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _operator = authenticate_operator(&headers, &state)?;
+    let Some(broker) = &state.dispatch_broker else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "dispatch broker not mounted" })),
+        ));
+    };
+    let guard = broker.lock().map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "dispatch broker lock poisoned" })),
+        )
+    })?;
+    let ks: GlobalKillSwitchState = guard.global_kill_switch_state().map_err(|e| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": e })),
+        )
+    })?;
+    let audit = guard.kill_switch_audit_log().map_err(|e| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": e })),
+        )
+    })?;
+    Ok(Json(json!({
+        "kill_switch": ks,
+        "audit_entries": audit.len(),
+    })))
+}
+
+#[cfg(feature = "sqlite-dispatch")]
+async fn admin_kill_switch_disengage(
+    State(state): State<Arc<GovernedGatewayState>>,
+    headers: HeaderMap,
+    Json(req): Json<KillSwitchToggleRequest>,
+) -> Result<Json<GlobalKillSwitchState>, (StatusCode, Json<Value>)> {
+    let operator = authenticate_operator(&headers, &state)?;
+    let Some(broker) = &state.dispatch_broker else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "dispatch broker not mounted" })),
+        ));
+    };
+    let now_ns = (state.clock)().saturating_mul(1_000_000_000);
+    let mut guard = broker.lock().map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "dispatch broker lock poisoned" })),
+        )
+    })?;
+    let next = guard
+        .disengage_global_kill_switch_as(&operator, &req.reason, now_ns)
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e })),
+            )
+        })?;
+    Ok(Json(next))
+}
+
+#[cfg(feature = "sqlite-dispatch")]
+async fn admin_kill_switch_engage(
+    State(state): State<Arc<GovernedGatewayState>>,
+    headers: HeaderMap,
+    Json(req): Json<KillSwitchToggleRequest>,
+) -> Result<Json<GlobalKillSwitchState>, (StatusCode, Json<Value>)> {
+    let operator = authenticate_operator(&headers, &state)?;
+    let Some(broker) = &state.dispatch_broker else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "dispatch broker not mounted" })),
+        ));
+    };
+    let now_ns = (state.clock)().saturating_mul(1_000_000_000);
+    let mut guard = broker.lock().map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "dispatch broker lock poisoned" })),
+        )
+    })?;
+    let next = guard
+        .engage_global_kill_switch_as(&operator, &req.reason, now_ns)
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e })),
+            )
+        })?;
+    Ok(Json(next))
+}
+
+#[cfg(feature = "sqlite-dispatch")]
+async fn admin_list_uncertain(
+    State(state): State<Arc<GovernedGatewayState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _operator = authenticate_operator(&headers, &state)?;
+    let Some(broker) = &state.dispatch_broker else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "dispatch broker not mounted" })),
+        ));
+    };
+    let guard = broker.lock().map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "dispatch broker lock poisoned" })),
+        )
+    })?;
+    let rows = guard.list_uncertain().map_err(|e| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": e })),
+        )
+    })?;
+    let uncertain: Vec<UncertainDispatchDto> = rows
+        .into_iter()
+        .map(|row| UncertainDispatchDto {
+            caller: row.caller,
+            operation_hex: row.operation.to_hex(),
+            binding_hex: row.binding.to_hex(),
+            owner: row.owner,
+            status: "UNCERTAIN".into(),
+        })
+        .collect();
+    Ok(Json(json!({ "uncertain": uncertain })))
+}
+
+#[cfg(feature = "sqlite-dispatch")]
+async fn admin_reconcile_uncertain(
+    State(state): State<Arc<GovernedGatewayState>>,
+    headers: HeaderMap,
+    Json(req): Json<ReconcileUncertainRequest>,
+) -> Result<(StatusCode, Json<ReconcileUncertainResponse>), (StatusCode, Json<Value>)> {
+    let operator = authenticate_operator(&headers, &state)?;
+    let Some(broker) = &state.dispatch_broker else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "dispatch broker not mounted" })),
+        ));
+    };
+
+    req.verdict.verify(&state.operator_trust).map_err(|reason| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "decision": "REJECTED",
+                "error": "invalid_reconciliation_verdict",
+                "reason": reason,
+            })),
+        )
+    })?;
+
+    let operation = Digest32(parse_hex32(&req.verdict.operation_hex).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "operation_hex must be 64 hex characters" })),
+        )
+    })?);
+    let binding = Digest32(parse_hex32(&req.verdict.binding_hex).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "binding_hex must be 64 hex characters" })),
+        )
+    })?);
+
+    let (verdict_kind, receipt_bytes) = match &req.verdict.outcome {
+        ReconciliationVerdictOutcome::Completed { output_hex, .. } => {
+            let bytes = hex::decode(output_hex).map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "output_hex must be valid hex" })),
+                )
+            })?;
+            (ReconciliationVerdictKind::Completed, bytes)
+        }
+        ReconciliationVerdictOutcome::Failed { reason } => (
+            ReconciliationVerdictKind::Failed,
+            format!("RECONCILED_FAILED:{reason}").into_bytes(),
+        ),
+    };
+
+    let resolution_digest = req.verdict.object_digest();
+    let resolution_json = serde_json::to_string(&req.verdict).map_err(|e| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": format!("serialize reconciliation verdict failed: {e}") })),
+        )
+    })?;
+
+    let reconciled = {
+        let mut guard = broker.lock().map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "dispatch broker lock poisoned" })),
+            )
+        })?;
+        guard
+            .reconcile_uncertain(
+                &req.verdict.caller,
+                operation,
+                binding,
+                verdict_kind,
+                &operator,
+                resolution_digest,
+                &resolution_json,
+                &receipt_bytes,
+                req.verdict.reconciled_at,
+            )
+            .map_err(|e| {
+                let code = if e.contains("not found") {
+                    StatusCode::NOT_FOUND
+                } else if e.contains("mismatch") || e.contains("not uncertain") {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                (code, Json(json!({ "decision": "REJECTED", "reason": e })))
+            })?
+    };
+
+    // Enqueue reconciliation evidence envelope into durable SQLite mirror outbox.
+    let now = (state.clock)();
+    let env = EvidenceEnvelope {
+        record_hash: resolution_digest,
+        kind: "governed-dispatch-reconciliation".into(),
+        subject: operation,
+        payload_digest: resolution_digest,
+        policy_digest: None,
+        causal_parents: vec![],
+    };
+    let env_json = serde_json::to_string(&env).map_err(|e| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": format!("serialize reconciliation envelope failed: {e}") })),
+        )
+    })?;
+    {
+        let mut core = state.core.lock().map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "governed store lock poisoned" })),
+            )
+        })?;
+        core.store
+            .enqueue_mirror_envelope(
+                &env.record_hash.0,
+                &env.kind,
+                &env_json,
+                &resolution_json,
+                now,
+            )
+            .map_err(|e| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": format!("mirror outbox enqueue failed: {e}") })),
+                )
+            })?;
+    }
+    let _ = replay_pending_mirrors(&state).await;
+
+    Ok((
+        StatusCode::OK,
+        Json(ReconcileUncertainResponse {
+            decision: "RECONCILED".into(),
+            verdict_digest: resolution_digest.to_hex(),
+            reconciled,
+        }),
+    ))
+}
+
+/// JSON file format for operator-configured trust anchors (`ARKHE_GOVERNED_TRUST_STORE`).
+#[cfg(feature = "sqlite-dispatch")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustAnchorEntry {
+    pub key_id: String,
+    pub public_key_hex: String,
+}
+
+#[cfg(feature = "sqlite-dispatch")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GovernedTrustStoreConfig {
+    pub policy_trust: Vec<TrustAnchorEntry>,
+    #[serde(default)]
+    pub reviewer_trust: Vec<TrustAnchorEntry>,
+    pub operator_trust: Vec<TrustAnchorEntry>,
+    #[serde(default)]
+    pub contester_trust: Vec<TrustAnchorEntry>,
+    #[serde(default)]
+    pub corrector_trust: Vec<TrustAnchorEntry>,
+    #[serde(default)]
+    pub resolver_trust: Vec<TrustAnchorEntry>,
+}
+
+/// JSON file format for host signing keys (`ARKHE_GOVERNED_SIGNING_KEYS`).
+#[cfg(feature = "sqlite-dispatch")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GovernedSigningKeysConfig {
+    pub receipt_key_id: String,
+    pub receipt_signing_key_hex: String,
+    pub checkpoint_key_id: String,
+    pub checkpoint_signing_key_hex: String,
+}
+
+/// Complete host mount configuration for `/v1/governed/*` and `/v1/policies/activate`.
+#[cfg(feature = "sqlite-dispatch")]
+#[derive(Debug, Clone)]
+pub struct GovernedMountConfig {
+    pub activation_db_path: PathBuf,
+    pub dispatch_db_path: PathBuf,
+    pub trust_store_path: PathBuf,
+    pub signing_keys_path: PathBuf,
+    pub capabilities_path: Option<PathBuf>,
+    pub token: String,
+    pub actor: String,
+    pub operator_token: String,
+    pub operator_id: String,
+}
+
+#[cfg(feature = "sqlite-dispatch")]
+fn build_trust_store(entries: &[TrustAnchorEntry], label: &str) -> Result<TrustStore, String> {
+    let mut store = TrustStore::new();
+    for entry in entries {
+        let key_bytes: [u8; 32] = hex::decode(&entry.public_key_hex)
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| {
+                format!(
+                    "{label}: public_key_hex for key_id {:?} must be 64 hex characters",
+                    entry.key_id
+                )
+            })?;
+        store
+            .insert(entry.key_id.clone(), key_bytes)
+            .map_err(|e| format!("{label}: failed to insert key {:?}: {e:?}", entry.key_id))?;
+    }
+    Ok(store)
+}
+
+#[cfg(feature = "sqlite-dispatch")]
+fn decode_signing_key(hex_str: &str, label: &str) -> Result<SigningKey, String> {
+    let bytes: [u8; 32] = hex::decode(hex_str)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| format!("{label} must be 64 hex characters"))?;
+    Ok(SigningKey::from_bytes(&bytes))
+}
+
+/// Build and mount the governed SQLite gateway from an explicit [`GovernedMountConfig`].
+///
+/// Opens `SqliteActivationStore` and initializes `CapabilityBroker` through
+/// `authenticated_dispatch::open` (which uses `SqliteDispatchJournal::open_halted` so the
+/// node starts fail-closed until an authenticated operator disengages the kill switch).
+#[cfg(feature = "sqlite-dispatch")]
+pub fn build_mounted_router(
+    cfg: &GovernedMountConfig,
+    evidence_mirror: Option<Arc<dyn EvidenceCommitter>>,
+) -> Result<(Arc<GovernedGatewayState>, Router), String> {
+    let trust_raw = std::fs::read_to_string(&cfg.trust_store_path).map_err(|e| {
+        format!(
+            "failed to read ARKHE_GOVERNED_TRUST_STORE {}: {e}",
+            cfg.trust_store_path.display()
+        )
+    })?;
+    let trust_cfg: GovernedTrustStoreConfig = serde_json::from_str(&trust_raw).map_err(|e| {
+        format!(
+            "invalid ARKHE_GOVERNED_TRUST_STORE {}: {e}",
+            cfg.trust_store_path.display()
+        )
+    })?;
+    let policy_trust = build_trust_store(&trust_cfg.policy_trust, "policy_trust")?;
+    if policy_trust.is_empty() {
+        return Err("policy_trust must contain at least one Ed25519 trust anchor".into());
+    }
+    let operator_trust = build_trust_store(&trust_cfg.operator_trust, "operator_trust")?;
+    if operator_trust.is_empty() {
+        return Err("operator_trust must contain at least one Ed25519 trust anchor".into());
+    }
+    let reviewer_trust = build_trust_store(&trust_cfg.reviewer_trust, "reviewer_trust")?;
+    let contester_trust = build_trust_store(&trust_cfg.contester_trust, "contester_trust")?;
+    let corrector_trust = build_trust_store(&trust_cfg.corrector_trust, "corrector_trust")?;
+    let resolver_trust = build_trust_store(&trust_cfg.resolver_trust, "resolver_trust")?;
+
+    let keys_raw = std::fs::read_to_string(&cfg.signing_keys_path).map_err(|e| {
+        format!(
+            "failed to read ARKHE_GOVERNED_SIGNING_KEYS {}: {e}",
+            cfg.signing_keys_path.display()
+        )
+    })?;
+    let keys_cfg: GovernedSigningKeysConfig = serde_json::from_str(&keys_raw).map_err(|e| {
+        format!(
+            "invalid ARKHE_GOVERNED_SIGNING_KEYS {}: {e}",
+            cfg.signing_keys_path.display()
+        )
+    })?;
+    if keys_cfg.receipt_key_id.trim().is_empty() || keys_cfg.checkpoint_key_id.trim().is_empty() {
+        return Err("receipt_key_id and checkpoint_key_id must be non-empty".into());
+    }
+    let receipt_signer =
+        decode_signing_key(&keys_cfg.receipt_signing_key_hex, "receipt_signing_key_hex")?;
+    let checkpoint_signer = decode_signing_key(
+        &keys_cfg.checkpoint_signing_key_hex,
+        "checkpoint_signing_key_hex",
+    )?;
+
+    let capabilities_cfg = match &cfg.capabilities_path {
+        Some(path) => crate::governed_executor::AllowlistedCapabilitiesConfig::from_file(path)?,
+        None => crate::governed_executor::AllowlistedCapabilitiesConfig::default(),
+    };
+    let executor_for_broker =
+        crate::governed_executor::AllowlistedCapabilityExecutor::new(capabilities_cfg.clone())?;
+    let executor_for_effect =
+        Arc::new(crate::governed_executor::AllowlistedCapabilityExecutor::new(capabilities_cfg)?);
+
+    let activation_store = SqliteActivationStore::open(&cfg.activation_db_path, 5_000)?;
+    let broker_context = arkhe_verify_core::policy::Context {
+        policy: arkhe_verify_core::policy::Policy {
+            policy_id: "governed-sqlite-gateway".into(),
+            max_amount_cents: 0,
+            allowed: std::collections::BTreeSet::new(),
+        },
+        principal_keys: std::collections::BTreeMap::new(),
+        worker_keys: std::collections::BTreeMap::new(),
+        audience: "arkhe-runtime/governed-gateway".into(),
+        now: 0,
+    };
+    let broker = crate::authenticated_dispatch::open(
+        DevPolicyResolver,
+        broker_context,
+        &cfg.dispatch_db_path,
+        executor_for_broker,
+    )?;
+
+    let clock: Arc<ClockFn> = Arc::new(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    });
+    let effect: Arc<EffectFn> =
+        Arc::new(move |intent, input| executor_for_effect.execute_with_input(intent, input));
+
+    let mut state = GovernedGatewayState::new(
+        activation_store,
+        cfg.token.clone(),
+        cfg.actor.clone(),
+        policy_trust,
+        reviewer_trust,
+        keys_cfg.receipt_key_id,
+        receipt_signer,
+        keys_cfg.checkpoint_key_id,
+        checkpoint_signer,
+        clock,
+        effect,
+    )
+    .with_contester_trust(contester_trust)
+    .with_corrector_trust(corrector_trust)
+    .with_resolver_trust(resolver_trust)
+    .with_operator_trust(operator_trust)
+    .with_operator_credentials(cfg.operator_token.clone(), cfg.operator_id.clone())
+    .with_dispatch_broker(broker);
+
+    if let Some(mirror) = evidence_mirror {
+        state = state.with_evidence_mirror(mirror);
+    }
+
+    let state = Arc::new(state);
+    let app = router(Arc::clone(&state));
+    Ok((state, app))
+}
+
+/// Mount `/v1/governed/*` and `/v1/policies/activate` from operator environment variables.
+///
+/// Returns `Ok(None)` when none of the four required variables (`ARKHE_GOVERNED_ACTIVATION_DB`,
+/// `ARKHE_GOVERNED_DISPATCH_DB`, `ARKHE_GOVERNED_TRUST_STORE`, `ARKHE_GOVERNED_SIGNING_KEYS`)
+/// are set, and fails closed if only a subset is configured or validation fails.
+#[cfg(feature = "sqlite-dispatch")]
+pub fn build_router_from_env(
+    fallback_token: &str,
+    actor: &str,
+    evidence_mirror: Option<Arc<dyn EvidenceCommitter>>,
+) -> Result<Option<(Arc<GovernedGatewayState>, Router)>, String> {
+    let env_opt = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let activation_db = env_opt("ARKHE_GOVERNED_ACTIVATION_DB");
+    let dispatch_db = env_opt("ARKHE_GOVERNED_DISPATCH_DB");
+    let trust_store = env_opt("ARKHE_GOVERNED_TRUST_STORE");
+    let signing_keys = env_opt("ARKHE_GOVERNED_SIGNING_KEYS");
+
+    match (activation_db, dispatch_db, trust_store, signing_keys) {
+        (None, None, None, None) => Ok(None),
+        (Some(act), Some(disp), Some(trust), Some(keys)) => {
+            let token = env_opt("ARKHE_GOVERNED_TOKEN")
+                .unwrap_or_else(|| fallback_token.to_string());
+            let operator_token = env_opt("ARKHE_GOVERNED_OPERATOR_TOKEN")
+                .unwrap_or_else(|| token.clone());
+            let operator_id = env_opt("ARKHE_GOVERNED_OPERATOR_ID")
+                .unwrap_or_else(|| format!("operator:{actor}"));
+            let cfg = GovernedMountConfig {
+                activation_db_path: PathBuf::from(act),
+                dispatch_db_path: PathBuf::from(disp),
+                trust_store_path: PathBuf::from(trust),
+                signing_keys_path: PathBuf::from(keys),
+                capabilities_path: env_opt("ARKHE_GOVERNED_CAPABILITIES").map(PathBuf::from),
+                token,
+                actor: actor.to_string(),
+                operator_token,
+                operator_id,
+            };
+            build_mounted_router(&cfg, evidence_mirror).map(Some)
+        }
+        _ => Err(
+            "ARKHE_GOVERNED_ACTIVATION_DB, ARKHE_GOVERNED_DISPATCH_DB, ARKHE_GOVERNED_TRUST_STORE, and ARKHE_GOVERNED_SIGNING_KEYS must all be set together to mount /v1/governed/*"
+                .to_string(),
+        ),
+    }
 }

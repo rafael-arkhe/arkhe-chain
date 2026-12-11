@@ -1,0 +1,86 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: arkhe-crm-receipt-receiver
+  namespace: arkhe-crm
+  labels:
+    app.kubernetes.io/name: arkhe-crm-receipt-receiver
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: arkhe-crm-receipt-receiver
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: arkhe-crm-receipt-receiver
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8443"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: arkhe-crm-receipt-receiver
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: receiver
+          image: ghcr.io/rafael-arkhe/arkhe-crm-receipt-receiver:latest
+          ports:
+            - name: http
+              containerPort: 8443
+          env:
+            - name: ARKHE_RECEIPT_VAULT_CREDENTIALS_FILE
+              value: /run/secrets/vault/oauth-clients.json
+            - name: ARKHE_RECEIPT_DB_PATH
+              value: /var/lib/arkhe-receipts/receipts.sqlite
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          volumeMounts:
+            - name: receipt-data
+              mountPath: /var/lib/arkhe-receipts
+            - name: vault-credentials
+              mountPath: /run/secrets/vault
+              readOnly: true
+      volumes:
+        - name: receipt-data
+          persistentVolumeClaim:
+            claimName: arkhe-crm-receipts-pvc
+        - name: vault-credentials
+          secret:
+            secretName: arkhe-crm-receipt-vault-oauth
+            defaultMode: 0400
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: arkhe-crm-receipt-receiver
+  namespace: arkhe-crm
+spec:
+  selector:
+    app.kubernetes.io/name: arkhe-crm-receipt-receiver
+  ports:
+    - name: http
+      port: 8443
+      targetPort: http

@@ -8384,7 +8384,6 @@ async fn listen_and_hold() -> (PeerId, Multiaddr, tokio::task::JoinHandle<()>) {
 #[derive(Clone, Default)]
 struct GarbageCodec;
 
-#[async_trait::async_trait]
 impl libp2p::request_response::Codec for GarbageCodec {
     type Protocol = StreamProtocol;
     type Request = Vec<u8>;

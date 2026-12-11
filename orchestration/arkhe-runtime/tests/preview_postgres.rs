@@ -59,7 +59,7 @@ async fn transactional_preview_outbox_and_real_cli() {
     let database = format!("preview_test_{suffix}");
     let login = format!("preview_login_{suffix}");
     // Generated identifiers contain only a fixed prefix and UUID hex digits.
-    sqlx::query(&format!("CREATE DATABASE {database}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
         .execute(&setup)
         .await
         .unwrap();
@@ -73,15 +73,15 @@ async fn transactional_preview_outbox_and_real_cli() {
         .run(&pool)
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE ROLE {login} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT"
-    ))
+    )))
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "GRANT arkhe_append,arkhe_read,arkhe_preview_enqueue,arkhe_preview_execute TO {login}"
-    ))
+    )))
     .execute(&pool)
     .await
     .unwrap();

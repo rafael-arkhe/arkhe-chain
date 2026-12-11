@@ -253,7 +253,7 @@ impl NostrEventProof {
             return Err(BindingViolation::ExternalProofInvalid);
         }
         let id = self.event_id(&binding.external_id)?;
-        let key = k256::schnorr::VerifyingKey::from_bytes(&binding.external_id)
+        let key = k256::schnorr::VerifyingKey::from_bytes((&binding.external_id).into())
             .map_err(|_| BindingViolation::ExternalProofInvalid)?;
         let sig = k256::schnorr::Signature::try_from(&self.sig[..])
             .map_err(|_| BindingViolation::ExternalProofInvalid)?;

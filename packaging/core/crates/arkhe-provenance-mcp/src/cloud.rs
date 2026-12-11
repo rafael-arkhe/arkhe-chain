@@ -1,0 +1,359 @@
+//! Managed cloud extensions for `arkhe-provenance-mcp`:
+//! - Prometheus `/metrics` exposition
+//! - `/readyz` readiness probe with PostgreSQL connectivity check
+//! - W3C `traceparent` distributed trace propagation
+//! - `POST /v1/auth/revoke` distributed token revocation
+//! - `POST /v1/billing/webhooks/stripe` verified Stripe webhook settlement
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::IntoResponse;
+use axum::Json;
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::AppState;
+
+/// Optional managed-cloud components attached to [`AppState`].
+#[derive(Clone, Default)]
+pub struct CloudState {
+    pub oidc: Option<arkhe_platform::OidcConfig>,
+    pub kms_keyring: Option<arkhe_platform::KmsKeyRing>,
+    pub revocations: Option<Arc<arkhe_platform::RevocationList>>,
+    pub rate_limiter: Option<Arc<arkhe_platform::TenantRateLimiter>>,
+    pub stripe_billing: Option<arkhe_platform::StripeBillingConfig>,
+    pub billing_ledger: Option<Arc<arkhe_platform::BillingLedger>>,
+    pub metrics: Arc<MetricsRegistry>,
+}
+
+/// Lock-free Prometheus metrics registry for SRE observability.
+#[derive(Debug, Default)]
+pub struct MetricsRegistry {
+    pub verify_pass: AtomicU64,
+    pub verify_fail: AtomicU64,
+    pub verify_inconclusive: AtomicU64,
+    pub verify_duration_us_sum: AtomicU64,
+    pub verify_duration_count: AtomicU64,
+    pub verify_le_10ms: AtomicU64,
+    pub verify_le_50ms: AtomicU64,
+    pub verify_le_250ms: AtomicU64,
+    pub verify_le_1000ms: AtomicU64,
+    pub auth_rejected_missing: AtomicU64,
+    pub auth_rejected_invalid: AtomicU64,
+    pub auth_rejected_revoked: AtomicU64,
+    pub auth_rejected_cross_seat: AtomicU64,
+    pub rate_limit_rejected: AtomicU64,
+    pub meter_appended: AtomicU64,
+    pub meter_replayed: AtomicU64,
+    pub meter_conflict: AtomicU64,
+    pub webhook_accepted: AtomicU64,
+    pub webhook_rejected: AtomicU64,
+    pub pg_obs_recorded: AtomicU64,
+    pub pg_obs_unavailable: AtomicU64,
+}
+
+impl MetricsRegistry {
+    pub fn record_verify(&self, overall: &str, duration_us: u64) {
+        match overall {
+            "PASS" => self.verify_pass.fetch_add(1, Ordering::Relaxed),
+            "FAIL" => self.verify_fail.fetch_add(1, Ordering::Relaxed),
+            _ => self.verify_inconclusive.fetch_add(1, Ordering::Relaxed),
+        };
+        self.verify_duration_us_sum
+            .fetch_add(duration_us, Ordering::Relaxed);
+        self.verify_duration_count.fetch_add(1, Ordering::Relaxed);
+        if duration_us <= 10_000 {
+            self.verify_le_10ms.fetch_add(1, Ordering::Relaxed);
+        }
+        if duration_us <= 50_000 {
+            self.verify_le_50ms.fetch_add(1, Ordering::Relaxed);
+        }
+        if duration_us <= 250_000 {
+            self.verify_le_250ms.fetch_add(1, Ordering::Relaxed);
+        }
+        if duration_us <= 1_000_000 {
+            self.verify_le_1000ms.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn render_prometheus(&self) -> String {
+        let pass = self.verify_pass.load(Ordering::Relaxed);
+        let fail = self.verify_fail.load(Ordering::Relaxed);
+        let inc = self.verify_inconclusive.load(Ordering::Relaxed);
+        let count = self.verify_duration_count.load(Ordering::Relaxed);
+        let sum_secs = self.verify_duration_us_sum.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+        let le_10 = self.verify_le_10ms.load(Ordering::Relaxed);
+        let le_50 = self.verify_le_50ms.load(Ordering::Relaxed);
+        let le_250 = self.verify_le_250ms.load(Ordering::Relaxed);
+        let le_1000 = self.verify_le_1000ms.load(Ordering::Relaxed);
+
+        let auth_missing = self.auth_rejected_missing.load(Ordering::Relaxed);
+        let auth_invalid = self.auth_rejected_invalid.load(Ordering::Relaxed);
+        let auth_revoked = self.auth_rejected_revoked.load(Ordering::Relaxed);
+        let auth_cross = self.auth_rejected_cross_seat.load(Ordering::Relaxed);
+        let rl_rej = self.rate_limit_rejected.load(Ordering::Relaxed);
+
+        let m_app = self.meter_appended.load(Ordering::Relaxed);
+        let m_rep = self.meter_replayed.load(Ordering::Relaxed);
+        let m_conf = self.meter_conflict.load(Ordering::Relaxed);
+
+        let wh_ok = self.webhook_accepted.load(Ordering::Relaxed);
+        let wh_rej = self.webhook_rejected.load(Ordering::Relaxed);
+
+        let pg_ok = self.pg_obs_recorded.load(Ordering::Relaxed);
+        let pg_err = self.pg_obs_unavailable.load(Ordering::Relaxed);
+
+        format!(
+            "# HELP arkhe_verify_requests_total Total receipt verification verdicts emitted.\n\
+             # TYPE arkhe_verify_requests_total counter\n\
+             arkhe_verify_requests_total{{overall=\"PASS\"}} {pass}\n\
+             arkhe_verify_requests_total{{overall=\"FAIL\"}} {fail}\n\
+             arkhe_verify_requests_total{{overall=\"INCONCLUSIVE\"}} {inc}\n\
+             # HELP arkhe_verify_duration_seconds Receipt verification latency in seconds.\n\
+             # TYPE arkhe_verify_duration_seconds histogram\n\
+             arkhe_verify_duration_seconds_bucket{{le=\"0.01\"}} {le_10}\n\
+             arkhe_verify_duration_seconds_bucket{{le=\"0.05\"}} {le_50}\n\
+             arkhe_verify_duration_seconds_bucket{{le=\"0.25\"}} {le_250}\n\
+             arkhe_verify_duration_seconds_bucket{{le=\"1.0\"}} {le_1000}\n\
+             arkhe_verify_duration_seconds_bucket{{le=\"+Inf\"}} {count}\n\
+             arkhe_verify_duration_seconds_sum {sum_secs:.6}\n\
+             arkhe_verify_duration_seconds_count {count}\n\
+             # HELP arkhe_auth_rejections_total Authentication and authorization rejections.\n\
+             # TYPE arkhe_auth_rejections_total counter\n\
+             arkhe_auth_rejections_total{{reason=\"missing\"}} {auth_missing}\n\
+             arkhe_auth_rejections_total{{reason=\"invalid\"}} {auth_invalid}\n\
+             arkhe_auth_rejections_total{{reason=\"revoked\"}} {auth_revoked}\n\
+             arkhe_auth_rejections_total{{reason=\"cross_seat\"}} {auth_cross}\n\
+             # HELP arkhe_rate_limit_rejections_total Per-tenant token-bucket rate limit rejections.\n\
+             # TYPE arkhe_rate_limit_rejections_total counter\n\
+             arkhe_rate_limit_rejections_total {rl_rej}\n\
+             # HELP arkhe_billing_meter_events_total Metered billing events by outcome.\n\
+             # TYPE arkhe_billing_meter_events_total counter\n\
+             arkhe_billing_meter_events_total{{outcome=\"appended\"}} {m_app}\n\
+             arkhe_billing_meter_events_total{{outcome=\"replay\"}} {m_rep}\n\
+             arkhe_billing_meter_events_total{{outcome=\"conflict\"}} {m_conf}\n\
+             # HELP arkhe_stripe_webhooks_total Stripe billing webhook deliveries.\n\
+             # TYPE arkhe_stripe_webhooks_total counter\n\
+             arkhe_stripe_webhooks_total{{status=\"accepted\"}} {wh_ok}\n\
+             arkhe_stripe_webhooks_total{{status=\"rejected\"}} {wh_rej}\n\
+             # HELP arkhe_postgres_observations_total PostgreSQL observation writes.\n\
+             # TYPE arkhe_postgres_observations_total counter\n\
+             arkhe_postgres_observations_total{{status=\"recorded\"}} {pg_ok}\n\
+             arkhe_postgres_observations_total{{status=\"unavailable\"}} {pg_err}\n"
+        )
+    }
+}
+
+/// Extract an incoming W3C `traceparent` header or generate a valid new one.
+pub fn resolve_traceparent(headers: &HeaderMap) -> String {
+    if let Some(val) = headers
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        let parts: Vec<&str> = val.split('-').collect();
+        if parts.len() == 4
+            && parts[0] == "00"
+            && parts[1].len() == 32
+            && parts[2].len() == 16
+            && parts[3].len() == 2
+            && parts[1].bytes().all(|b| b.is_ascii_hexdigit())
+            && parts[2].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return val.to_string();
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let hash = Sha256::digest(nanos.to_le_bytes());
+    let trace_id = hex::encode(&hash[..16]);
+    let span_id = hex::encode(&hash[16..24]);
+    format!("00-{trace_id}-{span_id}-01")
+}
+
+/// `GET /readyz`: verifies PostgreSQL connectivity when configured.
+pub async fn readyz(State(state): State<AppState>) -> axum::response::Response {
+    if let Some(pool) = &state.pool {
+        if sqlx::query("SELECT 1").execute(pool).await.is_err() {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"ready": false, "postgres": "unavailable"})),
+            )
+                .into_response();
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ready": true,
+            "postgres": if state.pool.is_some() { "ready" } else { "absent" }
+        })),
+    )
+        .into_response()
+}
+
+/// `GET /metrics`: Prometheus text exposition format.
+pub async fn metrics_http(State(state): State<AppState>) -> axum::response::Response {
+    let body = state.cloud.metrics.render_prometheus();
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )],
+        body,
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeRequest {
+    pub token_id: String,
+    pub expires_at: i64,
+}
+
+/// `POST /v1/auth/revoke`: revoke a token `jti` or `nonce` across the service.
+pub async fn revoke_token_http(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RevokeRequest>,
+) -> axum::response::Response {
+    let Some(revocations) = &state.cloud.revocations else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({"error": "token revocation store is not enabled"})),
+        )
+            .into_response();
+    };
+    let auth_configured = state.caller_auth.is_some()
+        || state.cloud.kms_keyring.is_some()
+        || state.cloud.oidc.is_some();
+    if auth_configured && crate::authenticate_request(&state, &headers).is_err() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "authenticated operator credential required to revoke tokens"})),
+        )
+            .into_response();
+    }
+    if let Err(err) = revocations.revoke(&req.token_id, req.expires_at) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": err.to_string()})),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(json!({"revoked": true, "token_id": req.token_id})),
+    )
+        .into_response()
+}
+
+/// `POST /v1/billing/webhooks/stripe`: verify `Stripe-Signature` HMAC-SHA256
+/// and settle the metered invoice in the billing ledger.
+pub async fn stripe_webhook_http(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    let (Some(cfg), Some(ledger)) = (&state.cloud.stripe_billing, &state.cloud.billing_ledger)
+    else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({"error": "stripe billing is not configured"})),
+        )
+            .into_response();
+    };
+    let Some(sig_header) = headers
+        .get("stripe-signature")
+        .and_then(|v| v.to_str().ok())
+    else {
+        state
+            .cloud
+            .metrics
+            .webhook_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "missing Stripe-Signature header"})),
+        )
+            .into_response();
+    };
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if arkhe_platform::verify_stripe_webhook_signature(
+        sig_header,
+        &body,
+        &cfg.webhook_secret,
+        now_unix,
+        cfg.webhook_tolerance_seconds,
+    )
+    .is_err()
+    {
+        state
+            .cloud
+            .metrics
+            .webhook_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "Stripe-Signature verification failed"})),
+        )
+            .into_response();
+    }
+    let event: arkhe_platform::StripeWebhookEvent = match serde_json::from_slice(&body) {
+        Ok(ev) => ev,
+        Err(err) => {
+            state
+                .cloud
+                .metrics
+                .webhook_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("invalid stripe webhook payload: {err}")})),
+            )
+                .into_response();
+        }
+    };
+    match ledger.apply_webhook(&event, cfg) {
+        Ok(Some(invoice)) => {
+            state
+                .cloud
+                .metrics
+                .webhook_accepted
+                .fetch_add(1, Ordering::Relaxed);
+            (StatusCode::OK, Json(invoice)).into_response()
+        }
+        Ok(None) => {
+            state
+                .cloud
+                .metrics
+                .webhook_accepted
+                .fetch_add(1, Ordering::Relaxed);
+            (StatusCode::OK, Json(json!({"received": true}))).into_response()
+        }
+        Err(err) => {
+            state
+                .cloud
+                .metrics
+                .webhook_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"error": err.to_string()})),
+            )
+                .into_response()
+        }
+    }
+}

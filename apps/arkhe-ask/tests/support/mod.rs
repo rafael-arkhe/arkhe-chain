@@ -7,13 +7,13 @@ pub async fn fixture() -> (PgProofJournal, sqlx::PgPool, String) {
         .await
         .unwrap();
     let schema = format!("ask_event_test_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
         .await
         .unwrap();
-    sqlx::query(&format!("CREATE TABLE {schema}.chunks(id TEXT PRIMARY KEY,text TEXT NOT NULL,embedding vector(1536) NOT NULL)"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TABLE {schema}.chunks(id TEXT PRIMARY KEY,text TEXT NOT NULL,embedding vector(1536) NOT NULL)")))
         .execute(&admin).await.unwrap();
-    sqlx::query(&format!("CREATE TABLE {schema}._sqlx_migrations(version BIGINT PRIMARY KEY,description TEXT NOT NULL,installed_on TIMESTAMPTZ NOT NULL DEFAULT now(),success BOOLEAN NOT NULL,checksum BYTEA NOT NULL,execution_time BIGINT NOT NULL)"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TABLE {schema}._sqlx_migrations(version BIGINT PRIMARY KEY,description TEXT NOT NULL,installed_on TIMESTAMPTZ NOT NULL DEFAULT now(),success BOOLEAN NOT NULL,checksum BYTEA NOT NULL,execution_time BIGINT NOT NULL)")))
         .execute(&admin).await.unwrap();
     let path = format!("SET search_path TO {schema}, public");
     let pool = sqlx::postgres::PgPoolOptions::new()
@@ -21,7 +21,7 @@ pub async fn fixture() -> (PgProofJournal, sqlx::PgPool, String) {
         .after_connect(move |conn, _| {
             let path = path.clone();
             Box::pin(async move {
-                sqlx::query(&path).execute(conn).await?;
+                sqlx::query(sqlx::AssertSqlSafe(path)).execute(conn).await?;
                 Ok(())
             })
         })
@@ -32,7 +32,7 @@ pub async fn fixture() -> (PgProofJournal, sqlx::PgPool, String) {
 }
 pub async fn cleanup(journal: &PgProofJournal, admin: sqlx::PgPool, schema: String) {
     journal.pool().close().await;
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
         .await
         .unwrap();

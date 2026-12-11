@@ -322,20 +322,20 @@ async fn shared_test_store() -> (PgVectorStore, sqlx::PgPool, String) {
         .as_nanos();
     // Identifier is generated exclusively from numeric process/time values.
     let schema = format!("ask_test_{}_{}", std::process::id(), suffix);
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
         .await
         .unwrap();
     // Qualify both tables explicitly so an existing public schema can never
     // satisfy CREATE TABLE IF NOT EXISTS or expose production migration history.
-    sqlx::query(&format!("CREATE TABLE {schema}.chunks (id TEXT PRIMARY KEY, text TEXT NOT NULL, embedding vector(1536) NOT NULL)"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TABLE {schema}.chunks (id TEXT PRIMARY KEY, text TEXT NOT NULL, embedding vector(1536) NOT NULL)")))
         .execute(&admin).await.unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE TABLE {schema}._sqlx_migrations (
         version BIGINT PRIMARY KEY, description TEXT NOT NULL,
         installed_on TIMESTAMPTZ NOT NULL DEFAULT now(), success BOOLEAN NOT NULL,
         checksum BYTEA NOT NULL, execution_time BIGINT NOT NULL)"
-    ))
+    )))
     .execute(&admin)
     .await
     .unwrap();
@@ -346,7 +346,7 @@ async fn shared_test_store() -> (PgVectorStore, sqlx::PgPool, String) {
         .after_connect(move |conn, _| {
             let sql = search_path.clone();
             Box::pin(async move {
-                sqlx::query(&sql).execute(conn).await?;
+                sqlx::query(sqlx::AssertSqlSafe(sql)).execute(conn).await?;
                 Ok(())
             })
         })
@@ -361,7 +361,7 @@ async fn shared_test_store() -> (PgVectorStore, sqlx::PgPool, String) {
 
 async fn cleanup_shared(store: &PgVectorStore, admin: sqlx::PgPool, schema: String) {
     store.pool().close().await;
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
         .await
         .unwrap();
