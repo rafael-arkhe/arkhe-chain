@@ -13,7 +13,7 @@ pub fn open<R: PolicyResolver, X: CapabilityExecutor>(
     path: &std::path::Path,
     executor: X,
 ) -> Result<CapabilityBroker<AuthenticatedResolver<R>, SqliteDispatchJournal, X>, String> {
-    let journal = SqliteDispatchJournal::open(path)?;
+    let journal = SqliteDispatchJournal::open_halted(path)?;
     Ok(CapabilityBroker::new(
         ContainmentGate::new(AuthenticatedResolver::new(resolver, context)),
         journal,

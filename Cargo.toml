@@ -32,6 +32,7 @@ members = [
   "cognition/arkhe-learning",
   "cognition/arkhe-agent",
   "orchestration/arkhe-runtime",
+  "orchestration/arkhe-broker-daemon",
   "storage/sql/crates/arkhe-sql",
   "storage/sql/crates/arkhe-sql-migrate",
   "verification/crates/arkhe-verify-core",
@@ -61,7 +62,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["macros","rt-multi-thread","sync","time","fs"] }
 uuid = { version = "1", features = ["v4","serde"] }
 
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
 axum = "0.8"
 
 clap = { version = "4.5", features = ["derive"] }

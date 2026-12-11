@@ -6,16 +6,22 @@ use arkhe_core::{
     worker::*,
     Digest32,
 };
-use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
+use arkhe_governance::{
+    license_policy::{
+        adopted_obligation_table, load_verified_license_policy, sign_license_policy_bundle,
+    },
+    policy_bundle::TrustStore,
+    EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict,
+};
 use arkhe_kernel::{AuthorizationDecision, ContainmentGate};
 use arkhe_verify_core::{
     hash::sha256,
     mmr::{build_root_and_proof, profile::PROFILE_DIGEST_HEX},
-    payment,
+    payment, spdx_zk,
 };
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Clone)]
 struct Policy {
@@ -138,19 +144,10 @@ async fn allowed(i: &WorkIntent, w: &WorkerExecutionRecord, p: &Policy, s: &Stor
         AuthorizationDecision::Allow { .. }
     )
 }
-fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, Store) {
-    let artifact = b"test artifact".to_vec();
-    let checksum: String = sha256(&artifact)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let json = serde_json::json!({"spdxVersion":"SPDX-2.3","dataLicense":"CC0-1.0","SPDXID":"SPDXRef-DOCUMENT","name":"test","documentNamespace":"https://example.test/spdx/1","creationInfo":{"creators":["Tool: test"],"created":"2026-10-22T00:00:00Z"},"documentDescribes":["SPDXRef-root"],"packages":[{"SPDXID":"SPDXRef-root","name":"test","downloadLocation":"NOASSERTION","filesAnalyzed":false,"licenseConcluded":expr,"licenseDeclared":expr,"copyrightText":"test copyright","checksums":[{"algorithm":"SHA256","checksumValue":checksum}]}]});
-    let input = LicenseInput {
-        spdx_json: json.to_string(),
-        artifact,
-    };
-    let spec = LicensePolicy {
+fn governance_signed_registry(gov_key: &SigningKey) -> SignedLicensePolicyRegistry {
+    let unsigned = SignedLicensePolicyRegistry {
         version: 1,
+        registry_id: "arkhe-governance-spdx-registry-v1".into(),
         obligations: BTreeMap::from([
             (
                 "MIT".into(),
@@ -163,7 +160,32 @@ fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, St
             ("GPL-3.0-only".into(), BTreeSet::from(["source".into()])),
         ]),
         permitted_obligations: BTreeSet::from(["attribution".into(), "license-copy".into()]),
+        governance_public_key: [0u8; 32],
+        signature_hex: String::new(),
+    };
+    spdx_zk::sign_policy_registry(unsigned, gov_key)
+}
+
+fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, Store) {
+    let artifact = b"test artifact".to_vec();
+    let checksum: String = sha256(&artifact)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let json = serde_json::json!({"spdxVersion":"SPDX-2.3","dataLicense":"CC0-1.0","SPDXID":"SPDXRef-DOCUMENT","name":"test","documentNamespace":"https://example.test/spdx/1","creationInfo":{"creators":["Tool: test"],"created":"2026-10-22T00:00:00Z"},"documentDescribes":["SPDXRef-root"],"packages":[{"SPDXID":"SPDXRef-root","name":"test","downloadLocation":"NOASSERTION","filesAnalyzed":false,"licenseConcluded":expr,"licenseDeclared":expr,"copyrightText":"test copyright","checksums":[{"algorithm":"SHA256","checksumValue":checksum}]}]});
+    let input = LicenseInput {
+        spdx_json: json.to_string(),
+        artifact,
+    };
+    let gov_key = SigningKey::from_bytes(&[51u8; 32]);
+    let registry = governance_signed_registry(&gov_key);
+    spdx_zk::verify_policy_registry(&registry, &gov_key.verifying_key().to_bytes()).unwrap();
+    let spec = LicensePolicy {
+        version: 1,
+        obligations: registry.obligations,
+        permitted_obligations: registry.permitted_obligations,
         require_zk: false,
+        zk_config: None,
     };
     let output = license_pco::propose_output(&input);
     let (i, w) = base(
@@ -173,6 +195,62 @@ fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, St
         vec![input.sbom_digest()],
     );
     let proof = license_pco::prove_license(input, &spec, binding().policy_digest, &i, &w);
+    let p = Policy {
+        spec: FormalPredicate::License(spec),
+        deny: false,
+    };
+    let s = Store {
+        worker: w.clone(),
+        proof: Some(proof),
+        admitted: true,
+    };
+    (i, w, p, s)
+}
+
+fn zk_license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, Store) {
+    let artifact = b"confidential enterprise artifact".to_vec();
+    let checksum: String = sha256(&artifact)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let json = serde_json::json!({"spdxVersion":"SPDX-2.3","dataLicense":"CC0-1.0","SPDXID":"SPDXRef-DOCUMENT","name":"confidential-sbom","documentNamespace":"https://supplier.example/spdx/zk-1","creationInfo":{"creators":["Organization: Enterprise Supplier"],"created":"2026-12-11T00:00:00Z"},"documentDescribes":["SPDXRef-root"],"packages":[{"SPDXID":"SPDXRef-root","name":"confidential-pkg","downloadLocation":"NOASSERTION","filesAnalyzed":false,"licenseConcluded":expr,"licenseDeclared":expr,"copyrightText":"Copyright 2026 Supplier","checksums":[{"algorithm":"SHA256","checksumValue":checksum}]}]});
+    let input = LicenseInput {
+        spdx_json: json.to_string(),
+        artifact,
+    };
+    let gov_key = SigningKey::from_bytes(&[51u8; 32]);
+    let issuer_key = SigningKey::from_bytes(&[52u8; 32]);
+    let prover_key = SigningKey::from_bytes(&[53u8; 32]);
+    let registry = governance_signed_registry(&gov_key);
+    let spec = LicensePolicy {
+        version: 1,
+        obligations: registry.obligations.clone(),
+        permitted_obligations: registry.permitted_obligations.clone(),
+        require_zk: true,
+        zk_config: Some(ZkLicenseConfig {
+            pinned_image_id: spdx_zk::guest_image_id(),
+            prover_public_key: prover_key.verifying_key().to_bytes(),
+            sbom_issuer_public_key: issuer_key.verifying_key().to_bytes(),
+            governance_public_key: gov_key.verifying_key().to_bytes(),
+            policy_registry_digest: registry.digest(),
+        }),
+    };
+    let sbom_sig = spdx_zk::sign_sbom_digest(input.sbom_digest(), &issuer_key);
+    let witness = spdx_zk::SpdxZkGuestWitness {
+        input: input.clone(),
+        sbom_issuer_signature_hex: sbom_sig,
+        policy_registry: registry,
+        blinding_salt: [0xA5u8; 32],
+    };
+    let receipt = spdx_zk::prove_spdx_zk(&witness, &spec, &prover_key).unwrap();
+    let output = license_pco::propose_output(&input);
+    let (i, w) = base(
+        receipt.journal_digest,
+        output.digest(),
+        output.artifact_digest,
+        vec![output.sbom_digest],
+    );
+    let proof = license_pco::package_license_zk(receipt, &spec, binding().policy_digest, &i, &w);
     let p = Policy {
         spec: FormalPredicate::License(spec),
         deny: false,
@@ -208,7 +286,7 @@ async fn license_tampering_policy_swap_and_replay_are_rejected() {
     let Some(ProofCarryingOutput::License(proof)) = &mut s.proof else {
         unreachable!()
     };
-    proof.input.artifact[0] ^= 1;
+    proof.input.as_mut().unwrap().artifact[0] ^= 1;
     assert!(!allowed(&i, &w, &p, &s).await);
     let (i, w, mut p, s) = license_fixture("MIT");
     let FormalPredicate::License(spec) = &mut p.spec else {
@@ -249,6 +327,48 @@ async fn zk_requirement_and_governance_denial_cannot_be_bypassed() {
     assert!(!allowed(&i, &w, &p, &s).await);
 }
 
+#[tokio::test]
+async fn containment_gate_accepts_valid_zk_spdx_proof_and_rejects_tampering_or_unpinned_image() {
+    let (i, w, p, s) = zk_license_fixture("MIT AND BSD-2-Clause");
+    // Proof payload discloses no raw SBOM or artifact bytes.
+    let Some(ProofCarryingOutput::License(lp)) = &s.proof else {
+        unreachable!()
+    };
+    assert!(lp.input.is_none());
+    assert!(lp.zk_receipt.is_some());
+    assert!(allowed(&i, &w, &p, &s).await);
+
+    // Tampered public inputs are rejected.
+    let (i, w, p, mut s) = zk_license_fixture("MIT");
+    let Some(ProofCarryingOutput::License(lp)) = &mut s.proof else {
+        unreachable!()
+    };
+    lp.zk_receipt
+        .as_mut()
+        .unwrap()
+        .public_inputs
+        .policy_registry_digest
+        .0[0] ^= 1;
+    assert!(!allowed(&i, &w, &p, &s).await);
+
+    // Unpinned guest image ID is rejected.
+    let (i, w, mut p, s) = zk_license_fixture("MIT");
+    let FormalPredicate::License(spec) = &mut p.spec else {
+        unreachable!()
+    };
+    spec.zk_config.as_mut().unwrap().pinned_image_id[0] ^= 1;
+    assert!(!allowed(&i, &w, &p, &s).await);
+
+    // Untrusted prover key is rejected.
+    let (i, w, mut p, s) = zk_license_fixture("MIT");
+    let FormalPredicate::License(spec) = &mut p.spec else {
+        unreachable!()
+    };
+    spec.zk_config.as_mut().unwrap().prover_public_key =
+        SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+    assert!(!allowed(&i, &w, &p, &s).await);
+}
+
 fn payment_fixture(autonomous: bool) -> (WorkIntent, WorkerExecutionRecord, Policy, Store) {
     // Raw tokens are opaque mock fixtures. These tests qualify the authenticated
     // role bridge, not the external role's SD-JWT/credential implementation.
@@ -259,10 +379,83 @@ fn payment_fixture(autonomous: bool) -> (WorkIntent, WorkerExecutionRecord, Poli
         network: "testnet".into(),
         payee: "merchant".into(),
         currency: "BRL".into(),
-        amount_minor: 100,
+        amount_minor: opts.amount_minor,
         instrument_digest: Digest32([8; 32]),
-        checkout_sha256: sha256(checkout.as_bytes()),
+        checkout_sha256: checkout_sha,
     };
+
+    let (disc_payee, dig_payee) =
+        make_sd_disclosure("salt-p", "payee", serde_json::json!("merchant"));
+    let (disc_amt, dig_amt) = make_sd_disclosure(
+        "salt-a",
+        "amount_minor",
+        serde_json::json!(opts.amount_minor),
+    );
+    let (disc_memo, dig_memo) =
+        make_sd_disclosure("salt-m", "memo", serde_json::json!("invoice-42"));
+
+    let holder_jwk = serde_json::json!({
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "x": payment::b64url_encode(&holder.verifying_key().to_bytes()),
+    });
+    let closed_jws = sign_ap2_jws(
+        &issuer,
+        &serde_json::json!({"alg": "EdDSA", "typ": "vc+sd-jwt", "kid": "ap2-issuer-1"}),
+        &serde_json::json!({
+            "vct": "ap2.mandate.closed",
+            "sub": "operator",
+            "jti": "ap2-closed-mandate-001",
+            "open_mandate_jti": "ap2-open-mandate-001",
+            "iat": 30,
+            "exp": opts.expires_at,
+            "network": "testnet",
+            "currency": "BRL",
+            "instrument_digest": Digest32([8; 32]).to_hex(),
+            "checkout_sha256": Digest32(checkout_sha).to_hex(),
+            "_sd_alg": "sha-256",
+            "_sd": [dig_payee, dig_amt, dig_memo],
+            "cnf": { "jwk": holder_jwk },
+        }),
+    );
+    let prefix = if opts.include_optional_memo {
+        format!("{closed_jws}~{disc_payee}~{disc_amt}~{disc_memo}~")
+    } else {
+        format!("{closed_jws}~{disc_payee}~{disc_amt}~")
+    };
+    let sd_hash = payment::b64url_encode(&sha256(prefix.as_bytes()));
+    let kb_jwt = sign_ap2_jws(
+        &holder,
+        &serde_json::json!({"alg": "EdDSA", "typ": "kb+jwt"}),
+        &serde_json::json!({"iat": 35, "aud": "arkhe-broker", "sd_hash": sd_hash}),
+    );
+    let closed = format!("{prefix}{kb_jwt}");
+
+    let open = opts.autonomous.then(|| {
+        let (disc_max, dig_max) = make_sd_disclosure(
+            "salt-o",
+            "max_amount_minor",
+            serde_json::json!(opts.max_amount_minor),
+        );
+        let open_jws = sign_ap2_jws(
+            &issuer,
+            &serde_json::json!({"alg": "EdDSA", "typ": "vc+sd-jwt", "kid": "ap2-issuer-1"}),
+            &serde_json::json!({
+                "vct": "ap2.mandate.open",
+                "sub": "operator",
+                "jti": "ap2-open-mandate-001",
+                "iat": 5,
+                "exp": 200,
+                "network": "testnet",
+                "currency": "BRL",
+                "allowed_payees": ["merchant"],
+                "_sd_alg": "sha-256",
+                "_sd": [dig_max],
+            }),
+        );
+        format!("{open_jws}~{disc_max}~")
+    });
+
     let (mut i, _) = base(
         Digest32::ZERO,
         execution.digest(),
@@ -270,10 +463,14 @@ fn payment_fixture(autonomous: bool) -> (WorkIntent, WorkerExecutionRecord, Poli
         vec![],
     );
     let role = Ap2RoleAttestation {
-        bridge_profile: payment::BRIDGE.into(),
+        bridge_profile: if opts.native_profile {
+            payment::NATIVE_BRIDGE.into()
+        } else {
+            payment::BRIDGE.into()
+        },
         ap2_version: "0.2".into(),
         role_id: "trusted-role".into(),
-        flow: if autonomous {
+        flow: if opts.autonomous {
             Ap2Flow::Autonomous
         } else {
             Ap2Flow::Direct
@@ -282,16 +479,16 @@ fn payment_fixture(autonomous: bool) -> (WorkIntent, WorkerExecutionRecord, Poli
         operation_id: i.operation_id(),
         policy_digest: binding().policy_digest,
         closed_sha256: sha256(closed.as_bytes()),
-        closed_mandate_id: Digest32([25; 32]),
+        closed_mandate_id: payment::mandate_id_digest("ap2-closed-mandate-001"),
         open_sha256: open.as_ref().map(|s| sha256(s.as_bytes())),
         execution,
         signatures_validated: true,
         constraints_validated: true,
         checkout_binding_validated: true,
-        open_issued_at: autonomous.then_some(5),
+        open_issued_at: opts.autonomous.then_some(5),
         closed_issued_at: 30,
         validated_at: 38,
-        expires_at: 100,
+        expires_at: opts.expires_at,
     };
     let token = open.as_ref().unwrap_or(&closed);
     let (root, steps) = build_root_and_proof(&[token.as_bytes().to_vec()], 0).unwrap();
@@ -299,7 +496,7 @@ fn payment_fixture(autonomous: bool) -> (WorkIntent, WorkerExecutionRecord, Poli
         profile_digest: PROFILE_DIGEST_HEX.into(),
         root,
         leaf_count: 1,
-        issued_at: if autonomous { 20 } else { 35 },
+        issued_at: if opts.autonomous { 20 } else { 35 },
     };
     let key = SigningKey::from_bytes(&[23; 32]);
     let log = SigningKey::from_bytes(&[24; 32]);
@@ -321,7 +518,7 @@ fn payment_fixture(autonomous: bool) -> (WorkIntent, WorkerExecutionRecord, Poli
             .collect(),
     };
     let spec = PaymentPolicy {
-        version: 1,
+        version: 2,
         role_id: "trusted-role".into(),
         role_public_key: key.verifying_key().to_bytes(),
         log_public_key: log.verifying_key().to_bytes(),
@@ -329,6 +526,15 @@ fn payment_fixture(autonomous: bool) -> (WorkIntent, WorkerExecutionRecord, Poli
         now: 40,
         max_role_age: 10,
         max_checkpoint_age: 30,
+        pinned_jwks: Some(PinnedJwks {
+            keys: vec![PinnedJwk {
+                kid: "ap2-issuer-1".into(),
+                kty: "OKP".into(),
+                crv: "Ed25519".into(),
+                x: payment::b64url_encode(&issuer.verifying_key().to_bytes()),
+                alg: Some("EdDSA".into()),
+            }],
+        }),
     };
     let (_, w) = base(
         proof.role.digest(),
@@ -360,6 +566,13 @@ fn payment_fixture(autonomous: bool) -> (WorkIntent, WorkerExecutionRecord, Poli
         },
         s,
     )
+}
+
+fn payment_fixture(autonomous: bool) -> (WorkIntent, WorkerExecutionRecord, Policy, Store) {
+    payment_fixture_with_options(SdJwtOptions {
+        autonomous,
+        ..Default::default()
+    })
 }
 #[tokio::test]
 async fn ap2_direct_and_autonomous_role_results_bind_exact_execution() {
@@ -490,29 +703,19 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
     assert_eq!(count.load(Ordering::SeqCst), 1);
     drop(broker);
     // A different SD-JWT presentation may disclose different claims while the
-    // trusted role identifies the SAME closed credential. It must not spend again.
-    let (mut i, _, mut p, mut s) = payment_fixture(false);
+    // credential identifies the SAME closed mandate jti. It must not spend again.
+    let (mut i, _, p, mut s) = payment_fixture_with_options(SdJwtOptions {
+        autonomous: false,
+        include_optional_memo: true,
+        ..Default::default()
+    });
     let Some(ProofCarryingOutput::PaymentMandate(proof)) = &mut s.proof else {
         unreachable!()
     };
-    proof.closed_sd_jwt.push_str("alternate-disclosure~");
-    proof.role.closed_sha256 = sha256(proof.closed_sd_jwt.as_bytes());
-    i.target = payment::closed_digest(&proof.closed_sd_jwt);
     i.request_identity = RequestIdentity::new(b"alternate-presentation");
     proof.role.operation_id = i.operation_id();
     proof.role_signature = SigningKey::from_bytes(&[23; 32])
         .sign(&proof.role.digest().0)
-        .to_bytes()
-        .to_vec();
-    let FormalPredicate::PaymentMandate(spec) = &mut p.spec else {
-        unreachable!()
-    };
-    spec.retained_checkpoint.root =
-        build_root_and_proof(&[proof.closed_sd_jwt.as_bytes().to_vec()], 0)
-            .unwrap()
-            .0;
-    proof.checkpoint_signature = SigningKey::from_bytes(&[24; 32])
-        .sign(&spec.retained_checkpoint.digest().0)
         .to_bytes()
         .to_vec();
     let (_, w) = base(
@@ -545,4 +748,82 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
     assert_eq!(count.load(Ordering::SeqCst), 1);
     drop(broker);
     std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn ap2_native_sd_jwt_rejects_tampered_disclosures_expired_mandates_and_constraint_violations()
+{
+    // 1. Out-of-bounds autonomous amount (closed > open max_amount_minor)
+    let (i, w, p, s) = payment_fixture_with_options(SdJwtOptions {
+        autonomous: true,
+        amount_minor: 600,
+        max_amount_minor: 500,
+        ..Default::default()
+    });
+    assert!(!allowed(&i, &w, &p, &s).await);
+
+    // 2. Expired closed mandate (exp <= now=40)
+    let (i, w, p, s) = payment_fixture_with_options(SdJwtOptions {
+        autonomous: false,
+        expires_at: 40,
+        ..Default::default()
+    });
+    assert!(!allowed(&i, &w, &p, &s).await);
+
+    // 3. Tampered disclosure (validly recomputed hashes/checkpoint, but disclosure digest not in _sd)
+    let (mut i, _, mut p, mut s) = payment_fixture(false);
+    let Some(ProofCarryingOutput::PaymentMandate(proof)) = &mut s.proof else {
+        unreachable!()
+    };
+    let (rogue_disc, _) = make_sd_disclosure("evil-salt", "extra", serde_json::json!("forged"));
+    let mut parts: Vec<&str> = proof.closed_sd_jwt.split('~').collect();
+    let kb = parts.pop().unwrap();
+    parts.push(&rogue_disc);
+    let tampered = format!("{}~{kb}", parts.join("~"));
+    proof.closed_sd_jwt = tampered;
+    proof.role.closed_sha256 = sha256(proof.closed_sd_jwt.as_bytes());
+    i.target = payment::closed_digest(&proof.closed_sd_jwt);
+    proof.role.operation_id = i.operation_id();
+    let FormalPredicate::PaymentMandate(spec) = &mut p.spec else {
+        unreachable!()
+    };
+    spec.retained_checkpoint.root =
+        build_root_and_proof(&[proof.closed_sd_jwt.as_bytes().to_vec()], 0)
+            .unwrap()
+            .0;
+    proof.checkpoint_signature = SigningKey::from_bytes(&[24; 32])
+        .sign(&spec.retained_checkpoint.digest().0)
+        .to_bytes()
+        .to_vec();
+    let (_, w) = base(
+        proof.role.digest(),
+        proof.role.execution.digest(),
+        i.target,
+        vec![],
+    );
+    i.context = vec![
+        ContextEntry {
+            kind: ContextKind::SourceReport,
+            hash: w.input_digest,
+        },
+        ContextEntry {
+            kind: ContextKind::AnalysisRecord,
+            hash: w.digest(),
+        },
+    ];
+    s.worker = w.clone();
+    assert!(!allowed(&i, &w, &p, &s).await);
+
+    // 4. Legacy arkhe-ap2-payment-role@1 remains backward-compatible and enforces role signature
+    let (i, w, p, mut s) = payment_fixture_with_options(SdJwtOptions {
+        autonomous: true,
+        native_profile: false,
+        ..Default::default()
+    });
+    assert!(allowed(&i, &w, &p, &s).await);
+    let Some(ProofCarryingOutput::PaymentMandate(proof)) = &mut s.proof else {
+        unreachable!()
+    };
+    proof.role_signature[0] ^= 0xff;
+    assert!(!allowed(&i, &w, &p, &s).await);
 }

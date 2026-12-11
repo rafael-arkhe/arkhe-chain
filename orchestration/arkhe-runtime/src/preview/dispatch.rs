@@ -154,7 +154,7 @@ impl PreviewQueue {
     async fn update_lease(
         &self,
         l: &Lease,
-        sql: &str,
+        sql: &'static str,
         seconds: Option<i32>,
     ) -> Result<bool, String> {
         let mut tx = self.begin().await?;

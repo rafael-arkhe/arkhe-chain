@@ -33,6 +33,7 @@
     "cognition/arkhe-learning",
     "cognition/arkhe-agent",
     "orchestration/arkhe-runtime",
+    "orchestration/arkhe-broker-daemon",
     "storage/sql/crates/arkhe-sql",
     "storage/sql/crates/arkhe-sql-migrate",
     "verification/crates/arkhe-verify-core",
@@ -504,7 +505,7 @@
   },
   "formal_spec": {
     "path": "formal/spec/admit.tla",
-    "requires": ["TLC has not checked", "Unmediated", "No theorem is discharged"],
+    "requires": ["TLC-checked", "Unmediated", "AlwaysUnmediated"],
     "forbids": ["= \"Released\""]
   },
   "skeleton_texts": [
@@ -515,22 +516,22 @@
     },
     {
       "path": "formal/spec/resume.tla",
-      "requires": ["TLC has not checked", "NotImplemented", "No theorem is discharged"],
+      "requires": ["TLC-checked", "NotImplemented", "DeterministicResume"],
       "forbids": ["= \"Resumed\""]
     },
     {
       "path": "formal/spec/decide.tla",
-      "requires": ["TLC has not checked", "RuleAllowed", "No theorem is discharged"],
+      "requires": ["TLC-checked", "RuleAllowed", "AllowRequiresRuleAllowed"],
       "forbids": ["= \"AlwaysAllow\""]
     },
     {
       "path": "formal/refine/state.txt",
-      "requires": ["TLC has not checked"],
+      "requires": ["TLC-checked"],
       "forbids": ["theorem accepted"]
     },
     {
       "path": "formal/refine/decide.txt",
-      "requires": ["TLC has not checked", "RuleAllowed"],
+      "requires": ["TLC-checked", "RuleAllowed"],
       "forbids": ["theorem accepted"]
     },
     {
@@ -635,6 +636,10 @@
     {
       "path": "packaging/core",
       "reason": "Core empacotado das semanas 0 a 6: recibo, armazenamento em diretório e endpoint de verificação. Workspace e lock próprios. Não substitui o runtime nem o verify-core."
+    },
+    {
+      "path": "verification/c2pa-sidecar",
+      "reason": "Sidecar nativo isolado baseado em c2pa-rs para validação padrão COSE_Sign1, X.509 e JUMBF offline; mantém arkhe-verify-core e o bundle WASM livres de dependências X.509."
     }
   ]
 }

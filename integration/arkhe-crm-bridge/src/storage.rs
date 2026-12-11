@@ -64,7 +64,7 @@ impl Store {
             let mut statement = tx.prepare("SELECT sequence, event_id, event_hash, bundle FROM bridge_events ORDER BY sequence")?;
             let rows = statement.query_map([], |r| {
                 Ok((
-                    r.get::<_, u64>(0)?,
+                    r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
@@ -72,6 +72,7 @@ impl Store {
             })?;
             for row in rows {
                 let (sequence, id, hash, json) = row?;
+                let sequence = u64::try_from(sequence).context("negative journal sequence")?;
                 let saved: Bundle = serde_json::from_str(&json)?;
                 v2::verify(&saved, policy)?;
                 ensure!(
@@ -131,10 +132,12 @@ impl Store {
             proof,
         };
         v2::verify(&bundle, policy)?;
+        let sequence =
+            i64::try_from(bundle.checkpoint.leaf_count).context("journal sequence overflow")?;
         tx.execute(
             "INSERT INTO bridge_events VALUES (?1, ?2, ?3, ?4)",
             params![
-                bundle.checkpoint.leaf_count,
+                sequence,
                 bundle.request.event.event_id,
                 bundle.record_hash,
                 serde_json::to_string(&bundle)?
