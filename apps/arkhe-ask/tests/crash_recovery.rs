@@ -52,7 +52,7 @@ async fn crash_between_enqueue_and_publish_keeps_trace_context() {
             .after_connect(move |conn, _| {
                 let path = path.clone();
                 Box::pin(async move {
-                    sqlx::query(&path).execute(conn).await?;
+                    sqlx::query(sqlx::AssertSqlSafe(path)).execute(conn).await?;
                     Ok(())
                 })
             })

@@ -1,0 +1,21 @@
+# Dependency vulnerability audit policy for root `Cargo.lock`.
+#
+# Only verified unreachable (Group A) advisories are ignored here.
+# All reachable vulnerabilities (Groups B and C in QA-003-AUDIT-TRIAGE.md)
+# are resolved by upgrading the underlying crates; do not add Group C ignores.
+
+[advisories]
+ignore = [
+    # Group A (unreachable on pinned stable toolchains):
+    # `curve25519-dalek 4.1.3` AVX-512 backend bug only triggers when compiled
+    # on nightly Rust (`rustc` nightly + runtime AVX-512). This repository pins
+    # stable toolchains (`1.96.0` in `rust-toolchain.toml`, `1.96.0`/`1.99.1`
+    # in CI), where the AVX-512 backend is disabled.
+    "RUSTSEC-2026-0620",
+
+    # Group A (unreachable in active workspace graph):
+    # `arrow-data 60.0.0` (unsound) is absent from the active dependency graph
+    # (`cargo tree --locked --workspace --all-features -i arrow-data` returns
+    # nothing; only referenced by disabled optional features).
+    "RUSTSEC-2026-0442",
+]

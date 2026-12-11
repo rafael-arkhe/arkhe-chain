@@ -239,12 +239,13 @@ async fn real_postgres_commit_kill_reopen_rollback_and_tenant_isolation() {
         "wormgraph_records",
         "mmr_checkpoints",
     ] {
-        let count: i64 =
-            sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE tenant_id=$1"))
-                .bind(&uncommitted)
-                .fetch_one(&admin)
-                .await
-                .unwrap();
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM {table} WHERE tenant_id=$1"
+        )))
+        .bind(&uncommitted)
+        .fetch_one(&admin)
+        .await
+        .unwrap();
         assert_eq!(count, 0, "partial state in {table}");
     }
     println!("PASS killed uncommitted writer leaves zero package/envelope/checkpoint rows");
