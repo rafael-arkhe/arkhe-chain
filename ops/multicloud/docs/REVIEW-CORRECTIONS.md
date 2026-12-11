@@ -111,3 +111,10 @@ Conclusão de escopo: fencing no storage compartilhado e snapshot recuperável t
 evidência local real. O failover de produção permanece **não demonstrado**; isso
 não é uma prova de impossibilidade/refutação. O próximo ensaio exige **fencing
 ativo**, não um "failover sem fencing provado". Consenso segue adiado.
+
+## Atualização — Admissão Staging, DSSE Cosign e Sidecar C2PA
+
+- **Cosign OCI + DSSE:** `.github/workflows/arkhe-verify-release.yml` foi atualizado para publicar `arkhe-provenance-mcp` por digest em GHCR, assinar por Cosign OIDC keyless e emitir atestações DSSE persistentes (`create-storage-record: true`). `integrations/cosign/verify.mjs` e `cli.mjs` agora validam envelopes DSSE in-toto offline com vínculo estrito de `predicateType` e `subject` (testados em `integrations/cosign/test/dsse.test.mjs` com rede bloqueada).
+- **ClusterImagePolicy + Staging Promotion:** `ops/verification/kubernetes/admission-policy/policy.yaml` e os overlays AWS EKS / Azure AKS em `ops/multicloud/charts/arkhe-service` (`templates/cluster-image-policy.yaml`, `values-aws*.yaml`, `values-azure*.yaml`) definem identidades Fulcio OIDC exatas sem curingas e com `mode: enforce`, validados por `helm lint` em `.github/workflows/multicloud-validate.yml` e por `ops/multicloud/tests/test_admission_policy.py`. O workflow protegido `.github/workflows/staging-promotion.yml` executa `ops/multicloud/scripts/staging_admission_probe.py` com aprovação de ambiente e OIDC cloud para confirmar falha fechada (`failurePolicy=Fail`), admissão de digest assinado e rejeição de imagens não assinadas ou de identidade não autorizada.
+- **Sidecar C2PA (`c2pa-rs`):** `verification/c2pa-sidecar` executa validação padrão COSE_Sign1, X.509 e JUMBF offline com rede/OCSP desabilitados e promove `C2PA-001` para `READY` sem adicionar dependências X.509 em `arkhe-verify-core` ou no bundle WASM.
+- **Limite preservado:** a execução no cluster EKS/AKS real ocorre exclusivamente mediante disparo protegido ou aprovação manual no ambiente `staging-{aws,azure}`.

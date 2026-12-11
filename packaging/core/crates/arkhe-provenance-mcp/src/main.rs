@@ -187,9 +187,75 @@ async fn main() -> anyhow::Result<()> {
                 }
                 _ => None,
             };
+            let oidc = match std::env::var("ARKHE_OIDC_CONFIG") {
+                Ok(path) if !path.is_empty() => {
+                    Some(arkhe_platform::OidcConfig::load(std::path::Path::new(&path))?)
+                }
+                _ => None,
+            };
+            let kms_keyring = match std::env::var("ARKHE_KMS_KEYRING") {
+                Ok(path) if !path.is_empty() => {
+                    Some(arkhe_platform::KmsKeyRing::load(std::path::Path::new(&path))?)
+                }
+                _ => None,
+            };
+            let rate_limiter = match (
+                std::env::var("ARKHE_RATE_LIMIT_CAPACITY").ok(),
+                std::env::var("ARKHE_RATE_LIMIT_RPS").ok(),
+            ) {
+                (Some(cap), Some(rps)) if !cap.is_empty() && !rps.is_empty() => {
+                    let cap: u64 = cap.parse()?;
+                    let rps: u64 = rps.parse()?;
+                    Some(std::sync::Arc::new(
+                        arkhe_platform::TenantRateLimiter::new(cap, rps)?,
+                    ))
+                }
+                _ => None,
+            };
+            let stripe_billing = match std::env::var("ARKHE_STRIPE_WEBHOOK_SECRET") {
+                Ok(secret) if !secret.is_empty() => {
+                    let cfg = arkhe_platform::StripeBillingConfig {
+                        stripe_account_id: std::env::var("ARKHE_STRIPE_ACCOUNT_ID")
+                            .unwrap_or_else(|_| "acct_arkhe".into()),
+                        meter_event_name: std::env::var("ARKHE_STRIPE_METER_EVENT")
+                            .unwrap_or_else(|_| "arkhe_verify_units".into()),
+                        webhook_secret: secret,
+                        currency: std::env::var("ARKHE_BILLING_CURRENCY")
+                            .unwrap_or_else(|_| "USD".into()),
+                        unit_price_minor: std::env::var("ARKHE_BILLING_UNIT_PRICE_MINOR")
+                            .ok()
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(100),
+                        webhook_tolerance_seconds: 300,
+                    };
+                    cfg.validate()?;
+                    Some(cfg)
+                }
+                _ => None,
+            };
+            let billing_ledger = if stripe_billing.is_some()
+                || std::env::var("ARKHE_BILLING_LEDGER").is_ok_and(|v| v == "1" || v == "true")
+            {
+                Some(std::sync::Arc::new(arkhe_platform::BillingLedger::new()))
+            } else {
+                None
+            };
+            let revocations = if oidc.is_some() || kms_keyring.is_some() || caller_auth.is_some() {
+                Some(std::sync::Arc::new(arkhe_platform::RevocationList::new()))
+            } else {
+                None
+            };
             let postgres = if pool.is_some() { "ready" } else { "absent" };
             let seats = if platform.is_some() { "enforced" } else { "absent" };
-            let auth = if caller_auth.is_some() { "operator-signed-token" } else { "absent" };
+            let auth = if oidc.is_some() {
+                "oidc-jwt"
+            } else if kms_keyring.is_some() {
+                "kms-keyring"
+            } else if caller_auth.is_some() {
+                "operator-signed-token"
+            } else {
+                "absent"
+            };
             let rosters = if tenant_rosters.is_some() { "enforced" } else { "absent" };
             let listener = tokio::net::TcpListener::bind(&bind).await?;
             tracing::info!(%bind, postgres, seats, auth, rosters, "verification endpoint listening");
@@ -200,6 +266,17 @@ async fn main() -> anyhow::Result<()> {
                     platform,
                     caller_auth,
                     tenant_rosters,
+                    cloud: arkhe_provenance_mcp::CloudState {
+                        oidc,
+                        kms_keyring,
+                        revocations,
+                        rate_limiter,
+                        stripe_billing,
+                        billing_ledger,
+                        metrics: std::sync::Arc::new(
+                            arkhe_provenance_mcp::MetricsRegistry::default(),
+                        ),
+                    },
                 }),
             )
             .await?;

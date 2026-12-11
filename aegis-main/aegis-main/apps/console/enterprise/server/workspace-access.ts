@@ -14,8 +14,8 @@ const MAX_PENDING = 1_000;
 const START_WINDOW_MS = 60_000;
 const STARTS_PER_SOURCE = 20;
 const PROOF = /^[A-Za-z0-9_-]{43}$/;
-const unavailable = { status: 503 as const, error: "Workspace sign-in is unavailable. Try again shortly." };
-const denied = { status: 401 as const, error: "Workspace access ended. Sign in again." };
+const unavailable = { status: 503 as const, error: "O acesso ao espaço de trabalho está indisponível. Tente novamente em instantes." };
+const denied = { status: 401 as const, error: "O acesso ao espaço de trabalho foi encerrado. Entre novamente." };
 const incompatible = { status: 503 as const, error: HOSTED_CONTRACT_ERROR };
 
 function equal(a: string, b: string): boolean {
@@ -46,10 +46,10 @@ export function createWorkspaceAccess(options: WorkspaceAccessOptions): Workspac
   const tenantHost = (req: IncomingMessage) => config !== null && req.headers.host?.toLowerCase() === config.tenant.host;
   const localOwner = (req: IncomingMessage) => !isProxied(req) && isLoopbackHost(req.headers.host) && isAllowedOrigin(typeof req.headers.origin === "string" ? req.headers.origin : undefined);
   const redirect = (res: ServerResponse, to: string) => { res.writeHead(302, { location: to, "cache-control": "no-store", "referrer-policy": "no-referrer" }); res.end(); };
-  const failurePage = (res: ServerResponse, status: number, message = "Workspace sign-in could not finish.") => {
+  const failurePage = (res: ServerResponse, status: number, message = "Não foi possível concluir o acesso ao espaço de trabalho.") => {
     res.setHeader("set-cookie", clearCookie());
     res.writeHead(status, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer" });
-    res.end(`<!doctype html><title>Workspace sign-in</title><p>${message}</p><a href="${START}">Try signing in again</a>`);
+    res.end(`<!doctype html><html lang="pt-BR"><title>Acesso ao espaço de trabalho</title><p>${message}</p><a href="${START}">Tentar entrar novamente</a></html>`);
   };
   const post = async (path: string, body: object) => {
     if (!config || !options.entitled()) return { status: 503, body: null };
@@ -111,7 +111,7 @@ export function createWorkspaceAccess(options: WorkspaceAccessOptions): Workspac
         // work instead of evicting another person's live sign-in or cookie.
         if (pending.size >= MAX_PENDING || (recent?.count ?? 0) >= STARTS_PER_SOURCE || (!recent && starts.size >= MAX_PENDING)) {
           res.writeHead(429, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", "retry-after": String(START_WINDOW_MS / 1_000) });
-          res.end("<!doctype html><title>Workspace sign-in</title><p>Too many sign-in attempts. Try again shortly.</p>");
+          res.end('<!doctype html><html lang="pt-BR"><title>Acesso ao espaço de trabalho</title><p>Muitas tentativas de acesso. Tente novamente em instantes.</p></html>');
           return true;
         }
         starts.set(source, { count: (recent?.count ?? 0) + 1, expiresAt: recent?.expiresAt ?? time + START_WINDOW_MS });
@@ -150,7 +150,7 @@ export function createWorkspaceAccess(options: WorkspaceAccessOptions): Workspac
     async authorize(req, auth) {
       if (auth.kind === "loopback") return null;
       if (!config || !options.entitled()) return unavailable;
-      if (!tenantHost(req)) return { status: 403, error: "Use the configured workspace address." };
+      if (!tenantHost(req)) return { status: 403, error: "Use o endereço configurado do espaço de trabalho." };
       if (!auth.session.userId?.startsWith("portal:") || auth.session.userId.length <= "portal:".length) return denied;
       observed.set(auth.session.id, auth.session);
       return check(auth.session);

@@ -9,6 +9,10 @@ use arkhe_exec_adapter::{invariants::NoDirectIdentifier, InvariantProfile, Regis
 use arkhe_governance::{DevPolicyResolver, PolicyBinding};
 use arkhe_kernel::ContainmentGate;
 use arkhe_runtime::{
+    control_plane::{
+        self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
+        PgBrokerDispatchEnqueue,
+    },
     run_report::{self, RunEndpoint},
     task_admission::{self, TaskEndpoint},
     Runtime, WorkCommitError,
@@ -204,11 +208,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if actor.trim().is_empty() {
         return Err("ARKHE_ACTOR is required".into());
     }
+    let tenant_id = env::var("ARKHE_TENANT_ID")?;
+    let db_url = env::var("DATABASE_URL")?;
     let store = Arc::new(
-        PgWormGraph::connect(&env::var("DATABASE_URL")?, &env::var("ARKHE_TENANT_ID")?)
+        PgWormGraph::connect(&db_url, &tenant_id)
             .await
             .map_err(std::io::Error::other)?,
     );
+    let trust_store = match env::var("ARKHE_POLICY_TRUST_STORE") {
+        Ok(path) => {
+            let raw = std::fs::read_to_string(&path)?;
+            load_trust_store_from_json(&raw).map_err(std::io::Error::other)?
+        }
+        Err(_) => arkhe_governance::policy_bundle::TrustStore::new(),
+    };
+    let min_policy_version: u64 = env::var("ARKHE_MIN_POLICY_VERSION")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let dispatch_db_url =
+        env::var("ARKHE_DISPATCH_DATABASE_URL").unwrap_or_else(|_| db_url.clone());
+    let dispatch_queue = Arc::new(
+        PgBrokerDispatchEnqueue::connect(&dispatch_db_url, &tenant_id)
+            .await
+            .map_err(std::io::Error::other)?,
+    );
+    let control_plane_routes = control_plane::router(Arc::new(ControlPlaneEndpoint {
+        admission: ControlPlaneAdmission {
+            tenant_id: tenant_id.clone(),
+            trust_store,
+            min_policy_version,
+            evidence: store.clone(),
+            queue: dispatch_queue,
+        },
+        token: token.clone(),
+        actor: actor.clone(),
+    }));
     let runs = run_report::router(Arc::new(RunEndpoint {
         store: store.clone(),
         token: token.clone(),
@@ -259,6 +294,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         get(retention),
     )
     .with_state(state)
+    .merge(control_plane_routes)
     .merge(runs)
     .merge(tasks)
     .layer(DefaultBodyLimit::max(262144));

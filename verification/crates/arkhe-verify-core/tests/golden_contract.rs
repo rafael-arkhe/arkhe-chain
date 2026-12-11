@@ -55,7 +55,45 @@ fn committed_ready_vectors_match_active_verifier() {
                 }
             }
             "C2PA Manifest Parsing" => {
-                assert!(canonicalize_claim_v2(&input["claim_json"]).is_err())
+                if let Some(claim_json) = input.get("claim_json") {
+                    assert!(canonicalize_claim_v2(claim_json).is_err());
+                } else if let Some(claim_v2) = input.get("claim_v2") {
+                    assert!(canonicalize_claim_v2(claim_v2).is_ok());
+                    if let Some(cose) = v.get("standard_cose_sign1") {
+                        let pos_env = serde_json::to_string(&cose["positive"]["envelope"]).unwrap();
+                        let pos_roots =
+                            serde_json::to_string(&cose["positive"]["trust_roots"]).unwrap();
+                        let pos_res = arkhe_verify_core::c2pa::signature::verify_standard(
+                            &pos_env, &pos_roots,
+                        )
+                        .unwrap();
+                        assert_eq!(pos_res.status, cose["positive"]["expected_status"]);
+                        assert!(pos_res.signature_verified);
+                        assert_eq!(
+                            pos_res.c2pa_standard_validation,
+                            cose["positive"]["expected_c2pa_standard_validation"]
+                        );
+                        assert!(!pos_res.authority);
+
+                        let mut neg_env = cose["positive"]["envelope"].clone();
+                        neg_env["cose_sign1_hex"] =
+                            cose["negative"]["tampered_cose_sign1_hex"].clone();
+                        let neg_res = arkhe_verify_core::c2pa::signature::verify_standard(
+                            &neg_env.to_string(),
+                            &pos_roots,
+                        )
+                        .unwrap();
+                        assert_eq!(neg_res.status, cose["negative"]["expected_status"]);
+                        assert!(!neg_res.signature_verified);
+                        assert_eq!(
+                            neg_res.c2pa_standard_validation,
+                            cose["negative"]["expected_c2pa_standard_validation"]
+                        );
+                        assert!(!neg_res.authority);
+                    }
+                } else {
+                    panic!("unrecognized C2PA vector {}", v["id"]);
+                }
             }
             _ => panic!("unhandled READY vector {}", v["id"]),
         }

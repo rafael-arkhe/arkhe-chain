@@ -1,4 +1,9 @@
-import {buildSandboxArguments} from './sandbox-policy.mjs';
+import {
+  buildSandboxArguments,
+  PINNED_SECCOMP_PROFILE_RELPATH,
+  PINNED_SECCOMP_PROFILE_SHA256,
+  verifySeccompProfileDigest,
+} from './sandbox-policy.mjs';
 import { randomUUID, createHash } from 'node:crypto';
 import { readFileSync, readdirSync, lstatSync, mkdirSync, writeFileSync, mkdtempSync } from 'node:fs';
 import { resolve, join, dirname } from 'node:path';
@@ -88,13 +93,28 @@ export function sourceSnapshot(destination) {
   return baseline;
 }
 function engine() { return ['--connection', process.env.ARKHE_SANDBOX_CONNECTION || configuration.connection || 'arkhe-runtime']; }
+export function verifyPinnedSeccompProfile() {
+  const seccompPath = resolve(process.env.ARKHE_SANDBOX_SECCOMP_PROFILE || join(sourceRoot, PINNED_SECCOMP_PROFILE_RELPATH));
+  let bytes;
+  try { bytes = readFileSync(seccompPath); } catch {
+    demand(false, 503, 'Perfil seccomp fixado ausente: ' + seccompPath);
+  }
+  const actualSha256 = sha(bytes);
+  verifySeccompProfileDigest(actualSha256, PINNED_SECCOMP_PROFILE_SHA256);
+  return { path: seccompPath, sha256: actualSha256 };
+}
 export function sandboxArguments(image, name, snapshot, module) {
+  const seccomp = verifyPinnedSeccompProfile();
   return buildSandboxArguments(image, name, snapshot, module, {
-    connection: engine()[1], cgroupParent: process.env.ARKHE_SANDBOX_CGROUP_PARENT,
+    connection: engine()[1],
+    cgroupParent: process.env.ARKHE_SANDBOX_CGROUP_PARENT,
+    seccompProfile: seccomp.path,
+    seccompSha256: seccomp.sha256,
   });
 }
 export async function sandboxReady() {
   const image = sandboxImage();
+  verifyPinnedSeccompProfile();
   sandboxArguments(image, 'check', '/unused', { id: 'check' });
   const { stdout } = await execute('podman', [...engine(), 'info', '--format', '{{.Host.Security.Rootless}}'], { windowsHide: true, timeout: 15000 });
   demand(stdout.trim() === 'true', 503, 'A sandbox exige Podman rootless.');
@@ -102,7 +122,7 @@ export async function sandboxReady() {
   const name = 'arkhe-preflight-' + randomUUID();
   const args = sandboxArguments(image, name, '/unused', { id: 'check' });
   args.splice(args.indexOf('--volume'), 2);
-  args.splice(args.indexOf('-c') + 1, 3, 'test "$(id -u)" = 10001 && test "$(cat /sys/fs/cgroup/memory.max)" = 1610612736 && test "$(cat /sys/fs/cgroup/pids.max)" = 128 && test "$(cat /sys/fs/cgroup/cpu.max)" = "200000 100000"');
+  args.splice(args.indexOf('-c') + 1, 3, 'test "$(id -u)" = 10001 && grep -q "^Seccomp:[[:space:]]*2$" /proc/self/status && test "$(cat /sys/fs/cgroup/memory.max)" = 1610612736 && test "$(cat /sys/fs/cgroup/pids.max)" = 128 && test "$(cat /sys/fs/cgroup/cpu.max)" = "200000 100000"');
   try { await execute('podman', args, { windowsHide: true, timeout: 20000, maxBuffer: 65536 }); }
   finally { await execute('podman', [...engine(), 'rm', '-f', name], { windowsHide: true, timeout: 15000 }); }
   return image;
