@@ -10,7 +10,7 @@
 | C-02 | Número de camadas | 5 vs 7 vs 9 | **7** | 5 insuficiente, 9 excessivo; 7 separa concerns corretamente |
 | C-03 | Base técnica | Debian stable vs Trixie vs Alpine vs NixOS vs Silverblue | **Debian 13 (Trixie)** | Maturidade, ecossistema, reproduzibilidade |
 | C-04 | Sistema init | systemd (75x) vs OpenRC (1x) | **systemd** | Sandboxing nativa, integração BPF LSM |
-| C-05 | Verificador | arkhe-verify.wasm (21x) vs arkhe-verify-wasm (12x) vs arkhe_verify_pqc (3x) | **arkhe-verify.wasm** (arquivo) / **arkhe-verify-wasm** (crate) | Separação clara artefacto/código |
+| C-05 | Verificador | arkhe-verify.wasm (21x) vs arkhe-verify-wasm (12x) vs arkhe_verify_pqc (3x) | **arkhe-verify.wasm** (arquivo) / **arkhe-verify-wasm** (crate) | Separação clara artefato/código |
 | C-06 | WormGraph | MMR vs WAL simples | **MMR sobre WAL** | WAL para durabilidade, MMR para provas |
 | C-07 | Metáfora do verificador | "Display server" vs "notário" | **Notário** | Verificador confirma, não renderiza |
 | C-08 | Edições vs Perfis | "Flavors" vs "Perfis de segurança" | **Perfis de segurança** | Mudam políticas do kernel, não o desktop |

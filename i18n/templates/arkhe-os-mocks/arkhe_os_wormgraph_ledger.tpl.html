@@ -1,0 +1,249 @@
+<body class="bg-background text-on-surface antialiased min-h-screen selection:bg-primary selection:text-on-primary font-body-md text-body-md flex flex-col pb-20">
+<!-- TopAppBar Anchor from Shared Components JSON -->
+<header class="flex justify-between items-center w-full px-space-md py-space-xs fixed top-0 left-0 z-50 bg-surface-container-lowest border-b border-surface-container-highest">
+<div class="flex items-center gap-space-xs">
+<span class="material-symbols-outlined text-primary text-headline-sm" data-icon="terminal">terminal</span>
+<span class="text-headline-sm font-mono-lg tracking-wider text-primary font-bold">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.arkhe_os"}}</span>
+<span class="text-outline-variant font-mono-sm text-mono-sm">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.wormgraph"}}</span>
+</div>
+<div class="flex items-center">
+<span class="font-label-sm text-label-sm px-space-xs py-0.5 rounded bg-surface-container-low text-primary border border-surface-container-highest flex items-center gap-1 font-mono-sm">
+        {{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.verificado"}}
+      </span>
+</div>
+</header>
+<!-- Main Viewport Body -->
+<main class="w-full max-w-md mx-auto pt-12 px-space-sm flex flex-col gap-space-sm">
+<!-- Top Area: Ledger Telemetry Strip -->
+<section class="mt-space-xs p-space-sm bg-surface-container-lowest border border-surface-container-highest rounded">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-space-xs">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary animate-pulse"></span>
+<span class="text-label-sm font-label-sm text-outline uppercase tracking-wider">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.ledger_mmr_imutavel"}}</span>
+</div>
+<span class="text-label-sm font-label-sm text-secondary font-mono-sm">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.estado_fail_closed"}}</span>
+</div>
+<div class="mt-space-xs flex items-center justify-between bg-surface-container-low px-space-xs py-1 border border-surface-container-highest rounded">
+<span class="text-mono-sm font-mono-sm text-on-surface-variant">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.picos_mmr"}} <span class="text-primary font-medium">3</span></span>
+<span class="text-outline-variant text-label-sm">·</span>
+<span class="text-mono-sm font-mono-sm text-on-surface-variant flex items-center gap-1">
+          {{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.raiz"}} <span class="text-primary font-mono-sm">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.0x8f2a_c4"}}</span>
+<span class="material-symbols-outlined text-outline text-[14px] cursor-pointer" data-icon="content_copy">content_copy</span>
+</span>
+</div>
+<!-- Filter & Search Input -->
+<div class="mt-space-sm flex flex-col gap-space-xs">
+<div class="relative flex items-center">
+<span class="absolute left-2 text-outline text-mono-sm font-mono-sm">&gt;</span>
+<input class="w-full bg-surface-container-lowest border border-outline-variant rounded pl-6 pr- space-sm py-1 text-mono-sm font-mono-sm text-on-surface placeholder:text-outline focus:outline-none focus:border-primary-container" placeholder="{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.pesquisar_cid_sequencia_ou_hash"}}" type="text"/>
+<span class="absolute right-2 text-label-sm font-label-sm text-outline border border-surface-container-highest px-1 rounded">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.k"}}</span>
+</div>
+<!-- Horizontal Chips Filter -->
+<div class="flex items-center gap-space-xs overflow-x-auto no-scrollbar pt-1">
+<button class="px-2 py-0.5 rounded border border-primary bg-primary text-on-primary font-label-sm text-label-sm tracking-wider uppercase shrink-0">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.todos"}}</button>
+<button class="px-2 py-0.5 rounded border border-surface-container-highest bg-surface-container-low hover:border-outline text-primary font-label-sm text-label-sm tracking-wider uppercase shrink-0 flex items-center gap-1">
+<span class="text-[#3FB950]">[✓]</span> {{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.verify_ok"}}
+          </button>
+<button class="px-2 py-0.5 rounded border border-surface-container-highest bg-surface-container-low hover:border-outline text-error font-label-sm text-label-sm tracking-wider uppercase shrink-0 flex items-center gap-1">
+<span class="text-error">[!]</span> {{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.verify_fail"}}
+          </button>
+<button class="px-2 py-0.5 rounded border border-surface-container-highest bg-surface-container-low hover:border-outline text-secondary font-label-sm text-label-sm tracking-wider uppercase shrink-0 flex items-center gap-1">
+<span class="text-secondary">[§]</span> {{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.assinar"}}
+          </button>
+<button class="px-2 py-0.5 rounded border border-surface-container-highest bg-surface-container-low hover:border-outline text-tertiary font-label-sm text-label-sm tracking-wider uppercase shrink-0">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.boot"}}</button>
+<button class="px-2 py-0.5 rounded border border-surface-container-highest bg-surface-container-low hover:border-outline text-tertiary-container font-label-sm text-label-sm tracking-wider uppercase shrink-0">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.defesa"}}</button>
+</div>
+</div>
+</section>
+<!-- Timeline Feed -->
+<section class="flex flex-col">
+<div class="flex items-center justify-between px-space-xs py-1">
+<span class="text-label-sm font-label-sm text-outline uppercase tracking-wider">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.fluxo_cronologico_de_auditoria"}}</span>
+<span class="text-label-sm font-label-sm text-outline-variant font-mono-sm">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.cauda_ao_vivo_sincronizada"}}</span>
+</div>
+<!-- Vertical Timeline List -->
+<div class="relative pl-4 space-y-space-sm border-l border-surface-container-highest ml-2 my-space-xs">
+<!-- Event Card 1 (Active/Selected) -->
+<article class="relative pl-3">
+<!-- Active Node Anchor Pin -->
+<div class="absolute -left-[21px] top-2.5 w-2.5 h-2.5 rounded-full bg-primary-container border-2 border-background ring-1 ring-primary"></div>
+<div class="bg-surface-container-low border border-primary-container rounded p-space-sm shadow-sm transition-all duration-150">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="font-mono-sm text-mono-sm text-primary font-bold">#1247</span>
+<span class="border border-[#238636] bg-[rgba(46,160,67,0.15)] text-[#3FB950] font-label-sm text-label-sm px-1.5 py-0.2 rounded font-mono-sm">
+                  {{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.verify_ok_2"}}
+                </span>
+</div>
+<span class="text-label-sm font-label-sm text-outline font-mono-sm">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.ha_4m"}}</span>
+</div>
+<p class="mt-1 text-body-sm font-body-sm text-on-surface font-medium leading-tight">
+              {{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.verificacao_de_modelo_aprovada_prod"}}
+            </p>
+<div class="mt-space-xs pt-space-xs border-t border-surface-container-highest flex items-center justify-between text-mono-sm font-mono-sm">
+<span class="text-outline-variant text-label-sm">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.cid"}} <span class="text-secondary font-mono-sm">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.bafybei_3m4"}}</span></span>
+<span class="text-primary text-label-sm font-label-sm flex items-center gap-0.5">
+                {{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.selecionado"}} <span class="material-symbols-outlined text-[12px]" data-icon="arrow_downward">arrow_downward</span>
+</span>
+</div>
+</div>
+</article>
+<!-- Event Card 2 -->
+<article class="relative pl-3">
+<div class="absolute -left-[20px] top-2.5 w-2 h-2 rounded-full bg-secondary-container border border-surface-container-highest"></div>
+<div class="bg-surface-container-lowest border border-surface-container-highest rounded p-space-sm hover:border-outline-variant transition-colors duration-150">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">#1246</span>
+<span class="border border-[#388BFD] bg-[rgba(56,139,253,0.15)] text-[#58A6FF] font-label-sm text-label-sm px-1.5 py-0.2 rounded font-mono-sm">
+                  {{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.assinar_2"}}
+                </span>
+</div>
+<span class="text-label-sm font-label-sm text-outline font-mono-sm">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.ha_12m"}}</span>
+</div>
+<p class="mt-1 text-body-sm font-body-sm text-on-surface-variant leading-tight">
+              {{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.pacote_cosign_anexado_por_dev_arkhe"}}
+            </p>
+<div class="mt-space-xs flex items-center justify-between text-mono-sm font-mono-sm">
+<span class="text-outline-variant text-label-sm">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.cid"}} <span class="text-outline font-mono-sm">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.bafybei_9k2"}}</span></span>
+<span class="material-symbols-outlined text-outline text-[16px]" data-icon="chevron_right">chevron_right</span>
+</div>
+</div>
+</article>
+<!-- Event Card 3 -->
+<article class="relative pl-3">
+<div class="absolute -left-[20px] top-2.5 w-2 h-2 rounded-full bg-tertiary-container border border-surface-container-highest"></div>
+<div class="bg-surface-container-lowest border border-surface-container-highest rounded p-space-sm hover:border-outline-variant transition-colors duration-150">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">#1245</span>
+<span class="border border-[#8957E5] bg-[rgba(137,87,229,0.15)] text-[#A371F7] font-label-sm text-label-sm px-1.5 py-0.2 rounded font-mono-sm">
+                  {{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.defesa_2"}}
+                </span>
+</div>
+<span class="text-label-sm font-label-sm text-outline font-mono-sm">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.ha_28m"}}</span>
+</div>
+<p class="mt-1 text-body-sm font-body-sm text-on-surface-variant leading-tight">
+              {{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.prompt_de_entrada_sanitizado_injecao"}}
+            </p>
+<div class="mt-space-xs flex items-center justify-between text-mono-sm font-mono-sm">
+<span class="text-outline-variant text-label-sm">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.cid"}} <span class="text-outline font-mono-sm">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.bafybei_11z"}}</span></span>
+<span class="material-symbols-outlined text-outline text-[16px]" data-icon="chevron_right">chevron_right</span>
+</div>
+</div>
+</article>
+<!-- Event Card 4 -->
+<article class="relative pl-3">
+<div class="absolute -left-[20px] top-2.5 w-2 h-2 rounded-full bg-error-container border border-error"></div>
+<div class="bg-surface-container-lowest border border-surface-container-highest rounded p-space-sm hover:border-outline-variant transition-colors duration-150">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">#1244</span>
+<span class="border border-[#DA3633] bg-[rgba(248,81,73,0.15)] text-[#F85149] font-label-sm text-label-sm px-1.5 py-0.2 rounded font-mono-sm">
+                  {{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.verify_fail_2"}}
+                </span>
+</div>
+<span class="text-label-sm font-label-sm text-outline font-mono-sm">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.ha_1h"}}</span>
+</div>
+<p class="mt-1 text-body-sm font-body-sm text-error leading-tight">
+              {{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.divergencia_sha_g1_em_mistral_nemo_c"}}
+            </p>
+<div class="mt-space-xs flex items-center justify-between text-mono-sm font-mono-sm">
+<span class="text-outline-variant text-label-sm">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.cid"}} <span class="text-outline font-mono-sm">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.bafybei_00f"}}</span></span>
+<span class="material-symbols-outlined text-outline text-[16px]" data-icon="chevron_right">chevron_right</span>
+</div>
+</div>
+</article>
+</div>
+</section>
+<!-- Selected Event Proof Viewer Section (Inspector Drawer) -->
+<section class="mt-space-xs bg-surface-container-low border border-surface-container-highest rounded p-space-md">
+<div class="flex items-center justify-between pb-space-xs border-b border-surface-container-highest">
+<div class="flex items-center gap-space-xs">
+<span class="material-symbols-outlined text-primary text-headline-sm" data-icon="account_tree">account_tree</span>
+<span class="text-label-md font-label-md text-on-surface tracking-wider">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.prova_de_inclusao_para_1247"}}</span>
+</div>
+<span class="text-label-sm font-label-sm px-1.5 py-0.5 rounded bg-[rgba(46,160,67,0.15)] text-[#3FB950] border border-[#238636] font-mono-sm">
+          {{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.verificado"}}
+        </span>
+</div>
+<!-- Merkle Path Visualizer -->
+<div class="my-space-sm pl-2 space-y-2 relative border-l border-dashed border-outline-variant font-mono-sm text-mono-sm">
+<!-- Step 1: Leaf -->
+<div class="relative pl-3 flex items-center justify-between">
+<span class="absolute -left-[5px] top-1.5 w-2 h-2 rounded-full bg-primary"></span>
+<span class="text-outline">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.folha"}} <span class="text-on-surface">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.h_e_1247"}}</span></span>
+<span class="text-primary font-mono-sm bg-surface-container-highest px-1 py-0.5 rounded">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.0x9f_11"}}</span>
+</div>
+<!-- Step 2: Sibling -->
+<div class="relative pl-3 flex items-center justify-between">
+<span class="absolute -left-[5px] top-1.5 w-2 h-2 rounded-full bg-outline"></span>
+<span class="text-outline">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.irmao_1"}}</span>
+<span class="text-on-surface-variant font-mono-sm bg-surface-container px-1 py-0.5 rounded">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.0x44_ae"}}</span>
+</div>
+<!-- Step 3: Peak -->
+<div class="relative pl-3 flex items-center justify-between">
+<span class="absolute -left-[5px] top-1.5 w-2 h-2 rounded-full bg-secondary"></span>
+<span class="text-outline">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.pico_1"}}</span>
+<span class="text-secondary font-mono-sm bg-surface-container px-1 py-0.5 rounded">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.0x7b_82"}}</span>
+</div>
+<!-- Step 4: Root Target -->
+<div class="relative pl-3 flex items-center justify-between pt-1 border-t border-surface-container-highest">
+<span class="absolute -left-[5px] top-2.5 w-2 h-2 rounded-full bg-[#3FB950]"></span>
+<span class="text-on-surface font-semibold">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.raiz_mmr"}}</span>
+<span class="text-primary font-mono-sm font-medium">{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.0x8f2a_c4"}}</span>
+</div>
+</div>
+<!-- Attestation Proof Details Strip -->
+<div class="border-l-2 border-[#3FB950] bg-surface-container-lowest p-space-xs rounded my-space-xs font-mono-sm text-mono-sm">
+<div class="flex justify-between text-label-sm text-outline">
+<span>{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.algoritmo_ed25519"}}</span>
+<span>{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.altura_184_902"}}</span>
+</div>
+<div class="text-label-sm text-on-surface-variant truncate mt-0.5">
+          {{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.pubkey_0x02a1b7e4f9c09d3b44_a9f"}}
+        </div>
+</div>
+<!-- Action Buttons -->
+<div class="mt-space-sm grid grid-cols-2 gap-space-xs">
+<button class="h-8 px-space-xs bg-surface-container hover:bg-surface-container-high border border-outline-variant rounded text-on-surface font-mono-sm text-mono-sm flex items-center justify-center gap-1 active:bg-surface-container-highest">
+<span class="material-symbols-outlined text-[16px]" data-icon="file_download">file_download</span>
+          {{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.cid_bruto"}}
+        </button>
+<button class="h-8 px-space-xs bg-secondary-container hover:bg-opacity-90 border border-primary text-on-secondary-container font-mono-sm text-mono-sm font-medium rounded flex items-center justify-center gap-1 active:opacity-80">
+<span class="material-symbols-outlined text-[16px]" data-icon="verified">verified</span>
+          {{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.verificar_prova"}}
+        </button>
+</div>
+</section>
+</main>
+<!-- BottomNavBar Anchor from Shared Components JSON -->
+<!-- Target destination count: 5. Active destination: WormGraph -->
+<nav class="fixed bottom-0 left-0 w-full z-50 flex justify-around items-center px-space-xs py-space-xs bg-surface-container-lowest border-t border-surface-container-highest">
+<!-- Tab 1: Overview (Inactive) -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[20px]" data-icon="dashboard">dashboard</span>
+<span>{{t "common.overview"}}</span>
+</a>
+<!-- Tab 2: Verify (Inactive) -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[20px]" data-icon="verified_user">verified_user</span>
+<span>{{t "common.verify"}}</span>
+</a>
+<!-- Tab 3: WormGraph (ACTIVE) -->
+<a class="flex flex-col items-center justify-center text-primary font-label-sm text-label-sm py-space-xs" href="#">
+<span class="material-symbols-outlined text-[20px]" data-icon="account_tree" style="font-variation-settings: 'FILL' 1;">account_tree</span>
+<span>{{t "arkhe_os_mocks.arkhe_os_wormgraph_ledger.wormgraph_2"}}</span>
+</a>
+<!-- Tab 4: Invariants (Inactive) -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[20px]" data-icon="rule">rule</span>
+<span>{{t "common.invariants"}}</span>
+</a>
+<!-- Tab 5: Policies (Inactive) -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[20px]" data-icon="policy">policy</span>
+<span>{{t "common.policies"}}</span>
+</a>
+</nav>
+</body>
