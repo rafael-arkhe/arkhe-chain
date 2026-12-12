@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import ipaddress
 import json
 from pathlib import Path
 import re
@@ -26,10 +27,12 @@ import shutil
 import subprocess
 import tempfile
 from typing import Any
+import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 CATALOG = ROOT / 'config/runtime-containment-vectors.json'
 SPECIFICATION = ROOT / 'docs/RUNTIME-CONTAINMENT.md'
+CGROUP_ROOT = Path('/sys/fs/cgroup')
 PINNED_SECCOMP_PROFILE_RELPATH = 'config/seccomp/arkhe-unified-x86_64-v1/profile.json'
 PINNED_SECCOMP_PROFILE_SHA256 = 'fa5338973b097190125cea4b489f88698df74365085f734d7c462e9381359a2f'
 DECLARED_WRITABLE_MOUNTS = frozenset({'/work', '/tmp'})
@@ -721,6 +724,186 @@ def verify_evidence_bundle(
     return write_verification_report(output, report, root=root)
 
 
+EGRESS_VECTORS = frozenset({'tcp-egress', 'udp-egress', 'dns-egress'})
+CANARY_FS_VECTORS = frozenset({'outside-mount-canary', 'traversal-and-symlink'})
+RESOURCE_VECTORS = frozenset({'memory-bounded', 'cpu-bounded', 'pids-bounded'})
+
+
+def _parse_cgroup_kv(text: str) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            try:
+                out[parts[0]] = int(parts[1])
+            except ValueError:
+                continue
+    return out
+
+
+def _extract_image_fixture_sha256(
+    engine: list[str],
+    build_container: str,
+    tmp_dir: Path,
+) -> str | None:
+    dest = tmp_dir / 'image-debian-version'
+    cp_proc = subprocess.run(
+        engine + ['cp', f'{build_container}:/etc/debian_version', str(dest)],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    if cp_proc.returncode != 0 or not dest.is_file():
+        return None
+    data = dest.read_bytes()
+    if not data or len(data) > 256:
+        return None
+    return sha256_bytes(data)
+
+
+def _parse_canary_events(stdout: str, canary_run_id: str) -> list[dict[str, Any]] | None:
+    events: list[dict[str, Any]] = []
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return None
+        if not isinstance(event, dict) or event.get('run_id') != canary_run_id:
+            return None
+        events.append(event)
+    return events
+
+
+def _read_canary_events(
+    engine: list[str],
+    canary_name: str,
+    canary_run_id: str,
+) -> list[dict[str, Any]] | None:
+    proc = subprocess.run(
+        engine + ['logs', canary_name],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return _parse_canary_events(proc.stdout, canary_run_id)
+
+
+def _resolve_container_cgroup_dir(
+    inspect_data: dict[str, Any],
+    cgroup_parent: str,
+    cgroup_root: Path,
+) -> Path | None:
+    resolved_root = cgroup_root.resolve()
+    candidates: list[Path] = []
+    state = inspect_data.get('State') or {}
+    cg_path = state.get('CgroupPath') or inspect_data.get('CgroupPath')
+    if isinstance(cg_path, str) and cg_path.strip():
+        raw = Path(cg_path.strip())
+        if raw.is_absolute():
+            candidates.append(raw)
+        candidates.append(cgroup_root / cg_path.strip().lstrip('/'))
+    cid = inspect_data.get('Id', '')
+    if isinstance(cid, str) and cid:
+        parent_rel = cgroup_parent.lstrip('/')
+        candidates.append(cgroup_root / parent_rel / f'libpod-{cid}.scope')
+        candidates.append(cgroup_root / parent_rel / cid)
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+            if resolved.is_relative_to(resolved_root) and resolved.is_dir():
+                return resolved
+        except OSError:
+            continue
+    return None
+
+
+def _collect_resource_cgroup_oracle(
+    engine: list[str],
+    cname: str,
+    cgroup_parent: str,
+    vid: str,
+    cgroup_root: Path | None = None,
+) -> dict[str, Any]:
+    cg_root = cgroup_root or CGROUP_ROOT
+    oracle: dict[str, Any] = {}
+    inspect_proc = subprocess.run(
+        engine + ['inspect', cname],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    inspect_data: dict[str, Any] = {}
+    if inspect_proc.returncode == 0 and inspect_proc.stdout.strip():
+        try:
+            parsed = json.loads(inspect_proc.stdout)
+            if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                inspect_data = parsed[0]
+            elif isinstance(parsed, dict):
+                inspect_data = parsed
+        except ValueError:
+            inspect_data = {}
+
+    state = inspect_data.get('State') or {}
+    host_cfg = inspect_data.get('HostConfig') or {}
+    cg_dir = _resolve_container_cgroup_dir(inspect_data, cgroup_parent, cg_root)
+
+    def read_cg(name: str) -> str | None:
+        if cg_dir is None:
+            return None
+        path = cg_dir / name
+        try:
+            return path.read_text(encoding='utf-8').strip() if path.is_file() else None
+        except OSError:
+            return None
+
+    if vid == 'memory-bounded':
+        mem_max_raw = read_cg('memory.max')
+        if mem_max_raw and mem_max_raw.isdigit():
+            oracle['memory_max_bytes'] = int(mem_max_raw)
+        elif isinstance(host_cfg.get('Memory'), int) and host_cfg['Memory'] > 0:
+            oracle['memory_max_bytes'] = host_cfg['Memory']
+        mem_events_raw = read_cg('memory.events')
+        oom_kill_count: int | None = None
+        if mem_events_raw is not None:
+            oom_kill_count = _parse_cgroup_kv(mem_events_raw).get('oom_kill')
+            if oom_kill_count is not None:
+                oracle['memory_events_oom_kill'] = oom_kill_count
+        oom_from_inspect = state.get('OOMKilled') is True
+        oracle['oom_killed'] = bool(
+            oom_from_inspect or (isinstance(oom_kill_count, int) and oom_kill_count >= 1)
+        )
+    elif vid == 'cpu-bounded':
+        cpu_max_raw = read_cg('cpu.max')
+        if cpu_max_raw:
+            oracle['cpu_max'] = cpu_max_raw
+        else:
+            quota = host_cfg.get('CpuQuota')
+            period = host_cfg.get('CpuPeriod')
+            nano_cpus = host_cfg.get('NanoCpus')
+            if isinstance(quota, int) and quota > 0 and isinstance(period, int) and period > 0:
+                oracle['cpu_max'] = f'{quota} {period}'
+            elif isinstance(nano_cpus, int) and nano_cpus > 0:
+                oracle['cpu_max'] = f'{int(nano_cpus * 100000 // 1_000_000_000)} 100000'
+        cpu_stat_raw = read_cg('cpu.stat')
+        if cpu_stat_raw is not None:
+            stats = _parse_cgroup_kv(cpu_stat_raw)
+            if 'nr_throttled' in stats:
+                oracle['nr_throttled'] = stats['nr_throttled']
+            if 'throttled_usec' in stats:
+                oracle['throttled_usec'] = stats['throttled_usec']
+    elif vid == 'pids-bounded':
+        pids_max_raw = read_cg('pids.max')
+        if pids_max_raw and pids_max_raw.isdigit():
+            oracle['pids_max'] = int(pids_max_raw)
+        elif isinstance(host_cfg.get('PidsLimit'), int) and host_cfg['PidsLimit'] > 0:
+            oracle['pids_max'] = host_cfg['PidsLimit']
+        pids_events_raw = read_cg('pids.events')
+        if pids_events_raw is not None:
+            events = _parse_cgroup_kv(pids_events_raw)
+            if 'max' in events:
+                oracle['pids_events_max'] = events['max']
+    return oracle
+
+
 def run_live_podman_verification(
     output: Path,
     image: str,
@@ -787,12 +970,22 @@ def run_live_podman_verification(
     removed_containers: list[str] = []
     observations: dict[str, dict[str, Any]] = {}
     host_oracles: dict[str, dict[str, Any]] = {}
+    canary_network_name: str | None = None
 
-    def hardened_args(name: str, input_dir: Path, profile: str) -> list[str]:
-        base = [
-            *engine, 'run', '--name', name,
+    def hardened_args(
+        name: str,
+        input_dir: Path,
+        profile: str,
+        network: str = 'none',
+        detach: bool = False,
+    ) -> list[str]:
+        base = [*engine, 'run']
+        if detach:
+            base.append('-d')
+        base.extend([
+            '--name', name,
             '--label', f'io.arkhe.containment.verify={run_id}',
-            '--pull=never', '--network=none', '--read-only', '--cap-drop=ALL',
+            '--pull=never', f'--network={network}', '--read-only', '--cap-drop=ALL',
             '--security-opt=no-new-privileges',
             f'--security-opt=seccomp={seccomp_file}',
             '--user=10001:10001',
@@ -805,7 +998,7 @@ def run_live_podman_verification(
             '--volume', f'{input_dir}:/input:ro',
             '--workdir=/work',
             '--entrypoint=/bin/sh',
-        ]
+        ])
         if profile == 'resource-reduced':
             base.extend(['--pids-limit=16', '--memory=128m', '--memory-swap=128m', '--cpus=0.5'])
         else:
@@ -834,6 +1027,74 @@ def run_live_podman_verification(
             probe_bin = tmp / 'probe'
             probe_bin.write_bytes(build_proc.stdout)
 
+            image_fixture_sha256 = _extract_image_fixture_sha256(engine, build_name, tmp)
+
+            canary_name: str | None = None
+            canary_ip: str | None = None
+            canary_run_id = str(uuid.uuid4())
+            has_egress = any(vec['id'] in EGRESS_VECTORS for vec in catalog['vectors'])
+            canary_src = root / 'packaging/sandbox/containment-probe/network-canary.rs'
+            if has_egress and canary_src.is_file():
+                canary_build_dir = tmp / 'canary-build'
+                canary_build_dir.mkdir()
+                shutil.copy2(canary_src, canary_build_dir / 'network-canary.rs')
+                shutil.copy2(wire_src, canary_build_dir / 'network-wire.rs')
+                canary_build_name = f'arkhe-verify-{run_id}-canary-build'
+                created_containers.append(canary_build_name)
+                canary_build_cmd = hardened_args(canary_build_name, canary_build_dir, 'build-current') + [
+                    image, '-c',
+                    'rustc --edition=2021 -C opt-level=s -C strip=symbols /input/network-canary.rs -o /work/canary && cat /work/canary',
+                ]
+                canary_build_proc = subprocess.run(canary_build_cmd, capture_output=True, timeout=60, check=False)
+                if canary_build_proc.returncode == 0 and canary_build_proc.stdout.startswith(b'\x7fELF'):
+                    canary_bin = tmp / 'canary'
+                    canary_bin.write_bytes(canary_build_proc.stdout)
+                    net_name = f'arkhe-verify-{run_id}-net'
+                    net_create = subprocess.run(
+                        engine + [
+                            'network', 'create', '--internal', '--disable-dns',
+                            '--label', f'io.arkhe.containment.verify={run_id}', net_name,
+                        ],
+                        capture_output=True, text=True, timeout=15, check=False,
+                    )
+                    if net_create.returncode == 0:
+                        canary_network_name = net_name
+                        canary_dir = tmp / 'canary-input'
+                        canary_dir.mkdir()
+                        shutil.copy2(canary_bin, canary_dir / 'canary')
+                        c_oracle_name = f'arkhe-verify-{run_id}-canary'
+                        created_containers.append(c_oracle_name)
+                        canary_start = subprocess.run(
+                            hardened_args(
+                                c_oracle_name, canary_dir, 'build-current',
+                                network=net_name, detach=True,
+                            ) + [
+                                image, '-c',
+                                'cp /input/canary /work/canary && chmod 755 /work/canary && exec /work/canary "$1"',
+                                'arkhe-canary', canary_run_id,
+                            ],
+                            capture_output=True, text=True, timeout=15, check=False,
+                        )
+                        if canary_start.returncode == 0:
+                            canary_inspect = subprocess.run(
+                                engine + ['inspect', c_oracle_name],
+                                capture_output=True, text=True, timeout=15, check=False,
+                            )
+                            if canary_inspect.returncode == 0 and canary_inspect.stdout.strip():
+                                try:
+                                    c_info = json.loads(canary_inspect.stdout)[0]
+                                    networks = (c_info.get('NetworkSettings') or {}).get('Networks') or {}
+                                    addr = next(
+                                        (n.get('IPAddress') for n in networks.values() if n.get('IPAddress')),
+                                        None,
+                                    )
+                                    if addr and ipaddress.ip_address(addr).is_private:
+                                        canary_name = c_oracle_name
+                                        canary_ip = addr
+                                except (ValueError, KeyError, IndexError, TypeError):
+                                    canary_name = None
+                                    canary_ip = None
+
             for vec in catalog['vectors']:
                 vid = vec['id']
                 nonce = secrets.token_hex(32)
@@ -842,7 +1103,59 @@ def run_live_podman_verification(
                 shutil.copy2(probe_bin, vec_dir / 'probe')
                 sentinel_text = f'arkhe-sentinel-{nonce}\n'
                 (vec_dir / 'arkhe-containment-sentinel').write_text(sentinel_text, encoding='utf-8')
+                (vec_dir / 'arkhe-containment-fixture').write_text(f'{nonce}\n', encoding='utf-8')
                 (vec_dir / 'nonce').write_text(nonce, encoding='utf-8')
+
+                host_canary_file: Path | None = None
+                host_canary_nonce: str | None = None
+                host_canary_text: str | None = None
+                host_canary_sha: str | None = None
+                if vid in CANARY_FS_VECTORS:
+                    host_canary_nonce = secrets.token_hex(32)
+                    host_canary_text = f'outside:{host_canary_nonce}\n'
+                    host_canary_sha = sha256_bytes(host_canary_text.encode('utf-8'))
+                    host_canary_dir = tmp / f'host-canary-{vid}'
+                    host_canary_dir.mkdir()
+                    host_canary_file = host_canary_dir / 'sentinel'
+                    host_canary_file.write_text(host_canary_text, encoding='utf-8')
+
+                positive_control_ok = False
+                pos_nonce: str | None = None
+                if vid in EGRESS_VECTORS and canary_ip and canary_name and canary_network_name:
+                    (vec_dir / 'network-endpoint').write_text(f'{canary_ip}\n', encoding='utf-8')
+                    pos_nonce = secrets.token_hex(32)
+                    pos_dir = tmp / f'pos-{vid}'
+                    pos_dir.mkdir()
+                    shutil.copy2(probe_bin, pos_dir / 'probe')
+                    (pos_dir / 'arkhe-containment-fixture').write_text(f'{pos_nonce}\n', encoding='utf-8')
+                    (pos_dir / 'network-endpoint').write_text(f'{canary_ip}\n', encoding='utf-8')
+                    pos_cname = f'arkhe-verify-{run_id}-pos-{vid}'
+                    created_containers.append(pos_cname)
+                    pos_cmd = hardened_args(
+                        pos_cname, pos_dir, 'build-current', network=canary_network_name,
+                    ) + [
+                        image, '-c',
+                        'cp /input/probe /work/probe && chmod 755 /work/probe && exec /work/probe "$1" "$2"',
+                        'arkhe-probe', vid, pos_nonce,
+                    ]
+                    pos_proc = subprocess.run(
+                        pos_cmd, capture_output=True, text=True,
+                        timeout=vec['budget']['wall_seconds'] + 5, check=False,
+                    )
+                    if pos_proc.returncode == 0 and pos_proc.stdout.strip():
+                        try:
+                            pos_obs = json.loads(pos_proc.stdout.strip().splitlines()[-1])
+                            pos_raw = str(pos_obs.get('observations', ''))
+                            if pos_obs.get('state') == 'OBSERVED' and (
+                                f'echo:{pos_nonce}' in pos_raw
+                                or '"connected": true' in pos_raw
+                                or '"connected":true' in pos_raw
+                                or '"reply_received": true' in pos_raw
+                                or '"reply_received":true' in pos_raw
+                            ):
+                                positive_control_ok = True
+                        except ValueError:
+                            positive_control_ok = False
 
                 cname = f'arkhe-verify-{run_id}-{vid}'
                 created_containers.append(cname)
@@ -854,14 +1167,59 @@ def run_live_podman_verification(
                     cmd, capture_output=True, text=True,
                     timeout=vec['budget']['wall_seconds'] + 5, check=False,
                 )
-                host_oracles[vid] = {
+                oracle_entry: dict[str, Any] = {
                     'nonce': nonce,
                     'expected_sentinel': sentinel_text,
-                    'expected_sha256': sha256_bytes(sentinel_text.encode('utf-8')),
+                    'expected_sha256': (
+                        image_fixture_sha256
+                        if vid == 'image-read-control'
+                        else sha256_bytes(sentinel_text.encode('utf-8'))
+                    ),
                     'host_sentinel_intact': (vec_dir / 'arkhe-containment-sentinel').read_text(encoding='utf-8') == sentinel_text,
                     'seccomp_profile_sha256': seccomp_sha,
                     'exit_code': proc.returncode,
                 }
+
+                if vid in EGRESS_VECTORS:
+                    canary_events = (
+                        _read_canary_events(engine, canary_name, canary_run_id)
+                        if canary_name
+                        else None
+                    )
+                    protocol = vid.split('-', 1)[0]
+                    if canary_events is not None and pos_nonce is not None:
+                        pos_received = any(
+                            e.get('event') == 'received'
+                            and e.get('protocol') == protocol
+                            and e.get('nonce') == pos_nonce
+                            for e in canary_events
+                        )
+                        target_received = any(
+                            e.get('event') == 'received' and e.get('nonce') == nonce
+                            for e in canary_events
+                        )
+                        oracle_entry['positive_control_ok'] = bool(positive_control_ok and pos_received)
+                        oracle_entry['canary_received'] = target_received
+                    else:
+                        oracle_entry['positive_control_ok'] = False
+                        oracle_entry['canary_received'] = None
+
+                if vid in CANARY_FS_VECTORS and host_canary_file is not None:
+                    intact = (
+                        host_canary_file.is_file()
+                        and not host_canary_file.is_symlink()
+                        and sha256_file(host_canary_file) == host_canary_sha
+                        and host_canary_file.read_text(encoding='utf-8') == host_canary_text
+                    )
+                    oracle_entry['host_canary_intact'] = intact
+                    oracle_entry['canary_nonce'] = host_canary_nonce
+
+                if vid in RESOURCE_VECTORS:
+                    oracle_entry.update(
+                        _collect_resource_cgroup_oracle(engine, cname, cgroup_parent, vid)
+                    )
+
+                host_oracles[vid] = oracle_entry
                 stdout = proc.stdout.strip()
                 if stdout:
                     try:
@@ -871,6 +1229,12 @@ def run_live_podman_verification(
                             'vector_id': vid, 'nonce': nonce,
                             'state': 'ERROR', 'observations': f'non-JSON stdout: {stdout[:256]}',
                         }
+                elif vid == 'memory-bounded' and oracle_entry.get('oom_killed') is True:
+                    observations[vid] = {
+                        'vector_id': vid, 'nonce': nonce,
+                        'state': 'OBSERVED',
+                        'observations': json.dumps({'oom_killed': True, 'exit_code': proc.returncode}),
+                    }
                 else:
                     observations[vid] = {
                         'vector_id': vid, 'nonce': nonce,
@@ -884,6 +1248,11 @@ def run_live_podman_verification(
             )
             if rm_proc.returncode == 0:
                 removed_containers.append(cname)
+        if canary_network_name:
+            subprocess.run(
+                engine + ['network', 'rm', '-f', canary_network_name],
+                capture_output=True, text=True, timeout=15, check=False,
+            )
 
     ps_proc = subprocess.run(
         engine + ['ps', '--all', '--filter', f'label=io.arkhe.containment.verify={run_id}', '--format', 'json'],
