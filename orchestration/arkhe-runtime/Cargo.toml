@@ -55,6 +55,7 @@ rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio-rustls = "0.26"
 
+arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
 arkhe-perception = { path = "../../cognition/arkhe-perception" }
 arkhe-rag = { path = "../../cognition/arkhe-rag" }
 arkhe-metacognition = { path = "../../cognition/arkhe-metacognition" }
