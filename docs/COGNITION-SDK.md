@@ -55,9 +55,10 @@ A allowlist não prova ausência de código malicioso dentro de dependências ap
 histórica descritiva (`calibrate_history`) sobre snapshots imutáveis de
 `EvidenceReader`. A função `arkhe_metacognition::assess` permanece para
 chamadores não calibrados retornando `None` em `confidence_bps` e
-`evidence_coverage_bps` (`Option<u16>`), enquanto `assess_with_calibration`
-calcula métricas empíricas a partir de coortes hidratadas sob demanda pelo host
-via `PgWormGraph` (`arkhe_read`) e validadas por `HostAdmission::admit`.
+`evidence_coverage_bps` (`Option<u16>`), enquanto `assess_with_calibration` e
+`assess_cohort_with_calibration` calculam métricas empíricas a partir de coortes
+hidratadas sob demanda pelo host via `PgWormGraph` (`arkhe_read`) e validadas
+por `HostAdmission::admit`.
 Não existem `simulator.rs` ou `dream_rsi.rs` nesta árvore; `simulate` e
 `propose` permanecem interfaces básicas. Este SDK preserva `NoSigningAuthority`
 e não implementa Dream-RSI, quórum humano, novos mecanismos de pinning ou prova

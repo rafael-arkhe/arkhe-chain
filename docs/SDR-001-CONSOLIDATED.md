@@ -2,7 +2,7 @@
 
 > Documento derivado exclusivamente dos registros de rastreio do repositório.
 > Não concede autoridade, não sela runtime e não declara freeze.
-> Gerado em: 2026-12-12T20:04:33Z
+> Gerado em: 2026-12-12T20:14:36Z
 > Comando: `python scripts/generate_sdr.py`
 
 ## Fontes
@@ -12,7 +12,7 @@
 | implementation-backlog | `config/implementation-backlog.json` | `8c5a465205b58f3d…` |
 | capability-status | `config/capability-status.json` | `b158969f2b36a093…` |
 | e01-onboarding-backlog | `config/e01-onboarding-backlog.json` | `8d9ac1831807bcce…` |
-| architecture | `config/architecture.json` | `078f965071f4666e…` |
+| architecture | `config/architecture.json` | `f00eb56353f01093…` |
 
 ## Resumo
 
@@ -25,7 +25,7 @@
 | Achados em `OBSERVATIONS_COMPLETE` | 1 |
 | Achados em `STANDARD_COSE_X509_TESTED` | 1 |
 | Crates Rust registrados | 44 |
-| Pacotes Node registrados | 9 |
+| Pacotes Node registrados | 11 |
 | Capacidades registradas | 11 |
 | Itens da coorte E01 | 8 |
 | Itens E01 pendentes | 6 |

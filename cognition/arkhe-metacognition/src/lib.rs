@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use arkhe_cognition_sdk::{
     worker::WorkerExecutionRecord, CanonicalEncode, Digest32, EvidenceReader,
 };
@@ -10,20 +12,108 @@ pub mod self_model;
 pub struct SelfAssessment {
     pub confidence_bps: Option<u16>,
     pub evidence_coverage_bps: Option<u16>,
+    pub brier_score_ppm: Option<u32>,
+    pub expected_calibration_error_bps: Option<u16>,
+    pub calibration_status: self_model::HistoryStatus,
+    pub sample_count: u32,
     pub uncertainty: String,
 }
 
-pub fn assess(
+/// Cohort history supplied by the host to empirically calibrate an assessment
+/// against resolved predictions in `self_model`.
+pub struct CalibrationContext<'a> {
+    pub cohort: Digest32,
+    pub minimum_samples: u32,
+    pub samples: &'a [self_model::ResolvedPrediction],
+    pub evidence: &'a EvidenceReader,
+}
+
+/// Evaluates an execution against an optional resolved cohort history.
+///
+/// - When `calibration` is `None`, returns uncalibrated `None` confidence and
+///   coverage without inventing scores from raw references.
+/// - When `calibration` is `Some`, delegates to `self_model::calibrate_history`:
+///   - If `count >= minimum_samples` (`DescriptiveMetricsAvailable`), computes
+///     empirical Brier and ECE metrics and bounded calibrated `confidence_bps`
+///     on both `SelfAssessment` and `WorkerExecutionRecord`.
+///   - If `count < minimum_samples` (`InsufficientHistory`), returns
+///     `confidence_bps: None` with an explicit insufficient-history note.
+pub fn assess_with_calibration(
     input_digest: Digest32,
     output_digest: Digest32,
-    evidence_refs: Vec<Digest32>,
-) -> (SelfAssessment, WorkerExecutionRecord) {
-    let assessment = SelfAssessment {
-        confidence_bps: None,
-        evidence_coverage_bps: None,
-        uncertainty: "uncalibrated: references alone establish neither correctness nor coverage"
-            .into(),
+    mut evidence_refs: Vec<Digest32>,
+    calibration: Option<&CalibrationContext<'_>>,
+) -> Result<(SelfAssessment, WorkerExecutionRecord), &'static str> {
+    let assessment = match calibration {
+        None => SelfAssessment {
+            confidence_bps: None,
+            evidence_coverage_bps: None,
+            brier_score_ppm: None,
+            expected_calibration_error_bps: None,
+            calibration_status: self_model::HistoryStatus::InsufficientHistory,
+            sample_count: 0,
+            uncertainty:
+                "uncalibrated: references alone establish neither correctness nor coverage".into(),
+        },
+        Some(ctx) => {
+            let (report, calib_record) = self_model::calibrate_history(
+                ctx.cohort,
+                ctx.minimum_samples,
+                ctx.samples,
+                ctx.evidence,
+            )?;
+            if !evidence_refs.contains(&calib_record.output_digest) {
+                evidence_refs.push(calib_record.output_digest);
+            }
+            let count = report.count();
+            let brier = report.brier_score_ppm();
+            let ece = report.expected_calibration_error_bps();
+            match report.status() {
+                self_model::HistoryStatus::DescriptiveMetricsAvailable => {
+                    let brier_ppm = brier.unwrap_or(1_000_000);
+                    let ece_bps = ece.unwrap_or(10_000);
+                    let brier_skill_bps =
+                        ((1_000_000u32.saturating_sub(brier_ppm)) / 100).min(10_000) as u16;
+                    let ece_bound_bps = 10_000u16.saturating_sub(ece_bps);
+                    let calibrated_confidence = brier_skill_bps.min(ece_bound_bps);
+                    SelfAssessment {
+                        confidence_bps: Some(calibrated_confidence),
+                        evidence_coverage_bps: Some(10_000),
+                        brier_score_ppm: Some(brier_ppm),
+                        expected_calibration_error_bps: Some(ece_bps),
+                        calibration_status: self_model::HistoryStatus::DescriptiveMetricsAvailable,
+                        sample_count: count,
+                        uncertainty: format!(
+                            "calibrated_cohort: n={count} brier_ppm={brier_ppm} ece_bps={ece_bps}; descriptive cohort calibration only, no execution authority"
+                        ),
+                    }
+                }
+                self_model::HistoryStatus::InsufficientHistory => {
+                    let coverage = if count == 0 {
+                        None
+                    } else {
+                        Some(
+                            ((u64::from(count) * 10_000) / u64::from(ctx.minimum_samples))
+                                .min(10_000) as u16,
+                        )
+                    };
+                    SelfAssessment {
+                        confidence_bps: None,
+                        evidence_coverage_bps: coverage,
+                        brier_score_ppm: brier,
+                        expected_calibration_error_bps: ece,
+                        calibration_status: self_model::HistoryStatus::InsufficientHistory,
+                        sample_count: count,
+                        uncertainty: format!(
+                            "insufficient_history: {count} of {} resolved cohort samples; calibrated confidence unavailable",
+                            ctx.minimum_samples
+                        ),
+                    }
+                }
+            }
+        }
     };
+
     let record = WorkerExecutionRecord {
         classification: None,
         operation: None,
@@ -36,18 +126,27 @@ pub fn assess(
         uncertainty_note: Some(assessment.uncertainty.clone()),
         execution_id: format!("meta:{}", output_digest.to_hex()),
     };
-    (assessment, record)
+    Ok((assessment, record))
+}
+
+pub fn assess(
+    input_digest: Digest32,
+    output_digest: Digest32,
+    evidence_refs: Vec<Digest32>,
+) -> (SelfAssessment, WorkerExecutionRecord) {
+    assess_with_calibration(input_digest, output_digest, evidence_refs, None)
+        .expect("uncalibrated assessment is infallible")
 }
 
 /// Cohort-backed metacognition assessment hydrated from a host-authenticated
-/// immutable `EvidenceReader` snapshot.
+/// immutable `EvidenceReader` snapshot for a specific candidate `predicted_bps`.
 ///
 /// Populates `confidence_bps` only when `CalibrationReport::status()` is
 /// `HistoryStatus::DescriptiveMetricsAvailable` and the candidate bin has at
 /// least one resolved sample. Never converts `None` to `0` and never grants
 /// execution authority outside `ContainmentGate`.
 #[allow(clippy::too_many_arguments)]
-pub fn assess_with_calibration(
+pub fn assess_cohort_with_calibration(
     input_digest: Digest32,
     output_digest: Digest32,
     evidence_refs: Vec<Digest32>,
@@ -121,6 +220,10 @@ pub fn assess_with_calibration(
     let assessment = SelfAssessment {
         confidence_bps,
         evidence_coverage_bps,
+        brier_score_ppm: report.brier_score_ppm(),
+        expected_calibration_error_bps: report.expected_calibration_error_bps(),
+        calibration_status: report.status(),
+        sample_count: report.count(),
         uncertainty,
     };
     let record = WorkerExecutionRecord {

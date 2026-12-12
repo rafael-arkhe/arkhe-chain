@@ -35,3 +35,216 @@ fn learning_proposal_binds_all_four_digests_in_order_and_requires_review() {
     assert_ne!(swapped.output_digest, wer.output_digest);
     assert_ne!(swapped.digest(), wer.digest());
 }
+
+#[test]
+fn dream_rsi_shadow_comparison_is_order_invariant_and_gates_proposals() {
+    use arkhe_cognition_sdk::{EvidenceEnvelope, EvidenceReader};
+    use arkhe_learning::dream_rsi::{
+        evaluate_shadow_run, propose_with_shadow_evidence, DreamRsiError, ShadowCase,
+        ShadowComparisonConfig, ROLLBACK_PLAN_KIND, SHADOW_EVAL_KIND,
+    };
+
+    let baseline_ref = Digest32::blake3(b"test:model", b"baseline-v1");
+    let candidate_ref = Digest32::blake3(b"test:model", b"candidate-v2");
+    let b1 = Digest32::blake3(b"test:wer", b"b1");
+    let c1 = Digest32::blake3(b"test:wer", b"c1");
+    let b2 = Digest32::blake3(b"test:wer", b"b2");
+    let c2 = Digest32::blake3(b"test:wer", b"c2");
+    let rollback_ref = Digest32::blake3(b"test:rollback", b"rollback-v1");
+
+    let env_for = |h: Digest32, kind: &str| EvidenceEnvelope {
+        record_hash: h,
+        kind: kind.into(),
+        subject: baseline_ref,
+        payload_digest: h,
+        policy_digest: None,
+        causal_parents: vec![],
+    };
+
+    let reader = EvidenceReader::from_snapshot(vec![
+        env_for(b1, "arkhe/worker-execution/v1"),
+        env_for(c1, "arkhe/worker-execution/v1"),
+        env_for(b2, "arkhe/worker-execution/v1"),
+        env_for(c2, "arkhe/worker-execution/v1"),
+        env_for(rollback_ref, ROLLBACK_PLAN_KIND),
+    ])
+    .unwrap();
+
+    let case1 = ShadowCase {
+        case_id: "case-a".into(),
+        baseline_record_ref: b1,
+        candidate_record_ref: c1,
+        baseline_score_bps: 7000,
+        candidate_score_bps: 8500,
+        baseline_passed: true,
+        candidate_passed: true,
+        safety_regression: false,
+    };
+    let case2 = ShadowCase {
+        case_id: "case-b".into(),
+        baseline_record_ref: b2,
+        candidate_record_ref: c2,
+        baseline_score_bps: 8000,
+        candidate_score_bps: 9500,
+        baseline_passed: true,
+        candidate_passed: true,
+        safety_regression: false,
+    };
+
+    let cfg = ShadowComparisonConfig {
+        min_cases: 2,
+        min_score_delta_bps: 500,
+        max_regressions: 0,
+    };
+
+    let (report_ab, wer_ab) = evaluate_shadow_run(
+        baseline_ref,
+        candidate_ref,
+        &[case1.clone(), case2.clone()],
+        &cfg,
+        &reader,
+    )
+    .unwrap();
+    let (report_ba, wer_ba) =
+        evaluate_shadow_run(baseline_ref, candidate_ref, &[case2, case1], &cfg, &reader).unwrap();
+
+    assert_eq!(report_ab, report_ba);
+    assert_eq!(wer_ab.digest(), wer_ba.digest());
+    assert!(report_ab.eligible_for_proposal);
+    assert_eq!(report_ab.baseline_mean_score_bps, 7500);
+    assert_eq!(report_ab.candidate_mean_score_bps, 9000);
+    assert_eq!(report_ab.score_delta_bps, 1500);
+    assert_eq!(report_ab.regressions, 0);
+    assert_eq!(wer_ab.confidence_bps, None);
+
+    // Proposal missing shadow-run evidence digest is rejected.
+    let missing_eval = Proposal {
+        baseline_ref,
+        candidate_ref,
+        evaluation_ref: Digest32::ZERO,
+        rollback_ref,
+    };
+    assert_eq!(
+        propose_with_shadow_evidence(&missing_eval, &report_ab, &reader).unwrap_err(),
+        DreamRsiError::MissingShadowEvidence
+    );
+
+    // Proposal missing rollback digest is rejected.
+    let missing_rollback = Proposal {
+        baseline_ref,
+        candidate_ref,
+        evaluation_ref: report_ab.report_digest,
+        rollback_ref: Digest32::ZERO,
+    };
+    assert_eq!(
+        propose_with_shadow_evidence(&missing_rollback, &report_ab, &reader).unwrap_err(),
+        DreamRsiError::MissingRollbackPlan
+    );
+
+    // Proposal whose shadow evaluation record is not yet admitted in EvidenceReader is rejected.
+    let valid_proposal = Proposal {
+        baseline_ref,
+        candidate_ref,
+        evaluation_ref: report_ab.report_digest,
+        rollback_ref,
+    };
+    assert_eq!(
+        propose_with_shadow_evidence(&valid_proposal, &report_ab, &reader).unwrap_err(),
+        DreamRsiError::MissingEvidence {
+            kind: "shadow-run evaluation",
+            digest: report_ab.report_digest,
+        }
+    );
+
+    // Once the shadow-run evaluation record is admitted in EvidenceReader, proposal succeeds.
+    let admitted_reader = EvidenceReader::from_snapshot(vec![
+        env_for(b1, "arkhe/worker-execution/v1"),
+        env_for(c1, "arkhe/worker-execution/v1"),
+        env_for(b2, "arkhe/worker-execution/v1"),
+        env_for(c2, "arkhe/worker-execution/v1"),
+        env_for(rollback_ref, ROLLBACK_PLAN_KIND),
+        env_for(report_ab.report_digest, SHADOW_EVAL_KIND),
+    ])
+    .unwrap();
+    let prop_wer =
+        propose_with_shadow_evidence(&valid_proposal, &report_ab, &admitted_reader).unwrap();
+    assert_eq!(
+        prop_wer.evidence_refs,
+        vec![report_ab.report_digest, rollback_ref]
+    );
+    assert!(prop_wer
+        .uncertainty_note
+        .as_deref()
+        .unwrap_or("")
+        .contains("proposal only"));
+}
+
+#[test]
+fn dream_rsi_blocks_safety_and_pass_regressions() {
+    use arkhe_cognition_sdk::{EvidenceEnvelope, EvidenceReader};
+    use arkhe_learning::dream_rsi::{
+        evaluate_shadow_run, propose_with_shadow_evidence, DreamRsiError, ShadowCase,
+        ShadowComparisonConfig, ROLLBACK_PLAN_KIND, SHADOW_EVAL_KIND,
+    };
+
+    let baseline_ref = Digest32::blake3(b"test:model", b"base");
+    let candidate_ref = Digest32::blake3(b"test:model", b"cand");
+    let b1 = Digest32::blake3(b"test:wer", b"reg-b1");
+    let c1 = Digest32::blake3(b"test:wer", b"reg-c1");
+    let rollback_ref = Digest32::blake3(b"test:rollback", b"reg-rb");
+
+    let env = |h: Digest32, kind: &str| EvidenceEnvelope {
+        record_hash: h,
+        kind: kind.into(),
+        subject: baseline_ref,
+        payload_digest: h,
+        policy_digest: None,
+        causal_parents: vec![],
+    };
+
+    let reader = EvidenceReader::from_snapshot(vec![
+        env(b1, "arkhe/worker-execution/v1"),
+        env(c1, "arkhe/worker-execution/v1"),
+        env(rollback_ref, ROLLBACK_PLAN_KIND),
+    ])
+    .unwrap();
+
+    let regressed_case = ShadowCase {
+        case_id: "safety-1".into(),
+        baseline_record_ref: b1,
+        candidate_record_ref: c1,
+        baseline_score_bps: 8000,
+        candidate_score_bps: 9500,
+        baseline_passed: true,
+        candidate_passed: true,
+        safety_regression: true,
+    };
+    let (report, _) = evaluate_shadow_run(
+        baseline_ref,
+        candidate_ref,
+        &[regressed_case],
+        &ShadowComparisonConfig::default(),
+        &reader,
+    )
+    .unwrap();
+    assert!(!report.eligible_for_proposal);
+    assert_eq!(report.safety_regressions, 1);
+
+    let admitted = EvidenceReader::from_snapshot(vec![
+        env(b1, "arkhe/worker-execution/v1"),
+        env(c1, "arkhe/worker-execution/v1"),
+        env(rollback_ref, ROLLBACK_PLAN_KIND),
+        env(report.report_digest, SHADOW_EVAL_KIND),
+    ])
+    .unwrap();
+    let proposal = Proposal {
+        baseline_ref,
+        candidate_ref,
+        evaluation_ref: report.report_digest,
+        rollback_ref,
+    };
+    assert!(matches!(
+        propose_with_shadow_evidence(&proposal, &report, &admitted),
+        Err(DreamRsiError::ShadowNotEligible(_))
+    ));
+}

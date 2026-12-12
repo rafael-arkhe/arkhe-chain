@@ -46,9 +46,9 @@ ausente. Sua admissão continua dependendo do ContainmentGate.
 Consumidores devem tratar `None` como desconhecido, sem substituí-lo por zero
 ou um escore presumido. `assess` permanece disponível para chamadores não
 calibrados e não transforma presença de referências em confiança ou cobertura.
-`assess_with_calibration` invoca `self_model::calibrate_history` sobre um
-snapshot imutável de `EvidenceReader` hidratado sob demanda pelo host a partir
-do PostgreSQL (`PgWormGraph::load_cohort_envelopes` com papel `arkhe_read`,
+`assess_cohort_with_calibration` (complementando `assess_with_calibration`)
+invoca `self_model::calibrate_history` sobre um snapshot imutável de
+`EvidenceReader` hidratado sob demanda pelo host a partir do PostgreSQL (`PgWormGraph::load_cohort_envelopes` com papel `arkhe_read`,
 RLS obrigatório e limite `MAX_RESOLUTIONS = 100_000`), validado por
 `HostAdmission::admit` em `orchestration/arkhe-runtime/src/calibration.rs` e
 exposto em rotas autenticadas (`/v1/calibration/predictions`,

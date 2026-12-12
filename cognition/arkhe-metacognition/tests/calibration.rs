@@ -179,7 +179,7 @@ fn invalid_probability_time_or_threshold_is_rejected() {
 }
 
 #[test]
-fn assess_with_calibration_populates_confidence_and_binds_refs_when_sufficient() {
+fn assess_cohort_with_calibration_populates_confidence_and_binds_refs_when_sufficient() {
     let (samples, records) = fixture(&[(8200, true), (8400, true), (8600, false), (8800, true)]);
     let candidate_present = samples[0].prediction_ref;
     let candidate_missing = Digest32::blake3(b"test", b"unadmitted-ref");
@@ -187,7 +187,7 @@ fn assess_with_calibration_populates_confidence_and_binds_refs_when_sufficient()
     let input = Digest32::blake3(b"test", b"input");
     let output = Digest32::blake3(b"test", b"output");
 
-    let (assessment, report, record) = arkhe_metacognition::assess_with_calibration(
+    let (assessment, report, record) = arkhe_metacognition::assess_cohort_with_calibration(
         input,
         output,
         vec![candidate_present, candidate_missing],
@@ -200,6 +200,11 @@ fn assess_with_calibration_populates_confidence_and_binds_refs_when_sufficient()
     .unwrap();
 
     assert_eq!(report.status(), HistoryStatus::DescriptiveMetricsAvailable);
+    assert_eq!(
+        assessment.calibration_status,
+        HistoryStatus::DescriptiveMetricsAvailable
+    );
+    assert_eq!(assessment.sample_count, 4);
     // 3 successes out of 4 in bin 8 (8000..=8999) => 7500 bps.
     assert_eq!(assessment.confidence_bps, Some(7500));
     // 1 of 2 candidate evidence_refs present in snapshot => 5000 bps.
@@ -223,13 +228,13 @@ fn assess_with_calibration_populates_confidence_and_binds_refs_when_sufficient()
 }
 
 #[test]
-fn assess_with_calibration_returns_none_on_insufficient_history() {
+fn assess_cohort_with_calibration_returns_none_on_insufficient_history() {
     let (samples, records) = fixture(&[(8500, true), (8600, true)]);
     let reader = EvidenceReader::from_snapshot(records).unwrap();
     let input = Digest32::blake3(b"test", b"input-low");
     let output = Digest32::blake3(b"test", b"output-low");
 
-    let (assessment, report, record) = arkhe_metacognition::assess_with_calibration(
+    let (assessment, report, record) = arkhe_metacognition::assess_cohort_with_calibration(
         input,
         output,
         vec![samples[0].prediction_ref],
@@ -242,6 +247,10 @@ fn assess_with_calibration_returns_none_on_insufficient_history() {
     .unwrap();
 
     assert_eq!(report.status(), HistoryStatus::InsufficientHistory);
+    assert_eq!(
+        assessment.calibration_status,
+        HistoryStatus::InsufficientHistory
+    );
     assert_eq!(assessment.confidence_bps, None);
     assert_eq!(record.confidence_bps, None);
     assert_eq!(assessment.evidence_coverage_bps, Some(10_000));
@@ -254,7 +263,7 @@ fn assess_with_calibration_returns_none_on_insufficient_history() {
 }
 
 #[test]
-fn assess_with_calibration_returns_none_for_empty_candidate_bin() {
+fn assess_cohort_with_calibration_returns_none_for_empty_candidate_bin() {
     let (samples, records) = fixture(&[(1500, true), (1800, false), (1200, true)]);
     let reader = EvidenceReader::from_snapshot(records).unwrap();
     let input = Digest32::blake3(b"test", b"input-empty-bin");
@@ -262,7 +271,7 @@ fn assess_with_calibration_returns_none_for_empty_candidate_bin() {
 
     // Candidate predicted_bps = 9500 falls in bin 9, which has 0 samples even though
     // cohort total count (3) meets minimum_samples (3).
-    let (assessment, report, record) = arkhe_metacognition::assess_with_calibration(
+    let (assessment, report, record) = arkhe_metacognition::assess_cohort_with_calibration(
         input,
         output,
         vec![],
@@ -285,9 +294,9 @@ fn assess_with_calibration_returns_none_for_empty_candidate_bin() {
 }
 
 #[test]
-fn assess_with_calibration_rejects_out_of_range_predicted_bps() {
+fn assess_cohort_with_calibration_rejects_out_of_range_predicted_bps() {
     let reader = EvidenceReader::from_snapshot(vec![]).unwrap();
-    let err = arkhe_metacognition::assess_with_calibration(
+    let err = arkhe_metacognition::assess_cohort_with_calibration(
         cohort(),
         cohort(),
         vec![],
@@ -299,4 +308,57 @@ fn assess_with_calibration_rejects_out_of_range_predicted_bps() {
     )
     .unwrap_err();
     assert_eq!(err, "invalid predicted_bps");
+}
+
+#[test]
+fn assess_with_calibration_reports_empirical_metrics_and_insufficient_history() {
+    use arkhe_metacognition::{assess_with_calibration, CalibrationContext};
+
+    let input_digest = Digest32::blake3(b"test:in", b"query-1");
+    let output_digest = Digest32::blake3(b"test:out", b"answer-1");
+
+    // Sufficient resolved cohort: perfect calibration (Brier = 0, ECE = 0).
+    let (samples, records) = fixture(&[(0, false), (10_000, true), (10_000, true)]);
+    let reader = EvidenceReader::from_snapshot(records).unwrap();
+    let ctx = CalibrationContext {
+        cohort: cohort(),
+        minimum_samples: 3,
+        samples: &samples,
+        evidence: &reader,
+    };
+    let (assessment, wer) =
+        assess_with_calibration(input_digest, output_digest, vec![], Some(&ctx)).unwrap();
+    assert_eq!(
+        assessment.calibration_status,
+        HistoryStatus::DescriptiveMetricsAvailable
+    );
+    assert_eq!(assessment.brier_score_ppm, Some(0));
+    assert_eq!(assessment.expected_calibration_error_bps, Some(0));
+    assert_eq!(assessment.confidence_bps, Some(10_000));
+    assert_eq!(assessment.evidence_coverage_bps, Some(10_000));
+    assert_eq!(wer.confidence_bps, Some(10_000));
+    assert!(assessment.uncertainty.contains("calibrated_cohort"));
+    assert_eq!(wer.evidence_refs.len(), 1);
+
+    // Below minimum sample threshold: explicit insufficient_history and None confidence.
+    let insufficient_ctx = CalibrationContext {
+        cohort: cohort(),
+        minimum_samples: 10,
+        samples: &samples,
+        evidence: &reader,
+    };
+    let (low_assessment, low_wer) =
+        assess_with_calibration(input_digest, output_digest, vec![], Some(&insufficient_ctx))
+            .unwrap();
+    assert_eq!(
+        low_assessment.calibration_status,
+        HistoryStatus::InsufficientHistory
+    );
+    assert_eq!(low_assessment.confidence_bps, None);
+    assert_eq!(low_wer.confidence_bps, None);
+    assert_eq!(low_assessment.evidence_coverage_bps, Some(3000));
+    assert!(low_assessment.uncertainty.contains("insufficient_history"));
+    assert!(low_assessment
+        .uncertainty
+        .contains("3 of 10 resolved cohort samples"));
 }

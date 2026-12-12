@@ -3,7 +3,7 @@
 //! Reads tenant-scoped `PREDICTION_KIND` and `OUTCOME_KIND` envelopes from
 //! `PgWormGraph`, validates every loaded envelope through
 //! `arkhe_cognition_sdk::HostAdmission::admit` before constructing an immutable
-//! `EvidenceReader` snapshot, and invokes `arkhe_metacognition::assess_with_calibration`.
+//! `EvidenceReader` snapshot, and invokes `arkhe_metacognition::assess_cohort_with_calibration`.
 //! Never grants execution authority outside `ContainmentGate`.
 
 use arkhe_cognition_sdk::{EvidenceEnvelope, EvidenceReader, HostAdmission, PresentedEvidence};
@@ -12,7 +12,7 @@ use arkhe_core::{
     worker::WorkerExecutionRecord, Digest32,
 };
 use arkhe_metacognition::{
-    assess_with_calibration,
+    assess_cohort_with_calibration,
     self_model::{
         outcome_payload_digest, prediction_payload_digest, CalibrationReport, ResolvedPrediction,
         MAX_RESOLUTIONS, OUTCOME_KIND, PREDICTION_KIND,
@@ -271,7 +271,7 @@ impl HostCalibrationAdapter {
     }
 
     /// Hydrate cohort evidence on demand from PostgreSQL through
-    /// `HostAdmission::admit` and execute `arkhe_metacognition::assess_with_calibration`.
+    /// `HostAdmission::admit` and execute `arkhe_metacognition::assess_cohort_with_calibration`.
     #[allow(clippy::too_many_arguments)]
     pub async fn assess_cohort(
         &self,
@@ -283,7 +283,7 @@ impl HostCalibrationAdapter {
         minimum_samples: u32,
     ) -> Result<(SelfAssessment, CalibrationReport, WorkerExecutionRecord), String> {
         let (cohort, samples, reader) = self.hydrate_cohort_snapshot(cohort_id).await?;
-        assess_with_calibration(
+        assess_cohort_with_calibration(
             input_digest,
             output_digest,
             evidence_refs,
