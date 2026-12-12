@@ -4,6 +4,11 @@ on:
     branches: [ci/e02-m3-m20]
     paths: [environments/e02-audit/**, .github/workflows/e02-m3-m20.yml]
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 jobs:
