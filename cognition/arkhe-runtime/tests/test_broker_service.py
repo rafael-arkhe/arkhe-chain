@@ -49,12 +49,37 @@ class BrokerServiceTests(unittest.TestCase):
             text = "\n".join(records)
             self.assertIn(f"listening host=127.0.0.1 port={service.port}", text)
             self.assertIn(f"probe failed host=127.0.0.1 port={other}", text)
-            self.assertIn("timed out", text)
+            self.assertTrue(
+                "Connection refused" in text or "timed out" in text,
+                f"Expected Connection refused or timed out in broker log, got:\n{text}",
+            )
             self.assertTrue(np.array_equal(before, cycle.projector.W1))
         finally:
             service.shutdown()
             thread.join(timeout=2)
             service.server_close()
+            log.removeHandler(handler)
+
+    def test_probe_logs_timeout_error(self):
+        records: list[str] = []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(record.getMessage())
+        log = logging.getLogger("arkhe.broker")
+        log.setLevel(logging.INFO)
+        log.addHandler(handler)
+        original_create_connection = socket.create_connection
+
+        def _raise_timeout(*args, **kwargs):
+            raise TimeoutError("timed out")
+
+        socket.create_connection = _raise_timeout
+        try:
+            self.assertEqual(probe("127.0.0.1", 65000, timeout=0.01), "failed")
+            text = "\n".join(records)
+            self.assertIn("probe failed host=127.0.0.1 port=65000", text)
+            self.assertIn("timed out", text)
+        finally:
+            socket.create_connection = original_create_connection
             log.removeHandler(handler)
 
 

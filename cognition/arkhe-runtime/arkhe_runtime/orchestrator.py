@@ -50,6 +50,7 @@ class AgenticCognitiveCycle:
         self.self_model = SelfModel(identity)
         self.causal = CausalDecisionEngine()
         self._previous_latent: np.ndarray | None = None
+        self._previous_action: str | None = None
         self._last_value = 0.0
         self._recent_vetoes = 0
         self.step_index = 0
@@ -86,9 +87,13 @@ class AgenticCognitiveCycle:
             if self._previous_latent is None:
                 prediction_error = 0.0
             elif mutate:
-                prediction_error = self.curiosity.learn(self._previous_latent, latent)
+                prediction_error = self.curiosity.learn(
+                    self._previous_latent, latent, action=self._previous_action
+                )
             else:
-                prediction_error = self.curiosity.disagreement(self._previous_latent, latent)
+                prediction_error = self.curiosity.disagreement(
+                    self._previous_latent, latent, action=self._previous_action
+                )
         effective_modalities = dict(modalities) if modalities else {}
         if perception_snapshot is not None and isinstance(perception_snapshot.get("vision"), dict):
             vision_payload = dict(perception_snapshot["vision"])
@@ -111,6 +116,7 @@ class AgenticCognitiveCycle:
             latent=latent,
             curiosity_bonus=bonuses,
             alpha=self.meta.alpha,
+            horizon=self.meta.horizon,
         )
         action = hierarchy["selected_action"]
         legal = LEGAL_ACTIONS.get(anchor, ())
@@ -207,6 +213,7 @@ class AgenticCognitiveCycle:
         self.projector.replay_capacity = meta["replay_capacity"]
         self._last_value = hierarchy["selected_value"]
         self._previous_latent = latent.copy()
+        self._previous_action = action
 
         salience_base = 0.5 * affect["arousal"] + 0.5 * prediction_error + energy
         broadcast = self.self_model.broadcast(

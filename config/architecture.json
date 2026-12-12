@@ -28,6 +28,7 @@
     "work/arkhe-work",
     "work/arkhe-work-channels",
     "cognition/arkhe-cognition-sdk",
+    "cognition/arkhe-cognition-bridge",
     "cognition/arkhe-perception",
     "cognition/arkhe-rag",
     "cognition/arkhe-metacognition",

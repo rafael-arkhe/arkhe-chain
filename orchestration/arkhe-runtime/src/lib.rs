@@ -13,6 +13,7 @@ pub mod ap2_role_connector;
 pub mod authenticated_dispatch;
 #[cfg(feature = "sqlite-dispatch")]
 pub mod capability_broker_daemon;
+pub mod cognition_bridge;
 pub mod control_plane;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_executor;
