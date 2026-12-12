@@ -10,6 +10,10 @@ on:
       - fix/delegated-recovery
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -27,6 +31,7 @@ jobs:
         run: rustup toolchain install 1.99.1 --profile minimal --no-self-update
       - name: Select Rust toolchain
         run: rustup default 1.99.1
+      - uses: Swatinem/rust-cache@v2
       - name: Install demo verifier dependency
         run: python -m pip install -r scripts/requirements-demo.txt
       - name: Build ledger demo and public verifier
@@ -77,6 +82,7 @@ jobs:
         run: rustup toolchain install 1.99.1 --profile minimal --no-self-update
       - name: Select Rust toolchain
         run: rustup default 1.99.1
+      - uses: Swatinem/rust-cache@v2
       - name: Test kernel package
         shell: bash
         env:
