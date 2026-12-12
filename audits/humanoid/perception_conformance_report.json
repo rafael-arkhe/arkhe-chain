@@ -1,0 +1,131 @@
+{
+  "schema_version": "humanoid-conformance-report/v1",
+  "report_type": "component_conformance_audit",
+  "task_id": "task-4-audit-perception",
+  "generated_at_utc": "2026-12-12T06:45:00Z",
+  "target": {
+    "component": "PerceptionCore",
+    "repository": "rafael-arkhe/arkhe-chain",
+    "branch": "main",
+    "commit_sha": "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a",
+    "primary_files": [
+      "cognition/arkhe-runtime/arkhe_runtime/perception.py",
+      "cognition/arkhe-perception/src/lib.rs"
+    ]
+  },
+  "specification": {
+    "document_path": "docs/humanoid/architecture-spec-v1.md",
+    "document_status": "PUBLISHED",
+    "invariant_range": "PC-1..PC-6"
+  },
+  "executive_summary": {
+    "overall_status": "FAIL",
+    "blocks_deploy": true,
+    "counts": {
+      "total": 6,
+      "PASS": 2,
+      "FAIL": 4,
+      "NOT_VERIFIED": 0
+    },
+    "summary_text": "Bloqueadores de release PC-3 e PC-6 fechados na Onda 1 com loop proprioceptivo EKF 1 kHz isolado do tier de visão e entrega contínua ao MCU com câmeras offline. Invariantes PC-1, PC-2, PC-4 e PC-5 permanecem abertas para a Onda 2."
+  },
+  "invariants": [
+    {
+      "id": "PC-1",
+      "title": "Carimbo temporal monotônico comum",
+      "requirement": "Todas as observações fundidas (IMU, encoder, visão) devem carregar capture_timestamp_ns monotônico comum.",
+      "status": "FAIL",
+      "severity": "high",
+      "blocks_deploy": false,
+      "wave": 2,
+      "evidence": {
+        "files": [
+          "cognition/arkhe-perception/src/lib.rs",
+          "cognition/arkhe-runtime/arkhe_runtime/perception.py"
+        ],
+        "notes": "Pendente sincronização de clock monotônico hardware/PTP completa na Onda 2."
+      }
+    },
+    {
+      "id": "PC-2",
+      "title": "Fusão proprioceptiva EKF auditável",
+      "requirement": "Fusão de IMU e encoders multi-DOF em estado cinemático unificado com covariância rastreável.",
+      "status": "FAIL",
+      "severity": "high",
+      "blocks_deploy": false,
+      "wave": 2,
+      "evidence": {
+        "files": [
+          "cognition/arkhe-runtime/arkhe_runtime/perception.py"
+        ],
+        "notes": "Pendente expansão do EKF para estado cinemático completo de corpo inteiro (33 DOF) na Onda 2."
+      }
+    },
+    {
+      "id": "PC-3",
+      "title": "Isolamento do loop EKF 1 kHz do tier de visão",
+      "requirement": "O loop proprioceptivo EKF de 1 kHz (<= 1 ms) deve executar desacoplado do tier de visão assíncrono (14-35 ms), sem bloqueio por frames de câmera.",
+      "status": "PASS",
+      "severity": "critical",
+      "blocks_deploy": true,
+      "wave": 1,
+      "evidence": {
+        "files": [
+          "cognition/arkhe-runtime/arkhe_runtime/perception.py",
+          "cognition/arkhe-perception/src/lib.rs",
+          "tests/test_humanoid_conformance_gate.py"
+        ],
+        "command": "python3 -m unittest discover -s tests -p test_humanoid_conformance_gate.py -v",
+        "notes": "ProprioceptiveEkfLoop e AsyncVisionTier usam snapshot não-bloqueante; latência por ciclo permanece abaixo de 1 ms mesmo com stall de 100 ms no tier de visão."
+      }
+    },
+    {
+      "id": "PC-4",
+      "title": "Descarte fail-closed de leituras corrompidas ou expiradas",
+      "requirement": "Leituras NaN, fora da faixa física ou expiradas (stale) devem ser descartadas em modo fail-closed.",
+      "status": "FAIL",
+      "severity": "high",
+      "blocks_deploy": false,
+      "wave": 2,
+      "evidence": {
+        "files": [
+          "cognition/arkhe-runtime/arkhe_runtime/perception.py"
+        ],
+        "notes": "Pendente validação completa de TTL/staleness e envelope físico por junta na Onda 2."
+      }
+    },
+    {
+      "id": "PC-5",
+      "title": "Proveniência e atestação de sensor",
+      "requirement": "O estado fundido entregue ao WorldModel deve preservar o digest de entrada e a atestação do encoder/sensor.",
+      "status": "FAIL",
+      "severity": "high",
+      "blocks_deploy": false,
+      "wave": 2,
+      "evidence": {
+        "files": [
+          "cognition/arkhe-perception/src/lib.rs"
+        ],
+        "notes": "Pendente vinculação criptográfica da atestação de sensor ao estado EKF fundido na Onda 2."
+      }
+    },
+    {
+      "id": "PC-6",
+      "title": "Entrega contínua ao MCU com câmeras offline",
+      "requirement": "Mesmo com câmeras totalmente offline ou em falha, o loop proprioceptivo deve manter entrega contínua de estado ao MCU a 1 kHz.",
+      "status": "PASS",
+      "severity": "critical",
+      "blocks_deploy": true,
+      "wave": 1,
+      "evidence": {
+        "files": [
+          "cognition/arkhe-runtime/arkhe_runtime/perception.py",
+          "cognition/arkhe-perception/src/lib.rs",
+          "tests/test_humanoid_conformance_gate.py"
+        ],
+        "command": "python3 -m unittest discover -s tests -p test_humanoid_conformance_gate.py -v",
+        "notes": "DecoupledPerceptionPipeline mantém entrega contínua de frames EKF ao MCU com vision_online=False durante falha total ou exceção de câmera."
+      }
+    }
+  ]
+}
