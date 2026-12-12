@@ -98,14 +98,14 @@ fn real_modules_and_containment_rejections() {
 fn sandboxed_model_pipeline_verified_in_rust_and_gated_by_containment() {
     use arkhe_agent::verified_plan::{plan_schema_digest, plan_verified, PLAN_CANDIDATE_KIND};
     use arkhe_cognition_sdk::{HostAdmission, UntrustedModelCandidate};
-    use arkhe_learning::dream_rsi::{evaluate_shadow_run, ShadowRunInput, ShadowTraceEntry};
+    use arkhe_learning::dream_rsi::{evaluate_shadow_traces, ShadowRunInput, ShadowTraceEntry};
     use arkhe_metacognition::self_model;
     use arkhe_perception::structured::{
         observe_verified_candidate, perception_schema_digest, PERCEPTION_CANDIDATE_KIND,
     };
     use arkhe_world_model::simulator::{
-        verify_interventions, CausalInvariant, Intervention, SimulationScenario, StateCondition,
-        StateEffect, StateValue, WorldState,
+        verify_interventions, CausalInvariant, SimulationScenario, StateCondition, StateEffect,
+        StateIntervention, StateValue, WorldState,
     };
 
     let intent = intent();
@@ -181,7 +181,7 @@ fn sandboxed_model_pipeline_verified_in_rust_and_gated_by_containment() {
                 key: "safety_enabled".into(),
             },
         ],
-        interventions: vec![Intervention {
+        interventions: vec![StateIntervention {
             intervention_id: "s1".into(),
             preconditions: vec![StateCondition::AtLeast {
                 key: "replicas".into(),
@@ -214,7 +214,7 @@ fn sandboxed_model_pipeline_verified_in_rust_and_gated_by_containment() {
             b"",
         )
         .unwrap();
-    let (shadow_cmp, dream_wer) = evaluate_shadow_run(
+    let (shadow_cmp, dream_wer) = evaluate_shadow_traces(
         &ShadowRunInput {
             baseline_ref: perc_ref,
             candidate_ref: cand_trace_ref,

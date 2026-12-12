@@ -184,6 +184,10 @@ name = "arkhe-agent"
 version = "0.1.0"
 dependencies = [
  "arkhe-cognition-sdk",
+ "arkhe-learning",
+ "arkhe-metacognition",
+ "arkhe-perception",
+ "arkhe-world-model",
  "llguidance",
  "serde",
  "serde_json",
