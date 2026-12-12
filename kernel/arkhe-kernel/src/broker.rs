@@ -341,9 +341,6 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
             executor,
         }
     }
-    pub fn set_emergency_stop(&mut self, enabled: bool) {
-        self.gate.set_emergency_stop(enabled);
-    }
     /// AP2-validated path. The required Payment predicate is checked by the
     /// gate; no local mandate is substituted for AP2 protocol validation.
     /// When an authenticated profile is active, closed-mandate and caller-nonce
