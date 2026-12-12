@@ -6,10 +6,24 @@ in the hierarchical planner.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Iterable, Mapping
+from collections.abc import Mapping, Sequence
+import json
+import os
+from pathlib import Path
+from typing import Any
 
 import numpy as np
+
+DEFAULT_SATURATION_WEIGHTS: dict[str, float] = {
+    "cpu_weight": 0.05,
+    "latency_weight": 0.02,
+    "bias": -4.5,
+}
+
+DEFAULT_UTILITY_TABLE: dict[str, dict[str, float]] = {
+    "saturated": {"AGRESSIVA": 80.0, "MODERADA": 40.0, "SUAVE": -100.0},
+    "stable": {"AGRESSIVA": -20.0, "MODERADA": 50.0, "SUAVE": 100.0},
+}
 
 
 @dataclass(frozen=True)
@@ -36,62 +50,115 @@ class SaturationCalibration:
 
 
 class CausalDecisionEngine:
-    def __init__(self, calibration: SaturationCalibration | None = None):
-        self.calibration = calibration or SaturationCalibration()
-        self.purge_policies = tuple(self.calibration.utility_saturated.keys())
+    def __init__(
+        self,
+        config: Mapping[str, Any] | None = None,
+        *,
+        config_path: str | Path | None = None,
+    ):
+        self.purge_policies = ("SUAVE", "MODERADA", "AGRESSIVA")
+        resolved = self._load_config(config=config, config_path=config_path)
+        self.cpu_weight = float(resolved.get("cpu_weight", DEFAULT_SATURATION_WEIGHTS["cpu_weight"]))
+        self.latency_weight = float(
+            resolved.get("latency_weight", DEFAULT_SATURATION_WEIGHTS["latency_weight"])
+        )
+        self.bias = float(resolved.get("bias", DEFAULT_SATURATION_WEIGHTS["bias"]))
 
-    def estimate_probabilities(self, cpu_load: float, network_latency: float) -> dict:
-        cal = self.calibration
-        logit = (
-            cal.cpu_weight * float(cpu_load)
-            + cal.latency_weight * float(network_latency)
-            + cal.bias
-        ) / cal.temperature
-        clipped = float(np.clip(logit, -60.0, 60.0))
-        prob_saturation = float(1.0 / (1.0 + np.exp(-clipped)))
-        return {"Saturação": prob_saturation, "Estabilidade": 1.0 - prob_saturation}
+        raw_utilities = resolved.get("utilities", {})
+        self.utility_table = {
+            "saturated": {
+                k: float(raw_utilities.get("saturated", {}).get(k, v))
+                for k, v in DEFAULT_UTILITY_TABLE["saturated"].items()
+            },
+            "stable": {
+                k: float(raw_utilities.get("stable", {}).get(k, v))
+                for k, v in DEFAULT_UTILITY_TABLE["stable"].items()
+            },
+        }
 
-    def calculate_utility(self, purge_policy: str, is_saturated: bool) -> float:
-        table = self.calibration.utility_saturated if is_saturated else self.calibration.utility_stable
-        return float(table[purge_policy])
+    @classmethod
+    def from_config(cls, path: str | Path) -> "CausalDecisionEngine":
+        return cls(config_path=path)
+
+    @staticmethod
+    def _load_config(
+        *,
+        config: Mapping[str, Any] | None,
+        config_path: str | Path | None,
+    ) -> dict[str, Any]:
+        merged: dict[str, Any] = {}
+        env_path = os.environ.get("ARKHE_SATURATION_CONFIG")
+        effective_path = config_path if config_path is not None else env_path
+        if effective_path:
+            raw = json.loads(Path(effective_path).read_text(encoding="utf-8"))
+            if isinstance(raw, Mapping):
+                merged.update(raw)
+        if config is not None:
+            merged.update(dict(config))
+        return merged
+
+    @property
+    def weights(self) -> dict[str, float]:
+        return {
+            "cpu_weight": self.cpu_weight,
+            "latency_weight": self.latency_weight,
+            "bias": self.bias,
+        }
 
     def calibrate(
         self,
-        samples: Iterable[tuple[float, float, float]],
+        samples: Sequence[Mapping[str, Any]],
         *,
         lr: float = 0.05,
         epochs: int = 300,
-        l2: float = 1e-4,
-    ) -> SaturationCalibration:
-        """Fit logistic saturation parameters from (cpu_load, network_latency, label) samples."""
-        rows = list(samples)
-        if not rows:
-            raise ValueError("calibration requires at least one observation")
-        features = np.array([[float(c) / 100.0, float(lat) / 500.0] for c, lat, _ in rows], dtype=float)
-        labels = np.array([float(np.clip(y, 0.0, 1.0)) for _, _, y in rows], dtype=float)
-        w = np.array(
-            [self.calibration.cpu_weight * 100.0, self.calibration.latency_weight * 500.0],
-            dtype=float,
-        )
-        b = float(self.calibration.bias)
-        n = float(len(rows))
+    ) -> dict[str, float]:
+        """Calibrate logistic saturation weights from labeled telemetry samples.
+
+        Each sample provides `cpu_usage`, `network_latency`, and `saturated` (bool/0/1).
+        """
+        if not samples:
+            raise ValueError("calibration requires at least one telemetry sample")
+        cpu = np.array([float(item["cpu_usage"]) for item in samples], dtype=float)
+        latency = np.array([float(item["network_latency"]) for item in samples], dtype=float)
+        targets = np.array([1.0 if item["saturated"] else 0.0 for item in samples], dtype=float)
+
+        # Normalize features during gradient descent for numerical stability.
+        cpu_scaled = cpu / 100.0
+        latency_scaled = latency / 500.0
+        w_cpu = self.cpu_weight * 100.0
+        w_lat = self.latency_weight * 500.0
+        b = self.bias
+
+        n = float(len(samples))
         for _ in range(max(1, int(epochs))):
-            logits = np.clip(features @ w + b, -60.0, 60.0)
+            logits = np.clip(w_cpu * cpu_scaled + w_lat * latency_scaled + b, -40.0, 40.0)
             preds = 1.0 / (1.0 + np.exp(-logits))
-            diff = preds - labels
-            grad_w = (features.T @ diff) / n + l2 * w
-            grad_b = float(np.mean(diff))
-            w -= lr * grad_w
-            b -= lr * grad_b
-        self.calibration = SaturationCalibration(
-            cpu_weight=float(w[0] / 100.0),
-            latency_weight=float(w[1] / 500.0),
-            bias=float(b),
-            temperature=self.calibration.temperature,
-            utility_saturated=dict(self.calibration.utility_saturated),
-            utility_stable=dict(self.calibration.utility_stable),
+            diff = preds - targets
+            w_cpu -= lr * float(np.dot(diff, cpu_scaled) / n)
+            w_lat -= lr * float(np.dot(diff, latency_scaled) / n)
+            b -= lr * float(np.sum(diff) / n)
+
+        self.cpu_weight = float(w_cpu / 100.0)
+        self.latency_weight = float(w_lat / 500.0)
+        self.bias = float(b)
+        return self.weights
+
+    def estimate_probabilities(self, cpu_load: float, network_latency: float) -> dict:
+        logit = float(
+            np.clip(
+                self.cpu_weight * float(cpu_load)
+                + self.latency_weight * float(network_latency)
+                + self.bias,
+                -40.0,
+                40.0,
+            )
         )
-        return self.calibration
+        prob_saturation = float(1.0 / (1.0 + np.exp(-logit)))
+        return {"Saturação": prob_saturation, "Estabilidade": 1.0 - prob_saturation}
+
+    def calculate_utility(self, purge_policy: str, is_saturated: bool) -> float:
+        bucket = "saturated" if is_saturated else "stable"
+        return self.utility_table[bucket][purge_policy]
 
     def evaluate_decisions(self, cpu_load: float, network_latency: float):
         probs = self.estimate_probabilities(cpu_load, network_latency)

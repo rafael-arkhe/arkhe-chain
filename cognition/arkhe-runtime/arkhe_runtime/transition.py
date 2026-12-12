@@ -32,34 +32,34 @@ class LatentTransitionModel:
     def predict_raw(
         self,
         latent: np.ndarray,
-        action_embed: np.ndarray | None = None,
+        action_embedding: np.ndarray | None = None,
     ) -> np.ndarray:
         raw = np.asarray(latent, dtype=float) @ self.T
-        if action_embed is not None:
-            raw = raw + np.asarray(action_embed, dtype=float) @ self.B
+        if action_embedding is not None:
+            raw = raw + np.asarray(action_embedding, dtype=float) @ self.B
         return raw
 
     def predict(
         self,
         latent: np.ndarray,
-        action_embed: np.ndarray | None = None,
+        action_embedding: np.ndarray | None = None,
     ) -> np.ndarray:
-        return l2_normalize(self.predict_raw(latent, action_embed=action_embed))
+        return l2_normalize(self.predict_raw(latent, action_embedding=action_embedding))
 
     def learn(
         self,
         previous: np.ndarray,
         actual: np.ndarray,
-        action_embed: np.ndarray | None = None,
+        action_embedding: np.ndarray | None = None,
     ) -> float:
         previous = np.asarray(previous, dtype=float)
         actual = np.asarray(actual, dtype=float)
-        embed = None if action_embed is None else np.asarray(action_embed, dtype=float)
-        predicted = self.predict(previous, action_embed=embed)
+        predicted = self.predict(previous, action_embedding=action_embedding)
         error = actual - predicted
         mse = float(np.mean(error ** 2))
         self.T += self.lr * np.outer(previous, error)
-        if embed is not None:
+        if action_embedding is not None:
+            embed = np.asarray(action_embedding, dtype=float)
             self.B += self.lr * np.outer(embed, error)
         return mse
 
@@ -75,6 +75,11 @@ class DisagreementCuriosity:
             action: generator.normal(0.0, 0.35, size=dim) for action in MOTOR_ACTIONS
         }
 
+    def action_embedding(self, action: str | None) -> np.ndarray | None:
+        if action is None:
+            return None
+        return self.embeddings.get(action)
+
     def disagreement(
         self,
         previous: np.ndarray,
@@ -82,8 +87,11 @@ class DisagreementCuriosity:
         action: str | None = None,
     ) -> float:
         """Prediction error of the fast head, without updating either head."""
-        embed = self.embeddings.get(action) if action is not None else None
-        predicted = self.fast.predict(np.asarray(previous, dtype=float), action_embed=embed)
+        embed = self.action_embedding(action)
+        predicted = self.fast.predict(
+            np.asarray(previous, dtype=float),
+            action_embedding=embed,
+        )
         error = np.asarray(actual, dtype=float) - predicted
         return float(np.mean(error ** 2))
 
@@ -91,9 +99,8 @@ class DisagreementCuriosity:
         embed = self.embeddings.get(action)
         if embed is None:
             return 0.0
-        latent_arr = np.asarray(latent, dtype=float)
-        first = self.fast.predict(latent_arr, action_embed=embed)
-        second = self.slow.predict(latent_arr, action_embed=embed)
+        first = self.fast.predict(latent, action_embedding=embed)
+        second = self.slow.predict(latent, action_embedding=embed)
         return float(np.mean((first - second) ** 2))
 
     def learn(
@@ -102,7 +109,7 @@ class DisagreementCuriosity:
         actual: np.ndarray,
         action: str | None = None,
     ) -> float:
-        embed = self.embeddings.get(action) if action is not None else None
-        fast_mse = self.fast.learn(previous, actual, action_embed=embed)
-        self.slow.learn(previous, actual, action_embed=embed)
+        embed = self.action_embedding(action)
+        fast_mse = self.fast.learn(previous, actual, action_embedding=embed)
+        self.slow.learn(previous, actual, action_embedding=embed)
         return fast_mse

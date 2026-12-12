@@ -56,8 +56,50 @@ _ACTION_STRESS_DECAY = {
 
 
 class PlanningCore:
-    def __init__(self, actions_pool: dict | None = None):
+    def __init__(self, actions_pool: dict | None = None, discount: float = 0.85):
         self.actions_pool = actions_pool or _DEFAULT_POOL
+        self.discount = float(discount)
+
+    @staticmethod
+    def _one_step_utility(action: dict, p_stress: float) -> float:
+        p_normal = 1.0 - p_stress
+        return float(p_stress * action["utility_matrix"][0] + p_normal * action["utility_matrix"][1])
+
+    def _rollout_utility(
+        self,
+        action: dict,
+        available: list[dict],
+        latent: np.ndarray,
+        horizon: int,
+        discount: float,
+        transition_model=None,
+        action_embeddings: dict | None = None,
+    ) -> tuple[float, float]:
+        p_stress_0 = float(np.clip(np.mean(np.abs(latent)), 0.0, 1.0))
+        immediate = self._one_step_utility(action, p_stress_0)
+        total = immediate
+        cur_latent = latent
+        cur_action_name = action["name"]
+
+        for depth in range(1, horizon):
+            embed = action_embeddings.get(cur_action_name) if action_embeddings else None
+            if transition_model is not None:
+                cur_latent = transition_model.predict(cur_latent, action_embedding=embed)
+            else:
+                # Deterministic fallback contraction conditioned on action stress utility
+                stress_bias = float(np.tanh(action["utility_matrix"][0] / 120.0))
+                scale = float(np.clip(0.95 - 0.10 * stress_bias, 0.5, 1.1))
+                cur_latent = np.clip(cur_latent * scale, -1.0, 1.0)
+            p_stress = float(np.clip(np.mean(np.abs(cur_latent)), 0.0, 1.0))
+            best_next = max(
+                available,
+                key=lambda cand: self._one_step_utility(cand, p_stress),
+            )
+            step_utility = self._one_step_utility(best_next, p_stress)
+            total += (discount ** depth) * step_utility
+            cur_action_name = best_next["name"]
+
+        return float(total), float(immediate)
 
     def generate_plans(
         self,
@@ -65,47 +107,36 @@ class PlanningCore:
         latent_state_vector,
         *,
         horizon: int = 1,
-        discount: float = 0.85,
+        discount: float | None = None,
         transition_model=None,
         action_embeddings: dict | None = None,
     ) -> dict:
-        steps = max(1, int(horizon))
-        gamma = float(np.clip(discount, 0.0, 1.0))
         latent = np.asarray(latent_state_vector, dtype=float)
         latent_intensity = float(np.clip(np.mean(np.abs(latent)), 0.0, 1.0))
+        effective_horizon = max(1, int(horizon))
+        effective_discount = self.discount if discount is None else float(discount)
         available = self.actions_pool.get(
             cognitive_anchor,
             [{"name": "DEFAULT_MONITORING", "utility_matrix": [10.0, 10.0]}],
         )
         plans = []
         for action in available:
-            action_name = action["name"]
-            cur_latent = latent.copy()
-            cur_intensity = latent_intensity
-            total_expected = 0.0
-            rollout_utilities: list[float] = []
-            decay = _ACTION_STRESS_DECAY.get(action_name, 0.95)
-            embed = action_embeddings.get(action_name) if action_embeddings else None
-            for step_idx in range(steps):
-                p_stress = float(np.clip(cur_intensity, 0.0, 1.0))
-                p_normal = 1.0 - p_stress
-                step_util = p_stress * action["utility_matrix"][0] + p_normal * action["utility_matrix"][1]
-                discounted = (gamma ** step_idx) * step_util
-                total_expected += discounted
-                rollout_utilities.append(float(step_util))
-                if step_idx + 1 < steps:
-                    if transition_model is not None:
-                        cur_latent = transition_model.predict(cur_latent, action_embed=embed)
-                        cur_intensity = float(np.clip(np.mean(np.abs(cur_latent)), 0.0, 1.0))
-                    else:
-                        cur_intensity = float(np.clip(cur_intensity * decay, 0.0, 1.0))
+            expected, immediate = self._rollout_utility(
+                action,
+                available,
+                latent,
+                horizon=effective_horizon,
+                discount=effective_discount,
+                transition_model=transition_model,
+                action_embeddings=action_embeddings,
+            )
             plans.append(
                 {
-                    "action": action_name,
-                    "expected_utility": float(total_expected),
+                    "action": action["name"],
+                    "expected_utility": float(expected),
+                    "immediate_utility": float(immediate),
                     "probability_stress": latent_intensity,
-                    "rollout_steps": steps,
-                    "rollout_utilities": rollout_utilities,
+                    "rollout_horizon": effective_horizon,
                 }
             )
         plans.sort(key=lambda item: item["expected_utility"], reverse=True)
@@ -113,8 +144,7 @@ class PlanningCore:
         return {
             "anchor_state": cognitive_anchor,
             "latent_intensity": latent_intensity,
-            "horizon": steps,
-            "discount": gamma,
+            "horizon": effective_horizon,
             "all_evaluated_plans": plans,
             "selected_action": best["action"] if best else None,
             "max_expected_utility": best["expected_utility"] if best else 0.0,

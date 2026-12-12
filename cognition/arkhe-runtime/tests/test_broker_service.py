@@ -49,9 +49,10 @@ class BrokerServiceTests(unittest.TestCase):
             text = "\n".join(records)
             self.assertIn(f"listening host=127.0.0.1 port={service.port}", text)
             self.assertIn(f"probe failed host=127.0.0.1 port={other}", text)
+            lowered = text.lower()
             self.assertTrue(
-                "Connection refused" in text or "timed out" in text,
-                f"Expected Connection refused or timed out in broker log, got:\n{text}",
+                "connection refused" in lowered or "timed out" in lowered,
+                f"Expected socket refusal or timeout in probe log, got: {text}",
             )
             self.assertTrue(np.array_equal(before, cycle.projector.W1))
         finally:

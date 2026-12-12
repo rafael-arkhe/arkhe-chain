@@ -88,11 +88,15 @@ class AgenticCognitiveCycle:
                 prediction_error = 0.0
             elif mutate:
                 prediction_error = self.curiosity.learn(
-                    self._previous_latent, latent, action=self._previous_action
+                    self._previous_latent,
+                    latent,
+                    action=self._previous_action,
                 )
             else:
                 prediction_error = self.curiosity.disagreement(
-                    self._previous_latent, latent, action=self._previous_action
+                    self._previous_latent,
+                    latent,
+                    action=self._previous_action,
                 )
         effective_modalities = dict(modalities) if modalities else {}
         if perception_snapshot is not None and isinstance(perception_snapshot.get("vision"), dict):
@@ -117,6 +121,8 @@ class AgenticCognitiveCycle:
             curiosity_bonus=bonuses,
             alpha=self.meta.alpha,
             horizon=self.meta.horizon,
+            transition_model=self.curiosity.fast,
+            action_embeddings=self.curiosity.embeddings,
         )
         action = hierarchy["selected_action"]
         legal = LEGAL_ACTIONS.get(anchor, ())
