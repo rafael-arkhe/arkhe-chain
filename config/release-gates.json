@@ -1,0 +1,63 @@
+{
+  "schema": "arkhe-release-gates/v1",
+  "authority": false,
+  "canonical_gate0_verifier": "packaging/core/scripts/verify_gate0_report.py",
+  "closeout_checklist": "docs/RELEASE-GATE-CLOSEOUT.md",
+  "gates": {
+    "M1": {
+      "name": "Gate 0 — Independent Third-Party Verification",
+      "code_readiness": {
+        "status": "READY",
+        "canonical_verifier": "packaging/core/scripts/verify_gate0_report.py",
+        "workflow": ".github/workflows/gate0-report-verify.yml",
+        "template": "docs/evidence/2026-11-25-gate0-handoff/GATE0-REPORT-TEMPLATE.md"
+      },
+      "external_evidence": {
+        "status": "OPEN",
+        "valid_third_party_reports": [],
+        "valid_third_party_report_count": 0,
+        "checklist": "docs/RELEASE-GATE-CLOSEOUT.md#m1--gate-0-auditoria-independente-por-terceiro"
+      },
+      "overall_status": "OPEN"
+    },
+    "M4": {
+      "name": "Gate 1 — First External Paying Customer",
+      "code_readiness": {
+        "status": "READY",
+        "draft_billing_present": true,
+        "commercial_billing_present": true,
+        "stripe_billing_ledger_present": true,
+        "sources": [
+          "packaging/core/crates/arkhe-platform/src/lib.rs",
+          "packaging/core/crates/arkhe-platform/src/billing.rs"
+        ]
+      },
+      "external_evidence": {
+        "status": "OPEN",
+        "discovery_interviews_count": 0,
+        "partner_integrations_count": 0,
+        "paying_customers_count": 0,
+        "evidence_source": "docs/mercado/design-partners.md",
+        "checklist": "docs/RELEASE-GATE-CLOSEOUT.md#m4--gate-1-primeiro-cliente-pagante-externo"
+      },
+      "overall_status": "OPEN"
+    },
+    "salesforce_crm_bridge": {
+      "name": "Salesforce CRM Bridge — Org Validation & Governance",
+      "code_readiness": {
+        "status": "READY",
+        "root_workflow": ".github/workflows/salesforce-crm-bridge.yml",
+        "nested_workflow_reference": "integration/arkhe-crm-bridge/salesforce/.github/workflows/salesforce-ci.yml",
+        "operations_runbook": "integration/arkhe-crm-bridge/salesforce/docs/OPERATIONS.md"
+      },
+      "external_evidence": {
+        "status": "OPEN",
+        "org_compilation_verified": false,
+        "sandbox_validation_evidence": [],
+        "governance_blockers_ref": "docs/SALESFORCE-IMPLEMENTATION-2026-10-25.md",
+        "checklist": "docs/RELEASE-GATE-CLOSEOUT.md#salesforce-crm-bridge--validação-em-sandbox-e-governança"
+      },
+      "overall_status": "OPEN"
+    }
+  }
+}
