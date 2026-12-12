@@ -29,14 +29,20 @@ abbrev Stress := ℝ≥0
 /-- A constitutional boundary system over a state type `S`.
 
     Bundled operations + the invariants that make auditing sound:
-    * `amend_restores`       — amending always yields an invariant-satisfying state;
-    * `amend_reduces_stress` — amending never increases stress;
-    * `amend_idempotent`     — amending an already-amended state is idempotent;
+    * `amend_restores`           — amending always yields an invariant-satisfying state;
+    * `amend_reduces_stress`     — amending never increases stress;
+    * `amend_idempotent`         — amending an already-amended state is idempotent;
+    * `amend_preserves_audit`    — amending never mutates or erases the audit log;
+    * `amend_preserves_fidelity` — amending preserves essential semantic state fidelity;
     * `eject_preserves` / `inject_preserves` — ejection/injection keep a held invariant;
     * `eject_reduces_stress` / `inject_reduces_stress` — ejection/injection never increase stress. -/
 structure BoundarySystem (S : Type*) where
+  Audit : Type
+  Fidelity : Type
   invariant : S → Prop
   stress : S → Stress
+  audit : S → Audit
+  fidelity : S → Fidelity
   amend : S → S
   eject : S → S
   inject : S → S
@@ -44,6 +50,8 @@ structure BoundarySystem (S : Type*) where
   amend_restores : ∀ s, invariant (amend s)
   amend_reduces_stress : ∀ s, stress (amend s) ≤ stress s
   amend_idempotent : ∀ s, amend (amend s) = amend s
+  amend_preserves_audit : ∀ s, audit (amend s) = audit s
+  amend_preserves_fidelity : ∀ s, fidelity (amend s) = fidelity s
   eject_preserves : ∀ s, invariant s → invariant (eject s)
   inject_preserves : ∀ s, invariant s → invariant (inject s)
   eject_reduces_stress : ∀ s, stress (eject s) ≤ stress s

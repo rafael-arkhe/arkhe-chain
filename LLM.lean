@@ -253,21 +253,52 @@ theorem sgd_reduces_loss (state : TrainingState) (lr : ℝ)
 /-- Piso positivo fixo de entropia usado na emenda epistémica. -/
 def MIN_ENTROPY : ℝ := 1
 
-/-- Embedding nulo de dimensão `d`. -/
-def zero_embedding {d : Nat} : Embedding d := fun _ => 0
+/-- A dimensão padrão de embeddings é estritamente positiva. -/
+theorem default_embed_dim_pos : 0 < DEFAULT_EMBED_DIM := by
+  unfold DEFAULT_EMBED_DIM
+  decide
 
-/-- A curvatura proxy de um embedding nulo é 0. -/
-theorem zero_embedding_curvature {d : Nat} :
-    belief_curvature (zero_embedding (d := d)) = 0 := by
-  have hmean : mean (zero_embedding (d := d)) = 0 := by
-    unfold mean zero_embedding
-    simp
-  have hvar : variance (zero_embedding (d := d)) = 0 := by
-    unfold variance
-    rw [hmean]
-    simp [zero_embedding]
-  unfold belief_curvature
-  rw [hvar]
+/-- Embedding uniforme de dimensão `d` (usado como fallback sem apagamento quando o lote está vazio). -/
+noncomputable def uniform_embedding {d : Nat} : Embedding d :=
+  fun _ => (1 : ℝ) / (d : ℝ)
+
+/-- Contração de variância preservadora de média: projeta cada coordenada para `mean v`,
+    eliminando a variância sem apagar a média semântica do embedding. -/
+noncomputable def contract_to_mean {d : Nat} (v : Embedding d) : Embedding d :=
+  fun _ => mean v
+
+/-- A média de um embedding constante é a própria constante (para `d > 0`). -/
+theorem mean_const {d : Nat} (hd : 0 < d) (c : ℝ) :
+    mean (fun _ : Fin d => c) = c := by
+  have hdR : (0 : ℝ) < (d : ℝ) := by exact_mod_cast hd
+  have hne : (d : ℝ) ≠ 0 := ne_of_gt hdR
+  unfold mean
+  rw [Finset.sum_const, Finset.card_univ, Fintype.card_fin, nsmul_eq_mul,
+    mul_div_cancel_left₀ c hne]
+
+/-- A contração preserva exatamente a média do embedding (para `d > 0`). -/
+theorem mean_contract_to_mean {d : Nat} (hd : 0 < d) (v : Embedding d) :
+    mean (contract_to_mean v) = mean v :=
+  mean_const hd (mean v)
+
+/-- A contração preservadora de média é idempotente (para `d > 0`). -/
+theorem contract_to_mean_idempotent {d : Nat} (hd : 0 < d) (v : Embedding d) :
+    contract_to_mean (contract_to_mean v) = contract_to_mean v := by
+  funext _
+  exact mean_contract_to_mean hd v
+
+/-- A variância de um embedding constante é 0 (para `d > 0`). -/
+theorem variance_const {d : Nat} (hd : 0 < d) (c : ℝ) :
+    variance (fun _ : Fin d => c) = 0 := by
+  unfold variance
+  rw [mean_const hd c]
+  simp
+
+/-- A curvatura proxy após contração preservadora de média é 0 (para `d > 0`). -/
+theorem belief_curvature_contract_to_mean {d : Nat} (hd : 0 < d) (v : Embedding d) :
+    belief_curvature (contract_to_mean v) = 0 := by
+  unfold belief_curvature contract_to_mean
+  rw [variance_const hd (mean v)]
   simp
 
 /-- Curvatura agregada de um conjunto de embeddings, calculada via `belief_curvature`. -/
@@ -299,21 +330,22 @@ theorem embeddings_curvature_drop_le {d : Nat} (es : Array (Embedding d)) :
     simp only [List.drop_succ_cons, List.drop_zero, List.map_cons, List.sum_cons]
     linarith [curvature_nonneg hd]
 
-/-- Adicionar um embedding nulo preserva a curvatura agregada. -/
-theorem embeddings_curvature_push_zero {d : Nat} (es : Array (Embedding d)) :
-    embeddings_curvature (es.push (zero_embedding (d := d))) = embeddings_curvature es := by
+/-- Adicionar um embedding de curvatura nula preserva a curvatura agregada. -/
+theorem embeddings_curvature_push_zero_curv {d : Nat} (es : Array (Embedding d))
+    (e : Embedding d) (he : belief_curvature e = 0) :
+    embeddings_curvature (es.push e) = embeddings_curvature es := by
   unfold embeddings_curvature
   rw [Array.toList_push, List.map_append, List.sum_append]
-  simp [zero_embedding_curvature]
+  simp [he]
 
-/-- Achatar todos os embeddings para `zero_embedding` zera a curvatura agregada. -/
-theorem embeddings_curvature_map_zero {d : Nat} (es : Array (Embedding d)) :
-    embeddings_curvature (es.map (fun _ => zero_embedding (d := d))) = 0 := by
+/-- Aplicar contração preservadora de média a todos os embeddings zera a curvatura agregada. -/
+theorem embeddings_curvature_map_contract {d : Nat} (hd : 0 < d) (es : Array (Embedding d)) :
+    embeddings_curvature (es.map contract_to_mean) = 0 := by
   unfold embeddings_curvature
   rw [Array.toList_map, List.map_map]
-  have hconst : belief_curvature ∘ (fun _ : Embedding d => zero_embedding (d := d)) = fun _ => 0 := by
-    funext _
-    exact zero_embedding_curvature
+  have hconst : belief_curvature ∘ (contract_to_mean (d := d)) = fun _ => 0 := by
+    funext v
+    exact belief_curvature_contract_to_mean hd v
   rw [hconst]
   simp
 
@@ -332,26 +364,29 @@ def llm_invariant (s : LLMBoundaryState) : Prop :=
 noncomputable def llm_stress (s : LLMBoundaryState) : Stress :=
   Real.toNNReal s.curvature
 
-/-- Emenda: satura a entropia em `MIN_ENTROPY`, achata os embeddings para `zero_embedding`
-    e mantém `curvature` acoplada a `embeddings_curvature`. -/
+/-- Emenda: satura a entropia em `MIN_ENTROPY`, aplica contração de variância
+    preservadora de média em todos os embeddings e mantém `curvature` acoplada. -/
 noncomputable def llm_amend (s : LLMBoundaryState) : LLMBoundaryState :=
-  let es := s.embeddings.map (fun _ => zero_embedding (d := DEFAULT_EMBED_DIM))
+  let es := s.embeddings.map contract_to_mean
   { embeddings := es,
     entropy := max s.entropy MIN_ENTROPY,
     curvature := embeddings_curvature es,
     curvature_coupled := rfl }
 
-/-- A emenda epistémica é idempotente. -/
+/-- A emenda epistêmica é idempotente. -/
 theorem llm_amend_idempotent (s : LLMBoundaryState) :
     llm_amend (llm_amend s) = llm_amend s := by
   cases s with
   | mk embeddings entropy curvature coupled =>
     have hes :
-        (embeddings.map (fun _ => zero_embedding (d := DEFAULT_EMBED_DIM))).map
-          (fun _ => zero_embedding (d := DEFAULT_EMBED_DIM)) =
-        embeddings.map (fun _ => zero_embedding (d := DEFAULT_EMBED_DIM)) := by
+        (embeddings.map contract_to_mean).map contract_to_mean =
+        embeddings.map contract_to_mean := by
       rw [Array.map_map]
-      rfl
+      have hcomp : contract_to_mean (d := DEFAULT_EMBED_DIM) ∘ contract_to_mean =
+          contract_to_mean := by
+        funext v
+        exact contract_to_mean_idempotent default_embed_dim_pos v
+      rw [hcomp]
     have hent : max (max entropy MIN_ENTROPY) MIN_ENTROPY = max entropy MIN_ENTROPY := by
       simp
     simp only [llm_amend, hes, hent]
@@ -371,9 +406,26 @@ noncomputable def llm_eject (s : LLMBoundaryState) : LLMBoundaryState :=
     curvature := embeddings_curvature es,
     curvature_coupled := rfl }
 
-/-- Injeção: adicionar um embedding nulo e recalcular `curvature`. -/
+/-- Embedding injetado sem apagamento: contração preservadora de média do último
+    embedding disponível, ou distribuição uniforme quando o lote está vazio. -/
+noncomputable def llm_next_embedding (es : Array (Embedding DEFAULT_EMBED_DIM)) :
+    Embedding DEFAULT_EMBED_DIM :=
+  match es.back? with
+  | some e => contract_to_mean e
+  | none => uniform_embedding
+
+/-- O embedding injetado por `llm_next_embedding` tem curvatura nula. -/
+theorem belief_curvature_llm_next_embedding (es : Array (Embedding DEFAULT_EMBED_DIM)) :
+    belief_curvature (llm_next_embedding es) = 0 := by
+  unfold llm_next_embedding
+  cases es.back? with
+  | none => exact curvature_uniform default_embed_dim_pos
+  | some e => exact belief_curvature_contract_to_mean default_embed_dim_pos e
+
+/-- Injeção: adiciona um embedding contraído preservador de média (ou uniforme se vazio)
+    e recalcula `curvature`. -/
 noncomputable def llm_inject (s : LLMBoundaryState) : LLMBoundaryState :=
-  let es := s.embeddings.push zero_embedding
+  let es := s.embeddings.push (llm_next_embedding s.embeddings)
   { embeddings := es,
     entropy := s.entropy,
     curvature := embeddings_curvature es,
@@ -383,10 +435,16 @@ noncomputable def llm_inject (s : LLMBoundaryState) : LLMBoundaryState :=
 noncomputable def llm_project (s : LLMBoundaryState) : ℝ × ℝ × ℝ × ℝ :=
   (s.entropy, s.curvature, (s.embeddings.size : ℝ), 0)
 
-/-- Instância: LLM como `BoundarySystem`. Todas as obrigações são provadas. -/
+/-- Instância: LLM como `BoundarySystem`. Todas as obrigações são provadas,
+    incluindo preservação de auditoria (tamanho do lote) e fidelidade de estado
+    (média de cada embedding). -/
 noncomputable def LLMSystem : BoundarySystem LLMBoundaryState where
+  Audit := Nat
+  Fidelity := Array ℝ
   invariant := llm_invariant
   stress := llm_stress
+  audit := fun s => s.embeddings.size
+  fidelity := fun s => s.embeddings.map mean
   amend := llm_amend
   eject := llm_eject
   inject := llm_inject
@@ -401,10 +459,22 @@ noncomputable def LLMSystem : BoundarySystem LLMBoundaryState where
     intro s
     show Real.toNNReal (llm_amend s).curvature ≤ Real.toNNReal s.curvature
     have hzero : (llm_amend s).curvature = 0 :=
-      embeddings_curvature_map_zero s.embeddings
+      embeddings_curvature_map_contract default_embed_dim_pos s.embeddings
     rw [hzero, Real.toNNReal_zero]
     exact zero_le
   amend_idempotent := llm_amend_idempotent
+  amend_preserves_audit := by
+    intro s
+    show (s.embeddings.map contract_to_mean).size = s.embeddings.size
+    exact Array.size_map
+  amend_preserves_fidelity := by
+    intro s
+    show (s.embeddings.map contract_to_mean).map mean = s.embeddings.map mean
+    rw [Array.map_map]
+    have hcomp : mean ∘ contract_to_mean (d := DEFAULT_EMBED_DIM) = mean := by
+      funext v
+      exact mean_contract_to_mean default_embed_dim_pos v
+    rw [hcomp]
   eject_preserves := by
     intro s h
     exact ⟨h.1, (llm_eject s).curvature_coupled⟩
@@ -422,7 +492,9 @@ noncomputable def LLMSystem : BoundarySystem LLMBoundaryState where
     show Real.toNNReal (llm_inject s).curvature ≤ Real.toNNReal s.curvature
     apply Real.toNNReal_mono
     rw [s.curvature_coupled]
-    exact le_of_eq (embeddings_curvature_push_zero s.embeddings)
+    exact le_of_eq (embeddings_curvature_push_zero_curv s.embeddings
+      (llm_next_embedding s.embeddings)
+      (belief_curvature_llm_next_embedding s.embeddings))
 
 -- ============================================================================
 -- 9. EXEMPLOS E TESTES DE COMPILAÇÃO
