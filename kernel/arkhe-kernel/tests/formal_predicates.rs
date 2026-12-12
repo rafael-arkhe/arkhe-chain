@@ -378,8 +378,9 @@ async fn containment_gate_accepts_valid_zk_spdx_proof_and_rejects_tampering_or_u
     let FormalPredicate::License(spec) = &mut p.spec else {
         unreachable!()
     };
-    spec.zk_config.as_mut().unwrap().prover_public_key =
-        SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+    spec.zk_config.as_mut().unwrap().prover_public_key = SigningKey::from_bytes(&[99u8; 32])
+        .verifying_key()
+        .to_bytes();
     assert!(!allowed(&i, &w, &p, &s).await);
 }
 
