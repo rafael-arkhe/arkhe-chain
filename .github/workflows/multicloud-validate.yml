@@ -22,6 +22,11 @@ on:
         description: 'Exact Fulcio OIDC subject for signed_image_ref'
         required: false
         default: ''
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 jobs:
@@ -37,13 +42,14 @@ jobs:
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s --health-timeout 3s --health-retries 12
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with: { python-version: '3.12' }
       - run: pip install -r ops/multicloud/evidence/requirements.txt
       - run: python -m unittest discover -s ops/multicloud/tests -v
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
         with: { components: rustfmt }
+      - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked -p arkhe-governance -p arkhe-wormgraph --all-targets
       - run: cargo test --locked -p arkhe-governance --doc
       - name: Fencing and recoverable export against isolated PostgreSQL
@@ -91,7 +97,7 @@ jobs:
             echo "FAIL: helm template unexpectedly accepted wildcard identity" >&2
             exit 1
           fi
-      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with: { terraform_version: 1.10.5 }
       - run: terraform fmt -recursive -check ops/multicloud/infra
       - name: Validate provider schemas without cloud credentials

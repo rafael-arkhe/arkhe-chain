@@ -14,6 +14,10 @@ on:
           - arkhe-verify-wasm
           - arkhe-twin
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -24,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
       - name: Build recorder before making signing material available
         run: cargo build --locked -p arkhe-twin
@@ -51,7 +55,7 @@ jobs:
             --output twin-evidence/source.tar \
             --out twin-evidence/record.json \
             -- cargo test --locked -p "$TWIN_MODULE"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: twin-evidence-${{ inputs.module }}-${{ github.run_id }}-${{ github.run_attempt }}

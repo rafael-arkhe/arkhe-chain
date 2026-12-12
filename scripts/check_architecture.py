@@ -180,7 +180,10 @@ def main():
     check(allow_body is not None and allow_text.count(allow['construct'])==1 and allow['construct'] in (allow_body or ''),'authorization Allow is no longer a single checked construction')
     stop=architecture['emergency_stop']
     stop_text=(ROOT/stop['file']).read_text(encoding='utf-8')
-    check(stop['field'] in stop_text and function_body(stop_text, stop['setter']) is not None,'emergency stop is no longer a caller-set bool')
+    if 'forbid_setter' in stop:
+        check(stop['field'] in stop_text and function_body(stop_text, stop['forbid_setter']) is None,'emergency stop still exposes mutable in-process setter')
+    else:
+        check(stop['field'] in stop_text and function_body(stop_text, stop['setter']) is not None,'emergency stop is no longer a caller-set bool')
     for directory,dirs,files in os.walk(ROOT/stop['tree']):
         dirs[:]=[d for d in dirs if d not in ['target']]
         for name in files:

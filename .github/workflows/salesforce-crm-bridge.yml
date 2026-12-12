@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: npm
@@ -141,7 +141,7 @@ jobs:
               with open(github_output, "a", encoding="utf-8") as fh:
                   fh.write("configured=true\n")
           PY
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: steps.creds.outputs.configured == 'true'
         with:
           node-version: "24"
@@ -161,7 +161,7 @@ jobs:
         if: steps.creds.outputs.configured == 'true'
         working-directory: integration/arkhe-crm-bridge/salesforce
         run: python scripts/validate-sandbox.py --org validate-sandbox --evidence evidence/validation.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && steps.creds.outputs.configured == 'true'
         with:
           name: sandbox-validation-${{ github.sha }}
@@ -190,7 +190,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -232,7 +232,7 @@ jobs:
           mkdir -p evidence/probes/apex-logs
           sf apex list log --target-org probe-issuer --json > evidence/probes/apex-logs/index.json || true
           sf apex get log --target-org probe-issuer --number 5 --output-dir evidence/probes/apex-logs || true
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: sandbox-probes-${{ github.sha }}-${{ github.run_attempt }}

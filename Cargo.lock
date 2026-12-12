@@ -420,6 +420,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-agent",
  "arkhe-core",
+ "arkhe-gate",
  "arkhe-governance",
  "arkhe-verify-core",
  "async-trait",
@@ -641,6 +642,23 @@ dependencies = [
  "tokio",
  "tower",
  "uuid",
+]
+
+[[package]]
+name = "arkhe-safety-daemon"
+version = "0.1.0"
+dependencies = [
+ "arkhe-gate",
+ "arkhe-kernel",
+ "blake3",
+ "clap",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

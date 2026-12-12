@@ -197,6 +197,8 @@ fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, St
         )]),
         sbom_issuer_threshold: 1,
         zk_config: None,
+        trusted_sbom_issuers: BTreeMap::new(),
+        sbom_issuer_threshold: 1,
     };
     let output = license_pco::propose_output(&input);
     let (i, w) = base(
@@ -248,6 +250,8 @@ fn zk_license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy,
             governance_public_key: gov_key.verifying_key().to_bytes(),
             policy_registry_digest: registry.digest(),
         }),
+        trusted_sbom_issuers: BTreeMap::new(),
+        sbom_issuer_threshold: 1,
     };
     let sbom_sig = spdx_zk::sign_sbom_digest(input.sbom_digest(), &issuer_key);
     let witness = spdx_zk::SpdxZkGuestWitness {
@@ -378,8 +382,9 @@ async fn containment_gate_accepts_valid_zk_spdx_proof_and_rejects_tampering_or_u
     let FormalPredicate::License(spec) = &mut p.spec else {
         unreachable!()
     };
-    spec.zk_config.as_mut().unwrap().prover_public_key =
-        SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+    spec.zk_config.as_mut().unwrap().prover_public_key = SigningKey::from_bytes(&[99u8; 32])
+        .verifying_key()
+        .to_bytes();
     assert!(!allowed(&i, &w, &p, &s).await);
 }
 

@@ -86,8 +86,7 @@ fn real_modules_and_containment_rejections() {
                 AuthorizationDecision::Reject { .. }
             ));
         }
-        let mut stopped = ContainmentGate::new(Resolver(PolicyVerdict::Allow));
-        stopped.set_emergency_stop(true);
+        let stopped = ContainmentGate::new_halted(Resolver(PolicyVerdict::Allow));
         assert!(matches!(
             stopped.authorize(&intent, Some(&record), &policy),
             AuthorizationDecision::Reject { .. }

@@ -23,7 +23,13 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/arkhe-chain-gate.yml'
+  schedule:
+    - cron: "0 4 * * *"
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -35,7 +41,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
       - name: C1 reorg tests
         run: cargo test --locked -p arkhe-chain --test c1_reorg -- --nocapture
@@ -46,7 +52,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
       - name: C3 audit bundle + Rekor fixture tests
         run: |
@@ -59,15 +65,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
       - name: C2 canonical vote tests
         run: cargo test --locked -p arkhe-chain --test c2_canonical_vote -- --nocapture
 
-  # Full A1-thread suite; does not block C2 binary #1 (ubuntu p2p flake documented in homologacao).
+  # Full A1-thread suite; runs strictly on main pushes, nightly schedule, and workflow_dispatch
+  # (skipped on pull requests due to the ubuntu p2p flake documented in homologacao).
   chain-suite:
     name: Full arkhe-chain suite (${{ matrix.os }})
-    continue-on-error: true
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
     strategy:
       fail-fast: false
       matrix:
@@ -75,7 +85,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
       - name: cargo test -p arkhe-chain (A1 thread model)
         shell: bash
@@ -85,7 +95,7 @@ jobs:
           grep -E '^test result: ok\. [0-9]+ passed;' "$RUNNER_TEMP/arkhe-chain-gate.log"
       - name: Preserve log
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arkhe-chain-gate-${{ matrix.os }}-${{ github.sha }}
           path: ${{ runner.temp }}/arkhe-chain-gate.log
