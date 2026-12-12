@@ -5,8 +5,6 @@ use async_trait::async_trait;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
 
 const CHECKPOINT_DOMAIN: &[u8] = b"AKG:WORMGRAPH:CHECKPOINT:v1\0";
 const WITNESS_DIGEST_DOMAIN: &[u8] = b"AKG:WORMGRAPH:WITNESS-DIGEST:v1\0";
@@ -192,7 +190,7 @@ impl SignedCheckpoint {
     pub fn signing_bytes(&self) -> Vec<u8> {
         let peaks: Vec<String> = self.peaks.iter().map(hex::encode).collect();
         let mut bytes = CHECKPOINT_DOMAIN.to_vec();
-        let mut value = json!({
+        let value = json!({
             "profile": "arkhe-mmr@1",
             "tenant_id": &self.tenant_id,
             "stream_id": &self.stream_id,
@@ -205,191 +203,8 @@ impl SignedCheckpoint {
             "log_id": hex::encode(self.log_id),
             "issued_at": self.issued_at
         });
-        if let Some(ref key_id) = self.key_id {
-            value
-                .as_object_mut()
-                .expect("json object")
-                .insert("key_id".into(), json!(key_id));
-        }
         bytes.extend(encode_value(&value));
         bytes
-    }
-
-    /// SHA-256 imprint over the canonical checkpoint signing bytes for RFC 3161 timestamping.
-    pub fn timestamp_imprint(&self) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(self.signing_bytes());
-        hasher.finalize().into()
-    }
-
-    /// Domain-separated payload signed by an independent witness cosigning the checkpoint root.
-    pub fn witness_signing_bytes(&self, timestamp: u64) -> Vec<u8> {
-        let mut out = Vec::with_capacity(WITNESS_TIMESTAMP_DOMAIN.len() + 80);
-        out.extend_from_slice(WITNESS_TIMESTAMP_DOMAIN);
-        out.extend_from_slice(&self.root);
-        out.extend_from_slice(&self.log_id);
-        out.extend_from_slice(&self.leaf_count.to_be_bytes());
-        out.extend_from_slice(&timestamp.to_be_bytes());
-        out
-    }
-
-    /// Domain-separated payload signed by a pinned TSA verifying key over an RFC 3161 DER token.
-    pub fn rfc3161_signing_bytes(token_der: &[u8]) -> Vec<u8> {
-        let mut hasher = Sha256::new();
-        hasher.update(token_der);
-        let digest: [u8; 32] = hasher.finalize().into();
-        let mut out = Vec::with_capacity(RFC3161_ATTESTATION_DOMAIN.len() + 32);
-        out.extend_from_slice(RFC3161_ATTESTATION_DOMAIN);
-        out.extend_from_slice(&digest);
-        out
-    }
-
-    fn verify_log_signature(&self, trust: &CheckpointTrust) -> Result<(), AnchorError> {
-        let raw = hex::decode(&self.signature_hex)
-            .map_err(|_| AnchorError("invalid signature hex".into()))?;
-        let signature = Signature::from_slice(&raw)
-            .map_err(|_| AnchorError("invalid signature length".into()))?;
-        let payload = self.signing_bytes();
-
-        if !trust.rotated_keys.is_empty() {
-            if trust.rotated_keys.len() > MAX_ROTATED_KEYS {
-                return Err(AnchorError("rotated keyset exceeds bounds".into()));
-            }
-            let mut seen_ids = HashSet::with_capacity(trust.rotated_keys.len());
-            for entry in &trust.rotated_keys {
-                entry.validate()?;
-                if !seen_ids.insert(entry.key_id.as_str()) {
-                    return Err(AnchorError("duplicate key_id in rotated_keys".into()));
-                }
-            }
-            if let Some(ref kid) = self.key_id {
-                let entry = trust
-                    .rotated_keys
-                    .iter()
-                    .find(|k| k.key_id == *kid)
-                    .ok_or_else(|| AnchorError("unknown checkpoint key_id".into()))?;
-                if !entry.is_active_at(self.issued_at) {
-                    return Err(AnchorError(
-                        "checkpoint signing key expired or revoked for issued_at".into(),
-                    ));
-                }
-                let key = entry.validate()?;
-                return key
-                    .verify_strict(&payload, &signature)
-                    .map_err(|_| AnchorError("checkpoint signature rejected".into()));
-            }
-            for entry in &trust.rotated_keys {
-                if !entry.is_active_at(self.issued_at) {
-                    continue;
-                }
-                let key = entry.validate()?;
-                if key.verify_strict(&payload, &signature).is_ok() {
-                    return Ok(());
-                }
-            }
-            return Err(AnchorError(
-                "checkpoint signature rejected or key expired/revoked".into(),
-            ));
-        }
-
-        if trust.public_key == [0; 32] {
-            return Err(AnchorError(
-                "checkpoint trust binding or bounds rejected".into(),
-            ));
-        }
-        let key = VerifyingKey::from_bytes(&trust.public_key)
-            .map_err(|_| AnchorError("invalid trust key".into()))?;
-        if key.is_weak() {
-            return Err(AnchorError("weak trust key".into()));
-        }
-        key.verify_strict(&payload, &signature)
-            .map_err(|_| AnchorError("checkpoint signature rejected".into()))
-    }
-
-    fn verify_timestamp(&self, trust: &CheckpointTrust) -> Result<(), AnchorError> {
-        let Some(ref ts_trust) = trust.timestamp_authority else {
-            return Ok(());
-        };
-        if ts_trust.trusted_authorities.is_empty()
-            || ts_trust.trusted_authorities.len() > MAX_AUTHORITIES
-        {
-            return Err(AnchorError("invalid timestamp authority trust set".into()));
-        }
-        let Some(ref proof) = self.timestamp_proof else {
-            if ts_trust.required {
-                return Err(AnchorError(
-                    "required external timestamp proof missing".into(),
-                ));
-            }
-            return Ok(());
-        };
-
-        let check_authority_key = |id: &str| -> Result<VerifyingKey, AnchorError> {
-            let key_bytes = ts_trust
-                .trusted_authorities
-                .get(id)
-                .ok_or_else(|| AnchorError("untrusted timestamp authority".into()))?;
-            let key = VerifyingKey::from_bytes(key_bytes)
-                .map_err(|_| AnchorError("invalid timestamp authority key".into()))?;
-            if key.is_weak() {
-                return Err(AnchorError("weak timestamp authority key".into()));
-            }
-            Ok(key)
-        };
-
-        let check_time_bounds = |external_ts: u64| -> Result<(), AnchorError> {
-            if external_ts < trust.earliest_issued_at || external_ts > trust.latest_issued_at {
-                return Err(AnchorError(
-                    "external timestamp outside checkpoint trust window".into(),
-                ));
-            }
-            if external_ts.abs_diff(self.issued_at) > ts_trust.max_skew_secs {
-                return Err(AnchorError(
-                    "external timestamp exceeds allowed clock skew".into(),
-                ));
-            }
-            Ok(())
-        };
-
-        match proof {
-            TimestampProof::WitnessCosignature {
-                witness_id,
-                timestamp,
-                signature_hex,
-            } => {
-                check_time_bounds(*timestamp)?;
-                let key = check_authority_key(witness_id)?;
-                let raw = hex::decode(signature_hex)
-                    .map_err(|_| AnchorError("invalid witness signature hex".into()))?;
-                let sig = Signature::from_slice(&raw)
-                    .map_err(|_| AnchorError("invalid witness signature length".into()))?;
-                key.verify_strict(&self.witness_signing_bytes(*timestamp), &sig)
-                    .map_err(|_| AnchorError("witness cosignature rejected".into()))
-            }
-            TimestampProof::Rfc3161Token {
-                tsa_id,
-                token_der_hex,
-                gen_time,
-                message_imprint_hex,
-                tsa_signature_hex,
-            } => {
-                check_time_bounds(*gen_time)?;
-                let expected_imprint = self.timestamp_imprint();
-                if *message_imprint_hex != hex::encode(expected_imprint) {
-                    return Err(AnchorError("RFC 3161 message_imprint_hex mismatch".into()));
-                }
-                let der = hex::decode(token_der_hex)
-                    .map_err(|_| AnchorError("invalid RFC 3161 DER hex".into()))?;
-                verify_rfc3161_der(&der, &expected_imprint, *gen_time)?;
-                let key = check_authority_key(tsa_id)?;
-                let raw = hex::decode(tsa_signature_hex)
-                    .map_err(|_| AnchorError("invalid TSA signature hex".into()))?;
-                let sig = Signature::from_slice(&raw)
-                    .map_err(|_| AnchorError("invalid TSA signature length".into()))?;
-                key.verify_strict(&Self::rfc3161_signing_bytes(&der), &sig)
-                    .map_err(|_| AnchorError("RFC 3161 TSA signature rejected".into()))
-            }
-        }
     }
 
     pub fn verify(

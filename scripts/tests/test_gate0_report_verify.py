@@ -125,7 +125,7 @@ class Gate0ReportVerifyTests(unittest.TestCase):
             report.write_text(make_valid_report(auditor="rafael-arkhe"), encoding="utf-8")
             result = MOD.validate_gate0_report(report)
             self.assertFalse(result["eligible_to_close_m1"])
-            self.assertTrue(any("forbidden" in e for e in result["errors"]))
+            self.assertTrue(any("proibida" in e for e in result["errors"]))
 
     def test_wrong_checksum_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -133,7 +133,7 @@ class Gate0ReportVerifyTests(unittest.TestCase):
             report.write_text(make_valid_report(sha256="0" * 64), encoding="utf-8")
             result = MOD.validate_gate0_report(report)
             self.assertFalse(result["eligible_to_close_m1"])
-            self.assertTrue(any("SHA-256 mismatch" in e for e in result["errors"]))
+            self.assertTrue(any("Divergência de SHA-256" in e for e in result["errors"]))
 
     def test_wrong_verdict_exit_code_or_overall_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -142,7 +142,7 @@ class Gate0ReportVerifyTests(unittest.TestCase):
             result = MOD.validate_gate0_report(report)
             self.assertFalse(result["eligible_to_close_m1"])
             self.assertEqual(result["verdicts_passed"], 8)
-            self.assertTrue(any("Row #9" in e for e in result["errors"]))
+            self.assertTrue(any("Linha #9" in e for e in result["errors"]))
 
     def test_missing_sigstore_attestation_or_mismatched_bundle_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -160,7 +160,7 @@ class Gate0ReportVerifyTests(unittest.TestCase):
             )
             res2 = MOD.validate_gate0_report(report, attestation_path=bad_bundle)
             self.assertFalse(res2["eligible_to_close_m1"])
-            self.assertTrue(any("subjects do not contain" in e for e in res2["errors"]))
+            self.assertTrue(any("não contêm" in e for e in res2["errors"]))
 
     def test_unchecked_boundaries_are_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -168,7 +168,7 @@ class Gate0ReportVerifyTests(unittest.TestCase):
             report.write_text(make_valid_report(boundary_checked=False), encoding="utf-8")
             result = MOD.validate_gate0_report(report)
             self.assertFalse(result["eligible_to_close_m1"])
-            self.assertTrue(any("Section 4" in e for e in result["errors"]))
+            self.assertTrue(any("Seção 4" in e for e in result["errors"]))
 
 
 if __name__ == "__main__":

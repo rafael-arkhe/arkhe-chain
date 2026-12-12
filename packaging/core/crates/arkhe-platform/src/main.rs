@@ -192,9 +192,9 @@ fn main() -> anyhow::Result<()> {
                 if line.trim().is_empty() {
                     continue;
                 }
-                parsed.push(serde_json::from_str::<ExternalProbe>(line)?);
+                parsed.push(serde_json::from_str::<arkhe_platform::customer_sla::ExternalProbe>(line)?);
             }
-            let report = observe_customer_sla(&spec, &parsed)?;
+            let report = arkhe_platform::customer_sla::observe_customer_sla(&spec, &parsed)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             if report.observed != "PASS" {
                 std::process::exit(1);

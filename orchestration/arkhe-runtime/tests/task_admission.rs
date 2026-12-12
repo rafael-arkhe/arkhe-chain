@@ -129,7 +129,10 @@ async fn a_task_class_outside_the_profile_is_refused_by_the_kernel() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(text, "missing worker evidence policy");
+    assert_eq!(
+        text,
+        "autorização rejeitada pelo kernel: missing worker evidence policy"
+    );
 }
 
 #[tokio::test]
@@ -166,7 +169,7 @@ async fn an_unusable_target_or_output_is_a_bad_request() {
     let (status, text) = post(store.clone(), Some(&auth), &short).await;
     assert_eq!(
         (status, text.as_str()),
-        (StatusCode::BAD_REQUEST, "target is not a 32-byte digest")
+        (StatusCode::BAD_REQUEST, "target não é um digest de 32 bytes")
     );
 
     let payload = body(RELEASED, INVARIANT, "Publish");
@@ -174,14 +177,14 @@ async fn an_unusable_target_or_output_is_a_bad_request() {
     let (status, text) = post(store.clone(), Some(&auth), &not_hex).await;
     assert_eq!(
         (status, text.as_str()),
-        (StatusCode::BAD_REQUEST, "output is not hex")
+        (StatusCode::BAD_REQUEST, "output não está em hexadecimal válido")
     );
 
     let empty = payload.replace(&hex::encode(RELEASED), "");
     let (status, text) = post(store, Some(&auth), &empty).await;
     assert_eq!(
         (status, text.as_str()),
-        (StatusCode::BAD_REQUEST, "malformed run: output")
+        (StatusCode::BAD_REQUEST, "execução malformada: output")
     );
 }
 

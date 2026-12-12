@@ -322,7 +322,7 @@ pub fn judge_with_rosters(
             verdict.components.insert("signer".into(), "FAIL".into());
             verdict.overall = "FAIL".into();
             verdict.notes.push(format!(
-                "admission receipt tenant '{rec_t}' does not match requested tenant '{req_t}'"
+                "o tenant '{rec_t}' do recibo de admissão não corresponde ao tenant solicitado '{req_t}'"
             ));
             return verdict;
         }
@@ -336,14 +336,14 @@ pub fn judge_with_rosters(
                 verdict.components.insert("signer".into(), "FAIL".into());
                 verdict.overall = "FAIL".into();
                 verdict.notes.push(format!(
-                    "supplied trust roster is not registered for tenant '{t}'"
+                    "a lista de confiança fornecida não está registrada para o tenant '{t}'"
                 ));
             }
             None => {
                 verdict.components.insert("signer".into(), "FAIL".into());
                 verdict.overall = "FAIL".into();
                 verdict.notes.push(
-                    "multi-tenant roster mode requires a tenant on the request or admission receipt"
+                    "o modo de listas de confiança multi-tenant exige um tenant na requisição ou no recibo de admissão"
                         .into(),
                 );
             }
@@ -404,7 +404,7 @@ pub(crate) fn authenticate_request(
             .metrics
             .auth_rejected_missing
             .fetch_add(1, Ordering::Relaxed);
-        return Err((StatusCode::UNAUTHORIZED, "caller authentication required"));
+        return Err((StatusCode::UNAUTHORIZED, "autenticação do chamador obrigatória"));
     };
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -421,7 +421,7 @@ pub(crate) fn authenticate_request(
                         .metrics
                         .auth_rejected_invalid
                         .fetch_add(1, Ordering::Relaxed);
-                    (StatusCode::UNAUTHORIZED, "oidc jwt verification failed")
+                    (StatusCode::UNAUTHORIZED, "falha na verificação do JWT OIDC")
                 })?;
                 if state
                     .cloud
@@ -434,7 +434,7 @@ pub(crate) fn authenticate_request(
                         .metrics
                         .auth_rejected_revoked
                         .fetch_add(1, Ordering::Relaxed);
-                    return Err((StatusCode::UNAUTHORIZED, "caller token has been revoked"));
+                    return Err((StatusCode::UNAUTHORIZED, "o token do chamador foi revogado"));
                 }
                 return Ok(Some(AuthenticatedCaller {
                     seat: claims.seat,
@@ -451,7 +451,10 @@ pub(crate) fn authenticate_request(
             .metrics
             .auth_rejected_invalid
             .fetch_add(1, Ordering::Relaxed);
-        return Err((StatusCode::UNAUTHORIZED, "invalid caller credential format"));
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "formato de credencial do chamador inválido",
+        ));
     }
     let token = arkhe_platform::parse_bearer_caller_token(&auth_header).map_err(|_| {
         state
@@ -459,7 +462,10 @@ pub(crate) fn authenticate_request(
             .metrics
             .auth_rejected_invalid
             .fetch_add(1, Ordering::Relaxed);
-        (StatusCode::UNAUTHORIZED, "invalid caller credential format")
+        (
+            StatusCode::UNAUTHORIZED,
+            "formato de credencial do chamador inválido",
+        )
     })?;
     if state
         .cloud
@@ -472,7 +478,7 @@ pub(crate) fn authenticate_request(
             .metrics
             .auth_rejected_revoked
             .fetch_add(1, Ordering::Relaxed);
-        return Err((StatusCode::UNAUTHORIZED, "caller token has been revoked"));
+        return Err((StatusCode::UNAUTHORIZED, "o token do chamador foi revogado"));
     }
     let verified = if let Some(ring) = &state.cloud.kms_keyring {
         ring.verify_caller_token(&token, now_unix).is_ok()
@@ -489,7 +495,7 @@ pub(crate) fn authenticate_request(
             .fetch_add(1, Ordering::Relaxed);
         return Err((
             StatusCode::UNAUTHORIZED,
-            "caller credential verification failed",
+            "falha na verificação da credencial do chamador",
         ));
     }
     Ok(Some(AuthenticatedCaller {
@@ -544,7 +550,7 @@ async fn verify_http(
             let mut resp = (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(json!({
-                    "error": "tenant rate limit exceeded",
+                    "error": "limite de taxa do tenant excedido",
                     "retry_after_seconds": decision.retry_after_seconds
                 })),
             )
@@ -576,7 +582,7 @@ async fn verify_http(
                 .fetch_add(1, Ordering::Relaxed);
             return (
                 StatusCode::FORBIDDEN,
-                Json(json!({"error": "caller credential tenant does not match requested tenant"})),
+                Json(json!({"error": "o tenant da credencial do chamador não corresponde ao tenant solicitado"})),
             )
                 .into_response();
         }
@@ -586,7 +592,11 @@ async fn verify_http(
     if let Some(platform) = &state.platform {
         let seat = header_text(&headers, "x-arkhe-seat");
         if seat.is_none() || header_text(&headers, "idempotency-key").is_none() {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": "seat and idempotency key are required"}))).into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "assento (X-Arkhe-Seat) e chave de idempotência são obrigatórios"})),
+            )
+                .into_response();
         }
         let seat = seat.unwrap();
         // P-03: Credential issued for seat A cannot meter against seat B.
@@ -599,13 +609,13 @@ async fn verify_http(
                     .fetch_add(1, Ordering::Relaxed);
                 return (
                     StatusCode::FORBIDDEN,
-                    Json(json!({"error": "caller credential seat does not match X-Arkhe-Seat"})),
+                    Json(json!({"error": "o assento da credencial do chamador não corresponde ao cabeçalho X-Arkhe-Seat"})),
                 )
                     .into_response();
             }
         }
         if arkhe_platform::require_active(&platform.seats, &seat).is_err() {
-            return (StatusCode::FORBIDDEN, Json(json!({"error": "seat is not active"}))).into_response();
+            return (StatusCode::FORBIDDEN, Json(json!({"error": "o assento não está ativo"}))).into_response();
         }
     }
     let mut verdict = judge_with_rosters(&request, state.tenant_rosters.as_ref());
@@ -669,12 +679,19 @@ async fn verify_http(
                         .metrics
                         .meter_conflict
                         .fetch_add(1, Ordering::Relaxed);
-                    let status = if error.to_string().contains("another receipt") {
+                    let raw = error.to_string();
+                    let status = if raw.contains("another receipt") {
                         StatusCode::CONFLICT
                     } else {
                         StatusCode::BAD_REQUEST
                     };
-                    return (status, Json(json!({"error": error.to_string()}))).into_response();
+                    return (
+                        status,
+                        Json(json!({
+                            "error": format!("falha ao registrar medição no ledger de faturamento: {raw}")
+                        })),
+                    )
+                        .into_response();
                 }
             }
         }
@@ -711,12 +728,19 @@ async fn verify_http(
                     .metrics
                     .meter_conflict
                     .fetch_add(1, Ordering::Relaxed);
-                let status = if error.to_string().contains("another receipt") {
+                let raw = error.to_string();
+                let status = if raw.contains("another receipt") {
                     StatusCode::CONFLICT
                 } else {
                     StatusCode::BAD_REQUEST
                 };
-                return (status, Json(json!({"error": error.to_string()}))).into_response();
+                return (
+                    status,
+                    Json(json!({
+                        "error": format!("falha ao registrar evento de medição: {raw}")
+                    })),
+                )
+                    .into_response();
             }
         }
     }

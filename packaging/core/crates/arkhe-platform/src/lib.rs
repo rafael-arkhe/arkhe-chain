@@ -28,8 +28,7 @@ pub use cloud_auth::{
     TenantRateLimiter, KMS_KEYRING_SCHEMA, OIDC_CONFIG_SCHEMA,
 };
 pub use customer_sla::{
-    observe_customer_sla, CustomerSlaReport, CustomerSlaSpec, ExternalProbe,
-    CUSTOMER_SLA_REPORT_SCHEMA, CUSTOMER_SLA_SPEC_SCHEMA,
+    CustomerSlaReport, CustomerSlaSpec, CUSTOMER_SLA_REPORT_SCHEMA, CUSTOMER_SLA_SPEC_SCHEMA,
 };
 
 pub const CALLER_TOKEN_SCHEMA: &str = "arkhe-caller-token/v1";

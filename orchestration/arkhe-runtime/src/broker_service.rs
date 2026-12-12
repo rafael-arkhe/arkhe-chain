@@ -183,7 +183,7 @@ type ApiError = (StatusCode, String);
 fn check_bearer(headers: &HeaderMap, expected_token: &str) -> Result<(), ApiError> {
     let expected = format!("Bearer {expected_token}");
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(expected.as_str()) {
-        return Err((StatusCode::UNAUTHORIZED, "authentication required".into()));
+        return Err((StatusCode::UNAUTHORIZED, "autenticação obrigatória".into()));
     }
     Ok(())
 }
@@ -223,7 +223,12 @@ where
         .journal_admin
         .global_kill_switch_state()
         .await
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+        .map_err(|e| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("falha ao consultar estado do kill switch global: {e}"),
+            )
+        })?;
     Ok(Json(json!({
         "status": "ok",
         "tenant": state.journal_admin.tenant(),
@@ -263,7 +268,7 @@ where
             } else {
                 StatusCode::FORBIDDEN
             };
-            (status, e)
+            (status, format!("falha ao executar pagamento no broker: {e}"))
         })?;
     Ok(Json(ExecutePaymentResponse {
         operation_id: req.intent.operation_id().to_hex(),
@@ -285,7 +290,12 @@ where
         .journal_admin
         .global_kill_switch_state()
         .await
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+        .map_err(|e| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("falha ao consultar estado do kill switch global: {e}"),
+            )
+        })?;
     Ok(Json(ks))
 }
 
@@ -304,7 +314,12 @@ where
         .journal_admin
         .engage_global_kill_switch(&req.operator, &req.reason, req.now_ns)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("falha ao acionar kill switch global: {e}"),
+            )
+        })?;
     Ok(Json(ks))
 }
 
@@ -323,7 +338,12 @@ where
         .journal_admin
         .disengage_global_kill_switch(&req.operator, &req.reason, req.now_ns)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("falha ao desativar kill switch global: {e}"),
+            )
+        })?;
     Ok(Json(ks))
 }
 
