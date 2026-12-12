@@ -1,4 +1,5 @@
 import {Injectable, computed, signal} from '@angular/core';
+import {VERIFIER_METADATA} from '../../verifier-metadata';
 
 export interface PreflightHealthResponse {
   status: string;
@@ -25,9 +26,9 @@ function formatReleaseDatePtBr(isoDate: string): string {
 export class HealthService {
   readonly health = signal<PreflightHealthResponse>({
     status: 'ok',
-    app: 'Arkhe Preflight v23 Provenance Engine',
-    version: '23',
-    releaseDate: '2026-10-11'
+    app: VERIFIER_METADATA.appName,
+    version: VERIFIER_METADATA.version,
+    releaseDate: VERIFIER_METADATA.releaseDate
   });
 
   readonly healthError = signal<string | null>(null);

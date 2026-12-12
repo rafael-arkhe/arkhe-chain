@@ -1,0 +1,246 @@
+name: salesforce-crm-bridge
+
+on:
+  pull_request:
+    paths:
+      - "integration/arkhe-crm-bridge/salesforce/**"
+      - "integration/arkhe-crm-bridge/Cargo.toml"
+      - "integration/arkhe-crm-bridge/src/**"
+      - "integration/arkhe-crm-bridge/tests/**"
+      - ".github/workflows/salesforce-crm-bridge.yml"
+  push:
+    branches:
+      - "main"
+    paths:
+      - "integration/arkhe-crm-bridge/salesforce/**"
+      - "integration/arkhe-crm-bridge/Cargo.toml"
+      - "integration/arkhe-crm-bridge/src/**"
+      - "integration/arkhe-crm-bridge/tests/**"
+      - ".github/workflows/salesforce-crm-bridge.yml"
+  workflow_dispatch:
+    inputs:
+      run_sandbox:
+        description: "Run live Salesforce sandbox validation and probes (requires validation-qa / integration-qa secrets)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: salesforce-crm-bridge-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: integration/arkhe-crm-bridge/salesforce/package-lock.json
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: "rustfmt, clippy"
+      - name: Install Apex syntax parser dependencies
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        run: npm ci --ignore-scripts
+      - name: Check Apex syntax offline
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        run: npm run check:syntax
+      - name: Check Salesforce metadata XML structure
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        run: python scripts/check_metadata.py
+      - name: Run Salesforce bridge Python unit tests
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        run: python -m unittest discover -s scripts -p "test_*.py" -v
+      - name: Check Rust formatting for arkhe-crm-bridge-cli
+        run: cargo fmt -p arkhe-crm-bridge-cli -- --check
+      - name: Run Rust unit tests for arkhe-crm-bridge-cli
+        run: cargo test -p arkhe-crm-bridge-cli --locked
+      - name: Run Clippy for arkhe-crm-bridge-cli
+        run: cargo clippy --no-deps -p arkhe-crm-bridge-cli --all-targets --locked -- -D warnings
+      - name: Build arkhe-crm-bridge-cli
+        run: cargo build -p arkhe-crm-bridge-cli --locked
+      - name: Run simulated end-to-end Rust CLI -> Salesforce bridge test
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        run: python scripts/e2e_bridge.py --binary "$GITHUB_WORKSPACE/target/debug/arkhe-crm-bridge-cli"
+
+  sandbox:
+    needs: offline
+    # Never use pull_request_target and never expose SF_JWT_KEY / SF_CLIENT_ID / SF_USERNAME to fork PRs.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.run_sandbox) ||
+      (github.event_name != 'workflow_dispatch' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    environment: validation-qa
+    outputs:
+      sandbox_executed: ${{ steps.creds.outputs.configured }}
+    concurrency:
+      group: salesforce-qa-org
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Check Salesforce validation-qa environment credentials
+        id: creds
+        shell: bash
+        env:
+          SF_JWT_KEY: ${{ secrets.SF_JWT_KEY }}
+          SF_CLIENT_ID: ${{ secrets.SF_CLIENT_ID }}
+          SF_USERNAME: ${{ secrets.SF_USERNAME }}
+          SF_INSTANCE_URL: ${{ vars.SF_INSTANCE_URL }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python - <<'PY'
+          import os, sys
+
+          required = ("SF_JWT_KEY", "SF_CLIENT_ID", "SF_USERNAME", "SF_INSTANCE_URL")
+          missing = [k for k in required if not os.environ.get(k, "").strip()]
+          github_output = os.environ.get("GITHUB_OUTPUT")
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          event_name = os.environ.get("EVENT_NAME", "")
+
+          if missing:
+              msg = (
+                  "SKIPPED_GATE: Salesforce validation-qa org secrets/vars are unprovisioned "
+                  f"(missing: {', '.join(missing)}). Offline checks passed; live org validation remains OPEN. "
+                  "Configure validation-qa secrets/vars and verify with "
+                  "`python integration/arkhe-crm-bridge/salesforce/scripts/provision_github_governance.py --verify-only`."
+              )
+              print(f"::notice::{msg}")
+              if github_output:
+                  with open(github_output, "a", encoding="utf-8") as fh:
+                      fh.write("configured=false\n")
+              if step_summary:
+                  with open(step_summary, "a", encoding="utf-8") as fh:
+                      fh.write("### Salesforce Live Sandbox Gate: SKIPPED (Unprovisioned Secrets)\n\n")
+                      fh.write(f"- Missing `validation-qa` configuration: `{', '.join(missing)}`\n")
+                      fh.write("- Live org compilation and Apex coverage remain **OPEN**.\n")
+                      fh.write("- Required reviewer protections on `integration-qa` and `production` remain untouched.\n")
+              if event_name == "workflow_dispatch":
+                  sys.stderr.write(msg + "\n")
+                  sys.exit(1)
+              sys.exit(0)
+
+          if github_output:
+              with open(github_output, "a", encoding="utf-8") as fh:
+                  fh.write("configured=true\n")
+          PY
+      - uses: actions/setup-node@v4
+        if: steps.creds.outputs.configured == 'true'
+        with:
+          node-version: "24"
+      - name: Install Salesforce CLI
+        if: steps.creds.outputs.configured == 'true'
+        run: npm install --global @salesforce/cli@2.155.7
+      - name: Authenticate dedicated validation principal
+        if: steps.creds.outputs.configured == 'true'
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        env:
+          SF_JWT_KEY: ${{ secrets.SF_JWT_KEY }}
+          SF_CLIENT_ID: ${{ secrets.SF_CLIENT_ID }}
+          SF_USERNAME: ${{ secrets.SF_USERNAME }}
+          SF_INSTANCE_URL: ${{ vars.SF_INSTANCE_URL }}
+        run: python scripts/login_jwt.py --alias validate-sandbox
+      - name: Check-only deployment and regression tests
+        if: steps.creds.outputs.configured == 'true'
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        run: python scripts/validate-sandbox.py --org validate-sandbox --evidence evidence/validation.json
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.creds.outputs.configured == 'true'
+        with:
+          name: sandbox-validation-${{ github.sha }}
+          path: integration/arkhe-crm-bridge/salesforce/evidence/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Remove session
+        if: always() && steps.creds.outputs.configured == 'true'
+        run: sf org logout --target-org validate-sandbox --no-prompt
+
+  sandbox-probes:
+    # Run concurrency and security probes in a strictly separate window after
+    # Apex coverage validation finishes to avoid Salesforce compile locks.
+    # Preserves `integration-qa` environment required reviewer protections.
+    needs: [sandbox]
+    if: >-
+      needs.sandbox.outputs.sandbox_executed == 'true' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: integration-qa
+    concurrency:
+      group: salesforce-qa-org
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Install Salesforce CLI
+        run: npm install --global @salesforce/cli@2.155.7
+      - name: Authenticate issuer principal
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        env:
+          SF_JWT_KEY: ${{ secrets.SF_JWT_KEY }}
+          SF_CLIENT_ID: ${{ secrets.SF_CLIENT_ID }}
+          SF_USERNAME: ${{ secrets.SF_USERNAME }}
+          SF_INSTANCE_URL: ${{ vars.SF_INSTANCE_URL }}
+        run: python scripts/login_jwt.py --alias probe-issuer
+      - name: Run concurrent race probe in separate window
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        run: python scripts/race-sandbox.py --org probe-issuer --evidence evidence/probes/race.json
+      - name: Run API security probe when unprivileged principal is configured
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        env:
+          SF_JWT_KEY: ${{ secrets.SF_UNPRIVILEGED_JWT_KEY }}
+          SF_CLIENT_ID: ${{ secrets.SF_CLIENT_ID }}
+          SF_USERNAME: ${{ secrets.SF_UNPRIVILEGED_USERNAME }}
+          SF_INSTANCE_URL: ${{ vars.SF_INSTANCE_URL }}
+        run: |
+          if [ -z "$SF_JWT_KEY" ] || [ -z "$SF_USERNAME" ]; then
+            echo "Unprivileged probe secrets not configured; skipping security-probe.py."
+            exit 0
+          fi
+          python scripts/login_jwt.py --alias probe-unprivileged
+          LEAD_ID=$(python -c "import json; print(json.load(open('evidence/probes/race.json'))['lead_id'])")
+          APPROVAL_ID=$(python -c "import json; print(json.load(open('evidence/probes/race.json'))['approval_id'])")
+          python scripts/security-probe.py --issuer-org probe-issuer --unprivileged-org probe-unprivileged --lead-id "$LEAD_ID" --approval-id "$APPROVAL_ID" --evidence evidence/probes/security.json
+      - name: Export recent Apex debug logs for correlation
+        if: always()
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        run: |
+          mkdir -p evidence/probes/apex-logs
+          sf apex list log --target-org probe-issuer --json > evidence/probes/apex-logs/index.json || true
+          sf apex get log --target-org probe-issuer --number 5 --output-dir evidence/probes/apex-logs || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sandbox-probes-${{ github.sha }}-${{ github.run_attempt }}
+          path: integration/arkhe-crm-bridge/salesforce/evidence/probes/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Remove sessions
+        if: always()
+        run: |
+          sf org logout --target-org probe-issuer --no-prompt || true
+          sf org logout --target-org probe-unprivileged --no-prompt || true

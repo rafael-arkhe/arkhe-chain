@@ -39,4 +39,3 @@ tokio.workspace = true
 [[example]]
 name = "delegated_audit_ledger"
 path = "../../examples/delegated_audit_ledger.rs"
-

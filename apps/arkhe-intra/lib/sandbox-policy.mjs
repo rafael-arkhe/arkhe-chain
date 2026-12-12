@@ -20,9 +20,7 @@ export function buildSandboxArguments(image, name, snapshot, module, options = {
   if (typeof seccompProfile !== 'string' || !seccompProfile.trim() || seccompProfile === 'unconfined') {
     throw Object.assign(new Error('Perfil seccomp customizado e obrigatório para a sandbox.'), { status: 503 });
   }
-  if (options.seccompSha256 !== undefined) {
-    verifySeccompProfileDigest(options.seccompSha256, options.expectedSeccompSha256 || PINNED_SECCOMP_PROFILE_SHA256);
-  }
+  verifySeccompProfileDigest(options.seccompSha256, options.expectedSeccompSha256 || PINNED_SECCOMP_PROFILE_SHA256);
   const maskedTmpfsFlags = MASKED_IMPLICIT_TMPFS_MOUNTS.map(
     mount => '--tmpfs=' + mount + ':ro,nosuid,nodev,noexec,size=4096'
   );

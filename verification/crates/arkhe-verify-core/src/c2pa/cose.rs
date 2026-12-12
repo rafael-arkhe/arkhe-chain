@@ -1105,9 +1105,9 @@ pub fn build_p256_cert_der(
     let issuer = Name::from_str(&format!("CN={issuer_cn}"))
         .map_err(|_| VerifyError::InvalidInput("invalid issuer CN".into()))?;
 
-    let nb = DateTime::from_unix_duration(std::time::Duration::from_secs(not_before_unix))
+    let nb = DateTime::from_unix_duration(core::time::Duration::from_secs(not_before_unix))
         .map_err(|_| VerifyError::InvalidInput("invalid not_before".into()))?;
-    let na = DateTime::from_unix_duration(std::time::Duration::from_secs(not_after_unix))
+    let na = DateTime::from_unix_duration(core::time::Duration::from_secs(not_after_unix))
         .map_err(|_| VerifyError::InvalidInput("invalid not_after".into()))?;
 
     let validity = Validity {
@@ -1123,7 +1123,7 @@ pub fn build_p256_cert_der(
             parameters: Some(curve_any),
         },
         subject_public_key: BitString::from_bytes(
-            subject_verifying_key.to_sec1_point(false).as_bytes(),
+            subject_verifying_key.to_encoded_point(false).as_bytes(),
         )
         .map_err(|_| VerifyError::InvalidInput("failed to encode P-256 SPKI".into()))?,
     };
@@ -1222,9 +1222,9 @@ pub fn build_ed25519_cert_der(
     let issuer = Name::from_str(&format!("CN={issuer_cn}"))
         .map_err(|_| VerifyError::InvalidInput("invalid issuer CN".into()))?;
 
-    let nb = DateTime::from_unix_duration(std::time::Duration::from_secs(not_before_unix))
+    let nb = DateTime::from_unix_duration(core::time::Duration::from_secs(not_before_unix))
         .map_err(|_| VerifyError::InvalidInput("invalid not_before".into()))?;
-    let na = DateTime::from_unix_duration(std::time::Duration::from_secs(not_after_unix))
+    let na = DateTime::from_unix_duration(core::time::Duration::from_secs(not_after_unix))
         .map_err(|_| VerifyError::InvalidInput("invalid not_after".into()))?;
 
     let validity = Validity {

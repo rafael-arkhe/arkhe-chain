@@ -3,6 +3,7 @@ import {afterEach, describe, expect, it, vi} from 'vitest';
 import {App} from './app';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
 import {PreflightCheck} from './models/arkhe.types';
+import {VERIFIER_METADATA} from '../verifier-metadata';
 
 describe('App (Modular Four-Step Preflight Verifier)', () => {
   afterEach(() => {
@@ -21,11 +22,17 @@ describe('App (Modular Four-Step Preflight Verifier)', () => {
 
     const el = fixture.nativeElement as HTMLElement;
     const versionBadge = el.querySelector('[data-testid="header-version-badge"]')?.textContent?.trim();
-    expect(versionBadge).toContain('v23');
+    expect(versionBadge).toContain(`${VERIFIER_METADATA.versionTag} · ${VERIFIER_METADATA.releaseDateLabel}`);
 
-    // Header must not expose raw --require: CLI flag
+    // Header must render canonical script download label and not expose raw --require: CLI flag
     const headerText = el.querySelector('header')?.textContent || '';
+    expect(headerText).toContain(`Script Python ${VERIFIER_METADATA.versionTag}`);
     expect(headerText).not.toContain('--require:');
+
+    // CLI output must reflect canonical verifier metadata
+    expect(fixture.componentInstance.generateCliOutput()).toContain(
+      `ARKHE PREFLIGHT ${VERIFIER_METADATA.versionTag} — MODO`
+    );
 
     // Four pipeline steps are rendered
     expect(el.querySelector('[data-testid="pipeline-step-setup"]')).toBeTruthy();
