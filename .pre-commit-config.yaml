@@ -1,0 +1,45 @@
+repos:
+  - repo: local
+    hooks:
+      - id: ptbr-hygiene
+        name: Verificador de higiene linguística pt-BR
+        entry: python3 tools/scripts/check_ptbr_hygiene.py
+        language: system
+        pass_filenames: false
+      - id: pt-br-locale
+        name: Verificador de idioma pt-BR (CLI/TUI/MCP)
+        entry: python3 scripts/ci/check_pt_br_locale.py
+        language: system
+        pass_filenames: false
+      - id: ptbr-i18n-build-check
+        name: Verificação de templates e catálogos i18n pt-BR
+        entry: node i18n/scripts/build_i18n.mjs --check
+        language: system
+        pass_filenames: false
+      - id: ptbr-html-mocks
+        name: Validador de mocks HTML pt-BR
+        entry: node scripts/ci/check_ptbr_localization.mjs
+        language: system
+        pass_filenames: false
+      - id: ptbr-i18n-catalogs
+        name: Validador de catálogos i18n (pt-BR/en-US)
+        entry: node scripts/ci/check_i18n_catalogs.mjs
+        language: system
+        pass_filenames: false
+      - id: ptbr-web-apps
+        name: Validador de apps web pt-BR
+        entry: node scripts/check-pt-br-localization.mjs
+        language: system
+        pass_filenames: false
+      - id: rustfmt-workspace
+        name: rustfmt (workspace)
+        entry: cargo fmt --all -- --check
+        language: system
+        files: '\.rs$'
+        pass_filenames: false
+      - id: clippy-workspace
+        name: clippy (workspace)
+        entry: bash -c 'RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --all-features -- -D warnings'
+        language: system
+        files: '\.(rs|toml)$'
+        pass_filenames: false
