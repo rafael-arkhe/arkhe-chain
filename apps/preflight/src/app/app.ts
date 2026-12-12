@@ -15,6 +15,8 @@ import {I18nService} from './services/i18n.service';
 import {SOLANA_CLUSTERS, SolanaCluster} from './models/solana.types';
 import {buildSampleScenarios, SampleScenario} from './services/sample-ledgers';
 import {clopperPearsonUpper, sha256Sync, base58Encode} from './services/crypto-utils';
+import {AccessibleFileUploadComponent} from './components/accessible-file-upload.component';
+import {AccessibleDialogComponent} from './components/accessible-dialog.component';
 
 export type NavTab = 
   | 'cockpit' 
@@ -48,7 +50,7 @@ export interface MmrEdgeVisual {
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'app-root',
-  imports: [CommonModule, MatIconModule],
+  imports: [CommonModule, MatIconModule, AccessibleFileUploadComponent, AccessibleDialogComponent],
   templateUrl: './app.html',
   styleUrl: './app.css'
 })
