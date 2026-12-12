@@ -141,6 +141,7 @@ pub trait CapabilityExecutor {
         self.execute(intent)
     }
     /// Optional idempotent upstream status probe keyed by deterministic operation ID.
+    /// Defaults to `None` (no status probe available; reconciler escalates to manual).
     fn probe_status(
         &mut self,
         _caller: &str,
@@ -216,7 +217,7 @@ impl<R: PolicyResolver, X: CapabilityExecutor>
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn reconcile_uncertain_with_operator(
+    pub fn reconcile_uncertain_verdict(
         &mut self,
         caller: &str,
         operation: Digest32,
@@ -339,9 +340,6 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
             journal,
             executor,
         }
-    }
-    pub fn set_emergency_stop(&mut self, enabled: bool) {
-        self.gate.set_emergency_stop(enabled);
     }
     /// AP2-validated path. The required Payment predicate is checked by the
     /// gate; no local mandate is substituted for AP2 protocol validation.
