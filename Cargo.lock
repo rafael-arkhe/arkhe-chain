@@ -184,6 +184,11 @@ name = "arkhe-agent"
 version = "0.1.0"
 dependencies = [
  "arkhe-cognition-sdk",
+ "arkhe-learning",
+ "arkhe-metacognition",
+ "arkhe-perception",
+ "arkhe-world-model",
+ "llguidance",
  "serde",
  "serde_json",
 ]
@@ -341,6 +346,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-cognition-bridge"
+version = "0.1.0"
+dependencies = [
+ "arkhe-cognition-sdk",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "wait-timeout",
+]
+
+[[package]]
 name = "arkhe-cognition-sdk"
 version = "0.1.0"
 dependencies = [
@@ -470,7 +486,9 @@ name = "arkhe-learning"
 version = "0.1.0"
 dependencies = [
  "arkhe-cognition-sdk",
+ "arkhe-world-model",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -600,6 +618,7 @@ name = "arkhe-perception"
 version = "0.1.0"
 dependencies = [
  "arkhe-cognition-sdk",
+ "llguidance",
  "serde",
  "serde_json",
 ]
@@ -647,6 +666,7 @@ name = "arkhe-runtime"
 version = "0.1.0"
 dependencies = [
  "arkhe-agent",
+ "arkhe-cognition-sdk",
  "arkhe-core",
  "arkhe-exec-adapter",
  "arkhe-governance",
@@ -834,6 +854,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-cognition-sdk",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

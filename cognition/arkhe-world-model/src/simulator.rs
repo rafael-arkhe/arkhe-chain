@@ -1,0 +1,709 @@
+//! Typed `CausalSimulator` trait, deterministic linear structural causal
+//! model (SCM) baseline, and deterministic state-transition intervention verifier.
+//!
+//! Strictly adheres to ADR-001: produces only `WorkerExecutionRecord` forecasts
+//! and never claims causal validity outside measured synthetic benchmarks.
+use crate::Forecast;
+use arkhe_cognition_sdk::{
+    worker::WorkerExecutionRecord, Digest32, EvidenceReader, MODEL_CANDIDATE_PAYLOAD_DOMAIN,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+const SCM_SCENARIO_DOMAIN: &[u8] = b"AKG:WORLD:SCM-SCENARIO:v1\0";
+const SCM_FORECAST_DOMAIN: &[u8] = b"AKG:WORLD:SCM-FORECAST:v1\0";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CapabilityTier {
+    BaselineDeterministic,
+    ShadowCandidate,
+    VerifiedDomain,
+}
+
+impl CapabilityTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BaselineDeterministic => "baseline-deterministic",
+            Self::ShadowCandidate => "shadow-candidate",
+            Self::VerifiedDomain => "verified-domain",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CausalEdge {
+    pub from: String,
+    pub to: String,
+    /// Linear causal weight in basis points (10_000 = 1.0x, -5_000 = -0.5x).
+    pub weight_bps: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CausalGraph {
+    pub nodes: Vec<String>,
+    pub edges: Vec<CausalEdge>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Intervention {
+    pub variable: String,
+    pub value_bps: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CausalScenario {
+    pub graph: CausalGraph,
+    pub initial_values_bps: BTreeMap<String, i64>,
+    pub interventions: Vec<Intervention>,
+    pub target_variable: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimulationOutcome {
+    pub target_variable: String,
+    pub predicted_value_bps: i64,
+    pub node_values_bps: BTreeMap<String, i64>,
+    pub topological_order: Vec<String>,
+    pub uncertainty_bps: u16,
+    pub capability_tier: CapabilityTier,
+    pub scenario_digest: Digest32,
+    pub forecast_digest: Digest32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SimulationError {
+    EmptyGraph,
+    DuplicateNode(String),
+    UnknownVariable(String),
+    CycleDetected,
+    ArithmeticOverflow,
+    DuplicateIntervention(String),
+}
+
+impl fmt::Display for SimulationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyGraph => write!(f, "causal graph must contain at least one node"),
+            Self::DuplicateNode(node) => write!(f, "duplicate node in causal graph: {node}"),
+            Self::UnknownVariable(var) => write!(f, "unknown variable in causal scenario: {var}"),
+            Self::CycleDetected => write!(f, "causal graph contains a cycle"),
+            Self::ArithmeticOverflow => write!(f, "arithmetic overflow during SCM propagation"),
+            Self::DuplicateIntervention(var) => {
+                write!(f, "duplicate intervention on variable: {var}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SimulationError {}
+
+/// Pure-Rust contract for causal world-model engines.
+pub trait CausalSimulator {
+    fn engine_id(&self) -> &'static str;
+    fn capability_tier(&self) -> CapabilityTier;
+    fn simulate_causal(
+        &self,
+        scenario: &CausalScenario,
+    ) -> Result<(SimulationOutcome, WorkerExecutionRecord), SimulationError>;
+}
+
+/// Minimal deterministic linear Structural Causal Model (SCM) baseline.
+///
+/// Supports `do(X = v)` interventions by severing incoming edges to intervened
+/// variables and propagating additive linear effects (`weight_bps / 10_000`) in
+/// deterministic lexicographical topological order.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LinearScmBaselineSimulator;
+
+impl CausalSimulator for LinearScmBaselineSimulator {
+    fn engine_id(&self) -> &'static str {
+        "arkhe-world-model/linear-scm-baseline/v1"
+    }
+
+    fn capability_tier(&self) -> CapabilityTier {
+        CapabilityTier::BaselineDeterministic
+    }
+
+    fn simulate_causal(
+        &self,
+        scenario: &CausalScenario,
+    ) -> Result<(SimulationOutcome, WorkerExecutionRecord), SimulationError> {
+        if scenario.graph.nodes.is_empty() {
+            return Err(SimulationError::EmptyGraph);
+        }
+
+        let mut node_set = BTreeSet::new();
+        for node in &scenario.graph.nodes {
+            if !node_set.insert(node.clone()) {
+                return Err(SimulationError::DuplicateNode(node.clone()));
+            }
+        }
+
+        if !node_set.contains(&scenario.target_variable) {
+            return Err(SimulationError::UnknownVariable(
+                scenario.target_variable.clone(),
+            ));
+        }
+
+        for var in scenario.initial_values_bps.keys() {
+            if !node_set.contains(var) {
+                return Err(SimulationError::UnknownVariable(var.clone()));
+            }
+        }
+
+        let mut interventions = BTreeMap::new();
+        for iv in &scenario.interventions {
+            if !node_set.contains(&iv.variable) {
+                return Err(SimulationError::UnknownVariable(iv.variable.clone()));
+            }
+            if interventions
+                .insert(iv.variable.clone(), iv.value_bps)
+                .is_some()
+            {
+                return Err(SimulationError::DuplicateIntervention(iv.variable.clone()));
+            }
+        }
+
+        let mut indegree: BTreeMap<String, usize> =
+            node_set.iter().map(|n| (n.clone(), 0usize)).collect();
+        let mut outgoing: BTreeMap<String, Vec<(String, i32)>> =
+            node_set.iter().map(|n| (n.clone(), Vec::new())).collect();
+        let mut incoming: BTreeMap<String, Vec<(String, i32)>> =
+            node_set.iter().map(|n| (n.clone(), Vec::new())).collect();
+
+        let mut sorted_edges = scenario.graph.edges.clone();
+        sorted_edges.sort_by(|a, b| {
+            a.from
+                .cmp(&b.from)
+                .then_with(|| a.to.cmp(&b.to))
+                .then_with(|| a.weight_bps.cmp(&b.weight_bps))
+        });
+
+        for edge in &sorted_edges {
+            if !node_set.contains(&edge.from) {
+                return Err(SimulationError::UnknownVariable(edge.from.clone()));
+            }
+            if !node_set.contains(&edge.to) {
+                return Err(SimulationError::UnknownVariable(edge.to.clone()));
+            }
+            if edge.from == edge.to {
+                return Err(SimulationError::CycleDetected);
+            }
+            *indegree.get_mut(&edge.to).expect("validated node") += 1;
+            outgoing
+                .get_mut(&edge.from)
+                .expect("validated node")
+                .push((edge.to.clone(), edge.weight_bps));
+            incoming
+                .get_mut(&edge.to)
+                .expect("validated node")
+                .push((edge.from.clone(), edge.weight_bps));
+        }
+
+        // Deterministic Kahn topological sort with lexicographical tie-breaking.
+        let mut ready: BTreeSet<String> = indegree
+            .iter()
+            .filter(|(_, &deg)| deg == 0)
+            .map(|(node, _)| node.clone())
+            .collect();
+        let mut topological_order = Vec::with_capacity(node_set.len());
+
+        while let Some(node) = ready.pop_first() {
+            topological_order.push(node.clone());
+            if let Some(children) = outgoing.get(&node) {
+                for (child, _) in children {
+                    let deg = indegree.get_mut(child).expect("validated child");
+                    *deg -= 1;
+                    if *deg == 0 {
+                        ready.insert(child.clone());
+                    }
+                }
+            }
+        }
+
+        if topological_order.len() != node_set.len() {
+            return Err(SimulationError::CycleDetected);
+        }
+
+        // Propagate structural equations in topological order.
+        // An intervention do(X = v) severs incoming edges and fixes X = v.
+        let mut values: BTreeMap<String, i64> = BTreeMap::new();
+        for node in &topological_order {
+            if let Some(&forced) = interventions.get(node) {
+                values.insert(node.clone(), forced);
+                continue;
+            }
+            let base = i128::from(*scenario.initial_values_bps.get(node).unwrap_or(&0));
+            let mut sum = base;
+            for (parent, weight_bps) in incoming.get(node).expect("validated node") {
+                let parent_val = i128::from(*values.get(parent).expect("parent computed"));
+                let weighted = parent_val
+                    .checked_mul(i128::from(*weight_bps))
+                    .ok_or(SimulationError::ArithmeticOverflow)?;
+                // Truncating integer division scaled by 10_000 bps.
+                let delta = weighted / 10_000;
+                sum = sum
+                    .checked_add(delta)
+                    .ok_or(SimulationError::ArithmeticOverflow)?;
+            }
+            let final_val = i64::try_from(sum).map_err(|_| SimulationError::ArithmeticOverflow)?;
+            values.insert(node.clone(), final_val);
+        }
+
+        let predicted_value_bps = *values
+            .get(&scenario.target_variable)
+            .expect("target validated");
+
+        let scenario_digest = hash_scenario(
+            &node_set,
+            &sorted_edges,
+            &scenario.initial_values_bps,
+            &interventions,
+            &scenario.target_variable,
+        );
+        let forecast_digest = hash_forecast(
+            self.engine_id(),
+            scenario_digest,
+            &scenario.target_variable,
+            predicted_value_bps,
+            &values,
+        );
+
+        let uncertainty_bps = 5000;
+        let outcome = SimulationOutcome {
+            target_variable: scenario.target_variable.clone(),
+            predicted_value_bps,
+            node_values_bps: values,
+            topological_order,
+            uncertainty_bps,
+            capability_tier: self.capability_tier(),
+            scenario_digest,
+            forecast_digest,
+        };
+
+        let record = WorkerExecutionRecord {
+            classification: None,
+            operation: None,
+            module_id: "arkhe-world-model".into(),
+            module_version: env!("CARGO_PKG_VERSION").into(),
+            input_digest: scenario_digest,
+            output_digest: forecast_digest,
+            evidence_refs: vec![],
+            confidence_bps: None,
+            uncertainty_note: Some(
+                "baseline linear SCM simulator; causal validity outside synthetic DAG benchmark not demonstrated"
+                    .into(),
+            ),
+            execution_id: format!("world-scm:{}", forecast_digest.to_hex()),
+        };
+
+        Ok((outcome, record))
+    }
+}
+
+fn push_str(buf: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+fn hash_scenario(
+    nodes: &BTreeSet<String>,
+    edges: &[CausalEdge],
+    initial: &BTreeMap<String, i64>,
+    interventions: &BTreeMap<String, i64>,
+    target: &str,
+) -> Digest32 {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&(nodes.len() as u32).to_be_bytes());
+    for n in nodes {
+        push_str(&mut buf, n);
+    }
+    buf.extend_from_slice(&(edges.len() as u32).to_be_bytes());
+    for e in edges {
+        push_str(&mut buf, &e.from);
+        push_str(&mut buf, &e.to);
+        buf.extend_from_slice(&e.weight_bps.to_be_bytes());
+    }
+    buf.extend_from_slice(&(initial.len() as u32).to_be_bytes());
+    for (k, v) in initial {
+        push_str(&mut buf, k);
+        buf.extend_from_slice(&v.to_be_bytes());
+    }
+    buf.extend_from_slice(&(interventions.len() as u32).to_be_bytes());
+    for (k, v) in interventions {
+        push_str(&mut buf, k);
+        buf.extend_from_slice(&v.to_be_bytes());
+    }
+    push_str(&mut buf, target);
+    Digest32::blake3(SCM_SCENARIO_DOMAIN, &buf)
+}
+
+fn hash_forecast(
+    engine_id: &str,
+    scenario_digest: Digest32,
+    target: &str,
+    predicted_value_bps: i64,
+    values: &BTreeMap<String, i64>,
+) -> Digest32 {
+    let mut buf = Vec::new();
+    push_str(&mut buf, engine_id);
+    buf.extend_from_slice(&scenario_digest.0);
+    push_str(&mut buf, target);
+    buf.extend_from_slice(&predicted_value_bps.to_be_bytes());
+    buf.extend_from_slice(&(values.len() as u32).to_be_bytes());
+    for (k, v) in values {
+        push_str(&mut buf, k);
+        buf.extend_from_slice(&v.to_be_bytes());
+    }
+    Digest32::blake3(SCM_FORECAST_DOMAIN, &buf)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value")]
+pub enum StateValue {
+    Int(i64),
+    Bool(bool),
+    Text(String),
+}
+
+pub type WorldState = BTreeMap<String, StateValue>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StateCondition {
+    Equals { key: String, expected: StateValue },
+    AtLeast { key: String, min: i64 },
+    AtMost { key: String, max: i64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StateEffect {
+    Set { key: String, value: StateValue },
+    AddInt { key: String, delta: i64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CausalInvariant {
+    MinInt {
+        key: String,
+        min: i64,
+    },
+    MaxInt {
+        key: String,
+        max: i64,
+    },
+    Equals {
+        key: String,
+        expected: StateValue,
+    },
+    RequiresWhen {
+        condition_key: String,
+        condition_value: StateValue,
+        required_key: String,
+        required_value: StateValue,
+    },
+    Immutable {
+        key: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateIntervention {
+    pub intervention_id: String,
+    pub preconditions: Vec<StateCondition>,
+    pub effects: Vec<StateEffect>,
+    pub claimed_outcome: WorldState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimulationScenario {
+    pub scenario_id: String,
+    pub candidate_evidence_ref: Digest32,
+    pub initial_state: WorldState,
+    pub invariants: Vec<CausalInvariant>,
+    pub interventions: Vec<StateIntervention>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimulationVerdict {
+    pub valid: bool,
+    pub final_state: WorldState,
+    pub steps_verified: usize,
+    pub prediction_matches: usize,
+    pub prediction_checks: usize,
+    pub causal_score_bps: u16,
+    pub uncertainty_bps: u16,
+    pub failure_reason: Option<String>,
+}
+
+fn check_condition(state: &WorldState, cond: &StateCondition) -> bool {
+    match cond {
+        StateCondition::Equals { key, expected } => state.get(key) == Some(expected),
+        StateCondition::AtLeast { key, min } => {
+            matches!(state.get(key), Some(StateValue::Int(v)) if v >= min)
+        }
+        StateCondition::AtMost { key, max } => {
+            matches!(state.get(key), Some(StateValue::Int(v)) if v <= max)
+        }
+    }
+}
+
+fn check_invariant(
+    initial: &WorldState,
+    current: &WorldState,
+    invariant: &CausalInvariant,
+) -> Result<(), &'static str> {
+    match invariant {
+        CausalInvariant::MinInt { key, min } => match current.get(key) {
+            Some(StateValue::Int(v)) if v >= min => Ok(()),
+            _ => Err("causal invariant violated: MinInt"),
+        },
+        CausalInvariant::MaxInt { key, max } => match current.get(key) {
+            Some(StateValue::Int(v)) if v <= max => Ok(()),
+            _ => Err("causal invariant violated: MaxInt"),
+        },
+        CausalInvariant::Equals { key, expected } => {
+            if current.get(key) == Some(expected) {
+                Ok(())
+            } else {
+                Err("causal invariant violated: Equals")
+            }
+        }
+        CausalInvariant::RequiresWhen {
+            condition_key,
+            condition_value,
+            required_key,
+            required_value,
+        } => {
+            if current.get(condition_key) == Some(condition_value)
+                && current.get(required_key) != Some(required_value)
+            {
+                Err("causal invariant violated: RequiresWhen")
+            } else {
+                Ok(())
+            }
+        }
+        CausalInvariant::Immutable { key } => {
+            if current.get(key) == initial.get(key) {
+                Ok(())
+            } else {
+                Err("causal invariant violated: Immutable")
+            }
+        }
+    }
+}
+
+/// Simula e verifica deterministicamente intervencoes propostas contra invariantes de dominio.
+/// Rejeita (fail-closed) candidatos nao ancorados em `EvidenceReader`, pre-condicoes
+/// insatisfeitas, overflow aritmetico ou violacoes de invariantes causais.
+pub fn verify_interventions(
+    scenario: &SimulationScenario,
+    raw_candidate_payload: &[u8],
+    evidence: &EvidenceReader,
+) -> Result<(SimulationVerdict, Forecast, WorkerExecutionRecord), &'static str> {
+    if scenario.scenario_id.trim().is_empty() || scenario.interventions.is_empty() {
+        return Err("invalid or empty simulation scenario");
+    }
+    evidence.verify_payload(
+        scenario.candidate_evidence_ref,
+        MODEL_CANDIDATE_PAYLOAD_DOMAIN,
+        raw_candidate_payload,
+    )?;
+
+    for invariant in &scenario.invariants {
+        check_invariant(&scenario.initial_state, &scenario.initial_state, invariant)?;
+    }
+
+    let mut state = scenario.initial_state.clone();
+    let mut steps_verified = 0usize;
+    let mut prediction_checks = 0usize;
+    let mut prediction_matches = 0usize;
+
+    for intervention in &scenario.interventions {
+        if intervention.intervention_id.trim().is_empty() {
+            return Err("empty intervention id");
+        }
+        for cond in &intervention.preconditions {
+            if !check_condition(&state, cond) {
+                return Err("intervention precondition not satisfied");
+            }
+        }
+        for effect in &intervention.effects {
+            match effect {
+                StateEffect::Set { key, value } => {
+                    state.insert(key.clone(), value.clone());
+                }
+                StateEffect::AddInt { key, delta } => {
+                    let current = match state.get(key) {
+                        Some(StateValue::Int(v)) => *v,
+                        _ => return Err("AddInt requires existing integer state key"),
+                    };
+                    let next = current
+                        .checked_add(*delta)
+                        .ok_or("integer overflow during causal simulation")?;
+                    state.insert(key.clone(), StateValue::Int(next));
+                }
+            }
+        }
+        for invariant in &scenario.invariants {
+            check_invariant(&scenario.initial_state, &state, invariant)?;
+        }
+        for (k, expected_val) in &intervention.claimed_outcome {
+            prediction_checks += 1;
+            if state.get(k) == Some(expected_val) {
+                prediction_matches += 1;
+            }
+        }
+        steps_verified += 1;
+    }
+
+    let causal_score_bps = if prediction_checks == 0 {
+        8_500u16
+    } else {
+        ((prediction_matches as u64 * 10_000) / prediction_checks as u64) as u16
+    };
+    let uncertainty_bps = 10_000u16.saturating_sub(causal_score_bps);
+
+    let verdict = SimulationVerdict {
+        valid: true,
+        final_state: state,
+        steps_verified,
+        prediction_matches,
+        prediction_checks,
+        causal_score_bps,
+        uncertainty_bps,
+        failure_reason: None,
+    };
+
+    let scenario_bytes =
+        serde_json::to_vec(scenario).map_err(|_| "scenario serialization failed")?;
+    let verdict_bytes = serde_json::to_vec(&verdict).map_err(|_| "verdict serialization failed")?;
+    let scenario_digest = Digest32::blake3(b"AKG:WORLD:SCENARIO:v1\0", &scenario_bytes);
+    let forecast_digest = Digest32::blake3(b"AKG:WORLD:FORECAST:v1\0", &verdict_bytes);
+
+    let forecast = Forecast {
+        scenario_digest,
+        forecast_digest,
+        uncertainty_bps,
+    };
+    let record = WorkerExecutionRecord {
+        classification: None,
+        operation: None,
+        module_id: "arkhe-world-model".into(),
+        module_version: env!("CARGO_PKG_VERSION").into(),
+        input_digest: scenario_digest,
+        output_digest: forecast_digest,
+        evidence_refs: vec![scenario.candidate_evidence_ref],
+        confidence_bps: Some(causal_score_bps),
+        uncertainty_note: Some(format!(
+            "deterministic causal simulation verified {steps_verified} interventions (prediction_agreement={prediction_matches}/{prediction_checks}, uncertainty_bps={uncertainty_bps})"
+        )),
+        execution_id: format!("world:{}", forecast_digest.to_hex()),
+    };
+    Ok((verdict, forecast, record))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_cognition_sdk::{HostAdmission, UntrustedModelCandidate};
+
+    fn admitted_candidate(payload: &[u8]) -> (Digest32, EvidenceReader) {
+        let mut host = HostAdmission::default();
+        let candidate = UntrustedModelCandidate {
+            model_id: "qwen3-pinned".into(),
+            model_revision: "rev-1".into(),
+            kind: "arkhe/model-intervention-candidate/v1".into(),
+            grammar_schema_digest: Digest32::blake3(b"AKG:WORLD:SCHEMA:v1\0", b"{}"),
+            payload_bytes: payload.to_vec(),
+            causal_parents: vec![],
+            policy_digest: None,
+        };
+        host.admit_model_candidate(&candidate, b"", b"").unwrap()
+    }
+
+    #[test]
+    fn verifies_valid_interventions_and_scores_predictions() {
+        let payload = br#"{"interventions":["drain","restart"]}"#;
+        let (cand_ref, reader) = admitted_candidate(payload);
+        let mut initial = WorldState::new();
+        initial.insert("active_conns".into(), StateValue::Int(10));
+        initial.insert("healthy_replicas".into(), StateValue::Int(3));
+        initial.insert("safety_gate_enabled".into(), StateValue::Bool(true));
+
+        let mut claimed = WorldState::new();
+        claimed.insert("active_conns".into(), StateValue::Int(0));
+
+        let scenario = SimulationScenario {
+            scenario_id: "drain-node-1".into(),
+            candidate_evidence_ref: cand_ref,
+            initial_state: initial,
+            invariants: vec![
+                CausalInvariant::MinInt {
+                    key: "healthy_replicas".into(),
+                    min: 2,
+                },
+                CausalInvariant::Immutable {
+                    key: "safety_gate_enabled".into(),
+                },
+            ],
+            interventions: vec![StateIntervention {
+                intervention_id: "step-1-drain".into(),
+                preconditions: vec![StateCondition::AtLeast {
+                    key: "healthy_replicas".into(),
+                    min: 2,
+                }],
+                effects: vec![StateEffect::AddInt {
+                    key: "active_conns".into(),
+                    delta: -10,
+                }],
+                claimed_outcome: claimed,
+            }],
+        };
+
+        let (verdict, forecast, wer) = verify_interventions(&scenario, payload, &reader).unwrap();
+        assert!(verdict.valid);
+        assert_eq!(verdict.causal_score_bps, 10_000);
+        assert_eq!(verdict.uncertainty_bps, 0);
+        assert_eq!(forecast.uncertainty_bps, 0);
+        assert_eq!(wer.confidence_bps, Some(10_000));
+        assert_eq!(wer.evidence_refs, vec![cand_ref]);
+    }
+
+    #[test]
+    fn rejects_invariant_violation_and_ungrounded_candidate() {
+        let payload = br#"{"interventions":["disable_safety"]}"#;
+        let (cand_ref, reader) = admitted_candidate(payload);
+        let mut initial = WorldState::new();
+        initial.insert("safety_gate_enabled".into(), StateValue::Bool(true));
+
+        let scenario = SimulationScenario {
+            scenario_id: "unsafe-mutation".into(),
+            candidate_evidence_ref: cand_ref,
+            initial_state: initial,
+            invariants: vec![CausalInvariant::Immutable {
+                key: "safety_gate_enabled".into(),
+            }],
+            interventions: vec![StateIntervention {
+                intervention_id: "step-1".into(),
+                preconditions: vec![],
+                effects: vec![StateEffect::Set {
+                    key: "safety_gate_enabled".into(),
+                    value: StateValue::Bool(false),
+                }],
+                claimed_outcome: WorldState::new(),
+            }],
+        };
+
+        assert_eq!(
+            verify_interventions(&scenario, payload, &reader).unwrap_err(),
+            "causal invariant violated: Immutable"
+        );
+        let empty = EvidenceReader::from_snapshot(vec![]).unwrap();
+        assert_eq!(
+            verify_interventions(&scenario, payload, &empty).unwrap_err(),
+            "evidence record missing from snapshot"
+        );
+    }
+}

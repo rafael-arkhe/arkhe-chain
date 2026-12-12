@@ -25,6 +25,7 @@ import numpy as np
 
 DEFAULT_ALLOWED_SCOPES: tuple[str, ...] = (
     "lifelong_projector.encoder",
+    "meta_controller.parameters",
     "meta_controller.replay_capacity",
 )
 
