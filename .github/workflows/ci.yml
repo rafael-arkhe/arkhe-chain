@@ -235,6 +235,34 @@ jobs:
           path: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/
           if-no-files-found: warn
           retention-days: 30
+  pix-integration:
+    # integration/arkhe-pix is an independent workspace (config/architecture.json):
+    # Pix receipt verification, key-free BCB gateway client (arkhe-pix-bcb), and
+    # native ICP-Brasil X.509/mTLS/HSM adapters (arkhe-pix-bcb-native).
+    # Offline: local fixtures and loopback listeners only, no live BCB/PSP calls.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: python scripts/record_gate.py pix-format -- cargo fmt --manifest-path integration/arkhe-pix/Cargo.toml --all --check
+      - run: python scripts/record_gate.py pix-clippy -- cargo clippy --manifest-path integration/arkhe-pix/Cargo.toml --workspace --all-targets --locked -- -D warnings
+      - run: python scripts/record_gate.py pix-clippy-native -- cargo clippy --manifest-path integration/arkhe-pix/Cargo.toml -p arkhe-pix-bcb-native --all-targets --all-features --locked -- -D warnings
+      - run: python scripts/record_gate.py pix-tests -- cargo test --manifest-path integration/arkhe-pix/Cargo.toml --workspace --locked
+      - run: python scripts/record_gate.py pix-native-tests -- cargo test --manifest-path integration/arkhe-pix/Cargo.toml -p arkhe-pix-bcb-native --features x509,psp-http --locked
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: execution-${{ github.job }}-${{ github.run_attempt }}
+          path: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/
+          if-no-files-found: warn
+          retention-days: 30
   persistent-runtime:
     runs-on: ubuntu-latest
     timeout-minutes: 60
