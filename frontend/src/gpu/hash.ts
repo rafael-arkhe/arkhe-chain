@@ -8,7 +8,10 @@ async function ensureBlake3WasmInitialized(): Promise<void> {
   const maybeDefault = (blake3Wasm as unknown as { default?: () => Promise<unknown> }).default;
   if (typeof maybeDefault === 'function') {
     if (!wasmInitPromise) {
-      wasmInitPromise = maybeDefault();
+      wasmInitPromise = maybeDefault().catch((err) => {
+        wasmInitPromise = null;
+        throw err;
+      });
     }
     await wasmInitPromise;
   }
