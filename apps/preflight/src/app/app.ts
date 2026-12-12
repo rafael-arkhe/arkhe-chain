@@ -15,6 +15,7 @@ import {I18nService} from './services/i18n.service';
 import {SOLANA_CLUSTERS, SolanaCluster} from './models/solana.types';
 import {buildSampleScenarios, SampleScenario} from './services/sample-ledgers';
 import {clopperPearsonUpper, sha256Sync, base58Encode} from './services/crypto-utils';
+import {VERIFIER_METADATA} from '../verifier-metadata';
 
 export type NavTab = 
   | 'cockpit' 
@@ -56,6 +57,7 @@ export interface MmrEdgeVisual {
   }
 })
 export class App {
+  readonly verifierMetadata = VERIFIER_METADATA;
   private verifier = inject(ArkheVerifierService);
   readonly solanaService = inject(SolanaWeb3Service);
   readonly i18n = inject(I18nService);
@@ -665,7 +667,7 @@ export class App {
 
     const lines: string[] = [];
     lines.push('═'.repeat(74));
-    lines.push(`ARKHE PREFLIGHT v23 — MODO ${rep.mode.toUpperCase()} (11 out 2026)`);
+    lines.push(`ARKHE PREFLIGHT ${this.verifierMetadata.versionTag} — MODO ${rep.mode.toUpperCase()} (${this.verifierMetadata.releaseDateLabel})`);
     lines.push('═'.repeat(74));
     lines.push(`Online: ${this.online()} | RPC: ${this.solanaRpcUrl()}`);
     if (rep.requireTrustPolicy) {
@@ -731,7 +733,7 @@ export class App {
     const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(this.rawJsonString());
     const downloadAnchor = document.createElement('a');
     downloadAnchor.setAttribute('href', dataStr);
-    downloadAnchor.setAttribute('download', `arkhe_ledger_${this.currentLedger().target_a.title.slice(0, 10).toLowerCase().replace(/[^a-z0-9]/g, '_')}_v23.json`);
+    downloadAnchor.setAttribute('download', `arkhe_ledger_${this.currentLedger().target_a.title.slice(0, 10).toLowerCase().replace(/[^a-z0-9]/g, '_')}_${this.verifierMetadata.versionTag}.json`);
     document.body.appendChild(downloadAnchor);
     downloadAnchor.click();
     downloadAnchor.remove();
