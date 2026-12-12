@@ -1,6 +1,10 @@
+#![forbid(unsafe_code)]
+
 use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32};
 
-#[derive(Debug, Clone)]
+pub mod dream_rsi;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proposal {
     pub baseline_ref: Digest32,
     pub candidate_ref: Digest32,

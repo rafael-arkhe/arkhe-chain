@@ -51,11 +51,15 @@ A allowlist não prova ausência de código malicioso dentro de dependências ap
 
 ## Estado conferido
 
-Não existem self_model.rs, simulator.rs ou dream_rsi.rs nesta árvore. A função
-metacognitiva assess ainda usa confiança fixa; simulate e propose são interfaces
-básicas. Este SDK não implementa calibração histórica, Dream-RSI, quórum humano,
-novos mecanismos de pinning ou uma prova de eficácia em nível de AGI. Propostas
-continuam sem autorização: o kernel mantém a decisão de admissão.
+Esta árvore implementa:
+- `arkhe-cognition-sdk`: `HostAdmission::admit_model_candidate`, `UntrustedModelCandidate` e `EvidenceReader::verify_payload` para autenticar candidatos de modelos externos em snapshots imutáveis antes da leitura cognitiva.
+- `arkhe-perception::structured`: validação de esquema JSON em nível de byte via `llguidance` e ancoragem de candidatos em `EvidenceReader`.
+- `arkhe-world-model::simulator` (`simulator.rs`): simulador causal determinístico que valida pré-condições, efeitos e invariantes de domínio.
+- `arkhe-agent::verified_plan`: validação via `llguidance`, verificação sequencial de pré-condições e exigência de rollback para passos protegidos.
+- `arkhe-metacognition::self_model` (`self_model.rs`) e `assess_calibrated`: calibração histórica por coorte em modo fail-closed.
+- `arkhe-learning::dream_rsi` (`dream_rsi.rs`): avaliação em modo sombra (shadow-run) com referência obrigatória de rollback.
+
+As funções básicas (`observe`, `simulate`, `plan`, `assess`, `propose`) permanecem preservadas para compatibilidade. Propostas e verificações cognitivas continuam sem autorização: o kernel mantém a decisão de admissão no `ContainmentGate`. Este SDK não realiza fine-tuning online nem constitui prova de eficácia em nível de AGI.
 
 Validação: `python scripts/cognition_conformance.py` e
 `python scripts/check_architecture.py`.

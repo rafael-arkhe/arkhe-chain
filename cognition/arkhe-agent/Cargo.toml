@@ -9,3 +9,4 @@ arkhe-cognition-sdk = { path = "../arkhe-cognition-sdk" }
 
 serde.workspace = true
 serde_json.workspace = true
+llguidance = "1.2"

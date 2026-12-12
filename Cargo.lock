@@ -184,6 +184,7 @@ name = "arkhe-agent"
 version = "0.1.0"
 dependencies = [
  "arkhe-cognition-sdk",
+ "llguidance",
  "serde",
  "serde_json",
 ]
@@ -471,6 +472,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-cognition-sdk",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -600,6 +602,7 @@ name = "arkhe-perception"
 version = "0.1.0"
 dependencies = [
  "arkhe-cognition-sdk",
+ "llguidance",
  "serde",
  "serde_json",
 ]
@@ -647,6 +650,7 @@ name = "arkhe-runtime"
 version = "0.1.0"
 dependencies = [
  "arkhe-agent",
+ "arkhe-cognition-sdk",
  "arkhe-core",
  "arkhe-exec-adapter",
  "arkhe-governance",
@@ -834,6 +838,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-cognition-sdk",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

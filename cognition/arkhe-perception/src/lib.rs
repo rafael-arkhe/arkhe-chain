@@ -11,6 +11,7 @@ pub mod clock;
 pub mod engine;
 pub mod lockfree;
 pub mod proprioceptive;
+pub mod structured;
 pub mod vision;
 
 use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32};

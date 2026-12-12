@@ -93,3 +93,182 @@ fn real_modules_and_containment_rejections() {
         ));
     }
 }
+
+#[test]
+fn sandboxed_model_pipeline_verified_in_rust_and_gated_by_containment() {
+    use arkhe_agent::verified_plan::{plan_schema_digest, plan_verified, PLAN_CANDIDATE_KIND};
+    use arkhe_cognition_sdk::{HostAdmission, UntrustedModelCandidate};
+    use arkhe_learning::dream_rsi::{evaluate_shadow_run, ShadowRunInput, ShadowTraceEntry};
+    use arkhe_metacognition::self_model;
+    use arkhe_perception::structured::{
+        observe_verified_candidate, perception_schema_digest, PERCEPTION_CANDIDATE_KIND,
+    };
+    use arkhe_world_model::simulator::{
+        verify_interventions, CausalInvariant, Intervention, SimulationScenario, StateCondition,
+        StateEffect, StateValue, WorldState,
+    };
+
+    let intent = intent();
+    let policy = PolicyBinding {
+        policy_id: "test".into(),
+        version: 1,
+        policy_digest: Digest32::ZERO,
+    };
+
+    let mut host = HostAdmission::default();
+
+    // 1. Sandboxed perception candidate -> HostAdmission -> EvidenceReader -> llguidance verifier
+    let perc_raw = br#"{"domain":"ops","summary":"node-2 high cpu","facts":[{"key":"node","value":"node-2"}],"confidence_bps":8200}"#;
+    let (perc_ref, reader) = host
+        .admit_model_candidate(
+            &UntrustedModelCandidate {
+                model_id: "qwen3-pinned".into(),
+                model_revision: "rev-2026".into(),
+                kind: PERCEPTION_CANDIDATE_KIND.into(),
+                grammar_schema_digest: perception_schema_digest(),
+                payload_bytes: perc_raw.to_vec(),
+                causal_parents: vec![],
+                policy_digest: None,
+            },
+            b"",
+            b"",
+        )
+        .unwrap();
+    let (_, _, perc_wer) = observe_verified_candidate(perc_ref, perc_raw, &reader).unwrap();
+
+    // 2. Sandboxed plan candidate -> HostAdmission -> EvidenceReader -> llguidance + precondition verifier
+    let plan_raw = br#"{"intent_summary":"drain node-2","steps":[{"step_id":"s1","action":"drain","protected":true,"preconditions":["node_healthy"],"effects":["node_drained"]}],"rollback_action":"undrain","confidence_bps":8000}"#;
+    let (plan_ref, reader) = host
+        .admit_model_candidate(
+            &UntrustedModelCandidate {
+                model_id: "qwen3-pinned".into(),
+                model_revision: "rev-2026".into(),
+                kind: PLAN_CANDIDATE_KIND.into(),
+                grammar_schema_digest: plan_schema_digest(),
+                payload_bytes: plan_raw.to_vec(),
+                causal_parents: vec![perc_ref],
+                policy_digest: None,
+            },
+            b"",
+            b"",
+        )
+        .unwrap();
+    let (_, plan_wer) = plan_verified(
+        &intent,
+        plan_ref,
+        plan_raw,
+        &["node_healthy".into()],
+        &reader,
+    )
+    .unwrap();
+
+    // 3. Deterministic causal simulation in arkhe-world-model::simulator
+    let mut initial = WorldState::new();
+    initial.insert("replicas".into(), StateValue::Int(3));
+    initial.insert("safety_enabled".into(), StateValue::Bool(true));
+    let mut claimed = WorldState::new();
+    claimed.insert("replicas".into(), StateValue::Int(2));
+    let scenario = SimulationScenario {
+        scenario_id: "drain-node-2".into(),
+        candidate_evidence_ref: plan_ref,
+        initial_state: initial,
+        invariants: vec![
+            CausalInvariant::MinInt {
+                key: "replicas".into(),
+                min: 2,
+            },
+            CausalInvariant::Immutable {
+                key: "safety_enabled".into(),
+            },
+        ],
+        interventions: vec![Intervention {
+            intervention_id: "s1".into(),
+            preconditions: vec![StateCondition::AtLeast {
+                key: "replicas".into(),
+                min: 2,
+            }],
+            effects: vec![StateEffect::AddInt {
+                key: "replicas".into(),
+                delta: -1,
+            }],
+            claimed_outcome: claimed,
+        }],
+    };
+    let (sim_verdict, _, world_wer) = verify_interventions(&scenario, plan_raw, &reader).unwrap();
+    assert!(sim_verdict.valid);
+    assert_eq!(sim_verdict.causal_score_bps, 10_000);
+
+    // 4. Dream-RSI shadow run comparing baseline vs candidate with mandatory rollback_ref
+    let (cand_trace_ref, reader) = host
+        .admit_model_candidate(
+            &UntrustedModelCandidate {
+                model_id: "qwen3-candidate".into(),
+                model_revision: "rev-2026-b".into(),
+                kind: "arkhe/shadow-trace/v1".into(),
+                grammar_schema_digest: perception_schema_digest(),
+                payload_bytes: br#"{"ok":true}"#.to_vec(),
+                causal_parents: vec![plan_ref],
+                policy_digest: None,
+            },
+            b"",
+            b"",
+        )
+        .unwrap();
+    let (shadow_cmp, dream_wer) = evaluate_shadow_run(
+        &ShadowRunInput {
+            baseline_ref: perc_ref,
+            candidate_ref: cand_trace_ref,
+            rollback_ref: perc_ref,
+            baseline_traces: vec![ShadowTraceEntry {
+                task_id: "t1".into(),
+                evidence_ref: perc_ref,
+                correct: false,
+                format_valid: false,
+                predicted_bps: 7000,
+                latency_ms: 50,
+            }],
+            candidate_traces: vec![ShadowTraceEntry {
+                task_id: "t1".into(),
+                evidence_ref: cand_trace_ref,
+                correct: true,
+                format_valid: true,
+                predicted_bps: 9000,
+                latency_ms: 40,
+            }],
+            min_accuracy_gain_bps: 1000,
+            max_ece_regression_bps: 500,
+        },
+        &reader,
+    )
+    .unwrap();
+    assert!(shadow_cmp.recommended_for_review);
+
+    // 5. Cohort-calibrated metacognition fails closed when history is insufficient
+    let cohort = Digest32::blake3(b"AKG:COHORT:v1\0", b"ops");
+    let (meta_assessment, cal_report, meta_wer) = arkhe_metacognition::assess_calibrated(
+        plan_wer.input_digest,
+        plan_wer.output_digest,
+        plan_ref,
+        8000,
+        cohort,
+        5,
+        &[],
+        &reader,
+    )
+    .unwrap();
+    assert_eq!(
+        cal_report.status(),
+        self_model::HistoryStatus::InsufficientHistory
+    );
+    assert_eq!(meta_assessment.confidence_bps, None);
+
+    // 6. ContainmentGate still rejects direct authorization without admitted lookup
+    let allow = ContainmentGate::new(Resolver(PolicyVerdict::Allow));
+    for record in [perc_wer, plan_wer, world_wer, dream_wer, meta_wer] {
+        assert!(matches!(
+            allow.authorize(&intent, Some(&record), &policy),
+            AuthorizationDecision::Reject { reason }
+                if reason == "integration requires admitted evidence lookup"
+        ));
+    }
+}

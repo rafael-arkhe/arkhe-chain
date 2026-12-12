@@ -1,5 +1,10 @@
+#![forbid(unsafe_code)]
+
 use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32};
 
+pub mod simulator;
+
+#[derive(Debug, Clone)]
 pub struct Forecast {
     pub scenario_digest: Digest32,
     pub forecast_digest: Digest32,
