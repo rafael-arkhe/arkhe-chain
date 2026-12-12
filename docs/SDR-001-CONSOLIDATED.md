@@ -2,7 +2,7 @@
 
 > Documento derivado exclusivamente dos registros de rastreio do repositório.
 > Não concede autoridade, não sela runtime e não declara freeze.
-> Gerado em: 2026-12-12T20:14:36Z
+> Gerado em: 2026-12-12T20:13:44Z
 > Comando: `python scripts/generate_sdr.py`
 
 ## Fontes
@@ -10,7 +10,7 @@
 | Registro | Caminho | SHA-256 |
 | --- | --- | --- |
 | implementation-backlog | `config/implementation-backlog.json` | `8c5a465205b58f3d…` |
-| capability-status | `config/capability-status.json` | `b158969f2b36a093…` |
+| capability-status | `config/capability-status.json` | `c1eda5da4213adaa…` |
 | e01-onboarding-backlog | `config/e01-onboarding-backlog.json` | `8d9ac1831807bcce…` |
 | architecture | `config/architecture.json` | `f00eb56353f01093…` |
 
@@ -68,12 +68,12 @@ Prioridades: `P1`=10, `P0`=3, `P2`=2.
 | intra-documents | `LOCAL_APPLICATION_PROFILE` | `apps/arkhe-intra/lib/documents.mjs` |
 | candidate-runtime | `OBSERVATIONS_COMPLETE` | `config/runtime-unified-contract.json` |
 | rsi-general | `NOT_DEMONSTRATED` | `cognition/arkhe-learning/src/lib.rs` |
-| historical-calibration | `HOST_POSTGRES_AND_SYNTHETIC_TESTED` | `cognition/arkhe-metacognition/src/self_model.rs` |
+| historical-calibration | `PROJECTION_AND_POSTGRES_E2E_TESTED` | `cognition/arkhe-metacognition/src/self_model.rs; orchestration/arkhe-runtime/src/calibration.rs` |
 | mmr-anchor-devnet | `DEVNET_MATRIX_AND_CONTROLLED_RECOVERY_TESTED` | `scripts/poc_e01_devnet.mjs` |
 
 Estado global da arquitetura: `CANDIDATE_NOT_FROZEN`.
 
-Distribuição por status: `CANONICALIZATION_ONLY`=2, `DEVNET_MATRIX_AND_CONTROLLED_RECOVERY_TESTED`=1, `ED25519_PROFILE_TESTED`=1, `HOST_POSTGRES_AND_SYNTHETIC_TESTED`=1, `IMPLEMENTED`=1, `INTERFACE_CONTRACT_TESTED`=1, `LOCAL_APPLICATION_PROFILE`=1, `NOT_DEMONSTRATED`=1, `OBSERVATIONS_COMPLETE`=1, `OFFLINE_VECTORS_AND_MCP_TESTED`=1.
+Distribuição por status: `CANONICALIZATION_ONLY`=2, `DEVNET_MATRIX_AND_CONTROLLED_RECOVERY_TESTED`=1, `ED25519_PROFILE_TESTED`=1, `IMPLEMENTED`=1, `INTERFACE_CONTRACT_TESTED`=1, `LOCAL_APPLICATION_PROFILE`=1, `NOT_DEMONSTRATED`=1, `OBSERVATIONS_COMPLETE`=1, `OFFLINE_VECTORS_AND_MCP_TESTED`=1, `PROJECTION_AND_POSTGRES_E2E_TESTED`=1.
 
 ## Coorte E01
 

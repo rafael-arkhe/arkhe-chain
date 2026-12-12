@@ -179,135 +179,146 @@ fn invalid_probability_time_or_threshold_is_rejected() {
 }
 
 #[test]
-fn assess_cohort_with_calibration_populates_confidence_and_binds_refs_when_sufficient() {
-    let (samples, records) = fixture(&[(8200, true), (8400, true), (8600, false), (8800, true)]);
-    let candidate_present = samples[0].prediction_ref;
-    let candidate_missing = Digest32::blake3(b"test", b"unadmitted-ref");
-    let reader = EvidenceReader::from_snapshot(records).unwrap();
-    let input = Digest32::blake3(b"test", b"input");
-    let output = Digest32::blake3(b"test", b"output");
+fn unified_assess_derives_empirical_confidence_and_evidence_coverage() {
+    let (samples, records) = fixture(&[(7200, true), (7400, true), (7600, false), (7800, true)]);
+    let history_reader = EvidenceReader::from_snapshot(records).unwrap();
+    let (report, _) = calibrate_history(cohort(), 4, &samples, &history_reader).unwrap();
+    let report_digest = report.object_digest();
 
-    let (assessment, report, record) = arkhe_metacognition::assess_cohort_with_calibration(
-        input,
-        output,
-        vec![candidate_present, candidate_missing],
+    let report_envelope = EvidenceEnvelope {
+        record_hash: report_digest,
+        kind: arkhe_metacognition::self_model::CALIBRATION_REPORT_KIND.into(),
+        subject: cohort(),
+        payload_digest: report_digest,
+        policy_digest: None,
+        causal_parents: vec![],
+    };
+    let cited_a = Digest32::blake3(b"test:cited", b"a");
+    let cited_missing = Digest32::blake3(b"test:cited", b"missing");
+    let cited_a_envelope = EvidenceEnvelope {
+        record_hash: cited_a,
+        kind: "observed".into(),
+        subject: cohort(),
+        payload_digest: cited_a,
+        policy_digest: None,
+        causal_parents: vec![],
+    };
+    let reader = EvidenceReader::from_snapshot(vec![report_envelope, cited_a_envelope]).unwrap();
+
+    // Hot-path assess only receives the report envelope + candidate refs, NOT raw history.
+    let (assessment, record) = arkhe_metacognition::assess_with_snapshot(
         cohort(),
-        8500,
-        4,
-        &samples,
-        &reader,
-    )
-    .unwrap();
-
-    assert_eq!(report.status(), HistoryStatus::DescriptiveMetricsAvailable);
+        Digest32::blake3(b"test:out", b"1"),
+        vec![cited_a, cited_missing],
+        Some(arkhe_metacognition::CalibrationSnapshotContext {
+            report: Some(&report),
+            predicted_bps: 7500,
+            evidence: &reader,
+        }),
+    );
+    // 3/4 successes in bin 7000..=7999 -> 7500 bps.
+    assert_eq!(assessment.confidence_bps, Some(7500));
+    assert_eq!(record.confidence_bps, Some(7500));
     assert_eq!(
         assessment.calibration_status,
         HistoryStatus::DescriptiveMetricsAvailable
     );
     assert_eq!(assessment.sample_count, 4);
-    // 3 successes out of 4 in bin 8 (8000..=8999) => 7500 bps.
-    assert_eq!(assessment.confidence_bps, Some(7500));
-    // 1 of 2 candidate evidence_refs present in snapshot => 5000 bps.
+    assert_eq!(assessment.brier_score_ppm, report.brier_score_ppm());
+    assert_eq!(
+        assessment.expected_calibration_error_bps,
+        report.expected_calibration_error_bps()
+    );
+    // 1 of 2 candidate evidence_refs verified in snapshot -> 5000 bps.
     assert_eq!(assessment.evidence_coverage_bps, Some(5000));
-    assert_eq!(record.confidence_bps, Some(7500));
-    assert_eq!(record.input_digest, input);
-    assert_eq!(record.output_digest, output);
     assert!(assessment
         .uncertainty
-        .contains(&report.object_digest().to_hex()));
-    assert_eq!(
-        record.uncertainty_note.as_deref(),
-        Some(assessment.uncertainty.as_str())
+        .contains(&report.history_digest().to_hex()));
+    assert!(assessment.uncertainty.contains("samples=4"));
+    assert!(record.evidence_refs.contains(&report_digest));
+
+    // Empty candidate refs -> evidence_coverage_bps is None.
+    let (no_refs, _) = arkhe_metacognition::assess_with_snapshot(
+        cohort(),
+        Digest32::blake3(b"test:out", b"2"),
+        vec![],
+        Some(arkhe_metacognition::CalibrationSnapshotContext {
+            report: Some(&report),
+            predicted_bps: 7500,
+            evidence: &reader,
+        }),
     );
-    assert!(record.evidence_refs.contains(&candidate_present));
-    assert!(record.evidence_refs.contains(&candidate_missing));
-    for sample in &samples {
-        assert!(record.evidence_refs.contains(&sample.prediction_ref));
-        assert!(record.evidence_refs.contains(&sample.outcome_ref));
-    }
+    assert_eq!(no_refs.confidence_bps, Some(7500));
+    assert_eq!(no_refs.evidence_coverage_bps, None);
+
+    // Empty bin (2000..=2999 has 0 samples) -> fails closed to None.
+    let (empty_bin, _) = arkhe_metacognition::assess_with_snapshot(
+        cohort(),
+        Digest32::blake3(b"test:out", b"3"),
+        vec![cited_a],
+        Some(arkhe_metacognition::CalibrationSnapshotContext {
+            report: Some(&report),
+            predicted_bps: 2500,
+            evidence: &reader,
+        }),
+    );
+    assert_eq!(empty_bin.confidence_bps, None);
+    assert_eq!(empty_bin.evidence_coverage_bps, Some(10_000));
 }
 
 #[test]
-fn assess_cohort_with_calibration_returns_none_on_insufficient_history() {
-    let (samples, records) = fixture(&[(8500, true), (8600, true)]);
-    let reader = EvidenceReader::from_snapshot(records).unwrap();
-    let input = Digest32::blake3(b"test", b"input-low");
-    let output = Digest32::blake3(b"test", b"output-low");
+fn unified_assess_fails_closed_on_tampered_or_insufficient_report() {
+    let (samples, records) = fixture(&[(8000, true), (8200, true)]);
+    let history_reader = EvidenceReader::from_snapshot(records).unwrap();
+    let (insufficient, _) = calibrate_history(cohort(), 10, &samples, &history_reader).unwrap();
+    let insuf_digest = insufficient.object_digest();
 
-    let (assessment, report, record) = arkhe_metacognition::assess_cohort_with_calibration(
-        input,
-        output,
-        vec![samples[0].prediction_ref],
+    let insuf_env = EvidenceEnvelope {
+        record_hash: insuf_digest,
+        kind: arkhe_metacognition::self_model::CALIBRATION_REPORT_KIND.into(),
+        subject: cohort(),
+        payload_digest: insuf_digest,
+        policy_digest: None,
+        causal_parents: vec![],
+    };
+    let reader = EvidenceReader::from_snapshot(vec![insuf_env]).unwrap();
+
+    // InsufficientHistory -> confidence_bps is None, staleness surfaced.
+    let (assessment, _) = arkhe_metacognition::assess_with_snapshot(
         cohort(),
-        8500,
-        10,
-        &samples,
-        &reader,
-    )
-    .unwrap();
-
-    assert_eq!(report.status(), HistoryStatus::InsufficientHistory);
-    assert_eq!(
-        assessment.calibration_status,
-        HistoryStatus::InsufficientHistory
+        Digest32::blake3(b"test:out", b"insuf"),
+        vec![],
+        Some(arkhe_metacognition::CalibrationSnapshotContext {
+            report: Some(&insufficient),
+            predicted_bps: 8100,
+            evidence: &reader,
+        }),
     );
     assert_eq!(assessment.confidence_bps, None);
-    assert_eq!(record.confidence_bps, None);
-    assert_eq!(assessment.evidence_coverage_bps, Some(10_000));
     assert!(assessment
         .uncertainty
-        .contains("insufficient cohort history"));
-    assert!(assessment
-        .uncertainty
-        .contains(&report.object_digest().to_hex()));
-}
+        .contains(&insufficient.history_digest().to_hex()));
+    assert!(assessment.uncertainty.contains("samples=2"));
 
-#[test]
-fn assess_cohort_with_calibration_returns_none_for_empty_candidate_bin() {
-    let (samples, records) = fixture(&[(1500, true), (1800, false), (1200, true)]);
-    let reader = EvidenceReader::from_snapshot(records).unwrap();
-    let input = Digest32::blake3(b"test", b"input-empty-bin");
-    let output = Digest32::blake3(b"test", b"output-empty-bin");
-
-    // Candidate predicted_bps = 9500 falls in bin 9, which has 0 samples even though
-    // cohort total count (3) meets minimum_samples (3).
-    let (assessment, report, record) = arkhe_metacognition::assess_cohort_with_calibration(
-        input,
-        output,
+    // Tampered report (JSON mutated after envelope admission) -> fails closed.
+    let mut json_val = serde_json::to_value(&insufficient).unwrap();
+    json_val["status"] = serde_json::json!("DescriptiveMetricsAvailable");
+    let tampered: arkhe_metacognition::self_model::CalibrationReport =
+        serde_json::from_value(json_val).unwrap();
+    let (tampered_assessment, _) = arkhe_metacognition::assess_with_snapshot(
+        cohort(),
+        Digest32::blake3(b"test:out", b"tampered"),
         vec![],
-        cohort(),
-        9500,
-        3,
-        &samples,
-        &reader,
-    )
-    .unwrap();
-
-    assert_eq!(report.status(), HistoryStatus::DescriptiveMetricsAvailable);
-    assert_eq!(assessment.confidence_bps, None);
-    assert_eq!(record.confidence_bps, None);
-    assert_eq!(assessment.evidence_coverage_bps, None);
-    assert!(assessment.uncertainty.contains("empty bin 9"));
-    assert!(assessment
+        Some(arkhe_metacognition::CalibrationSnapshotContext {
+            report: Some(&tampered),
+            predicted_bps: 8100,
+            evidence: &reader,
+        }),
+    );
+    assert_eq!(tampered_assessment.confidence_bps, None);
+    assert!(tampered_assessment
         .uncertainty
-        .contains(&report.object_digest().to_hex()));
-}
-
-#[test]
-fn assess_cohort_with_calibration_rejects_out_of_range_predicted_bps() {
-    let reader = EvidenceReader::from_snapshot(vec![]).unwrap();
-    let err = arkhe_metacognition::assess_cohort_with_calibration(
-        cohort(),
-        cohort(),
-        vec![],
-        cohort(),
-        10_001,
-        1,
-        &[],
-        &reader,
-    )
-    .unwrap_err();
-    assert_eq!(err, "invalid predicted_bps");
+        .contains("verification failed"));
 }
 
 #[test]

@@ -3,7 +3,7 @@
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
 use crate::{
-    calibration::HostCalibrationAdapter,
+    calibration::{self, CalibrationEndpoint, CalibrationProjectionService, DEFAULT_MINIMUM_SAMPLES},
     http_error::{resolve_locale, HttpApiError},
     http_routes,
     pg_broker::PgDispatchJournal,
@@ -278,14 +278,18 @@ async fn commit(
                     ));
                 }
                 Reservation::Acquired => {
-                    let out = dispatch.executor.execute(&work.intent).await.map_err(|_| {
-                        HttpApiError::new(
-                            StatusCode::BAD_GATEWAY,
-                            locale,
-                            "DISPATCH_EXTERNAL_UNCERTAIN",
-                            "http.error.DISPATCH_EXTERNAL_UNCERTAIN",
-                        )
-                    })?;
+                    let out = dispatch
+                        .executor
+                        .execute(&work.intent)
+                        .await
+                        .map_err(|_| {
+                            HttpApiError::new(
+                                StatusCode::BAD_GATEWAY,
+                                locale,
+                                "DISPATCH_EXTERNAL_UNCERTAIN",
+                                "http.error.DISPATCH_EXTERNAL_UNCERTAIN",
+                            )
+                        })?;
                     dispatch
                         .journal
                         .complete(&work.intent.requested_by, op_id, binding, &out)
@@ -379,7 +383,14 @@ async fn object(
 ) -> Result<Vec<u8>, ApiError> {
     let locale = resolve_locale(&headers);
     authenticate(&headers, &s, locale)?;
-    if !matches!(kind.as_str(), "WorkIntent" | "WorkerExecutionRecord") {
+    if !matches!(
+        kind.as_str(),
+        "WorkIntent"
+            | "WorkerExecutionRecord"
+            | "CalibrationPrediction"
+            | "CalibrationOutcome"
+            | "CalibrationReport"
+    ) {
         return Err(HttpApiError::new(
             StatusCode::NOT_FOUND,
             locale,
@@ -408,193 +419,6 @@ async fn object(
         })
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IngestPredictionRequest {
-    pub cohort_id: String,
-    pub prediction_id: String,
-    pub predicted_bps: u16,
-    pub predicted_at: i64,
-}
-
-async fn ingest_prediction(
-    State(s): State<Arc<LiveState>>,
-    headers: HeaderMap,
-    Json(req): Json<IngestPredictionRequest>,
-) -> Result<Json<Value>, ApiError> {
-    let locale = resolve_locale(&headers);
-    authenticate(&headers, &s, locale)?;
-    let adapter = HostCalibrationAdapter::new(s.store.clone());
-    let receipt = adapter
-        .ingest_prediction(
-            &req.cohort_id,
-            &req.prediction_id,
-            req.predicted_bps,
-            req.predicted_at,
-        )
-        .await
-        .map_err(|reason| {
-            HttpApiError::new(
-                StatusCode::BAD_REQUEST,
-                locale,
-                "EVIDENCE_COMMIT_FAILED",
-                "http.error.EVIDENCE_COMMIT_FAILED",
-            )
-            .with_field("detail", Value::String(reason))
-        })?;
-    Ok(Json(json!({
-        "record_hash": receipt.record_hash.to_hex(),
-        "cohort_digest": receipt.cohort.to_hex(),
-        "payload_digest": receipt.payload_digest.to_hex(),
-    })))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IngestOutcomeRequest {
-    pub prediction_ref: String,
-    pub observed: bool,
-    pub resolved_at: i64,
-}
-
-async fn ingest_outcome(
-    State(s): State<Arc<LiveState>>,
-    headers: HeaderMap,
-    Json(req): Json<IngestOutcomeRequest>,
-) -> Result<Json<Value>, ApiError> {
-    let locale = resolve_locale(&headers);
-    authenticate(&headers, &s, locale)?;
-    let pred_ref = digest(&req.prediction_ref, locale)?;
-    let adapter = HostCalibrationAdapter::new(s.store.clone());
-    let receipt = adapter
-        .ingest_outcome(pred_ref, req.observed, req.resolved_at)
-        .await
-        .map_err(|reason| {
-            HttpApiError::new(
-                StatusCode::BAD_REQUEST,
-                locale,
-                "EVIDENCE_COMMIT_FAILED",
-                "http.error.EVIDENCE_COMMIT_FAILED",
-            )
-            .with_field("detail", Value::String(reason))
-        })?;
-    Ok(Json(json!({
-        "record_hash": receipt.record_hash.to_hex(),
-        "prediction_ref": receipt.prediction_ref.to_hex(),
-        "payload_digest": receipt.payload_digest.to_hex(),
-    })))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CalibrationAssessRequest {
-    pub cohort_id: String,
-    pub input_digest: String,
-    pub output_digest: String,
-    #[serde(default)]
-    pub evidence_refs: Vec<String>,
-    pub predicted_bps: u16,
-    pub minimum_samples: u32,
-    #[serde(default)]
-    pub intent: Option<WorkIntent>,
-}
-
-async fn assess_calibration(
-    State(s): State<Arc<LiveState>>,
-    headers: HeaderMap,
-    Json(req): Json<CalibrationAssessRequest>,
-) -> Result<Json<Value>, ApiError> {
-    let locale = resolve_locale(&headers);
-    authenticate(&headers, &s, locale)?;
-    if let Some(ref intent) = req.intent {
-        if intent.requested_by != s.actor {
-            return Err(HttpApiError::new(
-                StatusCode::FORBIDDEN,
-                locale,
-                "ACTOR_MISMATCH",
-                "http.error.ACTOR_MISMATCH",
-            ));
-        }
-    }
-    let input_digest = digest(&req.input_digest, locale)?;
-    let output_digest = digest(&req.output_digest, locale)?;
-    let mut evidence_refs = Vec::with_capacity(req.evidence_refs.len());
-    for raw in &req.evidence_refs {
-        evidence_refs.push(digest(raw, locale)?);
-    }
-
-    let adapter = HostCalibrationAdapter::new(s.store.clone());
-    let (assessment, report, worker_record) = adapter
-        .assess_cohort(
-            &req.cohort_id,
-            input_digest,
-            output_digest,
-            evidence_refs,
-            req.predicted_bps,
-            req.minimum_samples,
-        )
-        .await
-        .map_err(|reason| {
-            HttpApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                locale,
-                "AUTHORIZATION_REJECTED",
-                "http.error.AUTHORIZATION_REJECTED",
-            )
-            .with_field("detail", Value::String(reason))
-        })?;
-
-    let intent = req.intent.unwrap_or_else(|| WorkIntent {
-        requested_by: s.actor.clone(),
-        intent_type: WorkIntentType::Simulate,
-        target: input_digest,
-        parameters_digest: output_digest,
-        context: vec![],
-        context_refs: vec![],
-        request_identity: RequestIdentity(worker_record.digest()),
-        claimed_created_at: 0,
-    });
-
-    let decision = if classify(&intent.intent_type) == Classification::Protected {
-        let now = current_unix_secs(locale)?;
-        s.runtime
-            .authorize_protected_work(
-                s.store.as_ref(),
-                &intent,
-                &worker_record,
-                &s.policy,
-                None,
-                None,
-                now,
-            )
-            .await
-    } else {
-        s.runtime
-            .authorize_proposed_work(&intent, &worker_record, &s.policy)
-    };
-
-    let authorization_ref = match decision {
-        AuthorizationDecision::Allow { authorization_ref } => authorization_ref,
-        AuthorizationDecision::Reject { reason } => {
-            return Err(HttpApiError::new(
-                StatusCode::FORBIDDEN,
-                locale,
-                "AUTHORIZATION_REJECTED",
-                "http.error.AUTHORIZATION_REJECTED",
-            )
-            .with_field("detail", Value::String(reason)));
-        }
-    };
-
-    Ok(Json(json!({
-        "assessment": assessment,
-        "report": report,
-        "report_digest": report.object_digest().to_hex(),
-        "worker_record": worker_record,
-        "authorization_ref": authorization_ref.to_hex(),
-    })))
-}
-
 pub fn build_router(state: Arc<LiveState>) -> Router {
     let runs = run_report::router(Arc::new(RunEndpoint {
         store: state.store.clone(),
@@ -615,12 +439,14 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
             )],
         },
     }));
-    let calibration = http_routes::calibration_routes(
-        post(ingest_prediction),
-        post(ingest_outcome),
-        post(assess_calibration),
-    )
-    .with_state(state.clone());
+    let calibration_service = Arc::new(
+        CalibrationProjectionService::new(state.store.clone(), DEFAULT_MINIMUM_SAMPLES)
+            .expect("default minimum samples is valid"),
+    );
+    let calibration = calibration::router(Arc::new(CalibrationEndpoint {
+        service: calibration_service,
+        token: state.token.clone(),
+    }));
     http_routes::versioned_routes(
         get(health),
         post(commit),
@@ -632,5 +458,6 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
     .merge(calibration)
     .merge(runs)
     .merge(tasks)
+    .merge(calibration)
     .layer(DefaultBodyLimit::max(262144))
 }

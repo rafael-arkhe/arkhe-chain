@@ -134,9 +134,54 @@ impl EvidenceReader {
     pub fn get(&self, record_hash: Digest32) -> Option<&EvidenceEnvelope> {
         self.records.get(&record_hash)
     }
+    pub fn verify_payload(
+        &self,
+        record_hash: Digest32,
+        payload_domain: &[u8],
+        payload: &[u8],
+    ) -> Result<&EvidenceEnvelope, &'static str> {
+        if record_hash == Digest32::ZERO || payload_domain.is_empty() {
+            return Err("unauthenticated evidence reference");
+        }
+        let envelope = self
+            .records
+            .get(&record_hash)
+            .ok_or("evidence record missing from snapshot")?;
+        if Digest32::blake3(payload_domain, payload) != envelope.payload_digest {
+            return Err("payload digest does not match admitted evidence");
+        }
+        Ok(envelope)
+    }
     pub fn authority(&self) -> &NoSigningAuthority {
         &self.authority
     }
+}
+
+pub const MODEL_CANDIDATE_PAYLOAD_DOMAIN: &[u8] = b"AKG:MODEL:CANDIDATE:PAYLOAD:v1\0";
+pub const MODEL_CANDIDATE_RECORD_DOMAIN: &[u8] = b"AKG:MODEL:CANDIDATE:RECORD:v1\0";
+pub const MODEL_CANDIDATE_SUBJECT_DOMAIN: &[u8] = b"AKG:MODEL:CANDIDATE:SUBJECT:v1\0";
+pub const MAX_MODEL_CANDIDATE_BYTES: usize = 262_144;
+
+/// Untrusted external model output awaiting host authentication and deterministic
+/// Rust verification. This nominal type carries no signing or authorization
+/// capability and cannot be substituted for a `WorkerExecutionRecord`.
+///
+/// ```compile_fail,E0308
+/// use arkhe_cognition_sdk::{UntrustedModelCandidate, worker::WorkerExecutionRecord};
+/// fn require_worker_record(_: WorkerExecutionRecord) {}
+/// fn cannot_substitute(candidate: UntrustedModelCandidate) {
+///     require_worker_record(candidate);
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UntrustedModelCandidate {
+    pub model_id: String,
+    pub model_revision: String,
+    pub kind: String,
+    pub grammar_schema_digest: Digest32,
+    pub payload_bytes: Vec<u8>,
+    pub causal_parents: Vec<Digest32>,
+    pub policy_digest: Option<Digest32>,
 }
 
 /// Bytes the host actually received. Payload, record, subject and policy are
@@ -236,6 +281,63 @@ impl HostAdmission {
         self.admitted.extend(batch);
         self.history = history;
         Ok(reader)
+    }
+
+    /// Authenticates an untrusted external model candidate output into an
+    /// immutable `EvidenceReader` snapshot without mutating host authority state.
+    pub fn admit_model_candidate(
+        &mut self,
+        candidate: &UntrustedModelCandidate,
+        policy_domain: &[u8],
+        policy: &[u8],
+    ) -> Result<(Digest32, EvidenceReader), &'static str> {
+        if candidate.model_id.is_empty()
+            || candidate.model_id != candidate.model_id.trim()
+            || candidate.model_revision.is_empty()
+            || candidate.model_revision != candidate.model_revision.trim()
+            || candidate.kind.is_empty()
+            || candidate.kind != candidate.kind.trim()
+            || candidate.grammar_schema_digest == Digest32::ZERO
+            || candidate.payload_bytes.is_empty()
+            || candidate.payload_bytes.len() > MAX_MODEL_CANDIDATE_BYTES
+        {
+            return Err("invalid model candidate envelope");
+        }
+        let payload_digest =
+            Digest32::blake3(MODEL_CANDIDATE_PAYLOAD_DOMAIN, &candidate.payload_bytes);
+        let subject_bytes = format!("{}:{}", candidate.model_id, candidate.model_revision);
+        let subject = Digest32::blake3(MODEL_CANDIDATE_SUBJECT_DOMAIN, subject_bytes.as_bytes());
+        let mut record_bytes = Vec::new();
+        record_bytes.extend_from_slice(candidate.kind.as_bytes());
+        record_bytes.push(0);
+        record_bytes.extend_from_slice(subject_bytes.as_bytes());
+        record_bytes.push(0);
+        record_bytes.extend_from_slice(&candidate.grammar_schema_digest.0);
+        record_bytes.extend_from_slice(&payload_digest.0);
+        for parent in &candidate.causal_parents {
+            record_bytes.extend_from_slice(&parent.0);
+        }
+        let record_hash = Digest32::blake3(MODEL_CANDIDATE_RECORD_DOMAIN, &record_bytes);
+        let envelope = EvidenceEnvelope {
+            record_hash,
+            kind: candidate.kind.clone(),
+            subject,
+            payload_digest,
+            policy_digest: candidate.policy_digest,
+            causal_parents: candidate.causal_parents.clone(),
+        };
+        let reader = self.admit(vec![PresentedEvidence {
+            envelope,
+            payload_domain: MODEL_CANDIDATE_PAYLOAD_DOMAIN,
+            payload: &candidate.payload_bytes,
+            record_domain: MODEL_CANDIDATE_RECORD_DOMAIN,
+            record_bytes: &record_bytes,
+            subject_domain: MODEL_CANDIDATE_SUBJECT_DOMAIN,
+            subject_bytes: subject_bytes.as_bytes(),
+            policy_domain,
+            policy,
+        }])?;
+        Ok((record_hash, reader))
     }
 }
 
@@ -572,5 +674,50 @@ mod tests {
             vec![parent.record_hash]
         );
         assert!(late_reader.get(parent.record_hash).is_some());
+    }
+
+    #[test]
+    fn host_admission_authenticates_model_candidate_and_rejects_tampering() {
+        let mut host = HostAdmission::default();
+        let schema_digest = Digest32::blake3(b"AKG:SCHEMA:v1\0", b"{\"type\":\"object\"}");
+        let candidate = UntrustedModelCandidate {
+            model_id: "qwen3-pinned".into(),
+            model_revision: "rev-001".into(),
+            kind: "arkhe/model-perception-candidate/v1".into(),
+            grammar_schema_digest: schema_digest,
+            payload_bytes: br#"{"summary":"ok"}"#.to_vec(),
+            causal_parents: vec![],
+            policy_digest: None,
+        };
+        let (record_hash, reader) = host.admit_model_candidate(&candidate, b"", b"").unwrap();
+        let env = reader
+            .verify_payload(
+                record_hash,
+                MODEL_CANDIDATE_PAYLOAD_DOMAIN,
+                &candidate.payload_bytes,
+            )
+            .unwrap();
+        assert_eq!(env.kind, "arkhe/model-perception-candidate/v1");
+        assert_eq!(
+            reader
+                .verify_payload(
+                    record_hash,
+                    MODEL_CANDIDATE_PAYLOAD_DOMAIN,
+                    b"{\"tampered\":1}"
+                )
+                .unwrap_err(),
+            "payload digest does not match admitted evidence"
+        );
+        assert_eq!(
+            host.admit_model_candidate(&candidate, b"", b"")
+                .unwrap_err(),
+            "replayed evidence"
+        );
+        let mut invalid = candidate.clone();
+        invalid.grammar_schema_digest = Digest32::ZERO;
+        assert_eq!(
+            host.admit_model_candidate(&invalid, b"", b"").unwrap_err(),
+            "invalid model candidate envelope"
+        );
     }
 }

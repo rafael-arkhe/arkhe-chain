@@ -82,14 +82,18 @@ async fn admit(
             "http.error.INVALID_EXECUTION_ID",
         ),
     })?;
-    let hash = e.store.commit_verified_worker(&worker).await.map_err(|_| {
-        HttpApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "EVIDENCE_COMMIT_FAILED",
-            "http.error.EVIDENCE_COMMIT_FAILED",
-        )
-    })?;
+    let hash = e
+        .store
+        .commit_verified_worker(&worker)
+        .await
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "EVIDENCE_COMMIT_FAILED",
+                "http.error.EVIDENCE_COMMIT_FAILED",
+            )
+        })?;
     Ok(Json(
         json!({"record_hash":hash.to_hex(),"module_id":worker.module_id}),
     ))
@@ -117,9 +121,9 @@ impl RunReport {
         ] {
             if !is_id(value) {
                 return Err(match field {
-                    "module_id" => "module_id inválido",
-                    "module_version" => "module_version inválido",
-                    _ => "execution_id inválido",
+                    "module_id" => "invalid module_id",
+                    "module_version" => "invalid module_version",
+                    _ => "invalid execution_id",
                 });
             }
         }

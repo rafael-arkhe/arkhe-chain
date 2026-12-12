@@ -40,35 +40,47 @@ coorte/histórico na projeção do relatório. O WorkerExecutionRecord vincula
 histórico, relatório e referências; não concede autoridade e mantém confiança
 ausente. Sua admissão continua dependendo do ContainmentGate.
 
-## Migração e validação
+## Projeção persistente, migração e validação
 
 `SelfAssessment.confidence_bps` e `evidence_coverage_bps` são `Option<u16>`.
 Consumidores devem tratar `None` como desconhecido, sem substituí-lo por zero
-ou um escore presumido. `assess` permanece disponível para chamadores não
-calibrados e não transforma presença de referências em confiança ou cobertura.
-`assess_cohort_with_calibration` (complementando `assess_with_calibration`)
-invoca `self_model::calibrate_history` sobre um snapshot imutável de
-`EvidenceReader` hidratado sob demanda pelo host a partir do PostgreSQL (`PgWormGraph::load_cohort_envelopes` com papel `arkhe_read`,
-RLS obrigatório e limite `MAX_RESOLUTIONS = 100_000`), validado por
-`HostAdmission::admit` em `orchestration/arkhe-runtime/src/calibration.rs` e
-exposto em rotas autenticadas (`/v1/calibration/predictions`,
-`/v1/calibration/outcomes`, `/v1/calibration/assess`) que sempre passam pelo
-`ContainmentGate`. `confidence_bps` só é preenchido com `observed_success_bps`
-da faixa correspondente quando o status do relatório é
-`HistoryStatus::DescriptiveMetricsAvailable` e a faixa possui ao menos uma
-amostra resolvida; caso contrário permanece `None`.
+ou um escore presumido. `assess` sem contexto não transforma presença de
+referências em confiança ou cobertura.
+
+O fluxo unificado de projeção persistente no host funciona em duas camadas:
+
+1. **Ingestão e materialização (`orchestration/arkhe-runtime/src/calibration.rs` e
+   `evidence/arkhe-wormgraph/src/postgres/calibration.rs`)**: rotas autenticadas
+   (`/v1/calibration/predictions`, `/v1/calibration/outcomes`,
+   `/v1/calibration/pairs`) recebem registros de tarefas nativas e do padrão
+   outbox do Intra, validam cada envelope via `HostAdmission::admit`, persistem
+   de forma idempotente em `work_objects`, `wormgraph_records` e na tabela
+   append-only `calibration_pairs` (com RLS por tenant), executam
+   `self_model::calibrate_history` e gravam o `CalibrationReport` canônico e o
+   `WorkerExecutionRecord` em `calibration_snapshots`.
+2. **Avaliação em tempo constante (`assess_with_snapshot`)**: a rota
+   `/v1/calibration/assess` e `CalibrationProjectionService::assess_with_projection`
+   consultam apenas o snapshot mais recente da coorte (`O(1)`) e os envelopes das
+   `evidence_refs` candidatas, constroem um `EvidenceReader` imutável e chamam
+   `arkhe_metacognition::assess_with_snapshot`. A metacognição verifica
+   `CalibrationReport::object_digest()` contra o envelope no snapshot antes de
+   derivar `confidence_bps` da faixa correspondente (`observed_success_bps`) e
+   calcula `evidence_coverage_bps` a partir das `evidence_refs` verificadas,
+   expondo `history_digest` e a contagem de amostras em `uncertainty` para
+   sinalizar defasagem da projeção. O `ContainmentGate` permanece como autoridade
+   exclusiva de admissão, sem aprovação automática baseada em escores de calibração.
 
 ```powershell
 cargo test -p arkhe-metacognition --locked --offline
 cargo test -p arkhe-runtime --features postgres-integration --test calibration_postgres --locked
-cargo fmt -p arkhe-metacognition -- --check
 python scripts/cognition_conformance.py
 python scripts/check_boundaries.py
 ```
 
-Os testes em `cognition/arkhe-metacognition/tests/calibration.rs` validam o
-contrato puro em snapshots sintéticos, enquanto
-`orchestration/arkhe-runtime/tests/calibration_postgres.rs` valida persistência
-real em PostgreSQL, recuperação após reconexão, rejeição de payload adulterado,
-isolamento por tenant e comportamento fail-closed em `InsufficientHistory`.
-Nenhum desses testes constitui prova de desempenho geral ou RSI demonstrada.
+Os testes unitários em `cognition/arkhe-metacognition/tests/calibration.rs`
+validam cálculo, bindings e rejeição de adulterações, enquanto
+`orchestration/arkhe-runtime/tests/calibration_postgres.rs` valida ingestão
+idempotente, replay de outbox, reconstrução após reinício, isolamento RLS,
+triggers append-only e execução de `assess` contra PostgreSQL 16 real. Esses
+ensaios não constituem evidência de desempenho de um agente em tarefas reais
+nem demonstram RSI geral.

@@ -1,228 +1,168 @@
 #![cfg(feature = "postgres-integration")]
 
-use arkhe_core::{CanonicalEncode, Digest32};
-use arkhe_governance::policy_bundle::{sign_policy_bundle, PolicyPayload, TrustStore};
-use arkhe_kernel::{active_policy::ACTIVE_POLICY_SCHEMA, ContainmentGate};
-use arkhe_metacognition::self_model::{HistoryStatus, OUTCOME_KIND, PREDICTION_KIND};
-use arkhe_runtime::{
-    calibration::{
-        admit_loaded_cohort, cohort_digest, HostCalibrationAdapter, StoredPredictionPayload,
-        OBJECT_TYPE_OUTCOME, OBJECT_TYPE_PREDICTION,
-    },
-    policy::RuntimePolicyResolver,
-    server::{build_router, LiveState},
-    Runtime,
+use arkhe_cognition_sdk::{CanonicalEncode, Digest32, EvidenceReader};
+use arkhe_metacognition::{
+    assess_with_snapshot,
+    self_model::{CalibrationReport, HistoryStatus},
+    CalibrationSnapshotContext,
 };
-use arkhe_wormgraph::{postgres::PgWormGraph, retention::RetentionPolicy};
+use arkhe_runtime::calibration::{
+    self, cohort_digest_for_id, CalibrationEndpoint, CalibrationError,
+    CalibrationProjectionService, OutcomeSubmission, PredictionSubmission, ResolvedPairSubmission,
+};
+use arkhe_wormgraph::postgres::PgWormGraph;
 use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
 };
-use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tower::ServiceExt;
 
-fn test_database_url() -> String {
-    std::env::var("ARKHE_TEST_DATABASE_URL")
-        .expect("ARKHE_TEST_DATABASE_URL with non-admin runtime role is required")
-}
-
-fn signed_policy_resolver(now: i64) -> (RuntimePolicyResolver, arkhe_governance::PolicyBinding) {
-    let signing_key = SigningKey::from_bytes(&[7u8; 32]);
-    let mut trust = TrustStore::new();
-    trust.insert_signing("test-key-1", &signing_key).unwrap();
-    let bundle = sign_policy_bundle(
-        PolicyPayload {
-            policy_id: "calibration-e2e-policy".into(),
-            statements: json!({
-                "schema": ACTIVE_POLICY_SCHEMA,
-                "allowed_intents": ["Simulate"],
-                "review_required_intents": [],
-                "allowed_worker_modules": ["arkhe-metacognition"],
-                "allowed_worker_operations": [],
-                "human_review_modules": [],
-                "automatic_review_approved": false
-            }),
-        },
-        1,
-        1,
-        "arkhe-governance",
-        "test-key-1",
-        now - 60,
-        now + 3600,
-        &signing_key,
-    );
-    RuntimePolicyResolver::from_signed_bundle(bundle, trust, 1, None, now).unwrap()
+fn test_db_url() -> String {
+    std::env::var("ARKHE_TEST_DATABASE_URL").expect("real non-admin PostgreSQL URL is required")
 }
 
 #[tokio::test]
-async fn postgres_cohort_calibration_restart_tamper_and_insufficient_history() {
-    let url = test_database_url();
-    let tenant = format!("tenant-cal-{}", uuid::Uuid::new_v4());
-    let other_tenant = format!("tenant-cal-other-{}", uuid::Uuid::new_v4());
-    let cohort_id = "arkhe-metacognition/v0.1.0/billing-cohort/policy-v1";
+async fn calibration_e2e_ingestion_replay_restart_rls_tamper_and_http_assess() {
+    let url = test_db_url();
 
-    // Phase 1: Ingest 4 resolved predictions in bin 8 (8000..=8999): 3 successes, 1 failure.
-    let mut pred_hashes = Vec::new();
-    let mut outcome_hashes = Vec::new();
-    {
-        let store = Arc::new(PgWormGraph::connect(&url, &tenant).await.unwrap());
-        let adapter = HostCalibrationAdapter::new(store);
-        for (idx, (bps, observed)) in [(8100u16, true), (8300, true), (8500, false), (8900, true)]
-            .into_iter()
-            .enumerate()
-        {
-            let pred = adapter
-                .ingest_prediction(cohort_id, &format!("pred-{idx}"), bps, 100 + idx as i64)
-                .await
-                .unwrap();
-            let out = adapter
-                .ingest_outcome(pred.record_hash, observed, 200 + idx as i64)
-                .await
-                .unwrap();
-            pred_hashes.push(pred.record_hash);
-            outcome_hashes.push(out.record_hash);
-        }
+    // If an admin URL is provided, verify PgWormGraph rejects privileged roles.
+    if let Ok(admin_url) = std::env::var("ARKHE_TEST_ADMIN_DATABASE_URL") {
+        let err = PgWormGraph::connect(&admin_url, "privileged-check")
+            .await
+            .err()
+            .expect("privileged role must be rejected");
+        assert!(err.contains("administrative or RLS-bypass"));
     }
 
-    // Phase 2: Simulate process restart by opening a brand new PgWormGraph connection.
-    let reconnected = Arc::new(PgWormGraph::connect(&url, &tenant).await.unwrap());
-    let adapter = HostCalibrationAdapter::new(reconnected.clone());
-
-    let input_digest = Digest32::blake3(b"test:cal", b"candidate-input");
-    let output_digest = Digest32::blake3(b"test:cal", b"candidate-output");
-    let missing_ref = Digest32::blake3(b"test:cal", b"not-in-snapshot");
-
-    // Sufficient history (minimum_samples = 4): bin 8 has 3/4 = 7500 bps.
-    let (assessment, report, worker) = adapter
-        .assess_cohort(
-            cohort_id,
-            input_digest,
-            output_digest,
-            vec![pred_hashes[0], missing_ref],
-            8400,
-            4,
-        )
-        .await
-        .unwrap();
-    assert_eq!(report.status(), HistoryStatus::DescriptiveMetricsAvailable);
-    assert_eq!(report.count(), 4);
-    assert_eq!(assessment.confidence_bps, Some(7500));
-    assert_eq!(assessment.evidence_coverage_bps, Some(5000));
-    assert_eq!(worker.confidence_bps, Some(7500));
-    assert!(assessment
-        .uncertainty
-        .contains(&report.object_digest().to_hex()));
-    for hash in pred_hashes.iter().chain(outcome_hashes.iter()) {
-        assert!(worker.evidence_refs.contains(hash));
-    }
-
-    // Insufficient history (minimum_samples = 10 > 4): fail-closed to None.
-    let (low_assessment, low_report, low_worker) = adapter
-        .assess_cohort(
-            cohort_id,
-            input_digest,
-            output_digest,
-            vec![pred_hashes[0]],
-            8400,
-            10,
-        )
-        .await
-        .unwrap();
-    assert_eq!(low_report.status(), HistoryStatus::InsufficientHistory);
-    assert_eq!(low_assessment.confidence_bps, None);
-    assert_eq!(low_worker.confidence_bps, None);
-    assert_eq!(low_assessment.evidence_coverage_bps, Some(10_000));
-    assert!(low_assessment
-        .uncertainty
-        .contains(&low_report.object_digest().to_hex()));
-
-    // Tenant isolation: another tenant cannot read this cohort's envelopes.
-    let other_store = Arc::new(PgWormGraph::connect(&url, &other_tenant).await.unwrap());
-    let other_adapter = HostCalibrationAdapter::new(other_store);
-    let (iso_assessment, iso_report, _) = other_adapter
-        .assess_cohort(cohort_id, input_digest, output_digest, vec![], 8400, 1)
-        .await
-        .unwrap();
-    assert_eq!(iso_report.status(), HistoryStatus::InsufficientHistory);
-    assert_eq!(iso_report.count(), 0);
-    assert_eq!(iso_assessment.confidence_bps, None);
-    assert_eq!(iso_assessment.evidence_coverage_bps, None);
-
-    // Tampered payload rejection at HostAdmission::admit boundary.
-    let cohort = cohort_digest(cohort_id).unwrap();
-    let envelopes = reconnected
-        .load_cohort_envelopes(cohort, PREDICTION_KIND, OUTCOME_KIND, 100)
-        .await
-        .unwrap();
-    let mut pred_objects = reconnected
-        .load_canonical_objects(OBJECT_TYPE_PREDICTION, &pred_hashes)
-        .await
-        .unwrap();
-    let outcome_objects = reconnected
-        .load_canonical_objects(OBJECT_TYPE_OUTCOME, &outcome_hashes)
-        .await
-        .unwrap();
-
-    // Tamper with predicted_bps in the loaded payload object before HostAdmission::admit.
-    let mut tampered: StoredPredictionPayload =
-        serde_json::from_slice(&pred_objects[&pred_hashes[0]]).unwrap();
-    tampered.predicted_bps = 9999;
-    pred_objects.insert(pred_hashes[0], serde_json::to_vec(&tampered).unwrap());
-
-    let err = admit_loaded_cohort(
-        cohort_id,
-        cohort,
-        &envelopes,
-        &pred_objects,
-        &outcome_objects,
-    )
-    .unwrap_err();
-    assert_eq!(err, "payload digest does not match presented bytes");
-}
-
-#[tokio::test]
-async fn postgres_http_calibration_routes_enforce_auth_and_containment_gate() {
-    let url = test_database_url();
-    let tenant = format!("tenant-cal-http-{}", uuid::Uuid::new_v4());
+    let tenant = format!("cal-tenant-{}", uuid::Uuid::new_v4());
+    let other_tenant = format!("cal-other-{}", uuid::Uuid::new_v4());
     let store = Arc::new(PgWormGraph::connect(&url, &tenant).await.unwrap());
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    let (resolver, policy) = signed_policy_resolver(now);
-    let token = "test-calibration-token-0123456789";
-    let state = Arc::new(LiveState {
-        runtime: Runtime {
-            gate: ContainmentGate::new(resolver),
-        },
-        store,
-        policy,
-        token: token.into(),
-        actor: "intra-operator".into(),
-        retention: RetentionPolicy::default(),
-        dispatch: None,
-    });
-    let app = build_router(state);
-    let cohort_id = "http-cohort/v1";
+    let other_store = Arc::new(PgWormGraph::connect(&url, &other_tenant).await.unwrap());
 
-    // Unauthenticated request is rejected with 401.
+    let cohort_id = format!("model-v1/task-family-{}", uuid::Uuid::new_v4());
+    let cohort_digest = cohort_digest_for_id(&cohort_id).unwrap();
+
+    // Minimum 4 samples so we can test InsufficientHistory -> DescriptiveMetricsAvailable.
+    let service = Arc::new(CalibrationProjectionService::new(store.clone(), 4).unwrap());
+
+    // 1. Native two-step prediction -> outcome ingestion (sample #1: 7200 bps, observed=true).
+    let pred1 = service
+        .ingest_prediction(&PredictionSubmission {
+            cohort_id: cohort_id.clone(),
+            request_key: "native-req-1".into(),
+            predicted_bps: 7200,
+            predicted_at: 100,
+            policy_id: Some("policy-v1".into()),
+            source: "native".into(),
+        })
+        .await
+        .unwrap();
+    // Idempotent prediction replay returns identical receipt.
+    let pred1_replay = service
+        .ingest_prediction(&PredictionSubmission {
+            cohort_id: cohort_id.clone(),
+            request_key: "native-req-1".into(),
+            predicted_bps: 7200,
+            predicted_at: 100,
+            policy_id: Some("policy-v1".into()),
+            source: "native".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(pred1.prediction_ref, pred1_replay.prediction_ref);
+
+    let pair1 = service
+        .ingest_outcome(&OutcomeSubmission {
+            prediction_ref: pred1.prediction_ref.to_hex(),
+            observed: true,
+            resolved_at: 200,
+            source: "native".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(pair1.snapshot.summary.sample_count, 1);
+    assert_eq!(
+        pair1.snapshot.summary.status,
+        HistoryStatus::InsufficientHistory
+    );
+
+    // Conflicting outcome for the same prediction must fail closed.
+    let conflict = service
+        .ingest_outcome(&OutcomeSubmission {
+            prediction_ref: pred1.prediction_ref.to_hex(),
+            observed: false,
+            resolved_at: 250,
+            source: "native".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(conflict, CalibrationError::Conflict(_)));
+
+    // 2. Intra outbox replay (concurrent identical submissions for sample #2: 7400 bps, observed=true).
+    let intra_pair_2 = ResolvedPairSubmission {
+        cohort_id: cohort_id.clone(),
+        request_key: "intra-outbox-2".into(),
+        predicted_bps: 7400,
+        observed: true,
+        predicted_at: 110,
+        resolved_at: 210,
+        policy_id: Some("policy-v1".into()),
+        source: "intra".into(),
+    };
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let svc = service.clone();
+        let req = intra_pair_2.clone();
+        handles.push(tokio::spawn(
+            async move { svc.ingest_pair(&req).await.unwrap() },
+        ));
+    }
+    let mut results = Vec::new();
+    for h in handles {
+        results.push(h.await.unwrap());
+    }
+    for res in &results[1..] {
+        assert_eq!(res.prediction_ref, results[0].prediction_ref);
+        assert_eq!(res.outcome_ref, results[0].outcome_ref);
+        assert_eq!(
+            res.snapshot.summary.report_digest,
+            results[0].snapshot.summary.report_digest
+        );
+        assert_eq!(
+            res.snapshot.summary.history_digest,
+            results[0].snapshot.summary.history_digest
+        );
+    }
+
+    // 3. Ingest samples #3 (7600, false) and #4 (7800, true) via authenticated HTTP routes.
+    let token = "test-calibration-token";
+    let app = calibration::router(Arc::new(CalibrationEndpoint {
+        service: service.clone(),
+        token: token.into(),
+    }));
+
+    // Unauthenticated request must return 401.
     let unauth = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/v1/calibration/predictions")
+                .uri("/v1/calibration/pairs")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({
+                    serde_json::to_vec(&json!({
                         "cohort_id": cohort_id,
-                        "prediction_id": "p-0",
-                        "predicted_bps": 7200,
-                        "predicted_at": 100
-                    })
-                    .to_string(),
+                        "request_key": "unauth-3",
+                        "predicted_bps": 7600,
+                        "observed": false,
+                        "predicted_at": 120,
+                        "resolved_at": 220,
+                        "policy_id": "policy-v1",
+                        "source": "intra"
+                    }))
+                    .unwrap(),
                 ))
                 .unwrap(),
         )
@@ -230,92 +170,209 @@ async fn postgres_http_calibration_routes_enforce_auth_and_containment_gate() {
         .unwrap();
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-    // Authenticated prediction + outcome ingestion via HTTP routes.
-    let mut last_pred_hex = String::new();
-    for (idx, (bps, observed)) in [(7200u16, true), (7500, true)].into_iter().enumerate() {
-        let pred_res = app
+    for (key, bps, obs, pat, rat) in [
+        ("intra-outbox-3", 7600u16, false, 120i64, 220i64),
+        ("native-req-4", 7800u16, true, 130i64, 230i64),
+    ] {
+        let resp = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/v1/calibration/predictions")
-                    .header("content-type", "application/json")
+                    .uri("/v1/calibration/pairs")
                     .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
                     .body(Body::from(
-                        json!({
+                        serde_json::to_vec(&json!({
                             "cohort_id": cohort_id,
-                            "prediction_id": format!("http-p-{idx}"),
+                            "request_key": key,
                             "predicted_bps": bps,
-                            "predicted_at": 100 + idx as i64
-                        })
-                        .to_string(),
+                            "observed": obs,
+                            "predicted_at": pat,
+                            "resolved_at": rat,
+                            "policy_id": "policy-v1",
+                            "source": "intra"
+                        }))
+                        .unwrap(),
                     ))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(pred_res.status(), StatusCode::OK);
-        let pred_body: Value =
-            serde_json::from_slice(&to_bytes(pred_res.into_body(), 16_384).await.unwrap()).unwrap();
-        let pred_hex = pred_body["record_hash"].as_str().unwrap().to_string();
-        last_pred_hex = pred_hex.clone();
-
-        let out_res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/calibration/outcomes")
-                    .header("content-type", "application/json")
-                    .header("authorization", format!("Bearer {token}"))
-                    .body(Body::from(
-                        json!({
-                            "prediction_ref": pred_hex,
-                            "observed": observed,
-                            "resolved_at": 200 + idx as i64
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(out_res.status(), StatusCode::OK);
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
-    // Authenticated calibrated assessment routed through ContainmentGate.
-    let input_hex = Digest32::blake3(b"http:cal", b"in").to_hex();
-    let output_hex = Digest32::blake3(b"http:cal", b"out").to_hex();
-    let assess_res = app
+    // 4. Verify GET /v1/calibration/cohorts/{cohort}/snapshot returns DescriptiveMetricsAvailable.
+    let snap_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/v1/calibration/cohorts/{}/snapshot",
+                    cohort_digest.to_hex()
+                ))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap_resp.status(), StatusCode::OK);
+    let snap_body: Value =
+        serde_json::from_slice(&to_bytes(snap_resp.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(snap_body["sample_count"], 4);
+    assert_eq!(snap_body["status"], "DescriptiveMetricsAvailable");
+    let pre_restart_report_digest = snap_body["report_digest"].as_str().unwrap().to_string();
+    let pre_restart_history_digest = snap_body["history_digest"].as_str().unwrap().to_string();
+
+    // 5. Verify tenant RLS isolation: other_tenant sees no pairs and no snapshots.
+    assert!(other_store
+        .load_calibration_pairs(cohort_digest)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(other_store
+        .load_latest_calibration_snapshot(cohort_digest)
+        .await
+        .unwrap()
+        .is_none());
+
+    // 6. Verify hot-path POST /v1/calibration/assess (O(1) snapshot verification).
+    // 3 of 4 resolved pairs in bin 7000..=7999 succeeded -> 7500 bps.
+    // Pass 1 existing WormGraph ref (pred1.prediction_ref) and 1 missing ref -> 5000 bps coverage.
+    let missing_ref = Digest32::blake3(b"test:missing", b"none");
+    let assess_resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/v1/calibration/assess")
-                .header("content-type", "application/json")
                 .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({
+                    serde_json::to_vec(&json!({
                         "cohort_id": cohort_id,
-                        "input_digest": input_hex,
-                        "output_digest": output_hex,
-                        "evidence_refs": [last_pred_hex],
-                        "predicted_bps": 7400,
-                        "minimum_samples": 2
-                    })
-                    .to_string(),
+                        "input_digest": Digest32::blake3(b"test:in", b"1").to_hex(),
+                        "output_digest": Digest32::blake3(b"test:out", b"1").to_hex(),
+                        "predicted_bps": 7500,
+                        "evidence_refs": [pred1.prediction_ref.to_hex(), missing_ref.to_hex()]
+                    }))
+                    .unwrap(),
                 ))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(assess_res.status(), StatusCode::OK);
-    let body: Value =
-        serde_json::from_slice(&to_bytes(assess_res.into_body(), 65_536).await.unwrap()).unwrap();
-    assert_eq!(body["assessment"]["confidence_bps"], json!(10_000));
-    assert_eq!(body["assessment"]["evidence_coverage_bps"], json!(10_000));
+    assert_eq!(assess_resp.status(), StatusCode::OK);
+    let assess_body: Value =
+        serde_json::from_slice(&to_bytes(assess_resp.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(assess_body["confidence_bps"], 7500);
+    assert_eq!(assess_body["evidence_coverage_bps"], 5000);
+    assert_eq!(assess_body["snapshot_digest"], pre_restart_report_digest);
+    assert_eq!(assess_body["history_digest"], pre_restart_history_digest);
+    assert_eq!(assess_body["sample_count"], 4);
+    assert!(assess_body["uncertainty"]
+        .as_str()
+        .unwrap()
+        .contains(&pre_restart_history_digest));
+    assert!(assess_body["uncertainty"]
+        .as_str()
+        .unwrap()
+        .contains("samples=4"));
+
+    // 7. Simulate process restart: drop service & store, reconnect fresh instances, rebuild projection.
+    drop(app);
+    drop(service);
+    drop(store);
+
+    let restarted_store = Arc::new(PgWormGraph::connect(&url, &tenant).await.unwrap());
+    let restarted_service = CalibrationProjectionService::new(restarted_store.clone(), 4).unwrap();
+    let rebuilt = restarted_service
+        .reconcile_cohort(cohort_digest)
+        .await
+        .unwrap();
     assert_eq!(
-        body["report"]["status"],
-        json!("DescriptiveMetricsAvailable")
+        rebuilt.summary.report_digest.to_hex(),
+        pre_restart_report_digest
     );
-    assert!(body["authorization_ref"].as_str().unwrap().len() == 64);
+    assert_eq!(
+        rebuilt.summary.history_digest.to_hex(),
+        pre_restart_history_digest
+    );
+    assert_eq!(rebuilt.summary.sample_count, 4);
+
+    // Full historical trail of snapshots is preserved in append order.
+    let history = restarted_store
+        .list_calibration_snapshots(cohort_digest)
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 4);
+    assert_eq!(history[0].sample_count, 1);
+    assert_eq!(history[3].sample_count, 4);
+
+    // 8. Tampered report rejection in assess_with_snapshot.
+    let (_, report, report_env) = restarted_service
+        .latest_snapshot(cohort_digest)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.object_digest(), report_env.record_hash);
+    let mut tampered_json = serde_json::to_value(&report).unwrap();
+    tampered_json["bins"][7]["observed_success_bps"] = json!(9999);
+    let tampered_report: CalibrationReport = serde_json::from_value(tampered_json).unwrap();
+    let reader = EvidenceReader::from_snapshot(vec![report_env]).unwrap();
+    let (tampered_assess, _) = assess_with_snapshot(
+        cohort_digest,
+        Digest32::blake3(b"test:out", b"tampered"),
+        vec![],
+        Some(CalibrationSnapshotContext {
+            report: Some(&tampered_report),
+            predicted_bps: 7500,
+            evidence: &reader,
+        }),
+    );
+    assert_eq!(tampered_assess.confidence_bps, None);
+    assert!(tampered_assess.uncertainty.contains("verification failed"));
+
+    // 9. Verify append-only triggers reject UPDATE and DELETE on calibration tables
+    //    even if an admin role attempts direct SQL mutation.
+    if let Ok(admin_url) = std::env::var("ARKHE_TEST_ADMIN_DATABASE_URL") {
+        let admin_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&admin_url)
+            .await
+            .unwrap();
+        let mut tx = admin_pool.begin().await.unwrap();
+        arkhe_sql::tenant::set_tenant(&mut tx, &tenant)
+            .await
+            .unwrap();
+        let upd_pairs = sqlx::query(
+            "UPDATE public.calibration_pairs SET observed = NOT observed WHERE tenant_id = $1",
+        )
+        .bind(&tenant)
+        .execute(&mut *tx)
+        .await;
+        assert!(
+            upd_pairs.is_err(),
+            "calibration_pairs UPDATE must be rejected by append-only trigger"
+        );
+        tx.rollback().await.unwrap();
+
+        let mut tx = admin_pool.begin().await.unwrap();
+        arkhe_sql::tenant::set_tenant(&mut tx, &tenant)
+            .await
+            .unwrap();
+        let del_snaps =
+            sqlx::query("DELETE FROM public.calibration_snapshots WHERE tenant_id = $1")
+                .bind(&tenant)
+                .execute(&mut *tx)
+                .await;
+        assert!(
+            del_snaps.is_err(),
+            "calibration_snapshots DELETE must be rejected by append-only trigger"
+        );
+        tx.rollback().await.unwrap();
+        admin_pool.close().await;
+    }
 }

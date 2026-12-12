@@ -12,12 +12,10 @@ use arkhe_core::{
 };
 use async_trait::async_trait;
 use sqlx::{postgres::PgPoolOptions, postgres::PgRow, PgPool, Postgres, Row, Transaction};
-use std::collections::HashMap;
 #[cfg(test)]
 use std::collections::HashSet;
 
-pub const MAX_COHORT_RESOLUTIONS: usize = 100_000;
-
+pub mod calibration;
 pub mod memo;
 pub mod replica;
 
