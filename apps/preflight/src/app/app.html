@@ -1,14 +1,14 @@
-<div class="min-h-screen bg-[#090d16] text-slate-100 flex flex-col selection:bg-cyan-500/30 selection:text-cyan-200 font-sans">
+<div class="min-h-screen lg:h-screen bg-[#0d1322] text-[#dde2f8] flex flex-col selection:bg-cyan-400/20 selection:text-cyan-300 ambient-grid lg:overflow-hidden">
   <a
     href="#preflight-main"
-    class="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:px-4 focus:py-2 focus:rounded-lg focus:bg-cyan-500 focus:text-slate-950 focus:font-semibold focus:shadow-lg">
+    class="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:px-4 focus:py-2 focus:rounded-lg focus:bg-cyan-400 focus:text-slate-950 focus:font-semibold focus:shadow-lg">
     {{ i18n.t('a11y.skipToMain') }}
   </a>
 
   <!-- Toast notification -->
   @if (copyNotification()) {
-    <div role="status" aria-live="polite" class="fixed bottom-6 right-6 z-50 flex items-center gap-2 bg-slate-900/95 border border-cyan-500/50 text-cyan-200 text-sm px-4 py-2.5 rounded-xl shadow-2xl backdrop-blur-md transition-all">
-      <mat-icon class="text-cyan-400 text-lg">check_circle</mat-icon>
+    <div role="status" aria-live="polite" class="fixed bottom-6 right-6 z-50 flex items-center gap-2 bg-[#151b2b]/95 border border-cyan-400/50 text-cyan-200 text-xs px-4 py-2.5 rounded-xl shadow-2xl backdrop-blur-md">
+      <mat-icon class="text-cyan-400 text-[18px] leading-none !w-[18px] !h-[18px]">check_circle</mat-icon>
       <span>{{ copyNotification() }}</span>
     </div>
   }
@@ -25,69 +25,13 @@
             <h1 class="font-bold tracking-tight text-white text-base">{{ i18n.t('header.title') }}</h1>
             <span class="text-xs font-mono text-cyan-400 bg-cyan-950/60 border border-cyan-800/60 px-2 py-0.5 rounded">{{ preflightVersion.versionTag }} · {{ preflightVersion.releaseDateDisplay }}</span>
           </div>
-          <p class="text-xs text-slate-400">{{ i18n.t('header.subtitle') }}</p>
-        </div>
-      </div>
-
-      <!-- Controls bar in header -->
-      <div class="flex flex-wrap items-center gap-2.5 text-xs">
-        <!-- Mode switcher -->
-        <div class="flex items-center bg-slate-900 border border-slate-800 rounded-lg p-0.5">
-          <button 
+          <button
             type="button"
-            (click)="setMode('release')"
-            class="px-3 py-1.5 rounded-md font-medium transition-colors flex items-center gap-1.5 cursor-pointer"
-            [class.bg-cyan-500]="mode() === 'release'"
-            [class.text-slate-950]="mode() === 'release'"
-            [class.font-semibold]="mode() === 'release'"
-            [class.text-slate-400]="mode() !== 'release'"
-            [class.hover:text-slate-200]="mode() !== 'release'">
-            <mat-icon class="text-sm">verified</mat-icon>
-            {{ i18n.t('mode.release') }}
-          </button>
-          <button 
-            type="button"
-            (click)="setMode('sanity')"
-            class="px-3 py-1.5 rounded-md font-medium transition-colors flex items-center gap-1.5 cursor-pointer"
-            [class.bg-slate-700]="mode() === 'sanity'"
-            [class.text-white]="mode() === 'sanity'"
-            [class.font-semibold]="mode() === 'sanity'"
-            [class.text-slate-400]="mode() !== 'sanity'"
-            [class.hover:text-slate-200]="mode() !== 'sanity'">
-            <mat-icon class="text-sm">flaky</mat-icon>
-            {{ i18n.t('mode.sanity') }}
-          </button>
-        </div>
-
-        <!-- External Requirement for Trust Policy (--require-trust-policy) -->
-        <div class="flex items-center bg-slate-900 border border-slate-800 rounded-lg p-0.5" title="Restrição externa (--require-trust-policy)">
-          <span class="text-[10px] text-slate-400 px-2 font-mono">--require:</span>
-          <button 
-            type="button"
-            (click)="setRequireTrustPolicy('none')"
-            class="px-2 py-1 rounded text-[11px] transition-colors cursor-pointer"
-            [class.bg-slate-700]="requireTrustPolicy() === 'none'"
-            [class.text-white]="requireTrustPolicy() === 'none'"
-            [class.text-slate-400]="requireTrustPolicy() !== 'none'">
-            Livre (None)
-          </button>
-          <button 
-            type="button"
-            (click)="setRequireTrustPolicy('signer_trusted')"
-            class="px-2 py-1 rounded text-[11px] transition-colors cursor-pointer"
-            [class.bg-indigo-600]="requireTrustPolicy() === 'signer_trusted'"
-            [class.text-white]="requireTrustPolicy() === 'signer_trusted'"
-            [class.text-slate-400]="requireTrustPolicy() !== 'signer_trusted'">
-            signer_trusted
-          </button>
-          <button 
-            type="button"
-            (click)="setRequireTrustPolicy('integrity_only')"
-            class="px-2 py-1 rounded text-[11px] transition-colors cursor-pointer"
-            [class.bg-slate-700]="requireTrustPolicy() === 'integrity_only'"
-            [class.text-white]="requireTrustPolicy() === 'integrity_only'"
-            [class.text-slate-400]="requireTrustPolicy() !== 'integrity_only'">
-            integrity_only
+            data-testid="top-error-retry-btn"
+            (click)="retryTopAlert()"
+            class="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#080e1d]/90 border border-rose-400/40 hover:border-rose-300 text-rose-300 font-mono text-xs transition-colors cursor-pointer">
+            <mat-icon class="text-[15px] leading-none !w-[15px] !h-[15px]">refresh</mat-icon>
+            <span>Tentar Novamente</span>
           </button>
         </div>
 
@@ -2047,14 +1991,5 @@
         </div>
       </div>
     }
-
-  </main>
-
-  <!-- Footer -->
-  <footer class="border-t border-slate-800/80 bg-slate-950/80 py-4 mt-auto">
-    <div class="max-w-7xl mx-auto px-4 sm:px-6 flex flex-wrap items-center justify-between text-xs text-slate-500 gap-2 font-mono">
-      <div>Arkhe Provenance Verifier · Especificação {{ preflightVersion.versionTag }} · {{ preflightVersion.releaseDateDisplay }}</div>
-      <div>RFC 8785 Canonical JSON · C2PA JUMBF · Solana Program Memo v1</div>
-    </div>
-  </footer>
+  </div>
 </div>
