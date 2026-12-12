@@ -91,6 +91,8 @@ pub fn router_with(state: AppState) -> Router {
         .route("/metrics", get(cloud::metrics_http))
         .route("/v1/verify", post(verify_http))
         .route("/v1/auth/revoke", post(cloud::revoke_token_http))
+        .route("/v1/billing/plans", get(cloud::billing_plans_http))
+        .route("/v1/billing/portal", get(cloud::billing_portal_http))
         .route("/v1/billing/webhooks/stripe", post(cloud::stripe_webhook_http))
         .with_state(state)
 }
@@ -1289,6 +1291,8 @@ mod tests {
             currency: "USD".into(),
             unit_price_minor: 50,
             webhook_tolerance_seconds: 300,
+            payment_links: BTreeMap::new(),
+            customer_portal_url: None,
         };
         let state = AppState {
             pool: None,
@@ -1485,5 +1489,329 @@ mod tests {
         assert!(tm.contains("arkhe_stripe_webhooks_total{status=\"accepted\"} 1"), "{tm}");
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn billing_payment_links_portal_and_checkout_webhook_sync_end_to_end() {
+        use std::sync::Arc;
+
+        let idp_seed = [0x66u8; 32];
+        let idp_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&idp_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let oidc = arkhe_platform::OidcConfig {
+            schema: arkhe_platform::OIDC_CONFIG_SCHEMA.into(),
+            issuer: "https://idp.arkhe.cloud".into(),
+            audience: "arkhe-verify-api".into(),
+            clock_skew_seconds: 30,
+            jwks: vec![arkhe_platform::JwkEd25519 {
+                kid: "idp-1".into(),
+                public_key_hex: idp_pub,
+                active: true,
+            }],
+        };
+        let mut payment_links = BTreeMap::new();
+        payment_links.insert(
+            "starter".into(),
+            "https://buy.stripe.com/test_starter".into(),
+        );
+        payment_links.insert(
+            "pro".into(),
+            "https://buy.stripe.com/test_pro?prefilled_promo_code=ARKHE".into(),
+        );
+        payment_links.insert(
+            "enterprise".into(),
+            "https://buy.stripe.com/test_enterprise".into(),
+        );
+        let stripe_cfg = arkhe_platform::StripeBillingConfig {
+            stripe_account_id: "acct_live_1".into(),
+            meter_event_name: "arkhe_verify_units".into(),
+            webhook_secret: "whsec_payment_links_test".into(),
+            currency: "USD".into(),
+            unit_price_minor: 50,
+            webhook_tolerance_seconds: 300,
+            payment_links,
+            customer_portal_url: Some("https://billing.stripe.com/p/login/test_portal".into()),
+        };
+        stripe_cfg.validate().unwrap();
+        let ledger = Arc::new(arkhe_platform::BillingLedger::new());
+        let state = AppState {
+            pool: None,
+            platform: None,
+            caller_auth: None,
+            tenant_rosters: None,
+            cloud: CloudState {
+                oidc: Some(oidc.clone()),
+                kms_keyring: None,
+                revocations: None,
+                rate_limiter: None,
+                stripe_billing: Some(stripe_cfg.clone()),
+                billing_ledger: Some(ledger.clone()),
+                metrics: Arc::new(MetricsRegistry::default()),
+            },
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router_with(state)).await.unwrap();
+        });
+
+        // 1. Unauthenticated calls to /v1/billing/plans and /v1/billing/portal return 401.
+        let (s_unauth_plans, _) = raw_http_request(addr, "GET", "/v1/billing/plans", &[], b"").await;
+        assert_eq!(s_unauth_plans, 401);
+        let (s_unauth_portal, _) =
+            raw_http_request(addr, "GET", "/v1/billing/portal", &[], b"").await;
+        assert_eq!(s_unauth_portal, 401);
+
+        // Also verify unauthenticated calls return 401 even when auth is absent on the server.
+        let unauth_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unauth_addr = unauth_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(unauth_listener, router(None)).await.unwrap();
+        });
+        let (s_noauth_plans, _) =
+            raw_http_request(unauth_addr, "GET", "/v1/billing/plans", &[], b"").await;
+        assert_eq!(s_noauth_plans, 401);
+        let (s_noauth_portal, _) =
+            raw_http_request(unauth_addr, "GET", "/v1/billing/portal", &[], b"").await;
+        assert_eq!(s_noauth_portal, 401);
+
+        // 2. Authenticated GET /v1/billing/plans returns configured tiers with client_reference_id.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let claims = arkhe_platform::OidcClaims {
+            iss: oidc.issuer.clone(),
+            aud: oidc.audience.clone(),
+            sub: "svc-acme".into(),
+            jti: "jti-acme-billing".into(),
+            iat: now - 10,
+            nbf: Some(now - 10),
+            exp: now + 600,
+            tenant: "acme".into(),
+            seat: "acme-prod".into(),
+            roles: vec!["billing".into()],
+        };
+        let jwt = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-1", &claims, idp_seed).unwrap()
+        );
+
+        let (s_plans, t_plans) = raw_http_request(
+            addr,
+            "GET",
+            "/v1/billing/plans",
+            &[("Authorization", &jwt)],
+            b"",
+        )
+        .await;
+        assert_eq!(s_plans, 200, "{t_plans}");
+        let body_plans: Value =
+            serde_json::from_str(t_plans.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body_plans["tenant_id"], "acme");
+        let plans = body_plans["plans"].as_array().unwrap();
+        assert_eq!(plans.len(), 3);
+        assert_eq!(plans[0]["tier"], "starter");
+        assert_eq!(
+            plans[0]["checkout_url"],
+            "https://buy.stripe.com/test_starter?client_reference_id=acme"
+        );
+        assert_eq!(plans[0]["client_reference_id"], "acme");
+        assert_eq!(plans[1]["tier"], "pro");
+        assert_eq!(
+            plans[1]["checkout_url"],
+            "https://buy.stripe.com/test_pro?prefilled_promo_code=ARKHE&client_reference_id=acme"
+        );
+        assert_eq!(plans[2]["tier"], "enterprise");
+        assert_eq!(
+            plans[2]["checkout_url"],
+            "https://buy.stripe.com/test_enterprise?client_reference_id=acme"
+        );
+
+        // 3. Authenticated GET /v1/billing/portal returns configured Customer Portal URL.
+        let (s_portal, t_portal) = raw_http_request(
+            addr,
+            "GET",
+            "/v1/billing/portal",
+            &[("Authorization", &jwt)],
+            b"",
+        )
+        .await;
+        assert_eq!(s_portal, 200, "{t_portal}");
+        let body_portal: Value =
+            serde_json::from_str(t_portal.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body_portal["tenant_id"], "acme");
+        assert_eq!(
+            body_portal["portal_url"],
+            "https://billing.stripe.com/p/login/test_portal"
+        );
+
+        // 4. Signed checkout.session.completed binds tenant -> customer and activates plan.
+        let cs_body = serde_json::to_vec(&json!({
+            "id": "evt_cs_http_1",
+            "type": "checkout.session.completed",
+            "data": {
+                "object": {
+                    "id": "cs_live_1",
+                    "client_reference_id": "acme",
+                    "customer": "cus_acme_1",
+                    "subscription": "sub_acme_1",
+                    "metadata": { "plan_tier": "pro" }
+                }
+            }
+        }))
+        .unwrap();
+        let cs_sig = arkhe_platform::sign_stripe_webhook_payload(
+            &stripe_cfg.webhook_secret,
+            now,
+            &cs_body,
+        );
+        let (s_cs, t_cs) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/billing/webhooks/stripe",
+            &[("Stripe-Signature", &cs_sig)],
+            &cs_body,
+        )
+        .await;
+        assert_eq!(s_cs, 200, "{t_cs}");
+        assert!(t_cs.contains("\"tenant_id\":\"acme\""), "{t_cs}");
+        assert!(t_cs.contains("\"stripe_customer_id\":\"cus_acme_1\""), "{t_cs}");
+        assert!(t_cs.contains("\"status\":\"active\""), "{t_cs}");
+
+        // Replay of the same checkout event remains idempotent (200 OK).
+        let (s_cs_replay, t_cs_replay) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/billing/webhooks/stripe",
+            &[("Stripe-Signature", &cs_sig)],
+            &cs_body,
+        )
+        .await;
+        assert_eq!(s_cs_replay, 200, "{t_cs_replay}");
+        assert!(t_cs_replay.contains("\"status\":\"active\""), "{t_cs_replay}");
+
+        // 5. Missing client_reference_id -> 422 Unprocessable Entity + webhook_rejected.
+        let missing_ref_body = serde_json::to_vec(&json!({
+            "id": "evt_cs_http_missing",
+            "type": "checkout.session.completed",
+            "data": { "object": { "customer": "cus_orphan" } }
+        }))
+        .unwrap();
+        let missing_sig = arkhe_platform::sign_stripe_webhook_payload(
+            &stripe_cfg.webhook_secret,
+            now,
+            &missing_ref_body,
+        );
+        let (s_missing, _) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/billing/webhooks/stripe",
+            &[("Stripe-Signature", &missing_sig)],
+            &missing_ref_body,
+        )
+        .await;
+        assert_eq!(s_missing, 422);
+
+        // 6. Conflicting stripe_customer_id for existing tenant -> 422 + webhook_rejected.
+        let conflict_body = serde_json::to_vec(&json!({
+            "id": "evt_cs_http_conflict",
+            "type": "checkout.session.completed",
+            "data": {
+                "object": {
+                    "client_reference_id": "acme",
+                    "customer": "cus_evil_999"
+                }
+            }
+        }))
+        .unwrap();
+        let conflict_sig = arkhe_platform::sign_stripe_webhook_payload(
+            &stripe_cfg.webhook_secret,
+            now,
+            &conflict_body,
+        );
+        let (s_conflict, _) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/billing/webhooks/stripe",
+            &[("Stripe-Signature", &conflict_sig)],
+            &conflict_body,
+        )
+        .await;
+        assert_eq!(s_conflict, 422);
+        assert_eq!(
+            ledger.get_tenant_account("acme").unwrap().stripe_customer_id,
+            "cus_acme_1"
+        );
+
+        // 7. customer.subscription.updated and customer.subscription.deleted sync status.
+        let sub_upd_body = serde_json::to_vec(&json!({
+            "id": "evt_sub_http_upd",
+            "type": "customer.subscription.updated",
+            "data": {
+                "object": {
+                    "id": "sub_acme_1",
+                    "customer": "cus_acme_1",
+                    "status": "past_due",
+                    "metadata": { "plan_tier": "enterprise" }
+                }
+            }
+        }))
+        .unwrap();
+        let sub_upd_sig = arkhe_platform::sign_stripe_webhook_payload(
+            &stripe_cfg.webhook_secret,
+            now,
+            &sub_upd_body,
+        );
+        let (s_upd, t_upd) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/billing/webhooks/stripe",
+            &[("Stripe-Signature", &sub_upd_sig)],
+            &sub_upd_body,
+        )
+        .await;
+        assert_eq!(s_upd, 200, "{t_upd}");
+        assert!(t_upd.contains("\"status\":\"past_due\""), "{t_upd}");
+
+        let sub_del_body = serde_json::to_vec(&json!({
+            "id": "evt_sub_http_del",
+            "type": "customer.subscription.deleted",
+            "data": {
+                "object": {
+                    "id": "sub_acme_1",
+                    "customer": "cus_acme_1"
+                }
+            }
+        }))
+        .unwrap();
+        let sub_del_sig = arkhe_platform::sign_stripe_webhook_payload(
+            &stripe_cfg.webhook_secret,
+            now,
+            &sub_del_body,
+        );
+        let (s_del, t_del) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/billing/webhooks/stripe",
+            &[("Stripe-Signature", &sub_del_sig)],
+            &sub_del_body,
+        )
+        .await;
+        assert_eq!(s_del, 200, "{t_del}");
+        assert!(t_del.contains("\"status\":\"canceled\""), "{t_del}");
+
+        // Verify Prometheus metrics reflect accepted (4) and rejected (2) webhooks.
+        let (sm, tm) = raw_http_request(addr, "GET", "/metrics", &[], b"").await;
+        assert_eq!(sm, 200);
+        assert!(
+            tm.contains("arkhe_stripe_webhooks_total{status=\"accepted\"} 4"),
+            "{tm}"
+        );
+        assert!(
+            tm.contains("arkhe_stripe_webhooks_total{status=\"rejected\"} 2"),
+            "{tm}"
+        );
     }
 }

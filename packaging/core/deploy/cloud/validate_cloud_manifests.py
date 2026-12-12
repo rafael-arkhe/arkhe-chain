@@ -48,6 +48,8 @@ def main() -> int:
         "enable-modsecurity: \"true\"",
         "enable-owasp-core-rules: \"true\"",
         "/v1/verify",
+        "/v1/billing/plans",
+        "/v1/billing/portal",
         "/v1/billing/webhooks/stripe",
     ]:
         if token not in ingress:

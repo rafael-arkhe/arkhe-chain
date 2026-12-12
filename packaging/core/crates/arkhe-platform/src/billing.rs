@@ -20,7 +20,71 @@ use std::sync::Mutex;
 pub const CLOUD_INVOICE_SCHEMA: &str = "arkhe-invoice/v1";
 pub const STRIPE_METER_EVENT_SCHEMA: &str = "arkhe-stripe-meter-event/v1";
 
-/// Configuration for Stripe metered billing and webhook verification.
+/// Commercial plan tiers supported for static Stripe Payment Links and `tenant_billing_accounts`.
+pub const ALLOWED_PLAN_TIERS: [&str; 3] = ["starter", "pro", "enterprise"];
+
+/// Subscription statuses matching `tenant_billing_accounts` CHECK constraint.
+pub const ALLOWED_SUBSCRIPTION_STATUSES: [&str; 8] = [
+    "incomplete",
+    "incomplete_expired",
+    "trialing",
+    "active",
+    "past_due",
+    "canceled",
+    "unpaid",
+    "paused",
+];
+
+/// Validate that a configured Stripe Payment Link or Customer Portal URL uses
+/// `https://` and an allowed Stripe hosted domain (`buy.stripe.com` or `billing.stripe.com`).
+pub fn validate_stripe_hosted_url(raw_url: &str) -> anyhow::Result<()> {
+    if raw_url.is_empty()
+        || raw_url.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        anyhow::bail!("stripe hosted url must be non-empty without whitespace or control characters");
+    }
+    let Some(without_scheme) = raw_url.strip_prefix("https://") else {
+        anyhow::bail!("stripe hosted url must use https://");
+    };
+    if without_scheme.contains('#') {
+        anyhow::bail!("stripe hosted url must not contain URL fragments");
+    }
+    let split_idx = without_scheme
+        .find(['/', '?'])
+        .unwrap_or(without_scheme.len());
+    let authority = &without_scheme[..split_idx];
+    let rest = &without_scheme[split_idx..];
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains(':')
+        || authority.contains('\\')
+    {
+        anyhow::bail!("stripe hosted url has invalid authority");
+    }
+    let host = authority.to_ascii_lowercase();
+    if !matches!(host.as_str(), "buy.stripe.com" | "billing.stripe.com") {
+        anyhow::bail!(
+            "stripe hosted url host '{host}' is not an allowed Stripe domain (buy.stripe.com or billing.stripe.com)"
+        );
+    }
+    if !rest.starts_with('/') || rest.len() <= 1 {
+        anyhow::bail!("stripe hosted url must include a non-empty path");
+    }
+    Ok(())
+}
+
+/// Append `client_reference_id=<tenant_id>` to a validated Stripe Payment Link URL.
+pub fn build_payment_link_url(base_url: &str, tenant_id: &str) -> anyhow::Result<String> {
+    validate_stripe_hosted_url(base_url)?;
+    if !valid_id(tenant_id) {
+        anyhow::bail!("tenant_id '{tenant_id}' is not a valid tenant identifier");
+    }
+    let sep = if base_url.contains('?') { '&' } else { '?' };
+    Ok(format!("{base_url}{sep}client_reference_id={tenant_id}"))
+}
+
+/// Configuration for Stripe metered billing, static Payment Links, Customer Portal,
+/// and webhook verification.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct StripeBillingConfig {
@@ -31,6 +95,10 @@ pub struct StripeBillingConfig {
     pub unit_price_minor: i64,
     #[serde(default = "default_webhook_tolerance")]
     pub webhook_tolerance_seconds: i64,
+    #[serde(default)]
+    pub payment_links: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_portal_url: Option<String>,
 }
 
 fn default_webhook_tolerance() -> i64 {
@@ -53,6 +121,19 @@ impl StripeBillingConfig {
         }
         if self.webhook_tolerance_seconds <= 0 || self.webhook_tolerance_seconds > 3600 {
             anyhow::bail!("webhook_tolerance_seconds must be 1..=3600");
+        }
+        for (tier, url) in &self.payment_links {
+            if !ALLOWED_PLAN_TIERS.contains(&tier.as_str()) {
+                anyhow::bail!(
+                    "unsupported payment link tier '{tier}'; expected one of starter, pro, enterprise"
+                );
+            }
+            validate_stripe_hosted_url(url)
+                .map_err(|e| anyhow::anyhow!("invalid payment link for tier '{tier}': {e}"))?;
+        }
+        if let Some(portal_url) = &self.customer_portal_url {
+            validate_stripe_hosted_url(portal_url)
+                .map_err(|e| anyhow::anyhow!("invalid customer_portal_url: {e}"))?;
         }
         Ok(())
     }
@@ -157,6 +238,37 @@ pub struct StripeWebhookInvoiceData {
     pub amount_paid_minor: i64,
     #[serde(default)]
     pub paid_at: Option<DateTime<Utc>>,
+}
+
+/// Verified Stripe webhook envelope supporting invoice settlement,
+/// `checkout.session.completed`, `customer.subscription.updated`, and
+/// `customer.subscription.deleted` (accepting both flat `data` and Stripe `data.object`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StripeBillingWebhookEvent {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub data: serde_json::Value,
+}
+
+/// Tenant-to-Stripe billing account state mirroring `tenant_billing_accounts`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TenantBillingAccount {
+    pub tenant_id: String,
+    pub stripe_customer_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stripe_subscription_id: Option<String>,
+    pub plan_tier: String,
+    pub status: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Result of applying a verified Stripe webhook event to [`BillingLedger`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum WebhookApplyOutcome {
+    Invoice(SettledInvoice),
+    Account(TenantBillingAccount),
 }
 
 /// Cloud metered invoice synchronized with Stripe (`collects_payment: true`).
@@ -280,7 +392,10 @@ pub struct BillingLedger {
 struct LedgerState {
     events: Vec<LedgerMeterEvent>,
     processed_webhooks: HashSet<String>,
+    processed_outcomes: BTreeMap<String, WebhookApplyOutcome>,
     invoices: BTreeMap<String, SettledInvoice>,
+    accounts: BTreeMap<String, TenantBillingAccount>,
+    customer_to_tenant: BTreeMap<String, String>,
 }
 
 impl BillingLedger {
@@ -370,50 +485,288 @@ impl BillingLedger {
         })
     }
 
-    /// Apply a verified Stripe webhook event idempotently to settle or update an invoice.
+    /// Look up the recorded billing account binding for `tenant_id`.
+    pub fn get_tenant_account(&self, tenant_id: &str) -> Option<TenantBillingAccount> {
+        let guard = self.inner.lock().expect("billing ledger lock");
+        guard.accounts.get(tenant_id).cloned()
+    }
+
+    /// Look up the tenant bound to `stripe_customer_id`.
+    pub fn tenant_for_customer(&self, stripe_customer_id: &str) -> Option<String> {
+        let guard = self.inner.lock().expect("billing ledger lock");
+        guard.customer_to_tenant.get(stripe_customer_id).cloned()
+    }
+
+    /// Apply a verified Stripe invoice webhook event idempotently to settle or update an invoice.
     pub fn apply_webhook(
         &self,
         event: &StripeWebhookEvent,
         config: &StripeBillingConfig,
     ) -> anyhow::Result<Option<SettledInvoice>> {
-        let mut guard = self.inner.lock().expect("billing ledger lock");
-        if !guard.processed_webhooks.insert(event.id.clone()) {
-            return Ok(guard.invoices.get(&event.data.stripe_invoice_id).cloned());
+        let envelope = StripeBillingWebhookEvent {
+            id: event.id.clone(),
+            event_type: event.event_type.clone(),
+            data: serde_json::to_value(&event.data)?,
+        };
+        match self.apply_billing_webhook(&envelope, config)? {
+            WebhookApplyOutcome::Invoice(inv) => Ok(Some(inv)),
+            WebhookApplyOutcome::Account(_) => Ok(None),
         }
-        drop(guard);
+    }
 
-        let mut invoice = self.build_invoice(
-            &event.data.tenant_id,
-            &event.data.stripe_customer_id,
-            &event.data.stripe_invoice_id,
-            config,
-        )?;
+    /// Apply a verified Stripe webhook event idempotently across invoice settlement,
+    /// `checkout.session.completed`, `customer.subscription.updated`, and
+    /// `customer.subscription.deleted`.
+    pub fn apply_billing_webhook(
+        &self,
+        event: &StripeBillingWebhookEvent,
+        config: &StripeBillingConfig,
+    ) -> anyhow::Result<WebhookApplyOutcome> {
+        if event.id.trim().is_empty() {
+            anyhow::bail!("stripe webhook event id must be non-empty");
+        }
+        {
+            let guard = self.inner.lock().expect("billing ledger lock");
+            if guard.processed_webhooks.contains(&event.id) {
+                if let Some(outcome) = guard.processed_outcomes.get(&event.id) {
+                    return Ok(outcome.clone());
+                }
+            }
+        }
+
         match event.event_type.as_str() {
-            "invoice.paid" => {
-                if event.data.amount_paid_minor != invoice.total_minor {
+            "invoice.paid" | "invoice.payment_failed" | "invoice.voided" => {
+                let obj = event.data.get("object").unwrap_or(&event.data);
+                let data: StripeWebhookInvoiceData = serde_json::from_value(obj.clone())
+                    .map_err(|e| anyhow::anyhow!("invalid invoice webhook data: {e}"))?;
+                let mut invoice = self.build_invoice(
+                    &data.tenant_id,
+                    &data.stripe_customer_id,
+                    &data.stripe_invoice_id,
+                    config,
+                )?;
+                match event.event_type.as_str() {
+                    "invoice.paid" => {
+                        if data.amount_paid_minor != invoice.total_minor {
+                            anyhow::bail!(
+                                "stripe paid amount {} does not match ledger total {}",
+                                data.amount_paid_minor,
+                                invoice.total_minor
+                            );
+                        }
+                        invoice.status = "paid".to_string();
+                        invoice.stripe_payment_intent_id = data.stripe_payment_intent_id.clone();
+                        invoice.settled_at = data.paid_at;
+                    }
+                    "invoice.payment_failed" => {
+                        invoice.status = "past_due".to_string();
+                    }
+                    "invoice.voided" => {
+                        invoice.status = "void".to_string();
+                    }
+                    _ => unreachable!(),
+                }
+                let outcome = WebhookApplyOutcome::Invoice(invoice.clone());
+                let mut guard = self.inner.lock().expect("billing ledger lock");
+                if guard.processed_webhooks.contains(&event.id) {
+                    if let Some(prev) = guard.processed_outcomes.get(&event.id) {
+                        return Ok(prev.clone());
+                    }
+                }
+                guard
+                    .invoices
+                    .insert(invoice.stripe_invoice_id.clone(), invoice);
+                guard.processed_webhooks.insert(event.id.clone());
+                guard
+                    .processed_outcomes
+                    .insert(event.id.clone(), outcome.clone());
+                Ok(outcome)
+            }
+            "checkout.session.completed" => {
+                let obj = event.data.get("object").unwrap_or(&event.data);
+                let tenant_id = json_str(obj, "client_reference_id")
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("checkout.session.completed missing client_reference_id")
+                    })?;
+                if !valid_id(tenant_id) {
                     anyhow::bail!(
-                        "stripe paid amount {} does not match ledger total {}",
-                        event.data.amount_paid_minor,
-                        invoice.total_minor
+                        "checkout.session.completed has malformed client_reference_id '{tenant_id}'"
                     );
                 }
-                invoice.status = "paid".to_string();
-                invoice.stripe_payment_intent_id = event.data.stripe_payment_intent_id.clone();
-                invoice.settled_at = event.data.paid_at;
+                let customer_id = json_str(obj, "customer")
+                    .or_else(|| json_str(obj, "stripe_customer_id"))
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("checkout.session.completed missing stripe customer id")
+                    })?;
+                let subscription_id = json_str(obj, "subscription")
+                    .or_else(|| json_str(obj, "stripe_subscription_id"))
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned);
+                let requested_tier = json_str(obj, "plan_tier")
+                    .or_else(|| {
+                        obj.get("metadata")
+                            .and_then(|m| json_str(m, "plan_tier"))
+                    });
+                if let Some(tier) = requested_tier {
+                    if !ALLOWED_PLAN_TIERS.contains(&tier) {
+                        anyhow::bail!("unsupported plan_tier '{tier}'");
+                    }
+                }
+
+                let mut guard = self.inner.lock().expect("billing ledger lock");
+                if guard.processed_webhooks.contains(&event.id) {
+                    if let Some(prev) = guard.processed_outcomes.get(&event.id) {
+                        return Ok(prev.clone());
+                    }
+                }
+                if let Some(existing) = guard.accounts.get(tenant_id) {
+                    if existing.stripe_customer_id != customer_id {
+                        anyhow::bail!(
+                            "conflicting stripe_customer_id for tenant '{tenant_id}': existing '{}' vs incoming '{customer_id}'",
+                            existing.stripe_customer_id
+                        );
+                    }
+                }
+                if let Some(bound_tenant) = guard.customer_to_tenant.get(customer_id) {
+                    if bound_tenant != tenant_id {
+                        anyhow::bail!(
+                            "stripe_customer_id '{customer_id}' is already bound to another tenant"
+                        );
+                    }
+                }
+                let plan_tier = requested_tier
+                    .map(str::to_owned)
+                    .or_else(|| guard.accounts.get(tenant_id).map(|a| a.plan_tier.clone()))
+                    .unwrap_or_else(|| "starter".to_string());
+                let merged_sub = subscription_id.or_else(|| {
+                    guard
+                        .accounts
+                        .get(tenant_id)
+                        .and_then(|a| a.stripe_subscription_id.clone())
+                });
+                let account = TenantBillingAccount {
+                    tenant_id: tenant_id.to_string(),
+                    stripe_customer_id: customer_id.to_string(),
+                    stripe_subscription_id: merged_sub,
+                    plan_tier,
+                    status: "active".to_string(),
+                    updated_at: Utc::now(),
+                };
+                let outcome = WebhookApplyOutcome::Account(account.clone());
+                guard.accounts.insert(tenant_id.to_string(), account);
+                guard
+                    .customer_to_tenant
+                    .insert(customer_id.to_string(), tenant_id.to_string());
+                guard.processed_webhooks.insert(event.id.clone());
+                guard
+                    .processed_outcomes
+                    .insert(event.id.clone(), outcome.clone());
+                Ok(outcome)
             }
-            "invoice.payment_failed" => {
-                invoice.status = "past_due".to_string();
-            }
-            "invoice.voided" => {
-                invoice.status = "void".to_string();
+            "customer.subscription.updated" | "customer.subscription.deleted" => {
+                let obj = event.data.get("object").unwrap_or(&event.data);
+                let customer_id = json_str(obj, "customer")
+                    .or_else(|| json_str(obj, "stripe_customer_id"))
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("{} missing stripe customer id", event.event_type)
+                    })?;
+                let subscription_id = json_str(obj, "stripe_subscription_id")
+                    .or_else(|| json_str(obj, "id"))
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned);
+                let payload_tenant = json_str(obj, "tenant_id")
+                    .or_else(|| json_str(obj, "client_reference_id"))
+                    .or_else(|| obj.get("metadata").and_then(|m| json_str(m, "tenant_id")));
+                if let Some(t) = payload_tenant {
+                    if !valid_id(t) {
+                        anyhow::bail!("{} has malformed tenant_id '{t}'", event.event_type);
+                    }
+                }
+                let requested_tier = json_str(obj, "plan_tier")
+                    .or_else(|| obj.get("metadata").and_then(|m| json_str(m, "plan_tier")));
+                if let Some(tier) = requested_tier {
+                    if !ALLOWED_PLAN_TIERS.contains(&tier) {
+                        anyhow::bail!("unsupported plan_tier '{tier}'");
+                    }
+                }
+                let next_status = if event.event_type == "customer.subscription.deleted" {
+                    "canceled"
+                } else {
+                    let s = json_str(obj, "status").ok_or_else(|| {
+                        anyhow::anyhow!("customer.subscription.updated missing status")
+                    })?;
+                    if !ALLOWED_SUBSCRIPTION_STATUSES.contains(&s) {
+                        anyhow::bail!("unsupported subscription status '{s}'");
+                    }
+                    s
+                };
+
+                let mut guard = self.inner.lock().expect("billing ledger lock");
+                if guard.processed_webhooks.contains(&event.id) {
+                    if let Some(prev) = guard.processed_outcomes.get(&event.id) {
+                        return Ok(prev.clone());
+                    }
+                }
+                let resolved_tenant = match (
+                    guard.customer_to_tenant.get(customer_id).cloned(),
+                    payload_tenant,
+                ) {
+                    (Some(bound), Some(given)) if bound != given => {
+                        anyhow::bail!(
+                            "stripe_customer_id '{customer_id}' is bound to tenant '{bound}', not '{given}'"
+                        );
+                    }
+                    (Some(bound), _) => bound,
+                    (None, Some(given)) => {
+                        if let Some(existing) = guard.accounts.get(given) {
+                            if existing.stripe_customer_id != customer_id {
+                                anyhow::bail!(
+                                    "conflicting stripe_customer_id for tenant '{given}': existing '{}' vs incoming '{customer_id}'",
+                                    existing.stripe_customer_id
+                                );
+                            }
+                        }
+                        given.to_string()
+                    }
+                    (None, None) => {
+                        anyhow::bail!(
+                            "no tenant binding found for stripe_customer_id '{customer_id}'"
+                        );
+                    }
+                };
+                let plan_tier = requested_tier
+                    .map(str::to_owned)
+                    .or_else(|| guard.accounts.get(&resolved_tenant).map(|a| a.plan_tier.clone()))
+                    .unwrap_or_else(|| "starter".to_string());
+                let merged_sub = subscription_id.or_else(|| {
+                    guard
+                        .accounts
+                        .get(&resolved_tenant)
+                        .and_then(|a| a.stripe_subscription_id.clone())
+                });
+                let account = TenantBillingAccount {
+                    tenant_id: resolved_tenant.clone(),
+                    stripe_customer_id: customer_id.to_string(),
+                    stripe_subscription_id: merged_sub,
+                    plan_tier,
+                    status: next_status.to_string(),
+                    updated_at: Utc::now(),
+                };
+                let outcome = WebhookApplyOutcome::Account(account.clone());
+                guard.accounts.insert(resolved_tenant.clone(), account);
+                guard
+                    .customer_to_tenant
+                    .insert(customer_id.to_string(), resolved_tenant);
+                guard.processed_webhooks.insert(event.id.clone());
+                guard
+                    .processed_outcomes
+                    .insert(event.id.clone(), outcome.clone());
+                Ok(outcome)
             }
             other => anyhow::bail!("unsupported stripe webhook event type {other}"),
         }
-        let mut guard = self.inner.lock().expect("billing ledger lock");
-        guard
-            .invoices
-            .insert(invoice.stripe_invoice_id.clone(), invoice.clone());
-        Ok(Some(invoice))
     }
 
     /// Reconcile the transactional billing ledger for `tenant_id` against
@@ -521,6 +874,10 @@ impl BillingLedger {
     }
 }
 
+fn json_str<'a>(val: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    val.get(key).and_then(|v| v.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,6 +891,8 @@ mod tests {
             currency: "USD".into(),
             unit_price_minor: 25,
             webhook_tolerance_seconds: 300,
+            payment_links: BTreeMap::new(),
+            customer_portal_url: None,
         }
     }
 
@@ -611,5 +970,193 @@ mod tests {
         assert!(report.ok);
         assert_eq!(report.meter_count, 1);
         assert_eq!(report.db_count, 1);
+    }
+
+    #[test]
+    fn stripe_hosted_url_validation_accepts_https_stripe_and_rejects_invalid() {
+        assert!(validate_stripe_hosted_url("https://buy.stripe.com/test_starter").is_ok());
+        assert!(
+            validate_stripe_hosted_url("https://buy.stripe.com/test_pro?prefilled_promo_code=ARKHE")
+                .is_ok()
+        );
+        assert!(validate_stripe_hosted_url("https://billing.stripe.com/p/login/test_123").is_ok());
+
+        for bad in [
+            "",
+            "http://buy.stripe.com/test_starter",
+            "https://evil.com/pay",
+            "https://buy.stripe.com.evil.com/pay",
+            "https://buy.stripe.com@evil.com/pay",
+            "https://buy.stripe.com:443/pay",
+            "https://buy.stripe.com",
+            "https://buy.stripe.com/",
+            "https://buy.stripe.com/test#frag",
+            "https://buy.stripe.com/test with space",
+        ] {
+            assert!(
+                validate_stripe_hosted_url(bad).is_err(),
+                "expected invalid URL to be rejected: {bad}"
+            );
+        }
+
+        let mut valid_cfg = cfg();
+        valid_cfg
+            .payment_links
+            .insert("starter".into(), "https://buy.stripe.com/test_starter".into());
+        valid_cfg
+            .payment_links
+            .insert("pro".into(), "https://buy.stripe.com/test_pro?promo=1".into());
+        valid_cfg.customer_portal_url =
+            Some("https://billing.stripe.com/p/login/test_portal".into());
+        assert!(valid_cfg.validate().is_ok());
+
+        let mut bad_tier = valid_cfg.clone();
+        bad_tier
+            .payment_links
+            .insert("free".into(), "https://buy.stripe.com/test_free".into());
+        assert!(bad_tier.validate().is_err());
+
+        let mut bad_portal = valid_cfg.clone();
+        bad_portal.customer_portal_url = Some("http://billing.stripe.com/p/login/test".into());
+        assert!(bad_portal.validate().is_err());
+
+        assert_eq!(
+            build_payment_link_url("https://buy.stripe.com/test_starter", "acme-01").unwrap(),
+            "https://buy.stripe.com/test_starter?client_reference_id=acme-01"
+        );
+        assert_eq!(
+            build_payment_link_url("https://buy.stripe.com/test_pro?promo=1", "acme-01").unwrap(),
+            "https://buy.stripe.com/test_pro?promo=1&client_reference_id=acme-01"
+        );
+        assert!(build_payment_link_url("https://buy.stripe.com/test_starter", "BAD_TENANT").is_err());
+    }
+
+    #[test]
+    fn checkout_and_subscription_webhooks_bind_update_cancel_and_reject_conflicts() {
+        let ledger = BillingLedger::new();
+        let config = cfg();
+
+        // 1. Valid checkout.session.completed binds tenant -> customer and activates plan.
+        let checkout_evt = StripeBillingWebhookEvent {
+            id: "evt_cs_1".into(),
+            event_type: "checkout.session.completed".into(),
+            data: serde_json::json!({
+                "object": {
+                    "id": "cs_test_1",
+                    "client_reference_id": "acme",
+                    "customer": "cus_acme_1",
+                    "subscription": "sub_acme_1",
+                    "metadata": { "plan_tier": "pro" }
+                }
+            }),
+        };
+        let WebhookApplyOutcome::Account(acc) =
+            ledger.apply_billing_webhook(&checkout_evt, &config).unwrap()
+        else {
+            panic!("expected account outcome");
+        };
+        assert_eq!(acc.tenant_id, "acme");
+        assert_eq!(acc.stripe_customer_id, "cus_acme_1");
+        assert_eq!(acc.stripe_subscription_id.as_deref(), Some("sub_acme_1"));
+        assert_eq!(acc.plan_tier, "pro");
+        assert_eq!(acc.status, "active");
+        assert_eq!(
+            ledger.tenant_for_customer("cus_acme_1").as_deref(),
+            Some("acme")
+        );
+
+        // 2. Replayed checkout event is idempotent.
+        let replay = ledger.apply_billing_webhook(&checkout_evt, &config).unwrap();
+        assert_eq!(replay, WebhookApplyOutcome::Account(acc.clone()));
+
+        // 3. Missing or malformed client_reference_id is rejected.
+        let missing_ref = StripeBillingWebhookEvent {
+            id: "evt_cs_missing".into(),
+            event_type: "checkout.session.completed".into(),
+            data: serde_json::json!({ "object": { "customer": "cus_other" } }),
+        };
+        assert!(ledger.apply_billing_webhook(&missing_ref, &config).is_err());
+
+        let bad_ref = StripeBillingWebhookEvent {
+            id: "evt_cs_bad".into(),
+            event_type: "checkout.session.completed".into(),
+            data: serde_json::json!({
+                "object": { "client_reference_id": "INVALID/TENANT", "customer": "cus_other" }
+            }),
+        };
+        assert!(ledger.apply_billing_webhook(&bad_ref, &config).is_err());
+
+        // 4. Conflicting stripe_customer_id for existing tenant is rejected without overwriting.
+        let conflict_customer = StripeBillingWebhookEvent {
+            id: "evt_cs_conflict_1".into(),
+            event_type: "checkout.session.completed".into(),
+            data: serde_json::json!({
+                "object": { "client_reference_id": "acme", "customer": "cus_evil_999" }
+            }),
+        };
+        assert!(ledger
+            .apply_billing_webhook(&conflict_customer, &config)
+            .is_err());
+        assert_eq!(
+            ledger.get_tenant_account("acme").unwrap().stripe_customer_id,
+            "cus_acme_1"
+        );
+
+        // 5. Same stripe_customer_id for a different tenant is rejected without overwriting.
+        let conflict_tenant = StripeBillingWebhookEvent {
+            id: "evt_cs_conflict_2".into(),
+            event_type: "checkout.session.completed".into(),
+            data: serde_json::json!({
+                "object": { "client_reference_id": "beta", "customer": "cus_acme_1" }
+            }),
+        };
+        assert!(ledger
+            .apply_billing_webhook(&conflict_tenant, &config)
+            .is_err());
+        assert_eq!(
+            ledger.tenant_for_customer("cus_acme_1").as_deref(),
+            Some("acme")
+        );
+
+        // 6. customer.subscription.updated updates status and tier via customer binding.
+        let sub_updated = StripeBillingWebhookEvent {
+            id: "evt_sub_upd_1".into(),
+            event_type: "customer.subscription.updated".into(),
+            data: serde_json::json!({
+                "object": {
+                    "id": "sub_acme_1",
+                    "customer": "cus_acme_1",
+                    "status": "past_due",
+                    "metadata": { "plan_tier": "enterprise" }
+                }
+            }),
+        };
+        let WebhookApplyOutcome::Account(updated) =
+            ledger.apply_billing_webhook(&sub_updated, &config).unwrap()
+        else {
+            panic!("expected account outcome");
+        };
+        assert_eq!(updated.tenant_id, "acme");
+        assert_eq!(updated.status, "past_due");
+        assert_eq!(updated.plan_tier, "enterprise");
+
+        // 7. customer.subscription.deleted transitions status to canceled.
+        let sub_deleted = StripeBillingWebhookEvent {
+            id: "evt_sub_del_1".into(),
+            event_type: "customer.subscription.deleted".into(),
+            data: serde_json::json!({
+                "object": {
+                    "id": "sub_acme_1",
+                    "customer": "cus_acme_1"
+                }
+            }),
+        };
+        let WebhookApplyOutcome::Account(canceled) =
+            ledger.apply_billing_webhook(&sub_deleted, &config).unwrap()
+        else {
+            panic!("expected account outcome");
+        };
+        assert_eq!(canceled.tenant_id, "acme");
+        assert_eq!(canceled.status, "canceled");
     }
 }
