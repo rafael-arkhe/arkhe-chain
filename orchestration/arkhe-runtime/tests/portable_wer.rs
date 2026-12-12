@@ -38,6 +38,8 @@ impl Fixture {
                 latest_issued_at: 2000,
                 witness_quorum: None,
                 timestamp_trust: None,
+                rotated_keys: vec![],
+                timestamp_authority: None,
             },
             tee_policy: None,
             require_production_custody: None,
@@ -211,6 +213,7 @@ async fn tee_attested_worm_custody_verifies_offline_and_rejects_tampering() {
 
     let trust = WerTrust {
         worker_public_key: [0u8; 32], // Authenticated via TEE attestation report
+        worker_keys: vec![],
         checkpoint: CheckpointTrust {
             log_id: [19; 32],
             public_key: f.log_key.verifying_key().to_bytes(),
@@ -232,6 +235,8 @@ async fn tee_attested_worm_custody_verifies_offline_and_rejects_tampering() {
                 allowed_tsa_keys: vec![tsa_key.verifying_key().to_bytes()],
                 max_clock_skew_secs: 30,
             }),
+            rotated_keys: vec![],
+            timestamp_authority: None,
         },
         tee_policy: Some(TeeTrustPolicy {
             allowed_platforms: vec![TeePlatform::AmdSevSnp, TeePlatform::IntelTdx],

@@ -5,9 +5,10 @@ import {
   writeResponseToNodeResponse,
 } from '@angular/ssr/node';
 import express from 'express';
+import preflightScriptContent from '../../../verification/preflight/arkhe_preflight.py';
+import preflightVersionManifest from '../../../verification/preflight/version.json';
 import { preflightApi } from './preflight-api';
 import { solanaApi } from './solana-api';
-import { VERIFIER_METADATA } from './verifier-metadata';
 import {join} from 'node:path';
 
 const browserDistFolder = join(import.meta.dirname, '../browser');
@@ -25,7 +26,12 @@ app.use((req, res, next) => {
 
 app.use(express.json({limit: '25mb'}));
 
-app.use('/api', preflightApi(VERIFIER_METADATA));
+app.use('/api', preflightApi({
+  browserDistFolder,
+  moduleDir: import.meta.dirname,
+  scriptContent: preflightScriptContent,
+  metadata: preflightVersionManifest,
+}));
 
 app.use('/api', solanaApi(process.env['ARKHE_SOLANA_RPC_ALLOWLIST']));
 
