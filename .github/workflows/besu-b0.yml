@@ -31,12 +31,12 @@ jobs:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/bugbounty-b0
       NODE_PATH: ${{ github.workspace }}/ops/local/besu-tools/node_modules
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
         with: { targets: wasm32-unknown-unknown }
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with: { node-version: "24" }
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with: { python-version: "3.12" }
       - run: cargo build -p arkhe-runtime -p arkhe-bugbounty --locked
       - name: Migrate and provision isolated runtime role
@@ -52,7 +52,7 @@ jobs:
       - run: python scripts/record_gate.py besu-version-and-qbft -- python scripts/besu_b0.py up --engine docker
       - run: target/debug/export_checkpoint ops/local/besu-b0/checkpoint.json
       - run: python scripts/record_gate.py besu-anchor-and-offline-proof -- python scripts/besu_b0.py anchor --engine docker --checkpoint ops/local/besu-b0/checkpoint.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: bugbounty-b0-${{ github.run_attempt }}
