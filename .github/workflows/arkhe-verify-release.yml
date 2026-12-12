@@ -159,7 +159,7 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          OWNER_LOWER=$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          OWNER_LOWER=$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')
           REPO="ghcr.io/${OWNER_LOWER}/arkhe-provenance-mcp"
           SHA_TAG="${REPO}:sha-${GITHUB_SHA::12}"
           docker tag arkhe-provenance-mcp:local "$SHA_TAG"
@@ -204,7 +204,7 @@ jobs:
           pattern: arkhe-verify-*
           path: release-assets
           merge-multiple: false
-      - uses: sigstore/cosign-installer@v3.7.0
+      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.7.0
         with:
           cosign-release: "v2.4.1"
       - uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
@@ -222,6 +222,9 @@ jobs:
           cd signed-bundle
           sha256sum *.zip docker-image-digest.txt oci-image-ref.txt | tee RELEASE-SHA256SUMS
           sha256sum --check --strict RELEASE-SHA256SUMS
+          IMAGE_REF=$(tr -d '\r\n' < oci-image-ref.txt)
+          [[ "$IMAGE_REF" =~ ^ghcr\.io/[a-z0-9._-]+/arkhe-provenance-mcp@sha256:[0-9a-f]{64}$ ]]
+          echo "oci_image_name=${IMAGE_REF%@*}" >> "$GITHUB_OUTPUT"
       - name: Sign published OCI image digest and RELEASE-SHA256SUMS via keyless Cosign OIDC
         shell: bash
         run: |
@@ -241,6 +244,14 @@ jobs:
           subject-path: |
             signed-bundle/RELEASE-SHA256SUMS
             signed-bundle/*.zip
+          create-storage-record: ${{ startsWith(github.ref, 'refs/tags/') }}
+      - name: Attest published OCI image digest via Sigstore OIDC
+        id: attest_image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.release_image.outputs.oci_image_name }}
+          subject-digest: ${{ needs.docker-image.outputs.oci_image_digest }}
+          push-to-registry: true
           create-storage-record: ${{ startsWith(github.ref, 'refs/tags/') }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -271,7 +282,7 @@ jobs:
         with:
           name: arkhe-verify-release-attestation
           path: verified-release
-      - uses: sigstore/cosign-installer@v3.7.0
+      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.7.0
         with:
           cosign-release: "v2.4.1"
       - uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
@@ -318,3 +329,33 @@ jobs:
             --bundle verified-release/RELEASE-SHA256SUMS.sigstore.json \
             --trusted-root verified-release/trusted_root.json \
             --policy /tmp/release-cosign-policy.json
+
+  publish-github-release:
+    name: publish-github-release
+    needs: [verify-published-release]
+    if: startsWith(github.ref, 'refs/tags/arkhe-verify-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: arkhe-verify-*
+          path: release-staging
+          merge-multiple: false
+      - name: Prepare verified release assets and bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p github-release-assets
+          find release-staging -type f \( -name '*.zip' -o -name 'docker-image-digest.txt' -o -name 'oci-image-ref.txt' \) -exec cp {} github-release-assets/ \;
+          find release-staging/arkhe-verify-release-attestation -type f -exec cp {} github-release-assets/ \;
+          cp github-release-assets/RELEASE-SHA256SUMS github-release-assets/SHA256SUMS
+          ls -la github-release-assets
+      - name: Publish verified release to GitHub Releases
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: github-release-assets/*
