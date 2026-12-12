@@ -54,7 +54,7 @@ pub use audit_bundle::{
     AuditBundle, AuditInclusionProof, BundleReceipt, ExternalAnchoringProof,
     OfflineVerificationBundle, RegistryCheckpoint, OFFLINE_BUNDLE_VERSION,
 };
-pub use codec::{decode_block, encode_block};
+pub use codec::{decode_block, encode_block, proposer_message};
 pub use consensus::{
     bft_commit, commit_verdict_from_precommits, precommit_to_canonical_vote, total_validator_power,
     CanonicalVote, CommitVerdict, VoteType, CANONICAL_CHAIN_ID,
