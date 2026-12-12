@@ -9,17 +9,21 @@ import path from 'node:path';
 
 const ROOT = process.cwd();
 
+const SUBMODULE_ROOT = 'environments/arkhe-chain';
+
 const HTML_LANG_TARGETS = [
-  'environments/e02-audit/apps/arkhe-intra/app/layout.tsx',
+  `${SUBMODULE_ROOT}/apps/melodic-lab/src/index.html`,
+  `${SUBMODULE_ROOT}/apps/preflight/src/index.html`,
+  `${SUBMODULE_ROOT}/apps/arkhe-intra/app/layout.tsx`,
 ];
 
 const PT_PT_SCAN_ROOTS = [
-  'environments/agi/apps/melodic-lab/src',
-  'environments/agi/apps/preflight/src',
-  'environments/e02-audit/apps/arkhe-intra/app',
-  'environments/e02-audit/apps/arkhe-intra/components',
-  'environments/e02-audit/apps/arkhe-intra/lib',
-  'environments/e02-audit/scripts/e02_verify.mjs',
+  `${SUBMODULE_ROOT}/apps/melodic-lab/src`,
+  `${SUBMODULE_ROOT}/apps/preflight/src`,
+  `${SUBMODULE_ROOT}/apps/arkhe-intra/app`,
+  `${SUBMODULE_ROOT}/apps/arkhe-intra/components`,
+  `${SUBMODULE_ROOT}/apps/arkhe-intra/lib`,
+  `${SUBMODULE_ROOT}/scripts/e02_verify.mjs`,
 ];
 
 const FORBIDDEN_PT_PT = [
@@ -49,6 +53,15 @@ function collectFiles(relPath) {
     }
   }
   return results;
+}
+
+const submoduleAppsDir = path.join(ROOT, SUBMODULE_ROOT, 'apps');
+if (!fs.existsSync(submoduleAppsDir)) {
+  console.log(
+    `pt-BR localization check skipped web apps (${SUBMODULE_ROOT} submodule not initialized; ` +
+    'enforced when submodule is checked out and in arkhe-chain/.github/workflows/i18n-pt-br.yml).'
+  );
+  process.exit(0);
 }
 
 const errors = [];
