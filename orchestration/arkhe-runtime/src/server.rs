@@ -657,7 +657,6 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
         get(retention),
     )
     .with_state(state)
-    .merge(calibration)
     .merge(runs)
     .merge(tasks)
     .layer(DefaultBodyLimit::max(262144))

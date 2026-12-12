@@ -90,3 +90,9 @@ integrations/tucano-qvac/local/
 /apps/arkhe-intra/test-results/
 /apps/arkhe-intra/.e2e-fixture.json
 /tmp-readme-b64.txt
+
+# Purged snapshots, mirrors, and vendored trees (enforced by check_repo_hygiene.py)
+/output/
+/aegis-main/
+/vendor/
+/nixpkgs-arkhe/source/

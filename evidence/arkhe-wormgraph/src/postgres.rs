@@ -16,7 +16,7 @@ use std::collections::HashMap;
 #[cfg(test)]
 use std::collections::HashSet;
 
-const MAX_COHORT_RESOLUTIONS: usize = 100_000;
+pub const MAX_COHORT_RESOLUTIONS: usize = 100_000;
 
 pub mod calibration;
 pub mod memo;
