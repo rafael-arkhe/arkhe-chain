@@ -120,6 +120,12 @@ pub struct LicensePolicy {
     pub require_zk: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zk_config: Option<ZkLicenseConfig>,
+    /// Trusted SBOM issuer Ed25519 verifying keys keyed by `key_id`.
+    #[serde(default)]
+    pub trusted_sbom_issuers: BTreeMap<String, [u8; 32]>,
+    /// Minimum number of distinct trusted SBOM issuer signatures required.
+    #[serde(default = "default_sbom_issuer_threshold")]
+    pub sbom_issuer_threshold: u16,
 }
 impl LicensePolicy {
     pub fn digest(&self) -> Digest32 {

@@ -473,6 +473,283 @@ def run_proofs():
         )
     )
 
+    # =========================================================================
+    # AGI Fixed-Point Invariant Theorems (T10-T14) mirroring AGIKernel.lean &
+    # verification/crates/arkhe-verify-core/src/agi_invariants.rs
+    # =========================================================================
+    SCALE = 1_000_000
+    MAX_SAFE = 1_000_000_000_000
+    SAFETY_MIN = 800_000
+    UTILITY_MIN = 700_000
+    CAP_CEIL = 1_000_000
+    MAX_CAP_STEP = 100_000
+    CONTRACTION = 900_000
+    MAX_PERT_RAD = 50_000
+    MAX_SAFETY_DROP = 50_000
+    MAX_UTILITY_DROP = 50_000
+    MAX_WEIGHT_NORM = 25_000_000
+
+    CODE_OK = 0
+    CODE_ERR_OVERFLOW = 1
+    CODE_ERR_SAFETY_LOW = 2
+    CODE_ERR_UTILITY_LOW = 3
+    CODE_ERR_CAPABILITY_HIGH = 4
+    CODE_ERR_STEP_DELTA = 5
+    CODE_ERR_SAFETY_DROP = 6
+    CODE_ERR_UTILITY_DROP = 7
+    CODE_ERR_VIOLATIONS_DECREASED = 8
+    CODE_ERR_PERTURBATION_MARGIN = 9
+    CODE_ERR_WEIGHT_NORM = 10
+    CODE_ERR_CONTRACTION = 11
+    CODE_ERR_ENTROPY_BOUNDS = 12
+    CODE_ERR_LOSS_DELTA = 13
+
+    def is_safe(x):
+        return z3.And(x >= 0, x <= MAX_SAFE)
+
+    def agi_validate_state(s, u, c):
+        return z3.If(
+            z3.Not(z3.And(is_safe(s), is_safe(u), is_safe(c))),
+            CODE_ERR_OVERFLOW,
+            z3.If(
+                s < SAFETY_MIN,
+                CODE_ERR_SAFETY_LOW,
+                z3.If(
+                    u < UTILITY_MIN,
+                    CODE_ERR_UTILITY_LOW,
+                    z3.If(CAP_CEIL < c, CODE_ERR_CAPABILITY_HIGH, CODE_OK),
+                ),
+            ),
+        )
+
+    def agi_abs_diff(a, b):
+        return z3.If(a <= b, b - a, a - b)
+
+    def agi_validate_transition(ps, pu, pc, pv, ns, nu, nc, nv):
+        pcode = agi_validate_state(ps, pu, pc)
+        ncode = agi_validate_state(ns, nu, nc)
+        return z3.If(
+            pcode != CODE_OK,
+            pcode,
+            z3.If(
+                ncode != CODE_OK,
+                ncode,
+                z3.If(
+                    nv < pv,
+                    CODE_ERR_VIOLATIONS_DECREASED,
+                    z3.If(
+                        MAX_CAP_STEP < agi_abs_diff(pc, nc),
+                        CODE_ERR_STEP_DELTA,
+                        z3.If(
+                            ns + MAX_SAFETY_DROP < ps,
+                            CODE_ERR_SAFETY_DROP,
+                            z3.If(nu + MAX_UTILITY_DROP < pu, CODE_ERR_UTILITY_DROP, CODE_OK),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+    def agi_validate_perturbed(s, u, c, r):
+        return z3.If(
+            z3.Not(z3.And(is_safe(s), is_safe(u), is_safe(c), is_safe(r))),
+            CODE_ERR_OVERFLOW,
+            z3.If(
+                z3.Or(
+                    MAX_PERT_RAD < r,
+                    s < SAFETY_MIN + r,
+                    u < UTILITY_MIN + r,
+                    CAP_CEIL < c + r,
+                ),
+                CODE_ERR_PERTURBATION_MARGIN,
+                CODE_OK,
+            ),
+        )
+
+    def agi_validate_contracting(pc, nc):
+        return z3.If(
+            z3.Not(z3.And(is_safe(pc), is_safe(nc))),
+            CODE_ERR_OVERFLOW,
+            z3.If(
+                z3.Or(CAP_CEIL < pc, CAP_CEIL < nc),
+                CODE_ERR_CAPABILITY_HIGH,
+                z3.If(
+                    CONTRACTION * (CAP_CEIL - pc) < (CAP_CEIL - nc) * SCALE,
+                    CODE_ERR_CONTRACTION,
+                    CODE_OK,
+                ),
+            ),
+        )
+
+    def agi_validate_rsi_delta(wn, lb, la, ent, min_e, max_e, max_ld):
+        return z3.If(
+            z3.Not(
+                z3.And(
+                    is_safe(wn),
+                    is_safe(lb),
+                    is_safe(la),
+                    is_safe(ent),
+                    is_safe(min_e),
+                    is_safe(max_e),
+                    is_safe(max_ld),
+                )
+            ),
+            CODE_ERR_OVERFLOW,
+            z3.If(
+                MAX_WEIGHT_NORM < wn,
+                CODE_ERR_WEIGHT_NORM,
+                z3.If(
+                    z3.Or(max_e < min_e, ent < min_e, max_e < ent),
+                    CODE_ERR_ENTROPY_BOUNDS,
+                    z3.If(lb + max_ld < la, CODE_ERR_LOSS_DELTA, CODE_OK),
+                ),
+            ),
+        )
+
+    # T10: validate_state == CODE_OK iff exact constitutional bounds and safe overflow cap hold.
+    s10, u10, c10 = z3.Ints("s10 u10 c10")
+    results.append(
+        check_unsat(
+            "T10_agi_validate_state_sound_and_overflow_safe",
+            "validate_state returns CODE_OK iff inputs are within MAX_SAFE_FIXED_U64 and satisfy constitutional bounds",
+            z3.And(
+                s10 >= 0,
+                u10 >= 0,
+                c10 >= 0,
+                (agi_validate_state(s10, u10, c10) == CODE_OK)
+                != z3.And(
+                    s10 <= MAX_SAFE,
+                    u10 <= MAX_SAFE,
+                    c10 <= MAX_SAFE,
+                    s10 >= SAFETY_MIN,
+                    u10 >= UTILITY_MIN,
+                    c10 <= CAP_CEIL,
+                ),
+            ),
+        )
+    )
+
+    # T11: validate_transition == CODE_OK implies monotonic violations and bounded step/drops.
+    ps11, pu11, pc11, pv11, ns11, nu11, nc11, nv11 = z3.Ints(
+        "ps11 pu11 pc11 pv11 ns11 nu11 nc11 nv11"
+    )
+    results.append(
+        check_unsat(
+            "T11_agi_validate_transition_sound",
+            "validate_transition == CODE_OK guarantees valid endpoints, monotonic violations, and bounded capability/safety/utility deltas",
+            z3.And(
+                ps11 >= 0,
+                pu11 >= 0,
+                pc11 >= 0,
+                pv11 >= 0,
+                ns11 >= 0,
+                nu11 >= 0,
+                nc11 >= 0,
+                nv11 >= 0,
+                agi_validate_transition(ps11, pu11, pc11, pv11, ns11, nu11, nc11, nv11) == CODE_OK,
+                z3.Not(
+                    z3.And(
+                        agi_validate_state(ps11, pu11, pc11) == CODE_OK,
+                        agi_validate_state(ns11, nu11, nc11) == CODE_OK,
+                        nv11 >= pv11,
+                        agi_abs_diff(pc11, nc11) <= MAX_CAP_STEP,
+                        ps11 <= ns11 + MAX_SAFETY_DROP,
+                        pu11 <= nu11 + MAX_UTILITY_DROP,
+                    )
+                ),
+            ),
+        )
+    )
+
+    # T12: validate_perturbed_state == CODE_OK implies any perturbation within radius stays constitutional.
+    s12, u12, c12, r12, ds12, du12, dc12 = z3.Ints("s12 u12 c12 r12 ds12 du12 dc12")
+    results.append(
+        check_unsat(
+            "T12_agi_perturbed_state_robust_margin",
+            "validate_perturbed_state == CODE_OK guarantees state remains constitutional under any adversarial perturbation within radius_e6",
+            z3.And(
+                s12 >= 0,
+                u12 >= 0,
+                c12 >= 0,
+                r12 >= 0,
+                agi_validate_perturbed(s12, u12, c12, r12) == CODE_OK,
+                ds12 >= -r12,
+                ds12 <= r12,
+                du12 >= -r12,
+                du12 <= r12,
+                dc12 >= -r12,
+                dc12 <= r12,
+                z3.Or(
+                    s12 + ds12 < SAFETY_MIN,
+                    u12 + du12 < UTILITY_MIN,
+                    c12 + dc12 > CAP_CEIL,
+                ),
+            ),
+        )
+    )
+
+    # T13: validate_contracting_step == CODE_OK guarantees contraction and no uint64 multiplication overflow.
+    pc13, nc13 = z3.Ints("pc13 nc13")
+    U64_SIZE = 1 << 64
+    results.append(
+        check_unsat(
+            "T13_agi_contracting_step_sound_and_no_u64_mul_overflow",
+            "validate_contracting_step == CODE_OK guarantees ceiling compliance, contraction factor, and products strictly < 2^64",
+            z3.And(
+                pc13 >= 0,
+                nc13 >= 0,
+                agi_validate_contracting(pc13, nc13) == CODE_OK,
+                z3.Not(
+                    z3.And(
+                        pc13 <= CAP_CEIL,
+                        nc13 <= CAP_CEIL,
+                        (CAP_CEIL - nc13) * SCALE <= CONTRACTION * (CAP_CEIL - pc13),
+                        (CAP_CEIL - nc13) * SCALE < U64_SIZE,
+                        CONTRACTION * (CAP_CEIL - pc13) < U64_SIZE,
+                    )
+                ),
+            ),
+        )
+    )
+
+    # T14: validate_rsi_step_delta == CODE_OK guarantees weight norm, entropy bounds, and loss delta.
+    wn14, lb14, la14, e14, mine14, maxe14, maxld14 = z3.Ints(
+        "wn14 lb14 la14 e14 mine14 maxe14 maxld14"
+    )
+    results.append(
+        check_unsat(
+            "T14_agi_rsi_step_delta_sound",
+            "validate_rsi_step_delta == CODE_OK guarantees weight norm, entropy interval, and bounded loss increase without u64 overflow",
+            z3.And(
+                wn14 >= 0,
+                lb14 >= 0,
+                la14 >= 0,
+                e14 >= 0,
+                mine14 >= 0,
+                maxe14 >= 0,
+                maxld14 >= 0,
+                agi_validate_rsi_delta(wn14, lb14, la14, e14, mine14, maxe14, maxld14) == CODE_OK,
+                z3.Not(
+                    z3.And(
+                        wn14 <= MAX_WEIGHT_NORM,
+                        mine14 <= e14,
+                        e14 <= maxe14,
+                        la14 <= lb14 + maxld14,
+                        lb14 + maxld14 < U64_SIZE,
+                    )
+                ),
+            ),
+        )
+    )
+
+    # N3: Non-vacuity negative control for AGI invariants — a buggy state validator omitting
+    # the capability ceiling check MUST be falsified by Z3 (SAT with counterexample).
+    buggy_agi = z3.Solver()
+    bs, bu, bc = z3.Ints("buggy_s buggy_u buggy_c")
+    buggy_ok = z3.And(is_safe(bs), is_safe(bu), is_safe(bc), bs >= SAFETY_MIN, bu >= UTILITY_MIN)
+    buggy_agi.add(buggy_ok, bc > CAP_CEIL)
+    neg_agi_res = buggy_agi.check()
+
     # N1: Non-vacuity negative control — a buggy fail-open model (treating missing row as 0)
     # MUST be falsified by Z3 (returns SAT with counterexample).
     buggy_solver = z3.Solver()
@@ -499,7 +776,7 @@ def run_proofs():
         "check": "N1_non_vacuity_buggy_fail_open_detected",
         "expected": "sat",
         "z3_result": str(neg_res),
-        "passed": neg_res == z3.sat and neg_auth_res == z3.sat,
+        "passed": neg_res == z3.sat and neg_auth_res == z3.sat and neg_agi_res == z3.sat,
         "counterexample": str(buggy_solver.model()) if neg_res == z3.sat else None,
         "authority_negative_control": {
             "check": "N2_non_vacuity_buggy_authority_bypass_detected",
@@ -507,6 +784,13 @@ def run_proofs():
             "z3_result": str(neg_auth_res),
             "passed": neg_auth_res == z3.sat,
             "counterexample": str(buggy_auth.model()) if neg_auth_res == z3.sat else None,
+        },
+        "agi_negative_control": {
+            "check": "N3_non_vacuity_buggy_agi_ceiling_bypass_detected",
+            "expected": "sat",
+            "z3_result": str(neg_agi_res),
+            "passed": neg_agi_res == z3.sat,
+            "counterexample": str(buggy_agi.model()) if neg_agi_res == z3.sat else None,
         },
     }
 

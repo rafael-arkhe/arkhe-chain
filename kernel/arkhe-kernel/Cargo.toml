@@ -15,6 +15,8 @@ arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+wasmi.workspace = true
 async-trait.workspace = true
 
 [features]

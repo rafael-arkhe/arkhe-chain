@@ -35,6 +35,7 @@ pub struct ContainmentGate<R: PolicyResolver> {
     capability_gate: CapabilityGate,
     safety_state: EStopState,
     emergency_stop: bool,
+    wasm_verifier: Result<wasm_verifier::WasmInvariantVerifier, String>,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
@@ -57,6 +58,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             },
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
+            wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
+                .map_err(|e| e.to_string()),
         }
     }
 
@@ -71,7 +74,26 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             capability_gate,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
+            wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
+                .map_err(|e| e.to_string()),
         }
+    }
+
+    /// Override the WASM invariant verifier (for custom fuel/memory limits or failure testing).
+    pub fn with_wasm_verifier(
+        mut self,
+        verifier: Result<wasm_verifier::WasmInvariantVerifier, wasm_verifier::WasmVerifierError>,
+    ) -> Self {
+        self.wasm_verifier = verifier.map_err(|e| e.to_string());
+        self
+    }
+
+    /// Read-only access to the pinned SHA-256 digest of the active WASM verifier artifact.
+    pub fn wasm_verifier_sha256(&self) -> Option<&str> {
+        self.wasm_verifier
+            .as_ref()
+            .ok()
+            .map(wasm_verifier::WasmInvariantVerifier::artifact_sha256)
     }
 
     /// Read-only observation of the external safety plane E-stop state.
@@ -257,6 +279,34 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             .await
     }
 
+    /// Authorize an admitted proposal after evaluating an AGI constitutional/RSI invariant
+    /// through the fuel- and memory-bounded deterministic WASM verifier. Fails closed on
+    /// any invariant violation, WASM trap, fuel exhaustion, or kill-switch halt.
+    pub async fn authorize_admitted_with_agi_check<E: arkhe_core::evidence::EvidenceReader>(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        agi_check: &wasm_verifier::AgiInvariantCheck,
+    ) -> AuthorizationDecision {
+        let verifier = match &self.wasm_verifier {
+            Ok(v) => v,
+            Err(err) => {
+                return AuthorizationDecision::Reject {
+                    reason: format!("FAIL_CLOSED: wasm verifier unavailable: {err}"),
+                };
+            }
+        };
+        if let Err(err) = verifier.verify_agi_check(agi_check) {
+            return AuthorizationDecision::Reject {
+                reason: format!("FAIL_CLOSED: {err}"),
+            };
+        }
+        self.authorize_admitted(intent, worker, policy, evidence)
+            .await
+    }
+
     /// Routing never overrides the existing admission and governance checks.
     #[allow(clippy::too_many_arguments)]
     pub async fn authorize_routed_admitted<E: arkhe_core::evidence::EvidenceReader>(
@@ -354,6 +404,13 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         };
         if self.emergency_stop {
             return reject("emergency stop");
+        }
+        let verifier = match &self.wasm_verifier {
+            Ok(v) => v,
+            Err(err) => return reject(&format!("FAIL_CLOSED: wasm verifier unavailable: {err}")),
+        };
+        if let Err(err) = verifier.verify_estop_allows_actuation(self.safety_state) {
+            return reject(&format!("FAIL_CLOSED: {err}"));
         }
         if let Err(reason) = self
             .authenticated_request(intent, worker, policy, evidence)
@@ -606,3 +663,4 @@ pub mod governed_execution;
 pub mod kill_switch_model;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_sqlite;
+pub mod wasm_verifier;

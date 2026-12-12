@@ -15,9 +15,9 @@ use crate::{
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     review::{HumanReviewEvidence, ReviewDecision},
-    work::{RequestIdentity, WorkIntent, WorkIntentType},
+    work::{WorkIntent, WorkIntentType},
     worker::WorkerExecutionRecord,
-    CanonicalEncode, Digest32,
+    Digest32,
 };
 use arkhe_exec_adapter::{invariants::NoDirectIdentifier, InvariantProfile, Registry};
 use arkhe_governance::PolicyBinding;
@@ -458,6 +458,5 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
     .merge(calibration)
     .merge(runs)
     .merge(tasks)
-    .merge(calibration)
     .layer(DefaultBodyLimit::max(262144))
 }

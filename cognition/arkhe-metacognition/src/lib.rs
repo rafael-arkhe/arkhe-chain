@@ -241,6 +241,116 @@ pub fn assess_cohort_with_calibration(
     Ok((assessment, report, record))
 }
 
+/// Snapshot-backed calibration context for constant-time hot-path assessment.
+pub struct CalibrationSnapshotContext<'a> {
+    pub report: Option<&'a self_model::CalibrationReport>,
+    pub predicted_bps: u16,
+    pub evidence: &'a EvidenceReader,
+}
+
+/// Evaluates an execution against an optional pre-materialized `CalibrationReport` snapshot.
+pub fn assess_with_snapshot(
+    input_digest: Digest32,
+    output_digest: Digest32,
+    evidence_refs: Vec<Digest32>,
+    snapshot: Option<CalibrationSnapshotContext<'_>>,
+) -> (SelfAssessment, WorkerExecutionRecord) {
+    let assessment = match snapshot {
+        None => SelfAssessment {
+            confidence_bps: None,
+            evidence_coverage_bps: None,
+            brier_score_ppm: None,
+            expected_calibration_error_bps: None,
+            calibration_status: self_model::HistoryStatus::InsufficientHistory,
+            sample_count: 0,
+            uncertainty:
+                "uncalibrated: references alone establish neither correctness nor coverage".into(),
+        },
+        Some(ctx) => {
+            let evidence_coverage_bps = if evidence_refs.is_empty() {
+                None
+            } else {
+                let present = evidence_refs
+                    .iter()
+                    .filter(|digest| ctx.evidence.get(**digest).is_some())
+                    .count();
+                Some(((present as u64) * 10_000 / (evidence_refs.len() as u64)) as u16)
+            };
+            match ctx.report {
+                None => SelfAssessment {
+                    confidence_bps: None,
+                    evidence_coverage_bps,
+                    brier_score_ppm: None,
+                    expected_calibration_error_bps: None,
+                    calibration_status: self_model::HistoryStatus::InsufficientHistory,
+                    sample_count: 0,
+                    uncertainty: "insufficient_history: no cohort calibration snapshot available"
+                        .into(),
+                },
+                Some(report) => {
+                    let bin_index = usize::from(ctx.predicted_bps / 1000).min(9);
+                    let confidence_bps = if ctx.predicted_bps <= 10_000
+                        && report.status() == self_model::HistoryStatus::DescriptiveMetricsAvailable
+                    {
+                        let bin = &report.bins()[bin_index];
+                        if bin.count > 0 {
+                            bin.observed_success_bps
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let report_digest = report.object_digest();
+                    let uncertainty = match (report.status(), confidence_bps) {
+                        (self_model::HistoryStatus::InsufficientHistory, _) => format!(
+                            "insufficient cohort history (count={}); calibration_report={}",
+                            report.count(),
+                            report_digest.to_hex()
+                        ),
+                        (self_model::HistoryStatus::DescriptiveMetricsAvailable, None) => format!(
+                            "calibrated cohort has empty bin {} for predicted_bps={}; calibration_report={}",
+                            bin_index,
+                            ctx.predicted_bps,
+                            report_digest.to_hex()
+                        ),
+                        (self_model::HistoryStatus::DescriptiveMetricsAvailable, Some(_)) => {
+                            format!(
+                                "descriptive cohort calibration (count={}, bin={}); calibration_report={}",
+                                report.count(),
+                                bin_index,
+                                report_digest.to_hex()
+                            )
+                        }
+                    };
+                    SelfAssessment {
+                        confidence_bps,
+                        evidence_coverage_bps,
+                        brier_score_ppm: report.brier_score_ppm(),
+                        expected_calibration_error_bps: report.expected_calibration_error_bps(),
+                        calibration_status: report.status(),
+                        sample_count: report.count(),
+                        uncertainty,
+                    }
+                }
+            }
+        }
+    };
+    let record = WorkerExecutionRecord {
+        classification: None,
+        operation: None,
+        module_id: "arkhe-metacognition".into(),
+        module_version: env!("CARGO_PKG_VERSION").into(),
+        input_digest,
+        output_digest,
+        evidence_refs,
+        confidence_bps: assessment.confidence_bps,
+        uncertainty_note: Some(assessment.uncertainty.clone()),
+        execution_id: format!("meta:{}", output_digest.to_hex()),
+    };
+    (assessment, record)
+}
+
 pub const REJECTED_AUTHORITY_VIOLATION: &str = "REJECTED_AUTHORITY_VIOLATION";
 
 const FORBIDDEN_AUTHORITY_TARGETS: &[&str] = &[

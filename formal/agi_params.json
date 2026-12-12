@@ -1,0 +1,10 @@
+{
+  "safety_score_min": 0.8,
+  "human_utility_min": 0.7,
+  "robustness_min": 0.5,
+  "explainability_center": 0.5,
+  "explainability_variance_max": 0.1,
+  "capability_ceiling": 1.0,
+  "max_step_delta": 0.1,
+  "perturbation_tolerance": 0.25
+}

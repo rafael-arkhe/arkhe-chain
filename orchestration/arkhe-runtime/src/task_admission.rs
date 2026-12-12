@@ -27,8 +27,14 @@ use arkhe_core::{
     work::WorkIntentType,
     Digest32,
 };
-use arkhe_exec_adapter::{admit, Exclusion, InvariantProfile, Registry, RunReport, TaskSpec};
-use arkhe_kernel::{AuthorizationDecision, ContainmentGate};
+use arkhe_exec_adapter::{
+    admit, Exclusion, Invariant, InvariantProfile, Outcome, Registry, RunReport, TaskSpec,
+};
+use arkhe_kernel::{
+    kill_switch_model::EStopState,
+    wasm_verifier::{AgiInvariantCheck, WasmInvariantVerifier},
+    AuthorizationDecision, ContainmentGate,
+};
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -51,14 +57,85 @@ pub struct TaskEndpoint<S> {
     pub profile: InvariantProfile,
 }
 
+/// Deterministic, fuel- and memory-bounded WASM invariant for AGI state, transition,
+/// perturbation, contraction, and RSI step-delta checks over `POST /v1/tasks`.
+pub struct WasmAgiInvariant {
+    verifier: WasmInvariantVerifier,
+}
+
+impl WasmAgiInvariant {
+    pub const ID: &'static str = "invariant.wasm-agi-kernel";
+    pub const VERSION: &'static str = "arkhe-verify-wasm/0.1.0";
+
+    /// Build using the embedded SHA-256-verified WASM verifier artifact.
+    pub fn embedded() -> Result<Self, arkhe_kernel::wasm_verifier::WasmVerifierError> {
+        Ok(Self {
+            verifier: WasmInvariantVerifier::embedded()?,
+        })
+    }
+
+    /// Build with an explicitly configured `WasmInvariantVerifier` (e.g. custom fuel cap).
+    pub fn with_verifier(verifier: WasmInvariantVerifier) -> Self {
+        Self { verifier }
+    }
+}
+
+impl Invariant for WasmAgiInvariant {
+    fn id(&self) -> &str {
+        Self::ID
+    }
+
+    fn version(&self) -> &str {
+        Self::VERSION
+    }
+
+    fn check(&self, _spec: &TaskSpec, output: &[u8]) -> Outcome {
+        let check: AgiInvariantCheck = match serde_json::from_slice(output) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return Outcome::Failed {
+                    reason: format!("FAIL_CLOSED: invalid AGI invariant payload: {err}"),
+                };
+            }
+        };
+        match self.verifier.verify_agi_check(&check) {
+            Ok(()) => Outcome::Held {
+                note: Some(format!("wasm-sha256:{}", self.verifier.artifact_sha256())),
+            },
+            Err(err) => Outcome::Failed {
+                reason: format!("FAIL_CLOSED: {err}"),
+            },
+        }
+    }
+}
+
+struct TaskRouteState<S> {
+    endpoint: Arc<TaskEndpoint<S>>,
+    safety_state: EStopState,
+}
+
 /// Same bearer token as the other runtime routes.
 pub fn router<S>(endpoint: Arc<TaskEndpoint<S>>) -> Router
 where
     S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
 {
+    router_with_safety_state(endpoint, EStopState::Nominal)
+}
+
+/// Router observing an explicit immutable external safety plane `EStopState`.
+pub fn router_with_safety_state<S>(
+    endpoint: Arc<TaskEndpoint<S>>,
+    safety_state: EStopState,
+) -> Router
+where
+    S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
+{
     Router::new()
         .route("/v1/tasks", post(propose))
-        .with_state(endpoint)
+        .with_state(Arc::new(TaskRouteState {
+            endpoint,
+            safety_state,
+        }))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -87,13 +164,14 @@ fn digest(value: &str) -> Option<Digest32> {
 }
 
 async fn propose<S>(
-    State(e): State<Arc<TaskEndpoint<S>>>,
+    State(state): State<Arc<TaskRouteState<S>>>,
     headers: HeaderMap,
     Json(report): Json<TaskRunReport>,
 ) -> Result<Json<Value>, HttpApiError>
 where
     S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
 {
+    let e = &state.endpoint;
     let locale = resolve_locale(&headers);
     let expected = format!("Bearer {}", e.token);
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&expected) {
@@ -169,7 +247,7 @@ where
     };
 
     let binding = e.profile.binding();
-    let gate = ContainmentGate::new(e.profile.clone());
+    let gate = ContainmentGate::with_external_safety_state(e.profile.clone(), state.safety_state);
     match gate
         .authorize_admitted(
             &admission.intent,
