@@ -1172,7 +1172,7 @@ pub fn evaluate_message_v0(
             }
         }
     }
-    for mut entry in alt_writable.into_iter().chain(alt_readonly.into_iter()) {
+    for mut entry in alt_writable.into_iter().chain(alt_readonly) {
         entry.index = resolved_accounts.len();
         resolved_accounts.push(entry);
     }
@@ -2074,7 +2074,7 @@ pub fn evaluate_message_v0(
         }
     };
     let priority_fee_lamports = if compute_unit_price_micro_lamports > 0 {
-        (effective_cu_limit * u128::from(compute_unit_price_micro_lamports) + 999_999) / 1_000_000
+        (effective_cu_limit * u128::from(compute_unit_price_micro_lamports)).div_ceil(1_000_000)
     } else {
         0
     };
@@ -2376,11 +2376,7 @@ pub fn compile_solana_message_v0(
     let num_ro_signed = signers_r.len() as u8;
     let num_ro_unsigned = static_unsign_r.len() as u8;
 
-    let mut buf = Vec::new();
-    buf.push(0x80);
-    buf.push(num_req_sigs);
-    buf.push(num_ro_signed);
-    buf.push(num_ro_unsigned);
+    let mut buf = vec![0x80, num_req_sigs, num_ro_signed, num_ro_unsigned];
     encode_compact_u16_wire(static_strs.len() as u16, &mut buf);
     for pk in &static_strs {
         buf.extend_from_slice(&base58_decode_32(pk)?);

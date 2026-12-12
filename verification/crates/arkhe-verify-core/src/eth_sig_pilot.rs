@@ -356,7 +356,7 @@ pub fn parse_eth_signature_hex(s: &str) -> Result<[u8; 65], String> {
 
 pub fn parse_message_hex(s: &str) -> Result<Vec<u8>, String> {
     let raw = strip_0x(s.trim());
-    if raw.len() % 2 != 0 {
+    if !raw.len().is_multiple_of(2) {
         return Err("message_hex must have even length".into());
     }
     let bytes = hex::decode(raw).map_err(|e| format!("invalid message_hex: {e}"))?;

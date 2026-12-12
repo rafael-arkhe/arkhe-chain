@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "@angular/cdk/overlay-prebuilt.css";
 
 @layer base {
   body {
@@ -8,6 +9,22 @@
   code, pre, .font-mono {
     font-family: 'JetBrains Mono', monospace;
   }
+}
+
+.melodic-dialog-backdrop {
+  background: rgba(2, 6, 23, 0.8);
+  backdrop-filter: blur(4px);
+}
+
+.melodic-dialog-panel {
+  padding: 1rem;
+  box-sizing: border-box;
+}
+
+.melodic-dialog-panel cdk-dialog-container {
+  display: block;
+  width: 100%;
+  outline: none;
 }
 
 /* Custom styling for audio waveforms, matrices, and piano rolls */
