@@ -177,6 +177,7 @@ mod tests {
                 sbom_key.verifying_key().to_bytes(),
             )]),
             sbom_issuer_threshold: 1,
+            zk_config: None,
         }
     }
 

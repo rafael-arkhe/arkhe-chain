@@ -5,7 +5,9 @@ import {
   writeResponseToNodeResponse,
 } from '@angular/ssr/node';
 import express from 'express';
+import { preflightApi } from './preflight-api';
 import { solanaApi } from './solana-api';
+import { VERIFIER_METADATA } from './verifier-metadata';
 import {join} from 'node:path';
 
 const browserDistFolder = join(import.meta.dirname, '../browser');
@@ -23,19 +25,7 @@ app.use((req, res, next) => {
 
 app.use(express.json({limit: '25mb'}));
 
-app.get('/api/health', (req, res) => {
-  res.json({
-    status: 'ok',
-    app: 'Arkhe Preflight v23 Provenance Engine',
-    version: '23',
-    releaseDate: '2026-10-11'
-  });
-});
-
-app.get('/api/script/download', (req, res) => {
-  const scriptPath = join(process.cwd(), 'arkhe_preflight_v23.py');
-  res.download(scriptPath, 'arkhe_preflight_v23.py');
-});
+app.use('/api', preflightApi(VERIFIER_METADATA));
 
 app.use('/api', solanaApi(process.env['ARKHE_SOLANA_RPC_ALLOWLIST']));
 

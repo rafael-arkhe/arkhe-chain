@@ -466,7 +466,7 @@ impl<R: PolicyResolver, X: CapabilityExecutor>
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn reconcile_uncertain_as_operator(
+    pub fn reconcile_uncertain_verdict(
         &mut self,
         caller: &str,
         operation: Digest32,
