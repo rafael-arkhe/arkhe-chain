@@ -5,6 +5,10 @@ on: [push, pull_request]
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   attest:
     runs-on: ubuntu-latest
@@ -17,9 +21,7 @@ jobs:
       - name: Run tests (nextest)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          cargo install cargo-nextest --locked
-          cargo nextest run --workspace --profile ci
+        run: cargo nextest run --workspace --profile ci
 
       - name: Build ledger from JUnit
         run: |
