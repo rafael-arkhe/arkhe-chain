@@ -176,6 +176,7 @@ fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, St
     let input = LicenseInput {
         spdx_json: json.to_string(),
         artifact,
+        sbom_signatures: vec![],
     };
     let gov_key = SigningKey::from_bytes(&[51u8; 32]);
     let registry = governance_signed_registry(&gov_key);
@@ -217,6 +218,7 @@ fn zk_license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy,
     let input = LicenseInput {
         spdx_json: json.to_string(),
         artifact,
+        sbom_signatures: vec![],
     };
     let gov_key = SigningKey::from_bytes(&[51u8; 32]);
     let issuer_key = SigningKey::from_bytes(&[52u8; 32]);

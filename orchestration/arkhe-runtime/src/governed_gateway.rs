@@ -1973,6 +1973,7 @@ async fn admin_reconcile_uncertain(
             )
         })?;
         guard
+            .journal_mut()
             .reconcile_uncertain(
                 &req.verdict.caller,
                 operation,

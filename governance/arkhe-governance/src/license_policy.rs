@@ -153,9 +153,9 @@ pub fn load_verified_license_policy(
             "obligation table must not be empty".into(),
         ));
     }
-    if policy.trusted_sbom_issuers.is_empty() || policy.sbom_issuer_threshold == 0 {
+    if policy.require_zk && policy.zk_config.is_none() {
         return Err(LicensePolicyLoadError::InvalidLicensePolicy(
-            "trusted_sbom_issuers and positive sbom_issuer_threshold are required".into(),
+            "zk_config is required when require_zk is true".into(),
         ));
     }
     Ok((binding, policy))
@@ -165,29 +165,24 @@ pub fn load_verified_license_policy(
 mod tests {
     use super::*;
 
-    fn test_policy(sbom_key: &SigningKey) -> LicensePolicy {
+    fn test_policy() -> LicensePolicy {
         let (obligations, permitted_obligations) = adopted_obligation_table();
         LicensePolicy {
             version: 1,
             obligations,
             permitted_obligations,
             require_zk: false,
-            trusted_sbom_issuers: BTreeMap::from([(
-                "release-sbom-issuer-v1".into(),
-                sbom_key.verifying_key().to_bytes(),
-            )]),
-            sbom_issuer_threshold: 1,
+            zk_config: None,
         }
     }
 
     #[test]
     fn signed_license_policy_bundle_loads_and_rejects_tampering_or_rollback() {
         let gov_key = SigningKey::from_bytes(&[31; 32]);
-        let sbom_key = SigningKey::from_bytes(&[32; 32]);
         let mut trust = TrustStore::new();
         trust.insert_signing("gov-root-v1", &gov_key).unwrap();
 
-        let policy = test_policy(&sbom_key);
+        let policy = test_policy();
         let bundle = sign_license_policy_bundle(
             &policy,
             2,

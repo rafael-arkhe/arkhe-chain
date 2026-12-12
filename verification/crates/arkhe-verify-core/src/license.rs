@@ -2,7 +2,6 @@
 //! Not legal advice, full SPDX conformance validation, SBOM completeness or proof of fulfillment.
 use crate::{hash::sha256, spdx_zk};
 use arkhe_core::{formal_proof::*, work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -76,6 +75,13 @@ struct Checksum {
     checksum_value: String,
 }
 
+fn is_valid_sha1_hex(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn expression_allowed(
     text: &str,
     obligations: &BTreeMap<String, BTreeSet<String>>,
@@ -107,7 +113,6 @@ pub fn evaluate_spdx_document(
     {
         return Err("license input or policy outside bounds");
     }
-    verify_sbom_origin(input, policy)?;
     // Struct deserialization rejects duplicate recognized fields. This parser
     // intentionally supports a strict subset, not arbitrary SPDX documents.
     let doc: Document =
@@ -366,6 +371,7 @@ mod tests {
         let input = LicenseInput {
             spdx_json: sample_spdx(&artifact, "MIT AND Apache-2.0"),
             artifact,
+            sbom_signatures: vec![],
         };
         let sbom_sig = spdx_zk::sign_sbom_digest(input.sbom_digest(), &issuer_key);
         let witness = spdx_zk::SpdxZkGuestWitness {
@@ -478,6 +484,7 @@ mod tests {
         let big_sbom = LicenseInput {
             spdx_json: "x".repeat(MAX_SBOM_BYTES + 1),
             artifact: b"ok".to_vec(),
+            sbom_signatures: vec![],
         };
         let witness = spdx_zk::SpdxZkGuestWitness {
             sbom_issuer_signature_hex: spdx_zk::sign_sbom_digest(
@@ -495,6 +502,7 @@ mod tests {
         let gpl_input = LicenseInput {
             spdx_json: sample_spdx(&artifact, "GPL-3.0-only"),
             artifact,
+            sbom_signatures: vec![],
         };
         let witness = spdx_zk::SpdxZkGuestWitness {
             sbom_issuer_signature_hex: spdx_zk::sign_sbom_digest(

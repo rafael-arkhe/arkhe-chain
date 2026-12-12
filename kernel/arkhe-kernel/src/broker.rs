@@ -140,6 +140,16 @@ pub trait CapabilityExecutor {
     ) -> Result<Vec<u8>, String> {
         self.execute(intent)
     }
+    /// Optional idempotent upstream status probe keyed by deterministic operation ID.
+    /// Returns `None` when the executor does not support upstream status probing.
+    fn probe_status(
+        &mut self,
+        _caller: &str,
+        _operation_id: Digest32,
+        _binding: Digest32,
+    ) -> Option<Result<UpstreamStatus, String>> {
+        None
+    }
 }
 
 #[cfg(feature = "sqlite-broker")]
@@ -204,32 +214,6 @@ impl<R: PolicyResolver, X: CapabilityExecutor>
 
     pub fn list_uncertain(&self) -> Result<Vec<crate::broker_sqlite::UncertainDispatch>, String> {
         self.journal.list_uncertain()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn reconcile_uncertain(
-        &mut self,
-        caller: &str,
-        operation: Digest32,
-        binding: Digest32,
-        verdict: crate::broker_sqlite::ReconciliationVerdictKind,
-        operator: &crate::broker_sqlite::AuthenticatedOperator,
-        resolution_digest: Digest32,
-        resolution_json: &str,
-        receipt_bytes: &[u8],
-        reconciled_at: i64,
-    ) -> Result<crate::broker_sqlite::ReconciledDispatch, String> {
-        self.journal.reconcile_uncertain(
-            caller,
-            operation,
-            binding,
-            verdict,
-            operator,
-            resolution_digest,
-            resolution_json,
-            receipt_bytes,
-            reconciled_at,
-        )
     }
 
     /// Reserve a dispatch slot in the durable SQLite WAL journal before invoking an external effect.
