@@ -5,6 +5,11 @@ on:
   pull_request:
     paths: ["environments/arkhe-chain", ".gitmodules", ".github/workflows/agi-environment.yml"]
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 defaults:
   run:
     working-directory: environments/arkhe-chain
@@ -42,6 +47,9 @@ jobs:
           submodules: true
           token: ${{ secrets.ARKHE_CHAIN_SUBMODULE_TOKEN || github.token }}
       - uses: dtolnay/rust-toolchain@1.120.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: environments/agi
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - name: Install pinned nextest binary
@@ -85,7 +93,7 @@ jobs:
         with: { node-version: "24", cache: pnpm, cache-dependency-path: environments/arkhe-chain/pnpm-lock.yaml }
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: cargo install wasm-pack --locked
+      - uses: taiki-e/install-action@wasm-pack
       - run: python scripts/record_gate.py node-install -- pnpm install --frozen-lockfile
       - run: python scripts/record_gate.py wasm -- pnpm verify:wasm
       - run: python scripts/record_gate.py adapters -- pnpm build:adapters
@@ -110,6 +118,9 @@ jobs:
           submodules: true
           token: ${{ secrets.ARKHE_CHAIN_SUBMODULE_TOKEN || github.token }}
       - uses: dtolnay/rust-toolchain@1.120.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: environments/agi
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - name: Install pinned nextest binary

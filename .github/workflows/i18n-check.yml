@@ -16,6 +16,10 @@ permissions:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify-i18n-and-consumers:
     name: Verify pt-BR Catalog Consumption & Submodule Apps
