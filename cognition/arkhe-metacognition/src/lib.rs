@@ -138,6 +138,146 @@ pub fn assess(
         .expect("uncalibrated assessment is infallible")
 }
 
+/// Pre-materialized calibration snapshot context for constant-time hot-path
+/// assessments without replaying raw cohort history.
+pub struct CalibrationSnapshotContext<'a> {
+    pub report: Option<&'a self_model::CalibrationReport>,
+    pub predicted_bps: u16,
+    pub evidence: &'a EvidenceReader,
+}
+
+/// Constant-time unified metacognitive assessment against an admitted
+/// `CalibrationReport` snapshot. Fails closed to `confidence_bps: None` on
+/// missing, insufficient, empty-bin, or tampered reports.
+pub fn assess_with_snapshot(
+    input_digest: Digest32,
+    output_digest: Digest32,
+    mut evidence_refs: Vec<Digest32>,
+    snapshot: Option<CalibrationSnapshotContext<'_>>,
+) -> (SelfAssessment, WorkerExecutionRecord) {
+    let evidence_coverage_bps = match &snapshot {
+        Some(ctx) if !evidence_refs.is_empty() => {
+            let present = evidence_refs
+                .iter()
+                .filter(|digest| ctx.evidence.get(**digest).is_some())
+                .count();
+            Some(((present as u64) * 10_000 / (evidence_refs.len() as u64)) as u16)
+        }
+        _ => None,
+    };
+
+    let assessment = match snapshot {
+        None => SelfAssessment {
+            confidence_bps: None,
+            evidence_coverage_bps,
+            brier_score_ppm: None,
+            expected_calibration_error_bps: None,
+            calibration_status: self_model::HistoryStatus::InsufficientHistory,
+            sample_count: 0,
+            uncertainty:
+                "uncalibrated: references alone establish neither correctness nor coverage".into(),
+        },
+        Some(ctx) => match ctx.report {
+            None => SelfAssessment {
+                confidence_bps: None,
+                evidence_coverage_bps,
+                brier_score_ppm: None,
+                expected_calibration_error_bps: None,
+                calibration_status: self_model::HistoryStatus::InsufficientHistory,
+                sample_count: 0,
+                uncertainty: "uncalibrated: no admitted calibration snapshot available".into(),
+            },
+            Some(report) => {
+                let report_digest = report.object_digest();
+                let verified = ctx.predicted_bps <= 10_000
+                    && matches!(
+                        ctx.evidence.get(report_digest),
+                        Some(env)
+                            if env.record_hash == report_digest
+                                && env.payload_digest == report_digest
+                                && env.kind == self_model::CALIBRATION_REPORT_KIND
+                    );
+                if !verified {
+                    SelfAssessment {
+                        confidence_bps: None,
+                        evidence_coverage_bps,
+                        brier_score_ppm: None,
+                        expected_calibration_error_bps: None,
+                        calibration_status: self_model::HistoryStatus::InsufficientHistory,
+                        sample_count: 0,
+                        uncertainty: format!(
+                            "calibration snapshot verification failed for report={}",
+                            report_digest.to_hex()
+                        ),
+                    }
+                } else {
+                    if !evidence_refs.contains(&report_digest) {
+                        evidence_refs.push(report_digest);
+                    }
+                    let bin_index = usize::from(ctx.predicted_bps / 1000).min(9);
+                    let confidence_bps = if report.status()
+                        == self_model::HistoryStatus::DescriptiveMetricsAvailable
+                    {
+                        let bin = &report.bins()[bin_index];
+                        if bin.count > 0 {
+                            bin.observed_success_bps
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let uncertainty = match (report.status(), confidence_bps) {
+                        (self_model::HistoryStatus::InsufficientHistory, _) => format!(
+                            "insufficient calibration history (samples={}, history={})",
+                            report.count(),
+                            report.history_digest().to_hex()
+                        ),
+                        (self_model::HistoryStatus::DescriptiveMetricsAvailable, None) => format!(
+                            "empty calibration bin {} for predicted_bps={} (samples={}, history={})",
+                            bin_index,
+                            ctx.predicted_bps,
+                            report.count(),
+                            report.history_digest().to_hex()
+                        ),
+                        (self_model::HistoryStatus::DescriptiveMetricsAvailable, Some(_)) => {
+                            format!(
+                                "calibrated snapshot (samples={}, bin={}, history={}); descriptive only",
+                                report.count(),
+                                bin_index,
+                                report.history_digest().to_hex()
+                            )
+                        }
+                    };
+                    SelfAssessment {
+                        confidence_bps,
+                        evidence_coverage_bps,
+                        brier_score_ppm: report.brier_score_ppm(),
+                        expected_calibration_error_bps: report.expected_calibration_error_bps(),
+                        calibration_status: report.status(),
+                        sample_count: report.count(),
+                        uncertainty,
+                    }
+                }
+            }
+        },
+    };
+
+    let record = WorkerExecutionRecord {
+        classification: None,
+        operation: None,
+        module_id: "arkhe-metacognition".into(),
+        module_version: env!("CARGO_PKG_VERSION").into(),
+        input_digest,
+        output_digest,
+        evidence_refs,
+        confidence_bps: assessment.confidence_bps,
+        uncertainty_note: Some(assessment.uncertainty.clone()),
+        execution_id: format!("meta:{}", output_digest.to_hex()),
+    };
+    (assessment, record)
+}
+
 /// Cohort-backed metacognition assessment hydrated from a host-authenticated
 /// immutable `EvidenceReader` snapshot for a specific candidate `predicted_bps`.
 ///

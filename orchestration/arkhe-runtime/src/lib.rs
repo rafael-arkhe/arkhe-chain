@@ -14,6 +14,7 @@ pub mod authenticated_dispatch;
 pub mod calibration;
 #[cfg(feature = "sqlite-dispatch")]
 pub mod capability_broker_daemon;
+pub mod cognition_bridge;
 pub mod cognitive_advisory;
 pub mod control_plane;
 #[cfg(feature = "sqlite-activation")]

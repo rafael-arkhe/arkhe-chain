@@ -1,12 +1,12 @@
 use arkhe_core::CanonicalEncode;
-use arkhe_kernel::ContainmentGate;
+use arkhe_kernel::{kill_switch_model::EStopState, ContainmentGate};
 use arkhe_runtime::{
     ap2_role_connector::build_ap2_role_router_from_env,
     control_plane::{
         self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
         PgBrokerDispatchEnqueue,
     },
-    policy::load_runtime_policy_from_env,
+    policy::{load_capability_gate_from_env, load_runtime_policy_from_env},
     server::{build_router, LiveState},
     Runtime,
 };
@@ -91,6 +91,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (policy_resolver, policy) =
         load_runtime_policy_from_env().map_err(std::io::Error::other)?;
+    let capability_gate = load_capability_gate_from_env().map_err(std::io::Error::other)?;
     let tenant_id = env::var("ARKHE_TENANT_ID")?;
     let db_url = env::var("DATABASE_URL")?;
     let store = Arc::new(
@@ -132,7 +133,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store_for_mount = store.clone();
     let state = Arc::new(LiveState {
         runtime: Runtime {
-            gate: ContainmentGate::new(policy_resolver),
+            gate: ContainmentGate::with_capability_gate(
+                policy_resolver,
+                capability_gate,
+                EStopState::Nominal,
+            ),
         },
         store,
         policy,

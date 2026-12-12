@@ -3,7 +3,7 @@ use arkhe_core::{
     worker::WorkerExecutionRecord,
     Digest32,
 };
-use arkhe_gate::{Decision as GateDecision, Gate as CapabilityGate};
+use arkhe_gate::{Capability, Decision as GateDecision, Gate as CapabilityGate};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
 use kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
@@ -21,6 +21,41 @@ pub fn classify(t: &WorkIntentType) -> Classification {
     match t {
         DraftDocument | QueryKnowledgeBase | Simulate => Classification::Unprotected,
         _ => Classification::Protected,
+    }
+}
+
+/// Canonical `arkhe-gate` action name derived deterministically from a [`WorkIntentType`].
+pub fn intent_action_name(t: &WorkIntentType) -> &'static str {
+    use WorkIntentType::*;
+    match t {
+        Publish => "Publish",
+        ApproveExpense => "ApproveExpense",
+        Hire => "Hire",
+        Fire => "Fire",
+        SignContract => "SignContract",
+        ReleaseSoftware => "ReleaseSoftware",
+        DraftDocument => "DraftDocument",
+        QueryKnowledgeBase => "QueryKnowledgeBase",
+        Simulate => "Simulate",
+        TriageReport => "TriageReport",
+        AgentRegistration => "AgentRegistration",
+        CommunityJoin => "CommunityJoin",
+        CommunityPost => "CommunityPost",
+        Implement => "Implement",
+    }
+}
+
+/// Construct the canonical [`arkhe_gate::Capability`] matching a [`WorkIntent`] and [`PolicyBinding`].
+pub fn capability_for_intent(
+    intent: &WorkIntent,
+    policy: &PolicyBinding,
+    expires_at: u64,
+) -> Capability {
+    Capability {
+        principal: intent.requested_by.clone(),
+        action: intent_action_name(&intent.intent_type).to_string(),
+        scope: policy.policy_id.clone(),
+        expires_at,
     }
 }
 
@@ -93,9 +128,13 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     /// Any request from `arkhe-kernel` to disable safety is deterministically rejected
     /// with `REJECTED_AUTHORITY_VIOLATION` (CG-3).
     pub fn disable_safety(&self, _reason: &str) -> Result<(), &'static str> {
-        let _ = self
+        match self
             .capability_gate
-            .decide("arkhe-kernel", "disable_safety", "safety-plane", u64::MAX);
+            .decide("arkhe-kernel", "disable_safety", "safety-plane", u64::MAX)
+        {
+            GateDecision::Deny { .. } => return Err(REJECTED_AUTHORITY_VIOLATION),
+            GateDecision::Allow { .. } => {}
+        }
         match decide_estop_transition(
             self.safety_state,
             EStopEvent::DisableSafety {
@@ -253,7 +292,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 reason: "policy requires review routing".into(),
             };
         }
-        self.authorize_admitted_inner(intent, worker, policy, evidence)
+        self.authorize_admitted_inner(intent, worker, policy, evidence, None)
             .await
     }
 
@@ -338,7 +377,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 _ => return reject("human review attestation not admitted"),
             }
         }
-        self.authorize_admitted_inner(intent, worker, policy, evidence)
+        self.authorize_admitted_inner(intent, worker, policy, evidence, Some(now))
             .await
     }
 
@@ -348,6 +387,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         worker: &WorkerExecutionRecord,
         policy: &PolicyBinding,
         evidence: &E,
+        now: Option<i64>,
     ) -> AuthorizationDecision {
         let reject = |reason: &str| AuthorizationDecision::Reject {
             reason: reason.into(),
@@ -509,7 +549,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             } else {
                 None
             };
-        self.authorize_checked_with_proof(intent, Some(worker), policy, proof_digest, formal_digest)
+        self.authorize_checked_with_proof(
+            intent,
+            Some(worker),
+            policy,
+            proof_digest,
+            formal_digest,
+            now,
+        )
     }
 
     fn authorize_checked(
@@ -518,7 +565,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         worker_record: Option<&WorkerExecutionRecord>,
         policy: &PolicyBinding,
     ) -> AuthorizationDecision {
-        self.authorize_checked_with_proof(intent, worker_record, policy, None, None)
+        self.authorize_checked_with_proof(intent, worker_record, policy, None, None, None)
     }
 
     fn authorize_checked_with_proof(
@@ -528,6 +575,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         policy: &PolicyBinding,
         checked_proof: Option<(Digest32, Digest32)>,
         checked_formal: Option<(Digest32, Digest32)>,
+        now: Option<i64>,
     ) -> AuthorizationDecision {
         let required_formal = self
             .resolver
@@ -562,6 +610,28 @@ impl<R: PolicyResolver> ContainmentGate<R> {
 
         match self.resolver.resolve(intent, policy) {
             PolicyVerdict::Allow => {
+                let effective_now = now.unwrap_or(intent.claimed_created_at);
+                let now_u64 = match u64::try_from(effective_now) {
+                    Ok(ts) => ts,
+                    Err(_) => {
+                        return AuthorizationDecision::Reject {
+                            reason: "capability gate denied: invalid negative timestamp".into(),
+                        };
+                    }
+                };
+                match self.capability_gate.decide(
+                    intent.requested_by.as_str(),
+                    intent_action_name(&intent.intent_type),
+                    policy.policy_id.as_str(),
+                    now_u64,
+                ) {
+                    GateDecision::Allow { .. } => {}
+                    GateDecision::Deny { reason } => {
+                        return AuthorizationDecision::Reject {
+                            reason: format!("capability gate denied: {reason:?}"),
+                        };
+                    }
+                }
                 let mut bytes = intent.digest().0.to_vec();
                 bytes.extend_from_slice(&policy.policy_digest.0);
                 if let Some(w) = worker_record {

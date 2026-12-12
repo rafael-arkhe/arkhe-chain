@@ -1416,7 +1416,14 @@ where
     // Pass through the real kernel ContainmentGate.
     let resolver = ActivePolicyResolver(doc);
     let review_required = resolver.review_routing_required(intent, &binding);
-    let gate = ContainmentGate::new(resolver);
+    let cap_expires = u64::try_from(now).unwrap_or(0).saturating_add(1);
+    let gate = ContainmentGate::with_capability_gate(
+        resolver,
+        arkhe_gate::Gate {
+            capabilities: vec![crate::capability_for_intent(intent, &binding, cap_expires)],
+        },
+        crate::kill_switch_model::EStopState::Nominal,
+    );
     let authorization_ref = match gate.authorize(intent, None, &binding) {
         AuthorizationDecision::Allow { authorization_ref } => {
             format!("blake3:{}", authorization_ref.to_hex())

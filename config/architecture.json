@@ -448,7 +448,7 @@
     {
       "id": "runtime-does-not-release",
       "from_members": ["orchestration/arkhe-runtime"],
-      "forbids": ["arkhe-barrier", "arkhe-state", "arkhe-gate"]
+      "forbids": ["arkhe-barrier", "arkhe-state"]
     },
     {
       "id": "policy-does-not-record",
@@ -478,7 +478,7 @@
   "receipt": {
     "file": "orchestration/arkhe-runtime/src/lib.rs",
     "function": "commit_proposed_work",
-    "forbids": ["Command", "std::process", "tokio::process", "arkhe_barrier", "arkhe_gate", "arkhe_state"]
+    "forbids": ["Command", "std::process", "tokio::process", "arkhe_barrier", "arkhe_state"]
   },
   "unwired_sources": {
     "trees": ["kernel/arkhe-kernel/src", "kernel/arkhe-core/src", "governance/arkhe-governance/src"],

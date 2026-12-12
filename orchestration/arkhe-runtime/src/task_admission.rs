@@ -169,7 +169,20 @@ where
     };
 
     let binding = e.profile.binding();
-    let gate = ContainmentGate::new(e.profile.clone());
+    let cap_expires = u64::try_from(admission.intent.claimed_created_at)
+        .unwrap_or(0)
+        .saturating_add(1);
+    let gate = ContainmentGate::with_capability_gate(
+        e.profile.clone(),
+        arkhe_gate::Gate {
+            capabilities: vec![arkhe_kernel::capability_for_intent(
+                &admission.intent,
+                &binding,
+                cap_expires,
+            )],
+        },
+        arkhe_kernel::kill_switch_model::EStopState::Nominal,
+    );
     match gate
         .authorize_admitted(
             &admission.intent,
