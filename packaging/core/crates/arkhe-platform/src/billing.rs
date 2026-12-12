@@ -616,9 +616,6 @@ pub struct StripeWebhookInvoiceData {
     pub paid_at: Option<DateTime<Utc>>,
 }
 
-/// Allowed commercial plan tiers matching `tenant_billing_accounts.plan_tier`.
-pub const VALID_PLAN_TIERS: &[&str] = &["starter", "pro", "enterprise"];
-
 /// Allowed Stripe subscription statuses matching `tenant_billing_accounts.status`.
 pub const VALID_BILLING_STATUSES: &[&str] = &[
     "incomplete",
@@ -630,19 +627,6 @@ pub const VALID_BILLING_STATUSES: &[&str] = &[
     "unpaid",
     "paused",
 ];
-
-/// Tenant Stripe billing account state mirroring `tenant_billing_accounts`
-/// in `001_cloud_billing_rls.sql`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TenantBillingAccount {
-    pub tenant_id: String,
-    pub stripe_customer_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stripe_subscription_id: Option<String>,
-    pub plan_tier: String,
-    pub status: String,
-    pub updated_at: DateTime<Utc>,
-}
 
 impl TenantBillingAccount {
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -857,9 +841,11 @@ struct LedgerState {
     events: Vec<LedgerMeterEvent>,
     event_index: HashMap<(String, String), usize>,
     processed_webhooks: HashSet<String>,
+    #[allow(dead_code)]
     processed_outcomes: BTreeMap<String, WebhookApplyOutcome>,
     invoices: BTreeMap<String, SettledInvoice>,
     accounts: BTreeMap<String, TenantBillingAccount>,
+    customer_to_tenant: BTreeMap<String, String>,
 }
 
 impl BillingLedger {
@@ -1043,24 +1029,88 @@ impl BillingLedger {
             .sum()
     }
 
-    /// Look up a tenant's billing account state.
-    pub fn get_account(&self, tenant_id: &str) -> Option<TenantBillingAccount> {
-        let guard = self.inner.lock().expect("billing ledger lock");
-        guard.accounts.get(tenant_id).cloned()
-    }
-
-    /// Upsert a tenant's billing account state.
-    pub fn upsert_account(&self, account: TenantBillingAccount) -> anyhow::Result<()> {
-        account.validate()?;
-        let mut guard = self.inner.lock().expect("billing ledger lock");
-        guard.accounts.insert(account.tenant_id.clone(), account);
-        Ok(())
-    }
-
     /// List all known tenant billing accounts.
     pub fn list_accounts(&self) -> Vec<TenantBillingAccount> {
         let guard = self.inner.lock().expect("billing ledger lock");
         guard.accounts.values().cloned().collect()
+    }
+
+    /// Apply a verified [`StripeBillingWebhookEvent`] idempotently and return a [`WebhookApplyOutcome`].
+    pub fn apply_billing_webhook(
+        &self,
+        event: &StripeBillingWebhookEvent,
+        config: &StripeBillingConfig,
+    ) -> anyhow::Result<WebhookApplyOutcome> {
+        if event.id.trim().is_empty() {
+            anyhow::bail!("stripe webhook event id must be non-empty");
+        }
+        match &event.kind {
+            StripeWebhookKind::Invoice(inv) => {
+                let flat = StripeWebhookEvent {
+                    id: event.id.clone(),
+                    event_type: event.event_type.clone(),
+                    data: inv.clone(),
+                };
+                match self.apply_webhook(&flat, config)? {
+                    Some(settled) => Ok(WebhookApplyOutcome::Invoice(settled)),
+                    None => Ok(WebhookApplyOutcome::Replayed {
+                        invoice: None,
+                        account: None,
+                    }),
+                }
+            }
+            StripeWebhookKind::CheckoutSessionCompleted(data) => {
+                let account = TenantBillingAccount {
+                    tenant_id: data.tenant_id.clone(),
+                    stripe_customer_id: data.stripe_customer_id.clone(),
+                    stripe_subscription_id: data.stripe_subscription_id.clone(),
+                    plan_tier: data
+                        .plan_tier
+                        .clone()
+                        .unwrap_or_else(|| "starter".to_string()),
+                    status: data.status.clone().unwrap_or_else(|| "active".to_string()),
+                    updated_at: Utc::now(),
+                };
+                self.upsert_account(account.clone())?;
+                let mut guard = self.inner.lock().expect("billing ledger lock");
+                guard.processed_webhooks.insert(event.id.clone());
+                Ok(WebhookApplyOutcome::Account(account))
+            }
+            StripeWebhookKind::SubscriptionChanged(data)
+            | StripeWebhookKind::SubscriptionDeleted(data) => {
+                let tenant_id = match &data.tenant_id {
+                    Some(t) if !t.trim().is_empty() => t.clone(),
+                    _ => {
+                        let guard = self.inner.lock().expect("billing ledger lock");
+                        guard
+                            .customer_to_tenant
+                            .get(&data.stripe_customer_id)
+                            .cloned()
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "unknown stripe_customer_id for subscription webhook"
+                                )
+                            })?
+                    }
+                };
+                let existing_tier = self
+                    .get_account(&tenant_id)
+                    .map(|a| a.plan_tier)
+                    .unwrap_or_else(|| "starter".to_string());
+                let account = TenantBillingAccount {
+                    tenant_id,
+                    stripe_customer_id: data.stripe_customer_id.clone(),
+                    stripe_subscription_id: Some(data.stripe_subscription_id.clone()),
+                    plan_tier: data.plan_tier.clone().unwrap_or(existing_tier),
+                    status: data.status.clone(),
+                    updated_at: Utc::now(),
+                };
+                self.upsert_account(account.clone())?;
+                let mut guard = self.inner.lock().expect("billing ledger lock");
+                guard.processed_webhooks.insert(event.id.clone());
+                Ok(WebhookApplyOutcome::Account(account))
+            }
+        }
     }
 
     /// Apply a verified Stripe webhook event idempotently to settle/update an invoice
@@ -1194,6 +1244,7 @@ impl BillingLedger {
                 guard.accounts.insert(account.tenant_id.clone(), account);
                 Ok(None)
             }
+            _ => Ok(None),
         }
     }
 
@@ -1300,10 +1351,6 @@ impl BillingLedger {
             by_seat,
         }
     }
-}
-
-fn json_str<'a>(val: &'a serde_json::Value, key: &str) -> Option<&'a str> {
-    val.get(key).and_then(|v| v.as_str())
 }
 
 #[cfg(test)]

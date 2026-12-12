@@ -146,6 +146,15 @@ name = "arkhe-l10n"
 version = "0.1.0"
 
 [[package]]
+name = "arkhe-mmr"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "hex",
+ "serde",
+]
+
+[[package]]
 name = "arkhe-platform"
 version = "0.1.0"
 dependencies = [
@@ -182,6 +191,7 @@ dependencies = [
  "arkhe-verify-primitives",
  "arkhe-wormgraph",
  "axum",
+ "blake3",
  "chrono",
  "clap",
  "ed25519-dalek",
