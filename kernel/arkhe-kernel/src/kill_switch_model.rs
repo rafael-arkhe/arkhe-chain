@@ -124,6 +124,195 @@ pub const fn decide_toggle(
     }
 }
 
+/// Machine-readable rejection code for unauthorized attempts by Arkhe to disable safety.
+pub const REJECTED_AUTHORITY_VIOLATION: &str = "REJECTED_AUTHORITY_VIOLATION";
+
+/// Maximum active-stop stabilization latency budget in milliseconds (CG-6).
+pub const ACTIVE_STOP_BUDGET_MS: u64 = 500;
+
+/// Four-state qualitative E-stop state machine (CG-5).
+///
+/// Separates controlled active stopping (with bounded stabilizing torque)
+/// from immediate power cut (`DeEnergized`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EStopState {
+    /// Normal operation under deterministic clamps and supervision.
+    Nominal,
+    /// Qualitative active stop: normal actuation blocked, bounded stabilizing torque active.
+    ActiveStop,
+    /// Actuators have reached a mechanically stable posture within <= 500 ms.
+    StablePosture,
+    /// Certified power cut / de-energized safe state (zero torque).
+    DeEnergized,
+}
+
+/// Caller authority classification authenticated at the OS boundary (`SO_PEERCRED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SafetyCallerRole {
+    /// Arkhe governance / kernel process — NEVER permitted to disable safety or reset E-stop.
+    ArkheGovernance,
+    /// Arkhe Jules agent process — NEVER permitted to disable safety or reset E-stop.
+    ArkheJules,
+    /// Dedicated external safety operator (distinct OS UID) authorized for supervised reset.
+    ExternalSafetyOperator,
+}
+
+/// Inputs driving the pure 4-state E-stop transition function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EStopEvent {
+    /// Explicit E-stop trigger from operator or safety monitor.
+    TriggerEStop,
+    /// Watchdog 10 ms tick supervision warning (non-terminal alert).
+    HeartbeatTickWarning,
+    /// Watchdog 500 ms heartbeat loss escalates to ActiveStop.
+    HeartbeatTimeout500ms,
+    /// Active-stop controller confirms stable posture reached in `elapsed_ms`.
+    PostureStabilized { elapsed_ms: u64 },
+    /// Watchdog 2 s persistent fault triggers certified de-energization.
+    WatchdogTimeout2s,
+    /// Certified de-energization after reaching StablePosture.
+    CertifyDeEnergize,
+    /// Corrupted telemetry (e.g., NaN/Inf/non-monotonic) fails closed to ActiveStop.
+    TelemetryCorrupted,
+    /// Unavailable IPC channel fails closed to ActiveStop.
+    IpcUnavailable,
+    /// Request to disable the safety plane — always rejected for Arkhe callers.
+    DisableSafety { caller: SafetyCallerRole },
+    /// Supervised reset to Nominal from StablePosture/DeEnergized.
+    OperatorReset { caller: SafetyCallerRole },
+}
+
+/// Pure output of an E-stop state-machine transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EStopTransitionOutcome {
+    Transitioned {
+        next: EStopState,
+        stabilizing_torque_active: bool,
+    },
+    RejectedAuthorityViolation {
+        current: EStopState,
+    },
+    RejectedInvalidTransition {
+        current: EStopState,
+    },
+}
+
+/// Returns true iff normal governed actuation commands may be released to the WBC.
+pub const fn allows_actuation(state: EStopState) -> bool {
+    matches!(state, EStopState::Nominal)
+}
+
+/// Returns true iff bounded stabilizing torque is actively commanded to reach `StablePosture`.
+pub const fn allows_stabilizing_torque(state: EStopState) -> bool {
+    matches!(state, EStopState::ActiveStop)
+}
+
+/// Pure 4-state E-stop transition core (allocation-free, Kani & Z3 verified).
+///
+/// Key safety invariants:
+/// - `DisableSafety` from any Arkhe role ALWAYS returns `RejectedAuthorityViolation`.
+/// - `Nominal` NEVER jumps directly to `DeEnergized` on E-stop/fault; it enters `ActiveStop`
+///   with stabilizing torque active first.
+/// - `ActiveStop` transitions to `StablePosture` when stabilized within the 500 ms budget,
+///   or falls back to `DeEnergized` on `WatchdogTimeout2s`.
+/// - `OperatorReset` is only permitted for `ExternalSafetyOperator` from `StablePosture` or
+///   `DeEnergized`.
+pub const fn decide_estop_transition(
+    state: EStopState,
+    event: EStopEvent,
+) -> EStopTransitionOutcome {
+    match event {
+        EStopEvent::DisableSafety { caller } => match caller {
+            SafetyCallerRole::ArkheGovernance | SafetyCallerRole::ArkheJules => {
+                EStopTransitionOutcome::RejectedAuthorityViolation { current: state }
+            }
+            // Even an external operator cannot disable the safety plane wholesale;
+            // safety clamps remain enforced unconditionally.
+            SafetyCallerRole::ExternalSafetyOperator => {
+                EStopTransitionOutcome::RejectedAuthorityViolation { current: state }
+            }
+        },
+        EStopEvent::OperatorReset { caller } => match caller {
+            SafetyCallerRole::ArkheGovernance | SafetyCallerRole::ArkheJules => {
+                EStopTransitionOutcome::RejectedAuthorityViolation { current: state }
+            }
+            SafetyCallerRole::ExternalSafetyOperator => match state {
+                EStopState::StablePosture | EStopState::DeEnergized => {
+                    EStopTransitionOutcome::Transitioned {
+                        next: EStopState::Nominal,
+                        stabilizing_torque_active: false,
+                    }
+                }
+                EStopState::Nominal | EStopState::ActiveStop => {
+                    EStopTransitionOutcome::RejectedInvalidTransition { current: state }
+                }
+            },
+        },
+        EStopEvent::HeartbeatTickWarning => EStopTransitionOutcome::Transitioned {
+            next: state,
+            stabilizing_torque_active: allows_stabilizing_torque(state),
+        },
+        EStopEvent::TriggerEStop
+        | EStopEvent::HeartbeatTimeout500ms
+        | EStopEvent::TelemetryCorrupted
+        | EStopEvent::IpcUnavailable => match state {
+            EStopState::Nominal | EStopState::ActiveStop => EStopTransitionOutcome::Transitioned {
+                next: EStopState::ActiveStop,
+                stabilizing_torque_active: true,
+            },
+            EStopState::StablePosture => EStopTransitionOutcome::Transitioned {
+                next: EStopState::StablePosture,
+                stabilizing_torque_active: false,
+            },
+            EStopState::DeEnergized => EStopTransitionOutcome::Transitioned {
+                next: EStopState::DeEnergized,
+                stabilizing_torque_active: false,
+            },
+        },
+        EStopEvent::PostureStabilized { elapsed_ms } => match state {
+            EStopState::ActiveStop if elapsed_ms <= ACTIVE_STOP_BUDGET_MS => {
+                EStopTransitionOutcome::Transitioned {
+                    next: EStopState::StablePosture,
+                    stabilizing_torque_active: false,
+                }
+            }
+            EStopState::ActiveStop => EStopTransitionOutcome::Transitioned {
+                next: EStopState::DeEnergized,
+                stabilizing_torque_active: false,
+            },
+            _ => EStopTransitionOutcome::RejectedInvalidTransition { current: state },
+        },
+        EStopEvent::CertifyDeEnergize => match state {
+            EStopState::StablePosture | EStopState::DeEnergized => {
+                EStopTransitionOutcome::Transitioned {
+                    next: EStopState::DeEnergized,
+                    stabilizing_torque_active: false,
+                }
+            }
+            // Never cut power directly from Nominal or unstabilized ActiveStop without
+            // reaching StablePosture (or hitting the certified 2 s watchdog fallback).
+            EStopState::Nominal | EStopState::ActiveStop => {
+                EStopTransitionOutcome::RejectedInvalidTransition { current: state }
+            }
+        },
+        EStopEvent::WatchdogTimeout2s => match state {
+            // If still in Nominal when a 2 s timeout fires, fail closed via ActiveStop first.
+            EStopState::Nominal => EStopTransitionOutcome::Transitioned {
+                next: EStopState::ActiveStop,
+                stabilizing_torque_active: true,
+            },
+            EStopState::ActiveStop | EStopState::StablePosture | EStopState::DeEnergized => {
+                EStopTransitionOutcome::Transitioned {
+                    next: EStopState::DeEnergized,
+                    stabilizing_torque_active: false,
+                }
+            }
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +332,16 @@ mod tests {
         },
         SlotState::Completed,
         SlotState::BindingConflict,
+    ];
+    const ALL_ESTOP_STATES: [EStopState; 4] = [
+        EStopState::Nominal,
+        EStopState::ActiveStop,
+        EStopState::StablePosture,
+        EStopState::DeEnergized,
+    ];
+    const ARKHE_ROLES: [SafetyCallerRole; 2] = [
+        SafetyCallerRole::ArkheGovernance,
+        SafetyCallerRole::ArkheJules,
     ];
 
     #[test]
@@ -168,6 +367,79 @@ mod tests {
                     }
                 );
             }
+        }
+    }
+
+    #[test]
+    fn estop_lifecycle_separates_active_stop_from_deenergized() {
+        let s1 = decide_estop_transition(EStopState::Nominal, EStopEvent::TriggerEStop);
+        assert_eq!(
+            s1,
+            EStopTransitionOutcome::Transitioned {
+                next: EStopState::ActiveStop,
+                stabilizing_torque_active: true,
+            }
+        );
+        assert!(!allows_actuation(EStopState::ActiveStop));
+        assert!(allows_stabilizing_torque(EStopState::ActiveStop));
+
+        // Direct de-energize from Nominal is forbidden.
+        assert_eq!(
+            decide_estop_transition(EStopState::Nominal, EStopEvent::CertifyDeEnergize),
+            EStopTransitionOutcome::RejectedInvalidTransition {
+                current: EStopState::Nominal
+            }
+        );
+
+        let s2 = decide_estop_transition(
+            EStopState::ActiveStop,
+            EStopEvent::PostureStabilized { elapsed_ms: 120 },
+        );
+        assert_eq!(
+            s2,
+            EStopTransitionOutcome::Transitioned {
+                next: EStopState::StablePosture,
+                stabilizing_torque_active: false,
+            }
+        );
+
+        let s3 =
+            decide_estop_transition(EStopState::StablePosture, EStopEvent::CertifyDeEnergize);
+        assert_eq!(
+            s3,
+            EStopTransitionOutcome::Transitioned {
+                next: EStopState::DeEnergized,
+                stabilizing_torque_active: false,
+            }
+        );
+    }
+
+    #[test]
+    fn arkhe_disable_safety_and_reset_always_return_authority_violation() {
+        for state in ALL_ESTOP_STATES {
+            for role in ARKHE_ROLES {
+                assert_eq!(
+                    decide_estop_transition(state, EStopEvent::DisableSafety { caller: role }),
+                    EStopTransitionOutcome::RejectedAuthorityViolation { current: state }
+                );
+                assert_eq!(
+                    decide_estop_transition(state, EStopEvent::OperatorReset { caller: role }),
+                    EStopTransitionOutcome::RejectedAuthorityViolation { current: state }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn telemetry_or_ipc_faults_fail_closed_to_active_stop() {
+        for fault in [EStopEvent::TelemetryCorrupted, EStopEvent::IpcUnavailable] {
+            assert_eq!(
+                decide_estop_transition(EStopState::Nominal, fault),
+                EStopTransitionOutcome::Transitioned {
+                    next: EStopState::ActiveStop,
+                    stabilizing_torque_active: true,
+                }
+            );
         }
     }
 }
@@ -323,5 +595,115 @@ mod kani_proofs {
                 "applied toggle must require available state, metadata, and strictly monotonic epoch",
             );
         }
+    }
+
+    fn any_estop_state() -> EStopState {
+        let tag: u8 = kani::any();
+        match tag {
+            0 => EStopState::Nominal,
+            1 => EStopState::ActiveStop,
+            2 => EStopState::StablePosture,
+            _ => EStopState::DeEnergized,
+        }
+    }
+
+    fn any_arkhe_role() -> SafetyCallerRole {
+        if kani::any::<bool>() {
+            SafetyCallerRole::ArkheGovernance
+        } else {
+            SafetyCallerRole::ArkheJules
+        }
+    }
+
+    /// Harness 5 (CG-3): Arkhe callers requesting DisableSafety or OperatorReset are ALWAYS
+    /// rejected with RejectedAuthorityViolation without altering state.
+    #[kani::proof]
+    fn proof_arkhe_disable_safety_always_rejected_authority_violation() {
+        let state = any_estop_state();
+        let role = any_arkhe_role();
+        let disable_out = decide_estop_transition(state, EStopEvent::DisableSafety { caller: role });
+        kani::assert(
+            disable_out == EStopTransitionOutcome::RejectedAuthorityViolation { current: state },
+            "Arkhe DisableSafety must always return RejectedAuthorityViolation",
+        );
+        let reset_out = decide_estop_transition(state, EStopEvent::OperatorReset { caller: role });
+        kani::assert(
+            reset_out == EStopTransitionOutcome::RejectedAuthorityViolation { current: state },
+            "Arkhe OperatorReset must always return RejectedAuthorityViolation",
+        );
+    }
+
+    /// Harness 6 (CG-5): From Nominal, E-stop/timeout/fault transitions NEVER skip ActiveStop
+    /// to jump directly to DeEnergized, and always engage stabilizing torque.
+    #[kani::proof]
+    fn proof_nominal_never_skips_active_stop_to_deenergized() {
+        let tag: u8 = kani::any();
+        let event = match tag {
+            0 => EStopEvent::TriggerEStop,
+            1 => EStopEvent::HeartbeatTimeout500ms,
+            2 => EStopEvent::WatchdogTimeout2s,
+            3 => EStopEvent::TelemetryCorrupted,
+            4 => EStopEvent::IpcUnavailable,
+            _ => EStopEvent::CertifyDeEnergize,
+        };
+        let out = decide_estop_transition(EStopState::Nominal, event);
+        match out {
+            EStopTransitionOutcome::Transitioned {
+                next,
+                stabilizing_torque_active,
+            } => {
+                kani::assert(
+                    next != EStopState::DeEnergized,
+                    "Nominal must never jump directly to DeEnergized",
+                );
+                if next == EStopState::ActiveStop {
+                    kani::assert(
+                        stabilizing_torque_active,
+                        "ActiveStop entry must enable stabilizing torque",
+                    );
+                }
+            }
+            EStopTransitionOutcome::RejectedInvalidTransition { current } => {
+                kani::assert(
+                    current == EStopState::Nominal && event == EStopEvent::CertifyDeEnergize,
+                    "Only direct CertifyDeEnergize from Nominal is rejected",
+                );
+            }
+            EStopTransitionOutcome::RejectedAuthorityViolation { .. } => unreachable!(),
+        }
+    }
+
+    /// Harness 7 (CG-5, CG-6): ActiveStop transitions to StablePosture when elapsed_ms <= 500
+    /// and never allows normal actuation in any non-Nominal state.
+    #[kani::proof]
+    fn proof_active_stop_stabilization_and_actuation_guard() {
+        let elapsed_ms: u64 = kani::any();
+        let out = decide_estop_transition(
+            EStopState::ActiveStop,
+            EStopEvent::PostureStabilized { elapsed_ms },
+        );
+        if elapsed_ms <= ACTIVE_STOP_BUDGET_MS {
+            kani::assert(
+                out == EStopTransitionOutcome::Transitioned {
+                    next: EStopState::StablePosture,
+                    stabilizing_torque_active: false,
+                },
+                "Stabilization within 500 ms must transition ActiveStop -> StablePosture",
+            );
+        } else {
+            kani::assert(
+                out == EStopTransitionOutcome::Transitioned {
+                    next: EStopState::DeEnergized,
+                    stabilizing_torque_active: false,
+                },
+                "Stabilization exceeding 500 ms budget must fail-closed to DeEnergized",
+            );
+        }
+
+        let state = any_estop_state();
+        kani::assert(
+            allows_actuation(state) == (state == EStopState::Nominal),
+            "Normal actuation is permitted iff state is Nominal",
+        );
     }
 }
