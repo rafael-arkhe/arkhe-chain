@@ -1,5 +1,5 @@
 name = "llm_agi"
-defaultTargets = ["LLM", "AGI", "Percolation"]
+defaultTargets = ["LLM", "AGI", "Percolation", "AGIKernel"]
 
 # Mathlib pinned to the release tag matching lean-toolchain (v4.32.0), so
 # `lake exe cache get` can fetch prebuilt oleans instead of building Mathlib
@@ -10,6 +10,16 @@ defaultTargets = ["LLM", "AGI", "Percolation"]
 name = "mathlib"
 git = "https://github.com/leanprover-community/mathlib4.git"
 rev = "v4.32.0"
+
+[[lean_lib]]
+name = "AGIKernelParams"
+
+[[lean_lib]]
+name = "AGIKernel"
+defaultFacets = ["leanArts", "static", "shared"]
+
+[[lean_lib]]
+name = "AGIParams"
 
 [[lean_lib]]
 name = "Boundary"
