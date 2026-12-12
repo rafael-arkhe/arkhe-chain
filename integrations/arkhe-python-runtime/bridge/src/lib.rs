@@ -1,7 +1,13 @@
 //! Import-free ABI for Python/Wasmtime, sharing the existing Rust MMR verifier.
+#[cfg(feature = "ethercat")]
+pub mod ethercat;
+
+#[cfg(feature = "mmr")]
 use arkhe_verify_core::mmr::{verify_proof, ProofStep};
+#[cfg(feature = "mmr")]
 use serde::Deserialize;
 
+#[cfg(feature = "mmr")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -11,6 +17,7 @@ struct Request {
     root: [u8; 32],
 }
 
+#[cfg(feature = "mmr")]
 pub fn verify_json(bytes: &[u8]) -> i32 {
     let Ok(request) = serde_json::from_slice::<Request>(bytes) else {
         return -1;
@@ -29,7 +36,7 @@ pub fn verify_json(bytes: &[u8]) -> i32 {
 
 // Each Python call creates a fresh single-threaded instance. The host owns writes
 // before verification; no borrowed view escapes this function or overlaps a write.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(feature = "mmr", target_arch = "wasm32"))]
 mod abi {
     const CAPACITY: usize = 65_536;
     static mut INPUT: [u8; CAPACITY] = [0; CAPACITY];
@@ -57,7 +64,7 @@ mod abi {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mmr"))]
 mod tests {
     #[test]
     fn real_proof_and_tampering() {

@@ -10,7 +10,7 @@ const actionNames: Record<string, string> = { evaluation_baseline_frozen: 'Basel
 export default function Audit() {
   const [search, setSearch] = useState(''), [newestFirst, setNewestFirst] = useState(true);
   const rows = useQuery({ queryKey: ['audit'], queryFn: () => api<AuditEvent[]>('audit') });
-  const dashboard = useQuery({ queryKey: ['dashboard'], queryFn: () => api<Dashboard>('dashboard') });
+  const dashboard = useQuery({ queryKey: ['dashboard', 'status'], queryFn: () => api<Dashboard>('dashboard?mode=status') });
   const filtered = (rows.data || []).filter(row => [row.event.actor, row.event.documentId, row.event.action, actionNames[row.event.action] || '', String(row.seq)].join(' ').toLocaleLowerCase('pt-BR').includes(search.toLocaleLowerCase('pt-BR')));
   const displayed = newestFirst ? [...filtered].reverse() : filtered;
   const latest = rows.data?.at(-1);

@@ -20,6 +20,7 @@ async-trait.workspace = true
 [features]
 sqlite-broker = ["dep:rusqlite", "dep:uuid"]
 sqlite-activation = ["dep:rusqlite", "dep:ed25519-dalek", "dep:hex"]
+dev-simulated-zk = ["arkhe-verify-core/dev-simulated-zk"]
 
 [dev-dependencies]
 base64 = "0.22"

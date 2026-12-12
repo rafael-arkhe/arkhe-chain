@@ -167,6 +167,7 @@ pub struct FencedDispatchJob {
 }
 
 impl FencedDispatchJob {
+    #[allow(clippy::too_many_arguments)]
     pub fn compute_admission_digest(
         tenant_id: &str,
         requested_by: &str,
