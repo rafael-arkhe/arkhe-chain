@@ -314,6 +314,119 @@ pub struct SignedCheckpoint {
     pub timestamp_proof: Option<TimestampProof>,
 }
 
+/// Convert Unix epoch seconds to UTC ASN.1 GeneralizedTime string `YYYYMMDDHHMMSSZ`.
+pub fn format_generalized_time(unix_secs: u64) -> String {
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    let days = (unix_secs / 86_400) as i64;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}Z")
+}
+
+fn der_encode_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + value.len());
+    out.push(tag);
+    if value.len() < 128 {
+        out.push(value.len() as u8);
+    } else if value.len() <= 0xff {
+        out.push(0x81);
+        out.push(value.len() as u8);
+    } else {
+        out.push(0x82);
+        out.push((value.len() >> 8) as u8);
+        out.push((value.len() & 0xff) as u8);
+    }
+    out.extend_from_slice(value);
+    out
+}
+
+/// Build a canonical RFC 3161 `TSTInfo` DER structure binding a SHA-256 `message_imprint`
+/// and UTC `gen_time` (Unix seconds).
+pub fn build_rfc3161_tst_info_der(
+    message_imprint: &[u8; 32],
+    serial_number: u64,
+    gen_time: u64,
+) -> Vec<u8> {
+    // version INTEGER (1)
+    let version = der_encode_tlv(0x02, &[0x01]);
+    // policy OBJECT IDENTIFIER (1.3.6.1.4.1.99999.1 — private Arkhe TSA policy)
+    let policy = der_encode_tlv(
+        0x06,
+        &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x01],
+    );
+    // AlgorithmIdentifier SEQUENCE { sha256 OID, NULL }
+    let mut alg_body = Vec::from(SHA256_OID_DER);
+    alg_body.extend_from_slice(&[0x05, 0x00]);
+    let alg_id = der_encode_tlv(0x30, &alg_body);
+    // MessageImprint SEQUENCE { hashAlgorithm, hashedMessage OCTET STRING }
+    let mut imprint_body = alg_id;
+    imprint_body.extend_from_slice(&der_encode_tlv(0x04, message_imprint));
+    let msg_imprint = der_encode_tlv(0x30, &imprint_body);
+    // serialNumber INTEGER (unsigned big-endian with leading 0x00 if MSB set)
+    let mut serial_bytes = serial_number.to_be_bytes().to_vec();
+    while serial_bytes.len() > 1 && serial_bytes[0] == 0 {
+        serial_bytes.remove(0);
+    }
+    if serial_bytes[0] & 0x80 != 0 {
+        serial_bytes.insert(0, 0x00);
+    }
+    let serial = der_encode_tlv(0x02, &serial_bytes);
+    // genTime GeneralizedTime
+    let gen_time_str = format_generalized_time(gen_time);
+    let gen_time_tlv = der_encode_tlv(0x18, gen_time_str.as_bytes());
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&version);
+    body.extend_from_slice(&policy);
+    body.extend_from_slice(&msg_imprint);
+    body.extend_from_slice(&serial);
+    body.extend_from_slice(&gen_time_tlv);
+    der_encode_tlv(0x30, &body)
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn verify_rfc3161_der(
+    der: &[u8],
+    expected_imprint: &[u8; 32],
+    expected_gen_time: u64,
+) -> Result<(), AnchorError> {
+    if der.is_empty() || der.len() > MAX_RFC3161_DER_BYTES || der[0] != 0x30 {
+        return Err(AnchorError("malformed RFC 3161 DER structure".into()));
+    }
+    if !contains_subslice(der, SHA256_OID_DER) {
+        return Err(AnchorError("RFC 3161 token missing SHA-256 OID".into()));
+    }
+    let expected_imprint_tlv = der_encode_tlv(0x04, expected_imprint);
+    if !contains_subslice(der, &expected_imprint_tlv) {
+        return Err(AnchorError(
+            "RFC 3161 token messageImprint does not match checkpoint root".into(),
+        ));
+    }
+    let gen_time_str = format_generalized_time(expected_gen_time);
+    let expected_time_tlv = der_encode_tlv(0x18, gen_time_str.as_bytes());
+    if !contains_subslice(der, &expected_time_tlv) {
+        return Err(AnchorError(
+            "RFC 3161 token genTime does not match declared timestamp".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl SignedCheckpoint {
     pub fn from_binding(
         binding: &CheckpointBinding,
@@ -1041,12 +1154,8 @@ mod tests {
 
         let mut cp = signed();
         cp.witness_signatures = vec![cp.sign_witness(&w1), cp.sign_witness(&w2)];
-        cp.external_timestamp = Some(cp.sign_timestamp(
-            "arkhe-tsa-1".into(),
-            1_505,
-            [0x22u8; 32],
-            &tsa,
-        ));
+        cp.external_timestamp =
+            Some(cp.sign_timestamp("arkhe-tsa-1".into(), 1_505, [0x22u8; 32], &tsa));
 
         let mut t = trust();
         t.witness_quorum = Some(WitnessQuorumTrust {
@@ -1071,12 +1180,8 @@ mod tests {
 
         // Excessive clock skew rejected.
         let mut skewed = cp.clone();
-        skewed.external_timestamp = Some(skewed.sign_timestamp(
-            "arkhe-tsa-1".into(),
-            1_600,
-            [0x22u8; 32],
-            &tsa,
-        ));
+        skewed.external_timestamp =
+            Some(skewed.sign_timestamp("arkhe-tsa-1".into(), 1_600, [0x22u8; 32], &tsa));
         assert!(skewed.verify(&binding(), &t).is_err());
 
         // Missing external timestamp rejected when required.

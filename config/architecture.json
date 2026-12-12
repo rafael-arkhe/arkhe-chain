@@ -12,6 +12,7 @@
     "integration/arkhe-ollama",
     "integration/arkhe-bugbounty",
     "integration/arkhe-exec-adapter",
+    "integration/arkhe-ethercat-bus",
     "kernel/arkhe-core",
     "kernel/arkhe-l10n",
     "kernel/arkhe-gate",
@@ -334,6 +335,13 @@
       "path": "apps/arkhe-ask",
       "layer": "application",
       "status": "local-service",
+      "authority": false
+    },
+    {
+      "id": "arkhe-ethercat-bus",
+      "path": "integration/arkhe-ethercat-bus",
+      "layer": "integration",
+      "status": "active-adapter",
       "authority": false
     }
   ],
