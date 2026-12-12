@@ -547,9 +547,7 @@ pub async fn replay_pending_mirrors(
 
 /// Spawn a background worker that periodically replays any failed `PgWormGraph`
 /// mirror writes retained in local SQLite WAL without re-executing external effects.
-pub fn spawn_mirror_replay_worker(
-    state: Arc<GovernedGatewayState>,
-) -> tokio::task::JoinHandle<()> {
+pub fn spawn_mirror_replay_worker(state: Arc<GovernedGatewayState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -744,9 +742,7 @@ fn authenticate(
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(expected.as_str()) {
         return Err(governed_error(
             StatusCode::UNAUTHORIZED,
-            locale,
-            "AUTH_REQUIRED",
-            "http.error.AUTH_REQUIRED",
+            Json(json!({ "error": "autenticação obrigatória" })),
         ));
     }
     Ok(())
@@ -763,9 +759,7 @@ async fn activate_policy(
     let candidate_bytes = hex::decode(&req.candidate_bytes_hex).map_err(|_| {
         governed_error(
             StatusCode::BAD_REQUEST,
-            locale,
-            "INVALID_CANDIDATE_BYTES_HEX",
-            "http.error.INVALID_CANDIDATE_BYTES_HEX",
+            Json(json!({ "error": "candidate_bytes_hex deve estar em hexadecimal válido" })),
         )
     })?;
 
@@ -773,9 +767,7 @@ async fn activate_policy(
     let mut core = state.core.lock().map_err(|_| {
         governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "GOVERNED_STORE_LOCK_POISONED",
-            "http.error.GOVERNED_STORE_LOCK_POISONED",
+            Json(json!({ "error": "bloqueio interno do armazenamento governado corrompido" })),
         )
     })?;
 
@@ -795,10 +787,10 @@ async fn activate_policy(
                 .map_err(|_| {
                     governed_decision_error(
                         StatusCode::SERVICE_UNAVAILABLE,
-                        locale,
-                        "STORAGE_ERROR",
-                        "STORAGE_ERROR",
-                        "http.error.STORAGE_ERROR",
+                        Json(json!({
+                            "decision": "STORAGE_ERROR",
+                            "reason": format!("falha ao reconciliar outbox do MMR após ativação da política: {e:?}")
+                        })),
                     )
                 })?;
 
@@ -816,24 +808,24 @@ async fn activate_policy(
         }
         Err(ActivationError::ConcurrencyConflict { .. }) => Err(governed_decision_error(
             StatusCode::CONFLICT,
-            locale,
-            "CONCURRENCY_CONFLICT",
-            "POLICY_CONCURRENCY_CONFLICT",
-            "http.error.POLICY_CONCURRENCY_CONFLICT",
+            Json(json!({
+                "decision": "CONCURRENCY_CONFLICT",
+                "reason": format!("conflito de concorrência na ativação da política: esperado={expected:?}, atual={actual:?}"),
+            })),
         )),
         Err(ActivationError::Storage(_)) => Err(governed_decision_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "STORAGE_ERROR",
-            "STORAGE_ERROR",
-            "http.error.STORAGE_ERROR",
+            Json(json!({
+                "decision": "STORAGE_ERROR",
+                "reason": format!("erro de armazenamento ao ativar política: {reason}")
+            })),
         )),
         Err(_) => Err(governed_decision_error(
             StatusCode::FORBIDDEN,
-            locale,
-            "REJECTED",
-            "POLICY_ACTIVATION_REJECTED",
-            "http.error.POLICY_ACTIVATION_REJECTED",
+            Json(json!({
+                "decision": "REJECTED",
+                "reason": format!("ativação de política rejeitada: {err:?}"),
+            })),
         )),
     }
 }
@@ -852,17 +844,13 @@ async fn governed_execute(
         .ok_or_else(|| {
             governed_error(
                 StatusCode::BAD_REQUEST,
-                locale,
-                "INVALID_TARGET_HEX",
-                "http.error.INVALID_TARGET_HEX",
+                Json(json!({ "error": "target_hex deve ter 64 caracteres hexadecimais" })),
             )
         })?;
     let action_input = hex::decode(&req.action_input_hex).map_err(|_| {
         governed_error(
             StatusCode::BAD_REQUEST,
-            locale,
-            "INVALID_ACTION_INPUT_HEX",
-            "http.error.INVALID_ACTION_INPUT_HEX",
+            Json(json!({ "error": "action_input_hex deve estar em hexadecimal válido" })),
         )
     })?;
 
@@ -875,9 +863,7 @@ async fn governed_execute(
             .ok_or_else(|| {
                 governed_error(
                     StatusCode::BAD_REQUEST,
-                    locale,
-                    "INVALID_CONTEXT_REFS_HEX",
-                    "http.error.INVALID_CONTEXT_REFS_HEX",
+                    Json(json!({ "error": "as entradas de context_refs_hex devem ter 64 caracteres hexadecimais ou blake3:<64hex>" })),
                 )
             })?;
         context_refs.push(Digest32(bytes));
@@ -902,9 +888,7 @@ async fn governed_execute(
             let guard = broker.lock().map_err(|_| {
                 governed_error(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "DISPATCH_BROKER_LOCK_POISONED",
-                    "http.error.DISPATCH_BROKER_LOCK_POISONED",
+                    Json(json!({ "error": "bloqueio interno do broker de despacho corrompido" })),
                 )
             })?;
             guard.check_global_kill_switch()
@@ -914,9 +898,7 @@ async fn governed_execute(
                 let mut core = state.core.lock().map_err(|_| {
                     governed_error(
                         StatusCode::SERVICE_UNAVAILABLE,
-                        locale,
-                        "GOVERNED_STORE_LOCK_POISONED",
-                        "http.error.GOVERNED_STORE_LOCK_POISONED",
+                        Json(json!({ "error": "bloqueio interno do armazenamento governado corrompido" })),
                     )
                 })?;
                 let mut receipt = ExecutionReceipt {
@@ -946,17 +928,13 @@ async fn governed_execute(
                     .map_err(|_| {
                         governed_error(
                             StatusCode::SERVICE_UNAVAILABLE,
-                            locale,
-                            "MMR_APPEND_FAILED",
-                            "http.error.MMR_APPEND_FAILED",
+                            Json(json!({ "error": format!("falha ao anexar recibo rejeitado no MMR: {e:?}") })),
                         )
                     })?;
                 let receipt_proof = core.mmr.prove(leaf_idx).map_err(|_| {
                     governed_error(
                         StatusCode::SERVICE_UNAVAILABLE,
-                        locale,
-                        "MMR_PROVE_FAILED",
-                        "http.error.MMR_PROVE_FAILED",
+                        Json(json!({ "error": format!("falha ao gerar prova MMR do recibo: {e}") })),
                     )
                 })?;
                 let checkpoint = core
@@ -965,9 +943,7 @@ async fn governed_execute(
                     .map_err(|_| {
                         governed_error(
                             StatusCode::SERVICE_UNAVAILABLE,
-                            locale,
-                            "MMR_CHECKPOINT_FAILED",
-                            "http.error.MMR_CHECKPOINT_FAILED",
+                            Json(json!({ "error": format!("falha ao assinar checkpoint do MMR: {e}") })),
                         )
                     })?;
                 let _ = enqueue_receipt_and_checkpoint_for_mirror(
@@ -983,7 +959,7 @@ async fn governed_execute(
                 StatusCode::FORBIDDEN,
                 Json(GovernedExecuteResponse {
                     decision: "HALTED".into(),
-                    reason: Some(ks_reason),
+                    reason: Some(format!("execução interrompida pelo kill switch global: {ks_reason}")),
                     action_digest: None,
                     policy_digest: None,
                     activation_event_digest: None,
@@ -1002,9 +978,14 @@ async fn governed_execute(
 
     #[cfg(feature = "sqlite-dispatch")]
     enum DispatchEffectFailure {
-        AlreadyUncertain { operation_id: String },
-        EffectUncertain { operation_id: String },
-        Conflict,
+        AlreadyUncertain {
+            operation_id: String,
+        },
+        EffectUncertain {
+            operation_id: String,
+            reason: String,
+        },
+        Conflict(String),
     }
 
     #[cfg(feature = "sqlite-dispatch")]
@@ -1014,9 +995,7 @@ async fn governed_execute(
         let mut core = state.core.lock().map_err(|_| {
             governed_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "GOVERNED_STORE_LOCK_POISONED",
-                "http.error.GOVERNED_STORE_LOCK_POISONED",
+                Json(json!({ "error": "bloqueio interno do armazenamento governado corrompido" })),
             )
         })?;
 
@@ -1049,7 +1028,9 @@ async fn governed_execute(
                     let reservation = {
                         let mut guard = broker
                             .lock()
-                            .map_err(|_| "dispatch broker lock poisoned".to_string())?;
+                            .map_err(|_| {
+                                "bloqueio interno do broker de despacho corrompido".to_string()
+                            })?;
                         guard.reserve_dispatch(&i.requested_by, op_id, binding)
                     };
                     match reservation {
@@ -1059,7 +1040,7 @@ async fn governed_execute(
                                 operation_id: op_hex,
                             });
                             return Err(
-                                "manual reconciliation required; dispatch not repeated".into()
+                                "reconciliação manual obrigatória; despacho não repetido".into(),
                             );
                         }
                         Err(err) => {
@@ -1081,7 +1062,9 @@ async fn governed_execute(
                     };
                     let mut guard = broker
                         .lock()
-                        .map_err(|_| "dispatch broker lock poisoned".to_string())?;
+                        .map_err(|_| {
+                            "bloqueio interno do broker de despacho corrompido".to_string()
+                        })?;
                     guard.complete_dispatch(&i.requested_by, op_id, binding, &output)?;
                     return Ok(output);
                 }
@@ -1117,31 +1100,51 @@ async fn governed_execute(
                         ),
                         DispatchEffectFailure::Conflict => Err(governed_decision_error(
                             StatusCode::CONFLICT,
-                            locale,
-                            "DISPATCH_CONFLICT",
-                            "DISPATCH_CONFLICT",
-                            "http.error.DISPATCH_CONFLICT",
+                            Json(json!({
+                                "decision": "UNCERTAIN",
+                                "operation_id": operation_id,
+                                "reason": "reconciliação manual obrigatória; despacho não repetido",
+                            })),
+                        )),
+                        DispatchEffectFailure::EffectUncertain {
+                            operation_id,
+                            reason,
+                        } => Err((
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({
+                                "decision": "UNCERTAIN",
+                                "operation_id": operation_id,
+                                "reason": format!("efeito externo incerto; reconciliação manual necessária: {reason}"),
+                            })),
+                        )),
+                        DispatchEffectFailure::Conflict(reason) => Err((
+                            StatusCode::CONFLICT,
+                            Json(json!({
+                                "decision": "DISPATCH_CONFLICT",
+                                "reason": format!("conflito na reserva de despacho: {reason}"),
+                            })),
                         )),
                     };
                 }
                 return Err(governed_decision_error(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "STORAGE_ERROR",
-                    "STORAGE_ERROR",
-                    "http.error.STORAGE_ERROR",
+                    Json(json!({
+                        "decision": "STORAGE_ERROR",
+                        "reason": format!("erro de armazenamento durante execução governada: {reason}")
+                    })),
                 ));
             }
         };
 
-        let receipt_proof = core_ref.mmr.prove(outcome.receipt_leaf_index).map_err(|_| {
-            governed_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "MMR_PROVE_FAILED",
-                "http.error.MMR_PROVE_FAILED",
-            )
-        })?;
+        let receipt_proof = core_ref
+            .mmr
+            .prove(outcome.receipt_leaf_index)
+            .map_err(|e| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": format!("falha ao gerar prova MMR do recibo: {e}") })),
+                )
+            })?;
 
         let (activation_leaf_hex, activation_proof) = match outcome.activation_leaf_index {
             Some(idx) => {
@@ -1162,9 +1165,7 @@ async fn governed_execute(
             .map_err(|_| {
                 governed_error(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "MMR_CHECKPOINT_FAILED",
-                    "http.error.MMR_CHECKPOINT_FAILED",
+                    Json(json!({ "error": format!("falha ao assinar checkpoint do MMR: {e}") })),
                 )
             })?;
 
@@ -1178,10 +1179,10 @@ async fn governed_execute(
         .map_err(|_| {
             governed_decision_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "STORAGE_ERROR",
-                "STORAGE_ERROR",
-                "http.error.STORAGE_ERROR",
+                Json(json!({
+                    "decision": "STORAGE_ERROR",
+                    "reason": format!("falha ao enfileirar espelhamento do recibo e checkpoint: {e}")
+                })),
             )
         })?;
 
@@ -1259,9 +1260,7 @@ async fn governed_contest(
     let mut core = state.core.lock().map_err(|_| {
         governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "GOVERNED_STORE_LOCK_POISONED",
-            "http.error.GOVERNED_STORE_LOCK_POISONED",
+            Json(json!({ "error": "bloqueio interno do armazenamento governado corrompido" })),
         )
     })?;
 
@@ -1271,38 +1270,42 @@ async fn governed_contest(
         .map_err(|err| match err {
             ContestationError::ReceiptNotFound => governed_decision_error(
                 StatusCode::NOT_FOUND,
-                locale,
-                "REJECTED",
-                "RECEIPT_NOT_FOUND",
-                "http.error.RECEIPT_NOT_FOUND",
+                Json(json!({
+                    "decision": "REJECTED",
+                    "error": "receipt_not_found",
+                    "reason": "digest do recibo contestado não encontrado no MMR",
+                })),
             ),
             ContestationError::PolicyDigestMismatch { .. } => governed_decision_error(
                 StatusCode::FORBIDDEN,
-                locale,
-                "REJECTED",
-                "POLICY_DIGEST_MISMATCH",
-                "http.error.POLICY_DIGEST_MISMATCH",
+                Json(json!({
+                    "decision": "REJECTED",
+                    "error": "policy_digest_mismatch",
+                    "reason": format!("divergência em policy_digest: esperado={expected:?}, encontrado={found}"),
+                })),
             ),
             ContestationError::ActivationEventDigestMismatch { .. } => governed_decision_error(
                 StatusCode::FORBIDDEN,
-                locale,
-                "REJECTED",
-                "ACTIVATION_EVENT_DIGEST_MISMATCH",
-                "http.error.ACTIVATION_EVENT_DIGEST_MISMATCH",
+                Json(json!({
+                    "decision": "REJECTED",
+                    "error": "activation_event_digest_mismatch",
+                    "reason": format!("divergência em activation_event_digest: esperado={expected:?}, encontrado={found}"),
+                })),
             ),
             ContestationError::InvalidRecord(_) => governed_decision_error(
                 StatusCode::FORBIDDEN,
-                locale,
-                "REJECTED",
-                "INVALID_CONTESTATION_RECORD",
-                "http.error.INVALID_CONTESTATION_RECORD",
+                Json(json!({
+                    "decision": "REJECTED",
+                    "error": "invalid_contestation_record",
+                    "reason": format!("registro de contestação inválido: {reason}"),
+                })),
             ),
             ContestationError::Storage(_) => governed_decision_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "STORAGE_ERROR",
-                "STORAGE_ERROR",
-                "http.error.STORAGE_ERROR",
+                Json(json!({
+                    "decision": "STORAGE_ERROR",
+                    "reason": format!("erro de armazenamento ao admitir contestação: {reason}"),
+                })),
             ),
         })?;
 
@@ -1310,9 +1313,7 @@ async fn governed_contest(
         parse_blake3_digest(&req.contestation.receipt_digest).ok_or_else(|| {
             governed_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "MALFORMED_ADMITTED_DIGEST",
-                "http.error.MALFORMED_ADMITTED_DIGEST",
+                Json(json!({ "error": "digest de recibo admitido malformado" })),
             )
         })?;
     let (original_receipt_leaf_index, orig_bytes) = core
@@ -1322,26 +1323,20 @@ async fn governed_contest(
         .ok_or_else(|| {
             governed_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "ADMITTED_RECORD_MISSING",
-                "http.error.ADMITTED_RECORD_MISSING",
+                Json(json!({ "error": "recibo admitido desapareceu do MMR" })),
             )
         })?;
 
     let original_receipt_proof = core.mmr.prove(original_receipt_leaf_index).map_err(|_| {
         governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "MMR_PROVE_FAILED",
-            "http.error.MMR_PROVE_FAILED",
+            Json(json!({ "error": format!("falha ao gerar prova MMR do recibo original: {e}") })),
         )
     })?;
     let contestation_proof = core.mmr.prove(contestation_leaf_index).map_err(|_| {
         governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "MMR_PROVE_FAILED",
-            "http.error.MMR_PROVE_FAILED",
+            Json(json!({ "error": format!("falha ao gerar prova MMR da contestação: {e}") })),
         )
     })?;
     let checkpoint = core
@@ -1350,9 +1345,7 @@ async fn governed_contest(
         .map_err(|_| {
             governed_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "MMR_CHECKPOINT_FAILED",
-                "http.error.MMR_CHECKPOINT_FAILED",
+                Json(json!({ "error": format!("falha ao assinar checkpoint do MMR: {e}") })),
             )
         })?;
 
@@ -1384,9 +1377,7 @@ async fn governed_correct(
     let mut core = state.core.lock().map_err(|_| {
         governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "GOVERNED_STORE_LOCK_POISONED",
-            "http.error.GOVERNED_STORE_LOCK_POISONED",
+            Json(json!({ "error": "bloqueio interno do armazenamento governado corrompido" })),
         )
     })?;
 
@@ -1396,45 +1387,50 @@ async fn governed_correct(
         .map_err(|err| match err {
             CorrectionError::ContestationNotFound => governed_decision_error(
                 StatusCode::NOT_FOUND,
-                locale,
-                "REJECTED",
-                "MISSING_VERIFIABLE_BASIS",
-                "http.error.MISSING_VERIFIABLE_BASIS_CONTESTATION",
+                Json(json!({
+                    "decision": "REJECTED",
+                    "error": "MISSING_VERIFIABLE_BASIS",
+                    "reason": "contestation_digest referenciado não encontrado no MMR",
+                })),
             ),
             CorrectionError::ContestationNotActive => governed_decision_error(
                 StatusCode::FORBIDDEN,
-                locale,
-                "REJECTED",
-                "INVALID_CORRECTION_BINDING",
-                "http.error.CONTESTATION_NOT_ACTIVE",
+                Json(json!({
+                    "decision": "REJECTED",
+                    "error": "INVALID_CORRECTION_BINDING",
+                    "reason": "a contestação referenciada não está ativa",
+                })),
             ),
             CorrectionError::ReceiptDigestMismatch { .. } => governed_decision_error(
                 StatusCode::FORBIDDEN,
-                locale,
-                "REJECTED",
-                "INVALID_CORRECTION_BINDING",
-                "http.error.INVALID_CORRECTION_BINDING_RECEIPT",
+                Json(json!({
+                    "decision": "REJECTED",
+                    "error": "INVALID_CORRECTION_BINDING",
+                    "reason": format!("divergência em superseded_receipt_digest: esperado={expected}, encontrado={found}"),
+                })),
             ),
             CorrectionError::PolicyDigestMismatch { .. } => governed_decision_error(
                 StatusCode::FORBIDDEN,
-                locale,
-                "REJECTED",
-                "INVALID_CORRECTION_BINDING",
-                "http.error.INVALID_CORRECTION_BINDING_POLICY",
+                Json(json!({
+                    "decision": "REJECTED",
+                    "error": "INVALID_CORRECTION_BINDING",
+                    "reason": format!("divergência em policy_digest: esperado={expected}, encontrado={found}"),
+                })),
             ),
             CorrectionError::InvalidRecord(_) => governed_decision_error(
                 StatusCode::FORBIDDEN,
-                locale,
-                "REJECTED",
-                "INVALID_CORRECTION_RECORD",
-                "http.error.INVALID_CORRECTION_RECORD",
+                Json(json!({
+                    "decision": "REJECTED",
+                    "error": "INVALID_CORRECTION_RECORD",
+                    "reason": format!("registro de correção inválido: {reason}"),
+                })),
             ),
             CorrectionError::Storage(_) => governed_decision_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "STORAGE_ERROR",
-                "STORAGE_ERROR",
-                "http.error.STORAGE_ERROR",
+                Json(json!({
+                    "decision": "STORAGE_ERROR",
+                    "reason": format!("erro de armazenamento ao admitir correção: {reason}"),
+                })),
             ),
         })?;
 
@@ -1442,9 +1438,7 @@ async fn governed_correct(
         .ok_or_else(|| {
             governed_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "MALFORMED_ADMITTED_DIGEST",
-                "http.error.MALFORMED_ADMITTED_DIGEST",
+                Json(json!({ "error": "digest de recibo admitido malformado" })),
             )
         })?;
     let (original_receipt_leaf_index, orig_bytes) = core
@@ -1454,9 +1448,7 @@ async fn governed_correct(
         .ok_or_else(|| {
             governed_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "ADMITTED_RECORD_MISSING",
-                "http.error.ADMITTED_RECORD_MISSING",
+                Json(json!({ "error": "recibo original desapareceu do MMR" })),
             )
         })?;
 
@@ -1464,9 +1456,7 @@ async fn governed_correct(
         parse_blake3_digest(&req.correction.contestation_digest).ok_or_else(|| {
             governed_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "MALFORMED_ADMITTED_DIGEST",
-                "http.error.MALFORMED_ADMITTED_DIGEST",
+                Json(json!({ "error": "digest de contestação admitida malformado" })),
             )
         })?;
     let (contestation_leaf_index, cont_bytes) = core
@@ -1476,34 +1466,26 @@ async fn governed_correct(
         .ok_or_else(|| {
             governed_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "ADMITTED_RECORD_MISSING",
-                "http.error.ADMITTED_RECORD_MISSING",
+                Json(json!({ "error": "contestação desapareceu do MMR" })),
             )
         })?;
 
     let original_receipt_proof = core.mmr.prove(original_receipt_leaf_index).map_err(|_| {
         governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "MMR_PROVE_FAILED",
-            "http.error.MMR_PROVE_FAILED",
+            Json(json!({ "error": format!("falha ao gerar prova MMR do recibo original: {e}") })),
         )
     })?;
     let contestation_proof = core.mmr.prove(contestation_leaf_index).map_err(|_| {
         governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "MMR_PROVE_FAILED",
-            "http.error.MMR_PROVE_FAILED",
+            Json(json!({ "error": format!("falha ao gerar prova MMR da contestação: {e}") })),
         )
     })?;
     let correction_proof = core.mmr.prove(correction_leaf_index).map_err(|_| {
         governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "MMR_PROVE_FAILED",
-            "http.error.MMR_PROVE_FAILED",
+            Json(json!({ "error": format!("falha ao gerar prova MMR da correção: {e}") })),
         )
     })?;
     let checkpoint = core
@@ -1512,9 +1494,7 @@ async fn governed_correct(
         .map_err(|_| {
             governed_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "MMR_CHECKPOINT_FAILED",
-                "http.error.MMR_CHECKPOINT_FAILED",
+                Json(json!({ "error": format!("falha ao assinar checkpoint do MMR: {e}") })),
             )
         })?;
 
@@ -1548,9 +1528,7 @@ async fn governed_resolve(
     let mut core = state.core.lock().map_err(|_| {
         governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "GOVERNED_STORE_LOCK_POISONED",
-            "http.error.GOVERNED_STORE_LOCK_POISONED",
+            Json(json!({ "error": "bloqueio interno do armazenamento governado corrompido" })),
         )
     })?;
 
@@ -1565,96 +1543,105 @@ async fn governed_resolve(
         .map_err(|err| match err {
             ResolutionError::ContestationNotFound => governed_decision_error(
                 StatusCode::NOT_FOUND,
-                locale,
-                "REJECTED",
-                "MISSING_VERIFIABLE_BASIS",
-                "http.error.MISSING_VERIFIABLE_BASIS_CONTESTATION",
+                Json(json!({
+                    "decision": "REJECTED",
+                    "error": "MISSING_VERIFIABLE_BASIS",
+                    "reason": "contestation_digest referenciado não encontrado no MMR",
+                })),
             ),
             ResolutionError::CorrectionNotFound => governed_decision_error(
                 StatusCode::NOT_FOUND,
-                locale,
-                "REJECTED",
-                "MISSING_VERIFIABLE_BASIS",
-                "http.error.MISSING_VERIFIABLE_BASIS_CORRECTION",
+                Json(json!({
+                    "decision": "REJECTED",
+                    "error": "MISSING_VERIFIABLE_BASIS",
+                    "reason": "correction_digest referenciado não encontrado no MMR",
+                })),
             ),
             ResolutionError::ContestationAlreadyResolved => governed_decision_error(
                 StatusCode::CONFLICT,
-                locale,
-                "REJECTED",
-                "CONTESTATION_ALREADY_RESOLVED",
-                "http.error.CONTESTATION_ALREADY_RESOLVED",
+                Json(json!({
+                    "decision": "REJECTED",
+                    "error": "CONTESTATION_ALREADY_RESOLVED",
+                    "reason": "a contestação já atingiu uma resolução terminal",
+                })),
             ),
             ResolutionError::ResolutionAlreadyRecorded => governed_decision_error(
                 StatusCode::CONFLICT,
-                locale,
-                "REJECTED",
-                "RESOLUTION_ALREADY_RECORDED",
-                "http.error.RESOLUTION_ALREADY_RECORDED",
+                Json(json!({
+                    "decision": "REJECTED",
+                    "error": "RESOLUTION_ALREADY_RECORDED",
+                    "reason": "resolution_id já foi registrado no MMR",
+                })),
             ),
             ResolutionError::ConflictingAuthority(_) => governed_decision_error(
                 StatusCode::FORBIDDEN,
-                locale,
-                "REJECTED",
-                "CONFLICTING_AUTHORITY",
-                "http.error.CONFLICTING_AUTHORITY",
+                Json(json!({
+                    "decision": "REJECTED",
+                    "error": "CONFLICTING_AUTHORITY",
+                    "reason": format!("autoridade conflitante na resolução: {reason}"),
+                })),
             ),
             ResolutionError::ContestationNotActive => governed_decision_error(
                 StatusCode::FORBIDDEN,
-                locale,
-                "REJECTED",
-                "INVALID_RESOLUTION_BINDING",
-                "http.error.CONTESTATION_NOT_ACTIVE",
+                Json(json!({
+                    "decision": "REJECTED",
+                    "error": "INVALID_RESOLUTION_BINDING",
+                    "reason": "a contestação referenciada não está ativa",
+                })),
             ),
             ResolutionError::ReceiptDigestMismatch { .. } => governed_decision_error(
                 StatusCode::FORBIDDEN,
-                locale,
-                "REJECTED",
-                "INVALID_RESOLUTION_BINDING",
-                "http.error.INVALID_RESOLUTION_BINDING_RECEIPT",
+                Json(json!({
+                    "decision": "REJECTED",
+                    "error": "INVALID_RESOLUTION_BINDING",
+                    "reason": format!("divergência em receipt_digest: esperado={expected}, encontrado={found}"),
+                })),
             ),
             ResolutionError::PolicyDigestMismatch { .. } => governed_decision_error(
                 StatusCode::FORBIDDEN,
-                locale,
-                "REJECTED",
-                "INVALID_RESOLUTION_BINDING",
-                "http.error.INVALID_RESOLUTION_BINDING_POLICY",
+                Json(json!({
+                    "decision": "REJECTED",
+                    "error": "INVALID_RESOLUTION_BINDING",
+                    "reason": format!("divergência em policy_digest: esperado={expected}, encontrado={found}"),
+                })),
             ),
             ResolutionError::CorrectionRequired => governed_decision_error(
                 StatusCode::FORBIDDEN,
-                locale,
-                "REJECTED",
-                "INVALID_RESOLUTION_BINDING",
-                "http.error.CORRECTION_REQUIRED",
+                Json(json!({
+                    "decision": "REJECTED",
+                    "error": "INVALID_RESOLUTION_BINDING",
+                    "reason": "ResolvedWithSupersession exige um correction_digest admitido",
+                })),
             ),
             ResolutionError::CorrectionBindingMismatch(_) => governed_decision_error(
                 StatusCode::FORBIDDEN,
-                locale,
-                "REJECTED",
-                "INVALID_RESOLUTION_BINDING",
-                "http.error.INVALID_RESOLUTION_BINDING",
+                Json(json!({
+                    "decision": "REJECTED",
+                    "error": "INVALID_RESOLUTION_BINDING",
+                    "reason": format!("vínculo de correção incompatível na resolução: {reason}"),
+                })),
             ),
             ResolutionError::InvalidRecord(_) => governed_decision_error(
                 StatusCode::FORBIDDEN,
-                locale,
-                "REJECTED",
-                "INVALID_RESOLUTION_RECORD",
-                "http.error.INVALID_RESOLUTION_RECORD",
+                Json(json!({
+                    "decision": "REJECTED",
+                    "error": "INVALID_RESOLUTION_RECORD",
+                    "reason": format!("registro de resolução inválido: {reason}"),
+                })),
             ),
             ResolutionError::Storage(_) => governed_decision_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "STORAGE_ERROR",
-                "STORAGE_ERROR",
-                "http.error.STORAGE_ERROR",
+                Json(json!({
+                    "decision": "STORAGE_ERROR",
+                    "reason": format!("erro de armazenamento ao admitir resolução: {reason}"),
+                })),
             ),
         })?;
 
     let orig_leaf_bytes = parse_blake3_digest(&req.resolution.receipt_digest).ok_or_else(|| {
         governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "MALFORMED_ADMITTED_DIGEST",
-            "http.error.MALFORMED_ADMITTED_DIGEST",
+            Json(json!({ "error": "digest de recibo admitido malformado" })),
         )
     })?;
     let (original_receipt_leaf_index, orig_bytes) = core
@@ -1664,9 +1651,7 @@ async fn governed_resolve(
         .ok_or_else(|| {
             governed_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "ADMITTED_RECORD_MISSING",
-                "http.error.ADMITTED_RECORD_MISSING",
+                Json(json!({ "error": "recibo original desapareceu do MMR" })),
             )
         })?;
 
@@ -1674,9 +1659,7 @@ async fn governed_resolve(
         parse_blake3_digest(&req.resolution.contestation_digest).ok_or_else(|| {
             governed_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "MALFORMED_ADMITTED_DIGEST",
-                "http.error.MALFORMED_ADMITTED_DIGEST",
+                Json(json!({ "error": "digest de contestação admitida malformado" })),
             )
         })?;
     let (contestation_leaf_index, cont_bytes) = core
@@ -1686,9 +1669,7 @@ async fn governed_resolve(
         .ok_or_else(|| {
             governed_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "ADMITTED_RECORD_MISSING",
-                "http.error.ADMITTED_RECORD_MISSING",
+                Json(json!({ "error": "contestação desapareceu do MMR" })),
             )
         })?;
 
@@ -1698,9 +1679,7 @@ async fn governed_resolve(
                 let corr_leaf_bytes = parse_blake3_digest(corr_digest).ok_or_else(|| {
                     governed_error(
                         StatusCode::SERVICE_UNAVAILABLE,
-                        locale,
-                        "MALFORMED_ADMITTED_DIGEST",
-                        "http.error.MALFORMED_ADMITTED_DIGEST",
+                        Json(json!({ "error": "digest de correção admitida malformado" })),
                     )
                 })?;
                 let (idx, bytes) = core
@@ -1710,17 +1689,13 @@ async fn governed_resolve(
                     .ok_or_else(|| {
                         governed_error(
                             StatusCode::SERVICE_UNAVAILABLE,
-                            locale,
-                            "ADMITTED_RECORD_MISSING",
-                            "http.error.ADMITTED_RECORD_MISSING",
+                            Json(json!({ "error": "correção desapareceu do MMR" })),
                         )
                     })?;
                 let proof = core.mmr.prove(idx).map_err(|_| {
                     governed_error(
                         StatusCode::SERVICE_UNAVAILABLE,
-                        locale,
-                        "MMR_PROVE_FAILED",
-                        "http.error.MMR_PROVE_FAILED",
+                        Json(json!({ "error": format!("falha ao gerar prova MMR da correção: {e}") })),
                     )
                 })?;
                 (Some(idx), Some(hex::encode(bytes)), Some(proof))
@@ -1731,25 +1706,19 @@ async fn governed_resolve(
     let original_receipt_proof = core.mmr.prove(original_receipt_leaf_index).map_err(|_| {
         governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "MMR_PROVE_FAILED",
-            "http.error.MMR_PROVE_FAILED",
+            Json(json!({ "error": format!("falha ao gerar prova MMR do recibo original: {e}") })),
         )
     })?;
     let contestation_proof = core.mmr.prove(contestation_leaf_index).map_err(|_| {
         governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "MMR_PROVE_FAILED",
-            "http.error.MMR_PROVE_FAILED",
+            Json(json!({ "error": format!("falha ao gerar prova MMR da contestação: {e}") })),
         )
     })?;
     let resolution_proof = core.mmr.prove(resolution_leaf_index).map_err(|_| {
         governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "MMR_PROVE_FAILED",
-            "http.error.MMR_PROVE_FAILED",
+            Json(json!({ "error": format!("falha ao gerar prova MMR da resolução: {e}") })),
         )
     })?;
     let checkpoint = core
@@ -1758,9 +1727,7 @@ async fn governed_resolve(
         .map_err(|_| {
             governed_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "MMR_CHECKPOINT_FAILED",
-                "http.error.MMR_CHECKPOINT_FAILED",
+                Json(json!({ "error": format!("falha ao assinar checkpoint do MMR: {e}") })),
             )
         })?;
 
@@ -1803,9 +1770,7 @@ async fn governed_checkpoint(
     let core = state.core.lock().map_err(|_| {
         governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "GOVERNED_STORE_LOCK_POISONED",
-            "http.error.GOVERNED_STORE_LOCK_POISONED",
+            Json(json!({ "error": "bloqueio interno do armazenamento governado corrompido" })),
         )
     })?;
     let cp = core
@@ -1814,9 +1779,7 @@ async fn governed_checkpoint(
         .map_err(|_| {
             governed_error(
                 StatusCode::NOT_FOUND,
-                locale,
-                "NO_CHECKPOINT_AVAILABLE",
-                "http.error.NO_CHECKPOINT_AVAILABLE",
+                Json(json!({ "error": format!("nenhum checkpoint disponível: {e}") })),
             )
         })?;
     Ok(Json(cp))
@@ -1832,17 +1795,13 @@ fn authenticate_operator(
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(expected.as_str()) {
         return Err(governed_error(
             StatusCode::UNAUTHORIZED,
-            locale,
-            "OPERATOR_AUTH_REQUIRED",
-            "http.error.OPERATOR_AUTH_REQUIRED",
+            Json(json!({ "error": "autenticação de operador obrigatória" })),
         ));
     }
     AuthenticatedOperator::from_verified_boundary(state.operator_id.clone()).map_err(|_| {
         governed_error(
             StatusCode::FORBIDDEN,
-            locale,
-            "INVALID_OPERATOR_IDENTITY",
-            "http.error.INVALID_OPERATOR_IDENTITY",
+            Json(json!({ "error": format!("identidade de operador inválida: {e}") })),
         )
     })
 }
@@ -1889,35 +1848,21 @@ async fn admin_kill_switch_get(
     let Some(broker) = &state.dispatch_broker else {
         return Err(governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "DISPATCH_BROKER_NOT_MOUNTED",
-            "http.error.DISPATCH_BROKER_NOT_MOUNTED",
+            Json(json!({ "error": "broker de despacho não montado" })),
         ));
     };
     let guard = broker.lock().map_err(|_| {
         governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "DISPATCH_BROKER_LOCK_POISONED",
-            "http.error.DISPATCH_BROKER_LOCK_POISONED",
+            Json(json!({ "error": "bloqueio interno do broker de despacho corrompido" })),
         )
     })?;
-    let ks: GlobalKillSwitchState = guard.global_kill_switch_state().map_err(|_| {
-        governed_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "DISPATCH_BROKER_UNAVAILABLE",
-            "http.error.DISPATCH_BROKER_UNAVAILABLE",
-        )
-    })?;
-    let audit = guard.kill_switch_audit_log().map_err(|_| {
-        governed_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "DISPATCH_BROKER_UNAVAILABLE",
-            "http.error.DISPATCH_BROKER_UNAVAILABLE",
-        )
-    })?;
+    let ks: GlobalKillSwitchState = guard
+        .global_kill_switch_state()
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
+    let audit = guard
+        .kill_switch_audit_log()
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
     Ok(Json(json!({
         "kill_switch": ks,
         "audit_entries": audit.len(),
@@ -1935,30 +1880,19 @@ async fn admin_kill_switch_disengage(
     let Some(broker) = &state.dispatch_broker else {
         return Err(governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "DISPATCH_BROKER_NOT_MOUNTED",
-            "http.error.DISPATCH_BROKER_NOT_MOUNTED",
+            Json(json!({ "error": "broker de despacho não montado" })),
         ));
     };
     let now_ns = (state.clock)().saturating_mul(1_000_000_000);
     let mut guard = broker.lock().map_err(|_| {
         governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "DISPATCH_BROKER_LOCK_POISONED",
-            "http.error.DISPATCH_BROKER_LOCK_POISONED",
+            Json(json!({ "error": "bloqueio interno do broker de despacho corrompido" })),
         )
     })?;
     let next = guard
         .disengage_global_kill_switch_as(&operator, &req.reason, now_ns)
-        .map_err(|_| {
-            governed_error(
-                StatusCode::BAD_REQUEST,
-                locale,
-                "DISPATCH_KILL_SWITCH_UPDATE_FAILED",
-                "http.error.DISPATCH_KILL_SWITCH_UPDATE_FAILED",
-            )
-        })?;
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
     Ok(Json(next))
 }
 
@@ -1973,30 +1907,19 @@ async fn admin_kill_switch_engage(
     let Some(broker) = &state.dispatch_broker else {
         return Err(governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "DISPATCH_BROKER_NOT_MOUNTED",
-            "http.error.DISPATCH_BROKER_NOT_MOUNTED",
+            Json(json!({ "error": "broker de despacho não montado" })),
         ));
     };
     let now_ns = (state.clock)().saturating_mul(1_000_000_000);
     let mut guard = broker.lock().map_err(|_| {
         governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "DISPATCH_BROKER_LOCK_POISONED",
-            "http.error.DISPATCH_BROKER_LOCK_POISONED",
+            Json(json!({ "error": "bloqueio interno do broker de despacho corrompido" })),
         )
     })?;
     let next = guard
         .engage_global_kill_switch_as(&operator, &req.reason, now_ns)
-        .map_err(|_| {
-            governed_error(
-                StatusCode::BAD_REQUEST,
-                locale,
-                "DISPATCH_KILL_SWITCH_UPDATE_FAILED",
-                "http.error.DISPATCH_KILL_SWITCH_UPDATE_FAILED",
-            )
-        })?;
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
     Ok(Json(next))
 }
 
@@ -2010,27 +1933,18 @@ async fn admin_list_uncertain(
     let Some(broker) = &state.dispatch_broker else {
         return Err(governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "DISPATCH_BROKER_NOT_MOUNTED",
-            "http.error.DISPATCH_BROKER_NOT_MOUNTED",
+            Json(json!({ "error": "broker de despacho não montado" })),
         ));
     };
     let guard = broker.lock().map_err(|_| {
         governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "DISPATCH_BROKER_LOCK_POISONED",
-            "http.error.DISPATCH_BROKER_LOCK_POISONED",
+            Json(json!({ "error": "bloqueio interno do broker de despacho corrompido" })),
         )
     })?;
-    let rows = guard.list_uncertain().map_err(|_| {
-        governed_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "DISPATCH_BROKER_UNAVAILABLE",
-            "http.error.DISPATCH_BROKER_UNAVAILABLE",
-        )
-    })?;
+    let rows = guard
+        .list_uncertain()
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
     let uncertain: Vec<UncertainDispatchDto> = rows
         .into_iter()
         .map(|row| UncertainDispatchDto {
@@ -2055,36 +1969,33 @@ async fn admin_reconcile_uncertain(
     let Some(broker) = &state.dispatch_broker else {
         return Err(governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "DISPATCH_BROKER_NOT_MOUNTED",
-            "http.error.DISPATCH_BROKER_NOT_MOUNTED",
+            Json(json!({ "error": "broker de despacho não montado" })),
         ));
     };
 
-    req.verdict.verify(&state.operator_trust).map_err(|_| {
-        governed_decision_error(
-            StatusCode::FORBIDDEN,
-            locale,
-            "REJECTED",
-            "INVALID_RECONCILIATION_VERDICT",
-            "http.error.INVALID_RECONCILIATION_VERDICT",
-        )
-    })?;
+    req.verdict
+        .verify(&state.operator_trust)
+        .map_err(|reason| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "decision": "REJECTED",
+                    "error": "invalid_reconciliation_verdict",
+                    "reason": reason,
+                })),
+            )
+        })?;
 
     let operation = Digest32(parse_hex32(&req.verdict.operation_hex).ok_or_else(|| {
         governed_error(
             StatusCode::BAD_REQUEST,
-            locale,
-            "INVALID_OPERATION_HEX",
-            "http.error.INVALID_OPERATION_HEX",
+            Json(json!({ "error": "operation_hex deve ter 64 caracteres hexadecimais" })),
         )
     })?);
     let binding = Digest32(parse_hex32(&req.verdict.binding_hex).ok_or_else(|| {
         governed_error(
             StatusCode::BAD_REQUEST,
-            locale,
-            "INVALID_BINDING_HEX",
-            "http.error.INVALID_BINDING_HEX",
+            Json(json!({ "error": "binding_hex deve ter 64 caracteres hexadecimais" })),
         )
     })?);
 
@@ -2093,9 +2004,7 @@ async fn admin_reconcile_uncertain(
             let bytes = hex::decode(output_hex).map_err(|_| {
                 governed_error(
                     StatusCode::BAD_REQUEST,
-                    locale,
-                    "INVALID_OUTPUT_HEX_FIELD",
-                    "http.error.INVALID_OUTPUT_HEX_FIELD",
+                    Json(json!({ "error": "output_hex deve estar em hexadecimal válido" })),
                 )
             })?;
             (ReconciliationVerdictKind::Completed, bytes)
@@ -2110,9 +2019,7 @@ async fn admin_reconcile_uncertain(
     let resolution_json = serde_json::to_string(&req.verdict).map_err(|_| {
         governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "RECONCILIATION_SERIALIZE_FAILED",
-            "http.error.RECONCILIATION_SERIALIZE_FAILED",
+            Json(json!({ "error": format!("falha ao serializar veredito de reconciliação: {e}") })),
         )
     })?;
 
@@ -2120,9 +2027,7 @@ async fn admin_reconcile_uncertain(
         let mut guard = broker.lock().map_err(|_| {
             governed_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "DISPATCH_BROKER_LOCK_POISONED",
-                "http.error.DISPATCH_BROKER_LOCK_POISONED",
+                Json(json!({ "error": "bloqueio interno do broker de despacho corrompido" })),
             )
         })?;
         guard
@@ -2155,14 +2060,15 @@ async fn admin_reconcile_uncertain(
                         "http.error.RECONCILIATION_CONFLICT",
                     )
                 } else {
-                    governed_decision_error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        locale,
-                        "REJECTED",
-                        "RECONCILIATION_FAILED",
-                        "http.error.RECONCILIATION_FAILED",
-                    )
-                }
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                (
+                    code,
+                    Json(json!({
+                        "decision": "REJECTED",
+                        "reason": format!("falha ao reconciliar despacho incerto: {e}")
+                    })),
+                )
             })?
     };
 
@@ -2179,18 +2085,14 @@ async fn admin_reconcile_uncertain(
     let env_json = serde_json::to_string(&env).map_err(|_| {
         governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "RECONCILIATION_SERIALIZE_FAILED",
-            "http.error.RECONCILIATION_SERIALIZE_FAILED",
+            Json(json!({ "error": format!("falha ao serializar envelope de reconciliação: {e}") })),
         )
     })?;
     {
         let mut core = state.core.lock().map_err(|_| {
             governed_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "GOVERNED_STORE_LOCK_POISONED",
-                "http.error.GOVERNED_STORE_LOCK_POISONED",
+                Json(json!({ "error": "bloqueio interno do armazenamento governado corrompido" })),
             )
         })?;
         core.store
@@ -2204,9 +2106,7 @@ async fn admin_reconcile_uncertain(
             .map_err(|_| {
                 governed_error(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "MIRROR_OUTBOX_ENQUEUE_FAILED",
-                    "http.error.MIRROR_OUTBOX_ENQUEUE_FAILED",
+                    Json(json!({ "error": format!("falha ao enfileirar outbox de espelhamento: {e}") })),
                 )
             })?;
     }

@@ -331,10 +331,8 @@ pub fn judge_with_rosters_localized(
         if req_t != rec_t {
             verdict.components.insert("signer".into(), "FAIL".into());
             verdict.overall = "FAIL".into();
-            verdict.notes.push(arkhe_l10n::t_fmt_for(
-                locale,
-                "verify.note.TENANT_MISMATCH",
-                &[("receipt_tenant", rec_t), ("request_tenant", req_t)],
+            verdict.notes.push(format!(
+                "o tenant '{rec_t}' do recibo de admissão não corresponde ao tenant solicitado '{req_t}'"
             ));
             return verdict;
         }
@@ -347,17 +345,16 @@ pub fn judge_with_rosters_localized(
             Some(t) => {
                 verdict.components.insert("signer".into(), "FAIL".into());
                 verdict.overall = "FAIL".into();
-                verdict.notes.push(arkhe_l10n::t_fmt_for(
-                    locale,
-                    "verify.note.TRUST_NOT_REGISTERED",
-                    &[("tenant", t)],
+                verdict.notes.push(format!(
+                    "a lista de confiança fornecida não está registrada para o tenant '{t}'"
                 ));
             }
             None => {
                 verdict.components.insert("signer".into(), "FAIL".into());
                 verdict.overall = "FAIL".into();
                 verdict.notes.push(
-                    arkhe_l10n::t_for(locale, "verify.note.TENANT_REQUIRED").to_string(),
+                    "o modo de listas de confiança multi-tenant exige um tenant na requisição ou no recibo de admissão"
+                        .into(),
                 );
             }
         }
@@ -418,12 +415,7 @@ pub(crate) fn authenticate_request(
             .metrics
             .auth_rejected_missing
             .fetch_add(1, Ordering::Relaxed);
-        return Err(http_error::HttpApiError::new(
-            StatusCode::UNAUTHORIZED,
-            locale,
-            "AUTH_REQUIRED",
-            "verify.error.AUTH_REQUIRED",
-        ));
+        return Err((StatusCode::UNAUTHORIZED, "autenticação do chamador obrigatória"));
     };
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -440,12 +432,7 @@ pub(crate) fn authenticate_request(
                         .metrics
                         .auth_rejected_invalid
                         .fetch_add(1, Ordering::Relaxed);
-                    http_error::HttpApiError::new(
-                        StatusCode::UNAUTHORIZED,
-                        locale,
-                        "OIDC_JWT_FAILED",
-                        "verify.error.OIDC_JWT_FAILED",
-                    )
+                    (StatusCode::UNAUTHORIZED, "falha na verificação do JWT OIDC")
                 })?;
                 if state
                     .cloud
@@ -458,12 +445,7 @@ pub(crate) fn authenticate_request(
                         .metrics
                         .auth_rejected_revoked
                         .fetch_add(1, Ordering::Relaxed);
-                    return Err(http_error::HttpApiError::new(
-                        StatusCode::UNAUTHORIZED,
-                        locale,
-                        "TOKEN_REVOKED",
-                        "verify.error.TOKEN_REVOKED",
-                    ));
+                    return Err((StatusCode::UNAUTHORIZED, "o token do chamador foi revogado"));
                 }
                 return Ok(Some(AuthenticatedCaller {
                     seat: claims.seat,
@@ -480,11 +462,9 @@ pub(crate) fn authenticate_request(
             .metrics
             .auth_rejected_invalid
             .fetch_add(1, Ordering::Relaxed);
-        return Err(http_error::HttpApiError::new(
+        return Err((
             StatusCode::UNAUTHORIZED,
-            locale,
-            "INVALID_CREDENTIAL_FORMAT",
-            "verify.error.INVALID_CREDENTIAL_FORMAT",
+            "formato de credencial do chamador inválido",
         ));
     }
     let token = arkhe_platform::parse_bearer_caller_token(&auth_header).map_err(|_| {
@@ -493,11 +473,9 @@ pub(crate) fn authenticate_request(
             .metrics
             .auth_rejected_invalid
             .fetch_add(1, Ordering::Relaxed);
-        http_error::HttpApiError::new(
+        (
             StatusCode::UNAUTHORIZED,
-            locale,
-            "INVALID_CREDENTIAL_FORMAT",
-            "verify.error.INVALID_CREDENTIAL_FORMAT",
+            "formato de credencial do chamador inválido",
         )
     })?;
     if state
@@ -511,12 +489,7 @@ pub(crate) fn authenticate_request(
             .metrics
             .auth_rejected_revoked
             .fetch_add(1, Ordering::Relaxed);
-        return Err(http_error::HttpApiError::new(
-            StatusCode::UNAUTHORIZED,
-            locale,
-            "TOKEN_REVOKED",
-            "verify.error.TOKEN_REVOKED",
-        ));
+        return Err((StatusCode::UNAUTHORIZED, "o token do chamador foi revogado"));
     }
     let verified = if let Some(ring) = &state.cloud.kms_keyring {
         ring.verify_caller_token(&token, now_unix).is_ok()
@@ -533,9 +506,7 @@ pub(crate) fn authenticate_request(
             .fetch_add(1, Ordering::Relaxed);
         return Err(http_error::HttpApiError::new(
             StatusCode::UNAUTHORIZED,
-            locale,
-            "CREDENTIAL_VERIFICATION_FAILED",
-            "verify.error.CREDENTIAL_VERIFICATION_FAILED",
+            "falha na verificação da credencial do chamador",
         ));
     }
     Ok(Some(AuthenticatedCaller {
@@ -586,9 +557,10 @@ async fn verify_http(
                 .fetch_add(1, Ordering::Relaxed);
             return http_error::HttpApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
-                locale,
-                "RATE_LIMIT_EXCEEDED",
-                "verify.error.RATE_LIMIT_EXCEEDED",
+                Json(json!({
+                    "error": "limite de taxa do tenant excedido",
+                    "retry_after_seconds": decision.retry_after_seconds
+                })),
             )
             .with_field("retry_after_seconds", json!(decision.retry_after_seconds))
             .with_header("retry-after", &decision.retry_after_seconds.to_string())
@@ -612,9 +584,7 @@ async fn verify_http(
                 .fetch_add(1, Ordering::Relaxed);
             return http_error::HttpApiError::new(
                 StatusCode::FORBIDDEN,
-                locale,
-                "TENANT_MISMATCH",
-                "verify.error.TENANT_MISMATCH",
+                Json(json!({"error": "o tenant da credencial do chamador não corresponde ao tenant solicitado"})),
             )
             .with_header("traceparent", &traceparent)
             .into_response();
@@ -625,14 +595,11 @@ async fn verify_http(
     if let Some(platform) = &state.platform {
         let seat = header_text(&headers, "x-arkhe-seat");
         if seat.is_none() || header_text(&headers, "idempotency-key").is_none() {
-            return http_error::HttpApiError::new(
+            return (
                 StatusCode::BAD_REQUEST,
-                locale,
-                "SEAT_AND_IDEMPOTENCY_REQUIRED",
-                "verify.error.SEAT_AND_IDEMPOTENCY_REQUIRED",
+                Json(json!({"error": "assento (X-Arkhe-Seat) e chave de idempotência são obrigatórios"})),
             )
-            .with_header("traceparent", &traceparent)
-            .into_response();
+                .into_response();
         }
         let seat = seat.unwrap();
         // P-03: Credential issued for seat A cannot meter against seat B.
@@ -645,23 +612,14 @@ async fn verify_http(
                     .fetch_add(1, Ordering::Relaxed);
                 return http_error::HttpApiError::new(
                     StatusCode::FORBIDDEN,
-                    locale,
-                    "SEAT_MISMATCH",
-                    "verify.error.SEAT_MISMATCH",
+                    Json(json!({"error": "o assento da credencial do chamador não corresponde ao cabeçalho X-Arkhe-Seat"})),
                 )
                 .with_header("traceparent", &traceparent)
                 .into_response();
             }
         }
         if arkhe_platform::require_active(&platform.seats, &seat).is_err() {
-            return http_error::HttpApiError::new(
-                StatusCode::FORBIDDEN,
-                locale,
-                "SEAT_INACTIVE",
-                "verify.error.SEAT_INACTIVE",
-            )
-            .with_header("traceparent", &traceparent)
-            .into_response();
+            return (StatusCode::FORBIDDEN, Json(json!({"error": "o assento não está ativo"}))).into_response();
         }
     }
     let mut verdict = judge_with_rosters_localized(&request, state.tenant_rosters.as_ref(), locale);
@@ -725,13 +683,9 @@ async fn verify_http(
                         .metrics
                         .meter_conflict
                         .fetch_add(1, Ordering::Relaxed);
-                    let err = if error.to_string().contains("another receipt") {
-                        http_error::HttpApiError::new(
-                            StatusCode::CONFLICT,
-                            locale,
-                            "METER_CONFLICT",
-                            "verify.error.METER_CONFLICT",
-                        )
+                    let raw = error.to_string();
+                    let status = if raw.contains("another receipt") {
+                        StatusCode::CONFLICT
                     } else {
                         http_error::HttpApiError::new(
                             StatusCode::BAD_REQUEST,
@@ -740,7 +694,13 @@ async fn verify_http(
                             "verify.error.METER_RECORD_FAILED",
                         )
                     };
-                    return err.with_header("traceparent", &traceparent).into_response();
+                    return (
+                        status,
+                        Json(json!({
+                            "error": format!("falha ao registrar medição no ledger de faturamento: {raw}")
+                        })),
+                    )
+                        .into_response();
                 }
             }
         }
@@ -777,13 +737,9 @@ async fn verify_http(
                     .metrics
                     .meter_conflict
                     .fetch_add(1, Ordering::Relaxed);
-                let err = if error.to_string().contains("another receipt") {
-                    http_error::HttpApiError::new(
-                        StatusCode::CONFLICT,
-                        locale,
-                        "METER_CONFLICT",
-                        "verify.error.METER_CONFLICT",
-                    )
+                let raw = error.to_string();
+                let status = if raw.contains("another receipt") {
+                    StatusCode::CONFLICT
                 } else {
                     http_error::HttpApiError::new(
                         StatusCode::BAD_REQUEST,
@@ -792,7 +748,13 @@ async fn verify_http(
                         "verify.error.METER_RECORD_FAILED",
                     )
                 };
-                return err.with_header("traceparent", &traceparent).into_response();
+                return (
+                    status,
+                    Json(json!({
+                        "error": format!("falha ao registrar evento de medição: {raw}")
+                    })),
+                )
+                    .into_response();
             }
         }
     }

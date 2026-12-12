@@ -101,19 +101,19 @@ def assert_no_secrets(root: Path) -> None:
         if path.suffix.lower() in {".exe", ".bin"}:
             continue
         if path.name.endswith(".secret") or ".secret." in path.name:
-            raise RuntimeError(t("kit.secret_filename", path=path))
+            raise RuntimeError(f"RECUSADO: nome de arquivo secreto detectado no kit do comprador: {path}")
         if path.suffix.lower() == ".json":
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and (data.get("schema") == "arkhe-secret/v1" or "seed_hex" in data):
-                raise RuntimeError(t("kit.secret_json", path=path))
-        elif path.name not in {"AUDIT-1-PAGE.md", "verify_release.py", "arkhe_l10n.py"}:
+                raise RuntimeError(f"RECUSADO: JSON com segredo privado detectado no kit do comprador: {path}")
+        elif path.name not in {"AUDIT-1-PAGE.md", "verify_release.py"}:
             text = path.read_text(encoding="utf-8", errors="ignore")
             if "arkhe-secret/v1" in text or '"seed_hex"' in text:
-                raise RuntimeError(t("kit.secret_material", path=path))
+                raise RuntimeError(f"RECUSADO: segredo privado detectado no kit do comprador: {path}")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build self-contained Gate 0 buyer audit kit.")
+    parser = argparse.ArgumentParser(description="Empacota o kit autocontido de auditoria Gate 0 para comprador.")
     parser.add_argument("--profile", choices=["debug", "release"], default="release")
     parser.add_argument("--out", type=Path, default=CORE_ROOT / "dist" / "arkhe-verify-gate0-kit")
     args = parser.parse_args()
@@ -121,7 +121,10 @@ def main() -> int:
     ext = ".exe" if platform.system().lower() == "windows" else ""
     bin_src = CORE_ROOT / "target" / args.profile / f"arkhe-provenance-mcp{ext}"
     if not bin_src.is_file():
-        print(t("kit.binary_missing", path=bin_src), file=sys.stderr)
+        print(
+            f"ERRO: binário compilado não encontrado em {bin_src}. Execute cargo build primeiro.",
+            file=sys.stderr,
+        )
         return 1
 
     out_dir: Path = args.out.resolve()
@@ -146,7 +149,7 @@ def main() -> int:
     for lic in ("LICENSE-APACHE", "LICENSE-MIT"):
         lic_src = CORE_ROOT / lic
         if not lic_src.is_file():
-            raise RuntimeError(t("kit.license_missing", path=lic_src))
+            raise RuntimeError(f"Arquivo de licença obrigatório ausente: {lic_src}")
         shutil.copy2(lic_src, out_dir / lic)
     (out_dir / "AUDIT-1-PAGE.md").write_text(ONE_PAGE_GUIDE, encoding="utf-8", newline="\n")
 

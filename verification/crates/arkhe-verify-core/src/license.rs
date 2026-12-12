@@ -633,8 +633,6 @@ mod tests {
                 governance_public_key: gov_key.verifying_key().to_bytes(),
                 policy_registry_digest: registry.digest(),
             }),
-            trusted_sbom_issuers: BTreeMap::new(),
-            sbom_issuer_threshold: 1,
         };
 
         let artifact = b"confidential-release-binary-v2".to_vec();
@@ -751,8 +749,6 @@ mod tests {
                 governance_public_key: gov_key.verifying_key().to_bytes(),
                 policy_registry_digest: registry.digest(),
             }),
-            trusted_sbom_issuers: BTreeMap::new(),
-            sbom_issuer_threshold: 1,
         };
 
         // Oversized SBOM (> 512 KiB) rejected before proving.

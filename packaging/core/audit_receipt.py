@@ -64,9 +64,9 @@ def fold(statement: str, index: int, proof) -> str:
     for step in proof:
         side, _, sibling = step.partition(":")
         if side not in ("L", "R") or len(sibling) != 64:
-            raise ValueError(t("audit.malformed_proof_step", step=step))
+            raise ValueError(f"passo de prova malformado: {step}")
         if (side == "L") != (cursor % 2 == 1):
-            raise ValueError(t("audit.proof_side_mismatch", side=side, cursor=cursor))
+            raise ValueError(f"lado da prova {side} não corresponde ao índice {cursor}")
         acc = node(sibling, acc) if side == "L" else node(acc, sibling)
         cursor //= 2
     return acc

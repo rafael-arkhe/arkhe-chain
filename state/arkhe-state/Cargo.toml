@@ -9,3 +9,5 @@ description = "Fenced checkpoint resume boundary supporting Kind::Atomic and Kin
 blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true

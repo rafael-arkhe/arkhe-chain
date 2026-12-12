@@ -97,30 +97,14 @@ where
     let locale = resolve_locale(&headers);
     let expected = format!("Bearer {}", e.token);
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&expected) {
-        return Err(HttpApiError::new(
-            StatusCode::UNAUTHORIZED,
-            locale,
-            "AUTH_REQUIRED",
-            "http.error.AUTH_REQUIRED",
-        ));
+        return Err((StatusCode::UNAUTHORIZED, "autenticação obrigatória".into()));
     }
 
-    let target = digest(&report.target).ok_or_else(|| {
-        HttpApiError::new(
-            StatusCode::BAD_REQUEST,
-            locale,
-            "INVALID_TARGET_DIGEST",
-            "http.error.INVALID_TARGET_DIGEST",
-        )
-    })?;
-    let output = hex::decode(&report.output).map_err(|_| {
-        HttpApiError::new(
-            StatusCode::BAD_REQUEST,
-            locale,
-            "INVALID_OUTPUT_HEX",
-            "http.error.INVALID_OUTPUT_HEX",
-        )
-    })?;
+    let bad = |message: &str| (StatusCode::BAD_REQUEST, message.to_owned());
+    let target =
+        digest(&report.target).ok_or_else(|| bad("target não é um digest de 32 bytes"))?;
+    let output = hex::decode(&report.output)
+        .map_err(|_| bad("output não está em hexadecimal válido"))?;
 
     let spec = TaskSpec {
         requested_by: e.actor.clone(),
@@ -140,30 +124,20 @@ where
     let admission = match admit(&spec, &run, &e.registry, e.store.as_ref()).await {
         Ok(admission) => admission,
         Err(Exclusion::Malformed(field)) => {
-            return Err(HttpApiError::with_args(
-                StatusCode::BAD_REQUEST,
-                locale,
-                "MALFORMED_RUN_FIELD",
-                "http.error.MALFORMED_RUN_FIELD",
-                &[("field", field)],
-            ));
+            return Err(bad(&format!("execução malformada: {field}")));
         }
         // The store failed. That is infrastructure, not a verdict about the run,
         // and the inner reason stays out of the response.
         Err(Exclusion::CommitFailed(_)) => {
             return Err(HttpApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "EVIDENCE_COMMIT_FAILED",
-                "http.error.EVIDENCE_COMMIT_FAILED",
+                "falha ao gravar evidência".into(),
             ));
         }
-        Err(_excluded) => {
-            return Err(HttpApiError::new(
+        Err(excluded) => {
+            return Err((
                 StatusCode::FORBIDDEN,
-                locale,
-                "TASK_EXCLUDED",
-                "http.error.TASK_EXCLUDED",
+                format!("execução excluída pela invariante: {}", excluded.reason()),
             ));
         }
     };
@@ -189,11 +163,9 @@ where
             "invariant_version": admission.analysis.module_version,
             "operation_id": admission.intent.operation_id().to_hex(),
         }))),
-        AuthorizationDecision::Reject { .. } => Err(HttpApiError::new(
+        AuthorizationDecision::Reject { reason } => Err((
             StatusCode::FORBIDDEN,
-            locale,
-            "AUTHORIZATION_REJECTED",
-            "http.error.AUTHORIZATION_REJECTED",
+            format!("autorização rejeitada pelo kernel: {reason}"),
         )),
     }
 }

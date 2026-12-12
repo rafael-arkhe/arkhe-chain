@@ -133,9 +133,10 @@ async fn a_task_class_outside_the_profile_is_refused_by_the_kernel() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let err_json: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(err_json["code"], "AUTHORIZATION_REJECTED");
-    assert_eq!(err_json["error"], err_json["message"]);
+    assert_eq!(
+        text,
+        "autorização rejeitada pelo kernel: missing worker evidence policy"
+    );
 }
 
 #[tokio::test]
@@ -170,25 +171,25 @@ async fn an_unusable_target_or_output_is_a_bad_request() {
         "abcd",
     );
     let (status, text) = post(store.clone(), Some(&auth), &short).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let err_json: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(err_json["code"], "INVALID_TARGET_DIGEST");
-    assert_eq!(err_json["error"], err_json["message"]);
+    assert_eq!(
+        (status, text.as_str()),
+        (StatusCode::BAD_REQUEST, "target não é um digest de 32 bytes")
+    );
 
     let payload = body(RELEASED, INVARIANT, "Publish");
     let not_hex = payload.replace(&hex::encode(RELEASED), "zzzz");
     let (status, text) = post(store.clone(), Some(&auth), &not_hex).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let err_json: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(err_json["code"], "INVALID_OUTPUT_HEX");
-    assert_eq!(err_json["error"], err_json["message"]);
+    assert_eq!(
+        (status, text.as_str()),
+        (StatusCode::BAD_REQUEST, "output não está em hexadecimal válido")
+    );
 
     let empty = payload.replace(&hex::encode(RELEASED), "");
     let (status, text) = post(store, Some(&auth), &empty).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let err_json: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(err_json["code"], "MALFORMED_RUN_FIELD");
-    assert_eq!(err_json["error"], err_json["message"]);
+    assert_eq!(
+        (status, text.as_str()),
+        (StatusCode::BAD_REQUEST, "execução malformada: output")
+    );
 }
 
 /// A retry of the same request reaches the same operation, so a client that

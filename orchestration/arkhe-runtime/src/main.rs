@@ -1,6 +1,10 @@
 use arkhe_core::CanonicalEncode;
 use arkhe_kernel::ContainmentGate;
 use arkhe_runtime::{
+
+ |  | 
+4
+ 
     ap2_role_connector::build_ap2_role_router_from_env,
     control_plane::{
         self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
@@ -16,6 +20,7 @@ use arkhe_wormgraph::{
 };
 use serde_json::{json, Value};
 use std::{env, sync::Arc};
+use tokio::sync::Mutex;
 
 /// `audit-expectation <spec.json> [from_window]`: one audit pass. Prints the
 /// outcome; the caller keeps `next_window` and schedules the next pass.
@@ -139,7 +144,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         token,
         actor,
         retention: retention_policy,
-        dispatch: None,
+        dispatch,
     });
     let app = build_router(state).merge(control_plane_routes);
 

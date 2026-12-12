@@ -1,0 +1,84 @@
+name: preflight-a11y Build, Test & Publish
+
+on:
+  pull_request:
+    paths:
+      - "packages/preflight-a11y/**"
+      - "apps/preflight/**"
+      - ".github/workflows/preflight-a11y.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "packages/preflight-a11y/**"
+  release:
+    types: [published]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build & Test @arkhe/preflight-a11y and Preflight UI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile --filter @arkhe/preflight-a11y... --filter @arkhe/preflight-ui...
+
+      - name: Build workspace packages
+        run: |
+          pnpm --filter @arkhe/i18n-pt-br build
+          pnpm --filter @arkhe/preflight-a11y build
+
+      - name: Test @arkhe/preflight-a11y package contract
+        run: pnpm --filter @arkhe/preflight-a11y test
+
+      - name: Build & test @arkhe/preflight-ui
+        run: |
+          pnpm --filter @arkhe/preflight-ui build
+          pnpm --filter @arkhe/preflight-ui test --watch=false
+
+  publish-package:
+    name: Publish @arkhe/preflight-a11y to GitHub Packages
+    needs: build-and-test
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          registry-url: https://npm.pkg.github.com
+          scope: "@arkhe"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --filter @arkhe/preflight-a11y...
+
+      - name: Build @arkhe/preflight-a11y
+        run: pnpm --filter @arkhe/preflight-a11y build
+
+      - name: Publish @arkhe/preflight-a11y
+        working-directory: packages/preflight-a11y/dist
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npm publish

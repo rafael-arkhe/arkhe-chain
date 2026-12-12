@@ -238,9 +238,7 @@ pub async fn revoke_token_http(
     let Some(revocations) = &state.cloud.revocations else {
         return crate::http_error::HttpApiError::new(
             StatusCode::NOT_IMPLEMENTED,
-            locale,
-            "REVOCATION_NOT_ENABLED",
-            "verify.error.REVOCATION_NOT_ENABLED",
+            Json(json!({"error": "o armazenamento de revogação de tokens não está habilitado"})),
         )
         .into_response();
     };
@@ -250,18 +248,14 @@ pub async fn revoke_token_http(
     if auth_configured && crate::authenticate_request(&state, &headers).is_err() {
         return crate::http_error::HttpApiError::new(
             StatusCode::UNAUTHORIZED,
-            locale,
-            "REVOKE_AUTH_REQUIRED",
-            "verify.error.REVOKE_AUTH_REQUIRED",
+            Json(json!({"error": "credencial de operador autenticada é obrigatória para revogar tokens"})),
         )
         .into_response();
     }
     if revocations.revoke(&req.token_id, req.expires_at).is_err() {
         return crate::http_error::HttpApiError::new(
             StatusCode::BAD_REQUEST,
-            locale,
-            "REVOKE_FAILED",
-            "verify.error.REVOKE_FAILED",
+            Json(json!({"error": format!("falha ao revogar token: {err}")})),
         )
         .into_response();
     }
@@ -284,9 +278,7 @@ pub async fn stripe_webhook_http(
     else {
         return crate::http_error::HttpApiError::new(
             StatusCode::NOT_IMPLEMENTED,
-            locale,
-            "STRIPE_NOT_CONFIGURED",
-            "verify.error.STRIPE_NOT_CONFIGURED",
+            Json(json!({"error": "o faturamento via Stripe não está configurado"})),
         )
         .into_response();
     };
@@ -301,9 +293,7 @@ pub async fn stripe_webhook_http(
             .fetch_add(1, Ordering::Relaxed);
         return crate::http_error::HttpApiError::new(
             StatusCode::UNAUTHORIZED,
-            locale,
-            "STRIPE_SIGNATURE_MISSING",
-            "verify.error.STRIPE_SIGNATURE_MISSING",
+            Json(json!({"error": "cabeçalho Stripe-Signature ausente"})),
         )
         .into_response();
     };
@@ -327,9 +317,7 @@ pub async fn stripe_webhook_http(
             .fetch_add(1, Ordering::Relaxed);
         return crate::http_error::HttpApiError::new(
             StatusCode::UNAUTHORIZED,
-            locale,
-            "STRIPE_SIGNATURE_INVALID",
-            "verify.error.STRIPE_SIGNATURE_INVALID",
+            Json(json!({"error": "falha na verificação do cabeçalho Stripe-Signature"})),
         )
         .into_response();
     }
@@ -343,9 +331,7 @@ pub async fn stripe_webhook_http(
                 .fetch_add(1, Ordering::Relaxed);
             return crate::http_error::HttpApiError::new(
                 StatusCode::BAD_REQUEST,
-                locale,
-                "STRIPE_PAYLOAD_INVALID",
-                "verify.error.STRIPE_PAYLOAD_INVALID",
+                Json(json!({"error": format!("payload de webhook do Stripe inválido: {err}")})),
             )
             .into_response();
         }
@@ -375,9 +361,7 @@ pub async fn stripe_webhook_http(
                 .fetch_add(1, Ordering::Relaxed);
             crate::http_error::HttpApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                locale,
-                "STRIPE_WEBHOOK_REJECTED",
-                "verify.error.STRIPE_WEBHOOK_REJECTED",
+                Json(json!({"error": format!("falha ao aplicar webhook do Stripe no ledger de faturamento: {err}")})),
             )
             .into_response()
         }
