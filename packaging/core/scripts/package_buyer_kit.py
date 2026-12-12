@@ -20,6 +20,10 @@ import zipfile
 from pathlib import Path
 
 CORE_ROOT = Path(__file__).resolve().parents[1]
+_SDK_DIR = str(CORE_ROOT / "sdk")
+if _SDK_DIR not in sys.path:
+    sys.path.insert(0, _SDK_DIR)
+from arkhe_l10n import t
 
 ONE_PAGE_GUIDE = """# Arkhe Verify — Guia de Auditoria Independente (1 Página)
 
@@ -138,6 +142,10 @@ def main() -> int:
             shutil.copy2(src, fixtures_dst / src.name)
 
     shutil.copy2(CORE_ROOT / "scripts" / "verify_release.py", out_dir / "verify_release.py")
+    l10n_src = CORE_ROOT / "sdk" / "arkhe_l10n.py"
+    if not l10n_src.is_file():
+        raise RuntimeError(t("kit.l10n_missing", path=l10n_src))
+    shutil.copy2(l10n_src, out_dir / "arkhe_l10n.py")
     for lic in ("LICENSE-APACHE", "LICENSE-MIT"):
         lic_src = CORE_ROOT / lic
         if not lic_src.is_file():

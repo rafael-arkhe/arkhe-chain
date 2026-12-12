@@ -21,6 +21,7 @@
 //! - `401` no token or the wrong one. `422` malformed or unknown fields.
 //! - `503` evidence could not be committed. Not a verdict about the run.
 
+use crate::http_error::{resolve_locale, HttpApiError};
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceReader},
     work::WorkIntentType,
@@ -89,10 +90,11 @@ async fn propose<S>(
     State(e): State<Arc<TaskEndpoint<S>>>,
     headers: HeaderMap,
     Json(report): Json<TaskRunReport>,
-) -> Result<Json<Value>, (StatusCode, String)>
+) -> Result<Json<Value>, HttpApiError>
 where
     S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
 {
+    let locale = resolve_locale(&headers);
     let expected = format!("Bearer {}", e.token);
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&expected) {
         return Err((StatusCode::UNAUTHORIZED, "autenticação obrigatória".into()));
@@ -127,7 +129,7 @@ where
         // The store failed. That is infrastructure, not a verdict about the run,
         // and the inner reason stays out of the response.
         Err(Exclusion::CommitFailed(_)) => {
-            return Err((
+            return Err(HttpApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "falha ao gravar evidência".into(),
             ));

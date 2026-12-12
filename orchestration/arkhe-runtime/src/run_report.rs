@@ -2,6 +2,7 @@
 //! (Laravel `schedule:run`, cron wrappers). The authenticated runtime builds
 //! the WER, so the report proves only that a bearer of the API token said the
 //! run succeeded; the admission time is the store's, not the reporter's.
+use crate::http_error::{resolve_locale, HttpApiError};
 use arkhe_core::{canonical::encode_value, worker::WorkerExecutionRecord, Digest32};
 use async_trait::async_trait;
 use axum::{
@@ -50,14 +51,32 @@ async fn admit(
     State(e): State<Arc<RunEndpoint>>,
     headers: HeaderMap,
     Json(report): Json<RunReport>,
-) -> Result<Json<Value>, (StatusCode, &'static str)> {
+) -> Result<Json<Value>, HttpApiError> {
+    let locale = resolve_locale(&headers);
     let expected = format!("Bearer {}", e.token);
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&expected) {
         return Err((StatusCode::UNAUTHORIZED, "autenticação obrigatória"));
     }
-    let worker = report
-        .worker_record(&e.actor)
-        .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
+    let worker = report.worker_record(&e.actor).map_err(|m| match m {
+        "invalid module_id" => HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            locale,
+            "INVALID_MODULE_ID",
+            "http.error.INVALID_MODULE_ID",
+        ),
+        "invalid module_version" => HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            locale,
+            "INVALID_MODULE_VERSION",
+            "http.error.INVALID_MODULE_VERSION",
+        ),
+        _ => HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            locale,
+            "INVALID_EXECUTION_ID",
+            "http.error.INVALID_EXECUTION_ID",
+        ),
+    })?;
     let hash = e
         .store
         .commit_verified_worker(&worker)

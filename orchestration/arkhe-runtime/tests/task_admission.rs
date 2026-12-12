@@ -101,8 +101,10 @@ async fn a_record_carrying_an_identifier_is_excluded() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(text.contains(INVARIANT), "{text}");
-    assert!(text.contains("labeled"), "{text}");
+    let err_json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(err_json["code"], "TASK_EXCLUDED");
+    assert_eq!(err_json["error"], err_json["message"]);
+    assert!(!err_json["message"].as_str().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -115,7 +117,9 @@ async fn an_invariant_this_process_does_not_have_is_excluded() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(text.contains("no invariant registered"), "{text}");
+    let err_json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(err_json["code"], "TASK_EXCLUDED");
+    assert_eq!(err_json["error"], err_json["message"]);
 }
 
 /// The invariant held, and governance never opted this task class in.

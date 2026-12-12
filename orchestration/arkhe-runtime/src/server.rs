@@ -3,6 +3,7 @@
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
 use crate::{
+    http_error::{resolve_locale, HttpApiError},
     http_routes,
     pg_broker::PgDispatchJournal,
     policy::RuntimePolicyResolver,
@@ -23,6 +24,7 @@ use arkhe_kernel::{
     broker::{CapabilityExecutor, DispatchJournal, Reservation},
     classify, AuthorizationDecision, Classification,
 };
+use arkhe_l10n::Locale;
 use arkhe_wormgraph::{postgres::PgWormGraph, retention::RetentionPolicy};
 use axum::{
     extract::{DefaultBodyLimit, Path, State},
@@ -55,9 +57,9 @@ pub struct LiveState {
     pub dispatch: Option<Arc<Mutex<LiveDispatchPipeline>>>,
 }
 
-type ApiError = (StatusCode, &'static str);
+type ApiError = HttpApiError;
 
-fn authenticate(headers: &HeaderMap, state: &LiveState) -> Result<(), ApiError> {
+fn authenticate(headers: &HeaderMap, state: &LiveState, locale: Locale) -> Result<(), ApiError> {
     let expected = format!("Bearer {}", state.token);
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&expected) {
         return Err((StatusCode::UNAUTHORIZED, "autenticação obrigatória"));
@@ -72,7 +74,7 @@ fn digest(s: &str) -> Result<Digest32, ApiError> {
     })?))
 }
 
-fn current_unix_secs() -> Result<i64, ApiError> {
+fn current_unix_secs(locale: Locale) -> Result<i64, ApiError> {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| {
@@ -94,9 +96,10 @@ async fn health(
     State(s): State<Arc<LiveState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    authenticate(&headers, &s)?;
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &s, locale)?;
     s.store.health().await.map_err(|_| {
-        (
+        HttpApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "armazenamento de evidências indisponível",
         )
@@ -108,7 +111,8 @@ async fn retention(
     State(s): State<Arc<LiveState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    authenticate(&headers, &s)?;
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &s, locale)?;
     Ok(Json(json!({
         "policy": s.retention,
         "storage_mode": "append-only-no-purge",
@@ -134,7 +138,8 @@ async fn commit(
     headers: HeaderMap,
     Json(work): Json<ProposedWork>,
 ) -> Result<Json<Value>, ApiError> {
-    authenticate(&headers, &s)?;
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &s, locale)?;
     if work.intent.requested_by != s.actor {
         return Err((
             StatusCode::FORBIDDEN,
@@ -143,7 +148,7 @@ async fn commit(
     }
 
     if classify(&work.intent.intent_type) == Classification::Protected {
-        let now = current_unix_secs()?;
+        let now = current_unix_secs(locale)?;
         let authorization_ref = match s
             .runtime
             .authorize_protected_work(
@@ -212,7 +217,7 @@ async fn commit(
             let exec_receipt = match reservation {
                 Reservation::Replay(existing) => existing,
                 Reservation::Uncertain => {
-                    return Err((
+                    return Err(HttpApiError::new(
                         StatusCode::CONFLICT,
                         "reconciliação manual obrigatória; despacho não repetido",
                     ));
@@ -225,7 +230,7 @@ async fn commit(
                     pipe.journal
                         .complete(&work.intent.requested_by, op_id, binding, &out)
                         .map_err(|_| {
-                            (
+                            HttpApiError::new(
                                 StatusCode::SERVICE_UNAVAILABLE,
                                 "falha ao gravar recibo de despacho",
                             )
@@ -272,12 +277,13 @@ async fn read(
     headers: HeaderMap,
     Path(hash): Path<String>,
 ) -> Result<Json<EvidenceEnvelope>, ApiError> {
-    authenticate(&headers, &s)?;
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &s, locale)?;
     s.store
-        .get(digest(&hash)?)
+        .get(digest(&hash, locale)?)
         .await
         .map_err(|_| {
-            (
+            HttpApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "armazenamento de evidências indisponível",
             )
@@ -291,15 +297,16 @@ async fn object(
     headers: HeaderMap,
     Path((kind, hash)): Path<(String, String)>,
 ) -> Result<Vec<u8>, ApiError> {
-    authenticate(&headers, &s)?;
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &s, locale)?;
     if !matches!(kind.as_str(), "WorkIntent" | "WorkerExecutionRecord") {
         return Err((StatusCode::NOT_FOUND, "tipo de objeto não encontrado"));
     }
     s.store
-        .canonical_object(&kind, digest(&hash)?)
+        .canonical_object(&kind, digest(&hash, locale)?)
         .await
         .map_err(|_| {
-            (
+            HttpApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "armazenamento de evidências indisponível",
             )

@@ -649,6 +649,7 @@ dependencies = [
  "arkhe-exec-adapter",
  "arkhe-governance",
  "arkhe-kernel",
+ "arkhe-l10n",
  "arkhe-learning",
  "arkhe-metacognition",
  "arkhe-perception",

@@ -131,6 +131,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-l10n"
+version = "0.1.0"
+
+[[package]]
 name = "arkhe-platform"
 version = "0.1.0"
 dependencies = [
@@ -151,6 +155,7 @@ dependencies = [
  "anyhow",
  "arkhe-anonymize",
  "arkhe-flow",
+ "arkhe-l10n",
  "arkhe-platform",
  "axum",
  "clap",
