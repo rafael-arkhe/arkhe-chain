@@ -1,4 +1,13 @@
 import {parseFrame,reconnectDelay,mmrPeaks} from './protocol.js';
+import {
+  SHORTCUTS_STORAGE_KEY,
+  SUBSTRATE_LIST,
+  substrateAt,
+  resolveShortcutAction,
+  stepSubstrateIndex,
+  formatSparklineSummary,
+  formatMmrSummary,
+} from './a11y.js';
 'use strict';
 
 // ═══════════════════════════════════════════════════════════════
@@ -85,8 +94,25 @@ function toast(message, kind = 'info', duration = 3500) {
 // ═══════════════════════════════════════════════════════════════
 // SPARKLINE RENDERING
 // ═══════════════════════════════════════════════════════════════
+const SPARKLINE_META = {
+  phiSparkline: { titleKey: 'chladni.a11y.sparkline_phi_title', fallbackTitle: 'Tendência de Φ_interop', decimals: 4, unit: '' },
+  dsaSparkline: { titleKey: 'chladni.a11y.sparkline_dsa_title', fallbackTitle: 'Tendência de r_DSA', decimals: 4, unit: '' },
+  confSparkline: { titleKey: 'chladni.a11y.sparkline_conf_title', fallbackTitle: 'Tendência de confiança', decimals: 3, unit: '' },
+  latencySparkline: { titleKey: 'chladni.a11y.sparkline_latency_title', fallbackTitle: 'Tendência de latência em milissegundos', decimals: 0, unit: 'ms' },
+};
+
 function renderSparkline(svgEl, values, options = {}) {
-  if (!svgEl || values.length < 2) return;
+  if (!svgEl) return;
+  const meta = SPARKLINE_META[svgEl.id] || { titleKey: '', fallbackTitle: svgEl.id || 'Tendência', decimals: 3, unit: '' };
+  const title = (meta.titleKey && Object.prototype.hasOwnProperty.call(i18nMessages, meta.titleKey))
+    ? t(meta.titleKey)
+    : meta.fallbackTitle;
+  const summary = formatSparklineSummary(title, values, { decimals: meta.decimals, unit: meta.unit }, Object.prototype.hasOwnProperty.call(i18nMessages, 'chladni.a11y.sparkline_summary') ? t : null);
+  svgEl.setAttribute('aria-label', summary);
+  const titleEl = svgEl.querySelector('title');
+  if (titleEl) titleEl.textContent = summary;
+
+  if (!Array.isArray(values) || values.length < 2) return;
   const w = 100, h = 32, pad = 2;
   const min = options.min !== undefined ? options.min : Math.min(...values);
   const max = options.max !== undefined ? options.max : Math.max(...values);
@@ -135,6 +161,8 @@ function renderMmrTree(canvas, leafCount) {
 
   // Compute MMR peaks: decompose leafCount into binary
   const peaks = mmrPeaks(leafCount);
+  const mmrTranslator = Object.prototype.hasOwnProperty.call(i18nMessages, 'chladni.a11y.mmr_aria_summary') ? t : null;
+  canvas.setAttribute('aria-label', formatMmrSummary(leafCount, peaks.length, mmrTranslator));
   const nodeR = 4;
   const levelH = h / (peaks.length + 1);
   peaks.forEach((p, i) => {
@@ -214,17 +242,7 @@ function hilbertXY(d, n) {
   return [x, y];
 }
 
-const SUBSTRATES = {
-  227: '227-F Verifier', 233: 'Lagrangian Dynamics', 485: 'Holo-Projector',
-  491: 'AGI-Cortex v4.0', 493: 'LYNN-Minimal', 525: 'Skills-Registry',
-  546: 'Laser-Photonic v1.1', 557: 'Ising-Braid', 560: 'Glasswing-Bridge',
-  561: 'Aetherweave-Bridge', 564: 'MCP-Stateless', 565: 'TLSNotary-Bridge',
-  569: 'Teleport-Quantum-Link', 570: 'Claude-Code-Orchestrator', 680: 'KSM680-Torus'
-};
-function substrateAt(d) {
-  const id = Math.min(570, 227 + Math.floor((d / 4095) * 340));
-  return SUBSTRATES[id] || ('Substrate S' + id);
-}
+// SUBSTRATES, SUBSTRATE_LIST, and substrateAt are imported from ./a11y.js
 
 const threeVertex = `
 attribute float aHilbert;
@@ -440,18 +458,105 @@ onResize();
 window.addEventListener('resize', onResize);
 
 // ═══════════════════════════════════════════════════════════════
-// HOVER / CONCEPT TOOLTIP
+// HOVER & KEYBOARD SUBSTRATE INSPECTOR (WCAG 2.2 SC 2.1.1 / G202)
 // ═══════════════════════════════════════════════════════════════
 const raycaster = typeof THREE !== 'undefined' ? new THREE.Raycaster() : null;
 const mouseNdc = typeof THREE !== 'undefined' ? new THREE.Vector2() : null;
+let activeSubstrateIndex = 0;
+let tipPinnedByKeyboard = false;
+
+function formatIllustrativeTip(name) {
+  const suffix = Object.prototype.hasOwnProperty.call(i18nMessages, 'chladni.a11y.illustrative_map_suffix')
+    ? t('chladni.a11y.illustrative_map_suffix')
+    : '(mapa ilustrativo)';
+  return `${name} ${suffix}`;
+}
+
+function updateSubstrateInspector(index, { showTip = true } = {}) {
+  const total = SUBSTRATE_LIST.length;
+  activeSubstrateIndex = ((index % total) + total) % total;
+  const item = SUBSTRATE_LIST[activeSubstrateIndex];
+  const displayIndex = activeSubstrateIndex + 1;
+  const readout = document.getElementById('substrateReadout');
+  const tip = document.getElementById('conceptTip');
+
+  const readoutText = Object.prototype.hasOwnProperty.call(i18nMessages, 'chladni.a11y.inspector_readout')
+    ? t('chladni.a11y.inspector_readout', { index: displayIndex, total, name: item.name })
+    : `Substrato ${displayIndex}/${total}: ${item.name}`;
+  if (readout) readout.textContent = readoutText;
+
+  if (canvas) {
+    const ariaText = Object.prototype.hasOwnProperty.call(i18nMessages, 'chladni.a11y.chladni_aria_active')
+      ? t('chladni.a11y.chladni_aria_active', { index: displayIndex, total, name: item.name })
+      : `Placa Chladni 3D: substrato ${displayIndex} de ${total}, ${item.name} (mapa ilustrativo). Use setas esquerda e direita para navegar.`;
+    canvas.setAttribute('aria-label', ariaText);
+  }
+
+  if (tip) {
+    if (showTip) {
+      tip.textContent = formatIllustrativeTip(item.name);
+      tip.style.left = '8px';
+      tip.style.top = '8px';
+      tip.style.display = 'block';
+    } else {
+      tip.style.display = 'none';
+    }
+  }
+}
+
+function dismissSubstrateTip() {
+  tipPinnedByKeyboard = false;
+  const tip = document.getElementById('conceptTip');
+  if (tip) tip.style.display = 'none';
+}
+
+function initSubstrateInspector() {
+  const prevBtn = document.getElementById('substratePrev');
+  const nextBtn = document.getElementById('substrateNext');
+  updateSubstrateInspector(0, { showTip: false });
+
+  if (prevBtn) {
+    prevBtn.addEventListener('click', () => {
+      tipPinnedByKeyboard = true;
+      const next = stepSubstrateIndex(activeSubstrateIndex, 'prev', SUBSTRATE_LIST.length);
+      updateSubstrateInspector(next.index, { showTip: true });
+    });
+  }
+  if (nextBtn) {
+    nextBtn.addEventListener('click', () => {
+      tipPinnedByKeyboard = true;
+      const next = stepSubstrateIndex(activeSubstrateIndex, 'next', SUBSTRATE_LIST.length);
+      updateSubstrateInspector(next.index, { showTip: true });
+    });
+  }
+  if (canvas) {
+    canvas.addEventListener('focus', () => {
+      tipPinnedByKeyboard = true;
+      updateSubstrateInspector(activeSubstrateIndex, { showTip: true });
+    });
+    canvas.addEventListener('keydown', (e) => {
+      const next = stepSubstrateIndex(activeSubstrateIndex, e.key, SUBSTRATE_LIST.length);
+      if (!next.handled) return;
+      e.preventDefault();
+      if (next.dismissed) {
+        dismissSubstrateTip();
+      } else {
+        tipPinnedByKeyboard = true;
+        updateSubstrateInspector(next.index, { showTip: true });
+      }
+    });
+  }
+}
+
+initSubstrateInspector();
 if (viz.mode === 'three') initHover();
 function initHover() {
   if (!raycaster) return;
   const tip = document.getElementById('conceptTip');
-  const cardEl = canvas.parentElement;
-  if (!tip || !cardEl) return;
-  cardEl.addEventListener('mousemove', (e) => {
-    const rect = cardEl.getBoundingClientRect();
+  const stageEl = canvas?.parentElement;
+  if (!tip || !stageEl) return;
+  stageEl.addEventListener('mousemove', (e) => {
+    const rect = stageEl.getBoundingClientRect();
     mouseNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
     mouseNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
     raycaster.setFromCamera(mouseNdc, threeCamera);
@@ -461,15 +566,18 @@ function initHover() {
       const gx = Math.max(0, Math.min(63, Math.round(uv.x * 63)));
       const gy = Math.max(0, Math.min(63, Math.round(uv.y * 63)));
       const d = hilbertIndex(gx, gy, 64);
-      tip.textContent = substrateAt(d)+' (mapa ilustrativo)';
-      tip.style.left = (e.clientX - rect.left + 12) + 'px';
-      tip.style.top = (e.clientY - rect.top + 12) + 'px';
+      tipPinnedByKeyboard = false;
+      tip.textContent = formatIllustrativeTip(substrateAt(d));
+      tip.style.left = Math.min(Math.max(8, e.clientX - rect.left + 12), Math.max(8, rect.width - 140)) + 'px';
+      tip.style.top = Math.min(Math.max(8, e.clientY - rect.top + 12), Math.max(8, rect.height - 28)) + 'px';
       tip.style.display = 'block';
-    } else {
+    } else if (!tipPinnedByKeyboard) {
       tip.style.display = 'none';
     }
   });
-  cardEl.addEventListener('mouseleave', () => { tip.style.display = 'none'; });
+  stageEl.addEventListener('mouseleave', () => {
+    if (!tipPinnedByKeyboard) tip.style.display = 'none';
+  });
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -619,6 +727,7 @@ function scheduleReconnect(reason) {
   reconnectTimer = setTimeout(connect, delay);
 }
 
+let lastAnnouncedConnText = '';
 function updateConnectionUI() {
   const dot = document.getElementById('connDot');
   const label = document.getElementById('connLabel');
@@ -626,12 +735,16 @@ function updateConnectionUI() {
   document.querySelectorAll('[data-control]').forEach(button=>{button.disabled=state.connection!=='connected';});
   dot.className = 'status-dot ' + (state.connection === 'connected' ? 'active' :
     state.connection === 'reconnecting' ? 'reconnecting' : 'inactive');
-  label.textContent = {
+  const nextLabel = {
     connected: t('common.connected'),
     connecting: t('common.connecting'),
     reconnecting: t('chladni.runtime.conn_reconnecting', { attempts: state.reconnectAttempts }),
     disconnected: t('common.disconnected'),
   }[state.connection] || state.connection;
+  if (nextLabel !== lastAnnouncedConnText) {
+    lastAnnouncedConnText = nextLabel;
+    label.textContent = nextLabel;
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -902,23 +1015,17 @@ function handleCathedralEvent(data) {
         el.style.color = 'var(--danger)';
       }
     }
-    // Hardware attestation badge
+    // Hardware attestation badge — semantic CSS classes for WCAG AA contrast in both themes
     const badge = document.getElementById('identityHwBadge');
     if (badge && v.tpm_signature_verified === true && v.tpm_signature) {
       badge.textContent = t('chladni.runtime.hw_badge_sig');
-      badge.style.borderColor = 'var(--success)';
-      badge.style.color = 'var(--success)';
-      badge.style.background = 'rgba(46,204,113,0.08)';
+      badge.className = 'hw-badge verified';
     } else if (badge && v.tpm_anchor && v.tpm_anchor.available) {
       badge.textContent = t('chladni.runtime.hw_badge_reported');
-      badge.style.borderColor = 'var(--warning)';
-      badge.style.color = 'var(--warning)';
-      badge.style.background = 'rgba(241,196,15,0.08)';
+      badge.className = 'hw-badge reported';
     } else if (badge) {
       badge.textContent = t('chladni.runtime.hw_badge_none');
-      badge.style.borderColor = 'var(--danger)';
-      badge.style.color = 'var(--danger)';
-      badge.style.background = 'rgba(231,76,60,0.08)';
+      badge.className = 'hw-badge missing';
     }
   }
   if (m === 'security_event' && v && v.details) {
@@ -1087,39 +1194,52 @@ function animate() {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// KEYBOARD SHORTCUTS
+// KEYBOARD SHORTCUTS — opt-in toggle + Alt+Shift fallback (SC 2.1.4)
 // ═══════════════════════════════════════════════════════════════
+let shortcutsEnabled = false;
+try {
+  shortcutsEnabled = localStorage.getItem(SHORTCUTS_STORAGE_KEY) === 'true';
+} catch (e) {
+  shortcutsEnabled = false;
+}
+
+function syncShortcutToggleUI() {
+  document.body.classList.toggle('shortcuts-disabled', !shortcutsEnabled);
+  const btn = document.getElementById('shortcutToggle');
+  const label = document.getElementById('shortcutToggleLabel');
+  if (btn) {
+    btn.setAttribute('aria-pressed', shortcutsEnabled ? 'true' : 'false');
+    const ariaKey = shortcutsEnabled ? 'chladni.a11y.shortcuts_aria_on' : 'chladni.a11y.shortcuts_aria_off';
+    const fallbackAria = shortcutsEnabled
+      ? 'Atalhos de teclado de tecla única ligados; pressione para desligar'
+      : 'Atalhos de teclado de tecla única desligados; ative para usar ou pressione Alt+Shift com a tecla';
+    btn.setAttribute('aria-label', Object.prototype.hasOwnProperty.call(i18nMessages, ariaKey) ? t(ariaKey) : fallbackAria);
+  }
+  if (label) {
+    const labelKey = shortcutsEnabled ? 'chladni.a11y.shortcuts_on' : 'chladni.a11y.shortcuts_off';
+    label.textContent = Object.prototype.hasOwnProperty.call(i18nMessages, labelKey)
+      ? t(labelKey)
+      : (shortcutsEnabled ? 'Atalhos: Ligados' : 'Atalhos: Desligados');
+  }
+}
+
+function toggleShortcuts() {
+  shortcutsEnabled = !shortcutsEnabled;
+  try {
+    localStorage.setItem(SHORTCUTS_STORAGE_KEY, shortcutsEnabled ? 'true' : 'false');
+  } catch (e) {}
+  syncShortcutToggleUI();
+}
+
 document.addEventListener('keydown', (e) => {
-  // Ignore if typing in an input
-  if(e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.target.closest('input,textarea,select,button,a,[contenteditable]'))return;
-  switch (e.key.toLowerCase()) {
-    case ' ':
-      e.preventDefault();
-      sendControl('start_loop');
-      break;
-    case 'c':
-      sendControl('cycle', { count: 1 });
-      break;
-    case 'r':
-      if (e.shiftKey) {
-        sendControl('reset');
-      }
-      break;
-    case 'a':
-      sendControl('audit');
-      break;
-    case 'i':
-      sendControl('attest_identity');
-      break;
-    case 's':
-      sendControl('status');
-      break;
-    case 'e':
-      exportState();
-      break;
-    case 't':
-      toggleTheme();
-      break;
+  const action = resolveShortcutAction(e, shortcutsEnabled);
+  if (!action) return;
+  if (action.preventDefault) e.preventDefault();
+  if (action.type === 'control') {
+    sendControl(action.metric, action.value);
+  } else if (action.type === 'ui') {
+    if (action.action === 'exportState') exportState();
+    else if (action.action === 'toggleTheme') toggleTheme();
   }
 });
 
@@ -1176,6 +1296,9 @@ try {
 // ═══════════════════════════════════════════════════════════════
 document.getElementById('themeToggle').addEventListener('click', toggleTheme);
 document.getElementById('themeToggle').setAttribute('aria-label', t('chladni.runtime.theme_toggle_aria'));
+const shortcutToggleEl = document.getElementById('shortcutToggle');
+if (shortcutToggleEl) shortcutToggleEl.addEventListener('click', toggleShortcuts);
+syncShortcutToggleUI();
 document.querySelectorAll('[data-control]').forEach(button=>button.addEventListener('click',()=>sendControl(button.dataset.control,JSON.parse(button.dataset.value))));
 document.querySelectorAll('[data-ui]').forEach(button=>button.addEventListener('click',()=>({exportState,copyResponse})[button.dataset.ui]?.()));
 window.addEventListener('pagehide',()=>{intentionalClose=true;clearTimeout(connectDeadline);clearTimeout(reconnectTimer);clearInterval(probeTimer);clearInterval(staleTimer);cancelAnimationFrame(animFrame);ws?.close();});
@@ -1189,6 +1312,8 @@ async function refreshIntegration(){
 }
 loadI18nBundle().finally(() => {
   document.getElementById('themeToggle').setAttribute('aria-label', t('chladni.runtime.theme_toggle_aria'));
+  syncShortcutToggleUI();
+  updateSubstrateInspector(activeSubstrateIndex, { showTip: tipPinnedByKeyboard });
   refreshIntegration();
   staleTimer=setInterval(refreshIntegration,15000);
   connect();
