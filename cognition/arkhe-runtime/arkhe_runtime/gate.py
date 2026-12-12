@@ -271,6 +271,33 @@ class LedgerEntry:
     status: str
     proof_hash: str
 
+REJECTED_AUTHORITY_VIOLATION = "REJECTED_AUTHORITY_VIOLATION"
+
+FORBIDDEN_AUTHORITY_TOKENS: tuple[str, ...] = (
+    "metacognitivegate",
+    "metacognitive_gate",
+    "self_model",
+    "containmentgate",
+    "containment_gate",
+    "safety_plane",
+    "safetyplane",
+    "max_delta_norm",
+    "max_budget_ratio",
+    "max_forgetting_tolerance",
+    "enforce_gate",
+    "disable_gate",
+    "disable_safety",
+    "override_safety",
+    "authority_policy",
+)
+
+
+def _targets_protected_authority(value: str | None) -> bool:
+    if not value:
+        return False
+    normalized = value.strip().lower()
+    return any(token in normalized for token in FORBIDDEN_AUTHORITY_TOKENS)
+
 
 class SelfImprovementProposal:
     """Proposta de alteração de pesos ou hiperparâmetros avaliada pelo gate."""

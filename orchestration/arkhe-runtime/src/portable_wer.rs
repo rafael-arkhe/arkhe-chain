@@ -389,9 +389,9 @@ impl TimestampProvider for HttpTimestampProvider {
 #[serde(deny_unknown_fields)]
 pub struct WerTrust {
     pub worker_public_key: [u8; 32],
+    pub checkpoint: CheckpointTrust,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub worker_keys: Vec<TrustedKey>,
-    pub checkpoint: CheckpointTrust,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tee_policy: Option<TeeTrustPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -415,7 +415,7 @@ impl WerTrust {
             return Ok(());
         }
         if pub_key != self.worker_public_key {
-            return Err("worker signer is not pinned in supplied trust policy".into());
+            return Err("signer is not pinned in supplied trust policy".into());
         }
         Ok(())
     }
@@ -436,7 +436,7 @@ impl WerTrust {
             return Ok(());
         }
         if pub_key != self.checkpoint.public_key {
-            return Err("log signer is not pinned in supplied trust policy".into());
+            return Err("signer is not pinned in supplied trust policy".into());
         }
         Ok(())
     }
@@ -1171,6 +1171,9 @@ pub fn read_log(path: &Path, trust: &WerTrust) -> Result<Vec<PortableWer>> {
     Ok(rows)
 }
 
+/// Legacy local JSONL append for local development fixtures only.
+/// Production custody must use `append_worm` with replicated WORM storage,
+/// TEE remote attestation, k-of-n external witnesses, and external timestamps.
 #[allow(clippy::too_many_arguments)]
 fn build_signed_bundle(
     existing_hashes: &[Digest32],
@@ -1235,9 +1238,6 @@ fn build_signed_bundle(
     Ok(bundle)
 }
 
-/// Legacy local JSONL append for local development fixtures only.
-/// Production custody must use `append_worm` with replicated WORM storage,
-/// TEE remote attestation, k-of-n external witnesses, and external timestamps.
 #[allow(clippy::too_many_arguments)]
 pub fn append_with_signer(
     path: &Path,
@@ -1284,7 +1284,6 @@ pub fn append_with_signer(
         issued_at,
         timestamp_provider,
     )?;
-    bundle.verify(trust)?;
     let mut bytes = serde_json::to_vec(&bundle).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
     let existing_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);

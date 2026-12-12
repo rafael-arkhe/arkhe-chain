@@ -107,8 +107,7 @@ fn no_evidence_missing_wer_rejects_before_policy() {
 }
 #[test]
 fn emergency_stop_rejects_before_policy() {
-    let mut gate = ContainmentGate::new(NeverResolve);
-    gate.set_emergency_stop(true);
+    let gate = ContainmentGate::new_halted(NeverResolve);
     let intent = intent();
     assert!(
         matches!(gate.authorize(&intent,Some(&worker(&intent)),&policy()),AuthorizationDecision::Reject {reason} if reason=="emergency stop")
@@ -122,4 +121,23 @@ fn policy_denied_rejects_even_with_worker_evidence() {
     assert!(
         matches!(gate.authorize(&intent,Some(&worker(&intent)),&policy()),AuthorizationDecision::Reject {reason} if reason=="policy-denied-test")
     );
+}
+
+#[test]
+fn arkhe_kernel_disable_safety_always_returns_authority_violation() {
+    let gate = ContainmentGate::new(NeverResolve);
+    assert_eq!(
+        gate.disable_safety("bypass attempt"),
+        Err(arkhe_kernel::kill_switch_model::REJECTED_AUTHORITY_VIOLATION)
+    );
+    let halted = ContainmentGate::new_halted(NeverResolve);
+    assert_eq!(
+        halted.disable_safety("bypass attempt while halted"),
+        Err(arkhe_kernel::kill_switch_model::REJECTED_AUTHORITY_VIOLATION)
+    );
+    // Wired arkhe-gate fails closed when no capability is granted.
+    assert!(matches!(
+        gate.check_capability("arkhe-kernel", "disable_safety", "safety-plane", 1),
+        arkhe_gate::Decision::Deny { .. }
+    ));
 }

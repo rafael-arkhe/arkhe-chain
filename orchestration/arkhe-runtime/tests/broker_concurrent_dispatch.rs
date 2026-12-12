@@ -20,7 +20,9 @@ use arkhe_runtime::{
         ap2_role_service_router, build_signed_sd_jwt, make_sd_disclosure, sign_eddsa_jws,
         Ap2AttestRequest, Ap2RoleVerifier, Ap2RoleVerifierConfig, HttpAp2RoleConnector,
     },
-    broker_service::{HostPaymentConfig, HostPaymentExecutor},
+    capability_broker_daemon::{
+        HostPaymentChannel, HostPaymentChannelConfig, HostPaymentExecutor, HostPaymentReceipt,
+    },
 };
 use arkhe_verify_core::{
     hash::sha256,
@@ -362,6 +364,7 @@ async fn build_payment_bundles(
     let mut prepared = Vec::with_capacity(specs.len());
     let mut leaves = Vec::with_capacity(specs.len());
     for (jti, request_id) in specs {
+        let challenge = connector.request_challenge().await.unwrap();
         let closed_sd_jwt = build_signed_sd_jwt(
             &keys.issuer,
             &keys.holder,
@@ -370,8 +373,8 @@ async fn build_payment_bundles(
             now - 10,
             now + 300,
             &disclosures,
-            "arkhe-ap2-role-1",
-            &format!("kb-nonce-{jti}"),
+            &challenge.aud,
+            &challenge.nonce,
             now - 2,
         )
         .unwrap();
@@ -506,9 +509,10 @@ async fn mock_provider_handler(
     if state.fail {
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
+    let op_id = payload["operation_id"].as_str().unwrap_or("unknown");
     Ok(Json(json!({
+        "rail_receipt_id": format!("rail-{op_id}"),
         "status": "settled",
-        "operation_id": payload["operation_id"],
     })))
 }
 
@@ -533,10 +537,39 @@ async fn spawn_mock_provider(
     (format!("http://{addr}/pay"), calls, handle)
 }
 
+fn make_host_payment_executor(provider_url: String) -> HostPaymentExecutor {
+    let mut channels = BTreeMap::new();
+    channels.insert(
+        "pix-sandbox".to_string(),
+        HostPaymentChannel {
+            channel_id: "ap2-settlement".into(),
+            settlement_rail: provider_url,
+            credential_secret: "secret-api-key-0123456789".into(),
+            allowed_currencies: vec!["BRL".into()],
+            max_amount_minor: 1_000_000,
+        },
+    );
+    let cfg = HostPaymentChannelConfig { channels };
+    HostPaymentExecutor::new_with_client(
+        cfg,
+        SigningKey::from_bytes(&[99; 32]),
+        reqwest::Client::new(),
+        true,
+    )
+    .unwrap()
+}
+
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_eight_way_payment_dispatch_runs_in_parallel_under_600ms() {
     let keys = TestKeys::deterministic();
-    let now = 1_750_000_000;
+    let now = unix_now_secs();
     let (role_url, role_handle) = spawn_local_ap2_role_service(&keys).await;
     let connector = HttpAp2RoleConnector::new(role_url).unwrap();
     let (provider_url, provider_calls, provider_handle) =
@@ -563,10 +596,7 @@ async fn concurrent_eight_way_payment_dispatch_runs_in_parallel_under_600ms() {
         expected_policy_digest: policy_binding.policy_digest,
     };
     let journal = Arc::new(ConcurrentMemoryJournal::default());
-    let cfg =
-        HostPaymentConfig::new("ap2-settlement", Some(provider_url), "secret-api-key-0123456789")
-            .unwrap();
-    let executor = HostPaymentExecutor::new(cfg).unwrap();
+    let executor = make_host_payment_executor(provider_url);
     let broker = Arc::new(AsyncCapabilityBroker::new(
         ContainmentGate::new(resolver),
         journal,
@@ -593,9 +623,9 @@ async fn concurrent_eight_way_payment_dispatch_runs_in_parallel_under_600ms() {
 
     for h in handles {
         let (op_hex, receipt) = h.await.unwrap();
-        let body: Value = serde_json::from_slice(&receipt).unwrap();
-        assert_eq!(body["status"], "settled");
-        assert_eq!(body["operation_id"], op_hex);
+        let parsed: HostPaymentReceipt = serde_json::from_slice(&receipt).unwrap();
+        assert_eq!(parsed.receipt_id, format!("rail-{op_hex}"));
+        assert_eq!(parsed.operation_id.to_hex(), op_hex);
     }
     let elapsed = start.elapsed();
 
@@ -612,7 +642,7 @@ async fn concurrent_eight_way_payment_dispatch_runs_in_parallel_under_600ms() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_eight_way_duplicate_operation_executes_provider_at_most_once() {
     let keys = TestKeys::deterministic();
-    let now = 1_750_000_000;
+    let now = unix_now_secs();
     let (role_url, role_handle) = spawn_local_ap2_role_service(&keys).await;
     let connector = HttpAp2RoleConnector::new(role_url).unwrap();
     let (provider_url, provider_calls, provider_handle) =
@@ -629,10 +659,7 @@ async fn concurrent_eight_way_duplicate_operation_executes_provider_at_most_once
         expected_policy_digest: policy_binding.policy_digest,
     };
     let journal = Arc::new(ConcurrentMemoryJournal::default());
-    let cfg =
-        HostPaymentConfig::new("ap2-settlement", Some(provider_url), "secret-api-key-0123456789")
-            .unwrap();
-    let executor = HostPaymentExecutor::new(cfg).unwrap();
+    let executor = make_host_payment_executor(provider_url);
     let broker = Arc::new(AsyncCapabilityBroker::new(
         ContainmentGate::new(resolver),
         journal,
@@ -700,7 +727,7 @@ async fn concurrent_eight_way_duplicate_operation_executes_provider_at_most_once
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_failure_leaves_slot_uncertain_without_retrying() {
     let keys = TestKeys::deterministic();
-    let now = 1_750_000_000;
+    let now = unix_now_secs();
     let (role_url, role_handle) = spawn_local_ap2_role_service(&keys).await;
     let connector = HttpAp2RoleConnector::new(role_url).unwrap();
     let (provider_url, provider_calls, provider_handle) =
@@ -717,17 +744,14 @@ async fn provider_failure_leaves_slot_uncertain_without_retrying() {
         expected_policy_digest: policy_binding.policy_digest,
     };
     let journal = Arc::new(ConcurrentMemoryJournal::default());
-    let cfg =
-        HostPaymentConfig::new("ap2-settlement", Some(provider_url), "secret-api-key-0123456789")
-            .unwrap();
-    let executor = HostPaymentExecutor::new(cfg).unwrap();
+    let executor = make_host_payment_executor(provider_url);
     let broker = AsyncCapabilityBroker::new(ContainmentGate::new(resolver), journal, executor);
 
     let first_err = broker
         .execute_payment(&intent, &worker, &policy_binding, evidence.as_ref())
         .await
         .unwrap_err();
-    assert!(first_err.contains("provider rejected dispatch"));
+    assert!(first_err.contains("settlement rail rejected payment"));
 
     let second_err = broker
         .execute_payment(&intent, &worker, &policy_binding, evidence.as_ref())

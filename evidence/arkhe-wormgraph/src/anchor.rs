@@ -14,12 +14,11 @@ pub const WITNESS_SIG_DOMAIN: &[u8] = b"AKG:WORMGRAPH:WITNESS:v1\0";
 const TIMESTAMP_DOMAIN: &[u8] = b"AKG:WORMGRAPH:TIMESTAMP:v1\0";
 const WITNESS_TIMESTAMP_DOMAIN: &[u8] = b"AKG:WORMGRAPH:WITNESS-TS:v1\0";
 const RFC3161_ATTESTATION_DOMAIN: &[u8] = b"AKG:WORMGRAPH:RFC3161-TS:v1\0";
-#[allow(dead_code)]
 const MAX_ROTATED_KEYS: usize = 64;
-#[allow(dead_code)]
 const MAX_AUTHORITIES: usize = 64;
-#[allow(dead_code)]
 const MAX_RFC3161_DER_BYTES: usize = 64 * 1024;
+
+/// DER-encoded OID for SHA-256 (2.16.840.1.101.3.4.2.1).
 const SHA256_OID_DER: &[u8] = &[
     0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
 ];
@@ -28,6 +27,7 @@ fn default_true() -> bool {
     true
 }
 
+/// A pinned Ed25519 key with an explicit validity window and optional revocation timestamp.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrustedKey {
@@ -62,6 +62,7 @@ impl TrustedKey {
     }
 }
 
+/// Trust anchor policy for external timestamp proofs (RFC 3161 TSA or witness cosignature).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TimestampAuthorityTrust {
@@ -71,6 +72,7 @@ pub struct TimestampAuthorityTrust {
     pub required: bool,
 }
 
+/// External timestamp proof attached over a `SignedCheckpoint` root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", deny_unknown_fields)]
 pub enum TimestampProof {
@@ -88,6 +90,7 @@ pub enum TimestampProof {
     },
 }
 
+/// Convert Unix epoch seconds to UTC ASN.1 GeneralizedTime string `YYYYMMDDHHMMSSZ`.
 pub fn format_generalized_time(unix_secs: u64) -> String {
     let secs_of_day = unix_secs % 86_400;
     let hour = secs_of_day / 3_600;
@@ -124,6 +127,8 @@ fn der_encode_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Build a canonical RFC 3161 `TSTInfo` DER structure binding a SHA-256 `message_imprint`
+/// and UTC `gen_time` (Unix seconds).
 pub fn build_rfc3161_tst_info_der(
     message_imprint: &[u8; 32],
     serial_number: u64,
@@ -150,6 +155,7 @@ pub fn build_rfc3161_tst_info_der(
     let serial = der_encode_tlv(0x02, &serial_bytes);
     let gen_time_str = format_generalized_time(gen_time);
     let gen_time_tlv = der_encode_tlv(0x18, gen_time_str.as_bytes());
+
     let mut body = Vec::new();
     body.extend_from_slice(&version);
     body.extend_from_slice(&policy);
@@ -159,12 +165,10 @@ pub fn build_rfc3161_tst_info_der(
     der_encode_tlv(0x30, &body)
 }
 
-#[allow(dead_code)]
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-#[allow(dead_code)]
 fn verify_rfc3161_der(
     der: &[u8],
     expected_imprint: &[u8; 32],
@@ -433,7 +437,6 @@ impl SignedCheckpoint {
         out
     }
 
-    #[allow(dead_code)]
     fn verify_log_signature(&self, trust: &CheckpointTrust) -> Result<(), AnchorError> {
         let raw = hex::decode(&self.signature_hex)
             .map_err(|_| AnchorError("invalid signature hex".into()))?;
@@ -496,7 +499,6 @@ impl SignedCheckpoint {
             .map_err(|_| AnchorError("checkpoint signature rejected".into()))
     }
 
-    #[allow(dead_code)]
     fn verify_timestamp(&self, trust: &CheckpointTrust) -> Result<(), AnchorError> {
         let Some(ref ts_trust) = trust.timestamp_authority else {
             return Ok(());
@@ -616,17 +618,8 @@ impl SignedCheckpoint {
             ));
         }
 
-        let key = VerifyingKey::from_bytes(&trust.public_key)
-            .map_err(|_| AnchorError("invalid trust key".into()))?;
-        if key.is_weak() {
-            return Err(AnchorError("weak trust key".into()));
-        }
-        let raw = hex::decode(&self.signature_hex)
-            .map_err(|_| AnchorError("invalid signature hex".into()))?;
-        let signature = Signature::from_slice(&raw)
-            .map_err(|_| AnchorError("invalid signature length".into()))?;
-        key.verify_strict(&self.signing_bytes(), &signature)
-            .map_err(|_| AnchorError("checkpoint signature rejected".into()))?;
+        self.verify_log_signature(trust)?;
+        self.verify_timestamp(trust)?;
 
         let checkpoint_digest = self.checkpoint_digest();
 
@@ -769,6 +762,8 @@ mod tests {
             latest_issued_at: 2_000,
             witness_quorum: None,
             timestamp_trust: None,
+            rotated_keys: vec![],
+            timestamp_authority: None,
         }
     }
 
@@ -830,7 +825,7 @@ mod tests {
         });
 
         let mut t = trust();
-        t.timestamp_authority = Some(TimestampTrust {
+        t.timestamp_authority = Some(TimestampAuthorityTrust {
             trusted_authorities: BTreeMap::from([(
                 "tsa-prod-1".into(),
                 tsa_key.verifying_key().to_bytes(),
@@ -886,7 +881,7 @@ mod tests {
             signature_hex: hex::encode(sig.to_bytes()),
         });
         let mut t = trust();
-        t.timestamp_authority = Some(TimestampTrust {
+        t.timestamp_authority = Some(TimestampAuthorityTrust {
             trusted_authorities: BTreeMap::from([(
                 "witness-eu-1".into(),
                 witness_key.verifying_key().to_bytes(),
@@ -897,7 +892,7 @@ mod tests {
         assert!(checkpoint.verify(&binding(), &t).is_ok());
 
         // Wrong witness key rejected.
-        t.timestamp_authority = Some(TimestampTrust {
+        t.timestamp_authority = Some(TimestampAuthorityTrust {
             trusted_authorities: BTreeMap::from([(
                 "witness-eu-1".into(),
                 SigningKey::from_bytes(&[90u8; 32])
