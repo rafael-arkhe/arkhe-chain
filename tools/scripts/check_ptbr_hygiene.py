@@ -51,6 +51,10 @@ SELF_EXEMPT_SUFFIXES = (
     "tools/scripts/check_ptbr_hygiene.py",
     "scripts/check_ptbr_localization.mjs",
     "scripts/ci/check_ptbr_localization.mjs",
+    "scripts/check-pt-br-localization.mjs",
+    "scripts/check_i18n_catalogs.mjs",
+    "packages/i18n-pt-br/src/glossary.ts",
+    "packages/i18n-pt-br/tests/i18n.test.mjs",
 )
 
 SELF_EXEMPT_BASENAMES = {
@@ -667,7 +671,9 @@ def collect_violations(root: Path, files: list[str]) -> list[Violation]:
         suffix = Path(rel).suffix.lower()
         is_html = suffix in HTML_EXTENSIONS
         is_term_target = suffix in TEXT_TERM_EXTENSIONS
-        is_doc_target = rel == "README.md" or (rel.startswith("docs/") and suffix == ".md")
+        is_doc_target = rel == "README.md" or (
+            rel.startswith("docs/") and not rel.startswith("docs/en/") and suffix == ".md"
+        )
 
         if not (is_html or is_term_target or is_doc_target):
             continue
