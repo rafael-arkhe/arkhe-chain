@@ -5,6 +5,10 @@ resources:
   - deployment.yaml
   - service.yaml
   - hpa-pdb.yaml
+  - billing-deployment.yaml
+  - billing-service.yaml
+  - billing-hpa-pdb.yaml
+  - billing-networkpolicy.yaml
   - ingress-tls-waf.yaml
   - networkpolicy.yaml
   - postgres-ha.yaml

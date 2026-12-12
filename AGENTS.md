@@ -21,6 +21,58 @@ python3 tools/scripts/check_ptbr_hygiene.py
 
 Workflow de CI: job `ptbr-hygiene` em `.github/workflows/ci.yml`.
 
+## Guardrails de `pre-commit` e Auditoria Centralizada
+
+Este repositório consome o hub centralizado de guardrails em `rafael-arkhe/arkhe` por meio do workflow `.github/workflows/guardrail-audit.yml` (job `guardrail-audit`), que valida `.pre-commit-config.yaml`, a fixação por commit SHA de 40 caracteres e as referências de jobs em `AGENTS.md`.
+
+```bash
+pip install pre-commit
+pre-commit install
+pre-commit run --all-files
+```
+
+## Verificações Locais de Rust, Python e TypeScript
+
+### Rust (`kernel-and-contracts` e `p2p-acquisition`)
+
+Workflow de CI: jobs `kernel-and-contracts` e `p2p-acquisition` em `.github/workflows/ci.yml`.
+
+```bash
+cargo fmt --all --check
+cargo check --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo nextest run --workspace --locked
+cargo fmt --manifest-path integration/arkhe-p2p/Cargo.toml --check
+cargo clippy --manifest-path integration/arkhe-p2p/Cargo.toml --locked --all-targets -- -D warnings
+cargo test --manifest-path integration/arkhe-p2p/Cargo.toml --locked
+```
+
+### Python
+
+Workflow de CI: job `kernel-and-contracts` em `.github/workflows/ci.yml`.
+
+```bash
+python3 -m unittest discover -s scripts/tests -v
+python3 scripts/check_architecture.py
+python3 scripts/check_pt_br_locale.py
+python3 scripts/check_domains.py
+```
+
+### TypeScript e Node (`surfaces-and-wasm` e `ptbr-localization`)
+
+Workflow de CI: jobs `surfaces-and-wasm` e `ptbr-localization` em `.github/workflows/ci.yml`.
+
+```bash
+pnpm install --frozen-lockfile
+pnpm ensure:wasm
+pnpm build:adapters
+pnpm -r test
+node scripts/check-pt-br-localization.mjs
+node i18n/scripts/build_i18n.mjs --check
+pnpm build:apps
+```
+
 ## Segurança da Cadeia de Suprimentos em Workflows (`.github/workflows/`)
 
 Toda edição ou criação de workflows do GitHub Actions neste repositório deve seguir as regras obrigatórias abaixo:

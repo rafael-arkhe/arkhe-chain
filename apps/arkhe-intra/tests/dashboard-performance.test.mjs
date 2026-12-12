@@ -1,0 +1,214 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-dashboard-perf-'));
+
+const {
+  db,
+  transaction,
+  saveDocument,
+  documents,
+  appendEvent,
+  events,
+  eventCount,
+  auditIntegrity,
+  documentCounts,
+  documentSummaries,
+  pendingTaskSummaries,
+} = await import('../lib/store.mjs');
+const { canReadDocument, allowed, summary } = await import('../lib/documents.mjs');
+
+function seedDoc({ id, authorId, state, body = 'Conteúdo sintético', signatures = [], receipt = null }) {
+  const doc = {
+    id,
+    revision: 1,
+    title: `Documento ${id}`,
+    department: 'Jurídico',
+    body,
+    authorId,
+    state,
+    createdAt: new Date().toISOString(),
+    signatures,
+    receipt,
+    digest: 'a'.repeat(64),
+  };
+  if (state === 'published') doc.publishedAt = new Date().toISOString();
+  saveDocument(doc);
+  return doc;
+}
+
+test('indexed SQLite document summaries, counts and tasks match canReadDocument and allowed across all roles', () => {
+  const authorA = { id: 'author-a', role: 'author' };
+  const authorB = { id: 'author-b', role: 'author' };
+  const reviewer = { id: 'reviewer-1', role: 'reviewer' };
+  const owner = { id: 'owner-1', role: 'owner' };
+
+  const longBody = 'X'.repeat(500);
+  const sigOwner = { actorId: owner.id, action: 'review', statement: 'stmt', signature: 'sig', publicKey: 'pk', at: new Date().toISOString() };
+  const sigOther = { actorId: reviewer.id, action: 'review', statement: 'stmt', signature: 'sig', publicKey: 'pk', at: new Date().toISOString() };
+
+  seedDoc({ id: 'd-draft-a', authorId: authorA.id, state: 'draft', body: longBody });
+  seedDoc({ id: 'd-draft-b', authorId: authorB.id, state: 'draft', body: longBody });
+  seedDoc({ id: 'd-draft-rev', authorId: reviewer.id, state: 'draft', body: longBody });
+  seedDoc({ id: 'd-review-a', authorId: authorA.id, state: 'review', body: longBody, signatures: [sigOther] });
+  seedDoc({ id: 'd-review-rev', authorId: reviewer.id, state: 'review', body: longBody });
+  seedDoc({ id: 'd-reviewed-open', authorId: authorA.id, state: 'reviewed', body: longBody, signatures: [sigOther] });
+  seedDoc({ id: 'd-reviewed-signed-by-owner', authorId: authorA.id, state: 'reviewed', body: longBody, signatures: [sigOwner] });
+  seedDoc({ id: 'd-approved', authorId: authorA.id, state: 'approved', body: longBody, signatures: [sigOther, sigOwner] });
+  seedDoc({ id: 'd-anchoring', authorId: authorB.id, state: 'anchoring', body: longBody, signatures: [sigOther] });
+  seedDoc({ id: 'd-published', authorId: authorA.id, state: 'published', body: longBody, signatures: [sigOther, sigOwner], receipt: { logIndex: 1, integratedTime: 1000 } });
+
+  const allDocs = documents();
+  for (const actor of [authorA, authorB, reviewer, owner]) {
+    const expectedDocs = allDocs.filter(doc => canReadDocument(actor, doc));
+    const expectedTasks = expectedDocs.filter(
+      doc => ['submit', 'review', 'approve'].some(action => allowed(actor, doc, action)) || (actor.role === 'owner' && ['approved', 'anchoring'].includes(doc.state)),
+    );
+    const expectedPublished = expectedDocs.filter(doc => doc.state === 'published').length;
+
+    const counts = documentCounts(actor);
+    assert.deepEqual(counts, {
+      documents: expectedDocs.length,
+      published: expectedPublished,
+      pending: expectedTasks.length,
+    }, `counts mismatch for ${actor.id}`);
+
+    const fullDocs = documentSummaries(actor);
+    const fullTasks = pendingTaskSummaries(actor);
+    assert.deepEqual(fullDocs.map(d => d.id), expectedDocs.map(d => d.id), `docs mismatch for ${actor.id}`);
+    assert.deepEqual(fullTasks.map(d => d.id), expectedTasks.map(d => d.id), `tasks mismatch for ${actor.id}`);
+
+    const fullSummary = summary(actor);
+    assert.deepEqual(fullSummary.documents.map(d => d.id), expectedDocs.map(d => d.id));
+    assert.deepEqual(fullSummary.tasks.map(d => d.id), expectedTasks.map(d => d.id));
+    assert.equal(fullSummary.counts.documents, expectedDocs.length);
+    assert.equal(fullSummary.counts.published, expectedPublished);
+    assert.equal(fullSummary.counts.pending, expectedTasks.length);
+  }
+
+  // Owner already signed d-reviewed-signed-by-owner so it must not appear in owner pending tasks
+  const ownerTasks = pendingTaskSummaries(owner);
+  assert.equal(ownerTasks.some(d => d.id === 'd-reviewed-signed-by-owner'), false);
+  assert.equal(ownerTasks.some(d => d.id === 'd-reviewed-open'), true);
+  assert.equal(ownerTasks.some(d => d.id === 'd-approved'), true);
+  assert.equal(ownerTasks.some(d => d.id === 'd-anchoring'), true);
+
+  // Bounded limit projection truncates body to 160 chars, omits signatures/receipt, keeps counts/presence
+  const bounded = summary(owner, { limit: 2 });
+  assert.equal(bounded.documents.length, 2);
+  assert.equal(bounded.counts.documents, allDocs.length);
+  const pubSummary = bounded.documents.find(d => d.id === 'd-published');
+  assert.ok(pubSummary);
+  assert.equal(pubSummary.body.length, 160);
+  assert.equal('signatures' in pubSummary, false);
+  assert.equal('receipt' in pubSummary, false);
+  assert.equal(pubSummary.signatureCount, 2);
+  assert.equal(pubSummary.hasReceipt, true);
+});
+
+test('summary(user, { mode: "status" }) skips document reads and reports event count only for owner', () => {
+  appendEvent('owner-1', 'created', 'd-1', {});
+  const ownerStatus = summary({ id: 'owner-1', role: 'owner' }, { mode: 'status' });
+  assert.deepEqual(ownerStatus.documents, []);
+  assert.deepEqual(ownerStatus.tasks, []);
+  assert.equal(ownerStatus.counts.documents, null);
+  assert.equal(ownerStatus.counts.published, null);
+  assert.equal(ownerStatus.counts.pending, null);
+  assert.equal(ownerStatus.counts.events, eventCount());
+  assert.equal(ownerStatus.counts.events, events().length);
+  assert.equal(ownerStatus.auditIntegrity, true);
+
+  const authorStatus = summary({ id: 'author-a', role: 'author' }, { mode: 'status' });
+  assert.deepEqual(authorStatus.documents, []);
+  assert.deepEqual(authorStatus.tasks, []);
+  assert.equal(authorStatus.counts.events, null);
+  assert.equal(authorStatus.auditIntegrity, true);
+});
+
+test('incremental auditIntegrity() handles rolled-back transactions, appended tampering, and shrunk history', () => {
+  appendEvent('owner-1', 'created', 'd-2', {});
+  assert.equal(auditIntegrity(), true);
+  const countBefore = eventCount();
+
+  // Rolled-back transaction must NOT advance the watermark
+  assert.throws(() => {
+    transaction(() => {
+      appendEvent('owner-1', 'edited', 'd-2', {});
+      assert.equal(auditIntegrity(), true);
+      throw new Error('rollback-test');
+    });
+  }, /rollback-test/);
+  assert.equal(eventCount(), countBefore);
+  assert.equal(auditIntegrity(), true);
+
+  // Subsequent valid append still verifies cleanly
+  appendEvent('owner-1', 'submit', 'd-2', {});
+  assert.equal(eventCount(), countBefore + 1);
+  assert.equal(auditIntegrity(), true);
+
+  // Tampered newly appended row is detected immediately
+  db().prepare("INSERT INTO events(value, previous, hash) VALUES(?, ?, ?)").run(
+    JSON.stringify({ at: new Date().toISOString(), actor: 'mallory', action: 'forged', documentId: 'd-2', details: {} }),
+    'f'.repeat(64),
+    'e'.repeat(64),
+  );
+  assert.equal(auditIntegrity(), false);
+
+  // After removing the tampered row (shrinking count/maxSeq), watermark resets and valid prefix passes again
+  db().exec('DROP TRIGGER no_event_delete');
+  const maxSeq = db().prepare('SELECT MAX(seq) AS seq FROM events').get().seq;
+  db().prepare('DELETE FROM events WHERE seq = ?').run(maxSeq);
+  db().exec("CREATE TRIGGER IF NOT EXISTS no_event_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'append only'); END;");
+  assert.equal(auditIntegrity(), true);
+});
+
+test('GET /api/dashboard supports mode=status, bounded limit, and rejects invalid query params with 400', async () => {
+  execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/setup.mjs', import.meta.url))], { env: process.env, stdio: 'pipe' });
+  const { login } = await import('../lib/auth.mjs');
+  const { handle } = await import('../lib/http.mjs');
+  const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
+  const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
+  const { token } = login(ownerCred.email, ownerCred.password);
+
+  async function getDashboard(query = '') {
+    const url = 'http://127.0.0.1:3003/api/dashboard' + query;
+    return handle(
+      new Request(url, {
+        method: 'GET',
+        headers: { Cookie: 'arkhe_session=' + token },
+      }),
+      ['dashboard'],
+    );
+  }
+
+  const fullRes = await getDashboard('');
+  assert.equal(fullRes.status, 200);
+  const fullData = await fullRes.json();
+  assert.ok(fullData.documents.length > 2);
+
+  const limitedRes = await getDashboard('?limit=2');
+  assert.equal(limitedRes.status, 200);
+  const limitedData = await limitedRes.json();
+  assert.equal(limitedData.documents.length, 2);
+  assert.equal(limitedData.counts.documents, fullData.counts.documents);
+  assert.equal('signatures' in limitedData.documents[0], false);
+
+  const statusRes = await getDashboard('?mode=status');
+  assert.equal(statusRes.status, 200);
+  const statusData = await statusRes.json();
+  assert.deepEqual(statusData.documents, []);
+  assert.deepEqual(statusData.tasks, []);
+  assert.equal(statusData.counts.documents, null);
+  assert.equal(typeof statusData.counts.events, 'number');
+  assert.equal(statusData.auditIntegrity, true);
+
+  for (const invalid of ['?mode=invalid', '?limit=0', '?limit=-5', '?limit=abc', '?limit=101']) {
+    const res = await getDashboard(invalid);
+    assert.equal(res.status, 400, `expected 400 for ${invalid}`);
+  }
+});

@@ -1,0 +1,351 @@
+{
+  "schema_version": "humanoid-component-probe/v1",
+  "report_type": "component_existence_probe",
+  "task_id": "humanoid-probe-and-task3-mgate",
+  "generated_at_utc": "2026-12-11T17:46:36Z",
+  "primary_repository": "rafael-arkhe/arkhe-chain",
+  "primary_repository_rationale": "Concentra a implementação-alvo do MetacognitiveGate com SelfImprovementProposal (cognition/arkhe-runtime/arkhe_runtime/gate.py), PerceptionCore (cognition/arkhe-runtime/arkhe_runtime/perception.py), crates Rust cognition/arkhe-metacognition e cognition/arkhe-perception, ContainmentGate em kernel/arkhe-kernel e espécime kernel/arkhe-gate.",
+  "repositories_probed": [
+    {
+      "repository": "rafael-arkhe/arkhe-chain",
+      "branch": "main",
+      "commit_sha": "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a"
+    },
+    {
+      "repository": "rafael-arkhe/quadratic-agi",
+      "branch": "create-quadratic-agi-repo-10910192364603196741",
+      "commit_sha": "24ed0e9d6269986b196d3b597c249b942f9e75ea"
+    },
+    {
+      "repository": "rafael-arkhe/arkhe",
+      "branch": "main",
+      "commit_sha": "3d8a7b7f377eb91195695670039670f553c93db9"
+    }
+  ],
+  "reference_artifacts_probed": [
+    {
+      "path": "docs/humanoid/architecture-spec-v1.md",
+      "status": "NOT_FOUND",
+      "notes": "Arquivo não encontrado em nenhum dos 3 repositórios inspecionados; a auditoria de conformidade da Task 3 foi executada contra as definições normativas de MG-1..MG-7 fornecidas no escopo da tarefa."
+    },
+    {
+      "path": "test_cognitive_governance_and_eval.py",
+      "status": "NOT_FOUND",
+      "notes": "Arquivo não encontrado em nenhum dos 3 repositórios inspecionados; foram executadas as suítes existentes cognition/arkhe-runtime/tests/test_cycle.py (arkhe-chain) e packages/agi-core/tests/test_gate.py (quadratic-agi)."
+    }
+  ],
+  "summary": {
+    "total_components": 4,
+    "found": 3,
+    "not_found": 1,
+    "status_by_component": {
+      "AuthorizedActionExecutor": "NOT_FOUND",
+      "MetacognitiveGate": "FOUND",
+      "PerceptionCore": "FOUND",
+      "ContainmentGate": "FOUND"
+    }
+  },
+  "components": [
+    {
+      "id": "component-1",
+      "name": "AuthorizedActionExecutor",
+      "status": "NOT_FOUND",
+      "primary_repository": null,
+      "matches": [],
+      "test_suites": [],
+      "partial_equivalents": [
+        {
+          "repository": "rafael-arkhe/arkhe-chain",
+          "files": [
+            "kernel/arkhe-kernel/src/broker.rs",
+            "orchestration/arkhe-runtime/src/authenticated_dispatch.rs",
+            "orchestration/arkhe-runtime/src/broker_service.rs",
+            "orchestration/arkhe-runtime/src/capability_broker_daemon.rs"
+          ],
+          "symbols": [
+            "CapabilityBroker",
+            "CapabilityExecutor",
+            "MountedCapabilityBroker"
+          ],
+          "test_suites": [
+            "kernel/arkhe-kernel/tests/action_broker.rs",
+            "kernel/arkhe-kernel/tests/authenticated_dispatch.rs",
+            "kernel/arkhe-kernel/tests/broker_durable.rs",
+            "kernel/arkhe-kernel/tests/broker_reconciliation.rs"
+          ],
+          "notes": "Despacha capacidades autorizadas via ContainmentGate + journal durável em Rust, mas não implementa o símbolo ou contrato explícito AuthorizedActionExecutor."
+        },
+        {
+          "repository": "rafael-arkhe/arkhe",
+          "files": [
+            "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker.rs",
+            "verification/arkhe-proof-release/host-dispatch/src/lib.rs",
+            "verification/arkhe-proof-release/runtime-reference/src/authenticated_dispatch.rs"
+          ],
+          "symbols": [
+            "CapabilityBroker",
+            "CapabilityExecutor"
+          ],
+          "test_suites": [
+            "verification/arkhe-proof-release/kernel/arkhe-kernel/tests/action_broker.rs",
+            "verification/arkhe-proof-release/kernel/arkhe-kernel/tests/authenticated_dispatch.rs",
+            "verification/arkhe-proof-release/kernel/arkhe-kernel/tests/broker_gate_unification.rs"
+          ],
+          "notes": "Espelho de verificação de prova do broker; também não define AuthorizedActionExecutor."
+        }
+      ],
+      "notes": "O símbolo exato AuthorizedActionExecutor não existe em arkhe-chain, quadratic-agi nem arkhe. (Existe apenas um componente React de UI chamado ActionExecutor em arkhe-chain/aegis-main/aegis-main/apps/web/app/painel-de-controle/acoes/page.tsx, fora do escopo do runtime de segurança.)"
+    },
+    {
+      "id": "component-2",
+      "name": "MetacognitiveGate",
+      "status": "FOUND",
+      "primary_repository": "rafael-arkhe/arkhe-chain",
+      "matches": [
+        {
+          "repository": "rafael-arkhe/arkhe-chain",
+          "role": "primary_target_for_mg1_mg7",
+          "files": [
+            "cognition/arkhe-runtime/arkhe_runtime/gate.py",
+            "cognition/arkhe-runtime/arkhe_runtime/lifelong.py",
+            "cognition/arkhe-runtime/arkhe_runtime/metalearning.py"
+          ],
+          "symbols": [
+            "MetacognitiveGate",
+            "SelfImprovementProposal",
+            "MetacognitiveGate.evaluate_proposal",
+            "LifelongProjector.propose_and_apply",
+            "MetaController.reflect"
+          ],
+          "notes": "Implementação Python alvo da auditoria MG-1..MG-7: avalia SelfImprovementProposal com delta_norm, budget_ratio e forgetting_estimate."
+        },
+        {
+          "repository": "rafael-arkhe/arkhe-chain",
+          "role": "auxiliary_rust_crate",
+          "files": [
+            "cognition/arkhe-metacognition/src/lib.rs",
+            "cognition/arkhe-metacognition/src/self_model.rs"
+          ],
+          "symbols": [
+            "SelfAssessment",
+            "assess",
+            "CalibrationReport",
+            "ResolvedPrediction"
+          ],
+          "notes": "Crate Rust de calibração descritiva e autoavaliação sem autoridade de decisão ou aprovação de propostas."
+        },
+        {
+          "repository": "rafael-arkhe/quadratic-agi",
+          "role": "secondary_homonymous_implementation",
+          "files": [
+            "packages/agi-core/src/agi_core/metacognition/gate.py",
+            "packages/agi-core/src/agi_core/metacognition/__init__.py"
+          ],
+          "symbols": [
+            "MetacognitiveGate",
+            "GateDecision",
+            "MetacognitiveGate.enforce"
+          ],
+          "notes": "Implementação homônima de fronteira fail-closed L4 que coordena InterruptAuthority, TrajectoryEvaluator e RollbackManager (não implementa SelfImprovementProposal nem limites delta_norm/budget_ratio/forgetting)."
+        }
+      ],
+      "test_suites": [
+        {
+          "repository": "rafael-arkhe/arkhe-chain",
+          "path": "cognition/arkhe-runtime/tests/test_cycle.py",
+          "relevant_tests": [
+            "CycleTests.test_gate_rejects_an_explosive_step_and_alpha_stays_in_band"
+          ],
+          "observed_result": "13/13 passed (unittest)"
+        },
+        {
+          "repository": "rafael-arkhe/arkhe-chain",
+          "path": "cognition/arkhe-metacognition/tests/calibration.rs",
+          "relevant_tests": [
+            "calibration integration tests"
+          ],
+          "observed_result": "present (Rust crate test suite)"
+        },
+        {
+          "repository": "rafael-arkhe/quadratic-agi",
+          "path": "packages/agi-core/tests/test_gate.py",
+          "relevant_tests": [
+            "16 test cases covering MetacognitiveGate.enforce fail-closed rollback/halt"
+          ],
+          "observed_result": "16/16 passed (pytest)"
+        }
+      ],
+      "notes": "test_cognitive_governance_and_eval.py não foi encontrado em nenhum repositório."
+    },
+    {
+      "id": "component-3",
+      "name": "PerceptionCore",
+      "status": "FOUND",
+      "primary_repository": "rafael-arkhe/arkhe-chain",
+      "matches": [
+        {
+          "repository": "rafael-arkhe/arkhe-chain",
+          "role": "primary_python_symbol",
+          "files": [
+            "cognition/arkhe-runtime/arkhe_runtime/perception.py"
+          ],
+          "symbols": [
+            "PerceptionCore",
+            "PerceptionCore.process_telemetry",
+            "raw_vector",
+            "cognitive_anchor",
+            "l2_normalize"
+          ],
+          "notes": "Projeção linear com semente fixa usada como substrato/inicialização do codificador de telemetria."
+        },
+        {
+          "repository": "rafael-arkhe/arkhe-chain",
+          "role": "auxiliary_rust_crate",
+          "files": [
+            "cognition/arkhe-perception/src/lib.rs"
+          ],
+          "symbols": [
+            "Observation",
+            "observe"
+          ],
+          "notes": "Crate Rust que gera Observation e WorkerExecutionRecord com digests BLAKE3."
+        }
+      ],
+      "test_suites": [
+        {
+          "repository": "rafael-arkhe/arkhe-chain",
+          "path": "cognition/arkhe-runtime/tests/test_cycle.py",
+          "relevant_tests": [
+            "CycleTests.test_anchor_matches_raw_thresholds",
+            "CycleTests.test_cycle_latent_is_a_two_channel_bottleneck"
+          ],
+          "observed_result": "13/13 passed (unittest)"
+        },
+        {
+          "repository": "rafael-arkhe/arkhe-chain",
+          "path": "cognition/arkhe-perception/tests/perception.rs",
+          "relevant_tests": [
+            "perception crate integration tests"
+          ],
+          "observed_result": "present (Rust crate test suite)"
+        }
+      ],
+      "notes": "PerceptionCore não foi encontrado em quadratic-agi nem em arkhe."
+    },
+    {
+      "id": "component-4",
+      "name": "ContainmentGate",
+      "status": "FOUND",
+      "primary_repository": "rafael-arkhe/arkhe-chain",
+      "matches": [
+        {
+          "repository": "rafael-arkhe/arkhe-chain",
+          "role": "production_kernel_gate",
+          "files": [
+            "kernel/arkhe-kernel/src/lib.rs",
+            "kernel/arkhe-kernel/src/broker.rs",
+            "orchestration/arkhe-runtime/src/lib.rs",
+            "orchestration/arkhe-runtime/src/control_plane.rs"
+          ],
+          "symbols": [
+            "ContainmentGate",
+            "ContainmentGate::new",
+            "ContainmentGate::set_emergency_stop",
+            "ContainmentGate::decide_event",
+            "AuthorizationDecision"
+          ],
+          "notes": "Gate de contenção fail-closed do kernel Rust em produção com emergency_stop e integração ao CapabilityBroker."
+        },
+        {
+          "repository": "rafael-arkhe/arkhe-chain",
+          "role": "capability_gate_specimen",
+          "files": [
+            "kernel/arkhe-gate/src/lib.rs"
+          ],
+          "symbols": [
+            "Gate",
+            "Gate::decide",
+            "Capability",
+            "Decision",
+            "DenyReason"
+          ],
+          "notes": "Espécime isolado de verificação fail-closed de capacidades (explicitamente não conectado ao arkhe-kernel)."
+        },
+        {
+          "repository": "rafael-arkhe/quadratic-agi",
+          "role": "agent_dispatch_containment_gate",
+          "files": [
+            "arkhe-jules/crates/arkhe-jules-kernel/src/containment.rs",
+            "arkhe-jules/crates/arkhe-jules-kernel/src/lib.rs"
+          ],
+          "symbols": [
+            "ContainmentGate",
+            "ContainmentRejection",
+            "DispatchPermit",
+            "GateDecision"
+          ],
+          "notes": "Trust Kernel fail-closed do arkhe-jules para autorização de despacho de ações de agentes."
+        },
+        {
+          "repository": "rafael-arkhe/arkhe",
+          "role": "proof_release_kernel_gate",
+          "files": [
+            "verification/arkhe-proof-release/kernel/arkhe-kernel/src/lib.rs",
+            "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker.rs"
+          ],
+          "symbols": [
+            "ContainmentGate",
+            "AuthorizationDecision"
+          ],
+          "notes": "Instância de ContainmentGate no pacote de verificação arkhe-proof-release."
+        }
+      ],
+      "equivalents_probed": {
+        "SafetyLayer": "NOT_FOUND",
+        "IndependentVeto": "NOT_FOUND",
+        "SafetyPlane": "NOT_FOUND",
+        "kernel/arkhe-gate": "FOUND",
+        "arkhe-jules": "FOUND"
+      },
+      "test_suites": [
+        {
+          "repository": "rafael-arkhe/arkhe-chain",
+          "path": "kernel/arkhe-kernel/tests/",
+          "relevant_tests": [
+            "action_broker.rs",
+            "authenticated_dispatch.rs",
+            "event_decisions.rs",
+            "global_kill_switch.rs",
+            "rejection_gates.rs"
+          ],
+          "observed_result": "present (Rust kernel test suites)"
+        },
+        {
+          "repository": "rafael-arkhe/arkhe-chain",
+          "path": "kernel/arkhe-gate/tests/fail_closed.rs",
+          "relevant_tests": [
+            "8 fail-closed capability cases"
+          ],
+          "observed_result": "present (Rust specimen test suite)"
+        },
+        {
+          "repository": "rafael-arkhe/quadratic-agi",
+          "path": "arkhe-jules/crates/arkhe-jules-kernel/tests/containment_tests.rs",
+          "relevant_tests": [
+            "ContainmentGate fail-closed permit tests"
+          ],
+          "observed_result": "present (Rust arkhe-jules test suite)"
+        },
+        {
+          "repository": "rafael-arkhe/arkhe",
+          "path": "verification/arkhe-proof-release/kernel/arkhe-kernel/tests/broker_gate_unification.rs",
+          "relevant_tests": [
+            "broker and gate unification tests"
+          ],
+          "observed_result": "present (Rust proof-release test suite)"
+        }
+      ],
+      "notes": "ContainmentGate existe em todos os 3 repositórios; os equivalentes nominais SafetyLayer, IndependentVeto e SafetyPlane não existem em nenhum deles."
+    }
+  ]
+}

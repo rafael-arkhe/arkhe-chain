@@ -1,0 +1,79 @@
+<div class="space-y-5">
+  <!-- Verdict & Export Actions -->
+  <section class="rounded-xl bg-[#191f2f]/75 border border-slate-700/40 overflow-hidden">
+    <div class="px-5 py-4 border-b border-slate-700/30 flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <h1 class="text-base font-semibold text-[#dde2f8]">4. Exportar Relatório {{ versionTag() }}</h1>
+        <p class="text-xs text-slate-400 mt-0.5">Consolidação auditável de proveniência e vetores dourados determinísticos.</p>
+      </div>
+      @if (report(); as rep) {
+        <span
+          class="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border font-mono text-xs font-semibold"
+          [class.bg-emerald-500/15]="rep.overallStatus === 'PASS'"
+          [class.border-emerald-400/40]="rep.overallStatus === 'PASS'"
+          [class.text-emerald-300]="rep.overallStatus === 'PASS'"
+          [class.bg-rose-950/60]="rep.overallStatus === 'FAIL'"
+          [class.border-rose-400/50]="rep.overallStatus === 'FAIL'"
+          [class.text-rose-300]="rep.overallStatus === 'FAIL'">
+          {{ rep.overallStatus === 'PASS' ? i18n.t('status.pass') : i18n.t('status.fail') }}
+        </span>
+      }
+    </div>
+
+    <div class="p-4 flex flex-wrap items-center gap-2.5">
+      <button
+        type="button"
+        (click)="copyCli.emit()"
+        class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#06b6d4] hover:bg-[#4cd7f6] text-[#002830] text-xs font-semibold cursor-pointer">
+        <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]">content_copy</mat-icon>
+        <span>Copiar Relatório CLI</span>
+      </button>
+      <button
+        type="button"
+        (click)="downloadLedger.emit()"
+        class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#242a3a] border border-slate-700 hover:border-cyan-400/50 text-xs text-[#dde2f8] cursor-pointer">
+        <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]">description</mat-icon>
+        <span>{{ i18n.t('actions.downloadReport') }} JSON</span>
+      </button>
+      <button
+        type="button"
+        (click)="downloadScript.emit()"
+        class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#151b2b] border border-slate-700 hover:border-cyan-400/50 text-xs text-slate-300 cursor-pointer">
+        <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]">download</mat-icon>
+        <span>Script Python {{ versionTag() }}</span>
+      </button>
+    </div>
+
+    <div class="px-4 pb-4">
+      <pre class="p-4 rounded-xl bg-[#080e1d] border border-slate-800 font-mono text-xs text-slate-200 overflow-x-auto max-h-80 leading-relaxed">{{ cliOutput() }}</pre>
+    </div>
+  </section>
+
+  <!-- Golden Vectors Self-Test -->
+  <section class="rounded-xl bg-[#191f2f]/75 border border-slate-700/40 overflow-hidden">
+    <div class="px-5 py-3.5 border-b border-slate-700/30 flex items-center justify-between">
+      <h2 class="text-sm font-semibold text-[#dde2f8]">Vetores Dourados (Autoteste Criptográfico)</h2>
+      <span class="font-mono text-[11px] text-slate-400">{{ goldenVectors().length }} vetores</span>
+    </div>
+    <div class="divide-y divide-slate-800/70">
+      @for (vec of goldenVectors(); track vec.name) {
+        <div class="px-5 py-2.5 flex items-center justify-between gap-3 text-xs">
+          <div class="min-w-0">
+            <div class="font-mono text-[#dde2f8] truncate">{{ vec.name }}</div>
+            <div class="text-[11px] text-slate-400 truncate">{{ vec.detail }}</div>
+          </div>
+          <span
+            class="px-2 py-0.5 rounded font-mono text-[10px] border shrink-0"
+            [class.bg-emerald-500/10]="vec.status === 'PASS'"
+            [class.border-emerald-400/30]="vec.status === 'PASS'"
+            [class.text-emerald-300]="vec.status === 'PASS'"
+            [class.bg-rose-950/60]="vec.status === 'FAIL'"
+            [class.border-rose-400/40]="vec.status === 'FAIL'"
+            [class.text-rose-300]="vec.status === 'FAIL'">
+            {{ vec.status }}
+          </span>
+        </div>
+      }
+    </div>
+  </section>
+</div>

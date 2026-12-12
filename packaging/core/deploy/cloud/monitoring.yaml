@@ -13,6 +13,20 @@ spec:
       interval: 15s
 ---
 apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: arkhe-billing-api
+  namespace: arkhe-verify-cloud
+spec:
+  selector:
+    matchLabels:
+      app: arkhe-billing-api
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+---
+apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
   name: arkhe-verify-slo-alerts

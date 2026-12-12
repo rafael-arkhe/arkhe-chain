@@ -1,0 +1,35 @@
+{
+  "name": "@arkhe/ui-tokens",
+  "version": "0.1.0",
+  "description": "Tokens compartilhados de espaçamento, tipografia, bordas, superfícies claras e paletas com escopo por superfície para o ecossistema Arkhe.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rafael-arkhe/arkhe-chain.git",
+    "directory": "packages/ui-tokens"
+  },
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./tokens.css": "./dist/tokens.css",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "check": "pnpm run build && pnpm run test"
+  }
+}

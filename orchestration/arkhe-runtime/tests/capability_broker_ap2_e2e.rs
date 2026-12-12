@@ -895,7 +895,7 @@ async fn ap2_role_connector_rejects_tampered_sd_jwt_replayed_unknown_and_expired
         .await
         .expect_err("replayed kb+jwt nonce must be rejected");
     assert!(
-        replay_err.contains("unknown or already consumed"),
+        replay_err.contains("422") && replay_err.contains("AP2_ATTESTATION_REJECTED"),
         "unexpected error: {replay_err}"
     );
 
@@ -955,7 +955,7 @@ async fn ap2_role_connector_rejects_tampered_sd_jwt_replayed_unknown_and_expired
         .await
         .expect_err("expired kb+jwt challenge nonce must be rejected");
     assert!(
-        expired_err.contains("expired"),
+        expired_err.contains("422") && expired_err.contains("AP2_ATTESTATION_REJECTED"),
         "unexpected error: {expired_err}"
     );
 

@@ -14,6 +14,8 @@ export function db() {
   } catch { instance.close(); instance = undefined; throw new Error('SQLite integrity check failed; restore from a verified backup.'); }
   instance.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
     CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS documents_author_id ON documents(json_extract(value, '$.authorId'));
+    CREATE INDEX IF NOT EXISTS documents_state ON documents(json_extract(value, '$.state'));
     CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, value TEXT NOT NULL, previous TEXT NOT NULL, hash TEXT NOT NULL);
     CREATE TRIGGER IF NOT EXISTS no_event_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'append only'); END;
     CREATE TRIGGER IF NOT EXISTS no_event_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'append only'); END;
@@ -74,9 +76,160 @@ export function appendEvent(actor, action, documentId, details = {}) {
   const hash = digest(previous + '\n' + value);
   db().prepare('INSERT INTO events(value,previous,hash) VALUES(?,?,?)').run(value, previous, hash);
 }
+const GENESIS_HASH = '0'.repeat(64);
+const auditWatermarks = new WeakMap();
+const DOCUMENT_PREVIEW_SELECT = `SELECT
+  json_extract(value, '$.id') AS id,
+  json_extract(value, '$.revision') AS revision,
+  json_extract(value, '$.title') AS title,
+  json_extract(value, '$.department') AS department,
+  substr(json_extract(value, '$.body'), 1, 160) AS body,
+  json_extract(value, '$.authorId') AS authorId,
+  json_extract(value, '$.state') AS state,
+  json_extract(value, '$.createdAt') AS createdAt,
+  json_extract(value, '$.publishedAt') AS publishedAt,
+  json_extract(value, '$.digest') AS digest,
+  json_array_length(value, '$.signatures') AS signatureCount,
+  CASE WHEN json_extract(value, '$.receipt') IS NOT NULL THEN 1 ELSE 0 END AS hasReceipt
+FROM documents`;
+
+function projectSummaryRow(row) {
+  const doc = {
+    id: row.id,
+    revision: row.revision,
+    title: row.title,
+    department: row.department,
+    body: row.body ?? '',
+    authorId: row.authorId,
+    state: row.state,
+    createdAt: row.createdAt,
+    digest: row.digest,
+    signatureCount: row.signatureCount ?? 0,
+    hasReceipt: Boolean(row.hasReceipt),
+  };
+  if (row.publishedAt != null) doc.publishedAt = row.publishedAt;
+  return doc;
+}
+
+function readableDocumentFilter(user) {
+  if (!user) return null;
+  if (user.role === 'owner') return { where: '', params: [] };
+  if (user.role === 'reviewer') {
+    return {
+      where: `WHERE json_extract(value, '$.authorId') = ? OR COALESCE(json_extract(value, '$.state'), '') != 'draft'`,
+      params: [user.id],
+    };
+  }
+  return { where: `WHERE json_extract(value, '$.authorId') = ?`, params: [user.id] };
+}
+
+function pendingTaskFilter(user) {
+  if (!user) return null;
+  if (user.role === 'author') {
+    return {
+      where: `WHERE json_extract(value, '$.authorId') = ? AND json_extract(value, '$.state') = 'draft'`,
+      params: [user.id],
+    };
+  }
+  if (user.role === 'reviewer') {
+    return {
+      where: `WHERE json_extract(value, '$.state') = 'review' AND COALESCE(json_extract(value, '$.authorId'), '') != ?`,
+      params: [user.id],
+    };
+  }
+  if (user.role === 'owner') {
+    return {
+      where: `WHERE json_extract(value, '$.state') IN ('reviewed', 'approved', 'anchoring') AND (json_extract(value, '$.state') != 'reviewed' OR NOT EXISTS (SELECT 1 FROM json_each(documents.value, '$.signatures') WHERE json_extract(json_each.value, '$.actorId') = ?))`,
+      params: [user.id],
+    };
+  }
+  return null;
+}
+
+export function documentCounts(user) {
+  if (!user) return { documents: 0, published: 0, pending: 0 };
+  const connection = db();
+  let total = 0;
+  let published = 0;
+  if (user.role === 'owner') {
+    total = connection.prepare('SELECT COUNT(*) AS count FROM documents').get().count;
+    published = connection.prepare(`SELECT COUNT(*) AS count FROM documents WHERE json_extract(value, '$.state') = 'published'`).get().count;
+  } else if (user.role === 'reviewer') {
+    const allCount = connection.prepare('SELECT COUNT(*) AS count FROM documents').get().count;
+    const hiddenDrafts = connection.prepare(`SELECT COUNT(*) AS count FROM documents WHERE json_extract(value, '$.state') = 'draft' AND COALESCE(json_extract(value, '$.authorId'), '') != ?`).get(user.id).count;
+    total = allCount - hiddenDrafts;
+    published = connection.prepare(`SELECT COUNT(*) AS count FROM documents WHERE json_extract(value, '$.state') = 'published'`).get().count;
+  } else {
+    total = connection.prepare(`SELECT COUNT(*) AS count FROM documents WHERE json_extract(value, '$.authorId') = ?`).get(user.id).count;
+    published = connection.prepare(`SELECT COUNT(*) AS count FROM documents WHERE json_extract(value, '$.authorId') = ? AND json_extract(value, '$.state') = 'published'`).get(user.id).count;
+  }
+  const taskFilter = pendingTaskFilter(user);
+  const pending = taskFilter
+    ? connection.prepare(`SELECT COUNT(*) AS count FROM documents ${taskFilter.where}`).get(...taskFilter.params).count
+    : 0;
+  return { documents: total, published, pending };
+}
+
+function queryDocumentsByFilter(filter, options = {}) {
+  if (!filter) return [];
+  const connection = db();
+  const limit = options?.limit != null ? Math.max(0, Math.floor(Number(options.limit))) : null;
+  if (limit !== null) {
+    if (limit === 0) return [];
+    const sql = `${DOCUMENT_PREVIEW_SELECT} ${filter.where} ORDER BY rowid DESC LIMIT ?`;
+    return connection.prepare(sql).all(...filter.params, limit).map(projectSummaryRow);
+  }
+  const sql = `SELECT value FROM documents ${filter.where} ORDER BY rowid DESC`;
+  return connection.prepare(sql).all(...filter.params).map(row => JSON.parse(row.value));
+}
+
+export function documentSummaries(user, options = {}) {
+  return queryDocumentsByFilter(readableDocumentFilter(user), options);
+}
+
+export function pendingTaskSummaries(user, options = {}) {
+  return queryDocumentsByFilter(pendingTaskFilter(user), options);
+}
+
+export function eventCount() {
+  return db().prepare('SELECT COUNT(*) AS count FROM events').get().count;
+}
 export function events() { return db().prepare('SELECT * FROM events ORDER BY seq').all().map(row => ({ ...row, event: JSON.parse(row.value) })); }
 export function auditIntegrity() {
-  let previous = '0'.repeat(64);
-  for (const row of events()) { if (row.previous !== previous || digest(previous + '\n' + row.value) !== row.hash) return false; previous = row.hash; }
+  const connection = db();
+  const stats = connection.prepare('SELECT COUNT(*) AS count, COALESCE(MAX(seq), 0) AS maxSeq FROM events').get();
+  const cached = auditWatermarks.get(connection);
+  let startSeq = 0;
+  let checkedCount = 0;
+  let previous = GENESIS_HASH;
+  const canResume = Boolean(cached && cached.valid && stats.count >= cached.count && stats.maxSeq >= cached.seq);
+  if (canResume) {
+    if (stats.count === cached.count && stats.maxSeq === cached.seq) return true;
+    startSeq = cached.seq;
+    checkedCount = cached.count;
+    previous = cached.hash;
+  } else if (cached && !connection.isTransaction) {
+    auditWatermarks.delete(connection);
+  }
+  let rows = connection.prepare('SELECT seq, previous, value, hash FROM events WHERE seq > ? ORDER BY seq').all(startSeq);
+  if (canResume && rows.length !== stats.count - checkedCount) {
+    startSeq = 0;
+    checkedCount = 0;
+    previous = GENESIS_HASH;
+    if (!connection.isTransaction) auditWatermarks.delete(connection);
+    rows = connection.prepare('SELECT seq, previous, value, hash FROM events WHERE seq > ? ORDER BY seq').all(0);
+  }
+  let lastSeq = startSeq;
+  for (const row of rows) {
+    if (row.previous !== previous || digest(previous + '\n' + row.value) !== row.hash) {
+      if (!connection.isTransaction) auditWatermarks.delete(connection);
+      return false;
+    }
+    previous = row.hash;
+    lastSeq = row.seq;
+  }
+  if (!connection.isTransaction) {
+    auditWatermarks.set(connection, { seq: lastSeq, count: stats.count, hash: previous, valid: true });
+  }
   return true;
 }

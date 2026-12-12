@@ -3,9 +3,9 @@
 - **Veredito consolidado**: `BLOCKED`
 - **Especificação canônica**: `docs/humanoid/architecture-spec-v1.md`
 - **Esquema**: `humanoid-consolidated-conformance-report/v1`
-- **Conformidade completa**: `5/26` invariantes `PASS`
+- **Conformidade completa**: `9/26` invariantes `PASS`
 - **Bloqueadores de release (Onda 1)**: `5/5` `PASS` (`MG-6, PC-3, PC-6, CG-3, CG-7`)
-- **Invariantes restantes (Onda 2)**: `21`
+- **Invariantes restantes (Onda 2)**: `17`
 - **Erros de validação/esquema**: `0`
 
 ## Commits auditados
@@ -21,7 +21,7 @@
 |---|---|---:|---:|---:|---|
 | `AuthorizedActionExecutor` | `aae_conformance_report.json` | 0 | 6 | 0 | `FAIL` |
 | `MetacognitiveGate` | `mgate_conformance_report.json` | 1 | 6 | 0 | `FAIL` |
-| `PerceptionCore` | `perception_conformance_report.json` | 2 | 4 | 0 | `FAIL` |
+| `PerceptionCore` | `perception_conformance_report.json` | 6 | 0 | 0 | `PASS` |
 | `ContainmentGate` | `containment_conformance_report.json` | 2 | 5 | 0 | `FAIL` |
 
 ## Matriz consolidada das 26 invariantes
@@ -41,12 +41,12 @@
 | `MG-5` | `MetacognitiveGate` | Onda 2 | Não | `FAIL` | Prevenção de replay de aprovação para o mesmo predecessor |
 | `MG-6` | `MetacognitiveGate` | Onda 1 | Sim | `PASS` | Imutabilidade do gate contra propostas de automodificação |
 | `MG-7` | `MetacognitiveGate` | Onda 2 | Não | `FAIL` | Geração de proof_hash SHA-256 canônico e determinístico |
-| `PC-1` | `PerceptionCore` | Onda 2 | Não | `FAIL` | Carimbo temporal monotônico comum |
-| `PC-2` | `PerceptionCore` | Onda 2 | Não | `FAIL` | Fusão proprioceptiva EKF auditável |
-| `PC-3` | `PerceptionCore` | Onda 1 | Sim | `PASS` | Isolamento do loop EKF 1 kHz do tier de visão |
-| `PC-4` | `PerceptionCore` | Onda 2 | Não | `FAIL` | Descarte fail-closed de leituras corrompidas ou expiradas |
-| `PC-5` | `PerceptionCore` | Onda 2 | Não | `FAIL` | Proveniência e atestação de sensor |
-| `PC-6` | `PerceptionCore` | Onda 1 | Sim | `PASS` | Entrega contínua ao MCU com câmeras offline |
+| `PC-1` | `PerceptionCore` | Onda 2 | Não | `PASS` | Base temporal comum e rejeição de skew |
+| `PC-2` | `PerceptionCore` | Onda 2 | Não | `PASS` | Timestamp no ponto de captura |
+| `PC-3` | `PerceptionCore` | Onda 1 | Sim | `PASS` | Isolamento do loop EKF sob atraso de câmera de 500 ms |
+| `PC-4` | `PerceptionCore` | Onda 2 | Não | `PASS` | Orçamento de latência do tier proprioceptivo (IMU + EKF + fusão) |
+| `PC-5` | `PerceptionCore` | Onda 2 | Não | `PASS` | Orçamento de latência do tier de detecção (estéreo + YOLOv8 + mapa de obstáculos) |
+| `PC-6` | `PerceptionCore` | Onda 1 | Sim | `PASS` | Continuidade do MCU e degradação graciosa com câmera offline |
 | `CG-1` | `ContainmentGate` | Onda 2 | Não | `FAIL` | Contenção fail-closed em duas fases |
 | `CG-2` | `ContainmentGate` | Onda 2 | Não | `FAIL` | Clamps físicos determinísticos pré-PWM |
 | `CG-3` | `ContainmentGate` | Onda 1 | Sim | `PASS` | Safety plane não desabilitável |

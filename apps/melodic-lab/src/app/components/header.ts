@@ -1,11 +1,12 @@
-import { ChangeDetectionStrategy, Component, inject, output, signal, afterNextRender } from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, inject, output, signal, afterNextRender } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { PipelineService } from '../services/pipeline.service';
+import { AccessibleSelect } from '../shared/accessible-form-controls';
 
 @Component({
   selector: 'app-header',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule],
+  imports: [MatIconModule, AccessibleSelect],
   template: `
     <header class="border-b border-slate-800 bg-slate-950/80 backdrop-blur-md sticky top-0 z-40">
       <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
@@ -43,20 +44,14 @@ import { PipelineService } from '../services/pipeline.service';
         <!-- Case Quick Selector & Tabs -->
         <div class="flex items-center space-x-2">
           <!-- Preset Dropdown -->
-          <div class="relative">
-            <select
-              [value]="pipeline.activePresetId()"
-              (change)="onPresetChange($event)"
-              class="bg-slate-900 border border-slate-700/80 hover:border-slate-600 text-slate-200 text-xs rounded-lg px-3 py-2 pr-8 focus:outline-none focus:ring-2 focus:ring-amber-500/40 cursor-pointer font-medium appearance-none transition"
-            >
-              @for (preset of pipeline.presets(); track preset.id) {
-                <option [value]="preset.id">{{ preset.name }}</option>
-              }
-            </select>
-            <div class="pointer-events-none absolute inset-y-0 right-0 flex items-center px-2 text-slate-400">
-              <mat-icon class="text-base">arrow_drop_down</mat-icon>
-            </div>
-          </div>
+          <app-accessible-select
+            controlId="header-preset-select"
+            label="Selecionar caso de referência"
+            [labelSrOnly]="true"
+            [value]="pipeline.activePresetId()"
+            [options]="presetOptions()"
+            (valueChange)="onPresetChange($event)"
+          />
 
           <!-- Python Script Modal Toggle Button -->
           <button
@@ -98,6 +93,13 @@ export class Header {
   readonly viewScript = output<void>();
   readonly viewReport = output<void>();
 
+  readonly presetOptions = computed(() =>
+    this.pipeline.presets().map((preset) => ({
+      value: preset.id,
+      label: preset.name,
+    })),
+  );
+
   activePreset() {
     return (
       this.pipeline.presets().find((p) => p.id === this.pipeline.activePresetId()) ||
@@ -105,8 +107,7 @@ export class Header {
     );
   }
 
-  onPresetChange(event: Event): void {
-    const val = (event.target as HTMLSelectElement).value;
+  onPresetChange(val: string): void {
     this.pipeline.selectPreset(val);
   }
 }

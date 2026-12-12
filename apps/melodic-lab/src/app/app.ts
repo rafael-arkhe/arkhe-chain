@@ -1,4 +1,5 @@
 import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
+import { Dialog, DialogModule, DialogRef } from '@angular/cdk/dialog';
 import { MatIconModule } from '@angular/material/icon';
 import { Header } from './components/header';
 import { CaseHero } from './components/case-hero';
@@ -10,16 +11,16 @@ import { SmithWatermanView } from './components/smith-waterman-view';
 import { IntervalAlignmentView } from './components/interval-alignment-view';
 import { CalibrationView } from './components/calibration-view';
 import { ReportExportView } from './components/report-export-view';
-import { ScriptViewerModal } from './components/script-viewer-modal';
-import { CustomBenchmarkModal } from './components/custom-benchmark-modal';
 import { YoutubeMusicExplorer } from './components/youtube-music-explorer';
 import { PipelineService } from './services/pipeline.service';
 import { I18nService } from './services/i18n.service';
+import { createAccessibleDialogConfig } from './shared/accessible-dialog';
 
 @Component({
   selector: 'app-root',
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
+    DialogModule,
     MatIconModule,
     Header,
     CaseHero,
@@ -31,8 +32,6 @@ import { I18nService } from './services/i18n.service';
     IntervalAlignmentView,
     CalibrationView,
     ReportExportView,
-    ScriptViewerModal,
-    CustomBenchmarkModal,
     YoutubeMusicExplorer,
   ],
   templateUrl: './app.html',
@@ -41,10 +40,35 @@ import { I18nService } from './services/i18n.service';
 export class App {
   readonly pipeline = inject(PipelineService);
   readonly i18n = inject(I18nService);
+  private readonly dialog = inject(Dialog);
 
   readonly activeTab = signal<'workbench' | 'calibration' | 'report' | 'cases' | 'youtube'>('workbench');
-  readonly showScriptModal = signal<boolean>(false);
-  readonly showCustomModal = signal<boolean>(false);
+
+  async openScriptModal(): Promise<DialogRef<void, unknown>> {
+    const { ScriptViewerModal, SCRIPT_VIEWER_DIALOG_TITLE_ID } = await import(
+      './components/script-viewer-modal'
+    );
+    return this.dialog.open<void>(
+      ScriptViewerModal,
+      createAccessibleDialogConfig({
+        ariaLabelledBy: SCRIPT_VIEWER_DIALOG_TITLE_ID,
+        maxWidth: '66rem',
+      }),
+    );
+  }
+
+  async openCustomModal(): Promise<DialogRef<void, unknown>> {
+    const { CustomBenchmarkModal, CUSTOM_BENCHMARK_DIALOG_TITLE_ID } = await import(
+      './components/custom-benchmark-modal'
+    );
+    return this.dialog.open<void>(
+      CustomBenchmarkModal,
+      createAccessibleDialogConfig({
+        ariaLabelledBy: CUSTOM_BENCHMARK_DIALOG_TITLE_ID,
+        maxWidth: '44rem',
+      }),
+    );
+  }
 
   activePreset() {
     return (

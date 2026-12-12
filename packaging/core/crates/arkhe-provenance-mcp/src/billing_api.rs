@@ -348,9 +348,9 @@ fn require_authenticated_tenant(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<String, (StatusCode, &'static str)> {
-    match crate::authenticate_request(state, headers)? {
-        Some(caller) => Ok(caller.tenant.unwrap_or(caller.seat)),
-        None => {
+    match crate::authenticate_request(state, headers) {
+        Ok(Some(caller)) => Ok(caller.tenant.unwrap_or(caller.seat)),
+        Ok(None) => {
             state
                 .cloud
                 .metrics
@@ -358,6 +358,7 @@ fn require_authenticated_tenant(
                 .fetch_add(1, Ordering::Relaxed);
             Err((StatusCode::UNAUTHORIZED, "caller authentication required"))
         }
+        Err(err) => Err((err.status, "caller authentication failed")),
     }
 }
 

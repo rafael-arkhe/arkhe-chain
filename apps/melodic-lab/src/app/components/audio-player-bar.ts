@@ -2,11 +2,12 @@ import { ChangeDetectionStrategy, Component, inject, signal, effect } from '@ang
 import { MatIconModule } from '@angular/material/icon';
 import { AudioSynthService } from '../services/audio-synth.service';
 import { PipelineService } from '../services/pipeline.service';
+import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 
 @Component({
   selector: 'app-audio-player-bar',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule],
+  imports: [MatIconModule, AccessibleRangeSlider],
   template: `
     <div class="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 sm:p-5 space-y-4">
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -141,18 +142,20 @@ import { PipelineService } from '../services/pipeline.service';
           </div>
 
           <!-- Tempo / BPM slider -->
-          <div class="flex items-center space-x-2 text-xs font-mono text-slate-400 flex-1 w-full">
-            <span>ANDAMENTO:</span>
-            <input
-              type="range"
-              min="70"
-              max="170"
-              [value]="playbackBpm()"
-              (input)="onBpmChange($event)"
-              class="w-full accent-amber-500 cursor-pointer"
-            />
-            <span class="text-slate-200 font-bold min-w-14">{{ playbackBpm() }} BPM</span>
-          </div>
+          <app-accessible-range-slider
+            class="flex-1 w-full"
+            controlId="audio-player-bpm-slider"
+            label="ANDAMENTO:"
+            layout="inline"
+            [min]="70"
+            [max]="170"
+            [step]="1"
+            [value]="playbackBpm()"
+            [valueDisplay]="playbackBpm() + ' BPM'"
+            valueClass="text-slate-200 font-bold min-w-14 shrink-0"
+            accentClass="accent-amber-500"
+            (valueChange)="onBpmChange($event)"
+          />
         </div>
       </div>
 
@@ -235,8 +238,7 @@ export class AudioPlayerBar {
     this.playbackBpm.set(val);
   }
 
-  onBpmChange(event: Event): void {
-    const val = parseInt((event.target as HTMLInputElement).value, 10);
+  onBpmChange(val: number): void {
     this.playbackBpm.set(val);
   }
 }

@@ -80,6 +80,13 @@ spec:
                 name: arkhe-verify-api
                 port:
                   number: 80
+          - path: /v1/billing
+            pathType: Prefix
+            backend:
+              service:
+                name: arkhe-billing-api
+                port:
+                  number: 80
           - path: /health
             pathType: Exact
             backend:

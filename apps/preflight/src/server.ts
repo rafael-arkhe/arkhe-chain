@@ -37,6 +37,7 @@ app.use('/api', solanaApi(process.env['ARKHE_SOLANA_RPC_ALLOWLIST']));
 
 app.use('/api', (_req, res) => { res.status(404).json({ error: 'Endpoint não encontrado.' }); });
 app.use((error: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  void _next;
   const status = (error as { status?: number }).status;
   res.status(status === 413 ? 413 : status === 400 ? 400 : 500).json({ error: status === 413 ? 'Requisição excede o limite.' : status === 400 ? 'JSON inválido.' : 'Não foi possível concluir a operação.' });
 });

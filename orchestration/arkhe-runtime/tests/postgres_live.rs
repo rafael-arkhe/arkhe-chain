@@ -293,8 +293,8 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
     use arkhe_kernel::{
         active_policy::ACTIVE_POLICY_SCHEMA,
         broker::{
-            CapabilityBroker, CapabilityExecutor, DispatchJournal, ReconciliationOutcome,
-            Reservation, UpstreamStatus,
+            AsyncCapabilityExecutor, CapabilityBroker, CapabilityExecutor, DispatchJournal,
+            ReconciliationOutcome, Reservation, UpstreamStatus,
         },
     };
     use arkhe_runtime::{
@@ -314,7 +314,6 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
     use ed25519_dalek::{Signer, SigningKey};
     use serde_json::{json, Value};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::sync::Mutex;
     use tower::ServiceExt;
 
     let url = std::env::var("ARKHE_TEST_DATABASE_URL")
@@ -401,8 +400,9 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
 
     // 3. Wire live HTTP /v1/work router with signed policy + PgDispatchJournal + executor.
     struct CountingExecutor(Arc<AtomicUsize>);
-    impl CapabilityExecutor for CountingExecutor {
-        fn execute(&mut self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
+    #[async_trait::async_trait]
+    impl AsyncCapabilityExecutor for CountingExecutor {
+        async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(format!("executed:{}", intent.operation_id().to_hex()).into_bytes())
         }
@@ -419,10 +419,10 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         token: token.clone(),
         actor: "local-operator".into(),
         retention: RetentionPolicy::default(),
-        dispatch: Some(Arc::new(Mutex::new(LiveDispatchPipeline {
-            journal,
-            executor: Box::new(CountingExecutor(exec_calls.clone())),
-        }))),
+        dispatch: Some(Arc::new(LiveDispatchPipeline {
+            journal: Arc::new(journal),
+            executor: Arc::new(CountingExecutor(exec_calls.clone())),
+        })),
     }));
 
     // Admit analysis record & human review attestation in PgWormGraph.

@@ -2,11 +2,12 @@ import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/cor
 import { MatIconModule } from '@angular/material/icon';
 import { PipelineService } from '../services/pipeline.service';
 import { MatrixCell } from '../models/pipeline.model';
+import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 
 @Component({
   selector: 'app-smith-waterman-view',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule],
+  imports: [MatIconModule, AccessibleRangeSlider],
   template: `
     <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-5 space-y-5">
       <!-- Section Header -->
@@ -32,72 +33,60 @@ import { MatrixCell } from '../models/pipeline.model';
       <!-- Parameter Sliders -->
       <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono bg-slate-950/60 p-3.5 rounded-xl border border-slate-800">
         <!-- Tolerance -->
-        <div class="space-y-1">
-          <div class="flex justify-between text-slate-400">
-            <span>TOLERÂNCIA:</span>
-            <span class="text-amber-300 font-bold">&plusmn;{{ pipeline.tolerance() }} semitom</span>
-          </div>
-          <input
-            type="range"
-            min="0"
-            max="3"
-            step="1"
-            [value]="pipeline.tolerance()"
-            (input)="onTolChange($event)"
-            class="w-full accent-amber-500 cursor-pointer"
-          />
-        </div>
+        <app-accessible-range-slider
+          controlId="sw-tolerance-slider"
+          label="TOLERÂNCIA:"
+          [min]="0"
+          [max]="3"
+          [step]="1"
+          [value]="pipeline.tolerance()"
+          [valueDisplay]="'±' + pipeline.tolerance() + ' semitom'"
+          valueClass="text-amber-300 font-bold"
+          accentClass="accent-amber-500"
+          (valueChange)="onTolChange($event)"
+        />
 
         <!-- Match Score -->
-        <div class="space-y-1">
-          <div class="flex justify-between text-slate-400">
-            <span>PONTUAÇÃO DE MATCH:</span>
-            <span class="text-emerald-300 font-bold">+{{ pipeline.matchScore() }}</span>
-          </div>
-          <input
-            type="range"
-            min="1"
-            max="5"
-            step="1"
-            [value]="pipeline.matchScore()"
-            (input)="onMatchChange($event)"
-            class="w-full accent-emerald-500 cursor-pointer"
-          />
-        </div>
+        <app-accessible-range-slider
+          controlId="sw-match-slider"
+          label="PONTUAÇÃO DE MATCH:"
+          [min]="1"
+          [max]="5"
+          [step]="1"
+          [value]="pipeline.matchScore()"
+          [valueDisplay]="'+' + pipeline.matchScore()"
+          valueClass="text-emerald-300 font-bold"
+          accentClass="accent-emerald-500"
+          (valueChange)="onMatchChange($event)"
+        />
 
         <!-- Mismatch Score -->
-        <div class="space-y-1">
-          <div class="flex justify-between text-slate-400">
-            <span>DIVERGÊNCIA:</span>
-            <span class="text-rose-300 font-bold">{{ pipeline.mismatchScore() }}</span>
-          </div>
-          <input
-            type="range"
-            min="-4"
-            max="0"
-            step="1"
-            [value]="pipeline.mismatchScore()"
-            (input)="onMismatchChange($event)"
-            class="w-full accent-rose-500 cursor-pointer"
-          />
-        </div>
+        <app-accessible-range-slider
+          controlId="sw-mismatch-slider"
+          label="DIVERGÊNCIA:"
+          [min]="-4"
+          [max]="0"
+          [step]="1"
+          [value]="pipeline.mismatchScore()"
+          [valueDisplay]="'' + pipeline.mismatchScore()"
+          valueClass="text-rose-300 font-bold"
+          accentClass="accent-rose-500"
+          (valueChange)="onMismatchChange($event)"
+        />
 
         <!-- Gap Score -->
-        <div class="space-y-1">
-          <div class="flex justify-between text-slate-400">
-            <span>PENALIDADE DE GAP:</span>
-            <span class="text-purple-300 font-bold">{{ pipeline.gapScore() }}</span>
-          </div>
-          <input
-            type="range"
-            min="-4"
-            max="0"
-            step="1"
-            [value]="pipeline.gapScore()"
-            (input)="onGapChange($event)"
-            class="w-full accent-purple-500 cursor-pointer"
-          />
-        </div>
+        <app-accessible-range-slider
+          controlId="sw-gap-slider"
+          label="PENALIDADE DE GAP:"
+          [min]="-4"
+          [max]="0"
+          [step]="1"
+          [value]="pipeline.gapScore()"
+          [valueDisplay]="'' + pipeline.gapScore()"
+          valueClass="text-purple-300 font-bold"
+          accentClass="accent-purple-500"
+          (valueChange)="onGapChange($event)"
+        />
       </div>
 
       <!-- Matrix Interactive Heatmap Grid -->
@@ -207,23 +196,19 @@ export class SmithWatermanView {
     this.hoveredCell.set(null);
   }
 
-  onTolChange(event: Event): void {
-    const val = parseInt((event.target as HTMLInputElement).value, 10);
+  onTolChange(val: number): void {
     this.pipeline.tolerance.set(val);
   }
 
-  onMatchChange(event: Event): void {
-    const val = parseInt((event.target as HTMLInputElement).value, 10);
+  onMatchChange(val: number): void {
     this.pipeline.matchScore.set(val);
   }
 
-  onMismatchChange(event: Event): void {
-    const val = parseInt((event.target as HTMLInputElement).value, 10);
+  onMismatchChange(val: number): void {
     this.pipeline.mismatchScore.set(val);
   }
 
-  onGapChange(event: Event): void {
-    const val = parseInt((event.target as HTMLInputElement).value, 10);
+  onGapChange(val: number): void {
     this.pipeline.gapScore.set(val);
   }
 }

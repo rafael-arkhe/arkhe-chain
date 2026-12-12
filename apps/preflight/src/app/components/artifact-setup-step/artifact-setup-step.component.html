@@ -1,0 +1,186 @@
+<div class="space-y-5">
+  <!-- Scenarios Selector -->
+  <section class="rounded-xl bg-[#191f2f]/75 border border-slate-700/40 overflow-hidden">
+    <div class="px-5 py-4 border-b border-slate-700/30 flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <h1 class="text-base font-semibold text-[#dde2f8]">1. Carregar Artefato</h1>
+        <p class="text-xs text-slate-400 mt-0.5">Selecione um cenário de auditoria ou envie os arquivos WAV e o ledger JSON.</p>
+      </div>
+      <button
+        type="button"
+        (click)="continueToMatrix.emit()"
+        class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#06b6d4] hover:bg-[#4cd7f6] text-[#002830] text-xs font-semibold transition-colors cursor-pointer">
+        <span>Ir para Matriz I1-I15b</span>
+        <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]">arrow_forward</mat-icon>
+      </button>
+    </div>
+
+    <div class="p-4 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
+      @for (scn of scenarios(); track scn.id) {
+        @let selected = selectedScenarioId() === scn.id;
+        <button
+          type="button"
+          (click)="scenarioSelected.emit(scn.id)"
+          class="text-left p-3 rounded-xl border transition-colors cursor-pointer flex flex-col justify-between gap-2"
+          [class.bg-cyan-400/10]="selected"
+          [class.border-cyan-400/50]="selected"
+          [class.bg-[#151b2b]/70]="!selected"
+          [class.border-slate-700/40]="!selected"
+          [class.hover:border-slate-500]="!selected">
+          <div class="flex items-start justify-between gap-2">
+            <span class="text-xs font-semibold text-[#dde2f8]">{{ scn.name }}</span>
+            <span
+              class="px-1.5 py-0.5 rounded font-mono text-[10px] border shrink-0"
+              [class.bg-emerald-500/10]="scn.expectedStatus === 'PASS'"
+              [class.border-emerald-400/30]="scn.expectedStatus === 'PASS'"
+              [class.text-emerald-300]="scn.expectedStatus === 'PASS'"
+              [class.bg-rose-950/60]="scn.expectedStatus === 'FAIL'"
+              [class.border-rose-400/40]="scn.expectedStatus === 'FAIL'"
+              [class.text-rose-300]="scn.expectedStatus === 'FAIL'">
+              {{ scn.expectedStatus }}
+            </span>
+          </div>
+          <p class="text-[11px] text-slate-400 leading-relaxed">{{ scn.description }}</p>
+        </button>
+      }
+    </div>
+  </section>
+
+  <!-- Audio Payloads & C2PA Controls -->
+  <section class="grid grid-cols-1 xl:grid-cols-2 gap-4">
+    <!-- Target A -->
+    <div class="rounded-xl bg-[#191f2f]/75 border border-slate-700/40 p-4 space-y-3">
+      <div class="flex items-center justify-between gap-2">
+        <div class="min-w-0">
+          <div class="font-mono text-[10px] uppercase tracking-wider text-cyan-400">Alvo A · I1a &amp; C2PA</div>
+          <div class="text-sm font-semibold text-[#dde2f8] truncate">{{ ledger().target_a.title }}</div>
+          <div class="text-[11px] text-slate-400 font-mono truncate">{{ audioAName() }} · {{ audioASizeKb() }} KB</div>
+        </div>
+        <button
+          type="button"
+          (click)="playAudio.emit('A')"
+          class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#242a3a] border border-slate-700 hover:border-cyan-400/50 text-xs text-[#dde2f8] cursor-pointer shrink-0">
+          <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]">{{ currentlyPlaying() === 'A' ? 'stop' : 'play_arrow' }}</mat-icon>
+          <span>{{ currentlyPlaying() === 'A' ? 'Parar' : 'Ouvir' }}</span>
+        </button>
+      </div>
+
+      <div class="p-2.5 rounded-lg bg-[#080e1d] border border-slate-800 font-mono text-[11px] text-slate-300 break-all">
+        SHA-256: {{ audioAComputedSha() }}
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2 text-xs">
+        <label class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#151b2b] border border-slate-700 hover:border-cyan-400/50 text-slate-200 cursor-pointer">
+          <mat-icon class="text-[15px] leading-none !w-[15px] !h-[15px]">upload_file</mat-icon>
+          <span>Enviar WAV</span>
+          <input type="file" accept=".wav,audio/*" class="sr-only" (change)="uploadAudio.emit({target: 'A', event: $event})" />
+        </label>
+        <button type="button" (click)="tamperAudio.emit('A')" class="px-2.5 py-1.5 rounded-lg bg-rose-950/50 border border-rose-500/40 text-rose-300 hover:border-rose-400 cursor-pointer">
+          Injetar Falha I1a
+        </button>
+        <button type="button" (click)="restoreAudio.emit('A')" class="px-2.5 py-1.5 rounded-lg bg-[#151b2b] border border-slate-700 text-slate-300 hover:text-white cursor-pointer">
+          Restaurar
+        </button>
+        <button type="button" (click)="toggleC2paIntegrity.emit('A')" class="px-2.5 py-1.5 rounded-lg bg-[#151b2b] border border-slate-700 text-slate-300 font-mono text-[11px] cursor-pointer">
+          C2PA: {{ c2paA().integrity }}
+        </button>
+        <button type="button" (click)="toggleC2paTrust.emit('A')" class="px-2.5 py-1.5 rounded-lg bg-[#151b2b] border border-slate-700 text-slate-300 font-mono text-[11px] cursor-pointer">
+          Trust: {{ c2paA().trust }}
+        </button>
+      </div>
+    </div>
+
+    <!-- Target B -->
+    <div class="rounded-xl bg-[#191f2f]/75 border border-slate-700/40 p-4 space-y-3">
+      <div class="flex items-center justify-between gap-2">
+        <div class="min-w-0">
+          <div class="font-mono text-[10px] uppercase tracking-wider text-emerald-400">Alvo B · I1b &amp; C2PA</div>
+          <div class="text-sm font-semibold text-[#dde2f8] truncate">{{ ledger().target_b.title }}</div>
+          <div class="text-[11px] text-slate-400 font-mono truncate">{{ audioBName() }} · {{ audioBSizeKb() }} KB</div>
+        </div>
+        <button
+          type="button"
+          (click)="playAudio.emit('B')"
+          class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#242a3a] border border-slate-700 hover:border-cyan-400/50 text-xs text-[#dde2f8] cursor-pointer shrink-0">
+          <mat-icon class="text-[16px] leading-none !w-[16px] !h-[16px]">{{ currentlyPlaying() === 'B' ? 'stop' : 'play_arrow' }}</mat-icon>
+          <span>{{ currentlyPlaying() === 'B' ? 'Parar' : 'Ouvir' }}</span>
+        </button>
+      </div>
+
+      <div class="p-2.5 rounded-lg bg-[#080e1d] border border-slate-800 font-mono text-[11px] text-slate-300 break-all">
+        SHA-256: {{ audioBComputedSha() }}
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2 text-xs">
+        <label class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#151b2b] border border-slate-700 hover:border-cyan-400/50 text-slate-200 cursor-pointer">
+          <mat-icon class="text-[15px] leading-none !w-[15px] !h-[15px]">upload_file</mat-icon>
+          <span>Enviar WAV</span>
+          <input type="file" accept=".wav,audio/*" class="sr-only" (change)="uploadAudio.emit({target: 'B', event: $event})" />
+        </label>
+        <button type="button" (click)="tamperAudio.emit('B')" class="px-2.5 py-1.5 rounded-lg bg-rose-950/50 border border-rose-500/40 text-rose-300 hover:border-rose-400 cursor-pointer">
+          Injetar Falha I1b
+        </button>
+        <button type="button" (click)="restoreAudio.emit('B')" class="px-2.5 py-1.5 rounded-lg bg-[#151b2b] border border-slate-700 text-slate-300 hover:text-white cursor-pointer">
+          Restaurar
+        </button>
+        <button type="button" (click)="toggleC2paIntegrity.emit('B')" class="px-2.5 py-1.5 rounded-lg bg-[#151b2b] border border-slate-700 text-slate-300 font-mono text-[11px] cursor-pointer">
+          C2PA: {{ c2paB().integrity }}
+        </button>
+        <button type="button" (click)="toggleC2paTrust.emit('B')" class="px-2.5 py-1.5 rounded-lg bg-[#151b2b] border border-slate-700 text-slate-300 font-mono text-[11px] cursor-pointer">
+          Trust: {{ c2paB().trust }}
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Ledger Policy & Collapsible JSON Editor -->
+  <section class="rounded-xl bg-[#191f2f]/75 border border-slate-700/40 overflow-hidden">
+    <div class="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <span class="text-xs font-semibold text-[#dde2f8]">Ledger JSON &amp; Hashes Canônicos (RFC 8785)</span>
+        <button
+          type="button"
+          (click)="toggleTrustPolicy.emit()"
+          class="px-2.5 py-1 rounded bg-[#080e1d] border border-slate-700 text-[11px] font-mono text-cyan-300 hover:border-cyan-400/50 cursor-pointer">
+          trust_policy: {{ ledger().trust_policy }}
+        </button>
+      </div>
+      <div class="flex items-center gap-2">
+        <button
+          type="button"
+          (click)="recalculateHashes.emit()"
+          class="px-3 py-1.5 rounded-lg bg-[#242a3a] border border-slate-700 hover:border-cyan-400/50 text-xs text-[#dde2f8] cursor-pointer">
+          Recalcular Hashes
+        </button>
+        <button
+          type="button"
+          (click)="showJsonEditor.set(!showJsonEditor())"
+          class="px-3 py-1.5 rounded-lg bg-[#151b2b] border border-slate-700 hover:border-slate-500 text-xs text-slate-300 cursor-pointer">
+          {{ showJsonEditor() ? 'Ocultar JSON' : 'Editar JSON' }}
+        </button>
+      </div>
+    </div>
+
+    @if (jsonError()) {
+      <div role="alert" class="mx-5 mb-4 px-3.5 py-2.5 rounded-lg bg-rose-950/50 border border-rose-500/40 text-xs text-rose-200 font-mono">
+        Erro de sintaxe JSON: {{ jsonError() }}
+      </div>
+    }
+
+    @if (showJsonEditor()) {
+      <div class="px-5 pb-4 space-y-2 border-t border-slate-800 pt-3">
+        <div class="flex justify-end">
+          <button type="button" (click)="formatJson.emit()" class="text-[11px] font-mono text-cyan-400 hover:underline cursor-pointer">
+            Formatar JSON
+          </button>
+        </div>
+        <textarea
+          aria-label="Editor JSON do Ledger"
+          [value]="rawJson()"
+          (input)="onJsonInput($event)"
+          rows="12"
+          class="w-full rounded-xl bg-[#080e1d] border border-slate-700/60 p-3 font-mono text-xs text-slate-200 focus:border-cyan-400 focus:outline-none"></textarea>
+      </div>
+    }
+  </section>
+</div>

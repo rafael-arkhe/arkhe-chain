@@ -6,6 +6,7 @@ members = [
   "crates/arkhe-provenance-mcp",
   "crates/arkhe-platform",
   "crates/arkhe-anonymize",
+  "crates/arkhe-billing-api",
 ]
 
 [workspace.package]
@@ -26,7 +27,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "chrono"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2"

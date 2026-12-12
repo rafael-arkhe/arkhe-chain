@@ -479,8 +479,6 @@ pub struct WerTrust {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub worker_keys: Vec<TrustedKey>,
     pub checkpoint: CheckpointTrust,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub worker_keys: Vec<TrustedKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tee_policy: Option<TeeTrustPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

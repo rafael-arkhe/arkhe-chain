@@ -1,0 +1,239 @@
+import { Dialog, DialogRef } from '@angular/cdk/dialog';
+import { OverlayContainer } from '@angular/cdk/overlay';
+import { TestBed } from '@angular/core/testing';
+import { vi } from 'vitest';
+import { App } from './app';
+import { AudioPlayerBar } from './components/audio-player-bar';
+import { CalibrationView } from './components/calibration-view';
+import { CUSTOM_BENCHMARK_DIALOG_TITLE_ID, CustomBenchmarkModal } from './components/custom-benchmark-modal';
+import { Header } from './components/header';
+import { MelodicContourD3 } from './components/melodic-contour-d3';
+import { SCRIPT_VIEWER_DIALOG_TITLE_ID, ScriptViewerModal } from './components/script-viewer-modal';
+import { SmithWatermanView } from './components/smith-waterman-view';
+import { YoutubeMusicExplorer } from './components/youtube-music-explorer';
+
+function assertAllControlsLabeled(root: HTMLElement, expectedCount: number): void {
+  const controls = Array.from(root.querySelectorAll<HTMLInputElement | HTMLSelectElement>('input, select'));
+  expect(controls.length).toBe(expectedCount);
+  for (const control of controls) {
+    expect(control.id).toBeTruthy();
+    const label = root.querySelector<HTMLLabelElement>(`label[for="${control.id}"]`);
+    expect(label, `Missing <label for="${control.id}">`).toBeTruthy();
+    expect(label?.textContent?.trim().length).toBeGreaterThan(0);
+  }
+}
+
+describe('Melodic Lab Accessibility', () => {
+  beforeAll(() => {
+    if (typeof globalThis.IntersectionObserver === 'undefined') {
+      (globalThis as unknown as { IntersectionObserver: unknown }).IntersectionObserver = class {
+        observe(): void { /* noop */ }
+        unobserve(): void { /* noop */ }
+        disconnect(): void { /* noop */ }
+      };
+    }
+  });
+
+  afterEach(() => {
+    const dialog = TestBed.inject(Dialog, null, { optional: true });
+    dialog?.closeAll();
+  });
+
+  describe('CDK Dialog modals', () => {
+    it('opens CustomBenchmarkModal in CDK overlay with dialog ARIA attributes and Escape dismissal', async () => {
+      await TestBed.configureTestingModule({ imports: [App] }).compileComponents();
+      const fixture = TestBed.createComponent(App);
+      fixture.detectChanges();
+
+      const overlayContainer = TestBed.inject(OverlayContainer);
+      const dialogRef = await fixture.componentInstance.openCustomModal();
+      fixture.detectChanges();
+
+      const container = overlayContainer.getContainerElement().querySelector('cdk-dialog-container');
+      expect(container).toBeTruthy();
+      expect(container?.getAttribute('role')).toBe('dialog');
+      expect(container?.getAttribute('aria-modal')).toBe('true');
+      expect(container?.getAttribute('aria-labelledby')).toBe(CUSTOM_BENCHMARK_DIALOG_TITLE_ID);
+
+      const title = container?.querySelector(`#${CUSTOM_BENCHMARK_DIALOG_TITLE_ID}`);
+      expect(title?.textContent).toContain('Comparador Melódico Personalizado');
+
+      const closeBtn = container?.querySelector<HTMLButtonElement>(
+        'button[aria-label="Fechar comparador melódico personalizado"]',
+      );
+      expect(closeBtn).toBeTruthy();
+
+      let closed = false;
+      dialogRef.closed.subscribe(() => {
+        closed = true;
+      });
+
+      document.body.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, bubbles: true }),
+      );
+      fixture.detectChanges();
+      expect(closed).toBe(true);
+    });
+
+    it('opens ScriptViewerModal in CDK overlay with dialog ARIA attributes and labeled close button', async () => {
+      await TestBed.configureTestingModule({ imports: [App] }).compileComponents();
+      const fixture = TestBed.createComponent(App);
+      fixture.detectChanges();
+
+      const overlayContainer = TestBed.inject(OverlayContainer);
+      const dialogRef = await fixture.componentInstance.openScriptModal();
+      fixture.detectChanges();
+
+      const container = overlayContainer.getContainerElement().querySelector('cdk-dialog-container');
+      expect(container).toBeTruthy();
+      expect(container?.getAttribute('role')).toBe('dialog');
+      expect(container?.getAttribute('aria-modal')).toBe('true');
+      expect(container?.getAttribute('aria-labelledby')).toBe(SCRIPT_VIEWER_DIALOG_TITLE_ID);
+
+      const title = container?.querySelector(`#${SCRIPT_VIEWER_DIALOG_TITLE_ID}`);
+      expect(title?.textContent).toContain('arkhe_melodic_pipeline.py');
+
+      const closeBtn = container?.querySelector<HTMLButtonElement>(
+        'button[aria-label="Fechar visualizador do script Python"]',
+      );
+      expect(closeBtn).toBeTruthy();
+
+      let closed = false;
+      dialogRef.closed.subscribe(() => {
+        closed = true;
+      });
+      closeBtn?.click();
+      fixture.detectChanges();
+      expect(closed).toBe(true);
+    });
+
+    it('injects DialogRef in ScriptViewerModal and closes on close button click', async () => {
+      const closeSpy = vi.fn();
+      await TestBed.configureTestingModule({
+        imports: [ScriptViewerModal],
+        providers: [{ provide: DialogRef, useValue: { close: closeSpy } }],
+      }).compileComponents();
+
+      const fixture = TestBed.createComponent(ScriptViewerModal);
+      fixture.detectChanges();
+
+      const closeBtn = (fixture.nativeElement as HTMLElement).querySelector<HTMLButtonElement>(
+        'button[aria-label="Fechar visualizador do script Python"]',
+      );
+      closeBtn?.click();
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('Shared accessible form controls across all six components', () => {
+    it('labels preset select in Header', async () => {
+      await TestBed.configureTestingModule({ imports: [Header] }).compileComponents();
+      const fixture = TestBed.createComponent(Header);
+      fixture.detectChanges();
+      assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 1);
+    });
+
+    it('labels all 6 melody inputs in CustomBenchmarkModal', async () => {
+      await TestBed.configureTestingModule({
+        imports: [CustomBenchmarkModal],
+        providers: [{ provide: DialogRef, useValue: { close: vi.fn() } }],
+      }).compileComponents();
+      const fixture = TestBed.createComponent(CustomBenchmarkModal);
+      fixture.detectChanges();
+      assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 6);
+    });
+
+    it('labels all 4 parameter sliders in SmithWatermanView', async () => {
+      await TestBed.configureTestingModule({ imports: [SmithWatermanView] }).compileComponents();
+      const fixture = TestBed.createComponent(SmithWatermanView);
+      fixture.detectChanges();
+      assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 4);
+    });
+
+    it('labels both calibration sliders in CalibrationView', async () => {
+      await TestBed.configureTestingModule({ imports: [CalibrationView] }).compileComponents();
+      const fixture = TestBed.createComponent(CalibrationView);
+      fixture.detectChanges();
+      assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 2);
+    });
+
+    it('labels tempo slider in AudioPlayerBar', async () => {
+      await TestBed.configureTestingModule({ imports: [AudioPlayerBar] }).compileComponents();
+      const fixture = TestBed.createComponent(AudioPlayerBar);
+      fixture.detectChanges();
+      assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 1);
+    });
+
+    it('labels search input in YoutubeMusicExplorer', async () => {
+      await TestBed.configureTestingModule({ imports: [YoutubeMusicExplorer] }).compileComponents();
+      const fixture = TestBed.createComponent(YoutubeMusicExplorer);
+      fixture.detectChanges();
+      assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 1);
+    });
+  });
+
+  describe('MelodicContourD3 accessibility', () => {
+    it('adds SVG title, aria-label, contrast-compliant metadata, keyboard focus, and toggleable data table', async () => {
+      await TestBed.configureTestingModule({ imports: [MelodicContourD3] }).compileComponents();
+      const fixture = TestBed.createComponent(MelodicContourD3);
+      fixture.detectChanges();
+      await fixture.whenStable();
+      fixture.detectChanges();
+
+      const el = fixture.nativeElement as HTMLElement;
+
+      // SVG accessible name and <title>
+      const svg = el.querySelector('svg');
+      expect(svg).toBeTruthy();
+      expect(svg?.getAttribute('role')).toBe('img');
+      expect(svg?.getAttribute('aria-label')).toContain('Gráfico de contorno melódico');
+      const svgTitle = svg?.querySelector('title');
+      expect(svgTitle?.textContent).toContain('Gráfico de contorno melódico');
+
+      // Contrast upgrade: no text-slate-500 on artist/year metadata
+      const legendSpans = Array.from(el.querySelectorAll('span')).filter((s) =>
+        /\(\s*.*,\s*\d{4}\s*\)/.test(s.textContent ?? ''),
+      );
+      expect(legendSpans.length).toBe(2);
+      for (const span of legendSpans) {
+        expect(span.classList.contains('text-slate-400')).toBe(true);
+        expect(span.classList.contains('text-slate-500')).toBe(false);
+      }
+
+      // Keyboard chart focus and ArrowRight navigation
+      const chartRegion = el.querySelector<HTMLElement>('[role="region"][tabindex="0"]');
+      expect(chartRegion).toBeTruthy();
+      chartRegion?.dispatchEvent(new FocusEvent('focus'));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.hoveredData()).not.toBeNull();
+      const firstBeat = fixture.componentInstance.hoveredData()!.beat;
+
+      chartRegion?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.hoveredData()!.beat).not.toBe(firstBeat);
+
+      // Companion data table toggle
+      const toggleBtn = el.querySelector<HTMLButtonElement>(
+        'button[aria-controls="melodic-contour-data-table"]',
+      );
+      expect(toggleBtn).toBeTruthy();
+      expect(toggleBtn?.getAttribute('aria-expanded')).toBe('false');
+      expect(el.querySelector('#melodic-contour-data-table')).toBeNull();
+
+      toggleBtn?.click();
+      fixture.detectChanges();
+      expect(toggleBtn?.getAttribute('aria-expanded')).toBe('true');
+
+      const table = el.querySelector('#melodic-contour-data-table table');
+      expect(table).toBeTruthy();
+      expect(table?.querySelector('caption')?.textContent).toContain('Tabela de contorno melódico');
+      const headers = Array.from(table?.querySelectorAll('thead th[scope="col"]') ?? []).map((h) =>
+        h.textContent?.trim(),
+      );
+      expect(headers.length).toBe(4);
+      const rows = table?.querySelectorAll('tbody tr') ?? [];
+      expect(rows.length).toBe(fixture.componentInstance.contourRows().length);
+      expect(rows.length).toBeGreaterThan(0);
+    });
+  });
+});

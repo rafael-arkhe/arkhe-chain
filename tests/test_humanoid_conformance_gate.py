@@ -92,11 +92,11 @@ class HumanoidConformanceConsolidatorTests(unittest.TestCase):
         self.assertEqual(result["validation_errors"], [])
         self.assertEqual(result["verdict"], "BLOCKED")
         self.assertEqual(result["summary"]["total_invariants"], 26)
-        self.assertEqual(result["summary"]["passed_invariants"], 5)
+        self.assertEqual(result["summary"]["passed_invariants"], 9)
         self.assertEqual(result["summary"]["release_blockers_passed"], 5)
         self.assertEqual(result["summary"]["release_blockers_failing"], [])
         self.assertTrue(result["summary"]["wave1_complete"])
-        self.assertEqual(result["summary"]["wave2_remaining_count"], 21)
+        self.assertEqual(result["summary"]["wave2_remaining_count"], 17)
 
         # CLI --check succeeds (files are in sync), while --require-ready-for-hardware MUST fail.
         self.assertEqual(

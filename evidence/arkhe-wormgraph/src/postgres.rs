@@ -12,6 +12,7 @@ use arkhe_core::{
 };
 use async_trait::async_trait;
 use sqlx::{postgres::PgPoolOptions, postgres::PgRow, PgPool, Postgres, Row, Transaction};
+use std::collections::HashSet;
 
 pub mod memo;
 pub mod replica;
@@ -253,47 +254,21 @@ impl PgWormGraph {
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(result)
     }
-    async fn require_parents(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        refs: &[Digest32],
-    ) -> Result<(), String> {
-        for parent in refs {
-            let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM wormgraph_records WHERE tenant_id=$1 AND record_hash=$2)")
-                .bind(&self.tenant).bind(parent.0.to_vec()).fetch_one(&mut **tx)
-                .await.map_err(|e| e.to_string())?;
-            if !exists {
-                return Err("evidence parent is not readable in this tenant".into());
-            }
-        }
-        Ok(())
-    }
     async fn insert_envelope(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         evidence: &EvidenceEnvelope,
     ) -> Result<(), String> {
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-            .bind(format!("arkhe:wormgraph:{}", self.tenant))
+        let json = serde_json::to_value(evidence).map_err(|e| e.to_string())?;
+        let parents = digest_slices(&evidence.causal_parents);
+        sqlx::query("SELECT public.arkhe_wormgraph_commit_envelope($1, $2, $3, $4)")
+            .bind(&self.tenant)
+            .bind(evidence.record_hash.0.as_slice())
+            .bind(&json)
+            .bind(&parents)
             .execute(&mut **tx)
             .await
-            .map_err(|e| e.to_string())?;
-        self.require_parents(tx, &evidence.causal_parents).await?;
-        let json = serde_json::to_value(evidence).map_err(|e| e.to_string())?;
-        sqlx::query("INSERT INTO wormgraph_records(tenant_id,record_hash,envelope) VALUES($1,$2,$3) ON CONFLICT (tenant_id,record_hash) DO NOTHING")
-            .bind(&self.tenant).bind(evidence.record_hash.0.to_vec()).bind(&json)
-            .execute(&mut **tx).await.map_err(|e| e.to_string())?;
-        let stored: serde_json::Value = sqlx::query_scalar(
-            "SELECT envelope FROM wormgraph_records WHERE tenant_id=$1 AND record_hash=$2",
-        )
-        .bind(&self.tenant)
-        .bind(evidence.record_hash.0.to_vec())
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|e| e.to_string())?;
-        if stored != json {
-            return Err("same record_hash bound to different envelope".into());
-        }
+            .map_err(map_commit_error)?;
         Ok(())
     }
     /// Only a trusted admission verifier may call this after provenance checks.
@@ -311,10 +286,21 @@ impl PgWormGraph {
             policy_digest: None,
             causal_parents: worker.evidence_refs.clone(),
         };
+        let worker_bytes = worker.canonical_bytes();
+        let worker_digest = worker.object_digest();
+        let json = serde_json::to_value(&evidence).map_err(|e| e.to_string())?;
+        let parents = digest_slices(&evidence.causal_parents);
         let mut tx = self.begin("arkhe_append").await?;
-        self.insert_object(&mut tx, "WorkerExecutionRecord", worker)
-            .await?;
-        self.insert_envelope(&mut tx, &evidence).await?;
+        sqlx::query("SELECT public.arkhe_wormgraph_commit_verified_worker($1, $2, $3, $4, $5, $6)")
+            .bind(&self.tenant)
+            .bind(worker_digest.0.as_slice())
+            .bind(&worker_bytes)
+            .bind(evidence.record_hash.0.as_slice())
+            .bind(&json)
+            .bind(&parents)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_commit_error)?;
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(hash)
     }
@@ -333,10 +319,25 @@ impl PgWormGraph {
         {
             return Err("inconsistent protected work admission".into());
         }
+        let context_refs = digest_slices(&intent.context_refs);
+        let intent_bytes = intent.canonical_bytes();
+        let intent_digest = intent.object_digest();
+        let json = serde_json::to_value(&evidence).map_err(|e| e.to_string())?;
+        let causal_parents = digest_slices(&evidence.causal_parents);
         let mut tx = self.begin("arkhe_append").await?;
-        self.require_parents(&mut tx, &intent.context_refs).await?;
-        self.insert_object(&mut tx, "WorkIntent", intent).await?;
-        self.insert_envelope(&mut tx, &evidence).await?;
+        sqlx::query(
+            "SELECT public.arkhe_wormgraph_commit_protected_work($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(&self.tenant)
+        .bind(&context_refs)
+        .bind(intent_digest.0.as_slice())
+        .bind(&intent_bytes)
+        .bind(evidence.record_hash.0.as_slice())
+        .bind(&json)
+        .bind(&causal_parents)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_commit_error)?;
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(evidence.record_hash)
     }
@@ -348,22 +349,15 @@ impl PgWormGraph {
         request_json: &[u8],
     ) -> Result<(), String> {
         let mut tx = self.begin("arkhe_append").await?;
-        sqlx::query("INSERT INTO work_objects(tenant_id,object_type,object_digest,canonical_bytes) VALUES($1,'AuthenticatedPolicyRequest',$2,$3) ON CONFLICT (tenant_id,object_type,object_digest) DO NOTHING")
-            .bind(&self.tenant)
-            .bind(worker_digest.0.to_vec())
-            .bind(request_json)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-        let stored: Vec<u8> = sqlx::query_scalar("SELECT canonical_bytes FROM work_objects WHERE tenant_id=$1 AND object_type='AuthenticatedPolicyRequest' AND object_digest=$2")
-            .bind(&self.tenant)
-            .bind(worker_digest.0.to_vec())
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-        if stored != request_json {
-            return Err("authenticated policy request already bound to different bytes".into());
-        }
+        sqlx::query(
+            "SELECT public.arkhe_wormgraph_commit_authenticated_policy_request($1, $2, $3)",
+        )
+        .bind(&self.tenant)
+        .bind(worker_digest.0.as_slice())
+        .bind(request_json)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_commit_error)?;
         tx.commit().await.map_err(|e| e.to_string())
     }
     /// Admit a formal proof bound to an already-admitted worker record and its input.
@@ -375,53 +369,30 @@ impl PgWormGraph {
     ) -> Result<Digest32, String> {
         let digest = proof.digest();
         let bytes = serde_json::to_vec(proof).map_err(|e| e.to_string())?;
+        let worker_digest = worker.digest();
         let evidence = EvidenceEnvelope {
             record_hash: digest,
             kind: "FormalProof".into(),
-            subject: worker.digest(),
+            subject: worker_digest,
             payload_digest: digest,
             policy_digest: Some(policy_digest),
-            causal_parents: vec![worker.digest(), worker.input_digest],
+            causal_parents: vec![worker_digest, worker.input_digest],
         };
+        let json = serde_json::to_value(&evidence).map_err(|e| e.to_string())?;
+        let causal_parents = digest_slices(&evidence.causal_parents);
         let mut tx = self.begin("arkhe_append").await?;
-        sqlx::query("INSERT INTO work_objects(tenant_id,object_type,object_digest,canonical_bytes) VALUES($1,'FormalProof',$2,$3) ON CONFLICT (tenant_id,object_type,object_digest) DO NOTHING")
+        sqlx::query("SELECT public.arkhe_wormgraph_commit_formal_proof($1, $2, $3, $4, $5, $6)")
             .bind(&self.tenant)
-            .bind(worker.digest().0.to_vec())
+            .bind(worker_digest.0.as_slice())
             .bind(&bytes)
+            .bind(evidence.record_hash.0.as_slice())
+            .bind(&json)
+            .bind(&causal_parents)
             .execute(&mut *tx)
             .await
-            .map_err(|e| e.to_string())?;
-        let stored: Vec<u8> = sqlx::query_scalar("SELECT canonical_bytes FROM work_objects WHERE tenant_id=$1 AND object_type='FormalProof' AND object_digest=$2")
-            .bind(&self.tenant)
-            .bind(worker.digest().0.to_vec())
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-        if stored != bytes {
-            return Err("formal proof already bound to different bytes".into());
-        }
-        self.insert_envelope(&mut tx, &evidence).await?;
+            .map_err(map_commit_error)?;
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(digest)
-    }
-    async fn insert_object<T: CanonicalEncode>(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        kind: &str,
-        object: &T,
-    ) -> Result<(), String> {
-        let bytes = object.canonical_bytes();
-        let digest = object.object_digest();
-        sqlx::query("INSERT INTO work_objects(tenant_id,object_type,object_digest,canonical_bytes) VALUES($1,$2,$3,$4) ON CONFLICT (tenant_id,object_type,object_digest) DO NOTHING")
-            .bind(&self.tenant).bind(kind).bind(digest.0.to_vec()).bind(&bytes)
-            .execute(&mut **tx).await.map_err(|e| e.to_string())?;
-        let stored: Vec<u8> = sqlx::query_scalar("SELECT canonical_bytes FROM work_objects WHERE tenant_id=$1 AND object_type=$2 AND object_digest=$3")
-            .bind(&self.tenant).bind(kind).bind(digest.0.to_vec())
-            .fetch_one(&mut **tx).await.map_err(|e| e.to_string())?;
-        if stored != bytes {
-            return Err("object digest already bound to different canonical bytes".into());
-        }
-        Ok(())
     }
 }
 
@@ -523,6 +494,30 @@ fn digest_from_bytes(bytes: &[u8], field: &str) -> Result<Digest32, String> {
         .try_into()
         .map_err(|_| format!("{field} must be 32 bytes"))?;
     Ok(Digest32(bytes))
+}
+
+fn digest_slices(refs: &[Digest32]) -> Vec<&[u8]> {
+    refs.iter().map(|d| d.0.as_slice()).collect()
+}
+
+fn map_commit_error(error: sqlx::Error) -> String {
+    if let sqlx::Error::Database(db) = &error {
+        if let Some(pg) = db.try_downcast_ref::<sqlx::postgres::PgDatabaseError>() {
+            match pg.code() {
+                "AK001" => return "evidence parent is not readable in this tenant".into(),
+                "AK002" => {
+                    return "object digest already bound to different canonical bytes".into();
+                }
+                "AK003" => return "same record_hash bound to different envelope".into(),
+                "AK004" => {
+                    return "authenticated policy request already bound to different bytes".into();
+                }
+                "AK005" => return "formal proof already bound to different bytes".into(),
+                _ => {}
+            }
+        }
+    }
+    error.to_string()
 }
 
 #[async_trait]
@@ -632,13 +627,87 @@ impl WorkEvidenceCommitter for PgWormGraph {
         {
             return Err("inconsistent work admission".into());
         }
+        let context_refs = digest_slices(&intent.context_refs);
+        let intent_bytes = intent.canonical_bytes();
+        let intent_digest = intent.object_digest();
+        let worker_bytes = worker.canonical_bytes();
+        let worker_digest = worker.object_digest();
+        let json = serde_json::to_value(&evidence).map_err(|e| e.to_string())?;
+        let causal_parents = digest_slices(&evidence.causal_parents);
         let mut tx = self.begin("arkhe_append").await?;
-        self.require_parents(&mut tx, &intent.context_refs).await?;
-        self.insert_object(&mut tx, "WorkIntent", intent).await?;
-        self.insert_object(&mut tx, "WorkerExecutionRecord", worker)
-            .await?;
-        self.insert_envelope(&mut tx, &evidence).await?;
+        sqlx::query(
+            "SELECT public.arkhe_wormgraph_commit_work($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(&self.tenant)
+        .bind(&context_refs)
+        .bind(intent_digest.0.as_slice())
+        .bind(&intent_bytes)
+        .bind(worker_digest.0.as_slice())
+        .bind(&worker_bytes)
+        .bind(evidence.record_hash.0.as_slice())
+        .bind(&json)
+        .bind(&causal_parents)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_commit_error)?;
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(evidence.record_hash)
+    }
+}
+
+fn dedupe_digests(refs: &[Digest32]) -> Vec<Vec<u8>> {
+    let mut seen = HashSet::with_capacity(refs.len());
+    let mut unique = Vec::with_capacity(refs.len());
+    for digest in refs {
+        if seen.insert(*digest) {
+            unique.push(digest.0.to_vec());
+        }
+    }
+    unique
+}
+
+fn unverified_parents(parents: &[Digest32], verified: &[Digest32]) -> Vec<Digest32> {
+    if verified.is_empty() {
+        return parents.to_vec();
+    }
+    let verified_set: HashSet<Digest32> = verified.iter().copied().collect();
+    parents
+        .iter()
+        .copied()
+        .filter(|digest| !verified_set.contains(digest))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn digest(byte: u8) -> Digest32 {
+        let mut bytes = [0u8; 32];
+        bytes[31] = byte;
+        Digest32(bytes)
+    }
+
+    #[test]
+    fn dedupe_digests_preserves_unique_entries_and_removes_duplicates() {
+        assert!(dedupe_digests(&[]).is_empty());
+
+        let a = digest(1);
+        let b = digest(2);
+        let c = digest(3);
+        let deduped = dedupe_digests(&[a, b, a, c, b, a]);
+        assert_eq!(deduped, vec![a.0.to_vec(), b.0.to_vec(), c.0.to_vec()]);
+    }
+
+    #[test]
+    fn unverified_parents_filters_already_verified_digests() {
+        let a = digest(1);
+        let b = digest(2);
+        let c = digest(3);
+
+        assert_eq!(unverified_parents(&[a, b], &[]), vec![a, b]);
+        assert!(unverified_parents(&[a, b], &[b, a]).is_empty());
+        assert_eq!(unverified_parents(&[a, b, c, b], &[a, b]), vec![c]);
+        assert_eq!(unverified_parents(&[c], &[a, b]), vec![c]);
     }
 }

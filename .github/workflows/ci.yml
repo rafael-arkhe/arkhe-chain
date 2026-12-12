@@ -475,6 +475,7 @@ jobs:
       - name: Run arkhe-wormgraph PostgreSQL integration tests
         run: |
           python scripts/record_gate.py wormgraph-absence-postgres -- cargo test --locked -p arkhe-wormgraph --test absence_postgres -- --ignored --nocapture
+          python scripts/record_gate.py wormgraph-commit-functions-postgres -- cargo test --locked -p arkhe-wormgraph --test commit_functions_postgres -- --ignored --nocapture
           python scripts/record_gate.py wormgraph-custody-postgres -- cargo test --locked -p arkhe-wormgraph --test custody -- --ignored --nocapture
           python scripts/record_gate.py wormgraph-fencing-postgres -- cargo test --locked -p arkhe-wormgraph --test fencing_postgres -- --ignored --nocapture
           python scripts/record_gate.py wormgraph-memo-postgres -- cargo test --locked -p arkhe-wormgraph --test memo_postgres -- --ignored --nocapture

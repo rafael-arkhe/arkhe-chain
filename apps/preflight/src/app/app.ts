@@ -15,6 +15,8 @@ import {I18nService} from './services/i18n.service';
 import {SOLANA_CLUSTERS, SolanaCluster} from './models/solana.types';
 import {buildSampleScenarios, SampleScenario} from './services/sample-ledgers';
 import {clopperPearsonUpper, sha256Sync, base58Encode} from './services/crypto-utils';
+import {AccessibleFileUploadComponent} from './components/accessible-file-upload.component';
+import {AccessibleDialogComponent} from './components/accessible-dialog.component';
 import {PREFLIGHT_VERSION} from './preflight-version';
 
 export type NavTab = 
@@ -49,9 +51,12 @@ export interface MmrEdgeVisual {
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'app-root',
-  imports: [CommonModule, MatIconModule],
+  imports: [CommonModule, MatIconModule, AccessibleFileUploadComponent, AccessibleDialogComponent],
   templateUrl: './app.html',
-  styleUrl: './app.css'
+  styleUrl: './app.css',
+  host: {
+    '(document:keydown.escape)': 'closeCheckModal()'
+  }
 })
 export class App {
   private verifier = inject(ArkheVerifierService);
@@ -108,6 +113,7 @@ export class App {
 
   // Verification results
   readonly verificationReport = signal<PreflightVerificationReport | null>(null);
+  readonly verificationError = signal<string | null>(null);
   readonly isVerifying = signal<boolean>(false);
   readonly goldenVectors = signal<GoldenVectorResult[]>(this.verifier.runGoldenVectors());
   readonly copyNotification = signal<string | null>(null);
@@ -384,8 +390,15 @@ export class App {
     this.executeVerification();
   }
 
+  closeCheckModal() {
+    if (this.selectedCheck()) {
+      this.selectedCheck.set(null);
+    }
+  }
+
   async executeVerification() {
     this.isVerifying.set(true);
+    this.verificationError.set(null);
     try {
       const selectedReq = this.requireTrustPolicy();
       const reqPolicy: TrustPolicy | null = selectedReq === 'none' ? null : selectedReq;
@@ -404,6 +417,8 @@ export class App {
       this.verificationReport.set(rep);
     } catch (e: unknown) {
       console.error('Verification failure:', e);
+      const msg = e instanceof Error ? e.message : 'Falha inesperada durante a verificação preflight.';
+      this.verificationError.set(msg);
     } finally {
       this.isVerifying.set(false);
     }

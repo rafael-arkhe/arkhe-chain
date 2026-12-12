@@ -21,6 +21,7 @@
 //! - `401` no token or the wrong one. `422` malformed or unknown fields.
 //! - `503` evidence could not be committed. Not a verdict about the run.
 
+use crate::http_error::{resolve_locale, HttpApiError};
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceReader},
     work::WorkIntentType,
@@ -89,18 +90,21 @@ async fn propose<S>(
     State(e): State<Arc<TaskEndpoint<S>>>,
     headers: HeaderMap,
     Json(report): Json<TaskRunReport>,
-) -> Result<Json<Value>, (StatusCode, String)>
+) -> Result<Json<Value>, HttpApiError>
 where
     S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
 {
+    let locale = resolve_locale(&headers);
     let expected = format!("Bearer {}", e.token);
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&expected) {
-        return Err((StatusCode::UNAUTHORIZED, "authentication required".into()));
+        return Err((StatusCode::UNAUTHORIZED, "autenticação obrigatória".into()));
     }
 
     let bad = |message: &str| (StatusCode::BAD_REQUEST, message.to_owned());
-    let target = digest(&report.target).ok_or_else(|| bad("target is not a 32-byte digest"))?;
-    let output = hex::decode(&report.output).map_err(|_| bad("output is not hex"))?;
+    let target =
+        digest(&report.target).ok_or_else(|| bad("target não é um digest de 32 bytes"))?;
+    let output = hex::decode(&report.output)
+        .map_err(|_| bad("output não está em hexadecimal válido"))?;
 
     let spec = TaskSpec {
         requested_by: e.actor.clone(),
@@ -120,17 +124,22 @@ where
     let admission = match admit(&spec, &run, &e.registry, e.store.as_ref()).await {
         Ok(admission) => admission,
         Err(Exclusion::Malformed(field)) => {
-            return Err(bad(&format!("malformed run: {field}")));
+            return Err(bad(&format!("execução malformada: {field}")));
         }
         // The store failed. That is infrastructure, not a verdict about the run,
         // and the inner reason stays out of the response.
         Err(Exclusion::CommitFailed(_)) => {
-            return Err((
+            return Err(HttpApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "evidence commit failed".into(),
+                "falha ao gravar evidência".into(),
             ));
         }
-        Err(excluded) => return Err((StatusCode::FORBIDDEN, excluded.reason())),
+        Err(excluded) => {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("execução excluída pela invariante: {}", excluded.reason()),
+            ));
+        }
     };
 
     let binding = e.profile.binding();
@@ -154,6 +163,9 @@ where
             "invariant_version": admission.analysis.module_version,
             "operation_id": admission.intent.operation_id().to_hex(),
         }))),
-        AuthorizationDecision::Reject { reason } => Err((StatusCode::FORBIDDEN, reason)),
+        AuthorizationDecision::Reject { reason } => Err((
+            StatusCode::FORBIDDEN,
+            format!("autorização rejeitada pelo kernel: {reason}"),
+        )),
     }
 }
