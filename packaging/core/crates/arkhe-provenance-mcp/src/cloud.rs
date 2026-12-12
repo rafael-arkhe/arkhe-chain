@@ -29,6 +29,8 @@ pub struct CloudState {
     pub revocations: Option<Arc<arkhe_platform::RevocationList>>,
     pub rate_limiter: Option<Arc<arkhe_platform::TenantRateLimiter>>,
     pub stripe_billing: Option<arkhe_platform::StripeBillingConfig>,
+    pub stripe_checkout: Option<arkhe_platform::StripeCheckoutConfig>,
+    pub stripe_client: Option<Arc<dyn crate::billing_api::StripeApiClient>>,
     pub billing_ledger: Option<Arc<arkhe_platform::BillingLedger>>,
     pub metrics: Arc<MetricsRegistry>,
 }

@@ -79,6 +79,68 @@ def verify_http(base_url, receipt, trust, expect_purpose, accept_language=None, 
         ) from exc
 
 
+def list_billing_plans(base_url):
+    request = urllib.request.Request(
+        base_url.rstrip("/") + "/v1/billing/plans",
+        method="GET",
+    )
+    with urllib.request.urlopen(request) as response:
+        return json.loads(response.read().decode())
+
+
+def get_billing_account(base_url, bearer_token):
+    request = urllib.request.Request(
+        base_url.rstrip("/") + "/v1/billing/account",
+        headers={"authorization": f"Bearer {bearer_token}"},
+        method="GET",
+    )
+    with urllib.request.urlopen(request) as response:
+        return json.loads(response.read().decode())
+
+
+def create_checkout_session(
+    base_url,
+    bearer_token,
+    plan_tier,
+    success_url,
+    cancel_url,
+    currency=None,
+):
+    body = {
+        "plan_tier": plan_tier,
+        "success_url": success_url,
+        "cancel_url": cancel_url,
+    }
+    if currency is not None:
+        body["currency"] = currency
+    request = urllib.request.Request(
+        base_url.rstrip("/") + "/v1/billing/checkout-sessions",
+        data=json.dumps(body).encode(),
+        headers={
+            "content-type": "application/json",
+            "authorization": f"Bearer {bearer_token}",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(request) as response:
+        return json.loads(response.read().decode())
+
+
+def create_portal_session(base_url, bearer_token, return_url):
+    body = {"return_url": return_url}
+    request = urllib.request.Request(
+        base_url.rstrip("/") + "/v1/billing/portal-sessions",
+        data=json.dumps(body).encode(),
+        headers={
+            "content-type": "application/json",
+            "authorization": f"Bearer {bearer_token}",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(request) as response:
+        return json.loads(response.read().decode())
+
+
 def verify_mcp(binary, receipt, trust, expect_purpose, **bindings):
     arguments = {
         "receipt": receipt,

@@ -146,6 +146,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "url",
 ]
 
 [[package]]
@@ -158,9 +159,11 @@ dependencies = [
  "arkhe-l10n",
  "arkhe-platform",
  "axum",
+ "chrono",
  "clap",
  "ed25519-dalek",
  "hex",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",

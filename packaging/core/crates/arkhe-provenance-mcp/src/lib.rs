@@ -5,6 +5,7 @@
 //! builds without a database because the SQL is a runtime string, not a
 //! compile-time query.
 
+pub mod billing_api;
 pub mod cloud;
 pub mod http_error;
 pub use cloud::{CloudState, MetricsRegistry};
@@ -1344,6 +1345,8 @@ mod tests {
                 revocations: Some(Arc::new(arkhe_platform::RevocationList::new())),
                 rate_limiter: Some(Arc::new(arkhe_platform::TenantRateLimiter::new(2, 1).unwrap())),
                 stripe_billing: Some(stripe_cfg.clone()),
+                stripe_checkout: None,
+                stripe_client: None,
                 billing_ledger: Some(Arc::new(arkhe_platform::BillingLedger::new())),
                 metrics: Arc::new(MetricsRegistry::default()),
             },
