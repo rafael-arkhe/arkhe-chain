@@ -20,3 +20,26 @@ python3 tools/scripts/check_ptbr_hygiene.py
 ```
 
 Workflow de CI: job `ptbr-hygiene` em `.github/workflows/ci.yml`.
+
+## Verificação em Camadas (`arkhe-chain-gate`)
+
+Workflow de CI: `.github/workflows/arkhe-chain-gate.yml`.
+
+### Portões Rápidos de Pull Request (bloqueantes)
+
+Antes de abrir um pull request que altere `arkhe-chain`, execute os portões determinísticos rápidos (`c1-quick`, `c2-quick` e `c3-audit-bundle`):
+
+```bash
+cargo test --locked -p arkhe-chain --test c1_reorg -- --nocapture
+cargo test --locked -p arkhe-chain --test c2_canonical_vote -- --nocapture
+cargo test --locked -p arkhe-chain --test audit_bundle -- --nocapture
+cargo test --locked -p arkhe-chain --test rekor_fixture -- --nocapture
+```
+
+### Suíte Completa Agendada / `main` (`chain-suite`)
+
+A suíte completa em modelo de thread única (`chain-suite`) executa de forma estrita (sem `continue-on-error`) em `push` para `main`, `schedule` noturno e `workflow_dispatch`, preservando o log `arkhe-chain-gate.log`:
+
+```bash
+cargo test --locked -p arkhe-chain -- --test-threads=1
+```
