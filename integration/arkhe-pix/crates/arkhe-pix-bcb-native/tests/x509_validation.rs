@@ -1,10 +1,11 @@
 #![cfg(feature = "x509")]
 
-use arkhe_pix_bcb::certificates::{
-    CertificateError, CertificateRegistry, Environment, Purpose, RevocationCheckInput,
+use arkhe_pix_bcb_native::certificates::{
+    Environment, NativeCertificateError as CertificateError,
+    NativeCertificateRegistry as CertificateRegistry, Purpose, RevocationCheckInput,
     RevocationChecker, RevocationDecision,
 };
-use arkhe_pix_bcb::x509::{
+use arkhe_pix_bcb_native::x509::{
     certificate_sha256, public_key_sha256, CrlOcspRevocationChecker, IcpBrasilPolicy,
     InMemoryRevocationSource, RevocationEvidence, TrustAnchorStore,
 };

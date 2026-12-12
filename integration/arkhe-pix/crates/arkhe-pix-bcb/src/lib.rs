@@ -12,34 +12,25 @@ use base64::Engine;
 use thiserror::Error;
 
 pub mod certificates;
+pub mod cob;
 pub mod gateway;
 
+pub use cob::{
+    CobCalendario, CobCalendarioResponse, CobDevedor, CobInfoAdicional, CobRequest, CobResponse,
+    CobStatus, CobValor,
+};
 pub use gateway::{
     compute_request_digest, compute_response_digest, sign_gateway_response, verify_gateway_request,
-    CobCalendario, CobCalendarioResponse, CobDevedor, CobInfoAdicional, CobRequest, CobResponse,
-    CobStatus, CobValor, GatewayClientAuth, GatewayClientConfig, GatewayCobRequest,
-    GatewayEndpoint, GatewayHttpClient, PixGatewayClient, SignMessageRequest,
-    SignedMessageResponse, DEFAULT_CONNECT_TIMEOUT, DEFAULT_IO_TIMEOUT,
-    DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_MAX_RESPONSE_BYTES, HEADER_CLIENT_KEY_ID,
-    HEADER_GATEWAY_KEY_ID, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
+    GatewayClientAuth, GatewayClientConfig, GatewayCobRequest, GatewayEndpoint, GatewayHttpClient,
+    PixGatewayClient, SignMessageRequest, SignedMessageResponse, DEFAULT_CONNECT_TIMEOUT,
+    DEFAULT_IO_TIMEOUT, DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_MAX_RESPONSE_BYTES,
+    HEADER_CLIENT_KEY_ID, HEADER_GATEWAY_KEY_ID, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
 };
 
 #[derive(Debug, Error)]
 pub enum BcbError {
     #[error(transparent)]
     Certificate(#[from] certificates::CertificateError),
-    #[error(transparent)]
-    Signer(#[from] signer::SignerError),
-    #[error(transparent)]
-    Transport(#[from] psp::TransportError),
-    #[error("invalid PSP request: {0}")]
-    InvalidRequest(String),
-    #[error("invalid PSP response: {0}")]
-    InvalidResponse(String),
-    #[error("not implemented: {0}")]
-    NotImplemented(&'static str),
-    #[error("psp credentials missing")]
-    NoCredentials,
     #[error("invalid request: {0}")]
     InvalidRequest(&'static str),
     #[error("gateway request timed out")]
