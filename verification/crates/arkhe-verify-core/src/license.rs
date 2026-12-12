@@ -85,9 +85,6 @@ fn is_valid_sha1_hex(value: &str) -> bool {
 }
 
 fn verify_sbom_origin(input: &LicenseInput, policy: &LicensePolicy) -> Result<(), &'static str> {
-    if policy.trusted_sbom_issuers.is_empty() && input.sbom_signatures.is_empty() {
-        return Ok(());
-    }
     let threshold = usize::from(policy.sbom_issuer_threshold);
     if threshold == 0 {
         return Err("invalid SBOM issuer threshold");
@@ -627,6 +624,8 @@ mod tests {
             obligations: registry.obligations.clone(),
             permitted_obligations: registry.permitted_obligations.clone(),
             require_zk: true,
+            trusted_sbom_issuers: BTreeMap::new(),
+            sbom_issuer_threshold: 1,
             zk_config: Some(ZkLicenseConfig {
                 pinned_image_id: spdx_zk::guest_image_id(),
                 prover_public_key: prover_key.verifying_key().to_bytes(),
@@ -634,8 +633,6 @@ mod tests {
                 governance_public_key: gov_key.verifying_key().to_bytes(),
                 policy_registry_digest: registry.digest(),
             }),
-            trusted_sbom_issuers: BTreeMap::new(),
-            sbom_issuer_threshold: 1,
         };
 
         let artifact = b"confidential-release-binary-v2".to_vec();
@@ -743,6 +740,8 @@ mod tests {
             obligations: registry.obligations.clone(),
             permitted_obligations: registry.permitted_obligations.clone(),
             require_zk: true,
+            trusted_sbom_issuers: BTreeMap::new(),
+            sbom_issuer_threshold: 1,
             zk_config: Some(ZkLicenseConfig {
                 pinned_image_id: spdx_zk::guest_image_id(),
                 prover_public_key: prover_key.verifying_key().to_bytes(),
@@ -750,8 +749,6 @@ mod tests {
                 governance_public_key: gov_key.verifying_key().to_bytes(),
                 policy_registry_digest: registry.digest(),
             }),
-            trusted_sbom_issuers: BTreeMap::new(),
-            sbom_issuer_threshold: 1,
         };
 
         // Oversized SBOM (> 512 KiB) rejected before proving.

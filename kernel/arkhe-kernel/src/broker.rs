@@ -140,8 +140,8 @@ pub trait CapabilityExecutor {
     ) -> Result<Vec<u8>, String> {
         self.execute(intent)
     }
-    /// Optional idempotent upstream status probe for bounded reconciliation of
-    /// `UNCERTAIN` dispatch slots.
+    /// Optional idempotent upstream status probe keyed by deterministic operation ID.
+    /// Defaults to `None` (no status probe available; reconciler escalates to manual).
     fn probe_status(
         &mut self,
         _caller: &str,
@@ -217,7 +217,7 @@ impl<R: PolicyResolver, X: CapabilityExecutor>
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn reconcile_uncertain_operator(
+    pub fn reconcile_uncertain_verdict(
         &mut self,
         caller: &str,
         operation: Digest32,
