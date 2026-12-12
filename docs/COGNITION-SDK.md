@@ -77,7 +77,8 @@ Este SDK continua sem quórum humano, novos mecanismos de pinning ou prova de ef
 de AGI. Propostas permanecem sem autoridade de execução: o kernel (`ContainmentGate`) mantém
 integralmente a decisão de admissão.
 
-Validação: `python scripts/cognition_conformance.py` e
+Validação: `cargo test -p arkhe-metacognition --locked --offline`,
+`python scripts/cognition_conformance.py`, `python scripts/check_boundaries.py` e
 `python scripts/check_architecture.py`.
 
 Pipeline e artefatos: [COGNITION-CI.md](COGNITION-CI.md). A execução local não

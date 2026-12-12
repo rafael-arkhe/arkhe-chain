@@ -3,12 +3,13 @@
 use arkhe_cognition_sdk::{
     worker::WorkerExecutionRecord, CanonicalEncode, Digest32, EvidenceReader,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
 pub const PREDICTION_KIND: &str = "arkhe/calibration-prediction/v1";
 pub const OUTCOME_KIND: &str = "arkhe/calibration-outcome/v1";
+pub const CALIBRATION_REPORT_KIND: &str = "arkhe/calibration-report/v1";
 pub const MAX_RESOLUTIONS: usize = 100_000;
 
 /// A cohort identifies module/version, task population and policy outside this
@@ -61,13 +62,13 @@ pub fn outcome_payload_digest(
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HistoryStatus {
     InsufficientHistory,
     DescriptiveMetricsAvailable,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalibrationBin {
     pub lower_bps: u16,
     pub upper_bps_inclusive: u16,
@@ -77,7 +78,7 @@ pub struct CalibrationBin {
     pub observed_success_bps: Option<u16>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalibrationReport {
     status: HistoryStatus,
     cohort: Digest32,
@@ -97,6 +98,9 @@ impl CalibrationReport {
     }
     pub fn count(&self) -> u32 {
         self.count
+    }
+    pub fn minimum_samples(&self) -> u32 {
+        self.minimum_samples
     }
     pub fn cohort(&self) -> Digest32 {
         self.cohort
