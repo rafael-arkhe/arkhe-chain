@@ -21,14 +21,20 @@ use arkhe_runtime::capability_broker_daemon::{
     enforce_l1_uid_separation, BrokerAdminRequest, BrokerDaemonState, HostPaymentChannelConfig,
     HostPaymentExecutor, HostPaymentPolicyResolver, DEFAULT_SANDBOX_AGENT_UID,
 };
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use ed25519_dalek::SigningKey;
 use serde_json::json;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum JournalBackend {
+    Sqlite,
+    Postgres,
+}
 
 #[derive(Parser)]
 #[command(
     name = "arkhe-capability-broker",
-    about = "Isolated host CapabilityBroker daemon with fail-closed SQLite WAL journal and SO_PEERCRED admin kill switch"
+    about = "Isolated host CapabilityBroker daemon with pluggable SQLite/PostgreSQL journal and SO_PEERCRED admin kill switch"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -37,11 +43,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Start the host capability broker daemon (starts fail-closed with global kill switch engaged).
+    /// Start the host capability broker daemon (always starts fail-closed with global kill switch engaged).
     Serve {
-        /// Path to the durable SQLite WAL journal database file.
+        /// Durable dispatch journal backend (`sqlite` or `postgres`).
+        #[arg(long, value_enum, default_value_t = JournalBackend::Sqlite)]
+        journal_backend: JournalBackend,
+        /// Path to the durable SQLite WAL journal database file (required for `--journal-backend sqlite`).
         #[arg(long)]
-        db: PathBuf,
+        db: Option<PathBuf>,
+        /// PostgreSQL connection URL (required for `--journal-backend postgres`; falls back to DATABASE_URL).
+        #[arg(long)]
+        database_url: Option<String>,
+        /// Tenant identifier for PostgreSQL RLS isolation (required for `--journal-backend postgres`; falls back to ARKHE_TENANT_ID).
+        #[arg(long)]
+        tenant_id: Option<String>,
         /// Path to the restricted admin Unix domain socket (chmod 0600, SO_PEERCRED).
         #[arg(long)]
         admin_socket: PathBuf,
@@ -156,7 +171,10 @@ async fn shutdown_signal() {
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 async fn run_serve(
-    db: PathBuf,
+    journal_backend: JournalBackend,
+    db: Option<PathBuf>,
+    database_url: Option<String>,
+    tenant_id: Option<String>,
     admin_socket: PathBuf,
     dispatch_socket: PathBuf,
     channels_config: PathBuf,
@@ -193,13 +211,6 @@ async fn run_serve(
     let policy: PaymentPolicy = serde_json::from_str(&policy_raw)
         .map_err(|e| format!("invalid PaymentPolicy JSON: {e}"))?;
 
-    if let Some(parent) = db.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed creating db dir {}: {e}", parent.display()))?;
-        }
-    }
-
     let receipt_signer = load_or_create_receipt_key(keys_dir.as_deref())?;
     let executor = HostPaymentExecutor::new(channels, receipt_signer)?;
     let receipt_vk_hex = hex::encode(executor.receipt_verifying_key_bytes());
@@ -208,13 +219,50 @@ async fn run_serve(
         allowed_modules,
     };
 
-    let state = Arc::new(BrokerDaemonState::open_halted(
-        &db,
-        resolver,
-        executor,
-        allowed_admin_uids.clone(),
-    )?);
-    let initial_ks = state.broker.lock().await.global_kill_switch_state()?;
+    let state = match journal_backend {
+        JournalBackend::Sqlite => {
+            let db_path = db.ok_or("--db is required when --journal-backend sqlite is selected")?;
+            if let Some(parent) = db_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("failed creating db dir {}: {e}", parent.display()))?;
+                }
+            }
+            Arc::new(BrokerDaemonState::open_halted(
+                &db_path,
+                resolver,
+                executor,
+                allowed_admin_uids.clone(),
+            )?)
+        }
+        JournalBackend::Postgres => {
+            let url = database_url
+                .or_else(|| std::env::var("DATABASE_URL").ok())
+                .filter(|v| !v.trim().is_empty())
+                .ok_or("--database-url or DATABASE_URL is required when --journal-backend postgres is selected")?;
+            let tenant = tenant_id
+                .or_else(|| std::env::var("ARKHE_TENANT_ID").ok())
+                .filter(|v| !v.trim().is_empty())
+                .ok_or("--tenant-id or ARKHE_TENANT_ID is required when --journal-backend postgres is selected")?;
+            Arc::new(
+                BrokerDaemonState::open_postgres_halted(
+                    &url,
+                    &tenant,
+                    resolver,
+                    executor,
+                    allowed_admin_uids.clone(),
+                )
+                .await?,
+            )
+        }
+    };
+    let initial_ks = state
+        .broker
+        .lock()
+        .await
+        .journal()
+        .global_kill_switch_state()
+        .await?;
 
     let admin_listener = bind_restricted_socket(&admin_socket, 0o600)?;
     let dispatch_listener = bind_restricted_socket(&dispatch_socket, 0o660)?;
@@ -226,7 +274,7 @@ async fn run_serve(
             "brokerEuid": broker_euid,
             "isolatedFromAgentUid": agent_uid,
             "allowedAdminUids": allowed_admin_uids,
-            "db": db.display().to_string(),
+            "journalBackend": state.backend_description,
             "adminSocket": admin_socket.display().to_string(),
             "dispatchSocket": dispatch_socket.display().to_string(),
             "receiptPublicKeyHex": receipt_vk_hex,
@@ -249,7 +297,10 @@ async fn run_serve(
 #[cfg(not(unix))]
 #[allow(clippy::too_many_arguments)]
 async fn run_serve(
-    _db: PathBuf,
+    _journal_backend: JournalBackend,
+    _db: Option<PathBuf>,
+    _database_url: Option<String>,
+    _tenant_id: Option<String>,
     _admin_socket: PathBuf,
     _dispatch_socket: PathBuf,
     _channels_config: PathBuf,
@@ -292,7 +343,10 @@ async fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
         Commands::Serve {
+            journal_backend,
             db,
+            database_url,
+            tenant_id,
             admin_socket,
             dispatch_socket,
             channels_config,
@@ -303,7 +357,10 @@ async fn main() {
             allowed_module,
         } => {
             run_serve(
+                journal_backend,
                 db,
+                database_url,
+                tenant_id,
                 admin_socket,
                 dispatch_socket,
                 channels_config,

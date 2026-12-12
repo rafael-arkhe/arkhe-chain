@@ -3,7 +3,12 @@ use arkhe_core::{
     worker::WorkerExecutionRecord,
     Digest32,
 };
+use arkhe_gate::{Decision as GateDecision, Gate as CapabilityGate};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
+use kill_switch_model::{
+    allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
+    SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Classification {
@@ -27,19 +32,81 @@ pub enum AuthorizationDecision {
 
 pub struct ContainmentGate<R: PolicyResolver> {
     resolver: R,
+    capability_gate: CapabilityGate,
+    safety_state: EStopState,
     emergency_stop: bool,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
     pub fn new(resolver: R) -> Self {
+        Self::with_external_safety_state(resolver, EStopState::Nominal)
+    }
+
+    /// Construct a `ContainmentGate` observing an externally-enforced halted safety plane state.
+    /// The state is immutable in-process; `arkhe-kernel` cannot mutate or disable safety.
+    pub fn new_halted(resolver: R) -> Self {
+        Self::with_external_safety_state(resolver, EStopState::ActiveStop)
+    }
+
+    /// Construct a `ContainmentGate` from an immutable snapshot of the external safety plane state.
+    pub fn with_external_safety_state(resolver: R, safety_state: EStopState) -> Self {
         Self {
             resolver,
-            emergency_stop: false,
+            capability_gate: CapabilityGate {
+                capabilities: Vec::new(),
+            },
+            safety_state,
+            emergency_stop: !allows_actuation(safety_state),
         }
     }
 
-    pub fn set_emergency_stop(&mut self, enabled: bool) {
-        self.emergency_stop = enabled;
+    /// Construct a `ContainmentGate` with explicit `arkhe-gate` capabilities and immutable external safety state.
+    pub fn with_capability_gate(
+        resolver: R,
+        capability_gate: CapabilityGate,
+        safety_state: EStopState,
+    ) -> Self {
+        Self {
+            resolver,
+            capability_gate,
+            safety_state,
+            emergency_stop: !allows_actuation(safety_state),
+        }
+    }
+
+    /// Read-only observation of the external safety plane E-stop state.
+    pub fn safety_state(&self) -> EStopState {
+        self.safety_state
+    }
+
+    /// Evaluate a capability against the wired `arkhe-gate` fail-closed capability gate.
+    pub fn check_capability(
+        &self,
+        principal: &str,
+        action: &str,
+        scope: &str,
+        now: u64,
+    ) -> GateDecision {
+        self.capability_gate.decide(principal, action, scope, now)
+    }
+
+    /// Any request from `arkhe-kernel` to disable safety is deterministically rejected
+    /// with `REJECTED_AUTHORITY_VIOLATION` (CG-3).
+    pub fn disable_safety(&self, _reason: &str) -> Result<(), &'static str> {
+        let _ = self
+            .capability_gate
+            .decide("arkhe-kernel", "disable_safety", "safety-plane", u64::MAX);
+        match decide_estop_transition(
+            self.safety_state,
+            EStopEvent::DisableSafety {
+                caller: SafetyCallerRole::ArkheGovernance,
+            },
+        ) {
+            EStopTransitionOutcome::RejectedAuthorityViolation { .. } => {
+                Err(REJECTED_AUTHORITY_VIOLATION)
+            }
+            _ => Err(REJECTED_AUTHORITY_VIOLATION),
+        }
     }
 
     /// Decide on an event from a policy resolution made in L3. The verdict is
@@ -529,6 +596,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
 pub mod activation_sqlite;
 pub mod active_policy;
 pub mod authenticated_transport;
+#[cfg(feature = "sqlite-broker")]
+pub mod authorized_action_executor;
 pub mod broker;
 #[cfg(feature = "sqlite-broker")]
 pub mod broker_sqlite;

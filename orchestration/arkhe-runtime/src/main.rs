@@ -1,6 +1,7 @@
 use arkhe_core::CanonicalEncode;
 use arkhe_kernel::ContainmentGate;
 use arkhe_runtime::{
+    ap2_role_connector::build_ap2_role_router_from_env,
     control_plane::{
         self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
         PgBrokerDispatchEnqueue,
@@ -88,6 +89,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if actor.trim().is_empty() {
         return Err("ARKHE_ACTOR is required".into());
     }
+    let (policy_resolver, policy) =
+        load_runtime_policy_from_env().map_err(std::io::Error::other)?;
     let tenant_id = env::var("ARKHE_TENANT_ID")?;
     let db_url = env::var("DATABASE_URL")?;
     let store = Arc::new(
@@ -124,8 +127,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         token: token.clone(),
         actor: actor.clone(),
     }));
-    let (policy_resolver, policy) =
-        load_runtime_policy_from_env().map_err(std::io::Error::other)?;
     let api_token_for_mount = token.clone();
     let actor_for_mount = actor.clone();
     let store_for_mount = store.clone();
@@ -141,6 +142,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         dispatch: None,
     });
     let app = build_router(state).merge(control_plane_routes);
+
+    let app = match build_ap2_role_router_from_env(&api_token_for_mount)
+        .map_err(std::io::Error::other)?
+    {
+        Some((role_url, ap2_router)) => {
+            println!("Mounted /v1/ap2/* role connector proxy (upstream={role_url})");
+            app.merge(ap2_router)
+        }
+        None => app,
+    };
 
     #[cfg(feature = "sqlite-activation")]
     let app = match arkhe_runtime::solana_swap_gateway::build_router_from_env(&api_token_for_mount)
