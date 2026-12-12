@@ -545,9 +545,7 @@ pub async fn replay_pending_mirrors(
 
 /// Spawn a background worker that periodically replays any failed `PgWormGraph`
 /// mirror writes retained in local SQLite WAL without re-executing external effects.
-pub fn spawn_mirror_replay_worker(
-    state: Arc<GovernedGatewayState>,
-) -> tokio::task::JoinHandle<()> {
+pub fn spawn_mirror_replay_worker(state: Arc<GovernedGatewayState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -947,8 +945,13 @@ async fn governed_execute(
 
     #[cfg(feature = "sqlite-dispatch")]
     enum DispatchEffectFailure {
-        AlreadyUncertain { operation_id: String },
-        EffectUncertain { operation_id: String, reason: String },
+        AlreadyUncertain {
+            operation_id: String,
+        },
+        EffectUncertain {
+            operation_id: String,
+            reason: String,
+        },
         Conflict(String),
     }
 
@@ -1786,18 +1789,12 @@ async fn admin_kill_switch_get(
             Json(json!({ "error": "dispatch broker lock poisoned" })),
         )
     })?;
-    let ks: GlobalKillSwitchState = guard.global_kill_switch_state().map_err(|e| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": e })),
-        )
-    })?;
-    let audit = guard.kill_switch_audit_log().map_err(|e| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": e })),
-        )
-    })?;
+    let ks: GlobalKillSwitchState = guard
+        .global_kill_switch_state()
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
+    let audit = guard
+        .kill_switch_audit_log()
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
     Ok(Json(json!({
         "kill_switch": ks,
         "audit_entries": audit.len(),
@@ -1826,12 +1823,7 @@ async fn admin_kill_switch_disengage(
     })?;
     let next = guard
         .disengage_global_kill_switch_as(&operator, &req.reason, now_ns)
-        .map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": e })),
-            )
-        })?;
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
     Ok(Json(next))
 }
 
@@ -1857,12 +1849,7 @@ async fn admin_kill_switch_engage(
     })?;
     let next = guard
         .engage_global_kill_switch_as(&operator, &req.reason, now_ns)
-        .map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": e })),
-            )
-        })?;
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
     Ok(Json(next))
 }
 
@@ -1884,12 +1871,9 @@ async fn admin_list_uncertain(
             Json(json!({ "error": "dispatch broker lock poisoned" })),
         )
     })?;
-    let rows = guard.list_uncertain().map_err(|e| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": e })),
-        )
-    })?;
+    let rows = guard
+        .list_uncertain()
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
     let uncertain: Vec<UncertainDispatchDto> = rows
         .into_iter()
         .map(|row| UncertainDispatchDto {
@@ -1917,16 +1901,18 @@ async fn admin_reconcile_uncertain(
         ));
     };
 
-    req.verdict.verify(&state.operator_trust).map_err(|reason| {
-        (
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "decision": "REJECTED",
-                "error": "invalid_reconciliation_verdict",
-                "reason": reason,
-            })),
-        )
-    })?;
+    req.verdict
+        .verify(&state.operator_trust)
+        .map_err(|reason| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "decision": "REJECTED",
+                    "error": "invalid_reconciliation_verdict",
+                    "reason": reason,
+                })),
+            )
+        })?;
 
     let operation = Digest32(parse_hex32(&req.verdict.operation_hex).ok_or_else(|| {
         (
