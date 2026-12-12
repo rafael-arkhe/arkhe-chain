@@ -9,7 +9,7 @@ use arkhe_core::{
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver};
 use arkhe_kernel::{
-    broker::{CapabilityBroker, CapabilityExecutor},
+    broker::{AsyncCapabilityBroker, AsyncCapabilityExecutor, CapabilityExecutor},
     ContainmentGate,
 };
 use axum::{
@@ -21,7 +21,6 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tokio::sync::Mutex;
 
 /// Host-isolated payment provider configuration. Agent processes never receive
 /// `provider_endpoint` or `provider_api_key` and cannot override them via intent
@@ -102,7 +101,11 @@ impl HostPaymentExecutor {
         })
     }
 
-    fn dispatch(&self, intent: &WorkIntent, action_kind: Option<&str>) -> Result<Vec<u8>, String> {
+    async fn dispatch_async(
+        &self,
+        intent: &WorkIntent,
+        action_kind: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
         let payload = json!({
             "provider": self.config.provider_name,
             "operation_id": intent.operation_id().to_hex(),
@@ -112,28 +115,22 @@ impl HostPaymentExecutor {
             "action_kind": action_kind,
         });
         if let Some(endpoint) = &self.config.provider_endpoint {
-            let client = self.client.clone();
-            let api_key = self.config.provider_api_key.clone();
-            let url = endpoint.clone();
-            let body = payload.clone();
-            let response_bytes = tokio::task::block_in_place(|| {
-                self.handle.block_on(async move {
-                    let resp = client
-                        .post(&url)
-                        .bearer_auth(&api_key)
-                        .json(&body)
-                        .send()
-                        .await
-                        .map_err(|e| format!("provider dispatch failed: {e}"))?;
-                    if !resp.status().is_success() {
-                        return Err(format!("provider rejected dispatch: {}", resp.status()));
-                    }
-                    resp.bytes()
-                        .await
-                        .map(|b| b.to_vec())
-                        .map_err(|e| format!("provider response read failed: {e}"))
-                })
-            })?;
+            let resp = self
+                .client
+                .post(endpoint)
+                .bearer_auth(&self.config.provider_api_key)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| format!("provider dispatch failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("provider rejected dispatch: {}", resp.status()));
+            }
+            let response_bytes = resp
+                .bytes()
+                .await
+                .map(|b| b.to_vec())
+                .map_err(|e| format!("provider response read failed: {e}"))?;
             return Ok(response_bytes);
         }
         // Deterministic local host-isolated receipt (never exposes raw API key).
@@ -147,6 +144,25 @@ impl HostPaymentExecutor {
             "action_kind": action_kind,
         });
         serde_json::to_vec(&receipt).map_err(|e| e.to_string())
+    }
+
+    fn dispatch(&self, intent: &WorkIntent, action_kind: Option<&str>) -> Result<Vec<u8>, String> {
+        tokio::task::block_in_place(|| self.handle.block_on(self.dispatch_async(intent, action_kind)))
+    }
+}
+
+#[async_trait::async_trait]
+impl AsyncCapabilityExecutor for HostPaymentExecutor {
+    async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
+        self.dispatch_async(intent, None).await
+    }
+
+    async fn execute_authenticated(
+        &self,
+        intent: &WorkIntent,
+        action: &arkhe_verify_core::policy::Action,
+    ) -> Result<Vec<u8>, String> {
+        self.dispatch_async(intent, Some(&action.module_id)).await
     }
 }
 
@@ -168,9 +184,9 @@ pub struct BrokerServiceState<R, E, X>
 where
     R: PolicyResolver + Send + Sync + 'static,
     E: EvidenceReader + Send + Sync + 'static,
-    X: CapabilityExecutor + Send + 'static,
+    X: AsyncCapabilityExecutor + Send + Sync + 'static,
 {
-    pub broker: Mutex<CapabilityBroker<R, PgDispatchJournal, X>>,
+    pub broker: AsyncCapabilityBroker<R, Arc<PgDispatchJournal>, X>,
     pub journal_admin: Arc<PgDispatchJournal>,
     pub evidence: Arc<E>,
     pub policy: PolicyBinding,
@@ -216,7 +232,7 @@ async fn broker_health<R, E, X>(
 where
     R: PolicyResolver + Send + Sync + 'static,
     E: EvidenceReader + Send + Sync + 'static,
-    X: CapabilityExecutor + Send + 'static,
+    X: AsyncCapabilityExecutor + Send + Sync + 'static,
 {
     check_bearer(&headers, &state.api_token)?;
     let ks = state
@@ -240,11 +256,11 @@ async fn execute_payment_handler<R, E, X>(
 where
     R: PolicyResolver + Send + Sync + 'static,
     E: EvidenceReader + Send + Sync + 'static,
-    X: CapabilityExecutor + Send + 'static,
+    X: AsyncCapabilityExecutor + Send + Sync + 'static,
 {
     check_bearer(&headers, &state.api_token)?;
-    let mut broker = state.broker.lock().await;
-    let receipt = broker
+    let receipt = state
+        .broker
         .execute_payment(
             &req.intent,
             &req.worker_record,
@@ -278,7 +294,7 @@ async fn kill_switch_get<R, E, X>(
 where
     R: PolicyResolver + Send + Sync + 'static,
     E: EvidenceReader + Send + Sync + 'static,
-    X: CapabilityExecutor + Send + 'static,
+    X: AsyncCapabilityExecutor + Send + Sync + 'static,
 {
     check_bearer(&headers, &state.admin_token)?;
     let ks = state
@@ -297,7 +313,7 @@ async fn kill_switch_engage<R, E, X>(
 where
     R: PolicyResolver + Send + Sync + 'static,
     E: EvidenceReader + Send + Sync + 'static,
-    X: CapabilityExecutor + Send + 'static,
+    X: AsyncCapabilityExecutor + Send + Sync + 'static,
 {
     check_bearer(&headers, &state.admin_token)?;
     let ks = state
@@ -316,7 +332,7 @@ async fn kill_switch_disengage<R, E, X>(
 where
     R: PolicyResolver + Send + Sync + 'static,
     E: EvidenceReader + Send + Sync + 'static,
-    X: CapabilityExecutor + Send + 'static,
+    X: AsyncCapabilityExecutor + Send + Sync + 'static,
 {
     check_bearer(&headers, &state.admin_token)?;
     let ks = state
@@ -331,7 +347,7 @@ pub fn router<R, E, X>(state: Arc<BrokerServiceState<R, E, X>>) -> Router
 where
     R: PolicyResolver + Send + Sync + 'static,
     E: EvidenceReader + Send + Sync + 'static,
-    X: CapabilityExecutor + Send + 'static,
+    X: AsyncCapabilityExecutor + Send + Sync + 'static,
 {
     Router::new()
         .route("/v1/broker/health", get(broker_health::<R, E, X>))
@@ -352,10 +368,10 @@ where
         .layer(DefaultBodyLimit::max(262_144))
 }
 
-pub fn build_broker<R: PolicyResolver, X: CapabilityExecutor>(
+pub fn build_broker<R: PolicyResolver, X: AsyncCapabilityExecutor>(
     resolver: R,
-    journal: PgDispatchJournal,
+    journal: Arc<PgDispatchJournal>,
     executor: X,
-) -> CapabilityBroker<R, PgDispatchJournal, X> {
-    CapabilityBroker::new(ContainmentGate::new(resolver), journal, executor)
+) -> AsyncCapabilityBroker<R, Arc<PgDispatchJournal>, X> {
+    AsyncCapabilityBroker::new(ContainmentGate::new(resolver), journal, executor)
 }

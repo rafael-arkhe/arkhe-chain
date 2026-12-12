@@ -18,7 +18,6 @@ use arkhe_runtime::{
 };
 use arkhe_wormgraph::postgres::PgWormGraph;
 use std::{env, sync::Arc};
-use tokio::sync::Mutex;
 
 #[derive(Clone)]
 struct PaymentPolicyResolver {
@@ -87,11 +86,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await
             .map_err(std::io::Error::other)?,
     );
-    let journal = PgDispatchJournal::connect(&database_url, &tenant_id, initial_mode)
-        .await
-        .map_err(std::io::Error::other)?;
-    let journal_admin = Arc::new(
-        PgDispatchJournal::from_pool(journal.pool().clone(), &tenant_id, initial_mode)
+    let journal = Arc::new(
+        PgDispatchJournal::connect(&database_url, &tenant_id, initial_mode)
             .await
             .map_err(std::io::Error::other)?,
     );
@@ -102,11 +98,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         payment_policy,
         expected_policy_digest: policy_digest,
     };
-    let broker = build_broker(resolver, journal, executor);
+    let broker = build_broker(resolver, Arc::clone(&journal), executor);
 
     let state = Arc::new(BrokerServiceState {
-        broker: Mutex::new(broker),
-        journal_admin,
+        broker,
+        journal_admin: journal,
         evidence,
         policy,
         api_token,

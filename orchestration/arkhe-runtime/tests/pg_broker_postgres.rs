@@ -56,7 +56,7 @@ async fn multi_node_pg_broker_atomic_mandate_nonce_and_kill_switch() {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let database = format!("broker_test_{suffix}");
     let login = format!("broker_login_{suffix}");
-    sqlx::query(&format!("CREATE DATABASE {database}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
         .execute(&setup)
         .await
         .unwrap();
@@ -71,15 +71,15 @@ async fn multi_node_pg_broker_atomic_mandate_nonce_and_kill_switch() {
         .run(&admin_pool)
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE ROLE {login} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT"
-    ))
+    )))
     .execute(&admin_pool)
     .await
     .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "GRANT arkhe_append, arkhe_read, arkhe_broker TO {login}"
-    ))
+    )))
     .execute(&admin_pool)
     .await
     .unwrap();

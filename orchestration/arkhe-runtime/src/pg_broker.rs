@@ -5,7 +5,7 @@
 //! Rejects login roles with superuser, bypassrls, createrole, or createdb privileges.
 use arkhe_core::Digest32;
 use arkhe_kernel::{
-    broker::{DispatchJournal, Reservation},
+    broker::{AsyncDispatchJournal, DispatchJournal, Reservation},
     kill_switch_model::{
         decide_complete, decide_reserve, decide_toggle, evaluate_kill_switch, CompleteOutcome,
         ObservedKillSwitch, ReserveOutcome, SlotState, ToggleOutcome,
@@ -13,7 +13,7 @@ use arkhe_kernel::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{postgres::PgPoolOptions, PgPool, Postgres, Row, Transaction};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Mutex};
 use tokio::runtime::Handle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +56,7 @@ pub struct PgDispatchJournal {
     pool: PgPool,
     tenant: String,
     handle: Handle,
-    owners: HashMap<(String, Digest32), String>,
+    owners: Mutex<HashMap<(String, Digest32), String>>,
 }
 
 impl PgDispatchJournal {
@@ -106,7 +106,7 @@ impl PgDispatchJournal {
             pool,
             tenant: tenant.to_owned(),
             handle: Handle::current(),
-            owners: HashMap::new(),
+            owners: Mutex::new(HashMap::new()),
         };
         journal.ensure_kill_switch_initialized(initial_mode).await?;
         Ok(journal)
@@ -385,7 +385,7 @@ impl PgDispatchJournal {
     }
 
     async fn reserve_inner_async(
-        &mut self,
+        &self,
         caller: &str,
         operation: Digest32,
         binding: Digest32,
@@ -578,23 +578,34 @@ impl PgDispatchJournal {
         }
 
         tx.commit().await.map_err(|e| e.to_string())?;
-        self.owners.insert((caller.to_owned(), operation), owner);
+        {
+            let mut owners = self
+                .owners
+                .lock()
+                .map_err(|_| "dispatch owner lock poisoned".to_string())?;
+            owners.insert((caller.to_owned(), operation), owner);
+        }
         Ok(Reservation::Acquired)
     }
 
     pub async fn complete_async(
-        &mut self,
+        &self,
         caller: &str,
         operation: Digest32,
         binding: Digest32,
         receipt: &[u8],
     ) -> Result<(), String> {
         let slot = (caller.to_owned(), operation);
-        let owner = self
-            .owners
-            .get(&slot)
-            .ok_or("journal handle does not own reservation")?
-            .clone();
+        let owner = {
+            let owners = self
+                .owners
+                .lock()
+                .map_err(|_| "dispatch owner lock poisoned".to_string())?;
+            owners
+                .get(&slot)
+                .ok_or("journal handle does not own reservation")?
+                .clone()
+        };
         let mut tx = self.begin_broker_tx().await?;
         let ks = Self::read_observed_kill_switch_tx(&mut tx, &self.tenant)
             .await
@@ -625,8 +636,83 @@ impl PgDispatchJournal {
             return Err("invalid broker completion transition".into());
         }
         tx.commit().await.map_err(|e| e.to_string())?;
-        self.owners.remove(&slot);
+        {
+            let mut owners = self
+                .owners
+                .lock()
+                .map_err(|_| "dispatch owner lock poisoned".to_string())?;
+            owners.remove(&slot);
+        }
         Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl AsyncDispatchJournal for PgDispatchJournal {
+    async fn check_global_kill_switch(&self) -> Result<(), String> {
+        self.check_global_kill_switch_async().await
+    }
+
+    async fn reserve(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+    ) -> Result<Reservation, String> {
+        self.reserve_inner_async(caller, operation, binding, None, None)
+            .await
+    }
+
+    async fn reserve_authenticated(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        nonce: Digest32,
+    ) -> Result<Reservation, String> {
+        self.reserve_inner_async(caller, operation, binding, None, Some(nonce))
+            .await
+    }
+
+    async fn reserve_payment(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        closed_mandate: Digest32,
+        nonce: Option<Digest32>,
+    ) -> Result<Reservation, String> {
+        self.reserve_inner_async(caller, operation, binding, Some(closed_mandate), nonce)
+            .await
+    }
+
+    async fn reserve_payment_authenticated(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        closed_mandate: Digest32,
+        nonce: Digest32,
+    ) -> Result<Reservation, String> {
+        self.reserve_inner_async(
+            caller,
+            operation,
+            binding,
+            Some(closed_mandate),
+            Some(nonce),
+        )
+        .await
+    }
+
+    async fn complete(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        receipt: &[u8],
+    ) -> Result<(), String> {
+        self.complete_async(caller, operation, binding, receipt)
+            .await
     }
 }
 
@@ -666,6 +752,7 @@ impl DispatchJournal for PgDispatchJournal {
         operation: Digest32,
         binding: Digest32,
         closed_mandate: Digest32,
+        nonce: Option<Digest32>,
     ) -> Result<Reservation, String> {
         let handle = self.handle.clone();
         tokio::task::block_in_place(|| {
@@ -674,7 +761,7 @@ impl DispatchJournal for PgDispatchJournal {
                 operation,
                 binding,
                 Some(closed_mandate),
-                None,
+                nonce,
             ))
         })
     }

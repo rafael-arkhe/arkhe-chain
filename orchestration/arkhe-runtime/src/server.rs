@@ -20,7 +20,7 @@ use arkhe_core::{
 use arkhe_exec_adapter::{invariants::NoDirectIdentifier, InvariantProfile, Registry};
 use arkhe_governance::PolicyBinding;
 use arkhe_kernel::{
-    broker::{CapabilityExecutor, DispatchJournal, Reservation},
+    broker::{AsyncCapabilityExecutor, AsyncDispatchJournal, Reservation},
     classify, AuthorizationDecision, Classification,
 };
 use arkhe_wormgraph::{postgres::PgWormGraph, retention::RetentionPolicy};
@@ -36,13 +36,12 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::Mutex;
 
 /// Optional host-owned PostgreSQL dispatch pipeline attached to the live runtime.
 /// Credentials stay on the host executor; never accepted from agent payloads.
 pub struct LiveDispatchPipeline {
-    pub journal: PgDispatchJournal,
-    pub executor: Box<dyn CapabilityExecutor + Send>,
+    pub journal: Arc<PgDispatchJournal>,
+    pub executor: Arc<dyn AsyncCapabilityExecutor>,
 }
 
 pub struct LiveState {
@@ -52,7 +51,7 @@ pub struct LiveState {
     pub token: String,
     pub actor: String,
     pub retention: RetentionPolicy,
-    pub dispatch: Option<Arc<Mutex<LiveDispatchPipeline>>>,
+    pub dispatch: Option<Arc<LiveDispatchPipeline>>,
 }
 
 type ApiError = (StatusCode, &'static str);
@@ -180,9 +179,10 @@ async fn commit(
         });
 
         if let Some(dispatch) = &s.dispatch {
-            let mut pipe = dispatch.lock().await;
-            pipe.journal
+            dispatch
+                .journal
                 .check_global_kill_switch()
+                .await
                 .map_err(|_| (StatusCode::FORBIDDEN, "dispatch kill switch engaged"))?;
 
             let mut binding_bytes = work.intent.parameters_digest.0.to_vec();
@@ -191,9 +191,10 @@ async fn commit(
             let binding = Digest32::blake3(b"AKG:RUNTIME:DISPATCH:v1\0", &binding_bytes);
             let op_id = work.intent.operation_id();
 
-            let reservation = pipe
+            let reservation = dispatch
                 .journal
                 .reserve(&work.intent.requested_by, op_id, binding)
+                .await
                 .map_err(|_| (StatusCode::CONFLICT, "dispatch reservation rejected"))?;
 
             let exec_receipt = match reservation {
@@ -205,12 +206,15 @@ async fn commit(
                     ));
                 }
                 Reservation::Acquired => {
-                    let out = pipe
+                    let out = dispatch
                         .executor
                         .execute(&work.intent)
+                        .await
                         .map_err(|_| (StatusCode::BAD_GATEWAY, "external dispatch uncertain"))?;
-                    pipe.journal
+                    dispatch
+                        .journal
                         .complete(&work.intent.requested_by, op_id, binding, &out)
+                        .await
                         .map_err(|_| {
                             (
                                 StatusCode::SERVICE_UNAVAILABLE,
