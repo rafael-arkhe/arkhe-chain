@@ -1,0 +1,95 @@
+{
+  "schema_version": "1.0.0",
+  "module": "arkhe-perception",
+  "overall_status": "PASS",
+  "passed_invariants": 6,
+  "total_invariants": 6,
+  "invariants": [
+    {
+      "id": "PC-1",
+      "name": "Base temporal comum e rejeição de skew",
+      "status": "PASS",
+      "threshold": "|t_i - t_j| <= 5.00 ms",
+      "measured": "rejeicoes_skew=1",
+      "details": "Validador monotônico em nanossegundos aceitou amostras alinhadas e rejeitou fusão acima do limiar."
+    },
+    {
+      "id": "PC-2",
+      "name": "Timestamp no ponto de captura",
+      "status": "PASS",
+      "threshold": "capture -> timestamp p99 <= 0.200 ms",
+      "measured": "p99=0.0002 ms (max=0.0005 ms)",
+      "details": "Latência medida em 298 amostras de IMU e câmera estéreo."
+    },
+    {
+      "id": "PC-3",
+      "name": "Isolamento do loop EKF sob atraso de câmera de 500 ms",
+      "status": "PASS",
+      "threshold": "EKF ~1 kHz (>= 850 Hz) sem bloqueio sob atraso de 500 ms",
+      "measured": "1000.9 Hz (601 ciclos em 600 ms)",
+      "details": "Barramento lock-free manteve o tier proprioceptivo livre de bloqueio durante atraso de 500 ms na câmera."
+    },
+    {
+      "id": "PC-4",
+      "name": "Orçamento de latência do tier proprioceptivo (IMU + EKF + fusão)",
+      "status": "PASS",
+      "threshold": "p99 <= 2.000 ms",
+      "measured": "p50=0.0014 ms, p95=0.0021 ms, p99=0.0106 ms (mcu_consumidos=251)",
+      "details": "Execução em thread dedicada sem alocação dinâmica nem locks bloqueantes no caminho crítico."
+    },
+    {
+      "id": "PC-5",
+      "name": "Orçamento de latência do tier de detecção (estéreo + YOLOv8 + mapa de obstáculos)",
+      "status": "PASS",
+      "threshold": "p95 <= 35.000 ms",
+      "measured": "p50=0.0049 ms, p95=0.0090 ms, p99=0.0751 ms",
+      "details": "Pipeline assíncrono processou 47 quadros estéreo com projeção 3D de obstáculos."
+    },
+    {
+      "id": "PC-6",
+      "name": "Continuidade do MCU e degradação graciosa com câmera offline",
+      "status": "PASS",
+      "threshold": "entrega contínua ao MCU, snapshot obsoleto e registro em WorkerExecutionRecord",
+      "measured": "pacotes_mcu=201, snapshot_obsoleto=true, registros_falha=6",
+      "details": "Tier proprioceptivo manteve entrega contínua ao MCU com câmera desconectada e falha registrada em WorkerExecutionRecord."
+    }
+  ],
+  "latency_breakdown": [
+    {
+      "stage": "capture_to_timestamp",
+      "tier": "capture_adapters",
+      "sample_count": 298,
+      "p50_ms": 0.000048,
+      "p95_ms": 0.000057,
+      "p99_ms": 0.000154,
+      "max_ms": 0.000456,
+      "budget_metric": "p99",
+      "budget_ms": 0.2,
+      "status": "PASS"
+    },
+    {
+      "stage": "imu_ekf_fusion",
+      "tier": "proprioceptive_1khz",
+      "sample_count": 251,
+      "p50_ms": 0.00145,
+      "p95_ms": 0.002118,
+      "p99_ms": 0.010599,
+      "max_ms": 0.050684,
+      "budget_metric": "p99",
+      "budget_ms": 2.0,
+      "status": "PASS"
+    },
+    {
+      "stage": "stereo_yolov8_obstacle_map",
+      "tier": "vision_detection_async",
+      "sample_count": 47,
+      "p50_ms": 0.004862,
+      "p95_ms": 0.00898,
+      "p99_ms": 0.075067,
+      "max_ms": 0.075067,
+      "budget_metric": "p95",
+      "budget_ms": 35.0,
+      "status": "PASS"
+    }
+  ]
+}

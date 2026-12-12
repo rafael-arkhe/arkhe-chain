@@ -445,9 +445,9 @@ pub fn verify_with_sidecar_verdict(
             "sidecar verdict requires schema 1".into(),
         ));
     }
-    if sidecar.profile != SIDECAR_PROFILE {
+    if sidecar.profile != STANDARD_PROFILE {
         return Err(VerifyError::Unsupported(format!(
-            "sidecar verdict profile must be {SIDECAR_PROFILE}"
+            "sidecar verdict profile must be {STANDARD_PROFILE}"
         )));
     }
     if !sidecar.ocsp_network_disabled {

@@ -16,5 +16,6 @@ arkhe-verify-core = { path = "../../../verification/crates/arkhe-verify-core" }
 arkhe-core = { path = "../../../kernel/arkhe-core" }
 arkhe-kernel = { path = "../../../kernel/arkhe-kernel" }
 arkhe-governance = { path = "../../../governance/arkhe-governance" }
+arkhe-perception = { path = "../../../cognition/arkhe-perception" }
 serde.workspace = true
 serde_json.workspace = true
