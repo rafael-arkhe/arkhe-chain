@@ -1,0 +1,4 @@
+stage,tier,sample_count,p50_ms,p95_ms,p99_ms,max_ms,budget_metric,budget_ms,status
+capture_to_timestamp,capture_adapters,298,0.000048,0.000062,0.000087,0.000162,p99,0.200,PASS
+imu_ekf_fusion,proprioceptive_1khz,251,0.000901,0.001821,0.002690,0.094291,p99,2.000,PASS
+stereo_yolov8_obstacle_map,vision_detection_async,47,0.004858,0.006083,0.012313,0.012313,p95,35.000,PASS

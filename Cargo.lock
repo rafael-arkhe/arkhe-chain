@@ -601,6 +601,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-cognition-sdk",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -620,6 +621,7 @@ dependencies = [
  "arkhe-ethercat-bus",
  "arkhe-governance",
  "arkhe-kernel",
+ "arkhe-perception",
  "arkhe-verify-core",
  "ed25519-dalek 2.2.0",
  "serde",
@@ -649,6 +651,7 @@ dependencies = [
  "arkhe-exec-adapter",
  "arkhe-governance",
  "arkhe-kernel",
+ "arkhe-l10n",
  "arkhe-learning",
  "arkhe-metacognition",
  "arkhe-perception",
@@ -2866,6 +2869,16 @@ checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "errno-dragonfly"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa68f1b12764fab894d2755d2518754e71b4fd80ecfb822714a1206c2aab39bf"
+dependencies = [
+ "cc",
+ "libc",
 ]
 
 [[package]]
@@ -6551,7 +6564,7 @@ dependencies = [
  "bitflags 2.13.2",
  "errno 0.3.14",
  "libc",
- "linux-raw-sys",
+ "linux-raw-sys 0.12.1",
  "windows-sys 0.61.2",
 ]
 
@@ -6751,19 +6764,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "sec1"
-version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3e97a565f76233a6003f9f5c54be1d9c5bdfa3eccfb189469f11ec4901c47dc"
-dependencies = [
- "base16ct 0.2.0",
- "der 0.7.10",
- "generic-array",
- "subtle",
- "zeroize",
 ]
 
 [[package]]
@@ -7736,7 +7736,7 @@ dependencies = [
  "fastrand",
  "getrandom 0.4.3",
  "once_cell",
- "rustix",
+ "rustix 1.1.6",
  "windows-sys 0.61.2",
 ]
 

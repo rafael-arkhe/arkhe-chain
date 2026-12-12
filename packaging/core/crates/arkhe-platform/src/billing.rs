@@ -20,7 +20,71 @@ use std::sync::Mutex;
 pub const CLOUD_INVOICE_SCHEMA: &str = "arkhe-invoice/v1";
 pub const STRIPE_METER_EVENT_SCHEMA: &str = "arkhe-stripe-meter-event/v1";
 
-/// Configuration for Stripe metered billing and webhook verification.
+/// Commercial plan tiers supported for static Stripe Payment Links and `tenant_billing_accounts`.
+pub const ALLOWED_PLAN_TIERS: [&str; 3] = ["starter", "pro", "enterprise"];
+
+/// Subscription statuses matching `tenant_billing_accounts` CHECK constraint.
+pub const ALLOWED_SUBSCRIPTION_STATUSES: [&str; 8] = [
+    "incomplete",
+    "incomplete_expired",
+    "trialing",
+    "active",
+    "past_due",
+    "canceled",
+    "unpaid",
+    "paused",
+];
+
+/// Validate that a configured Stripe Payment Link or Customer Portal URL uses
+/// `https://` and an allowed Stripe hosted domain (`buy.stripe.com` or `billing.stripe.com`).
+pub fn validate_stripe_hosted_url(raw_url: &str) -> anyhow::Result<()> {
+    if raw_url.is_empty()
+        || raw_url.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        anyhow::bail!("stripe hosted url must be non-empty without whitespace or control characters");
+    }
+    let Some(without_scheme) = raw_url.strip_prefix("https://") else {
+        anyhow::bail!("stripe hosted url must use https://");
+    };
+    if without_scheme.contains('#') {
+        anyhow::bail!("stripe hosted url must not contain URL fragments");
+    }
+    let split_idx = without_scheme
+        .find(['/', '?'])
+        .unwrap_or(without_scheme.len());
+    let authority = &without_scheme[..split_idx];
+    let rest = &without_scheme[split_idx..];
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains(':')
+        || authority.contains('\\')
+    {
+        anyhow::bail!("stripe hosted url has invalid authority");
+    }
+    let host = authority.to_ascii_lowercase();
+    if !matches!(host.as_str(), "buy.stripe.com" | "billing.stripe.com") {
+        anyhow::bail!(
+            "stripe hosted url host '{host}' is not an allowed Stripe domain (buy.stripe.com or billing.stripe.com)"
+        );
+    }
+    if !rest.starts_with('/') || rest.len() <= 1 {
+        anyhow::bail!("stripe hosted url must include a non-empty path");
+    }
+    Ok(())
+}
+
+/// Append `client_reference_id=<tenant_id>` to a validated Stripe Payment Link URL.
+pub fn build_payment_link_url(base_url: &str, tenant_id: &str) -> anyhow::Result<String> {
+    validate_stripe_hosted_url(base_url)?;
+    if !valid_id(tenant_id) {
+        anyhow::bail!("tenant_id '{tenant_id}' is not a valid tenant identifier");
+    }
+    let sep = if base_url.contains('?') { '&' } else { '?' };
+    Ok(format!("{base_url}{sep}client_reference_id={tenant_id}"))
+}
+
+/// Configuration for Stripe metered billing, static Payment Links, Customer Portal,
+/// and webhook verification.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct StripeBillingConfig {
@@ -31,6 +95,10 @@ pub struct StripeBillingConfig {
     pub unit_price_minor: i64,
     #[serde(default = "default_webhook_tolerance")]
     pub webhook_tolerance_seconds: i64,
+    #[serde(default)]
+    pub payment_links: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_portal_url: Option<String>,
 }
 
 fn default_webhook_tolerance() -> i64 {
@@ -53,6 +121,19 @@ impl StripeBillingConfig {
         }
         if self.webhook_tolerance_seconds <= 0 || self.webhook_tolerance_seconds > 3600 {
             anyhow::bail!("webhook_tolerance_seconds must be 1..=3600");
+        }
+        for (tier, url) in &self.payment_links {
+            if !ALLOWED_PLAN_TIERS.contains(&tier.as_str()) {
+                anyhow::bail!(
+                    "unsupported payment link tier '{tier}'; expected one of starter, pro, enterprise"
+                );
+            }
+            validate_stripe_hosted_url(url)
+                .map_err(|e| anyhow::anyhow!("invalid payment link for tier '{tier}': {e}"))?;
+        }
+        if let Some(portal_url) = &self.customer_portal_url {
+            validate_stripe_hosted_url(portal_url)
+                .map_err(|e| anyhow::anyhow!("invalid customer_portal_url: {e}"))?;
         }
         Ok(())
     }
@@ -412,6 +493,7 @@ struct LedgerState {
     events: Vec<LedgerMeterEvent>,
     event_index: HashMap<(String, String), usize>,
     processed_webhooks: HashSet<String>,
+    processed_outcomes: BTreeMap<String, WebhookApplyOutcome>,
     invoices: BTreeMap<String, SettledInvoice>,
     accounts: BTreeMap<String, TenantBillingAccount>,
 }
@@ -818,6 +900,10 @@ impl BillingLedger {
     }
 }
 
+fn json_str<'a>(val: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    val.get(key).and_then(|v| v.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -831,6 +917,8 @@ mod tests {
             currency: "USD".into(),
             unit_price_minor: 25,
             webhook_tolerance_seconds: 300,
+            payment_links: BTreeMap::new(),
+            customer_portal_url: None,
         }
     }
 

@@ -6,6 +6,7 @@
 //! compile-time query.
 
 pub mod cloud;
+pub mod http_error;
 pub use cloud::{CloudState, MetricsRegistry};
 
 use arkhe_flow::{
@@ -91,6 +92,8 @@ pub fn router_with(state: AppState) -> Router {
         .route("/metrics", get(cloud::metrics_http))
         .route("/v1/verify", post(verify_http))
         .route("/v1/auth/revoke", post(cloud::revoke_token_http))
+        .route("/v1/billing/plans", get(cloud::billing_plans_http))
+        .route("/v1/billing/portal", get(cloud::billing_portal_http))
         .route("/v1/billing/webhooks/stripe", post(cloud::stripe_webhook_http))
         .with_state(state)
 }
@@ -288,6 +291,15 @@ pub fn judge_with_rosters(
     request: &VerifyRequest,
     rosters: Option<&TenantRosters>,
 ) -> Verdict {
+    judge_with_rosters_localized(request, rosters, arkhe_l10n::Locale::PtBr)
+}
+
+/// Evaluate a verification request with localized multi-tenant notes.
+pub fn judge_with_rosters_localized(
+    request: &VerifyRequest,
+    rosters: Option<&TenantRosters>,
+    locale: arkhe_l10n::Locale,
+) -> Verdict {
     let mut verdict = verify(VerifyInput {
         receipt: &request.receipt,
         trust: &request.trust,
@@ -391,7 +403,8 @@ pub(crate) struct AuthenticatedCaller {
 pub(crate) fn authenticate_request(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<Option<AuthenticatedCaller>, (StatusCode, &'static str)> {
+) -> Result<Option<AuthenticatedCaller>, http_error::HttpApiError> {
+    let locale = http_error::resolve_locale(headers);
     let auth_enabled = state.cloud.oidc.is_some()
         || state.cloud.kms_keyring.is_some()
         || state.caller_auth.is_some();
@@ -493,7 +506,7 @@ pub(crate) fn authenticate_request(
             .metrics
             .auth_rejected_invalid
             .fetch_add(1, Ordering::Relaxed);
-        return Err((
+        return Err(http_error::HttpApiError::new(
             StatusCode::UNAUTHORIZED,
             "falha na verificação da credencial do chamador",
         ));
@@ -512,17 +525,14 @@ async fn verify_http(
     use axum::response::IntoResponse;
 
     let started = Instant::now();
+    let locale = http_error::resolve_locale(&headers);
     let traceparent = cloud::resolve_traceparent(&headers);
 
     // P-03 / Cloud IAM: Authenticate caller strictly BEFORE rate limit, seat checks, and verdict.
     let caller = match authenticate_request(&state, &headers) {
         Ok(c) => c,
-        Err((status, msg)) => {
-            let mut resp = (status, Json(json!({"error": msg}))).into_response();
-            if let Ok(hv) = HeaderValue::from_str(&traceparent) {
-                resp.headers_mut().insert("traceparent", hv);
-            }
-            return resp;
+        Err(err) => {
+            return err.with_header("traceparent", &traceparent).into_response();
         }
     };
 
@@ -547,24 +557,18 @@ async fn verify_http(
                 .metrics
                 .rate_limit_rejected
                 .fetch_add(1, Ordering::Relaxed);
-            let mut resp = (
+            return http_error::HttpApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(json!({
                     "error": "limite de taxa do tenant excedido",
                     "retry_after_seconds": decision.retry_after_seconds
                 })),
             )
-                .into_response();
-            if let Ok(hv) = HeaderValue::from_str(&decision.retry_after_seconds.to_string()) {
-                resp.headers_mut().insert("retry-after", hv);
-            }
-            if let Ok(hv) = HeaderValue::from_str("0") {
-                resp.headers_mut().insert("x-ratelimit-remaining", hv);
-            }
-            if let Ok(hv) = HeaderValue::from_str(&traceparent) {
-                resp.headers_mut().insert("traceparent", hv);
-            }
-            return resp;
+            .with_field("retry_after_seconds", json!(decision.retry_after_seconds))
+            .with_header("retry-after", &decision.retry_after_seconds.to_string())
+            .with_header("x-ratelimit-remaining", "0")
+            .with_header("traceparent", &traceparent)
+            .into_response();
         }
         rate_limit_remaining = Some(decision.remaining);
     }
@@ -580,11 +584,12 @@ async fn verify_http(
                 .metrics
                 .auth_rejected_cross_seat
                 .fetch_add(1, Ordering::Relaxed);
-            return (
+            return http_error::HttpApiError::new(
                 StatusCode::FORBIDDEN,
                 Json(json!({"error": "o tenant da credencial do chamador não corresponde ao tenant solicitado"})),
             )
-                .into_response();
+            .with_header("traceparent", &traceparent)
+            .into_response();
         }
     }
 
@@ -607,18 +612,19 @@ async fn verify_http(
                     .metrics
                     .auth_rejected_cross_seat
                     .fetch_add(1, Ordering::Relaxed);
-                return (
+                return http_error::HttpApiError::new(
                     StatusCode::FORBIDDEN,
                     Json(json!({"error": "o assento da credencial do chamador não corresponde ao cabeçalho X-Arkhe-Seat"})),
                 )
-                    .into_response();
+                .with_header("traceparent", &traceparent)
+                .into_response();
             }
         }
         if arkhe_platform::require_active(&platform.seats, &seat).is_err() {
             return (StatusCode::FORBIDDEN, Json(json!({"error": "o assento não está ativo"}))).into_response();
         }
     }
-    let mut verdict = judge_with_rosters(&request, state.tenant_rosters.as_ref());
+    let mut verdict = judge_with_rosters_localized(&request, state.tenant_rosters.as_ref(), locale);
     let digest = hex::encode(Sha256::digest(serde_json::to_vec(&request.receipt).unwrap_or_default()));
     verdict.persistence = match &state.pool {
         None => "NOT_PERFORMED".to_string(),
@@ -683,7 +689,12 @@ async fn verify_http(
                     let status = if raw.contains("another receipt") {
                         StatusCode::CONFLICT
                     } else {
-                        StatusCode::BAD_REQUEST
+                        http_error::HttpApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            locale,
+                            "METER_RECORD_FAILED",
+                            "verify.error.METER_RECORD_FAILED",
+                        )
                     };
                     return (
                         status,
@@ -732,7 +743,12 @@ async fn verify_http(
                 let status = if raw.contains("another receipt") {
                     StatusCode::CONFLICT
                 } else {
-                    StatusCode::BAD_REQUEST
+                    http_error::HttpApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        locale,
+                        "METER_RECORD_FAILED",
+                        "verify.error.METER_RECORD_FAILED",
+                    )
                 };
                 return (
                     status,
@@ -757,6 +773,7 @@ async fn verify_http(
         "verified receipt"
     );
     let mut resp = Json(verdict).into_response();
+    http_error::apply_language_headers(resp.headers_mut(), locale);
     if let Ok(hv) = HeaderValue::from_str(&traceparent) {
         resp.headers_mut().insert("traceparent", hv);
     }
@@ -1313,6 +1330,8 @@ mod tests {
             currency: "USD".into(),
             unit_price_minor: 50,
             webhook_tolerance_seconds: 300,
+            payment_links: BTreeMap::new(),
+            customer_portal_url: None,
         };
         let state = AppState {
             pool: None,
@@ -1507,6 +1526,112 @@ mod tests {
         assert!(tm.contains("arkhe_rate_limit_rejections_total 1"), "{tm}");
         assert!(tm.contains("arkhe_auth_rejections_total{reason=\"revoked\"} 1"), "{tm}");
         assert!(tm.contains("arkhe_stripe_webhooks_total{status=\"accepted\"} 1"), "{tm}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn l10n_http_errors_negotiate_accept_language_and_emit_headers() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("arkhe-l10n-http-{stamp}"));
+        let meter_dir = dir.join("meter");
+        emit_gate0(&dir).unwrap();
+
+        let op_seed = [0x88u8; 32];
+        let op_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&op_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let state = AppState {
+            pool: None,
+            platform: Some(arkhe_platform::Platform {
+                seats: arkhe_platform::SeatFile {
+                    schema: "arkhe-seats/v1".into(),
+                    seat_limit: 5,
+                    seats: vec![arkhe_platform::Seat {
+                        id: "seat-a".into(),
+                        label: "Seat A".into(),
+                        active: true,
+                    }],
+                },
+                meter_dir,
+            }),
+            caller_auth: Some(arkhe_platform::CallerAuthKey {
+                schema: arkhe_platform::CALLER_AUTH_KEY_SCHEMA.into(),
+                public_key_hex: op_pub,
+            }),
+            tenant_rosters: None,
+            cloud: CloudState::default(),
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router_with(state)).await.unwrap();
+        });
+
+        let receipt: Value = arkhe_flow::read_json(&dir.join("admission.json")).unwrap();
+        let trust: Value = arkhe_flow::read_json(&dir.join("trust.json")).unwrap();
+        let payload = serde_json::to_vec(&json!({
+            "receipt": receipt,
+            "trust": trust,
+            "expect_purpose": GATE0_PURPOSE,
+            "subject_sha256": sha256_hex(GATE0_SUBJECT),
+            "policy_sha256": sha256_hex(&policy_bytes()),
+        }))
+        .unwrap();
+
+        // Default (no Accept-Language) -> pt-BR
+        let (status_pt, raw_pt) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[("X-Arkhe-Seat", "seat-a"), ("Idempotency-Key", "l10n-pt")],
+            &payload,
+        )
+        .await;
+        assert_eq!(status_pt, 401, "{raw_pt}");
+        assert!(raw_pt.to_ascii_lowercase().contains("content-language: pt-br"), "{raw_pt}");
+        assert!(raw_pt.to_ascii_lowercase().contains("vary: accept-language"), "{raw_pt}");
+        let body_pt: Value = serde_json::from_str(raw_pt.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body_pt["code"], "AUTH_REQUIRED");
+        assert_eq!(body_pt["error"], body_pt["message"]);
+        assert!(body_pt["message"].as_str().unwrap().contains("Autenticação"), "{body_pt}");
+
+        // Explicit Accept-Language: en-US -> same code, English message
+        let (status_en, raw_en) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[
+                ("Accept-Language", "en-US,en;q=0.9"),
+                ("X-Arkhe-Seat", "seat-a"),
+                ("Idempotency-Key", "l10n-en"),
+            ],
+            &payload,
+        )
+        .await;
+        assert_eq!(status_en, 401, "{raw_en}");
+        assert!(raw_en.to_ascii_lowercase().contains("content-language: en-us"), "{raw_en}");
+        assert!(raw_en.to_ascii_lowercase().contains("vary: accept-language"), "{raw_en}");
+        let body_en: Value = serde_json::from_str(raw_en.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body_en["code"], "AUTH_REQUIRED");
+        assert_eq!(body_en["error"], body_en["message"]);
+        assert!(body_en["message"].as_str().unwrap().contains("Caller authentication"), "{body_en}");
+
+        // Multi-tenant localized notes in both locales
+        let empty_rosters = TenantRosters {
+            schema: TENANT_ROSTERS_SCHEMA.into(),
+            tenants: BTreeMap::new(),
+        };
+        let req_obj: VerifyRequest = serde_json::from_slice(&payload).unwrap();
+        let v_pt = judge_with_rosters_localized(&req_obj, Some(&empty_rosters), arkhe_l10n::Locale::PtBr);
+        assert_eq!(v_pt.overall, "FAIL");
+        assert!(v_pt.notes.iter().any(|n| n.contains("catálogo de confiança")), "{:?}", v_pt.notes);
+        let v_en = judge_with_rosters_localized(&req_obj, Some(&empty_rosters), arkhe_l10n::Locale::EnUs);
+        assert_eq!(v_en.overall, "FAIL");
+        assert!(v_en.notes.iter().any(|n| n.contains("trust roster")), "{:?}", v_en.notes);
 
         let _ = std::fs::remove_dir_all(dir);
     }

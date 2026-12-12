@@ -6,6 +6,7 @@
 //! Agent public keys, derives a presentation-invariant `closed_mandate_id`, and
 //! signs `Ap2RoleAttestation` payloads.
 
+use crate::http_error::{resolve_locale, HttpApiError};
 use arkhe_core::{
     formal_proof::{Ap2Flow, Ap2RoleAttestation, PaymentExecution},
     Digest32,
@@ -13,7 +14,7 @@ use arkhe_core::{
 use arkhe_verify_core::{hash::sha256, payment};
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
     Json, Router,
 };
@@ -683,11 +684,6 @@ impl Ap2RoleVerifier {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct ErrorBody {
-    error: String,
-}
-
 async fn health_handler() -> Json<Value> {
     Json(serde_json::json!({
         "status": "ok",
@@ -698,29 +694,39 @@ async fn health_handler() -> Json<Value> {
 
 async fn challenge_handler(
     State(verifier): State<Arc<Ap2RoleVerifier>>,
-) -> Result<Json<Ap2ChallengeResponse>, (StatusCode, Json<ErrorBody>)> {
-    let now = current_unix_secs().map_err(|err| {
-        (
+    headers: HeaderMap,
+) -> Result<Json<Ap2ChallengeResponse>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    let now = current_unix_secs().map_err(|_| {
+        HttpApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(ErrorBody { error: err }),
+            locale,
+            "CLOCK_UNAVAILABLE",
+            "http.error.CLOCK_UNAVAILABLE",
         )
     })?;
-    verifier.issue_challenge(now).map(Json).map_err(|err| {
-        (
+    verifier.issue_challenge(now).map(Json).map_err(|_| {
+        HttpApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorBody { error: err }),
+            locale,
+            "AP2_CHALLENGE_FAILED",
+            "http.error.AP2_CHALLENGE_FAILED",
         )
     })
 }
 
 async fn attest_handler(
     State(verifier): State<Arc<Ap2RoleVerifier>>,
+    headers: HeaderMap,
     Json(req): Json<Ap2AttestRequest>,
-) -> Result<Json<Ap2AttestResponse>, (StatusCode, Json<ErrorBody>)> {
-    verifier.attest(&req).map(Json).map_err(|err| {
-        (
+) -> Result<Json<Ap2AttestResponse>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    verifier.attest(&req).map(Json).map_err(|_| {
+        HttpApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
-            Json(ErrorBody { error: err }),
+            locale,
+            "AP2_ATTESTATION_REJECTED",
+            "http.error.AP2_ATTESTATION_REJECTED",
         )
     })
 }
@@ -807,16 +813,17 @@ struct RuntimeAp2ProxyState {
 }
 
 fn check_proxy_bearer(
-    headers: &axum::http::HeaderMap,
+    headers: &HeaderMap,
     expected_token: &str,
-) -> Result<(), (StatusCode, Json<ErrorBody>)> {
+    locale: arkhe_l10n::Locale,
+) -> Result<(), HttpApiError> {
     let expected = format!("Bearer {expected_token}");
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(expected.as_str()) {
-        return Err((
+        return Err(HttpApiError::new(
             StatusCode::UNAUTHORIZED,
-            Json(ErrorBody {
-                error: "authentication required".into(),
-            }),
+            locale,
+            "AUTH_REQUIRED",
+            "http.error.AUTH_REQUIRED",
         ));
     }
     Ok(())
@@ -824,35 +831,53 @@ fn check_proxy_bearer(
 
 async fn runtime_ap2_challenge_handler(
     State(state): State<Arc<RuntimeAp2ProxyState>>,
-    headers: axum::http::HeaderMap,
-) -> Result<Json<Ap2ChallengeResponse>, (StatusCode, Json<ErrorBody>)> {
-    check_proxy_bearer(&headers, &state.api_token)?;
+    headers: HeaderMap,
+) -> Result<Json<Ap2ChallengeResponse>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    check_proxy_bearer(&headers, &state.api_token, locale)?;
     state
         .connector
         .request_challenge()
         .await
         .map(Json)
-        .map_err(|err| (StatusCode::BAD_GATEWAY, Json(ErrorBody { error: err })))
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::BAD_GATEWAY,
+                locale,
+                "AP2_UPSTREAM_FAILED",
+                "http.error.AP2_UPSTREAM_FAILED",
+            )
+        })
 }
 
 async fn runtime_ap2_attest_handler(
     State(state): State<Arc<RuntimeAp2ProxyState>>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     Json(req): Json<Ap2AttestRequest>,
-) -> Result<Json<Ap2AttestResponse>, (StatusCode, Json<ErrorBody>)> {
-    check_proxy_bearer(&headers, &state.api_token)?;
+) -> Result<Json<Ap2AttestResponse>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    check_proxy_bearer(&headers, &state.api_token, locale)?;
     state
         .connector
         .request_attestation(&req)
         .await
         .map(Json)
         .map_err(|err| {
-            let status = if err.contains("422") {
-                StatusCode::UNPROCESSABLE_ENTITY
+            if err.contains("422") {
+                HttpApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    locale,
+                    "AP2_ATTESTATION_REJECTED",
+                    "http.error.AP2_ATTESTATION_REJECTED",
+                )
             } else {
-                StatusCode::BAD_GATEWAY
-            };
-            (status, Json(ErrorBody { error: err }))
+                HttpApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    locale,
+                    "AP2_UPSTREAM_FAILED",
+                    "http.error.AP2_UPSTREAM_FAILED",
+                )
+            }
         })
 }
 

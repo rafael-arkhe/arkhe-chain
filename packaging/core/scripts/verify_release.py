@@ -18,6 +18,15 @@ import subprocess
 import sys
 from pathlib import Path
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+for _candidate in (_SCRIPT_DIR, _SCRIPT_DIR.parent / "sdk"):
+    if (_candidate / "arkhe_l10n.py").is_file():
+        _candidate_str = str(_candidate)
+        if _candidate_str not in sys.path:
+            sys.path.insert(0, _candidate_str)
+        break
+from arkhe_l10n import t
+
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
