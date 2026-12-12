@@ -1,0 +1,122 @@
+/* @arkhe/ui-tokens — Tokens compartilhados de geometria clara e paletas com escopo por superfície. */
+
+:root {
+  /* Superfícies claras e neutros */
+  --arkhe-bg: #f7f9fc;
+  --arkhe-surface: #ffffff;
+  --arkhe-surface-low: #f2f4f7;
+  --arkhe-surface-container: #eceef1;
+  --arkhe-surface-high: #e6e8eb;
+  --arkhe-border: #d8dde8;
+  --arkhe-border-strong: #c3c6d7;
+  --arkhe-text-primary: #191c1e;
+  --arkhe-text-secondary: #434655;
+  --arkhe-text-muted: #5c647a;
+
+  /* Barra lateral compartilhada (geometria fixa entre superfícies) */
+  --arkhe-sidebar-bg: #131b2e;
+  --arkhe-sidebar-surface: #232c42;
+  --arkhe-sidebar-surface-hover: #2f3954;
+  --arkhe-sidebar-border: #3f465c;
+  --arkhe-sidebar-text: #ffffff;
+  --arkhe-sidebar-muted: #bec6e0;
+  --arkhe-sidebar-width: 240px;
+  --arkhe-topbar-height: 68px;
+
+  /* Estados semânticos (WCAG AA em superfícies claras) */
+  --arkhe-pass: #047857;
+  --arkhe-pass-bg: #ecfdf5;
+  --arkhe-pass-border: #a7f3d0;
+  --arkhe-fail: #b91c1c;
+  --arkhe-fail-bg: #fef2f2;
+  --arkhe-fail-border: #fecaca;
+  --arkhe-inconclusive: #92400e;
+  --arkhe-inconclusive-bg: #fffbeb;
+  --arkhe-inconclusive-border: #fde68a;
+
+  /* Espaçamento */
+  --arkhe-space-xs: 0.25rem;
+  --arkhe-space-sm: 0.5rem;
+  --arkhe-space-md: 1rem;
+  --arkhe-space-lg: 1.5rem;
+  --arkhe-space-xl: 2rem;
+
+  /* Raios de borda */
+  --arkhe-radius-sm: 0.25rem;
+  --arkhe-radius-md: 0.5rem;
+  --arkhe-radius-lg: 0.75rem;
+  --arkhe-radius-full: 9999px;
+
+  /* Tipografia */
+  --arkhe-font-sans: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --arkhe-font-display: 'Plus Jakarta Sans', Inter, 'Segoe UI', sans-serif;
+  --arkhe-font-mono: 'IBM Plex Mono', ui-monospace, Consolas, monospace;
+  --arkhe-shadow-sm: 0 1px 2px rgb(15 23 42 / 0.04);
+  --arkhe-shadow-md: 0 8px 24px rgb(15 23 42 / 0.08);
+
+  /* Padrão de destaque (Core) */
+  --surface-accent: #004ac6;
+  --surface-accent-hover: #003ea8;
+  --surface-accent-soft: #eff4ff;
+  --surface-accent-border: #b4c5ff;
+  --surface-accent-ink: #002b7a;
+  --surface-on-accent: #ffffff;
+  --surface-sidebar-indicator: #93c5fd;
+  --surface-sidebar-badge: #2563eb;
+  --surface-sidebar-badge-ink: #ffffff;
+
+  /* Aliases legados para compatibilidade contínua */
+  --color-primary: var(--surface-accent);
+  --color-accent: var(--surface-accent);
+  --color-background: var(--arkhe-bg);
+  --color-surface: var(--arkhe-surface);
+  --color-text-primary: var(--arkhe-text-primary);
+  --color-text-secondary: var(--arkhe-text-secondary);
+  --color-border: var(--arkhe-border);
+  --color-pass: var(--arkhe-pass);
+  --color-fail: var(--arkhe-fail);
+  --color-inconclusive: var(--arkhe-inconclusive);
+}
+
+/* Presets com escopo por superfície: ajustam somente cor primária e indicador ativo */
+[data-surface='core'] {
+  --surface-accent: #004ac6;
+  --surface-accent-hover: #003ea8;
+  --surface-accent-soft: #eff4ff;
+  --surface-accent-border: #b4c5ff;
+  --surface-accent-ink: #002b7a;
+  --surface-on-accent: #ffffff;
+  --surface-sidebar-indicator: #93c5fd;
+  --surface-sidebar-badge: #2563eb;
+  --surface-sidebar-badge-ink: #ffffff;
+  --color-primary: var(--surface-accent);
+  --color-accent: var(--surface-accent);
+}
+
+[data-surface='enterprise'] {
+  --surface-accent: #006242;
+  --surface-accent-hover: #005236;
+  --surface-accent-soft: #ecfdf5;
+  --surface-accent-border: #a7f3d0;
+  --surface-accent-ink: #003824;
+  --surface-on-accent: #ffffff;
+  --surface-sidebar-indicator: #4edea3;
+  --surface-sidebar-badge: #00704b;
+  --surface-sidebar-badge-ink: #ffffff;
+  --color-primary: var(--surface-accent);
+  --color-accent: var(--surface-accent);
+}
+
+[data-surface='govtech'] {
+  --surface-accent: #166534;
+  --surface-accent-hover: #14532d;
+  --surface-accent-soft: #f0fdf4;
+  --surface-accent-border: #bbf7d0;
+  --surface-accent-ink: #14532d;
+  --surface-on-accent: #ffffff;
+  --surface-sidebar-indicator: #86efac;
+  --surface-sidebar-badge: #166534;
+  --surface-sidebar-badge-ink: #ffffff;
+  --color-primary: var(--surface-accent);
+  --color-accent: var(--surface-accent);
+}

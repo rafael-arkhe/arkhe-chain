@@ -7,6 +7,7 @@ default-run = "arkhe-runtime"
 
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
+arkhe-l10n = { path = "../../kernel/arkhe-l10n" }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
