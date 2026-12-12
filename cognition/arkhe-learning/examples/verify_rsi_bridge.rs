@@ -28,7 +28,7 @@ struct RsiBridgePayload {
 }
 
 fn decode_hex(label: &str, hex_str: &str) -> Result<Vec<u8>, String> {
-    if hex_str.len() % 2 != 0 {
+    if !hex_str.len().is_multiple_of(2) {
         return Err(format!("{label}: odd hex length"));
     }
     let mut out = Vec::with_capacity(hex_str.len() / 2);
