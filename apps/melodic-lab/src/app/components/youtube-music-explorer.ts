@@ -1,11 +1,12 @@
 import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { PipelineService } from '../services/pipeline.service';
+import { LabeledField } from './labeled-field';
 
 @Component({
   selector: 'app-youtube-music-explorer',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule],
+  imports: [MatIconModule, LabeledField],
   template: `
     <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-5 space-y-4">
       <!-- Section Header -->
@@ -31,15 +32,22 @@ import { PipelineService } from '../services/pipeline.service';
       <!-- Quick Search Bar -->
       <div class="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 flex flex-col sm:flex-row items-center gap-2">
         <div class="relative w-full">
-          <input
-            type="text"
-            [value]="searchQuery()"
-            (input)="searchQuery.set($any($event.target).value)"
-            (keydown.enter)="openCustomSearch()"
-            class="w-full bg-slate-900 border border-slate-700 rounded-lg pl-9 pr-3 py-2 text-slate-200 text-xs font-mono focus:ring-2 focus:ring-rose-500 outline-none"
-            [placeholder]="'Buscar faixa ou artista no YouTube Music (ex.: ' + targetA().artist + ' ' + targetA().title + ' vs ' + targetB().artist + ' ' + targetB().title + ')...'"
-          />
-          <mat-icon class="text-slate-500 absolute left-2.5 top-2.5 text-base">search</mat-icon>
+          <app-labeled-field
+            #ytSearchField
+            label="Buscar faixa ou artista no YouTube Music"
+            [srOnly]="true"
+          >
+            <input
+              [id]="ytSearchField.resolvedId()"
+              type="text"
+              [value]="searchQuery()"
+              (input)="searchQuery.set($any($event.target).value)"
+              (keydown.enter)="openCustomSearch()"
+              class="w-full bg-slate-900 border border-slate-700 rounded-lg pl-9 pr-3 py-2 text-slate-200 text-xs font-mono focus:ring-2 focus:ring-rose-500 outline-none"
+              [placeholder]="'Buscar faixa ou artista no YouTube Music (ex.: ' + targetA().artist + ' ' + targetA().title + ' vs ' + targetB().artist + ' ' + targetB().title + ')...'"
+            />
+          </app-labeled-field>
+          <mat-icon class="text-slate-500 absolute left-2.5 top-2.5 text-base" aria-hidden="true">search</mat-icon>
         </div>
 
         <button

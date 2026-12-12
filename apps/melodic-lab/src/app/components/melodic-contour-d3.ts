@@ -1,7 +1,11 @@
+import { isPlatformBrowser } from '@angular/common';
 import {
   ChangeDetectionStrategy,
   Component,
+  DestroyRef,
   ElementRef,
+  PLATFORM_ID,
+  computed,
   inject,
   signal,
   viewChild,
@@ -79,12 +83,12 @@ import { AudioSynthService } from '../services/audio-synth.service';
           <div class="flex items-center space-x-2">
             <span class="w-3.5 h-1.5 rounded bg-amber-400 inline-block shadow-sm shadow-amber-500"></span>
             <span class="text-amber-300 font-bold">Alvo A: {{ targetA().title }}</span>
-            <span class="text-slate-500">({{ targetA().artist }}, {{ targetA().year }})</span>
+            <span class="text-slate-400">({{ targetA().artist }}, {{ targetA().year }})</span>
           </div>
           <div class="flex items-center space-x-2">
             <span class="w-3.5 h-1.5 rounded bg-rose-400 inline-block shadow-sm shadow-rose-500"></span>
             <span class="text-rose-300 font-bold">Alvo B: {{ targetB().title }}</span>
-            <span class="text-slate-500">({{ targetB().artist }}, {{ targetB().year }})</span>
+            <span class="text-slate-400">({{ targetB().artist }}, {{ targetB().year }})</span>
           </div>
         </div>
 
@@ -98,8 +102,15 @@ import { AudioSynthService } from '../services/audio-synth.service';
       </div>
 
       <!-- D3 Chart Canvas Container -->
-      <div class="relative bg-slate-950 rounded-xl border border-slate-800/80 p-2 sm:p-4 overflow-hidden select-none">
+      <div
+        role="region"
+        [attr.aria-label]="chartAriaLabel()"
+        tabindex="0"
+        (keydown)="onChartKeydown($event)"
+        class="relative bg-slate-950 rounded-xl border border-slate-800/80 p-2 sm:p-4 overflow-hidden select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+      >
         <div #chartContainer class="w-full h-80 sm:h-96"></div>
+        <div class="sr-only" aria-live="polite" aria-atomic="true">{{ liveAnnouncement() }}</div>
 
         <!-- Tooltip overlay -->
         @if (hoveredData()) {
@@ -200,6 +211,8 @@ import { AudioSynthService } from '../services/audio-synth.service';
   `,
 })
 export class MelodicContourD3 {
+  private readonly platformId = inject(PLATFORM_ID);
+  private readonly destroyRef = inject(DestroyRef);
   readonly pipeline = inject(PipelineService);
   readonly audio = inject(AudioSynthService);
 
@@ -210,6 +223,25 @@ export class MelodicContourD3 {
 
   readonly hoveredData = signal<{ beat: number; pitchA: number | null; pitchB: number | null } | null>(null);
   readonly tooltipPos = signal<{ x: number; y: number }>({ x: 0, y: 0 });
+  readonly activeBeatIndex = signal<number | null>(null);
+  readonly liveAnnouncement = signal<string>('');
+
+  readonly availableBeats = computed<number[]>(() => {
+    const beats = new Set<number>();
+    for (const note of this.pipeline.activeTargetA().notes) {
+      beats.add(note.onset);
+    }
+    for (const note of this.pipeline.activeTargetB().notes) {
+      beats.add(note.onset);
+    }
+    return Array.from(beats).sort((a, b) => a - b);
+  });
+
+  readonly chartAriaLabel = computed(() => {
+    const titleA = this.pipeline.activeTargetA().title;
+    const titleB = this.pipeline.activeTargetB().title;
+    return `Gráfico de contorno melódico comparando ${titleA} e ${titleB}. Use as setas esquerda e direita para inspecionar os tempos, Home ou End para os extremos e Escape para fechar.`;
+  });
 
   readonly Math = Math;
 
@@ -219,12 +251,19 @@ export class MelodicContourD3 {
       window.addEventListener('resize', this.onResize);
     });
 
+    this.destroyRef.onDestroy(() => {
+      if (isPlatformBrowser(this.platformId)) {
+        window.removeEventListener('resize', this.onResize);
+      }
+    });
+
     effect(() => {
       // Re-render whenever notes, preset, viewMode, or curve type changes
       this.pipeline.activeTargetA();
       this.pipeline.activeTargetB();
       this.viewMode();
       this.isStepped();
+      this.activeBeatIndex.set(null);
       this.renderChart();
     });
 
@@ -253,6 +292,99 @@ export class MelodicContourD3 {
 
   pitchToName(midi: number): string {
     return this.audio.pitchToName(midi);
+  }
+
+  onChartKeydown(event: KeyboardEvent): void {
+    const beats = this.availableBeats();
+    if (!beats.length) return;
+
+    const current = this.activeBeatIndex();
+    switch (event.key) {
+      case 'ArrowRight': {
+        event.preventDefault();
+        const nextIndex = current === null ? 0 : Math.min(current + 1, beats.length - 1);
+        this.inspectBeatAt(nextIndex);
+        break;
+      }
+      case 'ArrowLeft': {
+        event.preventDefault();
+        const prevIndex = current === null ? beats.length - 1 : Math.max(current - 1, 0);
+        this.inspectBeatAt(prevIndex);
+        break;
+      }
+      case 'Home': {
+        event.preventDefault();
+        this.inspectBeatAt(0);
+        break;
+      }
+      case 'End': {
+        event.preventDefault();
+        this.inspectBeatAt(beats.length - 1);
+        break;
+      }
+      case 'Escape': {
+        event.preventDefault();
+        this.activeBeatIndex.set(null);
+        this.hoveredData.set(null);
+        this.liveAnnouncement.set('Inspeção do gráfico encerrada.');
+        break;
+      }
+    }
+  }
+
+  private findNearestPitch(notes: { onset: number; pitch: number }[], beat: number): number | null {
+    let bestPitch: number | null = null;
+    let minDist = 999;
+    for (const note of notes) {
+      const dist = Math.abs(note.onset - beat);
+      if (dist < minDist) {
+        minDist = dist;
+        bestPitch = note.pitch;
+      }
+    }
+    return minDist < 0.6 ? bestPitch : null;
+  }
+
+  private inspectBeatAt(index: number): void {
+    const beats = this.availableBeats();
+    if (index < 0 || index >= beats.length) return;
+
+    const beat = beats[index];
+    const notesA = this.targetA().notes;
+    const notesB = this.targetB().notes;
+    const pitchA = this.findNearestPitch(notesA, beat);
+    const pitchB = this.findNearestPitch(notesB, beat);
+
+    this.activeBeatIndex.set(index);
+    this.hoveredData.set({ beat, pitchA, pitchB });
+
+    const container = this.chartContainer()?.nativeElement;
+    const width = container?.clientWidth || 700;
+    const margin = { left: 50, right: 35 };
+    const innerWidth = width - margin.left - margin.right;
+    const maxBeatA = notesA.length ? notesA[notesA.length - 1].onset + notesA[notesA.length - 1].duration : 10;
+    const maxBeatB = notesB.length ? notesB[notesB.length - 1].onset + notesB[notesB.length - 1].duration : 10;
+    const maxBeat = Math.max(maxBeatA, maxBeatB, 9.5);
+    const xPos = margin.left + (beat / maxBeat) * innerWidth;
+
+    this.tooltipPos.set({
+      x: Math.max(16, Math.min(xPos + 12, width - 200)),
+      y: 24,
+    });
+
+    const labelA = pitchA !== null ? `${this.pitchToName(pitchA)} (MIDI ${pitchA})` : 'sem nota';
+    const labelB = pitchB !== null ? `${this.pitchToName(pitchB)} (MIDI ${pitchB})` : 'sem nota';
+    let deltaText = '';
+    if (pitchA !== null && pitchB !== null) {
+      const diff = Math.abs(pitchA - pitchB);
+      deltaText =
+        diff === 0
+          ? '; diferença de 0 semitons (altura idêntica)'
+          : `; diferença de ${diff} semitons`;
+    }
+    this.liveAnnouncement.set(
+      `Tempo ${beat.toFixed(2)}: Alvo A (${this.targetA().title}) ${labelA}; Alvo B (${this.targetB().title}) ${labelB}${deltaText}.`
+    );
   }
 
   private updatePlayhead(progressPercent: number): void {
@@ -302,6 +434,10 @@ export class MelodicContourD3 {
       .attr('height', height)
       .attr('viewBox', `0 0 ${width} ${height}`)
       .attr('class', 'overflow-visible');
+
+    svg
+      .append('title')
+      .text(`Contorno melódico: ${this.targetA().title} versus ${this.targetB().title}`);
 
     // Defs for gradients and glow filters
     const defs = svg.append('defs');

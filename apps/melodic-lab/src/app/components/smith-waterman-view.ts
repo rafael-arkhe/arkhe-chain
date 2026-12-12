@@ -2,11 +2,12 @@ import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/cor
 import { MatIconModule } from '@angular/material/icon';
 import { PipelineService } from '../services/pipeline.service';
 import { MatrixCell } from '../models/pipeline.model';
+import { LabeledRangeSlider } from './labeled-range-slider';
 
 @Component({
   selector: 'app-smith-waterman-view',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule],
+  imports: [MatIconModule, LabeledRangeSlider],
   template: `
     <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-5 space-y-5">
       <!-- Section Header -->
@@ -32,72 +33,56 @@ import { MatrixCell } from '../models/pipeline.model';
       <!-- Parameter Sliders -->
       <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono bg-slate-950/60 p-3.5 rounded-xl border border-slate-800">
         <!-- Tolerance -->
-        <div class="space-y-1">
-          <div class="flex justify-between text-slate-400">
-            <span>TOLERÂNCIA:</span>
-            <span class="text-amber-300 font-bold">&plusmn;{{ pipeline.tolerance() }} semitom</span>
-          </div>
-          <input
-            type="range"
-            min="0"
-            max="3"
-            step="1"
-            [value]="pipeline.tolerance()"
-            (input)="onTolChange($event)"
-            class="w-full accent-amber-500 cursor-pointer"
-          />
-        </div>
+        <app-labeled-range-slider
+          label="TOLERÂNCIA:"
+          [value]="pipeline.tolerance()"
+          [min]="0"
+          [max]="3"
+          [step]="1"
+          [displayValue]="'±' + pipeline.tolerance() + ' semitom'"
+          accentClass="accent-amber-500"
+          valueClass="text-amber-300 font-bold"
+          (valueChange)="pipeline.tolerance.set($event)"
+        />
 
         <!-- Match Score -->
-        <div class="space-y-1">
-          <div class="flex justify-between text-slate-400">
-            <span>PONTUAÇÃO DE MATCH:</span>
-            <span class="text-emerald-300 font-bold">+{{ pipeline.matchScore() }}</span>
-          </div>
-          <input
-            type="range"
-            min="1"
-            max="5"
-            step="1"
-            [value]="pipeline.matchScore()"
-            (input)="onMatchChange($event)"
-            class="w-full accent-emerald-500 cursor-pointer"
-          />
-        </div>
+        <app-labeled-range-slider
+          label="PONTUAÇÃO DE MATCH:"
+          [value]="pipeline.matchScore()"
+          [min]="1"
+          [max]="5"
+          [step]="1"
+          [displayValue]="'+' + pipeline.matchScore()"
+          accentClass="accent-emerald-500"
+          valueClass="text-emerald-300 font-bold"
+          (valueChange)="pipeline.matchScore.set($event)"
+        />
 
         <!-- Mismatch Score -->
-        <div class="space-y-1">
-          <div class="flex justify-between text-slate-400">
-            <span>DIVERGÊNCIA:</span>
-            <span class="text-rose-300 font-bold">{{ pipeline.mismatchScore() }}</span>
-          </div>
-          <input
-            type="range"
-            min="-4"
-            max="0"
-            step="1"
-            [value]="pipeline.mismatchScore()"
-            (input)="onMismatchChange($event)"
-            class="w-full accent-rose-500 cursor-pointer"
-          />
-        </div>
+        <app-labeled-range-slider
+          label="DIVERGÊNCIA:"
+          [value]="pipeline.mismatchScore()"
+          [min]="-4"
+          [max]="0"
+          [step]="1"
+          [displayValue]="'' + pipeline.mismatchScore()"
+          accentClass="accent-rose-500"
+          valueClass="text-rose-300 font-bold"
+          (valueChange)="pipeline.mismatchScore.set($event)"
+        />
 
         <!-- Gap Score -->
-        <div class="space-y-1">
-          <div class="flex justify-between text-slate-400">
-            <span>PENALIDADE DE GAP:</span>
-            <span class="text-purple-300 font-bold">{{ pipeline.gapScore() }}</span>
-          </div>
-          <input
-            type="range"
-            min="-4"
-            max="0"
-            step="1"
-            [value]="pipeline.gapScore()"
-            (input)="onGapChange($event)"
-            class="w-full accent-purple-500 cursor-pointer"
-          />
-        </div>
+        <app-labeled-range-slider
+          label="PENALIDADE DE GAP:"
+          [value]="pipeline.gapScore()"
+          [min]="-4"
+          [max]="0"
+          [step]="1"
+          [displayValue]="'' + pipeline.gapScore()"
+          accentClass="accent-purple-500"
+          valueClass="text-purple-300 font-bold"
+          (valueChange)="pipeline.gapScore.set($event)"
+        />
       </div>
 
       <!-- Matrix Interactive Heatmap Grid -->

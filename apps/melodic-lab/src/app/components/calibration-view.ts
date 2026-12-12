@@ -1,11 +1,12 @@
 import { ChangeDetectionStrategy, Component, inject } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { PipelineService } from '../services/pipeline.service';
+import { LabeledRangeSlider } from './labeled-range-slider';
 
 @Component({
   selector: 'app-calibration-view',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule],
+  imports: [MatIconModule, LabeledRangeSlider],
   template: `
     <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-5 space-y-5">
       <!-- Section Header -->
@@ -41,38 +42,30 @@ import { PipelineService } from '../services/pipeline.service';
       <!-- Controls for Alpha and Calibration Fraction -->
       <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs font-mono bg-slate-950/60 p-3.5 rounded-xl border border-slate-800">
         <!-- Target Alpha -->
-        <div class="space-y-1">
-          <div class="flex justify-between text-slate-400">
-            <span>&alpha; ALVO (FPR MÁX.):</span>
-            <span class="text-purple-300 font-bold">{{ (pipeline.alpha() * 100).toFixed(1) }}%</span>
-          </div>
-          <input
-            type="range"
-            min="0.01"
-            max="0.15"
-            step="0.01"
-            [value]="pipeline.alpha()"
-            (input)="onAlphaChange($event)"
-            class="w-full accent-purple-500 cursor-pointer"
-          />
-        </div>
+        <app-labeled-range-slider
+          label="α ALVO (FPR MÁX.):"
+          [value]="pipeline.alpha()"
+          [min]="0.01"
+          [max]="0.15"
+          [step]="0.01"
+          [displayValue]="(pipeline.alpha() * 100).toFixed(1) + '%'"
+          accentClass="accent-purple-500"
+          valueClass="text-purple-300 font-bold"
+          (valueChange)="pipeline.alpha.set($event)"
+        />
 
         <!-- Calibration Fraction -->
-        <div class="space-y-1">
-          <div class="flex justify-between text-slate-400">
-            <span>FRAÇÃO DE CALIBRAÇÃO:</span>
-            <span class="text-amber-300 font-bold">{{ (pipeline.calibrationFraction() * 100).toFixed(0) }}%</span>
-          </div>
-          <input
-            type="range"
-            min="0.2"
-            max="0.8"
-            step="0.05"
-            [value]="pipeline.calibrationFraction()"
-            (input)="onFractionChange($event)"
-            class="w-full accent-amber-500 cursor-pointer"
-          />
-        </div>
+        <app-labeled-range-slider
+          label="FRAÇÃO DE CALIBRAÇÃO:"
+          [value]="pipeline.calibrationFraction()"
+          [min]="0.2"
+          [max]="0.8"
+          [step]="0.05"
+          [displayValue]="(pipeline.calibrationFraction() * 100).toFixed(0) + '%'"
+          accentClass="accent-amber-500"
+          valueClass="text-amber-300 font-bold"
+          (valueChange)="pipeline.calibrationFraction.set($event)"
+        />
 
         <!-- Random Seed -->
         <div class="space-y-1">
