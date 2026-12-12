@@ -18,6 +18,9 @@ test('SQLite FK enforcement, rollback, unique constraints and plans match real q
     ['DELETE FROM sessions WHERE expires<=?','sessions_expiry'],
     ['SELECT * FROM credential_requests ORDER BY created_at DESC LIMIT 200','credential_requests_created'],
     ['DELETE FROM login_attempts WHERE until_ms<=?','login_attempts_expiry'],
+    ["SELECT id FROM documents WHERE json_extract(value, '$.authorId')=?",'documents_author_id'],
+    ["SELECT id FROM documents WHERE json_extract(value, '$.state')=?",'documents_state'],
+    ['SELECT seq, previous, value, hash FROM events WHERE seq>? ORDER BY seq','INTEGER PRIMARY KEY'],
   ]) {
     const count=(sql.match(/\?/g)||[]).length;
     const plan=db().prepare('EXPLAIN QUERY PLAN '+sql).all(...Array(count).fill(0)).map(r=>r.detail).join('\n');
