@@ -59,12 +59,13 @@ export default function HashBenchmarkUI() {
           step={1024 * 1024}
           value={dataSize}
           aria-valuetext={`${dataSizeMb} MB`}
-          onChange={e => setDataSize(parseInt(e.target.value))}
+          onChange={e => setDataSize(parseInt(e.target.value, 10))}
           className="w-full"
         />
       </div>
 
       <button
+        type="button"
         onClick={runBenchmark}
         disabled={isHashing}
         className="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"

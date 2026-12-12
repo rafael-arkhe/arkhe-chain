@@ -3,6 +3,7 @@ import type { MouseEventHandler } from 'react';
 export interface IconActionButtonProps {
   icon: string;
   ariaLabel: string;
+  title?: string;
   className?: string;
   iconClassName?: string;
   onClick?: MouseEventHandler<HTMLButtonElement>;
@@ -12,6 +13,7 @@ export interface IconActionButtonProps {
 export default function IconActionButton({
   icon,
   ariaLabel,
+  title,
   className = 'p-1.5 rounded hover:bg-surface-container-highest text-on-surface-variant hover:text-on-surface transition-colors',
   iconClassName = 'text-lg',
   onClick,
@@ -21,6 +23,7 @@ export default function IconActionButton({
     <button
       type="button"
       aria-label={ariaLabel}
+      title={title ?? ariaLabel}
       className={className}
       onClick={onClick}
       disabled={disabled}
