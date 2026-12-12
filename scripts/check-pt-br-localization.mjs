@@ -19,6 +19,8 @@ const HTML_LANG_TARGETS = [
   'apps/melodic-lab/src/index.html',
   'apps/preflight/src/index.html',
   'apps/arkhe-intra/app/layout.tsx',
+  'apps/arkhe-enterprise/app/layout.tsx',
+  'apps/arkhe-govtech/app/layout.tsx',
 ];
 
 const PT_PT_SCAN_ROOTS = [
@@ -32,6 +34,11 @@ const PT_PT_SCAN_ROOTS = [
   'apps/arkhe-intra/app',
   'apps/arkhe-intra/components',
   'apps/arkhe-intra/lib',
+  'apps/arkhe-enterprise/app',
+  'apps/arkhe-enterprise/components',
+  'apps/arkhe-govtech/app',
+  'apps/arkhe-govtech/components',
+  'packages/design-system/src',
   'scripts/e02_verify.mjs',
 ];
 

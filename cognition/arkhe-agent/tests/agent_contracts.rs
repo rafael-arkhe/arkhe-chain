@@ -161,8 +161,6 @@ fn license_pco_and_affine_eval_learner_behave_deterministically() {
         obligations: BTreeMap::new(),
         permitted_obligations: BTreeSet::new(),
         require_zk: false,
-        trusted_sbom_issuers: BTreeMap::new(),
-        sbom_issuer_threshold: 1,
         zk_config: None,
     };
     let intent = sample_intent(out.digest());
@@ -200,96 +198,46 @@ fn license_pco_and_affine_eval_learner_behave_deterministically() {
 }
 
 #[test]
-fn constrained_planner_respects_preconditions_dependencies_and_protected_markers() {
-    use arkhe_agent::planner::{plan_constrained, ActionSpec, PlanningProblem};
-    use arkhe_agent::try_plan;
-    use arkhe_cognition_sdk::{EvidenceEnvelope, EvidenceReader};
+fn topological_dag_planner_orders_dependencies_deterministically_and_rejects_cycles() {
+    use arkhe_agent::{Planner, PlanningError, PlanningTask, TopologicalDagPlanner};
 
-    let intent = sample_intent(Digest32([0xaa; 32]));
-    let ev = EvidenceEnvelope {
-        record_hash: Digest32::blake3(b"test:plan:rec", b"ctx-1"),
-        kind: "arkhe/plan-context/v1".into(),
-        subject: Digest32::blake3(b"test:plan:sub", b"ctx-1"),
-        payload_digest: Digest32::blake3(b"test:plan:pay", b"ctx-1"),
-        policy_digest: None,
-        causal_parents: vec![],
-    };
-    let reader = EvidenceReader::from_snapshot(vec![ev.clone()]).unwrap();
-
-    let problem = PlanningProblem {
-        initial_facts: BTreeSet::from(["raw".into()]),
-        goal_facts: BTreeSet::from(["published".into()]),
-        actions: vec![
-            ActionSpec {
-                action_id: "publish".into(),
-                preconditions: vec!["audited".into()],
-                effects_add: vec!["published".into()],
-                effects_del: vec![],
-                depends_on: vec!["audit".into()],
-                cost: 10,
-                protected: true,
-            },
-            ActionSpec {
-                action_id: "parse".into(),
-                preconditions: vec!["raw".into()],
-                effects_add: vec!["parsed".into()],
-                effects_del: vec![],
-                depends_on: vec![],
-                cost: 2,
-                protected: false,
-            },
-            ActionSpec {
-                action_id: "audit".into(),
-                preconditions: vec!["parsed".into()],
-                effects_add: vec!["audited".into()],
-                effects_del: vec![],
-                depends_on: vec!["parse".into()],
-                cost: 3,
-                protected: false,
-            },
+    let planner = TopologicalDagPlanner;
+    let intent = sample_intent(Digest32([3; 32]));
+    let task = PlanningTask {
+        task_id: "deploy-plan".into(),
+        nodes: vec![
+            "publish".into(),
+            "build".into(),
+            "test".into(),
+            "lint".into(),
         ],
-        max_depth: 6,
-        max_expansions: 128,
-        allow_protected: true,
-        evidence_refs: vec![ev.record_hash],
+        dependencies: vec![
+            ("build".into(), "test".into()),
+            ("build".into(), "lint".into()),
+            ("test".into(), "publish".into()),
+            ("lint".into(), "publish".into()),
+        ],
+        protected_nodes: BTreeSet::from(["publish".into()]),
     };
 
-    let (planned, summary, wer) = plan_constrained(&intent, &problem, &reader).unwrap();
-    let names: Vec<&str> = planned.steps.iter().map(|s| s.action.as_str()).collect();
-    assert_eq!(names, vec!["parse", "audit", "publish"]);
-    assert_eq!(summary.total_cost, 15);
-    assert_eq!(summary.protected_steps, 1);
-    assert!(planned.steps[2].protected);
-    assert_eq!(wer.evidence_refs, vec![ev.record_hash]);
-    assert!(wer
-        .uncertainty_note
-        .as_deref()
-        .unwrap_or("")
-        .contains("not authorization"));
+    let (plan_res, wer) = planner.plan_task(&intent, &task).unwrap();
+    let actions: Vec<&str> = plan_res.steps.iter().map(|s| s.action.as_str()).collect();
+    // Deterministic lexicographical tie-breaking: lint before test.
+    assert_eq!(actions, vec!["build", "lint", "test", "publish"]);
+    assert!(!plan_res.steps[0].protected);
+    assert!(plan_res.steps[3].protected);
+    assert_eq!(wer.input_digest, intent.digest());
+    assert_eq!(wer.confidence_bps, None);
 
-    // Disallowing protected steps fails closed when goal requires a protected step.
-    let mut blocked = problem;
-    blocked.allow_protected = false;
-    assert!(plan_constrained(&intent, &blocked, &reader).is_err());
-
-    // Malformed step plans (duplicate step_id or blank action) fail closed.
-    let dup = PlanStep {
-        step_id: "dup".into(),
-        action: "noop".into(),
-        protected: false,
+    // Cyclic dependency graph must fail closed.
+    let cyclic = PlanningTask {
+        task_id: "cycle".into(),
+        nodes: vec!["a".into(), "b".into()],
+        dependencies: vec![("a".into(), "b".into()), ("b".into(), "a".into())],
+        protected_nodes: BTreeSet::new(),
     };
-    assert!(try_plan(&intent, vec![dup.clone(), dup]).is_err());
-    let (_, bad_wer) = plan(
-        &intent,
-        vec![PlanStep {
-            step_id: "".into(),
-            action: "noop".into(),
-            protected: false,
-        }],
+    assert_eq!(
+        planner.plan_task(&intent, &cyclic).unwrap_err(),
+        PlanningError::CycleDetected
     );
-    assert!(bad_wer
-        .uncertainty_note
-        .as_deref()
-        .unwrap_or("")
-        .contains("rejected malformed plan"));
 }

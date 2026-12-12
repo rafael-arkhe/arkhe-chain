@@ -179,71 +179,54 @@ fn invalid_probability_time_or_threshold_is_rejected() {
 }
 
 #[test]
-fn assess_calibrated_attaches_cohort_bounds_or_insufficient_history_flag() {
-    use arkhe_metacognition::{assess_calibrated, try_assess, CohortAssessmentContext};
+fn assess_with_calibration_reports_empirical_metrics_and_insufficient_history() {
+    use arkhe_metacognition::{assess_with_calibration, CalibrationContext};
 
-    let (samples, records) = fixture(&[
-        (8000, true),
-        (8000, true),
-        (8000, true),
-        (8000, false),
-        (8000, true),
-    ]);
+    let input_digest = Digest32::blake3(b"test:in", b"query-1");
+    let output_digest = Digest32::blake3(b"test:out", b"answer-1");
+
+    // Sufficient resolved cohort: perfect calibration (Brier = 0, ECE = 0).
+    let (samples, records) = fixture(&[(0, false), (10_000, true), (10_000, true)]);
     let reader = EvidenceReader::from_snapshot(records).unwrap();
-    let input_d = Digest32::blake3(b"test:meta:in", b"x");
-    let output_d = Digest32::blake3(b"test:meta:out", b"y");
-
-    // Sufficient cohort history yields calibrated confidence and empirical bounds.
-    let (cal, wer) = assess_calibrated(
-        input_d,
-        output_d,
-        vec![],
-        &CohortAssessmentContext {
-            cohort: cohort(),
-            raw_confidence_bps: 8000,
-            minimum_samples: 5,
-            samples: &samples,
-            evidence: &reader,
-        },
-    )
-    .unwrap();
+    let ctx = CalibrationContext {
+        cohort: cohort(),
+        minimum_samples: 3,
+        samples: &samples,
+        evidence: &reader,
+    };
+    let (assessment, wer) =
+        assess_with_calibration(input_digest, output_digest, vec![], Some(&ctx)).unwrap();
     assert_eq!(
-        cal.history_status,
+        assessment.calibration_status,
         HistoryStatus::DescriptiveMetricsAvailable
     );
-    let conf = cal.confidence_bps.expect("calibrated confidence");
-    let lo = cal.calibrated_lower_bps.expect("lower bound");
-    let hi = cal.calibrated_upper_bps.expect("upper bound");
-    assert!(lo <= conf && conf <= hi && hi <= 10_000);
-    assert_eq!(cal.expected_calibration_error_bps, Some(0));
-    assert_eq!(wer.confidence_bps, Some(conf));
-    assert!(!wer.evidence_refs.is_empty());
+    assert_eq!(assessment.brier_score_ppm, Some(0));
+    assert_eq!(assessment.expected_calibration_error_bps, Some(0));
+    assert_eq!(assessment.confidence_bps, Some(10_000));
+    assert_eq!(assessment.evidence_coverage_bps, Some(10_000));
+    assert_eq!(wer.confidence_bps, Some(10_000));
+    assert!(assessment.uncertainty.contains("calibrated_cohort"));
+    assert_eq!(wer.evidence_refs.len(), 1);
 
-    // Below minimum_samples sets InsufficientHistory and confidence_bps = None.
-    let (insuff, insuff_wer) = assess_calibrated(
-        input_d,
-        output_d,
-        vec![],
-        &CohortAssessmentContext {
-            cohort: cohort(),
-            raw_confidence_bps: 8000,
-            minimum_samples: 20,
-            samples: &samples,
-            evidence: &reader,
-        },
-    )
-    .unwrap();
-    assert_eq!(insuff.history_status, HistoryStatus::InsufficientHistory);
-    assert_eq!(insuff.confidence_bps, None);
-    assert_eq!(insuff_wer.confidence_bps, None);
-
-    // Zero digests are rejected fail-closed.
-    assert!(try_assess(Digest32::ZERO, output_d, vec![]).is_err());
-    let (bad, bad_wer) = arkhe_metacognition::assess(Digest32::ZERO, output_d, vec![]);
-    assert_eq!(bad.confidence_bps, None);
-    assert!(bad_wer
-        .uncertainty_note
-        .as_deref()
-        .unwrap_or("")
-        .contains("rejected malformed assessment input"));
+    // Below minimum sample threshold: explicit insufficient_history and None confidence.
+    let insufficient_ctx = CalibrationContext {
+        cohort: cohort(),
+        minimum_samples: 10,
+        samples: &samples,
+        evidence: &reader,
+    };
+    let (low_assessment, low_wer) =
+        assess_with_calibration(input_digest, output_digest, vec![], Some(&insufficient_ctx))
+            .unwrap();
+    assert_eq!(
+        low_assessment.calibration_status,
+        HistoryStatus::InsufficientHistory
+    );
+    assert_eq!(low_assessment.confidence_bps, None);
+    assert_eq!(low_wer.confidence_bps, None);
+    assert_eq!(low_assessment.evidence_coverage_bps, Some(3000));
+    assert!(low_assessment.uncertainty.contains("insufficient_history"));
+    assert!(low_assessment
+        .uncertainty
+        .contains("3 of 10 resolved cohort samples"));
 }

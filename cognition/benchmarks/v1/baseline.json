@@ -1,0 +1,44 @@
+{
+  "suite_version": "cognition-bench/v1",
+  "dataset": "cognition/benchmarks/v1/suite.jsonl",
+  "expected_capability_tier": "baseline-deterministic",
+  "min_total_cases": 18,
+  "min_overall_score_bps": 10000,
+  "expected_suite_digest": "bd508a6f9543f20a4359dbd24ad0f733ef732123ad7df84278522c441735d8d3",
+  "domains": {
+    "calibration": {
+      "min_cases": 3,
+      "min_mean_score_bps": 10000
+    },
+    "causal": {
+      "min_cases": 4,
+      "min_mean_score_bps": 10000
+    },
+    "learning": {
+      "min_cases": 2,
+      "min_mean_score_bps": 10000
+    },
+    "perception": {
+      "min_cases": 2,
+      "min_mean_score_bps": 10000
+    },
+    "planning": {
+      "min_cases": 3,
+      "min_mean_score_bps": 10000
+    },
+    "reasoning": {
+      "min_cases": 1,
+      "min_mean_score_bps": 10000
+    },
+    "shadow_rsi": {
+      "min_cases": 3,
+      "min_mean_score_bps": 10000
+    }
+  },
+  "calibration_bounds": {
+    "min_calibrated_cases": 2,
+    "min_insufficient_history_cases": 1,
+    "max_brier_score_ppm": 250000,
+    "max_expected_calibration_error_bps": 0
+  }
+}

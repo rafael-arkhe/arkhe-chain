@@ -36,3 +36,29 @@ test('installed service reads only aggregate kernel health through the user obse
  const calls=[];const health=await integrationHealth({legacyHealth:()=>true,fetchImpl:async(url,options)=>{calls.push({url,options});return {ok:true,json:async()=>({status:'healthy'})}}});
  assert.equal(health.kernel.status,'healthy');assert.equal(health.kernel.source,'read_only_observer');assert.equal(calls.length,1);assert.equal(calls[0].url,'http://127.0.0.1:7475/api/kernel-health');assert.equal(calls[0].options.headers,undefined);
 });
+test('dashboard exposes WCAG 2.2 landmarks, live regions, chart labels, substrates disclosure, and Alt+Shift shortcuts',()=>{
+ const html=readFileSync(new URL('../public/index.html',import.meta.url),'utf8');
+ const js=readFileSync(new URL('../public/dashboard.js',import.meta.url),'utf8');
+ assert.ok(html.includes('<main class="container">'));
+ assert.ok(html.includes('</main>'));
+ assert.ok(html.includes('id="connStatus" role="status" aria-live="polite"'));
+ assert.ok(html.includes('id="controlResponse" role="status" aria-live="polite"'));
+ assert.ok(html.includes('id="event-log" role="log" aria-live="polite"'));
+ for(const id of ['mmr-canvas','chladniCanvas','phiSparkline','dsaSparkline','confSparkline','latencySparkline']){
+  const re=new RegExp(`id="${id}"[^>]*role="img"[^>]*aria-label="[^"]+"`);
+  assert.match(html,re,`expected role="img" and aria-label on #${id}`);
+ }
+ for(const id of ['phiSparkline','dsaSparkline','confSparkline','latencySparkline']){
+  const re=new RegExp(`id="${id}"[\\s\\S]*?<title>[^<]+<\\/title>`);
+  assert.match(html,re,`expected <title> inside #${id}`);
+ }
+ assert.ok(html.includes('<details class="chladni-substrates" id="chladniSubstrates">'));
+ assert.ok(html.includes('<kbd>Alt+Shift+Espaço</kbd>'));
+ for(const k of ['C','R','A','I','S','E']){
+  assert.ok(html.includes(`<kbd>Alt+Shift+${k}</kbd>`),`expected <kbd>Alt+Shift+${k}</kbd>`);
+ }
+ assert.ok(html.includes('Alt+Shift+T'));
+ assert.ok(!html.includes('#8a6d3b'));
+ assert.ok(js.includes('!e.altKey || !e.shiftKey'));
+ assert.ok(js.includes('renderSubstratesList()'));
+});
