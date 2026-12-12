@@ -11,7 +11,7 @@
 <a href="#main-content" class="skip-link">Ir para o conteúdo principal</a>
 <header>
   <div class="header-controls">
-    <button id="themeToggle" type="button" aria-label="Alternar tema claro ou escuro (atalho T)" title="Alternar tema (T)">🌓</button>
+    <button id="themeToggle" type="button" aria-label="Alternar tema claro ou escuro (atalho Alt+Shift+T)" title="Alternar tema (Alt+Shift+T)">🌓</button>
     <button id="shortcutToggle" type="button" aria-pressed="false" aria-label="Atalhos de teclado de tecla única desligados; ative para usar ou pressione Alt+Shift com a tecla" title="Alternar atalhos de tecla única (quando desligados, use Alt+Shift)">
       <svg class="shortcut-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <rect x="2" y="4" width="20" height="16" rx="2"></rect>
@@ -107,6 +107,10 @@
         <span id="substrateReadout" class="substrate-readout" role="status" aria-live="polite" aria-atomic="true">Substrato 1/15: 227-F Verifier</span>
         <button type="button" id="substrateNext" class="inspector-btn" aria-label="Próximo substrato">Próximo</button>
       </div>
+      <details class="chladni-substrates" id="chladniSubstrates">
+        <summary>Substratos do mapa Chladni (15)</summary>
+        <ul class="chladni-substrates-list" id="chladniSubstratesList"></ul>
+      </details>
       <svg class="sparkline" id="phiSparkline" role="img" aria-label="Tendência de Φ_interop" viewBox="0 0 100 32" preserveAspectRatio="none">
         <title>Tendência de Φ_interop</title>
         <path class="area" d=""/><path d=""/>
@@ -267,23 +271,23 @@
       <h3><span aria-hidden="true">🎮</span> Painel de Controle — Cathedral v27.0</h3>
       <div class="control-group">
         <h4>Ciclo de Vida</h4>
-        <button class="btn success" data-control="start_loop" data-value='{}'>▶ Iniciar Loop <kbd>Espaço</kbd></button>
+        <button class="btn success" data-control="start_loop" data-value='{}'>▶ Iniciar Loop <kbd>Alt+Shift+Espaço</kbd></button>
         <button class="btn danger" data-control="stop_loop" data-value='{}'>⏹ Parar Loop</button>
-        <button class="btn" data-control="cycle" data-value='{"count":1}'>⏭ 1 Ciclo <kbd>C</kbd></button>
+        <button class="btn" data-control="cycle" data-value='{"count":1}'>⏭ 1 Ciclo <kbd>Alt+Shift+C</kbd></button>
         <button class="btn" data-control="cycle" data-value='{"count":10}'>⏭ 10 Ciclos</button>
-        <button class="btn" data-control="reset" data-value='{}'>🔄 Reiniciar <kbd>Shift+R</kbd></button>
+        <button class="btn" data-control="reset" data-value='{}'>🔄 Reiniciar <kbd>Alt+Shift+R</kbd></button>
 
         <h4>Evolução e Auditoria</h4>
         <button class="btn" data-control="evolve" data-value='{"trigger":"Z3_UNSAT","success":false}'>🧬 Evoluir (Z3)</button>
         <button class="btn" data-control="evolve" data-value='{"trigger":"LOW_CONFIDENCE","success":false}'>🧬 Evoluir (Confiança)</button>
-        <button class="btn evidence" data-control="audit" data-value='{}'>🔬 Auditoria <kbd>A</kbd></button>
+        <button class="btn evidence" data-control="audit" data-value='{}'>🔬 Auditoria <kbd>Alt+Shift+A</kbd></button>
         <button class="btn" data-control="train" data-value='{}'>🎓 Treino DPO</button>
 
         <h4>Atestação</h4>
-        <button class="btn evidence" data-control="attest_identity" data-value='{}'>🆔 Atestar Identidade <kbd>I</kbd></button>
+        <button class="btn evidence" data-control="attest_identity" data-value='{}'>🆔 Atestar Identidade <kbd>Alt+Shift+I</kbd></button>
         <button class="btn evidence" data-control="multiplicity_check" data-value='{}'>🧩 Verificar Multiplicidade</button>
-        <button class="btn" data-control="status" data-value='{}'>📋 Status <kbd>S</kbd></button>
-        <button class="btn" data-ui="exportState">💾 Exportar Estado <kbd>E</kbd></button>
+        <button class="btn" data-control="status" data-value='{}'>📋 Status <kbd>Alt+Shift+S</kbd></button>
+        <button class="btn" data-ui="exportState">💾 Exportar Estado <kbd>Alt+Shift+E</kbd></button>
       </div>
       <div id="controlResponse" role="status" aria-live="polite">
         <button id="copyResponse" data-ui="copyResponse" style="display:none">📋 Copiar</button>

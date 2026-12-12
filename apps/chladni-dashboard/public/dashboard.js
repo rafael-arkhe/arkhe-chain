@@ -1,6 +1,7 @@
 import {parseFrame,reconnectDelay,mmrPeaks} from './protocol.js';
 import {
   SHORTCUTS_STORAGE_KEY,
+  SUBSTRATES,
   SUBSTRATE_LIST,
   substrateAt,
   resolveShortcutAction,
@@ -243,6 +244,17 @@ function hilbertXY(d, n) {
 }
 
 // SUBSTRATES, SUBSTRATE_LIST, and substrateAt are imported from ./a11y.js
+
+function renderSubstratesList() {
+  const list = document.getElementById('chladniSubstratesList');
+  if (!list) return;
+  list.replaceChildren();
+  for (const [id, name] of Object.entries(SUBSTRATES)) {
+    const li = document.createElement('li');
+    li.textContent = `S${id} — ${name}`;
+    list.appendChild(li);
+  }
+}
 
 const threeVertex = `
 attribute float aHilbert;
@@ -1294,6 +1306,7 @@ try {
 // ═══════════════════════════════════════════════════════════════
 // BOOT
 // ═══════════════════════════════════════════════════════════════
+renderSubstratesList();
 document.getElementById('themeToggle').addEventListener('click', toggleTheme);
 document.getElementById('themeToggle').setAttribute('aria-label', t('chladni.runtime.theme_toggle_aria'));
 const shortcutToggleEl = document.getElementById('shortcutToggle');

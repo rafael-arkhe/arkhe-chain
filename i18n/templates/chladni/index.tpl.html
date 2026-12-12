@@ -107,6 +107,10 @@
         <span id="substrateReadout" class="substrate-readout" role="status" aria-live="polite" aria-atomic="true">{{t "chladni.a11y.inspector_readout_initial"}}</span>
         <button type="button" id="substrateNext" class="inspector-btn" aria-label="{{t "chladni.a11y.inspector_next_aria"}}">{{t "chladni.a11y.inspector_next"}}</button>
       </div>
+      <details class="chladni-substrates" id="chladniSubstrates">
+        <summary>{{t "chladni.telemetry.substrates_summary"}}</summary>
+        <ul class="chladni-substrates-list" id="chladniSubstratesList"></ul>
+      </details>
       <svg class="sparkline" id="phiSparkline" role="img" aria-label="{{t "chladni.a11y.sparkline_phi_title"}}" viewBox="0 0 100 32" preserveAspectRatio="none">
         <title>{{t "chladni.a11y.sparkline_phi_title"}}</title>
         <path class="area" d=""/><path d=""/>
@@ -267,23 +271,23 @@
       <h3><span aria-hidden="true">🎮</span> {{t "chladni.controls.heading"}}</h3>
       <div class="control-group">
         <h4>{{t "chladni.controls.lifecycle_group"}}</h4>
-        <button class="btn success" data-control="start_loop" data-value='{}'>▶ {{t "chladni.controls.start_loop"}} <kbd>{{t "chladni.controls.space_key"}}</kbd></button>
+        <button class="btn success" data-control="start_loop" data-value='{}'>▶ {{t "chladni.controls.start_loop"}} <kbd>Alt+Shift+{{t "chladni.controls.space_key"}}</kbd></button>
         <button class="btn danger" data-control="stop_loop" data-value='{}'>⏹ {{t "chladni.controls.stop_loop"}}</button>
-        <button class="btn" data-control="cycle" data-value='{"count":1}'>⏭ {{t "chladni.controls.cycle_1"}} <kbd>C</kbd></button>
+        <button class="btn" data-control="cycle" data-value='{"count":1}'>⏭ {{t "chladni.controls.cycle_1"}} <kbd>Alt+Shift+C</kbd></button>
         <button class="btn" data-control="cycle" data-value='{"count":10}'>⏭ {{t "chladni.controls.cycle_10"}}</button>
-        <button class="btn" data-control="reset" data-value='{}'>🔄 {{t "chladni.controls.reset"}} <kbd>Shift+R</kbd></button>
+        <button class="btn" data-control="reset" data-value='{}'>🔄 {{t "chladni.controls.reset"}} <kbd>Alt+Shift+R</kbd></button>
 
         <h4>{{t "chladni.controls.evolution_group"}}</h4>
         <button class="btn" data-control="evolve" data-value='{"trigger":"Z3_UNSAT","success":false}'>🧬 {{t "chladni.controls.evolve_z3"}}</button>
         <button class="btn" data-control="evolve" data-value='{"trigger":"LOW_CONFIDENCE","success":false}'>🧬 {{t "chladni.controls.evolve_confidence"}}</button>
-        <button class="btn evidence" data-control="audit" data-value='{}'>🔬 {{t "common.audit"}} <kbd>A</kbd></button>
+        <button class="btn evidence" data-control="audit" data-value='{}'>🔬 {{t "common.audit"}} <kbd>Alt+Shift+A</kbd></button>
         <button class="btn" data-control="train" data-value='{}'>🎓 {{t "chladni.controls.train_dpo"}}</button>
 
         <h4>{{t "chladni.controls.attestation_group"}}</h4>
-        <button class="btn evidence" data-control="attest_identity" data-value='{}'>🆔 {{t "chladni.controls.attest_identity"}} <kbd>I</kbd></button>
+        <button class="btn evidence" data-control="attest_identity" data-value='{}'>🆔 {{t "chladni.controls.attest_identity"}} <kbd>Alt+Shift+I</kbd></button>
         <button class="btn evidence" data-control="multiplicity_check" data-value='{}'>🧩 {{t "chladni.controls.check_multiplicity"}}</button>
-        <button class="btn" data-control="status" data-value='{}'>📋 {{t "common.status"}} <kbd>S</kbd></button>
-        <button class="btn" data-ui="exportState">💾 {{t "common.export_state"}} <kbd>E</kbd></button>
+        <button class="btn" data-control="status" data-value='{}'>📋 {{t "common.status"}} <kbd>Alt+Shift+S</kbd></button>
+        <button class="btn" data-ui="exportState">💾 {{t "common.export_state"}} <kbd>Alt+Shift+E</kbd></button>
       </div>
       <div id="controlResponse" role="status" aria-live="polite">
         <button id="copyResponse" data-ui="copyResponse" style="display:none">📋 {{t "common.copy"}}</button>

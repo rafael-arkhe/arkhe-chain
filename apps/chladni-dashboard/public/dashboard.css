@@ -371,6 +371,30 @@ header p {
   flex: 1;
   min-width: 0;
 }
+.chladni-substrates {
+  margin-top: 8px;
+  background: var(--bg-deep);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 0.74em;
+}
+.chladni-substrates summary {
+  cursor: pointer;
+  padding: 6px 10px;
+  color: var(--accent);
+  user-select: none;
+}
+.chladni-substrates-list {
+  list-style: none;
+  padding: 6px 10px 8px;
+  border-top: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 3px;
+  color: var(--text-dim);
+  max-height: 180px;
+  overflow-y: auto;
+}
 .topics-list {
   max-height: 300px;
   overflow-y: auto;
@@ -483,19 +507,17 @@ header p {
   border-color: var(--fg-btn-evidence);
 }
 .btn kbd {
-  position: absolute;
-  top: 2px;
-  right: 4px;
-  font-size: 0.65em;
+  display: inline-block;
+  margin-left: 6px;
+  font-size: 0.72em;
   color: var(--fg-kbd);
   background: var(--surface-kbd);
-  padding: 1px 4px;
-  border-radius: 2px;
+  padding: 1px 5px;
+  border-radius: 3px;
   border: 1px solid var(--border-kbd);
+  vertical-align: middle;
 }
-.btn:has(kbd) { padding-right: 42px; }
 body.shortcuts-disabled .btn kbd { display: none; }
-body.shortcuts-disabled .btn:has(kbd) { padding-right: 14px; }
 .control-group {
   display: flex;
   flex-wrap: wrap;
@@ -729,7 +751,8 @@ body.light .card { box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08); }
 
 .scope-note { font-size: 0.78rem; color: var(--text-dim); padding: 8px 0; max-width: 100%; overflow-wrap: anywhere; }
 button:focus-visible,
-a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+a:focus-visible,
+summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .preview-banner { color: var(--warning); font-size: 0.8rem; padding: 10px 0; }
 
 @media (max-width: 850px) {
