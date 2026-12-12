@@ -2,19 +2,23 @@
 EXTENDS Naturals
 
 \* TLC-checked finite state-transition model of arkhe-state::resume.
-\* Models Kind = {"Atomic", "Journal"} and verifies deterministic
-\* Unavailable(NotImplemented) behavior with no Resumed state reachable.
-\* Rust-to-TLA+ refinement is not discharged here.
+\* Models Kind = {"Atomic", "Journal"} and verifies deterministic fail-closed
+\* Unavailable behavior (NotImplemented for Atomic, NotConfigured for unconfigured Journal)
+\* with no Resumed state reachable.
+\* Rust-to-TLA+ trace refinement is checked in CI via formal/arkhe-tla-trace + TLC.
 
 Kinds    == {"Atomic", "Journal"}
 Outcomes == {"Unavailable"}
-Reasons  == {"NotImplemented"}
+Reasons  == {"NotImplemented", "NotConfigured"}
 
 VARIABLES kind, outcome, status, observed
 
 vars == <<kind, outcome, status, observed>>
 
-ResumeResult(k) == [res |-> "Unavailable", rsn |-> "NotImplemented"]
+ResumeResult(k) ==
+    IF k = "Atomic"
+    THEN [res |-> "Unavailable", rsn |-> "NotImplemented"]
+    ELSE [res |-> "Unavailable", rsn |-> "NotConfigured"]
 
 Init ==
     /\ kind \in Kinds
@@ -40,7 +44,7 @@ TypeOK ==
     /\ \A k \in Kinds : observed[k] = ResumeResult(k)
 
 AlwaysUnavailable == outcome = "Unavailable"
-AlwaysNotImplemented == status = "NotImplemented"
+AlwaysNotImplemented == (kind = "Atomic") => (status = "NotImplemented")
 DeterministicResume ==
     /\ outcome = observed[kind].res
     /\ status  = observed[kind].rsn

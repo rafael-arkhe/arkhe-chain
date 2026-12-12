@@ -1,5 +1,4 @@
-arkhe-state::resume returns Resume::Unavailable(UnavailableReason::NotImplemented)
-for Kind::Atomic and Kind::Journal.
+arkhe-state::resume returns Resume::Unavailable(UnavailableReason::NotImplemented) for Kind::Atomic
+and Resume::Unavailable(UnavailableReason::NotConfigured) for unconfigured Kind::Journal.
 atomic::Step and journal::Tx are identifiers only.
-The refinement obligation is a future proof of resume.
-formal/spec/resume.tla is TLC-checked in CI; Rust-to-TLA+ refinement is not proved here.
+formal/spec/resume.tla is TLC-checked in CI and validated against deterministic Rust traces via formal/arkhe-tla-trace.

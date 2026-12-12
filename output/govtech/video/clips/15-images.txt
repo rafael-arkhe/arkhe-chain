@@ -1,3 +1,0 @@
-file 'D:/arkhe/output/govtech/video/frames/15.png'
-duration 25.245052
-file 'D:/arkhe/output/govtech/video/frames/15.png'

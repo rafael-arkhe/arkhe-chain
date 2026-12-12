@@ -2,7 +2,7 @@ use arkhe_safety_daemon::{
     active_stop::{ActiveStopConfig, JointMotionState},
     affinity::{available_cpus, pin_current_thread_to_cpu, read_system_isolcpus},
     clamp::JointLimits,
-    ipc::{serve_unix_socket, SafetyPlaneConfig, SafetyPlaneEngine},
+    ipc::{serve_unix_socket, CapabilitySpec, SafetyPlaneConfig, SafetyPlaneEngine},
     watchdog::{SystemMonotonicClock, WatchdogThresholds},
 };
 use clap::Parser;
@@ -33,6 +33,46 @@ struct Args {
     /// Watchdog supervision tick interval in milliseconds (default: 10 ms).
     #[arg(long, default_value_t = 10)]
     tick_ms: u64,
+
+    /// Caminho para arquivo JSON de capacidades (`Vec<CapabilitySpec>` ou `{"capabilities": [...]}`).
+    #[arg(long)]
+    capabilities: Option<PathBuf>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum CapabilitiesFile {
+    List(Vec<CapabilitySpec>),
+    Wrapped { capabilities: Vec<CapabilitySpec> },
+}
+
+fn load_capabilities(path: Option<&PathBuf>) -> Result<Vec<CapabilitySpec>, String> {
+    let resolved = path.cloned().or_else(|| {
+        std::env::var("ARKHE_SAFETY_CAPABILITIES_PATH")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    let Some(path) = resolved else {
+        return Ok(Vec::new());
+    };
+    let raw = std::fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "falha ao ler arquivo de capacidades {}: {e}",
+            path.display()
+        )
+    })?;
+    let parsed: CapabilitiesFile = serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "falha ao interpretar JSON de capacidades {}: {e}",
+            path.display()
+        )
+    })?;
+    Ok(match parsed {
+        CapabilitiesFile::List(caps) => caps,
+        CapabilitiesFile::Wrapped { capabilities } => capabilities,
+    })
 }
 
 fn default_joint_limits() -> HashMap<String, JointLimits> {
@@ -90,6 +130,8 @@ fn main() -> Result<(), String> {
         .build()
         .map_err(|e| format!("failed to build safety daemon runtime: {e}"))?;
 
+    let capabilities = load_capabilities(args.capabilities.as_ref())?;
+
     rt.block_on(async move {
         let clock = Arc::new(SystemMonotonicClock::new());
         let engine = Arc::new(SafetyPlaneEngine::new(
@@ -102,6 +144,7 @@ fn main() -> Result<(), String> {
                 watchdog_thresholds: WatchdogThresholds::default(),
                 active_stop_config: ActiveStopConfig::default(),
                 pinned_cpu: Some(pinned_cpu),
+                capabilities,
             },
             clock,
         ));

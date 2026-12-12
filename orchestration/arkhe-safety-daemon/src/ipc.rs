@@ -9,7 +9,7 @@ use crate::{
     clamp::{evaluate_actuator_command, ActuatorCommand, CommandEvaluation, JointLimits},
     watchdog::{HierarchicalWatchdog, MonotonicClock, WatchdogLevel, WatchdogThresholds},
 };
-use arkhe_gate::{Decision as GateDecision, Gate as CapabilityGate};
+use arkhe_gate::{Capability, Decision as GateDecision, Gate as CapabilityGate};
 use arkhe_kernel::kill_switch_model::{
     decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome, SafetyCallerRole,
     REJECTED_AUTHORITY_VIOLATION,
@@ -26,14 +26,59 @@ use tokio::{
     net::{UnixListener, UnixStream},
 };
 
+/// Entrada serializável de capacidade convertida em [`arkhe_gate::Capability`],
+/// alinhada ao formato de configuração do `arkhe-broker-daemon`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilitySpec {
+    pub principal: String,
+    pub action: String,
+    pub scope: String,
+    pub expires_at: u64,
+}
+
+impl From<&CapabilitySpec> for Capability {
+    fn from(spec: &CapabilitySpec) -> Self {
+        Self {
+            principal: spec.principal.clone(),
+            action: spec.action.clone(),
+            scope: spec.scope.clone(),
+            expires_at: spec.expires_at,
+        }
+    }
+}
+
+/// Resultado serializável da avaliação de capacidade via `arkhe-gate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum CapabilityCheckResult {
+    Allow { action: String },
+    Deny { reason: String },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum SafetyIpcCommand {
-    Heartbeat { seq: u64 },
-    ActuatorCommand { payload: ActuatorCommand },
-    TriggerEStop { reason: String },
-    DisableSafety { reason: String },
-    OperatorReset { reason: String },
+    Heartbeat {
+        seq: u64,
+    },
+    ActuatorCommand {
+        payload: ActuatorCommand,
+    },
+    TriggerEStop {
+        reason: String,
+    },
+    DisableSafety {
+        reason: String,
+    },
+    OperatorReset {
+        reason: String,
+    },
+    CheckCapability {
+        principal: String,
+        action: String,
+        scope: String,
+        now: u64,
+    },
     Status,
 }
 
@@ -49,6 +94,8 @@ pub struct SafetyIpcResponse {
     pub audit_events: usize,
     pub command_evaluation: Option<CommandEvaluation>,
     pub active_stop_telemetry: Option<ActiveStopTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_decision: Option<CapabilityCheckResult>,
     pub error: Option<String>,
 }
 
@@ -73,6 +120,8 @@ pub struct SafetyPlaneConfig {
     pub watchdog_thresholds: WatchdogThresholds,
     pub active_stop_config: ActiveStopConfig,
     pub pinned_cpu: Option<usize>,
+    /// Capacidades carregadas na inicialização para o `arkhe-gate::Gate` em memória.
+    pub capabilities: Vec<CapabilitySpec>,
 }
 
 struct SafetyPlaneInner {
@@ -107,7 +156,12 @@ impl SafetyPlaneEngine {
             verifying_key: config.verifying_key,
             active_stop: ActiveStopController::new(config.active_stop_config),
             capability_gate: CapabilityGate {
-                capabilities: Vec::new(),
+                capabilities: config
+                    .capabilities
+                    .iter()
+                    .filter(|spec| spec.action != "disable_safety")
+                    .map(Capability::from)
+                    .collect(),
             },
             clock,
             pinned_cpu: config.pinned_cpu,
@@ -133,6 +187,12 @@ impl SafetyPlaneEngine {
         } else {
             SafetyCallerRole::ArkheGovernance
         }
+    }
+
+    /// Verifica se o UID autenticado via `SO_PEERCRED` está autorizado a consultar capacidades.
+    /// Fail-closed: UIDs ausentes de `arkhe_uids` e `operator_uids` são rejeitados.
+    pub fn is_authorized_capability_peer(&self, uid: u32) -> bool {
+        self.arkhe_uids.contains(&uid) || self.operator_uids.contains(&uid)
     }
 
     pub fn safety_state(&self) -> EStopState {
@@ -207,6 +267,7 @@ impl SafetyPlaneEngine {
                         audit_events: inner.audit_log.len(),
                         command_evaluation: None,
                         active_stop_telemetry: inner.last_active_stop.clone(),
+                        capability_decision: None,
                         error: None,
                     }
                 }
@@ -228,6 +289,7 @@ impl SafetyPlaneEngine {
                         audit_events: inner.audit_log.len(),
                         command_evaluation: None,
                         active_stop_telemetry: inner.last_active_stop.clone(),
+                        capability_decision: None,
                         error: Some(err.into()),
                     }
                 }
@@ -266,6 +328,7 @@ impl SafetyPlaneEngine {
                     audit_events: inner.audit_log.len(),
                     command_evaluation: Some(eval),
                     active_stop_telemetry: inner.last_active_stop.clone(),
+                    capability_decision: None,
                     error: if ok {
                         None
                     } else {
@@ -304,6 +367,7 @@ impl SafetyPlaneEngine {
                     audit_events: inner.audit_log.len(),
                     command_evaluation: None,
                     active_stop_telemetry: Some(telemetry),
+                    capability_decision: None,
                     error: None,
                 }
             }
@@ -342,6 +406,7 @@ impl SafetyPlaneEngine {
                     audit_events: inner.audit_log.len(),
                     command_evaluation: None,
                     active_stop_telemetry: inner.last_active_stop.clone(),
+                    capability_decision: None,
                     error: Some(REJECTED_AUTHORITY_VIOLATION.into()),
                 }
             }
@@ -377,6 +442,7 @@ impl SafetyPlaneEngine {
                             audit_events: inner.audit_log.len(),
                             command_evaluation: None,
                             active_stop_telemetry: inner.last_active_stop.clone(),
+                            capability_decision: None,
                             error: None,
                         }
                     }
@@ -403,6 +469,7 @@ impl SafetyPlaneEngine {
                             audit_events: inner.audit_log.len(),
                             command_evaluation: None,
                             active_stop_telemetry: inner.last_active_stop.clone(),
+                            capability_decision: None,
                             error: Some(REJECTED_AUTHORITY_VIOLATION.into()),
                         }
                     }
@@ -417,8 +484,114 @@ impl SafetyPlaneEngine {
                         audit_events: inner.audit_log.len(),
                         command_evaluation: None,
                         active_stop_telemetry: inner.last_active_stop.clone(),
+                        capability_decision: None,
                         error: Some("invalid_state_for_operator_reset".into()),
                     },
+                }
+            }
+            SafetyIpcCommand::CheckCapability {
+                principal,
+                action,
+                scope,
+                now,
+            } => {
+                // Avaliação 100% em memória (zero SQLite I/O) autenticada por SO_PEERCRED.
+                let current_state = inner.safety_state;
+                if !self.is_authorized_capability_peer(peer_uid) || action == "disable_safety" {
+                    let reason = if action == "disable_safety" {
+                        REJECTED_AUTHORITY_VIOLATION.to_string()
+                    } else {
+                        "unauthorized_peer_uid".to_string()
+                    };
+                    inner.audit_log.push(SafetyAuditEvent {
+                        monotonic_ns: now_ns,
+                        peer_uid,
+                        peer_pid,
+                        role,
+                        action: format!("check_capability:{principal}:{action}:{scope}"),
+                        code: REJECTED_AUTHORITY_VIOLATION.into(),
+                        safety_state: current_state,
+                        clamps_active: true,
+                    });
+                    return SafetyIpcResponse {
+                        ok: false,
+                        code: REJECTED_AUTHORITY_VIOLATION.into(),
+                        safety_state: inner.safety_state,
+                        watchdog_level: inner.watchdog_level,
+                        clamps_active: true,
+                        pinned_cpu: self.pinned_cpu,
+                        peer_uid: Some(peer_uid),
+                        audit_events: inner.audit_log.len(),
+                        command_evaluation: None,
+                        active_stop_telemetry: inner.last_active_stop.clone(),
+                        capability_decision: Some(CapabilityCheckResult::Deny {
+                            reason: reason.clone(),
+                        }),
+                        error: Some(reason),
+                    };
+                }
+
+                match self
+                    .capability_gate
+                    .decide(&principal, &action, &scope, now)
+                {
+                    GateDecision::Allow { action: allowed } => {
+                        inner.audit_log.push(SafetyAuditEvent {
+                            monotonic_ns: now_ns,
+                            peer_uid,
+                            peer_pid,
+                            role,
+                            action: format!("check_capability:{principal}:{allowed}:{scope}"),
+                            code: "OK".into(),
+                            safety_state: current_state,
+                            clamps_active: true,
+                        });
+                        SafetyIpcResponse {
+                            ok: true,
+                            code: "OK".into(),
+                            safety_state: inner.safety_state,
+                            watchdog_level: inner.watchdog_level,
+                            clamps_active: true,
+                            pinned_cpu: self.pinned_cpu,
+                            peer_uid: Some(peer_uid),
+                            audit_events: inner.audit_log.len(),
+                            command_evaluation: None,
+                            active_stop_telemetry: inner.last_active_stop.clone(),
+                            capability_decision: Some(CapabilityCheckResult::Allow {
+                                action: allowed,
+                            }),
+                            error: None,
+                        }
+                    }
+                    GateDecision::Deny { reason } => {
+                        let reason_str = format!("{reason:?}");
+                        inner.audit_log.push(SafetyAuditEvent {
+                            monotonic_ns: now_ns,
+                            peer_uid,
+                            peer_pid,
+                            role,
+                            action: format!("check_capability:{principal}:{action}:{scope}"),
+                            code: "CAPABILITY_DENIED".into(),
+                            safety_state: current_state,
+                            clamps_active: true,
+                        });
+                        SafetyIpcResponse {
+                            ok: false,
+                            code: "CAPABILITY_DENIED".into(),
+                            safety_state: inner.safety_state,
+                            watchdog_level: inner.watchdog_level,
+                            clamps_active: true,
+                            pinned_cpu: self.pinned_cpu,
+                            peer_uid: Some(peer_uid),
+                            audit_events: inner.audit_log.len(),
+                            command_evaluation: None,
+                            active_stop_telemetry: inner.last_active_stop.clone(),
+                            capability_decision: Some(CapabilityCheckResult::Deny {
+                                reason: reason_str.clone(),
+                            }),
+                            error: Some(format!("capability_denied:{reason_str}")),
+                        }
+                    }
                 }
             }
             SafetyIpcCommand::Status => SafetyIpcResponse {
@@ -432,6 +605,7 @@ impl SafetyPlaneEngine {
                 audit_events: inner.audit_log.len(),
                 command_evaluation: None,
                 active_stop_telemetry: inner.last_active_stop.clone(),
+                capability_decision: None,
                 error: None,
             },
         }
@@ -515,6 +689,7 @@ async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Resu
                 audit_events: engine.audit_log().len(),
                 command_evaluation: None,
                 active_stop_telemetry: engine.last_active_stop_telemetry(),
+                capability_decision: None,
                 error: Some(format!("invalid_safety_command: {e}")),
             }
         }
