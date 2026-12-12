@@ -1,4 +1,4 @@
-import {ChangeDetectionStrategy, Component, computed, inject, signal} from '@angular/core';
+import {ChangeDetectionStrategy, Component, ElementRef, computed, inject, signal, viewChild} from '@angular/core';
 import {CommonModule} from '@angular/common';
 import {MatIconModule} from '@angular/material/icon';
 import {
@@ -15,6 +15,8 @@ import {I18nService} from './services/i18n.service';
 import {SOLANA_CLUSTERS, SolanaCluster} from './models/solana.types';
 import {buildSampleScenarios, SampleScenario} from './services/sample-ledgers';
 import {clopperPearsonUpper, sha256Sync, base58Encode} from './services/crypto-utils';
+
+export type NavGroup = 'verification' | 'proofs' | 'solana' | 'tools';
 
 export type NavTab = 
   | 'cockpit' 
@@ -50,7 +52,10 @@ export interface MmrEdgeVisual {
   selector: 'app-root',
   imports: [CommonModule, MatIconModule],
   templateUrl: './app.html',
-  styleUrl: './app.css'
+  styleUrl: './app.css',
+  host: {
+    '(document:keydown.escape)': 'onEscapeKey()'
+  }
 })
 export class App {
   private verifier = inject(ArkheVerifierService);
@@ -73,10 +78,21 @@ export class App {
 
   // Active configurations
   readonly activeTab = signal<NavTab>('cockpit');
+  readonly activeGroup = computed<NavGroup>(() => {
+    const tab = this.activeTab();
+    if (tab === 'cockpit' || tab === 'matrix' || tab === 'audio') return 'verification';
+    if (tab === 'mmr' || tab === 'c2pa') return 'proofs';
+    if (tab === 'solana') return 'solana';
+    return 'tools';
+  });
   readonly mode = signal<VerificationMode>('release');
   readonly requireTrustPolicy = signal<'none' | TrustPolicy>('none');
   readonly online = signal<boolean>(false);
   readonly solanaRpcUrl = signal<string>('https://api.devnet.solana.com');
+
+  // Version metadata synchronized with /api/health
+  readonly appVersion = signal<string>('23');
+  readonly releaseDate = signal<string>('11 out 2026');
 
   // Ledger state
   readonly currentLedger = signal<ArkheLedger>(this.scenarios()[0].ledger);
@@ -106,12 +122,21 @@ export class App {
 
   // Verification results
   readonly verificationReport = signal<PreflightVerificationReport | null>(null);
+  readonly verificationError = signal<string | null>(null);
   readonly isVerifying = signal<boolean>(false);
   readonly goldenVectors = signal<GoldenVectorResult[]>(this.verifier.runGoldenVectors());
   readonly copyNotification = signal<string | null>(null);
 
   // Detail Modal / Inspector for Check
   readonly selectedCheck = signal<PreflightCheck | null>(null);
+  readonly checkModalDialog = viewChild<ElementRef<HTMLElement>>('checkModalDialog');
+  private lastFocusedElement: HTMLElement | null = null;
+  private lastTabByGroup: Record<NavGroup, NavTab> = {
+    verification: 'cockpit',
+    proofs: 'mmr',
+    solana: 'solana',
+    tools: 'editor'
+  };
 
   // MMR Interactive Playground
   readonly calcLeafIndex = signal<number>(0);
@@ -329,13 +354,44 @@ export class App {
   });
 
   constructor() {
+    this.loadHealthMetadata();
     this.executeVerification();
+  }
+
+  async loadHealthMetadata(): Promise<void> {
+    if (typeof window === 'undefined' || typeof fetch !== 'function') return;
+    try {
+      const response = await fetch('/api/health');
+      if (!response.ok) return;
+      const data = (await response.json()) as {version?: string; releaseDate?: string};
+      if (typeof data.version === 'string' && data.version.trim()) {
+        this.appVersion.set(data.version.trim().replace(/^v/i, ''));
+      }
+      if (typeof data.releaseDate === 'string' && data.releaseDate.trim()) {
+        this.releaseDate.set(this.formatReleaseDate(data.releaseDate.trim()));
+      }
+    } catch {
+      // Preserve default v23 metadata when backend health endpoint is unreachable
+    }
   }
 
   // --- Navigation & Mode Actions ---
 
+  setGroup(group: NavGroup) {
+    this.activeTab.set(this.lastTabByGroup[group]);
+  }
+
   setTab(tab: NavTab) {
     this.activeTab.set(tab);
+    const group: NavGroup =
+      tab === 'cockpit' || tab === 'matrix' || tab === 'audio'
+        ? 'verification'
+        : tab === 'mmr' || tab === 'c2pa'
+          ? 'proofs'
+          : tab === 'solana'
+            ? 'solana'
+            : 'tools';
+    this.lastTabByGroup[group] = tab;
   }
 
   setMode(m: VerificationMode) {
@@ -346,6 +402,79 @@ export class App {
   setRequireTrustPolicy(p: 'none' | TrustPolicy) {
     this.requireTrustPolicy.set(p);
     this.executeVerification();
+  }
+
+  onTrustPolicyChange(value: string) {
+    if (value === 'signer_trusted' || value === 'integrity_only' || value === 'none') {
+      this.setRequireTrustPolicy(value);
+    }
+  }
+
+  dismissVerificationError() {
+    this.verificationError.set(null);
+  }
+
+  openCheckModal(check: PreflightCheck) {
+    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+      this.lastFocusedElement = document.activeElement;
+    }
+    this.selectedCheck.set(check);
+    setTimeout(() => {
+      const dialog = this.checkModalDialog()?.nativeElement;
+      if (!dialog) return;
+      const focusable = dialog.querySelector<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      );
+      (focusable ?? dialog).focus();
+    }, 0);
+  }
+
+  closeCheckModal() {
+    this.selectedCheck.set(null);
+    const trigger = this.lastFocusedElement;
+    this.lastFocusedElement = null;
+    if (trigger && typeof trigger.focus === 'function') {
+      setTimeout(() => trigger.focus(), 0);
+    }
+  }
+
+  onEscapeKey() {
+    if (this.selectedCheck()) {
+      this.closeCheckModal();
+    }
+  }
+
+  onModalKeydown(event: KeyboardEvent) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      this.closeCheckModal();
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    const dialog = this.checkModalDialog()?.nativeElement;
+    if (!dialog) return;
+    const focusables = Array.from(
+      dialog.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )
+    );
+    if (focusables.length === 0) {
+      event.preventDefault();
+      dialog.focus();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    if (event.shiftKey) {
+      if (active === first || !dialog.contains(active)) {
+        event.preventDefault();
+        last.focus();
+      }
+    } else if (active === last || !dialog.contains(active)) {
+      event.preventDefault();
+      first.focus();
+    }
   }
 
   toggleArtifactTrustPolicy() {
@@ -384,6 +513,7 @@ export class App {
 
   async executeVerification() {
     this.isVerifying.set(true);
+    this.verificationError.set(null);
     try {
       const selectedReq = this.requireTrustPolicy();
       const reqPolicy: TrustPolicy | null = selectedReq === 'none' ? null : selectedReq;
@@ -402,6 +532,11 @@ export class App {
       this.verificationReport.set(rep);
     } catch (e: unknown) {
       console.error('Verification failure:', e);
+      const msg =
+        e instanceof Error && e.message
+          ? e.message
+          : 'Não foi possível concluir a verificação de proveniência.';
+      this.verificationError.set(msg);
     } finally {
       this.isVerifying.set(false);
     }
@@ -652,7 +787,7 @@ export class App {
 
     const lines: string[] = [];
     lines.push('═'.repeat(74));
-    lines.push(`ARKHE PREFLIGHT v21 — MODO ${rep.mode.toUpperCase()} (11 out 2026)`);
+    lines.push(`ARKHE PREFLIGHT v${this.appVersion()} — MODO ${rep.mode.toUpperCase()} (${this.releaseDate()})`);
     lines.push('═'.repeat(74));
     lines.push(`Online: ${this.online()} | RPC: ${this.solanaRpcUrl()}`);
     if (rep.requireTrustPolicy) {
@@ -718,7 +853,7 @@ export class App {
     const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(this.rawJsonString());
     const downloadAnchor = document.createElement('a');
     downloadAnchor.setAttribute('href', dataStr);
-    downloadAnchor.setAttribute('download', `arkhe_ledger_${this.currentLedger().target_a.title.slice(0, 10).toLowerCase().replace(/[^a-z0-9]/g, '_')}_v21.json`);
+    downloadAnchor.setAttribute('download', `arkhe_ledger_${this.currentLedger().target_a.title.slice(0, 10).toLowerCase().replace(/[^a-z0-9]/g, '_')}_v${this.appVersion()}.json`);
     document.body.appendChild(downloadAnchor);
     downloadAnchor.click();
     downloadAnchor.remove();
@@ -869,6 +1004,17 @@ export class App {
       points.push(normalizedHeight);
     }
     return points;
+  }
+
+  private formatReleaseDate(isoDate: string): string {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate);
+    if (!match) return isoDate;
+    const months = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
+    const year = match[1];
+    const monthIdx = Number(match[2]) - 1;
+    const day = Number(match[3]);
+    if (monthIdx < 0 || monthIdx > 11 || Number.isNaN(day)) return isoDate;
+    return `${day} ${months[monthIdx]} ${year}`;
   }
 
   private showToast(msg: string) {
