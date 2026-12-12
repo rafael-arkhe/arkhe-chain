@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import express from 'express';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -9,10 +10,8 @@ const repoRoot = resolve(import.meta.dirname, '..', '..', '..');
 const canonicalManifest = JSON.parse(
   readFileSync(resolve(repoRoot, 'verification', 'preflight', 'version.json'), 'utf-8'),
 ) as { version: string; releaseDate: string; downloadFilename: string };
-const canonicalScript = readFileSync(
-  resolve(repoRoot, 'verification', 'preflight', 'arkhe_preflight.py'),
-  'utf-8',
-);
+const canonicalScriptPath = resolve(repoRoot, 'verification', 'preflight', 'arkhe_preflight.py');
+const canonicalScript = readFileSync(canonicalScriptPath, 'utf-8');
 
 test('preflightApi serves /api/health and /api/script/download from canonical verification/preflight', async () => {
   const app = express();
@@ -45,4 +44,13 @@ test('preflightApi serves /api/health and /api/script/download from canonical ve
     server.closeAllConnections();
     await new Promise<void>(resolveClose => server.close(() => resolveClose()));
   }
+});
+
+test('canonical Python verifier --selftest passes', () => {
+  const output = execFileSync('python3', [canonicalScriptPath, '--selftest'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+  });
+  assert.match(output, new RegExp(`ARKHE PREFLIGHT v${canonicalManifest.version}`));
+  assert.match(output, /RESULTADO: ✓ PASS \(16\/16\)/);
 });
