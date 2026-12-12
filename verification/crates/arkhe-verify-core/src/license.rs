@@ -2,7 +2,6 @@
 //! Not legal advice, full SPDX conformance validation, SBOM completeness or proof of fulfillment.
 use crate::{hash::sha256, spdx_zk};
 use arkhe_core::{formal_proof::*, work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -146,6 +145,63 @@ fn expression_allowed(
             .get(&req.to_string())
             .is_some_and(|required| required.is_subset(permitted_obligations))
     }))
+}
+
+fn is_valid_sha1_hex(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+const MAX_SBOM_ISSUERS: usize = 64;
+
+fn verify_sbom_origin(input: &LicenseInput, policy: &LicensePolicy) -> Result<(), &'static str> {
+    let threshold = usize::from(policy.sbom_issuer_threshold);
+    if threshold == 0 {
+        return Err("invalid SBOM issuer threshold");
+    }
+    if policy.trusted_sbom_issuers.is_empty()
+        || policy.trusted_sbom_issuers.len() > MAX_SBOM_ISSUERS
+        || policy.trusted_sbom_issuers.len() < threshold
+    {
+        return Err("invalid trusted SBOM issuer keyset");
+    }
+    let mut seen_keys = Vec::with_capacity(policy.trusted_sbom_issuers.len());
+    for (key_id, key_bytes) in &policy.trusted_sbom_issuers {
+        if key_id.trim().is_empty() || seen_keys.contains(key_bytes) {
+            return Err("invalid trusted SBOM issuer keyset");
+        }
+        let verifying = VerifyingKey::from_bytes(key_bytes)
+            .map_err(|_| "invalid trusted SBOM issuer keyset")?;
+        if verifying.is_weak() {
+            return Err("weak trusted SBOM issuer key");
+        }
+        seen_keys.push(*key_bytes);
+    }
+    if input.sbom_signatures.is_empty() || input.sbom_signatures.len() > MAX_SBOM_ISSUERS {
+        return Err("missing or unbounded SBOM issuer signatures");
+    }
+    let message = input.sbom_origin_message();
+    let mut accepted_ids = HashSet::with_capacity(input.sbom_signatures.len());
+    for sig in &input.sbom_signatures {
+        let Some(key_bytes) = policy.trusted_sbom_issuers.get(&sig.key_id) else {
+            return Err("untrusted SBOM issuer signature");
+        };
+        if !accepted_ids.insert(sig.key_id.as_str()) {
+            return Err("duplicate SBOM issuer signature");
+        }
+        let key = VerifyingKey::from_bytes(key_bytes)
+            .map_err(|_| "invalid trusted SBOM issuer keyset")?;
+        let raw = hex::decode(&sig.signature_hex).map_err(|_| "invalid SBOM issuer signature")?;
+        let signature = Signature::from_slice(&raw).map_err(|_| "invalid SBOM issuer signature")?;
+        key.verify_strict(&message, &signature)
+            .map_err(|_| "invalid SBOM issuer signature")?;
+    }
+    if accepted_ids.len() < threshold {
+        return Err("insufficient SBOM issuer signatures");
+    }
+    Ok(())
 }
 
 /// Core bounded SPDX-2.3 parser and obligation evaluator shared by transparent

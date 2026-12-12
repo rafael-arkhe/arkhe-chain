@@ -110,6 +110,10 @@ pub struct ZkSpdxReceipt {
     pub prover_signature_hex: String,
 }
 
+fn default_sbom_issuer_threshold() -> u16 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LicensePolicy {

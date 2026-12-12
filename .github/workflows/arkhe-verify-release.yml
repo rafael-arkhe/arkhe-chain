@@ -45,6 +45,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@d86e0fa8f147d6539442c26a61ebba8becc19489 # 1.96.0
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packaging/core
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
@@ -89,6 +92,7 @@ jobs:
       contents: read
       packages: write
     outputs:
+      oci_image_name: ${{ steps.publish.outputs.oci_image_name }}
       oci_image_ref: ${{ steps.publish.outputs.oci_image_ref }}
       oci_image_digest: ${{ steps.publish.outputs.oci_image_digest }}
     steps:
@@ -179,6 +183,7 @@ jobs:
           mkdir -p packaging/core/dist
           printf '%s\n' "$OCI_DIGEST" > packaging/core/dist/docker-image-digest.txt
           printf '%s\n' "$OCI_REF" > packaging/core/dist/oci-image-ref.txt
+          echo "oci_image_name=$REPO" >> "$GITHUB_OUTPUT"
           echo "oci_image_ref=$OCI_REF" >> "$GITHUB_OUTPUT"
           echo "oci_image_digest=$OCI_DIGEST" >> "$GITHUB_OUTPUT"
           cat packaging/core/dist/oci-image-ref.txt
@@ -249,14 +254,13 @@ jobs:
             signed-bundle/RELEASE-SHA256SUMS
             signed-bundle/*.zip
           create-storage-record: ${{ startsWith(github.ref, 'refs/tags/') }}
-      - name: Attest published OCI image digest via Sigstore OIDC
+      - name: Attest published OCI image digest via SLSA build provenance
         id: attest_image
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
-          subject-name: ${{ steps.release_image.outputs.oci_image_name }}
+          subject-name: ${{ needs.docker-image.outputs.oci_image_name }}
           subject-digest: ${{ needs.docker-image.outputs.oci_image_digest }}
           push-to-registry: true
-          create-storage-record: ${{ startsWith(github.ref, 'refs/tags/') }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arkhe-verify-release-attestation
@@ -267,6 +271,18 @@ jobs:
             signed-bundle/trusted_root.json
             ${{ steps.attest.outputs.bundle-path }}
             ${{ steps.attest_image.outputs.bundle-path }}
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: arkhe-verify-release-assets
+          path: |
+            signed-bundle/*.zip
+            signed-bundle/RELEASE-SHA256SUMS
+            signed-bundle/RELEASE-SHA256SUMS.sigstore.json
+            signed-bundle/oci-image-ref.txt
+            signed-bundle/docker-image-digest.txt
+            signed-bundle/trusted_root.json
           if-no-files-found: error
           retention-days: 30
 
@@ -334,32 +350,17 @@ jobs:
             --trusted-root verified-release/trusted_root.json \
             --policy /tmp/release-cosign-policy.json
 
-  publish-github-release:
+  publish-release:
     name: publish-github-release
-    needs: [verify-published-release]
+    needs: [docker-image, sign-and-attest-release, verify-published-release]
     if: startsWith(github.ref, 'refs/tags/arkhe-verify-v')
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
     permissions:
       contents: write
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: arkhe-verify-*
-          path: release-staging
-          merge-multiple: false
-      - name: Prepare verified release assets and bundles
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p github-release-assets
-          find release-staging -type f \( -name '*.zip' -o -name 'docker-image-digest.txt' -o -name 'oci-image-ref.txt' \) -exec cp {} github-release-assets/ \;
-          find release-staging/arkhe-verify-release-attestation -type f -exec cp {} github-release-assets/ \;
-          cp github-release-assets/RELEASE-SHA256SUMS github-release-assets/SHA256SUMS
-          ls -la github-release-assets
-      - name: Publish verified release to GitHub Releases
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
-        with:
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          files: github-release-assets/*
+      id-token: write
+      attestations: write
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-release-publish.yml@cb00eb621db512357df41b1340c77d5c6a050e04
+    with:
+      artifact_pattern: arkhe-verify-release-assets
+      release_tag: ${{ github.ref_name }}
+      oci_image_name: ${{ needs.docker-image.outputs.oci_image_name }}
+      oci_image_digest: ${{ needs.docker-image.outputs.oci_image_digest }}

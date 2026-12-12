@@ -46,7 +46,7 @@ jobs:
       - run: python scripts/record_gate.py postgres-bugbounty -- cargo test -p arkhe-bugbounty -p arkhe-core -p arkhe-kernel -p arkhe-sql --features arkhe-bugbounty/postgres-integration,arkhe-sql/postgres-integration --locked
       - run: cargo build -p arkhe-bugbounty --example persistence_probe --locked
       - run: python scripts/record_gate.py real-restart-durability -- python scripts/bugbounty_restart_probe.py --engine docker --container "${{ job.services.postgres.id }}"
-      - run: cargo install wasm-pack --locked
+      - uses: taiki-e/install-action@wasm-pack
       - run: wasm-pack build verification/crates/arkhe-verify-wasm --target nodejs --out-dir pkg --locked
       - run: npm install --prefix ops/local/besu-tools --no-save --package-lock=false ethers@6.16.0 solc@0.8.30
       - run: python scripts/record_gate.py besu-version-and-qbft -- python scripts/besu_b0.py up --engine docker

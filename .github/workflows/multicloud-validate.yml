@@ -49,6 +49,7 @@ jobs:
       - run: python -m unittest discover -s ops/multicloud/tests -v
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
         with: { components: rustfmt }
+      - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked -p arkhe-governance -p arkhe-wormgraph --all-targets
       - run: cargo test --locked -p arkhe-governance --doc
       - name: Fencing and recoverable export against isolated PostgreSQL
