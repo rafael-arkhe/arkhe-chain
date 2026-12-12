@@ -762,6 +762,8 @@ mod tests {
             latest_issued_at: 2_000,
             witness_quorum: None,
             timestamp_trust: None,
+            rotated_keys: vec![],
+            timestamp_authority: None,
         }
     }
 
@@ -823,7 +825,7 @@ mod tests {
         });
 
         let mut t = trust();
-        t.timestamp_authority = Some(TimestampTrust {
+        t.timestamp_authority = Some(TimestampAuthorityTrust {
             trusted_authorities: BTreeMap::from([(
                 "tsa-prod-1".into(),
                 tsa_key.verifying_key().to_bytes(),
@@ -879,7 +881,7 @@ mod tests {
             signature_hex: hex::encode(sig.to_bytes()),
         });
         let mut t = trust();
-        t.timestamp_authority = Some(TimestampTrust {
+        t.timestamp_authority = Some(TimestampAuthorityTrust {
             trusted_authorities: BTreeMap::from([(
                 "witness-eu-1".into(),
                 witness_key.verifying_key().to_bytes(),
@@ -890,7 +892,7 @@ mod tests {
         assert!(checkpoint.verify(&binding(), &t).is_ok());
 
         // Wrong witness key rejected.
-        t.timestamp_authority = Some(TimestampTrust {
+        t.timestamp_authority = Some(TimestampAuthorityTrust {
             trusted_authorities: BTreeMap::from([(
                 "witness-eu-1".into(),
                 SigningKey::from_bytes(&[90u8; 32])

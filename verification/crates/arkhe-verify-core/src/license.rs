@@ -417,12 +417,15 @@ mod tests {
                 governance_public_key: gov_key.verifying_key().to_bytes(),
                 policy_registry_digest: registry.digest(),
             }),
+            trusted_sbom_issuers: std::collections::BTreeMap::new(),
+            sbom_issuer_threshold: 1,
         };
 
         let artifact = b"confidential-release-binary-v2".to_vec();
         let input = LicenseInput {
             spdx_json: sample_spdx(&artifact, "MIT AND Apache-2.0"),
             artifact,
+            sbom_signatures: vec![],
         };
         let sbom_sig = spdx_zk::sign_sbom_digest(input.sbom_digest(), &issuer_key);
         let witness = spdx_zk::SpdxZkGuestWitness {
@@ -529,12 +532,15 @@ mod tests {
                 governance_public_key: gov_key.verifying_key().to_bytes(),
                 policy_registry_digest: registry.digest(),
             }),
+            trusted_sbom_issuers: std::collections::BTreeMap::new(),
+            sbom_issuer_threshold: 1,
         };
 
         // Oversized SBOM (> 512 KiB) rejected before proving.
         let big_sbom = LicenseInput {
             spdx_json: "x".repeat(MAX_SBOM_BYTES + 1),
             artifact: b"ok".to_vec(),
+            sbom_signatures: vec![],
         };
         let witness = spdx_zk::SpdxZkGuestWitness {
             sbom_issuer_signature_hex: spdx_zk::sign_sbom_digest(
@@ -552,6 +558,7 @@ mod tests {
         let gpl_input = LicenseInput {
             spdx_json: sample_spdx(&artifact, "GPL-3.0-only"),
             artifact,
+            sbom_signatures: vec![],
         };
         let witness = spdx_zk::SpdxZkGuestWitness {
             sbom_issuer_signature_hex: spdx_zk::sign_sbom_digest(
