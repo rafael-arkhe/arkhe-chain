@@ -5,7 +5,15 @@ use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope},
     Digest32,
 };
-use arkhe_wormgraph::WormGraph;
+use arkhe_runtime::portable_wer::{
+    HttpKmsBackend, KmsHsmSigner, Rfc3161TsaProvider, TimestampProvider, WerSigner,
+};
+use arkhe_verify_core::mmr::profile::PROFILE_DIGEST_HEX;
+use arkhe_wormgraph::{
+    anchor::{CheckpointTrust, SignedCheckpoint, TimestampAuthorityTrust},
+    regenerate::{rebuild, CheckpointBinding},
+    WormGraph,
+};
 use async_trait::async_trait;
 use rskafka::{
     client::{
@@ -16,7 +24,11 @@ use rskafka::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Transaction};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tracing::Instrument;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -35,6 +47,13 @@ impl VerifiedEvent {
         }
     }
     pub fn envelope(&self) -> Result<EvidenceEnvelope, String> {
+        self.envelope_with_policy(None)
+    }
+
+    pub fn envelope_with_policy(
+        &self,
+        policy_digest: Option<Digest32>,
+    ) -> Result<EvidenceEnvelope, String> {
         if self.version != 1
             || uuid::Uuid::parse_str(&self.event_id).is_err()
             || self.proof.tenant_id.trim().is_empty()
@@ -49,9 +68,250 @@ impl VerifiedEvent {
             kind: "ask.citation.verified.v1".into(),
             subject: self.proof.record_digest,
             payload_digest: hash,
-            policy_digest: None,
+            policy_digest,
             causal_parents: vec![],
         })
+    }
+}
+
+/// Cryptographic custody proof persisted alongside each `ask_proof_anchors` row:
+/// binds `policy_digest`, the anchored `EvidenceEnvelope.record_hash`, and a
+/// KMS-signed `SignedCheckpoint` carrying an external RFC 3161 CMS `TimeStampToken`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskAnchorCustodyProof {
+    pub policy_digest_hex: String,
+    pub envelope_hash_hex: String,
+    pub checkpoint: SignedCheckpoint,
+}
+
+/// Production custody configuration for `arkhe-ask` proof anchoring.
+///
+/// Signs retrieval checkpoints through an external KMS/HSM (`KmsHsmSigner` / `HttpKmsBackend`),
+/// attaches an external RFC 3161 CMS `TimeStampToken` (transmitting ONLY the 32-byte SHA-256
+/// checkpoint imprint — never raw query, answer, or claim text), and verifies every replayed
+/// anchor on startup.
+pub struct AskCustodyConfig {
+    pub policy_digest: Digest32,
+    pub signer: Arc<dyn WerSigner>,
+    pub tsa_provider: Arc<dyn TimestampProvider>,
+    pub trust: CheckpointTrust,
+    pub require_production_custody: bool,
+}
+
+fn parse_hex32(label: &str, raw: &str) -> Result<[u8; 32], String> {
+    let bytes = hex::decode(raw.trim()).map_err(|e| format!("invalid hex for {label}: {e}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("{label} must be 32 bytes (64 hex chars)"))
+}
+
+impl AskCustodyConfig {
+    /// Load production custody configuration from environment variables.
+    ///
+    /// Fails closed whenever production custody is required (default when
+    /// `ARKHE_ASK_REQUIRE_CUSTODY` is `"true"`/`"1"`, or when `ARKHE_AUTH_MODE` is
+    /// not `"dev-header"`). Returns `Ok(None)` only when explicitly running in
+    /// dev mode (`ARKHE_ASK_REQUIRE_CUSTODY=false` or `ARKHE_AUTH_MODE=dev-header`)
+    /// with no custody env vars configured.
+    pub fn from_env() -> Result<Option<Self>, String> {
+        let auth_mode = std::env::var("ARKHE_AUTH_MODE").unwrap_or_else(|_| "keycloak".into());
+        let explicit_req = std::env::var("ARKHE_ASK_REQUIRE_CUSTODY").ok();
+        let any_custody_var = [
+            "ARKHE_ASK_POLICY_DIGEST_HEX",
+            "ARKHE_ASK_KMS_URL",
+            "ARKHE_ASK_TSA_URL",
+            "ARKHE_ASK_TSA_ROOT_CERT_DER_HEX",
+        ]
+        .iter()
+        .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
+
+        let required = match explicit_req.as_deref().map(str::trim) {
+            Some("false" | "0" | "no") => false,
+            Some("true" | "1" | "yes") => true,
+            Some(other) => {
+                return Err(format!(
+                    "invalid ARKHE_ASK_REQUIRE_CUSTODY value: {other}"
+                ))
+            }
+            None => auth_mode != "dev-header" || any_custody_var,
+        };
+        if !required && !any_custody_var {
+            return Ok(None);
+        }
+
+        let policy_hex = std::env::var("ARKHE_ASK_POLICY_DIGEST_HEX")
+            .map_err(|_| "ARKHE_ASK_POLICY_DIGEST_HEX is required for production custody")?;
+        let policy_digest = Digest32(parse_hex32("ARKHE_ASK_POLICY_DIGEST_HEX", &policy_hex)?);
+
+        let kms_url = std::env::var("ARKHE_ASK_KMS_URL")
+            .map_err(|_| "ARKHE_ASK_KMS_URL is required for production custody")?;
+        let kms_key_id = std::env::var("ARKHE_ASK_KMS_KEY_ID")
+            .map_err(|_| "ARKHE_ASK_KMS_KEY_ID is required for production custody")?;
+        let kms_pk_hex = std::env::var("ARKHE_ASK_KMS_PUBLIC_KEY_HEX")
+            .map_err(|_| "ARKHE_ASK_KMS_PUBLIC_KEY_HEX is required for production custody")?;
+        let kms_pk = parse_hex32("ARKHE_ASK_KMS_PUBLIC_KEY_HEX", &kms_pk_hex)?;
+        let kms_token_env = std::env::var("ARKHE_ASK_KMS_TOKEN_ENV")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let kms_backend = Arc::new(HttpKmsBackend::new(kms_url, kms_token_env)?);
+        let signer: Arc<dyn WerSigner> = Arc::new(KmsHsmSigner::new(kms_key_id, kms_pk, kms_backend)?);
+
+        let tsa_url = std::env::var("ARKHE_ASK_TSA_URL")
+            .map_err(|_| "ARKHE_ASK_TSA_URL is required for production custody")?;
+        let tsa_id =
+            std::env::var("ARKHE_ASK_TSA_ID").unwrap_or_else(|_| "arkhe-ask-tsa@1".into());
+        let tsa_token_env = std::env::var("ARKHE_ASK_TSA_TOKEN_ENV")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let tsa_provider: Arc<dyn TimestampProvider> =
+            Arc::new(Rfc3161TsaProvider::new(tsa_id, tsa_url, tsa_token_env)?);
+
+        let roots_raw = std::env::var("ARKHE_ASK_TSA_ROOT_CERT_DER_HEX")
+            .map_err(|_| "ARKHE_ASK_TSA_ROOT_CERT_DER_HEX is required for RFC 3161 CMS verification")?;
+        let pinned_tsa_root_certs_der_hex: Vec<String> = roots_raw
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if pinned_tsa_root_certs_der_hex.is_empty() {
+            return Err("ARKHE_ASK_TSA_ROOT_CERT_DER_HEX must contain at least one DER root cert".into());
+        }
+
+        let log_id = match std::env::var("ARKHE_ASK_LOG_ID_HEX") {
+            Ok(raw) if !raw.trim().is_empty() => parse_hex32("ARKHE_ASK_LOG_ID_HEX", &raw)?,
+            _ => Digest32::blake3(b"AKG:ASK:LOG-ID:v1\0", b"arkhe-ask").0,
+        };
+        let max_skew_secs = std::env::var("ARKHE_ASK_TSA_MAX_SKEW_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(300);
+
+        let trust = CheckpointTrust {
+            log_id,
+            public_key: kms_pk,
+            tenant_id: "arkhe-ask".into(),
+            stream_id: "citation-proofs".into(),
+            minimum_leaf_count: 1,
+            maximum_leaf_count: 100_000_000,
+            earliest_issued_at: 1,
+            latest_issued_at: u64::MAX / 2,
+            rotated_keys: vec![],
+            witness_quorum: None,
+            timestamp_trust: None,
+            timestamp_authority: Some(TimestampAuthorityTrust {
+                trusted_authorities: BTreeMap::new(),
+                pinned_tsa_root_certs_der_hex,
+                max_skew_secs,
+                required: true,
+                require_rfc3161_cms: true,
+            }),
+        };
+
+        Ok(Some(Self {
+            policy_digest,
+            signer,
+            tsa_provider,
+            trust,
+            require_production_custody: true,
+        }))
+    }
+
+    /// Build a policy-bound `EvidenceEnvelope` and seal a KMS-signed,
+    /// RFC 3161 CMS-timestamped retrieval checkpoint over `existing_hashes + [envelope.record_hash]`.
+    ///
+    /// Fails closed if KMS signing, RFC 3161 TSA timestamping, or offline verification fails.
+    /// Never transmits raw query, answer, or claim text outside `arkhe-ask`.
+    pub fn seal_event(
+        &self,
+        event: &VerifiedEvent,
+        existing_hashes: &[Digest32],
+        issued_at: u64,
+    ) -> Result<(EvidenceEnvelope, AskAnchorCustodyProof), String> {
+        let envelope = event.envelope_with_policy(Some(self.policy_digest))?;
+        let mut hashes = Vec::with_capacity(existing_hashes.len() + 1);
+        hashes.extend_from_slice(existing_hashes);
+        hashes.push(envelope.record_hash);
+
+        let mmr = rebuild(&hashes).map_err(|e| format!("MMR rebuild failed: {e:?}"))?;
+        let profile_digest = Digest32(
+            hex::decode(PROFILE_DIGEST_HEX)
+                .map_err(|e| e.to_string())?
+                .try_into()
+                .map_err(|_| "invalid MMR profile digest length".to_string())?,
+        );
+        let binding = CheckpointBinding {
+            tenant_id: self.trust.tenant_id.clone(),
+            stream_id: self.trust.stream_id.clone(),
+            leaf_count: mmr.leaf_count,
+            mmr_size: mmr.mmr_size,
+            root: mmr.root,
+            peaks: mmr.peaks,
+            profile_digest,
+            covered_up_to: envelope.record_hash,
+        };
+        let mut checkpoint = SignedCheckpoint::from_binding(
+            &binding,
+            self.trust.log_id,
+            issued_at,
+            String::new(),
+        );
+        checkpoint.key_id = self.signer.key_id().map(ToOwned::to_owned);
+        checkpoint.signature_hex = hex::encode(self.signer.sign(&checkpoint.signing_bytes())?);
+        let ts_proof = self.tsa_provider.timestamp_checkpoint(&checkpoint)?;
+        checkpoint.timestamp_proof = Some(ts_proof);
+
+        checkpoint
+            .verify(&checkpoint.binding(), &self.trust)
+            .map_err(|e| format!("sealed checkpoint failed offline custody verification: {}", e.0))?;
+
+        let custody_proof = AskAnchorCustodyProof {
+            policy_digest_hex: self.policy_digest.to_hex(),
+            envelope_hash_hex: envelope.record_hash.to_hex(),
+            checkpoint,
+        };
+        Ok((envelope, custody_proof))
+    }
+
+    /// Verify a replayed `ask_proof_anchors` row offline.
+    ///
+    /// Rejects null `policy_digest`, missing/unsigned `custody_proof`, mismatched hashes,
+    /// invalid KMS signatures, or invalid/non-CMS RFC 3161 timestamps.
+    pub fn verify_replayed_anchor(
+        &self,
+        envelope: &EvidenceEnvelope,
+        policy_digest_col: Option<&str>,
+        custody_proof: Option<&AskAnchorCustodyProof>,
+    ) -> Result<(), String> {
+        let env_policy = envelope.policy_digest.ok_or_else(|| {
+            "replayed anchor rejected: null policy_digest in production custody mode".to_string()
+        })?;
+        let env_policy_hex = env_policy.to_hex();
+        match policy_digest_col {
+            Some(col) if col == env_policy_hex => {}
+            _ => {
+                return Err(
+                    "replayed anchor rejected: missing or mismatched policy_digest column".into(),
+                );
+            }
+        }
+        let proof = custody_proof.ok_or_else(|| {
+            "replayed anchor rejected: missing signed custody_proof in production custody mode"
+                .to_string()
+        })?;
+        if proof.policy_digest_hex != env_policy_hex {
+            return Err("replayed anchor rejected: custody_proof policy_digest mismatch".into());
+        }
+        if proof.envelope_hash_hex != envelope.record_hash.to_hex()
+            || proof.checkpoint.covered_up_to != envelope.record_hash.0
+        {
+            return Err("replayed anchor rejected: custody_proof envelope hash mismatch".into());
+        }
+        proof
+            .checkpoint
+            .verify(&proof.checkpoint.binding(), &self.trust)
+            .map_err(|e| format!("replayed anchor custody verification failed: {}", e.0))?;
+        Ok(())
     }
 }
 
@@ -67,25 +327,48 @@ pub trait EventPublisher: Send + Sync {
 pub struct PgProofJournal {
     pool: PgPool,
     pub graph: Arc<WormGraph>,
+    custody: Option<Arc<AskCustodyConfig>>,
 }
 impl PgProofJournal {
     pub async fn connect(pool: PgPool) -> Result<Self, String> {
+        Self::connect_with_custody(pool, None).await
+    }
+
+    pub async fn connect_with_custody(
+        pool: PgPool,
+        custody: Option<Arc<AskCustodyConfig>>,
+    ) -> Result<Self, String> {
         sqlx::migrate!("./migrations")
             .run(&pool)
             .await
             .map_err(|e| e.to_string())?;
         let graph = Arc::new(WormGraph::new());
-        let envelopes: Vec<(serde_json::Value,)> =
-            sqlx::query_as("SELECT envelope FROM ask_proof_anchors")
-                .fetch_all(&pool)
-                .await
-                .map_err(|e| e.to_string())?;
-        for (value,) in envelopes {
-            graph
-                .append_verified(serde_json::from_value(value).map_err(|e| e.to_string())?)
-                .await?;
+        let rows: Vec<(serde_json::Value, Option<String>, Option<serde_json::Value>)> =
+            sqlx::query_as(
+                "SELECT envelope, policy_digest, custody_proof \
+                 FROM ask_proof_anchors \
+                 ORDER BY anchored_at ASC, event_id ASC",
+            )
+            .fetch_all(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        for (value, policy_col, proof_val) in rows {
+            let envelope: EvidenceEnvelope =
+                serde_json::from_value(value).map_err(|e| e.to_string())?;
+            if let Some(ref cfg) = custody {
+                let parsed_proof: Option<AskAnchorCustodyProof> = proof_val
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| format!("malformed custody_proof JSON on replay: {e}"))?;
+                cfg.verify_replayed_anchor(&envelope, policy_col.as_deref(), parsed_proof.as_ref())?;
+            }
+            graph.append_verified(envelope).await?;
         }
-        Ok(Self { pool, graph })
+        Ok(Self {
+            pool,
+            graph,
+            custody,
+        })
     }
     pub fn pool(&self) -> &PgPool {
         &self.pool
@@ -167,6 +450,52 @@ impl PgProofJournal {
         if expected != Some((event.proof.tenant_id.clone(), value.clone())) {
             return Err("Kafka event is not admitted by the verified outbox".into());
         }
+        if let Some(ref cfg) = self.custody {
+            let existing: Vec<(serde_json::Value,)> = sqlx::query_as(
+                "SELECT envelope FROM ask_proof_anchors \
+                 WHERE event_id <> $1 \
+                 ORDER BY anchored_at ASC, event_id ASC",
+            )
+            .bind(&event.event_id)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            let mut existing_hashes = Vec::with_capacity(existing.len());
+            for (env_val,) in existing {
+                let env: EvidenceEnvelope =
+                    serde_json::from_value(env_val).map_err(|e| e.to_string())?;
+                existing_hashes.push(env.record_hash);
+            }
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "system clock before unix epoch".to_string())?
+                .as_secs();
+            let (envelope, custody_proof) = cfg.seal_event(event, &existing_hashes, now)?;
+            let policy_hex = cfg.policy_digest.to_hex();
+            let env_json = serde_json::to_value(&envelope).map_err(|e| e.to_string())?;
+            let proof_json = serde_json::to_value(&custody_proof).map_err(|e| e.to_string())?;
+            let result = sqlx::query(
+                "INSERT INTO ask_proof_anchors(event_id,payload,envelope,policy_digest,custody_proof) \
+                 VALUES($1,$2,$3,$4,$5) \
+                 ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id \
+                 WHERE ask_proof_anchors.payload=EXCLUDED.payload \
+                   AND ask_proof_anchors.envelope=EXCLUDED.envelope \
+                   AND ask_proof_anchors.policy_digest=EXCLUDED.policy_digest",
+            )
+            .bind(&event.event_id)
+            .bind(value)
+            .bind(env_json)
+            .bind(policy_hex)
+            .bind(proof_json)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            if result.rows_affected() != 1 {
+                return Err("anchor id collision".into());
+            }
+            return Ok(envelope);
+        }
+
         let envelope = event.envelope()?;
         let result = sqlx::query("INSERT INTO ask_proof_anchors(event_id,payload,envelope) VALUES($1,$2,$3)
             ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id

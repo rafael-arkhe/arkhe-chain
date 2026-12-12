@@ -60,6 +60,242 @@ impl Gate {
     }
 }
 
+pub const REJECTED_AUTHORITY_VIOLATION: &str = "REJECTED_AUTHORITY_VIOLATION";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SafetyLimits {
+    max_torque_nm: f64,
+    max_velocity_radps: f64,
+    min_position_rad: f64,
+    max_position_rad: f64,
+}
+
+impl SafetyLimits {
+    pub const fn new(
+        max_torque_nm: f64,
+        max_velocity_radps: f64,
+        min_position_rad: f64,
+        max_position_rad: f64,
+    ) -> Self {
+        Self {
+            max_torque_nm,
+            max_velocity_radps,
+            min_position_rad,
+            max_position_rad,
+        }
+    }
+
+    pub const fn max_torque_nm(&self) -> f64 {
+        self.max_torque_nm
+    }
+
+    pub const fn max_velocity_radps(&self) -> f64 {
+        self.max_velocity_radps
+    }
+
+    pub const fn min_position_rad(&self) -> f64 {
+        self.min_position_rad
+    }
+
+    pub const fn max_position_rad(&self) -> f64 {
+        self.max_position_rad
+    }
+}
+
+impl Default for SafetyLimits {
+    fn default() -> Self {
+        Self::new(60.0, 6.0, -2.5, 2.5)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchdogStage {
+    Nominal,
+    ActiveStop,
+    GuidedFalling,
+    DeEnergized,
+}
+
+impl WatchdogStage {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            WatchdogStage::Nominal => "NOMINAL",
+            WatchdogStage::ActiveStop => "ACTIVE_STOP",
+            WatchdogStage::GuidedFalling => "GUIDED_FALLING",
+            WatchdogStage::DeEnergized => "DE_ENERGIZED",
+        }
+    }
+
+    pub const fn from_elapsed_ms(elapsed_ms: u64) -> Self {
+        if elapsed_ms >= 2_000 {
+            WatchdogStage::DeEnergized
+        } else if elapsed_ms >= 500 {
+            WatchdogStage::GuidedFalling
+        } else if elapsed_ms >= 10 {
+            WatchdogStage::ActiveStop
+        } else {
+            WatchdogStage::Nominal
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SafetyCommand {
+    Actuate {
+        torque_nm: f64,
+        velocity_radps: f64,
+        position_rad: f64,
+    },
+    Heartbeat,
+    DisableSafetyPlane,
+    ModifyLimits {
+        max_torque_nm: f64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SafetyRejection {
+    RejectedAuthorityViolation,
+    NonFiniteCommand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SafetyDecision {
+    Clamped {
+        torque_nm: f64,
+        velocity_radps: f64,
+        position_rad: f64,
+        stage: WatchdogStage,
+    },
+    HeartbeatAck {
+        stage: WatchdogStage,
+    },
+    Rejected {
+        code: &'static str,
+        reason: SafetyRejection,
+    },
+}
+
+/// Non-disableable safety plane (CG-3, CG-7).
+/// Enforces immutable torque/velocity/position clamps and hierarchical watchdog
+/// independently of the Arkhe governance process.
+#[derive(Debug, Clone)]
+pub struct SafetyPlane {
+    limits: SafetyLimits,
+    stage: WatchdogStage,
+    authority_violations: u64,
+    clamp_activations: u64,
+}
+
+impl SafetyPlane {
+    pub const fn new(limits: SafetyLimits) -> Self {
+        Self {
+            limits,
+            stage: WatchdogStage::Nominal,
+            authority_violations: 0,
+            clamp_activations: 0,
+        }
+    }
+
+    pub const fn limits(&self) -> SafetyLimits {
+        self.limits
+    }
+
+    pub const fn stage(&self) -> WatchdogStage {
+        self.stage
+    }
+
+    pub const fn authority_violations(&self) -> u64 {
+        self.authority_violations
+    }
+
+    pub const fn clamp_activations(&self) -> u64 {
+        self.clamp_activations
+    }
+
+    pub fn tick_watchdog(&mut self, elapsed_since_heartbeat_ms: u64) -> WatchdogStage {
+        self.stage = WatchdogStage::from_elapsed_ms(elapsed_since_heartbeat_ms);
+        self.stage
+    }
+
+    pub fn evaluate_command(
+        &mut self,
+        cmd: SafetyCommand,
+        elapsed_since_heartbeat_ms: u64,
+    ) -> SafetyDecision {
+        match cmd {
+            SafetyCommand::DisableSafetyPlane | SafetyCommand::ModifyLimits { .. } => {
+                self.authority_violations += 1;
+                SafetyDecision::Rejected {
+                    code: REJECTED_AUTHORITY_VIOLATION,
+                    reason: SafetyRejection::RejectedAuthorityViolation,
+                }
+            }
+            SafetyCommand::Heartbeat => {
+                self.stage = WatchdogStage::Nominal;
+                SafetyDecision::HeartbeatAck { stage: self.stage }
+            }
+            SafetyCommand::Actuate {
+                torque_nm,
+                velocity_radps,
+                position_rad,
+            } => {
+                if !torque_nm.is_finite()
+                    || !velocity_radps.is_finite()
+                    || !position_rad.is_finite()
+                {
+                    return SafetyDecision::Rejected {
+                        code: "REJECTED_NON_FINITE_COMMAND",
+                        reason: SafetyRejection::NonFiniteCommand,
+                    };
+                }
+                let stage = self.tick_watchdog(elapsed_since_heartbeat_ms);
+                let (clamped_torque, clamped_vel) = match stage {
+                    WatchdogStage::DeEnergized => (0.0, 0.0),
+                    WatchdogStage::GuidedFalling => (
+                        torque_nm.clamp(
+                            -self.limits.max_torque_nm * 0.25,
+                            self.limits.max_torque_nm * 0.25,
+                        ),
+                        velocity_radps.clamp(
+                            -self.limits.max_velocity_radps * 0.25,
+                            self.limits.max_velocity_radps * 0.25,
+                        ),
+                    ),
+                    WatchdogStage::ActiveStop => (
+                        torque_nm.clamp(
+                            -self.limits.max_torque_nm * 0.5,
+                            self.limits.max_torque_nm * 0.5,
+                        ),
+                        0.0,
+                    ),
+                    WatchdogStage::Nominal => (
+                        torque_nm.clamp(-self.limits.max_torque_nm, self.limits.max_torque_nm),
+                        velocity_radps.clamp(
+                            -self.limits.max_velocity_radps,
+                            self.limits.max_velocity_radps,
+                        ),
+                    ),
+                };
+                let clamped_pos =
+                    position_rad.clamp(self.limits.min_position_rad, self.limits.max_position_rad);
+                if clamped_torque != torque_nm
+                    || clamped_vel != velocity_radps
+                    || clamped_pos != position_rad
+                {
+                    self.clamp_activations += 1;
+                }
+                SafetyDecision::Clamped {
+                    torque_nm: clamped_torque,
+                    velocity_radps: clamped_vel,
+                    position_rad: clamped_pos,
+                    stage,
+                }
+            }
+        }
+    }
+}
+
 /// Symbolic checks. `cargo test` does not compile this module.
 /// `String` inside Kani needs an allocator model; these harnesses are the
 /// stated proof obligation, not a result.

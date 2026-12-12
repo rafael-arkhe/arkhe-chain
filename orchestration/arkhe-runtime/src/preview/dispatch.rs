@@ -5,71 +5,6 @@ use serde::Serialize;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
-pub const EXPIRE_LEASES_SQL: &str = "\
-WITH expired AS (
-    UPDATE preview_dispatches
-    SET state = CASE WHEN state = 'RUNNING' THEN 'UNKNOWN' ELSE 'DEAD' END,
-        owner_token = NULL,
-        lease_until = NULL,
-        result = '\"lease expired\"'::jsonb,
-        updated_at = clock_timestamp()
-    WHERE state IN ('LEASED', 'RUNNING')
-      AND lease_until <= clock_timestamp()
-      AND (state = 'RUNNING' OR (state = 'LEASED' AND attempts >= 3))
-    RETURNING tenant_id, requested_by, operation_id, fence, state
-)
-INSERT INTO preview_execution_events (
-    tenant_id, requested_by, operation_id, event_id, fence, state, details
-)
-SELECT
-    tenant_id,
-    requested_by,
-    operation_id,
-    gen_random_uuid(),
-    fence,
-    state,
-    '{\"reason\":\"lease expired; no automatic redispatch\"}'::jsonb
-FROM expired";
-
-pub const CLAIM_CANDIDATE_SCOPED_SQL: &str = "\
-SELECT requested_by, operation_id
-FROM preview_dispatches
-WHERE (
-        requested_by = $1
-        AND state IN ('READY', 'RETRY')
-        AND attempts < 3
-        AND available_at <= clock_timestamp()
-    )
-    OR (
-        requested_by = $1
-        AND state = 'LEASED'
-        AND attempts < 3
-        AND lease_until <= clock_timestamp()
-        AND available_at <= clock_timestamp()
-    )
-ORDER BY available_at, operation_id
-FOR UPDATE SKIP LOCKED
-LIMIT 1";
-
-pub const CLAIM_CANDIDATE_UNSCOPED_SQL: &str = "\
-SELECT requested_by, operation_id
-FROM preview_dispatches
-WHERE (
-        state IN ('READY', 'RETRY')
-        AND attempts < 3
-        AND available_at <= clock_timestamp()
-    )
-    OR (
-        state IN ('LEASED', 'RUNNING')
-        AND state = 'LEASED'
-        AND attempts < 3
-        AND lease_until <= clock_timestamp()
-        AND available_at <= clock_timestamp()
-    )
-ORDER BY available_at, operation_id
-FOR UPDATE SKIP LOCKED
-LIMIT 1";
-
 pub struct PreviewQueue {
     pool: PgPool,
     tenant: String,
@@ -146,21 +81,54 @@ impl PreviewQueue {
         }
         let mut tx = self.begin().await?;
         // An expired RUNNING job may have had an effect: never reclaim it.
-        // Transition all expired leases and record their audit events in one statement.
-        sqlx::query(EXPIRE_LEASES_SQL)
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
+        sqlx::query(
+            "WITH expired AS ( \
+                UPDATE preview_dispatches \
+                SET state=CASE WHEN state='RUNNING' THEN 'UNKNOWN' ELSE 'DEAD' END, \
+                    owner_token=NULL, \
+                    lease_until=NULL, \
+                    result='\"lease expired\"'::jsonb, \
+                    updated_at=clock_timestamp() \
+                WHERE tenant_id=arkhe_assert_tenant() \
+                  AND state IN ('LEASED','RUNNING') \
+                  AND lease_until<=statement_timestamp() \
+                  AND (state='RUNNING' OR (state='LEASED' AND attempts>=3)) \
+                RETURNING tenant_id,requested_by,operation_id,fence,state \
+            ) \
+            INSERT INTO preview_execution_events(tenant_id,requested_by,operation_id,event_id,fence,state,details) \
+            SELECT tenant_id,requested_by,operation_id,gen_random_uuid(),fence,state,'{\"reason\":\"lease expired; no automatic redispatch\"}'::jsonb \
+            FROM expired",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
         let row = match actor {
-            Some(actor) => sqlx::query(CLAIM_CANDIDATE_SCOPED_SQL)
-                .bind(actor)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db)?,
-            None => sqlx::query(CLAIM_CANDIDATE_UNSCOPED_SQL)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db)?,
+            Some(actor) => sqlx::query(
+                "SELECT requested_by,operation_id FROM preview_dispatches \
+                 WHERE tenant_id=arkhe_assert_tenant() \
+                   AND requested_by=$1 \
+                   AND attempts<3 \
+                   AND available_at<=statement_timestamp() \
+                   AND (state IN ('READY','RETRY') OR (state='LEASED' AND lease_until<=statement_timestamp())) \
+                 ORDER BY available_at,operation_id \
+                 FOR UPDATE SKIP LOCKED LIMIT 1",
+            )
+            .bind(actor)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?,
+            None => sqlx::query(
+                "SELECT requested_by,operation_id FROM preview_dispatches \
+                 WHERE tenant_id=arkhe_assert_tenant() \
+                   AND attempts<3 \
+                   AND available_at<=statement_timestamp() \
+                   AND (state IN ('READY','RETRY') OR (state='LEASED' AND lease_until<=statement_timestamp())) \
+                 ORDER BY available_at,operation_id \
+                 FOR UPDATE SKIP LOCKED LIMIT 1",
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?,
         };
         let Some(row) = row else {
             tx.commit().await.map_err(db)?;

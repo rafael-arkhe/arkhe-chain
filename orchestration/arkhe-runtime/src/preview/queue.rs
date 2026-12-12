@@ -38,8 +38,5 @@ pub(super) async fn enqueue(
     sqlx::query("INSERT INTO preview_jobs(tenant_id,requested_by,operation_id,bundle_digest) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING")
         .bind(&request.spec.tenant).bind(&intent.requested_by).bind(intent.operation_id().0.to_vec())
         .bind(bundle_digest.0.to_vec()).execute(&mut **tx).await.map_err(|e| e.to_string())?;
-    sqlx::query("INSERT INTO preview_dispatches(tenant_id,requested_by,operation_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
-        .bind(&request.spec.tenant).bind(&intent.requested_by).bind(intent.operation_id().0.to_vec())
-        .execute(&mut **tx).await.map_err(|e| e.to_string())?;
     Ok(bundle_digest)
 }

@@ -9,6 +9,11 @@ on:
       - 'integration/arkhe-p2p/**'
       - '.github/workflows/arkhe-p2p-dependencies.yml'
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 jobs:
@@ -21,8 +26,13 @@ jobs:
           persist-credentials: false
       - name: Install workspace Rust toolchain
         run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: integration/arkhe-p2p
       - name: Install pinned dependency policy tool
-        run: cargo install cargo-deny --version 0.20.2 --locked
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
       - name: Check advisories, licenses, bans and sources
         # Maintenance advisories remain visible warnings; vulnerabilities,
         # unsoundness, license and source violations still fail the job.

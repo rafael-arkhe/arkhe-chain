@@ -10,7 +10,7 @@ pub mod journal;
 use atomic::{AtomicStore, Step};
 use journal::JournalStore;
 use serde::{Deserialize, Serialize};
-use std::{fmt, path::Path};
+use std::{env, fmt, path::Path, thread};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
@@ -187,6 +187,13 @@ impl From<serde_json::Error> for StateError {
 pub enum ResumeOutcome {
     Empty,
     Recovered(Vec<FencedCheckpoint>),
+}
+
+/// Recover active fenced PostgreSQL dispatch journal state for `tenant_id`.
+pub async fn resume_journal(pool: &sqlx::PgPool, tenant_id: &str) -> Result<Resume, String> {
+    journal::load_fenced_journal_state(pool, tenant_id)
+        .await
+        .map(Resume::Journal)
 }
 
 /// Legacy parameterless stub retained for compatibility when no store path is
