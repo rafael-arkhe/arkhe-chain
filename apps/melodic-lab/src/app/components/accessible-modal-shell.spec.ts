@@ -1,8 +1,10 @@
+import { DialogRef } from '@angular/cdk/dialog';
 import { Component, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
+import { vi } from 'vitest';
 import { AccessibleModalShell } from './accessible-modal-shell';
-import { CustomBenchmarkModal } from './custom-benchmark-modal';
-import { ScriptViewerModal } from './script-viewer-modal';
+import { CUSTOM_BENCHMARK_DIALOG_TITLE_ID, CustomBenchmarkModal } from './custom-benchmark-modal';
+import { SCRIPT_VIEWER_DIALOG_TITLE_ID, ScriptViewerModal } from './script-viewer-modal';
 
 @Component({
   imports: [AccessibleModalShell],
@@ -66,51 +68,39 @@ describe('AccessibleModalShell and modals', () => {
     expect(document.activeElement).toBe(opener);
   });
 
-  it('wraps CustomBenchmarkModal in AccessibleModalShell and emits closeModal on Escape', () => {
+  it('exposes accessible heading id and closes CustomBenchmarkModal via DialogRef', () => {
+    const closeSpy = vi.fn();
+    TestBed.configureTestingModule({
+      imports: [CustomBenchmarkModal],
+      providers: [{ provide: DialogRef, useValue: { close: closeSpy } }],
+    });
     const fixture = TestBed.createComponent(CustomBenchmarkModal);
     fixture.detectChanges();
 
-    let closed = 0;
-    fixture.componentInstance.closeModal.subscribe(() => closed++);
+    const heading = fixture.nativeElement.querySelector(`#${CUSTOM_BENCHMARK_DIALOG_TITLE_ID}`);
+    expect(heading?.textContent).toContain('Comparador Melódico Personalizado');
 
-    const dialog = fixture.nativeElement.querySelector('[role="dialog"]') as HTMLElement | null;
-    expect(dialog).not.toBeNull();
-    expect(dialog?.getAttribute('aria-modal')).toBe('true');
-
-    const labelledBy = dialog?.getAttribute('aria-labelledby');
-    expect(labelledBy).toBeTruthy();
-    expect(fixture.nativeElement.querySelector(`#${labelledBy}`)?.textContent).toContain(
-      'Comparador Melódico Personalizado'
-    );
-
-    const closeBtn = dialog?.querySelector('button[aria-label]') as HTMLButtonElement | null;
+    const closeBtn = fixture.nativeElement.querySelector('button[aria-label]') as HTMLButtonElement | null;
     expect(closeBtn?.getAttribute('aria-label')).toContain('Fechar');
-
-    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    expect(closed).toBe(1);
+    closeBtn?.click();
+    expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('wraps ScriptViewerModal in AccessibleModalShell and emits closeModal on Escape', () => {
+  it('exposes accessible heading id and closes ScriptViewerModal via DialogRef', () => {
+    const closeSpy = vi.fn();
+    TestBed.configureTestingModule({
+      imports: [ScriptViewerModal],
+      providers: [{ provide: DialogRef, useValue: { close: closeSpy } }],
+    });
     const fixture = TestBed.createComponent(ScriptViewerModal);
     fixture.detectChanges();
 
-    let closed = 0;
-    fixture.componentInstance.closeModal.subscribe(() => closed++);
+    const heading = fixture.nativeElement.querySelector(`#${SCRIPT_VIEWER_DIALOG_TITLE_ID}`);
+    expect(heading?.textContent).toContain('arkhe_melodic_pipeline.py');
 
-    const dialog = fixture.nativeElement.querySelector('[role="dialog"]') as HTMLElement | null;
-    expect(dialog).not.toBeNull();
-    expect(dialog?.getAttribute('aria-modal')).toBe('true');
-
-    const labelledBy = dialog?.getAttribute('aria-labelledby');
-    expect(labelledBy).toBeTruthy();
-    expect(fixture.nativeElement.querySelector(`#${labelledBy}`)?.textContent).toContain(
-      'arkhe_melodic_pipeline.py'
-    );
-
-    const closeBtn = dialog?.querySelector('button[aria-label]') as HTMLButtonElement | null;
+    const closeBtn = fixture.nativeElement.querySelector('button[aria-label]') as HTMLButtonElement | null;
     expect(closeBtn?.getAttribute('aria-label')).toContain('Fechar');
-
-    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    expect(closed).toBe(1);
+    closeBtn?.click();
+    expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 });

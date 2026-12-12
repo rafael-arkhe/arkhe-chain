@@ -1,119 +1,106 @@
-import { ChangeDetectionStrategy, Component, inject, output, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
+import { DialogRef } from '@angular/cdk/dialog';
+import { MatIconModule } from '@angular/material/icon';
 import { PipelineService } from '../services/pipeline.service';
 import { MelodicNote } from '../models/pipeline.model';
-import { AccessibleModalShell } from './accessible-modal-shell';
-import { LabeledField } from './labeled-field';
+import { AccessibleTextInput } from '../shared/accessible-form-controls';
+
+export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
 
 @Component({
   selector: 'app-custom-benchmark-modal',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [AccessibleModalShell, LabeledField],
+  imports: [MatIconModule, AccessibleTextInput],
   template: `
-    <app-accessible-modal-shell
-      title="Comparador Melódico Personalizado"
-      subtitle="Informe sequências de notas personalizadas ou alturas MIDI para testar o alinhamento Smith-Waterman"
-      icon="edit_note"
-      closeLabel="Fechar comparador melódico personalizado"
-      (closeModal)="closeModal.emit()"
-    >
+    <div class="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-2xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden mx-auto">
+      <div class="p-4 sm:p-5 border-b border-slate-800 flex items-center justify-between bg-slate-950/60">
+        <div class="flex items-center space-x-3">
+          <div class="p-2 rounded-lg bg-amber-500/10 text-amber-400 border border-amber-500/20">
+            <mat-icon class="text-xl" aria-hidden="true">edit_note</mat-icon>
+          </div>
+          <div>
+            <h3 [id]="titleId" class="text-base font-bold text-white">Comparador Melódico Personalizado</h3>
+            <p class="text-xs text-slate-400">
+              Informe sequências de notas personalizadas ou alturas MIDI para testar o alinhamento Smith-Waterman
+            </p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          (click)="dialogRef.close()"
+          aria-label="Fechar comparador melódico personalizado"
+          title="Fechar modal"
+          class="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
+        >
+          <mat-icon class="text-lg" aria-hidden="true">close</mat-icon>
+        </button>
+      </div>
+
       <div class="p-5 overflow-y-auto space-y-4 text-xs font-mono">
         <!-- Target A Input -->
         <div class="space-y-2 p-3.5 rounded-xl bg-slate-950 border border-amber-500/30">
-          <app-labeled-field
-            #notesAField
+          <app-accessible-text-input
+            controlId="custom-notes-a"
             label="NOTAS DO ALVO A (ex.: F4 G4 A4 F4 D4 C4 D4 ou 65 67 69 65 62 60 62):"
-            labelClass="text-amber-400 font-bold block mb-2"
-          >
-            <input
-              [id]="notesAField.resolvedId()"
-              type="text"
-              [value]="notesInputA()"
-              (input)="notesInputA.set($any($event.target).value)"
-              class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2.5 text-slate-100 text-xs focus:ring-2 focus:ring-amber-500 outline-none"
-              placeholder="F4 F4 G4 A4 F4 D4 F4 D4 C4 D4 F4 G4 A4"
-            />
-          </app-labeled-field>
-          <div class="flex gap-2">
-            <app-labeled-field
-              #titleAField
-              class="w-1/2"
+            labelClass="text-amber-400 font-bold block"
+            [value]="notesInputA()"
+            (valueChange)="notesInputA.set($event)"
+            placeholder="F4 F4 G4 A4 F4 D4 F4 D4 C4 D4 F4 G4 A4"
+            inputClass="w-full bg-slate-900 border border-slate-700 rounded-lg p-2.5 text-slate-100 text-xs focus:ring-2 focus:ring-amber-500 outline-none"
+          />
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <app-accessible-text-input
+              controlId="custom-title-a"
               label="Título do Alvo A"
-              [srOnly]="true"
-            >
-              <input
-                [id]="titleAField.resolvedId()"
-                type="text"
-                [value]="titleA()"
-                (input)="titleA.set($any($event.target).value)"
-                class="w-full bg-slate-900 border border-slate-800 rounded p-1.5 text-slate-300 text-xs"
-                placeholder="Título A"
-              />
-            </app-labeled-field>
-            <app-labeled-field
-              #artistAField
-              class="w-1/2"
+              labelClass="text-[11px] text-slate-400 font-medium block"
+              [value]="titleA()"
+              (valueChange)="titleA.set($event)"
+              placeholder="Título A"
+              inputClass="w-full bg-slate-900 border border-slate-800 rounded p-1.5 text-slate-300 text-xs focus:ring-2 focus:ring-amber-500 outline-none"
+            />
+            <app-accessible-text-input
+              controlId="custom-artist-a"
               label="Artista do Alvo A"
-              [srOnly]="true"
-            >
-              <input
-                [id]="artistAField.resolvedId()"
-                type="text"
-                [value]="artistA()"
-                (input)="artistA.set($any($event.target).value)"
-                class="w-full bg-slate-900 border border-slate-800 rounded p-1.5 text-slate-300 text-xs"
-                placeholder="Artista A"
-              />
-            </app-labeled-field>
+              labelClass="text-[11px] text-slate-400 font-medium block"
+              [value]="artistA()"
+              (valueChange)="artistA.set($event)"
+              placeholder="Artista A"
+              inputClass="w-full bg-slate-900 border border-slate-800 rounded p-1.5 text-slate-300 text-xs focus:ring-2 focus:ring-amber-500 outline-none"
+            />
           </div>
         </div>
 
         <!-- Target B Input -->
         <div class="space-y-2 p-3.5 rounded-xl bg-slate-950 border border-rose-500/30">
-          <app-labeled-field
-            #notesBField
+          <app-accessible-text-input
+            controlId="custom-notes-b"
             label="NOTAS DO ALVO B (Suposta Infração / Comparação):"
-            labelClass="text-rose-400 font-bold block mb-2"
-          >
-            <input
-              [id]="notesBField.resolvedId()"
-              type="text"
-              [value]="notesInputB()"
-              (input)="notesInputB.set($any($event.target).value)"
-              class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2.5 text-slate-100 text-xs focus:ring-2 focus:ring-rose-500 outline-none"
-              placeholder="F4 F4 G4 A4 F4 D4 F4 D4 C4 D4 F4 G4 A4"
-            />
-          </app-labeled-field>
-          <div class="flex gap-2">
-            <app-labeled-field
-              #titleBField
-              class="w-1/2"
+            labelClass="text-rose-400 font-bold block"
+            [value]="notesInputB()"
+            (valueChange)="notesInputB.set($event)"
+            placeholder="F4 F4 G4 A4 F4 D4 F4 D4 C4 D4 F4 G4 A4"
+            inputClass="w-full bg-slate-900 border border-slate-700 rounded-lg p-2.5 text-slate-100 text-xs focus:ring-2 focus:ring-rose-500 outline-none"
+          />
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <app-accessible-text-input
+              controlId="custom-title-b"
               label="Título do Alvo B"
-              [srOnly]="true"
-            >
-              <input
-                [id]="titleBField.resolvedId()"
-                type="text"
-                [value]="titleB()"
-                (input)="titleB.set($any($event.target).value)"
-                class="w-full bg-slate-900 border border-slate-800 rounded p-1.5 text-slate-300 text-xs"
-                placeholder="Título B"
-              />
-            </app-labeled-field>
-            <app-labeled-field
-              #artistBField
-              class="w-1/2"
+              labelClass="text-[11px] text-slate-400 font-medium block"
+              [value]="titleB()"
+              (valueChange)="titleB.set($event)"
+              placeholder="Título B"
+              inputClass="w-full bg-slate-900 border border-slate-800 rounded p-1.5 text-slate-300 text-xs focus:ring-2 focus:ring-rose-500 outline-none"
+            />
+            <app-accessible-text-input
+              controlId="custom-artist-b"
               label="Artista do Alvo B"
-              [srOnly]="true"
-            >
-              <input
-                [id]="artistBField.resolvedId()"
-                type="text"
-                [value]="artistB()"
-                (input)="artistB.set($any($event.target).value)"
-                class="w-full bg-slate-900 border border-slate-800 rounded p-1.5 text-slate-300 text-xs"
-                placeholder="Artista B"
-              />
-            </app-labeled-field>
+              labelClass="text-[11px] text-slate-400 font-medium block"
+              [value]="artistB()"
+              (valueChange)="artistB.set($event)"
+              placeholder="Artista B"
+              inputClass="w-full bg-slate-900 border border-slate-800 rounded p-1.5 text-slate-300 text-xs focus:ring-2 focus:ring-rose-500 outline-none"
+            />
           </div>
         </div>
       </div>
@@ -122,7 +109,7 @@ import { LabeledField } from './labeled-field';
       <div class="p-4 border-t border-slate-800 bg-slate-950/60 flex justify-end space-x-2">
         <button
           type="button"
-          (click)="closeModal.emit()"
+          (click)="dialogRef.close()"
           class="px-4 py-2 rounded-xl border border-slate-700 bg-slate-800 text-slate-300 text-xs font-mono hover:bg-slate-700 transition"
         >
           Cancelar
@@ -135,12 +122,13 @@ import { LabeledField } from './labeled-field';
           Aplicar ao Pipeline e Executar S-W
         </button>
       </div>
-    </app-accessible-modal-shell>
+    </div>
   `,
 })
 export class CustomBenchmarkModal {
   readonly pipeline = inject(PipelineService);
-  readonly closeModal = output<void>();
+  readonly dialogRef = inject(DialogRef<void>);
+  readonly titleId = CUSTOM_BENCHMARK_DIALOG_TITLE_ID;
 
   readonly error = signal('');
 
@@ -198,27 +186,27 @@ export class CustomBenchmarkModal {
   applyCustom(): void {
     this.error.set('');
     try {
-    const notesA = this.parseNotes(this.notesInputA());
-    const notesB = this.parseNotes(this.notesInputB());
+      const notesA = this.parseNotes(this.notesInputA());
+      const notesB = this.parseNotes(this.notesInputB());
 
-    const curA = this.pipeline.activeTargetA();
-    const curB = this.pipeline.activeTargetB();
+      const curA = this.pipeline.activeTargetA();
+      const curB = this.pipeline.activeTargetB();
 
-    this.pipeline.activeTargetA.set({
-      ...curA,
-      title: this.titleA() || 'Personalizada A',
-      artist: this.artistA() || 'Autor A',
-      notes: notesA,
-    });
+      this.pipeline.activeTargetA.set({
+        ...curA,
+        title: this.titleA() || 'Personalizada A',
+        artist: this.artistA() || 'Autor A',
+        notes: notesA,
+      });
 
-    this.pipeline.activeTargetB.set({
-      ...curB,
-      title: this.titleB() || 'Personalizada B',
-      artist: this.artistB() || 'Autor B',
-      notes: notesB,
-    });
+      this.pipeline.activeTargetB.set({
+        ...curB,
+        title: this.titleB() || 'Personalizada B',
+        artist: this.artistB() || 'Autor B',
+        notes: notesB,
+      });
 
-    this.closeModal.emit();
+      this.dialogRef.close();
     } catch (error) { this.error.set(error instanceof Error ? error.message : 'Não foi possível ler as notas.'); }
   }
 }

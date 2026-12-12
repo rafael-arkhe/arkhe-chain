@@ -367,3 +367,169 @@ async fn durable_trace_context_survives_journal_restart_and_kafka() {
         serde_json::to_string(&tree_json).unwrap()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custody_seals_with_kms_and_rfc3161_cms_fails_closed_and_rejects_unsigned_replay() {
+    use arkhe_ask::events::AskCustodyConfig;
+    use arkhe_runtime::portable_wer::{HttpKmsBackend, KmsHsmSigner, Rfc3161TsaProvider};
+    use arkhe_verify_core::rfc3161::{
+        build_p256_tsa_chain_from_seeds, build_rfc3161_cms_resp_der,
+        build_rfc3161_cms_token_from_seed,
+    };
+    use arkhe_wormgraph::anchor::{CheckpointTrust, TimestampAuthorityTrust, TimestampProof};
+    use axum::{body::Bytes, routing::post, Json, Router};
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::collections::BTreeMap;
+
+    let issued_at: u64 = 1_750_000_000;
+    let gen_time: u64 = 1_750_000_003;
+    let kms_key = SigningKey::from_bytes(&[0x71u8; 32]);
+    let kms_pk = kms_key.verifying_key().to_bytes();
+    let tsa_root_seed = [0x72u8; 32];
+    let tsa_leaf_seed = [0x73u8; 32];
+    let (tsa_root_der, tsa_leaf_der) = build_p256_tsa_chain_from_seeds(
+        &tsa_root_seed,
+        &tsa_leaf_seed,
+        issued_at - 3600,
+        issued_at + 86_400,
+    )
+    .unwrap();
+
+    // Local mock HTTP KMS + RFC 3161 CMS TSA server.
+    let kms_key_clone = kms_key.clone();
+    let tsa_leaf_clone = tsa_leaf_der.clone();
+    let seen_tsa_bodies: Arc<std::sync::Mutex<Vec<Vec<u8>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_tsa_bodies_clone = Arc::clone(&seen_tsa_bodies);
+
+    let app = Router::new()
+        .route(
+            "/kms/sign",
+            post(move |Json(req): Json<serde_json::Value>| {
+                let sk = kms_key_clone.clone();
+                async move {
+                    let payload = hex::decode(req["payload_hex"].as_str().unwrap()).unwrap();
+                    let sig = sk.sign(&payload);
+                    Json(serde_json::json!({ "signature_hex": hex::encode(sig.to_bytes()) }))
+                }
+            }),
+        )
+        .route(
+            "/tsa",
+            post(move |body: Bytes| {
+                let leaf_der = tsa_leaf_clone.clone();
+                let seen = Arc::clone(&seen_tsa_bodies_clone);
+                async move {
+                    seen.lock().unwrap().push(body.to_vec());
+                    let pos = body
+                        .windows(2)
+                        .position(|w| w == [0x04, 0x20])
+                        .expect("SHA-256 imprint in TimeStampReq");
+                    let imprint: [u8; 32] = body[pos + 2..pos + 34].try_into().unwrap();
+                    let token_der = build_rfc3161_cms_token_from_seed(
+                        &imprint,
+                        99,
+                        gen_time,
+                        &tsa_leaf_seed,
+                        &[leaf_der],
+                    )
+                    .unwrap();
+                    (StatusCode::OK, build_rfc3161_cms_resp_der(&token_der))
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let policy_digest = Digest32::blake3(b"AKG:ASK:POLICY:v1\0", b"citation-required-v1");
+    let kms_backend = Arc::new(HttpKmsBackend::new(format!("http://{addr}/kms/sign"), None).unwrap());
+    let signer = Arc::new(KmsHsmSigner::new("ask-kms-key-1", kms_pk, kms_backend).unwrap());
+    let tsa = Arc::new(
+        Rfc3161TsaProvider::new("arkhe-ask-tsa@1", format!("http://{addr}/tsa"), None).unwrap(),
+    );
+    let trust = CheckpointTrust {
+        log_id: Digest32::blake3(b"AKG:ASK:LOG-ID:v1\0", b"arkhe-ask").0,
+        public_key: kms_pk,
+        tenant_id: "arkhe-ask".into(),
+        stream_id: "citation-proofs".into(),
+        minimum_leaf_count: 1,
+        maximum_leaf_count: 1_000_000,
+        earliest_issued_at: issued_at - 60,
+        latest_issued_at: issued_at + 60,
+        rotated_keys: vec![],
+        witness_quorum: None,
+        timestamp_trust: None,
+        timestamp_authority: Some(TimestampAuthorityTrust {
+            trusted_authorities: BTreeMap::new(),
+            pinned_tsa_root_certs_der_hex: vec![hex::encode(&tsa_root_der)],
+            max_skew_secs: 30,
+            required: true,
+            require_rfc3161_cms: true,
+        }),
+    };
+    let cfg = AskCustodyConfig {
+        policy_digest,
+        signer,
+        tsa_provider: tsa,
+        trust: trust.clone(),
+        require_production_custody: true,
+    };
+
+    let ev = event();
+    let (envelope, custody_proof) = cfg.seal_event(&ev, &[], issued_at).unwrap();
+    assert_eq!(envelope.policy_digest, Some(policy_digest));
+    assert!(matches!(
+        custody_proof.checkpoint.timestamp_proof,
+        Some(TimestampProof::Rfc3161CmsToken { .. })
+    ));
+
+    // Confirm only compact DER TimeStampReq (imprint only, no tenant/event/query text) was sent to TSA.
+    {
+        let bodies = seen_tsa_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert!(bodies[0].len() < 128, "TSA request should only carry DER TimeStampReq");
+        assert!(!bodies[0].windows(8).any(|w| w == b"tenant-a"));
+    }
+
+    // Stop server: replay verification must succeed completely offline.
+    server.abort();
+    cfg.verify_replayed_anchor(
+        &envelope,
+        Some(&policy_digest.to_hex()),
+        Some(&custody_proof),
+    )
+    .unwrap();
+
+    // Replay rejects null policy_digest.
+    let mut null_policy_env = envelope.clone();
+    null_policy_env.policy_digest = None;
+    assert!(cfg
+        .verify_replayed_anchor(&null_policy_env, None, Some(&custody_proof))
+        .is_err());
+
+    // Replay rejects unsigned row (missing custody_proof).
+    assert!(cfg
+        .verify_replayed_anchor(&envelope, Some(&policy_digest.to_hex()), None)
+        .is_err());
+
+    // Replay rejects Ed25519-only RFC 3161 token in production mode.
+    let mut non_cms = custody_proof.clone();
+    non_cms.checkpoint.timestamp_proof = Some(TimestampProof::Rfc3161Token {
+        tsa_id: "ed25519-only".into(),
+        token_der_hex: "00".into(),
+        gen_time,
+        message_imprint_hex: hex::encode(non_cms.checkpoint.timestamp_imprint()),
+        tsa_signature_hex: "00".repeat(64),
+    });
+    assert!(cfg
+        .verify_replayed_anchor(&envelope, Some(&policy_digest.to_hex()), Some(&non_cms))
+        .is_err());
+
+    // Fail closed when KMS / TSA are unreachable.
+    assert!(cfg.seal_event(&ev, &[], issued_at).is_err());
+}
+

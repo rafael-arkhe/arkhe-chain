@@ -2,12 +2,12 @@ import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/cor
 import { MatIconModule } from '@angular/material/icon';
 import { PipelineService } from '../services/pipeline.service';
 import { MatrixCell } from '../models/pipeline.model';
-import { LabeledRangeSlider } from './labeled-range-slider';
+import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 
 @Component({
   selector: 'app-smith-waterman-view',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule, LabeledRangeSlider],
+  imports: [MatIconModule, AccessibleRangeSlider],
   template: `
     <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-5 space-y-5">
       <!-- Section Header -->
@@ -33,55 +33,59 @@ import { LabeledRangeSlider } from './labeled-range-slider';
       <!-- Parameter Sliders -->
       <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono bg-slate-950/60 p-3.5 rounded-xl border border-slate-800">
         <!-- Tolerance -->
-        <app-labeled-range-slider
+        <app-accessible-range-slider
+          controlId="sw-tolerance-slider"
           label="TOLERÂNCIA:"
-          [value]="pipeline.tolerance()"
           [min]="0"
           [max]="3"
           [step]="1"
-          [displayValue]="'±' + pipeline.tolerance() + ' semitom'"
-          accentClass="accent-amber-500"
+          [value]="pipeline.tolerance()"
+          [valueDisplay]="'±' + pipeline.tolerance() + ' semitom'"
           valueClass="text-amber-300 font-bold"
-          (valueChange)="pipeline.tolerance.set($event)"
+          accentClass="accent-amber-500"
+          (valueChange)="onTolChange($event)"
         />
 
         <!-- Match Score -->
-        <app-labeled-range-slider
+        <app-accessible-range-slider
+          controlId="sw-match-slider"
           label="PONTUAÇÃO DE MATCH:"
-          [value]="pipeline.matchScore()"
           [min]="1"
           [max]="5"
           [step]="1"
-          [displayValue]="'+' + pipeline.matchScore()"
-          accentClass="accent-emerald-500"
+          [value]="pipeline.matchScore()"
+          [valueDisplay]="'+' + pipeline.matchScore()"
           valueClass="text-emerald-300 font-bold"
-          (valueChange)="pipeline.matchScore.set($event)"
+          accentClass="accent-emerald-500"
+          (valueChange)="onMatchChange($event)"
         />
 
         <!-- Mismatch Score -->
-        <app-labeled-range-slider
+        <app-accessible-range-slider
+          controlId="sw-mismatch-slider"
           label="DIVERGÊNCIA:"
-          [value]="pipeline.mismatchScore()"
           [min]="-4"
           [max]="0"
           [step]="1"
-          [displayValue]="'' + pipeline.mismatchScore()"
-          accentClass="accent-rose-500"
+          [value]="pipeline.mismatchScore()"
+          [valueDisplay]="'' + pipeline.mismatchScore()"
           valueClass="text-rose-300 font-bold"
-          (valueChange)="pipeline.mismatchScore.set($event)"
+          accentClass="accent-rose-500"
+          (valueChange)="onMismatchChange($event)"
         />
 
         <!-- Gap Score -->
-        <app-labeled-range-slider
+        <app-accessible-range-slider
+          controlId="sw-gap-slider"
           label="PENALIDADE DE GAP:"
-          [value]="pipeline.gapScore()"
           [min]="-4"
           [max]="0"
           [step]="1"
-          [displayValue]="'' + pipeline.gapScore()"
-          accentClass="accent-purple-500"
+          [value]="pipeline.gapScore()"
+          [valueDisplay]="'' + pipeline.gapScore()"
           valueClass="text-purple-300 font-bold"
-          (valueChange)="pipeline.gapScore.set($event)"
+          accentClass="accent-purple-500"
+          (valueChange)="onGapChange($event)"
         />
       </div>
 
@@ -192,23 +196,19 @@ export class SmithWatermanView {
     this.hoveredCell.set(null);
   }
 
-  onTolChange(event: Event): void {
-    const val = parseInt((event.target as HTMLInputElement).value, 10);
+  onTolChange(val: number): void {
     this.pipeline.tolerance.set(val);
   }
 
-  onMatchChange(event: Event): void {
-    const val = parseInt((event.target as HTMLInputElement).value, 10);
+  onMatchChange(val: number): void {
     this.pipeline.matchScore.set(val);
   }
 
-  onMismatchChange(event: Event): void {
-    const val = parseInt((event.target as HTMLInputElement).value, 10);
+  onMismatchChange(val: number): void {
     this.pipeline.mismatchScore.set(val);
   }
 
-  onGapChange(event: Event): void {
-    const val = parseInt((event.target as HTMLInputElement).value, 10);
+  onGapChange(val: number): void {
     this.pipeline.gapScore.set(val);
   }
 }

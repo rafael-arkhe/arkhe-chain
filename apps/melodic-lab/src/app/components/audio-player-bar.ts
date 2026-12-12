@@ -2,12 +2,12 @@ import { ChangeDetectionStrategy, Component, inject, signal, effect } from '@ang
 import { MatIconModule } from '@angular/material/icon';
 import { AudioSynthService } from '../services/audio-synth.service';
 import { PipelineService } from '../services/pipeline.service';
-import { LabeledRangeSlider } from './labeled-range-slider';
+import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 
 @Component({
   selector: 'app-audio-player-bar',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule, LabeledRangeSlider],
+  imports: [MatIconModule, AccessibleRangeSlider],
   template: `
     <div class="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 sm:p-5 space-y-4">
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -142,18 +142,19 @@ import { LabeledRangeSlider } from './labeled-range-slider';
           </div>
 
           <!-- Tempo / BPM slider -->
-          <app-labeled-range-slider
+          <app-accessible-range-slider
             class="flex-1 w-full"
-            layout="inline"
+            controlId="audio-player-bpm-slider"
             label="ANDAMENTO:"
-            [value]="playbackBpm()"
+            layout="inline"
             [min]="70"
             [max]="170"
             [step]="1"
-            [displayValue]="playbackBpm() + ' BPM'"
+            [value]="playbackBpm()"
+            [valueDisplay]="playbackBpm() + ' BPM'"
+            valueClass="text-slate-200 font-bold min-w-14 shrink-0"
             accentClass="accent-amber-500"
-            valueClass="text-slate-200 font-bold min-w-14"
-            (valueChange)="setBpm($event)"
+            (valueChange)="onBpmChange($event)"
           />
         </div>
       </div>
@@ -237,8 +238,7 @@ export class AudioPlayerBar {
     this.playbackBpm.set(val);
   }
 
-  onBpmChange(event: Event): void {
-    const val = parseInt((event.target as HTMLInputElement).value, 10);
+  onBpmChange(val: number): void {
     this.playbackBpm.set(val);
   }
 }

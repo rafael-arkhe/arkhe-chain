@@ -113,7 +113,19 @@ async function dispatch(request, segments = []) {
       if (segments[3] === 'reject' && method === 'POST') return json(rejectCredential(user, segments[2]));
     }
     if (path === 'logout' && method === 'POST') { logout(cookie(request)); return json({ ok: true }, 200, { 'Set-Cookie': 'arkhe_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0' }); }
-    if (path === 'dashboard' && method === 'GET') return json(summary(user));
+    if (path === 'dashboard' && method === 'GET') {
+      const params = new URL(request.url).searchParams;
+      const mode = params.get('mode');
+      demand(mode === null || mode === 'status', 400, 'Parâmetro mode inválido.');
+      const rawLimit = params.get('limit');
+      let limit;
+      if (rawLimit !== null) {
+        demand(/^\d+$/.test(rawLimit), 400, 'Parâmetro limit inválido.');
+        limit = Number(rawLimit);
+        demand(limit >= 1 && limit <= 100, 400, 'Parâmetro limit fora do intervalo permitido.');
+      }
+      return json(summary(user, { ...(mode ? { mode } : {}), ...(limit !== undefined ? { limit } : {}) }));
+    }
     if (path === 'audit' && method === 'GET') return json(readAudit(user));
     if (path === 'assistant' && method === 'POST') return json(await askOllama((await body(request)).prompt));
     if (path === 'documents' && method === 'POST') return json(createDocument(user, await body(request)), 201);

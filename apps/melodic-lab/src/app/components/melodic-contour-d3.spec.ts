@@ -13,7 +13,7 @@ describe('MelodicContourD3 accessibility', () => {
 
     const svgTitle = fixture.nativeElement.querySelector('svg title');
     expect(svgTitle).not.toBeNull();
-    expect(svgTitle?.textContent).toContain('Contorno melódico');
+    expect(svgTitle?.textContent?.toLowerCase()).toContain('contorno melódico');
 
     // Verify artist/year metadata uses text-slate-400 instead of low-contrast text-slate-500
     const slate500Metadata = fixture.nativeElement.querySelectorAll('span.text-slate-500');

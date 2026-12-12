@@ -15,13 +15,15 @@ use arkhe_kernel::{
 };
 use arkhe_runtime::{
     ap2_role_connector::{
-        ap2_role_service_router, build_signed_sd_jwt, make_sd_disclosure, sign_eddsa_jws,
-        Ap2AttestRequest, Ap2RoleVerifier, Ap2RoleVerifierConfig, HttpAp2RoleConnector,
+        ap2_role_client_router, ap2_role_service_router, build_signed_sd_jwt, make_sd_disclosure,
+        sign_eddsa_jws, Ap2AttestRequest, Ap2AttestResponse, Ap2ChallengeResponse, Ap2RoleVerifier,
+        Ap2RoleVerifierConfig, HttpAp2RoleConnector,
     },
     capability_broker_daemon::{
-        current_effective_uid, AdmittedPaymentEvidence, BrokerAdminRequest, BrokerDaemonState,
-        BrokerDispatchRequest, HostPaymentChannel, HostPaymentChannelConfig, HostPaymentExecutor,
-        HostPaymentPolicyResolver, HostPaymentReceipt,
+        current_effective_uid, enforce_l1_uid_separation, AdmittedPaymentEvidence,
+        BrokerAdminRequest, BrokerDaemonState, BrokerDispatchRequest, HostPaymentChannel,
+        HostPaymentChannelConfig, HostPaymentExecutor, HostPaymentPolicyResolver,
+        HostPaymentReceipt, SettlementRailRequest, SettlementRailResponse,
     },
 };
 use arkhe_verify_core::{
@@ -36,7 +38,13 @@ use arkhe_verify_core::{
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Mutex,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const TEST_RAIL_SECRET: &str = "host-only-secret-token-0123456789";
 
 struct TestKeys {
     issuer: SigningKey,
@@ -68,19 +76,198 @@ fn policy_binding() -> PolicyBinding {
     }
 }
 
-fn host_channels() -> HostPaymentChannelConfig {
-    let mut channels = BTreeMap::new();
-    channels.insert(
-        "pix-sandbox".into(),
-        HostPaymentChannel {
-            channel_id: "ch-pix-01".into(),
-            settlement_rail: "https://rail.internal/pix-sandbox".into(),
-            credential_secret: "host-only-secret-token".into(),
-            allowed_currencies: vec!["BRL".into()],
-            max_amount_minor: 500_000,
-        },
-    );
-    HostPaymentChannelConfig { channels }
+#[derive(Debug, Clone)]
+struct RecordedRailCall {
+    authorization: Option<String>,
+    idempotency_key: Option<String>,
+    payload: SettlementRailRequest,
+}
+
+struct MockHttpsRail {
+    url: String,
+    http_client: reqwest::Client,
+    calls: Arc<Mutex<Vec<RecordedRailCall>>>,
+    fail_transport: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MockHttpsRail {
+    async fn start() -> Self {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["127.0.0.1".into(), "localhost".into()])
+                .expect("generate self-signed cert");
+        let cert_der = certified.cert.der().clone();
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+
+        let server_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .expect("rustls server config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+        let reqwest_cert = reqwest::Certificate::from_der(cert_der.as_ref()).expect("reqwest cert");
+        let http_client = reqwest::Client::builder()
+            .add_root_certificate(reqwest_cert)
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .expect("reqwest client");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls: Arc<Mutex<Vec<RecordedRailCall>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_ref = Arc::clone(&calls);
+        let fail_transport = Arc::new(AtomicBool::new(false));
+        let fail_ref = Arc::clone(&fail_transport);
+        let seq = Arc::new(AtomicU64::new(0));
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let calls_ref = Arc::clone(&calls_ref);
+                let fail_ref = Arc::clone(&fail_ref);
+                let seq = Arc::clone(&seq);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = tls.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut content_length: usize = 0;
+                    let mut authorization: Option<String> = None;
+                    let mut idempotency_key: Option<String> = None;
+                    for line in header_text.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            match k.trim().to_ascii_lowercase().as_str() {
+                                "content-length" => {
+                                    content_length = v.trim().parse().unwrap_or(0);
+                                }
+                                "authorization" => {
+                                    authorization = Some(v.trim().to_owned());
+                                }
+                                "idempotency-key" => {
+                                    idempotency_key = Some(v.trim().to_owned());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    while buf.len() < header_end + content_length {
+                        let Ok(n) = tls.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let body = &buf[header_end..header_end + content_length];
+                    let Ok(payload) = serde_json::from_slice::<SettlementRailRequest>(body) else {
+                        let resp = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = tls.write_all(resp).await;
+                        return;
+                    };
+                    calls_ref.lock().unwrap().push(RecordedRailCall {
+                        authorization: authorization.clone(),
+                        idempotency_key: idempotency_key.clone(),
+                        payload,
+                    });
+
+                    if fail_ref.load(Ordering::SeqCst) {
+                        // Drop the TLS stream abruptly to simulate an uncertain transport failure.
+                        drop(tls);
+                        return;
+                    }
+
+                    if authorization.as_deref() != Some(&format!("Bearer {TEST_RAIL_SECRET}")) {
+                        let resp = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = tls.write_all(resp).await;
+                        return;
+                    }
+
+                    let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    let resp_body = serde_json::to_vec(&SettlementRailResponse {
+                        rail_receipt_id: format!("rail-tx-{id:04}"),
+                        status: Some("settled".into()),
+                    })
+                    .unwrap();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = tls.write_all(header.as_bytes()).await;
+                    let _ = tls.write_all(&resp_body).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+
+        Self {
+            url: format!("https://{addr}/v1/settle"),
+            http_client,
+            calls,
+            fail_transport,
+            task,
+        }
+    }
+
+    fn channels(&self) -> HostPaymentChannelConfig {
+        let mut channels = BTreeMap::new();
+        channels.insert(
+            "pix-sandbox".into(),
+            HostPaymentChannel {
+                channel_id: "ch-pix-01".into(),
+                settlement_rail: self.url.clone(),
+                credential_secret: TEST_RAIL_SECRET.into(),
+                allowed_currencies: vec!["BRL".into()],
+                max_amount_minor: 500_000,
+            },
+        );
+        HostPaymentChannelConfig { channels }
+    }
+
+    fn executor(&self, receipt_signer: SigningKey) -> HostPaymentExecutor {
+        HostPaymentExecutor::new_with_client(
+            self.channels(),
+            receipt_signer,
+            self.http_client.clone(),
+            false,
+        )
+        .expect("HTTPS mock rail executor must construct")
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+
+    fn recorded_calls(&self) -> Vec<RecordedRailCall> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl Drop for MockHttpsRail {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 async fn spawn_local_ap2_role_service(keys: &TestKeys) -> (String, tokio::task::JoinHandle<()>) {
@@ -118,7 +305,7 @@ async fn build_real_ap2_payment_bundle(
     keys: &TestKeys,
     flow: Ap2Flow,
     jti: &str,
-    kb_nonce: &str,
+    policy_digest: Digest32,
     request_id: &[u8],
     extra_disclosure: Option<(&str, serde_json::Value)>,
     now: i64,
@@ -128,6 +315,12 @@ async fn build_real_ap2_payment_bundle(
     PaymentPolicy,
     PaymentProof,
 ) {
+    let closed_challenge = connector
+        .request_challenge()
+        .await
+        .expect("challenge issuance must succeed");
+    assert_eq!(closed_challenge.aud, "arkhe-ap2-role-1");
+
     let instrument_digest = Digest32([0x42; 32]);
     let checkout_jwt = sign_eddsa_jws(
         Some("jwt"),
@@ -170,7 +363,7 @@ async fn build_real_ap2_payment_bundle(
         now + 300,
         &disclosures,
         "arkhe-ap2-role-1",
-        kb_nonce,
+        &closed_challenge.nonce,
         now - 2,
     )
     .unwrap();
@@ -178,6 +371,10 @@ async fn build_real_ap2_payment_bundle(
     let open_sd_jwt = match flow {
         Ap2Flow::Direct => None,
         Ap2Flow::Autonomous => {
+            let open_challenge = connector
+                .request_challenge()
+                .await
+                .expect("open mandate challenge issuance must succeed");
             let open_disclosures = vec![
                 make_sd_disclosure("o1", "network", json!("pix-sandbox")).unwrap(),
                 make_sd_disclosure("o2", "currency", json!("BRL")).unwrap(),
@@ -193,7 +390,7 @@ async fn build_real_ap2_payment_bundle(
                     now + 600,
                     &open_disclosures,
                     "arkhe-ap2-role-1",
-                    "open-kb-nonce",
+                    &open_challenge.nonce,
                     now - 25,
                 )
                 .unwrap(),
@@ -226,7 +423,7 @@ async fn build_real_ap2_payment_bundle(
             flow: flow.clone(),
             principal: intent.requested_by.clone(),
             operation_id: intent.operation_id(),
-            policy_digest: policy_binding().policy_digest,
+            policy_digest,
             closed_sd_jwt: closed_sd_jwt.clone(),
             open_sd_jwt: open_sd_jwt.clone(),
             checkout_jwt: checkout_jwt.clone(),
@@ -276,7 +473,7 @@ async fn build_real_ap2_payment_bundle(
         evidence_refs: vec![],
         confidence_bps: Some(10000),
         uncertainty_note: None,
-        execution_id: format!("exec-{kb_nonce}"),
+        execution_id: format!("exec-{}", closed_challenge.nonce),
     };
     intent.context = vec![
         ContextEntry {
@@ -298,13 +495,14 @@ async fn build_real_ap2_payment_bundle(
         now: now + 2,
         max_role_age: 60,
         max_checkpoint_age: 60,
+        pinned_jwks: None,
     };
 
     (intent, worker, payment_policy, proof)
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn isolated_broker_daemon_ap2_e2e_kill_switch_replay_and_presentation_reuse_rejection() {
     use arkhe_runtime::capability_broker_daemon::unix_sockets::{
         bind_restricted_socket, send_admin_command, send_dispatch_request, serve_admin_listener,
@@ -313,15 +511,19 @@ async fn isolated_broker_daemon_ap2_e2e_kill_switch_replay_and_presentation_reus
 
     let keys = TestKeys::deterministic();
     let (role_url, role_task) = spawn_local_ap2_role_service(&keys).await;
+    let rail = MockHttpsRail::start().await;
     let connector = HttpAp2RoleConnector::new(&role_url).unwrap();
-    let now = 1_760_000_000i64;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
 
     let (intent, worker, payment_policy, proof) = build_real_ap2_payment_bundle(
         &connector,
         &keys,
         Ap2Flow::Direct,
         "cred-mandate-9001",
-        "kb-nonce-1",
+        policy_binding().policy_digest,
         b"op-req-1",
         None,
         now,
@@ -334,8 +536,7 @@ async fn isolated_broker_daemon_ap2_e2e_kill_switch_replay_and_presentation_reus
     let admin_sock = tmp.join("admin.sock");
     let dispatch_sock = tmp.join("dispatch.sock");
 
-    let executor = HostPaymentExecutor::new(host_channels(), keys.broker_receipt.clone()).unwrap();
-    let executed_counter = executor.executed_counter();
+    let executor = rail.executor(keys.broker_receipt.clone());
     let resolver = HostPaymentPolicyResolver {
         payment_policy: payment_policy.clone(),
         allowed_modules: vec!["ap2-payment-worker".into()],
@@ -376,10 +577,7 @@ async fn isolated_broker_daemon_ap2_e2e_kill_switch_replay_and_presentation_reus
         .as_deref()
         .unwrap_or("")
         .contains("kill_switch_engaged"));
-    assert_eq!(
-        executed_counter.load(std::sync::atomic::Ordering::SeqCst),
-        0
-    );
+    assert_eq!(rail.call_count(), 0);
 
     // 2. Authenticated OS peer (SO_PEERCRED) disengages the global kill switch.
     let disengage_resp = send_admin_command(
@@ -397,42 +595,57 @@ async fn isolated_broker_daemon_ap2_e2e_kill_switch_replay_and_presentation_reus
         .as_deref()
         .unwrap_or("")
         .starts_with(&format!("os-uid:{my_uid}")));
+    assert!(disengage_resp.state.as_ref().unwrap().updated_at_ns > 0);
 
-    // 3. Guarded AP2 payment executes through HostPaymentExecutor and returns verified receipt.
+    // 3. Guarded AP2 payment executes through HostPaymentExecutor -> HTTPS settlement rail.
     let ok_resp = send_dispatch_request(&dispatch_sock, &dispatch_req)
         .await
         .unwrap();
     assert!(ok_resp.ok, "unexpected error: {:?}", ok_resp.error);
     let receipt: HostPaymentReceipt = ok_resp.receipt.unwrap();
+    assert_eq!(receipt.receipt_id, "rail-tx-0001");
     assert_eq!(receipt.network, "pix-sandbox");
     assert_eq!(receipt.payee, "merchant-acquirer-01");
     assert_eq!(receipt.currency, "BRL");
     assert_eq!(receipt.amount_minor, 12500);
     assert_eq!(receipt.channel_id, "ch-pix-01");
-    assert_eq!(
-        executed_counter.load(std::sync::atomic::Ordering::SeqCst),
-        1
+    let receipt_json = serde_json::to_string(&receipt).unwrap();
+    assert!(
+        !receipt_json.contains(TEST_RAIL_SECRET),
+        "rail credential must never appear in receipt"
     );
 
-    // 4. Retrying the exact same request replays the exact receipt without repeating side effect.
+    let recorded = rail.recorded_calls();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].authorization.as_deref(),
+        Some(format!("Bearer {TEST_RAIL_SECRET}").as_str())
+    );
+    assert_eq!(
+        recorded[0].idempotency_key.as_deref(),
+        Some(intent.operation_id().to_hex().as_str())
+    );
+    assert_eq!(recorded[0].payload.network, "pix-sandbox");
+    assert_eq!(recorded[0].payload.payee, "merchant-acquirer-01");
+    assert_eq!(recorded[0].payload.currency, "BRL");
+    assert_eq!(recorded[0].payload.amount_minor, 12500);
+
+    // 4. Retrying the exact same request replays the exact receipt without re-calling HTTPS rail.
     let replay_resp = send_dispatch_request(&dispatch_sock, &dispatch_req)
         .await
         .unwrap();
     assert!(replay_resp.ok);
     assert_eq!(replay_resp.receipt.unwrap(), receipt);
-    assert_eq!(
-        executed_counter.load(std::sync::atomic::Ordering::SeqCst),
-        1
-    );
+    assert_eq!(rail.call_count(), 1);
 
-    // 5. A different SD-JWT presentation (different disclosure + KB-JWT nonce) of the SAME
+    // 5. A different SD-JWT presentation (different disclosure + fresh KB-JWT nonce) of the SAME
     //    credential (`cred-mandate-9001`) maps to the same `closed_mandate_id` and is rejected!
     let (alt_intent, alt_worker, _alt_policy, alt_proof) = build_real_ap2_payment_bundle(
         &connector,
         &keys,
         Ap2Flow::Direct,
         "cred-mandate-9001",
-        "kb-nonce-alternate",
+        policy_binding().policy_digest,
         b"op-req-alt-presentation",
         Some(("memo", json!("alternate-disclosure-claim"))),
         now,
@@ -459,10 +672,7 @@ async fn isolated_broker_daemon_ap2_e2e_kill_switch_replay_and_presentation_reus
         !alt_resp.ok,
         "reused credential presentation must fail closed"
     );
-    assert_eq!(
-        executed_counter.load(std::sync::atomic::Ordering::SeqCst),
-        1
-    );
+    assert_eq!(rail.call_count(), 1);
 
     // 6. Operator re-engages kill switch during an incident -> subsequent dispatch fails closed.
     let engage_resp = send_admin_command(
@@ -475,6 +685,14 @@ async fn isolated_broker_daemon_ap2_e2e_kill_switch_replay_and_presentation_reus
     .unwrap();
     assert!(engage_resp.ok);
     assert!(engage_resp.state.as_ref().unwrap().engaged);
+
+    let audit_resp = send_admin_command(&admin_sock, &BrokerAdminRequest::Audit)
+        .await
+        .unwrap();
+    assert!(audit_resp.ok);
+    let audit = audit_resp.audit.unwrap();
+    assert!(audit.len() >= 2);
+    assert!(audit.iter().all(|e| e.updated_at_ns >= 0));
 
     let after_halt = send_dispatch_request(&dispatch_sock, &dispatch_req)
         .await
@@ -492,17 +710,17 @@ async fn isolated_broker_daemon_ap2_e2e_kill_switch_replay_and_presentation_reus
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ap2_autonomous_flow_and_authenticated_profile_combined_mandate_nonce_consumption() {
     let keys = TestKeys::deterministic();
     let (role_url, role_task) = spawn_local_ap2_role_service(&keys).await;
+    let rail = MockHttpsRail::start().await;
     let connector = HttpAp2RoleConnector::new(&role_url).unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
 
-    // Build an authenticated policy whose canonical digest is bound in PolicyBinding.
     let mut allowed = BTreeSet::new();
     allowed.insert(("ap2-payment-worker".into(), "1.0.0".into()));
     let auth_policy = AuthPolicy {
@@ -517,46 +735,17 @@ async fn ap2_autonomous_flow_and_authenticated_profile_combined_mandate_nonce_co
         policy_digest: auth_policy_digest,
     };
 
-    let (mut intent, mut worker, payment_policy, mut proof) = build_real_ap2_payment_bundle(
+    let (intent, worker, payment_policy, proof) = build_real_ap2_payment_bundle(
         &connector,
         &keys,
         Ap2Flow::Autonomous,
         "cred-auto-7001",
-        "kb-auto-1",
+        auth_policy_digest,
         b"op-auto-1",
         None,
         now,
     )
     .await;
-
-    // Re-attest with the authenticated policy's exact digest.
-    let attest_resp = connector
-        .request_attestation(&Ap2AttestRequest {
-            flow: Ap2Flow::Autonomous,
-            principal: intent.requested_by.clone(),
-            operation_id: intent.operation_id(),
-            policy_digest: auth_policy_digest,
-            closed_sd_jwt: proof.closed_sd_jwt.clone(),
-            open_sd_jwt: proof.open_sd_jwt.clone(),
-            checkout_jwt: proof.checkout_jwt.clone(),
-            now,
-        })
-        .await
-        .unwrap();
-    proof.role = attest_resp.role;
-    proof.role_signature = attest_resp.role_signature;
-    worker.input_digest = proof.role.digest();
-    worker.output_digest = proof.role.execution.digest();
-    intent.context = vec![
-        ContextEntry {
-            kind: ContextKind::SourceReport,
-            hash: worker.input_digest,
-        },
-        ContextEntry {
-            kind: ContextKind::AnalysisRecord,
-            hash: worker.digest(),
-        },
-    ];
 
     let caller_signer = SigningKey::from_bytes(&[31; 32]);
     let worker_signer = SigningKey::from_bytes(&[32; 32]);
@@ -634,8 +823,7 @@ async fn ap2_autonomous_flow_and_authenticated_profile_combined_mandate_nonce_co
     journal
         .disengage_global_kill_switch("os-uid:0", "test-activation", 1)
         .unwrap();
-    let executor = HostPaymentExecutor::new(host_channels(), keys.broker_receipt.clone()).unwrap();
-    let counter = executor.executed_counter();
+    let executor = rail.executor(keys.broker_receipt.clone());
     let mut broker = CapabilityBroker::new(ContainmentGate::new(auth_resolver), journal, executor);
 
     let evidence = AdmittedPaymentEvidence {
@@ -652,7 +840,8 @@ async fn ap2_autonomous_flow_and_authenticated_profile_combined_mandate_nonce_co
         .expect("authenticated AP2 autonomous payment must succeed");
     let receipt: HostPaymentReceipt = serde_json::from_slice(&receipt_bytes).unwrap();
     assert_eq!(receipt.amount_minor, 12500);
-    assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(receipt.receipt_id, "rail-tx-0001");
+    assert_eq!(rail.call_count(), 1);
 
     // Exact retry replays cached receipt without repeating side effect.
     let replay_bytes = broker
@@ -660,26 +849,29 @@ async fn ap2_autonomous_flow_and_authenticated_profile_combined_mandate_nonce_co
         .await
         .expect("exact retry should replay");
     assert_eq!(replay_bytes, receipt_bytes);
-    assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(rail.call_count(), 1);
 
     drop(broker);
     role_task.abort();
     let _ = std::fs::remove_file(&db_path);
 }
 
-#[tokio::test]
-async fn ap2_role_connector_rejects_tampered_sd_jwt_disclosures_kb_jwt_and_checkout() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ap2_role_connector_rejects_tampered_sd_jwt_replayed_unknown_and_expired_kb_nonces() {
     let keys = TestKeys::deterministic();
     let (role_url, role_task) = spawn_local_ap2_role_service(&keys).await;
     let connector = HttpAp2RoleConnector::new(&role_url).unwrap();
-    let now = 1_760_000_200i64;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
 
     let (intent, _worker, _policy, proof) = build_real_ap2_payment_bundle(
         &connector,
         &keys,
         Ap2Flow::Direct,
         "cred-neg-01",
-        "kb-neg-1",
+        policy_binding().policy_digest,
         b"op-neg-1",
         None,
         now,
@@ -697,26 +889,333 @@ async fn ap2_role_connector_rejects_tampered_sd_jwt_disclosures_kb_jwt_and_check
         now,
     };
 
-    // Case 1: Tampered SD-JWT signature/bytes.
+    // Case 1: Replaying the exact same valid presentation must fail (single-use kb_nonce consumed).
+    let replay_err = connector
+        .request_attestation(&base_req)
+        .await
+        .expect_err("replayed kb+jwt nonce must be rejected");
+    assert!(
+        replay_err.contains("422") && replay_err.contains("AP2_ATTESTATION_REJECTED"),
+        "unexpected error: {replay_err}"
+    );
+
+    // Case 2: Unissued/fabricated kb_nonce must be rejected.
+    let checkout_sha256 = sha256(proof.checkout_jwt.as_bytes());
+    let instrument_digest = Digest32([0x42; 32]);
+    let disclosures = vec![
+        make_sd_disclosure("s1", "network", json!("pix-sandbox")).unwrap(),
+        make_sd_disclosure("s2", "payee", json!("merchant-acquirer-01")).unwrap(),
+        make_sd_disclosure("s3", "currency", json!("BRL")).unwrap(),
+        make_sd_disclosure("s4", "amount_minor", json!(12500)).unwrap(),
+        make_sd_disclosure(
+            "s5",
+            "instrument_digest",
+            json!(hex::encode(instrument_digest.0)),
+        )
+        .unwrap(),
+        make_sd_disclosure("s6", "checkout_sha256", json!(hex::encode(checkout_sha256))).unwrap(),
+    ];
+    let fabricated_sd_jwt = build_signed_sd_jwt(
+        &keys.issuer,
+        &keys.holder,
+        "https://cp.arkhe.test",
+        "cred-neg-unissued",
+        now - 10,
+        now + 300,
+        &disclosures,
+        "arkhe-ap2-role-1",
+        "fabricated-nonce-never-issued",
+        now - 1,
+    )
+    .unwrap();
+    let mut unissued_req = base_req.clone();
+    unissued_req.closed_sd_jwt = fabricated_sd_jwt;
+    assert!(connector.request_attestation(&unissued_req).await.is_err());
+
+    // Case 3: Expired challenge nonce (now past challenge expires_at) must be rejected.
+    let expiring_challenge = connector.request_challenge().await.unwrap();
+    let expiring_sd_jwt = build_signed_sd_jwt(
+        &keys.issuer,
+        &keys.holder,
+        "https://cp.arkhe.test",
+        "cred-neg-expired-nonce",
+        now - 10,
+        now + 10_000,
+        &disclosures,
+        "arkhe-ap2-role-1",
+        &expiring_challenge.nonce,
+        now - 1,
+    )
+    .unwrap();
+    let mut expired_nonce_req = base_req.clone();
+    expired_nonce_req.closed_sd_jwt = expiring_sd_jwt;
+    expired_nonce_req.now = expiring_challenge.expires_at + 10;
+    let expired_err = connector
+        .request_attestation(&expired_nonce_req)
+        .await
+        .expect_err("expired kb+jwt challenge nonce must be rejected");
+    assert!(
+        expired_err.contains("422") && expired_err.contains("AP2_ATTESTATION_REJECTED"),
+        "unexpected error: {expired_err}"
+    );
+
+    // Case 4: Tampered SD-JWT, tampered checkout_jwt, and missing KB-JWT are rejected.
     let mut bad_sig = base_req.clone();
     bad_sig.closed_sd_jwt.push('A');
     assert!(connector.request_attestation(&bad_sig).await.is_err());
 
-    // Case 2: Tampered checkout_jwt (breaks checkout binding).
     let mut bad_checkout = base_req.clone();
     bad_checkout.checkout_jwt.push('A');
     assert!(connector.request_attestation(&bad_checkout).await.is_err());
 
-    // Case 3: Expired evaluation timestamp.
-    let mut expired = base_req.clone();
-    expired.now = now + 10_000;
-    assert!(connector.request_attestation(&expired).await.is_err());
-
-    // Case 4: Missing KB-JWT (trailing '~' without kb+jwt).
     let mut no_kb = base_req.clone();
     let last_tilde = no_kb.closed_sd_jwt.rfind('~').unwrap();
     no_kb.closed_sd_jwt.truncate(last_tilde + 1);
     assert!(connector.request_attestation(&no_kb).await.is_err());
 
+    // Case 5: Runtime proxy router (`ap2_role_client_router`) delegates /v1/ap2/challenge and
+    // /v1/ap2/attest to `arkhe-ap2-role` via `HttpAp2RoleConnector` (authenticated with Bearer token).
+    let runtime_token = "runtime-api-token-test-0123456789";
+    let proxy_app = ap2_role_client_router(
+        HttpAp2RoleConnector::new(&role_url).unwrap(),
+        runtime_token.into(),
+    );
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_task = tokio::spawn(async move {
+        let _ = axum::serve(proxy_listener, proxy_app).await;
+    });
+    let http = reqwest::Client::new();
+    let challenge: Ap2ChallengeResponse = http
+        .post(format!("http://{proxy_addr}/v1/ap2/challenge"))
+        .bearer_auth(runtime_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let proxied_sd_jwt = build_signed_sd_jwt(
+        &keys.issuer,
+        &keys.holder,
+        "https://cp.arkhe.test",
+        "cred-via-runtime-proxy",
+        now - 10,
+        now + 300,
+        &disclosures,
+        "arkhe-ap2-role-1",
+        &challenge.nonce,
+        now - 1,
+    )
+    .unwrap();
+    let proxy_attest_req = Ap2AttestRequest {
+        flow: Ap2Flow::Direct,
+        principal: "sandbox-agent-01".into(),
+        operation_id: Digest32([99; 32]),
+        policy_digest: policy_binding().policy_digest,
+        closed_sd_jwt: proxied_sd_jwt,
+        open_sd_jwt: None,
+        checkout_jwt: proof.checkout_jwt.clone(),
+        now,
+    };
+    let proxy_attest: Ap2AttestResponse = http
+        .post(format!("http://{proxy_addr}/v1/ap2/attest"))
+        .bearer_auth(runtime_token)
+        .json(&proxy_attest_req)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(proxy_attest.role.role_id, "arkhe-ap2-role-1");
+
+    proxy_task.abort();
     role_task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fail_closed_startup_l1_uid_separation_so_peercred_and_uncertain_transport_error() {
+    use arkhe_runtime::capability_broker_daemon::unix_sockets::{
+        bind_restricted_socket, send_admin_command, send_dispatch_request, serve_admin_listener,
+        serve_dispatch_listener,
+    };
+
+    let keys = TestKeys::deterministic();
+
+    // 1. Fail-closed startup checks on HostPaymentExecutor configuration.
+    let mut bad_http = BTreeMap::new();
+    bad_http.insert(
+        "pix-sandbox".into(),
+        HostPaymentChannel {
+            channel_id: "ch-1".into(),
+            settlement_rail: "http://rail.example.com/settle".into(),
+            credential_secret: TEST_RAIL_SECRET.into(),
+            allowed_currencies: vec!["BRL".into()],
+            max_amount_minor: 500_000,
+        },
+    );
+    assert!(
+        HostPaymentExecutor::new(
+            HostPaymentChannelConfig { channels: bad_http },
+            keys.broker_receipt.clone()
+        )
+        .is_err(),
+        "non-HTTPS settlement rail must fail closed"
+    );
+
+    let mut short_secret = BTreeMap::new();
+    short_secret.insert(
+        "pix-sandbox".into(),
+        HostPaymentChannel {
+            channel_id: "ch-1".into(),
+            settlement_rail: "https://rail.example.com/settle".into(),
+            credential_secret: "too-short".into(),
+            allowed_currencies: vec!["BRL".into()],
+            max_amount_minor: 500_000,
+        },
+    );
+    assert!(
+        HostPaymentExecutor::new(
+            HostPaymentChannelConfig {
+                channels: short_secret
+            },
+            keys.broker_receipt.clone()
+        )
+        .is_err(),
+        "short rail credential must fail closed"
+    );
+
+    // 2. L1 UID separation rejects running under the sandbox agent UID.
+    let my_uid = current_effective_uid().unwrap();
+    assert!(
+        enforce_l1_uid_separation(my_uid).is_err(),
+        "broker must refuse to start when EUID matches sandbox agent UID"
+    );
+    assert!(enforce_l1_uid_separation(my_uid.wrapping_add(1)).is_ok());
+
+    // 3. SO_PEERCRED rejects unauthorized admin UID and transport error preserves UNCERTAIN state.
+    let (role_url, role_task) = spawn_local_ap2_role_service(&keys).await;
+    let rail = MockHttpsRail::start().await;
+    rail.fail_transport.store(true, Ordering::SeqCst);
+    let connector = HttpAp2RoleConnector::new(&role_url).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+
+    let (intent, worker, payment_policy, proof) = build_real_ap2_payment_bundle(
+        &connector,
+        &keys,
+        Ap2Flow::Direct,
+        "cred-uncertain-01",
+        policy_binding().policy_digest,
+        b"op-uncertain-1",
+        None,
+        now,
+    )
+    .await;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "arkhe-broker-uncertain-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let db_path = tmp.join("journal.sqlite");
+    let admin_sock = tmp.join("admin.sock");
+    let dispatch_sock = tmp.join("dispatch.sock");
+
+    // Start with an admin allowlist that does NOT include my_uid -> SO_PEERCRED rejects.
+    let unauthorized_state = Arc::new(
+        BrokerDaemonState::open_halted(
+            &db_path,
+            HostPaymentPolicyResolver {
+                payment_policy: payment_policy.clone(),
+                allowed_modules: vec!["ap2-payment-worker".into()],
+            },
+            rail.executor(keys.broker_receipt.clone()),
+            vec![my_uid.wrapping_add(999)],
+        )
+        .unwrap(),
+    );
+    let unauth_listener = bind_restricted_socket(&admin_sock, 0o600).unwrap();
+    let unauth_task = tokio::spawn(serve_admin_listener(
+        unauth_listener,
+        Arc::clone(&unauthorized_state),
+    ));
+    let unauth_resp = send_admin_command(&admin_sock, &BrokerAdminRequest::Status)
+        .await
+        .unwrap();
+    assert!(!unauth_resp.ok);
+    assert!(unauth_resp
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("unauthorized admin peer UID"));
+    unauth_task.abort();
+    let _ = std::fs::remove_file(&admin_sock);
+
+    // Restart with authorized admin UID and verify transport error preserves UNCERTAIN state.
+    let state = Arc::new(
+        BrokerDaemonState::open_halted(
+            &db_path,
+            HostPaymentPolicyResolver {
+                payment_policy,
+                allowed_modules: vec!["ap2-payment-worker".into()],
+            },
+            rail.executor(keys.broker_receipt.clone()),
+            vec![my_uid],
+        )
+        .unwrap(),
+    );
+    let admin_listener = bind_restricted_socket(&admin_sock, 0o600).unwrap();
+    let dispatch_listener = bind_restricted_socket(&dispatch_sock, 0o660).unwrap();
+    let admin_task = tokio::spawn(serve_admin_listener(admin_listener, Arc::clone(&state)));
+    let dispatch_task = tokio::spawn(serve_dispatch_listener(
+        dispatch_listener,
+        Arc::clone(&state),
+    ));
+
+    let disengage = send_admin_command(
+        &admin_sock,
+        &BrokerAdminRequest::Disengage {
+            reason: "activate-for-uncertain-test".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(disengage.ok);
+
+    let req = BrokerDispatchRequest {
+        intent,
+        worker,
+        policy: policy_binding().into(),
+        proof: ProofCarryingOutput::PaymentMandate(Box::new(proof)),
+        authenticated_policy_request: None,
+    };
+
+    // First attempt reserves journal slot, calls HTTPS rail, and hits transport drop.
+    let first = send_dispatch_request(&dispatch_sock, &req).await.unwrap();
+    assert!(!first.ok);
+    assert_eq!(rail.call_count(), 1);
+
+    // Second attempt MUST NOT blindly retry the rail: slot remains UNCERTAIN for reconciliation.
+    rail.fail_transport.store(false, Ordering::SeqCst);
+    let second = send_dispatch_request(&dispatch_sock, &req).await.unwrap();
+    assert!(!second.ok);
+    assert_eq!(
+        rail.call_count(),
+        1,
+        "broker must never blindly retry an UNCERTAIN payment slot"
+    );
+
+    admin_task.abort();
+    dispatch_task.abort();
+    role_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
 }

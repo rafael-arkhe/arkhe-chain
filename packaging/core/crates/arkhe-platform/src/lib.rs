@@ -7,20 +7,23 @@
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, Write};
+use std::io::{self, BufRead, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 pub mod billing;
 pub mod cloud_auth;
 pub mod customer_sla;
 
 pub use billing::{
-    build_stripe_usage_payload, hmac_sha256, sign_stripe_webhook_payload,
-    verify_stripe_webhook_signature, BillingLedger, LedgerMeterEvent, SettledInvoice,
-    StripeBillingConfig, StripeUsageEventData, StripeUsagePayload, StripeWebhookEvent,
-    StripeWebhookInvoiceData, CLOUD_INVOICE_SCHEMA, STRIPE_METER_EVENT_SCHEMA,
+    build_stripe_usage_payload, commercial_plans, hmac_sha256, sign_stripe_webhook_payload,
+    verify_stripe_webhook_signature, BillingLedger, CommercialPlan, LedgerMeterEvent,
+    SettledInvoice, StripeBillingConfig, StripeUsageEventData, StripeUsagePayload,
+    StripeWebhookEvent, StripeWebhookInvoiceData, TenantBillingAccount, CLOUD_INVOICE_SCHEMA,
+    STRIPE_METER_EVENT_SCHEMA,
 };
 pub use cloud_auth::{
     b64url_decode, b64url_encode, sign_oidc_jwt, verify_oidc_jwt, JwkEd25519, KmsKeyRing,
@@ -28,8 +31,7 @@ pub use cloud_auth::{
     TenantRateLimiter, KMS_KEYRING_SCHEMA, OIDC_CONFIG_SCHEMA,
 };
 pub use customer_sla::{
-    observe_customer_sla, CustomerSlaReport, CustomerSlaSpec, ExternalProbe,
-    CUSTOMER_SLA_REPORT_SCHEMA, CUSTOMER_SLA_SPEC_SCHEMA,
+    CustomerSlaReport, CustomerSlaSpec, CUSTOMER_SLA_REPORT_SCHEMA, CUSTOMER_SLA_SPEC_SCHEMA,
 };
 
 pub const CALLER_TOKEN_SCHEMA: &str = "arkhe-caller-token/v1";
@@ -487,6 +489,153 @@ pub fn require_active(file: &SeatFile, seat_id: &str) -> anyhow::Result<()> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileIdentity {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    created: Option<SystemTime>,
+}
+
+impl FileIdentity {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                created: meta.created().ok(),
+            }
+        }
+    }
+
+    fn same_file(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            self.dev == other.dev && self.ino == other.ino
+        }
+        #[cfg(not(unix))]
+        {
+            self.created == other.created
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct MeterIndex {
+    keys: HashMap<String, (String, String)>,
+    offset: u64,
+    identity: Option<FileIdentity>,
+}
+
+impl MeterIndex {
+    fn reset(&mut self) {
+        self.keys.clear();
+        self.offset = 0;
+        self.identity = None;
+    }
+
+    fn sync_from_disk(&mut self, path: &Path) -> anyhow::Result<()> {
+        let meta = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.reset();
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        let current = FileIdentity::from_metadata(&meta);
+        let file_len = current.len;
+
+        match &self.identity {
+            Some(prev) if prev.same_file(&current) => {
+                if file_len < self.offset {
+                    self.reset();
+                    self.load_from_offset(path, 0, current)?;
+                } else if file_len > self.offset {
+                    let start = self.offset;
+                    self.load_from_offset(path, start, current)?;
+                } else if prev.modified != current.modified {
+                    self.reset();
+                    self.load_from_offset(path, 0, current)?;
+                }
+            }
+            _ => {
+                self.reset();
+                self.load_from_offset(path, 0, current)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn load_from_offset(
+        &mut self,
+        path: &Path,
+        start_offset: u64,
+        identity: FileIdentity,
+    ) -> anyhow::Result<()> {
+        let mut file = fs::File::open(path)?;
+        if start_offset > 0 {
+            file.seek(SeekFrom::Start(start_offset))?;
+        }
+        let mut reader = io::BufReader::new(file);
+        let mut parsed = Vec::new();
+        let mut line = String::new();
+        let mut bytes_read: u64 = 0;
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                break;
+            }
+            bytes_read += n as u64;
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let ev: MeterEvent = serde_json::from_str(trimmed)?;
+            parsed.push((ev.idempotency_key, (ev.seat, ev.receipt_id)));
+        }
+        for (k, v) in parsed {
+            self.keys.entry(k).or_insert(v);
+        }
+        self.offset = start_offset + bytes_read;
+        self.identity = Some(identity);
+        Ok(())
+    }
+}
+
+fn meter_index_registry() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<MeterIndex>>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<MeterIndex>>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn meter_index_for_dir(dir: &Path) -> Arc<Mutex<MeterIndex>> {
+    let key = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut registry = meter_index_registry()
+        .lock()
+        .expect("meter index registry lock");
+    registry
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(MeterIndex::default())))
+        .clone()
+}
+
 pub fn record(dir: &Path, event: &MeterEvent) -> anyhow::Result<MeterOutcome> {
     if event.schema != "arkhe-meter/v1" || event.units != 1 {
         anyhow::bail!("meter event must be one unit of arkhe-meter/v1");
@@ -499,16 +648,26 @@ pub fn record(dir: &Path, event: &MeterEvent) -> anyhow::Result<MeterOutcome> {
     }
     fs::create_dir_all(dir)?;
     let path = dir.join("events.jsonl");
-    for prior in read_events(&path)? {
-        if prior.idempotency_key == event.idempotency_key {
-            if prior.seat != event.seat || prior.receipt_id != event.receipt_id {
-                anyhow::bail!("idempotency key already recorded for another receipt");
-            }
-            return Ok(MeterOutcome::Replay);
+    let dir_index = meter_index_for_dir(dir);
+    let mut index = dir_index.lock().expect("meter index lock");
+    index.sync_from_disk(&path)?;
+    if let Some((prior_seat, prior_receipt_id)) = index.keys.get(&event.idempotency_key) {
+        if prior_seat != &event.seat || prior_receipt_id != &event.receipt_id {
+            anyhow::bail!("idempotency key already recorded for another receipt");
         }
+        return Ok(MeterOutcome::Replay);
     }
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(file, "{}", serde_json::to_string(event)?)?;
+    let serialized = serde_json::to_string(event)?;
+    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    writeln!(file, "{serialized}")?;
+    file.flush()?;
+    let post_meta = file.metadata()?;
+    index.offset = post_meta.len();
+    index.identity = Some(FileIdentity::from_metadata(&post_meta));
+    index.keys.insert(
+        event.idempotency_key.clone(),
+        (event.seat.clone(), event.receipt_id.clone()),
+    );
     Ok(MeterOutcome::Appended)
 }
 
@@ -1074,6 +1233,263 @@ mod tests {
         ];
         let ok_report = reconcile(&dir, &matching_obs, None, None).unwrap();
         assert!(ok_report.ok);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-meter-{label}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn record_index_handles_replay_and_conflict_rejection() {
+        let dir = unique_temp_dir("replay-conflict");
+        let base = event("k-rc-1");
+        assert_eq!(record(&dir, &base).unwrap(), MeterOutcome::Appended);
+        assert_eq!(record(&dir, &base).unwrap(), MeterOutcome::Replay);
+
+        // Mismatched receipt_id must fail with conflict message.
+        let bad_receipt = MeterEvent {
+            receipt_id: "cd".repeat(32),
+            ..base.clone()
+        };
+        let err = record(&dir, &bad_receipt).unwrap_err();
+        assert!(err.to_string().contains("another receipt"));
+
+        // Mismatched seat must also fail with conflict message.
+        let bad_seat = MeterEvent {
+            seat: "other-seat".into(),
+            ..base.clone()
+        };
+        let err = record(&dir, &bad_seat).unwrap_err();
+        assert!(err.to_string().contains("another receipt"));
+
+        assert_eq!(read_events(&dir.join("events.jsonl")).unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_index_cold_start_reloads_existing_events_jsonl() {
+        let dir = unique_temp_dir("cold-start");
+        let ev1 = event("k-cold-1");
+        let ev2 = MeterEvent {
+            idempotency_key: "k-cold-2".into(),
+            receipt_id: "11".repeat(32),
+            ..event("k-cold-2")
+        };
+        assert_eq!(record(&dir, &ev1).unwrap(), MeterOutcome::Appended);
+        assert_eq!(record(&dir, &ev2).unwrap(), MeterOutcome::Appended);
+
+        // Simulate process cold start by removing the cached directory entry.
+        let canonical = fs::canonicalize(&dir).unwrap();
+        meter_index_registry().lock().unwrap().remove(&canonical);
+
+        // Existing keys must still replay and reject conflicts after reload.
+        assert_eq!(record(&dir, &ev1).unwrap(), MeterOutcome::Replay);
+        assert!(record(
+            &dir,
+            &MeterEvent {
+                receipt_id: "ff".repeat(32),
+                ..ev2.clone()
+            }
+        )
+        .is_err());
+
+        // New key appends cleanly after cold-start reload.
+        let ev3 = MeterEvent {
+            idempotency_key: "k-cold-3".into(),
+            receipt_id: "22".repeat(32),
+            ..event("k-cold-3")
+        };
+        assert_eq!(record(&dir, &ev3).unwrap(), MeterOutcome::Appended);
+        assert_eq!(read_events(&dir.join("events.jsonl")).unwrap().len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_index_detects_external_tail_append() {
+        let dir = unique_temp_dir("external-tail");
+        let ev1 = event("k-tail-1");
+        assert_eq!(record(&dir, &ev1).unwrap(), MeterOutcome::Appended);
+
+        // Externally append a second event directly to events.jsonl.
+        let ext = MeterEvent {
+            idempotency_key: "k-tail-ext".into(),
+            receipt_id: "33".repeat(32),
+            ..event("k-tail-ext")
+        };
+        let path = dir.join("events.jsonl");
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{}", serde_json::to_string(&ext).unwrap()).unwrap();
+        file.flush().unwrap();
+
+        // Next record call should ingest only the tail and recognize `ext`.
+        assert_eq!(record(&dir, &ext).unwrap(), MeterOutcome::Replay);
+        assert!(record(
+            &dir,
+            &MeterEvent {
+                receipt_id: "44".repeat(32),
+                ..ext.clone()
+            }
+        )
+        .is_err());
+
+        let ev3 = MeterEvent {
+            idempotency_key: "k-tail-3".into(),
+            receipt_id: "55".repeat(32),
+            ..event("k-tail-3")
+        };
+        assert_eq!(record(&dir, &ev3).unwrap(), MeterOutcome::Appended);
+        assert_eq!(read_events(&path).unwrap().len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_index_resets_on_file_deletion_truncation_or_replacement() {
+        let dir = unique_temp_dir("reset-events");
+        let path = dir.join("events.jsonl");
+        let ev1 = event("k-reset-1");
+        assert_eq!(record(&dir, &ev1).unwrap(), MeterOutcome::Appended);
+        assert_eq!(record(&dir, &ev1).unwrap(), MeterOutcome::Replay);
+
+        // 1. Deletion resets index so key can be recorded again with a new receipt.
+        fs::remove_file(&path).unwrap();
+        let ev1_new = MeterEvent {
+            receipt_id: "66".repeat(32),
+            ..ev1.clone()
+        };
+        assert_eq!(record(&dir, &ev1_new).unwrap(), MeterOutcome::Appended);
+        assert_eq!(record(&dir, &ev1_new).unwrap(), MeterOutcome::Replay);
+
+        // 2. Truncation to 0 bytes resets index.
+        fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let ev1_trunc = MeterEvent {
+            receipt_id: "77".repeat(32),
+            ..ev1.clone()
+        };
+        assert_eq!(record(&dir, &ev1_trunc).unwrap(), MeterOutcome::Appended);
+
+        // 3. Atomic file replacement (new inode/content) rebuilds index from byte 0.
+        let replacement_path = dir.join("events.jsonl.new");
+        let replaced_ev = MeterEvent {
+            idempotency_key: "k-replaced".into(),
+            receipt_id: "88".repeat(32),
+            ..event("k-replaced")
+        };
+        fs::write(
+            &replacement_path,
+            format!("{}\n", serde_json::to_string(&replaced_ev).unwrap()),
+        )
+        .unwrap();
+        fs::rename(&replacement_path, &path).unwrap();
+
+        assert_eq!(record(&dir, &replaced_ev).unwrap(), MeterOutcome::Replay);
+        // Old key from before replacement is gone, so it appends cleanly.
+        assert_eq!(record(&dir, &ev1).unwrap(), MeterOutcome::Appended);
+        assert_eq!(read_events(&path).unwrap().len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_index_handles_concurrent_writes_to_one_directory() {
+        let dir = unique_temp_dir("concurrent");
+        let threads = 8usize;
+        let unique_keys = 40usize;
+        let shared_key = "k-shared-concurrent";
+
+        let handles: Vec<_> = (0..threads)
+            .map(|tid| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    let mut appended_shared = 0usize;
+                    let shared_ev = event(shared_key);
+                    if record(&dir, &shared_ev).unwrap() == MeterOutcome::Appended {
+                        appended_shared += 1;
+                    }
+                    for i in 0..unique_keys {
+                        let key = format!("k-t{tid}-{i}");
+                        let ev = MeterEvent {
+                            idempotency_key: key.clone(),
+                            receipt_id: format!("{tid:02x}{i:062x}"),
+                            ..event(&key)
+                        };
+                        assert_eq!(record(&dir, &ev).unwrap(), MeterOutcome::Appended);
+                    }
+                    appended_shared
+                })
+            })
+            .collect();
+
+        let shared_appends: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(shared_appends, 1);
+
+        let all = read_events(&dir.join("events.jsonl")).unwrap();
+        assert_eq!(all.len(), 1 + threads * unique_keys);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_scaling_5000_events_stays_constant_time() {
+        use std::time::{Duration, Instant};
+
+        let dir = unique_temp_dir("scaling-5000");
+        let total = 5_000usize;
+        let window = 500usize;
+
+        let mut first_window = Duration::ZERO;
+        let mut last_window = Duration::ZERO;
+
+        for i in 0..total {
+            let ev = MeterEvent {
+                schema: "arkhe-meter/v1".into(),
+                idempotency_key: format!("k-scale-{i:05}"),
+                seat: "lab".into(),
+                receipt_id: format!("{i:064x}"),
+                overall: "PASS".into(),
+                units: 1,
+            };
+            let t0 = Instant::now();
+            assert_eq!(record(&dir, &ev).unwrap(), MeterOutcome::Appended);
+            let dt = t0.elapsed();
+            if i < window {
+                first_window += dt;
+            } else if i >= total - window {
+                last_window += dt;
+            }
+        }
+
+        // Verify O(1) replay on first and last keys.
+        let first_ev = MeterEvent {
+            schema: "arkhe-meter/v1".into(),
+            idempotency_key: "k-scale-00000".into(),
+            seat: "lab".into(),
+            receipt_id: format!("{:064x}", 0usize),
+            overall: "PASS".into(),
+            units: 1,
+        };
+        assert_eq!(record(&dir, &first_ev).unwrap(), MeterOutcome::Replay);
+        assert_eq!(read_events(&dir.join("events.jsonl")).unwrap().len(), total);
+
+        eprintln!(
+            "file meter 5000-event scaling: first_{window}={first_window:?}, last_{window}={last_window:?}"
+        );
+        // Under O(N) linear scanning, last_500 parses ~19x more lines than first_500.
+        // With O(1) indexing, per-write latency remains flat.
+        assert!(
+            last_window <= first_window * 5 + Duration::from_millis(50),
+            "expected constant per-write latency; first_{window}={first_window:?}, last_{window}={last_window:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

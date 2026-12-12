@@ -1,7 +1,73 @@
 """Fail closed on layout drift, duplicate active crates, outside dependencies or changed migrations."""
-import hashlib,json,os,sys,tomllib
+import hashlib,json,os,re,sys,tomllib
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
+PREFLIGHT_VERSION_RE=re.compile(r'Arkhe Preflight v(\d+)')
+VERSIONED_PREFLIGHT_SCRIPT_RE=re.compile(r'^arkhe_preflight_v\d+\.py$')
+
+def check_preflight_verifier(root):
+    """Fail closed on duplicate versioned preflight scripts under apps/ or version drift."""
+    errors=[]
+    script_path=root/'verification/preflight/arkhe_preflight.py'
+    manifest_path=root/'verification/preflight/version.json'
+    if not script_path.is_file():
+        errors.append('missing canonical preflight verifier: verification/preflight/arkhe_preflight.py')
+    if not manifest_path.is_file():
+        errors.append('missing canonical preflight manifest: verification/preflight/version.json')
+        return errors
+    try:
+        manifest=json.loads(manifest_path.read_text(encoding='utf-8'))
+    except Exception as error:
+        errors.append('invalid verification/preflight/version.json: '+str(error))
+        return errors
+    version=str(manifest.get('version','')).strip()
+    release_date=str(manifest.get('releaseDate','')).strip()
+    download_filename=str(manifest.get('downloadFilename','')).strip()
+    if not version or not version.isdigit():
+        errors.append('verification/preflight/version.json must define a numeric string version')
+        return errors
+    if not release_date:
+        errors.append('verification/preflight/version.json missing releaseDate')
+    expected_filename=f'arkhe_preflight_v{version}.py'
+    if download_filename!=expected_filename:
+        errors.append(f'verification/preflight/version.json downloadFilename must be {expected_filename}, got {download_filename!r}')
+    apps_dir=root/'apps'
+    if apps_dir.is_dir():
+        for directory,dirs,files in os.walk(apps_dir):
+            dirs[:]=[d for d in dirs if d not in ['target','node_modules','__pycache__','dist','.angular']]
+            for name in sorted(files):
+                if VERSIONED_PREFLIGHT_SCRIPT_RE.match(name):
+                    rel=(Path(directory)/name).relative_to(root).as_posix()
+                    errors.append(f'duplicate versioned preflight verifier in {rel}; use verification/preflight/arkhe_preflight.py instead')
+    expected_label=f'Arkhe Preflight v{version}'
+    def verify_version_label(rel_path, text, field_desc):
+        matches=PREFLIGHT_VERSION_RE.findall(text)
+        if not matches or any(m!=version for m in matches):
+            errors.append(f'{rel_path} ({field_desc}) does not match {expected_label} from verification/preflight/version.json')
+    metadata_path=root/'apps/preflight/metadata.json'
+    if not metadata_path.is_file():
+        errors.append('missing apps/preflight/metadata.json')
+    else:
+        try:
+            metadata=json.loads(metadata_path.read_text(encoding='utf-8'))
+            verify_version_label('apps/preflight/metadata.json', str(metadata.get('name','')), 'name')
+        except Exception as error:
+            errors.append('invalid apps/preflight/metadata.json: '+str(error))
+    index_path=root/'apps/preflight/src/index.html'
+    if not index_path.is_file():
+        errors.append('missing apps/preflight/src/index.html')
+    else:
+        verify_version_label('apps/preflight/src/index.html', index_path.read_text(encoding='utf-8'), 'title/og:title')
+    catalog_path=root/'packages/i18n-pt-br/catalogs/preflight.pt-br.json'
+    if not catalog_path.is_file():
+        errors.append('missing packages/i18n-pt-br/catalogs/preflight.pt-br.json')
+    else:
+        try:
+            catalog=json.loads(catalog_path.read_text(encoding='utf-8'))
+            verify_version_label('packages/i18n-pt-br/catalogs/preflight.pt-br.json', str(catalog.get('meta.title','')), 'meta.title')
+        except Exception as error:
+            errors.append('invalid packages/i18n-pt-br/catalogs/preflight.pt-br.json: '+str(error))
+    return errors
 def vendor_paths(root, architecture, members):
     """Skip only explicitly registered reference checkouts, never active members."""
     paths=set()
@@ -321,6 +387,7 @@ def main():
                     if path.name=='check_architecture.py': continue
                     text=path.read_text(encoding='utf-8')
                     check(not any(value in text for value in obsolete),'obsolete source path in '+str(path.relative_to(ROOT)))
+    errors.extend(check_preflight_verifier(ROOT))
     if errors:
         for error in errors: print('FAIL '+error)
         raise SystemExit(1)

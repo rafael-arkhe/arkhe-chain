@@ -6,6 +6,7 @@
 //! Agent public keys, derives a presentation-invariant `closed_mandate_id`, and
 //! signs `Ap2RoleAttestation` payloads.
 
+use crate::http_error::{resolve_locale, HttpApiError};
 use arkhe_core::{
     formal_proof::{Ap2Flow, Ap2RoleAttestation, PaymentExecution},
     Digest32,
@@ -13,7 +14,7 @@ use arkhe_core::{
 use arkhe_verify_core::{hash::sha256, payment};
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
     Json, Router,
 };
@@ -21,11 +22,14 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Accepted AP2 v0.2 Verifiable Credential Type (`vct`) identifiers.
 pub const AP2_V02_VCT_URI: &str = "https://ap2.dev/credentials/payment-mandate/v0.2";
 pub const AP2_V02_VCT_URN: &str = "ap2:payment_mandate:v0.2";
+/// Default validity window (seconds) for issued `kb+jwt` challenge nonces.
+pub const DEFAULT_CHALLENGE_TTL_SECS: i64 = 300;
 
 /// Minimal RFC 4648 base64url (no padding) encoder.
 pub fn b64url_encode(input: &[u8]) -> String {
@@ -60,7 +64,7 @@ pub fn b64url_encode(input: &[u8]) -> String {
 /// Strict RFC 4648 base64url (unpadded) decoder.
 pub fn b64url_decode(input: &str) -> Result<Vec<u8>, String> {
     if input.is_empty() || input.len() % 4 == 1 {
-        return Err("invalid base64url length".into());
+        return Err("comprimento de base64url inválido".into());
     }
     let mut vals = Vec::with_capacity(input.len());
     for b in input.bytes() {
@@ -70,7 +74,7 @@ pub fn b64url_decode(input: &str) -> Result<Vec<u8>, String> {
             b'0'..=b'9' => b - b'0' + 52,
             b'-' => 62,
             b'_' => 63,
-            _ => return Err("invalid base64url character".into()),
+            _ => return Err("caractere base64url inválido".into()),
         };
         vals.push(v);
     }
@@ -89,14 +93,14 @@ pub fn b64url_decode(input: &str) -> Result<Vec<u8>, String> {
     match vals.len() - i {
         2 => {
             if (vals[i + 1] & 0x0f) != 0 {
-                return Err("non-canonical base64url trailing bits".into());
+                return Err("bits finais de base64url não canônicos".into());
             }
             let n = ((vals[i] as u32) << 18) | ((vals[i + 1] as u32) << 12);
             out.push(((n >> 16) & 0xff) as u8);
         }
         3 => {
             if (vals[i + 2] & 0x03) != 0 {
-                return Err("non-canonical base64url trailing bits".into());
+                return Err("bits finais de base64url não canônicos".into());
             }
             let n = ((vals[i] as u32) << 18)
                 | ((vals[i + 1] as u32) << 12)
@@ -129,6 +133,15 @@ pub struct Ap2RoleVerifierConfig {
     pub trusted_issuer_keys: BTreeMap<String, [u8; 32]>,
     /// Map of trusted Shopping Agent / Merchant `iss` -> Ed25519 verifying key bytes.
     pub trusted_checkout_keys: BTreeMap<String, [u8; 32]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ap2ChallengeResponse {
+    pub nonce: String,
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub aud: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,47 +180,49 @@ fn verify_eddsa_jws(
 ) -> Result<Map<String, Value>, String> {
     let parts: Vec<&str> = compact.split('.').collect();
     if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
-        return Err("malformed compact JWS".into());
+        return Err("JWS compacto malformado".into());
     }
     let header_bytes = b64url_decode(parts[0])?;
     let header: Map<String, Value> =
-        serde_json::from_slice(&header_bytes).map_err(|_| "invalid JWS header JSON")?;
+        serde_json::from_slice(&header_bytes).map_err(|_| "JSON de cabeçalho JWS inválido")?;
     if header.get("alg").and_then(Value::as_str) != Some("EdDSA") {
-        return Err("unsupported JWS alg; EdDSA required".into());
+        return Err("algoritmo JWS não suportado; EdDSA é obrigatório".into());
     }
     if !allowed_typs.is_empty() {
         let typ = header
             .get("typ")
             .and_then(Value::as_str)
-            .ok_or("missing JWS typ header")?;
+            .ok_or("cabeçalho typ do JWS ausente")?;
         if !allowed_typs.contains(&typ) {
-            return Err(format!("unexpected JWS typ: {typ}"));
+            return Err(format!("cabeçalho typ do JWS inesperado: {typ}"));
         }
     }
     let sig_bytes = b64url_decode(parts[2])?;
-    let sig = Signature::from_slice(&sig_bytes).map_err(|_| "invalid Ed25519 signature length")?;
-    let vk = VerifyingKey::from_bytes(expected_key).map_err(|_| "invalid Ed25519 verifying key")?;
+    let sig = Signature::from_slice(&sig_bytes)
+        .map_err(|_| "comprimento de assinatura Ed25519 inválido")?;
+    let vk = VerifyingKey::from_bytes(expected_key)
+        .map_err(|_| "chave pública Ed25519 de verificação inválida")?;
     let signing_input = format!("{}.{}", parts[0], parts[1]);
     vk.verify_strict(signing_input.as_bytes(), &sig)
-        .map_err(|_| "JWS Ed25519 signature verification failed")?;
+        .map_err(|_| "falha na verificação da assinatura Ed25519 do JWS")?;
     let payload_bytes = b64url_decode(parts[1])?;
-    serde_json::from_slice(&payload_bytes).map_err(|_| "invalid JWS payload JSON".into())
+    serde_json::from_slice(&payload_bytes).map_err(|_| "JSON de payload JWS inválido".into())
 }
 
 fn peek_jws_iss(compact: &str) -> Result<String, String> {
     let parts: Vec<&str> = compact.split('.').collect();
     if parts.len() != 3 || parts[1].is_empty() {
-        return Err("malformed compact JWS".into());
+        return Err("JWS compacto malformado".into());
     }
     let payload_bytes = b64url_decode(parts[1])?;
     let payload: Map<String, Value> =
-        serde_json::from_slice(&payload_bytes).map_err(|_| "invalid JWS payload JSON")?;
+        serde_json::from_slice(&payload_bytes).map_err(|_| "JSON de payload JWS inválido")?;
     let iss = payload
         .get("iss")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or("missing JWS iss claim")?;
+        .ok_or("claim iss do JWS ausente")?;
     Ok(iss.to_owned())
 }
 
@@ -217,45 +232,49 @@ fn extract_holder_ed25519_key(payload: &Map<String, Value>) -> Result<[u8; 32], 
         .and_then(Value::as_object)
         .and_then(|cnf| cnf.get("jwk"))
         .and_then(Value::as_object)
-        .ok_or("missing cnf.jwk holder binding key")?;
+        .ok_or("chave de vinculação do titular cnf.jwk ausente")?;
     if jwk.get("kty").and_then(Value::as_str) != Some("OKP")
         || jwk.get("crv").and_then(Value::as_str) != Some("Ed25519")
     {
-        return Err("cnf.jwk must be OKP/Ed25519".into());
+        return Err("cnf.jwk deve ser OKP/Ed25519".into());
     }
     let x = jwk
         .get("x")
         .and_then(Value::as_str)
-        .ok_or("missing cnf.jwk.x")?;
+        .ok_or("campo cnf.jwk.x ausente")?;
     let raw = b64url_decode(x)?;
     raw.try_into()
-        .map_err(|_| "cnf.jwk.x must decode to 32 bytes".into())
+        .map_err(|_| "cnf.jwk.x deve decodificar para 32 bytes".into())
 }
 
-fn verify_sd_jwt(
+fn verify_sd_jwt<F>(
     compact_sd_jwt: &str,
     trusted_issuers: &BTreeMap<String, [u8; 32]>,
     expected_aud: &str,
     now: i64,
-) -> Result<VerifiedSdJwt, String> {
+    consume_nonce: F,
+) -> Result<VerifiedSdJwt, String>
+where
+    F: FnOnce(&str) -> Result<(), String>,
+{
     if compact_sd_jwt.is_empty() || compact_sd_jwt.len() > 65536 {
-        return Err("SD-JWT empty or exceeds size limit".into());
+        return Err("SD-JWT vazio ou acima do limite de tamanho".into());
     }
     let segments: Vec<&str> = compact_sd_jwt.split('~').collect();
     if segments.len() < 2 {
-        return Err("SD-JWT must include issuer JWT and key-binding JWT".into());
+        return Err("SD-JWT deve incluir o JWT do emissor e o JWT de key-binding".into());
     }
     let issuer_jwt = segments[0];
     let kb_jwt = *segments.last().unwrap();
     if kb_jwt.is_empty() {
-        return Err("missing Key Binding JWT (kb+jwt)".into());
+        return Err("Key Binding JWT (kb+jwt) ausente".into());
     }
     let disclosures = &segments[1..segments.len() - 1];
 
     let iss = peek_jws_iss(issuer_jwt)?;
     let issuer_key = trusted_issuers
         .get(&iss)
-        .ok_or_else(|| format!("untrusted SD-JWT issuer: {iss}"))?;
+        .ok_or_else(|| format!("emissor SD-JWT não confiável: {iss}"))?;
     let payload = verify_eddsa_jws(
         issuer_jwt,
         issuer_key,
@@ -265,27 +284,27 @@ fn verify_sd_jwt(
     let vct = payload
         .get("vct")
         .and_then(Value::as_str)
-        .ok_or("missing vct claim")?;
+        .ok_or("claim vct ausente")?;
     if vct != AP2_V02_VCT_URI && vct != AP2_V02_VCT_URN {
-        return Err(format!("unsupported AP2 vct: {vct}"));
+        return Err(format!("vct AP2 não suportado: {vct}"));
     }
     let jti = payload
         .get("jti")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or("missing jti credential identifier")?
+        .ok_or("identificador de credencial jti ausente")?
         .to_owned();
     let iat = payload
         .get("iat")
         .and_then(Value::as_i64)
-        .ok_or("missing iat claim")?;
+        .ok_or("claim iat ausente")?;
     let exp = payload
         .get("exp")
         .and_then(Value::as_i64)
-        .ok_or("missing exp claim")?;
+        .ok_or("claim exp ausente")?;
     if iat < 0 || now < iat || exp <= now {
-        return Err("SD-JWT timestamp invalid or expired".into());
+        return Err("timestamp do SD-JWT inválido ou expirado".into());
     }
 
     let sd_alg = payload
@@ -293,17 +312,17 @@ fn verify_sd_jwt(
         .and_then(Value::as_str)
         .unwrap_or("sha-256");
     if sd_alg != "sha-256" {
-        return Err(format!("unsupported _sd_alg: {sd_alg}"));
+        return Err(format!("algoritmo _sd_alg não suportado: {sd_alg}"));
     }
     let mut allowed_digests = BTreeSet::new();
     if let Some(arr) = payload.get("_sd").and_then(Value::as_array) {
         for item in arr {
             let d = item
                 .as_str()
-                .ok_or("non-string digest in _sd array")?
+                .ok_or("digest não textual no array _sd")?
                 .to_owned();
             if !allowed_digests.insert(d) {
-                return Err("duplicate digest in _sd array".into());
+                return Err("digest duplicado no array _sd".into());
             }
         }
     }
@@ -318,33 +337,35 @@ fn verify_sd_jwt(
     let mut seen_digests = BTreeSet::new();
     for raw_disclosure in disclosures {
         if raw_disclosure.is_empty() {
-            return Err("empty disclosure segment".into());
+            return Err("segmento de divulgação seletiva vazio".into());
         }
         let digest_b64u = b64url_encode(&sha256(raw_disclosure.as_bytes()));
         if !allowed_digests.contains(&digest_b64u) {
-            return Err("disclosure digest not committed in issuer _sd array".into());
+            return Err("digest de divulgação seletiva não comprometido no array _sd do emissor".into());
         }
         if !seen_digests.insert(digest_b64u) {
-            return Err("duplicate selective disclosure".into());
+            return Err("divulgação seletiva duplicada".into());
         }
         let decoded = b64url_decode(raw_disclosure)?;
-        let arr: Vec<Value> =
-            serde_json::from_slice(&decoded).map_err(|_| "disclosure is not a JSON array")?;
+        let arr: Vec<Value> = serde_json::from_slice(&decoded)
+            .map_err(|_| "divulgação seletiva não é um array JSON")?;
         if arr.len() != 3 {
-            return Err("disclosure must be a 3-element [salt, name, value] array".into());
+            return Err(
+                "divulgação seletiva deve ser um array de 3 elementos [salt, name, value]".into(),
+            );
         }
         let salt = arr[0]
             .as_str()
             .filter(|s| !s.is_empty())
-            .ok_or("disclosure salt must be a non-empty string")?;
+            .ok_or("salt da divulgação seletiva deve ser uma string não vazia")?;
         let _ = salt;
         let claim_name = arr[1]
             .as_str()
             .filter(|s| !s.is_empty())
-            .ok_or("disclosure claim name must be a non-empty string")?;
+            .ok_or("nome da claim na divulgação seletiva deve ser uma string não vazia")?;
         if reserved.contains(claim_name) || merged.contains_key(claim_name) {
             return Err(format!(
-                "disclosure attempts to override reserved or existing claim: {claim_name}"
+                "divulgação seletiva tenta sobrescrever claim reservada ou existente: {claim_name}"
             ));
         }
         merged.insert(claim_name.to_owned(), arr[2].clone());
@@ -356,33 +377,33 @@ fn verify_sd_jwt(
     let kb_aud = kb_payload
         .get("aud")
         .and_then(Value::as_str)
-        .ok_or("missing kb+jwt aud")?;
+        .ok_or("claim aud do kb+jwt ausente")?;
     if kb_aud != expected_aud {
-        return Err("kb+jwt audience mismatch".into());
+        return Err("audiência do kb+jwt não corresponde à esperada".into());
     }
     let kb_nonce = kb_payload
         .get("nonce")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or("missing kb+jwt nonce")?;
-    let _ = kb_nonce;
+        .ok_or("claim nonce do kb+jwt ausente")?;
     let kb_iat = kb_payload
         .get("iat")
         .and_then(Value::as_i64)
-        .ok_or("missing kb+jwt iat")?;
+        .ok_or("claim iat do kb+jwt ausente")?;
     if kb_iat < 0 || kb_iat > now {
-        return Err("kb+jwt iat invalid or in the future".into());
+        return Err("iat do kb+jwt inválido ou no futuro".into());
     }
     let prefix_len = compact_sd_jwt.len() - kb_jwt.len();
     let expected_sd_hash = b64url_encode(&sha256(&compact_sd_jwt.as_bytes()[..prefix_len]));
     let actual_sd_hash = kb_payload
         .get("sd_hash")
         .and_then(Value::as_str)
-        .ok_or("missing kb+jwt sd_hash")?;
+        .ok_or("claim sd_hash do kb+jwt ausente")?;
     if actual_sd_hash != expected_sd_hash {
-        return Err("kb+jwt sd_hash does not bind presented SD-JWT".into());
+        return Err("sd_hash do kb+jwt não vincula o SD-JWT apresentado".into());
     }
+    consume_nonce(kb_nonce)?;
 
     Ok(VerifiedSdJwt {
         iss,
@@ -399,18 +420,29 @@ fn require_str<'a>(claims: &'a Map<String, Value>, key: &str) -> Result<&'a str,
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("missing or empty claim: {key}"))
+        .ok_or_else(|| format!("claim ausente ou vazia: {key}"))
 }
 
 fn require_hex_32(claims: &Map<String, Value>, key: &str) -> Result<[u8; 32], String> {
     let hex_str = require_str(claims, key)?;
-    let raw = hex::decode(hex_str).map_err(|_| format!("invalid hex claim: {key}"))?;
+    let raw = hex::decode(hex_str).map_err(|_| format!("claim hexadecimal inválida: {key}"))?;
     raw.try_into()
-        .map_err(|_| format!("claim {key} must be 32 bytes (64 hex chars)"))
+        .map_err(|_| format!("claim {key} deve ter 32 bytes (64 caracteres hexadecimais)"))
+}
+
+fn current_unix_secs() -> Result<i64, String> {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "system clock unavailable".to_owned())?
+        .as_secs();
+    i64::try_from(secs).map_err(|_| "system clock overflow".to_owned())
 }
 
 pub struct Ap2RoleVerifier {
     config: Ap2RoleVerifierConfig,
+    challenge_ttl_secs: i64,
+    /// Single-use `kb+jwt` challenge nonce store (`nonce -> expires_at_unix_secs`).
+    nonce_store: Mutex<BTreeMap<String, i64>>,
 }
 
 impl Ap2RoleVerifier {
@@ -424,7 +456,19 @@ impl Ap2RoleVerifier {
         if config.trusted_checkout_keys.is_empty() {
             return Err("at least one trusted checkout key is required".into());
         }
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            challenge_ttl_secs: DEFAULT_CHALLENGE_TTL_SECS,
+            nonce_store: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    pub fn with_challenge_ttl(mut self, ttl_secs: i64) -> Result<Self, String> {
+        if ttl_secs <= 0 || ttl_secs > 3600 {
+            return Err("challenge_ttl_secs must be between 1 and 3600".into());
+        }
+        self.challenge_ttl_secs = ttl_secs;
+        Ok(self)
     }
 
     pub fn role_id(&self) -> &str {
@@ -435,20 +479,65 @@ impl Ap2RoleVerifier {
         self.config.role_signing_key.verifying_key().to_bytes()
     }
 
-    /// Validate raw SD-JWT(s), selective disclosures, KB-JWT, and checkout JWT,
-    /// enforce AP2 v0.2 constraints, and emit a signed `Ap2RoleAttestation`.
+    /// Issue a fresh single-use `kb+jwt` challenge nonce bound to this role's audience.
+    pub fn issue_challenge(&self, now: i64) -> Result<Ap2ChallengeResponse, String> {
+        if now < 0 {
+            return Err("negative challenge timestamp".into());
+        }
+        let expires_at = now
+            .checked_add(self.challenge_ttl_secs)
+            .ok_or("challenge expiration overflow")?;
+        let mut raw = [0u8; 32];
+        raw[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        raw[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        let nonce = b64url_encode(&raw);
+
+        let mut store = self
+            .nonce_store
+            .lock()
+            .map_err(|_| "nonce store lock poisoned".to_owned())?;
+        store.retain(|_, exp| *exp > now);
+        store.insert(nonce.clone(), expires_at);
+
+        Ok(Ap2ChallengeResponse {
+            nonce,
+            issued_at: now,
+            expires_at,
+            aud: self.config.role_id.clone(),
+        })
+    }
+
+    fn consume_nonce(&self, nonce: &str, now: i64) -> Result<(), String> {
+        let mut store = self
+            .nonce_store
+            .lock()
+            .map_err(|_| "nonce store lock poisoned".to_owned())?;
+        let Some(expires_at) = store.remove(nonce) else {
+            return Err("unknown or already consumed kb+jwt nonce".into());
+        };
+        store.retain(|_, exp| *exp > now);
+        if expires_at <= now {
+            return Err("kb+jwt nonce expired".into());
+        }
+        Ok(())
+    }
+
+    /// Validate raw SD-JWT(s), selective disclosures, KB-JWT (including single-use
+    /// challenge nonce consumption), and checkout JWT, enforce AP2 v0.2 constraints,
+    /// and emit a signed `Ap2RoleAttestation`.
     pub fn attest(&self, req: &Ap2AttestRequest) -> Result<Ap2AttestResponse, String> {
         if req.principal.trim().is_empty() || req.policy_digest == Digest32::ZERO {
-            return Err("invalid principal or zero policy_digest".into());
+            return Err("principal inválido ou policy_digest zerado".into());
         }
         if req.now < 0 {
-            return Err("negative evaluation timestamp".into());
+            return Err("timestamp de avaliação negativo".into());
         }
         let closed = verify_sd_jwt(
             &req.closed_sd_jwt,
             &self.config.trusted_issuer_keys,
             &self.config.role_id,
             req.now,
+            |nonce| self.consume_nonce(nonce, req.now),
         )?;
 
         // Verify signed checkout_jwt against configured Shopping Agent / Merchant keys.
@@ -457,7 +546,7 @@ impl Ap2RoleVerifier {
             .config
             .trusted_checkout_keys
             .get(&checkout_iss)
-            .ok_or_else(|| format!("untrusted checkout issuer: {checkout_iss}"))?;
+            .ok_or_else(|| format!("emissor de checkout não confiável: {checkout_iss}"))?;
         let checkout_claims = verify_eddsa_jws(&req.checkout_jwt, checkout_key, &[])?;
         let checkout_sha256 = sha256(req.checkout_jwt.as_bytes());
 
@@ -466,21 +555,23 @@ impl Ap2RoleVerifier {
         let payee = require_str(&closed.claims, "payee")?.to_owned();
         let currency = require_str(&closed.claims, "currency")?.to_owned();
         if currency.len() != 3 || !currency.bytes().all(|b| b.is_ascii_uppercase()) {
-            return Err("currency must be a 3-letter uppercase ISO-4217 code".into());
+            return Err("currency deve ser um código ISO-4217 de 3 letras maiúsculas".into());
         }
         let amount_minor = closed
             .claims
             .get("amount_minor")
             .and_then(Value::as_u64)
             .filter(|&a| a > 0)
-            .ok_or("amount_minor must be a positive integer")?;
+            .ok_or("amount_minor deve ser um inteiro positivo")?;
         let instrument_digest = Digest32(require_hex_32(&closed.claims, "instrument_digest")?);
         if instrument_digest == Digest32::ZERO {
-            return Err("instrument_digest cannot be zero".into());
+            return Err("instrument_digest não pode ser zerado".into());
         }
         let bound_checkout_sha256 = require_hex_32(&closed.claims, "checkout_sha256")?;
         if bound_checkout_sha256 != checkout_sha256 {
-            return Err("closed mandate checkout_sha256 does not match checkout_jwt".into());
+            return Err(
+                "checkout_sha256 do mandato fechado não corresponde ao checkout_jwt".into(),
+            );
         }
 
         // Cross-check checkout JWT claims against closed mandate payment execution.
@@ -489,13 +580,15 @@ impl Ap2RoleVerifier {
         let co_amount = checkout_claims
             .get("amount_minor")
             .and_then(Value::as_u64)
-            .ok_or("checkout_jwt missing amount_minor")?;
+            .ok_or("checkout_jwt sem o campo amount_minor")?;
         if co_payee != payee || co_currency != currency || co_amount != amount_minor {
-            return Err("checkout_jwt terms do not match closed mandate execution".into());
+            return Err(
+                "os termos do checkout_jwt não correspondem à execução do mandato fechado".into(),
+            );
         }
         if let Some(co_network) = checkout_claims.get("network").and_then(Value::as_str) {
             if co_network != network {
-                return Err("checkout_jwt network does not match closed mandate".into());
+                return Err("a rede do checkout_jwt não corresponde ao mandato fechado".into());
             }
         }
 
@@ -508,36 +601,44 @@ impl Ap2RoleVerifier {
                     &self.config.trusted_issuer_keys,
                     &self.config.role_id,
                     req.now,
+                    |nonce| self.consume_nonce(nonce, req.now),
                 )?;
                 if open.iat >= closed.iat {
-                    return Err("open mandate must be issued strictly before closed mandate".into());
+                    return Err(
+                        "o mandato aberto deve ser emitido estritamente antes do mandato fechado"
+                            .into(),
+                    );
                 }
                 if let Some(max_amount) =
                     open.claims.get("max_amount_minor").and_then(Value::as_u64)
                 {
                     if amount_minor > max_amount {
-                        return Err("closed mandate amount exceeds open mandate ceiling".into());
+                        return Err(
+                            "o valor do mandato fechado excede o teto do mandato aberto".into(),
+                        );
                     }
                 }
                 if let Some(open_currency) = open.claims.get("currency").and_then(Value::as_str) {
                     if open_currency != currency {
-                        return Err("closed mandate currency violates open mandate".into());
+                        return Err("a moeda do mandato fechado viola o mandato aberto".into());
                     }
                 }
                 if let Some(open_network) = open.claims.get("network").and_then(Value::as_str) {
                     if open_network != network {
-                        return Err("closed mandate network violates open mandate".into());
+                        return Err("a rede do mandato fechado viola o mandato aberto".into());
                     }
                 }
                 if let Some(open_payee) = open.claims.get("payee").and_then(Value::as_str) {
                     if open_payee != payee {
-                        return Err("closed mandate payee violates open mandate".into());
+                        return Err(
+                            "o beneficiário do mandato fechado viola o mandato aberto".into(),
+                        );
                     }
                 }
                 (Some(sha256(open_token.as_bytes())), Some(open.iat))
             }
             _ => {
-                return Err("flow and open_sd_jwt presence mismatch".into());
+                return Err("incompatibilidade entre flow e presença de open_sd_jwt".into());
             }
         };
 
@@ -583,11 +684,6 @@ impl Ap2RoleVerifier {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct ErrorBody {
-    error: String,
-}
-
 async fn health_handler() -> Json<Value> {
     Json(serde_json::json!({
         "status": "ok",
@@ -596,14 +692,41 @@ async fn health_handler() -> Json<Value> {
     }))
 }
 
+async fn challenge_handler(
+    State(verifier): State<Arc<Ap2RoleVerifier>>,
+    headers: HeaderMap,
+) -> Result<Json<Ap2ChallengeResponse>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    let now = current_unix_secs().map_err(|_| {
+        HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "CLOCK_UNAVAILABLE",
+            "http.error.CLOCK_UNAVAILABLE",
+        )
+    })?;
+    verifier.issue_challenge(now).map(Json).map_err(|_| {
+        HttpApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            locale,
+            "AP2_CHALLENGE_FAILED",
+            "http.error.AP2_CHALLENGE_FAILED",
+        )
+    })
+}
+
 async fn attest_handler(
     State(verifier): State<Arc<Ap2RoleVerifier>>,
+    headers: HeaderMap,
     Json(req): Json<Ap2AttestRequest>,
-) -> Result<Json<Ap2AttestResponse>, (StatusCode, Json<ErrorBody>)> {
-    verifier.attest(&req).map(Json).map_err(|err| {
-        (
+) -> Result<Json<Ap2AttestResponse>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    verifier.attest(&req).map(Json).map_err(|_| {
+        HttpApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
-            Json(ErrorBody { error: err }),
+            locale,
+            "AP2_ATTESTATION_REJECTED",
+            "http.error.AP2_ATTESTATION_REJECTED",
         )
     })
 }
@@ -612,11 +735,13 @@ async fn attest_handler(
 pub fn ap2_role_service_router(verifier: Arc<Ap2RoleVerifier>) -> Router {
     Router::new()
         .route("/health", get(health_handler))
+        .route("/v1/ap2/challenge", post(challenge_handler))
         .route("/v1/ap2/attest", post(attest_handler))
         .with_state(verifier)
 }
 
 /// HTTP client connector for talking to an external AP2 v0.2 role service.
+#[derive(Clone)]
 pub struct HttpAp2RoleConnector {
     base_url: String,
     client: reqwest::Client,
@@ -633,6 +758,30 @@ impl HttpAp2RoleConnector {
             .build()
             .map_err(|e| format!("failed to build HTTP client: {e}"))?;
         Ok(Self { base_url, client })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub async fn request_challenge(&self) -> Result<Ap2ChallengeResponse, String> {
+        let url = format!("{}/v1/ap2/challenge", self.base_url);
+        let resp = self
+            .client
+            .post(&url)
+            .send()
+            .await
+            .map_err(|e| format!("AP2 role service challenge request failed: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "AP2 role service rejected challenge ({status}): {body}"
+            ));
+        }
+        resp.json::<Ap2ChallengeResponse>()
+            .await
+            .map_err(|e| format!("invalid AP2 role challenge response: {e}"))
     }
 
     pub async fn request_attestation(
@@ -656,6 +805,108 @@ impl HttpAp2RoleConnector {
             .await
             .map_err(|e| format!("invalid AP2 role attestation response: {e}"))
     }
+}
+
+struct RuntimeAp2ProxyState {
+    connector: HttpAp2RoleConnector,
+    api_token: String,
+}
+
+fn check_proxy_bearer(
+    headers: &HeaderMap,
+    expected_token: &str,
+    locale: arkhe_l10n::Locale,
+) -> Result<(), HttpApiError> {
+    let expected = format!("Bearer {expected_token}");
+    if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(expected.as_str()) {
+        return Err(HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            locale,
+            "AUTH_REQUIRED",
+            "http.error.AUTH_REQUIRED",
+        ));
+    }
+    Ok(())
+}
+
+async fn runtime_ap2_challenge_handler(
+    State(state): State<Arc<RuntimeAp2ProxyState>>,
+    headers: HeaderMap,
+) -> Result<Json<Ap2ChallengeResponse>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    check_proxy_bearer(&headers, &state.api_token, locale)?;
+    state
+        .connector
+        .request_challenge()
+        .await
+        .map(Json)
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::BAD_GATEWAY,
+                locale,
+                "AP2_UPSTREAM_FAILED",
+                "http.error.AP2_UPSTREAM_FAILED",
+            )
+        })
+}
+
+async fn runtime_ap2_attest_handler(
+    State(state): State<Arc<RuntimeAp2ProxyState>>,
+    headers: HeaderMap,
+    Json(req): Json<Ap2AttestRequest>,
+) -> Result<Json<Ap2AttestResponse>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    check_proxy_bearer(&headers, &state.api_token, locale)?;
+    state
+        .connector
+        .request_attestation(&req)
+        .await
+        .map(Json)
+        .map_err(|err| {
+            if err.contains("422") {
+                HttpApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    locale,
+                    "AP2_ATTESTATION_REJECTED",
+                    "http.error.AP2_ATTESTATION_REJECTED",
+                )
+            } else {
+                HttpApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    locale,
+                    "AP2_UPSTREAM_FAILED",
+                    "http.error.AP2_UPSTREAM_FAILED",
+                )
+            }
+        })
+}
+
+/// Authenticated runtime routes (`/v1/ap2/challenge` and `/v1/ap2/attest`) that
+/// delegate to the external `arkhe-ap2-role` service via `HttpAp2RoleConnector`.
+pub fn ap2_role_client_router(connector: HttpAp2RoleConnector, api_token: String) -> Router {
+    let state = Arc::new(RuntimeAp2ProxyState {
+        connector,
+        api_token,
+    });
+    Router::new()
+        .route("/v1/ap2/challenge", post(runtime_ap2_challenge_handler))
+        .route("/v1/ap2/attest", post(runtime_ap2_attest_handler))
+        .with_state(state)
+}
+
+/// Build the runtime's `/v1/ap2/*` router from `ARKHE_AP2_ROLE_URL` when set.
+pub fn build_ap2_role_router_from_env(api_token: &str) -> Result<Option<(String, Router)>, String> {
+    let Ok(url) = std::env::var("ARKHE_AP2_ROLE_URL") else {
+        return Ok(None);
+    };
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let connector = HttpAp2RoleConnector::new(trimmed)?;
+    let base_url = connector.base_url().to_owned();
+    let router = ap2_role_client_router(connector, api_token.to_owned());
+    Ok(Some((base_url, router)))
 }
 
 /// Helper to sign a compact EdDSA JWS (used for issuing real SD-JWTs, KB-JWTs, and checkout JWTs).
