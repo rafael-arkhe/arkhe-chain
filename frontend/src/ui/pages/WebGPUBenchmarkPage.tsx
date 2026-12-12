@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { Cpu, CheckCircle2, AlertTriangle, ArrowLeft } from 'lucide-react';
 import HashBenchmarkUI from '../components/HashBenchmarkUI';
 import { detectBackend } from '../../gpu/backend';
 import { disposeWebGPUHasher } from '../../gpu/hash';
@@ -9,7 +10,7 @@ export default function WebGPUBenchmarkPage() {
 
   useEffect(() => {
     let isMounted = true;
-    detectBackend().then((detected) => {
+    void detectBackend().then((detected) => {
       if (isMounted) {
         setBackend(detected);
       }
@@ -20,81 +21,55 @@ export default function WebGPUBenchmarkPage() {
     };
   }, []);
 
-  const isWebGPU = backend === 'webgpu';
-
   return (
-    <div className="space-y-6">
-      <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-outline-variant/30">
+    <div className="max-w-4xl mx-auto space-y-5">
+      <div className="bg-surface-container-low border border-outline-variant rounded-xl p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-primary-container/20 border border-primary/35 font-code-sm text-xs text-primary mb-2">
-            <span className="material-symbols-outlined text-[14px]">speed</span>
-            <span>Benchmark Local BLAKE3</span>
-          </span>
-          <h1 className="font-headline-lg text-2xl sm:text-3xl font-bold tracking-tight text-on-surface">
-            Arkhe WebGPU Benchmark
+          <h1 className="font-headline-md text-2xl font-semibold text-on-surface tracking-tight">
+            Benchmark BLAKE3 (WebGPU / WASM)
           </h1>
-          <p className="text-body-sm text-on-surface-variant mt-1">
-            Fase 0: Prova de Conceito de Hash BLAKE3 acelerado por GPU com fallback WebAssembly
+          <p className="text-xs sm:text-sm text-on-surface-variant mt-1">
+            Avaliação local de vazão criptográfica para geração de resumos determinísticos no
+            navegador.
           </p>
         </div>
-
         <Link
           to="/creator"
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-surface-container border border-outline-variant/50 hover:border-tertiary text-sm font-medium text-on-surface hover:text-tertiary transition-colors self-start sm:self-center shrink-0"
+          className="px-3.5 py-2 rounded-lg bg-surface-container border border-outline-variant hover:border-outline text-on-surface text-xs font-medium transition-colors inline-flex items-center gap-1.5 self-start sm:self-center"
         >
-          <span className="material-symbols-outlined text-[18px]">
-            arrow_back
-          </span>
+          <ArrowLeft className="w-4 h-4 text-tertiary" />
           <span>Voltar ao Painel</span>
         </Link>
-      </header>
+      </div>
 
-      <section className="p-5 rounded-xl bg-surface-container border border-outline-variant/40 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="flex items-start gap-3">
-          <div
-            className={`w-10 h-10 rounded-lg border flex items-center justify-center shrink-0 ${
-              isWebGPU
-                ? 'bg-secondary/10 border-secondary/35 text-secondary'
-                : 'bg-tertiary/10 border-tertiary/35 text-tertiary'
-            }`}
-          >
-            <span className="material-symbols-outlined text-[22px]">
-              {isWebGPU ? 'memory' : 'developer_board'}
-            </span>
-          </div>
-          <div>
-            <h2 className="font-headline-sm text-base font-semibold text-on-surface">
-              Status do Sistema
-            </h2>
-            <p className="text-sm text-on-surface-variant mt-0.5">
-              Capacidade de Backend Detectada:{' '}
-              <strong className="font-code-md text-on-surface">{backend}</strong>
-            </p>
-            <p className="text-xs text-outline mt-1">
-              {isWebGPU
-                ? 'WebGPU totalmente suportado neste dispositivo.'
-                : `WebGPU não detectado. Usando fallback para ${
-                    backend === 'wasm' ? 'WebAssembly' : 'JavaScript'
-                  }.`}
-            </p>
-          </div>
+      <div className="bg-surface-container-low border border-outline-variant rounded-xl p-5 flex items-start gap-3.5">
+        <div className="w-10 h-10 rounded-lg bg-surface-container border border-outline-variant flex items-center justify-center text-tertiary shrink-0">
+          <Cpu className="w-5 h-5" />
         </div>
-
-        <span
-          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full font-code-sm text-xs border shrink-0 self-start sm:self-center ${
-            isWebGPU
-              ? 'bg-secondary/10 border-secondary/30 text-secondary'
-              : 'bg-surface-container-lowest border-outline-variant/50 text-tertiary'
-          }`}
-        >
-          <span
-            className={`w-1.5 h-1.5 rounded-full ${
-              isWebGPU ? 'bg-secondary' : 'bg-tertiary'
-            }`}
-          />
-          <span>{isWebGPU ? 'WebGPU Ativo' : 'Fallback Ativo'}</span>
-        </span>
-      </section>
+        <div className="space-y-1">
+          <h2 className="font-headline-sm text-base font-semibold text-on-surface">
+            Status do Acelerador Local
+          </h2>
+          <p className="text-sm text-on-surface-variant">
+            Backend detectado:{' '}
+            <strong className="font-code-sm text-tertiary uppercase">{backend}</strong>
+          </p>
+          {backend === 'webgpu' ? (
+            <p className="text-xs text-secondary-fixed flex items-center gap-1.5 pt-0.5">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>WebGPU totalmente suportado neste dispositivo.</span>
+            </p>
+          ) : (
+            <p className="text-xs text-on-surface-variant flex items-center gap-1.5 pt-0.5">
+              <AlertTriangle className="w-4 h-4 text-primary shrink-0" />
+              <span>
+                WebGPU indisponível neste ambiente. Utilizando fallback via{' '}
+                {backend === 'wasm' ? 'WebAssembly (blake3-wasm-rs)' : 'JavaScript'}.
+              </span>
+            </p>
+          )}
+        </div>
+      </div>
 
       <HashBenchmarkUI />
     </div>

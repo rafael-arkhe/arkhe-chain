@@ -198,9 +198,10 @@ describe('computeHash (WebGPU caching, readback, and cleanup)', () => {
 
   afterEach(() => {
     disposeWebGPUHasher();
+    resetBackendCache();
   });
 
-  it('compiles blake3WGSL once across two sequential calls, copies 32 bytes, and reuses pooled buffers until dispose', async () => {
+  it('compiles blake3WGSL once across two sequential calls, copies 32 bytes, and destroys all pooled buffers on dispose', async () => {
     const expectedHash = Uint8Array.from({ length: 32 }, (_, i) => (i * 7) & 0xff);
     const harness = createMockWebGPUHarness({ expectedHash });
     const payload = new Uint8Array(64 * 1024); // 64 KB (1024 blocks)
@@ -229,7 +230,7 @@ describe('computeHash (WebGPU caching, readback, and cleanup)', () => {
       expect(copy.size).toBe(32);
     }
 
-    // 4 pooled buffers (input, output, params, staging) reused across both calls
+    // 4 pooled buffers reused across calls (input, output, params, staging)
     expect(harness.createdBuffers).toHaveLength(4);
     const stagingBuffers = harness.createdBuffers.filter(
       (b) => (b.usage & GPUBufferUsage.MAP_READ) !== 0
@@ -320,7 +321,7 @@ describe('computeHash (WebGPU caching, readback, and cleanup)', () => {
       expect(copy.size).toBe(32);
     }
 
-    // 4 pooled buffers shared across all concurrent runs, all destroyed on dispose
+    // 4 pooled buffers reused across all 3 concurrent serialized calls
     expect(harness.createdBuffers).toHaveLength(4);
     disposeWebGPUHasher();
     const leakedBuffers = harness.createdBuffers.filter(

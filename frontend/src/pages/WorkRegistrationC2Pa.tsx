@@ -1,390 +1,319 @@
-import { useState, type ChangeEvent, type FormEvent } from 'react';
-import { Link } from 'react-router-dom';
+import { useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useWallet } from '@solana/wallet-adapter-react';
+import {
+  Upload,
+  Cpu,
+  ShieldCheck,
+  FileCode2,
+  Loader2,
+  AlertCircle,
+  CheckCircle2,
+  Send,
+} from 'lucide-react';
 import { computeHash } from '../gpu/hash';
-import { formatShortHash, saveLocalWork, type RegisteredWork } from '../ui/data/localWorks';
-
-const MEDIA_CATEGORIES = [
-  'Imagem Generativa • PNG',
-  'Áudio Espacial • WAV',
-  'Log Verificável • JSON',
-  'Diagrama Vetorial • SVG',
-  'Documento Técnico • PDF',
-] as const;
-
-const AI_MODELS = [
-  { id: 'claude3', name: 'Anthropic Claude 3.5 Sonnet', type: 'LLM / Texto' },
-  { id: 'gpt4', name: 'OpenAI GPT-4o', type: 'LLM / Multimodal' },
-  { id: 'midjourney', name: 'Midjourney v6', type: 'Difusão / Imagem' },
-  { id: 'sora', name: 'OpenAI Sora', type: 'Difusão / Vídeo' },
-] as const;
-
-const LICENSES = [
-  'CC-BY-NC 4.0 / Arkhe Web3',
-  'CC-BY 4.0 / Royalties x402',
-  'Licença Comercial Token-2022',
-] as const;
-
-function bytesToHex(bytes: Uint8Array): string {
-  return Array.from(bytes)
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
-}
+import { buildAnchorRecordTx, deriveWorkPda } from '../anchor/client';
+import { bytesToHex, getArkheProgramId } from '../solana/config';
+import { useSolanaWorkspace } from '../solana/SolanaWorkspaceContext';
+import { ActivityFeedPanel } from '../components/ActivityFeedPanel';
+import { ConnectWalletBanner } from '../components/WalletPromptBanner';
 
 export default function WorkRegistrationC2Pa() {
-  const [title, setTitle] = useState('');
-  const [category, setCategory] = useState<string>(MEDIA_CATEGORIES[0]);
-  const [modelId, setModelId] = useState<string>(AI_MODELS[0].id);
-  const [license, setLicense] = useState<string>(LICENSES[0]);
-  const [payloadText, setPayloadText] = useState('');
-  const [selectedFile, setSelectedFile] = useState<{
-    name: string;
-    size: number;
-    bytes: Uint8Array;
-  } | null>(null);
+  const { connected, publicKey } = useWallet();
+  const { executeAnchorTransaction } = useSolanaWorkspace();
 
-  const [computedHash, setComputedHash] = useState<string>('');
-  const [hashBackend, setHashBackend] = useState<string>('');
+  const [selectedFileName, setSelectedFileName] = useState<string | null>(null);
+  const [selectedFileSize, setSelectedFileSize] = useState<number | null>(null);
+  const [textPayload, setTextPayload] = useState('');
   const [isHashing, setIsHashing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [registeredWork, setRegisteredWork] = useState<RegisteredWork | null>(null);
-  const [copiedManifest, setCopiedManifest] = useState(false);
+  const [hashBytes, setHashBytes] = useState<Uint8Array | null>(null);
+  const [hashBackend, setHashBackend] = useState<string | null>(null);
+  const [hashTimeMs, setHashTimeMs] = useState<number | null>(null);
+  const [hashError, setHashError] = useState<string | null>(null);
 
-  const selectedModel = AI_MODELS.find((m) => m.id === modelId) ?? AI_MODELS[0];
+  const [metadataUri, setMetadataUri] = useState('');
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [lastSignature, setLastSignature] = useState<string | null>(null);
+
+  const hashHex = useMemo(() => (hashBytes ? bytesToHex(hashBytes) : ''), [hashBytes]);
+
+  const derivedPda = useMemo(() => {
+    if (!hashBytes) return null;
+    try {
+      const [pda, bump] = deriveWorkPda(hashBytes, getArkheProgramId());
+      return { address: pda.toBase58(), bump };
+    } catch {
+      return null;
+    }
+  }, [hashBytes]);
+
+  const runHash = async (bytes: Uint8Array, label: string) => {
+    setIsHashing(true);
+    setHashError(null);
+    setSubmitError(null);
+    try {
+      const result = await computeHash(bytes);
+      setHashBytes(result.hash);
+      setHashBackend(result.backend);
+      setHashTimeMs(result.timeMs);
+      setSelectedFileName(label);
+      setSelectedFileSize(bytes.byteLength);
+    } catch (err) {
+      setHashError(
+        err instanceof Error ? err.message : 'Falha ao calcular resumo BLAKE3 no navegador.'
+      );
+    } finally {
+      setIsHashing(false);
+    }
+  };
 
   const handleFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    setSelectedFile({ name: file.name, size: file.size, bytes });
-    if (!title.trim()) {
-      setTitle(file.name.replace(/\.[^.]+$/, ''));
-    }
-    setIsHashing(true);
-    setError(null);
-    try {
-      const result = await computeHash(bytes);
-      setComputedHash(bytesToHex(result.hash));
-      setHashBackend(result.backend);
-    } catch {
-      setError('Não foi possível calcular o hash BLAKE3 do arquivo.');
-    } finally {
-      setIsHashing(false);
-    }
+    const buffer = await file.arrayBuffer();
+    await runHash(new Uint8Array(buffer), file.name);
   };
 
-  const handleRegister = async (event: FormEvent) => {
-    event.preventDefault();
-    setError(null);
+  const handleHashText = async () => {
+    if (!textPayload.trim()) {
+      setHashError('Informe um conteúdo de texto ou selecione um arquivo para gerar o hash BLAKE3.');
+      return;
+    }
+    const bytes = new TextEncoder().encode(textPayload);
+    await runHash(bytes, 'Payload textual (UTF-8)');
+  };
 
-    const trimmedTitle = title.trim();
-    if (!trimmedTitle) {
-      setError('Informe o título da obra antes de registrar.');
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    setSubmitError(null);
+    setLastSignature(null);
+
+    if (!connected || !publicKey) {
+      setSubmitError('Conecte sua carteira Solana antes de assinar a transação anchorRecord.');
+      return;
+    }
+    if (!hashBytes) {
+      setSubmitError('Selecione um arquivo ou calcule o resumo BLAKE3 antes de ancorar.');
+      return;
+    }
+    const trimmedUri = metadataUri.trim();
+    if (!trimmedUri) {
+      setSubmitError('Informe uma URI de metadados C2PA válida (ex.: ipfs://... ou https://...).');
       return;
     }
 
-    setIsHashing(true);
+    setIsSubmitting(true);
     try {
-      let hashHex = computedHash;
-      let backendUsed = hashBackend;
-
-      if (!hashHex || !selectedFile) {
-        const sourceBytes = selectedFile
-          ? selectedFile.bytes
-          : new TextEncoder().encode(
-              payloadText.trim() || `${trimmedTitle}|${category}|${selectedModel.name}`
-            );
-        const result = await computeHash(sourceBytes);
-        hashHex = bytesToHex(result.hash);
-        backendUsed = result.backend;
-        setComputedHash(hashHex);
-        setHashBackend(backendUsed);
+      const result = await executeAnchorTransaction({
+        instruction: 'anchorRecord',
+        summary: `Ancoragem BLAKE3 0x${hashHex.slice(0, 10)}... · ${trimmedUri}`,
+        buildTransaction: async () => {
+          const { transaction } = await buildAnchorRecordTx({
+            authority: publicKey,
+            recordHash: hashBytes,
+            metadataUri: trimmedUri,
+          });
+          return transaction;
+        },
+        onConfirmed: (sig) => {
+          setLastSignature(sig);
+        },
+      });
+      if (!result) {
+        setSubmitError(
+          'A transação não foi confirmada. Consulte o painel Atividade Anchor & RPC ao lado para detalhes ou tentar novamente.'
+        );
       }
-
-      const work: RegisteredWork = {
-        id: `local-${Date.now()}`,
-        title: trimmedTitle,
-        category,
-        blake3Hash: hashHex,
-        status: 'Local C2PA',
-        royaltiesUsdc: '0,00',
-        model: selectedModel.name,
-        license,
-        createdAt: new Date().toISOString(),
-      };
-
-      saveLocalWork(work);
-      setRegisteredWork(work);
-    } catch {
-      setError('Falha ao gerar o manifesto local BLAKE3.');
     } finally {
-      setIsHashing(false);
-    }
-  };
-
-  const manifestPreview = {
-    claim_generator: 'Arkhe Provenance Engine v2 (Modo Local)',
-    title: title.trim() || 'Nova Obra C2PA',
-    category,
-    ai_model: selectedModel.name,
-    license,
-    digest_algorithm: 'BLAKE3-256',
-    digest_hex: computedHash || 'Pendente de cálculo local',
-    created_at: registeredWork?.createdAt ?? 'Gerado ao registrar',
-  };
-
-  const handleCopyManifest = async () => {
-    try {
-      await navigator.clipboard.writeText(JSON.stringify(manifestPreview, null, 2));
-      setCopiedManifest(true);
-      window.setTimeout(() => setCopiedManifest(false), 1600);
-    } catch {
-      setCopiedManifest(false);
+      setIsSubmitting(false);
     }
   };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-      <section className="lg:col-span-7 bg-surface-container border border-outline-variant/40 rounded-xl p-6">
-        <div className="mb-6">
-          <h1 className="font-headline-md text-xl font-semibold text-on-surface tracking-tight">
-            Registrar Obra e Manifesto C2PA
+    <div className="flex flex-col lg:flex-row gap-5 items-start">
+      {/* Left Column (65%): BLAKE3 Hashing + Anchor Record Form */}
+      <section className="w-full lg:w-[65%] flex flex-col gap-4 min-w-0">
+        <div className="bg-surface-container-low border border-outline-variant rounded-xl p-5 sm:p-6">
+          <h1 className="font-headline-md text-2xl font-semibold text-on-surface tracking-tight">
+            Registrar Obra e Ancorar Proveniência
           </h1>
-          <p className="text-body-sm text-on-surface-variant mt-1">
-            Calcule o resumo BLAKE3 localmente e salve um registro de proveniência C2PA no workspace.
+          <p className="text-xs sm:text-sm text-on-surface-variant mt-1">
+            Calcule o resumo criptográfico BLAKE3 localmente (WebGPU / WASM) e registre o PDA
+            determinístico no programa <code className="font-code-sm text-primary">arkhe_verify</code>{' '}
+            via <code className="font-code-sm text-tertiary">anchorRecord</code>.
           </p>
         </div>
 
-        <form onSubmit={handleRegister} className="space-y-4">
-          <div>
+        {!connected && (
+          <ConnectWalletBanner actionLabel="assinar e enviar transações anchorRecord na Solana" />
+        )}
+
+        {/* Step 1: Local BLAKE3 Hash Computation */}
+        <div className="bg-surface-container-low border border-outline-variant rounded-xl p-5 sm:p-6 space-y-4">
+          <div className="flex items-center gap-2">
+            <Cpu className="w-4 h-4 text-tertiary" />
+            <h2 className="font-headline-sm text-base font-semibold text-on-surface">
+              1. Cálculo Local do Resumo BLAKE3
+            </h2>
+          </div>
+
+          <label className="block border border-dashed border-outline-variant hover:border-tertiary rounded-xl p-6 text-center cursor-pointer bg-surface-container/60 transition-colors">
+            <input type="file" onChange={handleFileChange} className="sr-only" />
+            <Upload className="w-6 h-6 text-tertiary mx-auto" />
+            <p className="text-sm font-medium text-on-surface mt-2">
+              {selectedFileName
+                ? `Selecionado: ${selectedFileName}`
+                : 'Clique para selecionar um arquivo (imagem, áudio, modelo ou documento)'}
+            </p>
+            <p className="text-xs text-on-surface-variant mt-1">
+              O arquivo não sai do seu dispositivo — apenas o resumo BLAKE3 de 32 bytes é enviado à
+              Solana.
+            </p>
+          </label>
+
+          <div className="space-y-2">
             <label
-              htmlFor="work-title"
-              className="block text-xs font-medium text-on-surface-variant mb-1.5"
+              htmlFor="payload-text"
+              className="block text-xs font-medium text-on-surface-variant"
             >
-              Título da obra
+              Ou calcule o resumo diretamente a partir de texto / manifesto C2PA JSON:
+            </label>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                id="payload-text"
+                type="text"
+                value={textPayload}
+                onChange={(e) => setTextPayload(e.target.value)}
+                placeholder="Ex.: urn:c2pa:claim:obra-042"
+                className="flex-1 bg-surface-container border border-outline-variant rounded-lg px-3.5 py-2 text-sm text-on-surface placeholder:text-outline focus:outline-none focus:border-tertiary"
+              />
+              <button
+                type="button"
+                onClick={() => void handleHashText()}
+                disabled={isHashing}
+                className="px-4 py-2 rounded-lg bg-surface-container-high border border-outline-variant hover:border-tertiary text-on-surface text-xs font-medium transition-colors inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
+              >
+                {isHashing ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Calculando...</span>
+                  </>
+                ) : (
+                  <>
+                    <FileCode2 className="w-4 h-4 text-tertiary" />
+                    <span>Calcular BLAKE3</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {hashError && (
+            <div className="flex items-start gap-2 p-3 rounded-lg bg-error-container/25 border border-error/40 text-xs text-error">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{hashError}</span>
+            </div>
+          )}
+
+          {hashBytes && (
+            <div className="p-4 rounded-xl bg-surface-container border border-secondary-fixed/30 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="inline-flex items-center gap-1.5 text-secondary-fixed font-medium">
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>BLAKE3 calculado ({hashBackend?.toUpperCase()})</span>
+                </span>
+                <span className="font-code-sm text-on-surface-variant tabular-nums">
+                  {hashTimeMs !== null ? `${hashTimeMs.toFixed(2)} ms` : ''}{' '}
+                  {selectedFileSize !== null
+                    ? `· ${selectedFileSize.toLocaleString('pt-BR')} bytes`
+                    : ''}
+                </span>
+              </div>
+              <div className="font-code-sm text-xs text-tertiary break-all bg-surface-container-lowest/80 rounded-lg p-2.5 border border-outline-variant/40">
+                0x{hashHex}
+              </div>
+              {derivedPda && (
+                <div className="text-xs text-on-surface-variant flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span>PDA derivado (bump {derivedPda.bump}):</span>
+                  <code className="font-code-sm text-on-surface break-all">
+                    {derivedPda.address}
+                  </code>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Step 2: Metadata URI & Submit anchorRecord */}
+        <form
+          onSubmit={handleSubmit}
+          className="bg-surface-container-low border border-outline-variant rounded-xl p-5 sm:p-6 space-y-4"
+        >
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-primary" />
+            <h2 className="font-headline-sm text-base font-semibold text-on-surface">
+              2. Metadados C2PA e Assinatura On-Chain
+            </h2>
+          </div>
+
+          <div className="space-y-1.5">
+            <label
+              htmlFor="metadata-uri"
+              className="block text-xs font-medium text-on-surface-variant"
+            >
+              URI de Metadados (IPFS, Arweave ou HTTPS)
             </label>
             <input
-              id="work-title"
+              id="metadata-uri"
               type="text"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="Ex.: Topografia Latente #043"
-              className="w-full bg-surface-container-lowest border border-outline-variant/50 rounded-lg px-3.5 py-2.5 text-sm text-on-surface placeholder:text-outline focus:outline-none focus:border-tertiary focus:ring-1 focus:ring-tertiary"
+              value={metadataUri}
+              onChange={(e) => setMetadataUri(e.target.value)}
+              placeholder="ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"
+              className="w-full bg-surface-container border border-outline-variant rounded-lg px-3.5 py-2.5 text-sm font-code-sm text-on-surface placeholder:text-outline focus:outline-none focus:border-primary"
             />
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label
-                htmlFor="work-category"
-                className="block text-xs font-medium text-on-surface-variant mb-1.5"
-              >
-                Tipo de mídia
-              </label>
-              <select
-                id="work-category"
-                value={category}
-                onChange={(e) => setCategory(e.target.value)}
-                className="w-full bg-surface-container-lowest border border-outline-variant/50 rounded-lg px-3.5 py-2.5 text-sm text-on-surface focus:outline-none focus:border-tertiary focus:ring-1 focus:ring-tertiary"
-              >
-                {MEDIA_CATEGORIES.map((item) => (
-                  <option key={item} value={item}>
-                    {item}
-                  </option>
-                ))}
-              </select>
+          {submitError && (
+            <div className="flex items-start gap-2 p-3 rounded-lg bg-error-container/25 border border-error/40 text-xs text-error">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{submitError}</span>
             </div>
+          )}
 
-            <div>
-              <label
-                htmlFor="work-license"
-                className="block text-xs font-medium text-on-surface-variant mb-1.5"
-              >
-                Licença de uso
-              </label>
-              <select
-                id="work-license"
-                value={license}
-                onChange={(e) => setLicense(e.target.value)}
-                className="w-full bg-surface-container-lowest border border-outline-variant/50 rounded-lg px-3.5 py-2.5 text-sm text-on-surface focus:outline-none focus:border-tertiary focus:ring-1 focus:ring-tertiary"
-              >
-                {LICENSES.map((item) => (
-                  <option key={item} value={item}>
-                    {item}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          <div>
-            <span className="block text-xs font-medium text-on-surface-variant mb-2">
-              Modelo de IA declarado no manifesto
-            </span>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {AI_MODELS.map((model) => {
-                const active = model.id === modelId;
-                return (
-                  <button
-                    key={model.id}
-                    type="button"
-                    onClick={() => setModelId(model.id)}
-                    className={`text-left p-3 rounded-lg border transition-colors ${
-                      active
-                        ? 'bg-surface-container-high border-tertiary text-on-surface'
-                        : 'bg-surface-container-lowest border-outline-variant/40 text-on-surface-variant hover:border-outline-variant'
-                    }`}
-                  >
-                    <div className="text-sm font-medium">{model.name}</div>
-                    <div className="text-xs text-outline mt-0.5">{model.type}</div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div>
-            <label
-              htmlFor="registration-file"
-              className="block text-xs font-medium text-on-surface-variant mb-1.5"
-            >
-              Arquivo da obra (opcional — gera hash BLAKE3 automático)
-            </label>
-            <label
-              htmlFor="registration-file"
-              className="cursor-pointer border border-dashed border-outline-variant/60 hover:border-tertiary/70 bg-surface-container-lowest/70 rounded-xl p-4 flex items-center gap-3 transition-colors"
-            >
-              <span className="material-symbols-outlined text-[22px] text-tertiary">
-                upload_file
+          {lastSignature && (
+            <div className="flex items-start gap-2 p-3 rounded-lg bg-secondary-fixed/10 border border-secondary-fixed/30 text-xs text-secondary-fixed">
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                Obra ancorada com sucesso! Assinatura:{' '}
+                <code className="font-code-sm break-all">{lastSignature}</code>
               </span>
-              <div className="min-w-0">
-                <div className="text-sm text-on-surface truncate">
-                  {selectedFile
-                    ? `${selectedFile.name} (${(selectedFile.size / 1024).toFixed(1)} KB)`
-                    : 'Selecionar arquivo local para cálculo BLAKE3'}
-                </div>
-                <div className="text-xs text-outline">
-                  O arquivo permanece exclusivamente no seu navegador
-                </div>
-              </div>
-              <input
-                id="registration-file"
-                type="file"
-                onChange={handleFileChange}
-                className="hidden"
-              />
-            </label>
-          </div>
-
-          <div>
-            <label
-              htmlFor="registration-payload"
-              className="block text-xs font-medium text-on-surface-variant mb-1.5"
-            >
-              Ou metadados / conteúdo textual da obra
-            </label>
-            <textarea
-              id="registration-payload"
-              rows={3}
-              value={payloadText}
-              onChange={(e) => {
-                setSelectedFile(null);
-                setPayloadText(e.target.value);
-              }}
-              placeholder="Descreva o prompt, metadados ou conteúdo para cálculo do resumo BLAKE3..."
-              className="w-full bg-surface-container-lowest border border-outline-variant/50 rounded-lg p-3 font-code-sm text-xs text-on-surface placeholder:text-outline focus:outline-none focus:border-tertiary focus:ring-1 focus:ring-tertiary resize-none"
-            />
-          </div>
-
-          {error && (
-            <p className="text-xs text-error bg-error/10 border border-error/30 rounded-lg px-3 py-2">
-              {error}
-            </p>
-          )}
-
-          {registeredWork && (
-            <div className="rounded-lg bg-secondary/10 border border-secondary/30 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-start gap-2.5">
-                <span className="material-symbols-outlined text-[18px] text-secondary mt-0.5">
-                  check_circle
-                </span>
-                <div className="text-xs">
-                  <div className="font-medium text-secondary">
-                    Manifesto local registrado com sucesso
-                  </div>
-                  <div className="text-on-surface-variant font-code-sm mt-0.5">
-                    {registeredWork.title} • {formatShortHash(registeredWork.blake3Hash)}
-                  </div>
-                </div>
-              </div>
-              <Link
-                to="/creator"
-                className="text-xs font-medium text-tertiary hover:underline shrink-0"
-              >
-                Ver no Painel →
-              </Link>
             </div>
           )}
 
-          <button
-            type="submit"
-            disabled={isHashing}
-            className="w-full py-2.5 px-4 rounded-lg bg-primary-container hover:bg-inverse-primary disabled:opacity-50 text-on-primary-container text-sm font-medium flex items-center justify-center gap-2 transition-colors"
-          >
-            <span className="material-symbols-outlined text-[18px]">
-              verified_user
-            </span>
-            <span>
-              {isHashing
-                ? 'Calculando hash BLAKE3...'
-                : 'Registrar Manifesto C2PA Local'}
-            </span>
-          </button>
+          <div className="flex items-center justify-end gap-3 pt-1">
+            <button
+              type="submit"
+              disabled={!connected || !hashBytes || isSubmitting}
+              className="px-4 py-2.5 rounded-lg bg-[#7c3aed] hover:bg-[#6d28d9] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium transition-colors inline-flex items-center gap-2"
+            >
+              {isSubmitting ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Aguardando assinatura...</span>
+                </>
+              ) : (
+                <>
+                  <Send className="w-4 h-4" />
+                  <span>Assinar e Ancorar (anchorRecord)</span>
+                </>
+              )}
+            </button>
+          </div>
         </form>
       </section>
 
-      <aside className="lg:col-span-5 bg-surface-container border border-outline-variant/40 rounded-xl p-6 flex flex-col gap-4">
-        <div className="flex items-center justify-between gap-2">
-          <div>
-            <h2 className="font-headline-md text-lg font-semibold text-on-surface">
-              Pré-visualização do Manifesto C2PA
-            </h2>
-            <p className="text-body-sm text-on-surface-variant mt-0.5">
-              Estrutura JSON-LD gerada localmente
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={handleCopyManifest}
-            className="inline-flex items-center gap-1 text-xs font-medium text-tertiary hover:text-on-surface transition-colors"
-          >
-            <span className="material-symbols-outlined text-[15px]">
-              {copiedManifest ? 'check' : 'content_copy'}
-            </span>
-            <span>{copiedManifest ? 'Copiado!' : 'Copiar JSON'}</span>
-          </button>
-        </div>
-
-        <pre className="bg-surface-container-lowest border border-outline-variant/50 rounded-lg p-4 font-code-sm text-xs text-secondary overflow-x-auto custom-scrollbar leading-relaxed">
-          {JSON.stringify(manifestPreview, null, 2)}
-        </pre>
-
-        <div className="rounded-lg bg-surface-container-lowest border border-outline-variant/40 p-4 space-y-2.5 text-xs">
-          <div className="flex items-center justify-between">
-            <span className="text-outline">Proprietário</span>
-            <span className="font-code-sm text-on-surface">Operador Local (ed25519)</span>
-          </div>
-          <div className="flex items-center justify-between">
-            <span className="text-outline">Motor de Hash</span>
-            <span className="font-code-sm text-tertiary">
-              {hashBackend ? `BLAKE3 (${hashBackend})` : 'BLAKE3 (WebGPU / WASM)'}
-            </span>
-          </div>
-          <div className="flex items-center justify-between">
-            <span className="text-outline">Armazenamento</span>
-            <span className="font-code-sm text-secondary">Navegador (Modo Local)</span>
-          </div>
-        </div>
-      </aside>
+      {/* Right Column (35%): Anchor & RPC Activity */}
+      <ActivityFeedPanel />
     </div>
   );
 }
