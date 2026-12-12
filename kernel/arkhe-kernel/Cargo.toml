@@ -16,6 +16,7 @@ arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 serde.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "time"] }
 
 [features]
 sqlite-broker = ["dep:rusqlite", "dep:uuid"]

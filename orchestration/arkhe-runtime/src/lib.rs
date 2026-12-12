@@ -19,6 +19,7 @@ use arkhe_verify_core::pipeline_receipt::{
 pub mod ap2_role_connector;
 #[cfg(feature = "sqlite-dispatch")]
 pub mod authenticated_dispatch;
+#[cfg(feature = "cognition-full")]
 pub mod calibration;
 #[cfg(feature = "sqlite-dispatch")]
 pub mod capability_broker_daemon;

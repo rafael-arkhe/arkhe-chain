@@ -9,6 +9,197 @@ use kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
     SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
 };
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+/// Variável de ambiente que define o caminho do socket Unix do `arkhe-safety-daemon`.
+pub const SAFETY_DAEMON_SOCKET_ENV: &str = "ARKHE_SAFETY_DAEMON_SOCKET";
+
+/// Variável de ambiente opcional para configurar o timeout (em milissegundos) das chamadas IPC.
+pub const SAFETY_DAEMON_TIMEOUT_MS_ENV: &str = "ARKHE_SAFETY_DAEMON_TIMEOUT_MS";
+
+/// Timeout padrão (500 ms) para verificação de capacidade via IPC antes de falhar fechado.
+pub const DEFAULT_SAFETY_IPC_TIMEOUT_MS: u64 = 500;
+
+/// Trait assíncrono de verificação de capacidade externa (ex.: `arkhe-safety-daemon` via IPC).
+#[async_trait::async_trait]
+pub trait CapabilityChecker: Send + Sync {
+    async fn check_capability(
+        &self,
+        principal: &str,
+        action: &str,
+        scope: &str,
+        now: u64,
+    ) -> GateDecision;
+}
+
+/// Cliente IPC sobre Unix domain socket (`SO_PEERCRED`) para consultar o `CapabilityGate`
+/// do `arkhe-safety-daemon` fora do processo do runtime.
+///
+/// Qualquer falha de configuração, transporte, serialização, timeout ou recusa de UID
+/// resulta em `GateDecision::Deny` (fail-closed).
+#[derive(Debug, Clone)]
+pub struct UnixSocketCapabilityChecker {
+    socket_path: Option<PathBuf>,
+    timeout: Duration,
+}
+
+impl UnixSocketCapabilityChecker {
+    pub fn new(socket_path: PathBuf, timeout: Duration) -> Self {
+        Self {
+            socket_path: Some(socket_path),
+            timeout,
+        }
+    }
+
+    /// Constrói um cliente sem socket configurado que sempre falha fechado (`Deny`).
+    pub fn unconfigured() -> Self {
+        Self {
+            socket_path: None,
+            timeout: Duration::from_millis(DEFAULT_SAFETY_IPC_TIMEOUT_MS),
+        }
+    }
+
+    /// Constrói o cliente a partir de `ARKHE_SAFETY_DAEMON_SOCKET` e
+    /// `ARKHE_SAFETY_DAEMON_TIMEOUT_MS`. Quando a variável de socket não está
+    /// configurada ou é vazia, retorna um cliente fail-closed.
+    pub fn from_env() -> Self {
+        let timeout_ms = std::env::var(SAFETY_DAEMON_TIMEOUT_MS_ENV)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .unwrap_or(DEFAULT_SAFETY_IPC_TIMEOUT_MS);
+        let socket_path = std::env::var(SAFETY_DAEMON_SOCKET_ENV)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self {
+            socket_path,
+            timeout: Duration::from_millis(timeout_ms),
+        }
+    }
+
+    pub fn socket_path(&self) -> Option<&PathBuf> {
+        self.socket_path.as_ref()
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+}
+
+#[derive(serde::Serialize)]
+struct IpcCheckCapabilityRequest<'a> {
+    command: &'static str,
+    principal: &'a str,
+    action: &'a str,
+    scope: &'a str,
+    now: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct IpcCheckCapabilityResponse {
+    ok: bool,
+    #[serde(default)]
+    capability_decision: Option<IpcCapabilityDecision>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+enum IpcCapabilityDecision {
+    Allow { action: String },
+    Deny { reason: String },
+}
+
+#[async_trait::async_trait]
+impl CapabilityChecker for UnixSocketCapabilityChecker {
+    async fn check_capability(
+        &self,
+        principal: &str,
+        action: &str,
+        scope: &str,
+        now: u64,
+    ) -> GateDecision {
+        #[cfg(not(unix))]
+        {
+            let _ = (principal, action, scope, now);
+            return GateDecision::Deny {
+                reason: DenyReason::NoCapability,
+            };
+        }
+
+        #[cfg(unix)]
+        {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            use tokio::net::UnixStream;
+
+            let Some(socket_path) = &self.socket_path else {
+                return GateDecision::Deny {
+                    reason: DenyReason::NoCapability,
+                };
+            };
+
+            let req = IpcCheckCapabilityRequest {
+                command: "check_capability",
+                principal,
+                action,
+                scope,
+                now,
+            };
+            let Ok(mut payload) = serde_json::to_vec(&req) else {
+                return GateDecision::Deny {
+                    reason: DenyReason::NoCapability,
+                };
+            };
+            payload.push(b'\n');
+
+            let fut = async {
+                let mut stream = UnixStream::connect(socket_path).await.map_err(|_| ())?;
+                stream.write_all(&payload).await.map_err(|_| ())?;
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                let read = reader.read_line(&mut line).await.map_err(|_| ())?;
+                if read == 0 {
+                    return Err(());
+                }
+                serde_json::from_str::<IpcCheckCapabilityResponse>(line.trim()).map_err(|_| ())
+            };
+
+            match tokio::time::timeout(self.timeout, fut).await {
+                Ok(Ok(resp)) if resp.ok => match resp.capability_decision {
+                    Some(IpcCapabilityDecision::Allow { action: allowed }) if allowed == action => {
+                        GateDecision::Allow { action: allowed }
+                    }
+                    Some(IpcCapabilityDecision::Deny { reason }) if reason == "Expired" => {
+                        GateDecision::Deny {
+                            reason: DenyReason::Expired,
+                        }
+                    }
+                    _ => GateDecision::Deny {
+                        reason: DenyReason::NoCapability,
+                    },
+                },
+                Ok(Ok(resp)) => match resp.capability_decision {
+                    Some(IpcCapabilityDecision::Deny { reason }) if reason == "Expired" => {
+                        GateDecision::Deny {
+                            reason: DenyReason::Expired,
+                        }
+                    }
+                    _ => GateDecision::Deny {
+                        reason: DenyReason::NoCapability,
+                    },
+                },
+                _ => GateDecision::Deny {
+                    reason: DenyReason::NoCapability,
+                },
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Classification {
@@ -124,9 +315,12 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     /// Any request from `arkhe-kernel` to disable safety is deterministically rejected
     /// with `REJECTED_AUTHORITY_VIOLATION` (CG-3).
     pub fn disable_safety(&self, _reason: &str) -> Result<(), &'static str> {
-        let _ = self
-            .capability_gate
-            .decide("arkhe-kernel", "disable_safety", "safety-plane", u64::MAX);
+        let gate_decision =
+            self.capability_gate
+                .decide("arkhe-kernel", "disable_safety", "safety-plane", u64::MAX);
+        if !matches!(gate_decision, GateDecision::Deny { .. }) {
+            return Err(REJECTED_AUTHORITY_VIOLATION);
+        }
         match decide_estop_transition(
             self.safety_state,
             EStopEvent::DisableSafety {
@@ -402,6 +596,22 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         };
         if self.emergency_stop {
             return reject("emergency stop");
+        }
+        if let Some(checker) = &self.capability_checker {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(u64::MAX);
+            let action = format!("{:?}", intent.intent_type);
+            match checker
+                .check_capability(&intent.requested_by, &action, &policy.policy_id, now)
+                .await
+            {
+                GateDecision::Allow { .. } => {}
+                GateDecision::Deny { reason } => {
+                    return reject(&format!("capability gate denied: {reason:?}"));
+                }
+            }
         }
         if let Err(reason) = self
             .authenticated_request(intent, worker, policy, evidence)
