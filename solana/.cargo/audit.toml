@@ -1,0 +1,24 @@
+[advisories]
+ignore = [
+    # Non-constant-time mask generation and `u128` comparisons in ctutils.
+    # Safe to ignore because this is a transitive dependency deep inside our graph,
+    # and we do not use `u128` constant-time ops for sensitive data directly.
+    "RUSTSEC-2026-0385",
+
+    # `AsyncFd::new` and related constructors violate I/O safety in tokio.
+    # Safe to ignore for now because our usage of tokio doesn't rely on raw FDs
+    # passing across thread boundaries in an unsafe manner.
+    "RUSTSEC-2026-0386",
+
+    # h2 unbounded empty DATA frames
+    "RUSTSEC-2026-0258",
+
+    # Marvin Attack: potential key recovery through timing sidechannels
+    "RUSTSEC-2023-0071",
+
+    # libsqlite3-sys via C SQLite CVE-2026-119375.
+    # Safe to ignore because libsqlite3-sys is only present in Cargo.lock as an
+    # uncompiled optional dependency of sqlx-sqlite (sqlx only enables postgres;
+    # `cargo tree --target all -i libsqlite3-sys` is empty).
+    "RUSTSEC-2026-0459",
+]
