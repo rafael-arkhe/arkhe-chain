@@ -109,6 +109,8 @@ async fn postgres_source_and_anchored_checkpoint_round_trip() {
             latest_issued_at: 2_000,
             witness_quorum: None,
             timestamp_trust: None,
+            rotated_keys: vec![],
+            timestamp_authority: None,
         },
         signed,
     );
