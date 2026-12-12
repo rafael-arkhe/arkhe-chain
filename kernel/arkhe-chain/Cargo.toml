@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[example]]
+name = "delegated_audit_ledger"
+path = "../../examples/delegated_audit_ledger.rs"
+
 [dependencies]
 arkhe-core = { path = "../arkhe-core" }
 arkhe-l10n = { path = "../arkhe-l10n" }
@@ -35,3 +39,7 @@ futures = "0.3"
 libp2p = { version = "0.57", default-features = false, features = ["tokio", "tcp", "noise", "yamux", "macros", "request-response", "cbor"] }
 serde.workspace = true
 tokio.workspace = true
+
+[[example]]
+name = "delegated_audit_ledger"
+path = "../../examples/delegated_audit_ledger.rs"

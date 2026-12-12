@@ -1,8 +1,8 @@
 use arkhe_platform::{
-    bill, bill_commercial, customer_sla, load_caller_auth_key, load_seats, observe_customer_sla,
-    observe_sla, reconcile, verify_stripe_webhook_signature, CommercialIssuance, CustomerSlaSpec,
-    ExternalProbe, KmsKeyRing, ObservationRow, PriceBook, Probe, ReconcileReport, SignedSlaWindow,
-    SlaSpec, RECONCILE_SCHEMA,
+    bill, bill_commercial, load_caller_auth_key, load_seats, observe_customer_sla, observe_sla,
+    reconcile, verify_stripe_webhook_signature, CommercialIssuance, CustomerSlaSpec, ExternalProbe,
+    KmsKeyRing, ObservationRow, PriceBook, Probe, ReconcileReport, SignedSlaWindow, SlaSpec,
+    RECONCILE_SCHEMA,
 };
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
@@ -193,9 +193,9 @@ fn main() -> anyhow::Result<()> {
                 if line.trim().is_empty() {
                     continue;
                 }
-                parsed.push(serde_json::from_str::<customer_sla::ExternalProbe>(line)?);
+                parsed.push(serde_json::from_str::<arkhe_platform::customer_sla::ExternalProbe>(line)?);
             }
-            let report = customer_sla::observe_customer_sla(&spec, &parsed)?;
+            let report = arkhe_platform::customer_sla::observe_customer_sla(&spec, &parsed)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             if report.observed != "PASS" {
                 std::process::exit(1);
