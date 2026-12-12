@@ -79,8 +79,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
     enabled: !publicAccess,
   });
   const dashboard = useQuery({
-    queryKey: ['dashboard'],
-    queryFn: () => api<Dashboard>('dashboard'),
+    queryKey: ['dashboard', 'status'],
+    queryFn: () => api<Dashboard>('dashboard?mode=status'),
     enabled: Boolean(user.data) && !publicAccess,
   });
 

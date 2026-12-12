@@ -7,8 +7,8 @@
 //!   into a writable `guard_state` account (`160` bytes) owned by the guard program and sets `active = 1`.
 //! - `PostCheck` (8-byte discriminator + `max_input_asset_debit: u64 LE` + `min_output_net_credit: u64 LE`
 //!   + `max_total_sol_debit: u64 LE` = 32 bytes) asserts same-slot, same-taker, same-accounts atomicity
-//!   and reverts the entire Solana transaction if any actual balance delta violates the policy bounds,
-//!   then clears `active = 0`.
+//!     and reverts the entire Solana transaction if any actual balance delta violates the policy bounds,
+//!     then clears `active = 0`.
 //!
 //! This module has zero Solana SDK dependency so it compiles identically in `arkhe-verify-core`,
 //! `arkhe-verify-wasm`, host simulations, and matches byte-for-byte the SBF entrypoint in
@@ -109,7 +109,7 @@ pub fn execute_pre_check(
         return Err(GuardError::GuardStateBufferTooSmall);
     }
     // Prevent re-entrancy / overwriting an active pre-check bracket
-    if &guard_state_data[0..8] == &GUARD_STATE_MAGIC && guard_state_data[9] == 1 {
+    if guard_state_data[0..8] == GUARD_STATE_MAGIC && guard_state_data[9] == 1 {
         return Err(GuardError::GuardAlreadyActive);
     }
 
@@ -157,7 +157,7 @@ pub fn execute_post_check(
     if guard_state_data.len() < GUARD_STATE_SIZE {
         return Err(GuardError::GuardStateBufferTooSmall);
     }
-    if &guard_state_data[0..8] != &GUARD_STATE_MAGIC
+    if guard_state_data[0..8] != GUARD_STATE_MAGIC
         || guard_state_data[8] != GUARD_STATE_VERSION
         || guard_state_data[9] != 1
     {

@@ -14,7 +14,12 @@ import numpy as np
 
 from arkhe_runtime.decision import CausalDecisionEngine
 from arkhe_runtime.ethics import EthicsModule
-from arkhe_runtime.gate import MetacognitiveGate, SelfImprovementProposal
+from arkhe_runtime.gate import (
+    GateDecision,
+    MetacognitiveGate,
+    SelfImprovementProposal,
+    compute_weights_hash,
+)
 from arkhe_runtime.lifelong import LifelongProjector, measure_trunk_transfer
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.perception import cognitive_anchor, raw_vector
@@ -168,10 +173,25 @@ class CycleTests(unittest.TestCase):
         self.assertGreater(errors[1], errors[-1])
 
     def test_gate_rejects_an_explosive_step_and_alpha_stays_in_band(self):
-        gate = MetacognitiveGate()
-        allowed, status = gate.evaluate_proposal(SelfImprovementProposal("big", 15.0, 0.2, 0.01))
-        self.assertFalse(allowed)
-        self.assertEqual(status, "REJECTED_DELTA_NORM_VIOLATION")
+        weights_before = np.zeros(4, dtype=float)
+        weights_after = np.array([15.0, 0.0, 0.0, 0.0], dtype=float)
+        gate = MetacognitiveGate(initial_weights=weights_before)
+        decision = gate.evaluate_proposal(
+            SelfImprovementProposal(
+                proposal_id="big",
+                delta_norm=15.0,
+                budget_ratio=0.2,
+                forgetting_estimate=0.01,
+                weights_before=weights_before,
+                weights_after=weights_after,
+                model_hash_before=compute_weights_hash(weights_before),
+                target_scope="lifelong_projector.encoder",
+            )
+        )
+        self.assertIsInstance(decision, GateDecision)
+        self.assertFalse(decision.approved)
+        self.assertEqual(decision.status, "REJECTED_DELTA_NORM_VIOLATION")
+        self.assertEqual(len(decision.proof_hash), 64)
         cycle = AgenticCognitiveCycle()
         for _ in range(6):
             report = cycle.step(NOMINAL)
