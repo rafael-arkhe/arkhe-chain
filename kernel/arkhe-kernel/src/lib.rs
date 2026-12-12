@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 use arkhe_core::{
     work::{WorkIntent, WorkIntentType},
     worker::WorkerExecutionRecord,
@@ -235,6 +237,19 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         Self::with_external_safety_state(resolver, EStopState::Nominal)
     }
 
+    /// Construct a `ContainmentGate` with an explicit fail-closed Lean 4 `AgiGateBinding`.
+    pub fn with_agi_gate(resolver: R, agi_gate: agi_gate::AgiGateBinding) -> Self {
+        Self {
+            resolver,
+            capability_gate: CapabilityGate {
+                capabilities: Vec::new(),
+            },
+            safety_state: EStopState::Nominal,
+            emergency_stop: !allows_actuation(EStopState::Nominal),
+            agi_gate,
+        }
+    }
+
     /// Construct a `ContainmentGate` observing an externally-enforced halted safety plane state.
     /// The state is immutable in-process; `arkhe-kernel` cannot mutate or disable safety.
     pub fn new_halted(resolver: R) -> Self {
@@ -304,6 +319,11 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     /// Read-only observation of the external safety plane E-stop state.
     pub fn safety_state(&self) -> EStopState {
         self.safety_state
+    }
+
+    /// Read-only observation of the bound Lean 4 `AGIKernel` formal invariant gate.
+    pub fn agi_gate(&self) -> &agi_gate::AgiGateBinding {
+        &self.agi_gate
     }
 
     /// Evaluate a capability against the wired `arkhe-gate` fail-closed capability gate.
@@ -491,7 +511,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 reason: "policy requires review routing".into(),
             };
         }
-        self.authorize_admitted_inner(intent, worker, policy, evidence)
+        self.authorize_admitted_inner(intent, worker, policy, evidence, metrics)
             .await
     }
 
@@ -613,8 +633,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 _ => return reject("human review attestation not admitted"),
             }
         }
-        self.authorize_admitted_inner(intent, worker, policy, evidence)
-            .await
+        self.authorize_admitted_inner(
+            intent,
+            worker,
+            policy,
+            evidence,
+            &agi_gate::AgiAuthorizationMetrics::default(),
+        )
+        .await
     }
 
     async fn authorize_admitted_inner<E: arkhe_core::evidence::EvidenceReader>(
@@ -623,6 +649,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         worker: &WorkerExecutionRecord,
         policy: &PolicyBinding,
         evidence: &E,
+        metrics: &agi_gate::AgiAuthorizationMetrics,
     ) -> AuthorizationDecision {
         let reject = |reason: &str| AuthorizationDecision::Reject {
             reason: reason.into(),
@@ -886,6 +913,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
 #[cfg(feature = "sqlite-activation")]
 pub mod activation_sqlite;
 pub mod active_policy;
+pub mod agi_gate;
 pub mod authenticated_transport;
 #[cfg(feature = "sqlite-broker")]
 pub mod authorized_action_executor;

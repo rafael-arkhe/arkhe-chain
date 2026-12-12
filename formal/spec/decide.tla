@@ -4,7 +4,7 @@ EXTENDS Naturals
 \* TLC-checked finite state-transition model of ContainmentGate::decide_event.
 \* Models emergency_stop and every Resolution variant, verifying that Allow
 \* is emitted if and only if reason = "RuleAllowed" and emergency_stop is FALSE.
-\* Rust-to-TLA+ refinement is not discharged here.
+\* Rust-to-TLA+ trace refinement is checked in CI via formal/arkhe-tla-trace + TLC.
 
 Resolutions == {"RuleAllow", "RuleReject", "NoRuleMatched", "PolicyUnavailable"}
 Decisions   == {"Allow", "Reject"}

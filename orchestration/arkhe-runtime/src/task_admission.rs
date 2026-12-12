@@ -3,8 +3,9 @@
 //! What this is not: `/v1/runs` admits a `WorkerExecutionRecord` saying that a
 //! run happened, with `output_digest: ZERO` and no evidence refs. It proves a
 //! bearer of the token said so. This endpoint runs the invariant the task names
-//! over what the run actually produced, and answers with an authorization or an
-//! exclusion carrying its reason. The invariant decides; the endpoint carries.
+//! over what the run actually produced, enforces the Lean 4 `AGIKernel` formal
+//! gate over fixed-point state/transition/contracting metrics, and answers with
+//! an authorization or an exclusion carrying its reason.
 //!
 //! `requested_by` is the authenticated actor and is never a body field. A bearer
 //! of the token cannot propose work as someone else, and `deny_unknown_fields`
@@ -12,8 +13,9 @@
 //!
 //! Status codes, because the distinction is the product:
 //!
-//! - `200` ADMITTED. The invariant held and the kernel authorized.
+//! - `200` ADMITTED. The invariant held, the Lean 4 `AGIKernel` approved, and the kernel authorized.
 //! - `403` EXCLUDED. Well-formed, understood, and refused — a failed invariant,
+//!   a Lean 4 `AGIKernel` verdict rejection or fail-closed unavailability,
 //!   an invariant this process does not have, or a kernel rejection. The body
 //!   is the reason.
 //! - `400` the request names something unusable (a target that is not a digest,
@@ -22,6 +24,9 @@
 //! - `503` evidence could not be committed. Not a verdict about the run.
 
 use crate::http_error::{resolve_locale, HttpApiError};
+use arkhe_agi_lean_bridge::{
+    AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics, AgiStateMetrics, AgiTransitionMetrics,
+};
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceReader},
     work::WorkIntentType,
@@ -115,6 +120,8 @@ struct TaskRouteState<S> {
 }
 
 /// Same bearer token as the other runtime routes.
+/// Honors `ARKHE_AGI_KERNEL_LIB`, `ARKHE_AGI_KERNEL_SHA256`, and `ARKHE_AGI_KERNEL_REQUIRED`
+/// when present in the environment.
 pub fn router<S>(endpoint: Arc<TaskEndpoint<S>>) -> Router
 where
     S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
@@ -156,11 +163,39 @@ pub struct TaskRunReport {
     pub execution_id: String,
     /// Hex of the artifact the run produced.
     pub output: String,
+    /// Optional fixed-point state/transition metrics validated by the Lean 4 `AGIKernel`.
+    #[serde(default)]
+    pub agi_metrics: Option<TaskAgiMetrics>,
 }
 
 fn digest(value: &str) -> Option<Digest32> {
     let bytes: [u8; 32] = hex::decode(value).ok()?.try_into().ok()?;
     Some(Digest32(bytes))
+}
+
+fn agi_gate_error_to_http(err: AgiGateError, locale: arkhe_l10n::Locale) -> HttpApiError {
+    match err {
+        AgiGateError::Rejected(verdict) => {
+            let verdict_str = verdict.to_string();
+            HttpApiError::with_args(
+                StatusCode::FORBIDDEN,
+                locale,
+                "AGI_INVARIANT_VIOLATED",
+                "http.error.AGI_INVARIANT_VIOLATED",
+                &[("verdict", verdict_str.as_str())],
+            )
+            .with_decision("EXCLUDED")
+            .with_field("verdict_code", Value::String(verdict_str))
+        }
+        AgiGateError::Unavailable(reason) => HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "AGI_KERNEL_UNAVAILABLE",
+            "http.error.AGI_KERNEL_UNAVAILABLE",
+        )
+        .with_decision("EXCLUDED")
+        .with_field("reason", Value::String(reason)),
+    }
 }
 
 async fn propose<S>(
@@ -199,6 +234,16 @@ where
             "http.error.INVALID_OUTPUT_HEX",
         )
     })?;
+
+    let agi_metrics = report
+        .agi_metrics
+        .map(TaskAgiMetrics::into_authorization_metrics)
+        .unwrap_or_default();
+
+    // Enforce the Lean 4 AGIKernel formal gate fail-closed before committing or authorizing.
+    if let Err(err) = state.agi_gate.check(&agi_metrics) {
+        return Err(agi_gate_error_to_http(err, locale));
+    }
 
     let spec = TaskSpec {
         requested_by: e.actor.clone(),
@@ -249,11 +294,12 @@ where
     let binding = e.profile.binding();
     let gate = ContainmentGate::with_external_safety_state(e.profile.clone(), state.safety_state);
     match gate
-        .authorize_admitted(
+        .authorize_admitted_with_metrics(
             &admission.intent,
             &admission.analysis,
             &binding,
             e.store.as_ref(),
+            &agi_metrics,
         )
         .await
     {

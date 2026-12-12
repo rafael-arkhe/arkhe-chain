@@ -194,6 +194,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-agi-lean-bridge"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "arkhe-anonymize"
 version = "0.1.0"
 dependencies = [
@@ -460,6 +469,7 @@ name = "arkhe-kernel"
 version = "0.1.0"
 dependencies = [
  "arkhe-agent",
+ "arkhe-agi-lean-bridge",
  "arkhe-core",
  "arkhe-gate",
  "arkhe-governance",
@@ -473,6 +483,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sha3",
+ "thiserror 2.0.21",
  "tokio",
  "uuid",
  "wasmi",
@@ -766,6 +777,17 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tokio",
+]
+
+[[package]]
+name = "arkhe-tla-trace"
+version = "0.1.0"
+dependencies = [
+ "arkhe-barrier",
+ "arkhe-core",
+ "arkhe-governance",
+ "arkhe-kernel",
+ "arkhe-state",
 ]
 
 [[package]]

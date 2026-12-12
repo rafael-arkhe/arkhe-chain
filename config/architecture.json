@@ -15,6 +15,7 @@
     "integration/arkhe-ethercat-bus",
     "kernel/arkhe-core",
     "kernel/arkhe-l10n",
+    "kernel/arkhe-agi-lean-bridge",
     "kernel/arkhe-gate",
     "kernel/arkhe-kernel",
     "kernel/arkhe-chain",
@@ -46,7 +47,8 @@
     "verification/crates/arkhe-license-issuer",
     "verification/arkhe-native-control-lab",
     "integrations/arkhe-python-runtime/bridge",
-    "apps/arkhe-ask"
+    "apps/arkhe-ask",
+    "formal/arkhe-tla-trace"
   ],
   "skeleton_members": [
     "barrier/arkhe-barrier",
