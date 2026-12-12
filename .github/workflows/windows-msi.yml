@@ -24,6 +24,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.96.0
         with:
           targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
       - uses: pnpm/action-setup@v4
         with:
           version: 11.25.0
@@ -38,7 +39,9 @@ jobs:
         with:
           dotnet-version: "8.0.x"
       - name: Install wasm-pack
-        run: cargo install wasm-pack --version 0.14.0 --locked
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack@0.14.0
       - name: Install WiX 5.0.2
         shell: pwsh
         run: |

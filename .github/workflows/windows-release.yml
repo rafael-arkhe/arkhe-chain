@@ -63,6 +63,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d86e0fa8f147d6539442c26a61ebba8becc19489 # 1.96.0
         with:
           targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
 
       - uses: actions/setup-dotnet@v4
         with:
@@ -103,7 +104,7 @@ jobs:
 
       - name: Install wasm-pack on cache miss
         if: steps.cache-wasm.outputs.cache-hit != 'true'
-        run: cargo install wasm-pack --locked
+        uses: taiki-e/install-action@wasm-pack
 
       - name: Install Node dependencies and ensure WASM verifier
         run: |

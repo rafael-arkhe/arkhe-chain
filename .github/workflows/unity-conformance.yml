@@ -1,5 +1,9 @@
 name: Unity desktop native conformance
 on: [push, pull_request, workflow_dispatch]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 jobs:
@@ -13,6 +17,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/arkhe-shmup-unity/Tests/Conformance/native
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'

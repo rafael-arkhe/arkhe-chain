@@ -14,6 +14,10 @@ on:
           - arkhe-verify-wasm
           - arkhe-twin
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -26,6 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: Swatinem/rust-cache@v2
       - name: Build recorder before making signing material available
         run: cargo build --locked -p arkhe-twin
       - name: Snapshot tracked source
