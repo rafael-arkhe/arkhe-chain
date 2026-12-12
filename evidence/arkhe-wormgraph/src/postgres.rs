@@ -12,6 +12,7 @@ use arkhe_core::{
 };
 use async_trait::async_trait;
 use sqlx::{postgres::PgPoolOptions, postgres::PgRow, PgPool, Postgres, Row, Transaction};
+use std::collections::HashSet;
 
 pub mod memo;
 pub mod replica;
@@ -651,5 +652,62 @@ impl WorkEvidenceCommitter for PgWormGraph {
         .map_err(map_commit_error)?;
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(evidence.record_hash)
+    }
+}
+
+fn dedupe_digests(refs: &[Digest32]) -> Vec<Vec<u8>> {
+    let mut seen = HashSet::with_capacity(refs.len());
+    let mut unique = Vec::with_capacity(refs.len());
+    for digest in refs {
+        if seen.insert(*digest) {
+            unique.push(digest.0.to_vec());
+        }
+    }
+    unique
+}
+
+fn unverified_parents(parents: &[Digest32], verified: &[Digest32]) -> Vec<Digest32> {
+    if verified.is_empty() {
+        return parents.to_vec();
+    }
+    let verified_set: HashSet<Digest32> = verified.iter().copied().collect();
+    parents
+        .iter()
+        .copied()
+        .filter(|digest| !verified_set.contains(digest))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn digest(byte: u8) -> Digest32 {
+        let mut bytes = [0u8; 32];
+        bytes[31] = byte;
+        Digest32(bytes)
+    }
+
+    #[test]
+    fn dedupe_digests_preserves_unique_entries_and_removes_duplicates() {
+        assert!(dedupe_digests(&[]).is_empty());
+
+        let a = digest(1);
+        let b = digest(2);
+        let c = digest(3);
+        let deduped = dedupe_digests(&[a, b, a, c, b, a]);
+        assert_eq!(deduped, vec![a.0.to_vec(), b.0.to_vec(), c.0.to_vec()]);
+    }
+
+    #[test]
+    fn unverified_parents_filters_already_verified_digests() {
+        let a = digest(1);
+        let b = digest(2);
+        let c = digest(3);
+
+        assert_eq!(unverified_parents(&[a, b], &[]), vec![a, b]);
+        assert!(unverified_parents(&[a, b], &[b, a]).is_empty());
+        assert_eq!(unverified_parents(&[a, b, c, b], &[a, b]), vec![c]);
+        assert_eq!(unverified_parents(&[c], &[a, b]), vec![c]);
     }
 }
