@@ -173,10 +173,22 @@ fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, St
         .map(|b| format!("{b:02x}"))
         .collect();
     let json = serde_json::json!({"spdxVersion":"SPDX-2.3","dataLicense":"CC0-1.0","SPDXID":"SPDXRef-DOCUMENT","name":"test","documentNamespace":"https://example.test/spdx/1","creationInfo":{"creators":["Tool: test"],"created":"2026-10-22T00:00:00Z"},"documentDescribes":["SPDXRef-root"],"packages":[{"SPDXID":"SPDXRef-root","name":"test","downloadLocation":"NOASSERTION","filesAnalyzed":false,"licenseConcluded":expr,"licenseDeclared":expr,"copyrightText":"test copyright","checksums":[{"algorithm":"SHA256","checksumValue":checksum}]}]});
-    let input = LicenseInput {
+    let sbom_issuer = SigningKey::from_bytes(&[54u8; 32]);
+    let mut input = LicenseInput {
         spdx_json: json.to_string(),
         artifact,
+        sbom_signatures: vec![],
     };
+    let sig_hex: String = sbom_issuer
+        .sign(&input.sbom_origin_message())
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    input.sbom_signatures.push(SbomIssuerSignature {
+        key_id: "sbom-issuer-v1".into(),
+        signature_hex: sig_hex,
+    });
     let gov_key = SigningKey::from_bytes(&[51u8; 32]);
     let registry = governance_signed_registry(&gov_key);
     spdx_zk::verify_policy_registry(&registry, &gov_key.verifying_key().to_bytes()).unwrap();
@@ -186,6 +198,11 @@ fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, St
         permitted_obligations: registry.permitted_obligations,
         require_zk: false,
         zk_config: None,
+        trusted_sbom_issuers: BTreeMap::from([(
+            "sbom-issuer-v1".into(),
+            sbom_issuer.verifying_key().to_bytes(),
+        )]),
+        sbom_issuer_threshold: 1,
     };
     let output = license_pco::propose_output(&input);
     let (i, w) = base(
@@ -217,6 +234,7 @@ fn zk_license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy,
     let input = LicenseInput {
         spdx_json: json.to_string(),
         artifact,
+        sbom_signatures: vec![],
     };
     let gov_key = SigningKey::from_bytes(&[51u8; 32]);
     let issuer_key = SigningKey::from_bytes(&[52u8; 32]);
@@ -234,6 +252,8 @@ fn zk_license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy,
             governance_public_key: gov_key.verifying_key().to_bytes(),
             policy_registry_digest: registry.digest(),
         }),
+        trusted_sbom_issuers: BTreeMap::new(),
+        sbom_issuer_threshold: 0,
     };
     let sbom_sig = spdx_zk::sign_sbom_digest(input.sbom_digest(), &issuer_key);
     let witness = spdx_zk::SpdxZkGuestWitness {
