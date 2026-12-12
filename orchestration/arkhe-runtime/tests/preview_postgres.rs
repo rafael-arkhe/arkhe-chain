@@ -435,3 +435,250 @@ async fn transactional_preview_outbox_and_real_cli() {
     runtime.close().await;
     pool.close().await;
 }
+
+async fn setup_disposable_preview_db() -> (PgPool, PgPool, String) {
+    let admin_url = std::env::var("ARKHE_TEST_PREVIEW_ADMIN_DATABASE_URL")
+        .expect("disposable PostgreSQL admin URL required");
+    let setup = PgPool::connect(&admin_url).await.unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let database = format!("preview_test_{suffix}");
+    let login = format!("preview_login_{suffix}");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
+        .execute(&setup)
+        .await
+        .unwrap();
+    let (base_url, _) = admin_url
+        .rsplit_once('/')
+        .expect("test URL must contain a database path");
+    let url = format!("{base_url}/{database}");
+    setup.close().await;
+    let pool = PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!("../../storage/sql/migrations")
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE {login} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "GRANT arkhe_append,arkhe_read,arkhe_preview_enqueue,arkhe_preview_execute TO {login}"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let runtime_url = url.replace("postgres@", &format!("{login}@"));
+    assert_ne!(
+        runtime_url, url,
+        "test URL must contain postgres@ for safe login substitution"
+    );
+    let runtime = PgPool::connect(&runtime_url).await.unwrap();
+    (pool, runtime, runtime_url)
+}
+
+#[tokio::test]
+#[ignore = "requires ARKHE_TEST_PREVIEW_ADMIN_DATABASE_URL pointing only to a disposable PostgreSQL cluster"]
+async fn enqueue_rolls_back_atomically_when_dispatch_insert_revoked() {
+    let (pool, runtime, _runtime_url) = setup_disposable_preview_db().await;
+    let (request, trust, baseline) = fixture(now());
+    let admitted = admit_preview(request, &trust, &baseline, now())
+        .await
+        .unwrap();
+
+    // Verify UPDATE and DELETE remain revoked for arkhe_preview_enqueue.
+    for statement in [
+        "UPDATE preview_dispatches SET state='FAILED'",
+        "DELETE FROM preview_dispatches",
+    ] {
+        let mut tx = begin(&runtime, &trust.tenant).await;
+        assert!(sqlx::query(statement).execute(&mut *tx).await.is_err());
+        tx.rollback().await.unwrap();
+    }
+
+    // Revoking INSERT on preview_dispatches must roll back preview_admissions and preview_jobs.
+    sqlx::query("REVOKE INSERT ON preview_dispatches FROM arkhe_preview_enqueue")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = begin(&runtime, &trust.tenant).await;
+    assert!(
+        enqueue_preview(&mut tx, &admitted).await.is_err(),
+        "enqueue must fail when preview_dispatches INSERT is revoked"
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(
+        count(&runtime, &trust.tenant).await,
+        (0, 0),
+        "savepoint must roll back both preview_admissions and preview_jobs"
+    );
+    let mut tx = begin(&runtime, &trust.tenant).await;
+    let dispatches: i64 = sqlx::query_scalar("SELECT count(*) FROM preview_dispatches")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(dispatches, 0);
+
+    // Restoring INSERT seeds all three tables atomically with state=READY.
+    sqlx::query("GRANT INSERT ON preview_dispatches TO arkhe_preview_enqueue")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = begin(&runtime, &trust.tenant).await;
+    enqueue_preview(&mut tx, &admitted).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(count(&runtime, &trust.tenant).await, (1, 1));
+    let mut tx = begin(&runtime, &trust.tenant).await;
+    let state: String = sqlx::query_scalar("SELECT state FROM preview_dispatches")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(state, "READY");
+
+    runtime.close().await;
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires ARKHE_TEST_PREVIEW_ADMIN_DATABASE_URL pointing only to a disposable PostgreSQL cluster"]
+async fn claim_scoped_uses_partial_indexes_over_10k_terminal_rows() {
+    use arkhe_runtime::preview::dispatch::{
+        PreviewQueue, CLAIM_CANDIDATE_SCOPED_SQL, CLAIM_CANDIDATE_UNSCOPED_SQL, EXPIRE_LEASES_SQL,
+    };
+    let (pool, runtime, runtime_url) = setup_disposable_preview_db().await;
+    let tenant = "tenant-index-regression";
+    let actor = "actor-index-regression";
+
+    // Seed 10,000 terminal SUCCEEDED rows + 1 READY row.
+    sqlx::query(
+        "INSERT INTO preview_admissions(tenant_id,requested_by,operation_id,bundle_digest,authorization_ref,expires_at,intent_cbor,worker_cbor,bundle) \
+         SELECT $1,$2,decode(lpad(to_hex(g),64,'0'),'hex'),decode(lpad(to_hex(g),64,'0'),'hex'),decode(lpad(to_hex(g),64,'0'),'hex'),9999999999,'\\x00'::bytea,'\\x00'::bytea,'{}'::jsonb \
+         FROM generate_series(1,10001) g",
+    )
+    .bind(tenant)
+    .bind(actor)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO preview_jobs(tenant_id,requested_by,operation_id,bundle_digest) \
+         SELECT $1,$2,decode(lpad(to_hex(g),64,'0'),'hex'),decode(lpad(to_hex(g),64,'0'),'hex') \
+         FROM generate_series(1,10001) g",
+    )
+    .bind(tenant)
+    .bind(actor)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO preview_dispatches(tenant_id,requested_by,operation_id,state,attempts,fence) \
+         SELECT $1,$2,decode(lpad(to_hex(g),64,'0'),'hex'),CASE WHEN g<=10000 THEN 'SUCCEEDED' ELSE 'READY' END,CASE WHEN g<=10000 THEN 1 ELSE 0 END,CASE WHEN g<=10000 THEN 1 ELSE 0 END \
+         FROM generate_series(1,10001) g",
+    )
+    .bind(tenant)
+    .bind(actor)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE preview_dispatches")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    for (label, sql, bind_actor) in [
+        ("expire_leases", EXPIRE_LEASES_SQL, false),
+        ("claim_scoped", CLAIM_CANDIDATE_SCOPED_SQL, true),
+        ("claim_unscoped", CLAIM_CANDIDATE_UNSCOPED_SQL, false),
+    ] {
+        let mut tx = runtime.begin().await.unwrap();
+        sqlx::query("SET LOCAL ROLE arkhe_preview_execute")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        arkhe_sql::tenant::set_tenant(&mut tx, tenant)
+            .await
+            .unwrap();
+        let explain_sql = format!("EXPLAIN (ANALYZE, BUFFERS) {sql}");
+        let lines: Vec<String> = if bind_actor {
+            sqlx::query_scalar(sqlx::AssertSqlSafe(explain_sql))
+                .bind(actor)
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap()
+        } else {
+            sqlx::query_scalar(sqlx::AssertSqlSafe(explain_sql))
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap()
+        };
+        tx.rollback().await.unwrap();
+        let plan = lines.join("\n");
+        assert!(
+            !plan.contains("Seq Scan"),
+            "{label} unexpectedly chose Seq Scan:\n{plan}"
+        );
+        assert!(
+            !plan.contains("preview_jobs"),
+            "{label} must not scan preview_jobs:\n{plan}"
+        );
+        assert!(
+            plan.contains("Index Scan") || plan.contains("Bitmap Index Scan"),
+            "{label} did not use an index scan:\n{plan}"
+        );
+    }
+
+    // Verify batch expiration of 50 expired leases records 50 events in a single poll.
+    sqlx::query(
+        "INSERT INTO preview_admissions(tenant_id,requested_by,operation_id,bundle_digest,authorization_ref,expires_at,intent_cbor,worker_cbor,bundle) \
+         SELECT $1,$2,decode(lpad(to_hex(g),64,'0'),'hex'),decode(lpad(to_hex(g),64,'0'),'hex'),decode(lpad(to_hex(g),64,'0'),'hex'),9999999999,'\\x00'::bytea,'\\x00'::bytea,'{}'::jsonb \
+         FROM generate_series(20001,20050) g",
+    )
+    .bind(tenant)
+    .bind(actor)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO preview_jobs(tenant_id,requested_by,operation_id,bundle_digest) \
+         SELECT $1,$2,decode(lpad(to_hex(g),64,'0'),'hex'),decode(lpad(to_hex(g),64,'0'),'hex') \
+         FROM generate_series(20001,20050) g",
+    )
+    .bind(tenant)
+    .bind(actor)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO preview_dispatches(tenant_id,requested_by,operation_id,state,attempts,fence,owner_token,lease_until) \
+         SELECT $1,$2,decode(lpad(to_hex(g),64,'0'),'hex'),CASE WHEN g%2=0 THEN 'RUNNING' ELSE 'LEASED' END,3,3,gen_random_uuid(),clock_timestamp()-interval '5 seconds' \
+         FROM generate_series(20001,20050) g",
+    )
+    .bind(tenant)
+    .bind(actor)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let queue = PreviewQueue::connect(&runtime_url, tenant).await.unwrap();
+    // Claim against an actor with no READY jobs so claim_for runs expiration and returns IDLE.
+    assert!(queue.claim_for("idle-actor", 10).await.unwrap().is_none());
+    let (unknown_count, dead_count, event_count): (i64, i64, i64) = sqlx::query_as(
+        "SELECT \
+            (SELECT count(*) FROM preview_dispatches WHERE tenant_id=$1 AND state='UNKNOWN'), \
+            (SELECT count(*) FROM preview_dispatches WHERE tenant_id=$1 AND state='DEAD'), \
+            (SELECT count(*) FROM preview_execution_events WHERE tenant_id=$1)",
+    )
+    .bind(tenant)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(unknown_count, 25);
+    assert_eq!(dead_count, 25);
+    assert_eq!(event_count, 50);
+
+    runtime.close().await;
+    pool.close().await;
+}
