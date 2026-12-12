@@ -211,6 +211,16 @@ fn render_output(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
+pub fn action_hints(phase: InferPhase) -> &'static str {
+    match phase {
+        InferPhase::Editing => arkhe_l10n::t("tui.infer.actions.editing"),
+        InferPhase::Previewing => arkhe_l10n::t("tui.infer.actions.previewing"),
+        InferPhase::Executing => arkhe_l10n::t("tui.infer.actions.executing"),
+        InferPhase::Done => arkhe_l10n::t("tui.infer.actions.done"),
+        InferPhase::Failed => arkhe_l10n::t("tui.infer.actions.failed"),
+    }
+}
+
 fn render_actions(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
     let block = Block::default()
         .borders(Borders::ALL)
@@ -219,15 +229,7 @@ fn render_actions(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let text = match state.phase {
-        InferPhase::Editing => {
-            "Enter: ver custo   Tab/Shift+Tab: trocar tela   Esc: voltar ao painel"
-        }
-        InferPhase::Previewing => "Enter: executar   Backspace: voltar a editar   Esc: reiniciar",
-        InferPhase::Executing => "Executando...   Esc: reiniciar",
-        InferPhase::Done => "r / Esc: reiniciar   Tab/Shift+Tab: trocar tela",
-        InferPhase::Failed => "r / Esc: reiniciar   Tab/Shift+Tab: trocar tela",
-    };
+    let text = action_hints(state.phase);
 
     frame.render_widget(Paragraph::new(text).style(Palette::muted()), inner);
 }
