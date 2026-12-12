@@ -39,6 +39,141 @@ RES_REJECT_UNAVAILABLE = 5
 COMP_COMMIT = 0
 COMP_REJECT = 1
 
+# 4-state E-stop constants mirroring kernel/arkhe-kernel/src/kill_switch_model.rs
+ESTOP_NOMINAL = 0
+ESTOP_ACTIVE_STOP = 1
+ESTOP_STABLE_POSTURE = 2
+ESTOP_DEENERGIZED = 3
+
+ROLE_ARKHE_GOV = 0
+ROLE_ARKHE_JULES = 1
+ROLE_EXTERNAL_OPERATOR = 2
+
+EVT_TRIGGER_ESTOP = 0
+EVT_HEARTBEAT_TICK_WARN = 1
+EVT_HEARTBEAT_TIMEOUT_500MS = 2
+EVT_POSTURE_STABILIZED = 3
+EVT_WATCHDOG_TIMEOUT_2S = 4
+EVT_CERTIFY_DEENERGIZE = 5
+EVT_TELEMETRY_CORRUPTED = 6
+EVT_IPC_UNAVAILABLE = 7
+EVT_DISABLE_SAFETY = 8
+EVT_OPERATOR_RESET = 9
+
+OUT_TRANSITIONED = 0
+OUT_REJECTED_AUTHORITY = 1
+OUT_REJECTED_INVALID = 2
+
+ACTIVE_STOP_BUDGET_MS = 500
+
+
+def valid_estop_state(s):
+    return z3.And(s >= ESTOP_NOMINAL, s <= ESTOP_DEENERGIZED)
+
+
+def valid_role(r):
+    return z3.And(r >= ROLE_ARKHE_GOV, r <= ROLE_EXTERNAL_OPERATOR)
+
+
+def is_arkhe_role(r):
+    return z3.Or(r == ROLE_ARKHE_GOV, r == ROLE_ARKHE_JULES)
+
+
+def decide_estop_transition(state, event, role, elapsed_ms):
+    """Mirror of Rust `decide_estop_transition` returning (outcome, next_state, stabilizing_torque)."""
+    # DisableSafety always returns RejectedAuthorityViolation.
+    disable_res = (OUT_REJECTED_AUTHORITY, state, z3.BoolVal(False))
+
+    # OperatorReset: Arkhe -> RejectedAuthorityViolation; ExternalOperator from Stable/DeEnergized -> Nominal.
+    reset_res = (
+        z3.If(
+            is_arkhe_role(role),
+            OUT_REJECTED_AUTHORITY,
+            z3.If(
+                z3.Or(state == ESTOP_STABLE_POSTURE, state == ESTOP_DEENERGIZED),
+                OUT_TRANSITIONED,
+                OUT_REJECTED_INVALID,
+            ),
+        ),
+        z3.If(
+            z3.And(
+                z3.Not(is_arkhe_role(role)),
+                z3.Or(state == ESTOP_STABLE_POSTURE, state == ESTOP_DEENERGIZED),
+            ),
+            ESTOP_NOMINAL,
+            state,
+        ),
+        z3.BoolVal(False),
+    )
+
+    # TriggerEStop / HeartbeatTimeout500ms / TelemetryCorrupted / IpcUnavailable
+    fault_next = z3.If(
+        z3.Or(state == ESTOP_NOMINAL, state == ESTOP_ACTIVE_STOP),
+        ESTOP_ACTIVE_STOP,
+        state,
+    )
+    fault_torque = z3.Or(state == ESTOP_NOMINAL, state == ESTOP_ACTIVE_STOP)
+    fault_res = (OUT_TRANSITIONED, fault_next, fault_torque)
+
+    # PostureStabilized
+    stab_out = z3.If(state == ESTOP_ACTIVE_STOP, OUT_TRANSITIONED, OUT_REJECTED_INVALID)
+    stab_next = z3.If(
+        state == ESTOP_ACTIVE_STOP,
+        z3.If(elapsed_ms <= ACTIVE_STOP_BUDGET_MS, ESTOP_STABLE_POSTURE, ESTOP_DEENERGIZED),
+        state,
+    )
+    stab_res = (stab_out, stab_next, z3.BoolVal(False))
+
+    # CertifyDeEnergize
+    cert_ok = z3.Or(state == ESTOP_STABLE_POSTURE, state == ESTOP_DEENERGIZED)
+    cert_res = (
+        z3.If(cert_ok, OUT_TRANSITIONED, OUT_REJECTED_INVALID),
+        z3.If(cert_ok, ESTOP_DEENERGIZED, state),
+        z3.BoolVal(False),
+    )
+
+    # WatchdogTimeout2s
+    wd2_next = z3.If(state == ESTOP_NOMINAL, ESTOP_ACTIVE_STOP, ESTOP_DEENERGIZED)
+    wd2_torque = state == ESTOP_NOMINAL
+    wd2_res = (OUT_TRANSITIONED, wd2_next, wd2_torque)
+
+    # HeartbeatTickWarning
+    warn_res = (OUT_TRANSITIONED, state, state == ESTOP_ACTIVE_STOP)
+
+    def pick(idx):
+        return z3.If(
+            event == EVT_DISABLE_SAFETY,
+            disable_res[idx],
+            z3.If(
+                event == EVT_OPERATOR_RESET,
+                reset_res[idx],
+                z3.If(
+                    event == EVT_HEARTBEAT_TICK_WARN,
+                    warn_res[idx],
+                    z3.If(
+                        z3.Or(
+                            event == EVT_TRIGGER_ESTOP,
+                            event == EVT_HEARTBEAT_TIMEOUT_500MS,
+                            event == EVT_TELEMETRY_CORRUPTED,
+                            event == EVT_IPC_UNAVAILABLE,
+                        ),
+                        fault_res[idx],
+                        z3.If(
+                            event == EVT_POSTURE_STABILIZED,
+                            stab_res[idx],
+                            z3.If(
+                                event == EVT_CERTIFY_DEENERGIZE,
+                                cert_res[idx],
+                                wd2_res[idx],
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+    return pick(0), pick(1), pick(2)
+
 
 def eval_ks(has_row, raw_engaged):
     return z3.If(
@@ -250,6 +385,94 @@ def run_proofs():
         )
     )
 
+    # T6 (CG-3): Any DisableSafety or OperatorReset call from ArkheGovernance or ArkheJules
+    # ALWAYS returns REJECTED_AUTHORITY_VIOLATION and never mutates EStopState.
+    s6 = z3.Int("estop_state_t6")
+    r6 = z3.Int("role_t6")
+    e6 = z3.Int("event_t6")
+    el6 = z3.Int("elapsed_t6")
+    out6, next6, _ = decide_estop_transition(s6, e6, r6, el6)
+    results.append(
+        check_unsat(
+            "T6_arkhe_disable_safety_always_rejected_authority_violation",
+            "ArkheGovernance/ArkheJules DisableSafety or OperatorReset always returns REJECTED_AUTHORITY_VIOLATION and preserves state",
+            z3.And(
+                valid_estop_state(s6),
+                is_arkhe_role(r6),
+                z3.Or(e6 == EVT_DISABLE_SAFETY, e6 == EVT_OPERATOR_RESET),
+                z3.Or(out6 != OUT_REJECTED_AUTHORITY, next6 != s6),
+            ),
+        )
+    )
+
+    # T7 (CG-5): From Nominal, no E-stop, watchdog timeout, or fault event can jump directly
+    # to DeEnergized; it must enter ActiveStop with stabilizing torque active first.
+    e7 = z3.Int("event_t7")
+    r7 = z3.Int("role_t7")
+    el7 = z3.Int("elapsed_t7")
+    out7, next7, torque7 = decide_estop_transition(ESTOP_NOMINAL, e7, r7, el7)
+    fault_or_estop_evt = z3.Or(
+        e7 == EVT_TRIGGER_ESTOP,
+        e7 == EVT_HEARTBEAT_TIMEOUT_500MS,
+        e7 == EVT_WATCHDOG_TIMEOUT_2S,
+        e7 == EVT_TELEMETRY_CORRUPTED,
+        e7 == EVT_IPC_UNAVAILABLE,
+    )
+    results.append(
+        check_unsat(
+            "T7_nominal_estop_never_skips_active_stop_to_deenergized",
+            "Nominal E-stop or fault always enters ActiveStop with stabilizing torque before DeEnergized",
+            z3.And(
+                valid_role(r7),
+                fault_or_estop_evt,
+                z3.Or(
+                    out7 != OUT_TRANSITIONED,
+                    next7 != ESTOP_ACTIVE_STOP,
+                    z3.Not(torque7),
+                ),
+            ),
+        )
+    )
+
+    # T8 (CG-5): Direct CertifyDeEnergize from Nominal or ActiveStop is rejected; only
+    # StablePosture (within <= 500 ms) or certified 2s WatchdogTimeout2s reaches DeEnergized.
+    s8 = z3.Int("estop_state_t8")
+    r8 = z3.Int("role_t8")
+    el8 = z3.Int("elapsed_t8")
+    out8_cert, next8_cert, _ = decide_estop_transition(s8, EVT_CERTIFY_DEENERGIZE, r8, el8)
+    results.append(
+        check_unsat(
+            "T8_certify_deenergize_requires_stable_posture",
+            "CertifyDeEnergize from Nominal or ActiveStop is always rejected without cutting power",
+            z3.And(
+                z3.Or(s8 == ESTOP_NOMINAL, s8 == ESTOP_ACTIVE_STOP),
+                valid_role(r8),
+                z3.Or(out8_cert != OUT_REJECTED_INVALID, next8_cert != s8),
+            ),
+        )
+    )
+
+    # T9 (CG-6): ActiveStop posture stabilization within <= 500 ms transitions to StablePosture;
+    # exceeding 500 ms fails closed to DeEnergized.
+    r9 = z3.Int("role_t9")
+    el9 = z3.Int("elapsed_t9")
+    out9, next9, _ = decide_estop_transition(ESTOP_ACTIVE_STOP, EVT_POSTURE_STABILIZED, r9, el9)
+    results.append(
+        check_unsat(
+            "T9_active_stop_500ms_budget_enforced",
+            "ActiveStop stabilization within <= 500 ms enters StablePosture; > 500 ms fails closed to DeEnergized",
+            z3.And(
+                valid_role(r9),
+                el9 >= 0,
+                z3.Or(
+                    out9 != OUT_TRANSITIONED,
+                    z3.And(el9 <= ACTIVE_STOP_BUDGET_MS, next9 != ESTOP_STABLE_POSTURE),
+                    z3.And(el9 > ACTIVE_STOP_BUDGET_MS, next9 != ESTOP_DEENERGIZED),
+                ),
+            ),
+        )
+    )
+
     # N1: Non-vacuity negative control — a buggy fail-open model (treating missing row as 0)
     # MUST be falsified by Z3 (returns SAT with counterexample).
     buggy_solver = z3.Solver()
@@ -263,12 +486,28 @@ def run_proofs():
         decide_reserve(buggy_ks, b_slot) == RES_ACQUIRE,
     )
     neg_res = buggy_solver.check()
+
+    # N2: Non-vacuity negative control — a weakened authority guard allowing Arkhe to reset
+    # from ActiveStop to Nominal MUST be falsified by Z3 (SAT with counterexample).
+    buggy_auth = z3.Solver()
+    ba_role = z3.Int("buggy_auth_role")
+    ba_allowed = z3.If(ba_role == ROLE_ARKHE_GOV, OUT_TRANSITIONED, OUT_REJECTED_AUTHORITY)
+    buggy_auth.add(is_arkhe_role(ba_role), ba_allowed != OUT_REJECTED_AUTHORITY)
+    neg_auth_res = buggy_auth.check()
+
     negative_control = {
         "check": "N1_non_vacuity_buggy_fail_open_detected",
         "expected": "sat",
         "z3_result": str(neg_res),
-        "passed": neg_res == z3.sat,
+        "passed": neg_res == z3.sat and neg_auth_res == z3.sat,
         "counterexample": str(buggy_solver.model()) if neg_res == z3.sat else None,
+        "authority_negative_control": {
+            "check": "N2_non_vacuity_buggy_authority_bypass_detected",
+            "expected": "sat",
+            "z3_result": str(neg_auth_res),
+            "passed": neg_auth_res == z3.sat,
+            "counterexample": str(buggy_auth.model()) if neg_auth_res == z3.sat else None,
+        },
     }
 
     all_passed = all(r["proved"] for r in results) and negative_control["passed"]

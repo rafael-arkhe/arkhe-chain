@@ -1,0 +1,74 @@
+# Checklists de Fechamento de Portões de Release (M1, M4 e Salesforce CRM Bridge)
+
+Este documento consolida os critérios verificáveis para fechar os portões externos de release monitorados pelo manifesto determinístico [`config/release-gates.json`](../config/release-gates.json) e pelo verificador de drift [`scripts/check_release_gates.py`](../scripts/check_release_gates.py).
+
+> **Regra de honestidade operacional (fail-closed):** prontidão de código no repositório é registrada separadamente da evidência externa. Nenhum script automatizado pode marcar M1, M4 ou a validação em org Salesforce como fechados usando fixtures sintéticas, faturas `draft` ou autoauditorias do autor (`rafael-arkhe`).
+
+---
+
+## M1 / Gate 0 — Auditoria Independente por Terceiro
+
+**Referências canônicas:**
+- Template do relatório: [`docs/evidence/2026-11-25-gate0-handoff/GATE0-REPORT-TEMPLATE.md`](evidence/2026-11-25-gate0-handoff/GATE0-REPORT-TEMPLATE.md)
+- Digests oficiais (`RELEASE-SHA256SUMS`, Run `45625806852`): [`docs/evidence/2026-11-25-phase-b-alpha-release/RESULTS.md`](evidence/2026-11-25-phase-b-alpha-release/RESULTS.md)
+- Verificador canônico único: [`packaging/core/scripts/verify_gate0_report.py`](../packaging/core/scripts/verify_gate0_report.py)
+- Workflow raiz de CI: [`.github/workflows/gate0-report-verify.yml`](../.github/workflows/gate0-report-verify.yml)
+
+**Checklist de fechamento:**
+- [ ] Um auditor externo independente (nunca `rafael-arkhe`) executa o kit da release `arkhe-verify-v0.1.0-alpha.1` em máquina limpa (sem `DATABASE_URL`, sem PostgreSQL configurado e sem acesso a `arkhe-secret/v1`).
+- [ ] O SHA-256 local do `.zip` baixado corresponde exatamente a uma entrada de `RELEASE-SHA256SUMS` do commit `cebf25e00ac253fb63615bc8073fb97ac382f1a7` (Run `45625806852`).
+- [ ] A verificação Sigstore OIDC (`gh attestation verify`) e `python -B verify_release.py --kit . --run-gate0` passam com código de saída `0`.
+- [ ] Todos os 9 comandos manuais da Seção 3 reportam os vereditos (`PASS`/`INCONCLUSIVE`/`FAIL`) e códigos de saída (`0`/`2`/`1`) exatos, sem placeholders nem dicas `(esperado ...)` intactas.
+- [ ] Ambas as fronteiras da Seção 4 (`PASS` não autoriza efeito; `fixtures/` usa chaves de laboratório `gate0-lab`) estão confirmadas.
+- [ ] O relatório preenchido (`GATE0-REPORT-<auditor>.md`) é submetido em `docs/evidence/` e aprovado pelo verificador canônico:
+  ```bash
+  python packaging/core/scripts/verify_gate0_report.py \
+    --report docs/evidence/<pasta>/GATE0-REPORT-<auditor>.md \
+    --results-md docs/evidence/2026-11-25-phase-b-alpha-release/RESULTS.md \
+    --json
+  ```
+
+---
+
+## M4 / Gate 1 — Primeiro Cliente Pagante Externo
+
+**Referências canônicas:**
+- Quadro de entrevistas, integrações e Gate 1: [`docs/mercado/design-partners.md`](mercado/design-partners.md)
+- Código de faturamento comercial (`bill_commercial` com `status: "issued"` e `collects_payment: true`; `bill` preservado em modo `draft`): [`packaging/core/crates/arkhe-platform/src/lib.rs`](../packaging/core/crates/arkhe-platform/src/lib.rs)
+- Livro-razão comercial Stripe (`BillingLedger::build_invoice` com `collects_payment: true`): [`packaging/core/crates/arkhe-platform/src/billing.rs`](../packaging/core/crates/arkhe-platform/src/billing.rs)
+- Perfil operacional single-host: [`packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md`](../packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md)
+
+**Checklist de fechamento:**
+- [ ] Prontidão de código comercial mantida e testada (`bill_commercial` e `BillingLedger::build_invoice` com `collects_payment: true`; `bill` mantido como `draft` / `collects_payment: false`).
+- [ ] Entrevistas de descoberta registradas na tabela §3 de [`docs/mercado/design-partners.md`](mercado/design-partners.md) (sem entradas sintéticas ou do autor).
+- [ ] Integrações de parceiros reais (SDK ou MCP `arkhe-provenance-mcp`) registradas na tabela §4 com recibos fora de `gate0-lab`.
+- [ ] Checklist operacional de [`ONPREM-PRODUCTION-PROFILE.md`](../packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md) cumprido antes de aceitar tráfego pagante.
+- [ ] Primeira fatura comercial liquidada (`arkhe-platform bill --issue ...`) com pagamento externo verificável registrada na tabela §5 de [`docs/mercado/design-partners.md`](mercado/design-partners.md) (nunca fatura `draft`, fixture `gate0-lab` ou autopagamento).
+
+---
+
+## Salesforce CRM Bridge — Validação em Sandbox e Governança
+
+**Referências canônicas:**
+- Runbook operacional e critérios de aceite: [`integration/arkhe-crm-bridge/salesforce/docs/OPERATIONS.md`](../integration/arkhe-crm-bridge/salesforce/docs/OPERATIONS.md)
+- Histórico de implementação e bloqueios de governança (HTTP 422 / 403): [`docs/SALESFORCE-IMPLEMENTATION-2026-10-25.md`](SALESFORCE-IMPLEMENTATION-2026-10-25.md)
+- Workflow raiz de CI: [`.github/workflows/salesforce-crm-bridge.yml`](../.github/workflows/salesforce-crm-bridge.yml)
+- Auditoria de governança GitHub: [`integration/arkhe-crm-bridge/salesforce/scripts/provision_github_governance.py`](../integration/arkhe-crm-bridge/salesforce/scripts/provision_github_governance.py)
+
+**Checklist de fechamento:**
+- [ ] Job `offline` do workflow raiz [`.github/workflows/salesforce-crm-bridge.yml`](../.github/workflows/salesforce-crm-bridge.yml) verde em pull requests que alteram `integration/arkhe-crm-bridge/salesforce/` (sintaxe Apex, 35 XMLs, testes Python, `arkhe-crm-bridge-cli` Rust e `e2e_bridge.py`).
+- [ ] Org sandbox dedicada provisionada com aplicativo OAuth JWT bearer e principal dedicado sem usuário administrativo pessoal.
+- [ ] Segredos `SF_JWT_KEY`, `SF_CLIENT_ID`, `SF_USERNAME` e variável `SF_INSTANCE_URL` configurados no GitHub Environment `validation-qa` (nunca expostos a pull requests de forks).
+- [ ] Revisores obrigatórios mantidos intactos nos GitHub Environments `integration-qa` e `production` — **nunca** remover revisores obrigatórios para contornar HTTP 422.
+- [ ] Jobs `sandbox` (`validate-sandbox.py` com compilação Apex real, `RunLocalTests` e cobertura >= 75%) e `sandbox-probes` (`race-sandbox.py` + `security-probe.py` em janela separada) concluídos com evidência verificada de org real (`Organization.IsSandbox = true`).
+
+---
+
+## Verificação Automatizada de Manifesto e Drift
+
+Execute na raiz do repositório para emitir o manifesto determinístico e validar alinhamento entre código, evidências externas e `docs/STATUS.md`:
+
+```bash
+python scripts/check_release_gates.py --emit-manifest
+python scripts/check_release_gates.py --check
+```

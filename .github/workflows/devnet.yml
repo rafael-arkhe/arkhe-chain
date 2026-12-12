@@ -7,6 +7,10 @@ on:
       - main
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -20,6 +24,7 @@ jobs:
         run: rustup toolchain install 1.99.1 --profile minimal --no-self-update
       - name: Select Rust toolchain
         run: rustup default 1.99.1
+      - uses: Swatinem/rust-cache@v2
       - name: Agreement, progress and recovery rules
         run: cargo test --locked --test devnet_rules
       - name: Attestation registry and two-node replay
@@ -34,6 +39,7 @@ jobs:
         run: rustup toolchain install 1.99.1 --profile minimal --no-self-update
       - name: Select Rust toolchain
         run: rustup default 1.99.1
+      - uses: Swatinem/rust-cache@v2
       - name: Four local processes, end to end
         # `shell: bash` sets pipefail, so a failing script fails the step.
         shell: bash
@@ -57,6 +63,7 @@ jobs:
         run: rustup toolchain install 1.99.1 --profile minimal --no-self-update
       - name: Select Rust toolchain
         run: rustup default 1.99.1
+      - uses: Swatinem/rust-cache@v2
       - name: Four containers, end to end
         # `shell: bash` sets pipefail, so a failing script fails the step.
         shell: bash

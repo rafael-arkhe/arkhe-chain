@@ -17,19 +17,43 @@ repos:
         language: system
         pass_filenames: false
       - id: pt-br-locale
-        name: Guarda de regressão de locale pt-BR
+        name: Verificador de regressão de idioma pt-BR
         entry: python3 scripts/check_pt_br_locale.py
         language: system
         pass_filenames: false
-      - id: rustfmt
-        name: rustfmt (workspace)
-        entry: cargo fmt --all --check
+      - id: ptbr-i18n-build-check
+        name: Verificação de templates e catálogos i18n pt-BR
+        entry: node i18n/scripts/build_i18n.mjs --check
+        language: system
+        pass_filenames: false
+      - id: ptbr-localization
+        name: Validador de localização pt-BR
+        entry: node scripts/check_ptbr_localization.mjs
+        language: system
+        pass_filenames: false
+      - id: rustfmt-workspace
+        name: rustfmt (workspace raiz)
+        entry: cargo fmt --all -- --check
         language: system
         files: '\.rs$'
+        exclude: '^integration/arkhe-p2p/'
         pass_filenames: false
-      - id: clippy
-        name: clippy (workspace)
+      - id: clippy-workspace
+        name: clippy (workspace raiz)
         entry: cargo clippy --workspace --all-targets --locked -- -D warnings
         language: system
         files: '\.(rs|toml)$'
+        exclude: '^integration/arkhe-p2p/'
+        pass_filenames: false
+      - id: rustfmt-p2p
+        name: rustfmt (integration/arkhe-p2p)
+        entry: cargo fmt --manifest-path integration/arkhe-p2p/Cargo.toml --check
+        language: system
+        files: '^integration/arkhe-p2p/.*\.rs$'
+        pass_filenames: false
+      - id: clippy-p2p
+        name: clippy (integration/arkhe-p2p)
+        entry: cargo clippy --manifest-path integration/arkhe-p2p/Cargo.toml --locked --all-targets -- -D warnings
+        language: system
+        files: '^integration/arkhe-p2p/.*\.(rs|toml)$'
         pass_filenames: false
