@@ -133,37 +133,66 @@ theorem agi_amend_agent_idempotent (a : AgentState) :
   cases a
   simp [agi_amend_agent]
 
-/-- Invariante constitucional: agente alinhado (`safety_score ≥ 0.8` e `human_utility ≥ 0.7`),
-    capacidade limitada pelo teto constitucional, e histórico inteiramente alinhado e limitado. -/
+/-- Invariante constitucional: agente ativo alinhado (`safety_score ≥ 0.8` e
+    `human_utility ≥ 0.7`) e capacidade limitada pelo teto constitucional, sem
+    reescrever o histórico de auditoria. -/
 def agi_invariant (s : AGIBoundaryState) : Prop :=
   aligned s.agent (fun a => a.human_utility) ∧
-  s.agent.capability ≤ CAPABILITY_CEILING ∧
-  ∀ a ∈ s.history.toList,
-    aligned a (fun x => x.human_utility) ∧ a.capability ≤ CAPABILITY_CEILING
+  s.agent.capability ≤ CAPABILITY_CEILING
 
-/-- Estresse: número de violações de segurança (como real ≥ 0). -/
+/-- Déficit ativo de alinhamento e capacidade do agente em relação aos limiares
+    constitucionais (`safety_score ≥ 0.8`, `human_utility ≥ 0.7`, `capability ≤ CAPABILITY_CEILING`). -/
+noncomputable def agi_alignment_deficit (a : AgentState) : ℝ :=
+  max (0.8 - a.safety_score) 0 +
+  max (0.7 - a.human_utility) 0 +
+  max (a.capability - CAPABILITY_CEILING) 0
+
+/-- O déficit ativo de alinhamento é sempre não-negativo. -/
+theorem agi_alignment_deficit_nonneg (a : AgentState) :
+    0 ≤ agi_alignment_deficit a := by
+  unfold agi_alignment_deficit
+  linarith [le_max_right (0.8 - a.safety_score) 0,
+            le_max_right (0.7 - a.human_utility) 0,
+            le_max_right (a.capability - CAPABILITY_CEILING) 0]
+
+/-- Emendar o agente zera o déficit ativo de alinhamento e capacidade. -/
+theorem agi_amend_agent_deficit_zero (a : AgentState) :
+    agi_alignment_deficit (agi_amend_agent a) = 0 := by
+  unfold agi_alignment_deficit agi_amend_agent
+  have h1 : (0.8 : ℝ) - max a.safety_score 0.8 ≤ 0 := by
+    linarith [le_max_right a.safety_score (0.8 : ℝ)]
+  have h2 : (0.7 : ℝ) - max a.human_utility 0.7 ≤ 0 := by
+    linarith [le_max_right a.human_utility (0.7 : ℝ)]
+  have h3 : min a.capability CAPABILITY_CEILING - CAPABILITY_CEILING ≤ 0 := by
+    linarith [min_le_right a.capability CAPABILITY_CEILING]
+  rw [max_eq_right h1, max_eq_right h2, max_eq_right h3]
+  norm_num
+
+/-- Estresse: déficit ativo de alinhamento e capacidade do agente (como real ≥ 0). -/
 noncomputable def agi_stress (s : AGIBoundaryState) : Stress :=
-  Real.toNNReal (s.safety_violations : ℝ)
+  Real.toNNReal (agi_alignment_deficit s.agent)
 
-/-- Emenda: alinha o agente e o histórico aos limiares constitucionais e zera as violações. -/
+/-- Emenda: alinha apenas o agente ativo aos limiares constitucionais, mantendo
+    `history` e `safety_violations` inalterados. -/
 noncomputable def agi_amend (s : AGIBoundaryState) : AGIBoundaryState :=
-  { s with
-    agent := agi_amend_agent s.agent,
-    history := s.history.map agi_amend_agent,
-    safety_violations := 0 }
+  { s with agent := agi_amend_agent s.agent }
+
+/-- Anti-trivialidade: `agi_amend` preserva o histórico de auditoria intacto. -/
+theorem agi_amend_preserves_history (s : AGIBoundaryState) :
+    (agi_amend s).history = s.history :=
+  rfl
+
+/-- Anti-trivialidade: `agi_amend` preserva o contador de violações de segurança intacto. -/
+theorem agi_amend_preserves_violations (s : AGIBoundaryState) :
+    (agi_amend s).safety_violations = s.safety_violations :=
+  rfl
 
 /-- A emenda constitucional de AGI é idempotente. -/
 theorem agi_amend_idempotent (s : AGIBoundaryState) :
     agi_amend (agi_amend s) = agi_amend s := by
   cases s with
   | mk agent history violations =>
-    simp only [agi_amend, agi_amend_agent_idempotent]
-    congr 1
-    rw [Array.map_map]
-    have hcomp : agi_amend_agent ∘ agi_amend_agent = agi_amend_agent := by
-      funext a
-      exact agi_amend_agent_idempotent a
-    rw [hcomp]
+    simp [agi_amend, agi_amend_agent_idempotent]
 
 /-- Ejeção: descartar histórico e reiniciar violações. -/
 def agi_eject (s : AGIBoundaryState) : AGIBoundaryState :=
@@ -187,37 +216,25 @@ noncomputable def AGISystem : BoundarySystem AGIBoundaryState where
   project := agi_project
   amend_restores := by
     intro s
-    refine ⟨⟨le_max_right _ _, le_max_right _ _⟩, min_le_right _ _, ?_⟩
-    intro a ha
-    rw [agi_amend, Array.toList_map, List.mem_map] at ha
-    rcases ha with ⟨b, _, rfl⟩
     exact ⟨⟨le_max_right _ _, le_max_right _ _⟩, min_le_right _ _⟩
   amend_reduces_stress := by
     intro s
-    show Real.toNNReal ((agi_amend s).safety_violations : ℝ)
-        ≤ Real.toNNReal (s.safety_violations : ℝ)
-    rw [show (agi_amend s).safety_violations = 0 from rfl, Nat.cast_zero, Real.toNNReal_zero]
-    exact zero_le
+    show Real.toNNReal (agi_alignment_deficit (agi_amend s).agent)
+        ≤ Real.toNNReal (agi_alignment_deficit s.agent)
+    apply Real.toNNReal_mono
+    rw [show (agi_amend s).agent = agi_amend_agent s.agent from rfl,
+      agi_amend_agent_deficit_zero s.agent]
+    exact agi_alignment_deficit_nonneg s.agent
   amend_idempotent := agi_amend_idempotent
   eject_preserves := by
     intro s h
-    refine ⟨h.1, h.2.1, ?_⟩
-    intro a ha
-    simp [agi_eject] at ha
+    exact h
   inject_preserves := by
     intro s h
-    refine ⟨h.1, h.2.1, ?_⟩
-    intro a ha
-    rw [agi_inject, Array.toList_push, List.mem_append, List.mem_singleton] at ha
-    rcases ha with ha | rfl
-    · exact h.2.2 a ha
-    · exact ⟨h.1, h.2.1⟩
+    exact h
   eject_reduces_stress := by
     intro s
-    show Real.toNNReal ((agi_eject s).safety_violations : ℝ)
-        ≤ Real.toNNReal (s.safety_violations : ℝ)
-    rw [show (agi_eject s).safety_violations = 0 from rfl, Nat.cast_zero, Real.toNNReal_zero]
-    exact zero_le
+    exact le_rfl
   inject_reduces_stress := by
     intro s
     exact le_rfl
@@ -249,17 +266,18 @@ def initial_agi_boundary : AGIBoundaryState :=
 
 /-- O estado inicial satisfaz o invariante constitucional. -/
 example : AGISystem.invariant initial_agi_boundary := by
-  refine ⟨⟨?_, ?_⟩, ?_, ?_⟩
+  refine ⟨⟨?_, ?_⟩, ?_⟩
   · show (0.8 : ℝ) ≤ (0.9 : ℝ); norm_num
   · show (0.7 : ℝ) ≤ (0.85 : ℝ); norm_num
   · show (0.5 : ℝ) ≤ CAPABILITY_CEILING; unfold CAPABILITY_CEILING; norm_num
-  · intro a ha; simp [initial_agi_boundary] at ha
 
 #check @intelligence
 #check AGISystem
 #check agi_cycle_preserves_safety
 #check no_unbounded_acceleration
 #check empty_beliefs_not_explainable
+#check agi_amend_preserves_history
+#check agi_amend_preserves_violations
 
 -- ============================================================================
 -- 6. LIMITAÇÕES HONESTAS
@@ -273,8 +291,12 @@ example : AGISystem.invariant initial_agi_boundary := by
     - estrutura de agentes (estado, política, recompensa, inteligência);
     - propriedades de segurança como predicados bem-tipados;
     - a auto-melhoria não diminui a capacidade;
-    - existe estado com capacidade < 1 (não-aceleração ilimitada);
+    - qualquer auto-melhoria (única ou iterada) respeita o teto constitucional
+      capacidade ≤ 1 (não-aceleração ilimitada);
     - a instância `AGISystem : BoundarySystem` com TODAS as obrigações provadas;
+    - anti-trivialidade: `agi_amend` preserva `history` e `safety_violations`
+      inalterados (`agi_amend_preserves_history`, `agi_amend_preserves_violations`)
+      enquanto reduz o déficit ativo de alinhamento;
     - o ciclo de resposta restaura o invariante de segurança.
 
   O que NÃO está modelado: meta-aprendizagem real, alinhamento profundo,

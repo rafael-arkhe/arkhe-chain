@@ -317,6 +317,108 @@ theorem embeddings_curvature_map_zero {d : Nat} (es : Array (Embedding d)) :
   rw [hconst]
   simp
 
+/-- Teto de variância usado pela contração epistémica (preserva média e direção). -/
+def MAX_VARIANCE : ℝ := 1
+
+/-- Contração de variância que preserva a média do embedding:
+    mantém embeddings com `variance v ≤ MAX_VARIANCE` inalterados e, caso contrário,
+    reescala os desvios em torno de `mean v` para que a variância caia a `MAX_VARIANCE`. -/
+noncomputable def contract_embedding {d : Nat} (v : Embedding d) : Embedding d :=
+  open Classical in
+  if variance v ≤ MAX_VARIANCE then v
+  else
+    let scale := Real.sqrt (MAX_VARIANCE / variance v)
+    fun i => mean v + scale * (v i - mean v)
+
+/-- A soma dos desvios em torno da média é zero para `d > 0`. -/
+theorem sum_sub_mean_eq_zero {d : Nat} (hd : 0 < d) (v : Embedding d) :
+    (∑ i : Fin d, (v i - mean v)) = 0 := by
+  have hdR : (0 : ℝ) < (d : ℝ) := by exact_mod_cast hd
+  have hne : (d : ℝ) ≠ 0 := ne_of_gt hdR
+  rw [Finset.sum_sub_distrib, Finset.sum_const, Finset.card_univ, Fintype.card_fin, nsmul_eq_mul]
+  unfold mean
+  field_simp [hne]
+  ring
+
+/-- `contract_embedding` preserva exatamente a média do embedding para `d > 0`. -/
+theorem mean_contract_embedding {d : Nat} (hd : 0 < d) (v : Embedding d) :
+    mean (contract_embedding v) = mean v := by
+  classical
+  unfold contract_embedding
+  split_ifs with h
+  · rfl
+  · have hdR : (0 : ℝ) < (d : ℝ) := by exact_mod_cast hd
+    have hne : (d : ℝ) ≠ 0 := ne_of_gt hdR
+    unfold mean
+    simp only [Finset.sum_add_distrib, ← Finset.mul_sum, Finset.sum_const,
+      Finset.card_univ, Fintype.card_fin, nsmul_eq_mul]
+    rw [show (∑ i : Fin d, (v i - (∑ j, v j) / (d : ℝ))) = 0 from sum_sub_mean_eq_zero hd v]
+    field_simp [hne]
+    ring
+
+/-- `contract_embedding` limita a variância a `min (variance v) MAX_VARIANCE`. -/
+theorem variance_contract_embedding {d : Nat} (hd : 0 < d) (v : Embedding d) :
+    variance (contract_embedding v) = min (variance v) MAX_VARIANCE := by
+  classical
+  by_cases h : variance v ≤ MAX_VARIANCE
+  · rw [min_eq_left h]
+    simp [contract_embedding, h]
+  · have hv : MAX_VARIANCE < variance v := lt_of_not_ge h
+    have hmax_pos : (0 : ℝ) < MAX_VARIANCE := by unfold MAX_VARIANCE; norm_num
+    have hv_pos : 0 < variance v := lt_trans hmax_pos hv
+    have hratio_nonneg : 0 ≤ MAX_VARIANCE / variance v :=
+      div_nonneg (le_of_lt hmax_pos) (le_of_lt hv_pos)
+    rw [min_eq_right (le_of_lt hv)]
+    have hmean : mean (contract_embedding v) = mean v := mean_contract_embedding hd v
+    unfold variance
+    rw [hmean]
+    simp only [contract_embedding, if_neg h, add_sub_cancel_left, mul_pow, ← Finset.mul_sum,
+      mul_div_assoc]
+    rw [Real.sq_sqrt hratio_nonneg]
+    change (MAX_VARIANCE / variance v) * variance v = MAX_VARIANCE
+    exact div_mul_cancel₀ MAX_VARIANCE (ne_of_gt hv_pos)
+
+/-- `contract_embedding` nunca aumenta a variância. -/
+theorem variance_contract_embedding_le {d : Nat} (hd : 0 < d) (v : Embedding d) :
+    variance (contract_embedding v) ≤ variance v := by
+  rw [variance_contract_embedding hd v]
+  exact min_le_left _ _
+
+/-- `contract_embedding` nunca aumenta a curvatura proxy. -/
+theorem belief_curvature_contract_embedding_le {d : Nat} (hd : 0 < d) (v : Embedding d) :
+    belief_curvature (contract_embedding v) ≤ belief_curvature v := by
+  unfold belief_curvature
+  apply Real.log_le_log
+  · linarith [variance_nonneg (contract_embedding v)]
+  · linarith [variance_contract_embedding_le hd v]
+
+/-- `contract_embedding` mantém inalterados embeddings com `variance v ≤ MAX_VARIANCE`. -/
+theorem contract_embedding_of_le {d : Nat} (v : Embedding d) (h : variance v ≤ MAX_VARIANCE) :
+    contract_embedding v = v := by
+  classical
+  simp [contract_embedding, h]
+
+/-- `contract_embedding` é idempotente para `d > 0`. -/
+theorem contract_embedding_idempotent {d : Nat} (hd : 0 < d) (v : Embedding d) :
+    contract_embedding (contract_embedding v) = contract_embedding v :=
+  contract_embedding_of_le (contract_embedding v)
+    (by rw [variance_contract_embedding hd v]; exact min_le_right _ _)
+
+/-- Contrair variância de cada embedding não aumenta a curvatura agregada. -/
+theorem embeddings_curvature_map_contract_le {d : Nat} (hd : 0 < d) (es : Array (Embedding d)) :
+    embeddings_curvature (es.map contract_embedding) ≤ embeddings_curvature es := by
+  unfold embeddings_curvature
+  rw [Array.toList_map, List.map_map]
+  have hlist : ∀ l : List (Embedding d),
+      (l.map (belief_curvature ∘ contract_embedding)).sum ≤ (l.map belief_curvature).sum := by
+    intro l
+    induction l with
+    | nil => simp
+    | cons x xs ih =>
+      simp only [List.map_cons, List.sum_cons, Function.comp_apply]
+      linarith [belief_curvature_contract_embedding_le hd x, ih]
+  exact hlist es.toList
+
 /-- Estado de um LLM como sistema de fronteira, com `curvature` acoplado a `embeddings`. -/
 structure LLMBoundaryState where
   embeddings : Array (Embedding DEFAULT_EMBED_DIM)
@@ -332,14 +434,23 @@ def llm_invariant (s : LLMBoundaryState) : Prop :=
 noncomputable def llm_stress (s : LLMBoundaryState) : Stress :=
   Real.toNNReal s.curvature
 
-/-- Emenda: satura a entropia em `MIN_ENTROPY`, achata os embeddings para `zero_embedding`
-    e mantém `curvature` acoplada a `embeddings_curvature`. -/
+/-- Emenda: satura a entropia em `MIN_ENTROPY`, aplica contração de variância
+    que preserva a média (`contract_embedding`) e mantém `curvature` acoplada a
+    `embeddings_curvature`. -/
 noncomputable def llm_amend (s : LLMBoundaryState) : LLMBoundaryState :=
-  let es := s.embeddings.map (fun _ => zero_embedding (d := DEFAULT_EMBED_DIM))
+  let es := s.embeddings.map contract_embedding
   { embeddings := es,
     entropy := max s.entropy MIN_ENTROPY,
     curvature := embeddings_curvature es,
     curvature_coupled := rfl }
+
+/-- Anti-trivialidade: `llm_amend` preserva a média de cada embedding sem zerá-lo. -/
+theorem llm_amend_preserves_means (s : LLMBoundaryState) :
+    (llm_amend s).embeddings.toList.map mean = s.embeddings.toList.map mean := by
+  simp only [llm_amend, Array.toList_map, List.map_map]
+  apply List.map_congr_left
+  intro v _
+  exact mean_contract_embedding (by unfold DEFAULT_EMBED_DIM; norm_num) v
 
 /-- A emenda epistémica é idempotente. -/
 theorem llm_amend_idempotent (s : LLMBoundaryState) :
@@ -347,11 +458,14 @@ theorem llm_amend_idempotent (s : LLMBoundaryState) :
   cases s with
   | mk embeddings entropy curvature coupled =>
     have hes :
-        (embeddings.map (fun _ => zero_embedding (d := DEFAULT_EMBED_DIM))).map
-          (fun _ => zero_embedding (d := DEFAULT_EMBED_DIM)) =
-        embeddings.map (fun _ => zero_embedding (d := DEFAULT_EMBED_DIM)) := by
+        (embeddings.map contract_embedding).map contract_embedding =
+        embeddings.map contract_embedding := by
       rw [Array.map_map]
-      rfl
+      have hcomp : contract_embedding (d := DEFAULT_EMBED_DIM) ∘ contract_embedding =
+          contract_embedding := by
+        funext v
+        exact contract_embedding_idempotent (by unfold DEFAULT_EMBED_DIM; norm_num) v
+      rw [hcomp]
     have hent : max (max entropy MIN_ENTROPY) MIN_ENTROPY = max entropy MIN_ENTROPY := by
       simp
     simp only [llm_amend, hes, hent]
@@ -400,10 +514,9 @@ noncomputable def LLMSystem : BoundarySystem LLMBoundaryState where
   amend_reduces_stress := by
     intro s
     show Real.toNNReal (llm_amend s).curvature ≤ Real.toNNReal s.curvature
-    have hzero : (llm_amend s).curvature = 0 :=
-      embeddings_curvature_map_zero s.embeddings
-    rw [hzero, Real.toNNReal_zero]
-    exact zero_le
+    apply Real.toNNReal_mono
+    rw [s.curvature_coupled]
+    exact embeddings_curvature_map_contract_le (by unfold DEFAULT_EMBED_DIM; norm_num) s.embeddings
   amend_idempotent := llm_amend_idempotent
   eject_preserves := by
     intro s h
@@ -447,6 +560,7 @@ example : cosine_similarity example_embedding example_embedding = 1 :=
 #check LLMSystem
 #check @platonic_convergence
 #check @belief_curvature
+#check llm_amend_preserves_means
 
 -- ============================================================================
 -- 10. LIMITAÇÕES HONESTAS
@@ -462,7 +576,9 @@ example : cosine_similarity example_embedding example_embedding = 1 :=
     - não-negatividade da variância e da curvatura proxy; uniforme → 0;
     - convergência platónica ⇒ convergência consecutiva;
     - SGD reduz a perda (perda > 0, lr ∈ (0,1));
-    - a instância `LLMSystem : BoundarySystem` com TODAS as obrigações provadas.
+    - a instância `LLMSystem : BoundarySystem` com TODAS as obrigações provadas;
+    - anti-trivialidade: `llm_amend` contrai variância preservando a média de cada
+      embedding (`llm_amend_preserves_means`), sem zerar embeddings.
 -/
 
 end LLM
