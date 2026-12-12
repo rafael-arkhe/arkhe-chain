@@ -20,3 +20,34 @@ python3 tools/scripts/check_ptbr_hygiene.py
 ```
 
 Workflow de CI: job `ptbr-hygiene` em `.github/workflows/ci.yml`.
+
+## Validação de Empacotamento (`.github/workflows/packaging.yml`)
+
+O job `packaging-lint` valida os metadados Debian de `packaging/debian/` com `lintian --fail-on error` e verifica os arquivos de unidade `systemd` em modo estrito (*fail-closed*).
+
+Execute localmente na raiz do repositório (requer `lintian`, `dpkg-dev` e `systemd`):
+
+```bash
+set -euo pipefail
+pkg_name=$(dpkg-parsechangelog -l packaging/debian/changelog -S Source)
+pkg_ver=$(dpkg-parsechangelog -l packaging/debian/changelog -S Version)
+upstream_ver="${pkg_ver%-*}"
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+mkdir -p "$tmpdir/${pkg_name}-${upstream_ver}/debian/source"
+cp README.md Cargo.toml "$tmpdir/${pkg_name}-${upstream_ver}/"
+tar -cJf "$tmpdir/${pkg_name}_${upstream_ver}.orig.tar.xz" -C "$tmpdir" "${pkg_name}-${upstream_ver}"
+cp -r packaging/debian/. "$tmpdir/${pkg_name}-${upstream_ver}/debian/"
+printf '3.0 (quilt)\n' > "$tmpdir/${pkg_name}-${upstream_ver}/debian/source/format"
+chmod +x "$tmpdir/${pkg_name}-${upstream_ver}/debian/rules"
+(cd "$tmpdir" && dpkg-source -b "${pkg_name}-${upstream_ver}")
+lintian --fail-on error "$tmpdir/${pkg_name}"_*.dsc
+```
+
+Validação das unidades `systemd`:
+
+```bash
+for unit in packaging/arkhe-os/etc/systemd/system/*.service; do
+  systemd-analyze verify "$unit"
+done
+```
