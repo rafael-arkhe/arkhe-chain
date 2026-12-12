@@ -21,7 +21,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   validate-i18n:
@@ -55,6 +54,9 @@ jobs:
     needs: validate-i18n
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
 
