@@ -1,16 +1,133 @@
 import {TestBed} from '@angular/core/testing';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 import {App} from './app';
+import {ArkheVerifierService} from './services/arkhe-verifier.service';
+import {PreflightCheck} from './models/arkhe.types';
 
-describe('App', () => {
-  beforeEach(async () => {
-    await TestBed.configureTestingModule({
-      imports: [App],
-    }).compileComponents();
+describe('App (Modular Four-Step Preflight Verifier)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
-  it('should create the app', () => {
+  it('creates the app with the four-step pipeline rail and synced v23 version badge', async () => {
+    await TestBed.configureTestingModule({
+      imports: [App]
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(App);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const versionBadge = el.querySelector('[data-testid="header-version-badge"]')?.textContent?.trim();
+    expect(versionBadge).toContain('v23');
+
+    // Header must not expose raw --require: CLI flag
+    const headerText = el.querySelector('header')?.textContent || '';
+    expect(headerText).not.toContain('--require:');
+
+    // Four pipeline steps are rendered
+    expect(el.querySelector('[data-testid="pipeline-step-setup"]')).toBeTruthy();
+    expect(el.querySelector('[data-testid="pipeline-step-matrix"]')).toBeTruthy();
+    expect(el.querySelector('[data-testid="pipeline-step-solana"]')).toBeTruthy();
+    expect(el.querySelector('[data-testid="pipeline-step-export"]')).toBeTruthy();
+  });
+
+  it('surfaces executeVerification exceptions in a persistent top alert banner with retry', async () => {
+    await TestBed.configureTestingModule({
+      imports: [App]
+    }).compileComponents();
+
+    const verifier = TestBed.inject(ArkheVerifierService);
+    const spy = vi.spyOn(verifier, 'runPreflightVerification').mockRejectedValueOnce(new Error('Falha simulada no motor criptográfico'));
+
+    const fixture = TestBed.createComponent(App);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const banner = el.querySelector('[data-testid="top-error-banner"]');
+    expect(banner).toBeTruthy();
+    expect(banner?.getAttribute('role')).toBe('alert');
+    expect(banner?.textContent).toContain('Falha simulada no motor criptográfico');
+
+    // Clicking retry re-runs verification and clears error when verifier succeeds
+    spy.mockRestore();
+    const retryBtn = el.querySelector('[data-testid="top-error-retry-btn"]') as HTMLButtonElement;
+    expect(retryBtn).toBeTruthy();
+    retryBtn.click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(el.querySelector('[data-testid="top-error-banner"]')).toBeNull();
+  });
+
+  it('opens an accessible slide-over check drawer with status-accurate colors and Escape dismissal', async () => {
+    await TestBed.configureTestingModule({
+      imports: [App]
+    }).compileComponents();
+
     const fixture = TestBed.createComponent(App);
     const app = fixture.componentInstance;
-    expect(app).toBeTruthy();
+    fixture.detectChanges();
+    await fixture.whenStable();
+
+    const cases: {result: PreflightCheck['result']; expectedClass: string}[] = [
+      {result: 'FAIL', expectedClass: 'text-rose-300'},
+      {result: 'WARN', expectedClass: 'text-amber-300'},
+      {result: 'PASS', expectedClass: 'text-emerald-300'}
+    ];
+
+    for (const c of cases) {
+      app.selectedCheck.set({
+        id: 'I12',
+        name: 'Ancoragem On-Chain Solana',
+        result: c.result,
+        detail: 'Detalhe de teste',
+        severity: 'hard',
+        category: 'solana'
+      });
+      fixture.detectChanges();
+
+      const el = fixture.nativeElement as HTMLElement;
+      const drawer = el.querySelector('[data-testid="check-inspector-drawer"]');
+      expect(drawer).toBeTruthy();
+      expect(drawer?.getAttribute('role')).toBe('dialog');
+      expect(drawer?.getAttribute('aria-modal')).toBe('true');
+
+      const badge = el.querySelector('[data-testid="drawer-status-badge"]');
+      expect(badge?.textContent).toContain(c.result);
+      expect(badge?.className).toContain(c.expectedClass);
+    }
+
+    // Escape key closes the drawer
+    document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape'}));
+    fixture.detectChanges();
+    expect(app.selectedCheck()).toBeNull();
+    expect((fixture.nativeElement as HTMLElement).querySelector('[data-testid="check-inspector-drawer"]')).toBeNull();
+  });
+
+  it('opens the Advanced Policy popover to configure --require-trust-policy without cluttering header', async () => {
+    await TestBed.configureTestingModule({
+      imports: [App]
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(App);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.querySelector('[data-testid="advanced-policy-popover"]')).toBeNull();
+
+    const trigger = el.querySelector('[data-testid="policy-popover-trigger"]') as HTMLButtonElement;
+    trigger.click();
+    fixture.detectChanges();
+
+    const popover = el.querySelector('[data-testid="advanced-policy-popover"]');
+    expect(popover).toBeTruthy();
+    expect(popover?.textContent).toContain('--require-trust-policy');
   });
 });

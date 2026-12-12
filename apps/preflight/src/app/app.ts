@@ -1,5 +1,4 @@
 import {ChangeDetectionStrategy, Component, computed, inject, signal} from '@angular/core';
-import {CommonModule} from '@angular/common';
 import {MatIconModule} from '@angular/material/icon';
 import {
   ArkheLedger,
@@ -9,55 +8,48 @@ import {
   TrustPolicy,
   VerificationMode
 } from './models/arkhe.types';
+import {SOLANA_CLUSTERS, SolanaCluster} from './models/solana.types';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
 import {SolanaWeb3Service} from './services/solana-web3.service';
 import {I18nService} from './services/i18n.service';
-import {SOLANA_CLUSTERS, SolanaCluster} from './models/solana.types';
+import {HealthService} from './services/health.service';
 import {buildSampleScenarios, SampleScenario} from './services/sample-ledgers';
-import {clopperPearsonUpper, sha256Sync, base58Encode} from './services/crypto-utils';
-
-export type NavTab = 
-  | 'cockpit' 
-  | 'audio' 
-  | 'matrix' 
-  | 'mmr' 
-  | 'c2pa' 
-  | 'solana' 
-  | 'calibration' 
-  | 'selftest' 
-  | 'editor';
-
-export interface MmrNodeVisual {
-  id: string;
-  label: string;
-  x: number;
-  y: number;
-  height: number;
-  isPeak: boolean;
-  isInPath: boolean;
-  isTargetLeaf: boolean;
-}
-
-export interface MmrEdgeVisual {
-  x1: number;
-  y1: number;
-  x2: number;
-  y2: number;
-}
+import {base58Encode, sha256Sync} from './services/crypto-utils';
+import {PreflightHeaderComponent} from './components/preflight-header/preflight-header.component';
+import {
+  PipelineRailComponent,
+  PipelineStepId,
+  PipelineStepStatus
+} from './components/pipeline-rail/pipeline-rail.component';
+import {ArtifactSetupStepComponent} from './components/artifact-setup-step/artifact-setup-step.component';
+import {IntegrityMatrixStepComponent} from './components/integrity-matrix-step/integrity-matrix-step.component';
+import {SolanaAnchorStepComponent} from './components/solana-anchor-step/solana-anchor-step.component';
+import {ExportReportStepComponent} from './components/export-report-step/export-report-step.component';
+import {CheckInspectorDrawerComponent} from './components/check-inspector-drawer/check-inspector-drawer.component';
 
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'app-root',
-  imports: [CommonModule, MatIconModule],
+  imports: [
+    MatIconModule,
+    PreflightHeaderComponent,
+    PipelineRailComponent,
+    ArtifactSetupStepComponent,
+    IntegrityMatrixStepComponent,
+    SolanaAnchorStepComponent,
+    ExportReportStepComponent,
+    CheckInspectorDrawerComponent
+  ],
   templateUrl: './app.html',
   styleUrl: './app.css'
 })
 export class App {
-  private verifier = inject(ArkheVerifierService);
+  private readonly verifier = inject(ArkheVerifierService);
   readonly solanaService = inject(SolanaWeb3Service);
   readonly i18n = inject(I18nService);
+  readonly healthService = inject(HealthService);
 
-  // Web3 & Solana signals
+  // Solana signals
   readonly solanaCluster = this.solanaService.selectedCluster;
   readonly solanaWallet = this.solanaService.walletState;
   readonly anchorProgress = this.solanaService.anchorProgress;
@@ -71,8 +63,8 @@ export class App {
   readonly scenarios = signal<SampleScenario[]>(buildSampleScenarios());
   readonly selectedScenarioId = signal<string>('valid-release');
 
-  // Active configurations
-  readonly activeTab = signal<NavTab>('cockpit');
+  // Four-step pipeline navigation & policy configuration
+  readonly activeStep = signal<PipelineStepId>('matrix');
   readonly mode = signal<VerificationMode>('release');
   readonly requireTrustPolicy = signal<'none' | TrustPolicy>('none');
   readonly online = signal<boolean>(false);
@@ -93,8 +85,6 @@ export class App {
   private audioContext: AudioContext | null = null;
   private currentAudioSource: AudioBufferSourceNode | null = null;
   readonly currentlyPlaying = signal<'A' | 'B' | null>(null);
-  readonly audioPlayProgress = signal<number>(0);
-  private playbackTimer: ReturnType<typeof setInterval> | null = null;
 
   // C2PA verified objects
   readonly c2paAVerified = signal<{integrity: string; signature: string; hard_binding: string; trust: string}>(
@@ -104,25 +94,18 @@ export class App {
     this.scenarios()[0].c2paBVerified
   );
 
-  // Verification results
+  // Verification results & fail-closed exception state
   readonly verificationReport = signal<PreflightVerificationReport | null>(null);
+  readonly verificationError = signal<string | null>(null);
+  readonly verificationErrorDetail = signal<string | null>(null);
   readonly isVerifying = signal<boolean>(false);
   readonly goldenVectors = signal<GoldenVectorResult[]>(this.verifier.runGoldenVectors());
   readonly copyNotification = signal<string | null>(null);
 
-  // Detail Modal / Inspector for Check
+  // Slide-over check inspector drawer
   readonly selectedCheck = signal<PreflightCheck | null>(null);
 
-  // MMR Interactive Playground
-  readonly calcLeafIndex = signal<number>(0);
-  readonly calcLeafCount = signal<number>(7);
-
-  // Clopper-Pearson Sandbox
-  readonly cpTrials = signal<number>(100);
-  readonly cpFailures = signal<number>(1);
-  readonly cpAlpha = signal<number>(0.05);
-
-  // Filter for Matrix checks
+  // Matrix filters
   readonly matrixFilter = signal<string>('all');
   readonly matrixSearchQuery = signal<string>('');
 
@@ -139,174 +122,18 @@ export class App {
 
     const q = this.matrixSearchQuery().toLowerCase().trim();
     if (q) {
-      list = list.filter(c => 
-        c.id.toLowerCase().includes(q) || 
-        c.name.toLowerCase().includes(q) || 
+      list = list.filter(c =>
+        c.id.toLowerCase().includes(q) ||
+        c.name.toLowerCase().includes(q) ||
         c.detail.toLowerCase().includes(q)
       );
     }
     return list;
   });
 
-  readonly passCount = computed(() => {
-    const r = this.verificationReport();
-    return r ? r.checks.filter(c => c.result === 'PASS').length : 0;
-  });
-
-  readonly failCount = computed(() => {
-    const r = this.verificationReport();
-    return r ? r.checks.filter(c => c.result === 'FAIL').length : 0;
-  });
-
-  readonly warnCount = computed(() => {
-    const r = this.verificationReport();
-    return r ? r.checks.filter(c => c.result === 'WARN').length : 0;
-  });
-
-  readonly notCheckedCount = computed(() => {
-    const r = this.verificationReport();
-    return r ? r.checks.filter(c => c.result === 'NOT_CHECKED').length : 0;
-  });
-
-  // Clopper-Pearson live calculation
-  readonly cpUpperComputed = computed(() => {
-    const k = this.cpFailures();
-    const n = this.cpTrials();
-    const alpha = this.cpAlpha();
-    if (n <= 0 || k < 0 || k > n) return {upper: 0, percentage: '0.000', passesGate: false};
-    const upper = clopperPearsonUpper(k, n, alpha);
-    if (upper === null) {
-      return {upper: 0, percentage: '0.000', passesGate: false};
-    }
-    return {
-      upper,
-      percentage: (upper * 100).toFixed(3),
-      passesGate: upper <= 0.05
-    };
-  });
-
-  treeLeavesForHeight(height: number | undefined): number {
-    return height !== undefined && height >= 0 ? 1 << height : 0;
-  }
-
-  // MMR Mountain Calculation & Visual Tree
-  readonly calcMountainResult = computed(() => {
-    const idx = this.calcLeafIndex();
-    const count = this.calcLeafCount();
-    try {
-      const [peakIndex, localIdx, height] = this.verifier.leafToMountain(idx, count);
-      const directions = this.verifier.expectedDirections(localIdx, height);
-      const bitLength = count.toString(2).length;
-      const expHeights: number[] = [];
-      for (let i = 0; i < bitLength; i++) {
-        if ((count >> i) & 1) expHeights.push(i);
-      }
-      expHeights.sort((a, b) => b - a);
-
-      return {
-        valid: true,
-        peakIndex,
-        localIdx,
-        height,
-        directions,
-        expHeights,
-        error: null
-      };
-    } catch (e: unknown) {
-      return {
-        valid: false,
-        peakIndex: 0,
-        localIdx: 0,
-        height: 0,
-        directions: [],
-        expHeights: [],
-        error: String(e)
-      };
-    }
-  });
-
-  // Visual SVG Tree Nodes for MMR
-  readonly mmrSvgVisual = computed(() => {
-    const count = this.calcLeafCount();
-    const targetLeaf = this.calcLeafIndex();
-    const nodes: MmrNodeVisual[] = [];
-    const edges: MmrEdgeVisual[] = [];
-
-    // Binary decomposition of count
-    let remaining = count;
-    let leafOffset = 0;
-    let peakIndex = 0;
-    let currentX = 40;
-    const baseY = 240;
-
-    while (remaining > 0) {
-      const bitLen = Math.floor(Math.log2(remaining));
-      const treeLeaves = 1 << bitLen;
-      const height = bitLen;
-
-      // Build balanced binary tree of height
-      // Bottom leaves
-      const leafXs: number[] = [];
-      for (let i = 0; i < treeLeaves; i++) {
-        const globalLeaf = leafOffset + i;
-        const x = currentX + i * 44;
-        leafXs.push(x);
-        nodes.push({
-          id: `leaf-${globalLeaf}`,
-          label: `L${globalLeaf}`,
-          x,
-          y: baseY,
-          height: 0,
-          isPeak: height === 0,
-          isInPath: globalLeaf === targetLeaf,
-          isTargetLeaf: globalLeaf === targetLeaf
-        });
-      }
-
-      // Internal nodes up to peak
-      let prevLevelXs = leafXs;
-      let prevLevelY = baseY;
-      for (let h = 1; h <= height; h++) {
-        const currentLevelXs: number[] = [];
-        const levelY = baseY - h * 50;
-        for (let j = 0; j < prevLevelXs.length; j += 2) {
-          const parentX = (prevLevelXs[j] + prevLevelXs[j + 1]) / 2;
-          currentLevelXs.push(parentX);
-          const isPeak = h === height;
-          nodes.push({
-            id: `node-h${h}-p${peakIndex}-${j / 2}`,
-            label: isPeak ? `Peak ${peakIndex} (H${h})` : `H${h}`,
-            x: parentX,
-            y: levelY,
-            height: h,
-            isPeak,
-            isInPath: false,
-            isTargetLeaf: false
-          });
-          edges.push({x1: prevLevelXs[j], y1: prevLevelY - 14, x2: parentX, y2: levelY + 14});
-          edges.push({x1: prevLevelXs[j + 1], y1: prevLevelY - 14, x2: parentX, y2: levelY + 14});
-        }
-        prevLevelXs = currentLevelXs;
-        prevLevelY = levelY;
-      }
-
-      currentX += treeLeaves * 44 + 30;
-      leafOffset += treeLeaves;
-      remaining -= treeLeaves;
-      peakIndex++;
-    }
-
-    return {nodes, edges, width: Math.max(760, currentX + 60), height: 320};
-  });
-
-  // Audio waveforms computed points
-  readonly audioAWaveformPoints = computed(() => {
-    return this.generateWaveformPoints(this.audioABytes());
-  });
-
-  readonly audioBWaveformPoints = computed(() => {
-    return this.generateWaveformPoints(this.audioBBytes());
-  });
+  readonly passCount = computed(() => this.verificationReport()?.checks.filter(c => c.result === 'PASS').length ?? 0);
+  readonly failCount = computed(() => this.verificationReport()?.checks.filter(c => c.result === 'FAIL').length ?? 0);
+  readonly warnCount = computed(() => this.verificationReport()?.checks.filter(c => c.result === 'WARN').length ?? 0);
 
   readonly audioAComputedSha = computed(() => {
     const bytes = this.audioABytes();
@@ -328,44 +155,129 @@ export class App {
     return bytes ? (bytes.length / 1024).toFixed(1) : '0';
   });
 
+  readonly rpcFailureMessage = computed<string | null>(() => {
+    const txErr = this.inspectedTx()?.error;
+    if (txErr) return txErr;
+    const anchorErr = this.anchorProgress().error;
+    if (anchorErr) return anchorErr;
+    const solanaCheck = this.verificationReport()?.checks.find(c => c.id === 'I5' && c.result === 'FAIL');
+    if (solanaCheck) return solanaCheck.detail || 'Falha na consulta RPC Solana (I5).';
+    return null;
+  });
+
+  readonly topAlertBanner = computed<{message: string; detail: string | null; kind: 'verification' | 'rpc'} | null>(() => {
+    const verErr = this.verificationError();
+    if (verErr) {
+      return {
+        message: `Erro na verificação fail-closed: ${verErr}`,
+        detail: this.verificationErrorDetail(),
+        kind: 'verification'
+      };
+    }
+    const rpcErr = this.rpcFailureMessage();
+    if (rpcErr) {
+      return {
+        message: 'Erro de verificação RPC: inspeção sintética desativada',
+        detail: rpcErr,
+        kind: 'rpc'
+      };
+    }
+    return null;
+  });
+
+  readonly pipelineSteps = computed<PipelineStepStatus[]>(() => {
+    const hasJsonErr = Boolean(this.jsonError());
+    const verErr = Boolean(this.verificationError());
+    const fails = this.failCount();
+    const warns = this.warnCount();
+    const passes = this.passCount();
+    const rpcErr = Boolean(this.rpcFailureMessage());
+    const inspected = this.inspectedTx();
+    const anchorDone = this.anchorProgress().step === 'completed' || Boolean(inspected?.found && inspected?.commitmentMatches);
+    const report = this.verificationReport();
+    const versionTag = this.healthService.versionTag();
+
+    return [
+      {
+        id: 'setup',
+        label: '1. Carregar Artefato',
+        badge: hasJsonErr ? 'Erro JSON' : 'PASS',
+        tone: hasJsonErr ? 'fail' : 'pass'
+      },
+      {
+        id: 'matrix',
+        label: '2. Integridade I1-I15b',
+        badge: verErr
+          ? 'Erro'
+          : fails > 0
+            ? `${fails} ${fails === 1 ? 'Falha' : 'Falhas'}`
+            : warns > 0
+              ? `${warns} ${warns === 1 ? 'Alerta' : 'Alertas'}`
+              : passes > 0
+                ? 'PASS'
+                : 'Pendente',
+        tone: verErr || fails > 0 ? 'fail' : warns > 0 ? 'warn' : passes > 0 ? 'pass' : 'pending'
+      },
+      {
+        id: 'solana',
+        label: '3. Ancoragem Solana',
+        badge: rpcErr ? 'Erro RPC' : anchorDone ? 'Finalizada' : 'Pendente',
+        tone: rpcErr ? 'fail' : anchorDone ? 'pass' : 'pending'
+      },
+      {
+        id: 'export',
+        label: `4. Exportar Relatório ${versionTag}`,
+        badge: !report ? 'Pendente' : report.overallStatus === 'PASS' ? 'Pronto' : 'Pendente',
+        tone: !report ? 'pending' : report.overallStatus === 'PASS' ? 'pass' : 'pending'
+      }
+    ];
+  });
+
+  readonly inspectedExplorerUrl = computed(() => {
+    const tx = this.inspectedTx();
+    return tx?.found ? this.solanaService.getExplorerUrl(tx.signature) : null;
+  });
+
+  readonly cliOutput = computed(() => this.generateCliOutput());
+
   constructor() {
-    this.executeVerification();
+    void this.executeVerification();
   }
 
-  // --- Navigation & Mode Actions ---
+  // --- Navigation & Policy Actions ---
 
-  setTab(tab: NavTab) {
-    this.activeTab.set(tab);
+  setStep(step: PipelineStepId): void {
+    this.activeStep.set(step);
   }
 
-  setMode(m: VerificationMode) {
+  setMode(m: VerificationMode): void {
     this.mode.set(m);
-    this.executeVerification();
+    void this.executeVerification();
   }
 
-  setRequireTrustPolicy(p: 'none' | TrustPolicy) {
+  setRequireTrustPolicy(p: 'none' | TrustPolicy): void {
     this.requireTrustPolicy.set(p);
-    this.executeVerification();
+    void this.executeVerification();
   }
 
-  toggleArtifactTrustPolicy() {
+  toggleArtifactTrustPolicy(): void {
     const current = this.currentLedger();
     const nextPolicy: TrustPolicy = current.trust_policy === 'signer_trusted' ? 'integrity_only' : 'signer_trusted';
-    const cloned = JSON.parse(JSON.stringify(current));
+    const cloned = JSON.parse(JSON.stringify(current)) as ArkheLedger;
     cloned.trust_policy = nextPolicy;
     cloned.content_hash = this.verifier.computeContentHash(cloned);
     this.currentLedger.set(cloned);
     this.rawJsonString.set(JSON.stringify(cloned, null, 2));
-    this.executeVerification();
+    void this.executeVerification();
     this.showToast(`Política do artefato alterada para: ${nextPolicy}`);
   }
 
-  toggleOnline() {
+  toggleOnline(): void {
     this.online.update(v => !v);
-    this.executeVerification();
+    void this.executeVerification();
   }
 
-  selectScenario(id: string) {
+  selectScenario(id: string): void {
     const found = this.scenarios().find(s => s.id === id);
     if (!found) return;
     this.stopAudio();
@@ -379,11 +291,14 @@ export class App {
     this.audioBName.set(found.audioBName);
     this.c2paAVerified.set(found.c2paAVerified);
     this.c2paBVerified.set(found.c2paBVerified);
-    this.executeVerification();
+    this.selectedCheck.set(null);
+    void this.executeVerification();
   }
 
-  async executeVerification() {
+  async executeVerification(): Promise<void> {
     this.isVerifying.set(true);
+    this.verificationError.set(null);
+    this.verificationErrorDetail.set(null);
     try {
       const selectedReq = this.requireTrustPolicy();
       const reqPolicy: TrustPolicy | null = selectedReq === 'none' ? null : selectedReq;
@@ -400,88 +315,71 @@ export class App {
         solanaRpcUrl: this.solanaRpcUrl()
       });
       this.verificationReport.set(rep);
+      const open = this.selectedCheck();
+      if (open) {
+        const refreshed = rep.checks.find(c => c.id === open.id && c.name === open.name) || rep.checks.find(c => c.id === open.id) || null;
+        this.selectedCheck.set(refreshed);
+      }
     } catch (e: unknown) {
-      console.error('Verification failure:', e);
+      const message = e instanceof Error ? e.message : String(e || 'Exceção desconhecida ao executar verificação.');
+      const detail = e instanceof Error && e.stack ? e.stack.split('\n').slice(0, 3).join(' | ') : message;
+      this.verificationError.set(message);
+      this.verificationErrorDetail.set(detail);
+      this.verificationReport.set(null);
     } finally {
       this.isVerifying.set(false);
     }
   }
 
-  // --- Audio Player & Sound Synthesis ---
+  retryTopAlert(): void {
+    const alert = this.topAlertBanner();
+    if (!alert) return;
+    if (alert.kind === 'rpc' && this.inspectedTx()?.error) {
+      void this.runInspectTransaction(this.inspectedTx()?.signature);
+    } else {
+      void this.executeVerification();
+    }
+  }
 
-  async playAudio(target: 'A' | 'B') {
+  // --- Audio Actions ---
+
+  async playAudio(target: 'A' | 'B'): Promise<void> {
     if (this.currentlyPlaying() === target) {
       this.stopAudio();
       return;
     }
-
     this.stopAudio();
-
     const bytes = target === 'A' ? this.audioABytes() : this.audioBBytes();
-    if (!bytes) {
-      this.showToast('Nenhum dado de áudio carregado.');
-      return;
-    }
-
+    if (!bytes || typeof window === 'undefined') return;
     try {
-      if (typeof window === 'undefined') return;
       const AudioCtx = window.AudioContext || (window as unknown as {webkitAudioContext: typeof AudioContext}).webkitAudioContext;
       if (!AudioCtx) {
         this.showToast('Web Audio API não suportada neste navegador.');
         return;
       }
-
       if (!this.audioContext || this.audioContext.state === 'closed') {
         this.audioContext = new AudioCtx();
       }
-
       if (this.audioContext.state === 'suspended') {
         await this.audioContext.resume();
       }
-
-      // Clone array buffer for decoding
       const arrayBuffer = new ArrayBuffer(bytes.byteLength);
       new Uint8Array(arrayBuffer).set(bytes);
       const audioBuffer = await this.audioContext.decodeAudioData(arrayBuffer);
-
       const source = this.audioContext.createBufferSource();
       source.buffer = audioBuffer;
       source.connect(this.audioContext.destination);
-
       this.currentAudioSource = source;
       this.currentlyPlaying.set(target);
-      this.audioPlayProgress.set(0);
-
-      const duration = audioBuffer.duration;
-      const startTime = this.audioContext.currentTime;
-
-      this.playbackTimer = setInterval(() => {
-        if (!this.audioContext) return;
-        const elapsed = this.audioContext.currentTime - startTime;
-        const progress = Math.min(100, (elapsed / duration) * 100);
-        this.audioPlayProgress.set(progress);
-        if (elapsed >= duration) {
-          this.stopAudio();
-        }
-      }, 50);
-
-      source.onended = () => {
-        this.stopAudio();
-      };
-
+      source.onended = () => this.stopAudio();
       source.start(0);
-    } catch (e: unknown) {
-      console.error('Playback error:', e);
+    } catch {
       this.showToast('Falha na reprodução do áudio WAV.');
       this.stopAudio();
     }
   }
 
-  stopAudio() {
-    if (this.playbackTimer) {
-      clearInterval(this.playbackTimer);
-      this.playbackTimer = null;
-    }
+  stopAudio(): void {
     if (this.currentAudioSource) {
       try {
         this.currentAudioSource.stop();
@@ -491,120 +389,80 @@ export class App {
       this.currentAudioSource = null;
     }
     this.currentlyPlaying.set(null);
-    this.audioPlayProgress.set(0);
   }
 
-  downloadWav(target: 'A' | 'B') {
-    const bytes = target === 'A' ? this.audioABytes() : this.audioBBytes();
-    const name = target === 'A' ? this.audioAName() : this.audioBName();
-    if (!bytes) return;
-
-    const arrayBuffer = new ArrayBuffer(bytes.byteLength);
-    new Uint8Array(arrayBuffer).set(bytes);
-    const blob = new Blob([arrayBuffer], {type: 'audio/wav'});
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-    this.showToast(`Download iniciado: ${name}`);
-  }
-
-  async handleAudioFileUpload(target: 'A' | 'B', event: Event) {
-    const input = event.target as HTMLInputElement;
+  async handleAudioFileUpload(payload: {target: 'A' | 'B'; event: Event}): Promise<void> {
+    const input = payload.event.target as HTMLInputElement;
     if (!input.files || input.files.length === 0) return;
     const file = input.files[0];
-    const arrayBuffer = await file.arrayBuffer();
-    const bytes = new Uint8Array(arrayBuffer);
-
-    if (target === 'A') {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (payload.target === 'A') {
       this.audioABytes.set(bytes);
       this.audioAName.set(file.name);
     } else {
       this.audioBBytes.set(bytes);
       this.audioBName.set(file.name);
     }
-    this.executeVerification();
-    this.showToast(`Áudio ${target} importado: ${file.name} (${bytes.length} bytes)`);
+    void this.executeVerification();
+    this.showToast(`Áudio ${payload.target} importado: ${file.name}`);
   }
 
-  setAudioToMatchTarget(target: 'A' | 'B') {
+  setAudioToMatchTarget(target: 'A' | 'B'): void {
     const scn = this.scenarios().find(s => s.id === this.selectedScenarioId());
-    if (scn) {
-      const bytes = target === 'A' ? scn.audioABytes : scn.audioBBytes;
-      if (target === 'A') this.audioABytes.set(bytes);
-      else this.audioBBytes.set(bytes);
-      this.executeVerification();
-      this.showToast(`Áudio ${target} restaurado para o padrão do cenário.`);
-    }
+    if (!scn) return;
+    if (target === 'A') this.audioABytes.set(scn.audioABytes);
+    else this.audioBBytes.set(scn.audioBBytes);
+    void this.executeVerification();
+    this.showToast(`Áudio ${target} restaurado para o padrão do cenário.`);
   }
 
-  tamperAudio(target: 'A' | 'B') {
+  tamperAudio(target: 'A' | 'B'): void {
     const existing = target === 'A' ? this.audioABytes() : this.audioBBytes();
     if (!existing) return;
     const tampered = new Uint8Array(existing.length + 4);
     tampered.set(existing, 0);
     tampered.set([0xde, 0xad, 0xbe, 0xef], existing.length);
-
     if (target === 'A') this.audioABytes.set(tampered);
     else this.audioBBytes.set(tampered);
-
-    this.executeVerification();
-    this.showToast(`Áudio ${target} corrompido com bytes de injeção (dispara falha em I1${target.toLowerCase()}).`);
+    void this.executeVerification();
+    this.showToast(`Áudio ${target} corrompido (dispara falha em I1${target.toLowerCase()}).`);
   }
 
-  // --- C2PA State Manipulations ---
+  // --- C2PA & JSON Actions ---
 
-  toggleC2paIntegrity(target: 'A' | 'B') {
-    if (target === 'A') {
-      this.c2paAVerified.update(c => ({
-        ...c,
-        integrity: c.integrity === 'valid' ? 'invalid' : 'valid'
-      }));
-    } else {
-      this.c2paBVerified.update(c => ({
-        ...c,
-        integrity: c.integrity === 'valid' ? 'invalid' : 'valid'
-      }));
-    }
-    this.executeVerification();
-    this.showToast(`Integridade de C2PA ${target} alternada.`);
+  toggleC2paIntegrity(target: 'A' | 'B'): void {
+    const updater = (c: {integrity: string; signature: string; hard_binding: string; trust: string}) => ({
+      ...c,
+      integrity: c.integrity === 'valid' ? 'invalid' : 'valid'
+    });
+    if (target === 'A') this.c2paAVerified.update(updater);
+    else this.c2paBVerified.update(updater);
+    void this.executeVerification();
   }
 
-  toggleC2paTrust(target: 'A' | 'B') {
-    if (target === 'A') {
-      this.c2paAVerified.update(c => ({
-        ...c,
-        trust: c.trust === 'trusted' ? 'untrusted_self_signed' : 'trusted'
-      }));
-    } else {
-      this.c2paBVerified.update(c => ({
-        ...c,
-        trust: c.trust === 'trusted' ? 'untrusted_self_signed' : 'trusted'
-      }));
-    }
-    this.executeVerification();
-    this.showToast(`Status de confiança de C2PA ${target} alternado.`);
+  toggleC2paTrust(target: 'A' | 'B'): void {
+    const updater = (c: {integrity: string; signature: string; hard_binding: string; trust: string}) => ({
+      ...c,
+      trust: c.trust === 'trusted' ? 'untrusted_self_signed' : 'trusted'
+    });
+    if (target === 'A') this.c2paAVerified.update(updater);
+    else this.c2paBVerified.update(updater);
+    void this.executeVerification();
   }
 
-  // --- JSON Ledger Studio & Recalculation ---
-
-  onJsonEditorChange(val: string) {
+  onJsonEditorChange(val: string): void {
     this.rawJsonString.set(val);
     try {
-      const parsed = JSON.parse(val);
+      const parsed = JSON.parse(val) as ArkheLedger;
       this.currentLedger.set(parsed);
       this.jsonError.set(null);
-      this.executeVerification();
+      void this.executeVerification();
     } catch (e: unknown) {
       this.jsonError.set((e as Error)?.message || 'JSON inválido');
     }
   }
 
-  formatJson() {
+  formatJson(): void {
     try {
       const parsed = JSON.parse(this.rawJsonString());
       this.rawJsonString.set(JSON.stringify(parsed, null, 2));
@@ -614,12 +472,11 @@ export class App {
     }
   }
 
-  recalculateContentHash() {
+  recalculateContentHash(): void {
     try {
-      const cloned = JSON.parse(this.rawJsonString());
+      const cloned = JSON.parse(this.rawJsonString()) as ArkheLedger;
       const updatedHash = this.verifier.computeContentHash(cloned);
       cloned.content_hash = updatedHash;
-
       if (cloned.anchor) {
         cloned.envelope_hash = this.verifier.computeEnvelopeHash(
           updatedHash,
@@ -633,173 +490,66 @@ export class App {
           cloned.anchor.anchor_commitment = base58Encode(commitmentBytes);
         }
       }
-
       this.currentLedger.set(cloned);
       this.rawJsonString.set(JSON.stringify(cloned, null, 2));
       this.jsonError.set(null);
-      this.executeVerification();
-      this.showToast(`Hashes canônicos RFC 8785 recalculados com sucesso!`);
+      void this.executeVerification();
+      this.showToast('Hashes canônicos RFC 8785 recalculados com sucesso!');
     } catch (e: unknown) {
       this.jsonError.set((e as Error)?.message || 'Falha ao recalcular hashes');
     }
   }
 
-  // --- Terminal Output Generation ---
+  // --- Solana Actions ---
 
-  generateCliOutput(): string {
-    const rep = this.verificationReport();
-    if (!rep) return 'Nenhum relatório de verificação gerado.';
-
-    const lines: string[] = [];
-    lines.push('═'.repeat(74));
-    lines.push(`ARKHE PREFLIGHT v21 — MODO ${rep.mode.toUpperCase()} (11 out 2026)`);
-    lines.push('═'.repeat(74));
-    lines.push(`Online: ${this.online()} | RPC: ${this.solanaRpcUrl()}`);
-    if (rep.requireTrustPolicy) {
-      lines.push(`--require-trust-policy: ${rep.requireTrustPolicy}`);
-    }
-    lines.push(`trust_policy (artefato): ${this.currentLedger().trust_policy}`);
-    lines.push(`Tempo de execução: ${rep.executionTimeMs.toFixed(2)} ms`);
-    lines.push('');
-    lines.push('DIAGNÓSTICOS:');
-
-    for (const c of rep.checks) {
-      const icon = c.result === 'PASS' ? '✓' : c.result === 'FAIL' ? '✗' : c.result === 'WARN' ? '⚠' : '○';
-      lines.push(`  ${icon} [${c.severity.padEnd(9)}] ${c.id.padEnd(5)}: ${c.name.padEnd(20)} — ${c.result}`);
-      if (c.detail) {
-        lines.push(`      └─ ${c.detail}`);
-      }
-    }
-
-    lines.push('');
-    if (rep.overallStatus === 'FAIL') {
-      lines.push('═'.repeat(74));
-      lines.push(`RESULTADO GERAL: ✗ FAIL (${rep.hardFailures.length} falhas duras)`);
-      lines.push('═'.repeat(74));
-      for (const hf of rep.hardFailures) {
-        lines.push(`  ✗ ${hf.id}: ${hf.name}`);
-        if (hf.detail) lines.push(`      └─ ${hf.detail}`);
-      }
-      if (rep.mode === 'release' && rep.releaseIssues.length > 0) {
-        lines.push('─'.repeat(74));
-        lines.push(`PORTÕES DE RELEASE BLOQUEADOS (${rep.releaseIssues.length}):`);
-        for (const issue of rep.releaseIssues) {
-          lines.push(`  ✗ ${issue}`);
-        }
-      }
-    } else {
-      lines.push('═'.repeat(74));
-      lines.push(`RESULTADO GERAL: ✓ PASS (${rep.mode.toUpperCase()}) — Aprovado para Release`);
-      lines.push('═'.repeat(74));
-      if (rep.contentHash) lines.push(`  content_hash: ${rep.contentHash}`);
-      if (rep.txSignature) lines.push(`  tx_signature: ${rep.txSignature}`);
-      if (rep.blockTime) lines.push(`  block_time:   ${rep.blockTime}`);
-    }
-
-    return lines.join('\n');
-  }
-
-  copyCliText() {
-    const text = this.generateCliOutput();
-    navigator.clipboard.writeText(text);
-    this.showToast('Saída do terminal CLI copiada!');
-  }
-
-  copyText(text: string, label: string) {
-    navigator.clipboard.writeText(text);
-    this.showToast(`${label} copiado!`);
-  }
-
-  downloadPythonScript() {
-    window.location.href = '/api/script/download';
-  }
-
-  downloadLedgerJson() {
-    const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(this.rawJsonString());
-    const downloadAnchor = document.createElement('a');
-    downloadAnchor.setAttribute('href', dataStr);
-    downloadAnchor.setAttribute('download', `arkhe_ledger_${this.currentLedger().target_a.title.slice(0, 10).toLowerCase().replace(/[^a-z0-9]/g, '_')}_v21.json`);
-    document.body.appendChild(downloadAnchor);
-    downloadAnchor.click();
-    downloadAnchor.remove();
-  }
-
-  updateMmrCalcLeaf(val: string) {
-    const n = parseInt(val, 10);
-    if (!isNaN(n) && n >= 0) {
-      this.calcLeafIndex.set(n);
-    }
-  }
-
-  updateMmrCalcCount(val: string) {
-    const n = parseInt(val, 10);
-    if (!isNaN(n) && n >= 1) {
-      this.calcLeafCount.set(n);
-    }
-  }
-
-  updateCpTrials(val: string) {
-    const n = parseInt(val, 10);
-    if (!isNaN(n) && n > 0) this.cpTrials.set(n);
-  }
-
-  updateCpFailures(val: string) {
-    const k = parseInt(val, 10);
-    if (!isNaN(k) && k >= 0) this.cpFailures.set(k);
-  }
-
-  // --- Web3 & Solana Actions ---
-
-  switchSolanaCluster(c: SolanaCluster) {
+  switchSolanaCluster(c: SolanaCluster): void {
     this.solanaService.setCluster(c);
     this.solanaRpcUrl.set(this.solanaService.getRpcUrl());
     this.showToast(`Cluster alterado para ${SOLANA_CLUSTERS[c]?.name || c}`);
   }
 
-  async connectPhantomOrSolflare() {
+  async connectPhantomOrSolflare(): Promise<void> {
     try {
       await this.solanaService.connectInjectedWallet();
       this.showToast('Carteira Web3 conectada com sucesso!');
     } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : 'Erro ao conectar carteira';
-      this.showToast(msg);
+      this.showToast(e instanceof Error ? e.message : 'Erro ao conectar carteira.');
     }
   }
 
-  async generateEphemeralWallet() {
-    try { await this.solanaService.generateNewEphemeralWallet(); this.showToast('Carteira Ed25519 criada. Saldo consultado na rede.'); }
-    catch (error) { this.showToast(error instanceof Error ? error.message : 'Não foi possível criar a carteira.'); }
+  async generateEphemeralWallet(): Promise<void> {
+    try {
+      await this.solanaService.generateNewEphemeralWallet();
+      this.showToast('Carteira Ed25519 criada. Saldo consultado na rede.');
+    } catch (e: unknown) {
+      this.showToast(e instanceof Error ? e.message : 'Não foi possível criar a carteira.');
+    }
   }
 
-  disconnectSolanaWallet() {
+  disconnectSolanaWallet(): void {
     this.solanaService.disconnectWallet();
     this.showToast('Carteira desconectada.');
   }
 
-  async requestSolAirdrop() {
+  async requestSolAirdrop(): Promise<void> {
     try {
-      this.showToast('Solicitando 1 SOL de airdrop na Devnet...');
+      this.showToast('Solicitando 1 SOL de airdrop na rede de testes...');
       await this.solanaService.requestAirdrop();
       this.showToast('Airdrop de 1 SOL creditado com sucesso!');
     } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : 'Falha no airdrop';
-      this.showToast(msg);
+      this.showToast(e instanceof Error ? e.message : 'Falha no airdrop.');
     }
   }
 
-  async executeAnchorToSolana() {
+  async executeAnchorToSolana(): Promise<void> {
     const ledger = this.currentLedger();
     if (!ledger.anchor?.mmr_root) {
       this.showToast('Erro: mmr_root ausente no ledger.');
       return;
     }
-
     try {
-      // Recompute content_hash first to ensure consistency
       const contentHash = this.verifier.computeContentHash(ledger);
       const res = await this.solanaService.anchorToSolana(contentHash, ledger.anchor.mmr_root);
-
-      // Update current ledger with on-chain anchor data
       const updated = JSON.parse(JSON.stringify(ledger)) as ArkheLedger;
       if (updated.anchor) {
         updated.anchor.tx_signature = res.signature;
@@ -814,67 +564,94 @@ export class App {
           updated.trust_context || null
         );
       }
-
       this.currentLedger.set(updated);
       this.rawJsonString.set(JSON.stringify(updated, null, 2));
       this.inspectSearchSignature.set(res.signature);
-
-      // Automatically inspect transaction
       await this.solanaService.inspectTransaction(res.signature, res.commitment, updated.generated_at);
-
-      this.executeVerification();
+      await this.executeVerification();
       this.showToast(`Ancoragem concluída! Assinatura: ${res.signature.slice(0, 12)}…`);
     } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : 'Falha ao ancorar na Solana';
-      this.showToast(msg);
+      this.showToast(e instanceof Error ? e.message : 'Falha ao ancorar na Solana.');
     }
   }
 
-  async runInspectTransaction(sig?: string) {
+  async runInspectTransaction(sig?: string): Promise<void> {
     const targetSig = (sig || this.inspectSearchSignature() || this.currentLedger().anchor?.tx_signature || '').trim();
     if (!targetSig) {
       this.showToast('Informe uma assinatura de transação válida.');
       return;
     }
     this.inspectSearchSignature.set(targetSig);
-    const expCommitment = this.currentLedger().anchor?.anchor_commitment;
-    const genAt = this.currentLedger().generated_at;
-    await this.solanaService.inspectTransaction(targetSig, expCommitment, genAt);
+    await this.solanaService.inspectTransaction(
+      targetSig,
+      this.currentLedger().anchor?.anchor_commitment,
+      this.currentLedger().generated_at
+    );
   }
 
-  prefillInspector(sig: string) {
-    this.inspectSearchSignature.set(sig);
-    this.runInspectTransaction(sig);
-  }
+  // --- Export & Clipboard ---
 
-  // --- Private Helpers ---
+  generateCliOutput(): string {
+    const rep = this.verificationReport();
+    if (!rep) return 'Nenhum relatório de verificação gerado.';
+    const versionTag = this.healthService.versionTag();
+    const dateLabel = this.healthService.releaseDateFormatted();
 
-  private generateWaveformPoints(bytes: Uint8Array | null): number[] {
-    if (!bytes || bytes.length <= 44) {
-      return Array(64).fill(10);
+    const lines: string[] = [
+      '═'.repeat(74),
+      `ARKHE PREFLIGHT ${versionTag} — MODO ${rep.mode.toUpperCase()} (${dateLabel})`,
+      '═'.repeat(74),
+      `Online: ${this.online()} | RPC: ${this.solanaRpcUrl()}`
+    ];
+    if (rep.requireTrustPolicy) {
+      lines.push(`--require-trust-policy: ${rep.requireTrustPolicy}`);
     }
-    const points: number[] = [];
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const numSamples = Math.floor((bytes.length - 44) / 2);
-    const step = Math.max(1, Math.floor(numSamples / 64));
+    lines.push(`trust_policy (artefato): ${this.currentLedger().trust_policy}`);
+    lines.push(`Tempo de execução: ${rep.executionTimeMs.toFixed(2)} ms`, '', 'DIAGNÓSTICOS:');
 
-    for (let i = 0; i < 64; i++) {
-      let maxAmp = 0;
-      const start = 44 + i * step * 2;
-      for (let s = 0; s < step && start + s * 2 + 1 < bytes.length; s += 4) {
-        const val = Math.abs(view.getInt16(start + s * 2, true));
-        if (val > maxAmp) maxAmp = val;
-      }
-      const normalizedHeight = Math.max(4, Math.min(48, Math.round((maxAmp / 32768) * 48)));
-      points.push(normalizedHeight);
+    for (const c of rep.checks) {
+      const icon = c.result === 'PASS' ? '✓' : c.result === 'FAIL' ? '✗' : c.result === 'WARN' ? '⚠' : '○';
+      lines.push(`  ${icon} [${c.severity.padEnd(9)}] ${c.id.padEnd(5)}: ${c.name.padEnd(20)} — ${c.result}`);
+      if (c.detail) lines.push(`      └─ ${c.detail}`);
     }
-    return points;
+    lines.push('', '═'.repeat(74));
+    if (rep.overallStatus === 'FAIL') {
+      lines.push(`RESULTADO GERAL: ✗ FAIL (${rep.hardFailures.length} falhas duras)`);
+    } else {
+      lines.push(`RESULTADO GERAL: ✓ PASS (${rep.mode.toUpperCase()}) — Aprovado para Release`);
+    }
+    lines.push('═'.repeat(74));
+    return lines.join('\n');
   }
 
-  private showToast(msg: string) {
+  copyText(text: string, label: string): void {
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      void navigator.clipboard.writeText(text);
+    }
+    this.showToast(`${label} copiado!`);
+  }
+
+  downloadPythonScript(): void {
+    if (typeof window !== 'undefined') {
+      window.location.href = '/api/script/download';
+    }
+  }
+
+  downloadLedgerJson(): void {
+    if (typeof document === 'undefined') return;
+    const versionTag = this.healthService.versionTag();
+    const slug = this.currentLedger().target_a.title.slice(0, 10).toLowerCase().replace(/[^a-z0-9]/g, '_');
+    const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(this.rawJsonString());
+    const a = document.createElement('a');
+    a.setAttribute('href', dataStr);
+    a.setAttribute('download', `arkhe_ledger_${slug}_${versionTag}.json`);
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  private showToast(msg: string): void {
     this.copyNotification.set(msg);
-    setTimeout(() => {
-      this.copyNotification.set(null);
-    }, 3000);
+    setTimeout(() => this.copyNotification.set(null), 3000);
   }
 }
