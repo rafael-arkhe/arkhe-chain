@@ -1,7 +1,59 @@
 [workspace]
 resolver = "2"
 members = [
+  # Kernel & Core Contracts
+  "kernel/arkhe-core",
+  "kernel/arkhe-l10n",
+  "kernel/arkhe-gate",
+  "kernel/arkhe-kernel",
+  "kernel/arkhe-chain",
+
+  # Barrier, State & Probes
+  "barrier/arkhe-barrier",
+  "state/arkhe-state",
+  "probes/arkhe-probes",
+
+  # Evidence & Provenance (AKG-MMR-v2 + WormGraph + Memory)
+  "evidence/arkhe-mmr",
+  "evidence/arkhe-wormgraph",
+  "evidence/arkhe-memory",
+
+  # Governance & Policy
+  "governance/arkhe-governance",
+  "governance/arkhe-sdd-parser",
+
+  # Work & Channels
   "work/arkhe-twin",
+  "work/arkhe-work",
+  "work/arkhe-work-channels",
+
+  # Cognition
+  "cognition/arkhe-cognition-sdk",
+  "cognition/arkhe-cognition-bridge",
+  "cognition/arkhe-perception",
+  "cognition/arkhe-rag",
+  "cognition/arkhe-metacognition",
+  "cognition/arkhe-world-model",
+  "cognition/arkhe-learning",
+  "cognition/arkhe-agent",
+
+  # Orchestration & Runtime
+  "orchestration/arkhe-runtime",
+  "orchestration/arkhe-broker-daemon",
+  "orchestration/arkhe-safety-daemon",
+
+  # Storage (SQL)
+  "storage/sql/crates/arkhe-sql",
+  "storage/sql/crates/arkhe-sql-migrate",
+
+  # Verification
+  "verification/crates/arkhe-verify-core",
+  "verification/crates/arkhe-verify-cli",
+  "verification/crates/arkhe-verify-wasm",
+  "verification/crates/arkhe-license-issuer",
+  "verification/arkhe-native-control-lab",
+
+  # Integrations & Apps
   "integration/arkhe-crm-bridge",
   "integration/arkhe-depin",
   "integration/arkhe-p2p",
@@ -12,40 +64,89 @@ members = [
   "integration/arkhe-bugbounty",
   "integration/arkhe-exec-adapter",
   "integration/arkhe-ethercat-bus",
-  "kernel/arkhe-core",
-  "kernel/arkhe-l10n",
-  "kernel/arkhe-gate",
-  "kernel/arkhe-kernel",
-  "kernel/arkhe-chain",
-  "barrier/arkhe-barrier",
-  "state/arkhe-state",
-  "probes/arkhe-probes",
-  "evidence/arkhe-wormgraph",
-  "evidence/arkhe-memory",
-  "governance/arkhe-governance",
-  "governance/arkhe-sdd-parser",
-  "work/arkhe-work",
-  "work/arkhe-work-channels",
-  "cognition/arkhe-cognition-sdk",
-  "cognition/arkhe-cognition-bridge",
-  "cognition/arkhe-perception",
-  "cognition/arkhe-rag",
-  "cognition/arkhe-metacognition",
-  "cognition/arkhe-world-model",
-  "cognition/arkhe-learning",
-  "cognition/arkhe-agent",
-  "orchestration/arkhe-runtime",
-  "orchestration/arkhe-broker-daemon",
-  "orchestration/arkhe-safety-daemon",
-  "storage/sql/crates/arkhe-sql",
-  "storage/sql/crates/arkhe-sql-migrate",
-  "verification/crates/arkhe-verify-core",
-  "verification/crates/arkhe-verify-cli",
-  "verification/crates/arkhe-verify-wasm",
-  "verification/crates/arkhe-license-issuer",
-  "verification/arkhe-native-control-lab",
   "integrations/arkhe-python-runtime/bridge",
   "apps/arkhe-ask",
+
+  # P2P (AGI-P2P L1-L4 Stack)
+  "p2p/crates/common/arkhe-p2p-core",
+  "p2p/crates/common/arkhe-tee",
+  "p2p/crates/common/arkhe-crypto",
+  "p2p/crates/common/arkhe-test-utils",
+  "p2p/crates/l1-distribution/arkhe-omninode-client",
+  "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
+  "p2p/crates/l1-distribution/arkhe-petals-adapter",
+  "p2p/crates/l2-provenance/arkhe-spice",
+  "p2p/crates/l2-provenance/arkhe-afir",
+  "p2p/crates/l2-provenance/arkhe-inference-router",
+  "p2p/crates/l3-evidence/arkhe-mobile-wer",
+  "p2p/crates/l3-evidence/arkhe-mobile-mmr",
+  "p2p/crates/l3-evidence/arkhe-mobile-verify",
+  "p2p/crates/l4-governance/arkhe-openclaw",
+  "p2p/crates/l4-governance/arkhe-ann-spec",
+  "p2p/crates/l4-governance/arkhe-ann-py",
+  "p2p/services/omninode",
+  "p2p/services/hyperspace-node",
+  "p2p/services/l4-governance-gateway",
+  "p2p/mobile/native",
+  "p2p/services/governance-sidecar",
+  "p2p/tests",
+  "p2p/arkhe-p2p-test",
+
+  # OS (Arkhe OS Zero-Trust & MCP)
+  "os/crates/arkhe-os-l10n",
+  "os/crates/arkhe-crypto-sharing",
+  "os/crates/arkhe-logos-blend",
+  "os/crates/arkhe-ipv7",
+  "os/crates/arkhe-os-core",
+  "os/crates/arkhe-os-config",
+  "os/crates/arkhe-os-modules",
+  "os/crates/arkhe-os-build",
+  "os/crates/arkhe-os-boot",
+  "os/crates/arkhe-os-verify",
+  "os/crates/arkhe-os-wormgraph",
+  "os/crates/arkhe-iso",
+  "os/crates/arkhe-image-builder",
+  "os/crates/arkhe-flock",
+  "os/crates/arkhe-consensus-tpm",
+  "os/crates/arkhe-ai-core",
+  "os/crates/arkhe-ai-context",
+  "os/crates/arkhe-ai-routing",
+  "os/crates/arkhe-ai-verify",
+  "os/crates/arkhe-ai-mcp",
+  "os/crates/arkhe-os-test",
+  "os/crates/arkhe-code-review",
+  "os/crates/arkhe-agents",
+  "os/crates/arkhe-eval",
+  "os/crates/arkhe-bughunter",
+  "os/crates/arkhe-web4",
+  "os/tools/mmr_oracle",
+  "os/crates/arkhe-dotnet",
+  "os/crates/arkhe-domains",
+  "os/crates/arkhe-pea",
+  "os/crates/arkhe-mobile",
+  "os/crates/arkhe-ffi",
+  "os/crates/arkhe-cli-tui",
+  "os/crates/arkhe-ventoy",
+  "os/crates/arkhe-hubble-ml",
+  "os/crates/arkhe-experiments",
+  "os/crates/arkhe-replay",
+  "os/crates/arkhe-e2e",
+  "os/crates/arkhe-exec",
+  "os/crates/arkhe-os-attest",
+
+  # Solana (Billing, Provenance MCP, Attestation, Finance, Boot)
+  "solana/crates/arkhe-solana-billing",
+  "solana/crates/arkhe-provenance-mcp",
+  "solana/crates/arkhe-attestation",
+  "solana/crates/arkhe-finance",
+  "solana/crates/arkhe-boot",
+]
+
+exclude = [
+  "solana/programs/arkhe-verify",
+  "solana/crates/arkhe-c2pa-bridge",
+  "solana/bridge/circle-gateway",
+  "solana/bridge/wormhole-ntt",
 ]
 
 [workspace.package]
@@ -54,28 +155,60 @@ license = "Apache-2.0 OR MIT"
 version = "0.1.0"
 
 [workspace.dependencies]
+# Internal canonical & layer crates
+arkhe-mmr = { path = "evidence/arkhe-mmr" }
+arkhe-crypto = { path = "p2p/crates/common/arkhe-crypto" }
+arkhe-test-utils = { path = "p2p/crates/common/arkhe-test-utils" }
+arkhe-omninode-client = { path = "p2p/crates/l1-distribution/arkhe-omninode-client" }
+arkhe-hyperspace-sdk = { path = "p2p/crates/l1-distribution/arkhe-hyperspace-sdk" }
+arkhe-petals-adapter = { path = "p2p/crates/l1-distribution/arkhe-petals-adapter" }
+arkhe-spice = { path = "p2p/crates/l2-provenance/arkhe-spice" }
+arkhe-afir = { path = "p2p/crates/l2-provenance/arkhe-afir" }
+arkhe-inference-router = { path = "p2p/crates/l2-provenance/arkhe-inference-router" }
+arkhe-mobile-wer = { path = "p2p/crates/l3-evidence/arkhe-mobile-wer" }
+arkhe-mobile-mmr = { path = "p2p/crates/l3-evidence/arkhe-mobile-mmr" }
+arkhe-mobile-verify = { path = "p2p/crates/l3-evidence/arkhe-mobile-verify" }
+arkhe-openclaw = { path = "p2p/crates/l4-governance/arkhe-openclaw" }
+arkhe-ann-spec = { path = "p2p/crates/l4-governance/arkhe-ann-spec" }
+arkhe-tee = { path = "p2p/crates/common/arkhe-tee", default-features = false }
+
+# Unified shared external dependencies
 anyhow = "1"
 async-trait = "0.1"
+axum = "0.8"
 blake3 = "1.5"
 chrono = { version = "0.4", features = ["serde"] }
+ciborium = "0.2"
+cid = { version = "0.11", default-features = false, features = ["alloc", "serde-codec"] }
+clap = { version = "4.5", features = ["derive"] }
+ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
+fips204 = "0.4"
+getrandom = { version = "0.2", features = ["js"] }
 hex = "0.4"
-ed25519-dalek = "2.2.0"
+k256 = { version = "0.13", features = ["schnorr"] }
+pgvector = { version = "0.4", features = ["sqlx"] }
+postcard = { version = "1.0", features = ["alloc"] }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "2"
-tokio = { version = "1", features = ["macros","rt-multi-thread","sync","time","fs"] }
-uuid = { version = "1", features = ["v4","serde"] }
-
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
-axum = "0.8"
-
-clap = { version = "4.5", features = ["derive"] }
 sha2 = "0.10"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
+subtle = "2"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "fs", "net", "signal", "io-util"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
 wasm-bindgen = "0.2"
+zeroize = "1.8"
 
-# job-plan service (apps/arkhe-ask)
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-pgvector = { version = "0.4", features = ["sqlx"] }
+# OS zk/crypto foundations
+ark-groth16 = "0.6.0"
+ark-bls12-381 = "0.6.0"
+ark-ff = "0.6.0"
+ark-ec = "0.6.0"
+ark-snark = "0.6.0"
 
 # Unoptimized Ed25519 verification made exhaustive signature tests slow: the
 # arkhe-verify-core custody byte-flip test measured ~22 s in debug, ~0.5 s with

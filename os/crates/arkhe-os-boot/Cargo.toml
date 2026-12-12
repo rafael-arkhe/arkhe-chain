@@ -2,7 +2,7 @@
 name = "arkhe-os-boot"
 version = "0.1.0"
 edition = "2021"
-license.workspace = true
+license = "AGPL-3.0-only"
 
 [dependencies]
 arkhe-os-core = { path = "../arkhe-os-core" }

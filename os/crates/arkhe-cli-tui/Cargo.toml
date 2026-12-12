@@ -2,7 +2,7 @@
 name = "arkhe-cli-tui"
 version = "0.1.0"
 edition = "2021"
-license.workspace = true
+license = "AGPL-3.0-only"
 description = "Terminal UI para o Arkhe OS"
 
 [[bin]]
@@ -10,7 +10,7 @@ name = "arkhe-tui"
 path = "src/main.rs"
 
 [dependencies]
-arkhe-l10n = { path = "../arkhe-l10n" }
+arkhe-l10n = { package = "arkhe-os-l10n", path = "../arkhe-os-l10n" }
 ratatui = "0.30.2"
 crossterm = "0.29.0"
 serde = { workspace = true }

@@ -1,3 +1,13 @@
+#![cfg_attr(not(feature = "std"), no_std)]
+
+#[cfg(feature = "baremetal")]
+extern crate alloc;
+
+#[cfg(feature = "baremetal")]
+pub mod baremetal;
+
+#[cfg(feature = "std")]
+mod hosted {
 use arkhe_core::{
     work::{WorkIntent, WorkIntentType},
     worker::WorkerExecutionRecord,
@@ -5,7 +15,7 @@ use arkhe_core::{
 };
 use arkhe_gate::{Decision as GateDecision, Gate as CapabilityGate};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
-use kill_switch_model::{
+use crate::kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
     SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
 };
@@ -31,10 +41,10 @@ pub enum AuthorizationDecision {
 }
 
 pub struct ContainmentGate<R: PolicyResolver> {
-    resolver: R,
-    capability_gate: CapabilityGate,
-    safety_state: EStopState,
-    emergency_stop: bool,
+    pub(crate) resolver: R,
+    pub(crate) capability_gate: CapabilityGate,
+    pub(crate) safety_state: EStopState,
+    pub(crate) emergency_stop: bool,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
@@ -592,17 +602,24 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         }
     }
 }
+}
+#[cfg(feature = "std")]
+pub use hosted::*;
 #[cfg(feature = "sqlite-activation")]
 pub mod activation_sqlite;
+#[cfg(feature = "std")]
 pub mod active_policy;
+#[cfg(feature = "std")]
 pub mod authenticated_transport;
 #[cfg(feature = "sqlite-broker")]
 pub mod authorized_action_executor;
+#[cfg(feature = "std")]
 pub mod broker;
 #[cfg(feature = "sqlite-broker")]
 pub mod broker_sqlite;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_execution;
+#[cfg(feature = "std")]
 pub mod kill_switch_model;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_sqlite;

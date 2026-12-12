@@ -1,7 +1,7 @@
 use crate::action_proof::Digest;
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct WorkerExecutionRecord {
+pub struct FinanceWorkerExecutionRecord {
     pub collateral_hash: Digest,
     pub execution_time: u64,
 }
@@ -14,7 +14,7 @@ pub enum AnchorError {
 }
 
 impl TemporalSealer {
-    pub fn anchor_record(record: &WorkerExecutionRecord) -> Result<Digest, AnchorError> {
+    pub fn anchor_record(record: &FinanceWorkerExecutionRecord) -> Result<Digest, AnchorError> {
         if record.collateral_hash.0.is_empty() {
             return Err(AnchorError::InvalidCollateralHash);
         }
@@ -30,7 +30,7 @@ mod tests {
 
     #[test]
     fn test_valid_anchor() {
-        let record = WorkerExecutionRecord {
+        let record = FinanceWorkerExecutionRecord {
             collateral_hash: Digest(vec![1, 2, 3]),
             execution_time: 123456789,
         };
@@ -40,7 +40,7 @@ mod tests {
 
     #[test]
     fn falsifier_invalid_collateral_hash() {
-        let record = WorkerExecutionRecord {
+        let record = FinanceWorkerExecutionRecord {
             collateral_hash: Digest(vec![]),
             execution_time: 123456789,
         };

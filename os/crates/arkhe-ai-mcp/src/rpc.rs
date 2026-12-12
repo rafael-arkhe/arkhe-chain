@@ -1,4 +1,4 @@
-use arkhe_l10n::{t_for, Locale};
+use arkhe_l10n::Locale;
 use arkhe_os_core::status::component_status;
 use serde_json::{json, Value};
 
@@ -6,7 +6,7 @@ pub fn handle_rpc(body: &str) -> String {
     handle_rpc_for_locale(body, Locale::active())
 }
 
-pub fn handle_rpc_for_locale(body: &str, locale: Locale) -> String {
+pub fn handle_rpc_for_locale(body: &str, _locale: Locale) -> String {
     let request: Value = match serde_json::from_str(body) {
         Ok(value) => value,
         Err(_) => {

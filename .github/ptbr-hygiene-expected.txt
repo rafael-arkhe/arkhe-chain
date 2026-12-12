@@ -136,13 +136,7 @@ pt-pt-term:integration/arkhe-p2p/phase0/README.md
 pt-pt-term:integration/arkhe-pix/README.md
 pt-pt-term:integrations/arkhe-laravel/README.md
 pt-pt-term:integrations/superapp-pilot/README.md
-pt-pt-term:nixpkgs-arkhe/source/governance/arkhe-governance/docs/ADR-0003-resolution-bindings.md
 pt-pt-term:output/caixa-lc0243-2026/00-Minuta-Proposta-Arkhe-Moradia.md
-pt-pt-term:output/e02-ci-snapshot/apps/arkhe-intra/app/api/e02/verify/route.ts
-pt-pt-term:output/e02-ci-snapshot/apps/arkhe-intra/components/e02-verifier.tsx
-pt-pt-term:output/e02-ci-snapshot/apps/arkhe-intra/lib/e02-browser.mjs
-pt-pt-term:output/e02-ci-snapshot/apps/arkhe-intra/tailwind.config.ts
-pt-pt-term:output/e02-ci-snapshot/scripts/e02_verify.mjs
 pt-pt-term:output/saifuro-2026-10-27/documentos/01_REVISAO_CRITICA_PT.md
 pt-pt-term:specs/e02/CHANGELOG.md
 pt-pt-term:specs/e02/README.md

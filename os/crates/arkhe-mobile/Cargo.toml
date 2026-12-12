@@ -2,7 +2,7 @@
 name = "arkhe-mobile"
 version = "0.1.0"
 edition = "2021"
-license.workspace = true
+license = "AGPL-3.0-only"
 description = "Arkhe OS C-ABI and FFI bindings for Android and iOS mobile integration"
 
 [lib]

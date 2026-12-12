@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-arkhe-core.workspace = true
+arkhe-core = { package = "arkhe-p2p-core", path = "../crates/common/arkhe-p2p-core" }
 arkhe-crypto.workspace = true
 arkhe-test-utils.workspace = true
 arkhe-omninode-client.workspace = true

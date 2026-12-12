@@ -2,7 +2,7 @@
 name = "arkhe-image-builder"
 version = "0.1.0"
 edition = "2021"
-license.workspace = true
+license = "AGPL-3.0-only"
 
 [[bin]]
 name = "arkhe-image-builder"

@@ -2,7 +2,7 @@
 name = "arkhe-ai-mcp"
 version = "0.1.0"
 edition = "2021"
-license.workspace = true
+license = "AGPL-3.0-only"
 
 [[bin]]
 name = "arkhe-mcp"
@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 arkhe-ai-core = { path = "../arkhe-ai-core" }
-arkhe-l10n = { path = "../arkhe-l10n" }
+arkhe-l10n = { package = "arkhe-os-l10n", path = "../arkhe-os-l10n" }
 arkhe-os-core = { path = "../arkhe-os-core" }
 postcard = { workspace = true }
 serde = { workspace = true }

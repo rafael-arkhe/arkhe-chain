@@ -1,0 +1,13 @@
+[package]
+name = "arkhe-solana-billing"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+
+[dependencies]
+async_stripe = { version = "0.40", package = "async-stripe", features = ["runtime-tokio-hyper", "webhook-events", "connect"] }
+
+[dev-dependencies]
+hex = "0.4.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"

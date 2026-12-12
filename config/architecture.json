@@ -2,17 +2,6 @@
   "version": 1,
   "workspace_root": ".",
   "rust_members": [
-    "work/arkhe-twin",
-    "integration/arkhe-crm-bridge",
-    "integration/arkhe-depin",
-    "integration/arkhe-p2p",
-    "integration/arkhe-network",
-    "integration/auth-md",
-    "integration/orkut",
-    "integration/arkhe-ollama",
-    "integration/arkhe-bugbounty",
-    "integration/arkhe-exec-adapter",
-    "integration/arkhe-ethercat-bus",
     "kernel/arkhe-core",
     "kernel/arkhe-l10n",
     "kernel/arkhe-gate",
@@ -21,10 +10,12 @@
     "barrier/arkhe-barrier",
     "state/arkhe-state",
     "probes/arkhe-probes",
+    "evidence/arkhe-mmr",
     "evidence/arkhe-wormgraph",
     "evidence/arkhe-memory",
     "governance/arkhe-governance",
     "governance/arkhe-sdd-parser",
+    "work/arkhe-twin",
     "work/arkhe-work",
     "work/arkhe-work-channels",
     "cognition/arkhe-cognition-sdk",
@@ -45,8 +36,86 @@
     "verification/crates/arkhe-verify-wasm",
     "verification/crates/arkhe-license-issuer",
     "verification/arkhe-native-control-lab",
+    "integration/arkhe-crm-bridge",
+    "integration/arkhe-depin",
+    "integration/arkhe-p2p",
+    "integration/arkhe-network",
+    "integration/auth-md",
+    "integration/orkut",
+    "integration/arkhe-ollama",
+    "integration/arkhe-bugbounty",
+    "integration/arkhe-exec-adapter",
+    "integration/arkhe-ethercat-bus",
     "integrations/arkhe-python-runtime/bridge",
-    "apps/arkhe-ask"
+    "apps/arkhe-ask",
+    "p2p/crates/common/arkhe-p2p-core",
+    "p2p/crates/common/arkhe-tee",
+    "p2p/crates/common/arkhe-crypto",
+    "p2p/crates/common/arkhe-test-utils",
+    "p2p/crates/l1-distribution/arkhe-omninode-client",
+    "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
+    "p2p/crates/l1-distribution/arkhe-petals-adapter",
+    "p2p/crates/l2-provenance/arkhe-spice",
+    "p2p/crates/l2-provenance/arkhe-afir",
+    "p2p/crates/l2-provenance/arkhe-inference-router",
+    "p2p/crates/l3-evidence/arkhe-mobile-wer",
+    "p2p/crates/l3-evidence/arkhe-mobile-mmr",
+    "p2p/crates/l3-evidence/arkhe-mobile-verify",
+    "p2p/crates/l4-governance/arkhe-openclaw",
+    "p2p/crates/l4-governance/arkhe-ann-spec",
+    "p2p/crates/l4-governance/arkhe-ann-py",
+    "p2p/services/omninode",
+    "p2p/services/hyperspace-node",
+    "p2p/services/l4-governance-gateway",
+    "p2p/mobile/native",
+    "p2p/services/governance-sidecar",
+    "p2p/tests",
+    "p2p/arkhe-p2p-test",
+    "os/crates/arkhe-os-l10n",
+    "os/crates/arkhe-crypto-sharing",
+    "os/crates/arkhe-logos-blend",
+    "os/crates/arkhe-ipv7",
+    "os/crates/arkhe-os-core",
+    "os/crates/arkhe-os-config",
+    "os/crates/arkhe-os-modules",
+    "os/crates/arkhe-os-build",
+    "os/crates/arkhe-os-boot",
+    "os/crates/arkhe-os-verify",
+    "os/crates/arkhe-os-wormgraph",
+    "os/crates/arkhe-iso",
+    "os/crates/arkhe-image-builder",
+    "os/crates/arkhe-flock",
+    "os/crates/arkhe-consensus-tpm",
+    "os/crates/arkhe-ai-core",
+    "os/crates/arkhe-ai-context",
+    "os/crates/arkhe-ai-routing",
+    "os/crates/arkhe-ai-verify",
+    "os/crates/arkhe-ai-mcp",
+    "os/crates/arkhe-os-test",
+    "os/crates/arkhe-code-review",
+    "os/crates/arkhe-agents",
+    "os/crates/arkhe-eval",
+    "os/crates/arkhe-bughunter",
+    "os/crates/arkhe-web4",
+    "os/tools/mmr_oracle",
+    "os/crates/arkhe-dotnet",
+    "os/crates/arkhe-domains",
+    "os/crates/arkhe-pea",
+    "os/crates/arkhe-mobile",
+    "os/crates/arkhe-ffi",
+    "os/crates/arkhe-cli-tui",
+    "os/crates/arkhe-ventoy",
+    "os/crates/arkhe-hubble-ml",
+    "os/crates/arkhe-experiments",
+    "os/crates/arkhe-replay",
+    "os/crates/arkhe-e2e",
+    "os/crates/arkhe-exec",
+    "os/crates/arkhe-os-attest",
+    "solana/crates/arkhe-solana-billing",
+    "solana/crates/arkhe-provenance-mcp",
+    "solana/crates/arkhe-attestation",
+    "solana/crates/arkhe-finance",
+    "solana/crates/arkhe-boot"
   ],
   "skeleton_members": [
     "barrier/arkhe-barrier",
@@ -317,7 +386,7 @@
       "layer": "integration",
       "status": "local-prototype",
       "authority": false,
-      "description": "Pacote Node privado para provas e testes locais Solana/Meteora; referências externas em vendor_roots."
+      "description": "Pacote Node privado para provas e testes locais Solana/Meteora; refer\u00eancias externas em vendor_roots."
     },
     {
       "id": "near-agent-market",
@@ -345,6 +414,27 @@
       "path": "integration/arkhe-ethercat-bus",
       "layer": "integration",
       "status": "active-adapter",
+      "authority": false
+    },
+    {
+      "id": "p2p",
+      "path": "p2p",
+      "layer": "p2p",
+      "status": "active",
+      "authority": false
+    },
+    {
+      "id": "os",
+      "path": "os",
+      "layer": "os",
+      "status": "active",
+      "authority": false
+    },
+    {
+      "id": "solana",
+      "path": "solana",
+      "layer": "solana",
+      "status": "active",
       "authority": false
     }
   ],
@@ -421,39 +511,107 @@
   "dependency_walls": [
     {
       "id": "cognition-proposes",
-      "from_prefixes": ["cognition/"],
-      "forbids": ["arkhe-wormgraph", "arkhe-memory", "arkhe-kernel", "arkhe-chain", "arkhe-sql", "arkhe-barrier", "arkhe-state", "arkhe-gate"]
+      "from_prefixes": [
+        "cognition/"
+      ],
+      "forbids": [
+        "arkhe-wormgraph",
+        "arkhe-memory",
+        "arkhe-kernel",
+        "arkhe-chain",
+        "arkhe-sql",
+        "arkhe-barrier",
+        "arkhe-state",
+        "arkhe-gate"
+      ]
     },
     {
       "id": "verification-does-not-authorize",
-      "from_prefixes": ["verification/crates/"],
-      "forbids": ["arkhe-kernel", "arkhe-wormgraph", "arkhe-memory", "arkhe-chain", "arkhe-barrier", "arkhe-state", "arkhe-gate"]
+      "from_prefixes": [
+        "verification/crates/"
+      ],
+      "forbids": [
+        "arkhe-kernel",
+        "arkhe-wormgraph",
+        "arkhe-memory",
+        "arkhe-chain",
+        "arkhe-barrier",
+        "arkhe-state",
+        "arkhe-gate"
+      ]
     },
     {
       "id": "evidence-is-history",
-      "from_prefixes": ["evidence/"],
-      "forbids": ["arkhe-kernel", "arkhe-chain", "arkhe-barrier", "arkhe-state", "arkhe-gate", "arkhe-agent", "arkhe-perception", "arkhe-rag", "arkhe-metacognition", "arkhe-world-model", "arkhe-learning", "arkhe-cognition-sdk"]
+      "from_prefixes": [
+        "evidence/"
+      ],
+      "forbids": [
+        "arkhe-kernel",
+        "arkhe-chain",
+        "arkhe-barrier",
+        "arkhe-state",
+        "arkhe-gate",
+        "arkhe-agent",
+        "arkhe-perception",
+        "arkhe-rag",
+        "arkhe-metacognition",
+        "arkhe-world-model",
+        "arkhe-learning",
+        "arkhe-cognition-sdk"
+      ]
     },
     {
       "id": "resume-is-not-history",
-      "from_prefixes": ["state/"],
-      "forbids": ["arkhe-wormgraph", "arkhe-memory", "arkhe-chain", "arkhe-kernel", "arkhe-sql"]
+      "from_prefixes": [
+        "state/"
+      ],
+      "forbids": [
+        "arkhe-wormgraph",
+        "arkhe-memory",
+        "arkhe-chain",
+        "arkhe-kernel",
+        "arkhe-sql"
+      ]
     },
     {
       "id": "consensus-is-not-the-gate",
-      "from_members": ["kernel/arkhe-chain"],
-      "groups": ["dependencies", "build-dependencies"],
-      "forbids": ["arkhe-kernel", "arkhe-barrier", "arkhe-state", "arkhe-wormgraph"]
+      "from_members": [
+        "kernel/arkhe-chain"
+      ],
+      "groups": [
+        "dependencies",
+        "build-dependencies"
+      ],
+      "forbids": [
+        "arkhe-kernel",
+        "arkhe-barrier",
+        "arkhe-state",
+        "arkhe-wormgraph"
+      ]
     },
     {
       "id": "runtime-does-not-release",
-      "from_members": ["orchestration/arkhe-runtime"],
-      "forbids": ["arkhe-barrier", "arkhe-state", "arkhe-gate"]
+      "from_members": [
+        "orchestration/arkhe-runtime"
+      ],
+      "forbids": [
+        "arkhe-barrier",
+        "arkhe-state",
+        "arkhe-gate"
+      ]
     },
     {
       "id": "policy-does-not-record",
-      "from_members": ["governance/arkhe-governance"],
-      "forbids": ["arkhe-barrier", "arkhe-state", "arkhe-gate", "arkhe-wormgraph", "arkhe-chain"]
+      "from_members": [
+        "governance/arkhe-governance"
+      ],
+      "forbids": [
+        "arkhe-barrier",
+        "arkhe-state",
+        "arkhe-gate",
+        "arkhe-wormgraph",
+        "arkhe-chain"
+      ]
     }
   ],
   "unpinned_client": {
@@ -469,7 +627,10 @@
     "id": "none",
     "frozen": false,
     "human_hours": null,
-    "write_set_excludes": ["eval/tasks", "eval/verifiers"]
+    "write_set_excludes": [
+      "eval/tasks",
+      "eval/verifiers"
+    ]
   },
   "formal_proof": {
     "path": "formal/proof/NONE",
@@ -478,21 +639,42 @@
   "receipt": {
     "file": "orchestration/arkhe-runtime/src/lib.rs",
     "function": "commit_proposed_work",
-    "forbids": ["Command", "std::process", "tokio::process", "arkhe_barrier", "arkhe_gate", "arkhe_state"]
+    "forbids": [
+      "Command",
+      "std::process",
+      "tokio::process",
+      "arkhe_barrier",
+      "arkhe_gate",
+      "arkhe_state"
+    ]
   },
   "unwired_sources": {
-    "trees": ["kernel/arkhe-kernel/src", "kernel/arkhe-core/src", "governance/arkhe-governance/src"],
-    "forbids": ["arkhe_barrier", "arkhe_state"]
+    "trees": [
+      "kernel/arkhe-kernel/src",
+      "kernel/arkhe-core/src",
+      "governance/arkhe-governance/src"
+    ],
+    "forbids": [
+      "arkhe_barrier",
+      "arkhe_state"
+    ]
   },
   "process_launch": {
     "tree": "orchestration/arkhe-runtime/src",
     "token": "Command::new",
-    "allowed": ["orchestration/arkhe-runtime/src/preview/executor.rs"]
+    "allowed": [
+      "orchestration/arkhe-runtime/src/preview/executor.rs"
+    ]
   },
   "event_decision": {
     "file": "kernel/arkhe-kernel/src/lib.rs",
     "function": "decide_event",
-    "requires": ["reason == DecisionReason::RuleAllowed", "Decision::Allow", "Decision::Reject", "self.emergency_stop"]
+    "requires": [
+      "reason == DecisionReason::RuleAllowed",
+      "Decision::Allow",
+      "Decision::Reject",
+      "self.emergency_stop"
+    ]
   },
   "authorization_allow": {
     "file": "kernel/arkhe-kernel/src/lib.rs",
@@ -504,52 +686,112 @@
     "field": "emergency_stop: bool",
     "forbid_setter": "set_emergency_stop",
     "tree": "kernel/arkhe-kernel/src",
-    "forbids": ["SIGSTOP", "SIGKILL", "Command::new", "libc::kill"]
+    "forbids": [
+      "SIGSTOP",
+      "SIGKILL",
+      "Command::new",
+      "libc::kill"
+    ]
   },
   "unsigned_producers": {
-    "prefixes": ["cognition/"],
+    "prefixes": [
+      "cognition/"
+    ],
     "token": "SigningKey"
   },
   "pure_verifier": {
     "member": "verification/crates/arkhe-verify-core",
-    "forbid_dependencies": ["reqwest", "tokio", "sqlx", "chrono", "rusqlite", "arkhe-sql", "arkhe-kernel"],
-    "src_forbids": ["std::fs", "std::net", "std::time", "SystemTime", "AuthorizationDecision::Allow", "Decision::Allow"]
+    "forbid_dependencies": [
+      "reqwest",
+      "tokio",
+      "sqlx",
+      "chrono",
+      "rusqlite",
+      "arkhe-sql",
+      "arkhe-kernel"
+    ],
+    "src_forbids": [
+      "std::fs",
+      "std::net",
+      "std::time",
+      "SystemTime",
+      "AuthorizationDecision::Allow",
+      "Decision::Allow"
+    ]
   },
   "formal_spec": {
     "path": "formal/spec/admit.tla",
-    "requires": ["TLC-checked", "Unmediated", "AlwaysUnmediated"],
-    "forbids": ["= \"Released\""]
+    "requires": [
+      "TLC-checked",
+      "Unmediated",
+      "AlwaysUnmediated"
+    ],
+    "forbids": [
+      "= \"Released\""
+    ]
   },
   "skeleton_texts": [
     {
       "path": "barrier/arkhe-barrier/src/preempt.rs",
-      "requires": ["NotImplemented"],
-      "forbids": ["SIGSTOP", "SIGKILL", "Command::new", "libc::kill"]
+      "requires": [
+        "NotImplemented"
+      ],
+      "forbids": [
+        "SIGSTOP",
+        "SIGKILL",
+        "Command::new",
+        "libc::kill"
+      ]
     },
     {
       "path": "formal/spec/resume.tla",
-      "requires": ["TLC-checked", "NotImplemented", "DeterministicResume"],
-      "forbids": ["= \"Resumed\""]
+      "requires": [
+        "TLC-checked",
+        "NotImplemented",
+        "DeterministicResume"
+      ],
+      "forbids": [
+        "= \"Resumed\""
+      ]
     },
     {
       "path": "formal/spec/decide.tla",
-      "requires": ["TLC-checked", "RuleAllowed", "AllowRequiresRuleAllowed"],
-      "forbids": ["= \"AlwaysAllow\""]
+      "requires": [
+        "TLC-checked",
+        "RuleAllowed",
+        "AllowRequiresRuleAllowed"
+      ],
+      "forbids": [
+        "= \"AlwaysAllow\""
+      ]
     },
     {
       "path": "formal/refine/state.txt",
-      "requires": ["TLC-checked"],
-      "forbids": ["theorem accepted"]
+      "requires": [
+        "TLC-checked"
+      ],
+      "forbids": [
+        "theorem accepted"
+      ]
     },
     {
       "path": "formal/refine/decide.txt",
-      "requires": ["TLC-checked", "RuleAllowed"],
-      "forbids": ["theorem accepted"]
+      "requires": [
+        "TLC-checked",
+        "RuleAllowed"
+      ],
+      "forbids": [
+        "theorem accepted"
+      ]
     },
     {
       "path": "eval/verifiers/refuse.py",
-      "requires": ["not scored"],
-      "forbids": ["score ="]
+      "requires": [
+        "not scored"
+      ],
+      "forbids": [
+        "score ="
+      ]
     }
   ],
   "model_client": {
@@ -565,15 +807,36 @@
   },
   "mmr_reexport": {
     "reexport": "storage/sql/crates/arkhe-sql/src/mmr/profile.rs",
-    "defines": ["pub const PROFILE_ID", "pub const PROFILE_VERSION", "pub const PROFILE_DIGEST_HEX", "pub fn mmr_size"],
-    "names": ["mmr_size", "PROFILE_DIGEST_HEX", "PROFILE_ID", "PROFILE_VERSION"],
+    "defines": [
+      "pub const PROFILE_ID",
+      "pub const PROFILE_VERSION",
+      "pub const PROFILE_DIGEST_HEX",
+      "pub fn mmr_size"
+    ],
+    "names": [
+      "mmr_size",
+      "PROFILE_DIGEST_HEX",
+      "PROFILE_ID",
+      "PROFILE_VERSION"
+    ],
     "tree": "storage/sql/crates/arkhe-sql/src",
-    "forbid_local": ["pub const PROFILE_ID", "pub const PROFILE_VERSION", "pub const PROFILE_DIGEST_HEX", "pub fn mmr_size"]
+    "forbid_local": [
+      "pub const PROFILE_ID",
+      "pub const PROFILE_VERSION",
+      "pub const PROFILE_DIGEST_HEX",
+      "pub fn mmr_size"
+    ]
   },
   "health_scaffold": {
     "file": "integrations/mcp-server/src/index.js",
-    "requires": ["authority: \"none\"", "createHealthServer"],
-    "forbids": ["decide_event", "AuthorizationDecision"]
+    "requires": [
+      "authority: \"none\"",
+      "createHealthServer"
+    ],
+    "forbids": [
+      "decide_event",
+      "AuthorizationDecision"
+    ]
   },
   "work_identity": {
     "types": {
@@ -582,11 +845,21 @@
     },
     "canonical": "kernel/arkhe-core/src/canonical.rs",
     "canonical_marker": "AKG-CBOR-v1",
-    "operational": ["scripts/live_runtime.py", "ops/runtime/Dockerfile"]
+    "operational": [
+      "scripts/live_runtime.py",
+      "ops/runtime/Dockerfile"
+    ]
   },
   "policy_verdict": {
     "definition": "governance/arkhe-governance/src/lib.rs",
-    "silent_prefixes": ["cognition/", "evidence/", "verification/crates/", "state/", "barrier/", "kernel/arkhe-gate"]
+    "silent_prefixes": [
+      "cognition/",
+      "evidence/",
+      "verification/crates/",
+      "state/",
+      "barrier/",
+      "kernel/arkhe-gate"
+    ]
   },
   "source_maps": [
     "docs/architecture/moves.json",
@@ -596,62 +869,62 @@
   "vendor_roots": [
     {
       "path": "integrations/solana-proof/output/meteora-dbc-program",
-      "reason": "Checkout externo Meteora DBC para referência e testes do protótipo Solana; não integra o workspace Arkhe.",
+      "reason": "Checkout externo Meteora DBC para refer\u00eancia e testes do prot\u00f3tipo Solana; n\u00e3o integra o workspace Arkhe.",
       "upstream": "https://github.com/MeteoraAg/dynamic-bonding-curve"
     }
   ],
   "independent_workspaces": [
     {
       "path": "apps/arkhe-shmup/backend",
-      "reason": "Backend do jogo; workspace e lockfile próprios, fora do build unificado."
+      "reason": "Backend do jogo; workspace e lockfile pr\u00f3prios, fora do build unificado."
     },
     {
       "path": "apps/arkhe-shmup-unity/Tests/Conformance/native",
-      "reason": "Harness nativo de conformidade Unity; workspace próprio."
+      "reason": "Harness nativo de conformidade Unity; workspace pr\u00f3prio."
     },
     {
       "path": "integration/arkhe-kya",
-      "reason": "Experimento KYA com crates próprias e lockfile independente."
+      "reason": "Experimento KYA com crates pr\u00f3prias e lockfile independente."
     },
     {
       "path": "integration/arkhe-pix",
-      "reason": "Protótipo Pix com crates próprias e lockfile independente."
+      "reason": "Prot\u00f3tipo Pix com crates pr\u00f3prias e lockfile independente."
     },
     {
       "path": "integration/arkhe-ritual",
-      "reason": "Experimento isolado com workspace próprio."
+      "reason": "Experimento isolado com workspace pr\u00f3prio."
     },
     {
       "path": "integrations/superapp-pilot",
-      "reason": "Piloto SuperApp com workspace próprio."
+      "reason": "Piloto SuperApp com workspace pr\u00f3prio."
     },
     {
       "path": "work/nixpkgs-arkhe-integration/arkhe/source",
-      "reason": "Snapshot de fonte consumido pelo flake Nix; cópia, não autoridade."
+      "reason": "Snapshot de fonte consumido pelo flake Nix; c\u00f3pia, n\u00e3o autoridade."
     },
     {
       "path": "work/rbb-arkhe/arkhe/protocol",
-      "reason": "Protocolo Arkhe-RBB com workspace próprio."
+      "reason": "Protocolo Arkhe-RBB com workspace pr\u00f3prio."
     },
     {
       "path": "integration/salesforce-arkhe-integration/native",
-      "reason": "Cópia nativa do bridge Salesforce, com workspace e lock próprios. Não é o crate ativo integration/arkhe-crm-bridge."
+      "reason": "C\u00f3pia nativa do bridge Salesforce, com workspace e lock pr\u00f3prios. N\u00e3o \u00e9 o crate ativo integration/arkhe-crm-bridge."
     },
     {
       "path": "work/a1-pr",
-      "reason": "Pacote isolado de cadeia com cópias locais dos crates e lock próprio. Não substitui kernel/arkhe-chain."
+      "reason": "Pacote isolado de cadeia com c\u00f3pias locais dos crates e lock pr\u00f3prio. N\u00e3o substitui kernel/arkhe-chain."
     },
     {
       "path": "work/arkhe-chain-devnet",
-      "reason": "Pacote isolado de devnet com cópias locais dos crates e lock próprio. Não substitui kernel/arkhe-chain."
+      "reason": "Pacote isolado de devnet com c\u00f3pias locais dos crates e lock pr\u00f3prio. N\u00e3o substitui kernel/arkhe-chain."
     },
     {
       "path": "packaging/core",
-      "reason": "Core empacotado das semanas 0 a 6: recibo, armazenamento em diretório e endpoint de verificação. Workspace e lock próprios. Não substitui o runtime nem o verify-core."
+      "reason": "Core empacotado das semanas 0 a 6: recibo, armazenamento em diret\u00f3rio e endpoint de verifica\u00e7\u00e3o. Workspace e lock pr\u00f3prios. N\u00e3o substitui o runtime nem o verify-core."
     },
     {
       "path": "verification/c2pa-sidecar",
-      "reason": "Sidecar nativo isolado baseado em c2pa-rs para validação padrão COSE_Sign1, X.509 e JUMBF offline; mantém arkhe-verify-core e o bundle WASM livres de dependências X.509."
+      "reason": "Sidecar nativo isolado baseado em c2pa-rs para valida\u00e7\u00e3o padr\u00e3o COSE_Sign1, X.509 e JUMBF offline; mant\u00e9m arkhe-verify-core e o bundle WASM livres de depend\u00eancias X.509."
     }
   ]
 }

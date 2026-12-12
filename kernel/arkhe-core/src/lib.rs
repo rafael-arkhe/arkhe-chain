@@ -18,3 +18,8 @@ pub use digest::Digest32;
 
 pub mod canonical;
 pub use canonical::CanonicalEncode;
+
+pub mod invariants;
+pub use invariants::{
+    ArkheInvariant, EnforcementLayer, InvariantDomain, InvariantMetadata, VerificationOutcome,
+};

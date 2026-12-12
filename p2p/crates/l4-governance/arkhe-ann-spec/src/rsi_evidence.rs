@@ -935,16 +935,6 @@ mod tests {
                 winding_index: acc.winding_index(),
             });
         }
-        let tags = bundle.nostr_event.tags.as_ref().ok_or_else(|| {
-            RsiEvidenceError::UnsignedOrUnboundTelemetry("ausência de nostr_event.tags".to_string())
-        })?;
-        let declared_id_hex = bundle.nostr_event.id.as_deref().ok_or_else(|| {
-            RsiEvidenceError::UnsignedOrUnboundTelemetry("ausência de nostr_event.id".to_string())
-        })?;
-        let declared_id = parse_digest("nostr_event.id", declared_id_hex)?;
-        let sig_hex = bundle.nostr_event.sig.as_deref().ok_or_else(|| {
-            RsiEvidenceError::UnsignedOrUnboundTelemetry("ausência de nostr_event.sig".to_string())
-        })?;
 
         let policy_digest = compute_policy_digest(&bundle_bounds).unwrap().to_hex();
         let mut content = RsiNostrContent {
@@ -988,6 +978,7 @@ mod tests {
             seed: 42,
             steps: records,
         }
+    }
 
     #[test]
     fn test_scale_metric_round_half_to_even() {
