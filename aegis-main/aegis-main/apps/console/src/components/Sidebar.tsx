@@ -459,11 +459,57 @@ function RoomContextMenu({
 }
 
 /** Pick members and an optional Work/Personal/project context, then create. */
-function NewRoomPanel({ onClose }: { onClose: () => void }) {
+export function NewRoomPanel({ onClose }: { onClose: () => void }) {
   const { state, dispatch } = useStore();
   const [name, setName] = useState("");
   const [section, setSection] = useState("");
   const [picked, setPicked] = useState<Set<string>>(new Set());
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const nameInputRef = useRef<HTMLInputElement>(null);
+  const closeAction = useRef(onClose);
+  closeAction.current = onClose;
+
+  useEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    nameInputRef.current?.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeAction.current();
+        return;
+      }
+      if (event.key === "Tab") {
+        const controls = dialogRef.current?.querySelectorAll<HTMLElement>(
+          'input:not([disabled]), button:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        if (!controls?.length) {
+          event.preventDefault();
+          dialogRef.current?.focus();
+          return;
+        }
+        const first = controls[0]!;
+        const last = controls[controls.length - 1]!;
+        const active = document.activeElement;
+        if (event.shiftKey) {
+          if (active === first || !dialogRef.current?.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !dialogRef.current?.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      if (opener?.isConnected && opener !== document.body) {
+        opener.focus();
+      }
+    };
+  }, []);
+
   const bots = state.bots.filter((b) => !b.hidden);
   const toggle = (id: string) =>
     setPicked((prev) => {
@@ -488,19 +534,29 @@ function NewRoomPanel({ onClose }: { onClose: () => void }) {
       className="fixed inset-0 z-40 flex items-center justify-center bg-black/40"
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
-      <div className="w-[340px] rounded-2xl border border-hairline/50 bg-card p-4 shadow-2xl">
-        <div className="mb-3 text-[15px] font-semibold text-ink">{t("sidebar.newChannel.title")}</div>
+      <div
+        ref={dialogRef}
+        role="dialog"
+        tabIndex={-1}
+        aria-modal="true"
+        aria-labelledby="new-room-dialog-title"
+        className="w-[340px] rounded-2xl border border-hairline/50 bg-card p-4 shadow-2xl"
+      >
+        <h2 id="new-room-dialog-title" className="mb-3 text-[15px] font-semibold text-ink">
+          {t("sidebar.newChannel.title")}
+        </h2>
         <input
+          ref={nameInputRef}
           autoFocus
           maxLength={100}
           value={name}
           onChange={(e) => setName(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter") create();
-            if (e.key === "Escape") onClose();
           }}
           placeholder={t("sidebar.newChannel.name")}
-          className="mb-3 w-full rounded-lg bg-raised/70 px-3 py-2 text-[14px] text-ink placeholder:text-ink-secondary focus:outline-none"
+          aria-label={t("sidebar.newChannel.name")}
+          className="mb-3 w-full rounded-lg border border-transparent bg-raised/70 px-3 py-2 text-[14px] text-ink placeholder:text-ink-secondary"
         />
         <input
           value={section}
@@ -508,11 +564,10 @@ function NewRoomPanel({ onClose }: { onClose: () => void }) {
           onChange={(e) => setSection(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter") create();
-            if (e.key === "Escape") onClose();
           }}
           placeholder={t("sidebar.newChannel.context")}
           aria-label={t("sidebar.newChannel.contextAria")}
-          className="mb-3 w-full rounded-lg bg-raised/70 px-3 py-2 text-[14px] text-ink placeholder:text-ink-secondary focus:outline-none"
+          className="mb-3 w-full rounded-lg border border-transparent bg-raised/70 px-3 py-2 text-[14px] text-ink placeholder:text-ink-secondary"
         />
         <BotPickerList
           bots={bots}
