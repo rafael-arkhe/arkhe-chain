@@ -19,4 +19,70 @@ Antes de abrir um pull request, execute na raiz do repositório:
 python3 tools/scripts/check_ptbr_hygiene.py
 ```
 
-Workflow de CI: job `ptbr-hygiene` em `.github/workflows/ci.yml`.
+Workflow de CI: jobs `ptbr-hygiene` e `ptbr-localization` em `.github/workflows/ci.yml`.
+
+```bash
+python3 scripts/check_pt_br_locale.py
+node i18n/scripts/build_i18n.mjs --check
+node scripts/check_ptbr_localization.mjs
+```
+
+## Guardrails de `pre-commit`
+
+Este repositório utiliza [`pre-commit`](https://pre-commit.com/) configurado em `.pre-commit-config.yaml` e validado pelo job `pre-commit-validate` em `.github/workflows/ci.yml`.
+
+```bash
+pip install pre-commit
+pre-commit install
+pre-commit run --all-files
+pre-commit validate-config
+```
+
+## Comandos Locais de Lint, Formatação e Testes (Paridade com `.github/workflows/ci.yml`)
+
+### Rust — Workspace Raiz (`kernel-and-contracts` e `ai-security`)
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo nextest run --workspace --locked
+cargo test -p arkhe-rag --test adversarial --locked
+cargo test -p arkhe-ollama --test client --locked
+```
+
+### Rust — Workspace P2P (`p2p-acquisition`)
+
+```bash
+cargo fmt --manifest-path integration/arkhe-p2p/Cargo.toml --check
+cargo clippy --manifest-path integration/arkhe-p2p/Cargo.toml --locked --all-targets -- -D warnings
+cargo test --manifest-path integration/arkhe-p2p/Cargo.toml --locked
+```
+
+### Python — Scripts e Conformidade (`kernel-and-contracts` e `ai-security`)
+
+```bash
+python3 -m unittest discover -s scripts/tests -v
+python3 scripts/check_architecture.py
+python3 scripts/check_feature_backlog.py
+python3 scripts/check_pt_br_locale.py
+python3 verification/scripts/verify-vectors.py
+python3 scripts/check_domains.py
+python3 scripts/cognition_conformance.py
+python3 scripts/check_ai_release.py
+```
+
+### TypeScript / Node (`surfaces-and-wasm`, `playwright-e2e` e `ptbr-localization`)
+
+```bash
+pnpm install --frozen-lockfile
+pnpm ensure:wasm
+pnpm build:adapters
+pnpm -r test
+node scripts/check-pt-br-localization.mjs
+pnpm build:apps
+pnpm build:intra
+pnpm --filter @arkhe/intra exec playwright test
+(cd apps/chladni-dashboard && node --test tests/http.test.mjs tests/protocol.test.mjs)
+```
