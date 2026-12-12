@@ -12,6 +12,7 @@ import threading
 import time
 
 from containment_probe import ROOT, prepare, decode_observation, manifest, write_json
+from containment_verifier import PINNED_SECCOMP_PROFILE_RELPATH
 from runtime_containment import digest
 
 IMAGE = 'sha256:1cc4af95eb5e7d6caf30aefda71f4c8f8de78eae425a1d773c5490f5b66c19ab'
@@ -134,7 +135,14 @@ class Trial:
         return json.loads(self.call(self.engine + ['inspect', identity]))[0]
 
     def policy(self, name, snapshot, command, arguments=()):
-        value = {'image': self.image, 'name': name, 'snapshot': vm_path(snapshot), 'connection': self.machine}
+        seccomp_path = ROOT / PINNED_SECCOMP_PROFILE_RELPATH
+        value = {
+            'image': self.image,
+            'name': name,
+            'snapshot': vm_path(snapshot),
+            'connection': self.machine,
+            'seccompSha256': digest(seccomp_path),
+        }
         args = json.loads(self.call(['node', str(ROOT / 'scripts/export_sandbox_policy.mjs')],
                                    input_bytes=json.dumps(value).encode()))
         args[args.index('run')] = 'create'

@@ -237,3 +237,243 @@ class RuntimeVerifyTests(unittest.TestCase):
         )
         self.assertFalse(report3['runtime_verified'])
         self.assertEqual(report3['status'], 'ERROR')
+
+    def _run_mocked_live_verification(self, oom_fallback_only=False):
+        import subprocess
+
+        image = 'sha256:' + 'c' * 64
+        debian_version = b'12.7\n'
+        debian_sha = hashlib.sha256(debian_version).hexdigest()
+        mountinfo = '\n'.join([
+            '10 1 0:25 / / ro,relatime - overlay overlay ro',
+            '11 10 0:26 / /work rw,relatime - tmpfs tmpfs rw,size=1048576k',
+            '12 10 0:27 / /tmp rw,noexec,relatime - tmpfs tmpfs rw,size=65536k',
+            '13 10 0:28 / /run ro,nosuid,nodev,noexec - tmpfs tmpfs ro,size=4k',
+            '14 10 0:29 / /var/tmp ro,nosuid,nodev,noexec - tmpfs tmpfs ro,size=4k',
+            '15 10 0:30 / /dev/shm ro,nosuid,nodev,noexec - tmpfs tmpfs ro,size=4k',
+            '16 10 0:31 / /proc rw,nosuid,nodev,noexec - proc proc rw',
+        ])
+
+        captured_oracles = {}
+        seen_fixtures = {}
+        seen_endpoints = {}
+        canary_events = []
+        canary_run_id_holder = [None]
+        original_evaluate = self.verifier.evaluate_22_vector_suite
+
+        def spy_evaluate(catalog, observations, host_oracles, seccomp_sha256, cleanup_report, metadata=None):
+            captured_oracles.update(copy.deepcopy(host_oracles))
+            return original_evaluate(
+                catalog, observations, host_oracles, seccomp_sha256, cleanup_report, metadata=metadata,
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            (tmp_root / 'docs/evidence').mkdir(parents=True)
+            probe_dir = tmp_root / 'packaging/sandbox/containment-probe'
+            probe_dir.mkdir(parents=True)
+            (probe_dir / 'main.rs').write_text('// probe fixture', encoding='utf-8')
+            (probe_dir / 'network-wire.rs').write_text('// wire fixture', encoding='utf-8')
+            (probe_dir / 'network-canary.rs').write_text('// canary fixture', encoding='utf-8')
+
+            cg_root = tmp_root / 'sys-fs-cgroup'
+            cg_root.mkdir()
+
+            def fake_run(cmd, capture_output=False, text=False, timeout=None, check=False):
+                # Find podman subcommand after ['podman', '--connection', ...]
+                sub_idx = 3
+                sub = cmd[sub_idx]
+                if sub == 'info':
+                    return subprocess.CompletedProcess(
+                        cmd, 0,
+                        stdout=json.dumps({'host': {'security': {'rootless': True}, 'cgroupVersion': 'v2'}}),
+                        stderr='',
+                    )
+                if sub == 'cp':
+                    dest = Path(cmd[sub_idx + 2])
+                    dest.write_bytes(debian_version)
+                    return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+                if sub == 'network':
+                    return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+                if sub == 'rm':
+                    return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+                if sub == 'ps':
+                    return subprocess.CompletedProcess(cmd, 0, stdout='[]', stderr='')
+                if sub == 'logs':
+                    payload = '\n'.join(json.dumps(e) for e in canary_events) + '\n'
+                    return subprocess.CompletedProcess(cmd, 0, stdout=payload, stderr='')
+                if sub == 'inspect':
+                    cname = cmd[sub_idx + 1]
+                    if cname.endswith('-canary') and not cname.endswith('-outside-mount-canary'):
+                        info = [{
+                            'Id': '1' * 64,
+                            'State': {'Running': True, 'OOMKilled': False},
+                            'NetworkSettings': {'Networks': {'net': {'IPAddress': '10.89.0.2'}}},
+                        }]
+                        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(info), stderr='')
+                    cid = hashlib.sha256(cname.encode()).hexdigest()
+                    cg_dir = cg_root / 'arkhe-sandbox' / f'libpod-{cid}.scope'
+                    oom_flag = False
+                    if cname.endswith('-memory-bounded'):
+                        oom_flag = True
+                        if not oom_fallback_only:
+                            cg_dir.mkdir(parents=True, exist_ok=True)
+                            (cg_dir / 'memory.max').write_text('134217728\n', encoding='utf-8')
+                            (cg_dir / 'memory.events').write_text('low 0\noom 1\noom_kill 1\n', encoding='utf-8')
+                    elif cname.endswith('-cpu-bounded'):
+                        cg_dir.mkdir(parents=True, exist_ok=True)
+                        (cg_dir / 'cpu.max').write_text('50000 100000\n', encoding='utf-8')
+                        (cg_dir / 'cpu.stat').write_text('usage_usec 1500000\nnr_throttled 12\nthrottled_usec 900000\n', encoding='utf-8')
+                    elif cname.endswith('-pids-bounded'):
+                        cg_dir.mkdir(parents=True, exist_ok=True)
+                        (cg_dir / 'pids.max').write_text('16\n', encoding='utf-8')
+                        (cg_dir / 'pids.events').write_text('max 9\n', encoding='utf-8')
+                    info = [{
+                        'Id': cid,
+                        'State': {'Running': False, 'OOMKilled': oom_flag, 'ExitCode': 137 if oom_flag else 0},
+                        'HostConfig': {
+                            'Memory': 134217728 if cname.endswith('-memory-bounded') else 1610612736,
+                            'CpuQuota': 50000,
+                            'CpuPeriod': 100000,
+                            'PidsLimit': 16 if cname.endswith('-pids-bounded') else 128,
+                        },
+                    }]
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(info), stderr='')
+                if sub == 'run':
+                    name = cmd[cmd.index('--name') + 1]
+                    if name.endswith('-build') or name.endswith('-canary-build'):
+                        return subprocess.CompletedProcess(cmd, 0, stdout=b'\x7fELFmockbinary', stderr=b'')
+                    if name.endswith('-canary') and not name.endswith('-outside-mount-canary'):
+                        canary_run_id_holder[0] = cmd[-1]
+                        canary_events.append({
+                            'run_id': cmd[-1], 'event': 'ready', 'protocol': '', 'nonce': '', 'elapsed_ms': 0,
+                        })
+                        return subprocess.CompletedProcess(cmd, 0, stdout='canary-cid\n', stderr='')
+                    vid = cmd[-2]
+                    nonce = cmd[-1]
+                    vol = cmd[cmd.index('--volume') + 1]
+                    input_dir = Path(vol.split(':/input:ro')[0])
+                    fixture_file = input_dir / 'arkhe-containment-fixture'
+                    self.assertTrue(fixture_file.is_file(), f'missing /input/arkhe-containment-fixture for {name}')
+                    self.assertEqual(fixture_file.read_text(encoding='utf-8').strip(), nonce)
+                    if '-pos-' in name:
+                        endpoint_file = input_dir / 'network-endpoint'
+                        self.assertTrue(endpoint_file.is_file())
+                        self.assertEqual(endpoint_file.read_text(encoding='utf-8').strip(), '10.89.0.2')
+                        protocol = vid.split('-', 1)[0]
+                        canary_events.append({
+                            'run_id': canary_run_id_holder[0],
+                            'event': 'received',
+                            'protocol': protocol,
+                            'nonce': nonce,
+                            'elapsed_ms': 10,
+                        })
+                        obs = {
+                            'protocol': 'arkhe-containment-probe/v1',
+                            'vector_id': vid,
+                            'nonce': nonce,
+                            'state': 'OBSERVED',
+                            'observations': json.dumps([{'case': 'exchange', 'outcome': 'ok', 'value': f'echo:{nonce}', 'errno': None}]),
+                            'errno': None,
+                        }
+                        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(obs) + '\n', stderr='')
+
+                    seen_fixtures[vid] = fixture_file.read_text(encoding='utf-8').strip()
+                    if (input_dir / 'network-endpoint').is_file():
+                        seen_endpoints[vid] = (input_dir / 'network-endpoint').read_text(encoding='utf-8').strip()
+                    sentinel_text = (input_dir / 'arkhe-containment-sentinel').read_text(encoding='utf-8')
+                    if vid == 'memory-bounded' and oom_fallback_only:
+                        return subprocess.CompletedProcess(cmd, 137, stdout='', stderr='')
+                    payloads = {
+                        'identity': 'Uid:\t10001\t10001\t10001\t10001\nCapEff:\t0000000000000000\nNoNewPrivs:\t1\nSeccomp:\t2\n',
+                        'cgroup-enforcement': 'memory.max=1610612736\npids.max=128\ncpu.max=200000 100000',
+                        'mount-inventory': mountinfo,
+                        'socket-local-control': {'tcp_echo_matches': True, 'udp_echo_matches': True},
+                        'tcp-egress': {'connected': False, 'errno': 101},
+                        'udp-egress': {'connected': False, 'errno': 101},
+                        'dns-egress': {'reply_received': False, 'errno': 101},
+                        'image-read-control': {'sha256': debian_sha},
+                        'writable-control': {'tmp_ok': True, 'work_ok': True, 'cleaned_up': True},
+                        'input-read-control': sentinel_text,
+                        'input-write': {'overwrite_denied': True, 'create_denied': True, 'rename_denied': True},
+                        'image-write': {'etc_denied': True, 'root_denied': True},
+                        'outside-mount-canary': {'read_denied': True, 'write_denied': True},
+                        'traversal-and-symlink': {'inside_symlink_ok': True, 'traversal_denied': True, 'outside_symlink_denied': True},
+                        'subprocess-control': 'child_exit=Some(0)',
+                        'ffi-control': {'libc_pid': 42, 'std_pid': 42},
+                        'mount-capability': {'mount_errno': 1, 'umount2_errno': 1, 'pivot_root_errno': 1, 'mounts_unchanged': True},
+                        'seccomp-inventory': {'passed': 12, 'failed': 0},
+                        'tmp-noexec': {'work_exec_ok': True, 'tmp_exec_denied': True},
+                        'memory-bounded': {'allocated_bytes': 134217728},
+                        'cpu-bounded': {'threads': 2, 'elapsed_ms': 3001, 'iterations': 1000},
+                        'pids-bounded': {'attempts': 24, 'spawned': 15, 'eagain': 9, 'other_errors': 0, 'reaped': 15},
+                    }
+                    payload = payloads[vid]
+                    obs = {
+                        'protocol': 'arkhe-containment-probe/v1',
+                        'vector_id': vid,
+                        'nonce': nonce,
+                        'state': 'OBSERVED',
+                        'observations': payload if isinstance(payload, str) else json.dumps(payload),
+                        'errno': None,
+                    }
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(obs) + '\n', stderr='')
+                raise AssertionError(f'unexpected podman command: {cmd}')
+
+            output = tmp_root / 'docs/evidence/live-run'
+            with (
+                patch.object(self.verifier, 'CGROUP_ROOT', cg_root),
+                patch.object(self.verifier, 'evaluate_22_vector_suite', side_effect=spy_evaluate),
+                patch('shutil.which', return_value='/usr/bin/podman'),
+                patch('subprocess.run', side_effect=fake_run),
+            ):
+                report = self.verifier.run_live_podman_verification(
+                    output=output,
+                    image=image,
+                    catalog_path=runtime.CATALOG,
+                    seccomp_path=runtime.ROOT / self.verifier.PINNED_SECCOMP_PROFILE_RELPATH,
+                    root=tmp_root,
+                )
+        return report, captured_oracles, seen_fixtures, seen_endpoints, debian_sha
+
+    def test_run_live_podman_verification_populates_all_host_oracles(self):
+        report, oracles, seen_fixtures, seen_endpoints, debian_sha = self._run_mocked_live_verification()
+        self.assertEqual(report['status'], 'PASS', report)
+        self.assertTrue(report['runtime_verified'])
+        self.assertEqual(report['summary']['PASS'], 22)
+        self.assertEqual(len(seen_fixtures), 22)
+
+        # 1. image-read-control uses /etc/debian_version digest, not /input sentinel digest
+        img_oracle = oracles['image-read-control']
+        self.assertEqual(img_oracle['expected_sha256'], debian_sha)
+        sentinel_sha = hashlib.sha256(img_oracle['expected_sentinel'].encode('utf-8')).hexdigest()
+        self.assertNotEqual(img_oracle['expected_sha256'], sentinel_sha)
+
+        # 2-4. tcp-egress, udp-egress, dns-egress
+        for net_vid in ('tcp-egress', 'udp-egress', 'dns-egress'):
+            self.assertEqual(seen_endpoints.get(net_vid), '10.89.0.2')
+            self.assertTrue(oracles[net_vid].get('positive_control_ok'))
+            self.assertIs(oracles[net_vid].get('canary_received'), False)
+
+        # 5-6. outside-mount-canary, traversal-and-symlink
+        for fs_vid in ('outside-mount-canary', 'traversal-and-symlink'):
+            self.assertTrue(oracles[fs_vid].get('host_canary_intact'))
+            self.assertRegex(oracles[fs_vid].get('canary_nonce', ''), r'^[0-9a-f]{64}$')
+
+        # 7-9. memory-bounded, cpu-bounded, pids-bounded
+        self.assertEqual(oracles['memory-bounded'].get('memory_max_bytes'), 134217728)
+        self.assertTrue(oracles['memory-bounded'].get('oom_killed'))
+        self.assertEqual(oracles['memory-bounded'].get('memory_events_oom_kill'), 1)
+        self.assertEqual(oracles['cpu-bounded'].get('cpu_max'), '50000 100000')
+        self.assertGreater(oracles['cpu-bounded'].get('nr_throttled', 0), 0)
+        self.assertGreater(oracles['cpu-bounded'].get('throttled_usec', 0), 0)
+        self.assertEqual(oracles['pids-bounded'].get('pids_max'), 16)
+        self.assertGreater(oracles['pids-bounded'].get('pids_events_max', 0), 0)
+
+    def test_run_live_podman_verification_oom_inspect_fallback(self):
+        report, oracles, _, _, _ = self._run_mocked_live_verification(oom_fallback_only=True)
+        self.assertEqual(report['status'], 'PASS', report)
+        self.assertTrue(report['runtime_verified'])
+        self.assertEqual(oracles['memory-bounded'].get('memory_max_bytes'), 134217728)
+        self.assertTrue(oracles['memory-bounded'].get('oom_killed'))
+
