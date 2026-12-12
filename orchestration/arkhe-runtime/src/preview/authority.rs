@@ -161,18 +161,25 @@ pub async fn admit(
         policy_digest: Some(parameters),
         causal_parents: vec![a.evidence_digest],
     });
-    match ContainmentGate::new(Policy { target, parameters })
-        .authorize_admitted(
-            &intent,
-            &worker,
-            &PolicyBinding {
-                policy_id: "external-runtime-authority/v1".into(),
-                version: 1,
-                policy_digest: parameters,
-            },
-            &reader,
-        )
-        .await
+    let binding = PolicyBinding {
+        policy_id: "external-runtime-authority/v1".into(),
+        version: 1,
+        policy_digest: parameters,
+    };
+    let cap_expires = u64::try_from(now).unwrap_or(0).saturating_add(1);
+    match ContainmentGate::with_capability_gate(
+        Policy { target, parameters },
+        arkhe_gate::Gate {
+            capabilities: vec![arkhe_kernel::capability_for_intent(
+                &intent,
+                &binding,
+                cap_expires,
+            )],
+        },
+        arkhe_kernel::kill_switch_model::EStopState::Nominal,
+    )
+    .authorize_admitted(&intent, &worker, &binding, &reader)
+    .await
     {
         AuthorizationDecision::Allow { authorization_ref } => Ok(authorization_ref),
         AuthorizationDecision::Reject { reason } => Err(reason),

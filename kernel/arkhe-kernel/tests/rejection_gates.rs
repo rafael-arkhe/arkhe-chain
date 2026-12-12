@@ -53,7 +53,26 @@ impl PolicyResolver for Allow {
 }
 #[test]
 fn unprotected_intents_still_follow_governance_without_worker_evidence() {
-    let gate = ContainmentGate::new(Allow);
+    let pol = policy();
+    let base = intent();
+    let gate = ContainmentGate::with_capability_gate(
+        Allow,
+        arkhe_gate::Gate {
+            capabilities: [
+                WorkIntentType::DraftDocument,
+                WorkIntentType::QueryKnowledgeBase,
+                WorkIntentType::Simulate,
+            ]
+            .into_iter()
+            .map(|kind| {
+                let mut i = base.clone();
+                i.intent_type = kind;
+                arkhe_kernel::capability_for_intent(&i, &pol, 1)
+            })
+            .collect(),
+        },
+        arkhe_kernel::kill_switch_model::EStopState::Nominal,
+    );
     for kind in [
         WorkIntentType::DraftDocument,
         WorkIntentType::QueryKnowledgeBase,
@@ -62,7 +81,7 @@ fn unprotected_intents_still_follow_governance_without_worker_evidence() {
         let mut intent = intent();
         intent.intent_type = kind;
         assert!(matches!(
-            gate.authorize(&intent, None, &policy()),
+            gate.authorize(&intent, None, &pol),
             AuthorizationDecision::Allow { .. }
         ));
     }

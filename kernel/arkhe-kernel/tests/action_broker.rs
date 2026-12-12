@@ -267,7 +267,13 @@ async fn broker_requires_admission_and_never_redispatches_success_or_uncertainty
         let (i, w, policy, mut store, proof, trust) = fixture();
         let calls = Arc::new(AtomicUsize::new(0));
         let mut broker = CapabilityBroker::new(
-            ContainmentGate::new(Allow),
+            ContainmentGate::with_capability_gate(
+                Allow,
+                arkhe_gate::Gate {
+                    capabilities: vec![arkhe_kernel::capability_for_intent(&i, &policy, u64::MAX)],
+                },
+                arkhe_kernel::kill_switch_model::EStopState::Nominal,
+            ),
             Journal::default(),
             Executor {
                 calls: calls.clone(),
@@ -496,7 +502,17 @@ async fn signed_policy_dispatch_and_bounded_reconciliation() {
     let exec_calls = Arc::new(AtomicUsize::new(0));
     let probe_calls = Arc::new(AtomicUsize::new(0));
     let mut broker = CapabilityBroker::new(
-        ContainmentGate::new(resolver.clone()),
+        ContainmentGate::with_capability_gate(
+            resolver.clone(),
+            arkhe_gate::Gate {
+                capabilities: vec![arkhe_kernel::capability_for_intent(
+                    &intent,
+                    &policy,
+                    u64::MAX,
+                )],
+            },
+            arkhe_kernel::kill_switch_model::EStopState::Nominal,
+        ),
         FencedJournal::default(),
         ProbingExecutor {
             execute_calls: exec_calls.clone(),
@@ -535,7 +551,17 @@ async fn signed_policy_dispatch_and_bounded_reconciliation() {
     let exec_calls2 = Arc::new(AtomicUsize::new(0));
     let probe_calls2 = Arc::new(AtomicUsize::new(0));
     let mut broker2 = CapabilityBroker::new(
-        ContainmentGate::new(resolver),
+        ContainmentGate::with_capability_gate(
+            resolver,
+            arkhe_gate::Gate {
+                capabilities: vec![arkhe_kernel::capability_for_intent(
+                    &intent,
+                    &policy,
+                    u64::MAX,
+                )],
+            },
+            arkhe_kernel::kill_switch_model::EStopState::Nominal,
+        ),
         FencedJournal::default(),
         ProbingExecutor {
             execute_calls: exec_calls2.clone(),

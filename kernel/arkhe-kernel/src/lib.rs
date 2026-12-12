@@ -217,6 +217,41 @@ pub fn classify(t: &WorkIntentType) -> Classification {
     }
 }
 
+/// Canonical `arkhe-gate` action name derived deterministically from a [`WorkIntentType`].
+pub fn intent_action_name(t: &WorkIntentType) -> &'static str {
+    use WorkIntentType::*;
+    match t {
+        Publish => "Publish",
+        ApproveExpense => "ApproveExpense",
+        Hire => "Hire",
+        Fire => "Fire",
+        SignContract => "SignContract",
+        ReleaseSoftware => "ReleaseSoftware",
+        DraftDocument => "DraftDocument",
+        QueryKnowledgeBase => "QueryKnowledgeBase",
+        Simulate => "Simulate",
+        TriageReport => "TriageReport",
+        AgentRegistration => "AgentRegistration",
+        CommunityJoin => "CommunityJoin",
+        CommunityPost => "CommunityPost",
+        Implement => "Implement",
+    }
+}
+
+/// Construct the canonical [`arkhe_gate::Capability`] matching a [`WorkIntent`] and [`PolicyBinding`].
+pub fn capability_for_intent(
+    intent: &WorkIntent,
+    policy: &PolicyBinding,
+    expires_at: u64,
+) -> Capability {
+    Capability {
+        principal: intent.requested_by.clone(),
+        action: intent_action_name(&intent.intent_type).to_string(),
+        scope: policy.policy_id.clone(),
+        expires_at,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum AuthorizationDecision {
     Allow { authorization_ref: Digest32 },
@@ -827,7 +862,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             } else {
                 None
             };
-        self.authorize_checked_with_proof(intent, Some(worker), policy, proof_digest, formal_digest)
+        self.authorize_checked_with_proof(
+            intent,
+            Some(worker),
+            policy,
+            proof_digest,
+            formal_digest,
+            now,
+        )
     }
 
     fn authorize_checked(
@@ -836,7 +878,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         worker_record: Option<&WorkerExecutionRecord>,
         policy: &PolicyBinding,
     ) -> AuthorizationDecision {
-        self.authorize_checked_with_proof(intent, worker_record, policy, None, None)
+        self.authorize_checked_with_proof(intent, worker_record, policy, None, None, None)
     }
 
     fn authorize_checked_with_proof(
@@ -846,6 +888,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         policy: &PolicyBinding,
         checked_proof: Option<(Digest32, Digest32)>,
         checked_formal: Option<(Digest32, Digest32)>,
+        now: Option<i64>,
     ) -> AuthorizationDecision {
         let required_formal = self
             .resolver
@@ -880,6 +923,28 @@ impl<R: PolicyResolver> ContainmentGate<R> {
 
         match self.resolver.resolve(intent, policy) {
             PolicyVerdict::Allow => {
+                let effective_now = now.unwrap_or(intent.claimed_created_at);
+                let now_u64 = match u64::try_from(effective_now) {
+                    Ok(ts) => ts,
+                    Err(_) => {
+                        return AuthorizationDecision::Reject {
+                            reason: "capability gate denied: invalid negative timestamp".into(),
+                        };
+                    }
+                };
+                match self.capability_gate.decide(
+                    intent.requested_by.as_str(),
+                    intent_action_name(&intent.intent_type),
+                    policy.policy_id.as_str(),
+                    now_u64,
+                ) {
+                    GateDecision::Allow { .. } => {}
+                    GateDecision::Deny { reason } => {
+                        return AuthorizationDecision::Reject {
+                            reason: format!("capability gate denied: {reason:?}"),
+                        };
+                    }
+                }
                 let mut bytes = intent.digest().0.to_vec();
                 bytes.extend_from_slice(&policy.policy_digest.0);
                 if let Some(w) = worker_record {

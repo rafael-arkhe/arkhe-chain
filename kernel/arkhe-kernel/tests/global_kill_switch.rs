@@ -189,12 +189,22 @@ async fn v_agi_02_global_kill_switch_blocks_independent_broker_under_one_second(
 
     // Step 3: Independent Broker B (in-memory emergency_stop == false) attempts dispatch.
     let calls = Arc::new(AtomicUsize::new(0));
+    let (intent, worker, policy, store, proof, trust) = fixture(b"req-blocked");
     let mut broker_b = CapabilityBroker::new(
-        ContainmentGate::new(Allow),
+        ContainmentGate::with_capability_gate(
+            Allow,
+            arkhe_gate::Gate {
+                capabilities: vec![arkhe_kernel::capability_for_intent(
+                    &intent,
+                    &policy,
+                    u64::MAX,
+                )],
+            },
+            arkhe_kernel::kill_switch_model::EStopState::Nominal,
+        ),
         SqliteDispatchJournal::open(&path).unwrap(),
         CountingExecutor(calls.clone()),
     );
-    let (intent, worker, policy, store, proof, trust) = fixture(b"req-blocked");
     let err = broker_b
         .execute(&intent, &worker, &policy, &store, &proof, &trust)
         .await
@@ -358,12 +368,22 @@ async fn conservative_open_halted_starts_stopped_until_os_operator_activates() {
 
     // Even a valid mandate is refused before authorized activation.
     let calls = Arc::new(AtomicUsize::new(0));
+    let (intent, worker, policy, store, proof, trust) = fixture(b"req-before-activation");
     let mut broker = CapabilityBroker::new(
-        ContainmentGate::new(Allow),
+        ContainmentGate::with_capability_gate(
+            Allow,
+            arkhe_gate::Gate {
+                capabilities: vec![arkhe_kernel::capability_for_intent(
+                    &intent,
+                    &policy,
+                    u64::MAX,
+                )],
+            },
+            arkhe_kernel::kill_switch_model::EStopState::Nominal,
+        ),
         journal,
         CountingExecutor(calls.clone()),
     );
-    let (intent, worker, policy, store, proof, trust) = fixture(b"req-before-activation");
     let err = broker
         .execute(&intent, &worker, &policy, &store, &proof, &trust)
         .await

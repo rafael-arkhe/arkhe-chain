@@ -702,6 +702,7 @@ dependencies = [
  "arkhe-cognition-sdk",
  "arkhe-core",
  "arkhe-exec-adapter",
+ "arkhe-gate",
  "arkhe-governance",
  "arkhe-kernel",
  "arkhe-l10n",
