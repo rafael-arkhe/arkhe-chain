@@ -51,7 +51,10 @@ export interface MmrEdgeVisual {
   selector: 'app-root',
   imports: [CommonModule, MatIconModule],
   templateUrl: './app.html',
-  styleUrl: './app.css'
+  styleUrl: './app.css',
+  host: {
+    '(document:keydown.escape)': 'closeCheckModal()'
+  }
 })
 export class App {
   private verifier = inject(ArkheVerifierService);
@@ -108,6 +111,7 @@ export class App {
 
   // Verification results
   readonly verificationReport = signal<PreflightVerificationReport | null>(null);
+  readonly verificationError = signal<string | null>(null);
   readonly isVerifying = signal<boolean>(false);
   readonly goldenVectors = signal<GoldenVectorResult[]>(this.verifier.runGoldenVectors());
   readonly copyNotification = signal<string | null>(null);
@@ -384,8 +388,15 @@ export class App {
     this.executeVerification();
   }
 
+  closeCheckModal() {
+    if (this.selectedCheck()) {
+      this.selectedCheck.set(null);
+    }
+  }
+
   async executeVerification() {
     this.isVerifying.set(true);
+    this.verificationError.set(null);
     try {
       const selectedReq = this.requireTrustPolicy();
       const reqPolicy: TrustPolicy | null = selectedReq === 'none' ? null : selectedReq;
@@ -404,6 +415,8 @@ export class App {
       this.verificationReport.set(rep);
     } catch (e: unknown) {
       console.error('Verification failure:', e);
+      const msg = e instanceof Error ? e.message : 'Falha inesperada durante a verificação preflight.';
+      this.verificationError.set(msg);
     } finally {
       this.isVerifying.set(false);
     }
