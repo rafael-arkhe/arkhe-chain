@@ -106,13 +106,11 @@ pt-pt-term:aegis-main/aegis-main/verticals/portaria-acesso/LEIA-ME.md
 pt-pt-term:agi-coder/design/DESIGN.md
 pt-pt-term:apps/arkhe-intra/app/api/e02/verify/route.ts
 pt-pt-term:apps/arkhe-intra/app/bancada/page.tsx
-pt-pt-term:apps/arkhe-intra/app/cockpit/page.tsx
 pt-pt-term:apps/arkhe-intra/components/e02-verifier.tsx
 pt-pt-term:apps/arkhe-intra/components/pix-verifier.tsx
 pt-pt-term:apps/arkhe-intra/lib/bench.mjs
 pt-pt-term:apps/arkhe-intra/lib/e02-browser.mjs
 pt-pt-term:apps/arkhe-intra/lib/govtech-gates.mjs
-pt-pt-term:apps/arkhe-intra/tailwind.config.ts
 pt-pt-term:apps/arkhe-intra/tests/bench.test.mjs
 pt-pt-term:apps/arkhe-shmup-unity/docs/verification.md
 pt-pt-term:apps/chladni-dashboard/README.md

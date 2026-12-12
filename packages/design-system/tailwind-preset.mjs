@@ -59,9 +59,9 @@ export const arkheTailwindPreset = {
       fontFamily: {
         sans: ['Inter', '-apple-system', 'BlinkMacSystemFont', 'Segoe UI', 'sans-serif'],
         display: ['Plus Jakarta Sans', 'Inter', '-apple-system', 'BlinkMacSystemFont', 'Segoe UI', 'sans-serif'],
-        mono: ['IBM Plex Mono', 'Consolas', 'ui-monospace', 'monospace'],
+        mono: ['IBM Plex Mono', 'ui-monospace', 'monospace'],
         'ck-sans': ['Inter', 'Segoe UI', 'system-ui', 'sans-serif'],
-        'ck-mono': ['JetBrains Mono', 'Cascadia Mono', 'Consolas', 'ui-monospace', 'monospace'],
+        'ck-mono': ['JetBrains Mono', 'Cascadia Mono', 'ui-monospace', 'monospace'],
       },
       fontSize: {
         'ck-headline': ['24px', { lineHeight: '32px', letterSpacing: '-0.01em', fontWeight: '600' }],
