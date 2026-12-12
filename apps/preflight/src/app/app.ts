@@ -1,4 +1,4 @@
-import {ChangeDetectionStrategy, Component, computed, inject, signal} from '@angular/core';
+import {ChangeDetectionStrategy, Component, DestroyRef, computed, effect, inject, signal} from '@angular/core';
 import {CommonModule} from '@angular/common';
 import {MatIconModule} from '@angular/material/icon';
 import {
@@ -14,7 +14,7 @@ import {SolanaWeb3Service} from './services/solana-web3.service';
 import {I18nService} from './services/i18n.service';
 import {SOLANA_CLUSTERS, SolanaCluster} from './models/solana.types';
 import {buildSampleScenarios, SampleScenario} from './services/sample-ledgers';
-import {clopperPearsonUpper, sha256Sync, base58Encode} from './services/crypto-utils';
+import {clopperPearsonUpper, sha256Memoized, base58Encode} from './services/crypto-utils';
 import {AccessibleFileUploadComponent} from './components/accessible-file-upload.component';
 import {AccessibleDialogComponent} from './components/accessible-dialog.component';
 import {PREFLIGHT_VERSION} from './preflight-version';
@@ -60,6 +60,7 @@ export interface MmrEdgeVisual {
 })
 export class App {
   private verifier = inject(ArkheVerifierService);
+  private destroyRef = inject(DestroyRef);
   readonly solanaService = inject(SolanaWeb3Service);
   readonly i18n = inject(I18nService);
   readonly preflightVersion = PREFLIGHT_VERSION;
@@ -316,15 +317,16 @@ export class App {
     return this.generateWaveformPoints(this.audioBBytes());
   });
 
-  readonly audioAComputedSha = computed(() => {
-    const bytes = this.audioABytes();
-    return bytes ? sha256Sync(bytes) : '—';
-  });
-
-  readonly audioBComputedSha = computed(() => {
-    const bytes = this.audioBBytes();
-    return bytes ? sha256Sync(bytes) : '—';
-  });
+  readonly audioAComputedSha = signal<string>('—');
+  readonly audioBComputedSha = signal<string>('—');
+  private audioAHashToken = 0;
+  private audioBHashToken = 0;
+  private audioARequestedRef: Uint8Array | null = null;
+  private audioBRequestedRef: Uint8Array | null = null;
+  private audioACachedRef: Uint8Array | null = null;
+  private audioBCachedRef: Uint8Array | null = null;
+  private verificationRequestId = 0;
+  private jsonVerifyTimer: ReturnType<typeof setTimeout> | null = null;
 
   readonly audioASizeKb = computed(() => {
     const bytes = this.audioABytes();
@@ -337,6 +339,17 @@ export class App {
   });
 
   constructor() {
+    this.refreshAudioHash('A', this.audioABytes());
+    this.refreshAudioHash('B', this.audioBBytes());
+    effect(() => {
+      this.refreshAudioHash('A', this.audioABytes());
+    });
+    effect(() => {
+      this.refreshAudioHash('B', this.audioBBytes());
+    });
+    this.destroyRef.onDestroy(() => {
+      this.clearJsonVerifyTimer();
+    });
     this.executeVerification();
   }
 
@@ -364,6 +377,7 @@ export class App {
     cloned.content_hash = this.verifier.computeContentHash(cloned);
     this.currentLedger.set(cloned);
     this.rawJsonString.set(JSON.stringify(cloned, null, 2));
+    this.clearJsonVerifyTimer();
     this.executeVerification();
     this.showToast(`Política do artefato alterada para: ${nextPolicy}`);
   }
@@ -376,6 +390,7 @@ export class App {
   selectScenario(id: string) {
     const found = this.scenarios().find(s => s.id === id);
     if (!found) return;
+    this.clearJsonVerifyTimer();
     this.stopAudio();
     this.selectedScenarioId.set(id);
     this.currentLedger.set(found.ledger);
@@ -383,6 +398,8 @@ export class App {
     this.jsonError.set(null);
     this.audioABytes.set(found.audioABytes);
     this.audioBBytes.set(found.audioBBytes);
+    this.refreshAudioHash('A', found.audioABytes);
+    this.refreshAudioHash('B', found.audioBBytes);
     this.audioAName.set(found.audioAName);
     this.audioBName.set(found.audioBName);
     this.c2paAVerified.set(found.c2paAVerified);
@@ -397,30 +414,44 @@ export class App {
   }
 
   async executeVerification() {
+    const requestId = ++this.verificationRequestId;
     this.isVerifying.set(true);
     this.verificationError.set(null);
     try {
       const selectedReq = this.requireTrustPolicy();
       const reqPolicy: TrustPolicy | null = selectedReq === 'none' ? null : selectedReq;
+      const audioA = this.audioABytes() || undefined;
+      const audioB = this.audioBBytes() || undefined;
+      const audioASha256 = audioA && this.audioACachedRef === audioA ? this.audioAComputedSha() : undefined;
+      const audioBSha256 = audioB && this.audioBCachedRef === audioB ? this.audioBComputedSha() : undefined;
       const rep = await this.verifier.runPreflightVerification({
         ledger: this.currentLedger(),
         mode: this.mode(),
         trustPolicy: this.currentLedger().trust_policy,
         requireTrustPolicy: reqPolicy,
-        audioABytes: this.audioABytes() || undefined,
-        audioBBytes: this.audioBBytes() || undefined,
+        audioABytes: audioA,
+        audioBBytes: audioB,
+        audioASha256,
+        audioBSha256,
         c2paAVerified: this.c2paAVerified(),
         c2paBVerified: this.c2paBVerified(),
         online: this.online(),
         solanaRpcUrl: this.solanaRpcUrl()
       });
+      if (requestId !== this.verificationRequestId) {
+        return;
+      }
       this.verificationReport.set(rep);
     } catch (e: unknown) {
-      console.error('Verification failure:', e);
-      const msg = e instanceof Error ? e.message : 'Falha inesperada durante a verificação preflight.';
-      this.verificationError.set(msg);
+      if (requestId === this.verificationRequestId) {
+        console.error('Verification failure:', e);
+        const msg = e instanceof Error ? e.message : 'Falha inesperada durante a verificação preflight.';
+        this.verificationError.set(msg);
+      }
     } finally {
-      this.isVerifying.set(false);
+      if (requestId === this.verificationRequestId) {
+        this.isVerifying.set(false);
+      }
     }
   }
 
@@ -544,6 +575,7 @@ export class App {
       this.audioBBytes.set(bytes);
       this.audioBName.set(file.name);
     }
+    this.refreshAudioHash(target, bytes);
     this.executeVerification();
     this.showToast(`Áudio ${target} importado: ${file.name} (${bytes.length} bytes)`);
   }
@@ -554,6 +586,7 @@ export class App {
       const bytes = target === 'A' ? scn.audioABytes : scn.audioBBytes;
       if (target === 'A') this.audioABytes.set(bytes);
       else this.audioBBytes.set(bytes);
+      this.refreshAudioHash(target, bytes);
       this.executeVerification();
       this.showToast(`Áudio ${target} restaurado para o padrão do cenário.`);
     }
@@ -568,6 +601,7 @@ export class App {
 
     if (target === 'A') this.audioABytes.set(tampered);
     else this.audioBBytes.set(tampered);
+    this.refreshAudioHash(target, tampered);
 
     this.executeVerification();
     this.showToast(`Áudio ${target} corrompido com bytes de injeção (dispara falha em I1${target.toLowerCase()}).`);
@@ -611,11 +645,15 @@ export class App {
 
   onJsonEditorChange(val: string) {
     this.rawJsonString.set(val);
+    this.clearJsonVerifyTimer();
     try {
       const parsed = JSON.parse(val);
       this.currentLedger.set(parsed);
       this.jsonError.set(null);
-      this.executeVerification();
+      this.jsonVerifyTimer = setTimeout(() => {
+        this.jsonVerifyTimer = null;
+        void this.executeVerification();
+      }, 250);
     } catch (e: unknown) {
       this.jsonError.set((e as Error)?.message || 'JSON inválido');
     }
@@ -654,6 +692,7 @@ export class App {
       this.currentLedger.set(cloned);
       this.rawJsonString.set(JSON.stringify(cloned, null, 2));
       this.jsonError.set(null);
+      this.clearJsonVerifyTimer();
       this.executeVerification();
       this.showToast(`Hashes canônicos RFC 8785 recalculados com sucesso!`);
     } catch (e: unknown) {
@@ -865,6 +904,71 @@ export class App {
   }
 
   // --- Private Helpers ---
+
+  private refreshAudioHash(target: 'A' | 'B', bytes: Uint8Array | null) {
+    if (target === 'A') {
+      if (bytes === this.audioARequestedRef && (bytes !== null || this.audioAComputedSha() === '—')) {
+        return;
+      }
+      this.audioARequestedRef = bytes;
+      const token = ++this.audioAHashToken;
+      if (!bytes) {
+        this.audioACachedRef = null;
+        this.audioAComputedSha.set('—');
+        return;
+      }
+      this.audioACachedRef = null;
+      this.audioAComputedSha.set('—');
+      sha256Memoized(bytes)
+        .then(digest => {
+          if (token === this.audioAHashToken) {
+            this.audioACachedRef = bytes;
+            this.audioAComputedSha.set(digest);
+          }
+        })
+        .catch(() => {
+          if (token === this.audioAHashToken) {
+            this.audioARequestedRef = null;
+            this.audioACachedRef = null;
+            this.audioAComputedSha.set('—');
+          }
+        });
+    } else {
+      if (bytes === this.audioBRequestedRef && (bytes !== null || this.audioBComputedSha() === '—')) {
+        return;
+      }
+      this.audioBRequestedRef = bytes;
+      const token = ++this.audioBHashToken;
+      if (!bytes) {
+        this.audioBCachedRef = null;
+        this.audioBComputedSha.set('—');
+        return;
+      }
+      this.audioBCachedRef = null;
+      this.audioBComputedSha.set('—');
+      sha256Memoized(bytes)
+        .then(digest => {
+          if (token === this.audioBHashToken) {
+            this.audioBCachedRef = bytes;
+            this.audioBComputedSha.set(digest);
+          }
+        })
+        .catch(() => {
+          if (token === this.audioBHashToken) {
+            this.audioBRequestedRef = null;
+            this.audioBCachedRef = null;
+            this.audioBComputedSha.set('—');
+          }
+        });
+    }
+  }
+
+  private clearJsonVerifyTimer() {
+    if (this.jsonVerifyTimer !== null) {
+      clearTimeout(this.jsonVerifyTimer);
+      this.jsonVerifyTimer = null;
+    }
+  }
 
   private generateWaveformPoints(bytes: Uint8Array | null): number[] {
     if (!bytes || bytes.length <= 44) {

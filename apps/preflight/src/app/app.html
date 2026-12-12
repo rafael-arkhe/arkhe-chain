@@ -985,42 +985,24 @@
 
         <!-- Check Details Modal -->
         @if (selectedCheck(); as chk) {
-          <div class="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-            <div
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="check-modal-title"
-              class="bg-slate-900 border border-slate-700 rounded-2xl max-w-lg w-full p-6 shadow-2xl relative">
-              <button 
-                type="button" 
-                aria-label="Fechar modal"
-                (click)="selectedCheck.set(null)"
-                class="absolute right-4 top-4 text-slate-400 hover:text-white cursor-pointer">
-                <mat-icon>close</mat-icon>
-              </button>
-              <div class="flex items-center gap-2">
-                <span class="text-xs font-mono font-bold bg-cyan-950 border border-cyan-800 text-cyan-300 px-2 py-0.5 rounded">{{ chk.id }}</span>
-                <h3 id="check-modal-title" class="text-base font-bold text-white">{{ chk.name }}</h3>
-              </div>
-              <div class="mt-4 space-y-3 text-xs">
-                <div>
-                  <span class="text-slate-400 block text-[11px]">Resultado & Severidade</span>
-                  <div class="flex items-center gap-2 mt-1">
-                    <span
-                      class="font-mono font-bold"
-                      [class.text-emerald-400]="chk.result === 'PASS'"
-                      [class.text-rose-400]="chk.result === 'FAIL'"
-                      [class.text-amber-400]="chk.result === 'WARN'"
-                      [class.text-slate-400]="chk.result === 'NOT_CHECKED'">{{ chk.result }}</span>
-                    <span class="text-slate-500">•</span>
-                    <span class="font-mono text-slate-300">severidade {{ chk.severity }}</span>
-                  </div>
-                </div>
-                <div>
-                  <span class="text-slate-400 block text-[11px]">Detalhe Criptográfico Executado</span>
-                  <div class="p-3 bg-slate-950 rounded-xl border border-slate-800 font-mono text-[11px] text-slate-200 break-all mt-1">
-                    {{ chk.detail }}
-                  </div>
+          <app-accessible-dialog
+            [badge]="chk.id"
+            [dialogTitle]="chk.name"
+            titleId="check-details-dialog-title"
+            closeLabel="Fechar detalhes da verificação"
+            (closed)="selectedCheck.set(null)">
+            <div class="mt-4 space-y-3 text-xs">
+              <div>
+                <span class="text-slate-400 block text-[11px]">Resultado & Severidade</span>
+                <div class="flex items-center gap-2 mt-1">
+                  <span
+                    class="font-mono font-bold"
+                    [class.text-emerald-400]="chk.result === 'PASS'"
+                    [class.text-rose-400]="chk.result === 'FAIL'"
+                    [class.text-amber-400]="chk.result === 'WARN'"
+                    [class.text-slate-400]="chk.result === 'NOT_CHECKED'">{{ chk.result }}</span>
+                  <span class="text-slate-500">•</span>
+                  <span class="font-mono text-slate-300">severidade {{ chk.severity }}</span>
                 </div>
               </div>
               <div>
