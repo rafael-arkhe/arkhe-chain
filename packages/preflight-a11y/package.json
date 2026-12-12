@@ -1,0 +1,48 @@
+{
+  "name": "@arkhe/preflight-a11y",
+  "version": "0.1.0",
+  "description": "Primitivos standalone de acessibilidade Angular (WCAG 2.2) compartilhados pelos aplicativos Arkhe Preflight.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rafael-arkhe/arkhe-chain.git",
+    "directory": "packages/preflight-a11y"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "directory": "dist"
+  },
+  "sideEffects": false,
+  "module": "./dist/fesm2022/arkhe-preflight-a11y.mjs",
+  "types": "./dist/types/arkhe-preflight-a11y.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/types/arkhe-preflight-a11y.d.ts",
+      "default": "./dist/fesm2022/arkhe-preflight-a11y.mjs"
+    },
+    "./a11y.css": {
+      "default": "./dist/a11y.css"
+    }
+  },
+  "peerDependencies": {
+    "@angular/cdk": "^21.0.0",
+    "@angular/common": "^21.0.0",
+    "@angular/core": "^21.0.0"
+  },
+  "devDependencies": {
+    "@angular/cdk": "^21.0.0",
+    "@angular/common": "^21.0.0",
+    "@angular/compiler": "^21.0.0",
+    "@angular/compiler-cli": "^21.0.0",
+    "@angular/core": "^21.0.0",
+    "@angular/platform-browser": "^21.0.0",
+    "ng-packagr": "^21.0.0",
+    "rxjs": "~7.8.0",
+    "tslib": "^2.3.0",
+    "typescript": "~5.9.2"
+  },
+  "scripts": {
+    "build": "ng-packagr -p ng-package.json && node scripts/postbuild.mjs",
+    "test": "node --test tests/*.test.mjs"
+  }
+}
