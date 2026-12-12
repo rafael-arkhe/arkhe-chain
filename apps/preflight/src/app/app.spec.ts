@@ -2,6 +2,7 @@ import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
 import {App} from './app';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
+import {PreflightCheck} from './models/arkhe.types';
 import {PREFLIGHT_VERSION} from './preflight-version';
 
 describe('App (Modular Four-Step Preflight Verifier)', () => {
