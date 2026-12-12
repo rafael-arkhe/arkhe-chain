@@ -1,7 +1,0 @@
-/target/
-/pkg/
-/fixtures/generated/
-/fixtures/with-presentation/
-!/src/bin/
-!/src/bin/**
-/identity/fixtures/generated/
