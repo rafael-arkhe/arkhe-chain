@@ -140,6 +140,16 @@ pub trait CapabilityExecutor {
     ) -> Result<Vec<u8>, String> {
         self.execute(intent)
     }
+    /// Optional idempotent upstream status probe for reconciling `UNCERTAIN`
+    /// dispatches without blindly re-executing side effects.
+    fn probe_status(
+        &mut self,
+        _caller: &str,
+        _operation_id: Digest32,
+        _binding: Digest32,
+    ) -> Option<Result<UpstreamStatus, String>> {
+        None
+    }
 }
 
 #[cfg(feature = "sqlite-broker")]
