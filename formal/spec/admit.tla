@@ -4,7 +4,7 @@ EXTENDS Naturals
 \* TLC-checked finite state-transition model of arkhe-barrier::admit.
 \* Models every channel in Channel = {"Network", "Filesystem", "LocalIpc", "SharedMemory"}
 \* and verifies that every admission decision fails closed with Held(Unmediated).
-\* Rust-to-TLA+ refinement is not discharged here.
+\* Rust-to-TLA+ trace refinement is checked in CI via formal/arkhe-tla-trace + TLC.
 
 Channels == {"Network", "Filesystem", "LocalIpc", "SharedMemory"}
 Releases == {"Held"}

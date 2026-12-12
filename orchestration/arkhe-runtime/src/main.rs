@@ -130,9 +130,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let api_token_for_mount = token.clone();
     let actor_for_mount = actor.clone();
     let store_for_mount = store.clone();
+    // Fail-closed startup: verify SHA-256 and FIXED_POINT_SCALE of libllm__agi_AGIKernel.{so,dylib}
+    // before accepting any HTTP request or authorizing any transition.
+    let agi_gate = arkhe_kernel::agi_gate::AgiInvariantGate::load_verified_from_env()
+        .map_err(|err| std::io::Error::other(format!("fail-closed AGIKernel startup error: {err}")))?;
+    println!(
+        "Loaded Lean 4 AGIKernel (scale={}, sha256={})",
+        agi_gate.fixed_point_scale(),
+        agi_gate.verified_sha256()
+    );
     let state = Arc::new(LiveState {
         runtime: Runtime {
-            gate: ContainmentGate::new(policy_resolver),
+            gate: ContainmentGate::with_agi_gate(
+                policy_resolver,
+                arkhe_kernel::agi_gate::AgiGateBinding::Enforced(agi_gate),
+            ),
         },
         store,
         policy,

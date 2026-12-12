@@ -15,9 +15,9 @@ use crate::{
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     review::{HumanReviewEvidence, ReviewDecision},
-    work::{RequestIdentity, WorkIntent, WorkIntentType},
+    work::{WorkIntent, WorkIntentType},
     worker::WorkerExecutionRecord,
-    CanonicalEncode, Digest32,
+    Digest32,
 };
 use arkhe_exec_adapter::{invariants::NoDirectIdentifier, InvariantProfile, Registry};
 use arkhe_governance::PolicyBinding;
@@ -425,20 +425,23 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
         token: state.token.clone(),
         actor: state.actor.clone(),
     }));
-    let tasks = task_admission::router(Arc::new(TaskEndpoint {
-        store: state.store.clone(),
-        token: state.token.clone(),
-        actor: state.actor.clone(),
-        registry: Registry::new().with(Box::new(NoDirectIdentifier)),
-        profile: InvariantProfile {
-            policy_id: "exec-adapter-dev-v1".into(),
-            version: 1,
-            allowed: vec![(
-                WorkIntentType::Publish,
-                "invariant.no-direct-identifier".into(),
-            )],
-        },
-    }));
+    let tasks = task_admission::router_with_agi_gate(
+        Arc::new(TaskEndpoint {
+            store: state.store.clone(),
+            token: state.token.clone(),
+            actor: state.actor.clone(),
+            registry: Registry::new().with(Box::new(NoDirectIdentifier)),
+            profile: InvariantProfile {
+                policy_id: "exec-adapter-dev-v1".into(),
+                version: 1,
+                allowed: vec![(
+                    WorkIntentType::Publish,
+                    "invariant.no-direct-identifier".into(),
+                )],
+            },
+        }),
+        state.runtime.gate.agi_gate().clone(),
+    );
     let calibration_service = Arc::new(
         CalibrationProjectionService::new(state.store.clone(), DEFAULT_MINIMUM_SAMPLES)
             .expect("default minimum samples is valid"),
@@ -458,6 +461,5 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
     .merge(calibration)
     .merge(runs)
     .merge(tasks)
-    .merge(calibration)
     .layer(DefaultBodyLimit::max(262144))
 }

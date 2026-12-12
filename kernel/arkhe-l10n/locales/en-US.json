@@ -83,6 +83,8 @@
   "http.error.INVALID_OUTPUT_HEX": "Field output must be valid hexadecimal.",
   "http.error.MALFORMED_RUN_FIELD": "Malformed run: invalid field {field}.",
   "http.error.TASK_EXCLUDED": "Task excluded by admission policy or invariant.",
+  "http.error.AGI_INVARIANT_VIOLATED": "Transition excluded by Lean 4 AGIKernel formal gate (verdict: {verdict}).",
+  "http.error.AGI_KERNEL_UNAVAILABLE": "Lean 4 AGIKernel formal verifier is unavailable or invalid; operation blocked fail-closed.",
   "http.error.POLICY_BUNDLE_REJECTED": "Signed policy bundle was rejected during verification.",
   "http.error.POLICY_CONFIG_INVALID": "Signed policy configuration is invalid.",
   "http.error.POLICY_ACTIVATION_REJECTED": "Policy activation rejected.",

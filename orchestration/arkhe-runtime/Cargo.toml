@@ -8,10 +8,13 @@ default-run = "arkhe-runtime"
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-l10n = { path = "../../kernel/arkhe-l10n" }
+arkhe-agi-lean-bridge = { version = "0.1.0", path = "../../kernel/arkhe-agi-lean-bridge" }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 arkhe-agent = { path = "../../cognition/arkhe-agent" }
+arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
+arkhe-metacognition = { path = "../../cognition/arkhe-metacognition" }
 arkhe-cognition-bridge = { path = "../../cognition/arkhe-cognition-bridge" }
 arkhe-exec-adapter = { path = "../../integration/arkhe-exec-adapter" }
 tokio = { workspace = true, features = ["net", "process", "io-util", "signal"] }

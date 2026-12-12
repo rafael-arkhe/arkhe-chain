@@ -10,11 +10,13 @@ uuid = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 arkhe-core = { path = "../arkhe-core" }
+arkhe-agi-lean-bridge = { version = "0.1.0", path = "../arkhe-agi-lean-bridge" }
 arkhe-gate = { path = "../arkhe-gate" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 async-trait.workspace = true
 
 [features]

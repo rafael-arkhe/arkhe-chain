@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
     review::{HumanReviewEvidence, ReviewDecision},
