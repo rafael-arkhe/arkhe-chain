@@ -18,6 +18,9 @@ name = "Boundary"
 name = "ZenoParams"
 
 [[lean_lib]]
+name = "AGIParams"
+
+[[lean_lib]]
 name = "LLM"
 
 [[lean_lib]]
