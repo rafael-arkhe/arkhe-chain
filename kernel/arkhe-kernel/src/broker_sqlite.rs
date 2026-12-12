@@ -830,53 +830,6 @@ pub struct ManualReconciliationRecord {
 }
 
 impl SqliteDispatchJournal {
-    /// List all `UNCERTAIN` entries that have not yet been escalated to manual
-    /// reconciliation.
-    pub fn list_uncertain_unescalated(&self) -> Result<Vec<UncertainDispatch>, String> {
-        let mut stmt = self
-            .connection
-            .prepare(
-                "SELECT d.caller, d.operation, d.binding, d.owner
-                 FROM broker_dispatch d
-                 LEFT JOIN broker_manual_reconciliation_requests m
-                   ON m.caller = d.caller AND m.operation = d.operation
-                 WHERE d.status = 'UNCERTAIN' AND m.operation IS NULL
-                 ORDER BY d.caller ASC, d.operation ASC",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (caller, op_raw, bind_raw, owner) = row.map_err(|e| e.to_string())?;
-            let operation = Digest32(
-                op_raw
-                    .try_into()
-                    .map_err(|_| "corrupted operation digest in broker_dispatch".to_owned())?,
-            );
-            let binding = Digest32(
-                bind_raw
-                    .try_into()
-                    .map_err(|_| "corrupted binding digest in broker_dispatch".to_owned())?,
-            );
-            out.push(UncertainDispatch {
-                caller,
-                operation,
-                binding,
-                owner,
-            });
-        }
-        Ok(out)
-    }
-
     /// Resolve an `UNCERTAIN` entry to `COMPLETED` after an upstream provider
     /// idempotency query confirms the effect already succeeded. Does not require
     /// the original in-memory owner handle so it works across daemon restarts.
