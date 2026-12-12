@@ -18,6 +18,7 @@ pub mod control_plane;
 pub mod governed_executor;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_gateway;
+pub mod http_error;
 pub mod http_routes;
 pub mod pg_broker;
 pub mod policy;

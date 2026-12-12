@@ -72,6 +72,77 @@ impl Locale {
         let lang = env::var("LANG").ok();
         Self::from_env_vars(arkhe_lang.as_deref(), lang.as_deref())
     }
+
+    /// Negocia o idioma a partir de um cabeçalho HTTP `Accept-Language` (RFC 9110).
+    ///
+    /// Suporta múltiplos intervalos com pesos opcionais `;q=0.0..=1.0`, ignora entradas
+    /// com `q=0` ou malformadas, preserva a ordem de declaração em caso de empate e
+    /// aplica fallback determinístico para `Locale::PtBr`.
+    pub fn from_accept_language(header: Option<&str>) -> Self {
+        let Some(raw) = header else {
+            return Locale::PtBr;
+        };
+        let mut best: Option<(Locale, u16, usize)> = None;
+        for (idx, part) in raw.split(',').enumerate() {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut segments = trimmed.split(';');
+            let range = segments.next().unwrap_or("").trim();
+            if range.is_empty() {
+                continue;
+            }
+            let mut q_milli: u16 = 1000;
+            let mut valid_q = true;
+            for param in segments {
+                let param = param.trim();
+                if let Some(val) = param
+                    .strip_prefix("q=")
+                    .or_else(|| param.strip_prefix("Q="))
+                {
+                    match parse_q_milli(val.trim()) {
+                        Some(q) => q_milli = q,
+                        None => {
+                            valid_q = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !valid_q || q_milli == 0 {
+                continue;
+            }
+            let candidate = if range == "*" {
+                Some(Locale::PtBr)
+            } else {
+                Self::from_tag(range)
+            };
+            if let Some(locale) = candidate {
+                let replace = match best {
+                    None => true,
+                    Some((_, best_q, best_idx)) => {
+                        q_milli > best_q || (q_milli == best_q && idx < best_idx)
+                    }
+                };
+                if replace {
+                    best = Some((locale, q_milli, idx));
+                }
+            }
+        }
+        best.map(|(locale, _, _)| locale).unwrap_or(Locale::PtBr)
+    }
+}
+
+fn parse_q_milli(raw: &str) -> Option<u16> {
+    if raw.is_empty() || raw.len() > 5 {
+        return None;
+    }
+    let val: f32 = raw.parse().ok()?;
+    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+        return None;
+    }
+    Some((val * 1000.0).round() as u16)
 }
 
 impl fmt::Display for Locale {
@@ -96,7 +167,7 @@ pub fn contains_key(key: &str) -> bool {
 }
 
 /// Resolve uma chave no idioma informado, com fallback garantido para `pt-BR`.
-pub fn t_for<'a>(locale: Locale, key: &'a str) -> &'a str {
+pub fn t_for(locale: Locale, key: &str) -> &str {
     generated::lookup(locale, key)
         .or_else(|| generated::lookup(Locale::PtBr, key))
         .unwrap_or(key)
@@ -159,5 +230,42 @@ mod tests {
             assert!(!pt.is_empty(), "empty pt-BR value for {k}");
             assert!(!en.is_empty(), "empty en-US value for {k}");
         }
+    }
+
+    #[test]
+    fn accept_language_negotiates_pt_br_and_en_us_with_deterministic_fallback() {
+        assert_eq!(Locale::from_accept_language(None), Locale::PtBr);
+        assert_eq!(Locale::from_accept_language(Some("")), Locale::PtBr);
+        assert_eq!(Locale::from_accept_language(Some("*")), Locale::PtBr);
+        assert_eq!(Locale::from_accept_language(Some("pt-BR")), Locale::PtBr);
+        assert_eq!(Locale::from_accept_language(Some("en-US")), Locale::EnUs);
+        assert_eq!(
+            Locale::from_accept_language(Some("en-GB, pt-BR;q=0.9")),
+            Locale::EnUs
+        );
+        assert_eq!(
+            Locale::from_accept_language(Some("fr-FR, en;q=0.7, pt-BR;q=0.9")),
+            Locale::PtBr
+        );
+        assert_eq!(
+            Locale::from_accept_language(Some("fr-FR, en-US;q=0.8, pt-BR;q=0.5")),
+            Locale::EnUs
+        );
+        assert_eq!(
+            Locale::from_accept_language(Some("en-US;q=0, pt-BR;q=0.5")),
+            Locale::PtBr
+        );
+        assert_eq!(
+            Locale::from_accept_language(Some("en-US;q=0")),
+            Locale::PtBr
+        );
+        assert_eq!(
+            Locale::from_accept_language(Some("de-DE, fr-FR;q=0.9")),
+            Locale::PtBr
+        );
+        assert_eq!(
+            Locale::from_accept_language(Some("en-US;q=invalid, pt-BR;q=0.8")),
+            Locale::PtBr
+        );
     }
 }
