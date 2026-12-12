@@ -167,7 +167,7 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          OWNER_LOWER=$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          OWNER_LOWER=$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')
           REPO="ghcr.io/${OWNER_LOWER}/arkhe-provenance-mcp"
           SHA_TAG="${REPO}:sha-${GITHUB_SHA::12}"
           docker tag arkhe-provenance-mcp:local "$SHA_TAG"
@@ -231,6 +231,9 @@ jobs:
           cd signed-bundle
           sha256sum *.zip docker-image-digest.txt oci-image-ref.txt | tee RELEASE-SHA256SUMS
           sha256sum --check --strict RELEASE-SHA256SUMS
+          IMAGE_REF=$(tr -d '\r\n' < oci-image-ref.txt)
+          [[ "$IMAGE_REF" =~ ^ghcr\.io/[a-z0-9._-]+/arkhe-provenance-mcp@sha256:[0-9a-f]{64}$ ]]
+          echo "oci_image_name=${IMAGE_REF%@*}" >> "$GITHUB_OUTPUT"
       - name: Sign published OCI image digest and RELEASE-SHA256SUMS via keyless Cosign OIDC
         shell: bash
         run: |
@@ -267,6 +270,7 @@ jobs:
             signed-bundle/oci-image-ref.txt
             signed-bundle/trusted_root.json
             ${{ steps.attest.outputs.bundle-path }}
+            ${{ steps.attest_image.outputs.bundle-path }}
           if-no-files-found: error
           retention-days: 30
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

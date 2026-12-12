@@ -107,6 +107,7 @@ async fn postgres_source_and_anchored_checkpoint_round_trip() {
             maximum_leaf_count: 100,
             earliest_issued_at: 1_000,
             latest_issued_at: 2_000,
+            rotated_keys: vec![],
             witness_quorum: None,
             timestamp_trust: None,
             rotated_keys: vec![],

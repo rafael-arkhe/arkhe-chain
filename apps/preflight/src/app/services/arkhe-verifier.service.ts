@@ -1667,18 +1667,36 @@ export class ArkheVerifierService {
       ]
     };
 
-    const res = await fetch(rpcUrl, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(payload)
-    });
+    const parseRpcResponse = async (res: Response): Promise<SolanaTxResult | null> => {
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+      }
+      const json = (await res.json()) as { result?: SolanaTxResult | null; error?: { message?: string } | string };
+      if (json?.error) {
+        const msg = typeof json.error === 'string' ? json.error : json.error.message || JSON.stringify(json.error);
+        throw new Error(`Erro RPC Solana: ${msg}`);
+      }
+      return json?.result ?? null;
+    };
 
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+    try {
+      const res = await fetch(rpcUrl, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload)
+      });
+      return await parseRpcResponse(res);
+    } catch (directError: unknown) {
+      if (typeof window === 'undefined') {
+        throw directError;
+      }
+      const proxyRes = await fetch('/api/solana-proxy', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({rpcUrl, body: payload})
+      });
+      return await parseRpcResponse(proxyRes);
     }
-
-    const json = await res.json();
-    return json?.result || null;
   }
 
   private extractMemos(tx: SolanaTxResult | null): string[] {
