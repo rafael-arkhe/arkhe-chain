@@ -296,8 +296,15 @@ async fn broker_requires_admission_and_never_redispatches_success_or_uncertainty
             fail
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        broker.set_emergency_stop(true);
-        assert!(broker
+        let mut halted_broker = CapabilityBroker::new(
+            ContainmentGate::new_halted(Allow),
+            Journal::default(),
+            Executor {
+                calls: calls.clone(),
+                fail,
+            },
+        );
+        assert!(halted_broker
             .execute(&i, &w, &policy, &store, &proof, &trust)
             .await
             .is_err());

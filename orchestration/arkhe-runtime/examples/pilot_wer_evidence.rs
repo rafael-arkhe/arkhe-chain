@@ -2,14 +2,16 @@
 //! or verify its portable receipt offline.
 use arkhe_core::{work::WorkIntent, worker::WorkerExecutionRecord, CanonicalEncode};
 use arkhe_runtime::portable_wer::{
-    append_with_signer, append_worm, HttpKmsBackend, HttpTimestampProvider, InMemoryEd25519Signer,
-    InMemoryPortableWerIndex, KmsHsmSigner, PgPortableWerStore, PortableWer,
-    ReplicatedWormObjectStore, TeeEnclaveSigner, TimestampProvider, WerSigner, WerTrust,
+    append_with_signer, append_worm, append_worm_production, validate_seal_tee_production_env,
+    HttpKmsBackend, HttpTimestampProvider, InMemoryEd25519Signer, InMemoryPortableWerIndex,
+    KmsHsmSigner, PgPortableWerStore, PortableWer, ReplicatedWormObjectStore, Rfc3161TsaProvider,
+    TeeEnclaveSigner, TimestampProvider, WerSigner, WerTrust, WormProductionSealContext,
     WormSealContext,
 };
-use arkhe_verify_core::tee_attestation::TeePlatform;
+use arkhe_verify_core::tee_attestation::{TeeAttestationReport, TeePlatform};
 use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     env, fs,
@@ -72,31 +74,60 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Production TEE-attested sealing with ephemeral in-memory enclave worker
-    /// key (no raw worker key on host disk), k-of-n external witnesses,
-    /// external timestamping, and replicated WORM object storage.
+    /// Production TEE-attested sealing with hardware TEE remote attestation,
+    /// KMS/HSM checkpoint & witness signers, external RFC 3161 CMS TSA, and
+    /// replicated WORM object storage.
+    ///
+    /// Raw `ARKHE_*_KEY_HEX` environment seeds are refused in production mode.
     SealTee {
         #[arg(long)]
         native: PathBuf,
         #[arg(long)]
         trust: PathBuf,
+        /// Production KMS/HSM HTTP endpoint for checkpoint log signing.
+        #[arg(long)]
+        log_kms_url: Option<String>,
+        #[arg(long)]
+        log_key_id: Option<String>,
+        #[arg(long)]
+        log_public_key_hex: Option<String>,
+        #[arg(long)]
+        log_kms_token_env: Option<String>,
+        /// JSON file listing KMS witness signers: [{url, key_id, public_key_hex, token_env?}].
+        #[arg(long)]
+        witness_kms_config: Option<PathBuf>,
+        /// External RFC 3161 CMS TSA HTTP endpoint.
+        #[arg(long)]
+        tsa_url: Option<String>,
+        #[arg(long, default_value = "arkhe-tsa@1")]
+        tsa_id: String,
+        #[arg(long)]
+        tsa_token_env: Option<String>,
+        /// JSON file containing a hardware `TeeAttestationReport` (AMD SEV-SNP VCEK or Intel TDX DCAP).
+        #[arg(long)]
+        tee_attestation_file: Option<PathBuf>,
+        /// Ephemeral enclave worker key file matching the hardware TEE quote's `worker_public_key`.
+        #[arg(long)]
+        enclave_worker_key_file: Option<PathBuf>,
+        /// Explicitly opt into local development raw-seed mode (forbidden when
+        /// `trust.require_production_custody == Some(true)`).
+        #[arg(long, default_value_t = false)]
+        allow_dev_seeds: bool,
         #[arg(long, default_value = "amd-sev-snp")]
         tee_platform: String,
         #[arg(long)]
-        measurement_pcr: String,
+        measurement_pcr: Option<String>,
         #[arg(long)]
-        model_digest: String,
+        model_digest: Option<String>,
         #[arg(long, default_value = "sev-snp-1.55.22")]
         tcb_version: String,
         #[arg(long, default_value = "ARKHE_TEE_ENDORSEMENT_KEY_HEX")]
         endorsement_key_env: String,
         #[arg(long, default_value = "ARKHE_LOG_KEY_HEX")]
         log_key_env: String,
-        /// Comma-separated 64-char hex Ed25519 seeds for external witness quorum.
+        /// Dev-only comma-separated 64-char hex Ed25519 seeds for witness quorum.
         #[arg(long, default_value = "ARKHE_WITNESS_KEYS_HEX")]
         witness_keys_env: String,
-        #[arg(long, default_value = "arkhe-tsa@1")]
-        tsa_id: String,
         #[arg(long, default_value = "ARKHE_TSA_KEY_HEX")]
         tsa_key_env: String,
         /// Replicated WORM storage directories (specify at least 2).
@@ -187,6 +218,47 @@ fn parse_platform(raw: &str) -> Result<TeePlatform, Box<dyn std::error::Error>> 
         _ => Err(format!("unsupported TEE platform: {raw}").into()),
     }
 }
+#[derive(Deserialize)]
+struct WitnessKmsEntry {
+    url: String,
+    key_id: String,
+    public_key_hex: String,
+    #[serde(default)]
+    token_env: Option<String>,
+}
+
+type BuiltSigner = (Box<dyn WerSigner>, &'static str);
+
+#[allow(clippy::too_many_arguments)]
+fn build_signer(
+    role: &str,
+    kms_url: Option<String>,
+    key_id: Option<String>,
+    public_key_hex: Option<String>,
+    kms_token_env: Option<String>,
+    dev_key_file: Option<PathBuf>,
+) -> Result<BuiltSigner, Box<dyn std::error::Error>> {
+    if let Some(url) = kms_url {
+        let kid =
+            key_id.ok_or_else(|| format!("--{role}-key-id required with --{role}-kms-url"))?;
+        let pk_hex = public_key_hex
+            .ok_or_else(|| format!("--{role}-public-key-hex required with --{role}-kms-url"))?;
+        let pk = parse_pubkey_hex(&pk_hex)?;
+        let backend = Arc::new(HttpKmsBackend::new(url, kms_token_env)?);
+        let signer = KmsHsmSigner::new(kid, pk, backend)?;
+        return Ok((Box::new(signer), "KMS_HSM_ED25519_V1"));
+    }
+    if let Some(path) = dev_key_file {
+        let sk = dev_key(&path)?;
+        let signer = match key_id {
+            Some(kid) => InMemoryEd25519Signer::with_key_id(kid, sk),
+            None => InMemoryEd25519Signer::new(sk),
+        };
+        return Ok((Box::new(signer), "DEV_FILE_ED25519_V1"));
+    }
+    Err(format!("either --{role}-kms-url or --{role}-key-file is required").into())
+}
+
 fn load_native_objects(
     path: &Path,
 ) -> Result<(WorkIntent, WorkerExecutionRecord), Box<dyn std::error::Error>> {
@@ -327,6 +399,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::SealTee {
             native,
             trust,
+            log_kms_url,
+            log_key_id,
+            log_public_key_hex,
+            log_kms_token_env,
+            witness_kms_config,
+            tsa_url,
+            tsa_id,
+            tsa_token_env,
+            tee_attestation_file,
+            enclave_worker_key_file,
+            allow_dev_seeds,
             tee_platform,
             measurement_pcr,
             model_digest,
@@ -334,7 +417,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             endorsement_key_env,
             log_key_env,
             witness_keys_env,
-            tsa_id,
             tsa_key_env,
             worm_replicas,
             output,
@@ -344,53 +426,131 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let (intent, worker) = load_native_objects(&native)?;
             let trust: WerTrust = load(&trust)?;
-            let platform = parse_platform(&tee_platform)?;
-            let pcr = hex32(&measurement_pcr)?;
-            let model = hex32(&model_digest)?;
-            let endorsement_key = key_from_env(&endorsement_key_env)?;
-            let log_key = key_from_env(&log_key_env)?;
-            let tsa_key = key_from_env(&tsa_key_env)?;
-            let witness_raw = env::var(&witness_keys_env)
-                .map_err(|_| format!("missing witness keys env var: {witness_keys_env}"))?;
-            let witness_keys: Vec<SigningKey> = witness_raw
-                .split(',')
-                .filter(|s| !s.trim().is_empty())
-                .map(|item| Ok(SigningKey::from_bytes(&hex32(item)?)))
-                .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
-            let witness_refs: Vec<&SigningKey> = witness_keys.iter().collect();
+            if trust.require_production_custody == Some(true) && allow_dev_seeds {
+                return Err(
+                    "--allow-dev-seeds is forbidden when trust.require_production_custody is true"
+                        .into(),
+                );
+            }
+            let production_mode = trust.require_production_custody.unwrap_or(!allow_dev_seeds);
+            validate_seal_tee_production_env(|var| env::var(var).ok(), production_mode)?;
 
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-            let nonce = *uuid::Uuid::new_v4().as_bytes();
-            let mut nonce32 = [0u8; 32];
-            nonce32[..16].copy_from_slice(&nonce);
-            nonce32[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-
-            let enclave_signer = TeeEnclaveSigner::provision(
-                platform,
-                pcr,
-                model,
-                nonce32,
-                now,
-                tcb_version,
-                &endorsement_key,
-            );
             let store = ReplicatedWormObjectStore::new(worm_replicas)?;
             let index = InMemoryPortableWerIndex::default();
-            let ctx = WormSealContext {
-                enclave_signer: &enclave_signer,
-                log_key: &log_key,
-                witness_keys: &witness_refs,
-                tsa_id,
-                tsa_key: &tsa_key,
-                tsa_nonce: nonce32,
-                issued_at: now,
-                tsa_timestamp_secs: now,
+
+            let (bundle, receipt, trusted_ts_label) = if production_mode {
+                let (log_signer, _) = build_signer(
+                    "log",
+                    Some(log_kms_url.ok_or(
+                        "production SealTee requires --log-kms-url (raw ARKHE_LOG_KEY_HEX is forbidden)",
+                    )?),
+                    log_key_id,
+                    log_public_key_hex,
+                    log_kms_token_env,
+                    None,
+                )?;
+                let tsa_endpoint = tsa_url.ok_or(
+                    "production SealTee requires --tsa-url for external RFC 3161 CMS timestamping",
+                )?;
+                let tsa_provider = Rfc3161TsaProvider::new(tsa_id, tsa_endpoint, tsa_token_env)?;
+
+                let attestation_path = tee_attestation_file.ok_or(
+                    "production SealTee requires --tee-attestation-file with a hardware TEE quote",
+                )?;
+                let attestation: TeeAttestationReport = load(&attestation_path)?;
+                let worker_key_path = enclave_worker_key_file.ok_or(
+                    "production SealTee requires --enclave-worker-key-file bound to the hardware TEE quote",
+                )?;
+                let enclave_signer = TeeEnclaveSigner::provision_with_hardware_quote(
+                    dev_key(&worker_key_path)?,
+                    attestation,
+                )?;
+
+                let witness_cfg_path = witness_kms_config.ok_or(
+                    "production SealTee requires --witness-kms-config for external KMS witnesses",
+                )?;
+                let witness_entries: Vec<WitnessKmsEntry> = load(&witness_cfg_path)?;
+                let mut witness_signers: Vec<Box<dyn WerSigner>> =
+                    Vec::with_capacity(witness_entries.len());
+                for entry in witness_entries {
+                    let pk = parse_pubkey_hex(&entry.public_key_hex)?;
+                    let backend = Arc::new(HttpKmsBackend::new(entry.url, entry.token_env)?);
+                    witness_signers.push(Box::new(KmsHsmSigner::new(entry.key_id, pk, backend)?));
+                }
+                let witness_refs: Vec<&dyn WerSigner> =
+                    witness_signers.iter().map(|s| s.as_ref()).collect();
+
+                let ctx = WormProductionSealContext {
+                    enclave_signer: &enclave_signer,
+                    log_signer: log_signer.as_ref(),
+                    witness_signers: &witness_refs,
+                    tsa_provider: &tsa_provider,
+                    issued_at: now,
+                };
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()?;
+                let (bundle, receipt) = rt.block_on(append_worm_production(
+                    &store, &index, intent, worker, &ctx, &trust,
+                ))?;
+                (bundle, receipt, "VERIFIED_RFC3161_CMS_TSA")
+            } else {
+                let platform = parse_platform(&tee_platform)?;
+                let pcr = hex32(
+                    measurement_pcr
+                        .as_deref()
+                        .ok_or("--measurement-pcr is required in --allow-dev-seeds mode")?,
+                )?;
+                let model = hex32(
+                    model_digest
+                        .as_deref()
+                        .ok_or("--model-digest is required in --allow-dev-seeds mode")?,
+                )?;
+                let endorsement_key = key_from_env(&endorsement_key_env)?;
+                let log_key = key_from_env(&log_key_env)?;
+                let tsa_key = key_from_env(&tsa_key_env)?;
+                let witness_raw = env::var(&witness_keys_env)
+                    .map_err(|_| format!("missing witness keys env var: {witness_keys_env}"))?;
+                let witness_keys: Vec<SigningKey> = witness_raw
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|item| Ok(SigningKey::from_bytes(&hex32(item)?)))
+                    .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+                let witness_refs: Vec<&SigningKey> = witness_keys.iter().collect();
+
+                let nonce = *uuid::Uuid::new_v4().as_bytes();
+                let mut nonce32 = [0u8; 32];
+                nonce32[..16].copy_from_slice(&nonce);
+                nonce32[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+
+                let enclave_signer = TeeEnclaveSigner::provision(
+                    platform,
+                    pcr,
+                    model,
+                    nonce32,
+                    now,
+                    tcb_version,
+                    &endorsement_key,
+                );
+                let ctx = WormSealContext {
+                    enclave_signer: &enclave_signer,
+                    log_key: &log_key,
+                    witness_keys: &witness_refs,
+                    tsa_id,
+                    tsa_key: &tsa_key,
+                    tsa_nonce: nonce32,
+                    issued_at: now,
+                    tsa_timestamp_secs: now,
+                };
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let (bundle, receipt) =
+                    rt.block_on(append_worm(&store, &index, intent, worker, &ctx, &trust))?;
+                (bundle, receipt, "DEV_SIMULATED_TSA")
             };
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            let (bundle, receipt) =
-                rt.block_on(append_worm(&store, &index, intent, worker, &ctx, &trust))?;
+
             let mut file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -409,7 +569,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "leaf_count": bundle.checkpoint.leaf_count,
                     "record_hash": bundle.record_hash.to_hex(),
                     "model_attestation": "VERIFIED_TEE_REMOTE_ATTESTATION",
-                    "trusted_timestamp": "VERIFIED_EXTERNAL_TSA",
+                    "trusted_timestamp": trusted_ts_label,
                     "witness_count": bundle.checkpoint.witness_signatures.len(),
                     "raw_worker_key_on_disk": false,
                     "capability_demonstrated": false
@@ -420,14 +580,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let bundle: PortableWer = load(&bundle)?;
             let trust: WerTrust = load(&trust)?;
             bundle.verify(&trust)?;
-            let model_attestation =
-                if trust.tee_policy.is_some() && bundle.tee_attestation.is_some() {
-                    "VERIFIED_TEE_REMOTE_ATTESTATION"
-                } else {
-                    "NOT_VERIFIED"
-                };
-            let trusted_timestamp = if trust.checkpoint.timestamp_trust.is_some()
-                && bundle.checkpoint.external_timestamp.is_some()
+            let model_attestation = if trust.tee_policy.is_some() && bundle.tee_attestation.is_some()
+            {
+                "VERIFIED_TEE_REMOTE_ATTESTATION"
+            } else {
+                "NOT_VERIFIED"
+            };
+            let trusted_timestamp = if (trust.checkpoint.timestamp_authority.is_some()
+                && bundle.checkpoint.timestamp_proof.is_some())
+                || (trust.checkpoint.timestamp_trust.is_some()
+                    && bundle.checkpoint.external_timestamp.is_some())
             {
                 "VERIFIED_EXTERNAL_TSA"
             } else {

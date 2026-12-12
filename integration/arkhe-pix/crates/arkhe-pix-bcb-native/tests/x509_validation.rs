@@ -1,0 +1,862 @@
+#![cfg(feature = "x509")]
+
+use arkhe_pix_bcb_native::certificates::{
+    Environment, NativeCertificateError as CertificateError,
+    NativeCertificateRegistry as CertificateRegistry, Purpose, RevocationCheckInput,
+    RevocationChecker, RevocationDecision,
+};
+use arkhe_pix_bcb_native::x509::{
+    certificate_sha256, public_key_sha256, CrlOcspRevocationChecker, IcpBrasilPolicy,
+    InMemoryRevocationSource, RevocationEvidence, TrustAnchorStore,
+};
+use const_oid::db::rfc5280::{
+    ID_CE_BASIC_CONSTRAINTS, ID_CE_CERTIFICATE_POLICIES, ID_CE_EXT_KEY_USAGE, ID_CE_KEY_USAGE,
+    ID_KP_CLIENT_AUTH,
+};
+use const_oid::db::rfc5912::ECDSA_WITH_SHA_256;
+use const_oid::ObjectIdentifier;
+use der::asn1::{BitString, GeneralizedTime, Null, OctetString, UtcTime};
+use der::{Encode, EncodePem};
+use p256::ecdsa::{DerSignature, SigningKey};
+use p256::pkcs8::EncodePublicKey;
+use rand_core::OsRng;
+use sha2::{Digest, Sha256};
+use signature::Signer;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+use x509_cert::crl::{CertificateList, RevokedCert, TbsCertList};
+use x509_cert::ext::pkix::certpolicy::PolicyInformation;
+use x509_cert::ext::pkix::{
+    BasicConstraints, CertificatePolicies, ExtendedKeyUsage, KeyUsage, KeyUsages,
+};
+use x509_cert::ext::Extension;
+use x509_cert::name::Name;
+use x509_cert::serial_number::SerialNumber;
+use x509_cert::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
+use x509_cert::time::{Time, Validity};
+use x509_cert::{Certificate, TbsCertificate, Version};
+use x509_ocsp::{
+    BasicOcspResponse, CertId, CertStatus, OcspGeneralizedTime, OcspResponse, OcspResponseStatus,
+    ResponderId, ResponseBytes, ResponseData, RevokedInfo, SingleResponse,
+};
+
+const NOW: u64 = 1_760_000_000;
+const NOT_BEFORE: u64 = NOW - 3_600;
+const NOT_AFTER: u64 = NOW + 86_400;
+const GOOD_UNTIL: u64 = NOW + 7_200;
+
+const ICP_BRASIL_PIX_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.76.1.2.101.1");
+const NON_ICP_BRASIL_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.1");
+const ID_PKIX_OCSP_BASIC: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1.1");
+const ID_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
+
+fn alg_ecdsa_sha256() -> AlgorithmIdentifierOwned {
+    AlgorithmIdentifierOwned {
+        oid: ECDSA_WITH_SHA_256,
+        parameters: None,
+    }
+}
+
+fn utc(ts: u64) -> Time {
+    Time::UtcTime(UtcTime::from_unix_duration(Duration::from_secs(ts)).unwrap())
+}
+
+fn gen_time(ts: u64) -> GeneralizedTime {
+    GeneralizedTime::from_unix_duration(Duration::from_secs(ts)).unwrap()
+}
+
+fn ext(oid: ObjectIdentifier, critical: bool, value: &impl Encode) -> Extension {
+    Extension {
+        extn_id: oid,
+        critical,
+        extn_value: OctetString::new(value.to_der().unwrap()).unwrap(),
+    }
+}
+
+fn spki_for(key: &SigningKey) -> SubjectPublicKeyInfoOwned {
+    let der = key.verifying_key().to_public_key_der().unwrap();
+    SubjectPublicKeyInfoOwned::try_from(der.as_bytes()).unwrap()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cert(
+    serial: u64,
+    subject_dn: &str,
+    issuer_dn: &str,
+    subject_key: &SigningKey,
+    issuer_key: &SigningKey,
+    not_before: u64,
+    not_after: u64,
+    extensions: Vec<Extension>,
+) -> Certificate {
+    let tbs = TbsCertificate {
+        version: Version::V3,
+        serial_number: SerialNumber::from(serial),
+        signature: alg_ecdsa_sha256(),
+        issuer: Name::from_str(issuer_dn).unwrap(),
+        validity: Validity {
+            not_before: utc(not_before),
+            not_after: utc(not_after),
+        },
+        subject: Name::from_str(subject_dn).unwrap(),
+        subject_public_key_info: spki_for(subject_key),
+        issuer_unique_id: None,
+        subject_unique_id: None,
+        extensions: Some(extensions),
+    };
+    let tbs_der = tbs.to_der().unwrap();
+    let sig: DerSignature = issuer_key.sign(&tbs_der);
+    Certificate {
+        tbs_certificate: tbs,
+        signature_algorithm: alg_ecdsa_sha256(),
+        signature: BitString::from_bytes(sig.as_bytes()).unwrap(),
+    }
+}
+
+fn build_crl(
+    issuer_dn: &str,
+    issuer_key: &SigningKey,
+    this_update: u64,
+    next_update: Option<u64>,
+    revoked_serials: &[u64],
+) -> Vec<u8> {
+    let revoked_certificates = if revoked_serials.is_empty() {
+        None
+    } else {
+        Some(
+            revoked_serials
+                .iter()
+                .map(|s| RevokedCert {
+                    serial_number: SerialNumber::from(*s),
+                    revocation_date: utc(this_update),
+                    crl_entry_extensions: None,
+                })
+                .collect(),
+        )
+    };
+    let tbs = TbsCertList {
+        version: Version::V2,
+        signature: alg_ecdsa_sha256(),
+        issuer: Name::from_str(issuer_dn).unwrap(),
+        this_update: utc(this_update),
+        next_update: next_update.map(utc),
+        revoked_certificates,
+        crl_extensions: None,
+    };
+    let tbs_der = tbs.to_der().unwrap();
+    let sig: DerSignature = issuer_key.sign(&tbs_der);
+    let crl = CertificateList {
+        tbs_cert_list: tbs,
+        signature_algorithm: alg_ecdsa_sha256(),
+        signature: BitString::from_bytes(sig.as_bytes()).unwrap(),
+    };
+    crl.to_der().unwrap()
+}
+
+fn build_ocsp_response(
+    leaf: &Certificate,
+    issuer: &Certificate,
+    issuer_key: &SigningKey,
+    status: CertStatus,
+    this_update: u64,
+    next_update: Option<u64>,
+) -> Vec<u8> {
+    let issuer_name_der = issuer.tbs_certificate.subject.to_der().unwrap();
+    let issuer_key_bytes = issuer
+        .tbs_certificate
+        .subject_public_key_info
+        .subject_public_key
+        .raw_bytes();
+    let name_hash: [u8; 32] = Sha256::digest(&issuer_name_der).into();
+    let key_hash: [u8; 32] = Sha256::digest(issuer_key_bytes).into();
+
+    let cert_id = CertId {
+        hash_algorithm: AlgorithmIdentifierOwned {
+            oid: ID_SHA256,
+            parameters: None,
+        },
+        issuer_name_hash: OctetString::new(name_hash).unwrap(),
+        issuer_key_hash: OctetString::new(key_hash).unwrap(),
+        serial_number: leaf.tbs_certificate.serial_number.clone(),
+    };
+
+    let single = SingleResponse {
+        cert_id,
+        cert_status: status,
+        this_update: OcspGeneralizedTime(gen_time(this_update)),
+        next_update: next_update.map(|t| OcspGeneralizedTime(gen_time(t))),
+        single_extensions: None,
+    };
+
+    let response_data = ResponseData {
+        version: x509_ocsp::Version::V1,
+        responder_id: ResponderId::ByName(issuer.tbs_certificate.subject.clone()),
+        produced_at: OcspGeneralizedTime(gen_time(this_update)),
+        responses: vec![single],
+        response_extensions: None,
+    };
+    let tbs_der = response_data.to_der().unwrap();
+    let sig: DerSignature = issuer_key.sign(&tbs_der);
+
+    let basic = BasicOcspResponse {
+        tbs_response_data: response_data,
+        signature_algorithm: alg_ecdsa_sha256(),
+        signature: BitString::from_bytes(sig.as_bytes()).unwrap(),
+        certs: None,
+    };
+
+    let resp = OcspResponse {
+        response_status: OcspResponseStatus::Successful,
+        response_bytes: Some(ResponseBytes {
+            response_type: ID_PKIX_OCSP_BASIC,
+            response: OctetString::new(basic.to_der().unwrap()).unwrap(),
+        }),
+    };
+    resp.to_der().unwrap()
+}
+
+struct SyntheticIcpBrasilCa {
+    root_der: Vec<u8>,
+    inter_cert: Certificate,
+    inter_der: Vec<u8>,
+    inter_key: SigningKey,
+    inter_dn: String,
+    anchors: TrustAnchorStore,
+}
+
+impl SyntheticIcpBrasilCa {
+    fn new() -> Self {
+        let root_dn = "CN=AC Raiz ICP-Brasil Test,O=ICP-Brasil,C=BR";
+        let inter_dn = "CN=AC Pix Intermediaria Test,O=ICP-Brasil,C=BR";
+        let root_key = SigningKey::random(&mut OsRng);
+        let inter_key = SigningKey::random(&mut OsRng);
+
+        let root_cert = build_cert(
+            1,
+            root_dn,
+            root_dn,
+            &root_key,
+            &root_key,
+            NOT_BEFORE,
+            NOT_AFTER,
+            vec![
+                ext(
+                    ID_CE_BASIC_CONSTRAINTS,
+                    true,
+                    &BasicConstraints {
+                        ca: true,
+                        path_len_constraint: Some(1),
+                    },
+                ),
+                ext(
+                    ID_CE_KEY_USAGE,
+                    true,
+                    &KeyUsage(KeyUsages::KeyCertSign | KeyUsages::CRLSign),
+                ),
+            ],
+        );
+
+        let inter_cert = build_cert(
+            2,
+            inter_dn,
+            root_dn,
+            &inter_key,
+            &root_key,
+            NOT_BEFORE,
+            NOT_AFTER,
+            vec![
+                ext(
+                    ID_CE_BASIC_CONSTRAINTS,
+                    true,
+                    &BasicConstraints {
+                        ca: true,
+                        path_len_constraint: Some(0),
+                    },
+                ),
+                ext(
+                    ID_CE_KEY_USAGE,
+                    true,
+                    &KeyUsage(KeyUsages::KeyCertSign | KeyUsages::CRLSign),
+                ),
+            ],
+        );
+
+        let root_der = root_cert.to_der().unwrap();
+        let inter_der = inter_cert.to_der().unwrap();
+        let mut anchors = TrustAnchorStore::new();
+        anchors.add_root_ca(&root_der).unwrap();
+        anchors.add_intermediate_ca(&inter_der).unwrap();
+
+        Self {
+            root_der,
+            inter_cert,
+            inter_der,
+            inter_key,
+            inter_dn: inter_dn.to_string(),
+            anchors,
+        }
+    }
+
+    fn issue_certpic(&self, serial: u64, key: &SigningKey) -> Certificate {
+        build_cert(
+            serial,
+            "CN=psp-channel.pix.example.br,O=Instituicao Teste,C=BR",
+            &self.inter_dn,
+            key,
+            &self.inter_key,
+            NOT_BEFORE,
+            NOT_AFTER,
+            vec![
+                ext(
+                    ID_CE_BASIC_CONSTRAINTS,
+                    true,
+                    &BasicConstraints {
+                        ca: false,
+                        path_len_constraint: None,
+                    },
+                ),
+                ext(
+                    ID_CE_KEY_USAGE,
+                    true,
+                    &KeyUsage(KeyUsages::DigitalSignature.into()),
+                ),
+                ext(
+                    ID_CE_EXT_KEY_USAGE,
+                    false,
+                    &ExtendedKeyUsage(vec![ID_KP_CLIENT_AUTH]),
+                ),
+                ext(
+                    ID_CE_CERTIFICATE_POLICIES,
+                    false,
+                    &CertificatePolicies(vec![PolicyInformation {
+                        policy_identifier: ICP_BRASIL_PIX_OID,
+                        policy_qualifiers: None,
+                    }]),
+                ),
+            ],
+        )
+    }
+
+    fn issue_certpia(&self, serial: u64, key: &SigningKey) -> Certificate {
+        build_cert(
+            serial,
+            "CN=spi-signer.pix.example.br,O=Instituicao Teste,C=BR",
+            &self.inter_dn,
+            key,
+            &self.inter_key,
+            NOT_BEFORE,
+            NOT_AFTER,
+            vec![
+                ext(
+                    ID_CE_BASIC_CONSTRAINTS,
+                    true,
+                    &BasicConstraints {
+                        ca: false,
+                        path_len_constraint: None,
+                    },
+                ),
+                ext(
+                    ID_CE_KEY_USAGE,
+                    true,
+                    &KeyUsage(KeyUsages::DigitalSignature | KeyUsages::NonRepudiation),
+                ),
+                ext(
+                    ID_CE_CERTIFICATE_POLICIES,
+                    false,
+                    &CertificatePolicies(vec![PolicyInformation {
+                        policy_identifier: ICP_BRASIL_PIX_OID,
+                        policy_qualifiers: None,
+                    }]),
+                ),
+            ],
+        )
+    }
+}
+
+struct StaticGoodRevocation(u64);
+
+impl RevocationChecker for StaticGoodRevocation {
+    fn check_revocation(
+        &self,
+        _input: &RevocationCheckInput<'_>,
+    ) -> Result<RevocationDecision, CertificateError> {
+        Ok(RevocationDecision {
+            revoked: false,
+            good_until: self.0,
+        })
+    }
+}
+
+#[test]
+fn parses_der_and_pem_validates_icp_brasil_chain_and_enforces_purpose_segregation() {
+    let ca = SyntheticIcpBrasilCa::new();
+    let certpic_key = SigningKey::random(&mut OsRng);
+    let certpia_key = SigningKey::random(&mut OsRng);
+
+    let certpic = ca.issue_certpic(100, &certpic_key);
+    let certpia = ca.issue_certpia(101, &certpia_key);
+
+    let certpic_der = certpic.to_der().unwrap();
+    let certpia_pem = certpia.to_pem(der::pem::LineEnding::LF).unwrap();
+    let certpia_der = certpia.to_der().unwrap();
+
+    let crl = build_crl(&ca.inter_dn, &ca.inter_key, NOW - 60, Some(GOOD_UNTIL), &[]);
+    let checker = CrlOcspRevocationChecker::new(Arc::new(
+        InMemoryRevocationSource::new().with_default_crl(crl),
+    ));
+
+    let mut registry = CertificateRegistry::empty();
+    let pic_fp = registry
+        .register_x509(
+            &certpic_der,
+            &[],
+            Purpose::CertpicChannel,
+            Environment::Pix,
+            &ca.anchors,
+            &IcpBrasilPolicy::default(),
+            &checker,
+            NOW,
+        )
+        .unwrap();
+    let pia_fp = registry
+        .register_x509(
+            certpia_pem.as_bytes(),
+            &[],
+            Purpose::CertpiaMessage,
+            Environment::Pix,
+            &ca.anchors,
+            &IcpBrasilPolicy::default(),
+            &checker,
+            NOW,
+        )
+        .unwrap();
+
+    assert_eq!(pic_fp, certificate_sha256(&certpic_der));
+    assert_eq!(pia_fp, certificate_sha256(&certpia_der));
+    assert_eq!(
+        registry.get(&pic_fp).unwrap().public_key_sha256,
+        public_key_sha256(&certpic).unwrap()
+    );
+    assert_eq!(
+        registry.get(&pic_fp).unwrap().revocation_good_until,
+        Some(GOOD_UNTIL)
+    );
+
+    assert_eq!(
+        registry.authorize(&pic_fp, Purpose::CertpicChannel, Environment::Pix, NOW),
+        Ok(())
+    );
+    assert_eq!(
+        registry.authorize(&pic_fp, Purpose::CertpiaMessage, Environment::Pix, NOW),
+        Err(CertificateError::WrongPurpose)
+    );
+    assert_eq!(
+        registry.authorize(&pia_fp, Purpose::CertpiaMessage, Environment::Pix, NOW),
+        Ok(())
+    );
+    assert_eq!(
+        registry.authorize(&pia_fp, Purpose::CertpicChannel, Environment::Pix, NOW),
+        Err(CertificateError::WrongPurpose)
+    );
+    // After CRL nextUpdate window expires, authorize fails closed.
+    assert_eq!(
+        registry.authorize(
+            &pic_fp,
+            Purpose::CertpicChannel,
+            Environment::Pix,
+            GOOD_UNTIL
+        ),
+        Err(CertificateError::TrustNotChecked)
+    );
+}
+
+#[test]
+fn rejects_malformed_self_signed_untrusted_expired_non_icp_and_key_reused_certs() {
+    let ca = SyntheticIcpBrasilCa::new();
+    let other_ca = SyntheticIcpBrasilCa::new();
+    let policy = IcpBrasilPolicy::default();
+    let good_rev = StaticGoodRevocation(GOOD_UNTIL);
+
+    // 1. Malformed DER / PEM
+    let mut reg = CertificateRegistry::empty();
+    assert!(matches!(
+        reg.register_x509(
+            b"not-a-certificate",
+            &[],
+            Purpose::CertpicChannel,
+            Environment::Pix,
+            &ca.anchors,
+            &policy,
+            &good_rev,
+            NOW,
+        ),
+        Err(CertificateError::ParseError(_))
+    ));
+
+    // 2. Self-signed leaf certificate
+    let self_key = SigningKey::random(&mut OsRng);
+    let self_signed = build_cert(
+        200,
+        "CN=self-signed.example.br",
+        "CN=self-signed.example.br",
+        &self_key,
+        &self_key,
+        NOT_BEFORE,
+        NOT_AFTER,
+        vec![
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::DigitalSignature.into()),
+            ),
+            ext(
+                ID_CE_EXT_KEY_USAGE,
+                false,
+                &ExtendedKeyUsage(vec![ID_KP_CLIENT_AUTH]),
+            ),
+            ext(
+                ID_CE_CERTIFICATE_POLICIES,
+                false,
+                &CertificatePolicies(vec![PolicyInformation {
+                    policy_identifier: ICP_BRASIL_PIX_OID,
+                    policy_qualifiers: None,
+                }]),
+            ),
+        ],
+    );
+    assert!(matches!(
+        reg.register_x509(
+            &self_signed.to_der().unwrap(),
+            &[],
+            Purpose::CertpicChannel,
+            Environment::Pix,
+            &ca.anchors,
+            &policy,
+            &good_rev,
+            NOW,
+        ),
+        Err(CertificateError::UntrustedChain(_))
+    ));
+
+    // 3. Untrusted CA hierarchy
+    let foreign_key = SigningKey::random(&mut OsRng);
+    let foreign_cert = other_ca.issue_certpic(201, &foreign_key);
+    assert!(matches!(
+        reg.register_x509(
+            &foreign_cert.to_der().unwrap(),
+            &[&other_ca.inter_der, &other_ca.root_der],
+            Purpose::CertpicChannel,
+            Environment::Pix,
+            &ca.anchors,
+            &policy,
+            &good_rev,
+            NOW,
+        ),
+        Err(CertificateError::UntrustedChain(_))
+    ));
+
+    // 4. Expired certificate
+    let expired_key = SigningKey::random(&mut OsRng);
+    let expired_cert = ca.issue_certpic(202, &expired_key);
+    assert_eq!(
+        reg.register_x509(
+            &expired_cert.to_der().unwrap(),
+            &[],
+            Purpose::CertpicChannel,
+            Environment::Pix,
+            &ca.anchors,
+            &policy,
+            &good_rev,
+            NOT_AFTER,
+        ),
+        Err(CertificateError::InactiveCertificate)
+    );
+
+    // 5. Non-ICP-Brasil certificate policy OID
+    let non_icp_key = SigningKey::random(&mut OsRng);
+    let non_icp_cert = build_cert(
+        203,
+        "CN=non-icp.example.com",
+        &ca.inter_dn,
+        &non_icp_key,
+        &ca.inter_key,
+        NOT_BEFORE,
+        NOT_AFTER,
+        vec![
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::DigitalSignature.into()),
+            ),
+            ext(
+                ID_CE_EXT_KEY_USAGE,
+                false,
+                &ExtendedKeyUsage(vec![ID_KP_CLIENT_AUTH]),
+            ),
+            ext(
+                ID_CE_CERTIFICATE_POLICIES,
+                false,
+                &CertificatePolicies(vec![PolicyInformation {
+                    policy_identifier: NON_ICP_BRASIL_OID,
+                    policy_qualifiers: None,
+                }]),
+            ),
+        ],
+    );
+    assert!(matches!(
+        reg.register_x509(
+            &non_icp_cert.to_der().unwrap(),
+            &[],
+            Purpose::CertpicChannel,
+            Environment::Pix,
+            &ca.anchors,
+            &policy,
+            &good_rev,
+            NOW,
+        ),
+        Err(CertificateError::InvalidPolicy(_))
+    ));
+
+    // 6. Wrong key usage for purpose (CERTPIC submitted as CERTPIA and vice-versa)
+    let k1 = SigningKey::random(&mut OsRng);
+    let pic = ca.issue_certpic(204, &k1);
+    assert!(matches!(
+        reg.register_x509(
+            &pic.to_der().unwrap(),
+            &[],
+            Purpose::CertpiaMessage,
+            Environment::Pix,
+            &ca.anchors,
+            &policy,
+            &good_rev,
+            NOW,
+        ),
+        Err(CertificateError::InvalidKeyUsage(_))
+    ));
+
+    // 7. Key reuse across CERTPIC and CERTPIA (different serials, same public key)
+    let shared_key = SigningKey::random(&mut OsRng);
+    let shared_pic = ca.issue_certpic(205, &shared_key);
+    let shared_pia = ca.issue_certpia(206, &shared_key);
+    reg.register_x509(
+        &shared_pic.to_der().unwrap(),
+        &[],
+        Purpose::CertpicChannel,
+        Environment::Pix,
+        &ca.anchors,
+        &policy,
+        &good_rev,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        reg.register_x509(
+            &shared_pia.to_der().unwrap(),
+            &[],
+            Purpose::CertpiaMessage,
+            Environment::Pix,
+            &ca.anchors,
+            &policy,
+            &good_rev,
+            NOW,
+        ),
+        Err(CertificateError::ReusedCredential)
+    );
+
+    // 8. Non-Pix environment rejected
+    let k2 = SigningKey::random(&mut OsRng);
+    let pic2 = ca.issue_certpic(207, &k2);
+    assert_eq!(
+        reg.register_x509(
+            &pic2.to_der().unwrap(),
+            &[],
+            Purpose::CertpicChannel,
+            Environment::Spb,
+            &ca.anchors,
+            &policy,
+            &good_rev,
+            NOW,
+        ),
+        Err(CertificateError::WrongEnvironment)
+    );
+}
+
+#[test]
+fn crl_and_ocsp_revocation_failure_modes_fail_closed() {
+    let ca = SyntheticIcpBrasilCa::new();
+    let policy = IcpBrasilPolicy::default();
+    let key = SigningKey::random(&mut OsRng);
+    let leaf = ca.issue_certpia(500, &key);
+    let leaf_der = leaf.to_der().unwrap();
+    let leaf_fp = certificate_sha256(&leaf_der);
+
+    // CRL: revoked serial -> InactiveCertificate
+    let revoked_crl = build_crl(
+        &ca.inter_dn,
+        &ca.inter_key,
+        NOW - 60,
+        Some(GOOD_UNTIL),
+        &[500],
+    );
+    let checker = CrlOcspRevocationChecker::new(Arc::new(
+        InMemoryRevocationSource::new().with_default_crl(revoked_crl),
+    ));
+    let mut reg = CertificateRegistry::empty();
+    assert_eq!(
+        reg.register_x509(
+            &leaf_der,
+            &[],
+            Purpose::CertpiaMessage,
+            Environment::Pix,
+            &ca.anchors,
+            &policy,
+            &checker,
+            NOW,
+        ),
+        Err(CertificateError::InactiveCertificate)
+    );
+
+    // CRL: expired nextUpdate -> TrustNotChecked
+    let stale_crl = build_crl(&ca.inter_dn, &ca.inter_key, NOW - 120, Some(NOW - 1), &[]);
+    let checker = CrlOcspRevocationChecker::new(Arc::new(
+        InMemoryRevocationSource::new().with_default_crl(stale_crl),
+    ));
+    assert_eq!(
+        reg.register_x509(
+            &leaf_der,
+            &[],
+            Purpose::CertpiaMessage,
+            Environment::Pix,
+            &ca.anchors,
+            &policy,
+            &checker,
+            NOW,
+        ),
+        Err(CertificateError::TrustNotChecked)
+    );
+
+    // CRL: missing nextUpdate -> TrustNotChecked
+    let missing_next_crl = build_crl(&ca.inter_dn, &ca.inter_key, NOW - 60, None, &[]);
+    let checker = CrlOcspRevocationChecker::new(Arc::new(
+        InMemoryRevocationSource::new().with_default_crl(missing_next_crl),
+    ));
+    assert_eq!(
+        reg.register_x509(
+            &leaf_der,
+            &[],
+            Purpose::CertpiaMessage,
+            Environment::Pix,
+            &ca.anchors,
+            &policy,
+            &checker,
+            NOW,
+        ),
+        Err(CertificateError::TrustNotChecked)
+    );
+
+    // CRL: forged signature -> RevocationCheckFailed
+    let attacker_key = SigningKey::random(&mut OsRng);
+    let forged_crl = build_crl(&ca.inter_dn, &attacker_key, NOW - 60, Some(GOOD_UNTIL), &[]);
+    let checker = CrlOcspRevocationChecker::new(Arc::new(
+        InMemoryRevocationSource::new().with_default_crl(forged_crl),
+    ));
+    assert!(matches!(
+        reg.register_x509(
+            &leaf_der,
+            &[],
+            Purpose::CertpiaMessage,
+            Environment::Pix,
+            &ca.anchors,
+            &policy,
+            &checker,
+            NOW,
+        ),
+        Err(CertificateError::RevocationCheckFailed(_))
+    ));
+
+    // OCSP: Good -> succeeds
+    let good_ocsp = build_ocsp_response(
+        &leaf,
+        &ca.inter_cert,
+        &ca.inter_key,
+        CertStatus::Good(Null),
+        NOW - 60,
+        Some(GOOD_UNTIL),
+    );
+    let ocsp_checker = CrlOcspRevocationChecker::new(Arc::new(
+        InMemoryRevocationSource::new()
+            .with_cert_evidence(leaf_fp, RevocationEvidence::OcspDer(good_ocsp)),
+    ));
+    let registered_fp = reg
+        .register_x509(
+            &leaf_der,
+            &[],
+            Purpose::CertpiaMessage,
+            Environment::Pix,
+            &ca.anchors,
+            &policy,
+            &ocsp_checker,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(registered_fp, leaf_fp);
+
+    // OCSP: Revoked -> InactiveCertificate
+    let revoked_ocsp = build_ocsp_response(
+        &leaf,
+        &ca.inter_cert,
+        &ca.inter_key,
+        CertStatus::Revoked(RevokedInfo {
+            revocation_time: OcspGeneralizedTime(gen_time(NOW - 30)),
+            revocation_reason: None,
+        }),
+        NOW - 60,
+        Some(GOOD_UNTIL),
+    );
+    let ocsp_checker = CrlOcspRevocationChecker::new(Arc::new(
+        InMemoryRevocationSource::new()
+            .with_cert_evidence(leaf_fp, RevocationEvidence::OcspDer(revoked_ocsp)),
+    ));
+    let mut reg2 = CertificateRegistry::empty();
+    assert_eq!(
+        reg2.register_x509(
+            &leaf_der,
+            &[],
+            Purpose::CertpiaMessage,
+            Environment::Pix,
+            &ca.anchors,
+            &policy,
+            &ocsp_checker,
+            NOW,
+        ),
+        Err(CertificateError::InactiveCertificate)
+    );
+
+    // OCSP: Unknown -> TrustNotChecked
+    let unknown_ocsp = build_ocsp_response(
+        &leaf,
+        &ca.inter_cert,
+        &ca.inter_key,
+        CertStatus::Unknown(Null),
+        NOW - 60,
+        Some(GOOD_UNTIL),
+    );
+    let ocsp_checker = CrlOcspRevocationChecker::new(Arc::new(
+        InMemoryRevocationSource::new()
+            .with_cert_evidence(leaf_fp, RevocationEvidence::OcspDer(unknown_ocsp)),
+    ));
+    assert_eq!(
+        reg2.register_x509(
+            &leaf_der,
+            &[],
+            Purpose::CertpiaMessage,
+            Environment::Pix,
+            &ca.anchors,
+            &policy,
+            &ocsp_checker,
+            NOW,
+        ),
+        Err(CertificateError::TrustNotChecked)
+    );
+}

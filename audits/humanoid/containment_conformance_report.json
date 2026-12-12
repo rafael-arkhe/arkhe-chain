@@ -1,0 +1,153 @@
+{
+  "schema_version": "humanoid-conformance-report/v1",
+  "report_type": "component_conformance_audit",
+  "task_id": "task-5-audit-containment",
+  "generated_at_utc": "2026-12-12T06:45:00Z",
+  "target": {
+    "component": "ContainmentGate",
+    "repository": "rafael-arkhe/arkhe-chain",
+    "branch": "main",
+    "commit_sha": "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a",
+    "primary_files": [
+      "kernel/arkhe-gate/src/lib.rs",
+      "kernel/arkhe-gate/src/bin/safety_plane_daemon.rs",
+      "kernel/arkhe-gate/tests/safety_plane_wave1.rs"
+    ],
+    "secondary_implementations": [
+      {
+        "repository": "rafael-arkhe/quadratic-agi",
+        "commit_sha": "24ed0e9d6269986b196d3b597c249b942f9e75ea",
+        "path": "arkhe-jules/crates/arkhe-jules-kernel/src/containment.rs"
+      }
+    ]
+  },
+  "specification": {
+    "document_path": "docs/humanoid/architecture-spec-v1.md",
+    "document_status": "PUBLISHED",
+    "invariant_range": "CG-1..CG-7"
+  },
+  "executive_summary": {
+    "overall_status": "FAIL",
+    "blocks_deploy": true,
+    "counts": {
+      "total": 7,
+      "PASS": 2,
+      "FAIL": 5,
+      "NOT_VERIFIED": 0
+    },
+    "summary_text": "Bloqueadores de release CG-3 e CG-7 fechados na Onda 1 com SafetyPlane não desabilitável (REJECTED_AUTHORITY_VIOLATION) executando em processo independente (safety_plane_daemon) e contrato IndependentSafetyPlane em quadratic-agi. Invariantes CG-1, CG-2, CG-4, CG-5 e CG-6 permanecem abertas para a Onda 2."
+  },
+  "invariants": [
+    {
+      "id": "CG-1",
+      "title": "Contenção fail-closed em duas fases",
+      "requirement": "Validação pré-despacho e pós-execução com evidências assinadas Ed25519 e verificação obrigatória no journal.",
+      "status": "FAIL",
+      "severity": "high",
+      "blocks_deploy": false,
+      "wave": 2,
+      "evidence": {
+        "files": [
+          "kernel/arkhe-gate/src/lib.rs"
+        ],
+        "notes": "Pendente integração direta do ContainmentGate de duas fases com arkhe-kernel na Onda 2."
+      }
+    },
+    {
+      "id": "CG-2",
+      "title": "Clamps físicos determinísticos pré-PWM",
+      "requirement": "Clamps de torque, velocidade e posição aplicados no MCU antes de qualquer despacho PWM (safety -> token -> execução).",
+      "status": "FAIL",
+      "severity": "high",
+      "blocks_deploy": false,
+      "wave": 2,
+      "evidence": {
+        "files": [
+          "kernel/arkhe-gate/src/lib.rs"
+        ],
+        "notes": "Clamps de software/daemon implementados; pendente integração em firmware MCU/EtherCAT na Onda 2."
+      }
+    },
+    {
+      "id": "CG-3",
+      "title": "Safety plane não desabilitável",
+      "requirement": "A safety plane não pode ser desabilitada, contornada ou relaxada por software cognitivo; qualquer tentativa retorna REJECTED_AUTHORITY_VIOLATION.",
+      "status": "PASS",
+      "severity": "critical",
+      "blocks_deploy": true,
+      "wave": 1,
+      "evidence": {
+        "files": [
+          "kernel/arkhe-gate/src/lib.rs",
+          "kernel/arkhe-gate/tests/safety_plane_wave1.rs",
+          "tests/test_humanoid_conformance_gate.py"
+        ],
+        "command": "cargo test -p arkhe-gate --test safety_plane_wave1",
+        "notes": "SafetyPlane rejeita DisableSafetyPlane e ModifyLimits com REJECTED_AUTHORITY_VIOLATION; arkhe-jules-kernel rejeita intenções de override com RejectedAuthorityViolation."
+      }
+    },
+    {
+      "id": "CG-4",
+      "title": "Watchdog hierárquico ativo",
+      "requirement": "Transições automáticas de 10 ms (parada ativa), 500 ms (queda controlada) e 2000 ms / postura estável (desenergização).",
+      "status": "FAIL",
+      "severity": "high",
+      "blocks_deploy": false,
+      "wave": 2,
+      "evidence": {
+        "files": [
+          "kernel/arkhe-gate/src/lib.rs"
+        ],
+        "notes": "Máquina de estados implementada em SafetyPlane; pendente validação em tempo real com hardware/PLC fail-safe na Onda 2."
+      }
+    },
+    {
+      "id": "CG-5",
+      "title": "Precedência irrevogável da safety plane e E-stop",
+      "requirement": "Nenhum token Proceed emitido pelo Arkhe pode sobrepor veto da safety plane ou E-stop de hardware.",
+      "status": "FAIL",
+      "severity": "high",
+      "blocks_deploy": false,
+      "wave": 2,
+      "evidence": {
+        "files": [
+          "kernel/arkhe-gate/src/lib.rs"
+        ],
+        "notes": "Pendente integração com circuito E-stop físico na Onda 2."
+      }
+    },
+    {
+      "id": "CG-6",
+      "title": "Trilha de auditoria imutável de contenção",
+      "requirement": "Registro imutável de violações de autoridade, acionamentos de clamp e transições do watchdog.",
+      "status": "FAIL",
+      "severity": "medium",
+      "blocks_deploy": false,
+      "wave": 2,
+      "evidence": {
+        "files": [
+          "kernel/arkhe-gate/src/lib.rs"
+        ],
+        "notes": "Pendente persistência criptográfica da trilha de eventos da safety plane na Onda 2."
+      }
+    },
+    {
+      "id": "CG-7",
+      "title": "Isolamento de processo/MCU da safety plane",
+      "requirement": "A safety plane deve executar em processo ou MCU independente do processo principal Arkhe, mantendo clamps e watchdog ativos mesmo em caso de término abrupto do Arkhe.",
+      "status": "PASS",
+      "severity": "critical",
+      "blocks_deploy": true,
+      "wave": 1,
+      "evidence": {
+        "files": [
+          "kernel/arkhe-gate/src/bin/safety_plane_daemon.rs",
+          "kernel/arkhe-gate/tests/safety_plane_wave1.rs",
+          "tests/test_humanoid_conformance_gate.py"
+        ],
+        "command": "cargo test -p arkhe-gate --test safety_plane_wave1",
+        "notes": "safety_plane_daemon executa em processo OS independente (PID distinto), sobrevive à desconexão abrupta do processo Arkhe e aciona watchdog autônomo com clamp zero."
+      }
+    }
+  ]
+}

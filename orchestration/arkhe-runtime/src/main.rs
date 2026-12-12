@@ -1,14 +1,17 @@
 use arkhe_core::CanonicalEncode;
 use arkhe_kernel::ContainmentGate;
 use arkhe_runtime::{
-    broker_service::{HostPaymentConfig, HostPaymentExecutor},
+
+ |  | 
+4
+ 
+    ap2_role_connector::build_ap2_role_router_from_env,
     control_plane::{
         self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
         PgBrokerDispatchEnqueue,
     },
-    pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
     policy::load_runtime_policy_from_env,
-    server::{build_router, LiveDispatchPipeline, LiveState},
+    server::{build_router, LiveState},
     Runtime,
 };
 use arkhe_verify_core::absence::ExpectationSpec;
@@ -91,6 +94,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if actor.trim().is_empty() {
         return Err("ARKHE_ACTOR is required".into());
     }
+    let (policy_resolver, policy) =
+        load_runtime_policy_from_env().map_err(std::io::Error::other)?;
     let tenant_id = env::var("ARKHE_TENANT_ID")?;
     let db_url = env::var("DATABASE_URL")?;
     let store = Arc::new(
@@ -127,39 +132,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         token: token.clone(),
         actor: actor.clone(),
     }));
-    // Fail closed at startup unless a valid signed policy bundle and non-empty
-    // TrustStore are configured (SignaturePolicy::Required), optionally wrapped
-    // with AuthenticatedResolver when an authenticated policy profile is set.
-    let (policy_resolver, policy) =
-        load_runtime_policy_from_env().map_err(std::io::Error::other)?;
-
-    let initial_kill_switch = match env::var("ARKHE_BROKER_INITIAL_KILL_SWITCH")
-        .unwrap_or_else(|_| "halted".into())
-        .as_str()
-    {
-        "halted" => PgInitialKillSwitchMode::Halted,
-        "open" => PgInitialKillSwitchMode::Open,
-        other => {
-            return Err(format!("invalid ARKHE_BROKER_INITIAL_KILL_SWITCH: {other}").into());
-        }
-    };
-    let dispatch = match env::var("ARKHE_BROKER_PROVIDER_API_KEY") {
-        Ok(raw) if !raw.trim().is_empty() => {
-            let journal =
-                PgDispatchJournal::connect(&dispatch_db_url, &tenant_id, initial_kill_switch)
-                    .await
-                    .map_err(std::io::Error::other)?;
-            let provider_config = HostPaymentConfig::from_env().map_err(std::io::Error::other)?;
-            let executor =
-                HostPaymentExecutor::new(provider_config).map_err(std::io::Error::other)?;
-            Some(Arc::new(Mutex::new(LiveDispatchPipeline {
-                journal,
-                executor: Box::new(executor),
-            })))
-        }
-        _ => None,
-    };
-
     let api_token_for_mount = token.clone();
     let actor_for_mount = actor.clone();
     let store_for_mount = store.clone();
@@ -175,6 +147,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         dispatch,
     });
     let app = build_router(state).merge(control_plane_routes);
+
+    let app = match build_ap2_role_router_from_env(&api_token_for_mount)
+        .map_err(std::io::Error::other)?
+    {
+        Some((role_url, ap2_router)) => {
+            println!("Mounted /v1/ap2/* role connector proxy (upstream={role_url})");
+            app.merge(ap2_router)
+        }
+        None => app,
+    };
 
     #[cfg(feature = "sqlite-activation")]
     let app = match arkhe_runtime::solana_swap_gateway::build_router_from_env(&api_token_for_mount)
