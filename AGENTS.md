@@ -46,3 +46,17 @@ python3 ../arkhe/tools/scripts/workflow_permissions_guard.py --repo-root .
 ```
 
 Workflow de CI: `.github/workflows/workflow-permissions-guard.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-permissions-guard.yml`).
+
+## Validação Local de Workflows (`.github/workflows/**`)
+
+Workflow de CI: `.github/workflows/workflow-lint.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-guard.yml`).
+
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`) e `actionlint`, `shellcheck` e `pyyaml` instalados, execute na raiz do repositório antes de abrir um pull request que altere `.github/workflows/**`:
+
+```bash
+python3 ../arkhe/tools/scripts/validate_workflows.py \
+  --repo-root . \
+  --baseline .github/workflow-lint-baseline.json \
+  --require-actionlint \
+  --strict-files .github/workflows/<arquivo-modificado>.yml
+```
