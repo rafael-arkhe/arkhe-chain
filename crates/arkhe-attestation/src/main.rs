@@ -59,13 +59,18 @@ fn main() -> Result<()> {
             out,
             strict,
         } => {
+            #[derive(serde::Deserialize)]
+            struct LedgerWrapper {
+                claims: BTreeMap<String, Claim>,
+            }
+
             let raw = std::fs::read_to_string(&ledger)
                 .with_context(|| format!("ledger não encontrado: {}", ledger.display()))?;
             let ledger_data: arkhe_attestation::types::Ledger =
                 serde_json::from_str(&raw).context("ledger JSON inválido")?;
             let claims = ledger_data.claims;
 
-            let graph = build_graph(&claims);
+            let graph = build_graph(&wrapper.claims);
             if let Some(parent) = out.parent() {
                 std::fs::create_dir_all(parent).ok();
             }
@@ -225,10 +230,13 @@ fn run_freshness(
     let match_ = sha_match && b3_match;
 
     if diff.changed.is_empty() && diff.missing.is_empty() && diff.added.is_empty() && !match_ {
-        eprintln!("AVISO: diff vazio mas hashes diferem. \
+        eprintln!(
+            "AVISO: diff vazio mas hashes diferem. \
                    Provável causa: caminhos absolutos no hash agregado. \
                    report_hash={}, current_hash={}",
-            report_sha.unwrap_or("?"), current.sha256);
+            report_sha.unwrap_or("?"),
+            current.sha256
+        );
     }
 
     let reason = if match_ {
