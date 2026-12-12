@@ -119,6 +119,8 @@ fn handle_infer_key(
     key: KeyEvent,
 ) {
     match key.code {
+        KeyCode::Tab => app.next_screen(),
+        KeyCode::BackTab => app.prev_screen(),
         KeyCode::Esc => {
             if infer_state.phase == screens::InferPhase::Editing {
                 app.set_screen(Screen::Dashboard);
@@ -305,4 +307,115 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vertical[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::MockDataSource;
+    use crate::screens::{InferPhase, InferState};
+    use ratatui::backend::TestBackend;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl_c() -> KeyEvent {
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn tab_and_backtab_leave_infer_screen() {
+        let data = MockDataSource::demo();
+        let mut app = App::new();
+        let mut infer_state = InferState::default();
+
+        app.set_screen(Screen::Infer);
+        handle_key(&mut app, &mut infer_state, &data, key(KeyCode::Tab));
+        assert_eq!(app.screen, Screen::Dashboard);
+        assert!(!app.should_quit);
+
+        app.set_screen(Screen::Infer);
+        handle_key(&mut app, &mut infer_state, &data, key(KeyCode::BackTab));
+        assert_eq!(app.screen, Screen::Invariants);
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn esc_in_infer_editing_returns_to_dashboard_without_quitting() {
+        let data = MockDataSource::demo();
+        let mut app = App::new();
+        let mut infer_state = InferState::default();
+
+        app.set_screen(Screen::Infer);
+        assert_eq!(infer_state.phase, InferPhase::Editing);
+
+        handle_key(&mut app, &mut infer_state, &data, key(KeyCode::Esc));
+        assert_eq!(app.screen, Screen::Dashboard);
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn esc_in_non_editing_infer_phases_resets_to_editing() {
+        let data = MockDataSource::demo();
+        let mut app = App::new();
+
+        for phase in [
+            InferPhase::Previewing,
+            InferPhase::Executing,
+            InferPhase::Done,
+            InferPhase::Failed,
+        ] {
+            app.set_screen(Screen::Infer);
+            let mut infer_state = InferState {
+                prompt: "teste".into(),
+                phase,
+                ..InferState::default()
+            };
+
+            handle_key(&mut app, &mut infer_state, &data, key(KeyCode::Esc));
+            assert_eq!(app.screen, Screen::Infer);
+            assert_eq!(infer_state.phase, InferPhase::Editing);
+            assert!(!app.should_quit);
+        }
+    }
+
+    #[test]
+    fn ctrl_c_quits_from_infer_and_other_screens() {
+        let data = MockDataSource::demo();
+        for screen in Screen::ALL {
+            let mut app = App::new();
+            let mut infer_state = InferState::default();
+            app.set_screen(screen);
+
+            handle_key(&mut app, &mut infer_state, &data, ctrl_c());
+            assert!(app.should_quit, "Ctrl+C should quit on {screen:?}");
+        }
+    }
+
+    #[test]
+    fn infer_status_bar_and_action_hints_match_key_bindings() {
+        let data = MockDataSource::demo();
+        let mut app = App::new();
+        app.set_screen(Screen::Infer);
+        let infer_state = InferState::default();
+
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).expect("create test terminal");
+        terminal
+            .draw(|f| draw(f, &app, &infer_state, &data))
+            .expect("draw infer screen");
+
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+
+        assert!(rendered.contains("Tab/Shift+Tab"));
+        assert!(rendered.contains("Esc: voltar ao painel"));
+        assert!(rendered.contains("[Ctrl+C] sair"));
+    }
 }
