@@ -33,7 +33,8 @@ async fn test_idempotency_constraint() {
         std::fs::read_to_string("../../crates/arkhe-core/migrations/003_phase_a_metering.sql")
             .unwrap();
 
-    // Create missing 'works' table since migration 003 relies on it
+async fn insert_usage(pool: &PgPool, idempotency_key: &str) -> anyhow::Result<Uuid> {
+    let request_id = Uuid::new_v4();
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS works (
