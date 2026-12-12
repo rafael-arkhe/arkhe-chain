@@ -34,6 +34,7 @@ members = [
   "cognition/arkhe-agent",
   "orchestration/arkhe-runtime",
   "orchestration/arkhe-broker-daemon",
+  "orchestration/arkhe-safety-daemon",
   "storage/sql/crates/arkhe-sql",
   "storage/sql/crates/arkhe-sql-migrate",
   "verification/crates/arkhe-verify-core",

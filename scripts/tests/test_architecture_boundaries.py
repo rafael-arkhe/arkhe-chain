@@ -1,12 +1,13 @@
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
-from check_architecture import function_body  # noqa: E402
+from check_architecture import check_preflight_verifier, function_body  # noqa: E402
 
 
 class ArchitectureBoundariesTests(unittest.TestCase):
@@ -66,6 +67,49 @@ class ArchitectureBoundariesTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
         self.assertIn("PASS unified architecture", proc.stdout)
+
+    def test_preflight_verifier_guard_passes_on_repository(self):
+        self.assertEqual(check_preflight_verifier(ROOT), [])
+
+    def test_preflight_verifier_guard_rejects_duplicate_and_version_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "verification/preflight").mkdir(parents=True)
+            (root / "apps/preflight/src").mkdir(parents=True)
+            (root / "packages/i18n-pt-br/catalogs").mkdir(parents=True)
+
+            (root / "verification/preflight/arkhe_preflight.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            (root / "verification/preflight/version.json").write_text(
+                json.dumps({"version": "23", "releaseDate": "2026-10-11", "downloadFilename": "arkhe_preflight_v23.py"}),
+                encoding="utf-8",
+            )
+            (root / "apps/preflight/metadata.json").write_text(
+                json.dumps({"name": "Arkhe Preflight v23 - Provenance Verifier"}),
+                encoding="utf-8",
+            )
+            (root / "apps/preflight/src/index.html").write_text(
+                "<title>Arkhe Preflight v23</title>",
+                encoding="utf-8",
+            )
+            (root / "packages/i18n-pt-br/catalogs/preflight.pt-br.json").write_text(
+                json.dumps({"meta.title": "Arkhe Preflight v23 — Verificador"}),
+                encoding="utf-8",
+            )
+
+            self.assertEqual(check_preflight_verifier(root), [])
+
+            dup = root / "apps/preflight/arkhe_preflight_v99.py"
+            dup.write_text("# duplicate\n", encoding="utf-8")
+            errors = check_preflight_verifier(root)
+            self.assertTrue(any("arkhe_preflight_v99.py" in err for err in errors), errors)
+            dup.unlink()
+
+            (root / "apps/preflight/metadata.json").write_text(
+                json.dumps({"name": "Arkhe Preflight v21 - Provenance Verifier"}),
+                encoding="utf-8",
+            )
+            errors = check_preflight_verifier(root)
+            self.assertTrue(any("apps/preflight/metadata.json" in err for err in errors), errors)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 import {Injectable, computed, signal} from '@angular/core';
-import {VERIFIER_METADATA} from '../../verifier-metadata';
+import {PREFLIGHT_VERSION, formatReleaseDatePtBr} from '../preflight-version';
 
 export interface PreflightHealthResponse {
   status: string;
@@ -8,27 +8,15 @@ export interface PreflightHealthResponse {
   releaseDate: string;
 }
 
-const PT_BR_MONTHS = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
-
-function formatReleaseDatePtBr(isoDate: string): string {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate.trim());
-  if (!match) return isoDate;
-  const [, year, monthStr, dayStr] = match;
-  const monthIdx = Number(monthStr) - 1;
-  const monthLabel = PT_BR_MONTHS[monthIdx];
-  if (!monthLabel) return isoDate;
-  return `${Number(dayStr)} ${monthLabel} ${year}`;
-}
-
 @Injectable({
   providedIn: 'root'
 })
 export class HealthService {
   readonly health = signal<PreflightHealthResponse>({
     status: 'ok',
-    app: VERIFIER_METADATA.appName,
-    version: VERIFIER_METADATA.version,
-    releaseDate: VERIFIER_METADATA.releaseDate
+    app: `Arkhe Preflight ${PREFLIGHT_VERSION.versionTag} Provenance Engine`,
+    version: PREFLIGHT_VERSION.version,
+    releaseDate: PREFLIGHT_VERSION.releaseDate
   });
 
   readonly healthError = signal<string | null>(null);
@@ -36,7 +24,11 @@ export class HealthService {
   readonly versionTag = computed(() => `v${this.health().version}`);
   readonly releaseDateFormatted = computed(() => formatReleaseDatePtBr(this.health().releaseDate));
   readonly headerBadge = computed(() => `${this.versionTag()} · ${this.releaseDateFormatted()}`);
-  readonly scriptFilename = computed(() => `arkhe_preflight_${this.versionTag()}.py`);
+  readonly scriptFilename = computed(() =>
+    this.health().version === PREFLIGHT_VERSION.version
+      ? PREFLIGHT_VERSION.downloadFilename
+      : `arkhe_preflight_${this.versionTag()}.py`
+  );
 
   constructor() {
     if (typeof window !== 'undefined') {
