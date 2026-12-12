@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use arkhe_attestation::graph::build_graph;
 use arkhe_attestation::hash::{compute_source_hashes, per_file_hashes};
 use arkhe_attestation::junit::parse_junit;
-use arkhe_attestation::types::{Claim, Diff, Freshness};
+use arkhe_attestation::types::{Diff, Freshness};
 use clap::{Parser, Subcommand};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -66,8 +66,9 @@ fn main() -> Result<()> {
 
             let raw = std::fs::read_to_string(&ledger)
                 .with_context(|| format!("ledger não encontrado: {}", ledger.display()))?;
-            let wrapper: LedgerWrapper =
+            let ledger_data: arkhe_attestation::types::Ledger =
                 serde_json::from_str(&raw).context("ledger JSON inválido")?;
+            let claims = ledger_data.claims;
 
             let graph = build_graph(&wrapper.claims);
             if let Some(parent) = out.parent() {
@@ -227,6 +228,17 @@ fn run_freshness(
     }
 
     let match_ = sha_match && b3_match;
+
+    if diff.changed.is_empty() && diff.missing.is_empty() && diff.added.is_empty() && !match_ {
+        eprintln!(
+            "AVISO: diff vazio mas hashes diferem. \
+                   Provável causa: caminhos absolutos no hash agregado. \
+                   report_hash={}, current_hash={}",
+            report_sha.unwrap_or("?"),
+            current.sha256
+        );
+    }
+
     let reason = if match_ {
         "match".to_string()
     } else if !diff.missing.is_empty() {

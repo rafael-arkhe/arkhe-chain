@@ -12,7 +12,11 @@ jobs:
       - uses: taiki-e/install-action@nextest
 
       - name: Run tests (nextest)
-        run: cargo nextest run --workspace --profile ci
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cargo install cargo-nextest --locked
+          cargo nextest run --workspace --profile ci
 
       - name: Build ledger from JUnit
         run: |
