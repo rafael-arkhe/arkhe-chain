@@ -24,7 +24,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-      id-token: write
+      id-token: write   # Cosign keyless OIDC
     strategy:
       fail-fast: false
       matrix:
