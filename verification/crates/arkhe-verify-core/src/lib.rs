@@ -36,7 +36,7 @@ pub mod mmr;
 pub mod output_proof;
 #[cfg(feature = "full")]
 pub mod payment;
-#[cfg(feature = "full")]
+pub mod pipeline_receipt;
 pub mod policy;
 #[cfg(feature = "full")]
 pub mod provenance_broker;

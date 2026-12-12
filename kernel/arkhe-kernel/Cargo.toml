@@ -18,6 +18,7 @@ serde_json.workspace = true
 sha2.workspace = true
 wasmi.workspace = true
 async-trait.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "time"] }
 
 [features]
 sqlite-broker = ["dep:rusqlite", "dep:uuid"]

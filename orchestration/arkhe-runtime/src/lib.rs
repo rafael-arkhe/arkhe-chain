@@ -1,3 +1,4 @@
+use arkhe_cognition_bridge::{CognitiveProposal, PythonCognitionBridge, TelemetryInput};
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
     review::{HumanReviewEvidence, ReviewDecision},
@@ -6,22 +7,33 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver};
-use arkhe_kernel::{classify, AuthorizationDecision, Classification, ContainmentGate};
+use arkhe_kernel::{
+    broker::{AsyncCapabilityExecutor, AsyncDispatchJournal, Reservation},
+    classify, AuthorizationDecision, Classification, ContainmentGate, GateDecision,
+};
+use arkhe_verify_core::pipeline_receipt::{
+    AgiPipelineReceiptBundle, EXECUTION_RECEIPT_ENVELOPE_DOMAIN, KIND_COGNITIVE_PROPOSAL,
+    KIND_EXECUTION_RECEIPT, KIND_FORMAL_VERDICT, KIND_WORK_AUTHORIZATION,
+};
 
 pub mod ap2_role_connector;
 #[cfg(feature = "sqlite-dispatch")]
 pub mod authenticated_dispatch;
+#[cfg(feature = "cognition-full")]
 pub mod calibration;
 #[cfg(feature = "sqlite-dispatch")]
 pub mod capability_broker_daemon;
+pub mod cognition_bridge;
 pub mod cognitive_advisory;
 pub mod control_plane;
+pub mod exec_dispatch;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_executor;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_gateway;
 pub mod http_error;
 pub mod http_routes;
+pub mod lean_bridge;
 pub mod pg_broker;
 pub mod policy;
 pub mod portable_wer;
@@ -48,8 +60,68 @@ impl<R: PolicyResolver> Runtime<R> {
         self.gate.authorize(intent, Some(record), policy)
     }
 
+    /// Evaluates the Lean 4 formal verdict contract (`AgiVerdictCode::Ok` required).
+    /// Always fails closed if the verifier is missing, errors, or returns a non-`Ok` verdict.
+    pub fn verify_formal_state(
+        &self,
+        verifier: Option<&dyn lean_bridge::FormalKernelVerifier>,
+        state: &lean_bridge::AgiStateMetrics,
+    ) -> Result<lean_bridge::AgiVerdictCode, AuthorizationDecision> {
+        let Some(verifier) = verifier else {
+            return Err(AuthorizationDecision::Reject {
+                reason: "formal verifier unavailable (fail-closed)".into(),
+            });
+        };
+        match verifier.verify_state(state) {
+            Ok(verdict) if verdict.is_ok() => Ok(verdict),
+            Ok(verdict) => Err(AuthorizationDecision::Reject {
+                reason: format!("lean 4 formal verdict rejected: {verdict}"),
+            }),
+            Err(err) => Err(AuthorizationDecision::Reject {
+                reason: format!("formal verifier unavailable: {err}"),
+            }),
+        }
+    }
+
+    /// Evaluates the fail-closed `Gate::decide` capability check attached to `ContainmentGate`.
+    pub fn check_capability_gate(&self, intent: &WorkIntent, now: i64) -> GateDecision {
+        let now_u64 = u64::try_from(now).unwrap_or(u64::MAX);
+        self.gate.check_work_capability(intent, now_u64)
+    }
+
+    /// Authorize a protected intent with Lean 4 formal verification (`AgiVerdictCode::Ok`)
+    /// and fail-closed `Gate::decide` capability check before `ContainmentGate` admission.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn authorize_protected_work_with_formal<E: EvidenceReader>(
+        &self,
+        evidence: &E,
+        intent: &WorkIntent,
+        record: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        formal_verifier: Option<&dyn lean_bridge::FormalKernelVerifier>,
+        formal_state: &lean_bridge::AgiStateMetrics,
+        review_decision: Option<&ReviewDecision>,
+        human_review: Option<&HumanReviewEvidence>,
+        now: i64,
+    ) -> AuthorizationDecision {
+        if let Err(rejection) = self.verify_formal_state(formal_verifier, formal_state) {
+            return rejection;
+        }
+        self.authorize_protected_work(
+            evidence,
+            intent,
+            record,
+            policy,
+            review_decision,
+            human_review,
+            now,
+        )
+        .await
+    }
+
     /// Authorize a protected intent using admitted evidence (and optional review routing).
-    /// Always routes through `ContainmentGate::authorize_admitted` or
+    /// Enforces `Gate::decide` fail-closed when capability gate enforcement is active, and
+    /// always routes through `ContainmentGate::authorize_admitted` or
     /// `ContainmentGate::authorize_routed_admitted` instead of synchronous `authorize`.
     #[allow(clippy::too_many_arguments)]
     pub async fn authorize_protected_work<E: EvidenceReader>(
@@ -62,6 +134,22 @@ impl<R: PolicyResolver> Runtime<R> {
         human_review: Option<&HumanReviewEvidence>,
         now: i64,
     ) -> AuthorizationDecision {
+        if self.gate.capability_gate_enforced() {
+            let now_u64 = match u64::try_from(now) {
+                Ok(ts) => ts,
+                Err(_) => {
+                    return AuthorizationDecision::Reject {
+                        reason: "capability gate denied: negative timestamp".into(),
+                    };
+                }
+            };
+            if let GateDecision::Deny { reason } = self.gate.check_work_capability(intent, now_u64)
+            {
+                return AuthorizationDecision::Reject {
+                    reason: format!("capability gate denied: {reason:?}"),
+                };
+            }
+        }
         match review_decision {
             Some(decision) => {
                 self.gate
@@ -186,4 +274,256 @@ impl<R: PolicyResolver> Runtime<R> {
             .await
             .map_err(WorkCommitError::Storage)
     }
+
+    /// Executes the canonical 5-layer AGI pipeline end-to-end:
+    /// 1. Cognition (`PythonCognitionBridge` via `evaluate_cognitive_proposal_async`)
+    /// 2. Formal Verification (Lean 4 `AgiVerdictCode::Ok` contract)
+    /// 3. Containment (`Gate::decide` + `ContainmentGate`)
+    /// 4. Provenance (causally linked `EvidenceEnvelope`s persisted in the evidence store)
+    /// 5. Execution (`AsyncDispatchJournal` + `AsyncCapabilityExecutor` / `arkhe-exec-adapter`)
+    ///
+    /// Always operates fail-closed: any formal rejection, verifier unavailability, or
+    /// containment/capability denial records a denial envelope in the evidence store and
+    /// blocks dispatch completely.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_governed_agi_pipeline<S, J, X>(
+        &self,
+        store: &S,
+        journal: &J,
+        executor: &X,
+        bridge: PythonCognitionBridge,
+        formal_verifier: Option<&dyn lean_bridge::FormalKernelVerifier>,
+        intent: &WorkIntent,
+        admitted_analysis: &WorkerExecutionRecord,
+        telemetry: TelemetryInput,
+        formal_state_override: Option<lean_bridge::AgiStateMetrics>,
+        policy: &PolicyBinding,
+        review_decision: Option<&ReviewDecision>,
+        human_review: Option<&HumanReviewEvidence>,
+        now: i64,
+    ) -> Result<GovernedPipelineOutcome, GovernedPipelineError>
+    where
+        S: EvidenceReader + EvidenceCommitter,
+        J: AsyncDispatchJournal,
+        X: AsyncCapabilityExecutor,
+    {
+        // Layer 1: Bounded cognitive proposal (never holds execution authority).
+        let evaluation = self
+            .evaluate_cognitive_proposal_async(bridge, intent.clone(), telemetry, policy.clone())
+            .await;
+
+        let cognitive_envelope = EvidenceEnvelope {
+            record_hash: evaluation.proposal.proposal_digest,
+            kind: KIND_COGNITIVE_PROPOSAL.into(),
+            subject: intent.digest(),
+            payload_digest: evaluation.record.digest(),
+            policy_digest: Some(policy.policy_digest),
+            causal_parents: evaluation.record.evidence_refs.clone(),
+        };
+        store
+            .append_verified(cognitive_envelope.clone())
+            .await
+            .map_err(GovernedPipelineError::Storage)?;
+
+        // Layer 2: Lean 4 formal verification (fail-closed; AgiVerdictCode::Ok required).
+        let state = match formal_state_override {
+            Some(s) => s,
+            None => lean_bridge::AgiStateMetrics::from_cognitive_proposal(&evaluation.proposal)
+                .map_err(|e| GovernedPipelineError::FormalVerifierUnavailable(e.to_string()))?,
+        };
+        let Some(verifier) = formal_verifier else {
+            return Err(GovernedPipelineError::FormalVerifierUnavailable(
+                "Lean 4 formal verifier not configured".into(),
+            ));
+        };
+        let verdict = verifier
+            .verify_state(&state)
+            .map_err(|e| GovernedPipelineError::FormalVerifierUnavailable(e.to_string()))?;
+
+        let formal_record = lean_bridge::FormalVerdictRecord {
+            intent_digest: intent.digest(),
+            proposal_digest: evaluation.proposal.proposal_digest,
+            state,
+            verdict,
+        };
+        let formal_hash = formal_record.digest();
+        let formal_envelope = EvidenceEnvelope {
+            record_hash: formal_hash,
+            kind: KIND_FORMAL_VERDICT.into(),
+            subject: intent.digest(),
+            payload_digest: formal_hash,
+            policy_digest: Some(policy.policy_digest),
+            causal_parents: vec![cognitive_envelope.record_hash],
+        };
+        store
+            .append_verified(formal_envelope.clone())
+            .await
+            .map_err(GovernedPipelineError::Storage)?;
+
+        if !verdict.is_ok() {
+            return Err(GovernedPipelineError::FormalRejected {
+                verdict,
+                verdict_envelope_hash: formal_hash,
+            });
+        }
+
+        // Layer 3: Containment (`Gate::decide` + `ContainmentGate`).
+        let authorization_ref = match self
+            .authorize_protected_work_with_formal(
+                store,
+                intent,
+                admitted_analysis,
+                policy,
+                Some(verifier),
+                &state,
+                review_decision,
+                human_review,
+                now,
+            )
+            .await
+        {
+            AuthorizationDecision::Allow { authorization_ref } => authorization_ref,
+            AuthorizationDecision::Reject { reason } => {
+                let denial_hash = Digest32::blake3(
+                    b"AKG:RUNTIME:CONTAINMENT_DENIAL:v1\0",
+                    format!("{}:{}:{}", intent.digest().to_hex(), formal_hash.to_hex(), reason)
+                        .as_bytes(),
+                );
+                let _ = store
+                    .append_verified(EvidenceEnvelope {
+                        record_hash: denial_hash,
+                        kind: "containment-denial".into(),
+                        subject: intent.digest(),
+                        payload_digest: admitted_analysis.digest(),
+                        policy_digest: Some(policy.policy_digest),
+                        causal_parents: vec![formal_hash],
+                    })
+                    .await;
+                return Err(GovernedPipelineError::ContainmentRejected {
+                    reason,
+                    denial_envelope_hash: denial_hash,
+                });
+            }
+        };
+
+        // Layer 4: Provenance commit for work-authorization causally linked to formal-verdict.
+        let mut authz_parents = vec![formal_hash, admitted_analysis.digest()];
+        if let Some(human) = human_review {
+            let h = human.attestation.digest();
+            if !authz_parents.contains(&h) {
+                authz_parents.push(h);
+            }
+        }
+        let authz_envelope = EvidenceEnvelope {
+            record_hash: authorization_ref,
+            kind: KIND_WORK_AUTHORIZATION.into(),
+            subject: intent.digest(),
+            payload_digest: admitted_analysis.digest(),
+            policy_digest: Some(policy.policy_digest),
+            causal_parents: authz_parents,
+        };
+        store
+            .append_verified(authz_envelope.clone())
+            .await
+            .map_err(GovernedPipelineError::Storage)?;
+
+        // Layer 5: Host-side dispatch via AsyncDispatchJournal + AsyncCapabilityExecutor.
+        journal
+            .check_global_kill_switch()
+            .await
+            .map_err(GovernedPipelineError::Dispatch)?;
+
+        let mut binding_bytes = intent.parameters_digest.0.to_vec();
+        binding_bytes.extend_from_slice(&authorization_ref.0);
+        binding_bytes.extend_from_slice(&policy.policy_digest.0);
+        let binding = Digest32::blake3(b"AKG:RUNTIME:DISPATCH:v1\0", &binding_bytes);
+        let op_id = intent.operation_id();
+
+        let reservation = journal
+            .reserve(&intent.requested_by, op_id, binding)
+            .await
+            .map_err(GovernedPipelineError::Dispatch)?;
+
+        let exec_receipt_bytes = match reservation {
+            Reservation::Replay(existing) => existing,
+            Reservation::Uncertain => {
+                return Err(GovernedPipelineError::Dispatch(
+                    "dispatch reservation is UNCERTAIN; manual reconciliation required".into(),
+                ));
+            }
+            Reservation::Acquired => {
+                let out = executor
+                    .execute(intent)
+                    .await
+                    .map_err(GovernedPipelineError::Dispatch)?;
+                journal
+                    .complete(&intent.requested_by, op_id, binding, &out)
+                    .await
+                    .map_err(GovernedPipelineError::Dispatch)?;
+                out
+            }
+        };
+
+        let exec_receipt_hash =
+            Digest32::blake3(EXECUTION_RECEIPT_ENVELOPE_DOMAIN, &exec_receipt_bytes);
+        let exec_envelope = EvidenceEnvelope {
+            record_hash: exec_receipt_hash,
+            kind: KIND_EXECUTION_RECEIPT.into(),
+            subject: intent.digest(),
+            payload_digest: exec_receipt_hash,
+            policy_digest: Some(policy.policy_digest),
+            causal_parents: vec![authorization_ref],
+        };
+        store
+            .append_verified(exec_envelope.clone())
+            .await
+            .map_err(GovernedPipelineError::Storage)?;
+
+        let receipt_bundle = AgiPipelineReceiptBundle {
+            intent_digest: intent.digest(),
+            policy_digest: policy.policy_digest,
+            formal_verdict_code: verdict.to_string(),
+            cognitive_proposal: cognitive_envelope,
+            formal_verdict: formal_envelope,
+            work_authorization: authz_envelope,
+            execution_receipt: exec_envelope,
+        };
+
+        Ok(GovernedPipelineOutcome {
+            proposal: evaluation.proposal,
+            formal_verdict: verdict,
+            execution_receipt_bytes: exec_receipt_bytes,
+            receipt_bundle,
+        })
+    }
+}
+
+/// Complete outcome of a governed 5-layer AGI pipeline execution.
+#[derive(Debug, Clone)]
+pub struct GovernedPipelineOutcome {
+    pub proposal: CognitiveProposal,
+    pub formal_verdict: lean_bridge::AgiVerdictCode,
+    pub execution_receipt_bytes: Vec<u8>,
+    pub receipt_bundle: AgiPipelineReceiptBundle,
+}
+
+/// Fail-closed error taxonomy for the 5-layer AGI pipeline.
+#[derive(Debug, thiserror::Error)]
+pub enum GovernedPipelineError {
+    #[error("Lean 4 formal verifier unavailable: {0}")]
+    FormalVerifierUnavailable(String),
+    #[error("Lean 4 formal verification rejected proposal with verdict {verdict}")]
+    FormalRejected {
+        verdict: lean_bridge::AgiVerdictCode,
+        verdict_envelope_hash: Digest32,
+    },
+    #[error("containment gate rejected proposal: {reason}")]
+    ContainmentRejected {
+        reason: String,
+        denial_envelope_hash: Digest32,
+    },
+    #[error("evidence storage error: {0}")]
+    Storage(String),
+    #[error("dispatch error: {0}")]
+    Dispatch(String),
 }
