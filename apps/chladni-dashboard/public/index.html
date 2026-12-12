@@ -7,7 +7,8 @@
 <title>ARKHE Chladni Cloud — Painel Telegraph + Cathedral v27.0</title>
 <link rel="stylesheet" href="dashboard.css">
 </head>
-<body>
+<body class="shortcuts-disabled">
+<a href="#main-content" class="skip-link">Ir para o conteúdo principal</a>
 <header>
   <button id="themeToggle" type="button" aria-label="Alternar tema claro ou escuro (atalho Alt+Shift+T)" title="Alternar tema (Alt+Shift+T)">🌓</button>
   <h1>⚡ ARKHE Chladni Cloud + Cathedral v27.0</h1>
@@ -23,27 +24,28 @@
 <main class="container"><div id="deploymentNote" class="preview-banner" role="status">Pré-visualização v27 · aplicação ao serviço 7473 pendente de Administrador</div>
 
   <!-- ═══ CAMADA DE EVIDÊNCIAS ARKHE ═══ -->
-  <h2 class="section-header arkhe">═══ Camada de Evidências Arkhe ═══</h2><p class="scope-note">Dados reportados pelo Telegraph. Selos SHA3 e contadores não equivalem a provas MMR, ObjectDigest AKG-CBOR-v1 ou autorização do kernel.</p><div id="integrationStatus" class="scope-note" role="status">Kernel: consultando · Prova criptográfica: não executada</div>
+  <section class="dashboard-section" aria-labelledby="section-evidence">
+  <h2 id="section-evidence" class="section-header arkhe">═══ Camada de Evidências Arkhe ═══</h2><p class="scope-note">Dados reportados pelo Telegraph. Selos SHA3 e contadores não equivalem a provas MMR, ObjectDigest AKG-CBOR-v1 ou autorização do kernel.</p><div id="integrationStatus" class="scope-note" role="status">Kernel: consultando · Prova criptográfica: não executada</div>
   <div class="grid">
     <div class="card">
-      <h3>🔐 Portão de Contenção</h3>
+      <h3><span aria-hidden="true">🔐</span> Portão de Contenção</h3>
       <div class="value evidence" id="gateStatus">—</div>
       <div class="meta" id="gateReason">Estado reportado pelo barramento; não constitui autorização</div>
       <div class="fail-closed-indicator fail-closed" id="failClosedIndicator">
-        <span class="dot"></span>
-        <span style="font-size:0.8em">Estado desconhecido — nenhuma autorização demonstrada</span>
+        <span class="dot" aria-hidden="true"></span>
+        <span class="indicator-text">Estado desconhecido — nenhuma autorização demonstrada</span>
       </div>
     </div>
     <div class="card">
-      <h3>🌳 Checkpoint MMR</h3>
-      <div class="value evidence" id="mmrRoot" style="font-size:1em;word-break:break-all">—</div>
+      <h3><span aria-hidden="true">🌳</span> Checkpoint MMR</h3>
+      <div class="value evidence mmr-root-value" id="mmrRoot">—</div>
       <div class="meta">
         Folhas: <span id="mmrLeaves">—</span> | Perfil: <span id="mmrProfile">—</span>
       </div>
       <canvas id="mmr-canvas" role="img" aria-label="Visualização da árvore MMR de evidências"></canvas>
     </div>
     <div class="card">
-      <h3>📜 Cadeia de Evidências</h3>
+      <h3><span aria-hidden="true">📜</span> Cadeia de Evidências</h3>
       <div class="evidence-row">
         <span class="evidence-label">Registros</span>
         <span class="evidence-value" id="evidenceCount">—</span>
@@ -58,25 +60,28 @@
       </div>
       <div class="evidence-row">
         <span class="evidence-label">Rejeitados</span>
-        <span class="evidence-value" id="evidenceRejected" style="color:var(--danger)">—</span>
+        <span class="evidence-value text-danger" id="evidenceRejected">—</span>
       </div>
     </div>
     <div class="card">
-      <h3>🧬 WorkerExecutionRecord</h3>
+      <h3><span aria-hidden="true">🧬</span> WorkerExecutionRecord</h3>
       <div class="value evidence" id="werCount">—</div>
       <div class="meta">Registros reportados, não verificados</div>
-      <div class="evidence-row" style="margin-top:8px">
+      <div class="evidence-row mt-8">
         <span class="evidence-label">Hash reportado</span>
-        <span class="evidence-value" id="werLastHash" style="font-size:0.85em">—</span>
+        <span class="evidence-value text-sm" id="werLastHash">—</span>
       </div>
       <div class="evidence-row">
         <span class="evidence-label">Referências reportadas</span>
-        <span class="evidence-value" id="werLinked" style="color:var(--text-dim)">—</span>
+        <span class="evidence-value text-dim" id="werLinked">—</span>
       </div>
     </div>
   </div>
+  </section>
 
   <!-- ═══ ROW 1: Chladni + DSA + Chain + Topics ═══ -->
+  <section class="dashboard-section" aria-labelledby="section-telemetry">
+  <h2 id="section-telemetry" class="sr-only">Telemetria em Tempo Real</h2>
   <div class="grid">
     <div class="card">
       <h3>Φ_interop</h3>
@@ -118,22 +123,24 @@
       <div class="topics-list" id="topicsList"></div>
     </div>
   </div>
+  </section>
 
   <!-- ═══ ROW 2: Métricas Principais Cathedral ═══ -->
-  <h2 class="section-header cathedral">═══ Métricas Principais Cathedral v27.0 ═══</h2>
+  <section class="dashboard-section" aria-labelledby="section-cathedral">
+  <h2 id="section-cathedral" class="section-header cathedral">═══ Métricas Principais Cathedral v27.0 ═══</h2>
   <div class="grid">
     <div class="card">
-      <h3>🔄 Ciclo</h3>
+      <h3><span aria-hidden="true">🔄</span> Ciclo</h3>
       <div class="value green" id="cathCycle">—</div>
       <div class="meta">Total de ciclos executados</div>
     </div>
     <div class="card">
-      <h3>🎯 Rota</h3>
+      <h3><span aria-hidden="true">🎯</span> Rota</h3>
       <div class="value" id="cathRoute">—</div>
       <div class="meta">Cérebro Rápido / Lento</div>
     </div>
     <div class="card">
-      <h3>📊 Confiança</h3>
+      <h3><span aria-hidden="true">📊</span> Confiança</h3>
       <div class="value blue" id="cathConfidence">—</div>
       <div class="meta">Confiança da última ação</div>
       <div class="bar-bg"><div class="bar-fill" id="confBar" style="width:0%;background:var(--accent)"></div></div>
@@ -143,7 +150,7 @@
       </svg>
     </div>
     <div class="card">
-      <h3>⏱ Latência</h3>
+      <h3><span aria-hidden="true">⏱</span> Latência</h3>
       <div class="value yellow" id="cathLatency">—</div>
       <div class="meta">ms por ciclo</div>
       <svg class="sparkline" id="latencySparkline" viewBox="0 0 100 32" preserveAspectRatio="none" role="img" aria-label="Gráfico de tendência histórica de latência">
@@ -152,38 +159,40 @@
       </svg>
     </div>
     <div class="card">
-      <h3>🛡 Segurança</h3>
+      <h3><span aria-hidden="true">🛡</span> Segurança</h3>
       <div class="value" id="cathSafety">—</div>
       <div class="meta" id="cathSafetyReason">—</div>
     </div>
     <div class="card">
-      <h3>🧬 Prompt v</h3>
+      <h3><span aria-hidden="true">🧬</span> Prompt v</h3>
       <div class="value purple" id="cathPromptVersion">—</div>
       <div class="meta">Versão do prompt evoluído</div>
     </div>
     <div class="card">
-      <h3>🔬 R² Auditoria</h3>
+      <h3><span aria-hidden="true">🔬</span> R² Auditoria</h3>
       <div class="value" id="cathR2">—</div>
       <div class="meta" id="cathR2Verdict">—</div>
     </div>
     <div class="card">
-      <h3>🤖 Status</h3>
+      <h3><span aria-hidden="true">🤖</span> Status</h3>
       <div class="value" id="cathStatus">—</div>
       <div class="meta">Orquestrador</div>
     </div>
   </div>
+  </section>
 
   <!-- ═══ ROW 3: Identidade e Multiplicidade ═══ -->
-  <h2 class="section-header" style="color:var(--accent-2)">═══ Atestação de Identidade e Multiplicidade ═══</h2>
+  <section class="dashboard-section" aria-labelledby="section-attestation">
+  <h2 id="section-attestation" class="section-header cathedral">═══ Atestação de Identidade e Multiplicidade ═══</h2>
   <div class="grid">
     <div class="card">
-      <h3>🆔 Atestação de Identidade</h3>
+      <h3><span aria-hidden="true">🆔</span> Atestação de Identidade</h3>
       <div class="value blue" id="identityConfidence">—</div>
       <div class="meta">Confiança da identidade soberana</div>
       <div class="bar-bg"><div class="bar-fill" id="identityBar" style="width:0%;background:var(--accent-2)"></div></div>
-      <div style="display:flex;justify-content:space-between;margin-top:8px;font-size:0.75em">
-        <span>Verificado: <span id="identityVerified" style="color:var(--text-dim)">—</span></span>
-        <span>TTL: <span id="identityTTL" style="color:var(--text-dim)">—</span></span>
+      <div class="identity-meta-row">
+        <span>Verificado: <span id="identityVerified" class="text-dim">—</span></span>
+        <span>TTL: <span id="identityTTL" class="text-dim">—</span></span>
       </div>
       <div style="font-size:0.72em;color:var(--text-dim);margin-top:6px">
         Âncora TPM SRK: <span id="identityTpm" style="color:var(--gold)">—</span>
@@ -193,52 +202,55 @@
       </div>
     </div>
     <div class="card">
-      <h3>📜 Atestação de Execução</h3>
+      <h3><span aria-hidden="true">📜</span> Atestação de Execução</h3>
       <div class="value green" id="execCount">—</div>
       <div class="meta">Atestados de execução emitidos</div>
-      <div style="font-size:0.75em;color:var(--text-dim);margin-top:8px">
+      <div class="exec-meta-row mt-8">
         Último ID: <span id="lastExecId">—</span>
       </div>
-      <div style="font-size:0.75em;color:var(--text-dim);margin-top:4px">
-        Conformidade de Política: <span id="lastExecCompliance" style="color:var(--success)">—</span>
+      <div class="exec-meta-row mt-4">
+        Conformidade de Política: <span id="lastExecCompliance" class="text-success">—</span>
       </div>
     </div>
     <div class="card">
-      <h3>🧩 Multiplicidade (Rashomon)</h3>
-      <div style="display:flex;justify-content:space-between;padding:4px 0;font-size:0.8em">
-        <span>Ambiguidade:</span><span id="multAmbiguity" style="color:var(--warning)">—</span>
+      <h3><span aria-hidden="true">🧩</span> Multiplicidade (Rashomon)</h3>
+      <div class="metric-kv-row">
+        <span>Ambiguidade:</span><span id="multAmbiguity" class="text-warning">—</span>
       </div>
-      <div style="display:flex;justify-content:space-between;padding:4px 0;font-size:0.8em">
-        <span>Discrepância:</span><span id="multDiscrepancy" style="color:var(--danger)">—</span>
+      <div class="metric-kv-row">
+        <span>Discrepância:</span><span id="multDiscrepancy" class="text-danger">—</span>
       </div>
-      <div style="display:flex;justify-content:space-between;padding:4px 0;font-size:0.8em">
-        <span>Capacidade Rashomon:</span><span id="multRashomon" style="color:var(--accent-2)">—</span>
+      <div class="metric-kv-row">
+        <span>Capacidade Rashomon:</span><span id="multRashomon" class="text-accent-2">—</span>
       </div>
-      <div style="display:flex;justify-content:space-between;padding:4px 0;font-size:0.8em">
-        <span>Status:</span><span id="multStatus" style="color:var(--text-dim)">—</span>
+      <div class="metric-kv-row">
+        <span>Status:</span><span id="multStatus" class="text-dim">—</span>
       </div>
     </div>
     <div class="card">
-      <h3>🔐 Módulo de Segurança</h3>
-      <div style="display:flex;justify-content:space-between;padding:4px 0;font-size:0.8em">
-        <span>Biometria:</span><span id="secBiometric" style="color:var(--success)">—</span>
+      <h3><span aria-hidden="true">🔐</span> Módulo de Segurança</h3>
+      <div class="metric-kv-row">
+        <span>Biometria:</span><span id="secBiometric" class="text-success">—</span>
       </div>
-      <div style="display:flex;justify-content:space-between;padding:4px 0;font-size:0.8em">
-        <span>Interruptor de Segurança:</span><span id="secDeadman" style="color:var(--text-dim)">—</span>
+      <div class="metric-kv-row">
+        <span>Interruptor de Segurança:</span><span id="secDeadman" class="text-dim">—</span>
       </div>
-      <div style="display:flex;justify-content:space-between;padding:4px 0;font-size:0.8em">
-        <span>Nível de Ameaça:</span><span id="secThreat" style="color:var(--success)">—</span>
+      <div class="metric-kv-row">
+        <span>Nível de Ameaça:</span><span id="secThreat" class="text-success">—</span>
       </div>
-      <div style="display:flex;justify-content:space-between;padding:4px 0;font-size:0.8em">
-        <span>Contingência:</span><span id="secContingency" style="color:var(--text-dim)">—</span>
+      <div class="metric-kv-row">
+        <span>Contingência:</span><span id="secContingency" class="text-dim">—</span>
       </div>
     </div>
   </div>
+  </section>
 
   <!-- ═══ ROW 4: Controles + Log de Eventos ═══ -->
+  <section class="dashboard-section" aria-labelledby="section-controls">
+  <h2 id="section-controls" class="sr-only">Controles e Log de Eventos</h2>
   <div class="grid">
     <div class="card span-2">
-      <h3>🎮 Painel de Controle — Cathedral v27.0</h3>
+      <h3><span aria-hidden="true">🎮</span> Painel de Controle — Cathedral v27.0</h3>
       <div class="control-group">
         <h4>Ciclo de Vida</h4>
         <button class="btn success" data-control="start_loop" data-value='{}'>▶ Iniciar Loop <kbd>Alt+Shift+Espaço</kbd></button>
@@ -261,7 +273,7 @@
       </div>
       <div id="controlResponse" role="status" aria-live="polite">
         <button id="copyResponse" data-ui="copyResponse" style="display:none">📋 Copiar</button>
-        <span style="color:var(--text-dim)">—</span>
+        <span class="text-dim">—</span>
       </div>
     </div>
     <div class="card">
