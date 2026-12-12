@@ -1,7 +1,7 @@
 Source: arkhe-os
 Section: admin
 Priority: optional
-Maintainer: Arkhe OS Core Team <dev@arkhe.os>
+Maintainer: Arkhe OS Core Team <dev@arkhe.ai>
 Build-Depends: debhelper-compat (= 13), rustc, cargo
 Standards-Version: 4.6.2
 

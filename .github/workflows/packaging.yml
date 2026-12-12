@@ -82,13 +82,29 @@ jobs:
     name: "validar packaging"
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
       - name: "lintian (Debian)"
         run: |
-          sudo apt-get update && sudo apt-get install -y lintian
-          # lintian corre apenas se o .deb existir — verificar em pré-build
-          test -f packaging/debian/control || exit 0
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y lintian dpkg-dev
+          test -f packaging/debian/control
+          test -f packaging/debian/changelog
+          pkg_name=$(dpkg-parsechangelog -l packaging/debian/changelog -S Source)
+          pkg_ver=$(dpkg-parsechangelog -l packaging/debian/changelog -S Version)
+          upstream_ver="${pkg_ver%-*}"
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+          mkdir -p "$tmpdir/${pkg_name}-${upstream_ver}/debian/source"
+          cp README.md Cargo.toml "$tmpdir/${pkg_name}-${upstream_ver}/"
+          tar -cJf "$tmpdir/${pkg_name}_${upstream_ver}.orig.tar.xz" -C "$tmpdir" "${pkg_name}-${upstream_ver}"
+          cp -r packaging/debian/. "$tmpdir/${pkg_name}-${upstream_ver}/debian/"
+          printf '3.0 (quilt)\n' > "$tmpdir/${pkg_name}-${upstream_ver}/debian/source/format"
+          chmod +x "$tmpdir/${pkg_name}-${upstream_ver}/debian/rules"
+          (cd "$tmpdir" && dpkg-source -b "${pkg_name}-${upstream_ver}")
+          lintian --fail-on error "$tmpdir/${pkg_name}"_*.dsc
       - name: "systemd-analyze verify"
         run: |
           sudo apt-get install -y systemd
