@@ -19,17 +19,17 @@ jobs:
       ARKHE_BROWSER_NODE_MODULES: ${{ runner.temp }}/e02-browser-tools/node_modules
       ARKHE_E02_EVIDENCE_DIR: ${{ github.workspace }}/output/ci-e02
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
           token: ${{ secrets.ARKHE_CHAIN_SUBMODULE_TOKEN || github.token }}
       - uses: dtolnay/rust-toolchain@5b3b10d2ad529f79b70ddb35a2a3bb3bd2d52967 # 1.120.0
         with:
           targets: wasm32-unknown-unknown
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 11.25.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
           cache: pnpm
@@ -53,7 +53,7 @@ jobs:
         run: python3 "${{ github.workspace }}/scripts/ci/generate_e02_source_manifest.py"
       - name: Upload logs, verdicts, screenshots and source manifest
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e02-m3-m20-${{ github.run_id }}
           path: output/ci-e02/
