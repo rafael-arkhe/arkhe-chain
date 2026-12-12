@@ -226,6 +226,17 @@ function substrateAt(d) {
   return SUBSTRATES[id] || ('Substrate S' + id);
 }
 
+function renderSubstratesList() {
+  const list = document.getElementById('chladniSubstratesList');
+  if (!list) return;
+  list.replaceChildren();
+  for (const [id, name] of Object.entries(SUBSTRATES)) {
+    const li = document.createElement('li');
+    li.textContent = `S${id} — ${name}`;
+    list.appendChild(li);
+  }
+}
+
 const threeVertex = `
 attribute float aHilbert;
 uniform float uTime;
@@ -1090,34 +1101,44 @@ function animate() {
 // KEYBOARD SHORTCUTS
 // ═══════════════════════════════════════════════════════════════
 document.addEventListener('keydown', (e) => {
-  // Ignore if typing in an input
-  if(e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.target.closest('input,textarea,select,button,a,[contenteditable]'))return;
-  switch (e.key.toLowerCase()) {
+  // Require Alt+Shift modifiers per WCAG 2.2 SC 2.1.4 and ignore when typing in interactive controls
+  if (e.repeat || e.ctrlKey || e.metaKey || !e.altKey || !e.shiftKey || e.target?.closest?.('input,textarea,select,button,a,[contenteditable]')) return;
+  const key = (e.key === ' ' || e.code === 'Space')
+    ? ' '
+    : (e.key && e.key.length === 1 && /^[a-z]$/i.test(e.key)
+      ? e.key.toLowerCase()
+      : (e.code && e.code.startsWith('Key') ? e.code.slice(3).toLowerCase() : (e.key || '').toLowerCase()));
+  switch (key) {
     case ' ':
       e.preventDefault();
       sendControl('start_loop');
       break;
     case 'c':
+      e.preventDefault();
       sendControl('cycle', { count: 1 });
       break;
     case 'r':
-      if (e.shiftKey) {
-        sendControl('reset');
-      }
+      e.preventDefault();
+      sendControl('reset');
       break;
     case 'a':
+      e.preventDefault();
       sendControl('audit');
       break;
     case 'i':
+      e.preventDefault();
       sendControl('attest_identity');
       break;
     case 's':
+      e.preventDefault();
       sendControl('status');
       break;
     case 'e':
+      e.preventDefault();
       exportState();
       break;
     case 't':
+      e.preventDefault();
       toggleTheme();
       break;
   }
@@ -1174,6 +1195,7 @@ try {
 // ═══════════════════════════════════════════════════════════════
 // BOOT
 // ═══════════════════════════════════════════════════════════════
+renderSubstratesList();
 document.getElementById('themeToggle').addEventListener('click', toggleTheme);
 document.getElementById('themeToggle').setAttribute('aria-label', t('chladni.runtime.theme_toggle_aria'));
 document.querySelectorAll('[data-control]').forEach(button=>button.addEventListener('click',()=>sendControl(button.dataset.control,JSON.parse(button.dataset.value))));
