@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { computeHash } from '../../gpu/hash';
 
 interface BenchmarkResult {
@@ -9,7 +9,9 @@ interface BenchmarkResult {
 }
 
 export default function HashBenchmarkUI() {
+  const dataSizeId = useId();
   const [dataSize, setDataSize] = useState<number>(1024 * 1024 * 10); // 10MB default
+  const dataSizeMb = Math.round(dataSize / 1024 / 1024);
   const [results, setResults] = useState<BenchmarkResult[]>([]);
   const [isHashing, setIsHashing] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -71,18 +73,19 @@ export default function HashBenchmarkUI() {
 
       <div className="mb-5 bg-surface-container-lowest border border-outline-variant/40 rounded-lg p-4">
         <label
-          htmlFor="benchmark-data-size"
+          htmlFor={dataSizeId}
           className="block text-xs font-medium text-on-surface-variant mb-2"
         >
-          Tamanho dos Dados: {Math.round(dataSize / 1024 / 1024)} MB
+          Tamanho dos Dados: {dataSizeMb} MB
         </label>
         <input
-          id="benchmark-data-size"
+          id={dataSizeId}
           type="range"
           min={1024 * 1024}
           max={1024 * 1024 * 100}
           step={1024 * 1024}
           value={dataSize}
+          aria-valuetext={`${dataSizeMb} MB`}
           onChange={(e) => setDataSize(parseInt(e.target.value, 10))}
           className="w-full accent-primary-container cursor-pointer"
         />
