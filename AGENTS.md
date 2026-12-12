@@ -19,7 +19,42 @@ Antes de abrir um pull request, execute na raiz do repositório:
 python3 tools/scripts/check_ptbr_hygiene.py
 ```
 
-Workflow de CI: job `ptbr-hygiene` em `.github/workflows/ci.yml`.
+Workflow de CI: job `ptbr-localization` em `.github/workflows/ci.yml`.
+
+## Guardrails de `pre-commit` e Auditoria Centralizada
+
+Este repositório consome o hub centralizado de guardrails em `rafael-arkhe/arkhe` por meio do workflow `.github/workflows/guardrail-audit.yml` (job `guardrail-audit`), que valida `.pre-commit-config.yaml`, a fixação por commit SHA de 40 caracteres e as referências de jobs em `AGENTS.md`.
+
+```bash
+pip install pre-commit
+pre-commit install
+pre-commit run --all-files
+```
+
+## Verificações Locais de Rust, Python e TypeScript/Node
+
+### Rust (`fmt`, `clippy`, `test`, `check-targets`)
+
+Workflow de CI: jobs `fmt`, `clippy`, `test` e `check-targets` em `.github/workflows/ci.yml` (executados com `RUSTFLAGS="-D warnings"`).
+
+```bash
+RUSTFLAGS="-D warnings" cargo fmt --all -- --check
+RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --all-features -- -D warnings
+RUSTFLAGS="-D warnings" cargo test --workspace --all-features
+RUSTFLAGS="-D warnings" cargo check --workspace --all-targets
+```
+
+### Python e TypeScript/Node (`ptbr-localization`)
+
+Workflow de CI: job `ptbr-localization` em `.github/workflows/ci.yml`.
+
+```bash
+python3 scripts/ci/check_pt_br_locale.py
+node i18n/scripts/build_i18n.mjs --check
+node scripts/ci/check_ptbr_localization.mjs
+node scripts/ci/check_i18n_catalogs.mjs
+node scripts/check-pt-br-localization.mjs
+```
 
 ## Validação Local de Workflows (`.github/workflows/**`)
 
