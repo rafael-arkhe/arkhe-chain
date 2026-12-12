@@ -7,12 +7,14 @@ on:
       - "packaging/**"
       - "Dockerfile*"
       - ".github/workflows/packaging.yml"
+  pull_request:
+    paths:
+      - "packaging/**"
+      - ".github/workflows/packaging.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
-  id-token: write   # Cosign keyless OIDC
 
 env:
   REGISTRY: ghcr.io
@@ -21,8 +23,13 @@ env:
 jobs:
   docker:
     name: "build & sign ${{ matrix.image }}"
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write   # Cosign keyless OIDC
     strategy:
       fail-fast: false
       matrix:
@@ -80,13 +87,25 @@ jobs:
     name: "validar packaging"
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
       - name: "lintian (Debian)"
         run: |
-          sudo apt-get update && sudo apt-get install -y lintian
-          # lintian corre apenas se o .deb existir — verificar em pré-build
-          test -f packaging/debian/control || exit 0
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y dpkg-dev lintian
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          src_version="$(dpkg-parsechangelog -l packaging/debian/changelog -S Version | sed 's/-.*//')"
+          src_dir="$tmpdir/arkhe-os-${src_version}"
+          mkdir -p "$src_dir/debian/source"
+          cp Cargo.toml README.md "$src_dir/"
+          cp -r packaging/debian/* "$src_dir/debian/"
+          printf '3.0 (quilt)\n' > "$src_dir/debian/source/format"
+          tar -cJf "$tmpdir/arkhe-os_${src_version}.orig.tar.xz" -C "$tmpdir" --exclude=debian "arkhe-os-${src_version}"
+          (cd "$tmpdir" && dpkg-source -b "arkhe-os-${src_version}")
+          lintian --fail-on error "$tmpdir"/*.dsc
       - name: "systemd-analyze verify"
         run: |
           sudo apt-get install -y systemd
