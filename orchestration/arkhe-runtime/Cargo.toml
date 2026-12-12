@@ -12,6 +12,7 @@ arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 arkhe-agent = { path = "../../cognition/arkhe-agent" }
+arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
 arkhe-cognition-bridge = { path = "../../cognition/arkhe-cognition-bridge" }
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
 arkhe-metacognition = { path = "../../cognition/arkhe-metacognition" }
