@@ -6,6 +6,24 @@ import subprocess
 import uuid
 from pathlib import Path
 
+SECURITY_GATES = (
+    'phase1_security_gates.sql',
+    'bugbounty_security_gates.sql',
+    'billing_security_gates.sql',
+)
+
+
+def discover_sql_files(sql_root: Path):
+    migrations = sorted((sql_root / 'migrations').glob('*.sql'))
+    if not migrations:
+        raise SystemExit('FAIL no arkhe-sql migrations found')
+    gates = [sql_root / 'tests/postgres16' / name for name in SECURITY_GATES]
+    missing = [gate.name for gate in gates if not gate.is_file()]
+    if missing:
+        raise SystemExit('FAIL missing security gates: ' + ', '.join(missing))
+    return migrations, gates
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--engine', default='podman')
@@ -17,11 +35,7 @@ def main():
     psql=engine+['exec','-i',args.container,'psql','-X','-v','ON_ERROR_STOP=1','-U','postgres','-d','postgres']
     version=subprocess.check_output(psql+['-Atqc','SHOW server_version_num'],text=True).strip()
     if not 160000 <= int(version) < 170000: raise SystemExit('FAIL PostgreSQL 16 required')
-    migrations=sorted((args.sql_root/'migrations').glob('*.sql'))
-    if not migrations: raise SystemExit('FAIL no arkhe-sql migrations found')
-    gates=[args.sql_root/'tests/postgres16'/name for name in ('phase1_security_gates.sql','bugbounty_security_gates.sql','billing_security_gates.sql')]
-    missing=[gate.name for gate in gates if not gate.is_file()]
-    if missing: raise SystemExit('FAIL missing security gates: '+', '.join(missing))
+    migrations, gates = discover_sql_files(args.sql_root)
     database='arkhe_conformance_'+uuid.uuid4().hex
     subprocess.run(psql,input=('CREATE DATABASE '+database+';').encode(),check=True)
     psql[-1]=database
