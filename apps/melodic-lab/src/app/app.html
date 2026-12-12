@@ -8,7 +8,7 @@
 
   <!-- Application Header -->
   <app-header
-    (viewScript)="showScriptModal.set(true)"
+    (viewScript)="openScriptModal()"
     (viewReport)="activeTab.set('report')"
   />
 
@@ -85,7 +85,7 @@
       <button
         type="button"
         aria-label="Abrir Comparador de Entrada Personalizada"
-        (click)="showCustomModal.set(true)"
+        (click)="openCustomModal()"
         class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-800 bg-slate-900 hover:bg-slate-800 text-slate-300 text-xs font-mono transition ml-2 shrink-0"
       >
         <mat-icon class="text-sm text-amber-400" aria-hidden="true">edit_note</mat-icon>
@@ -265,19 +265,6 @@
       </div>
     }
   </main>
-
-  <!-- Modals -->
-  @if (showScriptModal()) {
-    @defer {
-      <app-script-viewer-modal (closeModal)="showScriptModal.set(false)" />
-    }
-  }
-
-  @if (showCustomModal()) {
-    @defer {
-      <app-custom-benchmark-modal (closeModal)="showCustomModal.set(false)" />
-    }
-  }
 
   <!-- Footer -->
   <footer class="border-t border-slate-900 bg-slate-950 py-6 text-center text-xs text-slate-500 font-mono">

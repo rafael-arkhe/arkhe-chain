@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[example]]
+name = "delegated_audit_ledger"
+path = "../../examples/delegated_audit_ledger.rs"
+
 [dependencies]
 arkhe-core = { path = "../arkhe-core" }
 arkhe-l10n = { path = "../arkhe-l10n" }

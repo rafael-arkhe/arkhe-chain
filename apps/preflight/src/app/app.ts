@@ -15,7 +15,9 @@ import {I18nService} from './services/i18n.service';
 import {SOLANA_CLUSTERS, SolanaCluster} from './models/solana.types';
 import {buildSampleScenarios, SampleScenario} from './services/sample-ledgers';
 import {clopperPearsonUpper, sha256Memoized, base58Encode} from './services/crypto-utils';
-import {VERIFIER_METADATA} from '../verifier-metadata';
+import {AccessibleFileUploadComponent} from './components/accessible-file-upload.component';
+import {AccessibleDialogComponent} from './components/accessible-dialog.component';
+import {PREFLIGHT_VERSION} from './preflight-version';
 
 export type NavTab = 
   | 'cockpit' 
@@ -49,16 +51,19 @@ export interface MmrEdgeVisual {
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'app-root',
-  imports: [CommonModule, MatIconModule],
+  imports: [CommonModule, MatIconModule, AccessibleFileUploadComponent, AccessibleDialogComponent],
   templateUrl: './app.html',
-  styleUrl: './app.css'
+  styleUrl: './app.css',
+  host: {
+    '(document:keydown.escape)': 'closeCheckModal()'
+  }
 })
 export class App {
-  readonly verifierMetadata = VERIFIER_METADATA;
   private verifier = inject(ArkheVerifierService);
   private destroyRef = inject(DestroyRef);
   readonly solanaService = inject(SolanaWeb3Service);
   readonly i18n = inject(I18nService);
+  readonly preflightVersion = PREFLIGHT_VERSION;
 
   // Web3 & Solana signals
   readonly solanaCluster = this.solanaService.selectedCluster;
@@ -109,6 +114,7 @@ export class App {
 
   // Verification results
   readonly verificationReport = signal<PreflightVerificationReport | null>(null);
+  readonly verificationError = signal<string | null>(null);
   readonly isVerifying = signal<boolean>(false);
   readonly goldenVectors = signal<GoldenVectorResult[]>(this.verifier.runGoldenVectors());
   readonly copyNotification = signal<string | null>(null);
@@ -401,9 +407,16 @@ export class App {
     this.executeVerification();
   }
 
+  closeCheckModal() {
+    if (this.selectedCheck()) {
+      this.selectedCheck.set(null);
+    }
+  }
+
   async executeVerification() {
     const requestId = ++this.verificationRequestId;
     this.isVerifying.set(true);
+    this.verificationError.set(null);
     try {
       const selectedReq = this.requireTrustPolicy();
       const reqPolicy: TrustPolicy | null = selectedReq === 'none' ? null : selectedReq;
@@ -432,6 +445,8 @@ export class App {
     } catch (e: unknown) {
       if (requestId === this.verificationRequestId) {
         console.error('Verification failure:', e);
+        const msg = e instanceof Error ? e.message : 'Falha inesperada durante a verificação preflight.';
+        this.verificationError.set(msg);
       }
     } finally {
       if (requestId === this.verificationRequestId) {
@@ -693,7 +708,7 @@ export class App {
 
     const lines: string[] = [];
     lines.push('═'.repeat(74));
-    lines.push(`ARKHE PREFLIGHT ${this.verifierMetadata.versionTag} — MODO ${rep.mode.toUpperCase()} (${this.verifierMetadata.releaseDateLabel})`);
+    lines.push(`ARKHE PREFLIGHT ${this.preflightVersion.versionTag} — MODO ${rep.mode.toUpperCase()} (${this.preflightVersion.releaseDateDisplay})`);
     lines.push('═'.repeat(74));
     lines.push(`Online: ${this.online()} | RPC: ${this.solanaRpcUrl()}`);
     if (rep.requireTrustPolicy) {
@@ -759,7 +774,7 @@ export class App {
     const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(this.rawJsonString());
     const downloadAnchor = document.createElement('a');
     downloadAnchor.setAttribute('href', dataStr);
-    downloadAnchor.setAttribute('download', `arkhe_ledger_${this.currentLedger().target_a.title.slice(0, 10).toLowerCase().replace(/[^a-z0-9]/g, '_')}_${this.verifierMetadata.versionTag}.json`);
+    downloadAnchor.setAttribute('download', `arkhe_ledger_${this.currentLedger().target_a.title.slice(0, 10).toLowerCase().replace(/[^a-z0-9]/g, '_')}_${this.preflightVersion.versionTag}.json`);
     document.body.appendChild(downloadAnchor);
     downloadAnchor.click();
     downloadAnchor.remove();

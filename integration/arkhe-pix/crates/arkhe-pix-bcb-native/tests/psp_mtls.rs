@@ -1,15 +1,16 @@
 #![cfg(all(feature = "x509", feature = "psp-http"))]
 
-use arkhe_pix_bcb::certificates::{
-    CertificateError, CertificateRegistry, Environment, Purpose, RevocationCheckInput,
+use arkhe_pix_bcb_native::certificates::{
+    Environment, NativeCertificateError as CertificateError,
+    NativeCertificateRegistry as CertificateRegistry, Purpose, RevocationCheckInput,
     RevocationChecker, RevocationDecision,
 };
-use arkhe_pix_bcb::psp::rustls_http::{RustlsPspTransport, RustlsPspTransportConfig};
-use arkhe_pix_bcb::psp::{
+use arkhe_pix_bcb_native::psp::rustls_http::{RustlsPspTransport, RustlsPspTransportConfig};
+use arkhe_pix_bcb_native::psp::{
     CobCalendario, CobRequest, CobStatus, CobValor, PspHttpRequest, PspTransport, TransportError,
 };
-use arkhe_pix_bcb::x509::{certificate_sha256, IcpBrasilPolicy, TrustAnchorStore};
-use arkhe_pix_bcb::BcbClient;
+use arkhe_pix_bcb_native::x509::{certificate_sha256, IcpBrasilPolicy, TrustAnchorStore};
+use arkhe_pix_bcb_native::NativeBcbClient as BcbClient;
 use const_oid::db::rfc5280::{
     ID_CE_BASIC_CONSTRAINTS, ID_CE_CERTIFICATE_POLICIES, ID_CE_EXT_KEY_USAGE, ID_CE_KEY_USAGE,
     ID_CE_SUBJECT_ALT_NAME, ID_KP_CLIENT_AUTH, ID_KP_SERVER_AUTH,
@@ -338,12 +339,13 @@ fn rustls_mtls_transport_creates_cob_against_local_mtls_psp_server() {
             Environment::Pix,
             now,
             &CobRequest {
+                txid: None,
                 calendario: CobCalendario { expiracao: 3600 },
                 devedor: None,
-                valor: CobValor::from_cents(25_000),
+                valor: CobValor::from_cents(25_000).unwrap(),
                 chave: "7d9f0335-8dcc-4054-9bf9-0dbd61d36906".into(),
                 solicitacao_pagador: None,
-                info_adicionais: Vec::new(),
+                info_adicionais: None,
             },
         )
         .unwrap();

@@ -126,16 +126,19 @@ async fn main() {
     };
     let brokers = std::env::var("KAFKA_BROKERS").unwrap_or_default();
     let app = if !brokers.trim().is_empty() {
-        use arkhe_ask::events::{KafkaBus, PgProofJournal};
+        use arkhe_ask::events::{AskCustodyConfig, KafkaBus, PgProofJournal};
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(5)
             .connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL required by outbox"))
             .await
             .expect("outbox database connection");
+        let custody = AskCustodyConfig::from_env()
+            .unwrap_or_else(|e| panic!("arkhe-ask custody configuration: {e}"))
+            .map(Arc::new);
         let journal = Arc::new(
-            PgProofJournal::connect(pool)
+            PgProofJournal::connect_with_custody(pool, custody)
                 .await
-                .expect("outbox migrations"),
+                .expect("outbox migrations and anchor replay verification"),
         );
         let worker = Arc::clone(&journal);
         let topic = std::env::var("KAFKA_TOPIC").unwrap_or_else(|_| "arkhe.ask.verified.v1".into());

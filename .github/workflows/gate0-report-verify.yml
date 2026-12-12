@@ -3,23 +3,49 @@ on:
   pull_request:
     paths:
       - "docs/evidence/**/GATE0-REPORT-*.md"
+      - "docs/STATUS.md"
+      - "docs/RELEASE-GATE-CLOSEOUT.md"
+      - "docs/mercado/design-partners.md"
+      - "config/release-gates.json"
       - "packaging/core/scripts/verify_gate0_report.py"
+      - "packaging/core/crates/arkhe-platform/src/lib.rs"
+      - "packaging/core/crates/arkhe-platform/src/billing.rs"
+      - "scripts/check_gate0_report.py"
+      - "scripts/check_release_gates.py"
       - "scripts/tests/test_gate0_report_verify.py"
+      - "scripts/tests/test_check_gate0_report.py"
+      - "scripts/tests/test_release_gates.py"
       - ".github/workflows/gate0-report-verify.yml"
+      - ".github/workflows/salesforce-crm-bridge.yml"
   push:
     branches:
       - "main"
     paths:
       - "docs/evidence/**/GATE0-REPORT-*.md"
+      - "docs/STATUS.md"
+      - "docs/RELEASE-GATE-CLOSEOUT.md"
+      - "docs/mercado/design-partners.md"
+      - "config/release-gates.json"
       - "packaging/core/scripts/verify_gate0_report.py"
+      - "packaging/core/crates/arkhe-platform/src/lib.rs"
+      - "packaging/core/crates/arkhe-platform/src/billing.rs"
+      - "scripts/check_gate0_report.py"
+      - "scripts/check_release_gates.py"
       - "scripts/tests/test_gate0_report_verify.py"
+      - "scripts/tests/test_check_gate0_report.py"
+      - "scripts/tests/test_release_gates.py"
       - ".github/workflows/gate0-report-verify.yml"
+      - ".github/workflows/salesforce-crm-bridge.yml"
   workflow_dispatch:
     inputs:
       report_path:
         description: "Path to a submitted third-party GATE0-REPORT-*.md file"
         required: false
         type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -35,8 +61,12 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
-      - name: Run Gate 0 report validator unit tests
-        run: python -m unittest discover -s scripts/tests -p "test_gate0_report_verify.py" -v
+      - name: Run consolidated Gate 0 and release gate governance unit tests
+        run: |
+          python -m unittest discover -s scripts/tests -p "test_*gate0*.py" -v
+          python -m unittest discover -s scripts/tests -p "test_release_gates.py" -v
+      - name: Verify release gate manifest and docs/STATUS.md drift
+        run: python scripts/check_release_gates.py --check
       - name: Validate submitted third-party Gate 0 reports
         shell: bash
         env:
@@ -44,7 +74,10 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "$INPUT_REPORT_PATH" ]; then
-            python packaging/core/scripts/verify_gate0_report.py --report "$INPUT_REPORT_PATH" --json
+            python packaging/core/scripts/verify_gate0_report.py \
+              --report "$INPUT_REPORT_PATH" \
+              --results-md docs/evidence/2026-11-25-phase-b-alpha-release/RESULTS.md \
+              --json
             exit 0
           fi
           found=0
@@ -55,7 +88,10 @@ jobs:
             fi
             found=1
             echo "Validating submitted Gate 0 report: $report"
-            python packaging/core/scripts/verify_gate0_report.py --report "$report" --json
+            python packaging/core/scripts/verify_gate0_report.py \
+              --report "$report" \
+              --results-md docs/evidence/2026-11-25-phase-b-alpha-release/RESULTS.md \
+              --json
           done < <(find docs/evidence -type f -name 'GATE0-REPORT-*.md' -print0)
           if [ "$found" -eq 0 ]; then
             echo "No submitted third-party GATE0-REPORT-*.md files found (blank template skipped). M1 remains open."

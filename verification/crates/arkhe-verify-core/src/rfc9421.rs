@@ -78,7 +78,7 @@ fn b64_val(byte: u8) -> Option<u8> {
 /// Strict canonical standard Base64 decoder (rejects whitespace, bad padding, and non-canonical bits).
 pub fn base64_decode_strict(input: &str) -> Result<Vec<u8>, String> {
     let raw = input.as_bytes();
-    if raw.len() % 4 != 0 {
+    if !raw.len().is_multiple_of(4) {
         return Err("invalid base64 length".to_string());
     }
     let mut out = Vec::with_capacity((raw.len() / 4) * 3);
