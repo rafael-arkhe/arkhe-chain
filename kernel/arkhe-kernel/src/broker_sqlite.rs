@@ -274,6 +274,16 @@ impl SqliteDispatchJournal {
             operation BLOB NOT NULL,
             reason TEXT NOT NULL,
             created_at_ns INTEGER NOT NULL,
+            PRIMARY KEY(caller, operation));
+          CREATE TABLE IF NOT EXISTS broker_reconciliation_log(
+            caller TEXT NOT NULL,
+            operation BLOB NOT NULL,
+            binding BLOB NOT NULL,
+            verdict TEXT NOT NULL CHECK(verdict IN ('COMPLETED', 'FAILED')),
+            operator TEXT NOT NULL,
+            resolution_digest BLOB NOT NULL,
+            resolution_json TEXT NOT NULL,
+            reconciled_at INTEGER NOT NULL,
             PRIMARY KEY(caller, operation));",
             )
             .map_err(|e| e.to_string())?;
@@ -810,14 +820,6 @@ impl DispatchJournal for SqliteDispatchJournal {
     }
 }
 
-/// An uncertain dispatch entry awaiting asynchronous reconciliation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UncertainDispatch {
-    pub caller: String,
-    pub operation: Digest32,
-    pub binding: Digest32,
-}
-
 /// Escalated manual reconciliation record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManualReconciliationRecord {
@@ -830,11 +832,11 @@ pub struct ManualReconciliationRecord {
 impl SqliteDispatchJournal {
     /// List all `UNCERTAIN` entries that have not yet been escalated to manual
     /// reconciliation.
-    pub fn list_uncertain(&self) -> Result<Vec<UncertainDispatch>, String> {
+    pub fn list_uncertain_unescalated(&self) -> Result<Vec<UncertainDispatch>, String> {
         let mut stmt = self
             .connection
             .prepare(
-                "SELECT d.caller, d.operation, d.binding
+                "SELECT d.caller, d.operation, d.binding, d.owner
                  FROM broker_dispatch d
                  LEFT JOIN broker_manual_reconciliation_requests m
                    ON m.caller = d.caller AND m.operation = d.operation
@@ -848,12 +850,13 @@ impl SqliteDispatchJournal {
                     r.get::<_, String>(0)?,
                     r.get::<_, Vec<u8>>(1)?,
                     r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, String>(3)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for row in rows {
-            let (caller, op_raw, bind_raw) = row.map_err(|e| e.to_string())?;
+            let (caller, op_raw, bind_raw, owner) = row.map_err(|e| e.to_string())?;
             let operation = Digest32(
                 op_raw
                     .try_into()
@@ -868,6 +871,7 @@ impl SqliteDispatchJournal {
                 caller,
                 operation,
                 binding,
+                owner,
             });
         }
         Ok(out)

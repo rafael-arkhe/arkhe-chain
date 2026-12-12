@@ -1973,7 +1973,7 @@ async fn admin_reconcile_uncertain(
             )
         })?;
         guard
-            .reconcile_uncertain(
+            .reconcile_uncertain_as_operator(
                 &req.verdict.caller,
                 operation,
                 binding,
