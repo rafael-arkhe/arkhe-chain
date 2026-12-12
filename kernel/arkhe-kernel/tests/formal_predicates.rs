@@ -6,13 +6,7 @@ use arkhe_core::{
     worker::*,
     Digest32,
 };
-use arkhe_governance::{
-    license_policy::{
-        adopted_obligation_table, load_verified_license_policy, sign_license_policy_bundle,
-    },
-    policy_bundle::TrustStore,
-    EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict,
-};
+use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{AuthorizationDecision, ContainmentGate};
 use arkhe_verify_core::{
     hash::sha256,
@@ -21,7 +15,7 @@ use arkhe_verify_core::{
 };
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone)]
 struct Policy {
@@ -173,11 +167,22 @@ fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, St
         .map(|b| format!("{b:02x}"))
         .collect();
     let json = serde_json::json!({"spdxVersion":"SPDX-2.3","dataLicense":"CC0-1.0","SPDXID":"SPDXRef-DOCUMENT","name":"test","documentNamespace":"https://example.test/spdx/1","creationInfo":{"creators":["Tool: test"],"created":"2026-10-22T00:00:00Z"},"documentDescribes":["SPDXRef-root"],"packages":[{"SPDXID":"SPDXRef-root","name":"test","downloadLocation":"NOASSERTION","filesAnalyzed":false,"licenseConcluded":expr,"licenseDeclared":expr,"copyrightText":"test copyright","checksums":[{"algorithm":"SHA256","checksumValue":checksum}]}]});
-    let input = LicenseInput {
+    let issuer_key = SigningKey::from_bytes(&[52u8; 32]);
+    let mut input = LicenseInput {
         spdx_json: json.to_string(),
         artifact,
         sbom_signatures: vec![],
     };
+    let sbom_sig = issuer_key.sign(&input.sbom_origin_message());
+    let sbom_sig_hex: String = sbom_sig
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    input.sbom_signatures.push(SbomIssuerSignature {
+        key_id: "sbom-issuer-v1".into(),
+        signature_hex: sbom_sig_hex,
+    });
     let gov_key = SigningKey::from_bytes(&[51u8; 32]);
     let registry = governance_signed_registry(&gov_key);
     spdx_zk::verify_policy_registry(&registry, &gov_key.verifying_key().to_bytes()).unwrap();
@@ -186,6 +191,11 @@ fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, St
         obligations: registry.obligations,
         permitted_obligations: registry.permitted_obligations,
         require_zk: false,
+        trusted_sbom_issuers: BTreeMap::from([(
+            "sbom-issuer-v1".into(),
+            issuer_key.verifying_key().to_bytes(),
+        )]),
+        sbom_issuer_threshold: 1,
         zk_config: None,
     };
     let output = license_pco::propose_output(&input);
@@ -229,6 +239,8 @@ fn zk_license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy,
         obligations: registry.obligations.clone(),
         permitted_obligations: registry.permitted_obligations.clone(),
         require_zk: true,
+        trusted_sbom_issuers: BTreeMap::new(),
+        sbom_issuer_threshold: 1,
         zk_config: Some(ZkLicenseConfig {
             pinned_image_id: spdx_zk::guest_image_id(),
             prover_public_key: prover_key.verifying_key().to_bytes(),
@@ -371,12 +383,64 @@ async fn containment_gate_accepts_valid_zk_spdx_proof_and_rejects_tampering_or_u
     assert!(!allowed(&i, &w, &p, &s).await);
 }
 
-fn payment_fixture(autonomous: bool) -> (WorkIntent, WorkerExecutionRecord, Policy, Store) {
-    // Raw tokens are opaque mock fixtures. These tests qualify the authenticated
-    // role bridge, not the external role's SD-JWT/credential implementation.
-    let closed = "mock.closed.ap2~disclosure~".to_owned();
-    let open = autonomous.then(|| "mock.open.ap2~disclosure~".to_owned());
-    let checkout = "mock.checkout.jwt".to_owned();
+fn sign_ap2_jws(
+    key: &SigningKey,
+    header: &serde_json::Value,
+    payload: &serde_json::Value,
+) -> String {
+    let h = payment::b64url_encode(&serde_json::to_vec(header).unwrap());
+    let p = payment::b64url_encode(&serde_json::to_vec(payload).unwrap());
+    let signing_input = format!("{h}.{p}");
+    let sig = payment::b64url_encode(&key.sign(signing_input.as_bytes()).to_bytes());
+    format!("{signing_input}.{sig}")
+}
+
+fn make_sd_disclosure(salt: &str, name: &str, value: serde_json::Value) -> (String, String) {
+    let raw = payment::b64url_encode(
+        &serde_json::to_vec(&serde_json::json!([salt, name, value])).unwrap(),
+    );
+    let digest = payment::b64url_encode(&sha256(raw.as_bytes()));
+    (raw, digest)
+}
+
+#[derive(Clone)]
+struct SdJwtOptions {
+    autonomous: bool,
+    amount_minor: u64,
+    max_amount_minor: u64,
+    expires_at: i64,
+    include_optional_memo: bool,
+    native_profile: bool,
+}
+
+impl Default for SdJwtOptions {
+    fn default() -> Self {
+        Self {
+            autonomous: false,
+            amount_minor: 100,
+            max_amount_minor: 500,
+            expires_at: 100,
+            include_optional_memo: false,
+            native_profile: false,
+        }
+    }
+}
+
+fn payment_fixture_with_options(
+    opts: SdJwtOptions,
+) -> (WorkIntent, WorkerExecutionRecord, Policy, Store) {
+    let issuer = SigningKey::from_bytes(&[31; 32]);
+    let holder = SigningKey::from_bytes(&[32; 32]);
+    let checkout = sign_ap2_jws(
+        &issuer,
+        &serde_json::json!({"alg": "EdDSA", "typ": "JWT", "kid": "ap2-issuer-1"}),
+        &serde_json::json!({
+            "payee": "merchant",
+            "currency": "BRL",
+            "amount_minor": opts.amount_minor,
+        }),
+    );
+    let checkout_sha = sha256(checkout.as_bytes());
     let execution = PaymentExecution {
         network: "testnet".into(),
         payee: "merchant".into(),

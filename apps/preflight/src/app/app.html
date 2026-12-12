@@ -23,7 +23,7 @@
         <div>
           <div class="flex items-center gap-2">
             <h1 class="font-bold tracking-tight text-white text-base">{{ i18n.t('header.title') }}</h1>
-            <span class="text-xs font-mono text-cyan-400 bg-cyan-950/60 border border-cyan-800/60 px-2 py-0.5 rounded">v21 · 11 out 2026</span>
+            <span class="text-xs font-mono text-cyan-400 bg-cyan-950/60 border border-cyan-800/60 px-2 py-0.5 rounded">{{ verifierMetadata.versionTag }} · {{ verifierMetadata.releaseDateLabel }}</span>
           </div>
           <p class="text-xs text-slate-400">{{ i18n.t('header.subtitle') }}</p>
         </div>
@@ -120,9 +120,9 @@
           type="button"
           (click)="downloadPythonScript()"
           class="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 transition-colors flex items-center gap-1 cursor-pointer"
-          title="Baixar arkhe_preflight_v21.py original">
+          [title]="'Baixar ' + verifierMetadata.scriptFilename + ' original'">
           <mat-icon class="text-sm">download</mat-icon>
-          <span>Script Python v21</span>
+          <span>Script Python {{ verifierMetadata.versionTag }}</span>
         </button>
       </div>
     </div>
@@ -378,7 +378,7 @@
                 <mat-icon class="text-cyan-400 text-lg">science</mat-icon>
                 <span>Cenários de Teste Interativos (1-Clique)</span>
               </h3>
-              <p class="text-xs text-slate-400">Selecione cenários canônicos de aprovação e ataques maliciosos para verificar as defesas criptográficas da v21.</p>
+              <p class="text-xs text-slate-400">Selecione cenários canônicos de aprovação e ataques maliciosos para verificar as defesas criptográficas da {{ verifierMetadata.versionTag }}.</p>
             </div>
           </div>
 
@@ -1029,9 +1029,9 @@
                 </div>
               </div>
               <div>
-                <span class="text-slate-400 block text-[11px]">Especificação Arkhe Preflight v21</span>
+                <span class="text-slate-400 block text-[11px]">Especificação Arkhe Preflight {{ verifierMetadata.versionTag }}</span>
                 <p class="text-slate-300 mt-1 leading-relaxed">
-                  Esta verificação cumpre o contrato do verificador em conformidade com o script oficial de release <code class="text-cyan-400">arkhe_preflight_v21.py</code>.
+                  Esta verificação cumpre o contrato do verificador em conformidade com o script oficial de release <code class="text-cyan-400">{{ verifierMetadata.scriptFilename }}</code>.
                 </p>
               </div>
             </div>
@@ -1209,7 +1209,7 @@
             </div>
             <div>
               <h2 class="text-sm font-bold text-white flex items-center gap-2">
-                <span>Contrato P0-1 Arkhe Preflight v21 · Separação Declarado vs Verificado</span>
+                <span>Contrato P0-1 Arkhe Preflight {{ verifierMetadata.versionTag }} · Separação Declarado vs Verificado</span>
                 <span class="text-[10px] font-mono bg-indigo-900/60 text-indigo-200 px-2 py-0.5 rounded">Core Contract</span>
               </h2>
               <p class="text-xs text-slate-300 mt-1 leading-relaxed">
@@ -1815,7 +1815,7 @@
             <span>Suíte de 7 Vetores Dourados Oficiais (Golden Vectors)</span>
           </h2>
           <p class="text-xs text-slate-400 mt-1">
-            Execução determinística dos casos de teste padrão da especificação Arkhe v21.
+            Execução determinística dos casos de teste padrão da especificação Arkhe {{ verifierMetadata.versionTag }}.
           </p>
         </div>
 
@@ -1896,7 +1896,7 @@
           <div class="flex items-center justify-between mb-3">
             <h3 class="text-sm font-semibold text-white flex items-center gap-2">
               <mat-icon class="text-slate-400">terminal</mat-icon>
-              <span>Saída do Terminal CLI (Python arkhe_preflight_v21.py)</span>
+              <span>Saída do Terminal CLI (Python {{ verifierMetadata.scriptFilename }})</span>
             </h3>
             <button 
               type="button"
@@ -1916,7 +1916,7 @@
   <!-- Footer -->
   <footer class="border-t border-slate-800/80 bg-slate-950/80 py-4 mt-auto">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 flex flex-wrap items-center justify-between text-xs text-slate-500 gap-2 font-mono">
-      <div>Arkhe Provenance Verifier · Especificação v21 · 11 out 2026</div>
+      <div>Arkhe Provenance Verifier · Especificação {{ verifierMetadata.versionTag }} · {{ verifierMetadata.releaseDateLabel }}</div>
       <div>RFC 8785 Canonical JSON · C2PA JUMBF · Solana Program Memo v1</div>
     </div>
   </footer>

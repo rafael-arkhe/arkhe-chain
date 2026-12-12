@@ -21,3 +21,10 @@ class EmbeddedAssetTests(unittest.TestCase):
  def test_nonliteral_asset_requires_an_explicit_audit_rule(self):
   (self.root/'src/lib.rs').write_text('include_str!(concat!("a", "b"));')
   self.assertTrue(audit_crate(self.root)[0])
+
+ def test_out_dir_include_requires_build_rs_watches(self):
+  (self.root/'src/lib.rs').write_text('include!(concat!(env!("OUT_DIR"), "/gen.rs"));')
+  self.assertTrue(audit_crate(self.root)[0])
+  (self.root/'locales').mkdir();(self.root/'locales/pt-BR.json').write_text('{}')
+  (self.root/'build.rs').write_text('println!("cargo:rerun-if-changed=locales/pt-BR.json"); let _ = "gen.rs";')
+  errors,counts=audit_crate(self.root);self.assertFalse(errors);self.assertEqual(counts['generated_includes'],1)
