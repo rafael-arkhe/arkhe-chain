@@ -2,7 +2,9 @@ name: e02-m3-m20-conformance
 on:
   push:
     branches: [ci/e02-m3-m20]
-    paths: [environments/e02-audit/**, .github/workflows/e02-m3-m20.yml]
+    paths: ["environments/arkhe-chain", ".gitmodules", ".github/workflows/e02-m3-m20.yml"]
+  pull_request:
+    paths: ["environments/arkhe-chain", ".gitmodules", ".github/workflows/e02-m3-m20.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -12,37 +14,47 @@ jobs:
     timeout-minutes: 30
     defaults:
       run:
-        working-directory: environments/e02-audit
+        working-directory: environments/arkhe-chain
     env:
-      ARKHE_BROWSER_NODE_MODULES: ${{ github.workspace }}/environments/e02-audit/tooling/browser/node_modules
-      ARKHE_E02_EVIDENCE_DIR: ${{ github.workspace }}/environments/e02-audit/docs/evidence/ci-e02
+      ARKHE_BROWSER_NODE_MODULES: ${{ runner.temp }}/e02-browser-tools/node_modules
+      ARKHE_E02_EVIDENCE_DIR: ${{ github.workspace }}/output/ci-e02
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
+          token: ${{ secrets.ARKHE_CHAIN_SUBMODULE_TOKEN || github.token }}
       - uses: dtolnay/rust-toolchain@1.120.0
         with:
           targets: wasm32-unknown-unknown
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11.25.0
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+          cache: pnpm
+          cache-dependency-path: environments/arkhe-chain/pnpm-lock.yaml
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install locked test tools and application dependencies
+      - name: Install locked workspace dependencies and browser audit tools
         run: |
-          npm ci --ignore-scripts --no-audit --no-fund --prefix tooling/browser
-          npm ci --ignore-scripts --no-audit --no-fund --prefix apps/arkhe-intra
-          tooling/browser/node_modules/.bin/playwright install --with-deps chromium
+          pnpm install --frozen-lockfile
+          mkdir -p "${{ runner.temp }}/e02-browser-tools"
+          npm install --prefix "${{ runner.temp }}/e02-browser-tools" --no-save --no-audit --no-fund playwright @axe-core/playwright
+          "${{ runner.temp }}/e02-browser-tools/node_modules/.bin/playwright" install --with-deps chromium
           cargo install wasm-pack --version 0.14.0 --locked
       - name: Compile actual Rust WASM for Node and web
         run: python scripts/build_verifier.py
       - name: Native vs WASM, size checks, TypeScript, production build, keyboard and axe
         run: python scripts/verify_e02_delivery.py
+      - name: Generate commit-pinned source and artifact manifest
+        if: always()
+        run: python3 "${{ github.workspace }}/scripts/ci/generate_e02_source_manifest.py"
       - name: Upload logs, verdicts, screenshots and source manifest
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e02-m3-m20-${{ github.run_id }}
-          path: |
-            environments/e02-audit/docs/evidence/ci-e02/
-            environments/e02-audit/SOURCE-MANIFEST.json
+          path: output/ci-e02/
           if-no-files-found: error

@@ -19,55 +19,36 @@ Antes de abrir um pull request, execute na raiz do repositório:
 python3 tools/scripts/check_ptbr_hygiene.py
 ```
 
-Workflow de CI: job `ptbr-localization` em `.github/workflows/ci.yml` (que executa validação de templates, catálogos, mocks HTML, apps web e strings CLI/TUI/MCP em `pt-BR`):
+Workflow de CI: job `ptbr-localization` em `.github/workflows/ci.yml`.
 
-```bash
-node i18n/scripts/build_i18n.mjs --check
-node scripts/ci/check_ptbr_localization.mjs
-node scripts/ci/check_i18n_catalogs.mjs
-node scripts/check-pt-br-localization.mjs
-python3 scripts/ci/check_pt_br_locale.py
-```
+## Guardrails de `pre-commit` e Auditoria Centralizada
 
-## Guardrails de `pre-commit`
-
-Este repositório utiliza [`pre-commit`](https://pre-commit.com/) configurado em `.pre-commit-config.yaml` e validado pelo job `pre-commit-validate` em `.github/workflows/ci.yml`.
+Este repositório consome o hub centralizado de guardrails em `rafael-arkhe/arkhe` por meio do workflow `.github/workflows/guardrail-audit.yml` (job `guardrail-audit`), que valida `.pre-commit-config.yaml`, a fixação por commit SHA de 40 caracteres e as referências de jobs em `AGENTS.md`.
 
 ```bash
 pip install pre-commit
 pre-commit install
 pre-commit run --all-files
-pre-commit validate-config
 ```
 
-## Comandos Locais de Lint, Formatação e Testes (Paridade com `.github/workflows/ci.yml`)
+## Verificações Locais de Rust, Python e TypeScript/Node
 
-### Rust (`fmt`, `clippy`, `test`, `check-targets` e `deny`)
+### Rust (`fmt`, `clippy`, `test`, `check-targets`)
 
-O CI define `RUSTFLAGS="-D warnings"` para todas as verificações Rust:
+Workflow de CI: jobs `fmt`, `clippy`, `test` e `check-targets` em `.github/workflows/ci.yml` (executados com `RUSTFLAGS="-D warnings"`).
 
 ```bash
-cargo fmt --all -- --check
+RUSTFLAGS="-D warnings" cargo fmt --all -- --check
 RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --all-features -- -D warnings
-RUSTFLAGS="-D warnings" cargo check --workspace --all-targets
 RUSTFLAGS="-D warnings" cargo test --workspace --all-features
-cargo deny check advisories bans licenses sources --all-features
+RUSTFLAGS="-D warnings" cargo check --workspace --all-targets
 ```
 
-### Invariantes e Consistência (`invariants`)
+### Python e TypeScript/Node (`ptbr-localization`)
+
+Workflow de CI: job `ptbr-localization` em `.github/workflows/ci.yml`.
 
 ```bash
-bash scripts/verify-escape-hatch.sh
-bash scripts/verify-meta-invariants.sh
-bash architecture/test.sh
-bash scripts/verify-threat-model-coverage.sh
-bash scripts/ci/check-internal-consistency.sh
-```
-
-### Python e Node/TypeScript (`ptbr-localization`)
-
-```bash
-python3 tools/scripts/check_ptbr_hygiene.py
 python3 scripts/ci/check_pt_br_locale.py
 node i18n/scripts/build_i18n.mjs --check
 node scripts/ci/check_ptbr_localization.mjs

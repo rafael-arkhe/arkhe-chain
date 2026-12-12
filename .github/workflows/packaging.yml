@@ -11,8 +11,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
-  id-token: write   # Cosign keyless OIDC
 
 env:
   REGISTRY: ghcr.io
@@ -23,6 +21,10 @@ jobs:
     name: "build & sign ${{ matrix.image }}"
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write   # Cosign keyless OIDC
     strategy:
       fail-fast: false
       matrix:
@@ -32,20 +34,20 @@ jobs:
           - image: mcp
             dockerfile: Dockerfile.mcp
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: sigstore/cosign-installer@v3
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-${{ matrix.image }}
           tags: |
@@ -53,7 +55,7 @@ jobs:
             type=ref,event=branch
             type=semver,pattern={{version}}
 
-      - uses: docker/build-push-action@v7
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: build
         with:
           context: .
@@ -80,13 +82,29 @@ jobs:
     name: "validar packaging"
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: "lintian (Debian)"
         run: |
-          sudo apt-get update && sudo apt-get install -y lintian
-          # lintian corre apenas se o .deb existir — verificar em pré-build
-          test -f packaging/debian/control || exit 0
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y lintian dpkg-dev
+          test -f packaging/debian/control
+          test -f packaging/debian/changelog
+          pkg_name=$(dpkg-parsechangelog -l packaging/debian/changelog -S Source)
+          pkg_ver=$(dpkg-parsechangelog -l packaging/debian/changelog -S Version)
+          upstream_ver="${pkg_ver%-*}"
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+          mkdir -p "$tmpdir/${pkg_name}-${upstream_ver}/debian/source"
+          cp README.md Cargo.toml "$tmpdir/${pkg_name}-${upstream_ver}/"
+          tar -cJf "$tmpdir/${pkg_name}_${upstream_ver}.orig.tar.xz" -C "$tmpdir" "${pkg_name}-${upstream_ver}"
+          cp -r packaging/debian/. "$tmpdir/${pkg_name}-${upstream_ver}/debian/"
+          printf '3.0 (quilt)\n' > "$tmpdir/${pkg_name}-${upstream_ver}/debian/source/format"
+          chmod +x "$tmpdir/${pkg_name}-${upstream_ver}/debian/rules"
+          (cd "$tmpdir" && dpkg-source -b "${pkg_name}-${upstream_ver}")
+          lintian --fail-on error "$tmpdir/${pkg_name}"_*.dsc
       - name: "systemd-analyze verify"
         run: |
           sudo apt-get install -y systemd
