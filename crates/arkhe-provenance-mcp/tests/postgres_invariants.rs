@@ -1,46 +1,27 @@
-use postgresql_embedded::{PostgreSQL, SettingsBuilder};
+use postgresql_embedded::{PostgreSQL, SettingsBuilder, VersionReq};
 use rust_decimal::Decimal;
 use sqlx::{PgPool, Row};
 use std::time::Duration;
 use uuid::Uuid;
 
-async fn temporary_postgres() -> anyhow::Result<Option<(PostgreSQL, PgPool)>> {
+async fn temporary_postgres() -> anyhow::Result<(PostgreSQL, PgPool)> {
     let settings = SettingsBuilder::new()
+        .version(VersionReq::parse("=16.4.0")?)
         .host("127.0.0.1")
         .port(0)
         .username("postgres")
         .password("arkhe-test")
-        .temporary(true)
         .timeout(Some(Duration::from_secs(60)))
+        .temporary(true)
         .build();
 
     let mut postgres = PostgreSQL::new(settings);
     postgres.setup().await?;
     postgres.start().await?;
-    if let Err(e) = postgres.create_database("arkhe_test").await {
-        if e.to_string()
-            .contains("invalid value for parameter \"TimeZone\": \"UTC\"")
-        {
-            println!("Skipping test due to CI postgres timezone bug");
-            let _ = postgres.stop().await;
-            return Ok(None);
-        }
-        return Err(e.into());
-    }
+    postgres.create_database("arkhe_test").await?;
 
     let database_url = postgres.settings().url("arkhe_test");
-    let pool = match PgPool::connect(&database_url).await {
-        Ok(pool) => pool,
-        Err(e)
-            if e.to_string()
-                .contains("invalid value for parameter \"TimeZone\": \"UTC\"") =>
-        {
-            println!("Skipping test due to CI postgres timezone bug");
-            let _ = postgres.stop().await;
-            return Ok(None);
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let pool = PgPool::connect(&database_url).await?;
 
     sqlx::raw_sql(include_str!(
         "../../../database/migrations/003_phase_a_metering.sql"
@@ -48,7 +29,7 @@ async fn temporary_postgres() -> anyhow::Result<Option<(PostgreSQL, PgPool)>> {
     .execute(&pool)
     .await?;
 
-    Ok(Some((postgres, pool)))
+    Ok((postgres, pool))
 }
 
 async fn insert_usage(pool: &PgPool, idempotency_key: &str) -> anyhow::Result<Uuid> {
@@ -90,9 +71,7 @@ async fn insert_usage(pool: &PgPool, idempotency_key: &str) -> anyhow::Result<Uu
 
 #[tokio::test]
 async fn usage_events_are_append_only_and_idempotent() -> anyhow::Result<()> {
-    let Some((postgres, pool)) = temporary_postgres().await? else {
-        return Ok(());
-    };
+    let (postgres, pool) = temporary_postgres().await?;
 
     let request_id = insert_usage(&pool, "idem-001").await?;
 

@@ -1,5 +1,5 @@
 import { useId, useState } from 'react';
-import { Play, Loader2, AlertCircle } from 'lucide-react';
+import { Gauge, Loader2, Play, Trash2 } from 'lucide-react';
 import { computeHash } from '../../gpu/hash';
 
 interface BenchmarkRow {
