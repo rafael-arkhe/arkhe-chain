@@ -1,4 +1,12 @@
+#![forbid(unsafe_code)]
+
 use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32};
+
+pub mod simulator;
+pub use simulator::{
+    CapabilityTier, CausalEdge, CausalGraph, CausalScenario, CausalSimulator, Intervention,
+    LinearScmBaselineSimulator, SimulationError, SimulationOutcome,
+};
 
 pub struct Forecast {
     pub scenario_digest: Digest32,

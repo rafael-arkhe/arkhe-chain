@@ -14,6 +14,7 @@
     "test:http": "node scripts/http-smoke.mjs"
   },
   "dependencies": {
+    "@arkhe/design-system": "workspace:*",
     "@arkhe/i18n-pt-br": "workspace:*",
     "@arkhe/ui-tokens": "workspace:*",
     "next": "15.5.28",

@@ -1,7 +1,12 @@
+#![forbid(unsafe_code)]
+
 use arkhe_cognition_sdk::{work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
 
 pub mod budget_pco;
 pub mod eval_learning;
+pub mod planner;
+
+pub use planner::{Planner, PlanningError, PlanningTask, TopologicalDagPlanner};
 
 #[derive(Debug, Clone)]
 pub struct PlanStep {
