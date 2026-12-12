@@ -48,6 +48,41 @@ class HierarchicalPlanner:
         self.body = SimulatedBody()
         self.ethics = EthicsModule()
 
+    def _rollout_continuation(
+        self,
+        telemetry: dict,
+        saturation: float,
+        horizon: int,
+        discount: float,
+    ) -> tuple[float, float, str]:
+        sim_telemetry = dict(telemetry)
+        sim_sat = float(saturation)
+        sim_anchor = cognitive_anchor(sim_telemetry)
+        accumulated = 0.0
+
+        for depth in range(1, horizon):
+            legal_next = LEGAL_ACTIONS.get(sim_anchor, ())
+            best_step = None
+            for cand in legal_next:
+                cand_ethics = self.ethics.evaluate(cand, sim_anchor, sim_sat)
+                if cand_ethics["verdict"] == "VETO":
+                    continue
+                cand_nxt = self.body.apply(sim_telemetry, cand)
+                cand_sat = self.causal.estimate_probabilities(
+                    cand_nxt["cpu_usage"], cand_nxt["network_latency"]
+                )["Saturação"]
+                cand_relief = 80.0 * (sim_sat - cand_sat)
+                cand_score = float(cand_relief - cand_ethics["penalty"])
+                if best_step is None or cand_score > best_step[0]:
+                    best_step = (cand_score, cand_nxt, cand_sat)
+            if best_step is None:
+                break
+            step_score, sim_telemetry, sim_sat = best_step
+            accumulated += (discount ** depth) * step_score
+            sim_anchor = cognitive_anchor(sim_telemetry)
+
+        return float(accumulated), float(sim_sat), sim_anchor
+
     def plan(
         self,
         goal: str,
@@ -56,8 +91,20 @@ class HierarchicalPlanner:
         latent,
         curiosity_bonus: dict[str, float],
         alpha: float,
+        horizon: int = 1,
+        discount: float = 0.85,
+        transition_model=None,
+        action_embeddings: dict | None = None,
     ) -> dict:
-        classic = self.planning.generate_plans(anchor, latent)
+        effective_horizon = max(1, int(horizon))
+        classic = self.planning.generate_plans(
+            anchor,
+            latent,
+            horizon=effective_horizon,
+            discount=discount,
+            transition_model=transition_model,
+            action_embeddings=action_embeddings,
+        )
         utility = {item["action"]: item["expected_utility"] for item in classic["all_evaluated_plans"]}
         legal = set(LEGAL_ACTIONS.get(anchor, ()))
         subgoal_names = _SUBGOALS.get(goal, _SUBGOALS["VIABILITY"]).get(
@@ -82,23 +129,36 @@ class HierarchicalPlanner:
                             "value": -1e6,
                             "ethics": ethics["verdict"],
                             "predicted_anchor_after": anchor,
+                            "rollout_depth": effective_horizon,
                         }
                     )
                     continue
-                nxt = self.body.apply(telemetry, action)
-                saturation_next = self.causal.estimate_probabilities(
-                    nxt["cpu_usage"], nxt["network_latency"]
-                )["Saturação"]
-                relief = 80.0 * (saturation_now - saturation_next)
+                relief, anchor_after, saturation_next, trajectory = self._rollout_candidate(
+                    action=action,
+                    anchor=anchor,
+                    telemetry=telemetry,
+                    saturation_now=saturation_now,
+                    horizon=steps,
+                    discount=gamma,
+                )
                 bonus = alpha * curiosity_bonus.get(action, 0.0)
-                value = utility.get(action, 0.0) + relief + bonus - ethics["penalty"]
+                continuation, horizon_sat, horizon_anchor = self._rollout_continuation(
+                    nxt,
+                    saturation_next,
+                    horizon=effective_horizon,
+                    discount=discount,
+                )
+                value = utility.get(action, 0.0) + relief + bonus + continuation - ethics["penalty"]
                 scored.append(
                     {
                         "action": action,
                         "value": float(value),
                         "ethics": ethics["verdict"],
-                        "predicted_anchor_after": cognitive_anchor(nxt),
+                        "predicted_anchor_after": anchor_after,
                         "predicted_saturation": saturation_next,
+                        "predicted_saturation_horizon": horizon_sat,
+                        "predicted_anchor_horizon": horizon_anchor,
+                        "rollout_depth": effective_horizon,
                     }
                 )
             scored.sort(key=lambda item: item["value"], reverse=True)
@@ -108,6 +168,7 @@ class HierarchicalPlanner:
                 selected = chosen
         return {
             "goal": goal,
+            "horizon": effective_horizon,
             "subgoals": tree,
             "selected_action": selected["action"] if selected else None,
             "selected_value": selected["value"] if selected else 0.0,

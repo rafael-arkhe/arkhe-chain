@@ -14,46 +14,166 @@ from arkhe_runtime.gate import MetacognitiveGate, SelfImprovementProposal, compu
 
 
 class MetaController:
-    def __init__(self, gate: MetacognitiveGate | None = None):
+    ALPHA_BOUNDS: tuple[float, float] = (25.0, 75.0)
+    LR_BOUNDS: tuple[float, float] = (0.01, 0.20)
+    HORIZON_BOUNDS: tuple[int, int] = (1, 5)
+    CAPACITY_BOUNDS: tuple[int, int] = (32, 64)
+
+    TARGET_ERROR: float = 0.08
+    TARGET_REGRET: float = 5.0
+
+    def __init__(
+        self,
+        gate: MetacognitiveGate | None = None,
+        *,
+        kp_alpha_error: float = 18.0,
+        kp_alpha_regret: float = 8.0,
+        kp_lr_error: float = 0.35,
+        kp_lr_regret: float = 0.25,
+        kp_horizon_regret: float = 0.75,
+        kp_horizon_error: float = 0.65,
+    ):
         self.alpha = 40.0
         self.lr = 0.08
         self.horizon = 2
+        self._horizon_score = float(self.horizon)
         self.replay_capacity = 32
+        self.kp_alpha_error = float(kp_alpha_error)
+        self.kp_alpha_regret = float(kp_alpha_regret)
+        self.kp_lr_error = float(kp_lr_error)
+        self.kp_lr_regret = float(kp_lr_regret)
+        self.kp_horizon_regret = float(kp_horizon_regret)
+        self.kp_horizon_error = float(kp_horizon_error)
         self._high_error_streak = 0
         self._proposal_seq = 0
-        self.gate = gate or MetacognitiveGate(initial_weights=self._capacity_vector())
+        self.gate = gate or MetacognitiveGate(initial_weights=self._state_vector())
+
+    def _state_vector(
+        self,
+        *,
+        alpha: float | None = None,
+        lr: float | None = None,
+        horizon: int | None = None,
+        capacity: int | None = None,
+    ) -> np.ndarray:
+        a = self.alpha if alpha is None else float(alpha)
+        l = self.lr if lr is None else float(lr)
+        h = self.horizon if horizon is None else int(horizon)
+        c = self.replay_capacity if capacity is None else int(capacity)
+        alpha_span = self.ALPHA_BOUNDS[1] - self.ALPHA_BOUNDS[0]
+        lr_span = self.LR_BOUNDS[1] - self.LR_BOUNDS[0]
+        horizon_span = float(self.HORIZON_BOUNDS[1] - self.HORIZON_BOUNDS[0])
+        return np.array(
+            [
+                (a - self.ALPHA_BOUNDS[0]) / alpha_span,
+                (l - self.LR_BOUNDS[0]) / lr_span,
+                (float(h) - float(self.HORIZON_BOUNDS[0])) / horizon_span,
+                float(c) / float(self.CAPACITY_BOUNDS[1]),
+            ],
+            dtype=float,
+        )
 
     def _capacity_vector(self, capacity: int | None = None) -> np.ndarray:
-        value = self.replay_capacity if capacity is None else capacity
-        return np.array([float(value) / 64.0], dtype=float)
+        return self._state_vector(capacity=capacity)
 
     def reflect(self, prediction_error: float, action_regret: float) -> dict:
-        proposed_alpha = self.alpha
-        proposed_lr = self.lr
-        if prediction_error > 0.15 and action_regret < 5.0:
-            proposed_alpha = min(75.0, self.alpha + 5.0)
-        elif action_regret > 15.0:
-            proposed_alpha = max(25.0, self.alpha - 10.0)
-            proposed_lr = max(0.01, self.lr * 0.8)
-        elif prediction_error < 0.02 and self.alpha > 40.0:
-            proposed_alpha = max(40.0, self.alpha - 5.0)
-        alpha_delta = abs(proposed_alpha - self.alpha)
-        self.alpha = proposed_alpha
-        self.lr = proposed_lr
+        err_signal = float(np.clip(float(prediction_error) - self.TARGET_ERROR, -0.5, 0.5))
+        regret_signal = float(np.clip((float(action_regret) - self.TARGET_REGRET) / 20.0, -1.0, 1.0))
+
+        proposed_alpha = float(
+            np.clip(
+                self.alpha + self.kp_alpha_error * err_signal - self.kp_alpha_regret * regret_signal,
+                self.ALPHA_BOUNDS[0],
+                self.ALPHA_BOUNDS[1],
+            )
+        )
+        lr_factor = 1.0 + self.kp_lr_error * err_signal - self.kp_lr_regret * max(0.0, regret_signal)
+        proposed_lr = float(
+            np.clip(
+                self.lr * lr_factor,
+                self.LR_BOUNDS[0],
+                self.LR_BOUNDS[1],
+            )
+        )
+        proposed_horizon_score = float(
+            np.clip(
+                self._horizon_score
+                + self.kp_horizon_regret * regret_signal
+                - self.kp_horizon_error * err_signal,
+                float(self.HORIZON_BOUNDS[0]),
+                float(self.HORIZON_BOUNDS[1]),
+            )
+        )
+        proposed_horizon = int(
+            np.clip(
+                round(proposed_horizon_score),
+                self.HORIZON_BOUNDS[0],
+                self.HORIZON_BOUNDS[1],
+            )
+        )
+
+        weights_before = self._state_vector()
+        weights_after = self._state_vector(
+            alpha=proposed_alpha,
+            lr=proposed_lr,
+            horizon=proposed_horizon,
+        )
+        param_delta_norm = float(np.linalg.norm(weights_after - weights_before))
+        param_update = {
+            "proposed": False,
+            "status": "UNCHANGED",
+            "applied": False,
+            "delta_norm": 0.0,
+        }
+        alpha_delta = 0.0
+        if param_delta_norm > 1e-9:
+            self._proposal_seq += 1
+            budget_ratio = float(
+                min(
+                    self.gate.max_budget_ratio * 0.9,
+                    param_delta_norm / max(self.gate.max_delta_norm, 1e-6),
+                )
+            )
+            proposal = SelfImprovementProposal(
+                proposal_id=f"meta-params-{self._proposal_seq}",
+                delta_norm=param_delta_norm,
+                budget_ratio=budget_ratio,
+                forgetting_estimate=0.0,
+                weights_before=weights_before,
+                weights_after=weights_after,
+                model_hash_before=compute_weights_hash(weights_before),
+                target_scope="meta_controller.parameters",
+            )
+            decision = self.gate.evaluate_proposal(proposal)
+            param_update = {
+                "proposed": True,
+                "status": decision.status,
+                "applied": decision.approved,
+                "delta_norm": param_delta_norm,
+                "proof_hash": decision.proof_hash,
+                "model_hash_after": decision.model_hash_after,
+            }
+            if decision.approved:
+                alpha_delta = abs(proposed_alpha - self.alpha)
+                self.alpha = proposed_alpha
+                self.lr = proposed_lr
+                self.horizon = proposed_horizon
+                self._horizon_score = proposed_horizon_score
 
         structural = {"proposed": False, "status": "UNCHANGED", "applied": False}
-        if prediction_error > 0.2:
+        if error_gate > 0.75:
             self._high_error_streak += 1
         else:
             self._high_error_streak = 0
-        if self._high_error_streak >= 5 and self.replay_capacity < 64:
-            delta_capacity = 8
+        if self._high_error_streak >= 5 and self.replay_capacity < self.CAPACITY_BOUNDS[1]:
+            delta_capacity = min(8, self.CAPACITY_BOUNDS[1] - self.replay_capacity)
             self._proposal_seq += 1
-            weights_before = self._capacity_vector(self.replay_capacity)
-            weights_after = self._capacity_vector(self.replay_capacity + delta_capacity)
+            weights_before = self._state_vector(capacity=self.replay_capacity)
+            weights_after = self._state_vector(capacity=self.replay_capacity + delta_capacity)
+            cap_delta_norm = float(np.linalg.norm(weights_after - weights_before))
             proposal = SelfImprovementProposal(
                 proposal_id=f"replay-capacity-{self._proposal_seq}",
-                delta_norm=float(delta_capacity) / 64.0,
+                delta_norm=cap_delta_norm,
                 budget_ratio=(self.replay_capacity + delta_capacity) / 80.0,
                 forgetting_estimate=0.0,
                 weights_before=weights_before,
@@ -82,5 +202,6 @@ class MetaController:
             "horizon": self.horizon,
             "replay_capacity": self.replay_capacity,
             "alpha_delta": alpha_delta,
+            "parameter_update": param_update,
             "structural": structural,
         }

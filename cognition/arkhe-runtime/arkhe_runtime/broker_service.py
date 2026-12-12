@@ -10,13 +10,18 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import socket
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 
 LOG = logging.getLogger("arkhe.broker")
+
+ADVISORY_SCHEMA_VERSION = "v1"
 
 DEFAULT_TELEMETRY = {
     "cpu_usage": 35.0,
@@ -25,6 +30,13 @@ DEFAULT_TELEMETRY = {
     "memory_usage": 45.0,
 }
 
+_TELEMETRY_KEYS = (
+    "cpu_usage",
+    "network_latency",
+    "active_connections",
+    "memory_usage",
+)
+
 
 class BrokerService(ThreadingHTTPServer):
     allow_reuse_address = True
@@ -32,6 +44,7 @@ class BrokerService(ThreadingHTTPServer):
     def __init__(self, port: int, cycle: AgenticCognitiveCycle, telemetry: dict):
         self.cycle = cycle
         self.telemetry = dict(telemetry)
+        self._lock = threading.Lock()
         super().__init__(("127.0.0.1", port), _Handler)
 
     @property
@@ -39,15 +52,55 @@ class BrokerService(ThreadingHTTPServer):
         return int(self.server_address[1])
 
 
+def _parse_advisory_query(query: str, defaults: dict) -> tuple[dict, str | None]:
+    params = parse_qs(query, keep_blank_values=False)
+    telemetry = {key: float(defaults.get(key, 0.0)) for key in _TELEMETRY_KEYS}
+    for key in _TELEMETRY_KEYS:
+        if key in params:
+            raw_val = params[key][0]
+            try:
+                parsed = float(raw_val)
+            except ValueError as exc:
+                raise ValueError(f"invalid numeric telemetry parameter: {key}") from exc
+            if not math.isfinite(parsed):
+                raise ValueError(f"non-finite telemetry parameter: {key}")
+            telemetry[key] = parsed
+    goal = params["goal"][0].strip() if "goal" in params and params["goal"][0].strip() else None
+    return telemetry, goal
+
+
+def _build_ranked_actions(plan: dict) -> list[dict]:
+    ranked: list[dict] = []
+    seen: set[str] = set()
+    for subgoal in plan.get("subgoals", []):
+        for cand in subgoal.get("candidates", []):
+            action = cand.get("action")
+            if not action or action in seen:
+                continue
+            seen.add(action)
+            ranked.append(
+                {
+                    "action": action,
+                    "value": float(cand.get("value", 0.0)),
+                    "ethics": str(cand.get("ethics", "ALLOW")),
+                    "rollout_depth": int(cand.get("rollout_depth", plan.get("horizon", 1))),
+                }
+            )
+    ranked.sort(key=lambda item: item["value"], reverse=True)
+    return ranked
+
+
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self) -> None:
-        if self.path == "/health":
+        parsed = urlsplit(self.path)
+        if parsed.path == "/health":
             self._send({"status": "ok", "mode": "read-only", "port": self.server.port})
             return
-        if self.path == "/telemetry":
-            decision = self.server.cycle.decide(self.server.telemetry, mutate=False)
+        if parsed.path == "/telemetry":
+            with self.server._lock:
+                decision = self.server.cycle.decide(self.server.telemetry, mutate=False)
             self._send(
                 {
                     "mode": "read-only",
@@ -58,15 +111,48 @@ class _Handler(BaseHTTPRequestHandler):
                 }
             )
             return
+        if parsed.path == "/v1/advisory":
+            try:
+                telemetry, external_goal = _parse_advisory_query(parsed.query, self.server.telemetry)
+            except ValueError as exc:
+                self._send({"error": str(exc), "mode": "read-only"}, status=400)
+                return
+            with self.server._lock:
+                decision = self.server.cycle.decide(
+                    telemetry,
+                    external_goal=external_goal,
+                    mutate=False,
+                )
+            ethics = decision["ethics"]
+            plan = decision["plan"]
+            self._send(
+                {
+                    "schema_version": ADVISORY_SCHEMA_VERSION,
+                    "mode": "read-only",
+                    "telemetry": telemetry,
+                    "anchor": decision["anchor"],
+                    "goal": decision["goal"]["goal"],
+                    "action": decision["action"],
+                    "saturation": decision["saturation"],
+                    "horizon": int(plan.get("horizon", self.server.cycle.meta.horizon)),
+                    "ethics": {
+                        "verdict": ethics["verdict"],
+                        "penalty": float(ethics["penalty"]),
+                        "reasons": list(ethics.get("reasons", [])),
+                    },
+                    "ranked_actions": _build_ranked_actions(plan),
+                }
+            )
+            return
         self.send_error(404)
 
     def do_POST(self) -> None:
         LOG.info("rejected write path=%s port=%s", self.path, self.server.port)
         self.send_error(405)
 
-    def _send(self, payload: dict) -> None:
+    def _send(self, payload: dict, status: int = 200) -> None:
         body = json.dumps(payload).encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()

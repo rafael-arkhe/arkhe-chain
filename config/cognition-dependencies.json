@@ -12,6 +12,11 @@
     "source": null,
     "version": "0.1.0"
   },
+  "arkhe-cognition-bridge": {
+    "manifest": "cognition/arkhe-cognition-bridge/Cargo.toml",
+    "source": null,
+    "version": "0.1.0"
+  },
   "arkhe-cognition-sdk": {
     "manifest": "cognition/arkhe-cognition-sdk/Cargo.toml",
     "source": null,
