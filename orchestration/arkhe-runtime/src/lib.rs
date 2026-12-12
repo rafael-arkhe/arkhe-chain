@@ -16,6 +16,7 @@ pub mod calibration;
 pub mod capability_broker_daemon;
 pub mod cognitive_advisory;
 pub mod control_plane;
+pub mod federation;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_executor;
 #[cfg(feature = "sqlite-activation")]

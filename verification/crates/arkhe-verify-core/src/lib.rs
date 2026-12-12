@@ -7,6 +7,7 @@ pub mod custody;
 pub mod entitlement;
 pub mod error;
 pub mod eth_sig_pilot;
+pub mod federation;
 pub mod gguf;
 pub mod gov;
 pub mod gov_lifecycle;

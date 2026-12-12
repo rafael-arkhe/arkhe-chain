@@ -6,6 +6,7 @@ use arkhe_runtime::{
         self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
         PgBrokerDispatchEnqueue,
     },
+    federation::{FederationConfig, FederationCoordinator},
     policy::load_runtime_policy_from_env,
     server::{build_router, LiveState},
     Runtime,
@@ -130,6 +131,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let api_token_for_mount = token.clone();
     let actor_for_mount = actor.clone();
     let store_for_mount = store.clone();
+    let federation = FederationConfig::from_env(&tenant_id)
+        .map_err(std::io::Error::other)?
+        .map(|cfg| {
+            println!(
+                "Mounted 5-layer gRPC federation coordinator (cognition={}, verifier={}, anchor={})",
+                cfg.cognition_url,
+                cfg.verifier_url,
+                cfg.evidence_anchor
+                    .as_ref()
+                    .map(|a| a.url.as_str())
+                    .unwrap_or("disabled")
+            );
+            Arc::new(FederationCoordinator::new(cfg))
+        });
     let state = Arc::new(LiveState {
         runtime: Runtime {
             gate: ContainmentGate::new(policy_resolver),
@@ -140,6 +155,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         actor,
         retention: retention_policy,
         dispatch: None,
+        federation,
     });
     let app = build_router(state).merge(control_plane_routes);
 
