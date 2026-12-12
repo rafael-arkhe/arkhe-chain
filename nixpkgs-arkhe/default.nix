@@ -1,4 +1,4 @@
-# Pacotes Arkhe. O src padrão é o snapshot versionado em source/.
+# Pacotes Arkhe. O src padrão é a raiz do repositório (..).
 #
 # Com `src` path, cada pacote recebe uma fonte própria (lib/workspace.nix):
 # só o fecho de crates dele entra no hash. Com `src` derivação (tarball
@@ -9,7 +9,7 @@
 # este arquivo sem o flake.
 {
   pkgs,
-  src ? ./source,
+  src ? ..,
   contentAddressed ? false,
   rustPlatform ? pkgs.rustPlatform,
   rustPlatformWasm ? rustPlatform,

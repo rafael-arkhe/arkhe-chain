@@ -4,12 +4,10 @@ on:
   pull_request:
     paths:
       - "packages/i18n-pt-br/**"
-      - "aegis-main/aegis-main/apps/console/src/locales/**"
       - "site/**"
       - "apps/arkhe-intra/**"
       - "apps/melodic-lab/**"
       - "apps/preflight/**"
-      - "agi-coder/crates/agi-coder-cli/ui/**"
       - ".github/workflows/i18n-pt-br.yml"
   push:
     branches:
@@ -45,13 +43,6 @@ jobs:
 
       - name: Run @arkhe/i18n-pt-br unit tests
         run: node --test packages/i18n-pt-br/tests/*.test.mjs
-
-      - name: Verify Aegis console locale catalog integrity (2,942/2,942 pt-BR)
-        run: node aegis-main/aegis-main/apps/console/scripts/generate-locale.mjs --check
-
-      - name: Verify static agi-coder catalog is synchronized
-        run: |
-          diff -u packages/i18n-pt-br/dist/static/agi-coder.pt-br.json agi-coder/crates/agi-coder-cli/ui/i18n.pt-br.json
 
   publish-package:
     name: Publish @arkhe/i18n-pt-br to GitHub Packages

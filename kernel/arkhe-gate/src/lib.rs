@@ -346,4 +346,50 @@ mod kani_proofs {
             "fail-closed violated: expired capability must deny",
         );
     }
+
+    #[kani::proof]
+    fn non_matching_action_or_scope_always_denies() {
+        let expires_at: u64 = kani::any();
+        let now: u64 = kani::any();
+        kani::assume(now < expires_at);
+        let cap = Capability {
+            principal: "p".into(),
+            action: "a".into(),
+            scope: "s".into(),
+            expires_at,
+        };
+        let g = Gate {
+            capabilities: vec![cap],
+        };
+        let d1 = g.decide("p", "other_action", "s", now);
+        let d2 = g.decide("p", "a", "other_scope", now);
+        kani::assert(
+            matches!(d1, Decision::Deny { .. }) && matches!(d2, Decision::Deny { .. }),
+            "fail-closed violated: mismatched action or scope must deny",
+        );
+    }
+
+    #[kani::proof]
+    fn capability_never_allows_at_exact_expiry_boundary() {
+        let t: u64 = kani::any();
+        let cap = Capability {
+            principal: "p".into(),
+            action: "a".into(),
+            scope: "s".into(),
+            expires_at: t,
+        };
+        let g = Gate {
+            capabilities: vec![cap],
+        };
+        let decision = g.decide("p", "a", "s", t);
+        kani::assert(
+            matches!(
+                decision,
+                Decision::Deny {
+                    reason: DenyReason::Expired
+                }
+            ),
+            "fail-closed violated: boundary now == expires_at must deny as Expired",
+        );
+    }
 }
