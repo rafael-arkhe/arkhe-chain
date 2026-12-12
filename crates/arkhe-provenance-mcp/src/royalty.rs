@@ -1,4 +1,4 @@
-use schemars::JsonSchema;
+use rmcp::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
@@ -88,7 +88,9 @@ impl RoyaltyStore {
             split: row.try_get::<Option<Value>, _>("split").unwrap_or(None),
             currency: row.try_get::<Option<String>, _>("currency").unwrap_or(None),
             source: row.try_get::<Option<String>, _>("source").unwrap_or(None),
-            updated_at: row.try_get::<Option<String>, _>("updated_at").unwrap_or(None),
+            updated_at: row
+                .try_get::<Option<String>, _>("updated_at")
+                .unwrap_or(None),
         })
     }
 }

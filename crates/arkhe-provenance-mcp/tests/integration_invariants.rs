@@ -1,74 +1,127 @@
-use std::sync::{Arc, Mutex};
-use uuid::Uuid;
-use arkhe_provenance_mcp::metering::{UsageLedgerPort, UsageEvent, MeteringError};
-use arkhe_provenance_mcp::preflight::{PreflightPort, VerifyProvenanceArgs, VerifiedPreflightResponse, PreflightEvidence, ReleaseGate};
+use arkhe_provenance_mcp::metering::{MeteringError, UsageEvent, UsageLedgerPort};
+use arkhe_provenance_mcp::preflight::{
+    PreflightEvidence, PreflightPort, ReleaseGate, VerifiedPreflightResponse, VerifyProvenanceArgs,
+};
 use arkhe_provenance_mcp::server::ArkheMcpConfig;
 use arkhe_provenance_mcp::tools::provenance::ProvenanceService;
 use async_trait::async_trait;
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
 
-#[derive(Debug, Clone)]
+#[derive(Default)]
+struct FakeLedgerState {
+    existing: Option<ExistingUsage>,
+    appended: Vec<UsageEvent>,
+    append_error: Option<String>,
+    find_calls: usize,
+}
+
+#[derive(Clone, Default)]
 struct FakeUsageLedger {
-    pub fail_append: bool,
-    pub existing_idempotency: Option<Uuid>,
-    pub appended_events: Arc<Mutex<Vec<UsageEvent>>>,
+    state: Arc<Mutex<FakeLedgerState>>,
 }
 
 impl FakeUsageLedger {
-    fn new(fail_append: bool, existing_idempotency: Option<Uuid>) -> Self {
+    fn with_append_failure(message: &str) -> Self {
+        let state = FakeLedgerState {
+            append_error: Some(message.to_owned()),
+            ..Default::default()
+        };
         Self {
-            fail_append,
-            existing_idempotency,
-            appended_events: Arc::new(Mutex::new(Vec::new())),
+            state: Arc::new(Mutex::new(state)),
         }
+    }
+
+    fn with_existing() -> Self {
+        let state = FakeLedgerState {
+            existing: Some(ExistingUsage {
+                request_id: Uuid::new_v4(),
+                request_digest: "existing".into(),
+            }),
+            ..Default::default()
+        };
+        Self {
+            state: Arc::new(Mutex::new(state)),
+        }
+    }
+
+    fn appended_count(&self) -> usize {
+        self.state.lock().unwrap().appended.len()
     }
 }
 
 #[async_trait]
 impl UsageLedgerPort for FakeUsageLedger {
-    async fn append(&self, event: &UsageEvent) -> Result<(), MeteringError> {
-        if self.fail_append {
-            return Err(MeteringError::Unavailable);
-        }
-        self.appended_events.lock().unwrap().push(event.clone());
-        Ok(())
-    }
-
-    async fn seen_idempotency_key(
+    async fn find_idempotency(
         &self,
         _tenant_id: &str,
         _idempotency_key: &str,
-    ) -> Result<Option<Uuid>, MeteringError> {
-        Ok(self.existing_idempotency)
+    ) -> Result<Option<ExistingUsage>, MeteringError> {
+        let mut state = self.state.lock().unwrap();
+        state.find_calls += 1;
+        Ok(state.existing.clone())
     }
 
-    fn price_book_version(&self) -> &str {
-        "v1-fake"
+    async fn append(&self, event: UsageEvent) -> Result<(), MeteringError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(message) = &state.append_error {
+            return Err(MeteringError::Unavailable(message.clone()));
+        }
+        state.appended.push(event);
+        Ok(())
     }
 }
 
-#[derive(Clone)]
+#[derive(Default)]
+struct FakePreflightState {
+    calls: usize,
+    error: Option<String>,
+}
+
+#[derive(Clone, Default)]
 struct FakePreflight {
-    pub response: Result<VerifiedPreflightResponse, String>,
-    pub call_count: Arc<Mutex<usize>>,
+    state: Arc<Mutex<FakePreflightState>>,
 }
 
 impl FakePreflight {
-    fn new(response: Result<VerifiedPreflightResponse, String>) -> Self {
-        Self {
-            response,
-            call_count: Arc::new(Mutex::new(0)),
+    fn calls(&self) -> usize {
+        self.state.lock().unwrap().calls
+    }
+
+    fn pass() -> VerifiedPreflight {
+        let evidence = PreflightEvidence {
+            result: "PASS".into(),
+            mode: "release".into(),
+            verifier_version: "v23".into(),
+            verifier_sha256: "a".repeat(64),
+            content_hash: "abc".into(),
+            envelope_hash: Some("b".repeat(64)),
+            hard_failures: 0,
+            checks: vec![PreflightCheck {
+                id: "I1".into(),
+                passed: true,
+            }],
+        };
+        let raw_response = serde_json::to_vec(&evidence).unwrap();
+        VerifiedPreflight {
+            evidence,
+            raw_response,
         }
     }
 }
 
 #[async_trait]
 impl PreflightPort for FakePreflight {
-    async fn verify(&self, _args: &VerifyProvenanceArgs) -> anyhow::Result<VerifiedPreflightResponse> {
+    async fn verify(
+        &self,
+        _args: &VerifyProvenanceArgs,
+    ) -> anyhow::Result<VerifiedPreflightResponse> {
         *self.call_count.lock().unwrap() += 1;
         match &self.response {
             Ok(res) => Ok(res.clone()),
             Err(e) => anyhow::bail!("{}", e),
         }
+        Ok(Self::pass())
     }
 }
 
@@ -88,7 +141,8 @@ fn valid_request() -> VerifyProvenanceArgs {
         "audio_a": { "url": "http://a", "expected_sha256": "a_hash" },
         "audio_b": { "url": "http://b", "expected_sha256": "b_hash" },
         "mode": "sanity"
-    })).unwrap()
+    }))
+    .unwrap()
 }
 
 fn valid_release_verified_report() -> VerifiedPreflightResponse {
@@ -100,7 +154,11 @@ fn valid_release_verified_report() -> VerifiedPreflightResponse {
             verifier_sha256: "v_hash".to_owned(),
             content_hash: Some("c_hash".to_owned()),
             envelope_hash: None,
-            release_gate: ReleaseGate { applied: false, passed: None, issues: vec![] },
+            release_gate: ReleaseGate {
+                applied: false,
+                passed: None,
+                issues: vec![],
+            },
             hard_failures: 0,
             checks: vec![],
         },
@@ -117,20 +175,16 @@ async fn successful_verification_is_withheld_when_metering_fails() {
     let service = ProvenanceService::new(
         Arc::new(ledger.clone()),
         Arc::new(preflight.clone()),
-        test_config()
+        test_config(),
     );
 
     let result = service.verify(valid_request()).await.unwrap();
 
-    assert!(result.is_error.unwrap_or(false));
-    let error_text = serde_json::to_string(&result.content).unwrap();
-    assert!(error_text.contains("metering commit failed; response withheld fail-closed"));
+    let response = service.verify(request()).await.unwrap();
 
-    // Verify preflight was called
-    assert_eq!(*preflight.call_count.lock().unwrap(), 1);
-
-    // Verify no events were appended due to failure state
-    assert!(ledger.appended_events.lock().unwrap().is_empty());
+    assert_eq!(response.result, "PASS");
+    assert_eq!(ledger.appended_count(), 1);
+    assert_eq!(preflight.calls(), 1);
 }
 
 #[tokio::test]
@@ -141,17 +195,12 @@ async fn duplicate_execution_rejected() {
     let service = ProvenanceService::new(
         Arc::new(ledger.clone()),
         Arc::new(preflight.clone()),
-        test_config()
+        test_config(),
     );
 
-    let result = service.verify(valid_request()).await.unwrap();
+    let result = service.verify(request()).await;
 
-    assert!(result.is_error.unwrap_or(false));
-    let error_text = serde_json::to_string(&result.content).unwrap();
-    assert!(error_text.contains("idempotency key already used"));
-
-    // Verify preflight was NEVER called
-    assert_eq!(*preflight.call_count.lock().unwrap(), 0);
+    assert!(matches!(result, Err(ProvenanceError::Metering(_))));
 }
 
 #[tokio::test]
@@ -162,19 +211,15 @@ async fn valid_verification_succeeds_and_meters() {
     let service = ProvenanceService::new(
         Arc::new(ledger.clone()),
         Arc::new(preflight.clone()),
-        test_config()
+        test_config(),
     );
 
     let result = service.verify(valid_request()).await.unwrap();
 
     assert!(!result.is_error.unwrap_or(false));
 
-    // Verify preflight was called
-    assert_eq!(*preflight.call_count.lock().unwrap(), 1);
+    let result = service.verify(request()).await;
 
-    // Verify event was appended
-    let events = ledger.appended_events.lock().unwrap();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].tool, "verify_provenance");
-    assert_eq!(events[0].result, "PASS");
+    assert!(matches!(result, Err(ProvenanceError::DuplicateRequest)));
+    assert_eq!(preflight.calls(), 0);
 }

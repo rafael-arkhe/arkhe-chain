@@ -2,6 +2,12 @@
 
 
 import { useState, useEffect } from 'react';
+import { createReactI18n } from '@arkhe/i18n-pt-br/react';
+import solanaCatalog from '@arkhe/i18n-pt-br/catalogs/solana';
+import IconActionButton from '../ui/components/IconActionButton';
+import TopNavBar from '../ui/components/TopNavBar';
+
+const { t } = createReactI18n(solanaCatalog);
 
 const mockDashboardData = {
   user: {
@@ -127,70 +133,10 @@ export default function CreatorDashboard() {
 
     <div className="bg-surface text-on-surface antialiased dot-matrix min-h-screen selection:bg-primary-container selection:text-on-primary-container font-body-md overflow-x-hidden">
 {/* TOP APP BAR (Shared Component: TopNavBar) */}
-<header className="bg-surface-container-lowest/80 backdrop-blur-md dark:bg-surface-container-lowest/80 text-primary dark:text-primary docked full-width top-0 z-50 sticky border-b border-outline-variant/30 shadow-[0_0_24px_-4px_rgba(153,69,255,0.15)]">
-<div className="w-full px-6 flex justify-between items-center h-14 border-b border-outline-variant/20">
-{/* Brand & Protocol Architecture Logo */}
-<div className="flex items-center gap-6">
-<a className="text-headline-sm font-headline-sm font-bold tracking-tight text-on-surface dark:text-on-surface flex items-center gap-2 group" href="#dashboard">
-<div className="w-7 h-7 rounded-sm bg-gradient-to-br from-primary-container via-surface-container-high to-tertiary flex items-center justify-center p-[1px] shadow-[0_0_12px_rgba(153,69,255,0.4)]">
-<div className="w-full h-full bg-surface-container-lowest flex items-center justify-center">
-<span className="material-symbols-outlined text-tertiary text-lg" data-icon="deployed_code">deployed_code</span>
-</div>
-</div>
-<span>ARKHE // ARQUITETURA DO PROTOCOLO</span>
-</a>
-{/* Desktop Navigation Clusters */}
-<nav className="hidden md:flex items-center gap-5 ml-4 font-headline-sm text-headline-sm">
-<a className="text-on-surface-variant hover:text-on-surface transition-colors pb-1 hover:border-tertiary/50 hover:text-tertiary transition-colors duration-150" href="#architecture">Arquitetura</a>
-<a className="text-tertiary border-b-2 border-tertiary font-semibold pb-1" href="#telemetry">Telemetria</a>
-<a className="text-on-surface-variant hover:text-on-surface transition-colors pb-1 hover:border-tertiary/50 hover:text-tertiary transition-colors duration-150" href="#inspectors">Inspetores</a>
-<a className="text-on-surface-variant hover:text-on-surface transition-colors pb-1 hover:border-tertiary/50 hover:text-tertiary transition-colors duration-150" href="#terminal">Terminal</a>
-<a className="text-on-surface-variant hover:text-on-surface transition-colors pb-1 hover:border-tertiary/50 hover:text-tertiary transition-colors duration-150" href="#sdks">SDKs</a>
-</nav>
-</div>
-{/* Trailing Action Clustered Tools */}
-<div className="flex items-center gap-3">
-{/* Search bar on right */}
-<div className="relative hidden lg:block w-64">
-<div className="absolute inset-y-0 left-0 pl-2.5 flex items-center pointer-events-none text-outline">
-<span className="material-symbols-outlined text-sm" data-icon="search">search</span>
-</div>
-<input className="w-full bg-surface-container-lowest border border-outline-variant/40 rounded-lg pl-8 pr-10 py-1 text-code-sm font-code-sm text-on-surface placeholder:text-outline/70 focus:outline-none focus:border-tertiary focus:ring-1 focus:ring-tertiary transition-all" placeholder="Buscar BLAKE3 / Mint / PDA..." type="text"/>
-<span className="absolute right-2 top-1.5 px-1 py-0.5 rounded border border-outline-variant/50 text-[10px] font-code-sm text-outline">⌘K</span>
-</div>
-{/* Latency Pill */}
-<div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded bg-surface-container border border-outline-variant/30 text-code-sm font-code-sm text-secondary">
-<span className="w-1.5 h-1.5 rounded-full bg-secondary-fixed animate-ping"></span>
-<span>Devnet: 284ms</span>
-</div>
-{/* Trailing Action Icons */}
-<div className="flex items-center gap-1">
-<button className="p-1.5 rounded hover:bg-surface-container-highest text-on-surface-variant hover:text-on-surface transition-colors" title="Terminal Integrado">
-<span className="material-symbols-outlined text-lg" data-icon="terminal">terminal</span>
-</button>
-<button className="p-1.5 rounded hover:bg-surface-container-highest text-on-surface-variant hover:text-on-surface transition-colors" title="Yellowstone Hub">
-<span className="material-symbols-outlined text-lg" data-icon="hub">hub</span>
-</button>
-<button className="p-1.5 rounded hover:bg-surface-container-highest text-on-surface-variant hover:text-on-surface transition-colors" title="Configurações">
-<span className="material-symbols-outlined text-lg" data-icon="settings">settings</span>
-</button>
-</div>
-{/* Solana Wallet Adapter Indicator Button (Phantom / Solflare Connected) */}
-<div className="flex items-center gap-2 pl-2 border-l border-outline-variant/40">
-<div className="flex items-center gap-2 px-3 py-1 rounded bg-surface-container-high border border-primary/30 shadow-[0_0_16px_-4px_rgba(153,69,255,0.3)]">
-<div className="relative flex items-center justify-center">
-<span className="w-2 h-2 rounded-full bg-secondary-fixed"></span>
-<span className="absolute w-2 h-2 rounded-full bg-secondary-fixed animate-ping opacity-75"></span>
-</div>
-<span className="text-code-sm font-code-sm text-on-surface font-medium tracking-tight">4xNm...89Kz</span>
-<span className="px-1 py-0.5 rounded bg-primary-container/20 text-primary text-[10px] font-label-sm uppercase">SOL</span>
-</div>
-{/* Operator Avatar */}
-<img className="w-7 h-7 rounded border border-outline-variant/50 object-cover" data-alt="Technical avatar portrait of a Solana validator operator and systems architect with dark carbon cybernetic visor and subtle electric purple rim lighting reflecting on obsidian glass backdrop." src={data.user.avatarUrl}/>
-</div>
-</div>
-</div>
-</header>
+<TopNavBar
+  avatarSrc={data.user.avatarUrl}
+  avatarAlt="Avatar do operador validador Solana"
+/>
 {/* APP WORKSPACE BODY */}
 <div className="flex">
 {/* COMPACT SIDE NAV BAR (Shared Component: SideNavBar) */}
@@ -199,7 +145,7 @@ export default function CreatorDashboard() {
 {/* Header Subsystem Section */}
 <div className="px-3 py-2 border-b border-outline-variant/20 mb-1">
 <div className="flex items-center justify-between">
-<span className="text-label-md font-label-md tracking-wider text-outline uppercase">RASTREADOR DE SUBSISTEMAS</span>
+<span className="text-label-md font-label-md tracking-wider text-outline uppercase">{t('sidebar.subsystemTracer')}</span>
 <span className="material-symbols-outlined text-sm text-tertiary" data-icon="shield">shield</span>
 </div>
 <p className="text-code-sm font-code-sm text-on-surface-variant/80 mt-0.5">v0.9.4-rc3 // MAINNET-BETA</p>
@@ -209,34 +155,34 @@ export default function CreatorDashboard() {
 {/* Active: Pipeline DAG (Dashboard intent mapping directly to system pipeline) */}
 <a className="flex items-center gap-3 px-3 py-2 rounded bg-surface-container-highest text-secondary border-l-2 border-secondary font-medium shadow-[0_0_12px_-2px_rgba(0,236,145,0.2)]" href="#pipeline">
 <span className="material-symbols-outlined text-lg" data-icon="account_tree">account_tree</span>
-<span className="text-label-md font-label-md">Pipeline DAG</span>
+<span className="text-label-md font-label-md">{t('sidebar.pipelineDag')}</span>
 </a>
 <a className="flex items-center gap-3 px-3 py-2 rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors" href="#kernel">
 <span className="material-symbols-outlined text-lg" data-icon="memory">memory</span>
-<span className="text-label-md font-label-md">Kernel &amp; Solana</span>
+<span className="text-label-md font-label-md">{t('sidebar.kernelSolana')}</span>
 </a>
 <a className="flex items-center gap-3 px-3 py-2 rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors" href="#geyser">
 <span className="material-symbols-outlined text-lg" data-icon="dataset">dataset</span>
-<span className="text-label-md font-label-md">Yellowstone Geyser</span>
+<span className="text-label-md font-label-md">{t('sidebar.yellowstoneGeyser')}</span>
 </a>
 <a className="flex items-center gap-3 px-3 py-2 rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors" href="#c2pa">
 <span className="material-symbols-outlined text-lg" data-icon="verified">verified</span>
-<span className="text-label-md font-label-md">Motor WASM C2PA</span>
+<span className="text-label-md font-label-md">{t('sidebar.c2paWasm')}</span>
 </a>
 <a className="flex items-center gap-3 px-3 py-2 rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors" href="#eas">
 <span className="material-symbols-outlined text-lg" data-icon="link">link</span>
-<span className="text-label-md font-label-md">Atestações EAS</span>
+<span className="text-label-md font-label-md">{t('sidebar.easAttestations')}</span>
 </a>
 <a className="flex items-center gap-3 px-3 py-2 rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors" href="#pay-sh">
 <span className="material-symbols-outlined text-lg" data-icon="payments">payments</span>
-<span className="text-label-md font-label-md">Trilhos Pay.sh x402</span>
+<span className="text-label-md font-label-md">{t('sidebar.payShRails')}</span>
 </a>
 </nav>
 {/* CTA Action in SideNav */}
 <div className="mt-4 px-2">
 <button className="w-full py-2 px-3 rounded bg-primary-container text-on-primary-container text-label-md font-label-md uppercase tracking-wider flex items-center justify-center gap-2 shadow-[0_0_16px_rgba(153,69,255,0.35)] hover:border-tertiary/50 hover:text-tertiary transition-colors duration-150 active:scale-[0.99]">
 <span className="material-symbols-outlined text-sm" data-icon="data_object">data_object</span>
-<span>Inspecionar Vetor de Estado</span>
+<span>{t('sidebar.inspectStateVector')}</span>
 </button>
 </div>
 {/* Spacer */}
@@ -245,12 +191,12 @@ export default function CreatorDashboard() {
 <div className="pt-3 border-t border-outline-variant/20 flex flex-col gap-1">
 <a className="flex items-center gap-2.5 px-3 py-1.5 rounded text-code-sm font-code-sm text-outline hover:text-on-surface transition-colors" href="#docs">
 <span className="material-symbols-outlined text-base" data-icon="menu_book">menu_book</span>
-<span>Especificação</span>
+<span>{t('sidebar.docsSpec')}</span>
 </a>
 <a className="flex items-center gap-2.5 px-3 py-1.5 rounded text-code-sm font-code-sm text-outline hover:text-on-surface transition-colors" href="#geyser-stream">
 <span className="material-symbols-outlined text-base text-secondary" data-icon="sensors">sensors</span>
 <span className="flex items-center gap-2">
-              Stream Geyser ao Vivo
+              {t('sidebar.liveGeyserStream')}
               <span className="w-1.5 h-1.5 rounded-full bg-secondary"></span>
 </span>
 </a>
@@ -264,15 +210,15 @@ export default function CreatorDashboard() {
 <div>
 <div className="flex items-center gap-3">
 <span className="px-2 py-0.5 rounded bg-primary-container/20 border border-primary/30 text-primary text-label-sm font-label-sm uppercase tracking-wider">
-              MATRIZ DE AUTORIDADE // NEXT.JS 15 (AUTH)
+              {t('header.authorityMatrix')}
             </span>
 <span className="text-code-sm font-code-sm text-outline">PDA: ark7..90Xw</span>
 </div>
 <h1 className="text-headline-lg font-headline-lg text-on-surface mt-1 tracking-tight flex items-center gap-3">
-            Motor de Atestação e Royalties para Criadores
+            {t('header.title')}
             <span className="px-2.5 py-0.5 rounded-full bg-secondary/10 border border-secondary/30 text-secondary text-label-sm font-label-sm tracking-wider uppercase flex items-center gap-1.5">
 <span className="w-1.5 h-1.5 rounded-full bg-secondary"></span>
-              Ingestão Geyser ao Vivo
+              {t('header.liveIngestion')}
             </span>
 </h1>
 </div>
@@ -280,11 +226,11 @@ export default function CreatorDashboard() {
 <div className="flex flex-wrap items-center gap-2.5">
 <button className="px-3.5 py-2 rounded bg-surface-container-high border border-outline-variant/40 hover:border-tertiary text-on-surface text-label-md font-label-md uppercase tracking-wider flex items-center gap-2 transition-all duration-150">
 <span className="material-symbols-outlined text-tertiary text-base" data-icon="electric_bolt">electric_bolt</span>
-<span>Criar Blink de Royalty</span>
+<span>{t('header.createBlink')}</span>
 </button>
 <button className="px-4 py-2 rounded bg-primary-container text-on-primary-container font-medium text-label-md font-label-md uppercase tracking-wider flex items-center gap-2 shadow-[0_0_20px_-2px_rgba(153,69,255,0.45)] hover:border-tertiary hover:brightness-110 active:scale-[0.98] transition-all duration-150">
 <span className="material-symbols-outlined text-base" data-icon="add_circle">add_circle</span>
-<span>Registrar Nova Obra</span>
+<span>{t('header.registerWork')}</span>
 </button>
 </div>
 </section>
@@ -293,23 +239,23 @@ export default function CreatorDashboard() {
 {/* Metric 1: Obras Atestadas */}
 <div className="bg-surface-container-low/85 backdrop-blur-xl border border-outline-variant/30 rounded p-4 relative overflow-hidden shadow-[0_0_20px_-4px_rgba(0,0,0,0.4)]">
 <div className="flex justify-between items-start">
-<span className="text-label-sm font-label-sm text-outline tracking-wider uppercase">Obras Registradas &amp; Hash C2PA</span>
+<span className="text-label-sm font-label-sm text-outline tracking-wider uppercase">{t('kpi.worksTitle')}</span>
 <span className="material-symbols-outlined text-primary text-xl" data-icon="verified_user">verified_user</span>
 </div>
 <div className="mt-3 flex items-baseline gap-3">
-<span className="text-display-lg font-display-lg text-on-surface tracking-tight">1,482</span>
-<span className="text-label-sm font-label-sm text-secondary font-medium">+14 este ciclo</span>
+<span className="text-display-lg font-display-lg text-on-surface tracking-tight">1.482</span>
+<span className="text-label-sm font-label-sm text-secondary font-medium">{t('kpi.worksDelta')}</span>
 </div>
 <div className="mt-3 flex items-center justify-between text-code-sm font-code-sm text-outline border-t border-outline-variant/20 pt-2">
-<span>Manifestos WASM v2.1</span>
-<span className="text-on-surface-variant font-medium">100% C2PA Válido</span>
+<span>{t('kpi.worksSub')}</span>
+<span className="text-on-surface-variant font-medium">{t('kpi.worksStatus')}</span>
 </div>
 <div className="absolute -right-6 -bottom-6 w-24 h-24 bg-primary-container/10 rounded-full blur-2xl pointer-events-none"></div>
 </div>
 {/* Metric 2: Volume de Royalties USDC via Token-2022 Transfer Hooks */}
 <div className="bg-surface-container-low/85 backdrop-blur-xl border border-outline-variant/30 rounded p-4 relative overflow-hidden shadow-[0_0_20px_-4px_rgba(0,0,0,0.4)]">
 <div className="flex justify-between items-start">
-<span className="text-label-sm font-label-sm text-outline tracking-wider uppercase">Royalties Token-2022 (USDC)</span>
+<span className="text-label-sm font-label-sm text-outline tracking-wider uppercase">{t('kpi.royaltiesTitle')}</span>
 <span className="material-symbols-outlined text-secondary text-xl" data-icon="currency_exchange">currency_exchange</span>
 </div>
 <div className="mt-3 flex items-baseline gap-2">
@@ -317,34 +263,34 @@ export default function CreatorDashboard() {
 <span className="text-code-sm font-code-sm text-outline">USDC</span>
 </div>
 <div className="mt-3 flex items-center justify-between text-code-sm font-code-sm text-outline border-t border-outline-variant/20 pt-2">
-<span>Transfer Hook: <code className="text-primary">hook_91a0..</code></span>
-<span className="text-secondary font-medium">Liquidação Instantânea por Época</span>
+<span>{t('kpi.royaltiesHook')} <code className="text-primary">hook_91a0..</code></span>
+<span className="text-secondary font-medium">{t('kpi.royaltiesStatus')}</span>
 </div>
 <div className="absolute -right-6 -bottom-6 w-24 h-24 bg-secondary/10 rounded-full blur-2xl pointer-events-none"></div>
 </div>
 {/* Metric 3: Yellowstone Geyser Streams */}
 <div className="bg-surface-container-low/85 backdrop-blur-xl border border-outline-variant/30 rounded p-4 relative overflow-hidden shadow-[0_0_20px_-4px_rgba(0,0,0,0.4)]">
 <div className="flex justify-between items-start">
-<span className="text-label-sm font-label-sm text-outline tracking-wider uppercase">Ingestão Yellowstone Geyser</span>
+<span className="text-label-sm font-label-sm text-outline tracking-wider uppercase">{t('kpi.geyserTitle')}</span>
 <div className="flex items-center gap-1">
 <span className="w-2 h-2 rounded-full bg-secondary animate-pulse"></span>
 <span className="text-[10px] font-code-sm text-secondary uppercase">gRPC OK</span>
 </div>
 </div>
 <div className="mt-3 flex items-baseline gap-2">
-<span className="text-display-lg font-display-lg text-tertiary tracking-tight">4.2k</span>
-<span className="text-code-sm font-code-sm text-outline">eventos/s</span>
+<span className="text-display-lg font-display-lg text-tertiary tracking-tight">4,2k</span>
+<span className="text-code-sm font-code-sm text-outline">{t('kpi.geyserUnit')}</span>
 </div>
 <div className="mt-3 flex items-center justify-between text-code-sm font-code-sm text-outline border-t border-outline-variant/20 pt-2">
-<span>Latência Sub-slot</span>
-<span className="text-tertiary font-code-sm">18,4ms média</span>
+<span>{t('kpi.geyserSub')}</span>
+<span className="text-tertiary font-code-sm">{t('kpi.geyserAvg')}</span>
 </div>
 <div className="absolute -right-6 -bottom-6 w-24 h-24 bg-tertiary/10 rounded-full blur-2xl pointer-events-none"></div>
 </div>
 {/* Metric 4: EAS Ethereum Dual-Attestations */}
 <div className="bg-surface-container-low/85 backdrop-blur-xl border border-outline-variant/30 rounded p-4 relative overflow-hidden shadow-[0_0_20px_-4px_rgba(0,0,0,0.4)]">
 <div className="flex justify-between items-start">
-<span className="text-label-sm font-label-sm text-outline tracking-wider uppercase">Atestação Cross-Chain EAS</span>
+<span className="text-label-sm font-label-sm text-outline tracking-wider uppercase">{t('kpi.easTitle')}</span>
 <span className="material-symbols-outlined text-outline text-xl" data-icon="link_2">stethoscope_arrow</span>
 </div>
 <div className="mt-3 flex items-baseline gap-2">
@@ -352,8 +298,8 @@ export default function CreatorDashboard() {
 <span className="text-code-sm font-code-sm text-outline">schema UID</span>
 </div>
 <div className="mt-3 flex items-center justify-between text-code-sm font-code-sm text-outline border-t border-outline-variant/20 pt-2">
-<span>Ethereum Sepolia / Base</span>
-<span className="text-secondary font-medium">Sincronia Dual-Merkle</span>
+<span>{t('kpi.easSub')}</span>
+<span className="text-secondary font-medium">{t('kpi.easStatus')}</span>
 </div>
 <div className="absolute -right-6 -bottom-6 w-24 h-24 bg-surface-container-highest/40 rounded-full blur-2xl pointer-events-none"></div>
 </div>
@@ -367,16 +313,19 @@ export default function CreatorDashboard() {
 <div>
 <h2 className="text-headline-md font-headline-md text-on-surface flex items-center gap-2">
 <span className="material-symbols-outlined text-tertiary text-lg" data-icon="grid_view">grid_view</span>
-                  Registro de Obras C2PA &amp; Licenças On-Chain
+                  {t('registry.title')}
                 </h2>
-<p className="text-body-sm font-body-sm text-on-surface-variant">Manifestos criptográficos com BLAKE3 e ganchos de transferência Token-2022</p>
+<p className="text-body-sm font-body-sm text-on-surface-variant">{t('registry.subtitle')}</p>
 </div>
 <div className="flex items-center gap-2">
-<span className="text-code-sm font-code-sm text-outline">Filtro:</span>
-<span className="px-2 py-0.5 rounded bg-surface-container-high border border-outline-variant/30 text-code-sm font-code-sm text-on-surface">Todos (1,482)</span>
-<button className="p-1 rounded bg-surface-container hover:bg-surface-container-highest text-outline hover:text-on-surface">
-<span className="material-symbols-outlined text-sm" data-icon="filter_list">filter_list</span>
-</button>
+<span className="text-code-sm font-code-sm text-outline">{t('registry.filter')}</span>
+<span className="px-2 py-0.5 rounded bg-surface-container-high border border-outline-variant/30 text-code-sm font-code-sm text-on-surface">{t('registry.filterAll')} (1.482)</span>
+<IconActionButton
+  icon="filter_list"
+  ariaLabel="Filtrar obras"
+  className="p-1 rounded bg-surface-container hover:bg-surface-container-highest text-outline hover:text-on-surface"
+  iconClassName="text-sm"
+/>
 </div>
 </div>
 {/* Bento Mini Grid of Works */}

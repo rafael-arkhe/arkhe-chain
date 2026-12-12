@@ -1,9 +1,9 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
-import { detectBackend, initWebGPU, resetWebGPUCache } from './backend';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { detectBackend, initWebGPU, resetBackendCache } from './backend';
 
 describe('detectBackend', () => {
-  afterEach(() => {
-    resetWebGPUCache();
+  beforeEach(() => {
+    resetBackendCache();
   });
 
   it('detects webgpu if navigator.gpu exists and requestAdapter resolves', async () => {
@@ -32,10 +32,12 @@ describe('detectBackend', () => {
     expect(backend).toBe('wasm');
   });
 
-  it('caches GPUAdapter and GPUDevice across repeated calls until resetWebGPUCache is called', async () => {
-    const mockDevice = { lost: new Promise(() => {}) };
+  it('reuses cached adapter, device, and backend across repeated calls until reset', async () => {
+    const mockDevice = {
+      lost: new Promise<GPUDeviceLostInfo>(() => {}),
+    } as unknown as GPUDevice;
     const requestDevice = vi.fn().mockResolvedValue(mockDevice);
-    const mockAdapter = { requestDevice };
+    const mockAdapter = { requestDevice } as unknown as GPUAdapter;
     const requestAdapter = vi.fn().mockResolvedValue(mockAdapter);
 
     Object.defineProperty(globalThis, 'navigator', {
@@ -49,34 +51,40 @@ describe('detectBackend', () => {
     const first = await initWebGPU();
     const second = await initWebGPU();
 
-    expect(first).toEqual({ adapter: mockAdapter, device: mockDevice });
-    expect(second).toEqual({ adapter: mockAdapter, device: mockDevice });
+    expect(first).toEqual({ device: mockDevice, adapter: mockAdapter });
+    expect(second).toEqual({ device: mockDevice, adapter: mockAdapter });
     expect(requestAdapter).toHaveBeenCalledTimes(1);
     expect(requestDevice).toHaveBeenCalledTimes(1);
 
-    resetWebGPUCache();
+    resetBackendCache();
 
-    const third = await initWebGPU();
-    expect(third).toEqual({ adapter: mockAdapter, device: mockDevice });
+    expect(await detectBackend()).toBe('webgpu');
+    await initWebGPU();
     expect(requestAdapter).toHaveBeenCalledTimes(2);
     expect(requestDevice).toHaveBeenCalledTimes(2);
   });
 
-  it('invalidates cached adapter and device on device.lost and recovers on next initWebGPU call', async () => {
-    let resolveLost!: (info: { reason: string; message: string }) => void;
-    const lostPromise = new Promise<{ reason: string; message: string }>((resolve) => {
+  it('clears cached handles when device.lost resolves', async () => {
+    let resolveLost!: (info: GPUDeviceLostInfo) => void;
+    const lostPromise = new Promise<GPUDeviceLostInfo>((resolve) => {
       resolveLost = resolve;
     });
 
-    const firstDevice = { id: 'device-1', lost: lostPromise };
-    const secondDevice = { id: 'device-2', lost: new Promise(() => {}) };
+    const firstDevice = { lost: lostPromise } as unknown as GPUDevice;
+    const secondDevice = {
+      lost: new Promise<GPUDeviceLostInfo>(() => {}),
+    } as unknown as GPUDevice;
 
     const requestDevice = vi
       .fn()
       .mockResolvedValueOnce(firstDevice)
       .mockResolvedValueOnce(secondDevice);
-    const mockAdapter = { requestDevice };
-    const requestAdapter = vi.fn().mockResolvedValue(mockAdapter);
+    const firstAdapter = { requestDevice } as unknown as GPUAdapter;
+    const secondAdapter = { requestDevice } as unknown as GPUAdapter;
+    const requestAdapter = vi
+      .fn()
+      .mockResolvedValueOnce(firstAdapter)
+      .mockResolvedValueOnce(secondAdapter);
 
     Object.defineProperty(globalThis, 'navigator', {
       value: { gpu: { requestAdapter } },
@@ -88,13 +96,14 @@ describe('detectBackend', () => {
     expect(requestAdapter).toHaveBeenCalledTimes(1);
     expect(requestDevice).toHaveBeenCalledTimes(1);
 
-    // Trigger device.lost and flush microtasks
-    resolveLost({ reason: 'unknown', message: 'GPU reset' });
+    resolveLost({ reason: 'unknown', message: 'GPU context lost' } as GPUDeviceLostInfo);
     await Promise.resolve();
     await Promise.resolve();
 
+    expect(await detectBackend()).toBe('webgpu');
     const recovered = await initWebGPU();
     expect(recovered?.device).toBe(secondDevice);
+    expect(recovered?.adapter).toBe(secondAdapter);
     expect(requestAdapter).toHaveBeenCalledTimes(2);
     expect(requestDevice).toHaveBeenCalledTimes(2);
   });
