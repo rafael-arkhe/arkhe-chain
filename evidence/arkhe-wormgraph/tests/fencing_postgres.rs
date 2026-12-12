@@ -82,8 +82,10 @@ async fn storage_fences_old_login_and_export_recovers_contents() {
             maximum_leaf_count: 100,
             earliest_issued_at: 1000,
             latest_issued_at: 2000,
+            rotated_keys: vec![],
             witness_quorum: None,
             timestamp_trust: None,
+            timestamp_authority: None,
         },
     };
     assert!(bundle.verify(&trust).is_ok());

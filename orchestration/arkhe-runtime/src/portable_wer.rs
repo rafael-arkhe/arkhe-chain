@@ -15,15 +15,16 @@ use arkhe_verify_core::{
         inclusion::{build_root_and_proof, verify_proof_at, ProofStep},
         profile::PROFILE_DIGEST_HEX,
     },
+    rfc3161::{
+        build_timestamp_req_der, extract_rfc3161_cms_tst_info, parse_timestamp_resp_der,
+    },
     tee_attestation::{
         generate_tee_attestation, verify_tee_attestation, TeeAttestationReport, TeePlatform,
         TeeTrustPolicy,
     },
 };
 use arkhe_wormgraph::{
-    anchor::{
-        build_rfc3161_tst_info_der, CheckpointTrust, SignedCheckpoint, TimestampProof, TrustedKey,
-    },
+    anchor::{CheckpointTrust, SignedCheckpoint, TimestampProof, TrustedKey, WitnessCosignature},
     regenerate::{rebuild, CheckpointBinding},
 };
 use async_trait::async_trait;
@@ -36,7 +37,11 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -244,55 +249,140 @@ pub trait TimestampProvider: Send + Sync {
     fn timestamp_checkpoint(&self, checkpoint: &SignedCheckpoint) -> Result<TimestampProof>;
 }
 
-/// RFC 3161 TSA timestamp provider backed by any `WerSigner` (e.g., KMS/HSM TSA key).
+/// External RFC 3161 HTTP TSA client requesting DER-encoded CMS `SignedData`
+/// `TimeStampToken` responses over `application/timestamp-query`.
+///
+/// Only the 32-byte SHA-256 checkpoint `timestamp_imprint()` (never raw
+/// application payloads) is transmitted to the external TSA.
 pub struct Rfc3161TsaProvider {
     tsa_id: String,
-    signer: Arc<dyn WerSigner>,
-    serial: AtomicU64,
-    clock_offset_secs: i64,
+    endpoint_url: String,
+    bearer_token_env: Option<String>,
+    timeout: Duration,
+    nonce_counter: AtomicU64,
 }
 
 impl Rfc3161TsaProvider {
-    pub fn new(tsa_id: impl Into<String>, signer: Arc<dyn WerSigner>) -> Self {
-        Self {
-            tsa_id: tsa_id.into(),
-            signer,
-            serial: AtomicU64::new(1),
-            clock_offset_secs: 0,
+    pub fn new(
+        tsa_id: impl Into<String>,
+        endpoint_url: impl Into<String>,
+        bearer_token_env: Option<String>,
+    ) -> Result<Self> {
+        let tsa_id = tsa_id.into();
+        if tsa_id.trim().is_empty() {
+            return Err("RFC 3161 tsa_id must not be empty".into());
         }
+        let endpoint_url = endpoint_url.into();
+        validate_service_url(&endpoint_url)?;
+        Ok(Self {
+            tsa_id,
+            endpoint_url,
+            bearer_token_env,
+            timeout: Duration::from_secs(15),
+            nonce_counter: AtomicU64::new(1),
+        })
     }
 
-    pub fn with_clock_offset(mut self, offset_secs: i64) -> Self {
-        self.clock_offset_secs = offset_secs;
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
         self
     }
 }
 
 impl TimestampProvider for Rfc3161TsaProvider {
     fn timestamp_checkpoint(&self, checkpoint: &SignedCheckpoint) -> Result<TimestampProof> {
-        let gen_time = if self.clock_offset_secs >= 0 {
-            checkpoint
-                .issued_at
-                .saturating_add(self.clock_offset_secs as u64)
-        } else {
-            checkpoint
-                .issued_at
-                .saturating_sub(self.clock_offset_secs.unsigned_abs())
-        };
         let imprint = checkpoint.timestamp_imprint();
-        let serial = self.serial.fetch_add(1, Ordering::Relaxed);
-        let der = build_rfc3161_tst_info_der(&imprint, serial, gen_time);
-        let sig = self
-            .signer
-            .sign(&SignedCheckpoint::rfc3161_signing_bytes(&der))?;
-        Ok(TimestampProof::Rfc3161Token {
-            tsa_id: self.tsa_id.clone(),
-            token_der_hex: hex::encode(&der),
+        let nonce = self.nonce_counter.fetch_add(1, Ordering::Relaxed);
+        let req_der = build_timestamp_req_der(&imprint, Some(nonce))?;
+        let url = self.endpoint_url.clone();
+        let token = match &self.bearer_token_env {
+            Some(var) => Some(
+                std::env::var(var).map_err(|_| format!("missing TSA auth token env var {var}"))?,
+            ),
+            None => None,
+        };
+        let timeout = self.timeout;
+        let tsa_id = self.tsa_id.clone();
+
+        let resp_bytes = run_http_future(async move {
+            let client = reqwest::Client::builder()
+                .timeout(timeout)
+                .build()
+                .map_err(|e| e.to_string())?;
+            let mut req = client
+                .post(&url)
+                .header(reqwest::header::CONTENT_TYPE, "application/timestamp-query")
+                .header(reqwest::header::ACCEPT, "application/timestamp-reply")
+                .body(req_der);
+            if let Some(tok) = token {
+                req = req.bearer_auth(tok);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("RFC 3161 TSA request failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "RFC 3161 TSA endpoint returned HTTP {}",
+                    resp.status()
+                ));
+            }
+            resp.bytes()
+                .await
+                .map(|b| b.to_vec())
+                .map_err(|e| format!("failed to read RFC 3161 TSA response body: {e}"))
+        })?;
+
+        let cms_token_der = parse_timestamp_resp_der(&resp_bytes)?;
+        let (parsed_imprint, gen_time, _serial) = extract_rfc3161_cms_tst_info(&cms_token_der)?;
+        if parsed_imprint != imprint {
+            return Err("RFC 3161 TSA response messageImprint does not match request".into());
+        }
+        Ok(TimestampProof::Rfc3161CmsToken {
+            tsa_id,
+            token_der_hex: hex::encode(&cms_token_der),
             gen_time,
             message_imprint_hex: hex::encode(imprint),
-            tsa_signature_hex: hex::encode(sig),
         })
     }
+}
+
+/// Environment variables carrying raw hex Ed25519 private seeds that are
+/// strictly forbidden when sealing production custody artifacts (`SealTee`).
+pub const FORBIDDEN_PRODUCTION_SEAL_TEE_ENV_VARS: &[&str] = &[
+    "ARKHE_TEE_ENDORSEMENT_KEY_HEX",
+    "ARKHE_LOG_KEY_HEX",
+    "ARKHE_TSA_KEY_HEX",
+    "ARKHE_WITNESS_KEYS_HEX",
+];
+
+/// Refuse raw `ARKHE_*_KEY_HEX` private-key seed environment variables when
+/// production custody is required.
+pub fn validate_seal_tee_production_env<F>(
+    env_lookup: F,
+    require_production_custody: bool,
+) -> Result<()>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if !require_production_custody {
+        return Ok(());
+    }
+    let mut present = Vec::new();
+    for var in FORBIDDEN_PRODUCTION_SEAL_TEE_ENV_VARS {
+        if let Some(val) = env_lookup(var) {
+            if !val.trim().is_empty() {
+                present.push(*var);
+            }
+        }
+    }
+    if !present.is_empty() {
+        return Err(format!(
+            "production SealTee refuses raw private-key seed env vars ({}); use KMS/HSM, external RFC 3161 TSA, and hardware TEE quotes",
+            present.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 /// Independent witness cosignature provider backed by any `WerSigner`.
@@ -385,11 +475,58 @@ impl TimestampProvider for HttpTimestampProvider {
 #[serde(deny_unknown_fields)]
 pub struct WerTrust {
     pub worker_public_key: [u8; 32],
+    /// Optional multi-key worker trust set supporting key rotation and time-bounded revocation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worker_keys: Vec<TrustedKey>,
     pub checkpoint: CheckpointTrust,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tee_policy: Option<TeeTrustPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_production_custody: Option<bool>,
+}
+
+impl WerTrust {
+    fn verify_worker_signer_pinned(&self, signer: &dyn WerSigner, issued_at: u64) -> Result<()> {
+        let pub_key = signer.public_key();
+        if !self.worker_keys.is_empty() {
+            let matched = self.worker_keys.iter().find(|k| {
+                k.public_key == pub_key && signer.key_id().is_none_or(|kid| kid == k.key_id)
+            });
+            let Some(entry) = matched else {
+                return Err("worker signer is not pinned in supplied trust policy".into());
+            };
+            entry.validate().map_err(|e| e.0)?;
+            if !entry.is_active_at(issued_at) {
+                return Err("worker signer key is expired or revoked".into());
+            }
+            return Ok(());
+        }
+        if pub_key != self.worker_public_key {
+            return Err("signer is not pinned in supplied trust policy".into());
+        }
+        Ok(())
+    }
+
+    fn verify_log_signer_pinned(&self, signer: &dyn WerSigner, issued_at: u64) -> Result<()> {
+        let pub_key = signer.public_key();
+        if !self.checkpoint.rotated_keys.is_empty() {
+            let matched = self.checkpoint.rotated_keys.iter().find(|k| {
+                k.public_key == pub_key && signer.key_id().is_none_or(|kid| kid == k.key_id)
+            });
+            let Some(entry) = matched else {
+                return Err("log signer is not pinned in supplied trust policy".into());
+            };
+            entry.validate().map_err(|e| e.0)?;
+            if !entry.is_active_at(issued_at) {
+                return Err("log signer key is expired or revoked".into());
+            }
+            return Ok(());
+        }
+        if pub_key != self.checkpoint.public_key {
+            return Err("signer is not pinned in supplied trust policy".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -494,18 +631,36 @@ pub struct PortableWer {
 
 impl PortableWer {
     pub fn verify(&self, trust: &WerTrust) -> Result<()> {
-        if trust.require_production_custody == Some(true)
-            && (trust.tee_policy.is_none()
-                || trust.checkpoint.witness_quorum.is_none()
-                || trust.checkpoint.timestamp_trust.is_none())
-        {
-            return Err(
-                "production custody requires pinned TEE policy, witness quorum, and timestamp trust"
-                    .into(),
-            );
+        if trust.require_production_custody == Some(true) {
+            let tee_policy = trust.tee_policy.as_ref().ok_or_else(|| {
+                "production custody requires pinned TEE policy, witness quorum, and RFC 3161 CMS timestamp trust"
+                    .to_string()
+            })?;
+            if !tee_policy.require_hardware_quote
+                || tee_policy.pinned_vendor_root_certs_der_hex.is_empty()
+            {
+                return Err(
+                    "production custody requires hardware TEE quote verification against pinned vendor X.509 roots"
+                        .into(),
+                );
+            }
+            if trust.checkpoint.witness_quorum.is_none() {
+                return Err(
+                    "production custody requires pinned witness quorum".into(),
+                );
+            }
+            let tsa = trust.checkpoint.timestamp_authority.as_ref().ok_or_else(|| {
+                "production custody requires RFC 3161 CMS timestamp_authority trust".to_string()
+            })?;
+            if !tsa.require_rfc3161_cms || tsa.pinned_tsa_root_certs_der_hex.is_empty() {
+                return Err(
+                    "production custody requires RFC 3161 CMS timestamp verification against pinned TSA X.509 roots"
+                        .into(),
+                );
+            }
         }
 
-        let effective_worker_key = if let Some(tee_policy) = &trust.tee_policy {
+        if let Some(tee_policy) = &trust.tee_policy {
             let report = self
                 .tee_attestation
                 .as_ref()
@@ -517,12 +672,11 @@ impl PortableWer {
             }
             verify_tee_attestation(report, &report.worker_public_key, tee_policy)
                 .map_err(str::to_string)?;
-            report.worker_public_key
+            self.signed_wer.verify(&report.worker_public_key)?;
         } else {
-            trust.worker_public_key
-        };
-
-        self.signed_wer.verify(&effective_worker_key)?;
+            self.signed_wer
+                .verify_with_trust(trust, self.checkpoint.issued_at)?;
+        }
         if self.record_hash != self.signed_wer.record_hash() {
             return Err("signed record hash mismatch".into());
         }
@@ -590,6 +744,25 @@ impl TeeEnclaveSigner {
         }
     }
 
+    /// Construct an enclave signer bound to a pre-generated hardware TEE
+    /// attestation report (AMD SEV-SNP VCEK or Intel TDX DCAP).
+    pub fn provision_with_hardware_quote(
+        signing_key: SigningKey,
+        attestation: TeeAttestationReport,
+    ) -> Result<Self> {
+        let worker_public_key = signing_key.verifying_key().to_bytes();
+        if attestation.worker_public_key != worker_public_key {
+            return Err("hardware TEE attestation worker_public_key mismatch".into());
+        }
+        if attestation.hardware_quote.is_none() {
+            return Err("production enclave signer requires a hardware TEE quote".into());
+        }
+        Ok(Self {
+            signing_key,
+            attestation,
+        })
+    }
+
     pub fn worker_public_key(&self) -> [u8; 32] {
         self.signing_key.verifying_key().to_bytes()
     }
@@ -603,6 +776,7 @@ impl TeeEnclaveSigner {
             intent,
             worker,
             signature_hex: String::new(),
+            key_id: None,
         };
         let sig = self.signing_key.sign(&signed.signing_bytes());
         signed.signature_hex = hex::encode(sig.to_bytes());
@@ -1056,6 +1230,135 @@ pub async fn append_worm(
     Ok((bundle, receipt))
 }
 
+/// Production parameters for sealing a hardware-TEE-attested `PortableWer` into
+/// replicated WORM storage using KMS/HSM signers and an external RFC 3161 CMS TSA.
+pub struct WormProductionSealContext<'a> {
+    pub enclave_signer: &'a TeeEnclaveSigner,
+    pub log_signer: &'a dyn WerSigner,
+    pub witness_signers: &'a [&'a dyn WerSigner],
+    pub tsa_provider: &'a dyn TimestampProvider,
+    pub issued_at: u64,
+}
+
+/// Append a production TEE-attested `PortableWer` using KMS/HSM log & witness
+/// signers, an external RFC 3161 CMS TSA, and replicated WORM storage.
+pub async fn append_worm_production(
+    store: &dyn WormObjectStore,
+    index: &dyn PortableWerIndex,
+    intent: WorkIntent,
+    worker: WorkerExecutionRecord,
+    ctx: &WormProductionSealContext<'_>,
+    trust: &WerTrust,
+) -> Result<(PortableWer, WormObjectReceipt)> {
+    trust.verify_log_signer_pinned(ctx.log_signer, ctx.issued_at)?;
+    let existing = index
+        .list_entries(&trust.checkpoint.tenant_id, &trust.checkpoint.stream_id)
+        .await?;
+    if existing.len() >= MAX_LEAVES
+        || existing.iter().any(|e| e.execution_id == worker.execution_id)
+    {
+        return Err("duplicate execution ID or full WORM stream".into());
+    }
+    if existing.is_empty() && trust.checkpoint.minimum_leaf_count > 1 {
+        return Err("WORM index below retained floor".into());
+    }
+    if existing
+        .last()
+        .is_some_and(|e| ctx.issued_at < e.issued_at)
+    {
+        return Err("checkpoint time regression".into());
+    }
+
+    let signed_wer = ctx.enclave_signer.sign_wer(intent, worker);
+    let record_hash = signed_wer.record_hash();
+    let mut hashes: Vec<Digest32> = existing.iter().map(|e| e.record_hash).collect();
+    hashes.push(record_hash);
+    let mmr = rebuild(&hashes).map_err(|e| format!("{e:?}"))?;
+    let binding = CheckpointBinding {
+        tenant_id: trust.checkpoint.tenant_id.clone(),
+        stream_id: trust.checkpoint.stream_id.clone(),
+        leaf_count: mmr.leaf_count,
+        mmr_size: mmr.mmr_size,
+        root: mmr.root,
+        peaks: mmr.peaks,
+        profile_digest: Digest32(hex::decode(PROFILE_DIGEST_HEX).unwrap().try_into().unwrap()),
+        covered_up_to: record_hash,
+    };
+
+    let mut checkpoint = SignedCheckpoint::from_binding(
+        &binding,
+        trust.checkpoint.log_id,
+        ctx.issued_at,
+        String::new(),
+    );
+    checkpoint.key_id = ctx.log_signer.key_id().map(ToOwned::to_owned);
+    checkpoint.signature_hex = hex::encode(ctx.log_signer.sign(&checkpoint.signing_bytes())?);
+    let witness_payload = checkpoint.witness_cosign_payload();
+    let mut witness_sigs = Vec::with_capacity(ctx.witness_signers.len());
+    for ws in ctx.witness_signers {
+        let sig = ws.sign(&witness_payload)?;
+        witness_sigs.push(WitnessCosignature {
+            public_key: ws.public_key(),
+            signature_hex: hex::encode(sig),
+        });
+    }
+    checkpoint.witness_signatures = witness_sigs;
+    let ts_proof = ctx.tsa_provider.timestamp_checkpoint(&checkpoint)?;
+    let external_ts_secs = match &ts_proof {
+        TimestampProof::Rfc3161CmsToken { gen_time, .. }
+        | TimestampProof::Rfc3161Token { gen_time, .. } => Some(*gen_time),
+        TimestampProof::WitnessCosignature { timestamp, .. } => Some(*timestamp),
+    };
+    checkpoint.timestamp_proof = Some(ts_proof);
+
+    let leaves: Vec<Vec<u8>> = hashes.iter().map(|h| h.0.to_vec()).collect();
+    let (root, proof) = build_root_and_proof(&leaves, existing.len()).map_err(|e| e.to_string())?;
+    if root != checkpoint.root {
+        return Err("MMR implementations disagree".into());
+    }
+
+    let bundle = PortableWer {
+        signed_wer,
+        record_hash,
+        leaf_index: existing.len(),
+        proof,
+        checkpoint,
+        tee_attestation: Some(ctx.enclave_signer.attestation().clone()),
+    };
+    bundle.verify(trust)?;
+
+    let bytes = serde_json::to_vec(&bundle).map_err(|e| e.to_string())?;
+    let object_key = format!(
+        "{}/{}/{:08}-{}.json",
+        trust.checkpoint.tenant_id,
+        trust.checkpoint.stream_id,
+        bundle.leaf_index,
+        bundle.record_hash.to_hex()
+    );
+    let receipt = store.put_immutable(&object_key, &bytes).await?;
+    let readback = store.get_verified(&object_key, &receipt.sha256).await?;
+    let decoded: PortableWer = serde_json::from_slice(&readback).map_err(|e| e.to_string())?;
+    decoded.verify(trust)?;
+
+    let index_entry = PortableWerIndexEntry {
+        tenant_id: trust.checkpoint.tenant_id.clone(),
+        stream_id: trust.checkpoint.stream_id.clone(),
+        leaf_index: bundle.leaf_index,
+        execution_id: bundle.signed_wer.worker.execution_id.clone(),
+        record_hash: bundle.record_hash,
+        worm_object_uri: receipt.primary_uri.clone(),
+        worm_object_sha256: receipt.sha256,
+        checkpoint_root: bundle.checkpoint.root,
+        checkpoint_leaf_count: bundle.checkpoint.leaf_count,
+        issued_at: bundle.checkpoint.issued_at,
+        tee_measurement_pcr: bundle.tee_attestation.as_ref().map(|a| a.measurement_pcr),
+        witness_count: bundle.checkpoint.witness_signatures.len(),
+        external_timestamp_secs: external_ts_secs,
+    };
+    index.insert_entry(&index_entry).await?;
+    Ok((bundle, receipt))
+}
+
 struct Lock(PathBuf);
 impl Drop for Lock {
     fn drop(&mut self) {
@@ -1120,10 +1423,75 @@ pub fn read_log(path: &Path, trust: &WerTrust) -> Result<Vec<PortableWer>> {
     Ok(rows)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_signed_bundle(
+    existing_hashes: &[Digest32],
+    intent: WorkIntent,
+    worker: WorkerExecutionRecord,
+    worker_signer: &dyn WerSigner,
+    log_signer: &dyn WerSigner,
+    trust: &WerTrust,
+    issued_at: u64,
+    timestamp_provider: Option<&dyn TimestampProvider>,
+) -> Result<PortableWer> {
+    trust.verify_worker_signer_pinned(worker_signer, issued_at)?;
+    trust.verify_log_signer_pinned(log_signer, issued_at)?;
+
+    let mut signed_wer = SignedWer {
+        intent,
+        worker,
+        signature_hex: String::new(),
+        key_id: worker_signer.key_id().map(ToOwned::to_owned),
+    };
+    signed_wer.signature_hex = hex::encode(worker_signer.sign(&signed_wer.signing_bytes())?);
+    signed_wer.verify_with_trust(trust, issued_at)?;
+
+    let record_hash = signed_wer.record_hash();
+    let mut hashes = Vec::with_capacity(existing_hashes.len() + 1);
+    hashes.extend_from_slice(existing_hashes);
+    hashes.push(record_hash);
+    let mmr = rebuild(&hashes).map_err(|e| format!("{e:?}"))?;
+    let binding = CheckpointBinding {
+        tenant_id: trust.checkpoint.tenant_id.clone(),
+        stream_id: trust.checkpoint.stream_id.clone(),
+        leaf_count: mmr.leaf_count,
+        mmr_size: mmr.mmr_size,
+        root: mmr.root,
+        peaks: mmr.peaks,
+        profile_digest: Digest32(hex::decode(PROFILE_DIGEST_HEX).unwrap().try_into().unwrap()),
+        covered_up_to: record_hash,
+    };
+    let mut checkpoint =
+        SignedCheckpoint::from_binding(&binding, trust.checkpoint.log_id, issued_at, String::new());
+    checkpoint.key_id = log_signer.key_id().map(ToOwned::to_owned);
+    checkpoint.signature_hex = hex::encode(log_signer.sign(&checkpoint.signing_bytes())?);
+    if let Some(tsa) = timestamp_provider {
+        checkpoint.timestamp_proof = Some(tsa.timestamp_checkpoint(&checkpoint)?);
+    }
+
+    let leaves: Vec<Vec<u8>> = hashes.iter().map(|h| h.0.to_vec()).collect();
+    let (root, proof) =
+        build_root_and_proof(&leaves, existing_hashes.len()).map_err(|e| e.to_string())?;
+    if root != checkpoint.root {
+        return Err("MMR implementations disagree".into());
+    }
+    let bundle = PortableWer {
+        signed_wer,
+        record_hash,
+        leaf_index: existing_hashes.len(),
+        proof,
+        checkpoint,
+        tee_attestation: None,
+    };
+    bundle.verify(trust)?;
+    Ok(bundle)
+}
+
 /// Legacy local JSONL append for local development fixtures only.
-/// Production custody must use `append_worm` with replicated WORM storage,
-/// TEE remote attestation, k-of-n external witnesses, and external timestamps.
-pub fn append(
+/// Production custody must use `append_worm_production` with replicated WORM storage,
+/// hardware TEE remote attestation, k-of-n external witnesses, and RFC 3161 CMS timestamps.
+#[allow(clippy::too_many_arguments)]
+pub fn append_with_signer(
     path: &Path,
     intent: WorkIntent,
     worker: WorkerExecutionRecord,
@@ -1162,41 +1530,12 @@ pub fn append(
         &existing_hashes,
         intent,
         worker,
-        signature_hex: String::new(),
-    };
-    signed_wer.signature_hex = hex::encode(worker_key.sign(&signed_wer.signing_bytes()).to_bytes());
-    signed_wer.verify(&trust.worker_public_key)?;
-    let record_hash = signed_wer.record_hash();
-    let mut hashes: Vec<Digest32> = old.iter().map(|r| r.record_hash).collect();
-    hashes.push(record_hash);
-    let mmr = rebuild(&hashes).map_err(|e| format!("{e:?}"))?;
-    let binding = CheckpointBinding {
-        tenant_id: trust.checkpoint.tenant_id.clone(),
-        stream_id: trust.checkpoint.stream_id.clone(),
-        leaf_count: mmr.leaf_count,
-        mmr_size: mmr.mmr_size,
-        root: mmr.root,
-        peaks: mmr.peaks,
-        profile_digest: Digest32(hex::decode(PROFILE_DIGEST_HEX).unwrap().try_into().unwrap()),
-        covered_up_to: record_hash,
-    };
-    let mut checkpoint =
-        SignedCheckpoint::from_binding(&binding, trust.checkpoint.log_id, issued_at, String::new());
-    checkpoint.signature_hex = hex::encode(log_key.sign(&checkpoint.signing_bytes()).to_bytes());
-    let leaves: Vec<Vec<u8>> = hashes.iter().map(|h| h.0.to_vec()).collect();
-    let (root, proof) = build_root_and_proof(&leaves, old.len()).map_err(|e| e.to_string())?;
-    if root != checkpoint.root {
-        return Err("MMR implementations disagree".into());
-    }
-    let bundle = PortableWer {
-        signed_wer,
-        record_hash,
-        leaf_index: old.len(),
-        proof,
-        checkpoint,
-        tee_attestation: None,
-    };
-    bundle.verify(trust)?;
+        worker_signer,
+        log_signer,
+        trust,
+        issued_at,
+        timestamp_provider,
+    )?;
     let mut bytes = serde_json::to_vec(&bundle).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
     let existing_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
