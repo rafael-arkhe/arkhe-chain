@@ -9,6 +9,24 @@ if not cargo:
     raise SystemExit("FAIL cargo unavailable: conformance cannot be validated")
 
 subprocess.check_call([cargo,"test","-p","arkhe-cognition-sdk","--locked"], cwd=root)
+subprocess.check_call(
+    [
+        cargo,
+        "test",
+        "-p",
+        "arkhe-learning",
+        "-p",
+        "arkhe-metacognition",
+        "-p",
+        "arkhe-world-model",
+        "-p",
+        "arkhe-perception",
+        "-p",
+        "arkhe-agent",
+        "--locked",
+    ],
+    cwd=root,
+)
 
 subprocess.check_call([cargo,"test","-p","arkhe-runtime","--test","cognition_conformance","--locked"], cwd=root)
 print("PASS real cognition modules and ContainmentGate rejection tests")

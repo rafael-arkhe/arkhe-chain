@@ -1,0 +1,76 @@
+{
+  "name": "@arkhe/design-system",
+  "version": "0.1.0",
+  "description": "Sistema de design unificado em modo claro, tokens, shell compartilhado, primitivas de interface verificadas e catálogo de desenvolvimento do ecossistema Arkhe.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rafael-arkhe/arkhe-chain.git",
+    "directory": "packages/design-system"
+  },
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./react": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./cockpit": {
+      "types": "./dist/cockpit.d.ts",
+      "import": "./dist/cockpit.js"
+    },
+    "./cockpit/rules": {
+      "types": "./dist/cockpit-rules.d.ts",
+      "import": "./dist/cockpit-rules.js"
+    },
+    "./surfaces": {
+      "types": "./dist/surfaces.d.ts",
+      "import": "./dist/surfaces.js"
+    },
+    "./styles/tokens.css": "./styles/tokens.css",
+    "./styles/base.css": "./styles/base.css",
+    "./styles/enterprise.css": "./styles/enterprise.css",
+    "./styles/govtech.css": "./styles/govtech.css",
+    "./styles/cockpit.css": "./styles/cockpit.css",
+    "./tailwind-preset": "./tailwind-preset.mjs",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "styles",
+    "tailwind-preset.mjs",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "lucide-react": ">=0.400.0",
+    "react": ">=18.0.0 <20.0.0"
+  },
+  "peerDependenciesMeta": {
+    "lucide-react": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/react": "18.3.26",
+    "lucide-react": "0.468.0",
+    "react": "18.3.1",
+    "typescript": "5.9.3"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "showcase": "node showcase/serve.mjs"
+  }
+}

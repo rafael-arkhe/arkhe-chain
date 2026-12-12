@@ -21,24 +21,24 @@ function contrastRatio(rgbA, rgbB) {
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
 
-test.describe('WCAG 2.2 accessibility primitives: tokens, focus rings, MenuButton, and PublicMain', () => {
-  test('surface switcher supports full keyboard navigation and Escape focus restoration', async ({ page }) => {
+test.describe('WCAG 2.2 accessibility primitives: tokens, focus rings, AppLauncher, and PublicMain', () => {
+  test('app launcher supports full keyboard navigation and Escape focus restoration', async ({ page }) => {
     await loginAs(page, 'owner');
     await page.goto('/');
 
-    const trigger = page.locator('.surface-switcher-trigger');
+    const trigger = page.locator('.arkhe-launcher-btn');
     await expect(trigger).toBeVisible();
     await expect(trigger).toHaveAttribute('aria-haspopup', 'menu');
     await expect(trigger).toHaveAttribute('aria-expanded', 'false');
 
-    // Open with ArrowDown -> focuses first menuitemradio
+    // Open with ArrowDown -> focuses first menuitem
     await trigger.focus();
     await page.keyboard.press('ArrowDown');
-    const menu = page.locator('.surface-switcher-menu[role="menu"]');
+    const menu = page.locator('.arkhe-launcher-menu[role="menu"]');
     await expect(menu).toBeVisible();
     await expect(trigger).toHaveAttribute('aria-expanded', 'true');
 
-    const items = menu.locator('[role="menuitemradio"]');
+    const items = menu.locator('[role="menuitem"]');
     await expect(items).toHaveCount(3);
     await expect(items.nth(0)).toBeFocused();
     await expect(items.nth(0)).toHaveAttribute('tabindex', '0');
@@ -66,18 +66,9 @@ test.describe('WCAG 2.2 accessibility primitives: tokens, focus rings, MenuButto
     await expect(menu).toBeHidden();
     await expect(trigger).toHaveAttribute('aria-expanded', 'false');
     await expect(trigger).toBeFocused();
-
-    // Enter opens menu, ArrowDown/End selects GovTech, Enter navigates
-    await page.keyboard.press('Enter');
-    await expect(menu).toBeVisible();
-    await page.keyboard.press('End');
-    await expect(items.nth(2)).toBeFocused();
-    await page.keyboard.press('Enter');
-    await page.waitForURL(/\/govtech/);
-    await expect(page.locator('[data-surface="govtech"]').first()).toBeVisible();
   });
 
-  test('form controls meet >=3:1 border contrast and show two-color focus rings on Core and GovTech', async ({ page }) => {
+  test('form controls meet >=3:1 border contrast and show two-color focus rings on Core', async ({ page }) => {
     await loginAs(page, 'owner');
     await page.goto('/documentos');
 
@@ -100,39 +91,24 @@ test.describe('WCAG 2.2 accessibility primitives: tokens, focus rings, MenuButto
     expect(gsFocus.outlineWidth).toBeGreaterThanOrEqual(3);
     expect(gsFocus.boxShadow).not.toBe('none');
 
-    // Check GovTech Processos filter bar border contrast and :focus-within ring
-    await page.goto('/govtech');
-    await page.locator('.gov-toolbar').getByRole('button', { name: 'Processos' }).click();
-    const govFilterLabel = page.locator('.gov-filters > label');
-    await expect(govFilterLabel).toBeVisible();
+    // Check .filter border contrast and :focus-within ring
+    const filter = page.locator('.filter').first();
+    await expect(filter).toBeVisible();
+    const filterBorder = await filter.evaluate(el => getComputedStyle(el).borderTopColor);
+    expect(contrastRatio(parseRgb(filterBorder), [255, 255, 255])).toBeGreaterThanOrEqual(3);
 
-    const govLabelBorder = await govFilterLabel.evaluate(el => getComputedStyle(el).borderTopColor);
-    const govSelectBorder = await page.locator('.gov-filters select').first().evaluate(el => getComputedStyle(el).borderTopColor);
-    expect(contrastRatio(parseRgb(govLabelBorder), [255, 255, 255])).toBeGreaterThanOrEqual(3);
-    expect(contrastRatio(parseRgb(govSelectBorder), [255, 255, 255])).toBeGreaterThanOrEqual(3);
-
-    await page.locator('.gov-filters input').focus();
-    const govFocus = await govFilterLabel.evaluate(el => ({
+    await filter.locator('input').focus();
+    const filterFocus = await filter.evaluate(el => ({
       outlineStyle: getComputedStyle(el).outlineStyle,
       outlineWidth: parseFloat(getComputedStyle(el).outlineWidth),
       boxShadow: getComputedStyle(el).boxShadow,
     }));
-    expect(govFocus.outlineStyle).toBe('solid');
-    expect(govFocus.outlineWidth).toBeGreaterThanOrEqual(3);
-    expect(govFocus.boxShadow).not.toBe('none');
-
-    if (process.env.ARKHE_E2E_SCREENSHOTS) {
-      await page.screenshot({ path: '/tmp/a11y-govtech-focus-ring.png', fullPage: false });
-      const trigger = page.locator('.surface-switcher-trigger');
-      await trigger.focus();
-      await page.keyboard.press('Enter');
-      await expect(page.locator('.surface-switcher-menu[role="menu"]')).toBeVisible();
-      await page.screenshot({ path: '/tmp/a11y-surface-switcher-menu.png', fullPage: false });
-      await page.keyboard.press('Escape');
-    }
+    expect(filterFocus.outlineStyle).toBe('solid');
+    expect(filterFocus.outlineWidth).toBeGreaterThanOrEqual(3);
+    expect(filterFocus.boxShadow).not.toBe('none');
   });
 
-  test('PIX verifier exposes a single <main> landmark on /verificar/pix and zero nested <main> on /enterprise/recibos', async ({ page }) => {
+  test('PIX verifier exposes a single <main> landmark on /verificar/pix', async ({ page }) => {
     test.skip(process.env.ARKHE_PIX_RECEIPTS !== '1', 'ARKHE_PIX_RECEIPTS=1 not enabled');
 
     await page.goto('/verificar/pix');
@@ -143,15 +119,5 @@ test.describe('WCAG 2.2 accessibility primitives: tokens, focus rings, MenuButto
 
     const textareaBorder = await page.locator('#pix-receipt').evaluate(el => getComputedStyle(el).borderTopColor);
     expect(contrastRatio(parseRgb(textareaBorder), [255, 255, 255])).toBeGreaterThanOrEqual(3);
-
-    if (process.env.ARKHE_E2E_SCREENSHOTS) {
-      await page.screenshot({ path: '/tmp/a11y-verificar-pix.png', fullPage: false });
-    }
-
-    await loginAs(page, 'owner');
-    await page.goto('/enterprise/recibos');
-    await expect(page.locator('main')).toHaveCount(1);
-    await expect(page.locator('main main')).toHaveCount(0);
-    await expect(page.locator('main section.pix-panel')).toBeVisible();
   });
 });
