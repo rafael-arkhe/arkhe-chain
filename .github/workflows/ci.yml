@@ -50,6 +50,7 @@ jobs:
       - run: python scripts/record_gate.py domain-registry -- python scripts/check_domains.py
       - run: python scripts/record_gate.py nextest -- cargo nextest run --workspace --locked
       - run: python scripts/record_gate.py cognition -- python scripts/cognition_conformance.py
+      - run: python scripts/record_gate.py cognition-benchmarks -- python scripts/verify_cognition_benchmarks.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
