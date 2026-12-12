@@ -227,6 +227,7 @@ pub struct ContainmentGate<R: PolicyResolver> {
     enforce_capability_gate: bool,
     safety_state: EStopState,
     emergency_stop: bool,
+    wasm_verifier: Result<wasm_verifier::WasmInvariantVerifier, String>,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
@@ -250,6 +251,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             enforce_capability_gate: false,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
+            wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
+                .map_err(|e| e.to_string()),
         }
     }
 
@@ -267,6 +270,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             enforce_capability_gate: true,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
+            wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
+                .map_err(|e| e.to_string()),
         }
     }
 
@@ -487,6 +492,34 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             };
         }
         self.authorize_admitted_inner(intent, worker, policy, evidence)
+            .await
+    }
+
+    /// Authorize an admitted proposal after evaluating an AGI constitutional/RSI invariant
+    /// through the fuel- and memory-bounded deterministic WASM verifier. Fails closed on
+    /// any invariant violation, WASM trap, fuel exhaustion, or kill-switch halt.
+    pub async fn authorize_admitted_with_agi_check<E: arkhe_core::evidence::EvidenceReader>(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        agi_check: &wasm_verifier::AgiInvariantCheck,
+    ) -> AuthorizationDecision {
+        let verifier = match &self.wasm_verifier {
+            Ok(v) => v,
+            Err(err) => {
+                return AuthorizationDecision::Reject {
+                    reason: format!("FAIL_CLOSED: wasm verifier unavailable: {err}"),
+                };
+            }
+        };
+        if let Err(err) = verifier.verify_agi_check(agi_check) {
+            return AuthorizationDecision::Reject {
+                reason: format!("FAIL_CLOSED: {err}"),
+            };
+        }
+        self.authorize_admitted(intent, worker, policy, evidence)
             .await
     }
 
@@ -864,3 +897,4 @@ pub mod governed_execution;
 pub mod kill_switch_model;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_sqlite;
+pub mod wasm_verifier;
