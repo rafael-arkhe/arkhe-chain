@@ -140,6 +140,16 @@ pub trait CapabilityExecutor {
     ) -> Result<Vec<u8>, String> {
         self.execute(intent)
     }
+    /// Optional idempotent upstream status probe for bounded reconciliation of
+    /// `UNCERTAIN` dispatches.
+    fn probe_status(
+        &mut self,
+        _caller: &str,
+        _operation_id: Digest32,
+        _binding: Digest32,
+    ) -> Option<Result<UpstreamStatus, String>> {
+        None
+    }
 }
 
 #[cfg(feature = "sqlite-broker")]
@@ -207,7 +217,7 @@ impl<R: PolicyResolver, X: CapabilityExecutor>
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn reconcile_uncertain(
+    pub fn reconcile_uncertain_operator(
         &mut self,
         caller: &str,
         operation: Digest32,
