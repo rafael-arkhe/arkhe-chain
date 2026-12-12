@@ -51,11 +51,18 @@ A allowlist não prova ausência de código malicioso dentro de dependências ap
 
 ## Estado conferido
 
-Não existem self_model.rs, simulator.rs ou dream_rsi.rs nesta árvore. A função
-metacognitiva assess ainda usa confiança fixa; simulate e propose são interfaces
-básicas. Este SDK não implementa calibração histórica, Dream-RSI, quórum humano,
-novos mecanismos de pinning ou uma prova de eficácia em nível de AGI. Propostas
-continuam sem autorização: o kernel mantém a decisão de admissão.
+`cognition/arkhe-metacognition/src/self_model.rs` implementa a calibração
+histórica descritiva (`calibrate_history`) sobre snapshots imutáveis de
+`EvidenceReader`. A função `arkhe_metacognition::assess` permanece para
+chamadores não calibrados retornando `None` em `confidence_bps` e
+`evidence_coverage_bps` (`Option<u16>`), enquanto `assess_with_calibration`
+calcula métricas empíricas a partir de coortes hidratadas sob demanda pelo host
+via `PgWormGraph` (`arkhe_read`) e validadas por `HostAdmission::admit`.
+Não existem `simulator.rs` ou `dream_rsi.rs` nesta árvore; `simulate` e
+`propose` permanecem interfaces básicas. Este SDK preserva `NoSigningAuthority`
+e não implementa Dream-RSI, quórum humano, novos mecanismos de pinning ou prova
+de eficácia em nível de AGI. Propostas e avaliações continuam sem autoridade de
+execução: o kernel mantém a decisão de admissão via `ContainmentGate`.
 
 Validação: `python scripts/cognition_conformance.py` e
 `python scripts/check_architecture.py`.

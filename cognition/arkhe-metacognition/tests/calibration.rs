@@ -177,3 +177,126 @@ fn invalid_probability_time_or_threshold_is_rejected() {
     samples[0].resolved_at = samples[0].predicted_at;
     assert!(calibrate_history(cohort(), 1, &samples, &reader).is_err());
 }
+
+#[test]
+fn assess_with_calibration_populates_confidence_and_binds_refs_when_sufficient() {
+    let (samples, records) = fixture(&[(8200, true), (8400, true), (8600, false), (8800, true)]);
+    let candidate_present = samples[0].prediction_ref;
+    let candidate_missing = Digest32::blake3(b"test", b"unadmitted-ref");
+    let reader = EvidenceReader::from_snapshot(records).unwrap();
+    let input = Digest32::blake3(b"test", b"input");
+    let output = Digest32::blake3(b"test", b"output");
+
+    let (assessment, report, record) = arkhe_metacognition::assess_with_calibration(
+        input,
+        output,
+        vec![candidate_present, candidate_missing],
+        cohort(),
+        8500,
+        4,
+        &samples,
+        &reader,
+    )
+    .unwrap();
+
+    assert_eq!(report.status(), HistoryStatus::DescriptiveMetricsAvailable);
+    // 3 successes out of 4 in bin 8 (8000..=8999) => 7500 bps.
+    assert_eq!(assessment.confidence_bps, Some(7500));
+    // 1 of 2 candidate evidence_refs present in snapshot => 5000 bps.
+    assert_eq!(assessment.evidence_coverage_bps, Some(5000));
+    assert_eq!(record.confidence_bps, Some(7500));
+    assert_eq!(record.input_digest, input);
+    assert_eq!(record.output_digest, output);
+    assert!(assessment
+        .uncertainty
+        .contains(&report.object_digest().to_hex()));
+    assert_eq!(
+        record.uncertainty_note.as_deref(),
+        Some(assessment.uncertainty.as_str())
+    );
+    assert!(record.evidence_refs.contains(&candidate_present));
+    assert!(record.evidence_refs.contains(&candidate_missing));
+    for sample in &samples {
+        assert!(record.evidence_refs.contains(&sample.prediction_ref));
+        assert!(record.evidence_refs.contains(&sample.outcome_ref));
+    }
+}
+
+#[test]
+fn assess_with_calibration_returns_none_on_insufficient_history() {
+    let (samples, records) = fixture(&[(8500, true), (8600, true)]);
+    let reader = EvidenceReader::from_snapshot(records).unwrap();
+    let input = Digest32::blake3(b"test", b"input-low");
+    let output = Digest32::blake3(b"test", b"output-low");
+
+    let (assessment, report, record) = arkhe_metacognition::assess_with_calibration(
+        input,
+        output,
+        vec![samples[0].prediction_ref],
+        cohort(),
+        8500,
+        10,
+        &samples,
+        &reader,
+    )
+    .unwrap();
+
+    assert_eq!(report.status(), HistoryStatus::InsufficientHistory);
+    assert_eq!(assessment.confidence_bps, None);
+    assert_eq!(record.confidence_bps, None);
+    assert_eq!(assessment.evidence_coverage_bps, Some(10_000));
+    assert!(assessment
+        .uncertainty
+        .contains("insufficient cohort history"));
+    assert!(assessment
+        .uncertainty
+        .contains(&report.object_digest().to_hex()));
+}
+
+#[test]
+fn assess_with_calibration_returns_none_for_empty_candidate_bin() {
+    let (samples, records) = fixture(&[(1500, true), (1800, false), (1200, true)]);
+    let reader = EvidenceReader::from_snapshot(records).unwrap();
+    let input = Digest32::blake3(b"test", b"input-empty-bin");
+    let output = Digest32::blake3(b"test", b"output-empty-bin");
+
+    // Candidate predicted_bps = 9500 falls in bin 9, which has 0 samples even though
+    // cohort total count (3) meets minimum_samples (3).
+    let (assessment, report, record) = arkhe_metacognition::assess_with_calibration(
+        input,
+        output,
+        vec![],
+        cohort(),
+        9500,
+        3,
+        &samples,
+        &reader,
+    )
+    .unwrap();
+
+    assert_eq!(report.status(), HistoryStatus::DescriptiveMetricsAvailable);
+    assert_eq!(assessment.confidence_bps, None);
+    assert_eq!(record.confidence_bps, None);
+    assert_eq!(assessment.evidence_coverage_bps, None);
+    assert!(assessment.uncertainty.contains("empty bin 9"));
+    assert!(assessment
+        .uncertainty
+        .contains(&report.object_digest().to_hex()));
+}
+
+#[test]
+fn assess_with_calibration_rejects_out_of_range_predicted_bps() {
+    let reader = EvidenceReader::from_snapshot(vec![]).unwrap();
+    let err = arkhe_metacognition::assess_with_calibration(
+        cohort(),
+        cohort(),
+        vec![],
+        cohort(),
+        10_001,
+        1,
+        &[],
+        &reader,
+    )
+    .unwrap_err();
+    assert_eq!(err, "invalid predicted_bps");
+}

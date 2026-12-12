@@ -78,12 +78,9 @@ impl SignedBundlePolicyResolver {
     ) -> Result<Self, String> {
         let statements: PolicyStatements =
             serde_json::from_value(bundle.payload.statements.clone())
-                .map_err(|e| format!("declarações da política assinada inválidas: {e}"))?;
+                .map_err(|e| format!("invalid signed policy statements: {e}"))?;
         if statements.allowed_intents.is_empty() || statements.allowed_modules.is_empty() {
-            return Err(
-                "as declarações da política assinada devem declarar intenções e módulos permitidos"
-                    .into(),
-            );
+            return Err("signed policy statements must declare allowed intents and modules".into());
         }
         Ok(Self {
             expected_binding: binding,
@@ -169,7 +166,6 @@ pub struct FencedDispatchJob {
 }
 
 impl FencedDispatchJob {
-    #[allow(clippy::too_many_arguments)]
     pub fn compute_admission_digest(
         tenant_id: &str,
         requested_by: &str,
@@ -465,13 +461,13 @@ pub struct ProtectedAdmissionRequest {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ControlPlaneError {
-    #[error("pacote de política rejeitado: {0:?}")]
+    #[error("policy bundle rejected: {0:?}")]
     PolicyBundle(PolicyBundleError),
-    #[error("configuração de política inválida: {0}")]
+    #[error("policy configuration invalid: {0}")]
     PolicyConfig(String),
-    #[error("autorização rejeitada: {0}")]
+    #[error("authorization rejected: {0}")]
     AuthorizationRejected(String),
-    #[error("falha ao enfileirar despacho: {0}")]
+    #[error("dispatch enqueue failed: {0}")]
     EnqueueFailed(String),
 }
 
@@ -493,7 +489,7 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
     ) -> Result<EnqueuedDispatch, ControlPlaneError> {
         if req.action.trim().is_empty() || req.scope.trim().is_empty() {
             return Err(ControlPlaneError::AuthorizationRejected(
-                "action e scope são obrigatórios".into(),
+                "action and scope are required".into(),
             ));
         }
         // 1. Validate SignedPolicyBundle under production posture (SignaturePolicy::Required).
@@ -514,7 +510,7 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
         for ch in &req.required_channels {
             if !resolver.allowed_channels().contains(ch) {
                 return Err(ControlPlaneError::AuthorizationRejected(format!(
-                    "canal {ch} não permitido pela política assinada"
+                    "channel {ch} not permitted by signed policy"
                 )));
             }
         }
@@ -601,7 +597,12 @@ type ApiError = HttpApiError;
 fn check_auth(headers: &HeaderMap, expected_token: &str, locale: Locale) -> Result<(), ApiError> {
     let expected = format!("Bearer {expected_token}");
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&expected) {
-        return Err((StatusCode::UNAUTHORIZED, "autenticação obrigatória".into()));
+        return Err(HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            locale,
+            "AUTH_REQUIRED",
+            "http.error.AUTH_REQUIRED",
+        ));
     }
     Ok(())
 }
@@ -621,9 +622,11 @@ async fn admit_handler<E: EvidenceReader + 'static, Q: BrokerDispatchEnqueue + '
     let locale = resolve_locale(&headers);
     check_auth(&headers, &ep.token, locale)?;
     if req.intent.requested_by != ep.actor {
-        return Err((
+        return Err(HttpApiError::new(
             StatusCode::FORBIDDEN,
-            "ator da requisição não corresponde ao configurado".into(),
+            locale,
+            "ACTOR_MISMATCH",
+            "http.error.ACTOR_MISMATCH",
         ));
     }
     let enqueued = ep
@@ -664,24 +667,45 @@ async fn status_handler<E: EvidenceReader + 'static, Q: BrokerDispatchEnqueue + 
     headers: HeaderMap,
     Path(op_hex): Path<String>,
 ) -> Result<Json<DispatchStatusView>, ApiError> {
-    check_auth(&headers, &ep.token)?;
-    let raw =
-        hex::decode(&op_hex).map_err(|_| (StatusCode::BAD_REQUEST, "digest inválido".into()))?;
-    let arr: [u8; 32] = raw
-        .try_into()
-        .map_err(|_| (StatusCode::BAD_REQUEST, "digest inválido".into()))?;
+    let locale = resolve_locale(&headers);
+    check_auth(&headers, &ep.token, locale)?;
+    let raw = hex::decode(&op_hex).map_err(|_| {
+        HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            locale,
+            "INVALID_DIGEST",
+            "http.error.INVALID_DIGEST",
+        )
+    })?;
+    let arr: [u8; 32] = raw.try_into().map_err(|_| {
+        HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            locale,
+            "INVALID_DIGEST",
+            "http.error.INVALID_DIGEST",
+        )
+    })?;
     ep.admission
         .queue
         .status(&ep.actor, Digest32(arr))
         .await
-        .map_err(|e| {
-            (
+        .map_err(|_| {
+            HttpApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                format!("falha ao consultar status do despacho: {e}"),
+                locale,
+                "DISPATCH_QUEUE_UNAVAILABLE",
+                "http.error.DISPATCH_QUEUE_UNAVAILABLE",
             )
         })?
         .map(Json)
-        .ok_or((StatusCode::NOT_FOUND, "despacho não encontrado".into()))
+        .ok_or_else(|| {
+            HttpApiError::new(
+                StatusCode::NOT_FOUND,
+                locale,
+                "DISPATCH_NOT_FOUND",
+                "http.error.DISPATCH_NOT_FOUND",
+            )
+        })
 }
 
 pub fn router<E: EvidenceReader + 'static, Q: BrokerDispatchEnqueue + 'static>(

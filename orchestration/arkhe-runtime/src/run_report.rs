@@ -55,7 +55,12 @@ async fn admit(
     let locale = resolve_locale(&headers);
     let expected = format!("Bearer {}", e.token);
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&expected) {
-        return Err((StatusCode::UNAUTHORIZED, "autenticação obrigatória"));
+        return Err(HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            locale,
+            "AUTH_REQUIRED",
+            "http.error.AUTH_REQUIRED",
+        ));
     }
     let worker = report.worker_record(&e.actor).map_err(|m| match m {
         "invalid module_id" => HttpApiError::new(
@@ -77,11 +82,14 @@ async fn admit(
             "http.error.INVALID_EXECUTION_ID",
         ),
     })?;
-    let hash = e
-        .store
-        .commit_verified_worker(&worker)
-        .await
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "falha ao gravar evidência"))?;
+    let hash = e.store.commit_verified_worker(&worker).await.map_err(|_| {
+        HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "EVIDENCE_COMMIT_FAILED",
+            "http.error.EVIDENCE_COMMIT_FAILED",
+        )
+    })?;
     Ok(Json(
         json!({"record_hash":hash.to_hex(),"module_id":worker.module_id}),
     ))

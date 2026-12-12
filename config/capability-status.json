@@ -64,11 +64,11 @@
     },
     {
       "id": "historical-calibration",
-      "status": "SYNTHETIC_CONTRACT_TESTED",
+      "status": "HOST_POSTGRES_AND_SYNTHETIC_TESTED",
       "source": "cognition/arkhe-metacognition/src/self_model.rs",
       "specification": "docs/METACOGNITION-CALIBRATION.md",
-      "claim": "Descriptive Brier/ECE for host-authenticated resolved cohorts; no prospective confidence, host ingestion or demonstrated RSI",
-      "validation": "cognition/arkhe-metacognition/tests/calibration.rs"
+      "claim": "Descriptive Brier/ECE and cohort-backed assess_with_calibration hydrated on demand from PostgreSQL via PgWormGraph (arkhe_read + RLS) and HostAdmission::admit; Option<u16> fail-closed on InsufficientHistory or empty bin; no execution authority outside ContainmentGate and no demonstrated RSI",
+      "validation": "cognition/arkhe-metacognition/tests/calibration.rs; orchestration/arkhe-runtime/tests/calibration_postgres.rs"
     },
     {
       "id": "mmr-anchor-devnet",

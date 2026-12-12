@@ -12,7 +12,11 @@ use arkhe_core::{
 };
 use async_trait::async_trait;
 use sqlx::{postgres::PgPoolOptions, postgres::PgRow, PgPool, Postgres, Row, Transaction};
+use std::collections::HashMap;
+#[cfg(test)]
 use std::collections::HashSet;
+
+pub const MAX_COHORT_RESOLUTIONS: usize = 100_000;
 
 pub mod memo;
 pub mod replica;
@@ -394,6 +398,177 @@ impl PgWormGraph {
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(digest)
     }
+
+    /// Read-only cohort query using the `arkhe_read` role (enforcing RLS and
+    /// tenant binding via `arkhe_sql::tenant::set_tenant`). Loads tenant-scoped
+    /// prediction envelopes (`subject == cohort`) followed by their matching
+    /// outcome envelopes (`subject == prediction.record_hash`), bounded by
+    /// `MAX_COHORT_RESOLUTIONS` (`100_000` samples).
+    pub async fn load_cohort_envelopes(
+        &self,
+        cohort: Digest32,
+        prediction_kind: &str,
+        outcome_kind: &str,
+        max_samples: usize,
+    ) -> Result<Vec<EvidenceEnvelope>, String> {
+        if cohort == Digest32::ZERO {
+            return Err("cohort digest must be non-zero".into());
+        }
+        if prediction_kind.trim().is_empty() || outcome_kind.trim().is_empty() {
+            return Err("prediction_kind and outcome_kind are required".into());
+        }
+        if max_samples == 0 || max_samples > MAX_COHORT_RESOLUTIONS {
+            return Err("cohort sample limit out of bounds".into());
+        }
+        let limit = i64::try_from(max_samples)
+            .map_err(|_| "cohort sample limit exceeds bigint".to_string())?
+            + 1;
+        let cohort_json = serde_json::to_value(cohort).map_err(|e| e.to_string())?;
+
+        let mut tx = self.begin("arkhe_read").await?;
+        let prediction_rows = sqlx::query(
+            "SELECT record_hash, envelope
+             FROM wormgraph_records
+             WHERE tenant_id = $1
+               AND envelope->>'kind' = $2
+               AND envelope->'subject' = $3
+             ORDER BY append_sequence ASC
+             LIMIT $4",
+        )
+        .bind(&self.tenant)
+        .bind(prediction_kind)
+        .bind(&cohort_json)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        if prediction_rows.len() > max_samples {
+            return Err("cohort prediction count exceeds MAX_RESOLUTIONS bound".into());
+        }
+
+        let mut envelopes = Vec::with_capacity(prediction_rows.len() * 2);
+        let mut prediction_subjects = Vec::with_capacity(prediction_rows.len());
+        for row in prediction_rows {
+            let envelope = envelope_from_row(&row)?;
+            prediction_subjects
+                .push(serde_json::to_value(envelope.record_hash).map_err(|e| e.to_string())?);
+            envelopes.push(envelope);
+        }
+
+        if prediction_subjects.is_empty() {
+            tx.commit().await.map_err(|e| e.to_string())?;
+            return Ok(envelopes);
+        }
+
+        let outcome_rows = sqlx::query(
+            "SELECT record_hash, envelope
+             FROM wormgraph_records
+             WHERE tenant_id = $1
+               AND envelope->>'kind' = $2
+               AND envelope->'subject' = ANY($3)
+             ORDER BY append_sequence ASC
+             LIMIT $4",
+        )
+        .bind(&self.tenant)
+        .bind(outcome_kind)
+        .bind(&prediction_subjects)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        if outcome_rows.len() > max_samples {
+            return Err("cohort outcome count exceeds MAX_RESOLUTIONS bound".into());
+        }
+
+        for row in outcome_rows {
+            envelopes.push(envelope_from_row(&row)?);
+        }
+
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(envelopes)
+    }
+
+    /// Batch-read canonical objects of a single type for the active tenant
+    /// using the `arkhe_read` role.
+    pub async fn load_canonical_objects(
+        &self,
+        object_type: &str,
+        digests: &[Digest32],
+    ) -> Result<HashMap<Digest32, Vec<u8>>, String> {
+        if digests.is_empty() {
+            return Ok(HashMap::new());
+        }
+        if digests.len() > MAX_COHORT_RESOLUTIONS {
+            return Err("canonical object batch exceeds MAX_RESOLUTIONS bound".into());
+        }
+        let slices = digest_slices(digests);
+        let mut tx = self.begin("arkhe_read").await?;
+        let rows = sqlx::query(
+            "SELECT object_digest, canonical_bytes
+             FROM work_objects
+             WHERE tenant_id = $1
+               AND object_type = $2
+               AND object_digest = ANY($3)",
+        )
+        .bind(&self.tenant)
+        .bind(object_type)
+        .bind(&slices)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+
+        let mut out = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let digest_bytes: Vec<u8> = row.try_get("object_digest").map_err(|e| e.to_string())?;
+            let canonical_bytes: Vec<u8> =
+                row.try_get("canonical_bytes").map_err(|e| e.to_string())?;
+            let digest = digest_from_bytes(&digest_bytes, "object_digest")?;
+            out.insert(digest, canonical_bytes);
+        }
+        Ok(out)
+    }
+
+    /// Atomically commit a calibration record's canonical payload bytes into
+    /// `work_objects` and its verified `EvidenceEnvelope` into `wormgraph_records`.
+    pub async fn commit_calibration_record(
+        &self,
+        object_type: &str,
+        envelope: EvidenceEnvelope,
+        canonical_payload: &[u8],
+    ) -> Result<Digest32, String> {
+        if !matches!(object_type, "CalibrationPrediction" | "CalibrationOutcome") {
+            return Err("unsupported calibration object_type".into());
+        }
+        if canonical_payload.is_empty() {
+            return Err("calibration payload must not be empty".into());
+        }
+        let mut tx = self.begin("arkhe_append").await?;
+        sqlx::query("SELECT public.arkhe_wormgraph_insert_work_object($1, $2, $3, $4)")
+            .bind(&self.tenant)
+            .bind(object_type)
+            .bind(envelope.record_hash.0.as_slice())
+            .bind(canonical_payload)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_commit_error)?;
+        self.insert_envelope(&mut tx, &envelope).await?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(envelope.record_hash)
+    }
+}
+
+fn envelope_from_row(row: &PgRow) -> Result<EvidenceEnvelope, String> {
+    let raw_hash: Vec<u8> = row.try_get("record_hash").map_err(|e| e.to_string())?;
+    let expected_hash = digest_from_bytes(&raw_hash, "record_hash")?;
+    let value: serde_json::Value = row.try_get("envelope").map_err(|e| e.to_string())?;
+    let envelope: EvidenceEnvelope = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    if envelope.record_hash != expected_hash {
+        return Err("stored envelope has inconsistent record hash".into());
+    }
+    Ok(envelope)
 }
 
 #[async_trait]
@@ -655,6 +830,7 @@ impl WorkEvidenceCommitter for PgWormGraph {
     }
 }
 
+#[cfg(test)]
 fn dedupe_digests(refs: &[Digest32]) -> Vec<Vec<u8>> {
     let mut seen = HashSet::with_capacity(refs.len());
     let mut unique = Vec::with_capacity(refs.len());
@@ -666,6 +842,7 @@ fn dedupe_digests(refs: &[Digest32]) -> Vec<Vec<u8>> {
     unique
 }
 
+#[cfg(test)]
 fn unverified_parents(parents: &[Digest32], verified: &[Digest32]) -> Vec<Digest32> {
     if verified.is_empty() {
         return parents.to_vec();

@@ -42,18 +42,33 @@ ausente. Sua admissão continua dependendo do ContainmentGate.
 
 ## Migração e validação
 
-`SelfAssessment.confidence_bps` e `evidence_coverage_bps` agora são `Option<u16>`.
+`SelfAssessment.confidence_bps` e `evidence_coverage_bps` são `Option<u16>`.
 Consumidores devem tratar `None` como desconhecido, sem substituí-lo por zero
-ou um escore presumido. `assess` não transforma presença de referências em
-confiança ou cobertura. A calibração é uma API separada, ainda sem ingestão
-histórica persistente integrada ao host ou ao Intra.
+ou um escore presumido. `assess` permanece disponível para chamadores não
+calibrados e não transforma presença de referências em confiança ou cobertura.
+`assess_with_calibration` invoca `self_model::calibrate_history` sobre um
+snapshot imutável de `EvidenceReader` hidratado sob demanda pelo host a partir
+do PostgreSQL (`PgWormGraph::load_cohort_envelopes` com papel `arkhe_read`,
+RLS obrigatório e limite `MAX_RESOLUTIONS = 100_000`), validado por
+`HostAdmission::admit` em `orchestration/arkhe-runtime/src/calibration.rs` e
+exposto em rotas autenticadas (`/v1/calibration/predictions`,
+`/v1/calibration/outcomes`, `/v1/calibration/assess`) que sempre passam pelo
+`ContainmentGate`. `confidence_bps` só é preenchido com `observed_success_bps`
+da faixa correspondente quando o status do relatório é
+`HistoryStatus::DescriptiveMetricsAvailable` e a faixa possui ao menos uma
+amostra resolvida; caso contrário permanece `None`.
 
 ```powershell
 cargo test -p arkhe-metacognition --locked --offline
+cargo test -p arkhe-runtime --features postgres-integration --test calibration_postgres --locked
 cargo fmt -p arkhe-metacognition -- --check
 python scripts/cognition_conformance.py
-python scripts/check_architecture.py
+python scripts/check_boundaries.py
 ```
 
-Os testes usam snapshots sintéticos para validar cálculo e bindings; não são
-evidência de desempenho de um agente em tarefas reais.
+Os testes em `cognition/arkhe-metacognition/tests/calibration.rs` validam o
+contrato puro em snapshots sintéticos, enquanto
+`orchestration/arkhe-runtime/tests/calibration_postgres.rs` valida persistência
+real em PostgreSQL, recuperação após reconexão, rejeição de payload adulterado,
+isolamento por tenant e comportamento fail-closed em `InsufficientHistory`.
+Nenhum desses testes constitui prova de desempenho geral ou RSI demonstrada.
