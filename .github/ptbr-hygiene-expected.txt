@@ -116,8 +116,6 @@ pt-pt-term:apps/arkhe-intra/tailwind.config.ts
 pt-pt-term:apps/arkhe-intra/tests/bench.test.mjs
 pt-pt-term:apps/arkhe-shmup-unity/docs/verification.md
 pt-pt-term:apps/chladni-dashboard/README.md
-pt-pt-term:apps/preflight/src/app/app.html
-pt-pt-term:apps/preflight/src/app/app.ts
 pt-pt-term:apps/preflight/src/app/services/arkhe-verifier.service.ts
 pt-pt-term:arkhe-enterprise/stitch_arkhe_enterprise_verification_platform/arkhe_dashboard_persona_compliance_pol_ticas_bacen/code.html
 pt-pt-term:arkhe-enterprise/stitch_arkhe_enterprise_verification_platform/arkhe_dashboard_persona_jur_dica_cadeia_de_cust_dia_dossi_s/code.html
