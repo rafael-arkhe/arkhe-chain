@@ -41,6 +41,9 @@
   --arkhe-outline: #737686;
   --arkhe-outline-variant: #c3c6d7;
   --arkhe-border: #dce2ec;
+  --arkhe-input-border: #64748b;
+  --arkhe-focus-ring: #7c3aed;
+  --arkhe-focus-halo: #ffffff;
 
   --arkhe-font-sans: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
   --arkhe-font-display: 'Plus Jakarta Sans', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;

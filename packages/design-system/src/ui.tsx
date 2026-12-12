@@ -132,6 +132,20 @@ export function PageTitle({
   );
 }
 
+export function PublicMain({
+  children,
+  className = 'main-content',
+}: {
+  children: ReactNode;
+  className?: string;
+}) {
+  return (
+    <main id="conteudo" className={className}>
+      {children}
+    </main>
+  );
+}
+
 export function LoadingCards() {
   return (
     <div

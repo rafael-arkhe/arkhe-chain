@@ -29,7 +29,7 @@
   padding: 0 10px 0 12px;
   height: 36px;
   border-radius: 8px;
-  border: 1px solid var(--arkhe-outline-variant);
+  border: 1px solid var(--arkhe-input-border);
   background: var(--arkhe-surface-lowest);
   color: var(--arkhe-on-surface);
   font-size: 12px;
@@ -60,8 +60,9 @@
 }
 
 .ent-persona-select-wrap select:focus-visible {
-  outline: 2px solid var(--arkhe-primary);
+  outline: 3px solid var(--arkhe-focus-ring);
   outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--arkhe-focus-halo);
   border-radius: 4px;
 }
 

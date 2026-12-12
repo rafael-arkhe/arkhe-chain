@@ -1,4 +1,4 @@
-export { Badge, Digest, Empty, LoadingCards, Notice, PageTitle } from './ui.js';
+export { Badge, Digest, Empty, LoadingCards, Notice, PageTitle, PublicMain } from './ui.js';
 export { AppLauncher, type AppLauncherProps } from './app-launcher.js';
 export {
   ArkheFooter,

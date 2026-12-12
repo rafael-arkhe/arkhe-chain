@@ -56,6 +56,21 @@ test('UI surfaces: shared design system, isolated surfaces, redirects, and offli
   assert.match(nextConfig, /source:\s*'\/enterprise'/);
   assert.match(nextConfig, /source:\s*'\/govtech'/);
 
+  // Verify accessible focus rings, input border tokens, AppLauncher, and PublicMain
+  const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+  const baseCss = readFileSync(join(repoRoot, 'packages/design-system/styles/base.css'), 'utf8');
+  const govtechCss = readFileSync(join(repoRoot, 'packages/design-system/styles/govtech.css'), 'utf8');
+  assert.equal(/outline\s*:\s*(?:0|none)\b/.test(baseCss), false, 'base.css must not suppress focus outlines with outline: 0 or outline: none');
+  assert.equal(/outline\s*:\s*(?:0|none)\b/.test(govtechCss), false, 'govtech.css must not suppress focus outlines with outline: 0 or outline: none');
+  assert.ok(baseCss.includes('var(--arkhe-input-border)'), 'base.css must bind inputs to --arkhe-input-border');
+  assert.ok(baseCss.includes('var(--arkhe-focus-ring)'), 'base.css must use --arkhe-focus-ring');
+  assert.ok(govtechCss.includes('var(--arkhe-input-border)'), 'govtech.css must bind filter/field inputs to --arkhe-input-border');
+
+  const pixPage = readFileSync(join(root, 'app/verificar/pix/page.tsx'), 'utf8');
+  const pixVerifier = readFileSync(join(root, 'components/pix-verifier.tsx'), 'utf8');
+  assert.ok(pixPage.includes('PublicMain'), '/verificar/pix must wrap content in PublicMain');
+  assert.equal(pixVerifier.includes('<main'), false, 'PixVerifier must remain a section to avoid nested <main> landmarks');
+
   const benchResult = readFileSync(join(root, 'components/bench-result.tsx'), 'utf8');
   assert.equal(benchResult.includes("'pass'"), false, 'Bancada must not define a pass tone');
 

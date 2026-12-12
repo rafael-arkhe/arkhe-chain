@@ -7,4 +7,5 @@ export {
   LoadingCards,
   Notice,
   PageTitle,
+  PublicMain,
 } from '@arkhe/design-system';
