@@ -1,32 +1,199 @@
-//! Carregamento dinâmico isolado (`dlopen`/`dlsym`) da biblioteca `AGIKernel` em Lean 4.
+//! Carregamento dinâmico isolado (`dlopen`/`dlsym` em Unix, `LoadLibraryW`/`GetProcAddress` em Windows)
+//! da biblioteca `AGIKernel` em Lean 4.
 //!
-//! Este módulo é o único local com código `unsafe`, permitindo que `arkhe-agi` e
-//! `arkhe-rsi` preservem `#![deny(unsafe_code)]`.
+//! Este módulo é o único local com código `unsafe`, permitindo que `arkhe-agi`,
+//! `arkhe-rsi`, `arkhe-kernel` e `arkhe-runtime` preservem `#![deny(unsafe_code)]`.
 
 #![allow(unsafe_code)]
 
 use crate::{AgiBridgeError, FIXED_POINT_SCALE};
-use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_int, c_void};
+use std::os::raw::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[cfg(target_os = "macos")]
-const RTLD_NOW: c_int = 0x2;
-#[cfg(target_os = "macos")]
-const RTLD_GLOBAL: c_int = 0x8;
+#[cfg(unix)]
+mod platform {
+    use crate::AgiBridgeError;
+    use std::ffi::{CStr, CString};
+    use std::os::raw::{c_char, c_int, c_void};
+    use std::path::Path;
 
-#[cfg(not(target_os = "macos"))]
-const RTLD_NOW: c_int = 0x2;
-#[cfg(not(target_os = "macos"))]
-const RTLD_GLOBAL: c_int = 0x100;
+    #[cfg(target_os = "macos")]
+    const RTLD_NOW: c_int = 0x2;
+    #[cfg(target_os = "macos")]
+    const RTLD_GLOBAL: c_int = 0x8;
 
-extern "C" {
-    fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    fn dlclose(handle: *mut c_void) -> c_int;
-    fn dlerror() -> *const c_char;
+    #[cfg(not(target_os = "macos"))]
+    const RTLD_NOW: c_int = 0x2;
+    #[cfg(not(target_os = "macos"))]
+    const RTLD_GLOBAL: c_int = 0x100;
+
+    extern "C" {
+        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+        fn dlerror() -> *const c_char;
+    }
+
+    fn last_dlerror() -> String {
+        // SAFETY: `dlerror` retorna ponteiro nulo ou string C válida até a próxima chamada dl*.
+        let ptr = unsafe { dlerror() };
+        if ptr.is_null() {
+            return "erro desconhecido em dlopen/dlsym".to_owned();
+        }
+        // SAFETY: `ptr` não é nulo e aponta para string C terminada em nulo fornecida pelo loader.
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    pub(super) fn open_shared(path: &Path, global: bool) -> Result<*mut c_void, AgiBridgeError> {
+        let flags = if global {
+            RTLD_NOW | RTLD_GLOBAL
+        } else {
+            RTLD_NOW
+        };
+        let c_path = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| {
+            AgiBridgeError::LoadFailed {
+                path: path.to_path_buf(),
+                reason: "caminho contém byte nulo".to_owned(),
+            }
+        })?;
+        // SAFETY: `c_path` é uma string C válida terminada em nulo.
+        let handle = unsafe { dlopen(c_path.as_ptr(), flags) };
+        if handle.is_null() {
+            return Err(AgiBridgeError::LoadFailed {
+                path: path.to_path_buf(),
+                reason: last_dlerror(),
+            });
+        }
+        Ok(handle)
+    }
+
+    pub(super) fn resolve_symbol(
+        handle: *mut c_void,
+        name: &str,
+    ) -> Result<*mut c_void, AgiBridgeError> {
+        let c_name = CString::new(name).map_err(|_| AgiBridgeError::SymbolNotFound {
+            symbol: name.to_owned(),
+            reason: "nome de símbolo contém byte nulo".to_owned(),
+        })?;
+        // SAFETY: `handle` foi obtido por `dlopen` e `c_name` é uma string C válida.
+        let sym = unsafe { dlsym(handle, c_name.as_ptr()) };
+        if sym.is_null() {
+            return Err(AgiBridgeError::SymbolNotFound {
+                symbol: name.to_owned(),
+                reason: last_dlerror(),
+            });
+        }
+        Ok(sym)
+    }
+
+    pub(super) fn close_shared(handle: *mut c_void) {
+        // SAFETY: `handle` é um handle válido aberto por `dlopen`.
+        unsafe {
+            let _ = dlclose(handle);
+        }
+    }
 }
+
+#[cfg(windows)]
+mod platform {
+    use crate::AgiBridgeError;
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_void};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    pub(super) fn open_shared(path: &Path, _global: bool) -> Result<*mut c_void, AgiBridgeError> {
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        if wide[..wide.len() - 1].contains(&0) {
+            return Err(AgiBridgeError::LoadFailed {
+                path: path.to_path_buf(),
+                reason: "caminho contém byte nulo".to_owned(),
+            });
+        }
+        // SAFETY: `wide` é uma string UTF-16 válida terminada em nulo.
+        let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if handle.is_null() {
+            // SAFETY: `GetLastError` é sempre segura de chamar após falha Win32.
+            let code = unsafe { GetLastError() };
+            return Err(AgiBridgeError::LoadFailed {
+                path: path.to_path_buf(),
+                reason: format!("LoadLibraryW falhou (Win32 error {code})"),
+            });
+        }
+        Ok(handle)
+    }
+
+    pub(super) fn resolve_symbol(
+        handle: *mut c_void,
+        name: &str,
+    ) -> Result<*mut c_void, AgiBridgeError> {
+        let c_name = CString::new(name).map_err(|_| AgiBridgeError::SymbolNotFound {
+            symbol: name.to_owned(),
+            reason: "nome de símbolo contém byte nulo".to_owned(),
+        })?;
+        // SAFETY: `handle` foi obtido por `LoadLibraryW` e `c_name` é uma string C válida.
+        let sym = unsafe { GetProcAddress(handle, c_name.as_ptr()) };
+        if sym.is_null() {
+            // SAFETY: `GetLastError` é sempre segura de chamar após falha Win32.
+            let code = unsafe { GetLastError() };
+            return Err(AgiBridgeError::SymbolNotFound {
+                symbol: name.to_owned(),
+                reason: format!("GetProcAddress falhou (Win32 error {code})"),
+            });
+        }
+        Ok(sym)
+    }
+
+    pub(super) fn close_shared(handle: *mut c_void) {
+        // SAFETY: `handle` é um handle válido obtido por `LoadLibraryW`.
+        unsafe {
+            let _ = FreeLibrary(handle);
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+mod platform {
+    use crate::AgiBridgeError;
+    use std::os::raw::c_void;
+    use std::path::Path;
+
+    pub(super) fn open_shared(path: &Path, _global: bool) -> Result<*mut c_void, AgiBridgeError> {
+        Err(AgiBridgeError::LoadFailed {
+            path: path.to_path_buf(),
+            reason: "carregamento dinâmico não suportado nesta plataforma".to_owned(),
+        })
+    }
+
+    pub(super) fn resolve_symbol(
+        _handle: *mut c_void,
+        name: &str,
+    ) -> Result<*mut c_void, AgiBridgeError> {
+        Err(AgiBridgeError::SymbolNotFound {
+            symbol: name.to_owned(),
+            reason: "carregamento dinâmico não suportado nesta plataforma".to_owned(),
+        })
+    }
+
+    pub(super) fn close_shared(_handle: *mut c_void) {}
+}
+
+use platform::{close_shared, open_shared, resolve_symbol};
 
 type FnFixedPointScale = unsafe extern "C" fn(u8) -> u64;
 type FnValidateState = unsafe extern "C" fn(u64, u64, u64) -> u8;
@@ -37,57 +204,13 @@ type FnValidateRsiStepDelta = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64,
 
 /// Extensão padrão de biblioteca compartilhada na plataforma atual.
 pub(crate) fn shared_lib_ext() -> &'static str {
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "windows") {
+        "dll"
+    } else if cfg!(target_os = "macos") {
         "dylib"
     } else {
         "so"
     }
-}
-
-fn last_dlerror() -> String {
-    // SAFETY: `dlerror` retorna ponteiro nulo ou string C válida até a próxima chamada dl*.
-    let ptr = unsafe { dlerror() };
-    if ptr.is_null() {
-        return "erro desconhecido em dlopen/dlsym".to_owned();
-    }
-    // SAFETY: `ptr` não é nulo e aponta para string C terminada em nulo fornecida pelo loader.
-    unsafe { CStr::from_ptr(ptr) }
-        .to_string_lossy()
-        .into_owned()
-}
-
-fn open_shared(path: &Path, flags: c_int) -> Result<*mut c_void, AgiBridgeError> {
-    let c_path = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| {
-        AgiBridgeError::LoadFailed {
-            path: path.to_path_buf(),
-            reason: "caminho contém byte nulo".to_owned(),
-        }
-    })?;
-    // SAFETY: `c_path` é uma string C válida terminada em nulo.
-    let handle = unsafe { dlopen(c_path.as_ptr(), flags) };
-    if handle.is_null() {
-        return Err(AgiBridgeError::LoadFailed {
-            path: path.to_path_buf(),
-            reason: last_dlerror(),
-        });
-    }
-    Ok(handle)
-}
-
-fn resolve_symbol(handle: *mut c_void, name: &str) -> Result<*mut c_void, AgiBridgeError> {
-    let c_name = CString::new(name).map_err(|_| AgiBridgeError::SymbolNotFound {
-        symbol: name.to_owned(),
-        reason: "nome de símbolo contém byte nulo".to_owned(),
-    })?;
-    // SAFETY: `handle` foi obtido por `dlopen` e `c_name` é uma string C válida.
-    let sym = unsafe { dlsym(handle, c_name.as_ptr()) };
-    if sym.is_null() {
-        return Err(AgiBridgeError::SymbolNotFound {
-            symbol: name.to_owned(),
-            reason: last_dlerror(),
-        });
-    }
-    Ok(sym)
 }
 
 fn find_lean_shared_library(kernel_lib_dir: &Path) -> Option<PathBuf> {
@@ -165,10 +288,7 @@ unsafe impl Sync for LoadedAgiKernel {}
 
 impl Drop for LoadedAgiKernel {
     fn drop(&mut self) {
-        // SAFETY: `kernel_handle` é um handle válido aberto em `LoadedAgiKernel::load`.
-        unsafe {
-            let _ = dlclose(self.kernel_handle);
-        }
+        close_shared(self.kernel_handle);
     }
 }
 
@@ -189,7 +309,7 @@ impl LoadedAgiKernel {
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let lean_shared = match find_lean_shared_library(lib_dir) {
-            Some(p) => match open_shared(&p, RTLD_NOW | RTLD_GLOBAL) {
+            Some(p) => match open_shared(&p, true) {
                 Ok(handle) => Some(handle),
                 Err(err) if require_lean_shared => return Err(err),
                 Err(_) => None,
@@ -200,12 +320,12 @@ impl LoadedAgiKernel {
 
         let params_path = lib_dir.join(format!("libllm__agi_AGIKernelParams.{}", shared_lib_ext()));
         let params_shared = if params_path.is_file() {
-            open_shared(&params_path, RTLD_NOW | RTLD_GLOBAL).ok()
+            open_shared(&params_path, true).ok()
         } else {
             None
         };
 
-        let kernel_handle = open_shared(path, RTLD_NOW)?;
+        let kernel_handle = open_shared(path, false)?;
 
         // SAFETY: Os tipos das funções correspondem exatamente às assinaturas em
         // `lean-llm-agi/agi_validators.h` e aos `@[export]` em `lean-llm-agi/AGIKernel.lean`.
@@ -246,9 +366,7 @@ impl LoadedAgiKernel {
         // SAFETY: `fn_scale` é pura e não aloca memória.
         let scale = unsafe { (fn_scale)(0) };
         if scale != FIXED_POINT_SCALE {
-            unsafe {
-                let _ = dlclose(kernel_handle);
-            }
+            close_shared(kernel_handle);
             return Err(AgiBridgeError::ScaleMismatch {
                 expected: FIXED_POINT_SCALE,
                 actual: scale,
