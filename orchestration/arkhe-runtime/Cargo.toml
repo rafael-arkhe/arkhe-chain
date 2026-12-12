@@ -12,7 +12,13 @@ arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 arkhe-agent = { path = "../../cognition/arkhe-agent" }
+arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
 arkhe-cognition-bridge = { path = "../../cognition/arkhe-cognition-bridge" }
+arkhe-perception = { path = "../../cognition/arkhe-perception" }
+arkhe-rag = { path = "../../cognition/arkhe-rag" }
+arkhe-metacognition = { path = "../../cognition/arkhe-metacognition" }
+arkhe-world-model = { path = "../../cognition/arkhe-world-model" }
+arkhe-learning = { path = "../../cognition/arkhe-learning" }
 arkhe-exec-adapter = { path = "../../integration/arkhe-exec-adapter" }
 tokio = { workspace = true, features = ["net", "process", "io-util", "signal"] }
 
@@ -55,12 +61,5 @@ uuid.workspace = true
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio-rustls = "0.26"
-
-arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
-arkhe-perception = { path = "../../cognition/arkhe-perception" }
-arkhe-rag = { path = "../../cognition/arkhe-rag" }
-arkhe-metacognition = { path = "../../cognition/arkhe-metacognition" }
-arkhe-world-model = { path = "../../cognition/arkhe-world-model" }
-arkhe-learning = { path = "../../cognition/arkhe-learning" }
 
 tower = { version = "0.5", features = ["util"] }
