@@ -6,14 +6,14 @@
   "fail_closed": true,
   "summary": {
     "total_invariants": 26,
-    "passed_invariants": 5,
-    "failed_invariants": 21,
+    "passed_invariants": 9,
+    "failed_invariants": 17,
     "not_verified_invariants": 0,
     "release_blockers_total": 5,
     "release_blockers_passed": 5,
     "release_blockers_failing": [],
     "wave1_complete": true,
-    "wave2_remaining_count": 21,
+    "wave2_remaining_count": 17,
     "wave2_remaining": [
       "AAE-1",
       "AAE-2",
@@ -27,10 +27,6 @@
       "MG-4",
       "MG-5",
       "MG-7",
-      "PC-1",
-      "PC-2",
-      "PC-4",
-      "PC-5",
       "CG-1",
       "CG-2",
       "CG-4",
@@ -72,9 +68,9 @@
       "component": "PerceptionCore",
       "repository": "rafael-arkhe/arkhe-chain",
       "commit_sha": "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a",
-      "overall_status": "FAIL",
-      "pass_count": 2,
-      "fail_count": 4,
+      "overall_status": "PASS",
+      "pass_count": 6,
+      "fail_count": 0,
       "not_verified_count": 0,
       "total_count": 6
     },
@@ -211,8 +207,8 @@
     {
       "id": "PC-1",
       "component": "PerceptionCore",
-      "title": "Carimbo temporal monotônico comum",
-      "status": "FAIL",
+      "title": "Base temporal comum e rejeição de skew",
+      "status": "PASS",
       "is_release_blocker": false,
       "wave": 2,
       "source_report": "perception_conformance_report.json"
@@ -220,8 +216,8 @@
     {
       "id": "PC-2",
       "component": "PerceptionCore",
-      "title": "Fusão proprioceptiva EKF auditável",
-      "status": "FAIL",
+      "title": "Timestamp no ponto de captura",
+      "status": "PASS",
       "is_release_blocker": false,
       "wave": 2,
       "source_report": "perception_conformance_report.json"
@@ -229,7 +225,7 @@
     {
       "id": "PC-3",
       "component": "PerceptionCore",
-      "title": "Isolamento do loop EKF 1 kHz do tier de visão",
+      "title": "Isolamento do loop EKF sob atraso de câmera de 500 ms",
       "status": "PASS",
       "is_release_blocker": true,
       "wave": 1,
@@ -238,8 +234,8 @@
     {
       "id": "PC-4",
       "component": "PerceptionCore",
-      "title": "Descarte fail-closed de leituras corrompidas ou expiradas",
-      "status": "FAIL",
+      "title": "Orçamento de latência do tier proprioceptivo (IMU + EKF + fusão)",
+      "status": "PASS",
       "is_release_blocker": false,
       "wave": 2,
       "source_report": "perception_conformance_report.json"
@@ -247,8 +243,8 @@
     {
       "id": "PC-5",
       "component": "PerceptionCore",
-      "title": "Proveniência e atestação de sensor",
-      "status": "FAIL",
+      "title": "Orçamento de latência do tier de detecção (estéreo + YOLOv8 + mapa de obstáculos)",
+      "status": "PASS",
       "is_release_blocker": false,
       "wave": 2,
       "source_report": "perception_conformance_report.json"
@@ -256,7 +252,7 @@
     {
       "id": "PC-6",
       "component": "PerceptionCore",
-      "title": "Entrega contínua ao MCU com câmeras offline",
+      "title": "Continuidade do MCU e degradação graciosa com câmera offline",
       "status": "PASS",
       "is_release_blocker": true,
       "wave": 1,

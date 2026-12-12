@@ -35,14 +35,14 @@ fn the_admitted_wer_counts_for_its_module() {
 fn unsafe_identifiers_are_rejected() {
     let mut r = report("r1");
     r.module_id = "billing cron".into();
-    assert_eq!(r.worker_record("ops").unwrap_err(), "invalid module_id");
+    assert_eq!(r.worker_record("ops").unwrap_err(), "module_id inválido");
     let mut r = report("");
-    assert_eq!(r.worker_record("ops").unwrap_err(), "invalid execution_id");
+    assert_eq!(r.worker_record("ops").unwrap_err(), "execution_id inválido");
     r = report("r1");
     r.module_version = "x".repeat(129);
     assert_eq!(
         r.worker_record("ops").unwrap_err(),
-        "invalid module_version"
+        "module_version inválido"
     );
 }
 
@@ -143,7 +143,7 @@ mod http {
         .await;
         assert_eq!(
             (status, body.as_str()),
-            (StatusCode::BAD_REQUEST, "invalid execution_id")
+            (StatusCode::BAD_REQUEST, "execution_id inválido")
         );
         let (status, _) = post(
             store.clone(),
@@ -164,7 +164,7 @@ mod http {
         let (status, body) = post(store, Some(&format!("Bearer {TOKEN}")), BODY).await;
         assert_eq!(
             (status, body.as_str()),
-            (StatusCode::SERVICE_UNAVAILABLE, "evidence commit failed")
+            (StatusCode::SERVICE_UNAVAILABLE, "falha ao gravar evidência")
         );
     }
 }
