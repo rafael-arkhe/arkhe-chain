@@ -403,10 +403,11 @@ async fn proof_cannot_override_denial_stop_or_transfer_between_requests() {
             5 => i.target = Digest32([4; 32]),
             _ => (),
         }
-        let mut gate = ContainmentGate::new(p.clone());
-        if mutation == 6 {
-            gate.set_emergency_stop(true);
-        }
+        let gate = if mutation == 6 {
+            ContainmentGate::new_halted(p.clone())
+        } else {
+            ContainmentGate::new(p.clone())
+        };
         rejected(gate.authorize_admitted(&i, &w, &p.binding, &s).await);
     }
 }

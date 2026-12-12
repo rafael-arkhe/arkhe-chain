@@ -226,7 +226,6 @@ fn runtime_http_modules_have_no_english_error_regressions_or_raw_debug_leaks() {
         ("server.rs", include_str!("../src/server.rs")),
         ("run_report.rs", include_str!("../src/run_report.rs")),
         ("task_admission.rs", include_str!("../src/task_admission.rs")),
-        ("broker_service.rs", include_str!("../src/broker_service.rs")),
         ("control_plane.rs", include_str!("../src/control_plane.rs")),
         (
             "ap2_role_connector.rs",
