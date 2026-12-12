@@ -83,5 +83,9 @@ async fn verifies_ml_dsa_65_and_gates_ed25519_legacy_by_tenant_roster() {
     )
     .await
     .expect("authorized legacy tenant must pass");
-    assert!(wormgraph.get(legacy_recorded).await.expect("read").is_some());
+    assert!(wormgraph
+        .get(legacy_recorded)
+        .await
+        .expect("read")
+        .is_some());
 }
