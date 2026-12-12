@@ -63,3 +63,62 @@ test('UI surfaces: shared design system, isolated surfaces, redirects, and offli
   assert.ok(offlineGov.includes("connect-src 'none'"));
   assert.ok(offlineGov.includes('focus-visible'));
 });
+
+test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher menu keys, and PIX main landmark', () => {
+  const repoRoot = join(root, '../..');
+  const tokensCss = readFileSync(join(repoRoot, 'packages/design-system/styles/tokens.css'), 'utf8');
+  assert.ok(tokensCss.includes('--color-border-strong: #64748b'), 'tokens.css must set --color-border-strong to #64748b');
+  assert.ok(tokensCss.includes('--color-border: var(--arkhe-border)'), 'tokens.css must preserve decorative --color-border');
+
+  const baseCss = readFileSync(join(repoRoot, 'packages/design-system/styles/base.css'), 'utf8');
+  assert.match(baseCss, /input:not\(\[type=checkbox\]\),select,textarea\{[^}]*border:1px solid #64748b/);
+  assert.match(baseCss, /\.global-search\{[^}]*border:1px solid #64748b/);
+  assert.match(baseCss, /\.filter\{[^}]*border:1px solid #64748b/);
+  assert.equal(
+    /\.global-search input:focus-visible,\.filter input:focus-visible\{outline:0\}/.test(baseCss),
+    false,
+    'base.css must not strip focus outlines from search and filter inputs',
+  );
+  assert.ok(
+    baseCss.includes('.global-search:focus-within,.filter:focus-within{outline:3px solid #7c3aed;outline-offset:2px}'),
+    'base.css must render a 3px #7c3aed focus-within outline on search and filter wrappers',
+  );
+  assert.match(baseCss, /\.library-tools \.filter\{[^}]*border-color:#64748b/);
+  assert.match(baseCss, /\.compact-label select\{[^}]*border-color:#64748b/);
+  assert.match(baseCss, /\.chat textarea\{[^}]*border-color:#64748b/);
+  assert.match(baseCss, /\.login-form input\{[^}]*border-color:#64748b/);
+
+  const govtechCss = readFileSync(join(repoRoot, 'packages/design-system/styles/govtech.css'), 'utf8');
+  assert.equal(
+    /\.gov-filters input\s*\{[^}]*outline:\s*none/.test(govtechCss),
+    false,
+    'govtech.css must not set outline: none on .gov-filters input',
+  );
+  assert.match(
+    govtechCss,
+    /\.gov-filters\s*>\s*label:focus-within\s*\{[^}]*outline:\s*3px solid #7c3aed;[^}]*outline-offset:\s*2px;/,
+    'govtech.css must render a 3px #7c3aed focus-within outline on .gov-filters > label',
+  );
+
+  const devCss = readFileSync(join(root, 'app/development.css'), 'utf8');
+  assert.match(devCss, /\.development-panel textarea,\.development-panel select\{[^}]*border:1px solid #64748b/);
+  assert.match(devCss, /\.bench-compose textarea\{[^}]*border:1px solid #64748b/);
+
+  const appLauncher = readFileSync(join(repoRoot, 'packages/design-system/src/app-launcher.tsx'), 'utf8');
+  assert.ok(appLauncher.includes('triggerRef'), 'AppLauncher must maintain triggerRef for surface switcher');
+  assert.ok(appLauncher.includes('itemRefs'), 'AppLauncher must maintain itemRefs for surface switcher options');
+  for (const key of ['ArrowDown', 'ArrowUp', 'Home', 'End', 'Escape']) {
+    assert.ok(appLauncher.includes(`'${key}'`), `AppLauncher surface switcher must handle ${key}`);
+  }
+  assert.ok(appLauncher.includes('triggerRef.current?.focus()'), 'AppLauncher must restore focus to triggerRef on Escape');
+
+  const pixPage = readFileSync(join(root, 'app/verificar/pix/page.tsx'), 'utf8');
+  assert.ok(pixPage.includes('<main id="conteudo" className="e02-page">'), '/verificar/pix must render a single <main id="conteudo" className="e02-page"> landmark');
+  assert.equal((pixPage.match(/<main\b/g) || []).length, 1, '/verificar/pix must render exactly one <main>');
+
+  const pixVerifier = readFileSync(join(root, 'components/pix-verifier.tsx'), 'utf8');
+  assert.equal(pixVerifier.includes('<main'), false, 'PixVerifier must not render <main> to avoid nested landmarks');
+
+  const enterpriseRecibos = readFileSync(join(repoRoot, 'apps/arkhe-enterprise/app/recibos/page.tsx'), 'utf8');
+  assert.equal(enterpriseRecibos.includes('<main'), false, 'Enterprise /recibos must not render a nested <main> inside Shell');
+});

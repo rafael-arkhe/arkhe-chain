@@ -61,6 +61,7 @@
   --color-text-primary: var(--arkhe-on-surface);
   --color-text-secondary: var(--arkhe-on-surface-variant);
   --color-border: var(--arkhe-border);
+  --color-border-strong: #64748b;
   --color-pass: var(--arkhe-tertiary);
   --color-fail: var(--arkhe-error);
   --color-inconclusive: var(--arkhe-warning);
