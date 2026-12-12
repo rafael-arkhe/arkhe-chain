@@ -5,7 +5,12 @@
 //! builds without a database because the SQL is a runtime string, not a
 //! compile-time query.
 
+pub mod billing_api;
 pub mod cloud;
+pub use billing_api::{
+    CreateCheckoutParams, HttpStripeClient, StripeApiClient, StripeCheckoutSession,
+    StripeCustomer, StripePortalSession,
+};
 pub use cloud::{CloudState, MetricsRegistry};
 
 use arkhe_flow::{
@@ -91,6 +96,16 @@ pub fn router_with(state: AppState) -> Router {
         .route("/metrics", get(cloud::metrics_http))
         .route("/v1/verify", post(verify_http))
         .route("/v1/auth/revoke", post(cloud::revoke_token_http))
+        .route("/v1/billing/plans", get(billing_api::billing_plans_http))
+        .route("/v1/billing/account", get(billing_api::billing_account_http))
+        .route(
+            "/v1/billing/checkout-sessions",
+            post(billing_api::create_checkout_session_http),
+        )
+        .route(
+            "/v1/billing/portal-sessions",
+            post(billing_api::create_portal_session_http),
+        )
         .route("/v1/billing/webhooks/stripe", post(cloud::stripe_webhook_http))
         .with_state(state)
 }
@@ -1301,6 +1316,8 @@ mod tests {
                 revocations: Some(Arc::new(arkhe_platform::RevocationList::new())),
                 rate_limiter: Some(Arc::new(arkhe_platform::TenantRateLimiter::new(2, 1).unwrap())),
                 stripe_billing: Some(stripe_cfg.clone()),
+                stripe_checkout: None,
+                stripe_client: None,
                 billing_ledger: Some(Arc::new(arkhe_platform::BillingLedger::new())),
                 metrics: Arc::new(MetricsRegistry::default()),
             },
@@ -1485,5 +1502,387 @@ mod tests {
         assert!(tm.contains("arkhe_stripe_webhooks_total{status=\"accepted\"} 1"), "{tm}");
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stripe_checkout_portal_plans_account_webhooks_and_tenant_isolation() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use std::sync::Arc;
+
+        struct MockStripeClient {
+            customer_calls: AtomicUsize,
+            checkout_calls: AtomicUsize,
+            portal_calls: AtomicUsize,
+        }
+
+        impl StripeApiClient for MockStripeClient {
+            fn create_customer<'a>(
+                &'a self,
+                tenant_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<StripeCustomer>> + Send + 'a>> {
+                let n = self.customer_calls.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                let id = format!("cus_{tenant_id}_{n}");
+                Box::pin(async move { Ok(StripeCustomer { id }) })
+            }
+
+            fn create_checkout_session<'a>(
+                &'a self,
+                params: CreateCheckoutParams,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<StripeCheckoutSession>> + Send + 'a>>
+            {
+                let n = self.checkout_calls.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                let id = format!("cs_test_{n}");
+                let url = format!(
+                    "https://checkout.stripe.com/c/pay/{id}?tier={}&customer={}",
+                    params.plan_tier, params.stripe_customer_id
+                );
+                Box::pin(async move { Ok(StripeCheckoutSession { id, url }) })
+            }
+
+            fn create_portal_session<'a>(
+                &'a self,
+                customer_id: &'a str,
+                return_url: &'a str,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<StripePortalSession>> + Send + 'a>>
+            {
+                let n = self.portal_calls.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                let id = format!("bps_test_{n}");
+                let url = format!(
+                    "https://billing.stripe.com/p/session/{id}?customer={customer_id}&return={return_url}"
+                );
+                Box::pin(async move { Ok(StripePortalSession { id, url }) })
+            }
+        }
+
+        // Verify RLS SQL statements enforce SET LOCAL app.tenant_id and webhook idempotency.
+        assert!(billing_api::SQL_SET_LOCAL_TENANT.contains("set_config('app.tenant_id'"));
+        assert!(billing_api::SQL_INSERT_WEBHOOK_EVENT.contains("ON CONFLICT (stripe_event_id) DO NOTHING"));
+        assert!(billing_api::SQL_UPSERT_BILLING_ACCOUNT.contains("tenant_billing_accounts"));
+
+        let idp_seed = [0x66u8; 32];
+        let idp_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&idp_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let oidc = arkhe_platform::OidcConfig {
+            schema: arkhe_platform::OIDC_CONFIG_SCHEMA.into(),
+            issuer: "https://idp.arkhe.cloud".into(),
+            audience: "arkhe-verify-api".into(),
+            clock_skew_seconds: 30,
+            jwks: vec![arkhe_platform::JwkEd25519 {
+                kid: "idp-1".into(),
+                public_key_hex: idp_pub,
+                active: true,
+            }],
+        };
+        let stripe_cfg = arkhe_platform::StripeBillingConfig {
+            stripe_account_id: "acct_arkhe_test".into(),
+            meter_event_name: "arkhe_verify_units".into(),
+            webhook_secret: "whsec_checkout_test_123".into(),
+            currency: "USD".into(),
+            unit_price_minor: 25,
+            webhook_tolerance_seconds: 300,
+        };
+        let checkout_cfg = arkhe_platform::StripeCheckoutConfig {
+            api_base_url: arkhe_platform::DEFAULT_STRIPE_API_BASE_URL.into(),
+            secret_key: "sk_test_mock_key".into(),
+            allowed_redirect_origins: vec!["https://app.arkhe.cloud".into()],
+            starter_price_id: "price_starter_test".into(),
+            pro_price_id: "price_pro_test".into(),
+            enterprise_price_id: "price_enterprise_test".into(),
+        };
+        let mock_client = Arc::new(MockStripeClient {
+            customer_calls: AtomicUsize::new(0),
+            checkout_calls: AtomicUsize::new(0),
+            portal_calls: AtomicUsize::new(0),
+        });
+        let state = AppState {
+            pool: None,
+            platform: None,
+            caller_auth: None,
+            tenant_rosters: None,
+            cloud: CloudState {
+                oidc: Some(oidc.clone()),
+                kms_keyring: None,
+                revocations: Some(Arc::new(arkhe_platform::RevocationList::new())),
+                rate_limiter: None,
+                stripe_billing: Some(stripe_cfg.clone()),
+                stripe_checkout: Some(checkout_cfg),
+                stripe_client: Some(mock_client.clone()),
+                billing_ledger: Some(Arc::new(arkhe_platform::BillingLedger::new())),
+                metrics: Arc::new(MetricsRegistry::default()),
+            },
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router_with(state)).await.unwrap();
+        });
+
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let claims_a = arkhe_platform::OidcClaims {
+            iss: oidc.issuer.clone(),
+            aud: oidc.audience.clone(),
+            sub: "user-acme".into(),
+            jti: "jti-billing-a".into(),
+            iat: now - 10,
+            nbf: Some(now - 10),
+            exp: now + 600,
+            tenant: "acme".into(),
+            seat: "acme-prod".into(),
+            roles: vec!["billing-admin".into()],
+        };
+        let claims_b = arkhe_platform::OidcClaims {
+            sub: "user-beta".into(),
+            jti: "jti-billing-b".into(),
+            tenant: "beta".into(),
+            seat: "beta-prod".into(),
+            ..claims_a.clone()
+        };
+        let jwt_a = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-1", &claims_a, idp_seed).unwrap()
+        );
+        let jwt_b = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-1", &claims_b, idp_seed).unwrap()
+        );
+
+        // 1. GET /v1/billing/plans returns all 3 commercial tiers.
+        let (sp, tp) = raw_http_request(addr, "GET", "/v1/billing/plans", &[], b"").await;
+        assert_eq!(sp, 200, "{tp}");
+        assert!(tp.contains("\"starter\"") && tp.contains("\"pro\"") && tp.contains("\"enterprise\""), "{tp}");
+        assert!(tp.contains("\"price_pro_test\""), "{tp}");
+
+        // 2. Unauthenticated calls to account, checkout-sessions, portal-sessions return 401.
+        let (s_unauth_acc, _) = raw_http_request(addr, "GET", "/v1/billing/account", &[], b"").await;
+        assert_eq!(s_unauth_acc, 401);
+
+        let valid_checkout = serde_json::to_vec(&json!({
+            "plan_tier": "pro",
+            "success_url": "https://app.arkhe.cloud/billing/success",
+            "cancel_url": "https://app.arkhe.cloud/billing/cancel"
+        }))
+        .unwrap();
+        let (s_unauth_cs, _) =
+            raw_http_request(addr, "POST", "/v1/billing/checkout-sessions", &[], &valid_checkout)
+                .await;
+        assert_eq!(s_unauth_cs, 401);
+
+        let valid_portal = serde_json::to_vec(&json!({
+            "return_url": "https://app.arkhe.cloud/billing"
+        }))
+        .unwrap();
+        let (s_unauth_ps, _) =
+            raw_http_request(addr, "POST", "/v1/billing/portal-sessions", &[], &valid_portal)
+                .await;
+        assert_eq!(s_unauth_ps, 401);
+
+        // 3. Portal session for tenant with no billing account returns 404.
+        let (s_no_acc, _) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/billing/portal-sessions",
+            &[("Authorization", &jwt_a)],
+            &valid_portal,
+        )
+        .await;
+        assert_eq!(s_no_acc, 404);
+
+        // 4. Checkout rejects unknown tier (400) and disallowed redirect origin (400).
+        let bad_tier = serde_json::to_vec(&json!({
+            "plan_tier": "platinum",
+            "success_url": "https://app.arkhe.cloud/ok",
+            "cancel_url": "https://app.arkhe.cloud/cancel"
+        }))
+        .unwrap();
+        let (s_bad_tier, _) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/billing/checkout-sessions",
+            &[("Authorization", &jwt_a)],
+            &bad_tier,
+        )
+        .await;
+        assert_eq!(s_bad_tier, 400);
+
+        let bad_redirect = serde_json::to_vec(&json!({
+            "plan_tier": "pro",
+            "success_url": "https://evil.example/steal",
+            "cancel_url": "https://app.arkhe.cloud/cancel"
+        }))
+        .unwrap();
+        let (s_bad_redir, _) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/billing/checkout-sessions",
+            &[("Authorization", &jwt_a)],
+            &bad_redirect,
+        )
+        .await;
+        assert_eq!(s_bad_redir, 400);
+
+        // 5. Valid authenticated checkout creates customer + returns hosted URL; second call reuses customer.
+        let (s_cs1, t_cs1) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/billing/checkout-sessions",
+            &[("Authorization", &jwt_a)],
+            &valid_checkout,
+        )
+        .await;
+        assert_eq!(s_cs1, 200, "{t_cs1}");
+        assert!(t_cs1.contains("https://checkout.stripe.com/c/pay/cs_test_1"), "{t_cs1}");
+        assert!(t_cs1.contains("\"stripe_customer_id\":\"cus_acme_1\""), "{t_cs1}");
+
+        let (s_cs2, t_cs2) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/billing/checkout-sessions",
+            &[("Authorization", &jwt_a)],
+            &valid_checkout,
+        )
+        .await;
+        assert_eq!(s_cs2, 200, "{t_cs2}");
+        assert!(t_cs2.contains("\"stripe_customer_id\":\"cus_acme_1\""), "{t_cs2}");
+        assert_eq!(mock_client.customer_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // 6. GET /v1/billing/account returns tenant A's incomplete account; tenant B gets 404 (isolated).
+        let (s_acc_a, t_acc_a) = raw_http_request(
+            addr,
+            "GET",
+            "/v1/billing/account",
+            &[("Authorization", &jwt_a)],
+            b"",
+        )
+        .await;
+        assert_eq!(s_acc_a, 200, "{t_acc_a}");
+        assert!(t_acc_a.contains("\"status\":\"incomplete\""), "{t_acc_a}");
+        assert!(t_acc_a.contains("\"plan_tier\":\"pro\""), "{t_acc_a}");
+
+        let (s_acc_b, _) = raw_http_request(
+            addr,
+            "GET",
+            "/v1/billing/account",
+            &[("Authorization", &jwt_b)],
+            b"",
+        )
+        .await;
+        assert_eq!(s_acc_b, 404);
+
+        // 7. Signed checkout.session.completed webhook activates account; replay is a safe no-op.
+        let wh_checkout = serde_json::to_vec(&json!({
+            "id": "evt_checkout_done_1",
+            "type": "checkout.session.completed",
+            "data": {
+                "object": {
+                    "customer": "cus_acme_1",
+                    "subscription": "sub_acme_1",
+                    "status": "complete",
+                    "metadata": {
+                        "tenant_id": "acme",
+                        "plan_tier": "pro"
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let sig1 = arkhe_platform::sign_stripe_webhook_payload(
+            &stripe_cfg.webhook_secret,
+            now,
+            &wh_checkout,
+        );
+        let (sw1, tw1) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/billing/webhooks/stripe",
+            &[("Stripe-Signature", &sig1)],
+            &wh_checkout,
+        )
+        .await;
+        assert_eq!(sw1, 200, "{tw1}");
+        assert!(tw1.contains("\"replayed\":false"), "{tw1}");
+        assert!(tw1.contains("\"status\":\"active\""), "{tw1}");
+
+        // Replay same event ID -> safe no-op with replayed: true.
+        let (sw1_rep, tw1_rep) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/billing/webhooks/stripe",
+            &[("Stripe-Signature", &sig1)],
+            &wh_checkout,
+        )
+        .await;
+        assert_eq!(sw1_rep, 200, "{tw1_rep}");
+        assert!(tw1_rep.contains("\"replayed\":true"), "{tw1_rep}");
+
+        // 8. Signed customer.subscription.updated upgrades plan_tier to enterprise.
+        let wh_sub_upd = serde_json::to_vec(&json!({
+            "id": "evt_sub_upd_2",
+            "type": "customer.subscription.updated",
+            "data": {
+                "object": {
+                    "id": "sub_acme_1",
+                    "customer": "cus_acme_1",
+                    "status": "active",
+                    "metadata": {
+                        "plan_tier": "enterprise"
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let sig2 = arkhe_platform::sign_stripe_webhook_payload(
+            &stripe_cfg.webhook_secret,
+            now,
+            &wh_sub_upd,
+        );
+        let (sw2, tw2) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/billing/webhooks/stripe",
+            &[("Stripe-Signature", &sig2)],
+            &wh_sub_upd,
+        )
+        .await;
+        assert_eq!(sw2, 200, "{tw2}");
+
+        let (s_acc_a2, t_acc_a2) = raw_http_request(
+            addr,
+            "GET",
+            "/v1/billing/account",
+            &[("Authorization", &jwt_a)],
+            b"",
+        )
+        .await;
+        assert_eq!(s_acc_a2, 200, "{t_acc_a2}");
+        assert!(t_acc_a2.contains("\"plan_tier\":\"enterprise\""), "{t_acc_a2}");
+        assert!(t_acc_a2.contains("\"stripe_subscription_id\":\"sub_acme_1\""), "{t_acc_a2}");
+
+        // 9. Authenticated portal session returns Billing Portal URL for tenant A, 404 for tenant B.
+        let (s_ps_a, t_ps_a) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/billing/portal-sessions",
+            &[("Authorization", &jwt_a)],
+            &valid_portal,
+        )
+        .await;
+        assert_eq!(s_ps_a, 200, "{t_ps_a}");
+        assert!(t_ps_a.contains("https://billing.stripe.com/p/session/bps_test_1"), "{t_ps_a}");
+
+        let (s_ps_b, _) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/billing/portal-sessions",
+            &[("Authorization", &jwt_b)],
+            &valid_portal,
+        )
+        .await;
+        assert_eq!(s_ps_b, 404);
     }
 }

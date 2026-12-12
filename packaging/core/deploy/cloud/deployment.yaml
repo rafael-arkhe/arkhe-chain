@@ -80,11 +80,33 @@ spec:
                 secretKeyRef:
                   name: arkhe-stripe-billing
                   key: account_id
+            - name: ARKHE_STRIPE_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: arkhe-stripe-billing
+                  key: secret_key
             - name: ARKHE_STRIPE_WEBHOOK_SECRET
               valueFrom:
                 secretKeyRef:
                   name: arkhe-stripe-billing
                   key: webhook_secret
+            - name: ARKHE_BILLING_ALLOWED_REDIRECT_ORIGINS
+              value: "https://app.arkhe.cloud"
+            - name: ARKHE_STRIPE_PRICE_STARTER
+              valueFrom:
+                secretKeyRef:
+                  name: arkhe-stripe-billing
+                  key: price_starter
+            - name: ARKHE_STRIPE_PRICE_PRO
+              valueFrom:
+                secretKeyRef:
+                  name: arkhe-stripe-billing
+                  key: price_pro
+            - name: ARKHE_STRIPE_PRICE_ENTERPRISE
+              valueFrom:
+                secretKeyRef:
+                  name: arkhe-stripe-billing
+                  key: price_enterprise
             - name: ARKHE_BILLING_CURRENCY
               value: "USD"
             - name: ARKHE_BILLING_UNIT_PRICE_MINOR

@@ -27,6 +27,8 @@ pub struct CloudState {
     pub revocations: Option<Arc<arkhe_platform::RevocationList>>,
     pub rate_limiter: Option<Arc<arkhe_platform::TenantRateLimiter>>,
     pub stripe_billing: Option<arkhe_platform::StripeBillingConfig>,
+    pub stripe_checkout: Option<arkhe_platform::StripeCheckoutConfig>,
+    pub stripe_client: Option<Arc<dyn crate::billing_api::StripeApiClient>>,
     pub billing_ledger: Option<Arc<arkhe_platform::BillingLedger>>,
     pub metrics: Arc<MetricsRegistry>,
 }
@@ -311,7 +313,22 @@ pub async fn stripe_webhook_http(
         )
             .into_response();
     }
-    let event: arkhe_platform::StripeWebhookEvent = match serde_json::from_slice(&body) {
+    let raw_json: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(val) => val,
+        Err(err) => {
+            state
+                .cloud
+                .metrics
+                .webhook_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("invalid stripe webhook JSON: {err}")})),
+            )
+                .into_response();
+        }
+    };
+    let event = match arkhe_platform::StripeBillingWebhookEvent::parse(&raw_json) {
         Ok(ev) => ev,
         Err(err) => {
             state
@@ -326,8 +343,27 @@ pub async fn stripe_webhook_http(
                 .into_response();
         }
     };
-    match ledger.apply_webhook(&event, cfg) {
-        Ok(Some(invoice)) => {
+    let payload_sha256 = hex::encode(Sha256::digest(&body));
+    match ledger.apply_billing_webhook(&event, cfg) {
+        Ok(arkhe_platform::WebhookApplyOutcome::Invoice(invoice)) => {
+            if let Some(pool) = &state.pool {
+                if let Err(err) = crate::billing_api::pg_record_webhook_and_account(
+                    pool,
+                    &event.id,
+                    &invoice.tenant_id,
+                    &event.event_type,
+                    &payload_sha256,
+                    None,
+                )
+                .await
+                {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"error": format!("failed to persist webhook event: {err}")})),
+                    )
+                        .into_response();
+                }
+            }
             state
                 .cloud
                 .metrics
@@ -335,13 +371,65 @@ pub async fn stripe_webhook_http(
                 .fetch_add(1, Ordering::Relaxed);
             (StatusCode::OK, Json(invoice)).into_response()
         }
-        Ok(None) => {
+        Ok(arkhe_platform::WebhookApplyOutcome::Account(account)) => {
+            let mut replayed = false;
+            if let Some(pool) = &state.pool {
+                match crate::billing_api::pg_record_webhook_and_account(
+                    pool,
+                    &event.id,
+                    &account.tenant_id,
+                    &event.event_type,
+                    &payload_sha256,
+                    Some(&account),
+                )
+                .await
+                {
+                    Ok(inserted) => {
+                        replayed = !inserted;
+                    }
+                    Err(err) => {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error": format!("failed to persist billing account: {err}")})),
+                        )
+                            .into_response();
+                    }
+                }
+            }
             state
                 .cloud
                 .metrics
                 .webhook_accepted
                 .fetch_add(1, Ordering::Relaxed);
-            (StatusCode::OK, Json(json!({"received": true}))).into_response()
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "received": true,
+                    "replayed": replayed,
+                    "account": account,
+                })),
+            )
+                .into_response()
+        }
+        Ok(arkhe_platform::WebhookApplyOutcome::Replayed { invoice, account }) => {
+            state
+                .cloud
+                .metrics
+                .webhook_accepted
+                .fetch_add(1, Ordering::Relaxed);
+            if let Some(inv) = invoice {
+                (StatusCode::OK, Json(inv)).into_response()
+            } else {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "received": true,
+                        "replayed": true,
+                        "account": account,
+                    })),
+                )
+                    .into_response()
+            }
         }
         Err(err) => {
             state

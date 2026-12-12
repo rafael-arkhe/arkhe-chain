@@ -233,7 +233,45 @@ async fn main() -> anyhow::Result<()> {
                 }
                 _ => None,
             };
+            let stripe_checkout = match std::env::var("ARKHE_STRIPE_SECRET_KEY") {
+                Ok(secret_key) if !secret_key.is_empty() => {
+                    let allowed_redirect_origins: Vec<String> =
+                        std::env::var("ARKHE_BILLING_ALLOWED_REDIRECT_ORIGINS")
+                            .unwrap_or_default()
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                    let cfg = arkhe_platform::StripeCheckoutConfig {
+                        api_base_url: std::env::var("ARKHE_STRIPE_API_BASE_URL")
+                            .ok()
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or_else(|| arkhe_platform::DEFAULT_STRIPE_API_BASE_URL.into()),
+                        secret_key,
+                        allowed_redirect_origins,
+                        starter_price_id: std::env::var("ARKHE_STRIPE_PRICE_STARTER")
+                            .unwrap_or_else(|_| "price_starter".into()),
+                        pro_price_id: std::env::var("ARKHE_STRIPE_PRICE_PRO")
+                            .unwrap_or_else(|_| "price_pro".into()),
+                        enterprise_price_id: std::env::var("ARKHE_STRIPE_PRICE_ENTERPRISE")
+                            .unwrap_or_else(|_| "price_enterprise".into()),
+                    };
+                    cfg.validate()?;
+                    Some(cfg)
+                }
+                _ => None,
+            };
+            let stripe_client: Option<
+                std::sync::Arc<dyn arkhe_provenance_mcp::StripeApiClient>,
+            > = match &stripe_checkout {
+                Some(cfg) => Some(std::sync::Arc::new(
+                    arkhe_provenance_mcp::HttpStripeClient::from_config(cfg)?,
+                )),
+                None => None,
+            };
             let billing_ledger = if stripe_billing.is_some()
+                || stripe_checkout.is_some()
                 || std::env::var("ARKHE_BILLING_LEDGER").is_ok_and(|v| v == "1" || v == "true")
             {
                 Some(std::sync::Arc::new(arkhe_platform::BillingLedger::new()))
@@ -272,6 +310,8 @@ async fn main() -> anyhow::Result<()> {
                         revocations,
                         rate_limiter,
                         stripe_billing,
+                        stripe_checkout,
+                        stripe_client,
                         billing_ledger,
                         metrics: std::sync::Arc::new(
                             arkhe_provenance_mcp::MetricsRegistry::default(),

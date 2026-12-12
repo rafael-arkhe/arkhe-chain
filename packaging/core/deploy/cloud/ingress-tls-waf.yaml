@@ -45,6 +45,34 @@ spec:
                 name: arkhe-verify-api
                 port:
                   number: 80
+          - path: /v1/billing/plans
+            pathType: Exact
+            backend:
+              service:
+                name: arkhe-verify-api
+                port:
+                  number: 80
+          - path: /v1/billing/account
+            pathType: Exact
+            backend:
+              service:
+                name: arkhe-verify-api
+                port:
+                  number: 80
+          - path: /v1/billing/checkout-sessions
+            pathType: Exact
+            backend:
+              service:
+                name: arkhe-verify-api
+                port:
+                  number: 80
+          - path: /v1/billing/portal-sessions
+            pathType: Exact
+            backend:
+              service:
+                name: arkhe-verify-api
+                port:
+                  number: 80
           - path: /v1/billing/webhooks/stripe
             pathType: Exact
             backend:
