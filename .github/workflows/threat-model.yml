@@ -12,6 +12,9 @@ on:
     paths:
       - "docs/threat-model.md"
 
+permissions:
+  contents: read
+
 jobs:
   coverage:
     name: "INV-OS-* coverage"
