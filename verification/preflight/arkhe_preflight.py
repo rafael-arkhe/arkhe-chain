@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-arkhe_preflight_v23.py — Verificador de proveniência Arkhe (release-grade).
+arkhe_preflight.py — Verificador de proveniência Arkhe (release-grade).
 
 Versão 23 · 11 out 2026
 
@@ -97,6 +97,22 @@ NOT_CHECKED = "NOT_CHECKED"
 SCHEMA_VERSION = "1.1"
 MMR_VERSION = "aegis-mmr-inclusion-v1"
 MMR_ALGORITHM = "sha256-asciihex"
+DEFAULT_PREFLIGHT_VERSION = "23"
+
+
+def load_preflight_version() -> str:
+    manifest_path = Path(__file__).resolve().parent / "version.json"
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        version = str(data.get("version", "")).strip()
+        if version:
+            return version
+    except (OSError, ValueError, TypeError):
+        pass
+    return DEFAULT_PREFLIGHT_VERSION
+
+
+PREFLIGHT_VERSION = load_preflight_version()
 
 TRUST_POLICY_INTEGRITY_ONLY = "integrity_only"
 TRUST_POLICY_SIGNER_TRUSTED = "signer_trusted"
@@ -1697,7 +1713,7 @@ def run_checks(result, raw, ledger, args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Arkhe Preflight v23")
+    parser = argparse.ArgumentParser(description=f"Arkhe Preflight v{PREFLIGHT_VERSION}")
     parser.add_argument("report", type=Path, nargs="?")
     parser.add_argument("--audio-a", type=Path)
     parser.add_argument("--audio-b", type=Path)
@@ -1718,7 +1734,7 @@ def main():
     if args.selftest and not args.report:
         results = run_selftest()
         print("═" * 70)
-        print("ARKHE PREFLIGHT v23 — Golden Vectors")
+        print(f"ARKHE PREFLIGHT v{PREFLIGHT_VERSION} — Golden Vectors")
         print("═" * 70)
         ok = True
         passed = 0
@@ -1760,7 +1776,7 @@ def main():
     raw, ledger = parse_and_validate(args.report.read_bytes(), result)
     if ledger is None:
         print("═" * 70)
-        print("ARKHE PREFLIGHT v23")
+        print(f"ARKHE PREFLIGHT v{PREFLIGHT_VERSION}")
         print("═" * 70)
         print(result.summary())
         return 1
@@ -1768,7 +1784,7 @@ def main():
     run_checks(result, raw, ledger, args)
 
     print("═" * 70)
-    print(f"ARKHE PREFLIGHT v23 — MODO {args.mode.upper()}")
+    print(f"ARKHE PREFLIGHT v{PREFLIGHT_VERSION} — MODO {args.mode.upper()}")
     print("═" * 70)
     print(f"Online: {args.online}")
     if args.require_trust_policy:
