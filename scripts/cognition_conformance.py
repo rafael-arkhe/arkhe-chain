@@ -12,6 +12,25 @@ bridge_env = os.environ.copy()
 bridge_env.setdefault("ARKHE_PYTHON_BIN", sys.executable)
 
 subprocess.check_call([cargo,"test","-p","arkhe-cognition-sdk","--locked"], cwd=root, env=bridge_env)
+subprocess.check_call(
+    [
+        cargo,
+        "test",
+        "-p",
+        "arkhe-learning",
+        "-p",
+        "arkhe-metacognition",
+        "-p",
+        "arkhe-world-model",
+        "-p",
+        "arkhe-perception",
+        "-p",
+        "arkhe-agent",
+        "--locked",
+    ],
+    cwd=root,
+    env=bridge_env,
+)
 subprocess.check_call([cargo,"test","-p","arkhe-cognition-bridge","--locked"], cwd=root, env=bridge_env)
 subprocess.check_call([cargo,"build","-p","arkhe-python-bridge","--locked"], cwd=root, env=bridge_env)
 subprocess.check_call([cargo,"test","-p","arkhe-runtime","--test","cognition_conformance","--locked"], cwd=root, env=bridge_env)
