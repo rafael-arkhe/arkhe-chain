@@ -9,6 +9,9 @@ They do not constitute general intelligence, consciousness, or moral agency.
 Plans are proposals. The ethics weights cannot be rewritten by the learner.
 """
 
-from arkhe_runtime.orchestrator import AgenticCognitiveCycle
+try:
+    from arkhe_runtime.orchestrator import AgenticCognitiveCycle
+except ImportError:  # pragma: no cover - allows stdlib-only gate/perception imports
+    AgenticCognitiveCycle = None  # type: ignore[assignment,misc]
 
 __all__ = ["AgenticCognitiveCycle"]

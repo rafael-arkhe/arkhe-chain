@@ -330,7 +330,7 @@ pub struct ParsedCoseSign1 {
     pub signature: Vec<u8>,
 }
 
-fn find_header<'a>(entries: &'a [(CborValue, CborValue)], label: i64) -> Option<&'a CborValue> {
+fn find_header(entries: &[(CborValue, CborValue)], label: i64) -> Option<&CborValue> {
     entries
         .iter()
         .find(|(k, _)| k.as_i64() == Some(label))
@@ -1105,9 +1105,9 @@ pub fn build_p256_cert_der(
     let issuer = Name::from_str(&format!("CN={issuer_cn}"))
         .map_err(|_| VerifyError::InvalidInput("invalid issuer CN".into()))?;
 
-    let nb = DateTime::from_unix_duration(std::time::Duration::from_secs(not_before_unix))
+    let nb = DateTime::from_unix_duration(core::time::Duration::from_secs(not_before_unix))
         .map_err(|_| VerifyError::InvalidInput("invalid not_before".into()))?;
-    let na = DateTime::from_unix_duration(std::time::Duration::from_secs(not_after_unix))
+    let na = DateTime::from_unix_duration(core::time::Duration::from_secs(not_after_unix))
         .map_err(|_| VerifyError::InvalidInput("invalid not_after".into()))?;
 
     let validity = Validity {
@@ -1222,9 +1222,9 @@ pub fn build_ed25519_cert_der(
     let issuer = Name::from_str(&format!("CN={issuer_cn}"))
         .map_err(|_| VerifyError::InvalidInput("invalid issuer CN".into()))?;
 
-    let nb = DateTime::from_unix_duration(std::time::Duration::from_secs(not_before_unix))
+    let nb = DateTime::from_unix_duration(core::time::Duration::from_secs(not_before_unix))
         .map_err(|_| VerifyError::InvalidInput("invalid not_before".into()))?;
-    let na = DateTime::from_unix_duration(std::time::Duration::from_secs(not_after_unix))
+    let na = DateTime::from_unix_duration(core::time::Duration::from_secs(not_after_unix))
         .map_err(|_| VerifyError::InvalidInput("invalid not_after".into()))?;
 
     let validity = Validity {

@@ -104,14 +104,29 @@ def copy(source, target, exclude_modules=False):
         shutil.copy2(source, target)
 
 
+def to_msi_version(version: str) -> str:
+    """Convert a semantic version (optionally with prerelease suffix) into a valid MSI numeric version."""
+    match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?', version)
+    if not match:
+        raise ValueError(f'Invalid version: {version}')
+    major, minor, patch = (int(part) for part in match.groups())
+    if major > 255 or minor > 255 or patch > 65535:
+        raise ValueError(
+            f'MSI version out of bounds (max 255.255.65535): {version}'
+        )
+    return f'{major}.{minor}.{patch}'
+
+
 def installer(wix):
     ns = 'http://wixtoolset.org/schemas/v4/wxs'
     ET.register_namespace('', ns)
     def el(parent, tag, **attrs): return ET.SubElement(parent, f'{{{ns}}}{tag}', attrs)
     doc = ET.Element(f'{{{ns}}}Wix')
-    package = el(doc, 'Package', Name='Arkhe Intra', Manufacturer='Arkhe', Version=VERSION,
+    msi_version = to_msi_version(VERSION)
+    package = el(doc, 'Package', Name='Arkhe Intra', Manufacturer='Arkhe', Version=msi_version,
                  UpgradeCode='A17C1F72-8AF4-4C72-B50C-78B73DB512A3', Scope='perUser', Language='1046')
-    el(package, 'MajorUpgrade', DowngradeErrorMessage='Uma versão mais recente do Arkhe já está instalada.')
+    el(package, 'MajorUpgrade', AllowSameVersionUpgrades='yes',
+       DowngradeErrorMessage='Uma versão mais recente do Arkhe já está instalada.')
     el(package, 'MediaTemplate', EmbedCab='yes')
     local = el(package, 'StandardDirectory', Id='LocalAppDataFolder')
     programs = el(local, 'Directory', Id='UserPrograms', Name='Programs')
@@ -159,8 +174,10 @@ def main():
     parser.add_argument('--wix', default=str(ROOT / 'ops/local/packaging/tools/wix.exe'))
     parser.add_argument('--output-name', default='')
     args = parser.parse_args()
-    if not re.fullmatch(r'\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?', args.version):
-        raise SystemExit(f'Invalid version: {args.version}')
+    try:
+        to_msi_version(args.version)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     if args.require_signing and args.signing_provider == 'none':
         raise SystemExit('Signing is required (--require-signing) but --signing-provider is none.')
     VERSION = args.version

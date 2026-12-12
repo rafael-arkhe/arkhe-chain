@@ -46,7 +46,7 @@ try {
   await page.goto(origin + '/verificar/e02');
   await auditAxe(page, 'E02 initial page');
   await page.getByRole('button', { name: 'Carregar demonstração' }).click();
-  const verify = page.getByRole('button', { name: 'Verificar no browser', exact: true });
+  const verify = page.getByRole('button', { name: 'Verificar no navegador', exact: true });
   await verify.click();
   const dialog = page.getByRole('dialog');
   await dialog.waitFor();

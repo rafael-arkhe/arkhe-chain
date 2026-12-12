@@ -1,0 +1,107 @@
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import check_ci_ignored_tests as gate
+
+
+class CheckCiIgnoredTestsSuite(unittest.TestCase):
+    def test_repository_inventory_passes_with_expected_counts(self):
+        covered, allowlisted, uncovered, stale = gate.evaluate_inventory()
+        self.assertEqual(uncovered, [], f"Unexpected uncovered tests: {uncovered}")
+        self.assertEqual(stale, [], f"Unexpected stale allowlist entries: {stale}")
+        self.assertEqual(len(covered), 23)
+        self.assertEqual(len(allowlisted), 2)
+        self.assertEqual(
+            {t.function for t in allowlisted},
+            {
+                "azure_generate_returns_text",
+                "full_pipeline_real_llm_rejects_hallucination",
+            },
+        )
+        self.assertEqual(gate.main([]), 0)
+
+    def test_fails_when_test_target_removed_from_workflow(self):
+        workflow_text = gate.DEFAULT_CI_WORKFLOW.read_text(encoding="utf-8")
+        # Drop pg_broker_postgres from ci.yml
+        modified = "\n".join(
+            line
+            for line in workflow_text.splitlines()
+            if "pg_broker_postgres" not in line
+        )
+        self.assertNotEqual(workflow_text, modified)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_workflow = Path(tmp) / "ci.yml"
+            tmp_workflow.write_text(modified, encoding="utf-8")
+
+            covered, allowlisted, uncovered, stale = gate.evaluate_inventory(
+                workflow_path=tmp_workflow
+            )
+            self.assertEqual(stale, [])
+            self.assertEqual(len(allowlisted), 2)
+            self.assertEqual(len(covered), 22)
+            self.assertEqual(
+                [(t.package, t.target, t.function) for t in uncovered],
+                [
+                    (
+                        "arkhe-runtime",
+                        "pg_broker_postgres",
+                        "multi_node_pg_broker_atomic_mandate_nonce_and_kill_switch",
+                    )
+                ],
+            )
+            self.assertEqual(gate.main(["--workflow", str(tmp_workflow)]), 1)
+
+    def test_fails_when_non_allowlisted_test_is_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            test_file = root / "apps" / "arkhe-ask" / "tests" / "sample.rs"
+            test_file.parent.mkdir(parents=True)
+            test_file.write_text(
+                '#[tokio::test]\n#[ignore = "needs db"]\nasync fn must_run_in_ci() {}\n',
+                encoding="utf-8",
+            )
+            workflow = root / "ci.yml"
+            workflow.write_text(
+                "      - run: python scripts/record_gate.py g -- cargo test --locked -p arkhe-ask --test sample -- --ignored --skip must_run_in_ci\n",
+                encoding="utf-8",
+            )
+
+            _, _, uncovered, _ = gate.evaluate_inventory(
+                repo_root=root,
+                workflow_path=workflow,
+                crates={"arkhe-ask": Path("apps/arkhe-ask")},
+                allowlist={},
+            )
+            self.assertEqual(
+                [(t.package, t.target, t.function) for t in uncovered],
+                [("arkhe-ask", "sample", "must_run_in_ci")],
+            )
+
+    def test_fails_when_new_ignored_test_has_no_ci_entry_or_allowlist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            test_file = root / "evidence" / "arkhe-wormgraph" / "tests" / "new_pg.rs"
+            test_file.parent.mkdir(parents=True)
+            test_file.write_text(
+                '#[tokio::test]\n#[ignore]\nasync fn unguarded_postgres_test() {}\n',
+                encoding="utf-8",
+            )
+            workflow = root / "ci.yml"
+            workflow.write_text("jobs:\n  test:\n    steps: []\n", encoding="utf-8")
+
+            _, _, uncovered, _ = gate.evaluate_inventory(
+                repo_root=root,
+                workflow_path=workflow,
+                crates={"arkhe-wormgraph": Path("evidence/arkhe-wormgraph")},
+                allowlist={},
+            )
+            self.assertEqual(len(uncovered), 1)
+            self.assertEqual(uncovered[0].function, "unguarded_postgres_test")
+
+
+if __name__ == "__main__":
+    unittest.main()
