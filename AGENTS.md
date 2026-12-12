@@ -19,70 +19,36 @@ Antes de abrir um pull request, execute na raiz do repositório:
 python3 tools/scripts/check_ptbr_hygiene.py
 ```
 
-Workflow de CI: jobs `ptbr-hygiene` e `ptbr-localization` em `.github/workflows/ci.yml`.
+Workflow de CI: job `ptbr-hygiene` em `.github/workflows/ci.yml`.
+
+## Segurança da Cadeia de Suprimentos em Workflows (`.github/workflows/`)
+
+Toda edição ou criação de workflows do GitHub Actions neste repositório deve seguir as regras obrigatórias abaixo:
+
+- **Fixação por SHA em `uses:`:** Todas as ações externas (`uses:`) devem ser fixadas em um commit SHA completo de 40 caracteres hexadecimais com comentário de versão ao final (por exemplo, `uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4`). Nunca utilize tags mutáveis (`@v4`, `@latest`) ou nomes de branch (`@main`, `@stable`).
+- **Verificação de integridade SHA-256 para instaladores e binários:** Não execute scripts remotos via pipe não verificado (`curl ... | sh`) nem compile dependências a partir de `git clone` sem commit SHA fixado. Todo artefato baixado em etapas de shell deve apontar para uma versão ou commit fixado e ter seu resumo `SHA-256` validado com `sha256sum -c -` antes da execução.
+- **Privilégio mínimo:** Preserve os blocos `permissions:` restritos e `persist-credentials: false` em etapas de checkout; instale binários auxiliares em `$HOME/.local/bin` (adicionando ao `$GITHUB_PATH`) sem `sudo`.
+- **Atualizações automatizadas:** Mantenha `.github/dependabot.yml` configurado para o ecossistema `github-actions` para manter os SHAs atualizados com segurança.
+
+## Verificação em Camadas (`arkhe-chain-gate`)
+
+Workflow de CI: `.github/workflows/arkhe-chain-gate.yml`.
+
+### Portões Rápidos de Pull Request (bloqueantes)
+
+Antes de abrir um pull request que altere `arkhe-chain`, execute os portões determinísticos rápidos (`c1-quick`, `c2-quick` e `c3-audit-bundle`):
 
 ```bash
-python3 scripts/check_pt_br_locale.py
-node i18n/scripts/build_i18n.mjs --check
-node scripts/check_ptbr_localization.mjs
+cargo test --locked -p arkhe-chain --test c1_reorg -- --nocapture
+cargo test --locked -p arkhe-chain --test c2_canonical_vote -- --nocapture
+cargo test --locked -p arkhe-chain --test audit_bundle -- --nocapture
+cargo test --locked -p arkhe-chain --test rekor_fixture -- --nocapture
 ```
 
-## Guardrails de `pre-commit`
+### Suíte Completa Agendada / `main` (`chain-suite`)
 
-Este repositório utiliza [`pre-commit`](https://pre-commit.com/) configurado em `.pre-commit-config.yaml` e validado pelo job `pre-commit-validate` em `.github/workflows/ci.yml`.
-
-```bash
-pip install pre-commit
-pre-commit install
-pre-commit run --all-files
-pre-commit validate-config
-```
-
-## Comandos Locais de Lint, Formatação e Testes (Paridade com `.github/workflows/ci.yml`)
-
-### Rust — Workspace Raiz (`kernel-and-contracts` e `ai-security`)
+A suíte completa em modelo de thread única (`chain-suite`) executa de forma estrita (sem `continue-on-error`) em `push` para `main`, `schedule` noturno e `workflow_dispatch`, preservando o log `arkhe-chain-gate.log`:
 
 ```bash
-cargo fmt --all -- --check
-cargo check --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-cargo nextest run --workspace --locked
-cargo test -p arkhe-rag --test adversarial --locked
-cargo test -p arkhe-ollama --test client --locked
-```
-
-### Rust — Workspace P2P (`p2p-acquisition`)
-
-```bash
-cargo fmt --manifest-path integration/arkhe-p2p/Cargo.toml --check
-cargo clippy --manifest-path integration/arkhe-p2p/Cargo.toml --locked --all-targets -- -D warnings
-cargo test --manifest-path integration/arkhe-p2p/Cargo.toml --locked
-```
-
-### Python — Scripts e Conformidade (`kernel-and-contracts` e `ai-security`)
-
-```bash
-python3 -m unittest discover -s scripts/tests -v
-python3 scripts/check_architecture.py
-python3 scripts/check_feature_backlog.py
-python3 scripts/check_pt_br_locale.py
-python3 verification/scripts/verify-vectors.py
-python3 scripts/check_domains.py
-python3 scripts/cognition_conformance.py
-python3 scripts/check_ai_release.py
-```
-
-### TypeScript / Node (`surfaces-and-wasm`, `playwright-e2e` e `ptbr-localization`)
-
-```bash
-pnpm install --frozen-lockfile
-pnpm ensure:wasm
-pnpm build:adapters
-pnpm -r test
-node scripts/check-pt-br-localization.mjs
-pnpm build:apps
-pnpm build:intra
-pnpm --filter @arkhe/intra exec playwright test
-(cd apps/chladni-dashboard && node --test tests/http.test.mjs tests/protocol.test.mjs)
+cargo test --locked -p arkhe-chain -- --test-threads=1
 ```
