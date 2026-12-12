@@ -17,9 +17,7 @@ jobs:
       - name: Run tests (nextest)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          cargo install cargo-nextest --locked
-          cargo nextest run --workspace --profile ci
+        run: cargo nextest run --workspace --profile ci
 
       - name: Build ledger from JUnit
         run: |
