@@ -53,7 +53,7 @@ export const SCRIPT_VIEWER_DIALOG_TITLE_ID = 'script-viewer-dialog-title';
       </div>
 
       <!-- Function Jump Navigator -->
-      <div class="px-4 py-2 border-b border-slate-800/80 bg-slate-950/40 flex items-center gap-2 overflow-x-auto text-[11px] font-mono text-slate-400">
+      <div class="shrink-0 px-4 py-2 border-b border-slate-800/80 bg-slate-950/40 flex items-center gap-2 overflow-x-auto text-[11px] font-mono text-slate-400">
         <span class="text-slate-500 shrink-0">ALGORITMOS-CHAVE:</span>
         <span class="px-2 py-0.5 rounded bg-slate-800/80 text-amber-300 shrink-0">extract_skyline()</span>
         <span class="px-2 py-0.5 rounded bg-slate-800/80 text-amber-300 shrink-0">intervals_from_pitches()</span>

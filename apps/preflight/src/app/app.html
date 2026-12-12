@@ -62,105 +62,64 @@
         <!-- Download python script -->
         <button 
           type="button"
+          data-testid="download-script-btn"
           (click)="downloadPythonScript()"
           class="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 transition-colors flex items-center gap-1 cursor-pointer"
-          [title]="'Baixar ' + preflightVersion.downloadFilename + ' original'">
+          [attr.title]="'Baixar arkhe_preflight_v' + appVersion() + '.py'">
           <mat-icon class="text-sm">download</mat-icon>
-          <span>Script Python {{ preflightVersion.versionTag }}</span>
+          <span>Script Python v{{ appVersion() }}</span>
         </button>
       </div>
     </div>
 
-    <!-- Navigation tabs bar -->
+    <!-- Primary workflow navigation bar (4 grouped tabs) -->
     <div class="border-t border-slate-800/60 bg-slate-950/40">
-      <div role="tablist" aria-label="Navegação do Preflight Studio" class="max-w-7xl mx-auto px-4 sm:px-6 flex overflow-x-auto no-scrollbar gap-1 text-xs">
+      <div role="tablist" aria-label="Navegação do Preflight Studio" class="max-w-7xl mx-auto px-4 sm:px-6 flex overflow-x-auto no-scrollbar gap-4 text-xs">
         <button 
           type="button"
           role="tab"
-          [attr.aria-selected]="activeTab() === 'cockpit'"
-          (click)="setTab('cockpit')"
-          class="px-3.5 py-2.5 border-b-2 font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
-          [class.border-cyan-400]="activeTab() === 'cockpit'"
-          [class.text-cyan-400]="activeTab() === 'cockpit'"
-          [class.border-transparent]="activeTab() !== 'cockpit'"
-          [class.text-slate-400]="activeTab() !== 'cockpit'"
-          [class.hover:text-slate-200]="activeTab() !== 'cockpit'">
-          <mat-icon class="text-base">dashboard</mat-icon>
-          <span>Cockpit Geral</span>
+          data-testid="nav-tab-verification"
+          [attr.aria-selected]="activeGroup() === 'verification'"
+          (click)="setGroup('verification')"
+          class="px-3 py-2.5 border-b-2 font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
+          [class.border-cyan-400]="activeGroup() === 'verification'"
+          [class.text-cyan-400]="activeGroup() === 'verification'"
+          [class.border-transparent]="activeGroup() !== 'verification'"
+          [class.text-slate-400]="activeGroup() !== 'verification'"
+          [class.hover:text-slate-200]="activeGroup() !== 'verification'">
+          <mat-icon class="text-base">verified_user</mat-icon>
+          <span>Verificação</span>
+          <span class="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-800 text-slate-300">{{ passCount() }}/{{ verificationReport()?.checks?.length || 0 }}</span>
         </button>
 
         <button 
           type="button"
           role="tab"
-          [attr.aria-selected]="activeTab() === 'audio'"
-          (click)="setTab('audio')"
-          class="px-3.5 py-2.5 border-b-2 font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
-          [class.border-cyan-400]="activeTab() === 'audio'"
-          [class.text-cyan-400]="activeTab() === 'audio'"
-          [class.border-transparent]="activeTab() !== 'audio'"
-          [class.text-slate-400]="activeTab() !== 'audio'"
-          [class.hover:text-slate-200]="activeTab() !== 'audio'">
-          <mat-icon class="text-base">graphic_eq</mat-icon>
-          <span>Laboratório de Áudio</span>
-        </button>
-
-        <button 
-          type="button"
-          role="tab"
-          [attr.aria-selected]="activeTab() === 'matrix'"
-          (click)="setTab('matrix')"
-          class="px-3.5 py-2.5 border-b-2 font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
-          [class.border-cyan-400]="activeTab() === 'matrix'"
-          [class.text-cyan-400]="activeTab() === 'matrix'"
-          [class.border-transparent]="activeTab() !== 'matrix'"
-          [class.text-slate-400]="activeTab() !== 'matrix'"
-          [class.hover:text-slate-200]="activeTab() !== 'matrix'">
-          <mat-icon class="text-base">checklist</mat-icon>
-          <span>Matriz I1–I15b</span>
-          <span class="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-800 text-slate-300">{{ passCount() }}/{{ filteredChecks().length }}</span>
-        </button>
-
-        <button 
-          type="button"
-          role="tab"
-          [attr.aria-selected]="activeTab() === 'mmr'"
-          (click)="setTab('mmr')"
-          class="px-3.5 py-2.5 border-b-2 font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
-          [class.border-cyan-400]="activeTab() === 'mmr'"
-          [class.text-cyan-400]="activeTab() === 'mmr'"
-          [class.border-transparent]="activeTab() !== 'mmr'"
-          [class.text-slate-400]="activeTab() !== 'mmr'"
-          [class.hover:text-slate-200]="activeTab() !== 'mmr'">
+          data-testid="nav-tab-proofs"
+          [attr.aria-selected]="activeGroup() === 'proofs'"
+          (click)="setGroup('proofs')"
+          class="px-3 py-2.5 border-b-2 font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
+          [class.border-cyan-400]="activeGroup() === 'proofs'"
+          [class.text-cyan-400]="activeGroup() === 'proofs'"
+          [class.border-transparent]="activeGroup() !== 'proofs'"
+          [class.text-slate-400]="activeGroup() !== 'proofs'"
+          [class.hover:text-slate-200]="activeGroup() !== 'proofs'">
           <mat-icon class="text-base">terrain</mat-icon>
-          <span>Árvore & MMR</span>
+          <span>Provas &amp; MMR</span>
         </button>
 
         <button 
           type="button"
           role="tab"
-          [attr.aria-selected]="activeTab() === 'c2pa'"
-          (click)="setTab('c2pa')"
-          class="px-3.5 py-2.5 border-b-2 font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
-          [class.border-cyan-400]="activeTab() === 'c2pa'"
-          [class.text-cyan-400]="activeTab() === 'c2pa'"
-          [class.border-transparent]="activeTab() !== 'c2pa'"
-          [class.text-slate-400]="activeTab() !== 'c2pa'"
-          [class.hover:text-slate-200]="activeTab() !== 'c2pa'">
-          <mat-icon class="text-base">fingerprint</mat-icon>
-          <span>Manifesto C2PA (P0-1)</span>
-        </button>
-
-        <button 
-          type="button"
-          role="tab"
-          [attr.aria-selected]="activeTab() === 'solana'"
-          (click)="setTab('solana')"
-          class="px-3.5 py-2.5 border-b-2 font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
-          [class.border-cyan-400]="activeTab() === 'solana'"
-          [class.text-cyan-400]="activeTab() === 'solana'"
-          [class.border-transparent]="activeTab() !== 'solana'"
-          [class.text-slate-400]="activeTab() !== 'solana'"
-          [class.hover:text-slate-200]="activeTab() !== 'solana'">
+          data-testid="nav-tab-solana"
+          [attr.aria-selected]="activeGroup() === 'solana'"
+          (click)="setGroup('solana')"
+          class="px-3 py-2.5 border-b-2 font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
+          [class.border-cyan-400]="activeGroup() === 'solana'"
+          [class.text-cyan-400]="activeGroup() === 'solana'"
+          [class.border-transparent]="activeGroup() !== 'solana'"
+          [class.text-slate-400]="activeGroup() !== 'solana'"
+          [class.hover:text-slate-200]="activeGroup() !== 'solana'">
           <mat-icon class="text-base">token</mat-icon>
           <span>Ancoragem Solana</span>
         </button>
@@ -168,30 +127,181 @@
         <button 
           type="button"
           role="tab"
-          [attr.aria-selected]="activeTab() === 'calibration'"
+          data-testid="nav-tab-tools"
+          [attr.aria-selected]="activeGroup() === 'tools'"
+          (click)="setGroup('tools')"
+          class="px-3 py-2.5 border-b-2 font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
+          [class.border-cyan-400]="activeGroup() === 'tools'"
+          [class.text-cyan-400]="activeGroup() === 'tools'"
+          [class.border-transparent]="activeGroup() !== 'tools'"
+          [class.text-slate-400]="activeGroup() !== 'tools'"
+          [class.hover:text-slate-200]="activeGroup() !== 'tools'">
+          <mat-icon class="text-base">build</mat-icon>
+          <span>Ferramentas</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Content Area -->
+  <main id="preflight-main" class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6">
+    <!-- Dismissible Verification Error Alert Banner -->
+    @if (verificationError(); as err) {
+      <div
+        role="alert"
+        data-testid="verification-error-banner"
+        class="mb-6 rounded-xl bg-rose-950/70 border border-rose-500/50 backdrop-blur-md p-4 flex flex-wrap items-center justify-between gap-4">
+        <div class="flex items-start gap-3 min-w-0 flex-1">
+          <div class="w-9 h-9 rounded-lg bg-rose-500/20 border border-rose-500/40 flex items-center justify-center text-rose-300 shrink-0 mt-0.5">
+            <mat-icon class="text-xl">error</mat-icon>
+          </div>
+          <div class="min-w-0">
+            <h2 class="text-sm font-semibold text-rose-100">Falha na Verificação</h2>
+            <p class="text-xs text-rose-200/90 mt-0.5 break-words">{{ err }}</p>
+          </div>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            data-testid="retry-verification-btn"
+            (click)="executeVerification()"
+            class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-900/70 hover:bg-rose-800/80 border border-rose-400/50 text-rose-100 text-xs font-medium transition-colors cursor-pointer">
+            <mat-icon class="text-base" [class.animate-spin]="isVerifying()">refresh</mat-icon>
+            <span>Tentar Novamente</span>
+          </button>
+          <button
+            type="button"
+            data-testid="dismiss-error-btn"
+            aria-label="Dispensar alerta de erro"
+            (click)="dismissVerificationError()"
+            class="w-8 h-8 rounded-lg flex items-center justify-center text-rose-200 hover:text-white hover:bg-rose-900/60 transition-colors cursor-pointer">
+            <mat-icon class="text-base">close</mat-icon>
+          </button>
+        </div>
+      </div>
+    }
+
+    <!-- Inline Sub-section Switcher for Grouped Tabs -->
+    @if (activeGroup() === 'verification') {
+      <nav aria-label="Subseções de Verificação" class="mb-5 flex flex-wrap items-center gap-2 text-xs">
+        <button
+          type="button"
+          (click)="setTab('cockpit')"
+          class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+          [class.bg-cyan-500/15]="activeTab() === 'cockpit'"
+          [class.border-cyan-500/50]="activeTab() === 'cockpit'"
+          [class.text-cyan-300]="activeTab() === 'cockpit'"
+          [class.bg-slate-900/60]="activeTab() !== 'cockpit'"
+          [class.border-slate-800]="activeTab() !== 'cockpit'"
+          [class.text-slate-400]="activeTab() !== 'cockpit'"
+          [class.hover:text-slate-200]="activeTab() !== 'cockpit'">
+          <mat-icon class="text-sm">dashboard</mat-icon>
+          <span>Cockpit Geral</span>
+        </button>
+        <button
+          type="button"
+          data-testid="subtab-matrix"
+          (click)="setTab('matrix')"
+          class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+          [class.bg-cyan-500/15]="activeTab() === 'matrix'"
+          [class.border-cyan-500/50]="activeTab() === 'matrix'"
+          [class.text-cyan-300]="activeTab() === 'matrix'"
+          [class.bg-slate-900/60]="activeTab() !== 'matrix'"
+          [class.border-slate-800]="activeTab() !== 'matrix'"
+          [class.text-slate-400]="activeTab() !== 'matrix'"
+          [class.hover:text-slate-200]="activeTab() !== 'matrix'">
+          <mat-icon class="text-sm">checklist</mat-icon>
+          <span>Matriz I1–I15b</span>
+          <span class="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-800 text-slate-300">{{ passCount() }}/{{ filteredChecks().length }}</span>
+        </button>
+        <button
+          type="button"
+          (click)="setTab('audio')"
+          class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+          [class.bg-cyan-500/15]="activeTab() === 'audio'"
+          [class.border-cyan-500/50]="activeTab() === 'audio'"
+          [class.text-cyan-300]="activeTab() === 'audio'"
+          [class.bg-slate-900/60]="activeTab() !== 'audio'"
+          [class.border-slate-800]="activeTab() !== 'audio'"
+          [class.text-slate-400]="activeTab() !== 'audio'"
+          [class.hover:text-slate-200]="activeTab() !== 'audio'">
+          <mat-icon class="text-sm">graphic_eq</mat-icon>
+          <span>Laboratório de Áudio</span>
+        </button>
+      </nav>
+    } @else if (activeGroup() === 'proofs') {
+      <nav aria-label="Subseções de Provas e MMR" class="mb-5 flex flex-wrap items-center gap-2 text-xs">
+        <button
+          type="button"
+          (click)="setTab('mmr')"
+          class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+          [class.bg-cyan-500/15]="activeTab() === 'mmr'"
+          [class.border-cyan-500/50]="activeTab() === 'mmr'"
+          [class.text-cyan-300]="activeTab() === 'mmr'"
+          [class.bg-slate-900/60]="activeTab() !== 'mmr'"
+          [class.border-slate-800]="activeTab() !== 'mmr'"
+          [class.text-slate-400]="activeTab() !== 'mmr'"
+          [class.hover:text-slate-200]="activeTab() !== 'mmr'">
+          <mat-icon class="text-sm">terrain</mat-icon>
+          <span>Árvore &amp; MMR</span>
+        </button>
+        <button
+          type="button"
+          (click)="setTab('c2pa')"
+          class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+          [class.bg-cyan-500/15]="activeTab() === 'c2pa'"
+          [class.border-cyan-500/50]="activeTab() === 'c2pa'"
+          [class.text-cyan-300]="activeTab() === 'c2pa'"
+          [class.bg-slate-900/60]="activeTab() !== 'c2pa'"
+          [class.border-slate-800]="activeTab() !== 'c2pa'"
+          [class.text-slate-400]="activeTab() !== 'c2pa'"
+          [class.hover:text-slate-200]="activeTab() !== 'c2pa'">
+          <mat-icon class="text-sm">fingerprint</mat-icon>
+          <span>Manifesto C2PA (P0-1)</span>
+        </button>
+      </nav>
+    } @else if (activeGroup() === 'tools') {
+      <nav aria-label="Subseções de Ferramentas" class="mb-5 flex flex-wrap items-center gap-2 text-xs">
+        <button
+          type="button"
+          (click)="setTab('editor')"
+          class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+          [class.bg-cyan-500/15]="activeTab() === 'editor'"
+          [class.border-cyan-500/50]="activeTab() === 'editor'"
+          [class.text-cyan-300]="activeTab() === 'editor'"
+          [class.bg-slate-900/60]="activeTab() !== 'editor'"
+          [class.border-slate-800]="activeTab() !== 'editor'"
+          [class.text-slate-400]="activeTab() !== 'editor'"
+          [class.hover:text-slate-200]="activeTab() !== 'editor'">
+          <mat-icon class="text-sm">terminal</mat-icon>
+          <span>Estúdio JSON &amp; CLI</span>
+        </button>
+        <button
+          type="button"
           (click)="setTab('calibration')"
-          class="px-3.5 py-2.5 border-b-2 font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
-          [class.border-cyan-400]="activeTab() === 'calibration'"
-          [class.text-cyan-400]="activeTab() === 'calibration'"
-          [class.border-transparent]="activeTab() !== 'calibration'"
+          class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+          [class.bg-cyan-500/15]="activeTab() === 'calibration'"
+          [class.border-cyan-500/50]="activeTab() === 'calibration'"
+          [class.text-cyan-300]="activeTab() === 'calibration'"
+          [class.bg-slate-900/60]="activeTab() !== 'calibration'"
+          [class.border-slate-800]="activeTab() !== 'calibration'"
           [class.text-slate-400]="activeTab() !== 'calibration'"
           [class.hover:text-slate-200]="activeTab() !== 'calibration'">
-          <mat-icon class="text-base">query_stats</mat-icon>
-          <span>Calibração & Clopper-Pearson</span>
+          <mat-icon class="text-sm">query_stats</mat-icon>
+          <span>Calibração &amp; Clopper-Pearson</span>
         </button>
-
-        <button 
+        <button
           type="button"
-          role="tab"
-          [attr.aria-selected]="activeTab() === 'selftest'"
           (click)="setTab('selftest')"
-          class="px-3.5 py-2.5 border-b-2 font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
-          [class.border-cyan-400]="activeTab() === 'selftest'"
-          [class.text-cyan-400]="activeTab() === 'selftest'"
-          [class.border-transparent]="activeTab() !== 'selftest'"
+          class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+          [class.bg-cyan-500/15]="activeTab() === 'selftest'"
+          [class.border-cyan-500/50]="activeTab() === 'selftest'"
+          [class.text-cyan-300]="activeTab() === 'selftest'"
+          [class.bg-slate-900/60]="activeTab() !== 'selftest'"
+          [class.border-slate-800]="activeTab() !== 'selftest'"
           [class.text-slate-400]="activeTab() !== 'selftest'"
           [class.hover:text-slate-200]="activeTab() !== 'selftest'">
-          <mat-icon class="text-base">science</mat-icon>
+          <mat-icon class="text-sm">science</mat-icon>
           <span>Vetores Dourados</span>
         </button>
 
@@ -359,7 +469,7 @@
                 <mat-icon class="text-cyan-400 text-lg">science</mat-icon>
                 <span>Cenários de Teste Interativos (1-Clique)</span>
               </h3>
-              <p class="text-xs text-slate-400">Selecione cenários canônicos de aprovação e ataques maliciosos para verificar as defesas criptográficas da {{ preflightVersion.versionTag }}.</p>
+              <p class="text-xs text-slate-400">Selecione cenários canônicos de aprovação e ataques maliciosos para verificar as defesas criptográficas da v{{ appVersion() }}.</p>
             </div>
           </div>
 
@@ -971,7 +1081,7 @@
                     <td class="py-3 px-4 text-right">
                       <button 
                         type="button"
-                        (click)="selectedCheck.set(c)"
+                        (click)="openCheckModal(c)"
                         class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] cursor-pointer">
                         Ver
                       </button>
@@ -985,42 +1095,24 @@
 
         <!-- Check Details Modal -->
         @if (selectedCheck(); as chk) {
-          <div class="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-            <div
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="check-modal-title"
-              class="bg-slate-900 border border-slate-700 rounded-2xl max-w-lg w-full p-6 shadow-2xl relative">
-              <button 
-                type="button" 
-                aria-label="Fechar modal"
-                (click)="selectedCheck.set(null)"
-                class="absolute right-4 top-4 text-slate-400 hover:text-white cursor-pointer">
-                <mat-icon>close</mat-icon>
-              </button>
-              <div class="flex items-center gap-2">
-                <span class="text-xs font-mono font-bold bg-cyan-950 border border-cyan-800 text-cyan-300 px-2 py-0.5 rounded">{{ chk.id }}</span>
-                <h3 id="check-modal-title" class="text-base font-bold text-white">{{ chk.name }}</h3>
-              </div>
-              <div class="mt-4 space-y-3 text-xs">
-                <div>
-                  <span class="text-slate-400 block text-[11px]">Resultado & Severidade</span>
-                  <div class="flex items-center gap-2 mt-1">
-                    <span
-                      class="font-mono font-bold"
-                      [class.text-emerald-400]="chk.result === 'PASS'"
-                      [class.text-rose-400]="chk.result === 'FAIL'"
-                      [class.text-amber-400]="chk.result === 'WARN'"
-                      [class.text-slate-400]="chk.result === 'NOT_CHECKED'">{{ chk.result }}</span>
-                    <span class="text-slate-500">•</span>
-                    <span class="font-mono text-slate-300">severidade {{ chk.severity }}</span>
-                  </div>
-                </div>
-                <div>
-                  <span class="text-slate-400 block text-[11px]">Detalhe Criptográfico Executado</span>
-                  <div class="p-3 bg-slate-950 rounded-xl border border-slate-800 font-mono text-[11px] text-slate-200 break-all mt-1">
-                    {{ chk.detail }}
-                  </div>
+          <app-accessible-dialog
+            [badge]="chk.id"
+            [dialogTitle]="chk.name"
+            titleId="check-details-dialog-title"
+            closeLabel="Fechar detalhes da verificação"
+            (closed)="selectedCheck.set(null)">
+            <div class="mt-4 space-y-3 text-xs">
+              <div>
+                <span class="text-slate-400 block text-[11px]">Resultado & Severidade</span>
+                <div class="flex items-center gap-2 mt-1">
+                  <span
+                    class="font-mono font-bold"
+                    [class.text-emerald-400]="chk.result === 'PASS'"
+                    [class.text-rose-400]="chk.result === 'FAIL'"
+                    [class.text-amber-400]="chk.result === 'WARN'"
+                    [class.text-slate-400]="chk.result === 'NOT_CHECKED'">{{ chk.result }}</span>
+                  <span class="text-slate-500">•</span>
+                  <span class="font-mono text-slate-300">severidade {{ chk.severity }}</span>
                 </div>
               </div>
               <div>
@@ -1218,7 +1310,7 @@
             </div>
             <div>
               <h2 class="text-sm font-bold text-white flex items-center gap-2">
-                <span>Contrato P0-1 Arkhe Preflight {{ preflightVersion.versionTag }} · Separação Declarado vs Verificado</span>
+                <span>Contrato P0-1 Arkhe Preflight v{{ appVersion() }} · Separação Declarado vs Verificado</span>
                 <span class="text-[10px] font-mono bg-indigo-900/60 text-indigo-200 px-2 py-0.5 rounded">Core Contract</span>
               </h2>
               <p class="text-xs text-slate-300 mt-1 leading-relaxed">
@@ -1897,7 +1989,7 @@
             <span>Suíte de 7 Vetores Dourados Oficiais (Golden Vectors)</span>
           </h2>
           <p class="text-xs text-slate-400 mt-1">
-            Execução determinística dos casos de teste padrão da especificação Arkhe {{ preflightVersion.versionTag }}.
+            Execução determinística dos casos de teste padrão da especificação Arkhe v{{ appVersion() }}.
           </p>
         </div>
 
@@ -1977,7 +2069,7 @@
           <div class="flex items-center justify-between mb-3">
             <h3 class="text-sm font-semibold text-white flex items-center gap-2">
               <mat-icon class="text-slate-400">terminal</mat-icon>
-              <span>Saída do Terminal CLI (Python {{ preflightVersion.downloadFilename }})</span>
+              <span>Saída do Terminal CLI (Python arkhe_preflight_v{{ appVersion() }}.py)</span>
             </h3>
             <button 
               type="button"

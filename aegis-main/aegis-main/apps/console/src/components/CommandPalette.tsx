@@ -14,9 +14,15 @@ type PaletteEntry =
   | { kind: "room"; group: Group }
   | { kind: "message"; hit: SearchHit };
 
-export function CommandPalette({ onOpenChange }: { onOpenChange?: (open: boolean) => void }) {
+export function CommandPalette({
+  onOpenChange,
+  defaultOpen = false,
+}: {
+  onOpenChange?: (open: boolean) => void;
+  defaultOpen?: boolean;
+}) {
   const { state, dispatch } = useStore();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
   const [query, setQuery] = useState("");
   const [messageHits, setMessageHits] = useState<SearchHit[]>([]);
   const [cursor, setCursor] = useState(0);
@@ -159,14 +165,16 @@ export function CommandPalette({ onOpenChange }: { onOpenChange?: (open: boolean
         aria-label="Command palette"
         className="flex max-h-[min(480px,70vh)] w-full max-w-[560px] flex-col overflow-hidden rounded-xl border border-hairline/50 bg-card shadow-2xl shadow-black/60"
       >
-        <div className="flex items-center gap-3 border-b border-hairline/40 px-4 py-3">
+        <div className="flex items-center gap-3 border-b border-hairline/40 px-4 py-3 focus-within:border-focus">
           <Search size={16} className="shrink-0 text-ink-secondary" />
           <input
             autoFocus
+            data-wrapper-focus="true"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search bots, channels, messages…"
-            className="w-full bg-transparent text-[14px] text-ink placeholder:text-ink-secondary focus:outline-none"
+            aria-label="Search bots, channels, messages"
+            className="w-full bg-transparent text-[14px] text-ink placeholder:text-ink-secondary"
           />
           <kbd className="shrink-0 rounded-md border border-hairline/40 px-1.5 py-0.5 text-[11px] text-ink-secondary">
             esc

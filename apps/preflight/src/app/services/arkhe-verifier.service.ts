@@ -43,25 +43,15 @@ import {
   runPreflightVerificationCore
 } from './preflight-verifier-core';
 import {
-  PreflightWorkerRequest,
-  PreflightWorkerResponse,
-  WorkerVerificationPayload
-} from './preflight-worker.protocol';
-
-export {
-  ACCEPTED_TRUST_BASIS,
-  ACCEPTED_TRUST_STATUSES,
-  COMMITMENT_DOMAIN,
-  CONTENT_FIELDS,
-  ED25519_PREFIX,
-  MEMO_PREFIX,
-  MEMO_PROGRAM_ID,
-  MMR_ALGORITHM,
-  MMR_VERSION,
-  REQUIRED_GROUPS,
-  SCHEMA_VERSION,
-  VALID_TRUST_POLICIES
-};
+  base58Decode,
+  base58Encode,
+  canonicalSha256,
+  clopperPearsonUpper,
+  hexToBytes,
+  sha256AsciiSync,
+  sha256Memoized,
+  sha256Sync
+} from './crypto-utils';
 
 export interface PreflightWorkerLike {
   postMessage(message: PreflightWorkerRequest, transfer?: Transferable[]): void;
@@ -215,7 +205,29 @@ export class ArkheVerifierService {
     return enforceReleaseGates(checks);
   }
 
-  // --- Worker Audio Registration & Lifecycle ---
+  // --- Main Verification Engine (v23) ---
+
+  async runPreflightVerification(params: {
+    ledger: ArkheLedger;
+    mode: VerificationMode;
+    trustPolicy: TrustPolicy;
+    requireTrustPolicy?: TrustPolicy | null;
+    audioABytes?: Uint8Array;
+    audioBBytes?: Uint8Array;
+    audioASha256?: string;
+    audioBSha256?: string;
+    c2paAVerified?: {integrity: string; signature: string; hard_binding: string; trust?: string};
+    c2paBVerified?: {integrity: string; signature: string; hard_binding: string; trust?: string};
+    online?: boolean;
+    solanaRpcUrl?: string;
+  }): Promise<PreflightVerificationReport> {
+    const startTime = performance.now();
+    let checks: PreflightCheck[] = [];
+    const {ledger, mode, requireTrustPolicy} = params;
+
+    // Self-test check first
+    const selftestResults = this.runGoldenVectors();
+    const selftestPassed = selftestResults.every(r => r.status === 'PASS');
 
   async registerAudio(bytes: Uint8Array): Promise<RegisteredAudioResult> {
     const audioId = `audio-${++this.nextAudioSeq}`;
@@ -248,26 +260,62 @@ export class ArkheVerifierService {
     });
   }
 
-  releaseAudio(audioId: string | null | undefined): void {
-    if (!audioId) return;
-    this.audioDigestCache.delete(audioId);
-    const hadInWorker = this.workerRegisteredAudioIds.delete(audioId);
-    if (this.worker && hadInWorker) {
-      const requestId = ++this.nextRequestId;
-      this.worker.postMessage({
-        type: 'RELEASE_AUDIO',
-        requestId,
-        audioId
+    // 2. Audio Binding (I1a & I1b) - P1-2: Obrigatório em ambos os modos
+    const [shaA, shaB] = await Promise.all([
+      params.audioASha256 !== undefined
+        ? Promise.resolve(params.audioASha256)
+        : params.audioABytes
+          ? sha256Memoized(params.audioABytes)
+          : Promise.resolve(undefined),
+      params.audioBSha256 !== undefined
+        ? Promise.resolve(params.audioBSha256)
+        : params.audioBBytes
+          ? sha256Memoized(params.audioBBytes)
+          : Promise.resolve(undefined)
+    ]);
+
+    if (shaA !== undefined) {
+      const matchA = shaA === ledger.target_a.sha256;
+      checks.push({
+        id: 'I1a',
+        name: 'Audio A SHA-256',
+        result: matchA ? 'PASS' : 'FAIL',
+        detail: matchA ? `${shaA.slice(0, 16)}… (Match)` : `Calculado ${shaA.slice(0, 12)}… ≠ Esperado ${ledger.target_a.sha256.slice(0, 12)}…`,
+        severity: 'hard',
+        category: 'audio'
+      });
+    } else {
+      checks.push({
+        id: 'I1a',
+        name: 'Audio A existe',
+        result: 'FAIL',
+        detail: 'Arquivo de áudio do Alvo A não encontrado',
+        severity: 'hard',
+        category: 'audio'
       });
     }
   }
 
-  dispose(): void {
-    this.disposed = true;
-    this.terminateWorker(new Error('Verificador preflight encerrado.'));
-    this.audioDigestCache.clear();
-    this.workerRegisteredAudioIds.clear();
-  }
+    if (shaB !== undefined) {
+      const matchB = shaB === ledger.target_b.sha256;
+      checks.push({
+        id: 'I1b',
+        name: 'Audio B SHA-256',
+        result: matchB ? 'PASS' : 'FAIL',
+        detail: matchB ? `${shaB.slice(0, 16)}… (Match)` : `Calculado ${shaB.slice(0, 12)}… ≠ Esperado ${ledger.target_b.sha256.slice(0, 12)}…`,
+        severity: 'hard',
+        category: 'audio'
+      });
+    } else {
+      checks.push({
+        id: 'I1b',
+        name: 'Audio B existe',
+        result: 'FAIL',
+        detail: 'Arquivo de áudio do Alvo B não encontrado',
+        severity: 'hard',
+        category: 'audio'
+      });
+    }
 
   // --- Main Verification Engine (Worker Client + Core Fallback) ---
 

@@ -1322,9 +1322,10 @@ export function GroupView({ group }: { group: Group }) {
       {/* Bulletin: one pinned line; click to edit */}
       {!setupPending && <div className="w-full px-5">
         {bulletinOpen ? (
-          <div className="mb-1 rounded-lg border border-hairline/40 bg-panel p-2">
+          <div className="mb-1 rounded-lg border border-hairline/40 bg-panel p-2 focus-within:border-focus">
             <textarea
               autoFocus
+              data-wrapper-focus="true"
               value={bulletinDraft}
               onChange={(e) => setBulletinDraft(e.target.value)}
               onBlur={saveBulletin}
@@ -1336,8 +1337,9 @@ export function GroupView({ group }: { group: Group }) {
                 }
               }}
               placeholder={t("room.bulletin.placeholder")}
+              aria-label={t("room.bulletin.title")}
               rows={4}
-              className="w-full resize-none bg-transparent text-[13px] leading-relaxed text-ink placeholder:text-ink-secondary focus:outline-none"
+              className="w-full resize-none bg-transparent text-[13px] leading-relaxed text-ink placeholder:text-ink-secondary"
             />
           </div>
         ) : (

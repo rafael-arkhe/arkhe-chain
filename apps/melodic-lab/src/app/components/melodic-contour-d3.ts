@@ -132,7 +132,7 @@ export interface ContourTableRow {
         (keydown)="onChartKeydown($event)"
       >
         <div #chartContainer class="w-full h-80 sm:h-96"></div>
-        <p class="sr-only" aria-live="polite">{{ keyboardAnnouncement() }}</p>
+        <p class="sr-only" aria-live="polite" aria-atomic="true">{{ keyboardAnnouncement() }}</p>
 
         <!-- Tooltip overlay -->
         @if (hoveredData()) {
@@ -284,6 +284,7 @@ export class MelodicContourD3 {
 
   readonly hoveredData = signal<{ beat: number; pitchA: number | null; pitchB: number | null } | null>(null);
   readonly tooltipPos = signal<{ x: number; y: number }>({ x: 0, y: 0 });
+  readonly dismissedAnnouncement = signal<string>('');
 
   readonly Math = Math;
 
@@ -321,6 +322,8 @@ export class MelodicContourD3 {
       });
   });
 
+  readonly availableBeats = computed<number[]>(() => this.contourRows().map((row) => row.beat));
+
   readonly chartSummary = computed(() => {
     const a = this.pipeline.activeTargetA();
     const b = this.pipeline.activeTargetB();
@@ -330,7 +333,7 @@ export class MelodicContourD3 {
 
   readonly keyboardAnnouncement = computed(() => {
     const data = this.hoveredData();
-    if (!data) return '';
+    if (!data) return this.dismissedAnnouncement();
     const partA =
       data.pitchA !== null
         ? `Alvo A ${this.pitchToName(data.pitchA)} MIDI ${data.pitchA}`
@@ -361,6 +364,7 @@ export class MelodicContourD3 {
       this.pipeline.activeTargetB();
       this.viewMode();
       this.isStepped();
+      this.focusedRowIndex.set(-1);
       this.renderChart();
     });
 
@@ -419,6 +423,12 @@ export class MelodicContourD3 {
     } else if (event.key === 'End') {
       event.preventDefault();
       nextIndex = rows.length - 1;
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      this.focusedRowIndex.set(-1);
+      this.hoveredData.set(null);
+      this.dismissedAnnouncement.set('Inspeção do gráfico encerrada.');
+      return;
     } else {
       return;
     }
@@ -430,6 +440,7 @@ export class MelodicContourD3 {
     const rows = this.contourRows();
     const row = rows[index];
     if (!row) return;
+    this.dismissedAnnouncement.set('');
     this.focusedRowIndex.set(index);
     this.hoveredData.set({
       beat: row.beat,

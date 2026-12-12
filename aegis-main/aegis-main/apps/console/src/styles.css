@@ -691,15 +691,25 @@ body {
   outline-offset: 2px;
 }
 
-/* Text fields already sit in a bordered card (the composer pill especially).
-   Chromium treats a pointer click as :focus-visible on inputs, so the
-   global ring above becomes a sharp blue rectangle inside the rounded
-   chrome. Buttons still use the :focus-visible ring. Checkboxes, radios,
-   sliders, colour wells and file pickers are not text fields: they have no
-   border to repaint, so they keep the ring, or a keyboard user tabbing onto
-   one sees nothing. */
-:is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]), textarea, select):focus,
-:is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]), textarea, select):focus-visible {
+/* Text fields that paint their own border (or opt into wrapper focus via
+   data-wrapper-focus="true") suppress the outer browser outline so Chromium's
+   pointer-click :focus-visible does not draw a sharp rectangle inside rounded
+   chrome. Borderless inputs without data-wrapper-focus="true", along with
+   checkboxes, radios, sliders, colour wells and file pickers, keep the global
+   :focus-visible outline above as their fallback. */
+:is(
+  input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]),
+  textarea,
+  select
+):is(
+  [class~="border"],
+  [class~="border-2"],
+  [class~="border-b"],
+  [class~="border-t"],
+  [class~="border-x"],
+  [class~="border-y"],
+  [data-wrapper-focus="true"]
+):is(:focus, :focus-visible) {
   outline: none;
 }
 
@@ -707,12 +717,19 @@ body {
    Unlayered, so it wins over the resting `border-hairline/40` every field
    carries as well as over a faint per-file `focus:border-*`. --color-focus
    clears 3:1 on every field surface (pnpm check:contrast). A borderless
-   field, such as the composer or a find bar, has no border to paint and is
-   left as it was; its rounded wrapper takes `focus-within:border-focus`.
+   field marked data-wrapper-focus="true", such as the composer or a find bar,
+   relies on its rounded wrapper taking `focus-within:border-focus`.
    A field reporting an error (aria-invalid) keeps its danger border, so the
    red does not vanish while the user is fixing it. */
 :is(input, textarea, select):focus-visible:not([aria-invalid="true"]) {
   border-color: var(--color-focus);
+}
+
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: 2px;
+  }
 }
 
 ::selection {

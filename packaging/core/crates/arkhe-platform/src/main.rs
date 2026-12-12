@@ -1,8 +1,7 @@
 use arkhe_platform::{
     bill, bill_commercial, load_caller_auth_key, load_seats, observe_customer_sla, observe_sla,
-    reconcile, verify_stripe_webhook_signature, CommercialIssuance, CustomerSlaSpec, ExternalProbe,
-    KmsKeyRing, ObservationRow, PriceBook, Probe, ReconcileReport, SignedSlaWindow, SlaSpec,
-    RECONCILE_SCHEMA,
+    reconcile, verify_stripe_webhook_signature, CommercialIssuance, ExternalProbe, KmsKeyRing,
+    ObservationRow, PriceBook, Probe, ReconcileReport, SignedSlaWindow, SlaSpec, RECONCILE_SCHEMA,
 };
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
@@ -187,7 +186,7 @@ fn main() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::CustomerSla { spec, probes } => {
-            let spec: CustomerSlaSpec = serde_json::from_slice(&std::fs::read(spec)?)?;
+            let spec: arkhe_platform::CustomerSlaSpec = serde_json::from_slice(&std::fs::read(spec)?)?;
             let mut parsed = Vec::new();
             for line in std::fs::read_to_string(probes)?.lines() {
                 if line.trim().is_empty() {

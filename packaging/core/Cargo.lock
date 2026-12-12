@@ -131,6 +131,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-l10n"
+version = "0.1.0"
+
+[[package]]
 name = "arkhe-platform"
 version = "0.1.0"
 dependencies = [
@@ -142,6 +146,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "url",
 ]
 
 [[package]]
@@ -151,11 +156,14 @@ dependencies = [
  "anyhow",
  "arkhe-anonymize",
  "arkhe-flow",
+ "arkhe-l10n",
  "arkhe-platform",
  "axum",
+ "chrono",
  "clap",
  "ed25519-dalek",
  "hex",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",

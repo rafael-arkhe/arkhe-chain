@@ -341,6 +341,7 @@ export function BotSettingsDialog({ bot }: { bot: Bot }) {
         <div className="mx-4 mb-2 flex shrink-0 items-center gap-2 rounded-lg border border-transparent bg-control/70 px-2.5 py-2 focus-within:border-focus">
           <Search size={14} className="shrink-0 text-ink-secondary" />
           <input
+            data-wrapper-focus="true"
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
@@ -354,7 +355,7 @@ export function BotSettingsDialog({ bot }: { bot: Bot }) {
             }}
             placeholder="Search"
             aria-label="Search settings"
-            className="w-full bg-transparent text-[13px] text-ink placeholder:text-ink-secondary focus:outline-none"
+            className="w-full bg-transparent text-[13px] text-ink placeholder:text-ink-secondary"
           />
         </div>
 

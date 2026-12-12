@@ -17,6 +17,11 @@ import json
 import sys
 from pathlib import Path
 
+_SDK_DIR = str(Path(__file__).resolve().parent / "sdk")
+if _SDK_DIR not in sys.path:
+    sys.path.insert(0, _SDK_DIR)
+from arkhe_l10n import t
+
 DOMAIN = b"ARKHE-RECEIPT-V1\n"
 LEAF_PROFILE = "arkhe-storage-leaf/v1"
 AXIOM = "llm_output_unverified"
@@ -106,7 +111,7 @@ def main() -> int:
         try:
             folded = fold(statement, body["leaf_index"], body["merkle_proof"])
         except ValueError as error:
-            print(f"merkle: {error}", file=sys.stderr)
+            print(t("audit.merkle_error", error=error), file=sys.stderr)
             folded = None
 
         checks.update({

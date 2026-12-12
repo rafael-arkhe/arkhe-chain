@@ -1,4 +1,4 @@
-import {ChangeDetectionStrategy, Component, DestroyRef, computed, inject, signal} from '@angular/core';
+import {ChangeDetectionStrategy, Component, DestroyRef, computed, effect, inject, signal} from '@angular/core';
 import {CommonModule} from '@angular/common';
 import {MatIconModule} from '@angular/material/icon';
 import {
@@ -14,10 +14,12 @@ import {SolanaWeb3Service} from './services/solana-web3.service';
 import {I18nService} from './services/i18n.service';
 import {SOLANA_CLUSTERS, SolanaCluster} from './models/solana.types';
 import {buildSampleScenarios, SampleScenario} from './services/sample-ledgers';
-import {clopperPearsonUpper, base58Encode} from './services/crypto-utils';
+import {clopperPearsonUpper, sha256Memoized, base58Encode} from './services/crypto-utils';
 import {AccessibleFileUploadComponent} from './components/accessible-file-upload.component';
 import {AccessibleDialogComponent} from './components/accessible-dialog.component';
 import {PREFLIGHT_VERSION} from './preflight-version';
+
+export type NavGroup = 'verification' | 'proofs' | 'solana' | 'tools';
 
 export type NavTab = 
   | 'cockpit' 
@@ -81,10 +83,21 @@ export class App {
 
   // Active configurations
   readonly activeTab = signal<NavTab>('cockpit');
+  readonly activeGroup = computed<NavGroup>(() => {
+    const tab = this.activeTab();
+    if (tab === 'cockpit' || tab === 'matrix' || tab === 'audio') return 'verification';
+    if (tab === 'mmr' || tab === 'c2pa') return 'proofs';
+    if (tab === 'solana') return 'solana';
+    return 'tools';
+  });
   readonly mode = signal<VerificationMode>('release');
   readonly requireTrustPolicy = signal<'none' | TrustPolicy>('none');
   readonly online = signal<boolean>(false);
   readonly solanaRpcUrl = signal<string>('https://api.devnet.solana.com');
+
+  // Version metadata synchronized with /api/health (defaults from shared PREFLIGHT_VERSION manifest)
+  readonly appVersion = signal<string>(PREFLIGHT_VERSION.version);
+  readonly releaseDate = signal<string>(PREFLIGHT_VERSION.releaseDateDisplay);
 
   // Ledger state
   readonly currentLedger = signal<ArkheLedger>(this.scenarios()[0].ledger);
@@ -132,6 +145,14 @@ export class App {
 
   // Detail Modal / Inspector for Check
   readonly selectedCheck = signal<PreflightCheck | null>(null);
+  readonly checkModalDialog = viewChild<ElementRef<HTMLElement>>('checkModalDialog');
+  private lastFocusedElement: HTMLElement | null = null;
+  private lastTabByGroup: Record<NavGroup, NavTab> = {
+    verification: 'cockpit',
+    proofs: 'mmr',
+    solana: 'solana',
+    tools: 'editor'
+  };
 
   // MMR Interactive Playground
   readonly calcLeafIndex = signal<number>(0);
@@ -328,6 +349,17 @@ export class App {
     return this.generateWaveformPoints(this.audioBBytes());
   });
 
+  readonly audioAComputedSha = signal<string>('—');
+  readonly audioBComputedSha = signal<string>('—');
+  private audioAHashToken = 0;
+  private audioBHashToken = 0;
+  private audioARequestedRef: Uint8Array | null = null;
+  private audioBRequestedRef: Uint8Array | null = null;
+  private audioACachedRef: Uint8Array | null = null;
+  private audioBCachedRef: Uint8Array | null = null;
+  private verificationRequestId = 0;
+  private jsonVerifyTimer: ReturnType<typeof setTimeout> | null = null;
+
   readonly audioASizeKb = computed(() => {
     const bytes = this.audioABytes();
     return bytes ? (bytes.length / 1024).toFixed(1) : '0';
@@ -339,24 +371,54 @@ export class App {
   });
 
   constructor() {
-    this.destroyRef.onDestroy(() => {
-      this.clearJsonDebounceTimer();
-      this.stopAudio();
-      this.verifier.releaseAudio(this.audioAId);
-      this.verifier.releaseAudio(this.audioBId);
-      this.audioAId = null;
-      this.audioBId = null;
+    this.refreshAudioHash('A', this.audioABytes());
+    this.refreshAudioHash('B', this.audioBBytes());
+    effect(() => {
+      this.refreshAudioHash('A', this.audioABytes());
     });
+    effect(() => {
+      this.refreshAudioHash('B', this.audioBBytes());
+    });
+    this.destroyRef.onDestroy(() => {
+      this.clearJsonVerifyTimer();
+    });
+    this.executeVerification();
+  }
 
-    this.audioARegistration = this.registerAudioBuffer('A', this.audioABytes());
-    this.audioBRegistration = this.registerAudioBuffer('B', this.audioBBytes());
-    void this.executeVerification();
+  async loadHealthMetadata(): Promise<void> {
+    if (typeof window === 'undefined' || typeof fetch !== 'function') return;
+    try {
+      const response = await fetch('/api/health');
+      if (!response.ok) return;
+      const data = (await response.json()) as {version?: string; releaseDate?: string};
+      if (typeof data.version === 'string' && data.version.trim()) {
+        this.appVersion.set(data.version.trim().replace(/^v/i, ''));
+      }
+      if (typeof data.releaseDate === 'string' && data.releaseDate.trim()) {
+        this.releaseDate.set(this.formatReleaseDate(data.releaseDate.trim()));
+      }
+    } catch {
+      // Preserve default v23 metadata when backend health endpoint is unreachable
+    }
   }
 
   // --- Navigation & Mode Actions ---
 
+  setGroup(group: NavGroup) {
+    this.activeTab.set(this.lastTabByGroup[group]);
+  }
+
   setTab(tab: NavTab) {
     this.activeTab.set(tab);
+    const group: NavGroup =
+      tab === 'cockpit' || tab === 'matrix' || tab === 'audio'
+        ? 'verification'
+        : tab === 'mmr' || tab === 'c2pa'
+          ? 'proofs'
+          : tab === 'solana'
+            ? 'solana'
+            : 'tools';
+    this.lastTabByGroup[group] = tab;
   }
 
   setMode(m: VerificationMode) {
@@ -369,6 +431,79 @@ export class App {
     this.executeVerification();
   }
 
+  onTrustPolicyChange(value: string) {
+    if (value === 'signer_trusted' || value === 'integrity_only' || value === 'none') {
+      this.setRequireTrustPolicy(value);
+    }
+  }
+
+  dismissVerificationError() {
+    this.verificationError.set(null);
+  }
+
+  openCheckModal(check: PreflightCheck) {
+    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+      this.lastFocusedElement = document.activeElement;
+    }
+    this.selectedCheck.set(check);
+    setTimeout(() => {
+      const dialog = this.checkModalDialog()?.nativeElement;
+      if (!dialog) return;
+      const focusable = dialog.querySelector<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      );
+      (focusable ?? dialog).focus();
+    }, 0);
+  }
+
+  closeCheckModal() {
+    this.selectedCheck.set(null);
+    const trigger = this.lastFocusedElement;
+    this.lastFocusedElement = null;
+    if (trigger && typeof trigger.focus === 'function') {
+      setTimeout(() => trigger.focus(), 0);
+    }
+  }
+
+  onEscapeKey() {
+    if (this.selectedCheck()) {
+      this.closeCheckModal();
+    }
+  }
+
+  onModalKeydown(event: KeyboardEvent) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      this.closeCheckModal();
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    const dialog = this.checkModalDialog()?.nativeElement;
+    if (!dialog) return;
+    const focusables = Array.from(
+      dialog.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )
+    );
+    if (focusables.length === 0) {
+      event.preventDefault();
+      dialog.focus();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    if (event.shiftKey) {
+      if (active === first || !dialog.contains(active)) {
+        event.preventDefault();
+        last.focus();
+      }
+    } else if (active === last || !dialog.contains(active)) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
   toggleArtifactTrustPolicy() {
     this.clearJsonDebounceTimer();
     const current = this.currentLedger();
@@ -378,6 +513,7 @@ export class App {
     cloned.content_hash = this.verifier.computeContentHash(cloned);
     this.currentLedger.set(cloned);
     this.rawJsonString.set(JSON.stringify(cloned, null, 2));
+    this.clearJsonVerifyTimer();
     this.executeVerification();
     this.showToast(`Política do artefato alterada para: ${nextPolicy}`);
   }
@@ -390,7 +526,7 @@ export class App {
   selectScenario(id: string) {
     const found = this.scenarios().find(s => s.id === id);
     if (!found) return;
-    this.clearJsonDebounceTimer();
+    this.clearJsonVerifyTimer();
     this.stopAudio();
     this.selectedScenarioId.set(id);
     this.currentLedger.set(found.ledger);
@@ -398,6 +534,8 @@ export class App {
     this.jsonError.set(null);
     this.audioABytes.set(found.audioABytes);
     this.audioBBytes.set(found.audioBBytes);
+    this.refreshAudioHash('A', found.audioABytes);
+    this.refreshAudioHash('B', found.audioBBytes);
     this.audioAName.set(found.audioAName);
     this.audioBName.set(found.audioBName);
     this.c2paAVerified.set(found.c2paAVerified);
@@ -418,7 +556,7 @@ export class App {
   }
 
   async executeVerification() {
-    const seq = ++this.verificationSeq;
+    const requestId = ++this.verificationRequestId;
     this.isVerifying.set(true);
     this.verificationError.set(null);
     try {
@@ -427,27 +565,36 @@ export class App {
 
       const selectedReq = this.requireTrustPolicy();
       const reqPolicy: TrustPolicy | null = selectedReq === 'none' ? null : selectedReq;
+      const audioA = this.audioABytes() || undefined;
+      const audioB = this.audioBBytes() || undefined;
+      const audioASha256 = audioA && this.audioACachedRef === audioA ? this.audioAComputedSha() : undefined;
+      const audioBSha256 = audioB && this.audioBCachedRef === audioB ? this.audioBComputedSha() : undefined;
       const rep = await this.verifier.runPreflightVerification({
         ledger: this.currentLedger(),
         mode: this.mode(),
         trustPolicy: this.currentLedger().trust_policy,
         requireTrustPolicy: reqPolicy,
-        audioAId: this.audioAId,
-        audioBId: this.audioBId,
+        audioABytes: audioA,
+        audioBBytes: audioB,
+        audioASha256,
+        audioBSha256,
         c2paAVerified: this.c2paAVerified(),
         c2paBVerified: this.c2paBVerified(),
         online: this.online(),
         solanaRpcUrl: this.solanaRpcUrl()
       });
-      if (seq !== this.verificationSeq) return;
+      if (requestId !== this.verificationRequestId) {
+        return;
+      }
       this.verificationReport.set(rep);
     } catch (e: unknown) {
-      if (seq !== this.verificationSeq) return;
-      console.error('Verification failure:', e);
-      const msg = e instanceof Error ? e.message : 'Falha inesperada durante a verificação preflight.';
-      this.verificationError.set(msg);
+      if (requestId === this.verificationRequestId) {
+        console.error('Verification failure:', e);
+        const msg = e instanceof Error ? e.message : 'Falha inesperada durante a verificação preflight.';
+        this.verificationError.set(msg);
+      }
     } finally {
-      if (seq === this.verificationSeq) {
+      if (requestId === this.verificationRequestId) {
         this.isVerifying.set(false);
       }
     }
@@ -575,7 +722,8 @@ export class App {
       this.audioBName.set(file.name);
       this.audioBRegistration = this.registerAudioBuffer('B', bytes);
     }
-    void this.executeVerification();
+    this.refreshAudioHash(target, bytes);
+    this.executeVerification();
     this.showToast(`Áudio ${target} importado: ${file.name} (${bytes.length} bytes)`);
   }
 
@@ -583,14 +731,10 @@ export class App {
     const scn = this.scenarios().find(s => s.id === this.selectedScenarioId());
     if (scn) {
       const bytes = target === 'A' ? scn.audioABytes : scn.audioBBytes;
-      if (target === 'A') {
-        this.audioABytes.set(bytes);
-        this.audioARegistration = this.registerAudioBuffer('A', bytes);
-      } else {
-        this.audioBBytes.set(bytes);
-        this.audioBRegistration = this.registerAudioBuffer('B', bytes);
-      }
-      void this.executeVerification();
+      if (target === 'A') this.audioABytes.set(bytes);
+      else this.audioBBytes.set(bytes);
+      this.refreshAudioHash(target, bytes);
+      this.executeVerification();
       this.showToast(`Áudio ${target} restaurado para o padrão do cenário.`);
     }
   }
@@ -602,13 +746,9 @@ export class App {
     tampered.set(existing, 0);
     tampered.set([0xde, 0xad, 0xbe, 0xef], existing.length);
 
-    if (target === 'A') {
-      this.audioABytes.set(tampered);
-      this.audioARegistration = this.registerAudioBuffer('A', tampered);
-    } else {
-      this.audioBBytes.set(tampered);
-      this.audioBRegistration = this.registerAudioBuffer('B', tampered);
-    }
+    if (target === 'A') this.audioABytes.set(tampered);
+    else this.audioBBytes.set(tampered);
+    this.refreshAudioHash(target, tampered);
 
     void this.executeVerification();
     this.showToast(`Áudio ${target} corrompido com bytes de injeção (dispara falha em I1${target.toLowerCase()}).`);
@@ -652,13 +792,13 @@ export class App {
 
   onJsonEditorChange(val: string) {
     this.rawJsonString.set(val);
-    this.clearJsonDebounceTimer();
+    this.clearJsonVerifyTimer();
     try {
       const parsed = JSON.parse(val);
       this.currentLedger.set(parsed);
       this.jsonError.set(null);
-      this.jsonDebounceTimer = setTimeout(() => {
-        this.jsonDebounceTimer = null;
+      this.jsonVerifyTimer = setTimeout(() => {
+        this.jsonVerifyTimer = null;
         void this.executeVerification();
       }, 250);
     } catch (e: unknown) {
@@ -700,6 +840,7 @@ export class App {
       this.currentLedger.set(cloned);
       this.rawJsonString.set(JSON.stringify(cloned, null, 2));
       this.jsonError.set(null);
+      this.clearJsonVerifyTimer();
       this.executeVerification();
       this.showToast(`Hashes canônicos RFC 8785 recalculados com sucesso!`);
     } catch (e: unknown) {
@@ -715,7 +856,7 @@ export class App {
 
     const lines: string[] = [];
     lines.push('═'.repeat(74));
-    lines.push(`ARKHE PREFLIGHT ${this.preflightVersion.versionTag} — MODO ${rep.mode.toUpperCase()} (${this.preflightVersion.releaseDateDisplay})`);
+    lines.push(`ARKHE PREFLIGHT v${this.appVersion()} — MODO ${rep.mode.toUpperCase()} (${this.releaseDate()})`);
     lines.push('═'.repeat(74));
     lines.push(`Online: ${this.online()} | RPC: ${this.solanaRpcUrl()}`);
     if (rep.requireTrustPolicy) {
@@ -781,7 +922,7 @@ export class App {
     const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(this.rawJsonString());
     const downloadAnchor = document.createElement('a');
     downloadAnchor.setAttribute('href', dataStr);
-    downloadAnchor.setAttribute('download', `arkhe_ledger_${this.currentLedger().target_a.title.slice(0, 10).toLowerCase().replace(/[^a-z0-9]/g, '_')}_${this.preflightVersion.versionTag}.json`);
+    downloadAnchor.setAttribute('download', `arkhe_ledger_${this.currentLedger().target_a.title.slice(0, 10).toLowerCase().replace(/[^a-z0-9]/g, '_')}_v${this.appVersion()}.json`);
     document.body.appendChild(downloadAnchor);
     downloadAnchor.click();
     downloadAnchor.remove();
@@ -912,41 +1053,68 @@ export class App {
 
   // --- Private Helpers ---
 
-  private clearJsonDebounceTimer() {
-    if (this.jsonDebounceTimer) {
-      clearTimeout(this.jsonDebounceTimer);
-      this.jsonDebounceTimer = null;
+  private refreshAudioHash(target: 'A' | 'B', bytes: Uint8Array | null) {
+    if (target === 'A') {
+      if (bytes === this.audioARequestedRef && (bytes !== null || this.audioAComputedSha() === '—')) {
+        return;
+      }
+      this.audioARequestedRef = bytes;
+      const token = ++this.audioAHashToken;
+      if (!bytes) {
+        this.audioACachedRef = null;
+        this.audioAComputedSha.set('—');
+        return;
+      }
+      this.audioACachedRef = null;
+      this.audioAComputedSha.set('—');
+      sha256Memoized(bytes)
+        .then(digest => {
+          if (token === this.audioAHashToken) {
+            this.audioACachedRef = bytes;
+            this.audioAComputedSha.set(digest);
+          }
+        })
+        .catch(() => {
+          if (token === this.audioAHashToken) {
+            this.audioARequestedRef = null;
+            this.audioACachedRef = null;
+            this.audioAComputedSha.set('—');
+          }
+        });
+    } else {
+      if (bytes === this.audioBRequestedRef && (bytes !== null || this.audioBComputedSha() === '—')) {
+        return;
+      }
+      this.audioBRequestedRef = bytes;
+      const token = ++this.audioBHashToken;
+      if (!bytes) {
+        this.audioBCachedRef = null;
+        this.audioBComputedSha.set('—');
+        return;
+      }
+      this.audioBCachedRef = null;
+      this.audioBComputedSha.set('—');
+      sha256Memoized(bytes)
+        .then(digest => {
+          if (token === this.audioBHashToken) {
+            this.audioBCachedRef = bytes;
+            this.audioBComputedSha.set(digest);
+          }
+        })
+        .catch(() => {
+          if (token === this.audioBHashToken) {
+            this.audioBRequestedRef = null;
+            this.audioBCachedRef = null;
+            this.audioBComputedSha.set('—');
+          }
+        });
     }
   }
 
-  private async registerAudioBuffer(target: 'A' | 'B', bytes: Uint8Array | null): Promise<void> {
-    const seq = target === 'A' ? ++this.audioASeq : ++this.audioBSeq;
-    const prevId = target === 'A' ? this.audioAId : this.audioBId;
-    if (prevId) {
-      this.verifier.releaseAudio(prevId);
-      if (target === 'A') this.audioAId = null;
-      else this.audioBId = null;
-    }
-
-    if (!bytes) {
-      if (target === 'A') this.audioAComputedSha.set('—');
-      else this.audioBComputedSha.set('—');
-      return;
-    }
-
-    const result = await this.verifier.registerAudio(bytes);
-    const currentSeq = target === 'A' ? this.audioASeq : this.audioBSeq;
-    if (seq !== currentSeq) {
-      this.verifier.releaseAudio(result.audioId);
-      return;
-    }
-
-    if (target === 'A') {
-      this.audioAId = result.audioId;
-      this.audioAComputedSha.set(result.sha256);
-    } else {
-      this.audioBId = result.audioId;
-      this.audioBComputedSha.set(result.sha256);
+  private clearJsonVerifyTimer() {
+    if (this.jsonVerifyTimer !== null) {
+      clearTimeout(this.jsonVerifyTimer);
+      this.jsonVerifyTimer = null;
     }
   }
 
@@ -970,6 +1138,17 @@ export class App {
       points.push(normalizedHeight);
     }
     return points;
+  }
+
+  private formatReleaseDate(isoDate: string): string {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate);
+    if (!match) return isoDate;
+    const months = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
+    const year = match[1];
+    const monthIdx = Number(match[2]) - 1;
+    const day = Number(match[3]);
+    if (monthIdx < 0 || monthIdx > 11 || Number.isNaN(day)) return isoDate;
+    return `${day} ${months[monthIdx]} ${year}`;
   }
 
   private showToast(msg: string) {

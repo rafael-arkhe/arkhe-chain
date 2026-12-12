@@ -6,6 +6,7 @@ use arkhe_core::{
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver};
 use arkhe_verify_core::action_proof::{self, ActionProof, Trust};
+use std::sync::Arc;
 
 pub enum Reservation {
     Acquired,
@@ -151,24 +152,37 @@ pub trait CapabilityExecutor {
     ) -> Result<Vec<u8>, String> {
         Err("executor lacks verified PaymentExecution adapter".into())
     }
-    /// Optional idempotent upstream status probe keyed by deterministic operation ID.
-    /// Defaults to `None` (no status probe available; reconciler escalates to manual).
-    fn probe_status(
-        &mut self,
-        _caller: &str,
-        _operation_id: Digest32,
-        _binding: Digest32,
-    ) -> Option<Result<UpstreamStatus, String>> {
-        None
+}
+
+#[async_trait::async_trait]
+impl<X: AsyncCapabilityExecutor + ?Sized> AsyncCapabilityExecutor for Arc<X> {
+    async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
+        (**self).execute(intent).await
     }
-    /// Optional idempotent upstream status probe keyed by `(caller, operation_id, binding)`.
-    fn probe_status(
-        &mut self,
-        _caller: &str,
-        _operation_id: Digest32,
-        _binding: Digest32,
+
+    async fn execute_authenticated(
+        &self,
+        intent: &WorkIntent,
+        action: &arkhe_verify_core::policy::Action,
+    ) -> Result<Vec<u8>, String> {
+        (**self).execute_authenticated(intent, action).await
+    }
+
+    async fn execute_payment(
+        &self,
+        intent: &WorkIntent,
+        execution: &arkhe_core::formal_proof::PaymentExecution,
+    ) -> Result<Vec<u8>, String> {
+        (**self).execute_payment(intent, execution).await
+    }
+
+    async fn probe_status(
+        &self,
+        caller: &str,
+        operation_id: Digest32,
+        binding: Digest32,
     ) -> Option<Result<UpstreamStatus, String>> {
-        None
+        (**self).probe_status(caller, operation_id, binding).await
     }
 }
 
@@ -573,6 +587,201 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
         Ok(ReconciliationOutcome::EscalatedToManual {
             reason: last_reason,
         })
+    }
+}
+
+fn ap2_dispatch_binding(
+    intent: &WorkIntent,
+    policy: &PolicyBinding,
+    authenticated: Option<&arkhe_verify_core::policy::Request>,
+) -> Digest32 {
+    let mut bytes = intent.parameters_digest.0.to_vec();
+    bytes.extend_from_slice(&intent.target.0);
+    bytes.extend_from_slice(&policy.policy_digest.0);
+    if let Some(request) = authenticated {
+        bytes.extend_from_slice(&request.signed_intent.intent.policy_digest);
+    }
+    Digest32::blake3(b"AKG:BROKER:AP2:DISPATCH:v1\0", &bytes)
+}
+
+fn dispatch_binding(
+    intent: &WorkIntent,
+    mandate: Digest32,
+    policy: &PolicyBinding,
+    authenticated: Option<&arkhe_verify_core::policy::Request>,
+) -> Digest32 {
+    let mut bytes = intent.parameters_digest.0.to_vec();
+    bytes.extend_from_slice(&mandate.0);
+    bytes.extend_from_slice(&policy.policy_digest.0);
+    if let Some(request) = authenticated {
+        bytes.extend_from_slice(&request.signed_intent.intent.policy_digest);
+    }
+    Digest32::blake3(b"AKG:BROKER:DISPATCH:v1\0", &bytes)
+}
+
+fn auth_nonce(intent: &WorkIntent) -> Digest32 {
+    let mut n = intent.requested_by.as_bytes().to_vec();
+    n.extend_from_slice(&intent.request_identity.0 .0);
+    Digest32::blake3(b"AKG:BROKER:AUTH-NONCE:v1\0", &n)
+}
+
+/// Concurrent async counterpart to [`CapabilityBroker`] using shared `&self`
+/// references across gate verification, durable journal transactions, and
+/// host-side capability execution.
+pub struct AsyncCapabilityBroker<
+    R: PolicyResolver,
+    J: AsyncDispatchJournal,
+    X: AsyncCapabilityExecutor,
+> {
+    gate: ContainmentGate<R>,
+    journal: J,
+    executor: X,
+}
+
+impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
+    AsyncCapabilityBroker<R, J, X>
+{
+    pub fn new(gate: ContainmentGate<R>, journal: J, executor: X) -> Self {
+        Self {
+            gate,
+            journal,
+            executor,
+        }
+    }
+
+    pub fn journal(&self) -> &J {
+        &self.journal
+    }
+
+    /// AP2-validated async path. The required Payment predicate is checked by the
+    /// gate; no local mandate is substituted for AP2 protocol validation.
+    /// When an authenticated profile is active, closed-mandate and caller-nonce
+    /// consumption are enforced atomically in a single journal transaction.
+    pub async fn execute_payment<E: EvidenceReader>(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+    ) -> Result<Vec<u8>, String> {
+        self.journal.check_global_kill_switch().await?;
+        if !matches!(
+            self.gate.resolver.required_formal_predicate(intent, policy),
+            Some(arkhe_core::formal_proof::FormalPredicate::PaymentMandate(_))
+        ) {
+            return Err("payment capability requires AP2 formal predicate".into());
+        }
+        let authenticated = self
+            .gate
+            .authenticated_request(intent, worker, policy, evidence)
+            .await?;
+        // The same credential may have multiple SD-JWT presentations. Never use
+        // raw presentation bytes as its single-use identity. A later gate read
+        // must authenticate the SAME role digest bound by this worker record.
+        let (consumption, execution) = match evidence.formal_proof(worker.digest()).await? {
+            Some(arkhe_core::formal_proof::ProofCarryingOutput::PaymentMandate(proof))
+                if proof.role.digest() == worker.input_digest =>
+            {
+                (proof.role.closed_mandate_id, proof.role.execution)
+            }
+            _ => return Err("payment consumption identity unavailable or unbound".into()),
+        };
+        match self
+            .gate
+            .authorize_admitted(intent, worker, policy, evidence)
+            .await
+        {
+            AuthorizationDecision::Allow { .. } => {}
+            AuthorizationDecision::Reject { reason } => return Err(reason),
+        }
+        let binding = ap2_dispatch_binding(intent, policy, authenticated.as_ref());
+        let nonce = authenticated.as_ref().map(|_| auth_nonce(intent));
+        let id = intent.operation_id();
+        match self
+            .journal
+            .reserve_payment(&intent.requested_by, id, binding, consumption, nonce)
+            .await?
+        {
+            Reservation::Replay(receipt) => return Ok(receipt),
+            Reservation::Uncertain => {
+                return Err("manual reconciliation required; payment not repeated".into())
+            }
+            Reservation::Acquired => {}
+        }
+        // Failure and cancellation intentionally leave the reservation uncertain.
+        let receipt = self.executor.execute_payment(intent, &execution).await?;
+        self.journal
+            .complete(&intent.requested_by, id, binding, &receipt)
+            .await?;
+        Ok(receipt)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute<E: EvidenceReader>(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        proof: &ActionProof,
+        trust: &Trust,
+    ) -> Result<Vec<u8>, String> {
+        self.journal.check_global_kill_switch().await?;
+        if matches!(
+            self.gate.resolver.required_formal_predicate(intent, policy),
+            Some(arkhe_core::formal_proof::FormalPredicate::PaymentMandate(_))
+        ) {
+            return Err("payment predicates require atomic closed-mandate consumption path".into());
+        }
+        if policy.policy_digest != trust.policy_digest {
+            return Err("broker policy does not match mandate trust".into());
+        }
+        let mandate = action_proof::verify(proof, intent, trust).map_err(str::to_owned)?;
+        let authenticated = self
+            .gate
+            .authenticated_request(intent, worker, policy, evidence)
+            .await?;
+        let authorization = match self
+            .gate
+            .authorize_admitted(intent, worker, policy, evidence)
+            .await
+        {
+            AuthorizationDecision::Allow { authorization_ref } => authorization_ref,
+            AuthorizationDecision::Reject { reason } => return Err(reason),
+        };
+        let binding = dispatch_binding(intent, mandate, policy, authenticated.as_ref());
+        let _checked_authorization = authorization;
+        let id = intent.operation_id();
+        let reservation = if authenticated.is_some() {
+            let nonce = auth_nonce(intent);
+            self.journal
+                .reserve_authenticated(&intent.requested_by, id, binding, nonce)
+                .await?
+        } else {
+            self.journal
+                .reserve(&intent.requested_by, id, binding)
+                .await?
+        };
+        match reservation {
+            Reservation::Replay(receipt) => return Ok(receipt),
+            Reservation::Uncertain => {
+                return Err("manual reconciliation required; dispatch not repeated".into())
+            }
+            Reservation::Acquired => {}
+        }
+        // Failure and cancellation intentionally leave the reservation uncertain.
+        let receipt = match &authenticated {
+            Some(request) => {
+                self.executor
+                    .execute_authenticated(intent, &request.action)
+                    .await?
+            }
+            None => self.executor.execute(intent).await?,
+        };
+        self.journal
+            .complete(&intent.requested_by, id, binding, &receipt)
+            .await?;
+        Ok(receipt)
     }
 }
 
