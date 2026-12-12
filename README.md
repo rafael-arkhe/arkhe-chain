@@ -141,6 +141,18 @@ Para detalhes detalhados sobre compilação APK/iOS Xcode framework, consulte [d
 - [**Guia de Instalação para Dispositivos Móveis (Android / iOS)**](docs/MOBILE_INSTALLATION.md)
 - [**Especificação das APIs REST e Protocolo MCP**](docs/API_REFERENCE.md)
 
+### Repositório Canônico de Kernel, Verificação e Aplicações Web
+
+O repositório [`rafael-arkhe/arkhe-chain`](https://github.com/rafael-arkhe/arkhe-chain) é a única fonte canônica para os crates de kernel, verificação (`arkhe-core`, `arkhe-verify-core`, `arkhe-verify-wasm`), conformidade E02 e aplicações web:
+
+| Pacote | Caminho Canônico em `rafael-arkhe/arkhe-chain` | Domínio `i18n` (`pt-BR`) |
+|---|---|---|
+| `@arkhe/preflight-ui` | `apps/preflight` | `preflight` |
+| `@arkhe/melodic-lab` | `apps/melodic-lab` | `melodic` |
+| `@arkhe/intra` | `apps/arkhe-intra` | `e02` |
+
+O `arkhe-os` mantém apenas os crates nativos do sistema operacional declarados em `Cargo.toml` e não espelha código nem pipelines de CI do `arkhe-chain`.
+
 ---
 
 ## 🧪 Testes e Validação de Meta-Invariantes
