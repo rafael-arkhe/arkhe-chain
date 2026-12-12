@@ -2,7 +2,16 @@ use super::{keccak, Error};
 use serde::{Deserialize, Serialize};
 
 pub const HEADER_LEN: usize = 27 * 32;
-pub const ENVELOPE_LEN: usize = 3488;
+pub const PROFILE_ID_LEGACY_MLDSA44: u16 = 1;
+pub const PROFILE_ID_MLDSA65: u16 = 2;
+pub const MLDSA65_PK_LEN: usize = 1952;
+pub const MLDSA65_SIG_LEN: usize = 3309;
+pub const LEGACY_MLDSA44_PK_LEN: usize = 1312;
+pub const LEGACY_MLDSA44_SIG_LEN: usize = 2420;
+/// ABI-encoded envelope length for `profile_id == 2` (`ML-DSA-65`: 864 + 64 + 32 + 64 + 32 + 3309 + 19).
+pub const ENVELOPE_LEN: usize = 4384;
+/// ABI-encoded envelope length for legacy `profile_id == 1` (`ML-DSA-44`: 864 + 64 + 32 + 64 + 32 + 2420 + 12).
+pub const LEGACY_ENVELOPE_LEN: usize = 3488;
 pub const DOMAIN: &[u8] = b"AKG:CHECKPOINT:HEADER:v3\0";
 pub const MLDSA_CONTEXT: &[u8] = b"ARKHE_RBB_EVIDENCE_V3";
 
@@ -43,8 +52,11 @@ impl Header {
         if self.protocol_version != 3 {
             return Err(Error::Header("version"));
         }
-        if self.profile_id != 1 {
-            return Err(Error::Profile);
+        match self.profile_id {
+            PROFILE_ID_MLDSA65 => {}
+            #[cfg(feature = "rbb-legacy-mldsa44")]
+            PROFILE_ID_LEGACY_MLDSA44 => {}
+            _ => return Err(Error::Profile),
         }
         if !(1..=3).contains(&self.power) || !(1..=4).contains(&self.source_kind) {
             return Err(Error::Header("enum"));
@@ -214,7 +226,13 @@ pub struct Envelope {
 
 impl Envelope {
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        if self.ed25519_signature.len() != 64 || self.mldsa_signature.len() != 2420 {
+        let (expected_sig_len, pad_len) = match self.header.profile_id {
+            PROFILE_ID_MLDSA65 => (MLDSA65_SIG_LEN, 19usize),
+            #[cfg(feature = "rbb-legacy-mldsa44")]
+            PROFILE_ID_LEGACY_MLDSA44 => (LEGACY_MLDSA44_SIG_LEN, 12usize),
+            _ => return Err(Error::Profile),
+        };
+        if self.ed25519_signature.len() != 64 || self.mldsa_signature.len() != expected_sig_len {
             return Err(Error::SignatureLength);
         }
         let mut out = self.header.encode()?;
@@ -222,20 +240,23 @@ impl Envelope {
         out.extend(word(1024));
         out.extend(word(64));
         out.extend(&self.ed25519_signature);
-        out.extend(word(2420));
+        out.extend(word(expected_sig_len as u64));
         out.extend(&self.mldsa_signature);
-        out.extend([0; 12]);
+        out.extend(std::iter::repeat_n(0u8, pad_len));
         Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() != ENVELOPE_LEN {
-            return Err(Error::NonCanonical);
-        }
+        let mldsa_end = match bytes.len() {
+            ENVELOPE_LEN => 1056 + MLDSA65_SIG_LEN,
+            #[cfg(feature = "rbb-legacy-mldsa44")]
+            LEGACY_ENVELOPE_LEN => 1056 + LEGACY_MLDSA44_SIG_LEN,
+            _ => return Err(Error::NonCanonical),
+        };
         let envelope = Self {
             header: Header::decode(&bytes[..HEADER_LEN])?,
             ed25519_signature: bytes[960..1024].to_vec(),
-            mldsa_signature: bytes[1056..3476].to_vec(),
+            mldsa_signature: bytes[1056..mldsa_end].to_vec(),
         };
         if envelope.encode()? != bytes {
             return Err(Error::NonCanonical);

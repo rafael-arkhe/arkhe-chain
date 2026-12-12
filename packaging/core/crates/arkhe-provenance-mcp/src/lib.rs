@@ -8,11 +8,20 @@
 pub mod billing_api;
 pub mod cloud;
 pub mod http_error;
+pub use billing_api::{HttpStripeClient, StripeApiClient};
 pub use cloud::{CloudState, MetricsRegistry};
 
+use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope};
+use arkhe_core::Digest32;
 use arkhe_flow::{
     verify, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust, Verdict, VerifyInput,
 };
+use arkhe_verify_core::cbor::canonical::encode_json as encode_canonical_cbor;
+use arkhe_verify_core::mmr::{
+    verify_inclusion_proof as verify_akg_mmr_v2_proof, InclusionProof as AkgMmrV2InclusionProof,
+};
+use arkhe_verify_core::rbb::trust::verify_mldsa65;
+use arkhe_wormgraph::WormGraph;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::{extract::State, routing::{get, post}, Json, Router};
 use serde::{Deserialize, Serialize};
@@ -23,6 +32,7 @@ use sqlx::PgPool;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const TENANT_ROSTERS_SCHEMA: &str = "arkhe-tenant-rosters/v1";
@@ -70,6 +80,70 @@ CREATE TABLE IF NOT EXISTS provenance_observations (\
   receipt_sha256 text NOT NULL\
 );";
 
+/// Envelope pós-quântico unificado (`ML-DSA-65`, `AKG-MMR-v2`, `AKG-CBOR-v1`)
+/// verificado via `arkhe-verify-core`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PqcProofEnvelope {
+    pub public_key_hex: String,
+    pub signature_hex: String,
+    pub context_ascii: String,
+    #[serde(default)]
+    pub message_hex: Option<String>,
+    #[serde(default)]
+    pub payload_json: Option<Value>,
+    #[serde(default)]
+    pub mmr_proof: Option<AkgMmrV2InclusionProof>,
+    #[serde(default)]
+    pub mmr_leaf_hex: Option<String>,
+    #[serde(default)]
+    pub mmr_root_hex: Option<String>,
+}
+
+/// Verifica um [`PqcProofEnvelope`] em modo fail-closed usando `arkhe-verify-core`
+/// (`ML-DSA-65` sobre `fips204 =0.4.6`, `AKG-MMR-v2` e `AKG-CBOR-v1`).
+pub fn verify_pqc_envelope(envelope: &PqcProofEnvelope) -> Result<Digest32, String> {
+    let pk = hex::decode(&envelope.public_key_hex)
+        .map_err(|_| "chave pública ML-DSA-65 em hexadecimal inválido".to_string())?;
+    let sig = hex::decode(&envelope.signature_hex)
+        .map_err(|_| "assinatura ML-DSA-65 em hexadecimal inválido".to_string())?;
+    let msg = if let Some(msg_hex) = &envelope.message_hex {
+        hex::decode(msg_hex).map_err(|_| "mensagem em hexadecimal inválido".to_string())?
+    } else if let Some(payload) = &envelope.payload_json {
+        encode_canonical_cbor(payload)
+            .map_err(|e| format!("falha na serialização canônica AKG-CBOR-v1: {e}"))?
+    } else {
+        return Err("envelope PQC exige message_hex ou payload_json".to_string());
+    };
+
+    verify_mldsa65(&pk, &msg, &sig, envelope.context_ascii.as_bytes())
+        .map_err(|e| format!("falha na verificação ML-DSA-65 via arkhe-verify-core: {e}"))?;
+
+    if let Some(proof) = &envelope.mmr_proof {
+        let leaf_hex = envelope
+            .mmr_leaf_hex
+            .as_deref()
+            .ok_or_else(|| "prova AKG-MMR-v2 exige mmr_leaf_hex".to_string())?;
+        let root_hex = envelope
+            .mmr_root_hex
+            .as_deref()
+            .ok_or_else(|| "prova AKG-MMR-v2 exige mmr_root_hex".to_string())?;
+        let leaf: [u8; 32] = hex::decode(leaf_hex)
+            .map_err(|_| "mmr_leaf_hex inválido".to_string())?
+            .try_into()
+            .map_err(|_| "mmr_leaf_hex deve ter 32 bytes".to_string())?;
+        let root: [u8; 32] = hex::decode(root_hex)
+            .map_err(|_| "mmr_root_hex inválido".to_string())?
+            .try_into()
+            .map_err(|_| "mmr_root_hex deve ter 32 bytes".to_string())?;
+        if !verify_akg_mmr_v2_proof(&leaf, proof, &root) {
+            return Err("prova de inclusão AKG-MMR-v2 rejeitada".to_string());
+        }
+    }
+
+    Ok(Digest32::blake3(b"AKG:PROVENANCE:MCP:v1\0", &msg))
+}
+
 #[derive(Clone, Default)]
 pub struct AppState {
     pub pool: Option<PgPool>,
@@ -77,6 +151,7 @@ pub struct AppState {
     pub caller_auth: Option<arkhe_platform::CallerAuthKey>,
     pub tenant_rosters: Option<TenantRosters>,
     pub cloud: CloudState,
+    pub wormgraph: Arc<WormGraph>,
 }
 
 pub fn router(pool: Option<PgPool>) -> Router {
@@ -133,6 +208,9 @@ pub struct VerifyRequest {
     /// RFC 6962 inclusion proof for an anchor receipt (P-02).
     #[serde(default)]
     pub anchor_inclusion: Option<AnchorInclusionProof>,
+    /// Optional unified PQC envelope (`ML-DSA-65` + `AKG-MMR-v2` + `AKG-CBOR-v1`) verified via `arkhe-verify-core`.
+    #[serde(default)]
+    pub pqc_envelope: Option<PqcProofEnvelope>,
 }
 
 pub async fn connect_if_configured() -> anyhow::Result<Option<PgPool>> {
@@ -301,6 +379,7 @@ pub fn judge_with_rosters_localized(
     rosters: Option<&TenantRosters>,
     locale: arkhe_l10n::Locale,
 ) -> Verdict {
+    let _ = locale;
     let mut verdict = verify(VerifyInput {
         receipt: &request.receipt,
         trust: &request.trust,
@@ -363,6 +442,19 @@ pub fn judge_with_rosters_localized(
         }
     }
 
+    if let Some(pqc_env) = &request.pqc_envelope {
+        match verify_pqc_envelope(pqc_env) {
+            Ok(_) => {
+                verdict.components.insert("pqc_mldsa65".into(), "PASS".into());
+            }
+            Err(reason) => {
+                verdict.components.insert("pqc_mldsa65".into(), "FAIL".into());
+                verdict.overall = "FAIL".into();
+                verdict.notes.push(reason);
+            }
+        }
+    }
+
     verdict
 }
 
@@ -418,7 +510,12 @@ pub(crate) fn authenticate_request(
             .metrics
             .auth_rejected_missing
             .fetch_add(1, Ordering::Relaxed);
-        return Err((StatusCode::UNAUTHORIZED, "autenticação do chamador obrigatória"));
+        return Err(http_error::HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            locale,
+            "AUTH_REQUIRED",
+            "verify.error.AUTH_REQUIRED",
+        ));
     };
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -435,7 +532,12 @@ pub(crate) fn authenticate_request(
                         .metrics
                         .auth_rejected_invalid
                         .fetch_add(1, Ordering::Relaxed);
-                    (StatusCode::UNAUTHORIZED, "falha na verificação do JWT OIDC")
+                    http_error::HttpApiError::new(
+                        StatusCode::UNAUTHORIZED,
+                        locale,
+                        "OIDC_JWT_INVALID",
+                        "verify.error.OIDC_JWT_INVALID",
+                    )
                 })?;
                 if state
                     .cloud
@@ -448,7 +550,12 @@ pub(crate) fn authenticate_request(
                         .metrics
                         .auth_rejected_revoked
                         .fetch_add(1, Ordering::Relaxed);
-                    return Err((StatusCode::UNAUTHORIZED, "o token do chamador foi revogado"));
+                    return Err(http_error::HttpApiError::new(
+                        StatusCode::UNAUTHORIZED,
+                        locale,
+                        "TOKEN_REVOKED",
+                        "verify.error.TOKEN_REVOKED",
+                    ));
                 }
                 return Ok(Some(AuthenticatedCaller {
                     seat: claims.seat,
@@ -465,9 +572,11 @@ pub(crate) fn authenticate_request(
             .metrics
             .auth_rejected_invalid
             .fetch_add(1, Ordering::Relaxed);
-        return Err((
+        return Err(http_error::HttpApiError::new(
             StatusCode::UNAUTHORIZED,
-            "formato de credencial do chamador inválido",
+            locale,
+            "CALLER_CREDENTIAL_FORMAT",
+            "verify.error.CALLER_CREDENTIAL_FORMAT",
         ));
     }
     let token = arkhe_platform::parse_bearer_caller_token(&auth_header).map_err(|_| {
@@ -476,9 +585,11 @@ pub(crate) fn authenticate_request(
             .metrics
             .auth_rejected_invalid
             .fetch_add(1, Ordering::Relaxed);
-        (
+        http_error::HttpApiError::new(
             StatusCode::UNAUTHORIZED,
-            "formato de credencial do chamador inválido",
+            locale,
+            "CALLER_CREDENTIAL_FORMAT",
+            "verify.error.CALLER_CREDENTIAL_FORMAT",
         )
     })?;
     if state
@@ -492,7 +603,12 @@ pub(crate) fn authenticate_request(
             .metrics
             .auth_rejected_revoked
             .fetch_add(1, Ordering::Relaxed);
-        return Err((StatusCode::UNAUTHORIZED, "o token do chamador foi revogado"));
+        return Err(http_error::HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            locale,
+            "TOKEN_REVOKED",
+            "verify.error.TOKEN_REVOKED",
+        ));
     }
     let verified = if let Some(ring) = &state.cloud.kms_keyring {
         ring.verify_caller_token(&token, now_unix).is_ok()
@@ -509,7 +625,9 @@ pub(crate) fn authenticate_request(
             .fetch_add(1, Ordering::Relaxed);
         return Err(http_error::HttpApiError::new(
             StatusCode::UNAUTHORIZED,
-            "falha na verificação da credencial do chamador",
+            locale,
+            "CALLER_CREDENTIAL_INVALID",
+            "verify.error.CALLER_CREDENTIAL_INVALID",
         ));
     }
     Ok(Some(AuthenticatedCaller {
@@ -560,10 +678,9 @@ async fn verify_http(
                 .fetch_add(1, Ordering::Relaxed);
             return http_error::HttpApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({
-                    "error": "limite de taxa do tenant excedido",
-                    "retry_after_seconds": decision.retry_after_seconds
-                })),
+                locale,
+                "RATE_LIMIT_EXCEEDED",
+                "verify.error.RATE_LIMIT_EXCEEDED",
             )
             .with_field("retry_after_seconds", json!(decision.retry_after_seconds))
             .with_header("retry-after", &decision.retry_after_seconds.to_string())
@@ -587,7 +704,9 @@ async fn verify_http(
                 .fetch_add(1, Ordering::Relaxed);
             return http_error::HttpApiError::new(
                 StatusCode::FORBIDDEN,
-                Json(json!({"error": "o tenant da credencial do chamador não corresponde ao tenant solicitado"})),
+                locale,
+                "TENANT_MISMATCH",
+                "verify.error.TENANT_MISMATCH",
             )
             .with_header("traceparent", &traceparent)
             .into_response();
@@ -615,7 +734,9 @@ async fn verify_http(
                     .fetch_add(1, Ordering::Relaxed);
                 return http_error::HttpApiError::new(
                     StatusCode::FORBIDDEN,
-                    Json(json!({"error": "o assento da credencial do chamador não corresponde ao cabeçalho X-Arkhe-Seat"})),
+                    locale,
+                    "SEAT_MISMATCH",
+                    "verify.error.SEAT_MISMATCH",
                 )
                 .with_header("traceparent", &traceparent)
                 .into_response();
@@ -626,9 +747,34 @@ async fn verify_http(
         }
     }
     let mut verdict = judge_with_rosters_localized(&request, state.tenant_rosters.as_ref(), locale);
-    let digest = hex::encode(Sha256::digest(serde_json::to_vec(&request.receipt).unwrap_or_default()));
+    let receipt_bytes = serde_json::to_vec(&request.receipt).unwrap_or_default();
+    let digest = hex::encode(Sha256::digest(&receipt_bytes));
+    let payload_digest = Digest32::blake3(b"AKG:PROVENANCE:RECEIPT:v1\0", &receipt_bytes);
+    let subject_digest = Digest32::blake3(
+        b"AKG:PROVENANCE:SUBJECT:v1\0",
+        verdict.receipt_id.as_bytes(),
+    );
+    let record_hash = Digest32::blake3(
+        b"AKG:PROVENANCE:VERDICT:v1\0",
+        format!("{}:{}:{}", verdict.receipt_id, verdict.overall, digest).as_bytes(),
+    );
+    let evidence_envelope = EvidenceEnvelope {
+        record_hash,
+        kind: verdict.kind.clone(),
+        subject: subject_digest,
+        payload_digest,
+        policy_digest: None,
+        causal_parents: Vec::new(),
+    };
+    let wormgraph_recorded = state.wormgraph.append_verified(evidence_envelope).await.is_ok();
     verdict.persistence = match &state.pool {
-        None => "NOT_PERFORMED".to_string(),
+        None => {
+            if wormgraph_recorded {
+                "WORMGRAPH_RECORDED".to_string()
+            } else {
+                "NOT_PERFORMED".to_string()
+            }
+        }
         Some(pool) => match record(pool, &verdict, &digest).await {
             Ok(()) => {
                 state
@@ -690,12 +836,7 @@ async fn verify_http(
                     let status = if raw.contains("another receipt") {
                         StatusCode::CONFLICT
                     } else {
-                        http_error::HttpApiError::new(
-                            StatusCode::BAD_REQUEST,
-                            locale,
-                            "METER_RECORD_FAILED",
-                            "verify.error.METER_RECORD_FAILED",
-                        )
+                        StatusCode::BAD_REQUEST
                     };
                     return (
                         status,
@@ -744,12 +885,7 @@ async fn verify_http(
                 let status = if raw.contains("another receipt") {
                     StatusCode::CONFLICT
                 } else {
-                    http_error::HttpApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        locale,
-                        "METER_RECORD_FAILED",
-                        "verify.error.METER_RECORD_FAILED",
-                    )
+                    StatusCode::BAD_REQUEST
                 };
                 return (
                     status,
@@ -836,6 +972,7 @@ mod tests {
             expect_invariant_version: None,
             anchor_checkpoint: None,
             anchor_inclusion: None,
+            pqc_envelope: None,
         };
         let verdict = judge(&request);
         assert_eq!(verdict.overall, "PASS");
@@ -880,6 +1017,7 @@ mod tests {
             expect_invariant_version: None,
             anchor_checkpoint: None,
             anchor_inclusion: None,
+            pqc_envelope: None,
         };
 
         let bare = judge(&request(None, None));
@@ -1024,6 +1162,7 @@ mod tests {
             }),
             caller_auth: Some(auth_key),
             tenant_rosters: None,
+            wormgraph: Arc::new(WormGraph::new()),
             cloud: CloudState::default(),
         };
 
@@ -1177,6 +1316,7 @@ mod tests {
             expect_invariant_version: None,
             anchor_checkpoint: None,
             anchor_inclusion: None,
+            pqc_envelope: None,
         };
 
         // Cross-tenant attempt: tenant A receipt against tenant B roster -> signer: FAIL.
@@ -1246,6 +1386,7 @@ mod tests {
             expect_invariant_version: expect_version.map(str::to_owned),
             anchor_checkpoint: None,
             anchor_inclusion: None,
+            pqc_envelope: None,
         };
 
         let ok = judge(&make_req(Some(arkhe_flow::GATE0_INVARIANT_VERSION)));
@@ -1339,6 +1480,7 @@ mod tests {
             platform: None,
             caller_auth: None,
             tenant_rosters: None,
+            wormgraph: Arc::new(WormGraph::new()),
             cloud: CloudState {
                 oidc: Some(oidc.clone()),
                 kms_keyring: None,
@@ -1565,6 +1707,7 @@ mod tests {
                 public_key_hex: op_pub,
             }),
             tenant_rosters: None,
+            wormgraph: Arc::new(WormGraph::new()),
             cloud: CloudState::default(),
         };
 

@@ -348,7 +348,7 @@ fn require_authenticated_tenant(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<String, (StatusCode, &'static str)> {
-    match crate::authenticate_request(state, headers)? {
+    match crate::authenticate_request(state, headers).map_err(|err| (err.status, err.code))? {
         Some(caller) => Ok(caller.tenant.unwrap_or(caller.seat)),
         None => {
             state

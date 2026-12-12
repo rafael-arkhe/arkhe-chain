@@ -7,12 +7,17 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+arkhe-core = { path = "../../../../kernel/arkhe-core" }
 arkhe-l10n = { path = "../../../../kernel/arkhe-l10n" }
 arkhe-platform = { path = "../arkhe-platform" }
 arkhe-flow = { path = "../arkhe-flow" }
+arkhe-verify-core = { path = "../../../../verification/crates/arkhe-verify-core", features = ["rbb-pqc"] }
+arkhe-wormgraph = { path = "../../../../evidence/arkhe-wormgraph" }
 axum.workspace = true
+blake3.workspace = true
 chrono.workspace = true
 clap.workspace = true
+fips204.workspace = true
 hex.workspace = true
 reqwest.workspace = true
 serde.workspace = true

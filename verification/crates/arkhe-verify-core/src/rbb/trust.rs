@@ -1,15 +1,91 @@
 //! Offline verification in TRUSTED_ATTESTATION mode. Trust is supplied by the host,
 //! never bootstrapped from witness keys or configuration inside an untrusted bundle.
-use super::{keccak, Envelope, Error, MLDSA_CONTEXT};
+use super::{
+    keccak, Envelope, Error, MLDSA65_PK_LEN, MLDSA65_SIG_LEN, MLDSA_CONTEXT, PROFILE_ID_MLDSA65,
+};
+#[cfg(feature = "rbb-legacy-mldsa44")]
+use super::{LEGACY_MLDSA44_PK_LEN, LEGACY_MLDSA44_SIG_LEN, PROFILE_ID_LEGACY_MLDSA44};
 use ed25519_dalek::{Signature, VerifyingKey};
+#[cfg(feature = "rbb-legacy-mldsa44")]
+use fips204::ml_dsa_44;
 use fips204::{
-    ml_dsa_44,
+    ml_dsa_65,
     traits::{SerDes, Verifier},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 pub const ATTEST_CONTEXT: &[u8] = b"ARKHE_RBB_ATTEST_V1";
+
+/// Registro canônico de contextos FIPS 204 compartilhado com `arkhe-verify-primitives`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Fips204Context {
+    LegacyEmpty,
+    WormgraphV1,
+    EvidentialV2,
+    AfirV2,
+    Rfc0002V1,
+    C2paClaimV1,
+    RbbEvidenceV3,
+    RbbAttestV1,
+}
+
+impl Fips204Context {
+    pub const fn as_bytes(self) -> &'static [u8] {
+        match self {
+            Self::LegacyEmpty => b"",
+            Self::WormgraphV1 => b"arkhe-wormgraph-v1",
+            Self::EvidentialV2 => b"arkhe-evidential-v2",
+            Self::AfirV2 => b"arkhe-afir-v2",
+            Self::Rfc0002V1 => b"arkhe-rfc0002-v1",
+            Self::C2paClaimV1 => b"arkhe-c2pa-claim-v1",
+            Self::RbbEvidenceV3 => MLDSA_CONTEXT,
+            Self::RbbAttestV1 => ATTEST_CONTEXT,
+        }
+    }
+
+    pub fn from_bytes(ctx: &[u8]) -> Option<Self> {
+        match ctx {
+            b"" => Some(Self::LegacyEmpty),
+            b"arkhe-wormgraph-v1" => Some(Self::WormgraphV1),
+            b"arkhe-evidential-v2" => Some(Self::EvidentialV2),
+            b"arkhe-afir-v2" => Some(Self::AfirV2),
+            b"arkhe-rfc0002-v1" => Some(Self::Rfc0002V1),
+            b"arkhe-c2pa-claim-v1" => Some(Self::C2paClaimV1),
+            MLDSA_CONTEXT => Some(Self::RbbEvidenceV3),
+            ATTEST_CONTEXT => Some(Self::RbbAttestV1),
+            _ => None,
+        }
+    }
+
+    pub fn is_registered(ctx: &[u8]) -> bool {
+        Self::from_bytes(ctx).is_some()
+    }
+}
+
+/// Verifica assinatura ML-DSA-65 isolada usando um contexto registrado em [`Fips204Context`].
+pub fn verify_mldsa65(
+    pk_bytes: &[u8],
+    message: &[u8],
+    sig_bytes: &[u8],
+    ctx: &[u8],
+) -> Result<(), Error> {
+    if !Fips204Context::is_registered(ctx) {
+        return Err(Error::Signature);
+    }
+    if pk_bytes.len() != MLDSA65_PK_LEN || sig_bytes.len() != MLDSA65_SIG_LEN {
+        return Err(Error::SignatureLength);
+    }
+    let pk = ml_dsa_65::PublicKey::try_from_bytes(
+        pk_bytes.try_into().map_err(|_| Error::SignatureLength)?,
+    )
+    .map_err(|_| Error::Signature)?;
+    let sig: [u8; MLDSA65_SIG_LEN] = sig_bytes.try_into().map_err(|_| Error::SignatureLength)?;
+    if !pk.verify(message, &sig, ctx) {
+        return Err(Error::Signature);
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +94,7 @@ pub struct HybridKey {
     pub mldsa: Vec<u8>,
 }
 
+/// Verifica assinatura híbrida Ed25519 + ML-DSA-65 (perfil padrão `profile_id == 2`).
 pub fn verify_hybrid(
     key: &HybridKey,
     digest: &[u8; 32],
@@ -25,7 +102,35 @@ pub fn verify_hybrid(
     ml: &[u8],
     ctx: &[u8],
 ) -> Result<(), Error> {
-    if ed.len() != 64 || ml.len() != 2420 || key.mldsa.len() != 1312 {
+    if !Fips204Context::is_registered(ctx) {
+        return Err(Error::Signature);
+    }
+    if ed.len() != 64 || ml.len() != MLDSA65_SIG_LEN || key.mldsa.len() != MLDSA65_PK_LEN {
+        return Err(Error::SignatureLength);
+    }
+    let ed_key = VerifyingKey::from_bytes(&key.ed25519).map_err(|_| Error::Signature)?;
+    let ed_sig = Signature::from_slice(ed).map_err(|_| Error::Signature)?;
+    ed_key
+        .verify_strict(digest, &ed_sig)
+        .map_err(|_| Error::Signature)?;
+    verify_mldsa65(&key.mldsa, digest, ml, ctx)
+}
+
+#[cfg(feature = "rbb-legacy-mldsa44")]
+fn verify_hybrid_legacy_mldsa44(
+    key: &HybridKey,
+    digest: &[u8; 32],
+    ed: &[u8],
+    ml: &[u8],
+    ctx: &[u8],
+) -> Result<(), Error> {
+    if !Fips204Context::is_registered(ctx) {
+        return Err(Error::Signature);
+    }
+    if ed.len() != 64
+        || ml.len() != LEGACY_MLDSA44_SIG_LEN
+        || key.mldsa.len() != LEGACY_MLDSA44_PK_LEN
+    {
         return Err(Error::SignatureLength);
     }
     let ed_key = VerifyingKey::from_bytes(&key.ed25519).map_err(|_| Error::Signature)?;
@@ -40,11 +145,29 @@ pub fn verify_hybrid(
             .map_err(|_| Error::SignatureLength)?,
     )
     .map_err(|_| Error::Signature)?;
-    let sig: [u8; 2420] = ml.try_into().map_err(|_| Error::SignatureLength)?;
+    let sig: [u8; LEGACY_MLDSA44_SIG_LEN] = ml.try_into().map_err(|_| Error::SignatureLength)?;
     if !pk.verify(digest, &sig, ctx) {
         return Err(Error::Signature);
     }
     Ok(())
+}
+
+/// Despacha verificação híbrida pelo `profile_id` do cabeçalho RBB.
+/// Somente aceita `profile_id == 1` (`ML-DSA-44`) quando `rbb-legacy-mldsa44` está habilitada.
+pub fn verify_hybrid_for_profile(
+    profile_id: u16,
+    key: &HybridKey,
+    digest: &[u8; 32],
+    ed: &[u8],
+    ml: &[u8],
+    ctx: &[u8],
+) -> Result<(), Error> {
+    match profile_id {
+        PROFILE_ID_MLDSA65 => verify_hybrid(key, digest, ed, ml, ctx),
+        #[cfg(feature = "rbb-legacy-mldsa44")]
+        PROFILE_ID_LEGACY_MLDSA44 => verify_hybrid_legacy_mldsa44(key, digest, ed, ml, ctx),
+        _ => Err(Error::Profile),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,7 +220,17 @@ fn digest(domain: &[u8], payload: &[u8]) -> [u8; 32] {
 
 impl Keyset {
     pub fn digest(&self) -> Result<[u8; 32], Error> {
-        if self.key.mldsa.len() != 1312 {
+        self.digest_for_profile(PROFILE_ID_MLDSA65)
+    }
+
+    pub fn digest_for_profile(&self, profile_id: u16) -> Result<[u8; 32], Error> {
+        let expected_pk_len = match profile_id {
+            PROFILE_ID_MLDSA65 => MLDSA65_PK_LEN,
+            #[cfg(feature = "rbb-legacy-mldsa44")]
+            PROFILE_ID_LEGACY_MLDSA44 => LEGACY_MLDSA44_PK_LEN,
+            _ => return Err(Error::Profile),
+        };
+        if self.key.mldsa.len() != expected_pk_len {
             return Err(Error::SignatureLength);
         }
         let mut out = Vec::new();
@@ -285,7 +418,7 @@ pub fn verify_attested_checkpoint(
         || assessment.anchor_code_hash != trust.anchor_code_hash
         || assessment.policy_catalog_digest != trust.policy_catalog_digest
         || assessment.envelope_commitment != env.commitment()?
-        || assessment.keyset_digest != keyset.digest()?
+        || assessment.keyset_digest != keyset.digest_for_profile(h.profile_id)?
         || keyset.org_id != h.org_id
         || keyset.version != h.keyset_version
         || keccak(&keyset.key.ed25519) != h.ed25519_key_id
@@ -318,7 +451,8 @@ pub fn verify_attested_checkpoint(
             return Err(Error::Time);
         }
     }
-    verify_hybrid(
+    verify_hybrid_for_profile(
+        h.profile_id,
         &keyset.key,
         &h.checkpoint_id()?,
         &env.ed25519_signature,
@@ -336,7 +470,8 @@ pub fn verify_attested_checkpoint(
             .iter()
             .find(|w| w.id == vote.witness_id)
             .ok_or(Error::Quorum)?;
-        verify_hybrid(
+        verify_hybrid_for_profile(
+            h.profile_id,
             &witness.key,
             &digest,
             &vote.ed25519_signature,

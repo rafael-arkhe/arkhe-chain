@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 arkhe-core = { path = "../../../kernel/arkhe-core" }
+arkhe-mmr = { path = "../arkhe-mmr" }
 blake3.workspace = true
 const-oid = "0.9.6"
 der = { version = "0.7.10", features = ["alloc", "oid"] }
@@ -23,14 +24,17 @@ x509-cert = { version = "0.2.5", default-features = false }
 
 [dev-dependencies]
 proptest = "=1.9.0"
-fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44"] }
+fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-65"] }
 
 [features]
 rbb-pqc = ["dep:fips204"]
+# Verificação somente-leitura para checkpoints históricos RBB (profile_id == 1, ML-DSA-44).
+# Nunca deve ser utilizada para assinar novos checkpoints.
+rbb-legacy-mldsa44 = ["rbb-pqc", "fips204/ml-dsa-44"]
 dev-simulated-zk = []
 
 [dependencies.fips204]
 version = "=0.4.6"
 optional = true
 default-features = false
-features = ["ml-dsa-44"]
+features = ["ml-dsa-65"]

@@ -486,7 +486,6 @@ name = "arkhe-learning"
 version = "0.1.0"
 dependencies = [
  "arkhe-cognition-sdk",
- "arkhe-world-model",
  "serde",
  "serde_json",
 ]
@@ -528,6 +527,17 @@ dependencies = [
  "arkhe-cognition-sdk",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "arkhe-mmr"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "hex",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -666,6 +676,7 @@ name = "arkhe-runtime"
 version = "0.1.0"
 dependencies = [
  "arkhe-agent",
+ "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
  "arkhe-core",
  "arkhe-exec-adapter",
@@ -800,6 +811,7 @@ name = "arkhe-verify-core"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-mmr",
  "blake3",
  "const-oid 0.9.6",
  "der 0.7.10",
