@@ -8,6 +8,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   # SOURCE_DATE_EPOCH é derivado do commit (reprodutibilidade)
   SOURCE_DATE_EPOCH: ${{ github.event.repository.pushed_at || github.event.pull_request.updated_at }}
@@ -20,9 +23,6 @@ jobs:
   # ---------------------------------------------------------------------------
   build:
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -70,7 +70,7 @@ jobs:
         run: |
           EPOCH=$(git log -1 --format=%ct)
           podman build \
-            --build-arg SOURCE_DATE_EPOCH=$EPOCH \
+            --build-arg SOURCE_DATE_EPOCH="$EPOCH" \
             --build-arg DEBIAN_SNAPSHOT=${{ env.DEBIAN_SNAPSHOT }} \
             --tag ${{ env.IMAGE_NAME }}:ci-${{ github.sha }} \
             --file Containerfile \
@@ -174,3 +174,6 @@ jobs:
         with:
           name: boot-log
           path: /tmp/boot.log
+
+  # Nota: o job de matriz `reprotest` por pacote foi removido até que o
+  # diretório `packages/` exista neste repositório.
