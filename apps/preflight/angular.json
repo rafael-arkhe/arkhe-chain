@@ -30,6 +30,9 @@
             "loader": {
               ".py": "text"
             },
+            "externalDependencies": [
+              "node:crypto"
+            ],
             "styles": [
               "src/styles.css"
             ],

@@ -1,0 +1,131 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: arkhe-billing-api
+  namespace: arkhe-verify-cloud
+  labels:
+    app: arkhe-billing-api
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: arkhe-billing-api
+  template:
+    metadata:
+      labels:
+        app: arkhe-billing-api
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8081"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: arkhe-billing-api
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: arkhe-billing-api
+      containers:
+        - name: billing
+          image: ghcr.io/rafael-arkhe/arkhe-billing-api:v0.1.0-alpha.1
+          imagePullPolicy: IfNotPresent
+          args: ["serve", "--bind", "0.0.0.0:8081"]
+          ports:
+            - name: http
+              containerPort: 8081
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: RUST_LOG
+              value: "info,arkhe_billing_api=info"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: arkhe-postgres-app
+                  key: uri
+            - name: ARKHE_OIDC_CONFIG
+              value: /etc/arkhe/oidc-config.json
+            - name: ARKHE_KMS_KEYRING
+              value: /etc/arkhe/kms-keyring.json
+            - name: ARKHE_RATE_LIMIT_CAPACITY
+              value: "60"
+            - name: ARKHE_RATE_LIMIT_RPS
+              value: "10"
+            - name: ARKHE_STRIPE_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: arkhe-stripe-billing
+                  key: secret_key
+            - name: ARKHE_STRIPE_ACCOUNT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: arkhe-stripe-billing
+                  key: account_id
+            - name: ARKHE_STRIPE_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: arkhe-stripe-billing
+                  key: webhook_secret
+            - name: ARKHE_BILLING_CURRENCY
+              value: "USD"
+            - name: ARKHE_BILLING_UNIT_PRICE_MINOR
+              value: "25"
+            - name: ARKHE_BILLING_ALLOWED_ORIGINS
+              value: "https://verify.arkhe.cloud"
+            - name: ARKHE_BILLING_SYNC_INTERVAL_SECS
+              value: "15"
+          volumeMounts:
+            - name: cloud-config
+              mountPath: /etc/arkhe
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 2
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+      volumes:
+        - name: cloud-config
+          configMap:
+            name: arkhe-verify-cloud-config
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi

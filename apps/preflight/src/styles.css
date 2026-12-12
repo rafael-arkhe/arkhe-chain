@@ -9,8 +9,8 @@
 
   body {
     font-family: var(--font-sans);
-    background-color: #090d16;
-    color: #e2e8f0;
+    background-color: #0d1322;
+    color: #dde2f8;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     min-height: 100vh;
@@ -51,4 +51,10 @@
   background: rgba(30, 41, 59, 0.7);
   backdrop-filter: blur(16px);
   border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.ambient-grid {
+  background-image:
+    radial-gradient(circle at 15% 15%, rgba(76, 215, 246, 0.06) 0%, transparent 40%),
+    radial-gradient(circle at 85% 80%, rgba(78, 222, 163, 0.04) 0%, transparent 45%);
 }
