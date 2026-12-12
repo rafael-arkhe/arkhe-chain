@@ -4,7 +4,7 @@
 //! persists them idempotently into `PgWormGraph` and `calibration_pairs`,
 //! materializes canonical `CalibrationReport` snapshots via
 //! `arkhe_metacognition::self_model::calibrate_history`, and serves constant-time
-//! unified assessments via `arkhe_metacognition::assess_with_calibration`.
+//! unified assessments via `arkhe_metacognition::assess_with_snapshot`.
 
 use crate::{
     http_error::{resolve_locale, HttpApiError},
@@ -17,12 +17,12 @@ use arkhe_cognition_sdk::{
 use arkhe_core::{canonical::encode_value, worker::WorkerExecutionRecord};
 use arkhe_l10n::Locale;
 use arkhe_metacognition::{
-    assess_with_calibration,
+    assess_with_snapshot,
     self_model::{
         calibrate_history, outcome_payload_digest, prediction_payload_digest, CalibrationReport,
         HistoryStatus, ResolvedPrediction, CALIBRATION_REPORT_KIND, OUTCOME_KIND, PREDICTION_KIND,
     },
-    CalibrationContext, SelfAssessment,
+    CalibrationSnapshotContext, SelfAssessment,
 };
 use arkhe_wormgraph::postgres::{
     calibration::{CalibrationPairRow, CalibrationSnapshotRow},
@@ -277,8 +277,8 @@ impl CalibrationProjectionService {
             record_bytes_hex: hex::encode(&record_bytes),
             payload_bytes_hex: hex::encode(&payload_bytes),
         };
-        let meta_bytes =
-            serde_json::to_vec(&stored_meta).map_err(|e| CalibrationError::Storage(e.to_string()))?;
+        let meta_bytes = serde_json::to_vec(&stored_meta)
+            .map_err(|e| CalibrationError::Storage(e.to_string()))?;
 
         self.store
             .commit_calibration_prediction(&envelope, &meta_bytes)
@@ -543,8 +543,8 @@ impl CalibrationProjectionService {
             record_bytes_hex: hex::encode(&pred_record_bytes),
             payload_bytes_hex: hex::encode(&pred_payload_bytes),
         };
-        let meta_bytes =
-            serde_json::to_vec(&stored_meta).map_err(|e| CalibrationError::Storage(e.to_string()))?;
+        let meta_bytes = serde_json::to_vec(&stored_meta)
+            .map_err(|e| CalibrationError::Storage(e.to_string()))?;
 
         let pair = CalibrationPairRow {
             cohort_digest,
@@ -680,8 +680,9 @@ impl CalibrationProjectionService {
         else {
             return Ok(None);
         };
-        let report: CalibrationReport = serde_json::from_slice(&bytes)
-            .map_err(|e| CalibrationError::Storage(format!("corrupt CalibrationReport JSON: {e}")))?;
+        let report: CalibrationReport = serde_json::from_slice(&bytes).map_err(|e| {
+            CalibrationError::Storage(format!("corrupt CalibrationReport JSON: {e}"))
+        })?;
         let summary = SnapshotSummary {
             cohort_digest: row.cohort_digest,
             snapshot_sequence: row.snapshot_sequence,
@@ -697,7 +698,7 @@ impl CalibrationProjectionService {
 
     /// Hot-path unified assessment: fetches ONLY the latest cohort snapshot and
     /// candidate `evidence_refs` envelopes in constant time (never scanning
-    /// `calibration_pairs`) and invokes `arkhe_metacognition::assess_with_calibration`.
+    /// `calibration_pairs`) and invokes `arkhe_metacognition::assess_with_snapshot`.
     pub async fn assess_with_projection(
         &self,
         cohort_digest: Digest32,
@@ -737,11 +738,11 @@ impl CalibrationProjectionService {
 
         let reader = SnapshotReader::from_snapshot(snapshot_envelopes)
             .map_err(|e| CalibrationError::Storage(format!("snapshot build failed: {e}")))?;
-        let (assessment, worker_record) = assess_with_calibration(
+        let (assessment, worker_record) = assess_with_snapshot(
             input_digest,
             output_digest,
             evidence_refs,
-            Some(CalibrationContext {
+            Some(CalibrationSnapshotContext {
                 report: report_opt.as_ref(),
                 predicted_bps,
                 evidence: &reader,

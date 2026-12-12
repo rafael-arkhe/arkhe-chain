@@ -2,9 +2,9 @@
 
 use arkhe_cognition_sdk::{CanonicalEncode, Digest32, EvidenceReader};
 use arkhe_metacognition::{
-    assess_with_calibration,
+    assess_with_snapshot,
     self_model::{CalibrationReport, HistoryStatus},
-    CalibrationContext,
+    CalibrationSnapshotContext,
 };
 use arkhe_runtime::calibration::{
     self, cohort_digest_for_id, CalibrationEndpoint, CalibrationError,
@@ -115,7 +115,9 @@ async fn calibration_e2e_ingestion_replay_restart_rls_tamper_and_http_assess() {
     for _ in 0..6 {
         let svc = service.clone();
         let req = intra_pair_2.clone();
-        handles.push(tokio::spawn(async move { svc.ingest_pair(&req).await.unwrap() }));
+        handles.push(tokio::spawn(
+            async move { svc.ingest_pair(&req).await.unwrap() },
+        ));
     }
     let mut results = Vec::new();
     for h in handles {
@@ -309,7 +311,7 @@ async fn calibration_e2e_ingestion_replay_restart_rls_tamper_and_http_assess() {
     assert_eq!(history[0].sample_count, 1);
     assert_eq!(history[3].sample_count, 4);
 
-    // 8. Tampered report rejection in assess_with_calibration.
+    // 8. Tampered report rejection in assess_with_snapshot.
     let (_, report, report_env) = restarted_service
         .latest_snapshot(cohort_digest)
         .await
@@ -320,11 +322,11 @@ async fn calibration_e2e_ingestion_replay_restart_rls_tamper_and_http_assess() {
     tampered_json["bins"][7]["observed_success_bps"] = json!(9999);
     let tampered_report: CalibrationReport = serde_json::from_value(tampered_json).unwrap();
     let reader = EvidenceReader::from_snapshot(vec![report_env]).unwrap();
-    let (tampered_assess, _) = assess_with_calibration(
+    let (tampered_assess, _) = assess_with_snapshot(
         cohort_digest,
         Digest32::blake3(b"test:out", b"tampered"),
         vec![],
-        Some(CalibrationContext {
+        Some(CalibrationSnapshotContext {
             report: Some(&tampered_report),
             predicted_bps: 7500,
             evidence: &reader,

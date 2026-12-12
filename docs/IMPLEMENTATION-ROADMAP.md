@@ -48,7 +48,7 @@ calcula Brier/ECE históricos com vínculos entre previsão, resultado e evidên
 `calibration_pairs` e `calibration_snapshots` (append-only com RLS por tenant no
 PostgreSQL) persistem ingestões idempotentes nativas e do outbox do Intra via
 `HostAdmission` em `orchestration/arkhe-runtime/src/calibration.rs`; e
-`assess_with_calibration` consome o `CalibrationReport` materializado em tempo
+`assess_with_snapshot` consome o `CalibrationReport` materializado em tempo
 constante com verificação de digest e sinalização explícita de `history_digest`
 e contagem de amostras. Testes unitários e de integração com PostgreSQL 16 real
 validam métricas, replay, reinício, RLS e rejeição de adulterações. O contrato

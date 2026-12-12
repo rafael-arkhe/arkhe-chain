@@ -58,11 +58,11 @@ O fluxo unificado de projeção persistente no host funciona em duas camadas:
    append-only `calibration_pairs` (com RLS por tenant), executam
    `self_model::calibrate_history` e gravam o `CalibrationReport` canônico e o
    `WorkerExecutionRecord` em `calibration_snapshots`.
-2. **Avaliação em tempo constante (`assess_with_calibration`)**: a rota
+2. **Avaliação em tempo constante (`assess_with_snapshot`)**: a rota
    `/v1/calibration/assess` e `CalibrationProjectionService::assess_with_projection`
    consultam apenas o snapshot mais recente da coorte (`O(1)`) e os envelopes das
    `evidence_refs` candidatas, constroem um `EvidenceReader` imutável e chamam
-   `arkhe_metacognition::assess_with_calibration`. A metacognição verifica
+   `arkhe_metacognition::assess_with_snapshot`. A metacognição verifica
    `CalibrationReport::object_digest()` contra o envelope no snapshot antes de
    derivar `confidence_bps` da faixa correspondente (`observed_success_bps`) e
    calcula `evidence_coverage_bps` a partir das `evidence_refs` verificadas,

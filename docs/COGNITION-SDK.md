@@ -56,7 +56,7 @@ descritiva (Brier/ECE) sobre pares autenticados pelo host (`HostAdmission`),
 materializados em projeções append-only no PostgreSQL (`calibration_pairs` e
 `calibration_snapshots`) pelo serviço `CalibrationProjectionService` em
 `orchestration/arkhe-runtime/src/calibration.rs`. A função metacognitiva
-`assess_with_calibration` verifica o digest do `CalibrationReport` persistido
+`assess_with_snapshot` verifica o digest do `CalibrationReport` persistido
 contra o snapshot imutável `EvidenceReader` em tempo constante para derivar
 `confidence_bps` e `evidence_coverage_bps` (falhando fechado para `None` quando
 ausente, adulterado ou com `InsufficientHistory`), enquanto `assess` sem contexto

@@ -206,11 +206,11 @@ fn unified_assess_derives_empirical_confidence_and_evidence_coverage() {
     let reader = EvidenceReader::from_snapshot(vec![report_envelope, cited_a_envelope]).unwrap();
 
     // Hot-path assess only receives the report envelope + candidate refs, NOT raw history.
-    let (assessment, record) = arkhe_metacognition::assess_with_calibration(
+    let (assessment, record) = arkhe_metacognition::assess_with_snapshot(
         cohort(),
         Digest32::blake3(b"test:out", b"1"),
         vec![cited_a, cited_missing],
-        Some(arkhe_metacognition::CalibrationContext {
+        Some(arkhe_metacognition::CalibrationSnapshotContext {
             report: Some(&report),
             predicted_bps: 7500,
             evidence: &reader,
@@ -219,6 +219,16 @@ fn unified_assess_derives_empirical_confidence_and_evidence_coverage() {
     // 3/4 successes in bin 7000..=7999 -> 7500 bps.
     assert_eq!(assessment.confidence_bps, Some(7500));
     assert_eq!(record.confidence_bps, Some(7500));
+    assert_eq!(
+        assessment.calibration_status,
+        HistoryStatus::DescriptiveMetricsAvailable
+    );
+    assert_eq!(assessment.sample_count, 4);
+    assert_eq!(assessment.brier_score_ppm, report.brier_score_ppm());
+    assert_eq!(
+        assessment.expected_calibration_error_bps,
+        report.expected_calibration_error_bps()
+    );
     // 1 of 2 candidate evidence_refs verified in snapshot -> 5000 bps.
     assert_eq!(assessment.evidence_coverage_bps, Some(5000));
     assert!(assessment
@@ -228,11 +238,11 @@ fn unified_assess_derives_empirical_confidence_and_evidence_coverage() {
     assert!(record.evidence_refs.contains(&report_digest));
 
     // Empty candidate refs -> evidence_coverage_bps is None.
-    let (no_refs, _) = arkhe_metacognition::assess_with_calibration(
+    let (no_refs, _) = arkhe_metacognition::assess_with_snapshot(
         cohort(),
         Digest32::blake3(b"test:out", b"2"),
         vec![],
-        Some(arkhe_metacognition::CalibrationContext {
+        Some(arkhe_metacognition::CalibrationSnapshotContext {
             report: Some(&report),
             predicted_bps: 7500,
             evidence: &reader,
@@ -242,11 +252,11 @@ fn unified_assess_derives_empirical_confidence_and_evidence_coverage() {
     assert_eq!(no_refs.evidence_coverage_bps, None);
 
     // Empty bin (2000..=2999 has 0 samples) -> fails closed to None.
-    let (empty_bin, _) = arkhe_metacognition::assess_with_calibration(
+    let (empty_bin, _) = arkhe_metacognition::assess_with_snapshot(
         cohort(),
         Digest32::blake3(b"test:out", b"3"),
         vec![cited_a],
-        Some(arkhe_metacognition::CalibrationContext {
+        Some(arkhe_metacognition::CalibrationSnapshotContext {
             report: Some(&report),
             predicted_bps: 2500,
             evidence: &reader,
@@ -274,11 +284,11 @@ fn unified_assess_fails_closed_on_tampered_or_insufficient_report() {
     let reader = EvidenceReader::from_snapshot(vec![insuf_env]).unwrap();
 
     // InsufficientHistory -> confidence_bps is None, staleness surfaced.
-    let (assessment, _) = arkhe_metacognition::assess_with_calibration(
+    let (assessment, _) = arkhe_metacognition::assess_with_snapshot(
         cohort(),
         Digest32::blake3(b"test:out", b"insuf"),
         vec![],
-        Some(arkhe_metacognition::CalibrationContext {
+        Some(arkhe_metacognition::CalibrationSnapshotContext {
             report: Some(&insufficient),
             predicted_bps: 8100,
             evidence: &reader,
@@ -295,11 +305,11 @@ fn unified_assess_fails_closed_on_tampered_or_insufficient_report() {
     json_val["status"] = serde_json::json!("DescriptiveMetricsAvailable");
     let tampered: arkhe_metacognition::self_model::CalibrationReport =
         serde_json::from_value(json_val).unwrap();
-    let (tampered_assessment, _) = arkhe_metacognition::assess_with_calibration(
+    let (tampered_assessment, _) = arkhe_metacognition::assess_with_snapshot(
         cohort(),
         Digest32::blake3(b"test:out", b"tampered"),
         vec![],
-        Some(arkhe_metacognition::CalibrationContext {
+        Some(arkhe_metacognition::CalibrationSnapshotContext {
             report: Some(&tampered),
             predicted_bps: 8100,
             evidence: &reader,
@@ -309,4 +319,57 @@ fn unified_assess_fails_closed_on_tampered_or_insufficient_report() {
     assert!(tampered_assessment
         .uncertainty
         .contains("verification failed"));
+}
+
+#[test]
+fn assess_with_calibration_reports_empirical_metrics_and_insufficient_history() {
+    use arkhe_metacognition::{assess_with_calibration, CalibrationContext};
+
+    let input_digest = Digest32::blake3(b"test:in", b"query-1");
+    let output_digest = Digest32::blake3(b"test:out", b"answer-1");
+
+    // Sufficient resolved cohort: perfect calibration (Brier = 0, ECE = 0).
+    let (samples, records) = fixture(&[(0, false), (10_000, true), (10_000, true)]);
+    let reader = EvidenceReader::from_snapshot(records).unwrap();
+    let ctx = CalibrationContext {
+        cohort: cohort(),
+        minimum_samples: 3,
+        samples: &samples,
+        evidence: &reader,
+    };
+    let (assessment, wer) =
+        assess_with_calibration(input_digest, output_digest, vec![], Some(&ctx)).unwrap();
+    assert_eq!(
+        assessment.calibration_status,
+        HistoryStatus::DescriptiveMetricsAvailable
+    );
+    assert_eq!(assessment.brier_score_ppm, Some(0));
+    assert_eq!(assessment.expected_calibration_error_bps, Some(0));
+    assert_eq!(assessment.confidence_bps, Some(10_000));
+    assert_eq!(assessment.evidence_coverage_bps, Some(10_000));
+    assert_eq!(wer.confidence_bps, Some(10_000));
+    assert!(assessment.uncertainty.contains("calibrated_cohort"));
+    assert_eq!(wer.evidence_refs.len(), 1);
+
+    // Below minimum sample threshold: explicit insufficient_history and None confidence.
+    let insufficient_ctx = CalibrationContext {
+        cohort: cohort(),
+        minimum_samples: 10,
+        samples: &samples,
+        evidence: &reader,
+    };
+    let (low_assessment, low_wer) =
+        assess_with_calibration(input_digest, output_digest, vec![], Some(&insufficient_ctx))
+            .unwrap();
+    assert_eq!(
+        low_assessment.calibration_status,
+        HistoryStatus::InsufficientHistory
+    );
+    assert_eq!(low_assessment.confidence_bps, None);
+    assert_eq!(low_wer.confidence_bps, None);
+    assert_eq!(low_assessment.evidence_coverage_bps, Some(3000));
+    assert!(low_assessment.uncertainty.contains("insufficient_history"));
+    assert!(low_assessment
+        .uncertainty
+        .contains("3 of 10 resolved cohort samples"));
 }
