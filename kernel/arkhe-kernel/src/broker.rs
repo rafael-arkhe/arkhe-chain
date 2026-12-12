@@ -140,6 +140,15 @@ pub trait CapabilityExecutor {
     ) -> Result<Vec<u8>, String> {
         self.execute(intent)
     }
+    /// Optional idempotent upstream status probe for reconciling `UNCERTAIN` dispatch slots.
+    fn probe_status(
+        &mut self,
+        _caller: &str,
+        _operation_id: Digest32,
+        _binding: Digest32,
+    ) -> Option<Result<UpstreamStatus, String>> {
+        None
+    }
 }
 
 #[cfg(feature = "sqlite-broker")]
@@ -330,9 +339,6 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
             journal,
             executor,
         }
-    }
-    pub fn set_emergency_stop(&mut self, enabled: bool) {
-        self.gate.set_emergency_stop(enabled);
     }
     /// AP2-validated path. The required Payment predicate is checked by the
     /// gate; no local mandate is substituted for AP2 protocol validation.

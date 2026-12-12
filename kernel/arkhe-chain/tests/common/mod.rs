@@ -167,8 +167,11 @@ fn judged(
         other => panic!("no test key for {other}"),
     };
     arkhe_chain::sign_mldsa(&mut bare, &seed).unwrap();
-    let mut gate = ContainmentGate::new(DevPolicyResolver);
-    gate.set_emergency_stop(emergency_stop);
+    let gate = if emergency_stop {
+        ContainmentGate::new_halted(DevPolicyResolver)
+    } else {
+        ContainmentGate::new(DevPolicyResolver)
+    };
     let source = Source(policy(allow));
     let verdict: DecisionVerdict = gate
         .decide_event(
