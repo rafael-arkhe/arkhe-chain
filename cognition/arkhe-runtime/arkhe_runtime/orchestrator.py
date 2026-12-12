@@ -13,7 +13,12 @@ import numpy as np
 from arkhe_runtime.affect import AffectiveController
 from arkhe_runtime.decision import CausalDecisionEngine
 from arkhe_runtime.driver import IntrinsicDriver
-from arkhe_runtime.embodiment import EtherCatHumanoidBody, SimulatedBody, sensory_energy
+from arkhe_runtime.embodiment import (
+    EtherCatHumanoidBody,
+    SimulatedBody,
+    decode_obstacle_map,
+    sensory_energy,
+)
 from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.hierarchy import HierarchicalPlanner
 from arkhe_runtime.lifelong import LifelongProjector
@@ -58,6 +63,7 @@ class AgenticCognitiveCycle:
         bonuses: dict | None = None,
         prediction_error: float | None = None,
         modalities: dict | None = None,
+        perception_snapshot: dict | None = None,
         external_goal: str | None = None,
         mutate: bool = False,
     ) -> dict:
@@ -83,7 +89,13 @@ class AgenticCognitiveCycle:
                 prediction_error = self.curiosity.learn(self._previous_latent, latent)
             else:
                 prediction_error = self.curiosity.disagreement(self._previous_latent, latent)
-        energy = float(np.tanh(sensory_energy(modalities)))
+        effective_modalities = dict(modalities) if modalities else {}
+        if perception_snapshot is not None and isinstance(perception_snapshot.get("vision"), dict):
+            vision_payload = dict(perception_snapshot["vision"])
+            vision_payload.setdefault("vision_stale", bool(perception_snapshot.get("vision_stale", False)))
+            effective_modalities["vision_snapshot"] = vision_payload
+        obstacle_map = decode_obstacle_map(effective_modalities)
+        energy = float(np.tanh(sensory_energy(effective_modalities)))
         drive = self.driver.propose(
             anchor=anchor,
             arousal=self.affect.arousal,
@@ -119,6 +131,7 @@ class AgenticCognitiveCycle:
             "curiosity_bonus": bonuses,
             "prediction_error": float(prediction_error),
             "sensory_energy": energy,
+            "obstacle_map": obstacle_map,
             "goal": drive,
             "plan": hierarchy,
             "action": action,
@@ -133,9 +146,16 @@ class AgenticCognitiveCycle:
         peers: list[dict] | None = None,
         modalities: dict | None = None,
         external_goal: str | None = None,
+        perception_snapshot: dict | None = None,
     ) -> dict:
         self.step_index += 1
-        decision = self.decide(telemetry, modalities=modalities, external_goal=external_goal, mutate=True)
+        decision = self.decide(
+            telemetry,
+            modalities=modalities,
+            perception_snapshot=perception_snapshot,
+            external_goal=external_goal,
+            mutate=True,
+        )
         anchor = decision["anchor"]
         raw = decision["raw"]
         latent = decision["latent"]
@@ -232,5 +252,10 @@ class AgenticCognitiveCycle:
             "embodiment_33dof": predicted_next.get("ethercat_33dof"),
             "purge_policy": {"utilities": meu, "selected": purge, "probabilities": probs},
             "sensory_energy": energy,
+            "obstacle_count": (
+                len(decision["obstacle_map"].obstacles)
+                if decision["obstacle_map"] is not None
+                else 0
+            ),
             "ethics_intact": self.ethics.intact(),
         }
