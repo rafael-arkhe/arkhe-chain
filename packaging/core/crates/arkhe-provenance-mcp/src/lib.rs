@@ -92,6 +92,8 @@ pub fn router_with(state: AppState) -> Router {
         .route("/metrics", get(cloud::metrics_http))
         .route("/v1/verify", post(verify_http))
         .route("/v1/auth/revoke", post(cloud::revoke_token_http))
+        .route("/v1/billing/plans", get(cloud::billing_plans_http))
+        .route("/v1/billing/portal", get(cloud::billing_portal_http))
         .route("/v1/billing/webhooks/stripe", post(cloud::stripe_webhook_http))
         .with_state(state)
 }
@@ -1328,6 +1330,8 @@ mod tests {
             currency: "USD".into(),
             unit_price_minor: 50,
             webhook_tolerance_seconds: 300,
+            payment_links: BTreeMap::new(),
+            customer_portal_url: None,
         };
         let state = AppState {
             pool: None,

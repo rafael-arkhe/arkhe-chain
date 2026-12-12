@@ -624,8 +624,6 @@ mod tests {
             obligations: registry.obligations.clone(),
             permitted_obligations: registry.permitted_obligations.clone(),
             require_zk: true,
-            trusted_sbom_issuers: BTreeMap::new(),
-            sbom_issuer_threshold: 1,
             zk_config: Some(ZkLicenseConfig {
                 pinned_image_id: spdx_zk::guest_image_id(),
                 prover_public_key: prover_key.verifying_key().to_bytes(),
@@ -740,8 +738,6 @@ mod tests {
             obligations: registry.obligations.clone(),
             permitted_obligations: registry.permitted_obligations.clone(),
             require_zk: true,
-            trusted_sbom_issuers: BTreeMap::new(),
-            sbom_issuer_threshold: 1,
             zk_config: Some(ZkLicenseConfig {
                 pinned_image_id: spdx_zk::guest_image_id(),
                 prover_public_key: prover_key.verifying_key().to_bytes(),
