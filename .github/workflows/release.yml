@@ -6,9 +6,19 @@ on:
       - "v[0-9]+.[0-9]+.[0-9]+"
 
 permissions:
-  contents: write
-  packages: write
-  id-token: write   # crates.io + Cosign
+  contents: read
+
+env:
+  CRATE_PUBLISH_ORDER: >-
+    arkhe-ai-context
+    arkhe-ai-routing
+    arkhe-ai-core
+    arkhe-ai-verify
+    arkhe-code-review
+    arkhe-os-wormgraph
+    arkhe-replay
+    arkhe-exec
+    arkhe-cli-tui
 
 jobs:
   validate:
@@ -18,7 +28,10 @@ jobs:
     outputs:
       version: ${{ steps.extract.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - id: extract
         run: |
           set -euo pipefail
@@ -26,10 +39,41 @@ jobs:
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "❌ Versão não-estável: $VERSION"; exit 1
           fi
-          CARGO_VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
-          if [ "$CARGO_VERSION" != "$VERSION" ]; then
-            echo "❌ Cargo.toml ($CARGO_VERSION) ≠ tag ($VERSION)"; exit 1
-          fi
+          RELEASE_VERSION="$VERSION" python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          expected_version = os.environ["RELEASE_VERSION"]
+          order = os.environ["CRATE_PUBLISH_ORDER"].split()
+          meta = json.loads(
+              subprocess.check_output(
+                  ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                  text=True,
+              )
+          )
+          packages = {pkg["name"]: pkg["version"] for pkg in meta["packages"]}
+
+          missing = [crate for crate in order if crate not in packages]
+          if missing:
+              print(f"❌ Crates ausentes no cargo metadata: {', '.join(missing)}", file=sys.stderr)
+              sys.exit(1)
+
+          mismatched = [
+              f"{crate}={packages[crate]}"
+              for crate in order
+              if packages[crate] != expected_version
+          ]
+          if mismatched:
+              print(
+                  f"❌ Versão divergente da tag {expected_version}: {', '.join(mismatched)}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          print(f"✅ Validados {len(order)} crates na versão {expected_version}")
+          PY
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
   build:
@@ -50,27 +94,35 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: "Cross-compile deps"
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu
-      - run: cargo build --release --workspace --target ${{ matrix.target }}
+      - name: "Build workspace release binaries"
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --workspace --target "$TARGET"
       - name: "Empacotar binários"
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
+          set -euo pipefail
           mkdir -p dist
-          for bin in arkhe arkhe-tui arkhe-mcp arkhe-verify; do
-            if [ -f "target/${{ matrix.target }}/release/$bin" ]; then
-              cp "target/${{ matrix.target }}/release/$bin" \
-                 "dist/${bin}-${{ matrix.target }}"
+          for bin in arkhe arkhe-os arkhe-tui arkhe-mcp arkhe-verify; do
+            if [ -f "target/${TARGET}/release/${bin}" ]; then
+              cp "target/${TARGET}/release/${bin}" \
+                 "dist/${bin}-${TARGET}"
             fi
           done
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: binaries-${{ matrix.target }}
           path: dist/*
@@ -82,15 +134,18 @@ jobs:
     timeout-minutes: 20
     needs: validate
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - run: cargo install cargo-sbom --locked
       - run: cargo sbom --output-format spdx_json_2_3 > sbom.spdx.json
       - run: cargo sbom --output-format cyclone_dx_json_1_4 > sbom.cdx.json
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sbom
           path: sbom.*
+          if-no-files-found: error
 
   publish-crates:
     name: "publish crates.io"
@@ -98,24 +153,23 @@ jobs:
     timeout-minutes: 30
     needs: [validate, build]
     environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: rust-lang/crates-io-auth-action@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
       - name: "Publish workspace crates em ordem"
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
+          set -euo pipefail
           # Ordem de dependências — cada crate publica após os seus deps
-          ORDER=(
-            arkhe-ai-context arkhe-ai-routing arkhe-ai-core
-            arkhe-ai-verify arkhe-code-review-diff arkhe-code-review-static
-            arkhe-code-review-context arkhe-code-review-judge
-            arkhe-code-review-agents arkhe-code-review-core arkhe-code-review
-            arkhe-os-wormgraph arkhe-replay arkhe-exec
-            arkhe-ego arkhe-gemma arkhe-mcp-server arkhe-cli-tui
-          )
+          read -r -a ORDER <<< "$CRATE_PUBLISH_ORDER"
           for crate in "${ORDER[@]}"; do
             echo "→ $crate"
             cargo publish -p "$crate" --locked || {
@@ -129,16 +183,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     needs: [validate, build]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: sigstore/cosign-installer@v3
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.7.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v7
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: build-cli
         with:
           context: .
@@ -149,25 +209,51 @@ jobs:
             ghcr.io/${{ github.repository_owner }}/arkhe-cli:latest
           provenance: true
           sbom: true
-      - run: |
-          cosign sign --yes \
-            "ghcr.io/${{ github.repository_owner }}/arkhe-cli@${{ steps.build-cli.outputs.digest }}"
+      - name: "Sign container image with Cosign"
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          IMAGE_DIGEST: ${{ steps.build-cli.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes "ghcr.io/${REPO_OWNER}/arkhe-cli@${IMAGE_DIGEST}"
 
   release:
     name: "GitHub Release"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: [validate, build, sbom]
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
-      - uses: softprops/action-gh-release@v3
+      - name: "Gerar e validar SHA256SUMS"
+        run: |
+          set -euo pipefail
+          cd dist
+          mapfile -t FILES < <(find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -printf '%P\n' | sort)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "❌ Nenhum artefato encontrado em dist/" >&2
+            exit 1
+          fi
+          sha256sum "${FILES[@]}" > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          cat SHA256SUMS
+      - name: "Gerar atestação SLSA de proveniência"
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             dist/*
-            dist/sbom.spdx.json
-            dist/sbom.cdx.json
+            dist/SHA256SUMS
