@@ -1,3 +1,0 @@
-[submodule "environments/arkhe-chain"]
-	path = environments/arkhe-chain
-	url = https://github.com/rafael-arkhe/arkhe-chain.git

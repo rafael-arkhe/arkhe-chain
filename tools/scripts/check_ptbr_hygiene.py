@@ -53,6 +53,7 @@ SELF_EXEMPT_SUFFIXES = (
     "scripts/ci/check_ptbr_localization.mjs",
     "scripts/check-pt-br-localization.mjs",
     "scripts/check_i18n_catalogs.mjs",
+    "scripts/ci/check_i18n_catalogs.mjs",
     "packages/i18n-pt-br/src/glossary.ts",
     "packages/i18n-pt-br/tests/i18n.test.mjs",
 )
@@ -683,7 +684,7 @@ def collect_violations(root: Path, files: list[str]) -> list[Violation]:
         except OSError:
             continue
 
-        if is_html and not rel.startswith("i18n/templates/"):
+        if is_html and not rel.startswith(("i18n/templates/", "os/i18n/templates/")):
             violations.extend(check_html_lang(rel, text))
 
         if is_term_target:
