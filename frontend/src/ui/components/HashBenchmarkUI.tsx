@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { Play, Loader2, AlertCircle } from 'lucide-react';
 import { computeHash } from '../../gpu/hash';
 
@@ -10,7 +10,9 @@ interface BenchmarkRow {
 }
 
 export default function HashBenchmarkUI() {
+  const dataSizeId = useId();
   const [dataSize, setDataSize] = useState<number>(1024 * 1024 * 10); // 10MB default
+  const dataSizeMb = Math.round(dataSize / 1024 / 1024);
   const [results, setResults] = useState<BenchmarkRow[]>([]);
   const [isHashing, setIsHashing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -62,20 +64,21 @@ export default function HashBenchmarkUI() {
 
       <div className="space-y-2">
         <div className="flex items-center justify-between text-xs">
-          <label htmlFor="benchmark-size" className="font-medium text-on-surface-variant">
+          <label htmlFor={dataSizeId} className="font-medium text-on-surface-variant">
             Tamanho dos Dados
           </label>
           <span className="font-code-sm tabular-nums text-tertiary">
-            {Math.round(dataSize / 1024 / 1024)} MB
+            {dataSizeMb} MB
           </span>
         </div>
         <input
-          id="benchmark-size"
+          id={dataSizeId}
           type="range"
           min={1024 * 1024}
           max={1024 * 1024 * 64}
           step={1024 * 1024}
           value={dataSize}
+          aria-valuetext={`${dataSizeMb} MB`}
           onChange={(e) => setDataSize(parseInt(e.target.value, 10))}
           className="w-full accent-[#7c3aed]"
         />
