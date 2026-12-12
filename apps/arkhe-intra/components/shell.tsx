@@ -77,17 +77,6 @@ const GOVTECH_GROUPS: readonly {
       { tab: 'evidence', label: 'Evidências', Icon: Fingerprint, matches: ['evidence'] },
     ],
   },
-  {
-    label: 'Evolução',
-    links: [
-      ['/desenvolvimento', 'Desenvolvimento Arkhe', Sparkles],
-      ['/bancada', 'Bancada Arkhe', PanelsTopLeft],
-      ['/avaliacoes', 'Avaliações de capacidade', Fingerprint],
-      ...(process.env.NODE_ENV !== 'production'
-        ? ([['/cockpit', 'Componentes · Cockpit', Layers]] as const)
-        : []),
-    ],
-  },
 ];
 
 function surfaceIcon(surface: SurfaceId) {

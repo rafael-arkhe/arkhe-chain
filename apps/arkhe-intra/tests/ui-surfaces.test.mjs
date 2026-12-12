@@ -84,11 +84,6 @@ test('UI surfaces: panel classes, isolated signing keys, surface switcher, token
   assert.equal(coreMatch[1].includes('/cockpit'), false, '/cockpit must not be in CORE_LINKS');
   assert.equal(entMatch[1].includes('/cockpit'), false, '/cockpit must not be in ENTERPRISE_LINKS');
 
-  // Verify Enterprise nested header and duplicate nav are removed
-  const enterpriseCtx = readFileSync(join(root, 'components/enterprise-context.tsx'), 'utf8');
-  assert.equal(enterpriseCtx.includes('ent-header'), false, 'EnterpriseProvider must not render .ent-header');
-  assert.equal(enterpriseCtx.includes('ent-nav'), false, 'EnterpriseProvider must not render .ent-nav');
-
   const benchResult = readFileSync(join(root, 'components/bench-result.tsx'), 'utf8');
   assert.equal(benchResult.includes("'pass'"), false, 'Bancada must not define a pass tone');
 

@@ -1,5 +1,7 @@
 'use client';
 import { createContext, useContext } from 'react';
+import Link from 'next/link';
+import { usePathname } from 'next/navigation';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Building2, Fingerprint, Settings2, ScanLine } from 'lucide-react';
 import { api } from '@/lib/client';
