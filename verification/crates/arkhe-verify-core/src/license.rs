@@ -358,6 +358,8 @@ mod tests {
             obligations: registry.obligations.clone(),
             permitted_obligations: registry.permitted_obligations.clone(),
             require_zk: true,
+            trusted_sbom_issuers: BTreeMap::new(),
+            sbom_issuer_threshold: 0,
             zk_config: Some(ZkLicenseConfig {
                 pinned_image_id: spdx_zk::guest_image_id(),
                 prover_public_key: prover_key.verifying_key().to_bytes(),
@@ -371,6 +373,7 @@ mod tests {
         let input = LicenseInput {
             spdx_json: sample_spdx(&artifact, "MIT AND Apache-2.0"),
             artifact,
+            sbom_signatures: vec![],
         };
         let sbom_sig = spdx_zk::sign_sbom_digest(input.sbom_digest(), &issuer_key);
         let witness = spdx_zk::SpdxZkGuestWitness {
@@ -470,6 +473,8 @@ mod tests {
             obligations: registry.obligations.clone(),
             permitted_obligations: registry.permitted_obligations.clone(),
             require_zk: true,
+            trusted_sbom_issuers: BTreeMap::new(),
+            sbom_issuer_threshold: 0,
             zk_config: Some(ZkLicenseConfig {
                 pinned_image_id: spdx_zk::guest_image_id(),
                 prover_public_key: prover_key.verifying_key().to_bytes(),
@@ -483,6 +488,7 @@ mod tests {
         let big_sbom = LicenseInput {
             spdx_json: "x".repeat(MAX_SBOM_BYTES + 1),
             artifact: b"ok".to_vec(),
+            sbom_signatures: vec![],
         };
         let witness = spdx_zk::SpdxZkGuestWitness {
             sbom_issuer_signature_hex: spdx_zk::sign_sbom_digest(
@@ -500,6 +506,7 @@ mod tests {
         let gpl_input = LicenseInput {
             spdx_json: sample_spdx(&artifact, "GPL-3.0-only"),
             artifact,
+            sbom_signatures: vec![],
         };
         let witness = spdx_zk::SpdxZkGuestWitness {
             sbom_issuer_signature_hex: spdx_zk::sign_sbom_digest(
