@@ -3,7 +3,7 @@ on:
   push:
     branches: [ci/agi-environment-execution]
   pull_request:
-    paths: ["environments/agi/**", ".github/workflows/agi-environment.yml"]
+    paths: ["environments/arkhe-chain", ".gitmodules", ".github/workflows/agi-environment.yml"]
   workflow_dispatch:
 
 concurrency:
@@ -12,7 +12,7 @@ concurrency:
 
 defaults:
   run:
-    working-directory: environments/agi
+    working-directory: environments/arkhe-chain
 permissions:
   contents: read
 jobs:
@@ -21,8 +21,31 @@ jobs:
     timeout-minutes: 60
     env:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
+      AGI_CRATE_FLAGS: >-
+        -p arkhe-core
+        -p arkhe-kernel
+        -p arkhe-wormgraph
+        -p arkhe-memory
+        -p arkhe-governance
+        -p arkhe-work
+        -p arkhe-work-channels
+        -p arkhe-perception
+        -p arkhe-rag
+        -p arkhe-metacognition
+        -p arkhe-world-model
+        -p arkhe-learning
+        -p arkhe-agent
+        -p arkhe-runtime
+        -p arkhe-sql
+        -p arkhe-sql-migrate
+        -p arkhe-verify-core
+        -p arkhe-verify-cli
+        -p arkhe-verify-wasm
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
+          token: ${{ secrets.ARKHE_CHAIN_SUBMODULE_TOKEN || github.token }}
       - uses: dtolnay/rust-toolchain@1.120.0
       - uses: Swatinem/rust-cache@v2
         with:
@@ -39,17 +62,17 @@ jobs:
       - run: python scripts/record_gate.py architecture -- python scripts/check_architecture.py
       - run: python scripts/record_gate.py static -- make verify-static
       - run: python scripts/record_gate.py artifact-vectors -- python verification/scripts/verify-vectors.py
-      - run: python scripts/record_gate.py format -- cargo fmt --all --check
-      - run: python scripts/record_gate.py cargo-check -- cargo check --workspace --locked
-      - run: python scripts/record_gate.py cargo-test -- cargo test --workspace --locked
+      - run: python scripts/record_gate.py format -- cargo fmt $AGI_CRATE_FLAGS -- --check
+      - run: python scripts/record_gate.py cargo-check -- cargo check --locked $AGI_CRATE_FLAGS
+      - run: python scripts/record_gate.py cargo-test -- cargo test --locked $AGI_CRATE_FLAGS
       - run: python scripts/record_gate.py work-vectors -- python scripts/generate_work_vectors.py --check
-      - run: python scripts/record_gate.py nextest -- cargo nextest run --workspace --locked
+      - run: python scripts/record_gate.py nextest -- cargo nextest run --locked $AGI_CRATE_FLAGS
       - run: python scripts/record_gate.py cognition -- python scripts/cognition_conformance.py
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: execution-${{ github.job }}-${{ github.run_attempt }}
-          path: environments/agi/docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/
+          path: environments/arkhe-chain/docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/
           if-no-files-found: warn
           retention-days: 30
   surfaces-and-wasm:
@@ -59,15 +82,15 @@ jobs:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
+          token: ${{ secrets.ARKHE_CHAIN_SUBMODULE_TOKEN || github.token }}
       - uses: dtolnay/rust-toolchain@1.120.0
         with: { targets: wasm32-unknown-unknown }
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: environments/agi
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with: { version: 11.25.0 }
       - uses: actions/setup-node@v4
-        with: { node-version: "24", cache: pnpm, cache-dependency-path: environments/agi/pnpm-lock.yaml }
+        with: { node-version: "24", cache: pnpm, cache-dependency-path: environments/arkhe-chain/pnpm-lock.yaml }
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - uses: taiki-e/install-action@wasm-pack
@@ -76,11 +99,11 @@ jobs:
       - run: python scripts/record_gate.py adapters -- pnpm build:adapters
       - run: python scripts/record_gate.py node-tests -- pnpm -r test
       - run: python scripts/record_gate.py apps -- pnpm build:apps
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: execution-${{ github.job }}-${{ github.run_attempt }}
-          path: environments/agi/docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/
+          path: environments/arkhe-chain/docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/
           if-no-files-found: warn
           retention-days: 30
   persistent-runtime:
@@ -91,6 +114,9 @@ jobs:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
+          token: ${{ secrets.ARKHE_CHAIN_SUBMODULE_TOKEN || github.token }}
       - uses: dtolnay/rust-toolchain@1.120.0
       - uses: Swatinem/rust-cache@v2
         with:
@@ -105,10 +131,10 @@ jobs:
           cargo nextest --version
       - run: python scripts/record_gate.py live-kernel-sql -- python scripts/live_runtime.py up --engine docker
       - run: python scripts/record_gate.py full-compose -- python scripts/full_stack.py --engine docker
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: execution-${{ github.job }}-${{ github.run_attempt }}
-          path: environments/agi/docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/
+          path: environments/arkhe-chain/docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/
           if-no-files-found: warn
           retention-days: 30
