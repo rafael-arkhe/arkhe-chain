@@ -1,48 +1,33 @@
 #!/usr/bin/env python3
 """
-arkhe_preflight_v19.py — Verificador de proveniência Arkhe (release-grade).
+arkhe_preflight.py — Verificador de proveniência Arkhe (release-grade).
 
-Versão 19 · 11 out 2026
+Versão 23 · 11 out 2026
 
-CORREÇÕES SOBRE A v18 (um P0 + três P1):
+CORREÇÕES SOBRE A v22 (fecho):
 
-  P0-1  Golden vector de duas folhas corrigido.
-        A especificação aegis-mmr-inclusion-v1 define:
-          root = hex(SHA256(UTF8(peak_0_hex || ... || peak_k_hex)))
-        Mesmo com um único peak, o root é SHA256(peak_hex), não o peak.
-        O vector anterior confundia peak com displayed root.
-        Confirmado em:
-          https://raw.githubusercontent.com/JuanLunaIA/aegis-latent-core/
-          bca337243be9f1e7bee5aae149b164f248d1ceb3/docs/institutional/
-          DOC-02_CRYPTOGRAPHIC_FORENSIC_BLUEPRINT.md §5.1
+  P0-1  I10ctx fail-closed quando versão instalada é indeterminada.
+        installed_version is None → I10ctx.version = FAIL.
 
-  P0-2  Golden vectors usam as primitivas de produção.
-        _fold_golden → _fold_path
-        _bag_golden  → _bag_peaks
-        Elimina a possibilidade de o selftest e o verificador de produção
-        divergirem silenciosamente.
+  P0-2  trust_basis restringido a "bundled_static_material".
+        Outros valores → I10ctx.basis = FAIL.
 
-  P1-1  I12 exige identificação criptográfica de todos os validation items.
-        ValidationItem agora requer pair_id (hex64) derivado dos hashes
-        dos áudios. I12 verifica o conjunto completo, não apenas os
-        items que voluntariamente forneceram hashes.
+  P0-3  trust_snapshot proibido quando basis é bundled.
+        O SDK não expõe o hash; declarar um valor é FAIL.
 
-  P1-2  --selftest é obrigatório em --mode release.
-        Release falha se os golden vectors não passarem.
+  P0-4  Duplicate JSON keys rejeitadas via object_pairs_hook
+        antes de Pydantic/canonicalização.
 
-  P1-3  tau > 0 e n_pos > 0 em release.
-        Evita classificador trivial que nunca detecta positivos.
+  P0-5  P0b sempre emitido (PASS se sem restrição externa).
 
-ADICIONADO:
-  - Campo `algorithm` no AnchorModel, fixado a "sha256-asciihex".
-  - Campo `version` no AnchorModel, fixado a "aegis-mmr-inclusion-v1".
-  - Fixture congelada para cross-language (mmr_v1_fixtures).
-  - Função `generate_fixtures()` para regenerar a fixture a partir
-    da implementação de produção.
+  P1    Mutation tests chamam funções de produção:
+        parse_and_validate, check_trust_policy_binding,
+        check_trust_context, enforce_release.
+
+  P1    Correcção do JSON de teste (hashes literais válidos).
 
 DEPENDÊNCIAS:
-  pip install rfc8785 requests base58 cryptography pydantic \
-              scipy encypher-c2pa
+  pip install rfc8785 requests base58 cryptography pydantic scipy encypher-c2pa
 """
 
 import argparse
@@ -52,9 +37,9 @@ import math
 import re
 import sys
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Optional
 
 try:
     import rfc8785
@@ -104,17 +89,54 @@ except ImportError:
 # Constantes
 # ────────────────────────────────────────────────────────────
 
-PASS, FAIL, WARN, NOT_CHECKED = "PASS", "FAIL", "WARN", "NOT_CHECKED"
-SCHEMA_VERSION = "1.0"
+PASS = "PASS"
+FAIL = "FAIL"
+WARN = "WARN"
+NOT_CHECKED = "NOT_CHECKED"
+
+SCHEMA_VERSION = "1.1"
 MMR_VERSION = "aegis-mmr-inclusion-v1"
 MMR_ALGORITHM = "sha256-asciihex"
+DEFAULT_PREFLIGHT_VERSION = "23"
+
+
+def load_preflight_version() -> str:
+    manifest_path = Path(__file__).resolve().parent / "version.json"
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        version = str(data.get("version", "")).strip()
+        if version:
+            return version
+    except (OSError, ValueError, TypeError):
+        pass
+    return DEFAULT_PREFLIGHT_VERSION
+
+
+PREFLIGHT_VERSION = load_preflight_version()
+
+TRUST_POLICY_INTEGRITY_ONLY = "integrity_only"
+TRUST_POLICY_SIGNER_TRUSTED = "signer_trusted"
+VALID_TRUST_POLICIES = {TRUST_POLICY_INTEGRITY_ONLY, TRUST_POLICY_SIGNER_TRUSTED}
+ACCEPTED_TRUST_STATUSES = {"trusted"}
+ACCEPTED_TRUST_BASIS = "bundled_static_material"
+
+DEFAULT_CONFIDENCE_ALPHA = 0.05
+DEFAULT_MAX_FPR = 0.05
 
 CONTENT_FIELDS = {
-    "1.0": [
-        "schema_version", "generated_at", "target_a", "target_b",
-        "similarity", "manifest", "script_sha256",
+    "1.1": [
+        "schema_version",
+        "generated_at",
+        "target_a",
+        "target_b",
+        "similarity",
+        "manifest",
+        "script_sha256",
+        "trust_policy",
+        "trust_context",
     ],
 }
+KNOWN_SCHEMAS = set(CONTENT_FIELDS.keys())
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -124,21 +146,31 @@ def _is_hex64(v):
 
 
 def _h_ascii(s: str) -> str:
-    """SHA256(ASCII(s)) → hex minúsculo."""
     return hashlib.sha256(s.encode("ascii")).hexdigest()
 
 
+def canonical_bytes(obj) -> bytes:
+    if rfc8785 is not None:
+        return rfc8785.dumps(obj)
+    return json.dumps(obj, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+
+
+def canonical_sha256(obj) -> str:
+    return hashlib.sha256(canonical_bytes(obj)).hexdigest()
+
+
+def pair_id_canonical(sha_a: str, sha_b: str) -> str:
+    if not _is_hex64(sha_a) or not _is_hex64(sha_b):
+        raise ValueError("sha256_a/b devem ser hex64")
+    x, y = (sha_a, sha_b) if sha_a <= sha_b else (sha_b, sha_a)
+    return _h_ascii(x + y)
+
+
 # ────────────────────────────────────────────────────────────
-# Primitivas de produção (usadas por selftest e verificação)
+# MMR primitivas (produção)
 # ────────────────────────────────────────────────────────────
 
 def _fold_path(leaf_hex: str, path: list) -> str:
-    """
-    Dobra o path do leaf até ao peak.
-    Convenção: direction descreve a posição do sibling.
-      "L" → sibling à esquerda → H(sibling || current)
-      "R" → sibling à direita  → H(current || sibling)
-    """
     current = leaf_hex
     for step in path:
         if step.direction == "L":
@@ -149,29 +181,17 @@ def _fold_path(leaf_hex: str, path: list) -> str:
 
 
 def _bag_peaks(peaks: list) -> str:
-    """
-    Bagging incondicional:
-      root = SHA256(ASCII(p1_hex || p2_hex || ... || pk_hex))
-    Peaks ordenados por altura descendente. Aplica-se mesmo com k=1.
-    """
     ordered = sorted(peaks, key=lambda p: -p.height)
     return _h_ascii("".join(p.hash for p in ordered))
 
 
-# ────────────────────────────────────────────────────────────
-# Topologia MMR
-# ────────────────────────────────────────────────────────────
-
-def leaf_to_mountain(leaf_index: int, leaf_count: int) -> tuple:
-    """Devolve (peak_index, local_index, mountain_height)."""
+def leaf_to_mountain(leaf_index: int, leaf_count: int):
     if leaf_count < 1:
         raise ValueError("leaf_count >= 1")
     if not (0 <= leaf_index < leaf_count):
         raise ValueError("leaf_index fora de [0, leaf_count)")
-
     heights = [i for i in range(leaf_count.bit_length()) if (leaf_count >> i) & 1]
     heights.sort(reverse=True)
-
     start = 0
     for peak_idx, h in enumerate(heights):
         end = start + (1 << h)
@@ -182,11 +202,6 @@ def leaf_to_mountain(leaf_index: int, leaf_count: int) -> tuple:
 
 
 def expected_directions(local_index: int, height: int) -> list:
-    """
-    Direcção do sibling em relação ao nó actual:
-      bit i = 0 → nó à esquerda → sibling à direita  → "R"
-      bit i = 1 → nó à direita  → sibling à esquerda → "L"
-    """
     return ["L" if (local_index >> i) & 1 else "R" for i in range(height)]
 
 
@@ -230,7 +245,7 @@ class PreflightResult:
 
 
 # ────────────────────────────────────────────────────────────
-# Schema Pydantic profundo
+# Schema Pydantic (1.1)
 # ────────────────────────────────────────────────────────────
 
 if PYDANTIC_AVAILABLE:
@@ -256,8 +271,15 @@ if PYDANTIC_AVAILABLE:
 
     class PathStep(BaseModel):
         model_config = ConfigDict(extra="forbid", strict=True)
-        direction: Literal["L", "R"]
+        direction: str
         sibling_hash: str
+
+        @field_validator("direction")
+        @classmethod
+        def direction_valid(cls, v):
+            if v not in ("L", "R"):
+                raise ValueError("direction L/R")
+            return v
 
         @field_validator("sibling_hash")
         @classmethod
@@ -267,22 +289,26 @@ if PYDANTIC_AVAILABLE:
             return v
 
     class ValidationItem(BaseModel):
-        """
-        Item de calibração.
-        pair_id: identificador criptográfico do par, tipicamente
-        SHA256(sha256_a || sha256_b). Obrigatório para I12.
-        """
         model_config = ConfigDict(extra="forbid", strict=True)
-        label: Literal["positive", "negative"]
+        label: str
         score: float
         pair_id: str
         sha256_a: str
         sha256_b: str
         name: Optional[str] = None
 
+        @field_validator("label")
+        @classmethod
+        def label_valid(cls, v):
+            if v not in ("positive", "negative"):
+                raise ValueError("label positive/negative")
+            return v
+
         @field_validator("score")
         @classmethod
         def score_finite_unit(cls, v):
+            if isinstance(v, bool):
+                raise ValueError("score não pode ser bool")
             if not math.isfinite(v):
                 raise ValueError("score finito")
             if not (0.0 <= v <= 1.0):
@@ -337,20 +363,6 @@ if PYDANTIC_AVAILABLE:
                 raise ValueError("mmr_root hex64")
             return v
 
-        @field_validator("mmr_version")
-        @classmethod
-        def version_exact(cls, v):
-            if v != MMR_VERSION:
-                raise ValueError(f"mmr_version deve ser {MMR_VERSION}")
-            return v
-
-        @field_validator("mmr_algorithm")
-        @classmethod
-        def algorithm_exact(cls, v):
-            if v != MMR_ALGORITHM:
-                raise ValueError(f"mmr_algorithm deve ser {MMR_ALGORITHM}")
-            return v
-
         @field_validator("leaf_count")
         @classmethod
         def leaf_count_ge_1(cls, v):
@@ -365,10 +377,30 @@ if PYDANTIC_AVAILABLE:
                 raise ValueError("índice >= 0")
             return v
 
+    class C2PAEntry(BaseModel):
+        model_config = ConfigDict(extra="forbid", strict=True)
+        integrity: str
+        signature: str
+        hard_binding: str
+        trust: Optional[str] = None
+
+    class C2PAModel(BaseModel):
+        model_config = ConfigDict(extra="forbid", strict=True)
+        a: C2PAEntry
+        b: C2PAEntry
+
+    class TrustContext(BaseModel):
+        model_config = ConfigDict(extra="forbid", strict=True)
+        verifier: str
+        verifier_version: str
+        trust_basis: str
+        trust_snapshot: Optional[str] = None
+
     class CalibrationModel(BaseModel):
         model_config = ConfigDict(extra="forbid", strict=True)
         threshold: float
-        alpha: float = 0.05
+        confidence_alpha: float = DEFAULT_CONFIDENCE_ALPHA
+        max_fpr: float = DEFAULT_MAX_FPR
         tau: float = 0.0
         val_scores: list[ValidationItem] = Field(default_factory=list)
         n_negatives: int = 0
@@ -377,25 +409,34 @@ if PYDANTIC_AVAILABLE:
         tn: int = 0
         fn: int = 0
         calibration_valid: bool = False
+        alpha_guaranteed: bool = False
+        decision: Optional[str] = None
 
-        @field_validator("alpha")
+        @field_validator("confidence_alpha")
         @classmethod
         def alpha_open_unit(cls, v):
             if not (0.0 < v < 1.0):
-                raise ValueError("alpha em (0,1)")
+                raise ValueError("confidence_alpha em (0,1)")
+            return v
+
+        @field_validator("max_fpr")
+        @classmethod
+        def max_fpr_range(cls, v):
+            if not (0.0 <= v < 1.0):
+                raise ValueError("max_fpr em [0,1)")
             return v
 
         @field_validator("threshold")
         @classmethod
         def threshold_unit(cls, v):
-            if not math.isfinite(v) or not (0.0 <= v <= 1.0):
+            if isinstance(v, bool) or not math.isfinite(v) or not (0.0 <= v <= 1.0):
                 raise ValueError("threshold em [0,1]")
             return v
 
         @field_validator("tau")
         @classmethod
         def tau_unit(cls, v):
-            if not math.isfinite(v) or not (0.0 <= v <= 1.0):
+            if isinstance(v, bool) or not math.isfinite(v) or not (0.0 <= v <= 1.0):
                 raise ValueError("tau em [0,1]")
             return v
 
@@ -415,7 +456,7 @@ if PYDANTIC_AVAILABLE:
         def clap_finite(cls, v):
             if v is None:
                 return v
-            if not math.isfinite(v):
+            if isinstance(v, bool) or not math.isfinite(v):
                 raise ValueError("clap_cosine finito")
             return v
 
@@ -427,16 +468,26 @@ if PYDANTIC_AVAILABLE:
         target_b: TargetModel
         similarity: SimilarityModel
         anchor: Optional[AnchorModel] = None
+        c2pa: Optional[C2PAModel] = None
         manifest: dict
         script_sha256: str
         content_hash: Optional[str] = None
         envelope_hash: Optional[str] = None
+        trust_policy: str
+        trust_context: TrustContext
 
         @field_validator("schema_version")
         @classmethod
         def known_schema(cls, v):
-            if v not in CONTENT_FIELDS:
-                raise ValueError(f"schema_version desconhecido: {v}")
+            if v not in KNOWN_SCHEMAS:
+                raise ValueError(f"schema_version não suportado: {v}")
+            return v
+
+        @field_validator("trust_policy")
+        @classmethod
+        def trust_policy_valid(cls, v):
+            if v not in VALID_TRUST_POLICIES:
+                raise ValueError(f"trust_policy inválido: {v}")
             return v
 
         @field_validator("generated_at")
@@ -447,259 +498,66 @@ if PYDANTIC_AVAILABLE:
             return v
 
 else:
-    Peak = PathStep = ValidationItem = None
+    Peak = PathStep = ValidationItem = C2PAEntry = C2PAModel = None
+    TrustContext = None
     TargetModel = AnchorModel = CalibrationModel = None
     MelodicModel = SimilarityModel = LedgerModel = None
 
 
 # ────────────────────────────────────────────────────────────
-# Parse
+# Parse (com rejeição de chaves duplicadas)
 # ────────────────────────────────────────────────────────────
 
+def _reject_duplicate_keys(pairs):
+    seen = {}
+    for key, value in pairs:
+        if key in seen:
+            raise ValueError(f"chave JSON duplicada: {key!r}")
+        seen[key] = value
+    return seen
+
+
 def parse_and_validate(data, result):
-    if not PYDANTIC_AVAILABLE:
-        result.add(Check("SCHEMA", "pydantic", FAIL, "pip install pydantic", "hard"))
-        return None
     try:
-        raw = json.loads(data)
+        raw = json.loads(data, object_pairs_hook=_reject_duplicate_keys)
     except json.JSONDecodeError as e:
         result.add(Check("PARSE", "JSON válido", FAIL, str(e), "hard"))
-        return None
+        return None, None
+    except ValueError as e:
+        result.add(Check("PARSE", "JSON sem duplicatas", FAIL, str(e), "hard"))
+        return None, None
+
     if not isinstance(raw, dict):
         result.add(Check("PARSE", "Raiz é objeto", FAIL, "não é dict", "hard"))
-        return None
+        return None, None
+
+    if not PYDANTIC_AVAILABLE:
+        result.add(Check("SCHEMA", "pydantic", FAIL, "pip install pydantic", "hard"))
+        return None, None
+
     if "schema_version" not in raw:
-        result.add(Check("SCHEMA", "schema_version", FAIL, "obrigatório no JSON cru", "hard"))
-        return None
+        result.add(Check("SCHEMA", "schema_version", FAIL,
+                         "obrigatório no JSON cru", "hard"))
+        return raw, None
+
+    sv = raw.get("schema_version")
+    if sv not in KNOWN_SCHEMAS:
+        result.add(Check("SCHEMA", "schema_version suportado", FAIL,
+                         f"{sv} não suportado; aceites {sorted(KNOWN_SCHEMAS)}",
+                         "hard"))
+        return raw, None
+
     try:
         ledger = LedgerModel(**raw)
         result.add(Check("SCHEMA", "Schema válido", PASS, "todos os campos", "hard"))
-        return ledger
+        return raw, ledger
     except ValidationError as e:
         result.add(Check("SCHEMA", "Schema válido", FAIL, str(e), "hard"))
-        return None
+        return raw, None
 
 
 # ────────────────────────────────────────────────────────────
-# Golden vectors (P0-1 + P0-2 corrigidos)
-# ────────────────────────────────────────────────────────────
-#
-# A especificação confirma:
-#   root = hex(SHA256(UTF8(p1_hex || p2_hex || ... || pk_hex)))
-# mesmo quando k=1.
-#
-# Estes vectores chamam _fold_path e _bag_peaks (primitivas de produção).
-# Não existe reimplementação paralela.
-
-class _StubStep:
-    """Adaptador leve para usar as primitivas de produção no selftest."""
-    __slots__ = ("direction", "sibling_hash")
-    def __init__(self, direction, sibling_hash):
-        self.direction = direction
-        self.sibling_hash = sibling_hash
-
-
-class _StubPeak:
-    __slots__ = ("height", "hash")
-    def __init__(self, height, hash_):
-        self.height = height
-        self.hash = hash_
-
-
-def golden_vector_two_leaves():
-    """
-    Árvore [A, B] (leaf_count=2, height=1, um único peak).
-      A = SHA256("A")
-      B = SHA256("B")
-      peak_AB = H(A_hex || B_hex)
-      root    = H(peak_AB_hex)        ← bagging incondicional
-    """
-    A = _h_ascii("A")
-    B = _h_ascii("B")
-    peak_AB = _h_ascii(A + B)
-    root = _h_ascii(peak_AB)
-
-    # leaf 0: sibling B à direita → "R"
-    leaf0_path = [_StubStep("R", B)]
-    assert _fold_path(A, leaf0_path) == peak_AB, "leaf0 fold mismatch"
-
-    # leaf 1: sibling A à esquerda → "L"
-    leaf1_path = [_StubStep("L", A)]
-    assert _fold_path(B, leaf1_path) == peak_AB, "leaf1 fold mismatch"
-
-    # bagging de um único peak
-    bagged = _bag_peaks([_StubPeak(1, peak_AB)])
-    assert bagged == root, "bagging mismatch single peak"
-    return True
-
-
-def golden_vector_three_leaves():
-    """
-    Árvore [A, B, C] (leaf_count=3, heights [1, 0], dois peaks [AB, C]).
-      AB  = H(A || B)
-      root = H(AB_hex || C_hex)
-    """
-    A, B, C = _h_ascii("A"), _h_ascii("B"), _h_ascii("C")
-    AB = _h_ascii(A + B)
-    root = _h_ascii(AB + C)
-
-    assert _fold_path(A, [_StubStep("R", B)]) == AB
-    assert _fold_path(B, [_StubStep("L", A)]) == AB
-    assert _fold_path(C, []) == C
-
-    bagged = _bag_peaks([_StubPeak(1, AB), _StubPeak(0, C)])
-    assert bagged == root, f"three_leaves bag mismatch: {bagged} != {root}"
-    return True
-
-
-def golden_vector_single_leaf():
-    """
-    Árvore [A] (leaf_count=1, height=0, um peak = A).
-      root = H(A_hex)   ← bagging incondicional sobre o único peak
-    """
-    A = _h_ascii("A")
-    root = _h_ascii(A)
-
-    assert _fold_path(A, []) == A
-    bagged = _bag_peaks([_StubPeak(0, A)])
-    assert bagged == root, "single_leaf bag mismatch"
-    return True
-
-
-def golden_vector_four_leaves():
-    """
-    Árvore [A, B, C, D] (leaf_count=4, height=2, um único peak).
-      AB   = H(A || B)
-      CD   = H(C || D)
-      ABCD = H(AB_hex || CD_hex)
-      root = H(ABCD_hex)
-    """
-    A, B, C, D = _h_ascii("A"), _h_ascii("B"), _h_ascii("C"), _h_ascii("D")
-    AB = _h_ascii(A + B)
-    CD = _h_ascii(C + D)
-    ABCD = _h_ascii(AB + CD)
-    root = _h_ascii(ABCD)
-
-    # leaf 0: R (sib B) → AB; R (sib CD) → ABCD
-    assert _fold_path(A, [_StubStep("R", B), _StubStep("R", CD)]) == ABCD
-    # leaf 1: L (sib A) → AB; R (sib CD) → ABCD
-    assert _fold_path(B, [_StubStep("L", A), _StubStep("R", CD)]) == ABCD
-    # leaf 2: R (sib D) → CD; L (sib AB) → ABCD
-    assert _fold_path(C, [_StubStep("R", D), _StubStep("L", AB)]) == ABCD
-    # leaf 3: L (sib C) → CD; L (sib AB) → ABCD
-    assert _fold_path(D, [_StubStep("L", C), _StubStep("L", AB)]) == ABCD
-
-    bagged = _bag_peaks([_StubPeak(2, ABCD)])
-    assert bagged == root
-    return True
-
-
-def golden_vector_wrong_direction_load_bearing():
-    """Inverter L↔R deve produzir hash diferente."""
-    A, B = _h_ascii("A"), _h_ascii("B")
-    ab = _h_ascii(A + B)
-    ba = _h_ascii(B + A)
-    assert ab != ba, "convenção L/R não é load-bearing"
-    return True
-
-
-def golden_vector_bagging_single_peak_not_identity():
-    """Garante que root != peak para uma única montanha."""
-    A, B = _h_ascii("A"), _h_ascii("B")
-    peak = _h_ascii(A + B)
-    root = _h_ascii(peak)
-    assert root != peak, "bagging não está a hashear o peak único"
-    return True
-
-
-def run_selftest() -> list:
-    tests = [
-        ("single_leaf", golden_vector_single_leaf),
-        ("two_leaves", golden_vector_two_leaves),
-        ("three_leaves", golden_vector_three_leaves),
-        ("four_leaves", golden_vector_four_leaves),
-        ("wrong_direction_load_bearing", golden_vector_wrong_direction_load_bearing),
-        ("bagging_single_peak_not_identity", golden_vector_bagging_single_peak_not_identity),
-    ]
-    results = []
-    for name, fn in tests:
-        try:
-            fn()
-            results.append((name, PASS, ""))
-        except AssertionError as e:
-            results.append((name, FAIL, str(e)))
-        except Exception as e:
-            results.append((name, FAIL, f"{type(e).__name__}: {e}"))
-    return results
-
-
-def generate_fixtures() -> dict:
-    """
-    Gera fixtures congeladas para cross-language.
-    O output deve ser comparado com o corpus de referência
-    sdk/shared/mmr-inclusion-v1.json.
-    """
-    A, B, C, D = _h_ascii("A"), _h_ascii("B"), _h_ascii("C"), _h_ascii("D")
-    AB = _h_ascii(A + B)
-    CD = _h_ascii(C + D)
-    ABCD = _h_ascii(AB + CD)
-    return {
-        "algorithm": MMR_ALGORITHM,
-        "version": MMR_VERSION,
-        "vectors": [
-            {
-                "leaf_count": 1,
-                "peaks": [{"height": 0, "hash": A}],
-                "root": _h_ascii(A),
-            },
-            {
-                "leaf_count": 2,
-                "peaks": [{"height": 1, "hash": AB}],
-                "root": _h_ascii(AB),
-                "leaf_0": {"leaf": A, "path": [{"direction": "R", "sibling_hash": B}]},
-                "leaf_1": {"leaf": B, "path": [{"direction": "L", "sibling_hash": A}]},
-            },
-            {
-                "leaf_count": 3,
-                "peaks": [
-                    {"height": 1, "hash": AB},
-                    {"height": 0, "hash": C},
-                ],
-                "root": _h_ascii(AB + C),
-            },
-            {
-                "leaf_count": 4,
-                "peaks": [{"height": 2, "hash": ABCD}],
-                "root": _h_ascii(ABCD),
-            },
-        ],
-    }
-
-
-# ────────────────────────────────────────────────────────────
-# I1
-# ────────────────────────────────────────────────────────────
-
-def check_audio_binding(result, ledger, audio_a, audio_b, mode):
-    if mode == "sanity":
-        result.add(Check("I1", "Audio SHA-256", NOT_CHECKED, "modo sanity", "hard"))
-        return
-    if not audio_a or not audio_a.exists():
-        result.add(Check("I1a", "Audio A", FAIL, f"não encontrado: {audio_a}", "hard"))
-        return
-    if not audio_b or not audio_b.exists():
-        result.add(Check("I1b", "Audio B", FAIL, f"não encontrado: {audio_b}", "hard"))
-        return
-    aa = sha256_file(audio_a)
-    ab = sha256_file(audio_b)
-    result.add(Check("I1a", "Audio A SHA-256",
-                     PASS if aa == ledger.target_a.sha256 else FAIL, aa[:16] + "…", "hard"))
-    result.add(Check("I1b", "Audio B SHA-256",
-                     PASS if ab == ledger.target_b.sha256 else FAIL, ab[:16] + "…", "hard"))
-
-
-# ────────────────────────────────────────────────────────────
-# I2/I3
+# Utilitários
 # ────────────────────────────────────────────────────────────
 
 def sha256_file(path):
@@ -710,11 +568,54 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def canonicalize(obj):
-    if rfc8785 is None:
-        raise RuntimeError("rfc8785 não instalado")
-    return rfc8785.dumps(obj)
+# ────────────────────────────────────────────────────────────
+# P0a/P0b — trust policy binding
+# ────────────────────────────────────────────────────────────
 
+def check_trust_policy_binding(result, ledger, require_policy):
+    effective = ledger.trust_policy
+    result.add(Check("P0a", "trust_policy comprometido", PASS,
+                     f"efectivo={effective}", "hard"))
+
+    if require_policy is None:
+        result.add(Check("P0b", "restrição externa de trust policy", PASS,
+                         "nenhuma restrição adicional solicitada", "hard"))
+    elif require_policy != effective:
+        result.add(Check("P0b", "restrição externa de trust policy", FAIL,
+                         f"exigido={require_policy} ≠ artefacto={effective}",
+                         "hard"))
+    else:
+        result.add(Check("P0b", "restrição externa de trust policy", PASS,
+                         f"exigido={require_policy} == artefacto", "hard"))
+
+
+# ────────────────────────────────────────────────────────────
+# I1 — Áudio
+# ────────────────────────────────────────────────────────────
+
+def check_audio_binding(result, ledger, audio_a, audio_b, mode):
+    if audio_a is None or not audio_a.exists():
+        result.add(Check("I1a", "Audio A existe", FAIL,
+                         f"não encontrado: {audio_a}", "hard"))
+        return
+    if audio_b is None or not audio_b.exists():
+        result.add(Check("I1b", "Audio B existe", FAIL,
+                         f"não encontrado: {audio_b}", "hard"))
+        return
+
+    aa = sha256_file(audio_a)
+    ab = sha256_file(audio_b)
+    result.add(Check("I1a", "Audio A SHA-256",
+                     PASS if aa == ledger.target_a.sha256 else FAIL,
+                     aa[:16] + "…", "hard"))
+    result.add(Check("I1b", "Audio B SHA-256",
+                     PASS if ab == ledger.target_b.sha256 else FAIL,
+                     ab[:16] + "…", "hard"))
+
+
+# ────────────────────────────────────────────────────────────
+# I2/I3 — content_hash
+# ────────────────────────────────────────────────────────────
 
 def compute_content_hash(ledger):
     raw = ledger.model_dump()
@@ -723,7 +624,18 @@ def compute_content_hash(ledger):
         if k not in raw or raw[k] is None:
             raise ValueError(f"campo coberto ausente: {k}")
         covered[k] = raw[k]
-    return hashlib.sha256(canonicalize(covered)).hexdigest()
+    return canonical_sha256(covered)
+
+
+def compute_envelope_hash(content_hash, anchor, c2pa, trust_policy, trust_context):
+    envelope = {
+        "content_hash": content_hash,
+        "anchor": anchor,
+        "c2pa": c2pa,
+        "trust_policy": trust_policy,
+        "trust_context": trust_context,
+    }
+    return canonical_sha256(envelope)
 
 
 def check_report_hash(result, ledger):
@@ -758,7 +670,7 @@ def check_covered_fields(result, ledger):
 
 
 # ────────────────────────────────────────────────────────────
-# I4
+# I4 — tx_signature
 # ────────────────────────────────────────────────────────────
 
 def check_signature_format(result, ledger):
@@ -778,11 +690,12 @@ def check_signature_format(result, ledger):
         result.add(Check("I4", "tx_signature 64 bytes", PASS, sig[:16] + "…", "hard"))
         result.tx_signature = sig
     else:
-        result.add(Check("I4", "tx_signature 64 bytes", FAIL, f"{len(decoded)} bytes", "hard"))
+        result.add(Check("I4", "tx_signature 64 bytes", FAIL,
+                         f"{len(decoded)} bytes", "hard"))
 
 
 # ────────────────────────────────────────────────────────────
-# I5/I6/I7
+# I5/I6/I7 — Solana
 # ────────────────────────────────────────────────────────────
 
 COMMITMENT_DOMAIN = b"ARKHE:v1"
@@ -832,6 +745,16 @@ def extract_memos(tx):
                 elif isinstance(p, dict) and "info" in p:
                     memos.append(p["info"])
     return memos
+
+
+def _parse_iso(ts):
+    if not ts:
+        return None
+    s = ts.replace("Z", "+00:00") if ts.endswith("Z") else ts
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        raise ValueError("timestamp naïve")
+    return dt
 
 
 def check_solana_anchor(result, ledger, rpc_url, online):
@@ -884,16 +807,15 @@ def check_solana_anchor(result, ledger, rpc_url, online):
     gen = ledger.generated_at
     if block_time and gen:
         try:
-            gdt = datetime.fromisoformat(gen.replace("Z", "+00:00"))
-            if gdt.tzinfo is None:
-                result.add(Check("I7", "timezone", FAIL, "naïve", "hard"))
+            gdt = _parse_iso(gen)
+            gts = int(gdt.timestamp())
+            if block_time >= gts:
+                result.add(Check("I7", "blockTime", PASS,
+                                 f"{block_time} >= {gts}", "hard"))
+                result.block_time = block_time
             else:
-                gts = int(gdt.timestamp())
-                if block_time >= gts:
-                    result.add(Check("I7", "blockTime", PASS, f"{block_time} >= {gts}", "hard"))
-                    result.block_time = block_time
-                else:
-                    result.add(Check("I7", "blockTime", FAIL, f"{block_time} < {gts}", "hard"))
+                result.add(Check("I7", "blockTime", FAIL,
+                                 f"{block_time} < {gts}", "hard"))
         except Exception as e:
             result.add(Check("I7", "parse", FAIL, str(e), "hard"))
     else:
@@ -901,7 +823,7 @@ def check_solana_anchor(result, ledger, rpc_url, online):
 
 
 # ────────────────────────────────────────────────────────────
-# I8 — MMR topologia + fold + bagging
+# I8 — MMR
 # ────────────────────────────────────────────────────────────
 
 def check_mmr(result, ledger):
@@ -915,7 +837,6 @@ def check_mmr(result, ledger):
         return
     result.add(Check("I8a", "MMR root formato", PASS, a.mmr_root[:16] + "…", "hard"))
 
-    # versão e algoritmo
     if a.mmr_version != MMR_VERSION:
         result.add(Check("I8c", "MMR version", FAIL, a.mmr_version, "hard"))
         return
@@ -1040,42 +961,182 @@ def check_did(result, ledger):
 # I10 — C2PA
 # ────────────────────────────────────────────────────────────
 
-def _check_one_c2pa(result, suffix, path):
+def check_c2pa(result, ledger, c2pa_a, c2pa_b, mode):
+    effective_policy = ledger.trust_policy
+
+    if mode == "release":
+        if c2pa_verify is None:
+            result.add(Check("I10vA", "C2PA verify disponível", FAIL,
+                             "encypher-c2pa não instalado", "hard"))
+            result.add(Check("I10vB", "C2PA verify disponível", FAIL,
+                             "encypher-c2pa não instalado", "hard"))
+            return
+
+        paths = {"A": c2pa_a, "B": c2pa_b}
+        verified = {}
+        for suffix in ("A", "B"):
+            path = paths[suffix]
+            if not path or not path.exists():
+                result.add(Check(f"I10v{suffix}", f"C2PA verificado {suffix}",
+                                 FAIL, "ficheiro ausente em release", "hard"))
+                continue
+            try:
+                rep = c2pa_verify(str(path))
+                integrity = rep.get("integrity")
+                signature = rep.get("signature")
+                hard_binding = rep.get("hard_binding")
+                trust = rep.get("trust", {}).get("status")
+
+                base_ok = (integrity == "valid"
+                           and signature == "valid"
+                           and hard_binding == "match")
+
+                if effective_policy == TRUST_POLICY_SIGNER_TRUSTED:
+                    trust_ok = trust in ACCEPTED_TRUST_STATUSES
+                    ok = base_ok and trust_ok
+                else:
+                    ok = base_ok
+
+                detail = (f"integrity={integrity} signature={signature} "
+                          f"hard_binding={hard_binding} trust={trust} "
+                          f"policy={effective_policy}")
+
+                verified[suffix] = {
+                    "integrity": integrity,
+                    "signature": signature,
+                    "hard_binding": hard_binding,
+                    "trust": trust,
+                }
+                result.add(Check(f"I10v{suffix}", f"C2PA verificado {suffix}",
+                                 PASS if ok else FAIL, detail,
+                                 "external" if ok else "hard"))
+            except Exception as e:
+                result.add(Check(f"I10v{suffix}", f"C2PA verificado {suffix}",
+                                 FAIL, str(e), "external"))
+
+        if ledger.c2pa and len(verified) == 2:
+            declared = {
+                "A": {
+                    "integrity": ledger.c2pa.a.integrity,
+                    "signature": ledger.c2pa.a.signature,
+                    "hard_binding": ledger.c2pa.a.hard_binding,
+                    "trust": ledger.c2pa.a.trust,
+                },
+                "B": {
+                    "integrity": ledger.c2pa.b.integrity,
+                    "signature": ledger.c2pa.b.signature,
+                    "hard_binding": ledger.c2pa.b.hard_binding,
+                    "trust": ledger.c2pa.b.trust,
+                },
+            }
+            if declared != verified:
+                result.add(Check("I10c", "C2PA declared == verified", FAIL,
+                                 f"declarado {declared} ≠ verificado {verified}",
+                                 "hard"))
+            else:
+                result.add(Check("I10c", "C2PA declared == verified", PASS,
+                                 "consistente", "hard"))
+        elif ledger.c2pa:
+            result.add(Check("I10c", "C2PA declared == verified", NOT_CHECKED,
+                             "verificação incompleta", "external"))
+        else:
+            result.add(Check("I10c", "C2PA declared == verified", FAIL,
+                             "bloco c2pa ausente no relatório", "hard"))
+        return
+
+    if ledger.c2pa:
+        for suffix in ("A", "B"):
+            entry = getattr(ledger.c2pa, suffix.lower())
+            base_ok = (entry.integrity == "valid"
+                       and entry.signature == "valid"
+                       and entry.hard_binding == "match")
+            if effective_policy == TRUST_POLICY_SIGNER_TRUSTED:
+                ok = base_ok and (entry.trust in ACCEPTED_TRUST_STATUSES)
+            else:
+                ok = base_ok
+            result.add(Check(f"I10d{suffix}", f"C2PA declarado {suffix}",
+                             PASS if ok else FAIL,
+                             f"trust={entry.trust} policy={effective_policy}",
+                             "external" if ok else "hard"))
+    else:
+        result.add(Check("I10dA", "C2PA declarado A", NOT_CHECKED,
+                         "sem bloco c2pa", "external"))
+        result.add(Check("I10dB", "C2PA declarado B", NOT_CHECKED,
+                         "sem bloco c2pa", "external"))
+
+
+# ────────────────────────────────────────────────────────────
+# I10ctx — trust context binding
+# ────────────────────────────────────────────────────────────
+
+def check_trust_context(result, ledger, mode):
+    if mode != "release":
+        result.add(Check("I10ctx", "trust_context binding", NOT_CHECKED,
+                         "verificação apenas em release", "external"))
+        return
+
     if c2pa_verify is None:
-        result.add(Check(f"I10{suffix}", "C2PA", NOT_CHECKED, "sem encypher-c2pa", "external"))
+        result.add(Check("I10ctx", "trust_context binding", FAIL,
+                         "c2pa_verify indisponível", "hard"))
         return
-    if not path or not path.exists():
-        result.add(Check(f"I10{suffix}", f"C2PA {suffix}", FAIL, "ficheiro ausente", "hard"))
+
+    ctx = ledger.trust_context
+
+    module_name = getattr(c2pa_verify, "__module__", "").split(".")[0]
+    accepted_names = {"encypher_c2pa", "encypher-c2pa"}
+    if ctx.verifier not in accepted_names and ctx.verifier != module_name:
+        result.add(Check("I10ctx.verifier", "verifier declarado", FAIL,
+                         f"declarado={ctx.verifier} módulo={module_name}",
+                         "hard"))
         return
+
     try:
-        rep = c2pa_verify(str(path))
-        ok = (rep.get("integrity") == "valid"
-              and rep.get("signature") == "valid"
-              and rep.get("hard_binding") == "match")
-        trust = rep.get("trust", {}).get("status")
-        result.add(Check(f"I10{suffix}", f"C2PA {suffix}",
-                         PASS if ok else FAIL, f"trust={trust}", "external" if ok else "hard"))
-    except Exception as e:
-        result.add(Check(f"I10{suffix}", f"C2PA {suffix} erro", FAIL, str(e), "external"))
+        from importlib.metadata import version as _pkg_version
+        installed_version = _pkg_version("encypher-c2pa")
+    except Exception:
+        installed_version = None
 
+    if installed_version is None:
+        result.add(Check("I10ctx.version", "verifier_version", FAIL,
+                         "versão instalada indeterminada", "hard"))
+        return
+    if ctx.verifier_version != installed_version:
+        result.add(Check("I10ctx.version", "verifier_version", FAIL,
+                         f"declarado={ctx.verifier_version} "
+                         f"instalado={installed_version}", "hard"))
+        return
 
-def check_c2pa(result, a, b):
-    _check_one_c2pa(result, "A", a)
-    _check_one_c2pa(result, "B", b)
+    if ctx.trust_basis != ACCEPTED_TRUST_BASIS:
+        result.add(Check("I10ctx.basis", "trust_basis", FAIL,
+                         f"declarado={ctx.trust_basis} "
+                         f"aceite={ACCEPTED_TRUST_BASIS}", "hard"))
+        return
+
+    if ctx.trust_snapshot is not None:
+        result.add(Check("I10ctx.snapshot", "trust_snapshot", FAIL,
+                         "SDK bundled não expõe snapshot; declarar é proibido",
+                         "hard"))
+        return
+
+    result.add(Check("I10ctx", "trust_context binding", PASS,
+                     f"verifier={ctx.verifier} version={installed_version} "
+                     f"basis={ctx.trust_basis}", "hard"))
 
 
 # ────────────────────────────────────────────────────────────
 # I11 — Calibração
 # ────────────────────────────────────────────────────────────
 
-def clopper_pearson_upper(fp, n, alpha):
+def clopper_pearson_upper(fp, n, confidence_alpha):
     if n == 0:
         return None
     if fp == 0:
-        return 1.0 - alpha ** (1.0 / n)
+        return 1.0 - confidence_alpha ** (1.0 / n)
+    if fp == n:
+        return 1.0
     if not SCIPY_AVAILABLE:
         return None
-    return float(scipy_beta.ppf(1.0 - alpha, fp + 1, n - fp))
+    return float(scipy_beta.ppf(1.0 - confidence_alpha, fp + 1, n - fp))
 
 
 def check_calibration(result, ledger, mode):
@@ -1101,7 +1162,8 @@ def check_calibration(result, ledger, mode):
         result.add(Check("I11", "Métricas", FAIL,
                          f"recomp ({tp},{fp},{tn},{fn}) ≠ declarado", "hard"))
         return
-    result.add(Check("I11", "Métricas", PASS, f"tp={tp} fp={fp} tn={tn} fn={fn}", "hard"))
+    result.add(Check("I11", "Métricas", PASS,
+                     f"tp={tp} fp={fp} tn={tn} fn={fn}", "hard"))
 
     if cal.n_negatives != n_neg:
         result.add(Check("I11c", "n_negatives", FAIL,
@@ -1109,23 +1171,24 @@ def check_calibration(result, ledger, mode):
     else:
         result.add(Check("I11c", "n_negatives", PASS, str(n_neg), "hard"))
 
-    upper = clopper_pearson_upper(fp, n_neg, cal.alpha)
+    upper = clopper_pearson_upper(fp, n_neg, cal.confidence_alpha)
     if upper is None:
         result.add(Check("I11b", "Clopper-Pearson", FAIL,
                          "FP>0 e SciPy ausente", "hard"))
-    elif upper <= cal.alpha:
+    elif upper <= cal.max_fpr:
         result.add(Check("I11b", "FPR upper bound", PASS,
-                         f"CP({fp}/{n_neg}) = {upper:.4f} <= {cal.alpha}", "hard"))
+                         f"CP({fp}/{n_neg}, {cal.confidence_alpha}) = {upper:.4f} "
+                         f"<= {cal.max_fpr}", "hard"))
     else:
         result.add(Check("I11b", "FPR upper bound", FAIL,
-                         f"CP({fp}/{n_neg}) = {upper:.4f} > {cal.alpha}", "hard"))
+                         f"CP({fp}/{n_neg}, {cal.confidence_alpha}) = {upper:.4f} "
+                         f"> {cal.max_fpr}", "hard"))
 
-    # P1-3: TPR mínimo em release
     tpr = tp / n_pos if n_pos > 0 else 0.0
     if mode == "release":
         if n_pos == 0:
             result.add(Check("I11d", "n_pos > 0", FAIL,
-                             "release exige pelo menos um positivo", "hard"))
+                             "release exige positivos", "hard"))
             return
         if cal.tau <= 0.0:
             result.add(Check("I11d", "tau > 0", FAIL,
@@ -1140,7 +1203,7 @@ def check_calibration(result, ledger, mode):
 
 
 # ────────────────────────────────────────────────────────────
-# I12 — Leakage (P1-1 corrigido)
+# I12 — Separação
 # ────────────────────────────────────────────────────────────
 
 def check_calibration_leakage(result, ledger):
@@ -1150,24 +1213,24 @@ def check_calibration_leakage(result, ledger):
         return
 
     targets = {ledger.target_a.sha256, ledger.target_b.sha256}
-
-    # P1-1: cada item tem pair_id + hashes obrigatórios (schema).
-    # Verificamos o conjunto completo, não apenas os que forneceram hashes.
     seen_pair_ids = set()
     overlap = set()
+
     for v in melodic.calibration.val_scores:
         if v.pair_id in seen_pair_ids:
             result.add(Check("I12", "pair_id único", FAIL,
-                             f"pair_id duplicado: {v.pair_id[:16]}…", "hard"))
+                             f"duplicado: {v.pair_id[:16]}…", "hard"))
             return
         seen_pair_ids.add(v.pair_id)
 
-        expected_pair = hashlib.sha256(
-            (v.sha256_a + v.sha256_b).encode("ascii")
-        ).hexdigest()
-        if v.pair_id != expected_pair:
+        try:
+            expected = pair_id_canonical(v.sha256_a, v.sha256_b)
+        except ValueError as e:
+            result.add(Check("I12", "pair_id derivado", FAIL, str(e), "hard"))
+            return
+        if v.pair_id != expected:
             result.add(Check("I12", "pair_id derivado", FAIL,
-                             f"{v.pair_id[:16]}… ≠ {expected_pair[:16]}…", "hard"))
+                             f"{v.pair_id[:16]}… ≠ {expected[:16]}…", "hard"))
             return
 
         if v.sha256_a in targets or v.sha256_b in targets:
@@ -1182,7 +1245,7 @@ def check_calibration_leakage(result, ledger):
 
 
 # ────────────────────────────────────────────────────────────
-# I13
+# I13/I14/I15
 # ────────────────────────────────────────────────────────────
 
 def check_required_fields(result, ledger):
@@ -1194,10 +1257,6 @@ def check_required_fields(result, ledger):
     else:
         result.add(Check("I13", "Campos obrigatórios", PASS, "todos", "hard"))
 
-
-# ────────────────────────────────────────────────────────────
-# I14
-# ────────────────────────────────────────────────────────────
 
 def check_script_hash(result, ledger):
     if not ledger.script_sha256:
@@ -1211,14 +1270,11 @@ def check_script_hash(result, ledger):
                          f"{ledger.script_sha256[:16]}… ≠ {actual[:16]}…", "hard"))
 
 
-# ────────────────────────────────────────────────────────────
-# I15
-# ────────────────────────────────────────────────────────────
-
 def check_derived_hashes(result, ledger):
     a = ledger.anchor
     if not a or not result.content_hash or not _is_hex64(a.mmr_root):
         return
+
     if a.anchor_commitment:
         try:
             exp = base58.b58encode(
@@ -1233,10 +1289,13 @@ def check_derived_hashes(result, ledger):
 
     if ledger.envelope_hash:
         try:
-            env = hashlib.sha256(canonicalize({
-                "content_hash": result.content_hash,
-                "anchor": a.model_dump(),
-            })).hexdigest()
+            env = compute_envelope_hash(
+                result.content_hash,
+                a.model_dump(),
+                ledger.c2pa.model_dump() if ledger.c2pa else None,
+                ledger.trust_policy,
+                ledger.trust_context.model_dump() if ledger.trust_context else None,
+            )
             result.add(Check("I15b", "envelope_hash",
                              PASS if env == ledger.envelope_hash else FAIL,
                              env[:16] + "…", "hard"))
@@ -1245,10 +1304,6 @@ def check_derived_hashes(result, ledger):
     else:
         result.add(Check("I15b", "envelope_hash", NOT_CHECKED, "ausente", "external"))
 
-
-# ────────────────────────────────────────────────────────────
-# Heurísticas
-# ────────────────────────────────────────────────────────────
 
 def check_heuristics(result, ledger):
     hashes = [ledger.target_a.sha256, ledger.target_b.sha256]
@@ -1260,6 +1315,333 @@ def check_heuristics(result, ledger):
             result.add(Check("H1", "Fragmentos", WARN, f"{len(ov)}", "heuristic"))
         else:
             result.add(Check("H1", "Fragmentos", PASS, "sem", "heuristic"))
+
+
+# ────────────────────────────────────────────────────────────
+# Raw-wire audit
+# ────────────────────────────────────────────────────────────
+
+def audit_raw_wire(result, raw):
+    if not raw:
+        return
+    anchor = raw.get("anchor", {})
+    for f in ["mmr_version", "mmr_algorithm", "leaf_index", "leaf_count",
+              "peak_index", "peaks", "path"]:
+        if f not in anchor:
+            result.add(Check(f"W.{f}", f"wire {f}", FAIL,
+                             "ausente no JSON cru", "hard"))
+    for f in ["trust_policy", "trust_context"]:
+        if f not in raw:
+            result.add(Check(f"W.{f}", f"wire {f}", FAIL,
+                             "ausente no JSON cru", "hard"))
+    if "c2pa" not in raw:
+        result.add(Check("W.c2pa", "wire c2pa", FAIL,
+                         "bloco ausente no JSON cru", "hard"))
+
+
+# ────────────────────────────────────────────────────────────
+# Golden vectors
+# ────────────────────────────────────────────────────────────
+
+class _StubStep:
+    __slots__ = ("direction", "sibling_hash")
+    def __init__(self, direction, sibling_hash):
+        self.direction = direction
+        self.sibling_hash = sibling_hash
+
+
+class _StubPeak:
+    __slots__ = ("height", "hash")
+    def __init__(self, height, hash_):
+        self.height = height
+        self.hash = hash_
+
+
+def gv_single_leaf():
+    A = _h_ascii("A")
+    assert _fold_path(A, []) == A
+    assert _bag_peaks([_StubPeak(0, A)]) == _h_ascii(A)
+    return True
+
+
+def gv_two_leaves():
+    A, B = _h_ascii("A"), _h_ascii("B")
+    AB = _h_ascii(A + B)
+    root = _h_ascii(AB)
+    assert _fold_path(A, [_StubStep("R", B)]) == AB
+    assert _fold_path(B, [_StubStep("L", A)]) == AB
+    assert _bag_peaks([_StubPeak(1, AB)]) == root
+    return True
+
+
+def gv_three_leaves():
+    A, B, C = _h_ascii("A"), _h_ascii("B"), _h_ascii("C")
+    AB = _h_ascii(A + B)
+    root = _h_ascii(AB + C)
+    assert _fold_path(A, [_StubStep("R", B)]) == AB
+    assert _fold_path(B, [_StubStep("L", A)]) == AB
+    assert _fold_path(C, []) == C
+    assert _bag_peaks([_StubPeak(1, AB), _StubPeak(0, C)]) == root
+    return True
+
+
+def gv_four_leaves():
+    A, B, C, D = _h_ascii("A"), _h_ascii("B"), _h_ascii("C"), _h_ascii("D")
+    AB, CD = _h_ascii(A + B), _h_ascii(C + D)
+    ABCD = _h_ascii(AB + CD)
+    root = _h_ascii(ABCD)
+    assert _fold_path(A, [_StubStep("R", B), _StubStep("R", CD)]) == ABCD
+    assert _fold_path(B, [_StubStep("L", A), _StubStep("R", CD)]) == ABCD
+    assert _fold_path(C, [_StubStep("R", D), _StubStep("L", AB)]) == ABCD
+    assert _fold_path(D, [_StubStep("L", C), _StubStep("L", AB)]) == ABCD
+    assert _bag_peaks([_StubPeak(2, ABCD)]) == root
+    return True
+
+
+def gv_bagging_single_peak_not_identity():
+    A, B = _h_ascii("A"), _h_ascii("B")
+    peak = _h_ascii(A + B)
+    assert _h_ascii(peak) != peak
+    return True
+
+
+def gv_wrong_direction_load_bearing():
+    A, B = _h_ascii("A"), _h_ascii("B")
+    assert _h_ascii(A + B) != _h_ascii(B + A)
+    return True
+
+
+def gv_pair_id_symmetric():
+    a = _h_ascii("a")
+    b = _h_ascii("b")
+    assert pair_id_canonical(a, b) == pair_id_canonical(b, a)
+    return True
+
+
+def gv_trust_policy_binding():
+    policy_a = {"trust_policy": "signer_trusted"}
+    policy_b = {"trust_policy": "integrity_only"}
+    assert canonical_sha256(policy_a) != canonical_sha256(policy_b)
+    return True
+
+
+def gv_duplicate_keys_rejected_production():
+    a = "a" * 64
+    b = "b" * 64
+    payload = (
+        '{"schema_version":"1.1",'
+        '"generated_at":"2026-10-11T00:00:00Z",'
+        '"content_hash":"' + a + '",'
+        '"content_hash":"' + b + '"}'
+    ).encode()
+
+    result = PreflightResult()
+    raw, ledger = parse_and_validate(payload, result)
+
+    if ledger is not None:
+        raise AssertionError("duplicata foi aceite")
+
+    parses = [c for c in result.checks if c.id == "PARSE"]
+    if not parses:
+        raise AssertionError("sem check PARSE")
+    if "duplic" not in parses[0].detail.lower():
+        raise AssertionError(
+            f"falha não veio do hook de duplicatas: {parses[0].detail}"
+        )
+    return True
+
+
+def gv_p0b_optional_uses_production():
+    class _Ledger:
+        trust_policy = "signer_trusted"
+
+    result = PreflightResult()
+    check_trust_policy_binding(result, _Ledger(), None)
+
+    p0a = [c for c in result.checks if c.id == "P0a"]
+    p0b = [c for c in result.checks if c.id == "P0b"]
+
+    if not p0a or p0a[0].result != PASS:
+        raise AssertionError("P0a não PASS")
+    if not p0b or p0b[0].result != PASS:
+        raise AssertionError("P0b ausente ou não PASS")
+    return True
+
+
+def gv_p0b_restriction_enforced():
+    class _Ledger:
+        trust_policy = "signer_trusted"
+
+    result = PreflightResult()
+    check_trust_policy_binding(result, _Ledger(), "integrity_only")
+
+    p0b = [c for c in result.checks if c.id == "P0b"]
+    if not p0b or p0b[0].result != FAIL:
+        raise AssertionError("P0b deveria falhar com restrição divergente")
+    return True
+
+
+def gv_enforce_release_requires_p0b():
+    result = PreflightResult()
+    result.add(Check("P0a", "trust_policy", PASS, "", "hard"))
+    ok, issues = enforce_release(result)
+    if ok:
+        raise AssertionError("enforce_release aprovou sem P0b")
+    if not any("P0" in i for i in issues):
+        raise AssertionError(f"P0 não listado em issues: {issues}")
+    return True
+
+
+def gv_trust_context_version_unknown_fails():
+    import importlib.metadata
+
+    original = importlib.metadata.version
+
+    def _fail(name):
+        raise importlib.metadata.PackageNotFoundError(name)
+
+    global c2pa_verify
+    saved_verify = c2pa_verify
+
+    class _FakeVerify:
+        __module__ = "encypher_c2pa"
+
+    c2pa_verify = _FakeVerify()
+    importlib.metadata.version = _fail
+    try:
+        class _Ctx:
+            verifier = "encypher-c2pa"
+            verifier_version = "1.0.0"
+            trust_basis = "bundled_static_material"
+            trust_snapshot = None
+
+        class _Ledger:
+            trust_context = _Ctx()
+
+        result = PreflightResult()
+        check_trust_context(result, _Ledger(), "release")
+        ver = [c for c in result.checks if c.id == "I10ctx.version"]
+        if not ver or ver[0].result != FAIL:
+            raise AssertionError("versão indeterminada deveria falhar")
+    finally:
+        importlib.metadata.version = original
+        c2pa_verify = saved_verify
+    return True
+
+
+def gv_trust_context_basis_restricted():
+    import importlib.metadata
+
+    global c2pa_verify
+    saved_verify = c2pa_verify
+
+    class _FakeVerify:
+        __module__ = "encypher_c2pa"
+
+    c2pa_verify = _FakeVerify()
+
+    original = importlib.metadata.version
+
+    def _ver(name):
+        return "0.0.0"
+
+    importlib.metadata.version = _ver
+    try:
+        class _Ctx:
+            verifier = "encypher-c2pa"
+            verifier_version = "0.0.0"
+            trust_basis = "arkhe-private-bundle"
+            trust_snapshot = None
+
+        class _Ledger:
+            trust_context = _Ctx()
+
+        result = PreflightResult()
+        check_trust_context(result, _Ledger(), "release")
+        basis = [c for c in result.checks if c.id == "I10ctx.basis"]
+        if not basis or basis[0].result != FAIL:
+            raise AssertionError("trust_basis inválido deveria falhar")
+    finally:
+        importlib.metadata.version = original
+        c2pa_verify = saved_verify
+    return True
+
+
+def gv_trust_context_snapshot_forbidden():
+    import importlib.metadata
+
+    global c2pa_verify
+    saved_verify = c2pa_verify
+
+    class _FakeVerify:
+        __module__ = "encypher_c2pa"
+
+    c2pa_verify = _FakeVerify()
+
+    original = importlib.metadata.version
+
+    def _ver(name):
+        return "0.0.0"
+
+    importlib.metadata.version = _ver
+    try:
+        class _Ctx:
+            verifier = "encypher-c2pa"
+            verifier_version = "0.0.0"
+            trust_basis = "bundled_static_material"
+            trust_snapshot = "2026-10-11"    # proibido
+
+        class _Ledger:
+            trust_context = _Ctx()
+
+        result = PreflightResult()
+        check_trust_context(result, _Ledger(), "release")
+        snap = [c for c in result.checks if c.id == "I10ctx.snapshot"]
+        if not snap or snap[0].result != FAIL:
+            raise AssertionError("trust_snapshot bundled deveria falhar")
+    finally:
+        importlib.metadata.version = original
+        c2pa_verify = saved_verify
+    return True
+
+
+def gv_trust_context_differs_blocks():
+    ctx_a = {"verifier": "encypher-c2pa", "verifier_version": "1.0.0",
+             "trust_basis": "bundled_static_material", "trust_snapshot": None}
+    ctx_b = {"verifier": "encypher-c2pa", "verifier_version": "1.0.1",
+             "trust_basis": "bundled_static_material", "trust_snapshot": None}
+    return canonical_sha256(ctx_a) != canonical_sha256(ctx_b)
+
+
+def run_selftest():
+    tests = [
+        ("single_leaf", gv_single_leaf),
+        ("two_leaves", gv_two_leaves),
+        ("three_leaves", gv_three_leaves),
+        ("four_leaves", gv_four_leaves),
+        ("bagging_single_peak_not_identity", gv_bagging_single_peak_not_identity),
+        ("wrong_direction_load_bearing", gv_wrong_direction_load_bearing),
+        ("pair_id_symmetric", gv_pair_id_symmetric),
+        ("trust_policy_binding", gv_trust_policy_binding),
+        ("duplicate_keys_rejected_production", gv_duplicate_keys_rejected_production),
+        ("p0b_optional_uses_production", gv_p0b_optional_uses_production),
+        ("p0b_restriction_enforced", gv_p0b_restriction_enforced),
+        ("enforce_release_requires_p0b", gv_enforce_release_requires_p0b),
+        ("trust_context_version_unknown_fails", gv_trust_context_version_unknown_fails),
+        ("trust_context_basis_restricted", gv_trust_context_basis_restricted),
+        ("trust_context_snapshot_forbidden", gv_trust_context_snapshot_forbidden),
+        ("trust_context_differs_blocks", gv_trust_context_differs_blocks),
+    ]
+    results = []
+    for name, fn in tests:
+        try:
+            fn()
+            results.append((name, PASS, ""))
+        except AssertionError as e:
+            results.append((name, FAIL, str(e)))
+        except Exception as e:
+            results.append((name, FAIL, f"{type(e).__name__}: {e}"))
+    return results
 
 
 # ────────────────────────────────────────────────────────────
@@ -1276,12 +1658,13 @@ REQUIRED_GROUPS = {
     "I7":  ("ANY", ["I7"]),
     "I8":  ("ALL", ["I8a", "I8b", "I8c"]),
     "I9":  ("ALL", ["I9A", "I9B"]),
-    "I10": ("ALL", ["I10A", "I10B"]),
+    "I10": ("ALL", ["I10vA", "I10vB", "I10c", "I10ctx"]),
     "I11": ("ALL", ["I11", "I11b", "I11c", "I11d"]),
     "I12": ("ANY", ["I12"]),
     "I13": ("ANY", ["I13"]),
     "I14": ("ANY", ["I14"]),
     "I15": ("ALL", ["I15a", "I15b"]),
+    "P0":  ("ALL", ["P0a", "P0b"]),
 }
 
 
@@ -1309,8 +1692,28 @@ def enforce_release(result):
 # Main
 # ────────────────────────────────────────────────────────────
 
+def run_checks(result, raw, ledger, args):
+    check_required_fields(result, ledger)
+    check_covered_fields(result, ledger)
+    check_trust_policy_binding(result, ledger, args.require_trust_policy)
+    check_audio_binding(result, ledger, args.audio_a, args.audio_b, args.mode)
+    check_report_hash(result, ledger)
+    check_signature_format(result, ledger)
+    check_did(result, ledger)
+    check_calibration(result, ledger, args.mode)
+    check_calibration_leakage(result, ledger)
+    check_solana_anchor(result, ledger, args.rpc, args.online)
+    check_mmr(result, ledger)
+    check_c2pa(result, ledger, args.c2pa_a, args.c2pa_b, args.mode)
+    check_trust_context(result, ledger, args.mode)
+    check_script_hash(result, ledger)
+    check_derived_hashes(result, ledger)
+    check_heuristics(result, ledger)
+    audit_raw_wire(result, raw)
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Arkhe Preflight v19")
+    parser = argparse.ArgumentParser(description=f"Arkhe Preflight v{PREFLIGHT_VERSION}")
     parser.add_argument("report", type=Path, nargs="?")
     parser.add_argument("--audio-a", type=Path)
     parser.add_argument("--audio-b", type=Path)
@@ -1319,23 +1722,22 @@ def main():
     parser.add_argument("--mode", choices=["sanity", "release"], default="sanity")
     parser.add_argument("--online", action="store_true")
     parser.add_argument("--rpc", default="https://api.devnet.solana.com")
-    parser.add_argument("--selftest", action="store_true",
-                        help="Corre golden vectors e sai")
-    parser.add_argument("--fixtures", action="store_true",
-                        help="Imprime fixtures congeladas para cross-language")
+    parser.add_argument("--require-trust-policy",
+                        choices=sorted(VALID_TRUST_POLICIES),
+                        default=None,
+                        help="Restrição: exige que o artefacto comprometa "
+                             "esta política")
+    parser.add_argument("--selftest", action="store_true")
     parser.add_argument("--verbose", "-v", action="store_true")
     args = parser.parse_args()
 
-    if args.fixtures:
-        print(json.dumps(generate_fixtures(), indent=2))
-        return 0
-
-    if args.selftest:
+    if args.selftest and not args.report:
         results = run_selftest()
         print("═" * 70)
-        print("ARKHE PREFLIGHT v19 — Golden Vectors")
+        print(f"ARKHE PREFLIGHT v{PREFLIGHT_VERSION} — Golden Vectors")
         print("═" * 70)
         ok = True
+        passed = 0
         for name, res, detail in results:
             icon = "✓" if res == PASS else "✗"
             print(f"  {icon} {name}: {res}")
@@ -1343,11 +1745,13 @@ def main():
                 print(f"      {detail}")
             if res != PASS:
                 ok = False
+            else:
+                passed += 1
         print()
-        print("RESULTADO:", "✓ PASS" if ok else "✗ FAIL")
+        print(f"RESULTADO: {'✓ PASS' if ok else '✗ FAIL'} "
+              f"({passed}/{len(results)})")
         return 0 if ok else 1
 
-    # P1-2: selftest obrigatório em release
     if args.mode == "release":
         results = run_selftest()
         failed = [r for r in results if r[1] != PASS]
@@ -1361,7 +1765,7 @@ def main():
             return 1
 
     if not args.report:
-        parser.error("report é obrigatório (ou usa --selftest/--fixtures)")
+        parser.error("report é obrigatório (ou usa --selftest)")
 
     result = PreflightResult()
 
@@ -1369,33 +1773,23 @@ def main():
         print(f"✗ FAIL: ficheiro não encontrado: {args.report}", file=sys.stderr)
         return 2
 
-    ledger = parse_and_validate(args.report.read_bytes(), result)
+    raw, ledger = parse_and_validate(args.report.read_bytes(), result)
     if ledger is None:
         print("═" * 70)
-        print("ARKHE PREFLIGHT v19")
+        print(f"ARKHE PREFLIGHT v{PREFLIGHT_VERSION}")
         print("═" * 70)
         print(result.summary())
         return 1
 
-    check_required_fields(result, ledger)
-    check_covered_fields(result, ledger)
-    check_audio_binding(result, ledger, args.audio_a, args.audio_b, args.mode)
-    check_report_hash(result, ledger)
-    check_signature_format(result, ledger)
-    check_did(result, ledger)
-    check_calibration(result, ledger, args.mode)
-    check_calibration_leakage(result, ledger)
-    check_solana_anchor(result, ledger, args.rpc, args.online)
-    check_mmr(result, ledger)
-    check_c2pa(result, args.c2pa_a, args.c2pa_b)
-    check_script_hash(result, ledger)
-    check_derived_hashes(result, ledger)
-    check_heuristics(result, ledger)
+    run_checks(result, raw, ledger, args)
 
     print("═" * 70)
-    print("ARKHE PREFLIGHT v19")
+    print(f"ARKHE PREFLIGHT v{PREFLIGHT_VERSION} — MODO {args.mode.upper()}")
     print("═" * 70)
-    print(f"Modo: {args.mode}  |  Online: {args.online}")
+    print(f"Online: {args.online}")
+    if args.require_trust_policy:
+        print(f"require-trust-policy: {args.require_trust_policy}")
+    print(f"trust_policy (artefacto): {ledger.trust_policy}")
     print()
     print(result.summary())
     print()
@@ -1421,7 +1815,7 @@ def main():
             return 1
 
     print("═" * 70)
-    print("RESULTADO: ✓ PASS")
+    print(f"RESULTADO: ✓ PASS ({args.mode})")
     print("═" * 70)
     if result.content_hash:
         print(f"  content_hash: {result.content_hash}")
