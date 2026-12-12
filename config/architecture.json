@@ -14,6 +14,7 @@
     "integration/arkhe-exec-adapter",
     "integration/arkhe-ethercat-bus",
     "kernel/arkhe-core",
+    "kernel/arkhe-l10n",
     "kernel/arkhe-gate",
     "kernel/arkhe-kernel",
     "kernel/arkhe-chain",
@@ -35,6 +36,7 @@
     "cognition/arkhe-agent",
     "orchestration/arkhe-runtime",
     "orchestration/arkhe-broker-daemon",
+    "orchestration/arkhe-safety-daemon",
     "storage/sql/crates/arkhe-sql",
     "storage/sql/crates/arkhe-sql-migrate",
     "verification/crates/arkhe-verify-core",
@@ -46,7 +48,6 @@
     "apps/arkhe-ask"
   ],
   "skeleton_members": [
-    "kernel/arkhe-gate",
     "barrier/arkhe-barrier",
     "state/arkhe-state",
     "probes/arkhe-probes"
@@ -478,7 +479,7 @@
   },
   "unwired_sources": {
     "trees": ["kernel/arkhe-kernel/src", "kernel/arkhe-core/src", "governance/arkhe-governance/src"],
-    "forbids": ["arkhe_barrier", "arkhe_gate", "arkhe_state"]
+    "forbids": ["arkhe_barrier", "arkhe_state"]
   },
   "process_launch": {
     "tree": "orchestration/arkhe-runtime/src",
@@ -498,7 +499,7 @@
   "emergency_stop": {
     "file": "kernel/arkhe-kernel/src/lib.rs",
     "field": "emergency_stop: bool",
-    "setter": "set_emergency_stop",
+    "forbid_setter": "set_emergency_stop",
     "tree": "kernel/arkhe-kernel/src",
     "forbids": ["SIGSTOP", "SIGKILL", "Command::new", "libc::kill"]
   },
