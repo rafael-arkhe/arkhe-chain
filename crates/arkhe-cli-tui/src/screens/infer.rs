@@ -220,11 +220,13 @@ fn render_actions(frame: &mut Frame<'_>, area: Rect, state: &InferState) {
     frame.render_widget(block, area);
 
     let text = match state.phase {
-        InferPhase::Editing => "Enter: ver custo   Esc: sair",
-        InferPhase::Previewing => "Enter: executar   Backspace: voltar a editar   Esc: sair",
-        InferPhase::Executing => "...",
-        InferPhase::Done => "r: reiniciar   Esc: sair",
-        InferPhase::Failed => "r: reiniciar   Esc: sair",
+        InferPhase::Editing => {
+            "Enter: ver custo   Tab/Shift+Tab: trocar tela   Esc: voltar ao painel"
+        }
+        InferPhase::Previewing => "Enter: executar   Backspace: voltar a editar   Esc: reiniciar",
+        InferPhase::Executing => "Executando...   Esc: reiniciar",
+        InferPhase::Done => "r / Esc: reiniciar   Tab/Shift+Tab: trocar tela",
+        InferPhase::Failed => "r / Esc: reiniciar   Tab/Shift+Tab: trocar tela",
     };
 
     frame.render_widget(Paragraph::new(text).style(Palette::muted()), inner);
