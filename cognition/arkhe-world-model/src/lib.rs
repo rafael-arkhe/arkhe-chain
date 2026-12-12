@@ -8,7 +8,6 @@ pub use simulator::{
     LinearScmBaselineSimulator, SimulationError, SimulationOutcome,
 };
 
-#[derive(Debug, Clone)]
 pub struct Forecast {
     pub scenario_digest: Digest32,
     pub forecast_digest: Digest32,

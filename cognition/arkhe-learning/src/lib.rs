@@ -4,7 +4,7 @@ use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32};
 
 pub mod dream_rsi;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Proposal {
     pub baseline_ref: Digest32,
     pub candidate_ref: Digest32,

@@ -5,7 +5,6 @@ use arkhe_cognition_sdk::{work::WorkIntent, worker::WorkerExecutionRecord, Diges
 pub mod budget_pco;
 pub mod eval_learning;
 pub mod planner;
-pub mod verified_plan;
 
 pub use planner::{Planner, PlanningError, PlanningTask, TopologicalDagPlanner};
 

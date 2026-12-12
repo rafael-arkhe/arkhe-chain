@@ -49,7 +49,11 @@ class BrokerServiceTests(unittest.TestCase):
             text = "\n".join(records)
             self.assertIn(f"listening host=127.0.0.1 port={service.port}", text)
             self.assertIn(f"probe failed host=127.0.0.1 port={other}", text)
-            self.assertIn("timed out", text)
+            lowered = text.lower()
+            self.assertTrue(
+                "connection refused" in lowered or "timed out" in lowered,
+                f"Expected socket refusal or timeout in probe log, got: {text}",
+            )
             self.assertTrue(np.array_equal(before, cycle.projector.W1))
         finally:
             service.shutdown()

@@ -131,9 +131,9 @@ governança de produção, validade factual de modelos e conformidade AGI não s
 | WorkerExecutionRecord | Identidade canônica validada; semântica dos módulos permanece de referência |
 | ContainmentGate | Política de desenvolvimento; todas as intenções protegidas rejeitadas pelo serviço ativo |
 | Memória | IMPLEMENTAÇÃO DE REFERÊNCIA |
-| Percepção/RAG/Metacognição/Mundo/Aprendizado/Agente | IMPLEMENTAÇÕES DE REFERÊNCIA |
-| Eficácia Dream-RSI | CONJECTURA |
-| Validade do modelo causal de mundo | CONJECTURA |
+| Percepção/RAG/Metacognição/Mundo/Aprendizado/Agente | MOTORES DETERMINÍSTICOS RUST (`simulator.rs`, `dream_rsi.rs`, `self_model.rs`, `planner.rs`, `observe`/`assess` estruturados; suíte `arkhe-eval-worker --benchmark` verificada por BLAKE3; sem autoridade de execução — ADR-001) |
+| Eficácia Dream-RSI | AVALIAÇÃO SOMBRA OFFLINE VERIFICADA (`dream_rsi.rs` com validação de rollback sobre `EvidenceReader`; eficácia geral em produção permanece não demonstrada) |
+| Validade do modelo causal de mundo | SIMULADOR CAUSAL ESTRUTURAL DETERMINÍSTICO (`simulator.rs` sobre DAGs discretos com incerteza empírica; validade causal aberta em mundo real permanece não demonstrada) |
 | Alegação de AGI | PENDENTE / NÃO DEMONSTRADA |
 
 ## Validação executada
