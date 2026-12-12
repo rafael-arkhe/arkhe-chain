@@ -255,7 +255,6 @@ jobs:
             signed-bundle/oci-image-ref.txt
             signed-bundle/trusted_root.json
             ${{ steps.attest.outputs.bundle-path }}
-            ${{ steps.attest_image.outputs.bundle-path }}
           if-no-files-found: error
           retention-days: 30
 
