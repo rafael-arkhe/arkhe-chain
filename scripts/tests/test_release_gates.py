@@ -1,0 +1,209 @@
+"""Unit tests for scripts/check_release_gates.py and config/release-gates.json."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import check_release_gates as rg  # noqa: E402
+
+VALID_LINUX_ARCHIVE = "arkhe-verify-gate0-x86_64-unknown-linux-gnu.zip"
+VALID_LINUX_SHA256 = "75b5f3bf13bce601aacc851d4966eef6739d48c03ddffbed68babd62776ae812"
+
+
+def _copy_minimal_repo(tmp: Path) -> Path:
+    """Copy only the files inspected by check_release_gates.py into an isolated temp root."""
+    rel_files = [
+        rg.CANONICAL_GATE0_VERIFIER_REL,
+        rg.GATE0_TEMPLATE_REL,
+        rg.PHASE_B_RESULTS_REL,
+        rg.GATE0_WORKFLOW_REL,
+        rg.PLATFORM_LIB_REL,
+        rg.PLATFORM_BILLING_REL,
+        rg.DESIGN_PARTNERS_REL,
+        rg.SALESFORCE_ROOT_WORKFLOW_REL,
+        rg.SALESFORCE_OPERATIONS_REL,
+        rg.SALESFORCE_IMPLEMENTATION_REL,
+        "integration/arkhe-crm-bridge/salesforce/package.json",
+        "integration/arkhe-crm-bridge/salesforce/scripts/check_metadata.py",
+        "integration/arkhe-crm-bridge/Cargo.toml",
+        rg.STATUS_MD_REL,
+        rg.CLOSEOUT_MD_REL,
+        rg.MANIFEST_REL,
+    ]
+    for rel in rel_files:
+        src = ROOT / rel
+        dst = tmp / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    return tmp
+
+
+def _valid_gate0_report_text() -> str:
+    return f"""# Arkhe Verify — Relatório de Auditoria Independente (Gate 0 / M1)
+
+## 1. Identificação do Auditor e Ambiente Limpo
+
+- **Auditor / Organização (nome ou handle):** `External Audit Partner (@ext-partner)`
+- **Data e hora UTC da execução:** `2026-12-12T10:00:00Z`
+- **Sistema Operacional e Arquitetura:** `Ubuntu 24.04 x86_64`
+- **Confirmação de independência:**
+  - [x] Executado fora da máquina e da conta do autor (`rafael-arkhe`)
+  - [x] Sem `DATABASE_URL` e sem PostgreSQL configurado
+  - [x] Sem acesso a arquivos `arkhe-secret/v1` ou sementes privadas
+
+## 2. Verificação Pré-Execução (Integridade + Proveniência Sigstore)
+
+- **Release / Tag avaliada:** `arkhe-verify-v0.1.0-alpha.1` (Commit `cebf25e00ac253fb63615bc8073fb97ac382f1a7`, Run CI `45625806852`)
+- **Arquivo `.zip` baixado:** `{VALID_LINUX_ARCHIVE}`
+- **SHA-256 calculado localmente do `.zip`:** `{VALID_LINUX_SHA256}`
+- **Bate com `RELEASE-SHA256SUMS`?** [x] Sim  [ ] Não
+- **`gh attestation verify <arquivo.zip> --bundle attestation.json --repo rafael-arkhe/arkhe-chain`:** [x] PASS (exit 0)  [ ] Não executado / FAIL
+- **`python -B verify_release.py --kit . --run-gate0` (após extrair o `.zip`):** [x] PASS (exit 0, 0 segredos privados)  [ ] FAIL
+
+## 3. Tabela de Vereditos Observados (Execução Manual)
+
+| # | Comando | `overall` observado | Componente(s) decisivo(s) | Exit code observado | Confere? |
+|---|---|---|---|---|---|
+| 1 | `admission.json` (`--subject` + `--policy`) | `PASS` | `subject` / `policy` | `0` (esperado `0`) | [x] |
+| 2 | `commit.json` (`--admission`) | `PASS` | `recompute` / `binding` | `0` (esperado `0`) | [x] |
+| 3 | `anchor.json` (`--commit`) | `INCONCLUSIVE` | `anchor` / `binding` | `2` (esperado `2`) | [x] |
+| 4 | `artifact.json` (4 arquivos + Merkle) | `PASS` | `merkle` + 4 vínculos | `0` (esperado `0`) | [x] |
+| 5 | `action.json` **sem** `--invariant` | `INCONCLUSIVE` | `llm_output` | `2` (esperado `2`) | [x] |
+| 6 | `action.json` **com** `--invariant` + `--expect-invariant invariant.valor-present` | `PASS` | `llm_output` / `produced` | `0` (esperado `0`) | [x] |
+| 7 | `verdict.json` (`--output` + `--action`) | `PASS` | `held` / `binding` / `output` | `0` (esperado `0`) | [x] |
+| 8 | **R-02 match:** `action.json` + `--expect-invariant invariant.valor-present --expect-invariant-version 1.0.0` | `PASS` | `llm_output` | `0` (esperado `0`) | [x] |
+| 9 | **R-02 mismatch:** `action.json` + `--expect-invariant invariant.valor-present --expect-invariant-version 9.9.9` | `FAIL` | `llm_output` + `notes` (`1.0.0` vs `9.9.9`) | `1` (esperado `1`) | [x] |
+
+## 4. Observações e Fronteiras Confirmadas
+
+- [x] Confirmado que `PASS` verifica apenas assinatura Ed25519 sob `trust.json` nomeado e hashes SHA-256 dos arquivos locais — **não** autoriza efeito (`{{"effect":"none"}}`) nem prova verdade semântica no mundo real.
+- [x] Confirmado que `fixtures/` usa chaves públicas de laboratório (`purpose: gate0-lab`), não raízes de confiança de produção.
+"""
+
+
+class ReleaseGatesTests(unittest.TestCase):
+    def test_committed_manifest_and_status_md_pass_drift_check(self) -> None:
+        manifest, errors = rg.run_all_checks(ROOT)
+        self.assertEqual(errors, [], msg=errors)
+        self.assertEqual(manifest["schema"], "arkhe-release-gates/v1")
+        self.assertEqual(manifest["canonical_gate0_verifier"], rg.CANONICAL_GATE0_VERIFIER_REL)
+
+        # Deterministic JSON output across repeated runs
+        out1 = rg.format_manifest_json(rg.build_release_gate_manifest(ROOT))
+        out2 = rg.format_manifest_json(rg.build_release_gate_manifest(ROOT))
+        self.assertEqual(out1, out2)
+
+        # All external gates remain OPEN while code readiness is READY
+        gates = manifest["gates"]
+        for gate_id in ("M1", "M4", "salesforce_crm_bridge"):
+            self.assertEqual(gates[gate_id]["code_readiness"]["status"], "READY", msg=gate_id)
+            self.assertEqual(gates[gate_id]["external_evidence"]["status"], "OPEN", msg=gate_id)
+            self.assertEqual(gates[gate_id]["overall_status"], "OPEN", msg=gate_id)
+
+    def test_drift_checker_fails_when_status_md_contradicts_bill_commercial(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+            status_path = repo / rg.STATUS_MD_REL
+            status_path.write_text(
+                "# Status\n\n"
+                f"- Verificador: `{rg.CANONICAL_GATE0_VERIFIER_REL}`\n"
+                "- **Faturamento somente leitura preservado**: `packaging/core/crates/arkhe-platform/src/lib.rs` "
+                "permanece inalterado (`status: \"draft\"`, `collects_payment: false`).\n",
+                encoding="utf-8",
+            )
+            _, errors = rg.run_all_checks(repo)
+            self.assertTrue(any("bill_commercial" in e for e in errors), msg=errors)
+
+    def test_drift_checker_fails_when_status_md_contradicts_partner_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+            status_path = repo / rg.STATUS_MD_REL
+            text = status_path.read_text(encoding="utf-8")
+            drifted = text.replace("`0/10` entrevistas", "`3/10` entrevistas").replace(
+                "`0` clientes pagantes", "`1` cliente pagante"
+            )
+            status_path.write_text(drifted, encoding="utf-8")
+            _, errors = rg.run_all_checks(repo)
+            self.assertTrue(any("3/10 discovery interviews" in e for e in errors), msg=errors)
+            self.assertTrue(any("1 paying customer(s)" in e for e in errors), msg=errors)
+
+    def test_drift_checker_fails_when_status_md_omits_canonical_verifier(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+            status_path = repo / rg.STATUS_MD_REL
+            text = status_path.read_text(encoding="utf-8").replace(
+                rg.CANONICAL_GATE0_VERIFIER_REL, "scripts/check_gate0_report.py"
+            )
+            status_path.write_text(text, encoding="utf-8")
+            _, errors = rg.run_all_checks(repo)
+            self.assertTrue(any("canonical Gate 0 verifier" in e for e in errors), msg=errors)
+
+    def test_synthetic_or_draft_entries_never_close_m4(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+            partners_path = repo / rg.DESIGN_PARTNERS_REL
+            text = partners_path.read_text(encoding="utf-8")
+            # Insert a synthetic gate0-lab / draft invoice row in Section 5
+            text = text.replace(
+                "\n| | | | | | |\n",
+                "\n| 2026-12-12 | rafael-arkhe | draft-inv-001 | gate0-lab-receipt | PASS | self |\n",
+                1,
+            )
+            partners_path.write_text(text, encoding="utf-8")
+            manifest = rg.build_release_gate_manifest(repo)
+            self.assertEqual(manifest["gates"]["M4"]["external_evidence"]["paying_customers_count"], 0)
+            self.assertEqual(manifest["gates"]["M4"]["external_evidence"]["status"], "OPEN")
+            self.assertEqual(manifest["gates"]["M4"]["overall_status"], "OPEN")
+
+    def test_valid_external_artifacts_transition_m1_and_m4_to_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+
+            # Add valid third-party Gate 0 report
+            report_path = repo / "docs/evidence/2026-12-12-ext-audit/GATE0-REPORT-ext-partner.md"
+            report_path.parent.mkdir(parents=True, exist_ok=True)
+            report_path.write_text(_valid_gate0_report_text(), encoding="utf-8")
+
+            # Add valid external paying customer in Section 5
+            partners_path = repo / rg.DESIGN_PARTNERS_REL
+            text = partners_path.read_text(encoding="utf-8").replace(
+                "\n| | | | | | |\n",
+                "\n| 2026-12-12 | Acme Corp | wire-2026-991 | prod-rcpt-8841 | PASS | CFO Acme |\n",
+                1,
+            )
+            partners_path.write_text(text, encoding="utf-8")
+
+            # Add valid non-synthetic Salesforce sandbox validation evidence
+            sf_ev = repo / rg.SALESFORCE_VALIDATION_EVIDENCE_REL
+            sf_ev.parent.mkdir(parents=True, exist_ok=True)
+            sf_ev.write_text(
+                json.dumps(
+                    {
+                        "is_sandbox": True,
+                        "salesforce_compilation_verified": True,
+                        "passed": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            manifest = rg.build_release_gate_manifest(repo)
+            self.assertEqual(manifest["gates"]["M1"]["external_evidence"]["status"], "CLOSED")
+            self.assertEqual(manifest["gates"]["M1"]["overall_status"], "CLOSED")
+            self.assertEqual(manifest["gates"]["M4"]["external_evidence"]["paying_customers_count"], 1)
+            self.assertEqual(manifest["gates"]["M4"]["external_evidence"]["status"], "CLOSED")
+            self.assertEqual(manifest["gates"]["M4"]["overall_status"], "CLOSED")
+            self.assertEqual(manifest["gates"]["salesforce_crm_bridge"]["external_evidence"]["status"], "CLOSED")
+            self.assertEqual(manifest["gates"]["salesforce_crm_bridge"]["overall_status"], "CLOSED")
+
+
+if __name__ == "__main__":
+    unittest.main()
