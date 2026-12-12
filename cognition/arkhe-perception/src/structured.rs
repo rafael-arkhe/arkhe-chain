@@ -131,6 +131,8 @@ pub fn observe_verified_candidate(
         encoder_attestation: Some(candidate_ref),
         capture_timestamp_ns: None,
         capture_to_timestamp_ns: None,
+        rejected: false,
+        feature_count: candidate.facts.len() as u32,
     };
     let record = WorkerExecutionRecord {
         classification: None,
