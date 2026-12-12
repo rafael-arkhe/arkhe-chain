@@ -1123,7 +1123,7 @@ pub fn build_p256_cert_der(
             parameters: Some(curve_any),
         },
         subject_public_key: BitString::from_bytes(
-            subject_verifying_key.to_encoded_point(false).as_bytes(),
+            subject_verifying_key.to_sec1_point(false).as_bytes(),
         )
         .map_err(|_| VerifyError::InvalidInput("failed to encode P-256 SPKI".into()))?,
     };

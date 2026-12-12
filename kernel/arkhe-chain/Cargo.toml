@@ -35,3 +35,8 @@ futures = "0.3"
 libp2p = { version = "0.57", default-features = false, features = ["tokio", "tcp", "noise", "yamux", "macros", "request-response", "cbor"] }
 serde.workspace = true
 tokio.workspace = true
+
+[[example]]
+name = "delegated_audit_ledger"
+path = "../../examples/delegated_audit_ledger.rs"
+
