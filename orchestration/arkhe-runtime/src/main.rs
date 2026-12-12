@@ -1,13 +1,16 @@
-use arkhe_core::CanonicalEncode;
+use arkhe_core::{work::WorkIntentType, CanonicalEncode};
+use arkhe_exec_adapter::{invariants::NoDirectIdentifier, InvariantProfile, Registry};
 use arkhe_kernel::ContainmentGate;
 use arkhe_runtime::{
     control_plane::{
         self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
         PgBrokerDispatchEnqueue,
     },
+    policy::load_runtime_policy_from_env,
     run_report::{self, RunEndpoint},
+    server::{build_router, LiveState},
     task_admission::{self, TaskEndpoint},
-    Runtime, WorkCommitError,
+    Runtime,
 };
 use arkhe_verify_core::absence::ExpectationSpec;
 use arkhe_wormgraph::{
@@ -147,14 +150,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )],
         },
     }));
-    let policy = PolicyBinding {
-        policy_id: "development-unprotected-v1".into(),
-        version: 1,
-        policy_digest: Digest32::blake3(
-            b"AKG:DEV-POLICY:v0-REF\0",
-            b"DraftDocument|QueryKnowledgeBase|Simulate",
-        ),
-    };
+    let (policy_resolver, policy) =
+        load_runtime_policy_from_env().map_err(std::io::Error::other)?;
     let api_token_for_mount = token.clone();
     let actor_for_mount = actor.clone();
     let store_for_mount = store.clone();
@@ -169,18 +166,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         retention: retention_policy,
         dispatch: None,
     });
-    let app = arkhe_runtime::http_routes::versioned_routes(
-        get(health),
-        post(commit),
-        get(read),
-        get(object),
-        get(retention),
-    )
-    .with_state(state)
-    .merge(control_plane_routes)
-    .merge(runs)
-    .merge(tasks)
-    .layer(DefaultBodyLimit::max(262144));
+    let app = build_router(state)
+        .merge(control_plane_routes)
+        .merge(runs)
+        .merge(tasks);
 
     #[cfg(feature = "sqlite-activation")]
     let app = match arkhe_runtime::solana_swap_gateway::build_router_from_env(&api_token_for_mount)

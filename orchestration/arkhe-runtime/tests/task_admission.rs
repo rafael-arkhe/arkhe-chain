@@ -101,8 +101,10 @@ async fn a_record_carrying_an_identifier_is_excluded() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(text.contains(INVARIANT), "{text}");
-    assert!(text.contains("labeled"), "{text}");
+    let err_json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(err_json["code"], "TASK_EXCLUDED");
+    assert_eq!(err_json["error"], err_json["message"]);
+    assert!(!err_json["message"].as_str().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -115,7 +117,9 @@ async fn an_invariant_this_process_does_not_have_is_excluded() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(text.contains("no invariant registered"), "{text}");
+    let err_json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(err_json["code"], "TASK_EXCLUDED");
+    assert_eq!(err_json["error"], err_json["message"]);
 }
 
 /// The invariant held, and governance never opted this task class in.
@@ -129,7 +133,9 @@ async fn a_task_class_outside_the_profile_is_refused_by_the_kernel() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(text, "missing worker evidence policy");
+    let err_json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(err_json["code"], "AUTHORIZATION_REJECTED");
+    assert_eq!(err_json["error"], err_json["message"]);
 }
 
 #[tokio::test]
@@ -164,25 +170,25 @@ async fn an_unusable_target_or_output_is_a_bad_request() {
         "abcd",
     );
     let (status, text) = post(store.clone(), Some(&auth), &short).await;
-    assert_eq!(
-        (status, text.as_str()),
-        (StatusCode::BAD_REQUEST, "target is not a 32-byte digest")
-    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let err_json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(err_json["code"], "INVALID_TARGET_DIGEST");
+    assert_eq!(err_json["error"], err_json["message"]);
 
     let payload = body(RELEASED, INVARIANT, "Publish");
     let not_hex = payload.replace(&hex::encode(RELEASED), "zzzz");
     let (status, text) = post(store.clone(), Some(&auth), &not_hex).await;
-    assert_eq!(
-        (status, text.as_str()),
-        (StatusCode::BAD_REQUEST, "output is not hex")
-    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let err_json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(err_json["code"], "INVALID_OUTPUT_HEX");
+    assert_eq!(err_json["error"], err_json["message"]);
 
     let empty = payload.replace(&hex::encode(RELEASED), "");
     let (status, text) = post(store, Some(&auth), &empty).await;
-    assert_eq!(
-        (status, text.as_str()),
-        (StatusCode::BAD_REQUEST, "malformed run: output")
-    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let err_json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(err_json["code"], "MALFORMED_RUN_FIELD");
+    assert_eq!(err_json["error"], err_json["message"]);
 }
 
 /// A retry of the same request reaches the same operation, so a client that

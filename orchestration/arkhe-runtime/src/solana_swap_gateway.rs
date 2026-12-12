@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arkhe_kernel::solana_swap_sqlite::{AuthConsumeStatus, SqliteSolanaSwapStore};
+use arkhe_l10n::Locale;
 use arkhe_verify_core::hash::blake3_256;
 use arkhe_verify_core::rbb::mmr::{self, Proof};
 use arkhe_verify_core::rfc9421::{
@@ -47,6 +48,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::http_error::{resolve_locale, HttpApiError};
 use crate::solana_swap_upstream::{
     AltObserverSigner, SolanaRpcReadOnlyClient, ZeroXQuoteRequest, ZeroXSwapClient,
 };
@@ -741,19 +743,31 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn swap_err(
+    status: StatusCode,
+    locale: Locale,
+    code: &'static str,
+    key: &str,
+) -> HttpApiError {
+    HttpApiError::new(status, locale, code, key)
+}
+
 fn authenticate(
     headers: &HeaderMap,
     state: &SolanaSwapGatewayState,
-) -> Result<(), (StatusCode, Json<Value>)> {
+    locale: Locale,
+) -> Result<(), HttpApiError> {
     let expected = format!("Bearer {}", state.token);
     let provided = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
-        return Err((
+        return Err(swap_err(
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "authentication required" })),
+            locale,
+            "AUTH_REQUIRED",
+            "http.error.AUTH_REQUIRED",
         ));
     }
     Ok(())
@@ -762,20 +776,33 @@ fn authenticate(
 async fn health(
     State(state): State<Arc<SolanaSwapGatewayState>>,
     headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    authenticate(&headers, &state)?;
+) -> Result<Json<Value>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &state, locale)?;
     let store = state.store.lock().map_err(|_| {
-        (
+        swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "store lock poisoned" })),
+            locale,
+            "SWAP_STORE_LOCK_POISONED",
+            "http.error.SWAP_STORE_LOCK_POISONED",
         )
     })?;
-    store
-        .health()
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
-    let stats = store
-        .stats()
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
+    store.health().map_err(|_| {
+        swap_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "SWAP_STORE_UNAVAILABLE",
+            "http.error.SWAP_STORE_UNAVAILABLE",
+        )
+    })?;
+    let stats = store.stats().map_err(|_| {
+        swap_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "SWAP_STORE_UNAVAILABLE",
+            "http.error.SWAP_STORE_UNAVAILABLE",
+        )
+    })?;
     Ok(Json(json!({
         "status": "ok",
         "authority": RUST_SWAP_AUTHORITY,
@@ -819,19 +846,23 @@ async fn evaluate_swap(
     State(state): State<Arc<SolanaSwapGatewayState>>,
     headers: HeaderMap,
     Json(req): Json<EvaluateSwapRequest>,
-) -> Result<(StatusCode, Json<EvaluateSwapResponse>), (StatusCode, Json<Value>)> {
-    authenticate(&headers, &state)?;
-    evaluate_swap_internal(&state, req)
+) -> Result<(StatusCode, Json<EvaluateSwapResponse>), HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &state, locale)?;
+    evaluate_swap_internal(&state, req, locale)
 }
 
 fn evaluate_swap_internal(
     state: &SolanaSwapGatewayState,
     req: EvaluateSwapRequest,
-) -> Result<(StatusCode, Json<EvaluateSwapResponse>), (StatusCode, Json<Value>)> {
+    locale: Locale,
+) -> Result<(StatusCode, Json<EvaluateSwapResponse>), HttpApiError> {
     if req.provenance != "0x-official" && req.provenance != "test-fixture" {
-        return Err((
+        return Err(swap_err(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "provenance must be '0x-official' or 'test-fixture'" })),
+            locale,
+            "SWAP_INVALID_PROVENANCE",
+            "http.error.SWAP_INVALID_PROVENANCE",
         ));
     }
 
@@ -851,9 +882,11 @@ fn evaluate_swap_internal(
     );
 
     let mut store = state.store.lock().map_err(|_| {
-        (
+        swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "store lock poisoned" })),
+            locale,
+            "SWAP_STORE_LOCK_POISONED",
+            "http.error.SWAP_STORE_LOCK_POISONED",
         )
     })?;
 
@@ -867,10 +900,12 @@ fn evaluate_swap_internal(
         let created = http_check.created.unwrap_or(now);
         let first_use = store
             .consume_0x_response_once(sig_digest, key_id, created, now)
-            .map_err(|e| {
-                (
+            .map_err(|_| {
+                swap_err(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({ "error": format!("replay store error: {e}") })),
+                    locale,
+                    "SWAP_REPLAY_STORE_ERROR",
+                    "http.error.SWAP_REPLAY_STORE_ERROR",
                 )
             })?;
         if !first_use {
@@ -892,29 +927,37 @@ fn evaluate_swap_internal(
             )
         } else {
             // Invariant 2: Decode (or natively compile in Rust) Solana MessageV0 wire bytes & evaluate
-            let raw_res_bytes = base64_decode_strict(&req.response.body_base64).map_err(|e| {
-                (
+            let raw_res_bytes = base64_decode_strict(&req.response.body_base64).map_err(|_| {
+                swap_err(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("invalid response bodyBase64: {e}") })),
+                    locale,
+                    "SWAP_INVALID_BODY_BASE64",
+                    "http.error.SWAP_INVALID_BODY_BASE64",
                 )
             })?;
-            let raw_res_json: Value = serde_json::from_slice(&raw_res_bytes).map_err(|e| {
-                (
+            let raw_res_json: Value = serde_json::from_slice(&raw_res_bytes).map_err(|_| {
+                swap_err(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("invalid 0x response JSON: {e}") })),
+                    locale,
+                    "SWAP_INVALID_0X_JSON",
+                    "http.error.SWAP_INVALID_0X_JSON",
                 )
             })?;
-            let normalized_payload = normalize_raw_0x_payload(&raw_res_json).map_err(|e| {
-                (
+            let normalized_payload = normalize_raw_0x_payload(&raw_res_json).map_err(|_| {
+                swap_err(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("invalid 0x swap instructions payload: {e}") })),
+                    locale,
+                    "SWAP_INVALID_0X_PAYLOAD",
+                    "http.error.SWAP_INVALID_0X_PAYLOAD",
                 )
             })?;
             let compiled_bytes = match (&req.compiled_message_base64, &req.recent_blockhash) {
-                (Some(b64), _) => base64_decode_strict(b64).map_err(|e| {
-                    (
+                (Some(b64), _) => base64_decode_strict(b64).map_err(|_| {
+                    swap_err(
                         StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": format!("invalid compiledMessageBase64: {e}") })),
+                        locale,
+                        "SWAP_INVALID_COMPILED_MESSAGE_BASE64",
+                        "http.error.SWAP_INVALID_COMPILED_MESSAGE_BASE64",
                     )
                 })?,
                 (None, Some(bh)) => {
@@ -924,22 +967,22 @@ fn evaluate_swap_internal(
                         &normalized_payload,
                         &req.address_lookup_tables,
                     )
-                    .map_err(|e| {
-                        (
+                    .map_err(|_| {
+                        swap_err(
                             StatusCode::BAD_REQUEST,
-                            Json(
-                                json!({ "error": format!("native MessageV0 compile error: {e}") }),
-                            ),
+                            locale,
+                            "SWAP_MESSAGE_V0_COMPILE_FAILED",
+                            "http.error.SWAP_MESSAGE_V0_COMPILE_FAILED",
                         )
                     })?
                     .compiled_message_bytes
                 }
                 (None, None) => {
-                    return Err((
+                    return Err(swap_err(
                         StatusCode::BAD_REQUEST,
-                        Json(json!({
-                            "error": "either compiledMessageBase64 or recentBlockhash must be provided"
-                        })),
+                        locale,
+                        "SWAP_MISSING_MESSAGE_OR_BLOCKHASH",
+                        "http.error.SWAP_MISSING_MESSAGE_OR_BLOCKHASH",
                     ));
                 }
             };
@@ -950,10 +993,12 @@ fn evaluate_swap_internal(
                 swap_instructions_payload: normalized_payload,
             };
 
-            let eval = evaluate_message_v0(&compiled_bytes, &ctx).map_err(|e| {
-                (
+            let eval = evaluate_message_v0(&compiled_bytes, &ctx).map_err(|_| {
+                swap_err(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("MessageV0 parse/eval error: {e}") })),
+                    locale,
+                    "SWAP_MESSAGE_V0_EVAL_FAILED",
+                    "http.error.SWAP_MESSAGE_V0_EVAL_FAILED",
                 )
             })?;
 
@@ -967,12 +1012,12 @@ fn evaluate_swap_internal(
                         &eval.compiled_message.blake3,
                         expires_at,
                     )
-                    .map_err(|e| {
-                        (
+                    .map_err(|_| {
+                        swap_err(
                             StatusCode::SERVICE_UNAVAILABLE,
-                            Json(
-                                json!({ "error": format!("failed to persist authorization: {e}") }),
-                            ),
+                            locale,
+                            "SWAP_AUTHORIZATION_PERSIST_FAILED",
+                            "http.error.SWAP_AUTHORIZATION_PERSIST_FAILED",
                         )
                     })?;
 
@@ -1037,10 +1082,12 @@ fn evaluate_swap_internal(
         broadcast_calls: state.broadcast_calls.load(Ordering::SeqCst),
     };
 
-    let (leaf_json, receipt_sig_hex) = state.sign_receipt(&receipt).map_err(|e| {
-        (
+    let (leaf_json, receipt_sig_hex) = state.sign_receipt(&receipt).map_err(|_| {
+        swap_err(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("receipt signing failed: {e}") })),
+            locale,
+            "SWAP_RECEIPT_SIGN_FAILED",
+            "http.error.SWAP_RECEIPT_SIGN_FAILED",
         )
     })?;
 
@@ -1052,10 +1099,12 @@ fn evaluate_swap_internal(
             &policy_verdict,
             &receipt.final_outcome,
         )
-        .map_err(|e| {
-            (
+        .map_err(|_| {
+            swap_err(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": format!("receipt commit failed: {e}") })),
+                locale,
+                "SWAP_RECEIPT_COMMIT_FAILED",
+                "http.error.SWAP_RECEIPT_COMMIT_FAILED",
             )
         })?;
 
@@ -1095,7 +1144,8 @@ fn reject_boundary_and_log(
     received_blake3: &str,
     authorized_sha256: &str,
     now: i64,
-) -> Result<(StatusCode, Json<SigningBoundaryResponse>), (StatusCode, Json<Value>)> {
+    locale: Locale,
+) -> Result<(StatusCode, Json<SigningBoundaryResponse>), HttpApiError> {
     store
         .record_signing_boundary_event(
             auth_id,
@@ -1105,10 +1155,12 @@ fn reject_boundary_and_log(
             received_blake3,
             now,
         )
-        .map_err(|e| {
-            (
+        .map_err(|_| {
+            swap_err(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": format!("boundary audit log error: {e}") })),
+                locale,
+                "SWAP_BOUNDARY_AUDIT_LOG_FAILED",
+                "http.error.SWAP_BOUNDARY_AUDIT_LOG_FAILED",
             )
         })?;
     Ok((
@@ -1133,13 +1185,16 @@ async fn signing_boundary(
     State(state): State<Arc<SolanaSwapGatewayState>>,
     headers: HeaderMap,
     Json(req): Json<SigningBoundaryRequest>,
-) -> Result<(StatusCode, Json<SigningBoundaryResponse>), (StatusCode, Json<Value>)> {
-    authenticate(&headers, &state)?;
+) -> Result<(StatusCode, Json<SigningBoundaryResponse>), HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &state, locale)?;
 
-    let msg_bytes = base64_decode_strict(&req.compiled_message_base64).map_err(|e| {
-        (
+    let msg_bytes = base64_decode_strict(&req.compiled_message_base64).map_err(|_| {
+        swap_err(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("invalid compiledMessageBase64: {e}") })),
+            locale,
+            "SWAP_INVALID_COMPILED_MESSAGE_BASE64",
+            "http.error.SWAP_INVALID_COMPILED_MESSAGE_BASE64",
         )
     })?;
     let received_sha256 = sha256_hex(&msg_bytes);
@@ -1149,9 +1204,11 @@ async fn signing_boundary(
     let now = (state.clock)();
 
     let mut store = state.store.lock().map_err(|_| {
-        (
+        swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "store lock poisoned" })),
+            locale,
+            "SWAP_STORE_LOCK_POISONED",
+            "http.error.SWAP_STORE_LOCK_POISONED",
         )
     })?;
 
@@ -1168,6 +1225,7 @@ async fn signing_boundary(
             &received_blake3,
             &authorized_sha256,
             now,
+            locale,
         );
     }
 
@@ -1188,16 +1246,19 @@ async fn signing_boundary(
             &received_blake3,
             &authorized_sha256,
             now,
+            locale,
         );
     }
 
     // 3. Atomically consume single-use authorization in SQLite WAL
     let consume = store
         .consume_authorization_once(&auth_id, &received_sha256, &received_blake3, now)
-        .map_err(|e| {
-            (
+        .map_err(|_| {
+            swap_err(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": format!("authorization store error: {e}") })),
+                locale,
+                "SWAP_AUTHORIZATION_STORE_ERROR",
+                "http.error.SWAP_AUTHORIZATION_STORE_ERROR",
             )
         })?;
 
@@ -1213,6 +1274,7 @@ async fn signing_boundary(
                 &received_blake3,
                 &authorized_sha256,
                 now,
+                locale,
             );
         }
         AuthConsumeStatus::AlreadyConsumed => {
@@ -1226,6 +1288,7 @@ async fn signing_boundary(
                 &received_blake3,
                 &authorized_sha256,
                 now,
+                locale,
             );
         }
         AuthConsumeStatus::Expired => {
@@ -1239,6 +1302,7 @@ async fn signing_boundary(
                 &received_blake3,
                 &authorized_sha256,
                 now,
+                locale,
             );
         }
         AuthConsumeStatus::DigestMismatch { .. } => {
@@ -1252,6 +1316,7 @@ async fn signing_boundary(
                 &received_blake3,
                 &authorized_sha256,
                 now,
+                locale,
             );
         }
         AuthConsumeStatus::Consumed => {}
@@ -1266,10 +1331,12 @@ async fn signing_boundary(
             &received_blake3,
             now,
         )
-        .map_err(|e| {
-            (
+        .map_err(|_| {
+            swap_err(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": format!("boundary audit log error: {e}") })),
+                locale,
+                "SWAP_BOUNDARY_AUDIT_LOG_FAILED",
+                "http.error.SWAP_BOUNDARY_AUDIT_LOG_FAILED",
             )
         })?;
 
@@ -1283,10 +1350,12 @@ async fn signing_boundary(
             compiled_message_blake3: &received_blake3,
             authorization: &req.authorization,
         })
-        .map_err(|e| {
-            (
+        .map_err(|_| {
+            swap_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("signing sink error: {e}") })),
+                locale,
+                "SWAP_SIGNING_SINK_ERROR",
+                "http.error.SWAP_SIGNING_SINK_ERROR",
             )
         })?;
     let calls = state.test_signer_calls.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1316,8 +1385,9 @@ async fn signing_boundary(
 async fn get_public_keys(
     State(state): State<Arc<SolanaSwapGatewayState>>,
     headers: HeaderMap,
-) -> Result<Json<PublicKeysDocument>, (StatusCode, Json<Value>)> {
-    authenticate(&headers, &state)?;
+) -> Result<Json<PublicKeysDocument>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &state, locale)?;
     Ok(Json(state.public_keys_document()))
 }
 
@@ -1325,22 +1395,35 @@ async fn list_receipts(
     State(state): State<Arc<SolanaSwapGatewayState>>,
     headers: HeaderMap,
     Query(q): Query<ListReceiptsQuery>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    authenticate(&headers, &state)?;
+) -> Result<Json<Value>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &state, locale)?;
     let store = state.store.lock().map_err(|_| {
-        (
+        swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "store lock poisoned" })),
+            locale,
+            "SWAP_STORE_LOCK_POISONED",
+            "http.error.SWAP_STORE_LOCK_POISONED",
         )
     })?;
     let limit = q.limit.unwrap_or(50);
     let offset = q.offset.unwrap_or(0);
-    let rows = store
-        .list_receipts(limit, offset)
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
-    let stats = store
-        .stats()
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
+    let rows = store.list_receipts(limit, offset).map_err(|_| {
+        swap_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "SWAP_STORE_UNAVAILABLE",
+            "http.error.SWAP_STORE_UNAVAILABLE",
+        )
+    })?;
+    let stats = store.stats().map_err(|_| {
+        swap_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "SWAP_STORE_UNAVAILABLE",
+            "http.error.SWAP_STORE_UNAVAILABLE",
+        )
+    })?;
     let items: Vec<Value> = rows
         .into_iter()
         .map(|r| {
@@ -1366,17 +1449,27 @@ async fn list_signing_boundary_events(
     State(state): State<Arc<SolanaSwapGatewayState>>,
     headers: HeaderMap,
     Query(q): Query<ListBoundaryEventsQuery>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    authenticate(&headers, &state)?;
+) -> Result<Json<Value>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &state, locale)?;
     let store = state.store.lock().map_err(|_| {
-        (
+        swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "store lock poisoned" })),
+            locale,
+            "SWAP_STORE_LOCK_POISONED",
+            "http.error.SWAP_STORE_LOCK_POISONED",
         )
     })?;
     let rows = store
         .list_signing_boundary_events(q.auth_id.as_deref())
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
+        .map_err(|_| {
+            swap_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "SWAP_STORE_UNAVAILABLE",
+                "http.error.SWAP_STORE_UNAVAILABLE",
+            )
+        })?;
     let events: Vec<Value> = rows
         .into_iter()
         .map(|e| {
@@ -1401,8 +1494,9 @@ async fn verify_bundle_http(
     State(state): State<Arc<SolanaSwapGatewayState>>,
     headers: HeaderMap,
     Json(bundle): Json<SolanaSwapOfflineBundle>,
-) -> Result<(StatusCode, Json<VerifyBundleResponse>), (StatusCode, Json<Value>)> {
-    authenticate(&headers, &state)?;
+) -> Result<(StatusCode, Json<VerifyBundleResponse>), HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &state, locale)?;
     let res = verify_solana_swap_receipt_bundle(
         &bundle,
         &state.auth_signer.verifying_key(),
@@ -1437,29 +1531,41 @@ async fn get_receipt_bundle(
     State(state): State<Arc<SolanaSwapGatewayState>>,
     headers: HeaderMap,
     Path(receipt_id): Path<String>,
-) -> Result<Json<SolanaSwapOfflineBundle>, (StatusCode, Json<Value>)> {
-    authenticate(&headers, &state)?;
+) -> Result<Json<SolanaSwapOfflineBundle>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &state, locale)?;
     let store = state.store.lock().map_err(|_| {
-        (
+        swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "store lock poisoned" })),
+            locale,
+            "SWAP_STORE_LOCK_POISONED",
+            "http.error.SWAP_STORE_LOCK_POISONED",
         )
     })?;
-    let Some(stored) = store
-        .get_receipt_bundle(&receipt_id)
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?
+    let Some(stored) = store.get_receipt_bundle(&receipt_id).map_err(|_| {
+        swap_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "SWAP_STORE_UNAVAILABLE",
+            "http.error.SWAP_STORE_UNAVAILABLE",
+        )
+    })?
     else {
-        return Err((
+        return Err(swap_err(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "receipt not found" })),
+            locale,
+            "SWAP_RECEIPT_NOT_FOUND",
+            "http.error.SWAP_RECEIPT_NOT_FOUND",
         ));
     };
 
     let receipt: SolanaSwapDecisionReceipt =
-        serde_json::from_slice(&stored.leaf_json).map_err(|e| {
-            (
+        serde_json::from_slice(&stored.leaf_json).map_err(|_| {
+            swap_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("corrupted stored receipt JSON: {e}") })),
+                locale,
+                "SWAP_CORRUPTED_RECEIPT",
+                "http.error.SWAP_CORRUPTED_RECEIPT",
             )
         })?;
     let now = (state.clock)();
@@ -1480,8 +1586,9 @@ async fn get_receipt_bundle(
 async fn get_policy(
     State(state): State<Arc<SolanaSwapGatewayState>>,
     headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    authenticate(&headers, &state)?;
+) -> Result<Json<Value>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &state, locale)?;
     Ok(Json(json!({
         "authority": RUST_SWAP_AUTHORITY,
         "policyDigest": state.policy_digest_hex(),
@@ -1492,21 +1599,31 @@ async fn get_policy(
 async fn get_checkpoint(
     State(state): State<Arc<SolanaSwapGatewayState>>,
     headers: HeaderMap,
-) -> Result<Json<SignedSwapMmrCheckpoint>, (StatusCode, Json<Value>)> {
-    authenticate(&headers, &state)?;
+) -> Result<Json<SignedSwapMmrCheckpoint>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &state, locale)?;
     let store = state.store.lock().map_err(|_| {
-        (
+        swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "store lock poisoned" })),
+            locale,
+            "SWAP_STORE_LOCK_POISONED",
+            "http.error.SWAP_STORE_LOCK_POISONED",
         )
     })?;
-    let Some((leaf_count, root)) = store
-        .latest_mmr_state()
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?
+    let Some((leaf_count, root)) = store.latest_mmr_state().map_err(|_| {
+        swap_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "SWAP_STORE_UNAVAILABLE",
+            "http.error.SWAP_STORE_UNAVAILABLE",
+        )
+    })?
     else {
-        return Err((
+        return Err(swap_err(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "no receipts committed yet" })),
+            locale,
+            "SWAP_NO_RECEIPTS_YET",
+            "http.error.SWAP_NO_RECEIPTS_YET",
         ));
     };
     let now = (state.clock)();
@@ -1517,37 +1634,44 @@ async fn compile_message_http(
     State(state): State<Arc<SolanaSwapGatewayState>>,
     headers: HeaderMap,
     Json(req): Json<CompileMessageRequest>,
-) -> Result<Json<CompiledMessageV0Artifact>, (StatusCode, Json<Value>)> {
-    authenticate(&headers, &state)?;
+) -> Result<Json<CompiledMessageV0Artifact>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &state, locale)?;
     let raw_json: Value = match (&req.response_body_base64, req.swap_instructions_payload) {
         (Some(b64), _) => {
-            let bytes = base64_decode_strict(b64).map_err(|e| {
-                (
+            let bytes = base64_decode_strict(b64).map_err(|_| {
+                swap_err(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("invalid responseBodyBase64: {e}") })),
+                    locale,
+                    "SWAP_INVALID_BODY_BASE64",
+                    "http.error.SWAP_INVALID_BODY_BASE64",
                 )
             })?;
-            serde_json::from_slice(&bytes).map_err(|e| {
-                (
+            serde_json::from_slice(&bytes).map_err(|_| {
+                swap_err(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("invalid 0x response JSON: {e}") })),
+                    locale,
+                    "SWAP_INVALID_0X_JSON",
+                    "http.error.SWAP_INVALID_0X_JSON",
                 )
             })?
         }
         (None, Some(v)) => v,
         (None, None) => {
-            return Err((
+            return Err(swap_err(
                 StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "error": "either responseBodyBase64 or swapInstructionsPayload must be provided"
-                })),
+                locale,
+                "SWAP_MISSING_BODY_OR_INSTRUCTIONS",
+                "http.error.SWAP_MISSING_BODY_OR_INSTRUCTIONS",
             ));
         }
     };
-    let normalized = normalize_raw_0x_payload(&raw_json).map_err(|e| {
-        (
+    let normalized = normalize_raw_0x_payload(&raw_json).map_err(|_| {
+        swap_err(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("invalid 0x swap payload: {e}") })),
+            locale,
+            "SWAP_INVALID_0X_PAYLOAD",
+            "http.error.SWAP_INVALID_0X_PAYLOAD",
         )
     })?;
     let payer = req.payer.as_deref().unwrap_or(&state.policy.taker);
@@ -1557,10 +1681,12 @@ async fn compile_message_http(
         &normalized,
         &req.address_lookup_tables,
     )
-    .map_err(|e| {
-        (
+    .map_err(|_| {
+        swap_err(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("MessageV0 compilation failed: {e}") })),
+            locale,
+            "SWAP_MESSAGE_V0_COMPILE_FAILED",
+            "http.error.SWAP_MESSAGE_V0_COMPILE_FAILED",
         )
     })?;
     Ok(Json(artifact))
@@ -1571,47 +1697,61 @@ async fn confirm_receipt_onchain(
     headers: HeaderMap,
     Path(receipt_id): Path<String>,
     Json(evidence): Json<OnChainConfirmationEvidence>,
-) -> Result<(StatusCode, Json<SignedConfirmationReceipt>), (StatusCode, Json<Value>)> {
-    authenticate(&headers, &state)?;
-    confirm_receipt_internal(&state, receipt_id, evidence)
+) -> Result<(StatusCode, Json<SignedConfirmationReceipt>), HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &state, locale)?;
+    confirm_receipt_internal(&state, receipt_id, evidence, locale)
 }
 
 fn confirm_receipt_internal(
     state: &SolanaSwapGatewayState,
     receipt_id: String,
     evidence: OnChainConfirmationEvidence,
-) -> Result<(StatusCode, Json<SignedConfirmationReceipt>), (StatusCode, Json<Value>)> {
+    locale: Locale,
+) -> Result<(StatusCode, Json<SignedConfirmationReceipt>), HttpApiError> {
     let mut store = state.store.lock().map_err(|_| {
-        (
+        swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "store lock poisoned" })),
+            locale,
+            "SWAP_STORE_LOCK_POISONED",
+            "http.error.SWAP_STORE_LOCK_POISONED",
         )
     })?;
-    let Some(stored) = store
-        .get_receipt_bundle(&receipt_id)
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?
+    let Some(stored) = store.get_receipt_bundle(&receipt_id).map_err(|_| {
+        swap_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "SWAP_STORE_UNAVAILABLE",
+            "http.error.SWAP_STORE_UNAVAILABLE",
+        )
+    })?
     else {
-        return Err((
+        return Err(swap_err(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "receipt not found" })),
+            locale,
+            "SWAP_RECEIPT_NOT_FOUND",
+            "http.error.SWAP_RECEIPT_NOT_FOUND",
         ));
     };
     let decision: SolanaSwapDecisionReceipt =
-        serde_json::from_slice(&stored.leaf_json).map_err(|e| {
-            (
+        serde_json::from_slice(&stored.leaf_json).map_err(|_| {
+            swap_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("corrupted stored receipt JSON: {e}") })),
+                locale,
+                "SWAP_CORRUPTED_RECEIPT",
+                "http.error.SWAP_CORRUPTED_RECEIPT",
             )
         })?;
     let Some(auth) = decision.authorization else {
-        return Err((
+        return Err(HttpApiError::with_args(
             StatusCode::CONFLICT,
-            Json(json!({
-                "error": format!(
-                    "receipt '{}' has verdict '{}' and was never authorized for execution",
-                    receipt_id, decision.policy_verdict
-                )
-            })),
+            locale,
+            "SWAP_RECEIPT_NOT_AUTHORIZED",
+            "http.error.SWAP_RECEIPT_NOT_AUTHORIZED",
+            &[
+                ("receipt_id", &receipt_id),
+                ("verdict", &decision.policy_verdict),
+            ],
         ));
     };
 
@@ -1621,10 +1761,12 @@ fn confirm_receipt_internal(
         &auth.payload.compiled_message_blake3,
         &evidence,
     )
-    .map_err(|e| {
-        (
+    .map_err(|_| {
+        swap_err(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("invalid confirmation evidence: {e}") })),
+            locale,
+            "SWAP_INVALID_CONFIRMATION_EVIDENCE",
+            "http.error.SWAP_INVALID_CONFIRMATION_EVIDENCE",
         )
     })?;
 
@@ -1638,10 +1780,12 @@ fn confirm_receipt_internal(
         receipt_kid: state.receipt_key_id.clone(),
         reconciliation: reconciliation.clone(),
     };
-    let (raw_json, sig_hex) = state.sign_confirmation_receipt(&receipt).map_err(|e| {
-        (
+    let (raw_json, sig_hex) = state.sign_confirmation_receipt(&receipt).map_err(|_| {
+        swap_err(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("confirmation signing failed: {e}") })),
+            locale,
+            "SWAP_CONFIRMATION_SIGN_FAILED",
+            "http.error.SWAP_CONFIRMATION_SIGN_FAILED",
         )
     })?;
 
@@ -1667,18 +1811,21 @@ fn confirm_receipt_internal(
             &sig_hex,
             now,
         )
-        .map_err(|e| {
-            (
+        .map_err(|_| {
+            swap_err(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": format!("confirmation store error: {e}") })),
+                locale,
+                "SWAP_CONFIRMATION_STORE_ERROR",
+                "http.error.SWAP_CONFIRMATION_STORE_ERROR",
             )
         })?;
     if !inserted {
-        return Err((
+        return Err(HttpApiError::with_args(
             StatusCode::CONFLICT,
-            Json(json!({
-                "error": format!("receipt '{receipt_id}' already has a recorded on-chain confirmation")
-            })),
+            locale,
+            "SWAP_CONFIRMATION_ALREADY_RECORDED",
+            "http.error.SWAP_CONFIRMATION_ALREADY_RECORDED",
+            &[("receipt_id", &receipt_id)],
         ));
     }
 
@@ -1702,28 +1849,40 @@ async fn get_receipt_confirmation(
     State(state): State<Arc<SolanaSwapGatewayState>>,
     headers: HeaderMap,
     Path(receipt_id): Path<String>,
-) -> Result<Json<SignedConfirmationReceipt>, (StatusCode, Json<Value>)> {
-    authenticate(&headers, &state)?;
+) -> Result<Json<SignedConfirmationReceipt>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &state, locale)?;
     let store = state.store.lock().map_err(|_| {
-        (
+        swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "store lock poisoned" })),
+            locale,
+            "SWAP_STORE_LOCK_POISONED",
+            "http.error.SWAP_STORE_LOCK_POISONED",
         )
     })?;
-    let Some(row) = store
-        .get_onchain_confirmation(&receipt_id)
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?
+    let Some(row) = store.get_onchain_confirmation(&receipt_id).map_err(|_| {
+        swap_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "SWAP_STORE_UNAVAILABLE",
+            "http.error.SWAP_STORE_UNAVAILABLE",
+        )
+    })?
     else {
-        return Err((
+        return Err(swap_err(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "on-chain confirmation not found for receipt" })),
+            locale,
+            "SWAP_CONFIRMATION_NOT_FOUND",
+            "http.error.SWAP_CONFIRMATION_NOT_FOUND",
         ));
     };
     let receipt: SolanaSwapConfirmationReceipt =
-        serde_json::from_slice(&row.report_json).map_err(|e| {
-            (
+        serde_json::from_slice(&row.report_json).map_err(|_| {
+            swap_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("corrupted stored confirmation JSON: {e}") })),
+                locale,
+                "SWAP_CORRUPTED_CONFIRMATION",
+                "http.error.SWAP_CORRUPTED_CONFIRMATION",
             )
         })?;
     Ok(Json(SignedConfirmationReceipt {
@@ -1737,14 +1896,15 @@ async fn shadow_quote_and_evaluate(
     State(state): State<Arc<SolanaSwapGatewayState>>,
     headers: HeaderMap,
     Json(req): Json<ShadowQuoteAndEvaluateRequest>,
-) -> Result<(StatusCode, Json<EvaluateSwapResponse>), (StatusCode, Json<Value>)> {
-    authenticate(&headers, &state)?;
+) -> Result<(StatusCode, Json<EvaluateSwapResponse>), HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &state, locale)?;
     let Some(zerox) = &state.zerox_client else {
-        return Err((
+        return Err(swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": "0x upstream client is not configured on this gateway (set ZEROX_API_KEY)"
-            })),
+            locale,
+            "SWAP_ZEROX_NOT_CONFIGURED",
+            "http.error.SWAP_ZEROX_NOT_CONFIGURED",
         ));
     };
 
@@ -1763,10 +1923,12 @@ async fn shadow_quote_and_evaluate(
     let exchange = zerox
         .fetch_swap_instructions(&quote_req)
         .await
-        .map_err(|e| {
-            (
+        .map_err(|_| {
+            swap_err(
                 StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": format!("0x upstream error: {e}") })),
+                locale,
+                "SWAP_ZEROX_UPSTREAM_FAILED",
+                "http.error.SWAP_ZEROX_UPSTREAM_FAILED",
             )
         })?;
 
@@ -1794,7 +1956,7 @@ async fn shadow_quote_and_evaluate(
 
     let alts_fut = async {
         if missing_alt_keys.is_empty() {
-            return Ok::<Vec<AddressLookupTableSnapshot>, (StatusCode, Json<Value>)>(Vec::new());
+            return Ok::<Vec<AddressLookupTableSnapshot>, HttpApiError>(Vec::new());
         }
         let Some(rpc) = &state.solana_rpc else {
             return Ok(Vec::new());
@@ -1824,12 +1986,12 @@ async fn shadow_quote_and_evaluate(
         while let Some(joined) = join_set.join_next().await {
             match joined {
                 Ok((idx, alt_key, res)) => ordered_results[idx] = Some((alt_key, res)),
-                Err(e) => {
-                    return Err((
+                Err(_) => {
+                    return Err(swap_err(
                         StatusCode::BAD_GATEWAY,
-                        Json(json!({
-                            "error": format!("Solana RPC ALT fetch task failed: {e}")
-                        })),
+                        locale,
+                        "SWAP_SOLANA_RPC_ALT_FAILED",
+                        "http.error.SWAP_SOLANA_RPC_ALT_FAILED",
                     ));
                 }
             }
@@ -1837,21 +1999,30 @@ async fn shadow_quote_and_evaluate(
 
         let mut fetched = Vec::with_capacity(missing_alt_keys.len());
         for slot in ordered_results {
-            let (alt_key, res) = slot.ok_or_else(|| {
-                (
+            let (_alt_key, res) = slot.ok_or_else(|| {
+                swap_err(
                     StatusCode::BAD_GATEWAY,
-                    Json(json!({
-                        "error": "Solana RPC ALT fetch returned incomplete results"
-                    })),
+                    locale,
+                    "SWAP_SOLANA_RPC_ALT_FAILED",
+                    "http.error.SWAP_SOLANA_RPC_ALT_FAILED",
                 )
             })?;
-            let snap = res.map_err(|e| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({
-                        "error": format!("Solana RPC ALT fetch failed for {alt_key}: {e}")
-                    })),
-                )
+            let snap = res.map_err(|err| {
+                if err.contains("ALT_QUORUM_DIVERGENCE") {
+                    swap_err(
+                        StatusCode::BAD_GATEWAY,
+                        locale,
+                        "ALT_QUORUM_DIVERGENCE",
+                        "http.error.SWAP_ALT_QUORUM_DIVERGENCE",
+                    )
+                } else {
+                    swap_err(
+                        StatusCode::BAD_GATEWAY,
+                        locale,
+                        "SWAP_SOLANA_RPC_ALT_FAILED",
+                        "http.error.SWAP_SOLANA_RPC_ALT_FAILED",
+                    )
+                }
             })?;
             fetched.push(snap);
         }
@@ -1860,14 +2031,14 @@ async fn shadow_quote_and_evaluate(
 
     let blockhash_fut = async {
         match req.recent_blockhash {
-            Some(bh) => Ok::<Option<String>, (StatusCode, Json<Value>)>(Some(bh)),
+            Some(bh) => Ok::<Option<String>, HttpApiError>(Some(bh)),
             None => match &state.solana_rpc {
-                Some(rpc) => rpc.get_latest_blockhash().await.map(Some).map_err(|e| {
-                    (
+                Some(rpc) => rpc.get_latest_blockhash().await.map(Some).map_err(|_| {
+                    swap_err(
                         StatusCode::BAD_GATEWAY,
-                        Json(json!({
-                            "error": format!("Solana RPC getLatestBlockhash failed: {e}")
-                        })),
+                        locale,
+                        "SWAP_SOLANA_RPC_BLOCKHASH_FAILED",
+                        "http.error.SWAP_SOLANA_RPC_BLOCKHASH_FAILED",
                     )
                 }),
                 None => Ok(None),
@@ -1890,6 +2061,7 @@ async fn shadow_quote_and_evaluate(
             recent_blockhash,
             address_lookup_tables: alts,
         },
+        locale,
     )
 }
 
@@ -1898,28 +2070,31 @@ async fn reconcile_rpc_http(
     headers: HeaderMap,
     Path(receipt_id): Path<String>,
     Json(req): Json<ReconcileRpcRequest>,
-) -> Result<(StatusCode, Json<SignedConfirmationReceipt>), (StatusCode, Json<Value>)> {
-    authenticate(&headers, &state)?;
+) -> Result<(StatusCode, Json<SignedConfirmationReceipt>), HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &state, locale)?;
     let Some(rpc) = &state.solana_rpc else {
-        return Err((
+        return Err(swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": "Solana read-only RPC client is not configured on this gateway (--solana-rpc-url)"
-            })),
+            locale,
+            "SWAP_SOLANA_RPC_NOT_CONFIGURED",
+            "http.error.SWAP_SOLANA_RPC_NOT_CONFIGURED",
         ));
     };
 
     let evidence = rpc
         .fetch_transaction_confirmation(&req.tx_signature)
         .await
-        .map_err(|e| {
-            (
+        .map_err(|_| {
+            swap_err(
                 StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": format!("Solana RPC getTransaction failed: {e}") })),
+                locale,
+                "SWAP_SOLANA_RPC_TX_FAILED",
+                "http.error.SWAP_SOLANA_RPC_TX_FAILED",
             )
         })?;
 
-    confirm_receipt_internal(&state, receipt_id, evidence)
+    confirm_receipt_internal(&state, receipt_id, evidence, locale)
 }
 
 /// Strict structural validation of a server-pinned `SolanaSwapPolicy`, returning its BLAKE3 `policyDigest`.
@@ -2148,25 +2323,34 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
 async fn get_openapi_spec(
     State(state): State<Arc<SolanaSwapGatewayState>>,
     headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    authenticate(&headers, &state)?;
+) -> Result<Json<Value>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &state, locale)?;
     Ok(Json(openapi_spec()))
 }
 
 async fn get_metrics_prometheus(
     State(state): State<Arc<SolanaSwapGatewayState>>,
     headers: HeaderMap,
-) -> Result<Response, (StatusCode, Json<Value>)> {
-    authenticate(&headers, &state)?;
+) -> Result<Response, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &state, locale)?;
     let store = state.store.lock().map_err(|_| {
-        (
+        swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "store lock poisoned" })),
+            locale,
+            "SWAP_STORE_LOCK_POISONED",
+            "http.error.SWAP_STORE_LOCK_POISONED",
         )
     })?;
-    let stats = store
-        .stats()
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
+    let stats = store.stats().map_err(|_| {
+        swap_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "SWAP_STORE_UNAVAILABLE",
+            "http.error.SWAP_STORE_UNAVAILABLE",
+        )
+    })?;
     let body = format!(
         concat!(
             "# HELP arkhe_solana_swap_receipts_total Total signed decision receipts committed in SQLite WAL + MMR\n",
@@ -2527,7 +2711,12 @@ pub async fn reconcile_pending_once(
             .unwrap_or_else(|| Err("reconciliation RPC task terminated unexpectedly".to_string()));
         match rpc_res {
             Ok(evidence) => {
-                match confirm_receipt_internal(state, row.receipt_id.clone(), evidence) {
+                match confirm_receipt_internal(
+                    state,
+                    row.receipt_id.clone(),
+                    evidence,
+                    Locale::PtBr,
+                ) {
                     Ok((status, _)) if status == StatusCode::UNPROCESSABLE_ENTITY => {
                         let mut store = state
                             .store
@@ -2549,7 +2738,7 @@ pub async fn reconcile_pending_once(
                         store.record_reconciliation_attempt(&row.receipt_id, None, true, now)?;
                         summary.completed += 1;
                     }
-                    Err((StatusCode::CONFLICT, _)) => {
+                    Err(err) if err.status == StatusCode::CONFLICT => {
                         // Already confirmed or receipt not eligible -> terminal
                         let mut store = state
                             .store
@@ -2563,18 +2752,14 @@ pub async fn reconcile_pending_once(
                         )?;
                         summary.completed += 1;
                     }
-                    Err((_, Json(val))) => {
-                        let msg = val
-                            .get("error")
-                            .and_then(Value::as_str)
-                            .unwrap_or("reconciliation error");
+                    Err(err) => {
                         let mut store = state
                             .store
                             .lock()
                             .map_err(|_| "store lock poisoned".to_string())?;
                         store.record_reconciliation_attempt(
                             &row.receipt_id,
-                            Some(msg),
+                            Some(&err.message),
                             false,
                             now,
                         )?;
@@ -2616,58 +2801,83 @@ async fn track_tx_for_reconciliation(
     headers: HeaderMap,
     Path(receipt_id): Path<String>,
     Json(req): Json<TrackTransactionRequest>,
-) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
-    authenticate(&headers, &state)?;
+) -> Result<(StatusCode, Json<Value>), HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &state, locale)?;
     let sig = req.tx_signature.trim();
     if sig.is_empty() || sig.len() > 128 {
-        return Err((
+        return Err(swap_err(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "txSignature must be 1..=128 characters" })),
+            locale,
+            "SWAP_INVALID_TX_SIGNATURE",
+            "http.error.SWAP_INVALID_TX_SIGNATURE",
         ));
     }
 
     let mut store = state.store.lock().map_err(|_| {
-        (
+        swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "store lock poisoned" })),
+            locale,
+            "SWAP_STORE_LOCK_POISONED",
+            "http.error.SWAP_STORE_LOCK_POISONED",
         )
     })?;
-    let Some(stored) = store
-        .get_receipt_bundle(&receipt_id)
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?
+    let Some(stored) = store.get_receipt_bundle(&receipt_id).map_err(|_| {
+        swap_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "SWAP_STORE_UNAVAILABLE",
+            "http.error.SWAP_STORE_UNAVAILABLE",
+        )
+    })?
     else {
-        return Err((
+        return Err(swap_err(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "receipt not found" })),
+            locale,
+            "SWAP_RECEIPT_NOT_FOUND",
+            "http.error.SWAP_RECEIPT_NOT_FOUND",
         ));
     };
     let decision: SolanaSwapDecisionReceipt =
-        serde_json::from_slice(&stored.leaf_json).map_err(|e| {
-            (
+        serde_json::from_slice(&stored.leaf_json).map_err(|_| {
+            swap_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("corrupted stored receipt JSON: {e}") })),
+                locale,
+                "SWAP_CORRUPTED_RECEIPT",
+                "http.error.SWAP_CORRUPTED_RECEIPT",
             )
         })?;
     if decision.authorization.is_none() {
-        return Err((
+        return Err(HttpApiError::with_args(
             StatusCode::CONFLICT,
-            Json(json!({
-                "error": format!(
-                    "receipt '{}' has verdict '{}' and cannot be tracked for on-chain reconciliation",
-                    receipt_id, decision.policy_verdict
-                )
-            })),
+            locale,
+            "SWAP_RECEIPT_CANNOT_TRACK",
+            "http.error.SWAP_RECEIPT_CANNOT_TRACK",
+            &[
+                ("receipt_id", &receipt_id),
+                ("verdict", &decision.policy_verdict),
+            ],
         ));
     }
 
     let now = (state.clock)();
     let inserted = store
         .enqueue_pending_reconciliation(&receipt_id, sig, now)
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
+        .map_err(|_| {
+            swap_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "SWAP_STORE_UNAVAILABLE",
+                "http.error.SWAP_STORE_UNAVAILABLE",
+            )
+        })?;
     if !inserted {
-        return Err((
+        return Err(HttpApiError::with_args(
             StatusCode::CONFLICT,
-            Json(json!({ "error": format!("receipt '{receipt_id}' is already tracked") })),
+            locale,
+            "SWAP_RECEIPT_ALREADY_TRACKED",
+            "http.error.SWAP_RECEIPT_ALREADY_TRACKED",
+            &[("receipt_id", &receipt_id)],
         ));
     }
 
@@ -2685,17 +2895,25 @@ async fn track_tx_for_reconciliation(
 async fn list_pending_reconciliations_http(
     State(state): State<Arc<SolanaSwapGatewayState>>,
     headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    authenticate(&headers, &state)?;
+) -> Result<Json<Value>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &state, locale)?;
     let store = state.store.lock().map_err(|_| {
-        (
+        swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "store lock poisoned" })),
+            locale,
+            "SWAP_STORE_LOCK_POISONED",
+            "http.error.SWAP_STORE_LOCK_POISONED",
         )
     })?;
-    let rows = store
-        .list_pending_reconciliations(200)
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
+    let rows = store.list_pending_reconciliations(200).map_err(|_| {
+        swap_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "SWAP_STORE_UNAVAILABLE",
+            "http.error.SWAP_STORE_UNAVAILABLE",
+        )
+    })?;
     let items: Vec<Value> = rows
         .into_iter()
         .map(|r| {
@@ -2719,72 +2937,87 @@ async fn wrap_with_guard_http(
     State(state): State<Arc<SolanaSwapGatewayState>>,
     headers: HeaderMap,
     Json(req): Json<WrapWithGuardRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    authenticate(&headers, &state)?;
+) -> Result<Json<Value>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &state, locale)?;
     let Some(guard) = &state.policy.trusted_swap_guard_program else {
-        return Err((
+        return Err(swap_err(
             StatusCode::CONFLICT,
-            Json(json!({
-                "error": "trustedSwapGuardProgram is not configured in server-pinned policy"
-            })),
+            locale,
+            "SWAP_GUARD_NOT_CONFIGURED",
+            "http.error.SWAP_GUARD_NOT_CONFIGURED",
         ));
     };
 
     let raw_json: Value = match (&req.response_body_base64, req.swap_instructions_payload) {
         (Some(b64), _) => {
-            let bytes = base64_decode_strict(b64).map_err(|e| {
-                (
+            let bytes = base64_decode_strict(b64).map_err(|_| {
+                swap_err(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("invalid responseBodyBase64: {e}") })),
+                    locale,
+                    "SWAP_INVALID_BODY_BASE64",
+                    "http.error.SWAP_INVALID_BODY_BASE64",
                 )
             })?;
-            serde_json::from_slice(&bytes).map_err(|e| {
-                (
+            serde_json::from_slice(&bytes).map_err(|_| {
+                swap_err(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("invalid 0x response JSON: {e}") })),
+                    locale,
+                    "SWAP_INVALID_0X_JSON",
+                    "http.error.SWAP_INVALID_0X_JSON",
                 )
             })?
         }
         (None, Some(v)) => v,
         (None, None) => {
-            return Err((
+            return Err(swap_err(
                 StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "error": "either responseBodyBase64 or swapInstructionsPayload must be provided"
-                })),
+                locale,
+                "SWAP_MISSING_BODY_OR_INSTRUCTIONS",
+                "http.error.SWAP_MISSING_BODY_OR_INSTRUCTIONS",
             ));
         }
     };
-    let normalized = normalize_raw_0x_payload(&raw_json).map_err(|e| {
-        (
+    let normalized = normalize_raw_0x_payload(&raw_json).map_err(|_| {
+        swap_err(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("invalid 0x swap payload: {e}") })),
+            locale,
+            "SWAP_INVALID_0X_PAYLOAD",
+            "http.error.SWAP_INVALID_0X_PAYLOAD",
         )
     })?;
 
     let max_in: u64 = state.policy.max_input_asset_debit.parse().map_err(|_| {
-        (
+        swap_err(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "invalid maxInputAssetDebit" })),
+            locale,
+            "SWAP_INVALID_POLICY_BOUND",
+            "http.error.SWAP_INVALID_POLICY_BOUND",
         )
     })?;
     let min_out: u64 = state.policy.min_output_net_credit.parse().map_err(|_| {
-        (
+        swap_err(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "invalid minOutputNetCredit" })),
+            locale,
+            "SWAP_INVALID_POLICY_BOUND",
+            "http.error.SWAP_INVALID_POLICY_BOUND",
         )
     })?;
     let max_total_sol: u64 = match &state.policy.max_total_sol_debit {
         Some(v) => v.parse().map_err(|_| {
-            (
+            swap_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "invalid maxTotalSolDebit" })),
+                locale,
+                "SWAP_INVALID_POLICY_BOUND",
+                "http.error.SWAP_INVALID_POLICY_BOUND",
             )
         })?,
         None => state.policy.max_sol_ancillary_debit.parse().map_err(|_| {
-            (
+            swap_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "invalid maxSolAncillaryDebit" })),
+                locale,
+                "SWAP_INVALID_POLICY_BOUND",
+                "http.error.SWAP_INVALID_POLICY_BOUND",
             )
         })?,
     };
@@ -2801,7 +3034,14 @@ async fn wrap_with_guard_http(
         min_out,
         max_total_sol,
     )
-    .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
+    .map_err(|_| {
+        swap_err(
+            StatusCode::BAD_REQUEST,
+            locale,
+            "SWAP_GUARD_BRACKET_FAILED",
+            "http.error.SWAP_GUARD_BRACKET_FAILED",
+        )
+    })?;
 
     let mut wrapped_ixs = Vec::with_capacity(normalized.instructions.len() + 2);
     wrapped_ixs.push(pre_ix);
@@ -2821,10 +3061,12 @@ async fn wrap_with_guard_http(
         &wrapped_payload,
         &req.address_lookup_tables,
     )
-    .map_err(|e| {
-        (
+    .map_err(|_| {
+        swap_err(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("wrapped MessageV0 compilation failed: {e}") })),
+            locale,
+            "SWAP_MESSAGE_V0_COMPILE_FAILED",
+            "http.error.SWAP_MESSAGE_V0_COMPILE_FAILED",
         )
     })?;
 

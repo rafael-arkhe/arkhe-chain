@@ -585,10 +585,9 @@ async fn http_invalid_signature_blocks_at_gateway() {
     .await;
     assert_eq!(s2, StatusCode::FORBIDDEN, "body={v2_body}");
     assert_eq!(v2_body["decision"], "REJECTED");
-    assert!(v2_body["reason"]
-        .as_str()
-        .unwrap()
-        .contains("InvalidSignature"));
+    assert_eq!(v2_body["code"], "POLICY_ACTIVATION_REJECTED");
+    assert!(!v2_body["reason"].as_str().unwrap_or("").is_empty());
+    assert_eq!(v2_body["error"], v2_body["message"]);
 
     // 3. Attempting Simulate over HTTP is denied under intact v1 with 0 external effects.
     let sim_req = GovernedExecuteRequest {

@@ -3,6 +3,7 @@
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
 use crate::{
+    http_error::{resolve_locale, HttpApiError},
     http_routes,
     pg_broker::PgDispatchJournal,
     policy::RuntimePolicyResolver,
@@ -23,6 +24,7 @@ use arkhe_kernel::{
     broker::{CapabilityExecutor, DispatchJournal, Reservation},
     classify, AuthorizationDecision, Classification,
 };
+use arkhe_l10n::Locale;
 use arkhe_wormgraph::{postgres::PgWormGraph, retention::RetentionPolicy};
 use axum::{
     extract::{DefaultBodyLimit, Path, State},
@@ -55,40 +57,74 @@ pub struct LiveState {
     pub dispatch: Option<Arc<Mutex<LiveDispatchPipeline>>>,
 }
 
-type ApiError = (StatusCode, &'static str);
+type ApiError = HttpApiError;
 
-fn authenticate(headers: &HeaderMap, state: &LiveState) -> Result<(), ApiError> {
+fn authenticate(headers: &HeaderMap, state: &LiveState, locale: Locale) -> Result<(), ApiError> {
     let expected = format!("Bearer {}", state.token);
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&expected) {
-        return Err((StatusCode::UNAUTHORIZED, "authentication required"));
+        return Err(HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            locale,
+            "AUTH_REQUIRED",
+            "http.error.AUTH_REQUIRED",
+        ));
     }
     Ok(())
 }
 
-fn digest(s: &str) -> Result<Digest32, ApiError> {
-    let bytes = hex::decode(s).map_err(|_| (StatusCode::BAD_REQUEST, "invalid digest"))?;
+fn digest(s: &str, locale: Locale) -> Result<Digest32, ApiError> {
+    let bytes = hex::decode(s).map_err(|_| {
+        HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            locale,
+            "INVALID_DIGEST",
+            "http.error.INVALID_DIGEST",
+        )
+    })?;
     Ok(Digest32(bytes.try_into().map_err(|_| {
-        (StatusCode::BAD_REQUEST, "invalid digest")
+        HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            locale,
+            "INVALID_DIGEST",
+            "http.error.INVALID_DIGEST",
+        )
     })?))
 }
 
-fn current_unix_secs() -> Result<i64, ApiError> {
+fn current_unix_secs(locale: Locale) -> Result<i64, ApiError> {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "clock unavailable"))?
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "CLOCK_UNAVAILABLE",
+                "http.error.CLOCK_UNAVAILABLE",
+            )
+        })?
         .as_secs();
-    i64::try_from(secs).map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "clock overflow"))
+    i64::try_from(secs).map_err(|_| {
+        HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "CLOCK_OVERFLOW",
+            "http.error.CLOCK_OVERFLOW",
+        )
+    })
 }
 
 async fn health(
     State(s): State<Arc<LiveState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    authenticate(&headers, &s)?;
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &s, locale)?;
     s.store.health().await.map_err(|_| {
-        (
+        HttpApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "evidence store unavailable",
+            locale,
+            "EVIDENCE_STORE_UNAVAILABLE",
+            "http.error.EVIDENCE_STORE_UNAVAILABLE",
         )
     })?;
     Ok(Json(json!({"status":"ok"})))
@@ -98,7 +134,8 @@ async fn retention(
     State(s): State<Arc<LiveState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    authenticate(&headers, &s)?;
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &s, locale)?;
     Ok(Json(json!({
         "policy": s.retention,
         "storage_mode": "append-only-no-purge",
@@ -124,13 +161,19 @@ async fn commit(
     headers: HeaderMap,
     Json(work): Json<ProposedWork>,
 ) -> Result<Json<Value>, ApiError> {
-    authenticate(&headers, &s)?;
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &s, locale)?;
     if work.intent.requested_by != s.actor {
-        return Err((StatusCode::FORBIDDEN, "request actor mismatch"));
+        return Err(HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "ACTOR_MISMATCH",
+            "http.error.ACTOR_MISMATCH",
+        ));
     }
 
     if classify(&work.intent.intent_type) == Classification::Protected {
-        let now = current_unix_secs()?;
+        let now = current_unix_secs(locale)?;
         let authorization_ref = match s
             .runtime
             .authorize_protected_work(
@@ -146,7 +189,12 @@ async fn commit(
         {
             AuthorizationDecision::Allow { authorization_ref } => authorization_ref,
             AuthorizationDecision::Reject { .. } => {
-                return Err((StatusCode::FORBIDDEN, "authorization rejected"));
+                return Err(HttpApiError::new(
+                    StatusCode::FORBIDDEN,
+                    locale,
+                    "AUTHORIZATION_REJECTED",
+                    "http.error.AUTHORIZATION_REJECTED",
+                ));
             }
         };
 
@@ -171,7 +219,14 @@ async fn commit(
                 },
             )
             .await
-            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "evidence commit failed"))?;
+            .map_err(|_| {
+                HttpApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    locale,
+                    "EVIDENCE_COMMIT_FAILED",
+                    "http.error.EVIDENCE_COMMIT_FAILED",
+                )
+            })?;
 
         let mut response = json!({
             "record_hash": receipt.to_hex(),
@@ -181,9 +236,14 @@ async fn commit(
 
         if let Some(dispatch) = &s.dispatch {
             let mut pipe = dispatch.lock().await;
-            pipe.journal
-                .check_global_kill_switch()
-                .map_err(|_| (StatusCode::FORBIDDEN, "dispatch kill switch engaged"))?;
+            pipe.journal.check_global_kill_switch().map_err(|_| {
+                HttpApiError::new(
+                    StatusCode::FORBIDDEN,
+                    locale,
+                    "DISPATCH_KILL_SWITCH_ENGAGED",
+                    "http.error.DISPATCH_KILL_SWITCH_ENGAGED",
+                )
+            })?;
 
             let mut binding_bytes = work.intent.parameters_digest.0.to_vec();
             binding_bytes.extend_from_slice(&authorization_ref.0);
@@ -194,27 +254,42 @@ async fn commit(
             let reservation = pipe
                 .journal
                 .reserve(&work.intent.requested_by, op_id, binding)
-                .map_err(|_| (StatusCode::CONFLICT, "dispatch reservation rejected"))?;
+                .map_err(|_| {
+                    HttpApiError::new(
+                        StatusCode::CONFLICT,
+                        locale,
+                        "DISPATCH_RESERVATION_REJECTED",
+                        "http.error.DISPATCH_RESERVATION_REJECTED",
+                    )
+                })?;
 
             let exec_receipt = match reservation {
                 Reservation::Replay(existing) => existing,
                 Reservation::Uncertain => {
-                    return Err((
+                    return Err(HttpApiError::new(
                         StatusCode::CONFLICT,
-                        "manual reconciliation required; dispatch not repeated",
+                        locale,
+                        "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                        "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
                     ));
                 }
                 Reservation::Acquired => {
-                    let out = pipe
-                        .executor
-                        .execute(&work.intent)
-                        .map_err(|_| (StatusCode::BAD_GATEWAY, "external dispatch uncertain"))?;
+                    let out = pipe.executor.execute(&work.intent).map_err(|_| {
+                        HttpApiError::new(
+                            StatusCode::BAD_GATEWAY,
+                            locale,
+                            "DISPATCH_EXTERNAL_UNCERTAIN",
+                            "http.error.DISPATCH_EXTERNAL_UNCERTAIN",
+                        )
+                    })?;
                     pipe.journal
                         .complete(&work.intent.requested_by, op_id, binding, &out)
                         .map_err(|_| {
-                            (
+                            HttpApiError::new(
                                 StatusCode::SERVICE_UNAVAILABLE,
-                                "dispatch receipt commit failed",
+                                locale,
+                                "DISPATCH_RECEIPT_COMMIT_FAILED",
+                                "http.error.DISPATCH_RECEIPT_COMMIT_FAILED",
                             )
                         })?;
                     out
@@ -242,10 +317,18 @@ async fn commit(
         .commit_proposed_work(&*s.store, &work.intent, &work.worker_record, &s.policy)
         .await
         .map_err(|e| match e {
-            WorkCommitError::Rejected(_) => (StatusCode::FORBIDDEN, "authorization rejected"),
-            WorkCommitError::Storage(_) => {
-                (StatusCode::SERVICE_UNAVAILABLE, "evidence commit failed")
-            }
+            WorkCommitError::Rejected(_) => HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                "AUTHORIZATION_REJECTED",
+                "http.error.AUTHORIZATION_REJECTED",
+            ),
+            WorkCommitError::Storage(_) => HttpApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "EVIDENCE_COMMIT_FAILED",
+                "http.error.EVIDENCE_COMMIT_FAILED",
+            ),
         })?;
     Ok(Json(json!({
         "record_hash": receipt.to_hex(),
@@ -259,18 +342,28 @@ async fn read(
     headers: HeaderMap,
     Path(hash): Path<String>,
 ) -> Result<Json<EvidenceEnvelope>, ApiError> {
-    authenticate(&headers, &s)?;
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &s, locale)?;
     s.store
-        .get(digest(&hash)?)
+        .get(digest(&hash, locale)?)
         .await
         .map_err(|_| {
-            (
+            HttpApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "evidence store unavailable",
+                locale,
+                "EVIDENCE_STORE_UNAVAILABLE",
+                "http.error.EVIDENCE_STORE_UNAVAILABLE",
             )
         })?
         .map(Json)
-        .ok_or((StatusCode::NOT_FOUND, "evidence not found"))
+        .ok_or_else(|| {
+            HttpApiError::new(
+                StatusCode::NOT_FOUND,
+                locale,
+                "EVIDENCE_NOT_FOUND",
+                "http.error.EVIDENCE_NOT_FOUND",
+            )
+        })
 }
 
 async fn object(
@@ -278,20 +371,35 @@ async fn object(
     headers: HeaderMap,
     Path((kind, hash)): Path<(String, String)>,
 ) -> Result<Vec<u8>, ApiError> {
-    authenticate(&headers, &s)?;
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &s, locale)?;
     if !matches!(kind.as_str(), "WorkIntent" | "WorkerExecutionRecord") {
-        return Err((StatusCode::NOT_FOUND, "object type not found"));
+        return Err(HttpApiError::new(
+            StatusCode::NOT_FOUND,
+            locale,
+            "OBJECT_TYPE_NOT_FOUND",
+            "http.error.OBJECT_TYPE_NOT_FOUND",
+        ));
     }
     s.store
-        .canonical_object(&kind, digest(&hash)?)
+        .canonical_object(&kind, digest(&hash, locale)?)
         .await
         .map_err(|_| {
-            (
+            HttpApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "evidence store unavailable",
+                locale,
+                "EVIDENCE_STORE_UNAVAILABLE",
+                "http.error.EVIDENCE_STORE_UNAVAILABLE",
             )
         })?
-        .ok_or((StatusCode::NOT_FOUND, "object not found"))
+        .ok_or_else(|| {
+            HttpApiError::new(
+                StatusCode::NOT_FOUND,
+                locale,
+                "OBJECT_NOT_FOUND",
+                "http.error.OBJECT_NOT_FOUND",
+            )
+        })
 }
 
 pub fn build_router(state: Arc<LiveState>) -> Router {

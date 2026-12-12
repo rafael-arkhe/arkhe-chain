@@ -141,10 +141,11 @@ mod http {
             &BODY.replace("billing-cron:", "billing cron:"),
         )
         .await;
-        assert_eq!(
-            (status, body.as_str()),
-            (StatusCode::BAD_REQUEST, "invalid execution_id")
-        );
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let err_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(err_json["code"], "INVALID_EXECUTION_ID");
+        assert_eq!(err_json["error"], err_json["message"]);
+        assert!(!err_json["message"].as_str().unwrap().is_empty());
         let (status, _) = post(
             store.clone(),
             Some(&auth),
@@ -162,9 +163,10 @@ mod http {
             ..Default::default()
         });
         let (status, body) = post(store, Some(&format!("Bearer {TOKEN}")), BODY).await;
-        assert_eq!(
-            (status, body.as_str()),
-            (StatusCode::SERVICE_UNAVAILABLE, "evidence commit failed")
-        );
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let err_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(err_json["code"], "EVIDENCE_COMMIT_FAILED");
+        assert_eq!(err_json["error"], err_json["message"]);
+        assert!(!err_json["message"].as_str().unwrap().is_empty());
     }
 }

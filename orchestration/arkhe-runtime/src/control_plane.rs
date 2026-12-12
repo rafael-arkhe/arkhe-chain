@@ -11,6 +11,7 @@
 //!   `broker_dispatches`) for asynchronous execution by the isolated broker
 //!   daemon under a separate OS UID.
 
+use crate::http_error::{resolve_locale, HttpApiError};
 use arkhe_core::{
     canonical::encode_value,
     evidence::EvidenceReader,
@@ -24,6 +25,7 @@ use arkhe_governance::{
     EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict,
 };
 use arkhe_kernel::{AuthorizationDecision, ContainmentGate};
+use arkhe_l10n::Locale;
 use async_trait::async_trait;
 use axum::{
     extract::{Path, State},
@@ -590,12 +592,17 @@ pub struct ControlPlaneEndpoint<E: EvidenceReader + 'static, Q: BrokerDispatchEn
     pub actor: String,
 }
 
-type ApiError = (StatusCode, String);
+type ApiError = HttpApiError;
 
-fn check_auth(headers: &HeaderMap, expected_token: &str) -> Result<(), ApiError> {
+fn check_auth(headers: &HeaderMap, expected_token: &str, locale: Locale) -> Result<(), ApiError> {
     let expected = format!("Bearer {expected_token}");
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&expected) {
-        return Err((StatusCode::UNAUTHORIZED, "authentication required".into()));
+        return Err(HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            locale,
+            "AUTH_REQUIRED",
+            "http.error.AUTH_REQUIRED",
+        ));
     }
     Ok(())
 }
@@ -612,19 +619,45 @@ async fn admit_handler<E: EvidenceReader + 'static, Q: BrokerDispatchEnqueue + '
     headers: HeaderMap,
     Json(req): Json<ProtectedAdmissionRequest>,
 ) -> Result<Json<EnqueuedDispatch>, ApiError> {
-    check_auth(&headers, &ep.token)?;
+    let locale = resolve_locale(&headers);
+    check_auth(&headers, &ep.token, locale)?;
     if req.intent.requested_by != ep.actor {
-        return Err((StatusCode::FORBIDDEN, "request actor mismatch".into()));
+        return Err(HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "ACTOR_MISMATCH",
+            "http.error.ACTOR_MISMATCH",
+        ));
     }
     let enqueued = ep
         .admission
         .admit_protected_work(&req, unix_now())
         .await
         .map_err(|e| match e {
-            ControlPlaneError::PolicyBundle(_)
-            | ControlPlaneError::PolicyConfig(_)
-            | ControlPlaneError::AuthorizationRejected(_) => (StatusCode::FORBIDDEN, e.to_string()),
-            ControlPlaneError::EnqueueFailed(_) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+            ControlPlaneError::PolicyBundle(_) => HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                "POLICY_BUNDLE_REJECTED",
+                "http.error.POLICY_BUNDLE_REJECTED",
+            ),
+            ControlPlaneError::PolicyConfig(_) => HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                "POLICY_CONFIG_INVALID",
+                "http.error.POLICY_CONFIG_INVALID",
+            ),
+            ControlPlaneError::AuthorizationRejected(_) => HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                "AUTHORIZATION_REJECTED",
+                "http.error.AUTHORIZATION_REJECTED",
+            ),
+            ControlPlaneError::EnqueueFailed(_) => HttpApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "DISPATCH_ENQUEUE_FAILED",
+                "http.error.DISPATCH_ENQUEUE_FAILED",
+            ),
         })?;
     Ok(Json(enqueued))
 }
@@ -634,19 +667,45 @@ async fn status_handler<E: EvidenceReader + 'static, Q: BrokerDispatchEnqueue + 
     headers: HeaderMap,
     Path(op_hex): Path<String>,
 ) -> Result<Json<DispatchStatusView>, ApiError> {
-    check_auth(&headers, &ep.token)?;
-    let raw =
-        hex::decode(&op_hex).map_err(|_| (StatusCode::BAD_REQUEST, "invalid digest".into()))?;
-    let arr: [u8; 32] = raw
-        .try_into()
-        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid digest".into()))?;
+    let locale = resolve_locale(&headers);
+    check_auth(&headers, &ep.token, locale)?;
+    let raw = hex::decode(&op_hex).map_err(|_| {
+        HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            locale,
+            "INVALID_DIGEST",
+            "http.error.INVALID_DIGEST",
+        )
+    })?;
+    let arr: [u8; 32] = raw.try_into().map_err(|_| {
+        HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            locale,
+            "INVALID_DIGEST",
+            "http.error.INVALID_DIGEST",
+        )
+    })?;
     ep.admission
         .queue
         .status(&ep.actor, Digest32(arr))
         .await
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "DISPATCH_QUEUE_UNAVAILABLE",
+                "http.error.DISPATCH_QUEUE_UNAVAILABLE",
+            )
+        })?
         .map(Json)
-        .ok_or((StatusCode::NOT_FOUND, "dispatch not found".into()))
+        .ok_or_else(|| {
+            HttpApiError::new(
+                StatusCode::NOT_FOUND,
+                locale,
+                "DISPATCH_NOT_FOUND",
+                "http.error.DISPATCH_NOT_FOUND",
+            )
+        })
 }
 
 pub fn router<E: EvidenceReader + 'static, Q: BrokerDispatchEnqueue + 'static>(

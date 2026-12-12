@@ -21,6 +21,7 @@
 //! - `401` no token or the wrong one. `422` malformed or unknown fields.
 //! - `503` evidence could not be committed. Not a verdict about the run.
 
+use crate::http_error::{resolve_locale, HttpApiError};
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceReader},
     work::WorkIntentType,
@@ -89,18 +90,37 @@ async fn propose<S>(
     State(e): State<Arc<TaskEndpoint<S>>>,
     headers: HeaderMap,
     Json(report): Json<TaskRunReport>,
-) -> Result<Json<Value>, (StatusCode, String)>
+) -> Result<Json<Value>, HttpApiError>
 where
     S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
 {
+    let locale = resolve_locale(&headers);
     let expected = format!("Bearer {}", e.token);
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&expected) {
-        return Err((StatusCode::UNAUTHORIZED, "authentication required".into()));
+        return Err(HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            locale,
+            "AUTH_REQUIRED",
+            "http.error.AUTH_REQUIRED",
+        ));
     }
 
-    let bad = |message: &str| (StatusCode::BAD_REQUEST, message.to_owned());
-    let target = digest(&report.target).ok_or_else(|| bad("target is not a 32-byte digest"))?;
-    let output = hex::decode(&report.output).map_err(|_| bad("output is not hex"))?;
+    let target = digest(&report.target).ok_or_else(|| {
+        HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            locale,
+            "INVALID_TARGET_DIGEST",
+            "http.error.INVALID_TARGET_DIGEST",
+        )
+    })?;
+    let output = hex::decode(&report.output).map_err(|_| {
+        HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            locale,
+            "INVALID_OUTPUT_HEX",
+            "http.error.INVALID_OUTPUT_HEX",
+        )
+    })?;
 
     let spec = TaskSpec {
         requested_by: e.actor.clone(),
@@ -120,17 +140,32 @@ where
     let admission = match admit(&spec, &run, &e.registry, e.store.as_ref()).await {
         Ok(admission) => admission,
         Err(Exclusion::Malformed(field)) => {
-            return Err(bad(&format!("malformed run: {field}")));
+            return Err(HttpApiError::with_args(
+                StatusCode::BAD_REQUEST,
+                locale,
+                "MALFORMED_RUN_FIELD",
+                "http.error.MALFORMED_RUN_FIELD",
+                &[("field", field)],
+            ));
         }
         // The store failed. That is infrastructure, not a verdict about the run,
         // and the inner reason stays out of the response.
         Err(Exclusion::CommitFailed(_)) => {
-            return Err((
+            return Err(HttpApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "evidence commit failed".into(),
+                locale,
+                "EVIDENCE_COMMIT_FAILED",
+                "http.error.EVIDENCE_COMMIT_FAILED",
             ));
         }
-        Err(excluded) => return Err((StatusCode::FORBIDDEN, excluded.reason())),
+        Err(_excluded) => {
+            return Err(HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                "TASK_EXCLUDED",
+                "http.error.TASK_EXCLUDED",
+            ));
+        }
     };
 
     let binding = e.profile.binding();
@@ -154,6 +189,11 @@ where
             "invariant_version": admission.analysis.module_version,
             "operation_id": admission.intent.operation_id().to_hex(),
         }))),
-        AuthorizationDecision::Reject { reason } => Err((StatusCode::FORBIDDEN, reason)),
+        AuthorizationDecision::Reject { .. } => Err(HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "AUTHORIZATION_REJECTED",
+            "http.error.AUTHORIZATION_REJECTED",
+        )),
     }
 }

@@ -18,6 +18,15 @@ import subprocess
 import sys
 from pathlib import Path
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+for _candidate in (_SCRIPT_DIR, _SCRIPT_DIR.parent / "sdk"):
+    if (_candidate / "arkhe_l10n.py").is_file():
+        _candidate_str = str(_candidate)
+        if _candidate_str not in sys.path:
+            sys.path.insert(0, _candidate_str)
+        break
+from arkhe_l10n import t
+
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -30,7 +39,7 @@ def sha256_file(path: Path) -> str:
 def verify_checksums(kit: Path) -> int:
     sums_file = kit / "SHA256SUMS"
     if not sums_file.is_file():
-        print(f"FAIL: missing {sums_file}", file=sys.stderr)
+        print(t("release.missing_sums", path=sums_file), file=sys.stderr)
         return 0
     checked = 0
     for raw in sums_file.read_text(encoding="utf-8").splitlines():
@@ -39,17 +48,19 @@ def verify_checksums(kit: Path) -> int:
             continue
         parts = line.split("  ", 1)
         if len(parts) != 2:
-            raise RuntimeError(f"Malformed SHA256SUMS line: {line}")
+            raise RuntimeError(t("release.malformed_sums_line", line=line))
         expected_hex, rel = parts
         target = (kit / rel).resolve()
         if not target.is_relative_to(kit.resolve()) or not target.is_file():
-            raise RuntimeError(f"Missing or escaped file in SHA256SUMS: {rel}")
+            raise RuntimeError(t("release.missing_or_escaped_file", rel=rel))
         actual_hex = sha256_file(target)
         if actual_hex != expected_hex:
-            raise RuntimeError(f"Checksum mismatch for {rel}: expected {expected_hex}, got {actual_hex}")
+            raise RuntimeError(
+                t("release.checksum_mismatch", rel=rel, expected=expected_hex, actual=actual_hex)
+            )
         checked += 1
     if checked == 0:
-        raise RuntimeError("SHA256SUMS is empty")
+        raise RuntimeError(t("release.empty_sums"))
     return checked
 
 
@@ -58,23 +69,27 @@ def verify_no_secrets(kit: Path) -> None:
         if not path.is_file() or path.suffix.lower() in {".exe", ".bin"}:
             continue
         if path.name.endswith(".secret") or ".secret." in path.name:
-            raise RuntimeError(f"Private secret filename found in kit: {path}")
+            raise RuntimeError(t("release.secret_filename", path=path))
         if path.suffix.lower() == ".json":
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and (data.get("schema") == "arkhe-secret/v1" or "seed_hex" in data):
-                raise RuntimeError(f"Private secret JSON found in kit: {path}")
-        elif path.name not in {"AUDIT-1-PAGE.md", "verify_release.py"}:
+                raise RuntimeError(t("release.secret_json", path=path))
+        elif path.name not in {"AUDIT-1-PAGE.md", "verify_release.py", "arkhe_l10n.py"}:
             text = path.read_text(encoding="utf-8", errors="ignore")
             if "arkhe-secret/v1" in text or '"seed_hex"' in text:
-                raise RuntimeError(f"Private secret material found in kit: {path}")
+                raise RuntimeError(t("release.secret_material", path=path))
 
 
 def verify_ed25519_signature(signed_file: Path, sig_file: Path, pub_file: Path) -> None:
     if not shutil.which("openssl"):
-        raise RuntimeError("openssl is required to verify Ed25519 release signatures")
-    for p, label in ((signed_file, "signed file"), (sig_file, "signature"), (pub_file, "public key")):
+        raise RuntimeError(t("release.openssl_required"))
+    for p, label_key in (
+        (signed_file, "release.ed25519_label_signed_file"),
+        (sig_file, "release.ed25519_label_signature"),
+        (pub_file, "release.ed25519_label_public_key"),
+    ):
         if not p.is_file():
-            raise RuntimeError(f"Missing {label} for Ed25519 verification: {p}")
+            raise RuntimeError(t("release.ed25519_missing_file", label=t(label_key), path=p))
     proc = subprocess.run(
         [
             "openssl",
@@ -95,19 +110,19 @@ def verify_ed25519_signature(signed_file: Path, sig_file: Path, pub_file: Path) 
     )
     if proc.returncode != 0:
         raise RuntimeError(
-            f"Ed25519 signature verification failed for {signed_file}: {proc.stderr.strip() or proc.stdout.strip()}"
+            t("release.ed25519_failed", path=signed_file, detail=proc.stderr.strip() or proc.stdout.strip())
         )
 
 
 def verify_sigstore_attestation(artifact: Path, bundle: Path, repo: str) -> None:
     if not shutil.which("gh"):
-        raise RuntimeError("GitHub CLI (gh) is required to verify Sigstore attestations")
+        raise RuntimeError(t("release.gh_required"))
     if not artifact.is_file():
-        raise RuntimeError(f"Missing artifact for Sigstore attestation check: {artifact}")
+        raise RuntimeError(t("release.sigstore_missing_artifact", path=artifact))
     if not bundle.is_file():
-        raise RuntimeError(f"Missing Sigstore bundle: {bundle}")
+        raise RuntimeError(t("release.sigstore_missing_bundle", path=bundle))
     if not repo:
-        raise RuntimeError("--repo is required when --sigstore-bundle is supplied")
+        raise RuntimeError(t("release.sigstore_repo_required"))
     proc = subprocess.run(
         ["gh", "attestation", "verify", str(artifact), "--bundle", str(bundle), "--repo", repo],
         capture_output=True,
@@ -116,7 +131,7 @@ def verify_sigstore_attestation(artifact: Path, bundle: Path, repo: str) -> None
     )
     if proc.returncode != 0:
         raise RuntimeError(
-            f"Sigstore attestation verification failed for {artifact}: {proc.stderr.strip() or proc.stdout.strip()}"
+            t("release.sigstore_failed", path=artifact, detail=proc.stderr.strip() or proc.stdout.strip())
         )
 
 
@@ -124,7 +139,7 @@ def run_gate0_checks(kit: Path) -> None:
     ext = ".exe" if platform.system().lower() == "windows" else ""
     binary = kit / f"arkhe-provenance-mcp{ext}"
     if not binary.is_file():
-        raise RuntimeError(f"Verifier binary missing: {binary}")
+        raise RuntimeError(t("release.binary_missing", path=binary))
     fx = kit / "fixtures"
     trust = str(fx / "trust.json")
 
@@ -229,19 +244,48 @@ def run_gate0_checks(kit: Path) -> None:
         proc = subprocess.run([str(binary), *cli_args], capture_output=True, text=True, check=False)
         if proc.returncode != expected_exit:
             raise RuntimeError(
-                f"Case {name}: expected exit {expected_exit}, got {proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}"
+                t(
+                    "release.gate0_exit_mismatch",
+                    name=name,
+                    expected=expected_exit,
+                    actual=proc.returncode,
+                    stdout=proc.stdout,
+                    stderr=proc.stderr,
+                )
             )
         verdict = json.loads(proc.stdout)
         if verdict.get("overall") != expected_overall:
-            raise RuntimeError(f"Case {name}: expected overall={expected_overall}, got {verdict.get('overall')}")
+            raise RuntimeError(
+                t(
+                    "release.gate0_overall_mismatch",
+                    name=name,
+                    expected=expected_overall,
+                    actual=verdict.get("overall"),
+                )
+            )
         for comp, want in expected_components.items():
             got = verdict.get("components", {}).get(comp)
             if got != want:
-                raise RuntimeError(f"Case {name}: component {comp} expected {want}, got {got}")
+                raise RuntimeError(
+                    t(
+                        "release.gate0_component_mismatch",
+                        name=name,
+                        component=comp,
+                        expected=want,
+                        actual=got,
+                    )
+                )
         notes_blob = "\n".join(verdict.get("notes", []))
         for substr in required_note_substrings:
             if substr not in notes_blob:
-                raise RuntimeError(f"Case {name}: expected {substr!r} in notes, got {verdict.get('notes')}")
+                raise RuntimeError(
+                    t(
+                        "release.gate0_note_missing",
+                        name=name,
+                        substr=substr,
+                        notes=verdict.get("notes"),
+                    )
+                )
 
 
 def main() -> int:
@@ -259,19 +303,19 @@ def main() -> int:
     kit = args.kit.resolve()
     if args.ed25519_sig or args.ed25519_pub:
         if not (args.ed25519_sig and args.ed25519_pub):
-            raise RuntimeError("Both --ed25519-sig and --ed25519-pub must be supplied together")
+            raise RuntimeError(t("release.ed25519_pair_required"))
         target_file = args.signed_file.resolve() if args.signed_file else (kit / "SHA256SUMS")
         verify_ed25519_signature(target_file, args.ed25519_sig.resolve(), args.ed25519_pub.resolve())
     if args.sigstore_bundle or args.artifact:
         if not (args.sigstore_bundle and args.artifact):
-            raise RuntimeError("Both --sigstore-bundle and --artifact must be supplied together")
+            raise RuntimeError(t("release.sigstore_pair_required"))
         verify_sigstore_attestation(args.artifact.resolve(), args.sigstore_bundle.resolve(), args.repo)
 
     checked = verify_checksums(kit)
     verify_no_secrets(kit)
     if args.run_gate0:
         run_gate0_checks(kit)
-    print(f"PASS: verified {checked} files in {kit} (0 private secrets; gate0_executed={args.run_gate0})")
+    print(t("release.pass_summary", checked=checked, kit=kit, gate0=args.run_gate0))
     return 0
 
 

@@ -3,6 +3,7 @@
 //! Holds provider credentials exclusively inside the trusted host broker process
 //! (outside agent sandboxes) and coordinates atomic payment reservations and
 //! global kill-switch state through PostgreSQL (`PgDispatchJournal`).
+use crate::http_error::{resolve_locale, HttpApiError};
 use crate::pg_broker::{PgDispatchJournal, PgGlobalKillSwitchState};
 use arkhe_core::{
     evidence::EvidenceReader, work::WorkIntent, worker::WorkerExecutionRecord, Digest32,
@@ -12,6 +13,7 @@ use arkhe_kernel::{
     broker::{CapabilityBroker, CapabilityExecutor},
     ContainmentGate,
 };
+use arkhe_l10n::Locale;
 use axum::{
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
@@ -178,12 +180,21 @@ where
     pub admin_token: String,
 }
 
-type ApiError = (StatusCode, String);
+type ApiError = HttpApiError;
 
-fn check_bearer(headers: &HeaderMap, expected_token: &str) -> Result<(), ApiError> {
+fn check_bearer(
+    headers: &HeaderMap,
+    expected_token: &str,
+    locale: Locale,
+) -> Result<(), ApiError> {
     let expected = format!("Bearer {expected_token}");
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(expected.as_str()) {
-        return Err((StatusCode::UNAUTHORIZED, "authentication required".into()));
+        return Err(HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            locale,
+            "AUTH_REQUIRED",
+            "http.error.AUTH_REQUIRED",
+        ));
     }
     Ok(())
 }
@@ -218,12 +229,20 @@ where
     E: EvidenceReader + Send + Sync + 'static,
     X: CapabilityExecutor + Send + 'static,
 {
-    check_bearer(&headers, &state.api_token)?;
+    let locale = resolve_locale(&headers);
+    check_bearer(&headers, &state.api_token, locale)?;
     let ks = state
         .journal_admin
         .global_kill_switch_state()
         .await
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "DISPATCH_BROKER_UNAVAILABLE",
+                "http.error.DISPATCH_BROKER_UNAVAILABLE",
+            )
+        })?;
     Ok(Json(json!({
         "status": "ok",
         "tenant": state.journal_admin.tenant(),
@@ -242,7 +261,8 @@ where
     E: EvidenceReader + Send + Sync + 'static,
     X: CapabilityExecutor + Send + 'static,
 {
-    check_bearer(&headers, &state.api_token)?;
+    let locale = resolve_locale(&headers);
+    check_bearer(&headers, &state.api_token, locale)?;
     let mut broker = state.broker.lock().await;
     let receipt = broker
         .execute_payment(
@@ -253,17 +273,35 @@ where
         )
         .await
         .map_err(|e| {
-            let status = if e.contains("kill_switch") {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else if e.contains("already consumed")
-                || e.contains("manual reconciliation")
-                || e.contains("conflict")
-            {
-                StatusCode::CONFLICT
+            if e.contains("kill_switch") {
+                HttpApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    locale,
+                    "DISPATCH_KILL_SWITCH_ENGAGED",
+                    "http.error.DISPATCH_KILL_SWITCH_ENGAGED",
+                )
+            } else if e.contains("manual reconciliation") {
+                HttpApiError::new(
+                    StatusCode::CONFLICT,
+                    locale,
+                    "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                    "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                )
+            } else if e.contains("already consumed") || e.contains("conflict") {
+                HttpApiError::new(
+                    StatusCode::CONFLICT,
+                    locale,
+                    "DISPATCH_CONFLICT",
+                    "http.error.DISPATCH_CONFLICT",
+                )
             } else {
-                StatusCode::FORBIDDEN
-            };
-            (status, e)
+                HttpApiError::new(
+                    StatusCode::FORBIDDEN,
+                    locale,
+                    "AUTHORIZATION_REJECTED",
+                    "http.error.AUTHORIZATION_REJECTED",
+                )
+            }
         })?;
     Ok(Json(ExecutePaymentResponse {
         operation_id: req.intent.operation_id().to_hex(),
@@ -280,12 +318,20 @@ where
     E: EvidenceReader + Send + Sync + 'static,
     X: CapabilityExecutor + Send + 'static,
 {
-    check_bearer(&headers, &state.admin_token)?;
+    let locale = resolve_locale(&headers);
+    check_bearer(&headers, &state.admin_token, locale)?;
     let ks = state
         .journal_admin
         .global_kill_switch_state()
         .await
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "DISPATCH_BROKER_UNAVAILABLE",
+                "http.error.DISPATCH_BROKER_UNAVAILABLE",
+            )
+        })?;
     Ok(Json(ks))
 }
 
@@ -299,12 +345,20 @@ where
     E: EvidenceReader + Send + Sync + 'static,
     X: CapabilityExecutor + Send + 'static,
 {
-    check_bearer(&headers, &state.admin_token)?;
+    let locale = resolve_locale(&headers);
+    check_bearer(&headers, &state.admin_token, locale)?;
     let ks = state
         .journal_admin
         .engage_global_kill_switch(&req.operator, &req.reason, req.now_ns)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                locale,
+                "DISPATCH_KILL_SWITCH_UPDATE_FAILED",
+                "http.error.DISPATCH_KILL_SWITCH_UPDATE_FAILED",
+            )
+        })?;
     Ok(Json(ks))
 }
 
@@ -318,12 +372,20 @@ where
     E: EvidenceReader + Send + Sync + 'static,
     X: CapabilityExecutor + Send + 'static,
 {
-    check_bearer(&headers, &state.admin_token)?;
+    let locale = resolve_locale(&headers);
+    check_bearer(&headers, &state.admin_token, locale)?;
     let ks = state
         .journal_admin
         .disengage_global_kill_switch(&req.operator, &req.reason, req.now_ns)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                locale,
+                "DISPATCH_KILL_SWITCH_UPDATE_FAILED",
+                "http.error.DISPATCH_KILL_SWITCH_UPDATE_FAILED",
+            )
+        })?;
     Ok(Json(ks))
 }
 

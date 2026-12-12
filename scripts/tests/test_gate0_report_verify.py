@@ -7,6 +7,7 @@ import importlib.util
 import json
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -123,26 +124,40 @@ class Gate0ReportVerifyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             report = Path(tmp) / "report.md"
             report.write_text(make_valid_report(auditor="rafael-arkhe"), encoding="utf-8")
-            result = MOD.validate_gate0_report(report)
-            self.assertFalse(result["eligible_to_close_m1"])
-            self.assertTrue(any("forbidden" in e for e in result["errors"]))
+            with unittest.mock.patch.dict("os.environ", {"ARKHE_LANG": "pt-BR"}, clear=False):
+                result_pt = MOD.validate_gate0_report(report)
+            self.assertFalse(result_pt["eligible_to_close_m1"])
+            self.assertTrue(any("proibida" in e for e in result_pt["errors"]))
+            with unittest.mock.patch.dict("os.environ", {"ARKHE_LANG": "en-US"}, clear=False):
+                result_en = MOD.validate_gate0_report(report)
+            self.assertFalse(result_en["eligible_to_close_m1"])
+            self.assertTrue(any("forbidden" in e for e in result_en["errors"]))
 
     def test_wrong_checksum_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             report = Path(tmp) / "report.md"
             report.write_text(make_valid_report(sha256="0" * 64), encoding="utf-8")
-            result = MOD.validate_gate0_report(report)
-            self.assertFalse(result["eligible_to_close_m1"])
-            self.assertTrue(any("SHA-256 mismatch" in e for e in result["errors"]))
+            with unittest.mock.patch.dict("os.environ", {"ARKHE_LANG": "pt-BR"}, clear=False):
+                result_pt = MOD.validate_gate0_report(report)
+            self.assertFalse(result_pt["eligible_to_close_m1"])
+            self.assertTrue(any("Divergência de SHA-256" in e for e in result_pt["errors"]))
+            with unittest.mock.patch.dict("os.environ", {"ARKHE_LANG": "en-US"}, clear=False):
+                result_en = MOD.validate_gate0_report(report)
+            self.assertFalse(result_en["eligible_to_close_m1"])
+            self.assertTrue(any("SHA-256 mismatch" in e for e in result_en["errors"]))
 
     def test_wrong_verdict_exit_code_or_overall_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             report = Path(tmp) / "report.md"
             report.write_text(make_valid_report(row9_overall="PASS", row9_exit="0"), encoding="utf-8")
-            result = MOD.validate_gate0_report(report)
-            self.assertFalse(result["eligible_to_close_m1"])
-            self.assertEqual(result["verdicts_passed"], 8)
-            self.assertTrue(any("Row #9" in e for e in result["errors"]))
+            with unittest.mock.patch.dict("os.environ", {"ARKHE_LANG": "pt-BR"}, clear=False):
+                result_pt = MOD.validate_gate0_report(report)
+            self.assertFalse(result_pt["eligible_to_close_m1"])
+            self.assertEqual(result_pt["verdicts_passed"], 8)
+            self.assertTrue(any("Linha #9" in e for e in result_pt["errors"]))
+            with unittest.mock.patch.dict("os.environ", {"ARKHE_LANG": "en-US"}, clear=False):
+                result_en = MOD.validate_gate0_report(report)
+            self.assertTrue(any("Row #9" in e for e in result_en["errors"]))
 
     def test_missing_sigstore_attestation_or_mismatched_bundle_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -158,17 +173,25 @@ class Gate0ReportVerifyTests(unittest.TestCase):
             bad_bundle.write_text(
                 json.dumps(make_sigstore_bundle(VALID_LINUX_ARCHIVE, "f" * 64)), encoding="utf-8"
             )
-            res2 = MOD.validate_gate0_report(report, attestation_path=bad_bundle)
-            self.assertFalse(res2["eligible_to_close_m1"])
-            self.assertTrue(any("subjects do not contain" in e for e in res2["errors"]))
+            with unittest.mock.patch.dict("os.environ", {"ARKHE_LANG": "pt-BR"}, clear=False):
+                res2_pt = MOD.validate_gate0_report(report, attestation_path=bad_bundle)
+            self.assertFalse(res2_pt["eligible_to_close_m1"])
+            self.assertTrue(any("não contêm" in e for e in res2_pt["errors"]))
+            with unittest.mock.patch.dict("os.environ", {"ARKHE_LANG": "en-US"}, clear=False):
+                res2_en = MOD.validate_gate0_report(report, attestation_path=bad_bundle)
+            self.assertTrue(any("subjects do not contain" in e for e in res2_en["errors"]))
 
     def test_unchecked_boundaries_are_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             report = Path(tmp) / "report.md"
             report.write_text(make_valid_report(boundary_checked=False), encoding="utf-8")
-            result = MOD.validate_gate0_report(report)
-            self.assertFalse(result["eligible_to_close_m1"])
-            self.assertTrue(any("Section 4" in e for e in result["errors"]))
+            with unittest.mock.patch.dict("os.environ", {"ARKHE_LANG": "pt-BR"}, clear=False):
+                result_pt = MOD.validate_gate0_report(report)
+            self.assertFalse(result_pt["eligible_to_close_m1"])
+            self.assertTrue(any("Seção 4" in e for e in result_pt["errors"]))
+            with unittest.mock.patch.dict("os.environ", {"ARKHE_LANG": "en-US"}, clear=False):
+                result_en = MOD.validate_gate0_report(report)
+            self.assertTrue(any("Section 4" in e for e in result_en["errors"]))
 
 
 if __name__ == "__main__":

@@ -20,6 +20,10 @@ import zipfile
 from pathlib import Path
 
 CORE_ROOT = Path(__file__).resolve().parents[1]
+_SDK_DIR = str(CORE_ROOT / "sdk")
+if _SDK_DIR not in sys.path:
+    sys.path.insert(0, _SDK_DIR)
+from arkhe_l10n import t
 
 ONE_PAGE_GUIDE = """# Arkhe Verify — Guia de Auditoria Independente (1 Página)
 
@@ -97,15 +101,15 @@ def assert_no_secrets(root: Path) -> None:
         if path.suffix.lower() in {".exe", ".bin"}:
             continue
         if path.name.endswith(".secret") or ".secret." in path.name:
-            raise RuntimeError(f"REFUSED: secret filename detected in buyer kit: {path}")
+            raise RuntimeError(t("kit.secret_filename", path=path))
         if path.suffix.lower() == ".json":
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and (data.get("schema") == "arkhe-secret/v1" or "seed_hex" in data):
-                raise RuntimeError(f"REFUSED: private secret JSON detected in buyer kit: {path}")
-        elif path.name not in {"AUDIT-1-PAGE.md", "verify_release.py"}:
+                raise RuntimeError(t("kit.secret_json", path=path))
+        elif path.name not in {"AUDIT-1-PAGE.md", "verify_release.py", "arkhe_l10n.py"}:
             text = path.read_text(encoding="utf-8", errors="ignore")
             if "arkhe-secret/v1" in text or '"seed_hex"' in text:
-                raise RuntimeError(f"REFUSED: private secret detected in buyer kit: {path}")
+                raise RuntimeError(t("kit.secret_material", path=path))
 
 
 def main() -> int:
@@ -117,7 +121,7 @@ def main() -> int:
     ext = ".exe" if platform.system().lower() == "windows" else ""
     bin_src = CORE_ROOT / "target" / args.profile / f"arkhe-provenance-mcp{ext}"
     if not bin_src.is_file():
-        print(f"ERROR: compiled binary not found at {bin_src}. Run cargo build first.", file=sys.stderr)
+        print(t("kit.binary_missing", path=bin_src), file=sys.stderr)
         return 1
 
     out_dir: Path = args.out.resolve()
@@ -135,10 +139,14 @@ def main() -> int:
             shutil.copy2(src, fixtures_dst / src.name)
 
     shutil.copy2(CORE_ROOT / "scripts" / "verify_release.py", out_dir / "verify_release.py")
+    l10n_src = CORE_ROOT / "sdk" / "arkhe_l10n.py"
+    if not l10n_src.is_file():
+        raise RuntimeError(t("kit.l10n_missing", path=l10n_src))
+    shutil.copy2(l10n_src, out_dir / "arkhe_l10n.py")
     for lic in ("LICENSE-APACHE", "LICENSE-MIT"):
         lic_src = CORE_ROOT / lic
         if not lic_src.is_file():
-            raise RuntimeError(f"Missing required license file: {lic_src}")
+            raise RuntimeError(t("kit.license_missing", path=lic_src))
         shutil.copy2(lic_src, out_dir / lic)
     (out_dir / "AUDIT-1-PAGE.md").write_text(ONE_PAGE_GUIDE, encoding="utf-8", newline="\n")
 

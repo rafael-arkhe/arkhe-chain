@@ -5,7 +5,15 @@ A verdict is not an effect and not a payment. Gate 1 is a record outside this mo
 
 import json
 import subprocess
+import sys
+import urllib.error
 import urllib.request
+from pathlib import Path
+
+_SDK_DIR = str(Path(__file__).resolve().parent)
+if _SDK_DIR not in sys.path:
+    sys.path.insert(0, _SDK_DIR)
+from arkhe_l10n import resolve_locale, t
 
 
 _OPTIONAL_BINDING_KEYS = (
@@ -29,7 +37,7 @@ _OPTIONAL_BINDING_KEYS = (
 )
 
 
-def verify_http(base_url, receipt, trust, expect_purpose, **bindings):
+def verify_http(base_url, receipt, trust, expect_purpose, accept_language=None, **bindings):
     body = {
         "receipt": receipt,
         "trust": trust,
@@ -38,13 +46,37 @@ def verify_http(base_url, receipt, trust, expect_purpose, **bindings):
     for key in _OPTIONAL_BINDING_KEYS:
         if bindings.get(key) is not None:
             body[key] = bindings[key]
+    locale = resolve_locale(accept_language)
     request = urllib.request.Request(
         base_url.rstrip("/") + "/v1/verify",
         data=json.dumps(body).encode(),
-        headers={"content-type": "application/json"},
+        headers={
+            "content-type": "application/json",
+            "accept-language": locale,
+        },
     )
-    with urllib.request.urlopen(request) as response:
-        return json.loads(response.read().decode())
+    try:
+        with urllib.request.urlopen(request) as response:
+            return json.loads(response.read().decode())
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace").strip()
+        code = None
+        detail = raw or str(exc.reason)
+        if raw:
+            try:
+                payload = json.loads(raw)
+                if isinstance(payload, dict):
+                    code = payload.get("code")
+                    detail = payload.get("message") or payload.get("error") or detail
+            except ValueError:
+                pass
+        if code:
+            raise RuntimeError(
+                t("sdk.http_error_code", lang=locale, status=exc.code, code=code, detail=detail)
+            ) from exc
+        raise RuntimeError(
+            t("sdk.http_error", lang=locale, status=exc.code, detail=detail)
+        ) from exc
 
 
 def verify_mcp(binary, receipt, trust, expect_purpose, **bindings):
@@ -76,7 +108,9 @@ def verify_mcp(binary, receipt, trust, expect_purpose, **bindings):
     finally:
         process.kill()
     if response.get("result", {}).get("isError"):
-        raise RuntimeError(response["result"]["content"][0]["text"])
+        content = response["result"].get("content") or []
+        msg = content[0].get("text") if content and isinstance(content[0], dict) else ""
+        raise RuntimeError(msg or t("sdk.mcp_tool_error"))
     return json.loads(response["result"]["content"][0]["text"])
 
 
@@ -96,11 +130,11 @@ def _read(stdout):
     while True:
         line = stdout.readline()
         if line == b"":
-            raise RuntimeError("mcp server closed stdout")
+            raise RuntimeError(t("sdk.mcp_stdout_closed"))
         if line in (b"\r\n", b"\n"):
             break
         if line.lower().startswith(b"content-length:"):
             length = int(line.split(b":", 1)[1].strip())
     if length is None:
-        raise RuntimeError("mcp frame is missing Content-Length")
+        raise RuntimeError(t("sdk.mcp_missing_content_length"))
     return json.loads(stdout.read(length).decode())

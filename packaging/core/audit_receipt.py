@@ -17,6 +17,11 @@ import json
 import sys
 from pathlib import Path
 
+_SDK_DIR = str(Path(__file__).resolve().parent / "sdk")
+if _SDK_DIR not in sys.path:
+    sys.path.insert(0, _SDK_DIR)
+from arkhe_l10n import t
+
 DOMAIN = b"ARKHE-RECEIPT-V1\n"
 LEAF_PROFILE = "arkhe-storage-leaf/v1"
 AXIOM = "llm_output_unverified"
@@ -59,9 +64,9 @@ def fold(statement: str, index: int, proof) -> str:
     for step in proof:
         side, _, sibling = step.partition(":")
         if side not in ("L", "R") or len(sibling) != 64:
-            raise ValueError(f"malformed proof step: {step}")
+            raise ValueError(t("audit.malformed_proof_step", step=step))
         if (side == "L") != (cursor % 2 == 1):
-            raise ValueError(f"proof side {side} does not match index {cursor}")
+            raise ValueError(t("audit.proof_side_mismatch", side=side, cursor=cursor))
         acc = node(sibling, acc) if side == "L" else node(acc, sibling)
         cursor //= 2
     return acc
@@ -106,7 +111,7 @@ def main() -> int:
         try:
             folded = fold(statement, body["leaf_index"], body["merkle_proof"])
         except ValueError as error:
-            print(f"merkle: {error}", file=sys.stderr)
+            print(t("audit.merkle_error", error=error), file=sys.stderr)
             folded = None
 
         checks.update({

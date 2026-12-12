@@ -6,6 +6,7 @@
 //! Agent public keys, derives a presentation-invariant `closed_mandate_id`, and
 //! signs `Ap2RoleAttestation` payloads.
 
+use crate::http_error::{resolve_locale, HttpApiError};
 use arkhe_core::{
     formal_proof::{Ap2Flow, Ap2RoleAttestation, PaymentExecution},
     Digest32,
@@ -13,7 +14,7 @@ use arkhe_core::{
 use arkhe_verify_core::{hash::sha256, payment};
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
     Json, Router,
 };
@@ -583,11 +584,6 @@ impl Ap2RoleVerifier {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct ErrorBody {
-    error: String,
-}
-
 async fn health_handler() -> Json<Value> {
     Json(serde_json::json!({
         "status": "ok",
@@ -598,12 +594,16 @@ async fn health_handler() -> Json<Value> {
 
 async fn attest_handler(
     State(verifier): State<Arc<Ap2RoleVerifier>>,
+    headers: HeaderMap,
     Json(req): Json<Ap2AttestRequest>,
-) -> Result<Json<Ap2AttestResponse>, (StatusCode, Json<ErrorBody>)> {
-    verifier.attest(&req).map(Json).map_err(|err| {
-        (
+) -> Result<Json<Ap2AttestResponse>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    verifier.attest(&req).map(Json).map_err(|_| {
+        HttpApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
-            Json(ErrorBody { error: err }),
+            locale,
+            "AP2_ATTESTATION_REJECTED",
+            "http.error.AP2_ATTESTATION_REJECTED",
         )
     })
 }
