@@ -197,8 +197,6 @@ fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, St
         )]),
         sbom_issuer_threshold: 1,
         zk_config: None,
-        trusted_sbom_issuers: BTreeMap::new(),
-        sbom_issuer_threshold: 1,
     };
     let output = license_pco::propose_output(&input);
     let (i, w) = base(
