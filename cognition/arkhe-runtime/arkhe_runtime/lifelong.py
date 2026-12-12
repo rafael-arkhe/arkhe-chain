@@ -23,7 +23,7 @@ from collections import deque
 
 import numpy as np
 
-from arkhe_runtime.gate import MetacognitiveGate, SelfImprovementProposal
+from arkhe_runtime.gate import MetacognitiveGate, SelfImprovementProposal, compute_weights_hash
 from arkhe_runtime.perception import l2_normalize
 
 _ENCODER = ("W1", "b1", "W2", "b2")
@@ -50,7 +50,6 @@ class LifelongProjector:
         self.replay_capacity = replay_capacity
         self.reward_weight = reward_weight
         self.next_weight = next_weight
-        self.gate = gate or MetacognitiveGate()
         self.enforce_gate = enforce_gate
         rng = np.random.RandomState(seed)
         self.W1 = rng.normal(0.0, 0.4, (4, hidden_dim))
@@ -61,6 +60,7 @@ class LifelongProjector:
         self.b_r = 0.0
         self.W_x = rng.normal(0.0, 0.1, (state_dim, 4))
         self.b_x = np.zeros(4)
+        self.gate = gate or MetacognitiveGate(initial_weights=self._encoder_weights())
         self.star = {name: getattr(self, name).copy() for name in _ENCODER}
         self.fisher = {name: np.zeros_like(self.star[name]) for name in _ENCODER}
         self._fisher_acc = {name: np.zeros_like(self.star[name]) for name in _ENCODER}
@@ -71,6 +71,9 @@ class LifelongProjector:
         self._last_anchor: str | None = None
         self._consolidated_anchor: str | None = None
         self.last_status = "UNTRAINED"
+
+    def _encoder_weights(self) -> dict[str, np.ndarray]:
+        return {name: getattr(self, name).copy() for name in _ENCODER}
 
     def project(self, raw: np.ndarray) -> np.ndarray:
         return self._forward(raw)["z"]
@@ -146,6 +149,7 @@ class LifelongProjector:
         self._fit_reward_head()
         self._fit_next_head()
         grads, _fwd, reward_loss, next_loss = self._gradients(raw, reward, next_raw)
+        weights_before = self._encoder_weights()
         proposed = {}
         encoder_delta = 0.0
         for name in _ENCODER:
@@ -159,11 +163,26 @@ class LifelongProjector:
         delta_norm = float(np.sqrt(encoder_delta))
         forgetting = self.forgetting_of(proposed)
         budget_ratio = float(min(0.5, self.lr))
-        proposal = SelfImprovementProposal(proposal_id, delta_norm, budget_ratio, forgetting)
+        proposal = SelfImprovementProposal(
+            proposal_id=proposal_id,
+            delta_norm=delta_norm,
+            budget_ratio=budget_ratio,
+            forgetting_estimate=forgetting,
+            weights_before=weights_before,
+            weights_after=proposed,
+            model_hash_before=compute_weights_hash(weights_before),
+            target_scope="lifelong_projector.encoder",
+        )
+        proof_hash: str | None = None
+        model_hash_after: str | None = None
         if not update_encoder:
             allowed, status = False, "HEAD_ONLY"
         elif self.enforce_gate:
-            allowed, status = self.gate.evaluate_proposal(proposal)
+            decision = self.gate.evaluate_proposal(proposal)
+            allowed = decision.approved
+            status = decision.status
+            proof_hash = decision.proof_hash
+            model_hash_after = decision.model_hash_after
         else:
             allowed, status = True, "GATE_DISABLED"
         if allowed:
@@ -184,6 +203,8 @@ class LifelongProjector:
             "lr": self.lr,
             "reward_loss": reward_loss,
             "next_loss": next_loss,
+            "proof_hash": proof_hash,
+            "model_hash_after": model_hash_after,
         }
 
     def consolidate(self) -> bool:
