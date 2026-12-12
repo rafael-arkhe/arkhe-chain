@@ -16,6 +16,10 @@ permissions:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify-i18n-and-consumers:
     name: Verify pt-BR Catalog Consumption & Submodule Apps
@@ -26,7 +30,7 @@ jobs:
           submodules: true
           token: ${{ secrets.ARKHE_CHAIN_SUBMODULE_TOKEN || github.token }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
 
