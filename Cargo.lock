@@ -346,6 +346,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-cognition-bridge"
+version = "0.1.0"
+dependencies = [
+ "arkhe-cognition-sdk",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "wait-timeout",
+]
+
+[[package]]
 name = "arkhe-cognition-sdk"
 version = "0.1.0"
 dependencies = [

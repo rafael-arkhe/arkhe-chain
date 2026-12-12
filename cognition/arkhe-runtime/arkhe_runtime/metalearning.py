@@ -161,7 +161,7 @@ class MetaController:
                 self._horizon_score = proposed_horizon_score
 
         structural = {"proposed": False, "status": "UNCHANGED", "applied": False}
-        if prediction_error > 0.2:
+        if error_gate > 0.75:
             self._high_error_streak += 1
         else:
             self._high_error_streak = 0

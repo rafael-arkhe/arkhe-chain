@@ -61,6 +61,28 @@ class BrokerServiceTests(unittest.TestCase):
             service.server_close()
             log.removeHandler(handler)
 
+    def test_probe_logs_timeout_error(self):
+        records: list[str] = []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(record.getMessage())
+        log = logging.getLogger("arkhe.broker")
+        log.setLevel(logging.INFO)
+        log.addHandler(handler)
+        original_create_connection = socket.create_connection
+
+        def _raise_timeout(*args, **kwargs):
+            raise TimeoutError("timed out")
+
+        socket.create_connection = _raise_timeout
+        try:
+            self.assertEqual(probe("127.0.0.1", 65000, timeout=0.01), "failed")
+            text = "\n".join(records)
+            self.assertIn("probe failed host=127.0.0.1 port=65000", text)
+            self.assertIn("timed out", text)
+        finally:
+            socket.create_connection = original_create_connection
+            log.removeHandler(handler)
+
 
 def _unbound_port() -> int:
     sock = socket.socket()

@@ -26,6 +26,29 @@ DEFAULT_UTILITY_TABLE: dict[str, dict[str, float]] = {
 }
 
 
+@dataclass(frozen=True)
+class SaturationCalibration:
+    """Configurable logistic saturation model and utility table."""
+
+    cpu_weight: float = 0.05
+    latency_weight: float = 0.02
+    bias: float = -4.5
+    temperature: float = 1.0
+    utility_saturated: Mapping[str, float] = field(
+        default_factory=lambda: {"AGRESSIVA": 80.0, "MODERADA": 40.0, "SUAVE": -100.0}
+    )
+    utility_stable: Mapping[str, float] = field(
+        default_factory=lambda: {"AGRESSIVA": -20.0, "MODERADA": 50.0, "SUAVE": 100.0}
+    )
+
+    def __post_init__(self) -> None:
+        if self.temperature <= 0.0 or not np.isfinite(self.temperature):
+            raise ValueError("temperature must be finite and strictly positive")
+        for name in ("cpu_weight", "latency_weight", "bias"):
+            if not np.isfinite(getattr(self, name)):
+                raise ValueError(f"{name} must be finite")
+
+
 class CausalDecisionEngine:
     def __init__(
         self,

@@ -65,7 +65,7 @@ class LatentTransitionModel:
 
 
 class DisagreementCuriosity:
-    """Two transition heads plus an action embedding. Bonus is their MSE."""
+    """Two action-conditioned transition heads plus action embeddings. Bonus is their MSE."""
 
     def __init__(self, dim: int = 2):
         self.fast = LatentTransitionModel(dim=dim, seed=100, lr=0.20)

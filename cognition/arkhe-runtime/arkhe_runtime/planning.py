@@ -45,6 +45,16 @@ _DEFAULT_POOL = {
 }
 
 
+_ACTION_STRESS_DECAY = {
+    "TRIGGER_AGRESSIVE_PURGE": 0.65,
+    "SCALE_UP_RESOURCES": 0.78,
+    "SHED_LIGHT_LOAD": 0.82,
+    "OPTIMIZE_CONGESTION": 0.88,
+    "MAINTAIN_STEADY_STATE": 0.96,
+    "COLLECT_METRICS": 0.98,
+}
+
+
 class PlanningCore:
     def __init__(self, actions_pool: dict | None = None, discount: float = 0.85):
         self.actions_pool = actions_pool or _DEFAULT_POOL

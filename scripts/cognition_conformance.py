@@ -8,7 +8,10 @@ cargo=shutil.which("cargo")
 if not cargo:
     raise SystemExit("FAIL cargo unavailable: conformance cannot be validated")
 
-subprocess.check_call([cargo,"test","-p","arkhe-cognition-sdk","--locked"], cwd=root)
+bridge_env = os.environ.copy()
+bridge_env.setdefault("ARKHE_PYTHON_BIN", sys.executable)
+
+subprocess.check_call([cargo,"test","-p","arkhe-cognition-sdk","--locked"], cwd=root, env=bridge_env)
 subprocess.check_call(
     [
         cargo,
@@ -26,7 +29,16 @@ subprocess.check_call(
         "--locked",
     ],
     cwd=root,
+    env=bridge_env,
 )
+subprocess.check_call([cargo,"test","-p","arkhe-cognition-bridge","--locked"], cwd=root, env=bridge_env)
+subprocess.check_call([cargo,"build","-p","arkhe-python-bridge","--locked"], cwd=root, env=bridge_env)
+subprocess.check_call([cargo,"test","-p","arkhe-runtime","--test","cognition_conformance","--locked"], cwd=root, env=bridge_env)
+
+py_runtime_dir = root / "cognition/arkhe-runtime"
+py_env = os.environ.copy()
+py_env["PYTHONPATH"] = str(py_runtime_dir) + (os.pathsep + py_env["PYTHONPATH"] if py_env.get("PYTHONPATH") else "")
+subprocess.check_call([sys.executable, "-m", "pytest", "tests", "-v"], cwd=py_runtime_dir, env=py_env)
 
 subprocess.check_call([cargo,"test","-p","arkhe-runtime","--test","cognition_conformance","--locked"], cwd=root)
 
