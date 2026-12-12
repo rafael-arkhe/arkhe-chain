@@ -164,8 +164,6 @@ fn license_pco_and_affine_eval_learner_behave_deterministically() {
         trusted_sbom_issuers: BTreeMap::new(),
         sbom_issuer_threshold: 1,
         zk_config: None,
-        trusted_sbom_issuers: BTreeMap::new(),
-        sbom_issuer_threshold: 1,
     };
     let intent = sample_intent(out.digest());
     let (_, worker) = plan(&intent, vec![]);
@@ -199,4 +197,99 @@ fn license_pco_and_affine_eval_learner_behave_deterministically() {
         predict(&json!({ "examples": [[0, 0], [2, 1]], "query": 4 })),
         None
     );
+}
+
+#[test]
+fn constrained_planner_respects_preconditions_dependencies_and_protected_markers() {
+    use arkhe_agent::planner::{plan_constrained, ActionSpec, PlanningProblem};
+    use arkhe_agent::try_plan;
+    use arkhe_cognition_sdk::{EvidenceEnvelope, EvidenceReader};
+
+    let intent = sample_intent(Digest32([0xaa; 32]));
+    let ev = EvidenceEnvelope {
+        record_hash: Digest32::blake3(b"test:plan:rec", b"ctx-1"),
+        kind: "arkhe/plan-context/v1".into(),
+        subject: Digest32::blake3(b"test:plan:sub", b"ctx-1"),
+        payload_digest: Digest32::blake3(b"test:plan:pay", b"ctx-1"),
+        policy_digest: None,
+        causal_parents: vec![],
+    };
+    let reader = EvidenceReader::from_snapshot(vec![ev.clone()]).unwrap();
+
+    let problem = PlanningProblem {
+        initial_facts: BTreeSet::from(["raw".into()]),
+        goal_facts: BTreeSet::from(["published".into()]),
+        actions: vec![
+            ActionSpec {
+                action_id: "publish".into(),
+                preconditions: vec!["audited".into()],
+                effects_add: vec!["published".into()],
+                effects_del: vec![],
+                depends_on: vec!["audit".into()],
+                cost: 10,
+                protected: true,
+            },
+            ActionSpec {
+                action_id: "parse".into(),
+                preconditions: vec!["raw".into()],
+                effects_add: vec!["parsed".into()],
+                effects_del: vec![],
+                depends_on: vec![],
+                cost: 2,
+                protected: false,
+            },
+            ActionSpec {
+                action_id: "audit".into(),
+                preconditions: vec!["parsed".into()],
+                effects_add: vec!["audited".into()],
+                effects_del: vec![],
+                depends_on: vec!["parse".into()],
+                cost: 3,
+                protected: false,
+            },
+        ],
+        max_depth: 6,
+        max_expansions: 128,
+        allow_protected: true,
+        evidence_refs: vec![ev.record_hash],
+    };
+
+    let (planned, summary, wer) = plan_constrained(&intent, &problem, &reader).unwrap();
+    let names: Vec<&str> = planned.steps.iter().map(|s| s.action.as_str()).collect();
+    assert_eq!(names, vec!["parse", "audit", "publish"]);
+    assert_eq!(summary.total_cost, 15);
+    assert_eq!(summary.protected_steps, 1);
+    assert!(planned.steps[2].protected);
+    assert_eq!(wer.evidence_refs, vec![ev.record_hash]);
+    assert!(wer
+        .uncertainty_note
+        .as_deref()
+        .unwrap_or("")
+        .contains("not authorization"));
+
+    // Disallowing protected steps fails closed when goal requires a protected step.
+    let mut blocked = problem;
+    blocked.allow_protected = false;
+    assert!(plan_constrained(&intent, &blocked, &reader).is_err());
+
+    // Malformed step plans (duplicate step_id or blank action) fail closed.
+    let dup = PlanStep {
+        step_id: "dup".into(),
+        action: "noop".into(),
+        protected: false,
+    };
+    assert!(try_plan(&intent, vec![dup.clone(), dup]).is_err());
+    let (_, bad_wer) = plan(
+        &intent,
+        vec![PlanStep {
+            step_id: "".into(),
+            action: "noop".into(),
+            protected: false,
+        }],
+    );
+    assert!(bad_wer
+        .uncertainty_note
+        .as_deref()
+        .unwrap_or("")
+        .contains("rejected malformed plan"));
 }

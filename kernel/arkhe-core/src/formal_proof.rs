@@ -118,6 +118,10 @@ pub struct LicensePolicy {
     pub obligations: BTreeMap<String, BTreeSet<String>>,
     pub permitted_obligations: BTreeSet<String>,
     pub require_zk: bool,
+    #[serde(default)]
+    pub trusted_sbom_issuers: BTreeMap<String, [u8; 32]>,
+    #[serde(default = "default_sbom_issuer_threshold")]
+    pub sbom_issuer_threshold: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zk_config: Option<ZkLicenseConfig>,
 }

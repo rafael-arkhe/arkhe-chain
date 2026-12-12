@@ -51,11 +51,31 @@ A allowlist não prova ausência de código malicioso dentro de dependências ap
 
 ## Estado conferido
 
-Não existem self_model.rs, simulator.rs ou dream_rsi.rs nesta árvore. A função
-metacognitiva assess ainda usa confiança fixa; simulate e propose são interfaces
-básicas. Este SDK não implementa calibração histórica, Dream-RSI, quórum humano,
-novos mecanismos de pinning ou uma prova de eficácia em nível de AGI. Propostas
-continuam sem autorização: o kernel mantém a decisão de admissão.
+Os módulos determinísticos em Rust puro `cognition/arkhe-metacognition/src/self_model.rs`,
+`cognition/arkhe-world-model/src/simulator.rs`, `cognition/arkhe-learning/src/dream_rsi.rs`
+e `cognition/arkhe-agent/src/planner.rs` existem nesta árvore sob `#![forbid(unsafe_code)]`,
+sem rede, sistema de arquivos ou autoridade de assinatura (ADR-001):
+
+- `arkhe-perception` (`observe`, `try_observe`, `parse_and_extract`): parsing determinístico,
+  validação de esquema e extração estruturada de atributos com digests canônicos verificáveis,
+  rejeitando entradas malformadas em modo fail-closed.
+- `arkhe-world-model` (`simulate`, `try_simulate`, `simulator::simulate_causal`): grafos
+  causais estruturais determinísticos (DAGs acíclicos validados por ordenação topológica),
+  intervenções `do(X = x)`, transições discretas de estado e incerteza empírica dependente de
+  estado e evidências em `EvidenceReader` (substituindo a incerteza fixa `5000`).
+- `arkhe-learning` (`propose`, `try_propose`, `dream_rsi::run_shadow_evaluation`): execução
+  offline de corridas sombra Dream-RSI sobre snapshots imutáveis `EvidenceReader`, validação
+  obrigatória de plano de rollback e emissão de propostas sem promoção direta.
+- `arkhe-agent` (`plan`, `try_plan`, `planner::plan_constrained` e `arkhe-eval-worker --benchmark`):
+  busca determinística limitada com pré-condições, dependências, custos e marcadores de passos
+  protegidos, além de suíte reproduzível de benchmarks com digest BLAKE3 verificável.
+- `arkhe-metacognition` (`assess`, `try_assess`, `assess_calibrated`, `self_model::calibrate_history`):
+  calibração descritiva por coorte histórica (Brier e ECE) com limites calibrados ou sinalização
+  explícita de histórico insuficiente (`HistoryStatus::InsufficientHistory`).
+
+Este SDK continua sem quórum humano, novos mecanismos de pinning ou prova de eficácia em nível
+de AGI. Propostas permanecem sem autoridade de execução: o kernel (`ContainmentGate`) mantém
+integralmente a decisão de admissão.
 
 Validação: `python scripts/cognition_conformance.py` e
 `python scripts/check_architecture.py`.
