@@ -37,7 +37,8 @@ uuid.workspace = true
 reqwest.workspace = true
 
 [features]
-default = ["sqlite-dispatch"]
+default = ["sqlite-dispatch", "cognition-full"]
+cognition-full = []
 sqlite-dispatch = ["arkhe-kernel/sqlite-broker"]
 sqlite-activation = ["arkhe-kernel/sqlite-activation"]
 postgres-integration = []
@@ -63,5 +64,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = "0.26"
 
 arkhe-agent = { path = "../../cognition/arkhe-agent" }
+arkhe-safety-daemon = { path = "../arkhe-safety-daemon" }
 
 tower = { version = "0.5", features = ["util"] }

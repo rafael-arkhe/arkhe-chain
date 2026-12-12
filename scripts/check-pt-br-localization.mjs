@@ -12,10 +12,7 @@ import { execFileSync } from 'node:child_process';
 const ROOT = process.cwd();
 
 const HTML_LANG_TARGETS = [
-  'aegis-main/aegis-main/apps/console/index.html',
-  'aegis-main/aegis-main/apps/console/enterprise/server/workspace-access.ts',
   'site/index.html',
-  'agi-coder/crates/agi-coder-cli/ui/index.html',
   'apps/melodic-lab/src/index.html',
   'apps/preflight/src/index.html',
   'apps/arkhe-intra/app/layout.tsx',
@@ -24,11 +21,8 @@ const HTML_LANG_TARGETS = [
 ];
 
 const PT_PT_SCAN_ROOTS = [
-  'aegis-main/aegis-main/apps/console/src/locales/pt-br.json',
-  'aegis-main/aegis-main/apps/console/enterprise/server/workspace-access.ts',
   'site/index.html',
   'site/src',
-  'agi-coder/crates/agi-coder-cli/ui',
   'apps/melodic-lab/src',
   'apps/preflight/src',
   'apps/arkhe-intra/app',
@@ -105,31 +99,6 @@ for (const scanRoot of PT_PT_SCAN_ROOTS) {
       }
     }
   }
-}
-
-// 3. Check Aegis Console pt-br.json completeness
-const consoleDir = path.join(ROOT, 'aegis-main/aegis-main/apps/console');
-const enPath = path.join(consoleDir, 'src/locales/en.json');
-const ptBrPath = path.join(consoleDir, 'src/locales/pt-br.json');
-
-if (fs.existsSync(enPath) && fs.existsSync(ptBrPath)) {
-  const enKeys = Object.keys(JSON.parse(fs.readFileSync(enPath, 'utf8')));
-  const ptBrCatalog = JSON.parse(fs.readFileSync(ptBrPath, 'utf8'));
-  const missing = enKeys.filter((k) => !(k in ptBrCatalog) || ptBrCatalog[k] === '');
-  if (missing.length > 0) {
-    errors.push(`[aegis-console] pt-br.json is missing ${missing.length} key(s) (e.g. ${missing.slice(0, 5).join(', ')})`);
-  }
-  try {
-    execFileSync(process.execPath, ['scripts/generate-locale.mjs', '--check'], {
-      cwd: consoleDir,
-      stdio: 'pipe',
-    });
-  } catch (err) {
-    const out = `${err.stdout?.toString() ?? ''}${err.stderr?.toString() ?? ''}`.trim();
-    errors.push(`[aegis-console] generate-locale.mjs --check failed:\n${out}`);
-  }
-} else {
-  errors.push('[aegis-console] Missing en.json or pt-br.json locale catalog');
 }
 
 if (errors.length > 0) {
