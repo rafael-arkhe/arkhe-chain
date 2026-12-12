@@ -1,0 +1,46 @@
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import test from 'node:test';
+
+const pkgRoot = resolve(import.meta.dirname, '..');
+const distDir = resolve(pkgRoot, 'dist');
+
+test('dist APF package manifest exports JS entrypoints and a11y.css for GitHub Packages', () => {
+  const distPkgPath = resolve(distDir, 'package.json');
+  assert.ok(existsSync(distPkgPath), 'dist/package.json must exist after ng-packagr build');
+
+  const distPkg = JSON.parse(readFileSync(distPkgPath, 'utf8'));
+  assert.equal(distPkg.name, '@arkhe/preflight-a11y');
+  assert.equal(distPkg.publishConfig?.registry, 'https://npm.pkg.github.com');
+  assert.equal(distPkg.exports?.['./a11y.css'], './a11y.css');
+  assert.ok(distPkg.exports?.['.'], 'root export must be defined');
+  assert.ok(distPkg.peerDependencies?.['@angular/core'], '@angular/core peerDependency required');
+  assert.ok(distPkg.peerDependencies?.['@angular/cdk'], '@angular/cdk peerDependency required');
+});
+
+test('dist/a11y.css includes focus-visible, sr-only, focus-within, and placeholder-slate-400 rules', () => {
+  const cssPath = resolve(distDir, 'a11y.css');
+  assert.ok(existsSync(cssPath), 'dist/a11y.css must exist');
+
+  const css = readFileSync(cssPath, 'utf8');
+  assert.match(css, /:focus-visible/);
+  assert.match(css, /\.arkhe-file-upload:focus-within/);
+  assert.match(css, /\.sr-only/);
+  assert.match(css, /\.placeholder-slate-400::placeholder/);
+  assert.match(css, /#94a3b8/);
+  assert.match(css, /#22d3ee/);
+});
+
+test('built FESM bundle exports all three accessibility components', () => {
+  const bundlePath = resolve(distDir, 'fesm2022', 'arkhe-preflight-a11y.mjs');
+  assert.ok(existsSync(bundlePath), 'FESM2022 bundle must exist');
+
+  const bundle = readFileSync(bundlePath, 'utf8');
+  assert.match(bundle, /ArkheFileUploadComponent/);
+  assert.match(bundle, /ArkheModalDialogComponent/);
+  assert.match(bundle, /ArkheFormFieldComponent/);
+  assert.match(bundle, /cdkTrapFocus/);
+  assert.match(bundle, /aria-modal/);
+  assert.match(bundle, /role="dialog"/);
+});
