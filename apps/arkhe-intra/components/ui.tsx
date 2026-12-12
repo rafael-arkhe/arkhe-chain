@@ -127,6 +127,20 @@ export function PageTitle({
   );
 }
 
+export function PublicMain({
+  children,
+  className = 'main-content',
+}: {
+  children: React.ReactNode;
+  className?: string;
+}) {
+  return (
+    <main id="conteudo" className={className}>
+      {children}
+    </main>
+  );
+}
+
 export function LoadingCards() {
   return (
     <div className="skeleton-grid" role="status" aria-label="Carregando documentos" aria-busy="true">

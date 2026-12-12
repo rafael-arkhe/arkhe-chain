@@ -40,8 +40,9 @@
 .enterprise a:focus-visible,
 .enterprise input:focus-visible,
 .enterprise select:focus-visible {
-  outline: 3px solid var(--color-accent);
+  outline: 3px solid var(--arkhe-focus-ring);
   outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--arkhe-focus-halo);
 }
 .enterprise button:disabled {
   cursor: not-allowed;
@@ -92,7 +93,7 @@
   gap: 8px;
   margin: 8px 0;
   padding: 0 0 0 12px;
-  border: 1px solid var(--color-border-strong);
+  border: 1px solid var(--arkhe-input-border);
   border-radius: 8px;
   background: var(--color-surface);
   color: var(--color-text-secondary);
@@ -640,7 +641,7 @@
 }
 .enterprise .ent-wizard input:not([type='checkbox']):not([type='radio']) {
   background: var(--color-surface);
-  border: 1px solid var(--color-border-strong);
+  border: 1px solid var(--arkhe-input-border);
   color: var(--color-text-primary);
   font-size: 13px;
 }

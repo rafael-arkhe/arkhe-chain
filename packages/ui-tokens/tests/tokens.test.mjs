@@ -76,6 +76,9 @@ test('tokens.css exports shared light tokens and scoped data-surface accent pres
     '--arkhe-bg',
     '--arkhe-surface',
     '--arkhe-border',
+    '--arkhe-input-border',
+    '--arkhe-focus-ring',
+    '--arkhe-focus-halo',
     '--arkhe-font-sans',
     '--arkhe-space-md',
     '--arkhe-radius-md',
@@ -83,6 +86,25 @@ test('tokens.css exports shared light tokens and scoped data-surface accent pres
     "--surface-sidebar-indicator",
   ]) {
     assert.ok(css.includes(token), `tokens.css missing ${token}`);
+  }
+  const inputBorderMatch = css.match(/--arkhe-input-border:\s*(#[0-9a-fA-F]{6})/);
+  const focusRingMatch = css.match(/--arkhe-focus-ring:\s*(#[0-9a-fA-F]{6})/);
+  assert.ok(inputBorderMatch, 'tokens.css must define hex --arkhe-input-border');
+  assert.ok(focusRingMatch, 'tokens.css must define hex --arkhe-focus-ring');
+  for (const [bgName, bgHex] of [
+    ['white', LIGHT_SURFACES.white],
+    ['subtle', '#f8fafc'],
+  ]) {
+    const borderRatio = contrastRatio(inputBorderMatch[1], bgHex);
+    assert.ok(
+      borderRatio >= 3,
+      `--arkhe-input-border (${inputBorderMatch[1]}) on ${bgName} (${bgHex}) has contrast ${borderRatio.toFixed(2)} < 3.0`,
+    );
+    const focusRatio = contrastRatio(focusRingMatch[1], bgHex);
+    assert.ok(
+      focusRatio >= 3,
+      `--arkhe-focus-ring (${focusRingMatch[1]}) on ${bgName} (${bgHex}) has contrast ${focusRatio.toFixed(2)} < 3.0`,
+    );
   }
   for (const id of SURFACE_IDS) {
     const blockMatch = css.match(new RegExp(`\\[data-surface=['"]${id}['"]\\]\\s*\\{([^}]+)\\}`));

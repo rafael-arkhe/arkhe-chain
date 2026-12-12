@@ -85,9 +85,23 @@ test('UI surfaces: panel classes, isolated signing keys, surface switcher, token
   assert.equal(entMatch[1].includes('/cockpit'), false, '/cockpit must not be in ENTERPRISE_LINKS');
 
   // Verify Enterprise nested header and duplicate nav are removed
-  const enterpriseCtx = readFileSync(join(root, 'components/enterprise-context.tsx'), 'utf8');
   assert.equal(enterpriseCtx.includes('ent-header'), false, 'EnterpriseProvider must not render .ent-header');
   assert.equal(enterpriseCtx.includes('ent-nav'), false, 'EnterpriseProvider must not render .ent-nav');
+
+  // Verify accessible focus rings, input border tokens, MenuButton, and PublicMain
+  const globalsCss = readFileSync(join(root, 'app/globals.css'), 'utf8');
+  const refinementsCss = readFileSync(join(root, 'app/refinements.css'), 'utf8');
+  assert.equal(/outline\s*:\s*(?:0|none)\b/.test(refinementsCss), false, 'refinements.css must not suppress focus outlines with outline: 0 or outline: none');
+  assert.equal(/outline\s*:\s*(?:0|none)\b/.test(govtechCss), false, 'govtech.css must not suppress focus outlines with outline: 0 or outline: none');
+  assert.ok(globalsCss.includes('var(--arkhe-input-border)'), 'globals.css must bind inputs to --arkhe-input-border');
+  assert.ok(refinementsCss.includes('var(--arkhe-focus-ring)'), 'refinements.css must use --arkhe-focus-ring');
+  assert.ok(govtechCss.includes('var(--arkhe-input-border)'), 'govtech.css must bind filter/field inputs to --arkhe-input-border');
+  assert.ok(shell.includes('MenuButton'), 'Shell must use the reusable MenuButton primitive for surface switching');
+
+  const pixPage = readFileSync(join(root, 'app/verificar/pix/page.tsx'), 'utf8');
+  const pixVerifier = readFileSync(join(root, 'components/pix-verifier.tsx'), 'utf8');
+  assert.ok(pixPage.includes('PublicMain'), '/verificar/pix must wrap content in PublicMain');
+  assert.equal(pixVerifier.includes('<main'), false, 'PixVerifier must remain a section to avoid nested <main> landmarks');
 
   const benchResult = readFileSync(join(root, 'components/bench-result.tsx'), 'utf8');
   assert.equal(benchResult.includes("'pass'"), false, 'Bancada must not define a pass tone');

@@ -13,7 +13,6 @@ import {
   Fingerprint,
   LogOut,
   ChevronDown,
-  Check,
   Menu,
   X,
   KeyRound,
@@ -37,6 +36,7 @@ import { useUi, type GovTab } from '@/lib/ui-store';
 import type { User, Dashboard } from '@/lib/types';
 import type { EnterpriseState, Preferences } from '@/lib/enterprise-types';
 import { Badge, Notice } from './ui';
+import { MenuButton } from './menu-button';
 
 const SHOW_COCKPIT_DEV =
   process.env.NODE_ENV !== 'production' ||
@@ -78,14 +78,14 @@ const GOVTECH_GROUPS: readonly {
     ],
   },
   {
-    label: 'Evolução',
-    links: [
-      ['/desenvolvimento', 'Desenvolvimento Arkhe', Sparkles],
-      ['/bancada', 'Bancada Arkhe', PanelsTopLeft],
-      ['/avaliacoes', 'Avaliações de capacidade', Fingerprint],
-      ...(process.env.NODE_ENV !== 'production'
-        ? ([['/cockpit', 'Componentes · Cockpit', Layers]] as const)
-        : []),
+    label: 'Qualificação',
+    items: [
+      {
+        tab: 'connectors',
+        label: 'Qualificação',
+        Icon: Plug,
+        matches: ['connectors', 'pilot', 'verify'],
+      },
     ],
   },
 ];
@@ -163,10 +163,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
     router = useRouter(),
     queryClient = useQueryClient();
   const [menuOpen, setMenuOpen] = useState(false),
-    [switcherOpen, setSwitcherOpen] = useState(false),
     [logoutError, setLogoutError] = useState('');
   const searchInput = useRef<HTMLInputElement>(null);
-  const switcherRef = useRef<HTMLDivElement>(null);
   const search = useUi(s => s.search),
     setSearch = useUi(s => s.setSearch),
     govTab = useUi(s => s.govTab),
@@ -200,13 +198,11 @@ export function Shell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     setMenuOpen(false);
-    setSwitcherOpen(false);
   }, [pathname]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       if (event.key === 'Escape') {
-        if (switcherOpen) setSwitcherOpen(false);
         if (menuOpen) setMenuOpen(false);
       }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
@@ -217,22 +213,11 @@ export function Shell({ children }: { children: React.ReactNode }) {
         }
       }
     }
-    function onPointerDown(event: MouseEvent) {
-      if (
-        switcherOpen &&
-        switcherRef.current &&
-        !switcherRef.current.contains(event.target as Node)
-      ) {
-        setSwitcherOpen(false);
-      }
-    }
     window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('mousedown', onPointerDown);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('mousedown', onPointerDown);
     };
-  }, [menuOpen, switcherOpen]);
+  }, [menuOpen]);
 
   if (publicAccess) return <>{children}</>;
   if (user.isPending)
@@ -364,62 +349,48 @@ export function Shell({ children }: { children: React.ReactNode }) {
       </div>
       <div className="workspace">
         <aside id="primary-sidebar" className="sidebar" data-open={menuOpen}>
-          <div className="surface-switcher" ref={switcherRef}>
-            <button
-              type="button"
-              className="surface-switcher-trigger"
-              aria-haspopup="menu"
-              aria-expanded={switcherOpen}
-              aria-label={`Trocar superfície ativa: ${currentSurface.name}`}
-              onClick={() => setSwitcherOpen(open => !open)}
-            >
-              <span className="surface-switcher-badge" aria-hidden="true">
-                <ActiveSurfaceIcon size={18} />
-              </span>
-              <span className="surface-switcher-copy">
-                <strong>{currentSurface.name}</strong>
-                <small>{currentSurface.subtitle}</small>
-              </span>
-              <ChevronDown
-                size={16}
-                className={switcherOpen ? 'surface-switcher-chevron open' : 'surface-switcher-chevron'}
-                aria-hidden="true"
-              />
-            </button>
-            {switcherOpen ? (
-              <div className="surface-switcher-menu" role="menu" aria-label="Superfícies Arkhe">
-                {SURFACES.map(surface => {
-                  const selected = surface.id === activeSurface;
-                  return (
-                    <button
-                      key={surface.id}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={selected}
-                      className={selected ? 'surface-switcher-item selected' : 'surface-switcher-item'}
-                      data-surface-option={surface.id}
-                      onClick={() => {
-                        setSwitcherOpen(false);
-                        setMenuOpen(false);
-                        if (surface.id === 'govtech') {
-                          selectGovTabFromSidebar('overview');
-                        }
-                        if (pathname !== surface.href) {
-                          router.push(surface.href);
-                        }
-                      }}
-                    >
-                      <span>
-                        <strong>{surface.name}</strong>
-                        <small>{surface.subtitle}</small>
-                      </span>
-                      {selected ? <Check size={16} aria-hidden="true" /> : null}
-                    </button>
-                  );
-                })}
-              </div>
-            ) : null}
-          </div>
+          <MenuButton<SurfaceId>
+            className="surface-switcher"
+            triggerClassName="surface-switcher-trigger"
+            menuClassName="surface-switcher-menu"
+            itemClassName="surface-switcher-item"
+            optionDataAttribute="data-surface-option"
+            resetKey={pathname}
+            selectedId={activeSurface}
+            triggerAriaLabel={`Trocar superfície ativa: ${currentSurface.name}`}
+            menuAriaLabel="Superfícies Arkhe"
+            items={SURFACES.map(surface => ({
+              id: surface.id,
+              label: surface.name,
+              subtitle: surface.subtitle,
+            }))}
+            renderTriggerContent={open => (
+              <>
+                <span className="surface-switcher-badge" aria-hidden="true">
+                  <ActiveSurfaceIcon size={18} />
+                </span>
+                <span className="surface-switcher-copy">
+                  <strong>{currentSurface.name}</strong>
+                  <small>{currentSurface.subtitle}</small>
+                </span>
+                <ChevronDown
+                  size={16}
+                  className={open ? 'surface-switcher-chevron open' : 'surface-switcher-chevron'}
+                  aria-hidden="true"
+                />
+              </>
+            )}
+            onSelect={surfaceId => {
+              const target = SURFACES.find(surface => surface.id === surfaceId);
+              setMenuOpen(false);
+              if (surfaceId === 'govtech') {
+                selectGovTabFromSidebar('overview');
+              }
+              if (target && pathname !== target.href) {
+                router.push(target.href);
+              }
+            }}
+          />
 
           {activeSurface === 'core' ? (
             <nav aria-label="Navegação Arkhe Core">

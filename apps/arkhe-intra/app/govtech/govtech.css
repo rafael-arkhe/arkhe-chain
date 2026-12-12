@@ -207,8 +207,9 @@
 .gov-app input:focus-visible,
 .gov-app select:focus-visible,
 .gov-app textarea:focus-visible {
-  outline: 3px solid var(--color-accent);
+  outline: 3px solid var(--arkhe-focus-ring);
   outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--arkhe-focus-halo);
 }
 
 .gov-limits {
@@ -558,11 +559,18 @@
   gap: 10px;
   align-items: center;
   background: var(--color-surface);
-  border: 1px solid var(--color-border-strong);
+  border: 1px solid var(--arkhe-input-border);
   border-radius: 10px;
   padding: 0 12px;
   flex: 1;
   margin: 0;
+}
+.gov-filters > label:focus-within,
+.gov-filters > label:focus-visible {
+  border-color: var(--arkhe-focus-ring);
+  outline: 3px solid var(--arkhe-focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--arkhe-focus-halo);
 }
 .gov-filters input {
   border: 0;
@@ -572,13 +580,17 @@
   margin: 0;
   padding: 10px 0;
   font-size: 13px;
-  outline: none;
+}
+.gov-filters input:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: 0;
+  box-shadow: none;
 }
 .gov-filters select {
   width: auto;
   margin: 0;
   padding: 10px 12px;
-  border: 1px solid var(--color-border-strong);
+  border: 1px solid var(--arkhe-input-border);
   border-radius: 10px;
   background: var(--color-surface);
   font-size: 13px;
@@ -616,7 +628,7 @@
 .gov-field textarea {
   margin: 0;
   padding: 10px 12px;
-  border: 1px solid var(--color-border-strong);
+  border: 1px solid var(--arkhe-input-border);
   border-radius: 8px;
   background: var(--color-surface);
   color: var(--color-text-primary);

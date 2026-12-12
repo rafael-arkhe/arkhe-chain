@@ -9,6 +9,9 @@
   --arkhe-surface-high: #e6e8eb;
   --arkhe-border: #d8dde8;
   --arkhe-border-strong: #c3c6d7;
+  --arkhe-input-border: #64748b;
+  --arkhe-focus-ring: #7c3aed;
+  --arkhe-focus-halo: #ffffff;
   --arkhe-text-primary: #191c1e;
   --arkhe-text-secondary: #434655;
   --arkhe-text-muted: #5c647a;
@@ -73,6 +76,7 @@
   --color-text-primary: var(--arkhe-text-primary);
   --color-text-secondary: var(--arkhe-text-secondary);
   --color-border: var(--arkhe-border);
+  --color-border-strong: var(--arkhe-border-strong);
   --color-pass: var(--arkhe-pass);
   --color-fail: var(--arkhe-fail);
   --color-inconclusive: var(--arkhe-inconclusive);
