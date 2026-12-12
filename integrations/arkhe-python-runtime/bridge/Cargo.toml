@@ -10,11 +10,26 @@ crate-type = ["cdylib", "rlib"]
 [[bin]]
 name = "arkhe-python-gate"
 path = "src/main.rs"
+required-features = ["gate"]
+
+[[example]]
+name = "mmr_fixture"
+path = "examples/mmr_fixture.rs"
+required-features = ["mmr"]
+
+[features]
+default = ["gate", "mmr", "ethercat"]
+gate = ["dep:arkhe-core", "dep:arkhe-kernel", "dep:arkhe-governance"]
+mmr = ["dep:arkhe-verify-core"]
+ethercat = ["dep:arkhe-ethercat-bus", "dep:arkhe-barrier", "dep:ed25519-dalek"]
 
 [dependencies]
-arkhe-verify-core = { path = "../../../verification/crates/arkhe-verify-core" }
-arkhe-core = { path = "../../../kernel/arkhe-core" }
-arkhe-kernel = { path = "../../../kernel/arkhe-kernel" }
-arkhe-governance = { path = "../../../governance/arkhe-governance" }
+arkhe-verify-core = { path = "../../../verification/crates/arkhe-verify-core", optional = true }
+arkhe-core = { path = "../../../kernel/arkhe-core", optional = true }
+arkhe-kernel = { path = "../../../kernel/arkhe-kernel", optional = true }
+arkhe-governance = { path = "../../../governance/arkhe-governance", optional = true }
+arkhe-ethercat-bus = { path = "../../../integration/arkhe-ethercat-bus", optional = true }
+arkhe-barrier = { path = "../../../barrier/arkhe-barrier", optional = true }
+ed25519-dalek = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

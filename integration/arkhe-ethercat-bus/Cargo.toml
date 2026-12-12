@@ -1,0 +1,20 @@
+[package]
+name = "arkhe-ethercat-bus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Mestre EtherCAT nativo em Rust baseado em EtherCrab com topologia de anel redundante, perfil CiA 402 para 33 DOF e supervisão via arkhe-barrier."
+
+[dependencies]
+arkhe-barrier = { path = "../../barrier/arkhe-barrier" }
+blake3.workspace = true
+chrono.workspace = true
+ethercrab = { version = "0.7.1", default-features = false, features = ["std"] }
+ethercrab-wire = { version = "0.3.0", features = ["std"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
