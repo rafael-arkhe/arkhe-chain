@@ -154,6 +154,197 @@ pub trait CapabilityExecutor {
     }
 }
 
+/// Async shared-reference counterpart to [`DispatchJournal`] for concurrent HTTP services.
+#[async_trait::async_trait]
+pub trait AsyncDispatchJournal: Send + Sync {
+    async fn check_global_kill_switch(&self) -> Result<(), String> {
+        Ok(())
+    }
+    async fn reserve_authenticated(
+        &self,
+        _caller: &str,
+        _operation: Digest32,
+        _binding: Digest32,
+        _nonce: Digest32,
+    ) -> Result<Reservation, String> {
+        Err("journal lacks atomic authenticated nonce consumption".into())
+    }
+    async fn reserve_payment(
+        &self,
+        _caller: &str,
+        _operation: Digest32,
+        _binding: Digest32,
+        _closed_mandate: Digest32,
+        _nonce: Option<Digest32>,
+    ) -> Result<Reservation, String> {
+        Err("journal lacks atomic closed-mandate consumption".into())
+    }
+    async fn reserve_payment_authenticated(
+        &self,
+        _caller: &str,
+        _operation: Digest32,
+        _binding: Digest32,
+        _closed_mandate: Digest32,
+        _nonce: Digest32,
+    ) -> Result<Reservation, String> {
+        Err(
+            "journal lacks atomic combined closed-mandate and authenticated-nonce consumption"
+                .into(),
+        )
+    }
+    async fn reserve(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+    ) -> Result<Reservation, String>;
+    async fn complete(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        receipt: &[u8],
+    ) -> Result<(), String>;
+    async fn complete_reconciled(
+        &self,
+        _caller: &str,
+        _operation: Digest32,
+        _binding: Digest32,
+        _expected_fence: u64,
+        _receipt: &[u8],
+    ) -> Result<(), String> {
+        Err("journal lacks fenced reconciliation completion".into())
+    }
+    async fn escalate_manual_reconciliation(
+        &self,
+        _caller: &str,
+        _operation: Digest32,
+        _binding: Digest32,
+        _expected_fence: u64,
+        _reason: &str,
+    ) -> Result<(), String> {
+        Err("journal lacks manual reconciliation escalation".into())
+    }
+}
+
+#[async_trait::async_trait]
+impl<J: AsyncDispatchJournal + ?Sized> AsyncDispatchJournal for Arc<J> {
+    async fn check_global_kill_switch(&self) -> Result<(), String> {
+        (**self).check_global_kill_switch().await
+    }
+
+    async fn reserve_authenticated(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        nonce: Digest32,
+    ) -> Result<Reservation, String> {
+        (**self)
+            .reserve_authenticated(caller, operation, binding, nonce)
+            .await
+    }
+
+    async fn reserve_payment(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        closed_mandate: Digest32,
+        nonce: Option<Digest32>,
+    ) -> Result<Reservation, String> {
+        (**self)
+            .reserve_payment(caller, operation, binding, closed_mandate, nonce)
+            .await
+    }
+
+    async fn reserve_payment_authenticated(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        closed_mandate: Digest32,
+        nonce: Digest32,
+    ) -> Result<Reservation, String> {
+        (**self)
+            .reserve_payment_authenticated(caller, operation, binding, closed_mandate, nonce)
+            .await
+    }
+
+    async fn reserve(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+    ) -> Result<Reservation, String> {
+        (**self).reserve(caller, operation, binding).await
+    }
+
+    async fn complete(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        receipt: &[u8],
+    ) -> Result<(), String> {
+        (**self).complete(caller, operation, binding, receipt).await
+    }
+
+    async fn complete_reconciled(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        expected_fence: u64,
+        receipt: &[u8],
+    ) -> Result<(), String> {
+        (**self)
+            .complete_reconciled(caller, operation, binding, expected_fence, receipt)
+            .await
+    }
+
+    async fn escalate_manual_reconciliation(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        expected_fence: u64,
+        reason: &str,
+    ) -> Result<(), String> {
+        (**self)
+            .escalate_manual_reconciliation(caller, operation, binding, expected_fence, reason)
+            .await
+    }
+}
+
+/// Async shared-reference counterpart to [`CapabilityExecutor`] for concurrent dispatch.
+#[async_trait::async_trait]
+pub trait AsyncCapabilityExecutor: Send + Sync {
+    async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String>;
+    async fn execute_authenticated(
+        &self,
+        _intent: &WorkIntent,
+        _action: &arkhe_verify_core::policy::Action,
+    ) -> Result<Vec<u8>, String> {
+        Err("executor lacks authenticated parameter adapter".into())
+    }
+    async fn execute_payment(
+        &self,
+        _intent: &WorkIntent,
+        _execution: &arkhe_core::formal_proof::PaymentExecution,
+    ) -> Result<Vec<u8>, String> {
+        Err("executor lacks verified PaymentExecution adapter".into())
+    }
+    async fn probe_status(
+        &self,
+        _caller: &str,
+        _operation_id: Digest32,
+        _binding: Digest32,
+    ) -> Option<Result<UpstreamStatus, String>> {
+        None
+    }
+}
+
 #[async_trait::async_trait]
 impl<X: AsyncCapabilityExecutor + ?Sized> AsyncCapabilityExecutor for Arc<X> {
     async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {

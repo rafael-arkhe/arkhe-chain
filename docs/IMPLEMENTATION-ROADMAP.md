@@ -43,16 +43,23 @@ python scripts/check_architecture.py
 
 ## Segundo lote implementado
 
-A05 avançou para PARTIAL: `self_model.rs` calcula Brier/ECE históricos com
-vínculos entre previsão, resultado e evidência. `assess` deixou de emitir
-confiança/cobertura fixas; os campos agora são opcionais. Dez testes sintéticos
-validam métricas, determinismo e rejeição de adulterações. O contrato está em
-`docs/METACOGNITION-CALIBRATION.md`.
+A05 avançou com projeção persistente e `assess` unificado: `self_model.rs`
+calcula Brier/ECE históricos com vínculos entre previsão, resultado e evidência;
+`calibration_pairs` e `calibration_snapshots` (append-only com RLS por tenant no
+PostgreSQL) persistem ingestões idempotentes nativas e do outbox do Intra via
+`HostAdmission` em `orchestration/arkhe-runtime/src/calibration.rs`; e
+`assess_with_calibration` consome o `CalibrationReport` materializado em tempo
+constante com verificação de digest e sinalização explícita de `history_digest`
+e contagem de amostras. Testes unitários e de integração com PostgreSQL 16 real
+validam métricas, replay, reinício, RLS e rejeição de adulterações. O contrato
+está em `docs/METACOGNITION-CALIBRATION.md`.
 
-Ainda faltam ingestão autenticada no host, avaliação com dados reais e controle
-da seleção das amostras. Simulação causal e RSI geral continuam não demonstrados.
-O achado original A05 permanece como registro histórico da auditoria; seu estado
-e os campos de implementação descrevem o avanço posterior.
+Ainda faltam avaliação com coortes de produção reais e controle estatístico da
+seleção de amostras. Aprovação automática baseada em calibração permanece fora
+de escopo (`ContainmentGate` mantém autoridade exclusiva); simulação causal e
+RSI geral continuam não demonstrados. O achado original A05 permanece como
+registro histórico da auditoria; seu estado e os campos de implementação
+descrevem o avanço posterior.
 
 Os três materiais institucionais fornecidos foram tratados como referências de
 visão. Não conferem prova de implementação, aprovação de implantação, parceria,

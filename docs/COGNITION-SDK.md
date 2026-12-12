@@ -51,13 +51,24 @@ A allowlist não prova ausência de código malicioso dentro de dependências ap
 
 ## Estado conferido
 
-Não existem self_model.rs, simulator.rs ou dream_rsi.rs nesta árvore. A função
-metacognitiva assess ainda usa confiança fixa; simulate e propose são interfaces
-básicas. Este SDK não implementa calibração histórica, Dream-RSI, quórum humano,
-novos mecanismos de pinning ou uma prova de eficácia em nível de AGI. Propostas
-continuam sem autorização: o kernel mantém a decisão de admissão.
+`cognition/arkhe-metacognition/src/self_model.rs` implementa calibração histórica
+descritiva (Brier/ECE) sobre pares autenticados pelo host (`HostAdmission`),
+materializados em projeções append-only no PostgreSQL (`calibration_pairs` e
+`calibration_snapshots`) pelo serviço `CalibrationProjectionService` em
+`orchestration/arkhe-runtime/src/calibration.rs`. A função metacognitiva
+`assess_with_calibration` verifica o digest do `CalibrationReport` persistido
+contra o snapshot imutável `EvidenceReader` em tempo constante para derivar
+`confidence_bps` e `evidence_coverage_bps` (falhando fechado para `None` quando
+ausente, adulterado ou com `InsufficientHistory`), enquanto `assess` sem contexto
+continua retornando `None`. `arkhe-metacognition` mantém zero dependências de
+banco, rede, relógio, assinatura ou `arkhe-wormgraph`. Não existem `simulator.rs`
+ou `dream_rsi.rs` nesta árvore; `simulate` e `propose` permanecem interfaces
+básicas, sem Dream-RSI, quórum humano, relaxamento automático de política ou
+prova de eficácia em nível de AGI. Propostas continuam sem autorização: o
+`ContainmentGate` mantém a decisão exclusiva de admissão.
 
-Validação: `python scripts/cognition_conformance.py` e
+Validação: `cargo test -p arkhe-metacognition --locked --offline`,
+`python scripts/cognition_conformance.py`, `python scripts/check_boundaries.py` e
 `python scripts/check_architecture.py`.
 
 Pipeline e artefatos: [COGNITION-CI.md](COGNITION-CI.md). A execução local não

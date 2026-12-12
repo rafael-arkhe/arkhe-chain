@@ -12,8 +12,10 @@ use arkhe_core::{
 };
 use async_trait::async_trait;
 use sqlx::{postgres::PgPoolOptions, postgres::PgRow, PgPool, Postgres, Row, Transaction};
+#[cfg(test)]
 use std::collections::HashSet;
 
+pub mod calibration;
 pub mod memo;
 pub mod replica;
 
@@ -655,6 +657,7 @@ impl WorkEvidenceCommitter for PgWormGraph {
     }
 }
 
+#[cfg(test)]
 fn dedupe_digests(refs: &[Digest32]) -> Vec<Vec<u8>> {
     let mut seen = HashSet::with_capacity(refs.len());
     let mut unique = Vec::with_capacity(refs.len());
@@ -666,6 +669,7 @@ fn dedupe_digests(refs: &[Digest32]) -> Vec<Vec<u8>> {
     unique
 }
 
+#[cfg(test)]
 fn unverified_parents(parents: &[Digest32], verified: &[Digest32]) -> Vec<Digest32> {
     if verified.is_empty() {
         return parents.to_vec();
