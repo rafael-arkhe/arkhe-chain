@@ -1,0 +1,18 @@
+[package]
+name = "arkhe-federation-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Canonical versioned Protobuf and gRPC contract across the five Arkhe layers"
+
+[dependencies]
+blake3 = { workspace = true }
+ed25519-dalek = { workspace = true }
+prost = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+thiserror = { workspace = true }
+tonic = { version = "0.12", features = ["transport", "tls"] }
+x509-parser = "0.16"
+
+[build-dependencies]
+tonic-build = "0.12"

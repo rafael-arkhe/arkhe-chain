@@ -19,7 +19,9 @@ arkhe-cognition-bridge = { path = "../../cognition/arkhe-cognition-bridge" }
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
 arkhe-metacognition = { path = "../../cognition/arkhe-metacognition" }
 arkhe-exec-adapter = { path = "../../integration/arkhe-exec-adapter" }
+arkhe-federation-proto = { path = "../../integration/arkhe-federation-proto" }
 tokio = { workspace = true, features = ["net", "process", "io-util", "signal"] }
+tonic = { version = "0.12", features = ["transport", "tls"] }
 
 arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
 serde.workspace = true
@@ -70,6 +72,7 @@ uuid.workspace = true
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio-rustls = "0.26"
+tokio-stream = { version = "0.1", features = ["net"] }
 
 arkhe-perception = { path = "../../cognition/arkhe-perception" }
 arkhe-rag = { path = "../../cognition/arkhe-rag" }
