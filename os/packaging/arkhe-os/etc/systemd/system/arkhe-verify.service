@@ -1,0 +1,18 @@
+[Unit]
+Description=Arkhe OS Verifier Daemon
+After=network.target
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/arkhe-verify
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=false
+ReadWritePaths=/var/lib/arkhe/verify
+
+[Install]
+WantedBy=multi-user.target

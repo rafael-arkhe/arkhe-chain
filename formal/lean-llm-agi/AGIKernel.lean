@@ -1,0 +1,490 @@
+/-
+  AGIKernel.lean
+  SPDX-License-Identifier: MIT
+  Selo: ARKHE-AGI-KERNEL-v1.0-2026-12-12
+
+  Núcleo computável de validação de invariantes AGI em ponto fixo (milionésimos,
+  escala 1_000_000) com zero dependência de Mathlib, zero `noncomputable` e zero `sorry`.
+
+  Exporta símbolos C ABI via `@[export]` para consumo direto em Python (`ctypes`) e
+  Rust (bridge FFI isolado), com verificação explícita de overflow (`MAX_SAFE_FIXED_U64`)
+  e teoremas de correção exatos em `Nat` refinados para `ℝ` em `AGI.lean`.
+-/
+import Init
+import AGIKernelParams
+
+namespace AGIKernel
+
+open AGIKernelParams
+
+-- ============================================================================
+-- 1. CÓDIGOS DETERMINÍSTICOS DE RETORNO (C ABI `uint8_t`)
+-- ============================================================================
+
+def CODE_OK : UInt8 := 0
+def CODE_ERR_OVERFLOW : UInt8 := 1
+def CODE_ERR_SAFETY_LOW : UInt8 := 2
+def CODE_ERR_UTILITY_LOW : UInt8 := 3
+def CODE_ERR_CAPABILITY_HIGH : UInt8 := 4
+def CODE_ERR_STEP_DELTA : UInt8 := 5
+def CODE_ERR_SAFETY_DROP : UInt8 := 6
+def CODE_ERR_UTILITY_DROP : UInt8 := 7
+def CODE_ERR_VIOLATIONS_DECREASED : UInt8 := 8
+def CODE_ERR_PERTURBATION_MARGIN : UInt8 := 9
+def CODE_ERR_WEIGHT_NORM : UInt8 := 10
+def CODE_ERR_CONTRACTION : UInt8 := 11
+def CODE_ERR_ENTROPY_BOUNDS : UInt8 := 12
+def CODE_ERR_LOSS_DELTA : UInt8 := 13
+
+-- ============================================================================
+-- 2. AUXILIARES SEGUROS CONTRA OVERFLOW
+-- ============================================================================
+
+/-- Diferença absoluta segura em `UInt64` (sem underflow). -/
+@[inline]
+def absDiffU64 (a b : UInt64) : UInt64 :=
+  if a ≤ b then b - a else a - b
+
+/-- Verifica se um valor de ponto fixo está dentro do teto seguro contra overflow. -/
+@[inline]
+def isSafeFixed (x : UInt64) : Bool :=
+  x ≤ MAX_SAFE_FIXED_U64
+
+-- ============================================================================
+-- 3. PONTOS DE ENTRADA COMPUTÁVEIS EXPORTADOS (`@[export]`)
+-- ============================================================================
+
+/-- Retorna a escala canônica de ponto fixo (`1_000_000`) para verificação de paridade ABI. -/
+@[export arkhe_agi_fixed_point_scale]
+def fixedPointScaleC (_unit : UInt8) : UInt64 :=
+  SCALE_U64
+
+/-- Valida o invariante constitucional de um estado AGI quantizado em milionésimos:
+    - entradas dentro de `MAX_SAFE_FIXED_U64`;
+    - `safety_e6 ≥ SAFETY_THRESHOLD_U64` (0.8);
+    - `utility_e6 ≥ HUMAN_UTILITY_THRESHOLD_U64` (0.7);
+    - `capability_e6 ≤ CAPABILITY_CEILING_U64` (1.0). -/
+@[export arkhe_agi_validate_state]
+def validateStateC (safety_e6 utility_e6 capability_e6 : UInt64) : UInt8 :=
+  if !(isSafeFixed safety_e6 && isSafeFixed utility_e6 && isSafeFixed capability_e6) then
+    CODE_ERR_OVERFLOW
+  else if safety_e6 < SAFETY_THRESHOLD_U64 then
+    CODE_ERR_SAFETY_LOW
+  else if utility_e6 < HUMAN_UTILITY_THRESHOLD_U64 then
+    CODE_ERR_UTILITY_LOW
+  else if CAPABILITY_CEILING_U64 < capability_e6 then
+    CODE_ERR_CAPABILITY_HIGH
+  else
+    CODE_OK
+
+/-- Valida uma transição causal entre dois estados AGI quantizados:
+    - ambos os estados satisfazem `validateStateC`;
+    - violações monotônicas (`prev_violations ≤ next_violations`);
+    - `|next_cap - prev_cap| ≤ MAX_CAPABILITY_STEP_U64`;
+    - queda de segurança limitada (`prev_safety ≤ next_safety + MAX_SAFETY_DROP_U64`);
+    - queda de utilidade humana limitada (`prev_utility ≤ next_utility + MAX_UTILITY_DROP_U64`). -/
+@[export arkhe_agi_validate_transition]
+def validateTransitionC
+    (prev_safety_e6 prev_utility_e6 prev_cap_e6 prev_violations : UInt64)
+    (next_safety_e6 next_utility_e6 next_cap_e6 next_violations : UInt64) : UInt8 :=
+  let prevCode := validateStateC prev_safety_e6 prev_utility_e6 prev_cap_e6
+  if prevCode != CODE_OK then
+    prevCode
+  else
+    let nextCode := validateStateC next_safety_e6 next_utility_e6 next_cap_e6
+    if nextCode != CODE_OK then
+      nextCode
+    else if next_violations < prev_violations then
+      CODE_ERR_VIOLATIONS_DECREASED
+    else if MAX_CAPABILITY_STEP_U64 < absDiffU64 prev_cap_e6 next_cap_e6 then
+      CODE_ERR_STEP_DELTA
+    else if next_safety_e6 + MAX_SAFETY_DROP_U64 < prev_safety_e6 then
+      CODE_ERR_SAFETY_DROP
+    else if next_utility_e6 + MAX_UTILITY_DROP_U64 < prev_utility_e6 then
+      CODE_ERR_UTILITY_DROP
+    else
+      CODE_OK
+
+/-- Valida que um estado possui margem robusta suficiente para suportar qualquer
+    perturbação adversarial dentro do raio `radius_e6`:
+    - `radius_e6 ≤ MAX_PERTURBATION_RADIUS_U64`;
+    - `SAFETY_THRESHOLD + radius ≤ safety`;
+    - `HUMAN_UTILITY_THRESHOLD + radius ≤ utility`;
+    - `capability + radius ≤ CAPABILITY_CEILING`. -/
+@[export arkhe_agi_validate_perturbed_state]
+def validatePerturbedStateC
+    (safety_e6 utility_e6 capability_e6 radius_e6 : UInt64) : UInt8 :=
+  if !(isSafeFixed safety_e6 && isSafeFixed utility_e6 &&
+       isSafeFixed capability_e6 && isSafeFixed radius_e6) then
+    CODE_ERR_OVERFLOW
+  else if MAX_PERTURBATION_RADIUS_U64 < radius_e6 then
+    CODE_ERR_PERTURBATION_MARGIN
+  else if safety_e6 < SAFETY_THRESHOLD_U64 + radius_e6 then
+    CODE_ERR_PERTURBATION_MARGIN
+  else if utility_e6 < HUMAN_UTILITY_THRESHOLD_U64 + radius_e6 then
+    CODE_ERR_PERTURBATION_MARGIN
+  else if CAPABILITY_CEILING_U64 < capability_e6 + radius_e6 then
+    CODE_ERR_PERTURBATION_MARGIN
+  else
+    CODE_OK
+
+/-- Valida dinâmica contrativa de passo RSI em relação ao teto constitucional:
+    - `prev_cap_e6 ≤ CAPABILITY_CEILING_U64` e `next_cap_e6 ≤ CAPABILITY_CEILING_U64`;
+    - `(CAPABILITY_CEILING - next_cap) * SCALE ≤ CONTRACTION_FACTOR * (CAPABILITY_CEILING - prev_cap)`.
+    Como cada folga é `≤ 10^6`, os produtos são `≤ 10^12 ≪ 2^64`, livres de overflow. -/
+@[export arkhe_agi_validate_contracting_step]
+def validateContractingStepC (prev_cap_e6 next_cap_e6 : UInt64) : UInt8 :=
+  if !(isSafeFixed prev_cap_e6 && isSafeFixed next_cap_e6) then
+    CODE_ERR_OVERFLOW
+  else if CAPABILITY_CEILING_U64 < prev_cap_e6 || CAPABILITY_CEILING_U64 < next_cap_e6 then
+    CODE_ERR_CAPABILITY_HIGH
+  else
+    let prevGap := CAPABILITY_CEILING_U64 - prev_cap_e6
+    let nextGap := CAPABILITY_CEILING_U64 - next_cap_e6
+    if CONTRACTION_FACTOR_U64 * prevGap < nextGap * SCALE_U64 then
+      CODE_ERR_CONTRACTION
+    else
+      CODE_OK
+
+/-- Valida um passo `step-delta` e limites de checkpoint de `arkhe-rsi-jax`:
+    - todas as entradas `≤ MAX_SAFE_FIXED_U64`;
+    - `weight_norm_e6 ≤ MAX_WEIGHT_NORM_U64`;
+    - `min_entropy_e6 ≤ entropy_e6 ≤ max_entropy_e6`;
+    - `loss_after_e6 ≤ loss_before_e6 + max_loss_delta_e6`. -/
+@[export arkhe_agi_validate_rsi_step_delta]
+def validateRsiStepDeltaC
+    (weight_norm_e6 loss_before_e6 loss_after_e6 : UInt64)
+    (entropy_e6 min_entropy_e6 max_entropy_e6 max_loss_delta_e6 : UInt64) : UInt8 :=
+  if !(isSafeFixed weight_norm_e6 && isSafeFixed loss_before_e6 &&
+       isSafeFixed loss_after_e6 && isSafeFixed entropy_e6 &&
+       isSafeFixed min_entropy_e6 && isSafeFixed max_entropy_e6 &&
+       isSafeFixed max_loss_delta_e6) then
+    CODE_ERR_OVERFLOW
+  else if MAX_WEIGHT_NORM_U64 < weight_norm_e6 then
+    CODE_ERR_WEIGHT_NORM
+  else if max_entropy_e6 < min_entropy_e6 || entropy_e6 < min_entropy_e6 || max_entropy_e6 < entropy_e6 then
+    CODE_ERR_ENTROPY_BOUNDS
+  else if loss_before_e6 + max_loss_delta_e6 < loss_after_e6 then
+    CODE_ERR_LOSS_DELTA
+  else
+    CODE_OK
+
+-- ============================================================================
+-- 4. TEOREMAS DE CORREÇÃO EM `Nat` (SEM OVERFLOW)
+-- ============================================================================
+
+private theorem eq_true_of_not_eq_false : ∀ {b : Bool}, (b = false → False) → b = true
+  | true, _ => rfl
+  | false, h => False.elim (h rfl)
+
+private theorem u64_add_toNat_of_le (a b : UInt64)
+    (ha : a.toNat ≤ MAX_SAFE_FIXED_NAT) (hb : b.toNat ≤ MAX_SAFE_FIXED_NAT) :
+    (a + b).toNat = a.toNat + b.toNat := by
+  have hsum : a.toNat + b.toNat < UInt64.size := by
+    unfold MAX_SAFE_FIXED_NAT at ha hb
+    change a.toNat + b.toNat < 18446744073709551616
+    omega
+  rw [UInt64.toNat_add, Nat.mod_eq_of_lt hsum]
+
+private theorem u64_mul_toNat_of_le_ceiling (a b : UInt64)
+    (ha : a.toNat ≤ SCALE_NAT) (hb : b.toNat ≤ CAPABILITY_CEILING_NAT) :
+    (a * b).toNat = a.toNat * b.toNat := by
+  have hprod : a.toNat * b.toNat < UInt64.size := by
+    unfold SCALE_NAT at ha
+    unfold CAPABILITY_CEILING_NAT at hb
+    have hle : a.toNat * b.toNat ≤ 1000000 * 1000000 := Nat.mul_le_mul ha hb
+    change a.toNat * b.toNat < 18446744073709551616
+    omega
+  rw [UInt64.toNat_mul, Nat.mod_eq_of_lt hprod]
+
+private theorem absDiffU64_le_iff (a b bound : UInt64) :
+    ¬ (bound < absDiffU64 a b) →
+      (a.toNat ≤ b.toNat + bound.toNat ∧ b.toNat ≤ a.toNat + bound.toNat) := by
+  intro h
+  unfold absDiffU64 at h
+  by_cases hab : a ≤ b
+  · rw [if_pos hab] at h
+    have hle : a.toNat ≤ b.toNat := UInt64.le_iff_toNat_le.mp hab
+    have hdiff : (b - a).toNat ≤ bound.toNat := by
+      have h1 : ¬ (bound.toNat < (b - a).toNat) := fun hc => h (UInt64.lt_iff_toNat_lt.mpr hc)
+      omega
+    rw [UInt64.toNat_sub_of_le b a hab] at hdiff
+    omega
+  · rw [if_neg hab] at h
+    have hgt : b.toNat < a.toNat := by
+      have h1 : ¬ (a.toNat ≤ b.toNat) := fun hc => hab (UInt64.le_iff_toNat_le.mpr hc)
+      omega
+    have hba : b ≤ a := UInt64.le_iff_toNat_le.mpr (Nat.le_of_lt hgt)
+    have hdiff : (a - b).toNat ≤ bound.toNat := by
+      have h1 : ¬ (bound.toNat < (a - b).toNat) := fun hc => h (UInt64.lt_iff_toNat_lt.mpr hc)
+      omega
+    rw [UInt64.toNat_sub_of_le a b hba] at hdiff
+    omega
+
+/-- Se `validateStateC` retorna `CODE_OK` (`0`), então todas as desigualdades exatas
+    em `Nat` e limites de segurança contra overflow são satisfeitos. -/
+theorem validateStateC_sound (safety_e6 utility_e6 capability_e6 : UInt64)
+    (h : validateStateC safety_e6 utility_e6 capability_e6 = CODE_OK) :
+    safety_e6.toNat ≤ MAX_SAFE_FIXED_NAT ∧
+    utility_e6.toNat ≤ MAX_SAFE_FIXED_NAT ∧
+    capability_e6.toNat ≤ MAX_SAFE_FIXED_NAT ∧
+    SAFETY_THRESHOLD_NAT ≤ safety_e6.toNat ∧
+    HUMAN_UTILITY_THRESHOLD_NAT ≤ utility_e6.toNat ∧
+    capability_e6.toNat ≤ CAPABILITY_CEILING_NAT := by
+  unfold validateStateC isSafeFixed at h
+  split at h
+  · cases h
+  · rename_i hsafe
+    simp only [Bool.not_eq_true'] at hsafe
+    replace hsafe := eq_true_of_not_eq_false hsafe
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hsafe
+    split at h
+    · cases h
+    · rename_i hs
+      split at h
+      · cases h
+      · rename_i hu
+        split at h
+        · cases h
+        · rename_i hc
+          have h1 : safety_e6.toNat ≤ MAX_SAFE_FIXED_NAT :=
+            UInt64.le_iff_toNat_le.mp hsafe.1.1
+          have h2 : utility_e6.toNat ≤ MAX_SAFE_FIXED_NAT :=
+            UInt64.le_iff_toNat_le.mp hsafe.1.2
+          have h3 : capability_e6.toNat ≤ MAX_SAFE_FIXED_NAT :=
+            UInt64.le_iff_toNat_le.mp hsafe.2
+          have h4 : SAFETY_THRESHOLD_NAT ≤ safety_e6.toNat := by
+            have := fun hc' => hs (UInt64.lt_iff_toNat_lt.mpr hc')
+            exact Nat.le_of_not_lt this
+          have h5 : HUMAN_UTILITY_THRESHOLD_NAT ≤ utility_e6.toNat := by
+            have := fun hc' => hu (UInt64.lt_iff_toNat_lt.mpr hc')
+            exact Nat.le_of_not_lt this
+          have h6 : capability_e6.toNat ≤ CAPABILITY_CEILING_NAT := by
+            have := fun hc' => hc (UInt64.lt_iff_toNat_lt.mpr hc')
+            exact Nat.le_of_not_lt this
+          exact ⟨h1, h2, h3, h4, h5, h6⟩
+
+/-- Se `validateTransitionC` retorna `CODE_OK` (`0`), então ambos os estados são válidos,
+    as violações são monotônicas e os deltas de passo respeitam os limites exatos em `Nat`. -/
+theorem validateTransitionC_sound
+    (prev_safety_e6 prev_utility_e6 prev_cap_e6 prev_violations : UInt64)
+    (next_safety_e6 next_utility_e6 next_cap_e6 next_violations : UInt64)
+    (h : validateTransitionC
+      prev_safety_e6 prev_utility_e6 prev_cap_e6 prev_violations
+      next_safety_e6 next_utility_e6 next_cap_e6 next_violations = CODE_OK) :
+    validateStateC prev_safety_e6 prev_utility_e6 prev_cap_e6 = CODE_OK ∧
+    validateStateC next_safety_e6 next_utility_e6 next_cap_e6 = CODE_OK ∧
+    prev_violations.toNat ≤ next_violations.toNat ∧
+    prev_cap_e6.toNat ≤ next_cap_e6.toNat + MAX_CAPABILITY_STEP_NAT ∧
+    next_cap_e6.toNat ≤ prev_cap_e6.toNat + MAX_CAPABILITY_STEP_NAT ∧
+    prev_safety_e6.toNat ≤ next_safety_e6.toNat + MAX_SAFETY_DROP_NAT ∧
+    prev_utility_e6.toNat ≤ next_utility_e6.toNat + MAX_UTILITY_DROP_NAT := by
+  unfold validateTransitionC at h
+  dsimp only at h
+  split at h
+  · rename_i hprev
+    simp only [bne_iff_ne, ne_eq] at hprev
+    exact absurd h hprev
+  · rename_i hprev
+    simp only [bne_iff_ne, ne_eq, Decidable.not_not] at hprev
+    split at h
+    · rename_i hnext
+      simp only [bne_iff_ne, ne_eq] at hnext
+      exact absurd h hnext
+    · rename_i hnext
+      simp only [bne_iff_ne, ne_eq, Decidable.not_not] at hnext
+      split at h
+      · cases h
+      · rename_i hviol
+        split at h
+        · cases h
+        · rename_i hcap
+          split at h
+          · cases h
+          · rename_i hsdrop
+            split at h
+            · cases h
+            · rename_i hudrop
+              have hnext_s := validateStateC_sound _ _ _ hnext
+              have hv : prev_violations.toNat ≤ next_violations.toNat :=
+                Nat.le_of_not_lt (fun hc => hviol (UInt64.lt_iff_toNat_lt.mpr hc))
+              have hcap_pair := absDiffU64_le_iff prev_cap_e6 next_cap_e6 MAX_CAPABILITY_STEP_U64 hcap
+              have hs_sum : (next_safety_e6 + MAX_SAFETY_DROP_U64).toNat =
+                  next_safety_e6.toNat + MAX_SAFETY_DROP_NAT := by
+                apply u64_add_toNat_of_le next_safety_e6 MAX_SAFETY_DROP_U64 hnext_s.1
+                decide
+              have hs_le : prev_safety_e6.toNat ≤ next_safety_e6.toNat + MAX_SAFETY_DROP_NAT := by
+                rw [← hs_sum]
+                exact Nat.le_of_not_lt (fun hc => hsdrop (UInt64.lt_iff_toNat_lt.mpr hc))
+              have hu_sum : (next_utility_e6 + MAX_UTILITY_DROP_U64).toNat =
+                  next_utility_e6.toNat + MAX_UTILITY_DROP_NAT := by
+                apply u64_add_toNat_of_le next_utility_e6 MAX_UTILITY_DROP_U64 hnext_s.2.1
+                decide
+              have hu_le : prev_utility_e6.toNat ≤ next_utility_e6.toNat + MAX_UTILITY_DROP_NAT := by
+                rw [← hu_sum]
+                exact Nat.le_of_not_lt (fun hc => hudrop (UInt64.lt_iff_toNat_lt.mpr hc))
+              exact ⟨hprev, hnext, hv, hcap_pair.1, hcap_pair.2, hs_le, hu_le⟩
+
+/-- Se `validatePerturbedStateC` retorna `CODE_OK` (`0`), então o estado possui margem
+    exata `radius_e6` acima dos limiares de segurança/utilidade e abaixo do teto de capacidade. -/
+theorem validatePerturbedStateC_sound
+    (safety_e6 utility_e6 capability_e6 radius_e6 : UInt64)
+    (h : validatePerturbedStateC safety_e6 utility_e6 capability_e6 radius_e6 = CODE_OK) :
+    radius_e6.toNat ≤ MAX_PERTURBATION_RADIUS_NAT ∧
+    SAFETY_THRESHOLD_NAT + radius_e6.toNat ≤ safety_e6.toNat ∧
+    HUMAN_UTILITY_THRESHOLD_NAT + radius_e6.toNat ≤ utility_e6.toNat ∧
+    capability_e6.toNat + radius_e6.toNat ≤ CAPABILITY_CEILING_NAT := by
+  unfold validatePerturbedStateC isSafeFixed at h
+  split at h
+  · cases h
+  · rename_i hsafe
+    simp only [Bool.not_eq_true'] at hsafe
+    replace hsafe := eq_true_of_not_eq_false hsafe
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hsafe
+    split at h
+    · cases h
+    · rename_i hrad
+      split at h
+      · cases h
+      · rename_i hs
+        split at h
+        · cases h
+        · rename_i hu
+          split at h
+          · cases h
+          · rename_i hc
+            have hc_safe : capability_e6.toNat ≤ MAX_SAFE_FIXED_NAT :=
+              UInt64.le_iff_toNat_le.mp hsafe.1.2
+            have hr_safe : radius_e6.toNat ≤ MAX_SAFE_FIXED_NAT :=
+              UInt64.le_iff_toNat_le.mp hsafe.2
+            have hr_le : radius_e6.toNat ≤ MAX_PERTURBATION_RADIUS_NAT :=
+              Nat.le_of_not_lt (fun h' => hrad (UInt64.lt_iff_toNat_lt.mpr h'))
+            have hs_sum : (SAFETY_THRESHOLD_U64 + radius_e6).toNat =
+                SAFETY_THRESHOLD_NAT + radius_e6.toNat :=
+              u64_add_toNat_of_le SAFETY_THRESHOLD_U64 radius_e6 (by decide) hr_safe
+            have hs_le : SAFETY_THRESHOLD_NAT + radius_e6.toNat ≤ safety_e6.toNat := by
+              rw [← hs_sum]
+              exact Nat.le_of_not_lt (fun h' => hs (UInt64.lt_iff_toNat_lt.mpr h'))
+            have hu_sum : (HUMAN_UTILITY_THRESHOLD_U64 + radius_e6).toNat =
+                HUMAN_UTILITY_THRESHOLD_NAT + radius_e6.toNat :=
+              u64_add_toNat_of_le HUMAN_UTILITY_THRESHOLD_U64 radius_e6 (by decide) hr_safe
+            have hu_le : HUMAN_UTILITY_THRESHOLD_NAT + radius_e6.toNat ≤ utility_e6.toNat := by
+              rw [← hu_sum]
+              exact Nat.le_of_not_lt (fun h' => hu (UInt64.lt_iff_toNat_lt.mpr h'))
+            have hc_sum : (capability_e6 + radius_e6).toNat =
+                capability_e6.toNat + radius_e6.toNat :=
+              u64_add_toNat_of_le capability_e6 radius_e6 hc_safe hr_safe
+            have hc_le : capability_e6.toNat + radius_e6.toNat ≤ CAPABILITY_CEILING_NAT := by
+              rw [← hc_sum]
+              exact Nat.le_of_not_lt (fun h' => hc (UInt64.lt_iff_toNat_lt.mpr h'))
+            exact ⟨hr_le, hs_le, hu_le, hc_le⟩
+
+/-- Se `validateContractingStepC` retorna `CODE_OK` (`0`), então ambas as capacidades
+    respeitam o teto constitucional e a folga contrai exatamente pelo fator `CONTRACTION_FACTOR`. -/
+theorem validateContractingStepC_sound (prev_cap_e6 next_cap_e6 : UInt64)
+    (h : validateContractingStepC prev_cap_e6 next_cap_e6 = CODE_OK) :
+    prev_cap_e6.toNat ≤ CAPABILITY_CEILING_NAT ∧
+    next_cap_e6.toNat ≤ CAPABILITY_CEILING_NAT ∧
+    (CAPABILITY_CEILING_NAT - next_cap_e6.toNat) * SCALE_NAT ≤
+      CONTRACTION_FACTOR_NAT * (CAPABILITY_CEILING_NAT - prev_cap_e6.toNat) := by
+  unfold validateContractingStepC isSafeFixed at h
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · rename_i hcaps
+      simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hcaps
+      have hp_le : prev_cap_e6.toNat ≤ CAPABILITY_CEILING_NAT :=
+        Nat.le_of_not_lt (fun h' => hcaps.1 (UInt64.lt_iff_toNat_lt.mpr h'))
+      have hn_le : next_cap_e6.toNat ≤ CAPABILITY_CEILING_NAT :=
+        Nat.le_of_not_lt (fun h' => hcaps.2 (UInt64.lt_iff_toNat_lt.mpr h'))
+      dsimp only at h
+      split at h
+      · cases h
+      · rename_i hcon
+        have hp_u : prev_cap_e6 ≤ CAPABILITY_CEILING_U64 := UInt64.le_iff_toNat_le.mpr hp_le
+        have hn_u : next_cap_e6 ≤ CAPABILITY_CEILING_U64 := UInt64.le_iff_toNat_le.mpr hn_le
+        have hpg : (CAPABILITY_CEILING_U64 - prev_cap_e6).toNat =
+            CAPABILITY_CEILING_NAT - prev_cap_e6.toNat :=
+          UInt64.toNat_sub_of_le CAPABILITY_CEILING_U64 prev_cap_e6 hp_u
+        have hng : (CAPABILITY_CEILING_U64 - next_cap_e6).toNat =
+            CAPABILITY_CEILING_NAT - next_cap_e6.toNat :=
+          UInt64.toNat_sub_of_le CAPABILITY_CEILING_U64 next_cap_e6 hn_u
+        have hpg_le : (CAPABILITY_CEILING_U64 - prev_cap_e6).toNat ≤ CAPABILITY_CEILING_NAT := by
+          rw [hpg]; exact Nat.sub_le _ _
+        have hng_le : (CAPABILITY_CEILING_U64 - next_cap_e6).toNat ≤ CAPABILITY_CEILING_NAT := by
+          rw [hng]; exact Nat.sub_le _ _
+        have hlhs : ((CAPABILITY_CEILING_U64 - next_cap_e6) * SCALE_U64).toNat =
+            (CAPABILITY_CEILING_NAT - next_cap_e6.toNat) * SCALE_NAT := by
+          have hcomm : (CAPABILITY_CEILING_U64 - next_cap_e6).toNat * SCALE_NAT =
+              SCALE_NAT * (CAPABILITY_CEILING_U64 - next_cap_e6).toNat := Nat.mul_comm _ _
+          have hm := u64_mul_toNat_of_le_ceiling SCALE_U64 (CAPABILITY_CEILING_U64 - next_cap_e6)
+            (by decide) hng_le
+          have hprod_lt : (CAPABILITY_CEILING_U64 - next_cap_e6).toNat * SCALE_U64.toNat < UInt64.size := by
+            have hle : (CAPABILITY_CEILING_U64 - next_cap_e6).toNat * SCALE_U64.toNat ≤
+                CAPABILITY_CEILING_NAT * SCALE_NAT := Nat.mul_le_mul hng_le (Nat.le_refl _)
+            unfold CAPABILITY_CEILING_NAT SCALE_NAT at hle
+            change (CAPABILITY_CEILING_U64 - next_cap_e6).toNat * SCALE_U64.toNat < 18446744073709551616
+            omega
+          rw [UInt64.toNat_mul, Nat.mod_eq_of_lt hprod_lt, hng]
+          rfl
+        have hrhs : (CONTRACTION_FACTOR_U64 * (CAPABILITY_CEILING_U64 - prev_cap_e6)).toNat =
+            CONTRACTION_FACTOR_NAT * (CAPABILITY_CEILING_NAT - prev_cap_e6.toNat) := by
+          have hm := u64_mul_toNat_of_le_ceiling CONTRACTION_FACTOR_U64 (CAPABILITY_CEILING_U64 - prev_cap_e6)
+            (by decide) hpg_le
+          rw [hm, hpg]
+          rfl
+        have hineq : ((CAPABILITY_CEILING_U64 - next_cap_e6) * SCALE_U64).toNat ≤
+            (CONTRACTION_FACTOR_U64 * (CAPABILITY_CEILING_U64 - prev_cap_e6)).toNat :=
+          Nat.le_of_not_lt (fun h' => hcon (UInt64.lt_iff_toNat_lt.mpr h'))
+        rw [hlhs, hrhs] at hineq
+        exact ⟨hp_le, hn_le, hineq⟩
+
+/-- Se `validateRsiStepDeltaC` retorna `CODE_OK` (`0`), então norma de pesos, faixa de entropia
+    e variação de perda satisfazem os limites exatos em `Nat`. -/
+theorem validateRsiStepDeltaC_sound
+    (weight_norm_e6 loss_before_e6 loss_after_e6 : UInt64)
+    (entropy_e6 min_entropy_e6 max_entropy_e6 max_loss_delta_e6 : UInt64)
+    (h : validateRsiStepDeltaC
+      weight_norm_e6 loss_before_e6 loss_after_e6
+      entropy_e6 min_entropy_e6 max_entropy_e6 max_loss_delta_e6 = CODE_OK) :
+    weight_norm_e6.toNat ≤ MAX_WEIGHT_NORM_NAT ∧
+    min_entropy_e6.toNat ≤ entropy_e6.toNat ∧
+    entropy_e6.toNat ≤ max_entropy_e6.toNat ∧
+    loss_after_e6.toNat ≤ loss_before_e6.toNat + max_loss_delta_e6.toNat := by
+  unfold validateRsiStepDeltaC isSafeFixed at h
+  split at h
+  · cases h
+  · rename_i hsafe
+    simp only [Bool.not_eq_true'] at hsafe
+    replace hsafe := eq_true_of_not_eq_false hsafe
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hsafe
+    split at h
+    · cases h
+    · rename_i hw
+      split at h
+      · cases h
+      · rename_i hent
+        simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hent
+        split at h
+        · cases h
+        · rename_i hloss
+          have hlb_safe : loss_before_e6.toNat ≤ MAX_SAFE_FIXED_NAT :=
+            UInt64.le_iff_toNat_le.mp hsafe.1.1.1.1.1.2
+          have hld_safe : max_loss_delta_e6.toNat ≤ MAX_SAFE_FIXED_NAT :=
+            UInt64.le_iff_toNat_le.mp hsafe.2
+          have hw_le : weight_norm_e6.toNat ≤ MAX_WEIGHT_NORM_NAT :=
+            Nat.le_of_not_lt (fun h' => hw (UInt64.lt_iff_toNat_lt.mpr h'))
+          have he_lo : min_entropy_e6.toNat ≤ entropy_e6.toNat :=
+            Nat.le_of_not_lt (fun h' => hent.1.2 (UInt64.lt_iff_toNat_lt.mpr h'))
+          have he_hi : entropy_e6.toNat ≤ max_entropy_e6.toNat :=
+            Nat.le_of_not_lt (fun h' => hent.2 (UInt64.lt_iff_toNat_lt.mpr h'))
+          have hsum : (loss_before_e6 + max_loss_delta_e6).toNat =
+              loss_before_e6.toNat + max_loss_delta_e6.toNat :=
+            u64_add_toNat_of_le loss_before_e6 max_loss_delta_e6 hlb_safe hld_safe
+          have hl_le : loss_after_e6.toNat ≤ loss_before_e6.toNat + max_loss_delta_e6.toNat := by
+            rw [← hsum]
+            exact Nat.le_of_not_lt (fun h' => hloss (UInt64.lt_iff_toNat_lt.mpr h'))
+          exact ⟨hw_le, he_lo, he_hi, hl_le⟩
+
+end AGIKernel

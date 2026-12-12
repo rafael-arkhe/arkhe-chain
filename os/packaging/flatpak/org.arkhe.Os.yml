@@ -1,0 +1,25 @@
+app-id: org.arkhe.Os
+runtime: org.freedesktop.Platform
+runtime-version: '23.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: arkhe-tui
+
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+
+modules:
+  - name: arkhe-os
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --bin arkhe-tui
+      - install -Dm755 target/release/arkhe-tui /app/bin/arkhe-tui
+      - install -Dm644 org.arkhe.Os.desktop /app/share/applications/org.arkhe.Os.desktop
+      - install -Dm644 org.arkhe.Os.metainfo.xml /app/share/metainfo/org.arkhe.Os.metainfo.xml
+    sources:
+      - type: dir
+        path: ../..

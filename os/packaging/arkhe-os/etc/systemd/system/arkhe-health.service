@@ -1,0 +1,17 @@
+[Unit]
+Description=Arkhe OS Health Verification Service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/arkhe-verify --health
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/arkhe/health
+
+[Install]
+WantedBy=multi-user.target

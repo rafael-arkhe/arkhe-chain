@@ -7,7 +7,10 @@ verificação, aplicações e adapters seguem uma arquitetura comum na raiz.
 |---|---|
 | `kernel/` | Identidade canônica, contratos e ContainmentGate. `arkhe-gate` é espécime e não autoriza |
 | `barrier/`, `state/`, `probes/` | Esqueleto no workspace: segura efeito, não retoma, mede a barreira |
-| `models/`, `formal/`, `eval/` | Cliente sem snapshot, modelos TLA+/TLAPS verificados em CI (refinamento Rust pendente), avaliação fora do write set |
+| `models/`, `formal/`, `eval/` | Cliente sem snapshot, modelos TLA+/TLAPS verificados em CI e provas Lean 4 (`formal/lean-llm-agi/`), avaliação fora do write set |
+| `p2p/` | Pilha AGI-P2P L1-L4 (`arkhe-p2p-core`, `arkhe-crypto`, `arkhe-afir`, `arkhe-spice`, `arkhe-mobile-mmr`, `arkhe-openclaw`) |
+| `os/` | Sistema operacional zero-trust e servidor MCP (`arkhe-os-core`, `arkhe-os-wormgraph` conectado a `evidence/arkhe-wormgraph`, `arkhe-ai-mcp`, `AGPL-3.0-only`) |
+| `solana/` | Crates Solana (`arkhe-solana-billing`, `arkhe-provenance-mcp`, `arkhe-attestation`, `arkhe-finance`, `arkhe-boot`) e contratos Anchor (`solana/programs/`) |
 | `cognition/` | Módulos substituíveis que produzem WER, sem autoridade de escrita |
 | `governance/`, `work/` | Resolução de política, pedidos e dados privados |
 | `evidence/`, `orchestration/` | WormGraph, memória e runtime HTTP |

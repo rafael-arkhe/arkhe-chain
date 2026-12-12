@@ -7,7 +7,7 @@ use arkhe_core::{
 };
 pub use arkhe_gate::{Capability, Decision as GateDecision, DenyReason, Gate as CapabilityGate};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
-use kill_switch_model::{
+use crate::kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
     SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
 };
@@ -975,18 +975,24 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         }
     }
 }
+}
+#[cfg(feature = "std")]
+pub use hosted::*;
 #[cfg(feature = "sqlite-activation")]
 pub mod activation_sqlite;
+#[cfg(feature = "std")]
 pub mod active_policy;
 pub mod agi_gate;
 pub mod authenticated_transport;
 #[cfg(feature = "sqlite-broker")]
 pub mod authorized_action_executor;
+#[cfg(feature = "std")]
 pub mod broker;
 #[cfg(feature = "sqlite-broker")]
 pub mod broker_sqlite;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_execution;
+#[cfg(feature = "std")]
 pub mod kill_switch_model;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_sqlite;

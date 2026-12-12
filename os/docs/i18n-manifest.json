@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "canonical_locale": "pt-BR",
+  "mirror_locale": "en",
+  "mode": "warn",
+  "pairs": [
+    {
+      "canonical": "docs/rfcs/RFC-ARKHE-E5-IFOLD-0002.md",
+      "mirror": "docs/en/rfcs/RFC-ARKHE-E5-IFOLD-0002.md"
+    }
+  ]
+}

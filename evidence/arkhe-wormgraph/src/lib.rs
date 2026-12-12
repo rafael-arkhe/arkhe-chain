@@ -48,6 +48,7 @@ impl EvidenceCommitter for WormGraph {
 }
 
 pub mod absence;
+pub mod akg_mmr;
 pub mod anchor;
 pub mod binding;
 pub mod custody;

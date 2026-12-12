@@ -1,0 +1,10 @@
+[package]
+name = "arkhe-os-attest"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+
+[dependencies]
+serde = { workspace = true }
+tokio = { version = "1", features = ["full"] }
+async-trait = { workspace = true }

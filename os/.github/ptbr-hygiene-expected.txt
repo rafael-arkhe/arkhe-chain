@@ -1,0 +1,22 @@
+# Baseline de dívida linguística pt-BR (contrato explícito).
+# Formato: <regra>:<caminho-relativo>
+# Regras: html-lang | pt-pt-file | pt-pt-term | doc-lang
+#
+# Não adicione novas entradas sem justificativa. Ao corrigir um arquivo listado,
+# remova a linha correspondente deste baseline para manter o CI verde.
+
+doc-lang:docs/rfcs/RFC-ARKHE-E5-IFOLD-0002.md
+pt-pt-term:CHANGELOG.md
+pt-pt-term:README.md
+pt-pt-term:architecture/nfrs.md
+pt-pt-term:arkhe-t0/README.md
+pt-pt-term:arkhe-t0/non-claims.md
+pt-pt-term:crates/arkhe-cli-tui/README.md
+pt-pt-term:docs/ARCHITECTURE.md
+pt-pt-term:docs/RELEASES_AND_PACKAGES.md
+pt-pt-term:docs/architectural-research-report.md
+pt-pt-term:docs/invariants.md
+pt-pt-term:docs/research-multi-language-bindings.md
+pt-pt-term:docs/rfcs/RFC-0001-ArkheOS-Distro.md
+pt-pt-term:docs/threat-model.md
+pt-pt-term:docs/ui-ux/04-mobile.md
