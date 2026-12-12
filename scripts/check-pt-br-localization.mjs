@@ -9,11 +9,22 @@ import path from 'node:path';
 
 const ROOT = process.cwd();
 
-// Web applications (preflight, melodic-lab, arkhe-intra) are owned exclusively by
-// rafael-arkhe/arkhe-chain. Register any future native arkhe-os web surfaces here.
-const HTML_LANG_TARGETS = [];
+const SUBMODULE_ROOT = 'environments/arkhe-chain';
 
-const PT_PT_SCAN_ROOTS = [];
+const HTML_LANG_TARGETS = [
+  `${SUBMODULE_ROOT}/apps/melodic-lab/src/index.html`,
+  `${SUBMODULE_ROOT}/apps/preflight/src/index.html`,
+  `${SUBMODULE_ROOT}/apps/arkhe-intra/app/layout.tsx`,
+];
+
+const PT_PT_SCAN_ROOTS = [
+  `${SUBMODULE_ROOT}/apps/melodic-lab/src`,
+  `${SUBMODULE_ROOT}/apps/preflight/src`,
+  `${SUBMODULE_ROOT}/apps/arkhe-intra/app`,
+  `${SUBMODULE_ROOT}/apps/arkhe-intra/components`,
+  `${SUBMODULE_ROOT}/apps/arkhe-intra/lib`,
+  `${SUBMODULE_ROOT}/scripts/e02_verify.mjs`,
+];
 
 const FORBIDDEN_PT_PT = [
   { label: 'ficheiro(s)', regex: /\bficheiros?\b/gi },
@@ -42,6 +53,15 @@ function collectFiles(relPath) {
     }
   }
   return results;
+}
+
+const submoduleAppsDir = path.join(ROOT, SUBMODULE_ROOT, 'apps');
+if (!fs.existsSync(submoduleAppsDir)) {
+  console.log(
+    `pt-BR localization check skipped web apps (${SUBMODULE_ROOT} submodule not initialized; ` +
+    'enforced when submodule is checked out and in arkhe-chain/.github/workflows/i18n-pt-br.yml).'
+  );
+  process.exit(0);
 }
 
 const errors = [];
