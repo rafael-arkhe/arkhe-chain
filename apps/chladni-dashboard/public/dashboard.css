@@ -7,12 +7,12 @@
   --border-hi: #2a3a4a;
   --text: #e0e0e0;
   --text-dim: #91aabd;
-  --text-faint: #7890a4;
+  --text-faint: #96aec2;
   --accent: #7ec8e3;
-  --accent-2: #a855f7;
+  --accent-2: #c084fc;
   --success: #2ecc71;
   --warning: #f1c40f;
-  --danger: #e74c3c;
+  --danger: #ff7b72;
   --gold: #f3c323;
   --evidence: #22d3ee;
   --fail-closed: #ef4444;
@@ -195,15 +195,15 @@ header p {
 .btn.evidence { color: var(--evidence); border-color: #164e63; }
 .btn.evidence:hover { background: #083344; border-color: var(--evidence); }
 .btn kbd {
-  position: absolute;
-  top: 2px;
-  right: 4px;
-  font-size: 0.65em;
+  display: inline-block;
+  margin-left: 6px;
+  font-size: 0.72em;
   color: var(--text-faint);
   background: var(--bg-deep);
-  padding: 1px 4px;
-  border-radius: 2px;
-  border: 1px solid var(--border);
+  padding: 1px 5px;
+  border-radius: 3px;
+  border: 1px solid var(--border-hi);
+  vertical-align: middle;
 }
 .control-group {
   display: flex;
@@ -380,8 +380,57 @@ body.light {
 body.light .card { box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08); }
 
 .scope-note {font-size:.78rem;color:var(--text-dim);padding:8px 0;max-width:100%;overflow-wrap:anywhere}
-button:focus-visible {outline:2px solid var(--accent);outline-offset:3px}
-.card {min-width:0}.card.span-2{grid-column:span 2}.btn:has(kbd){padding-right:42px}.evidence-value{overflow-wrap:anywhere;max-width:70%}
+button:focus-visible, summary:focus-visible {outline:2px solid var(--accent);outline-offset:3px}
+.card {min-width:0}.card.span-2{grid-column:span 2}.evidence-value{overflow-wrap:anywhere;max-width:70%}
+.chladni-substrates {
+  margin-top: 8px;
+  background: var(--bg-deep);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 0.74em;
+}
+.chladni-substrates summary {
+  cursor: pointer;
+  padding: 6px 10px;
+  color: var(--accent);
+  user-select: none;
+}
+.chladni-substrates-list {
+  list-style: none;
+  padding: 6px 10px 8px;
+  border-top: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 3px;
+  color: var(--text-dim);
+  max-height: 180px;
+  overflow-y: auto;
+}
+#conceptTip {
+  position: absolute;
+  pointer-events: none;
+  display: none;
+  background: rgba(5, 5, 16, 0.92);
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  border-radius: 4px;
+  padding: 3px 8px;
+  font-size: 0.7em;
+  white-space: nowrap;
+  z-index: 5;
+  top: 0;
+  left: 0;
+}
+#identityHwBadge {
+  display: inline-block;
+  padding: 3px 8px;
+  border-radius: 4px;
+  font-size: 0.7em;
+  letter-spacing: 0.5px;
+  border: 1px solid var(--text-dim);
+  color: var(--text-dim);
+  background: #111;
+}
 @media(max-width:850px){header{padding:64px 12px 16px}header h1{font-size:1.1rem;letter-spacing:1px}.container{padding:12px}.grid{grid-template-columns:minmax(0,1fr)}#evidence-panel,.card.span-2{grid-column:auto}#connStatus{right:12px;top:20px}.card .value{overflow-wrap:anywhere}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 
@@ -389,3 +438,15 @@ button:focus-visible {outline:2px solid var(--accent);outline-offset:3px}
 
 body.light {--evidence:#086a80;--success:#176b3f;--warning:#805000;--danger:#ab2520;--gold:#855600;--fail-closed:#b91c1c}
 body.light header {background:linear-gradient(135deg,#e2edf5,#f8fafc)}
+body.light .btn {background:#e2ecf4;color:#0f4c64;border-color:#94a9bc}
+body.light .btn:hover {background:#d0e0ec;border-color:#0f4c64}
+body.light .btn.danger {color:#991b1b;border-color:#b91c1c}
+body.light .btn.danger:hover {background:#fee2e2;color:#991b1b;border-color:#991b1b}
+body.light .btn.success {color:#14532d;border-color:#15803d}
+body.light .btn.success:hover {background:#dcfce7;color:#14532d;border-color:#14532d}
+body.light .btn.evidence {background:#e0f2fe;color:#0c5266;border-color:#0c5266}
+body.light .btn.evidence:hover {background:#bae6fd;color:#0c5266;border-color:#0c5266}
+body.light .chain-badge.valid {background:#dcfce7;color:#14532d;border-color:#14532d}
+body.light .chain-badge.invalid {background:#fee2e2;color:#991b1b;border-color:#991b1b}
+body.light #identityHwBadge {background:var(--bg-deep);color:#334155;border-color:#475569}
+body.light #conceptTip {background:#ffffff;color:#0f4c64;border-color:#0f4c64}

@@ -9,10 +9,10 @@
 </head>
 <body>
 <header>
-  <button id="themeToggle" type="button" aria-label="Alternar tema claro ou escuro (atalho T)" title="Alternar tema (T)">🌓</button>
+  <button id="themeToggle" type="button" aria-label="Alternar tema claro ou escuro (atalho Alt+Shift+T)" title="Alternar tema (Alt+Shift+T)">🌓</button>
   <h1>⚡ ARKHE Chladni Cloud + Cathedral v27.0</h1>
   <p>Painel Telegraph ξM-field | Parâmetros visuais: Ghost 0.577 / Convergência 0.800 | Identidade: não verificada | Observação de telemetria · UI sem autoridade</p>
-  <div id="connStatus">
+  <div id="connStatus" role="status" aria-live="polite">
     <span class="status-dot inactive" id="connDot"></span>
     <span id="connLabel">Desconectado</span>
     <span id="connLatency"></span>
@@ -20,7 +20,7 @@
 </header>
 <div id="toast-container" aria-live="polite"></div>
 
-<div class="container"><div id="deploymentNote" class="preview-banner" role="status">Pré-visualização v27 · aplicação ao serviço 7473 pendente de Administrador</div>
+<main class="container"><div id="deploymentNote" class="preview-banner" role="status">Pré-visualização v27 · aplicação ao serviço 7473 pendente de Administrador</div>
 
   <!-- ═══ CAMADA DE EVIDÊNCIAS ARKHE ═══ -->
   <h2 class="section-header arkhe">═══ Camada de Evidências Arkhe ═══</h2><p class="scope-note">Dados reportados pelo Telegraph. Selos SHA3 e contadores não equivalem a provas MMR, ObjectDigest AKG-CBOR-v1 ou autorização do kernel.</p><div id="integrationStatus" class="scope-note" role="status">Kernel: consultando · Prova criptográfica: não executada</div>
@@ -40,7 +40,7 @@
       <div class="meta">
         Folhas: <span id="mmrLeaves">—</span> | Perfil: <span id="mmrProfile">—</span>
       </div>
-      <canvas id="mmr-canvas"></canvas>
+      <canvas id="mmr-canvas" role="img" aria-label="Visualização da árvore MMR de evidências"></canvas>
     </div>
     <div class="card">
       <h3>📜 Cadeia de Evidências</h3>
@@ -82,18 +82,24 @@
       <h3>Φ_interop</h3>
       <div class="value blue" id="phiInterop">—</div>
       <div class="meta">Métrica legada de referência <span id="phiUpdated">Sem timestamp</span> <span id="sceneFps" style="color:var(--text-dim)"></span></div>
-      <canvas class="chladni-canvas" id="chladniCanvas"></canvas>
-      <svg class="sparkline" id="phiSparkline" viewBox="0 0 100 32" preserveAspectRatio="none">
+      <canvas class="chladni-canvas" id="chladniCanvas" role="img" aria-label="Mapa visual Chladni de coerência Φ_interop"></canvas>
+      <details class="chladni-substrates" id="chladniSubstrates">
+        <summary>Substratos do mapa Chladni (15)</summary>
+        <ul class="chladni-substrates-list" id="chladniSubstratesList"></ul>
+      </details>
+      <svg class="sparkline" id="phiSparkline" viewBox="0 0 100 32" preserveAspectRatio="none" role="img" aria-label="Gráfico de tendência histórica de Φ_interop">
+        <title>Gráfico de tendência histórica de Φ_interop</title>
         <path class="area" d=""/><path d=""/>
       </svg>
-      <div id="conceptTip" style="position:absolute;pointer-events:none;display:none;background:rgba(5,5,16,0.92);border:1px solid var(--accent);color:var(--accent);border-radius:4px;padding:3px 8px;font-size:0.7em;white-space:nowrap;z-index:5;top:0;left:0"></div>
+      <div id="conceptTip"></div>
     </div>
     <div class="card">
       <h3>r_DSA</h3>
       <div class="value" id="rDSA">—</div>
       <div class="meta">Parâmetro DSA da simulação legada</div>
       <div id="topicDSA" class="signal-row" style="margin-top:10px">Aguardando...</div>
-      <svg class="sparkline" id="dsaSparkline" viewBox="0 0 100 32" preserveAspectRatio="none">
+      <svg class="sparkline" id="dsaSparkline" viewBox="0 0 100 32" preserveAspectRatio="none" role="img" aria-label="Gráfico de tendência histórica de r_DSA">
+        <title>Gráfico de tendência histórica de r_DSA</title>
         <path class="area" d=""/><path d=""/>
       </svg>
     </div>
@@ -131,7 +137,8 @@
       <div class="value blue" id="cathConfidence">—</div>
       <div class="meta">Confiança da última ação</div>
       <div class="bar-bg"><div class="bar-fill" id="confBar" style="width:0%;background:var(--accent)"></div></div>
-      <svg class="sparkline" id="confSparkline" viewBox="0 0 100 32" preserveAspectRatio="none">
+      <svg class="sparkline" id="confSparkline" viewBox="0 0 100 32" preserveAspectRatio="none" role="img" aria-label="Gráfico de tendência histórica de confiança">
+        <title>Gráfico de tendência histórica de confiança</title>
         <path class="area" d=""/><path d=""/>
       </svg>
     </div>
@@ -139,7 +146,8 @@
       <h3>⏱ Latência</h3>
       <div class="value yellow" id="cathLatency">—</div>
       <div class="meta">ms por ciclo</div>
-      <svg class="sparkline" id="latencySparkline" viewBox="0 0 100 32" preserveAspectRatio="none">
+      <svg class="sparkline" id="latencySparkline" viewBox="0 0 100 32" preserveAspectRatio="none" role="img" aria-label="Gráfico de tendência histórica de latência">
+        <title>Gráfico de tendência histórica de latência</title>
         <path class="area" d=""/><path d=""/>
       </svg>
     </div>
@@ -178,10 +186,10 @@
         <span>TTL: <span id="identityTTL" style="color:var(--text-dim)">—</span></span>
       </div>
       <div style="font-size:0.72em;color:var(--text-dim);margin-top:6px">
-        Âncora TPM SRK: <span id="identityTpm" style="color:#8a6d3b">—</span>
+        Âncora TPM SRK: <span id="identityTpm" style="color:var(--gold)">—</span>
       </div>
       <div style="margin-top:8px">
-        <span id="identityHwBadge" style="display:inline-block;padding:3px 8px;border-radius:4px;font-size:0.7em;letter-spacing:0.5px;border:1px solid var(--text-dim);color:var(--text-dim);background:#111">⏳ AGUARDANDO ATESTAÇÃO…</span>
+        <span id="identityHwBadge">⏳ AGUARDANDO ATESTAÇÃO…</span>
       </div>
     </div>
     <div class="card">
@@ -233,35 +241,35 @@
       <h3>🎮 Painel de Controle — Cathedral v27.0</h3>
       <div class="control-group">
         <h4>Ciclo de Vida</h4>
-        <button class="btn success" data-control="start_loop" data-value='{}'>▶ Iniciar Loop <kbd>Espaço</kbd></button>
+        <button class="btn success" data-control="start_loop" data-value='{}'>▶ Iniciar Loop <kbd>Alt+Shift+Espaço</kbd></button>
         <button class="btn danger" data-control="stop_loop" data-value='{}'>⏹ Parar Loop</button>
-        <button class="btn" data-control="cycle" data-value='{"count":1}'>⏭ 1 Ciclo <kbd>C</kbd></button>
+        <button class="btn" data-control="cycle" data-value='{"count":1}'>⏭ 1 Ciclo <kbd>Alt+Shift+C</kbd></button>
         <button class="btn" data-control="cycle" data-value='{"count":10}'>⏭ 10 Ciclos</button>
-        <button class="btn" data-control="reset" data-value='{}'>🔄 Reiniciar <kbd>Shift+R</kbd></button>
+        <button class="btn" data-control="reset" data-value='{}'>🔄 Reiniciar <kbd>Alt+Shift+R</kbd></button>
 
         <h4>Evolução e Auditoria</h4>
         <button class="btn" data-control="evolve" data-value='{"trigger":"Z3_UNSAT","success":false}'>🧬 Evoluir (Z3)</button>
         <button class="btn" data-control="evolve" data-value='{"trigger":"LOW_CONFIDENCE","success":false}'>🧬 Evoluir (Confiança)</button>
-        <button class="btn evidence" data-control="audit" data-value='{}'>🔬 Auditoria <kbd>A</kbd></button>
+        <button class="btn evidence" data-control="audit" data-value='{}'>🔬 Auditoria <kbd>Alt+Shift+A</kbd></button>
         <button class="btn" data-control="train" data-value='{}'>🎓 Treino DPO</button>
 
         <h4>Atestação</h4>
-        <button class="btn evidence" data-control="attest_identity" data-value='{}'>🆔 Atestar Identidade <kbd>I</kbd></button>
+        <button class="btn evidence" data-control="attest_identity" data-value='{}'>🆔 Atestar Identidade <kbd>Alt+Shift+I</kbd></button>
         <button class="btn evidence" data-control="multiplicity_check" data-value='{}'>🧩 Verificar Multiplicidade</button>
-        <button class="btn" data-control="status" data-value='{}'>📋 Status <kbd>S</kbd></button>
-        <button class="btn" data-ui="exportState">💾 Exportar Estado <kbd>E</kbd></button>
+        <button class="btn" data-control="status" data-value='{}'>📋 Status <kbd>Alt+Shift+S</kbd></button>
+        <button class="btn" data-ui="exportState">💾 Exportar Estado <kbd>Alt+Shift+E</kbd></button>
       </div>
-      <div id="controlResponse">
+      <div id="controlResponse" role="status" aria-live="polite">
         <button id="copyResponse" data-ui="copyResponse" style="display:none">📋 Copiar</button>
         <span style="color:var(--text-dim)">—</span>
       </div>
     </div>
     <div class="card">
       <h3>📡 Log de Eventos</h3>
-      <div id="event-log"><i>Conectando ao Telegraph...</i></div>
+      <div id="event-log" role="log" aria-live="polite"><i>Conectando ao Telegraph...</i></div>
     </div>
   </div>
-</div>
+</main>
 
 <script src="three.min.js"></script>
 <script type="module" src="dashboard.js"></script>
