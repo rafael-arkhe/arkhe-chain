@@ -15,4 +15,8 @@ ignore = [
 
     # Marvin Attack: potential key recovery through timing sidechannels
     "RUSTSEC-2023-0071",
+
+    # `libsqlite3-sys` via C SQLite CVE-2026-119375 (pulled only as an uncompiled
+    # optional dependency of `sqlx 0.8.6`'s `sqlx-sqlite`; workspace enables only `postgres`).
+    "RUSTSEC-2026-0459",
 ]
