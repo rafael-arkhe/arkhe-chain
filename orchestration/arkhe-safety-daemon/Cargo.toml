@@ -1,0 +1,19 @@
+[package]
+name = "arkhe-safety-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dedicated out-of-process Rust safety plane daemon with CPU core isolation, OS UID boundary authentication, pre-token deterministic clamps, monotonic hierarchical watchdog, and qualitative active-stop controller."
+
+[dependencies]
+arkhe-gate = { path = "../../kernel/arkhe-gate" }
+arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
+blake3.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "signal", "macros", "rt-multi-thread", "sync", "time"] }

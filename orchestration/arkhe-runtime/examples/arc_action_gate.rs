@@ -80,8 +80,11 @@ async fn evaluate(i: Input) -> Result<Value, String> {
         version: 1,
         policy_digest: Digest32::blake3(b"AKG:ARC:POLICY:v1\0", b"DevPolicyResolver"),
     };
-    let mut gate = ContainmentGate::new(DevPolicyResolver);
-    gate.set_emergency_stop(i.emergency_stop);
+    let gate = if i.emergency_stop {
+        ContainmentGate::new_halted(DevPolicyResolver)
+    } else {
+        ContainmentGate::new(DevPolicyResolver)
+    };
     let authorization_ref =
         match gate.authorize(&intent, (i.phase == "record").then_some(&worker), &policy) {
             AuthorizationDecision::Reject { reason } => {

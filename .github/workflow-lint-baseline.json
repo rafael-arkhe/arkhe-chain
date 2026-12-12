@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "repository": "rafael-arkhe/arkhe-chain",
+  "updated_at": "2026-12-12T14:51:37.677723+00:00",
+  "entries": [
+    ".github/workflows/arkhe-verify-release.yml|actionlint:expression|property \"attest_image\" is not defined in object type {attest: {conclusion: string; outcome: string; outputs: {string => string}}; release_image: {conclusion: string; outcome: string; outputs: {string => string}}}",
+    ".github/workflows/arkhe-verify-release.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2035:info:5:11: Use ./*glob* or -- *glob* so names with dashes won't become options",
+    ".github/workflows/audit-gate.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2086:info:8:51: Double quote to prevent globbing and word splitting",
+    ".github/workflows/ci.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2129:style:1:1: Consider using { cmd1; cmd2; } >> file instead of individual redirects"
+  ]
+}

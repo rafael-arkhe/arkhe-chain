@@ -1,0 +1,134 @@
+use arkhe_safety_daemon::{
+    active_stop::{ActiveStopConfig, JointMotionState},
+    affinity::{available_cpus, pin_current_thread_to_cpu, read_system_isolcpus},
+    clamp::JointLimits,
+    ipc::{serve_unix_socket, SafetyPlaneConfig, SafetyPlaneEngine},
+    watchdog::{SystemMonotonicClock, WatchdogThresholds},
+};
+use clap::Parser;
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "arkhe-safety-daemon",
+    about = "Dedicated out-of-process Rust safety plane daemon with CPU core isolation"
+)]
+struct Args {
+    /// Restricted Unix domain socket path for safety plane IPC.
+    #[arg(long, default_value = "/tmp/arkhe-safety-daemon.sock")]
+    socket: PathBuf,
+
+    /// Exclusive CPU core index to pin the safety plane daemon via sched_setaffinity.
+    #[arg(long)]
+    cpu_core: Option<usize>,
+
+    /// Comma-separated list of OS UIDs belonging to Arkhe governance/agents (always denied disable_safety/reset).
+    #[arg(long, value_delimiter = ',')]
+    arkhe_uids: Vec<u32>,
+
+    /// Comma-separated list of OS UIDs authorized as external safety operators for supervised reset.
+    #[arg(long, value_delimiter = ',')]
+    operator_uids: Vec<u32>,
+
+    /// Watchdog supervision tick interval in milliseconds (default: 10 ms).
+    #[arg(long, default_value_t = 10)]
+    tick_ms: u64,
+}
+
+fn default_joint_limits() -> HashMap<String, JointLimits> {
+    let mut limits = HashMap::new();
+    for joint in ["hip_left", "hip_right", "knee_left", "knee_right"] {
+        limits.insert(
+            joint.to_string(),
+            JointLimits {
+                joint_id: joint.to_string(),
+                max_torque_nm: 60.0,
+                max_velocity_rad_s: 8.0,
+                min_position_rad: -2.0,
+                max_position_rad: 2.0,
+            },
+        );
+    }
+    limits
+}
+
+fn default_joints() -> Vec<JointMotionState> {
+    vec![
+        JointMotionState {
+            joint_id: "hip_left".into(),
+            velocity_rad_s: 2.0,
+            position_rad: 0.2,
+            inertia_kg_m2: 0.8,
+        },
+        JointMotionState {
+            joint_id: "knee_right".into(),
+            velocity_rad_s: 3.0,
+            position_rad: 0.3,
+            inertia_kg_m2: 0.8,
+        },
+    ]
+}
+
+fn main() -> Result<(), String> {
+    let args = Args::parse();
+
+    let isolcpus = read_system_isolcpus();
+    let target_core = match args.cpu_core {
+        Some(core) => core,
+        None => isolcpus
+            .first()
+            .copied()
+            .or_else(|| available_cpus().ok().and_then(|c| c.first().copied()))
+            .unwrap_or(0),
+    };
+    let pinned_cpu = pin_current_thread_to_cpu(target_core)?;
+
+    // Single-threaded runtime pinned to the isolated CPU core so every safety tick
+    // and IPC handler stays strictly on the dedicated safety core (CG-1).
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build safety daemon runtime: {e}"))?;
+
+    rt.block_on(async move {
+        let clock = Arc::new(SystemMonotonicClock::new());
+        let engine = Arc::new(SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: args.arkhe_uids,
+                operator_uids: args.operator_uids,
+                limits: default_joint_limits(),
+                initial_joints: default_joints(),
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: Some(pinned_cpu),
+            },
+            clock,
+        ));
+
+        let _server = serve_unix_socket(&args.socket, engine.clone()).await?;
+
+        let tick_engine = engine.clone();
+        let tick_ms = args.tick_ms.max(1);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(tick_ms));
+            loop {
+                interval.tick().await;
+                let _ = tick_engine.tick_watchdog();
+            }
+        });
+
+        // Print readiness line on stdout for supervisors/tests.
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "ready",
+                "pinned_cpu": pinned_cpu,
+                "socket": args.socket.display().to_string(),
+            })
+        );
+
+        let _ = tokio::signal::ctrl_c().await;
+        Ok(())
+    })
+}

@@ -27,6 +27,7 @@ fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44
 
 [features]
 rbb-pqc = ["dep:fips204"]
+dev-simulated-zk = []
 
 [dependencies.fips204]
 version = "=0.4.6"

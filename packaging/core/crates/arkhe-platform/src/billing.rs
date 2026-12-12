@@ -14,7 +14,7 @@ use crate::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 
 pub const CLOUD_INVOICE_SCHEMA: &str = "arkhe-invoice/v1";
@@ -643,6 +643,7 @@ pub struct BillingLedger {
 #[derive(Debug, Default)]
 struct LedgerState {
     events: Vec<LedgerMeterEvent>,
+    event_index: HashMap<(String, String), usize>,
     processed_webhooks: HashSet<String>,
     invoices: BTreeMap<String, SettledInvoice>,
     accounts: BTreeMap<String, TenantBillingAccount>,
@@ -708,18 +709,18 @@ impl BillingLedger {
         if !matches!(event.overall.as_str(), "PASS" | "FAIL" | "INCONCLUSIVE") {
             anyhow::bail!("overall is not a verdict");
         }
+        let key = (event.tenant_id.clone(), event.idempotency_key.clone());
         let mut guard = self.inner.lock().expect("billing ledger lock");
-        if let Some(existing) = guard
-            .events
-            .iter()
-            .find(|e| e.tenant_id == event.tenant_id && e.idempotency_key == event.idempotency_key)
-        {
+        if let Some(&idx) = guard.event_index.get(&key) {
+            let existing = &guard.events[idx];
             if existing.seat != event.seat || existing.receipt_id != event.receipt_id {
                 anyhow::bail!("idempotency key already recorded for another receipt");
             }
             return Ok(MeterOutcome::Replay);
         }
+        let idx = guard.events.len();
         guard.events.push(event);
+        guard.event_index.insert(key, idx);
         Ok(MeterOutcome::Appended)
     }
 
@@ -1314,5 +1315,120 @@ mod tests {
         }
         assert_eq!(ledger.get_account("acme").unwrap().status, "canceled");
         assert!(ledger.get_account("other-tenant").is_none());
+    }
+
+    #[test]
+    fn ledger_index_replay_conflict_and_multi_tenant_isolation() {
+        let ledger = BillingLedger::new();
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+
+        let acme_ev = LedgerMeterEvent {
+            tenant_id: "acme".into(),
+            seat: "acme-prod".into(),
+            idempotency_key: "shared-key".into(),
+            receipt_id: "aa".repeat(32),
+            overall: "PASS".into(),
+            units: 1,
+            recorded_at: now,
+            stripe_usage_record_id: None,
+        };
+        let beta_ev = LedgerMeterEvent {
+            tenant_id: "beta".into(),
+            seat: "beta-prod".into(),
+            idempotency_key: "shared-key".into(),
+            receipt_id: "bb".repeat(32),
+            overall: "PASS".into(),
+            units: 1,
+            recorded_at: now,
+            stripe_usage_record_id: None,
+        };
+
+        // Same idempotency_key across different tenants must both append.
+        assert_eq!(ledger.record_event(acme_ev.clone()).unwrap(), MeterOutcome::Appended);
+        assert_eq!(ledger.record_event(beta_ev.clone()).unwrap(), MeterOutcome::Appended);
+
+        // Exact replay per tenant returns Replay without inflating event counts.
+        assert_eq!(ledger.record_event(acme_ev.clone()).unwrap(), MeterOutcome::Replay);
+        assert_eq!(ledger.record_event(beta_ev.clone()).unwrap(), MeterOutcome::Replay);
+
+        // Conflict on receipt_id or seat within a tenant is rejected.
+        let seat_conflict = ledger.record_event(LedgerMeterEvent {
+            seat: "acme-staging".into(),
+            ..acme_ev.clone()
+        });
+        assert!(seat_conflict.unwrap_err().to_string().contains("another receipt"));
+
+        let receipt_conflict = ledger.record_event(LedgerMeterEvent {
+            receipt_id: "cc".repeat(32),
+            ..beta_ev.clone()
+        });
+        assert!(receipt_conflict.unwrap_err().to_string().contains("another receipt"));
+
+        // Invoice and reconciliation parity per tenant.
+        let acme_inv = ledger
+            .build_invoice("acme", "cus_acme", "in_acme", &cfg())
+            .unwrap();
+        assert_eq!(acme_inv.lines.len(), 1);
+        assert_eq!(acme_inv.lines[0].units, 1);
+        assert_eq!(acme_inv.total_minor, 25);
+
+        let beta_obs = vec![ObservationRow {
+            observed_at: now,
+            seat: Some("beta-prod".into()),
+            idempotency_key: Some("shared-key".into()),
+            receipt_id: "bb".repeat(32),
+            overall: "PASS".into(),
+        }];
+        let beta_report = ledger.reconcile_with_observations("beta", &beta_obs, None, None);
+        assert!(beta_report.ok);
+        assert_eq!(beta_report.meter_count, 1);
+        assert_eq!(beta_report.db_count, 1);
+    }
+
+    #[test]
+    fn ledger_scaling_5000_events_stays_constant_time() {
+        use std::time::{Duration, Instant};
+
+        let ledger = BillingLedger::new();
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+        let total = 5_000usize;
+        let window = 500usize;
+
+        let mut first_window = Duration::ZERO;
+        let mut last_window = Duration::ZERO;
+
+        for i in 0..total {
+            let ev = LedgerMeterEvent {
+                tenant_id: "acme".into(),
+                seat: "acme-prod".into(),
+                idempotency_key: format!("ledger-scale-{i:05}"),
+                receipt_id: format!("{i:064x}"),
+                overall: "PASS".into(),
+                units: 1,
+                recorded_at: now,
+                stripe_usage_record_id: None,
+            };
+            let t0 = Instant::now();
+            assert_eq!(ledger.record_event(ev).unwrap(), MeterOutcome::Appended);
+            let dt = t0.elapsed();
+            if i < window {
+                first_window += dt;
+            } else if i >= total - window {
+                last_window += dt;
+            }
+        }
+
+        let inv = ledger
+            .build_invoice("acme", "cus_acme", "in_scale", &cfg())
+            .unwrap();
+        assert_eq!(inv.total_minor, (total as i64) * 25);
+
+        eprintln!(
+            "billing ledger 5000-event scaling: first_{window}={first_window:?}, last_{window}={last_window:?}"
+        );
+        assert!(
+            last_window <= first_window * 5 + Duration::from_millis(20),
+            "expected constant per-write latency; first_{window}={first_window:?}, last_{window}={last_window:?}"
+        );
     }
 }
