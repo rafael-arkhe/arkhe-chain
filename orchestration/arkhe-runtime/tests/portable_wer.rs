@@ -52,6 +52,7 @@ impl Fixture {
                 rotated_keys: vec![],
                 witness_quorum: None,
                 timestamp_trust: None,
+                rotated_keys: vec![],
                 timestamp_authority: None,
             },
             tee_policy: None,
@@ -249,6 +250,7 @@ async fn tee_attested_worm_custody_verifies_offline_and_rejects_tampering() {
                 allowed_tsa_keys: vec![tsa_key.verifying_key().to_bytes()],
                 max_clock_skew_secs: 30,
             }),
+            rotated_keys: vec![],
             timestamp_authority: None,
         },
         tee_policy: Some(TeeTrustPolicy {

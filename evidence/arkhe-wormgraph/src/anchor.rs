@@ -19,7 +19,7 @@ const WITNESS_TIMESTAMP_DOMAIN: &[u8] = b"AKG:WORMGRAPH:WITNESS-TS:v1\0";
 const RFC3161_ATTESTATION_DOMAIN: &[u8] = b"AKG:WORMGRAPH:RFC3161-TS:v1\0";
 const MAX_ROTATED_KEYS: usize = 64;
 const MAX_AUTHORITIES: usize = 64;
-const MAX_RFC3161_DER_BYTES: usize = 128 * 1024;
+const MAX_RFC3161_DER_BYTES: usize = 64 * 1024;
 
 /// DER-encoded OID for SHA-256 (2.16.840.1.101.3.4.2.1).
 const SHA256_OID_DER: &[u8] = &[
@@ -65,40 +65,25 @@ impl TrustedKey {
     }
 }
 
-/// Trust anchor policy for external timestamp proofs (RFC 3161 CMS TSA or witness cosignature).
+/// Trust anchor policy for external timestamp proofs (RFC 3161 TSA or witness cosignature).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TimestampAuthorityTrust {
-    /// Pinned authority/witness verifying keys (`authority_id -> [u8; 32]`) for dev/witness proofs.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub trusted_authorities: BTreeMap<String, [u8; 32]>,
-    /// Pinned X.509 TSA root CA DER certificates (hex-encoded) for real RFC 3161 CMS verification.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pinned_tsa_root_certs_der_hex: Vec<String>,
-    /// Maximum allowed absolute skew in seconds between `checkpoint.issued_at` and external time.
     pub max_skew_secs: u64,
-    /// When true (default), a missing `timestamp_proof` is rejected.
     #[serde(default = "default_true")]
     pub required: bool,
-    /// When true (required in production custody), Ed25519-only tokens and witness cosignatures
-    /// are rejected and a real RFC 3161 CMS `TimeStampToken` verified against `pinned_tsa_root_certs_der_hex`
-    /// is mandatory.
-    #[serde(default)]
-    pub require_rfc3161_cms: bool,
 }
 
 /// External timestamp proof attached over a `SignedCheckpoint` root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", deny_unknown_fields)]
 pub enum TimestampProof {
-    /// Independent witness Ed25519 cosignature over checkpoint root, log_id, leaf_count, and timestamp.
     WitnessCosignature {
         witness_id: String,
         timestamp: u64,
         signature_hex: String,
     },
-    /// Legacy dev-only RFC 3161 `TSTInfo` DER token authenticated by a local Ed25519 key.
-    /// Rejected when `require_rfc3161_cms` is true.
     Rfc3161Token {
         tsa_id: String,
         token_der_hex: String,
@@ -106,14 +91,26 @@ pub enum TimestampProof {
         message_imprint_hex: String,
         tsa_signature_hex: String,
     },
-    /// Production RFC 3161 CMS `SignedData` `TimeStampToken` verified offline against pinned
-    /// TSA X.509 root CA certificates and the checkpoint SHA-256 `messageImprint`.
-    Rfc3161CmsToken {
-        tsa_id: String,
-        token_der_hex: String,
-        gen_time: u64,
-        message_imprint_hex: String,
-    },
+}
+
+/// Convert Unix epoch seconds to UTC ASN.1 GeneralizedTime string `YYYYMMDDHHMMSSZ`.
+pub fn format_generalized_time(unix_secs: u64) -> String {
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    let days = (unix_secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}Z")
 }
 
 fn der_encode_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
@@ -285,6 +282,8 @@ pub struct CheckpointTrust {
     pub witness_quorum: Option<WitnessQuorumTrust>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp_trust: Option<TimestampTrust>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rotated_keys: Vec<TrustedKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp_authority: Option<TimestampAuthorityTrust>,
 }
@@ -309,6 +308,8 @@ pub struct SignedCheckpoint {
     pub witness_signatures: Vec<WitnessCosignature>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_timestamp: Option<ExternalTimestampProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp_proof: Option<TimestampProof>,
 }
@@ -335,6 +336,7 @@ impl SignedCheckpoint {
             key_id: None,
             witness_signatures: Vec::new(),
             external_timestamp: None,
+            key_id: None,
             timestamp_proof: None,
         }
     }
@@ -825,6 +827,7 @@ mod tests {
             rotated_keys: vec![],
             witness_quorum: None,
             timestamp_trust: None,
+            rotated_keys: vec![],
             timestamp_authority: None,
         }
     }

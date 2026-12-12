@@ -85,6 +85,7 @@ async fn storage_fences_old_login_and_export_recovers_contents() {
             rotated_keys: vec![],
             witness_quorum: None,
             timestamp_trust: None,
+            rotated_keys: vec![],
             timestamp_authority: None,
         },
     };

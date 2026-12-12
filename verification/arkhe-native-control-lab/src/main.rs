@@ -245,10 +245,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     };
     let journal = SqliteDispatchJournal::open(std::path::Path::new(&args[3]))?;
-    let mut broker = CapabilityBroker::new(ContainmentGate::new(LabPolicy), journal, writer);
-    if mode == "stopped" {
-        broker.set_emergency_stop(true);
-    }
+    let gate = if mode == "stopped" {
+        ContainmentGate::new_halted(LabPolicy)
+    } else {
+        ContainmentGate::new(LabPolicy)
+    };
+    let mut broker = CapabilityBroker::new(gate, journal, writer);
     let result = broker
         .execute(
             &fixture.intent,

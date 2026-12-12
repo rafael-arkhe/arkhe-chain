@@ -269,6 +269,16 @@ impl SqliteDispatchJournal {
             operator TEXT NOT NULL,
             reason TEXT NOT NULL,
             updated_at_ns INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS broker_reconciliation_log(
+            caller TEXT NOT NULL,
+            operation BLOB NOT NULL,
+            binding BLOB NOT NULL,
+            verdict TEXT NOT NULL CHECK(verdict IN ('COMPLETED', 'FAILED')),
+            operator TEXT NOT NULL,
+            resolution_digest BLOB NOT NULL,
+            resolution_json TEXT NOT NULL,
+            reconciled_at INTEGER NOT NULL,
+            PRIMARY KEY(caller, operation));
           CREATE TABLE IF NOT EXISTS broker_manual_reconciliation_requests(
             caller TEXT NOT NULL,
             operation BLOB NOT NULL,

@@ -479,6 +479,8 @@ pub struct WerTrust {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub worker_keys: Vec<TrustedKey>,
     pub checkpoint: CheckpointTrust,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worker_keys: Vec<TrustedKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tee_policy: Option<TeeTrustPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1423,6 +1425,9 @@ pub fn read_log(path: &Path, trust: &WerTrust) -> Result<Vec<PortableWer>> {
     Ok(rows)
 }
 
+/// Legacy local JSONL append for local development fixtures only.
+/// Production custody must use `append_worm` with replicated WORM storage,
+/// TEE remote attestation, k-of-n external witnesses, and external timestamps.
 #[allow(clippy::too_many_arguments)]
 fn build_signed_bundle(
     existing_hashes: &[Digest32],
@@ -1487,9 +1492,6 @@ fn build_signed_bundle(
     Ok(bundle)
 }
 
-/// Legacy local JSONL append for local development fixtures only.
-/// Production custody must use `append_worm_production` with replicated WORM storage,
-/// hardware TEE remote attestation, k-of-n external witnesses, and RFC 3161 CMS timestamps.
 #[allow(clippy::too_many_arguments)]
 pub fn append_with_signer(
     path: &Path,
