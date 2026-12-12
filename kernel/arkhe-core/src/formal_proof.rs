@@ -11,6 +11,15 @@ pub fn commitment(domain: &[u8], value: &impl Serialize) -> Digest32 {
     )
 }
 
+pub const SBOM_ORIGIN_DOMAIN: &[u8] = b"AKG:LICENSE:SBOM-ORIGIN:v1\0";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SbomIssuerSignature {
+    pub key_id: String,
+    pub signature_hex: String,
+}
+
 /// Pinned ZK verifier configuration inside an operator's `LicensePolicy`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
