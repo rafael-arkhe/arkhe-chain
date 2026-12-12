@@ -13,9 +13,8 @@ on:
       - 'crates/**/migrations/**'
       - 'crates/**/src/**/*.rs'
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
 
 jobs:
   sqlx-check:
@@ -43,10 +42,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Setup Rust CI (toolchain + prebuilt sqlx-cli + cache + sccache)
-        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
           components: rustfmt, clippy
