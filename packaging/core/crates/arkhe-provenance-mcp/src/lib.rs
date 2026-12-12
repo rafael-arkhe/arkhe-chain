@@ -10,9 +10,16 @@ pub mod cloud;
 pub mod http_error;
 pub use cloud::{CloudState, MetricsRegistry};
 
+use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope};
+use arkhe_core::Digest32;
 use arkhe_flow::{
     verify, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust, Verdict, VerifyInput,
 };
+pub use arkhe_verify_primitives::{
+    decode_and_verify_receipt_envelope, verify_receipt_envelope, EnvelopeError, Fips204Context,
+    MmrProofRef, ReceiptEnvelope, SuiteId, SuitePolicy, RECEIPT_ENVELOPE_VERSION_V1,
+};
+use arkhe_wormgraph::WormGraph;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::{extract::State, routing::{get, post}, Json, Router};
 use serde::{Deserialize, Serialize};
@@ -20,7 +27,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -38,6 +45,10 @@ pub const TENANT_ROSTERS_SCHEMA: &str = "arkhe-tenant-rosters/v1";
 pub struct TenantRosters {
     pub schema: String,
     pub tenants: BTreeMap<String, Vec<Trust>>,
+    /// Explicit per-tenant allowlist for legacy `arkhe-flow` Ed25519 receipts.
+    /// Tenants not listed here enforce `SuitePolicy::mldsa65_only()` fail-closed.
+    #[serde(default)]
+    pub ed25519_legacy_tenants: BTreeSet<String>,
 }
 
 impl TenantRosters {
@@ -58,6 +69,54 @@ impl TenantRosters {
             t.schema == supplied.schema && t.purpose == supplied.purpose && t.keys == supplied.keys
         })
     }
+
+    /// Returns the effective [`SuitePolicy`] for `tenant`.
+    ///
+    /// Defaults to [`SuitePolicy::mldsa65_only`]; enables [`SuiteId::Ed25519`]
+    /// legacy verification only when `tenant` is explicitly authorized in
+    /// `ed25519_legacy_tenants`.
+    pub fn suite_policy_for(&self, tenant: &str) -> SuitePolicy {
+        if self.ed25519_legacy_tenants.contains(tenant) {
+            SuitePolicy::mldsa65_only().with_ed25519_legacy()
+        } else {
+            SuitePolicy::mldsa65_only()
+        }
+    }
+}
+
+/// Verifies a versioned [`ReceiptEnvelope`] under the tenant's [`SuitePolicy`]
+/// (`SuitePolicy::mldsa65_only()` by default; `SuiteId::Ed25519` only when
+/// explicitly authorized by `rosters`) and commits the verified evidence node
+/// into [`WormGraph`].
+pub async fn verify_and_record_envelope(
+    envelope: &ReceiptEnvelope,
+    public_key: &[u8],
+    tenant: Option<&str>,
+    rosters: Option<&TenantRosters>,
+    wormgraph: &WormGraph,
+) -> anyhow::Result<Digest32> {
+    let policy = match (tenant, rosters) {
+        (Some(t), Some(r)) => r.suite_policy_for(t),
+        _ => SuitePolicy::mldsa65_only(),
+    };
+    let canonical_digest = verify_receipt_envelope(envelope, public_key, &policy)
+        .map_err(|err| anyhow::anyhow!("receipt envelope verification failed: {err}"))?;
+    let record_hash = Digest32(canonical_digest);
+    let evidence = EvidenceEnvelope {
+        record_hash,
+        kind: format!("receipt-envelope/v{}/{}", envelope.version, envelope.suite),
+        subject: Digest32(envelope.payload_digest),
+        payload_digest: Digest32(envelope.payload_digest),
+        policy_digest: None,
+        causal_parents: envelope
+            .mmr_proof
+            .map(|proof| vec![Digest32(proof.root)])
+            .unwrap_or_default(),
+    };
+    wormgraph
+        .append_verified(evidence)
+        .await
+        .map_err(|err| anyhow::anyhow!("wormgraph append failed: {err}"))
 }
 
 const MIGRATION: &str = "\
