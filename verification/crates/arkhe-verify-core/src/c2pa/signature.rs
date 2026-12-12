@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use x509_cert::Certificate;
 
 pub const PROFILE: &str = "arkhe-c2pa-claim-signature-v1";
+pub const SIDECAR_PROFILE: &str = "arkhe-c2pa-sidecar-standard-v1";
 pub const STANDARD_PROFILE: &str = "c2pa-cose-sign1-x509-v1";
 pub const SIDECAR_PROFILE: &str = "arkhe-c2pa-sidecar-standard-v1";
 pub const DOMAIN: &[u8] = b"AKG:C2PA-CLAIM-SIG:v1\0";

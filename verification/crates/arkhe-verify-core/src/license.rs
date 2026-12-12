@@ -2,7 +2,6 @@
 //! Not legal advice, full SPDX conformance validation, SBOM completeness or proof of fulfillment.
 use crate::{hash::sha256, spdx_zk};
 use arkhe_core::{formal_proof::*, work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
