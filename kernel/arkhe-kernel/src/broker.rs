@@ -130,15 +130,26 @@ pub trait CapabilityExecutor {
     ) -> Result<Vec<u8>, String> {
         Err("executor lacks authenticated parameter adapter".into())
     }
+    /// Optional idempotent upstream status probe keyed by deterministic operation ID.
+    /// Defaults to `None` (no status probe available; reconciler escalates to manual).
+    fn probe_status(
+        &mut self,
+        _caller: &str,
+        _operation_id: Digest32,
+        _binding: Digest32,
+    ) -> Option<Result<UpstreamStatus, String>> {
+        None
+    }
     /// Executes an AP2 payment strictly from the gate-verified `PaymentExecution`
     /// fields (`network`, `payee`, `currency`, `amount_minor`, `instrument_digest`)
-    /// rather than raw agent parameters.
+    /// rather than raw agent parameters. Fails closed by default so executors that
+    /// omit a verified payment adapter cannot silently fall back to `execute`.
     fn execute_payment(
         &mut self,
-        intent: &WorkIntent,
+        _intent: &WorkIntent,
         _execution: &arkhe_core::formal_proof::PaymentExecution,
     ) -> Result<Vec<u8>, String> {
-        self.execute(intent)
+        Err("executor lacks verified PaymentExecution adapter".into())
     }
 }
 
@@ -207,7 +218,7 @@ impl<R: PolicyResolver, X: CapabilityExecutor>
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn reconcile_uncertain(
+    pub fn reconcile_uncertain_operator(
         &mut self,
         caller: &str,
         operation: Digest32,
@@ -546,5 +557,50 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
         Ok(ReconciliationOutcome::EscalatedToManual {
             reason: last_reason,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_core::{
+        formal_proof::PaymentExecution,
+        work::{RequestIdentity, WorkIntent, WorkIntentType},
+        Digest32,
+    };
+
+    struct ExecuteOnlyExecutor;
+
+    impl CapabilityExecutor for ExecuteOnlyExecutor {
+        fn execute(&mut self, _intent: &WorkIntent) -> Result<Vec<u8>, String> {
+            Ok(b"raw-execute-should-never-run-for-payment".to_vec())
+        }
+    }
+
+    #[test]
+    fn default_execute_payment_fails_closed_without_calling_execute() {
+        let mut exec = ExecuteOnlyExecutor;
+        let intent = WorkIntent {
+            intent_type: WorkIntentType::ApproveExpense,
+            requested_by: "agent-test".into(),
+            request_identity: RequestIdentity::new(b"req-default-pay"),
+            target: Digest32([1; 32]),
+            parameters_digest: Digest32([2; 32]),
+            context: vec![],
+            context_refs: vec![],
+            claimed_created_at: 0,
+        };
+        let execution = PaymentExecution {
+            network: "pix".into(),
+            payee: "merchant-1".into(),
+            currency: "BRL".into(),
+            amount_minor: 1000,
+            instrument_digest: Digest32([3; 32]),
+            checkout_sha256: [4; 32],
+        };
+        let err = exec
+            .execute_payment(&intent, &execution)
+            .expect_err("default execute_payment must fail closed");
+        assert_eq!(err, "executor lacks verified PaymentExecution adapter");
     }
 }

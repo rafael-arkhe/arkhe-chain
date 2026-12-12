@@ -632,9 +632,43 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
+    struct DefaultOnlyExecutor;
+    impl CapabilityExecutor for DefaultOnlyExecutor {
+        fn execute(&mut self, _: &WorkIntent) -> Result<Vec<u8>, String> {
+            Ok(b"should-not-run".to_vec())
+        }
+    }
+    let default_path = std::env::temp_dir().join(format!(
+        "arkhe-ap2-default-fail-{}.sqlite",
+        uuid::Uuid::new_v4()
+    ));
+    let (di, dw, dp, ds) = payment_fixture(false);
+    let mut default_broker = CapabilityBroker::new(
+        ContainmentGate::new(dp),
+        SqliteDispatchJournal::open(&default_path).unwrap(),
+        DefaultOnlyExecutor,
+    );
+    let default_err = default_broker
+        .execute_payment(&di, &dw, &binding(), &ds)
+        .await
+        .expect_err("executor omitting execute_payment must fail closed");
+    assert!(
+        default_err.contains("executor lacks verified PaymentExecution adapter"),
+        "unexpected error: {default_err}"
+    );
+    let _ = std::fs::remove_file(&default_path);
+
     struct Executor(Arc<AtomicUsize>);
     impl CapabilityExecutor for Executor {
         fn execute(&mut self, _: &WorkIntent) -> Result<Vec<u8>, String> {
+            Err("payment must route through execute_payment".into())
+        }
+        fn execute_payment(
+            &mut self,
+            _: &WorkIntent,
+            execution: &arkhe_core::formal_proof::PaymentExecution,
+        ) -> Result<Vec<u8>, String> {
+            assert_eq!(execution.amount_minor, 4200);
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(b"paid".to_vec())
         }
