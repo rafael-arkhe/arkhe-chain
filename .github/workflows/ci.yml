@@ -1,5 +1,10 @@
 name: unified-environment
 on: [push, pull_request, workflow_dispatch]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 jobs:
@@ -22,9 +27,12 @@ jobs:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.96.0
+      - name: Setup Rust CI (1.96.0 + rust-cache + sccache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
         with:
+          toolchain: "1.96.0"
           components: rustfmt, clippy
+          enable-sccache: "true"
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - name: Install pinned nextest binary
@@ -95,8 +103,13 @@ jobs:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.96.0
-        with: { targets: wasm32-unknown-unknown }
+      - name: Setup Rust CI (1.96.0 + wasm32 + wasm-pack + rust-cache + sccache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
+        with:
+          toolchain: "1.96.0"
+          targets: wasm32-unknown-unknown
+          tools: wasm-pack
+          enable-sccache: "true"
       - uses: pnpm/action-setup@v4
         with: { version: 11.25.0 }
       - uses: actions/setup-node@v4
@@ -111,9 +124,6 @@ jobs:
             verification/crates/arkhe-verify-wasm/pkg
             apps/arkhe-intra/public/verifier
           key: wasm-verifier-${{ runner.os }}-${{ hashFiles('verification/crates/arkhe-verify-wasm/**', 'verification/crates/arkhe-verify-core/**', 'Cargo.lock', 'rust-toolchain.toml') }}
-      - name: Install wasm-pack on cache miss
-        if: steps.cache-wasm.outputs.cache-hit != 'true'
-        run: cargo install wasm-pack --locked
       - run: python scripts/record_gate.py node-install -- pnpm install --frozen-lockfile
       - run: python scripts/record_gate.py wasm -- pnpm ensure:wasm
       - name: Share built Node WASM package with downstream jobs
@@ -205,9 +215,13 @@ jobs:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.96.0
+      - name: Setup Rust CI (1.96.0 + rust-cache + sccache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
         with:
+          toolchain: "1.96.0"
           components: rustfmt, clippy
+          workspaces: integration/arkhe-p2p
+          enable-sccache: "true"
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - uses: actions/setup-node@v4
