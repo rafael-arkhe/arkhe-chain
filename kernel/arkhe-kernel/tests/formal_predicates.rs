@@ -167,17 +167,21 @@ fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, St
         .map(|b| format!("{b:02x}"))
         .collect();
     let json = serde_json::json!({"spdxVersion":"SPDX-2.3","dataLicense":"CC0-1.0","SPDXID":"SPDXRef-DOCUMENT","name":"test","documentNamespace":"https://example.test/spdx/1","creationInfo":{"creators":["Tool: test"],"created":"2026-10-22T00:00:00Z"},"documentDescribes":["SPDXRef-root"],"packages":[{"SPDXID":"SPDXRef-root","name":"test","downloadLocation":"NOASSERTION","filesAnalyzed":false,"licenseConcluded":expr,"licenseDeclared":expr,"copyrightText":"test copyright","checksums":[{"algorithm":"SHA256","checksumValue":checksum}]}]});
-    let sbom_issuer = SigningKey::from_bytes(&[52u8; 32]);
+    let issuer_key = SigningKey::from_bytes(&[52u8; 32]);
     let mut input = LicenseInput {
         spdx_json: json.to_string(),
         artifact,
         sbom_signatures: vec![],
     };
-    let sig = sbom_issuer.sign(&input.sbom_origin_message());
-    let sig_hex: String = sig.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let sbom_sig = issuer_key.sign(&input.sbom_origin_message());
+    let sbom_sig_hex: String = sbom_sig
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     input.sbom_signatures.push(SbomIssuerSignature {
         key_id: "sbom-issuer-v1".into(),
-        signature_hex: sig_hex,
+        signature_hex: sbom_sig_hex,
     });
     let gov_key = SigningKey::from_bytes(&[51u8; 32]);
     let registry = governance_signed_registry(&gov_key);
@@ -189,7 +193,7 @@ fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, St
         require_zk: false,
         trusted_sbom_issuers: BTreeMap::from([(
             "sbom-issuer-v1".into(),
-            sbom_issuer.verifying_key().to_bytes(),
+            issuer_key.verifying_key().to_bytes(),
         )]),
         sbom_issuer_threshold: 1,
         zk_config: None,

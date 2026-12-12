@@ -259,14 +259,6 @@ pub fn evaluate(
     if policy.version != 1 || policy.require_zk {
         return Err("unsupported license policy or ZK receipt required");
     }
-    if input.spdx_json.len() > MAX_SBOM_BYTES
-        || input.artifact.len() > MAX_ARTIFACT_BYTES
-        || input.artifact.is_empty()
-        || policy.obligations.is_empty()
-        || policy.obligations.len() > 256
-    {
-        return Err("license input or policy outside bounds");
-    }
     verify_sbom_origin(input, policy)?;
     evaluate_spdx_document(input, &policy.obligations, &policy.permitted_obligations)
 }
