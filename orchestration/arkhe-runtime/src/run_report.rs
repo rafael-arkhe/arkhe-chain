@@ -53,7 +53,7 @@ async fn admit(
 ) -> Result<Json<Value>, (StatusCode, &'static str)> {
     let expected = format!("Bearer {}", e.token);
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&expected) {
-        return Err((StatusCode::UNAUTHORIZED, "authentication required"));
+        return Err((StatusCode::UNAUTHORIZED, "autenticação obrigatória"));
     }
     let worker = report
         .worker_record(&e.actor)
@@ -62,7 +62,7 @@ async fn admit(
         .store
         .commit_verified_worker(&worker)
         .await
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "evidence commit failed"))?;
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "falha ao gravar evidência"))?;
     Ok(Json(
         json!({"record_hash":hash.to_hex(),"module_id":worker.module_id}),
     ))
@@ -90,9 +90,9 @@ impl RunReport {
         ] {
             if !is_id(value) {
                 return Err(match field {
-                    "module_id" => "invalid module_id",
-                    "module_version" => "invalid module_version",
-                    _ => "invalid execution_id",
+                    "module_id" => "module_id inválido",
+                    "module_version" => "module_version inválido",
+                    _ => "execution_id inválido",
                 });
             }
         }

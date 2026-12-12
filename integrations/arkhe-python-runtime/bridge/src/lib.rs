@@ -1,13 +1,20 @@
 //! Import-free ABI for Python/Wasmtime, sharing the existing Rust MMR verifier
 //! and exposing non-blocking fused perception snapshots from `arkhe-perception`.
+#[cfg(feature = "ethercat")]
+pub mod ethercat;
+
+#[cfg(feature = "perception")]
 use arkhe_perception::{
     fuse_proprioceptive_and_vision, FusedPerceptionSnapshot, ImuSample, ProprioceptiveEkf,
     TemporalAlignmentValidator, VisionSnapshot, DEFAULT_MAX_SKEW_NS,
     DEFAULT_VISION_STALE_THRESHOLD_NS,
 };
+#[cfg(feature = "mmr")]
 use arkhe_verify_core::mmr::{verify_proof, ProofStep};
+#[cfg(any(feature = "mmr", feature = "perception"))]
 use serde::Deserialize;
 
+#[cfg(feature = "mmr")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -18,6 +25,7 @@ struct Request {
 }
 
 /// Requisição JSON para fusão não bloqueante de snapshot proprioceptivo + visão via ponte Python.
+#[cfg(feature = "perception")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PerceptionFusionRequest {
@@ -34,6 +42,7 @@ pub struct PerceptionFusionRequest {
 
 /// Executa um passo determinístico do EKF proprioceptivo e funde com o snapshot de visão,
 /// retornando um `FusedPerceptionSnapshot` serializado em JSON para o runtime Python.
+#[cfg(feature = "perception")]
 pub fn fuse_perception_snapshot_json(bytes: &[u8]) -> Result<String, String> {
     let req: PerceptionFusionRequest =
         serde_json::from_slice(bytes).map_err(|e| format!("payload de percepção inválido: {e}"))?;
@@ -63,6 +72,7 @@ pub fn fuse_perception_snapshot_json(bytes: &[u8]) -> Result<String, String> {
         .map_err(|e| format!("falha ao serializar snapshot fundido: {e}"))
 }
 
+#[cfg(feature = "mmr")]
 pub fn verify_json(bytes: &[u8]) -> i32 {
     let Ok(request) = serde_json::from_slice::<Request>(bytes) else {
         return -1;
@@ -81,7 +91,7 @@ pub fn verify_json(bytes: &[u8]) -> i32 {
 
 // Each Python call creates a fresh single-threaded instance. The host owns writes
 // before verification; no borrowed view escapes this function or overlaps a write.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(feature = "mmr", target_arch = "wasm32"))]
 mod abi {
     const CAPACITY: usize = 65_536;
     static mut INPUT: [u8; CAPACITY] = [0; CAPACITY];
@@ -109,7 +119,7 @@ mod abi {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mmr"))]
 mod tests {
     #[test]
     fn real_proof_and_tampering() {

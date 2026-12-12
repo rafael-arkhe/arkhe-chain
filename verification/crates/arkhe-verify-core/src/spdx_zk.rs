@@ -11,14 +11,16 @@
 //!    `artifact_digest`, and `policy_registry_digest` without disclosing raw
 //!    SBOM JSON or artifact bytes to the verifier.
 
+#[cfg(feature = "dev-simulated-zk")]
 use crate::license::{evaluate_spdx_document, MAX_ARTIFACT_BYTES, MAX_SBOM_BYTES};
 use arkhe_core::{
     formal_proof::{
-        LicenseInput, LicensePolicy, SignedLicensePolicyRegistry, ZkLicenseConfig,
-        ZkSpdxPublicInputs, ZkSpdxReceipt,
+        LicenseInput, LicensePolicy, SignedLicensePolicyRegistry, ZkSpdxReceipt,
     },
     Digest32,
 };
+#[cfg(feature = "dev-simulated-zk")]
+use arkhe_core::formal_proof::{ZkLicenseConfig, ZkSpdxPublicInputs};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 pub const CHECKER_ZK: &str = "arkhe/spdx23-obligations/v2-zk";
@@ -26,10 +28,15 @@ pub const CHECKER_ZK: &str = "arkhe/spdx23-obligations/v2-zk";
 const GUEST_PROGRAM_SPEC: &[u8] =
     b"arkhe/spdx23-obligations/v2-zk:spdx-2.3:sha256:ed25519-issuer:ed25519-gov-registry";
 const SBOM_ISSUER_DOMAIN: &[u8] = b"AKG:LICENSE:SBOM-ISSUER:v1\0";
+#[cfg(feature = "dev-simulated-zk")]
 const ZK_WITNESS_DOMAIN: &[u8] = b"AKG:LICENSE:ZK-WITNESS:v2\0";
+#[cfg(feature = "dev-simulated-zk")]
 const ZK_TRACE_DOMAIN: &[u8] = b"AKG:LICENSE:ZK-TRACE:v2\0";
+#[cfg(feature = "dev-simulated-zk")]
 const ZK_CHALLENGE_DOMAIN: &[u8] = b"AKG:LICENSE:ZK-CHALLENGE:v2\0";
+#[cfg(feature = "dev-simulated-zk")]
 const ZK_CONSTRAINT_DOMAIN: &[u8] = b"AKG:LICENSE:ZK-CONSTRAINT:v2\0";
+#[cfg(feature = "dev-simulated-zk")]
 const ZK_RECEIPT_DOMAIN: &[u8] = b"AKG:LICENSE:ZK-RECEIPT:v2\0";
 
 /// Deterministic guest image ID pinned by operators in `ZkLicenseConfig`.
@@ -117,6 +124,7 @@ pub fn verify_sbom_issuer_signature(
         .map_err(|_| "SBOM issuer signature rejected")
 }
 
+#[cfg(feature = "dev-simulated-zk")]
 fn compute_fiat_shamir_challenge(
     guest_image_id: &[u8; 32],
     journal_digest: &Digest32,
@@ -131,6 +139,7 @@ fn compute_fiat_shamir_challenge(
     Digest32::blake3(ZK_CHALLENGE_DOMAIN, &buf).0
 }
 
+#[cfg(feature = "dev-simulated-zk")]
 fn receipt_signing_bytes(receipt: &ZkSpdxReceipt) -> Vec<u8> {
     let mut buf = Vec::with_capacity(ZK_RECEIPT_DOMAIN.len() + 32 * 6);
     buf.extend_from_slice(ZK_RECEIPT_DOMAIN);
@@ -145,6 +154,11 @@ fn receipt_signing_bytes(receipt: &ZkSpdxReceipt) -> Vec<u8> {
 
 /// Execute the `arkhe/spdx23-obligations/v2-zk` zkVM guest program over a private
 /// witness and emit a compact zero-knowledge receipt.
+///
+/// NOTE: Simulated Ed25519 receipts are strictly gated behind the non-production
+/// `dev-simulated-zk` feature flag. Production builds fail closed and require
+/// hardware-attested TEE workers until a real zkVM guest ships.
+#[cfg(feature = "dev-simulated-zk")]
 pub fn prove_spdx_zk(
     witness: &SpdxZkGuestWitness,
     policy: &LicensePolicy,
@@ -257,8 +271,23 @@ pub fn prove_spdx_zk(
     Ok(receipt)
 }
 
+/// Production stub: simulated Ed25519 ZK SPDX proving is disabled unless the
+/// explicit non-production `dev-simulated-zk` feature flag is enabled.
+#[cfg(not(feature = "dev-simulated-zk"))]
+pub fn prove_spdx_zk(
+    _witness: &SpdxZkGuestWitness,
+    _policy: &LicensePolicy,
+    _prover_key: &SigningKey,
+) -> Result<ZkSpdxReceipt, &'static str> {
+    Err("simulated Ed25519 ZK SPDX proving is disabled in production builds; route confidential SBOM checks to hardware-attested TEE workers or enable dev-simulated-zk for local testing")
+}
+
 /// Verify a `ZkSpdxReceipt` against the operator's pinned `LicensePolicy` and
 /// `ZkLicenseConfig` without accessing raw SBOM or artifact bytes.
+///
+/// NOTE: Simulated Ed25519 receipts are strictly gated behind `dev-simulated-zk`.
+/// Production builds reject Ed25519-only receipts.
+#[cfg(feature = "dev-simulated-zk")]
 pub fn verify_spdx_zk_receipt(
     receipt: &ZkSpdxReceipt,
     policy: &LicensePolicy,
@@ -331,4 +360,14 @@ pub fn verify_spdx_zk_receipt(
     prover_key
         .verify_strict(&receipt_signing_bytes(receipt), &sig)
         .map_err(|_| "ZK receipt signature rejected")
+}
+
+/// Production stub: rejects simulated Ed25519 ZK SPDX receipts when `dev-simulated-zk`
+/// is not enabled so production `require_zk` policies never accept Ed25519-only proofs.
+#[cfg(not(feature = "dev-simulated-zk"))]
+pub fn verify_spdx_zk_receipt(
+    _receipt: &ZkSpdxReceipt,
+    _policy: &LicensePolicy,
+) -> Result<(), &'static str> {
+    Err("simulated Ed25519 ZK SPDX receipts are rejected in production builds; enable dev-simulated-zk for non-production testing or use hardware-attested TEE workers")
 }

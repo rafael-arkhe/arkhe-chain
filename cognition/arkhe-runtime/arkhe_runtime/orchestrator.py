@@ -13,7 +13,12 @@ import numpy as np
 from arkhe_runtime.affect import AffectiveController
 from arkhe_runtime.decision import CausalDecisionEngine
 from arkhe_runtime.driver import IntrinsicDriver
-from arkhe_runtime.embodiment import SimulatedBody, decode_obstacle_map, sensory_energy
+from arkhe_runtime.embodiment import (
+    EtherCatHumanoidBody,
+    SimulatedBody,
+    decode_obstacle_map,
+    sensory_energy,
+)
 from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.hierarchy import HierarchicalPlanner
 from arkhe_runtime.lifelong import LifelongProjector
@@ -26,7 +31,12 @@ from arkhe_runtime.transition import MOTOR_ACTIONS, DisagreementCuriosity
 
 
 class AgenticCognitiveCycle:
-    def __init__(self, identity: str = "arkhe-node", encoder_seed: int = 42):
+    def __init__(
+        self,
+        identity: str = "arkhe-node",
+        encoder_seed: int = 42,
+        body: EtherCatHumanoidBody | SimulatedBody | None = None,
+    ):
         self.encoder_seed = encoder_seed
         self.projector = LifelongProjector(lr=0.08, seed=encoder_seed)
         self.curiosity = DisagreementCuriosity(dim=self.projector.state_dim)
@@ -36,7 +46,7 @@ class AgenticCognitiveCycle:
         self.ethics = EthicsModule()
         self.social = TheoryOfMind()
         self.meta = MetaController()
-        self.body = SimulatedBody()
+        self.body = body if body is not None else EtherCatHumanoidBody()
         self.self_model = SelfModel(identity)
         self.causal = CausalDecisionEngine()
         self._previous_latent: np.ndarray | None = None
@@ -239,6 +249,7 @@ class AgenticCognitiveCycle:
             "meta": meta,
             "self_model": broadcast,
             "predicted_next_telemetry": predicted_next,
+            "embodiment_33dof": predicted_next.get("ethercat_33dof"),
             "purge_policy": {"utilities": meu, "selected": purge, "probabilities": probs},
             "sensory_energy": energy,
             "obstacle_count": (

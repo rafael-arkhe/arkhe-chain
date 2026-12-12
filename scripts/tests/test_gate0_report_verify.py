@@ -125,7 +125,7 @@ class Gate0ReportVerifyTests(unittest.TestCase):
             report.write_text(make_valid_report(auditor="rafael-arkhe"), encoding="utf-8")
             result = MOD.validate_gate0_report(report)
             self.assertFalse(result["eligible_to_close_m1"])
-            self.assertTrue(any("forbidden" in e for e in result["errors"]))
+            self.assertTrue(any("proibida" in e for e in result["errors"]))
 
     def test_wrong_checksum_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -133,7 +133,7 @@ class Gate0ReportVerifyTests(unittest.TestCase):
             report.write_text(make_valid_report(sha256="0" * 64), encoding="utf-8")
             result = MOD.validate_gate0_report(report)
             self.assertFalse(result["eligible_to_close_m1"])
-            self.assertTrue(any("SHA-256 mismatch" in e for e in result["errors"]))
+            self.assertTrue(any("Divergência de SHA-256" in e for e in result["errors"]))
 
     def test_wrong_verdict_exit_code_or_overall_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -142,7 +142,7 @@ class Gate0ReportVerifyTests(unittest.TestCase):
             result = MOD.validate_gate0_report(report)
             self.assertFalse(result["eligible_to_close_m1"])
             self.assertEqual(result["verdicts_passed"], 8)
-            self.assertTrue(any("Row #9" in e for e in result["errors"]))
+            self.assertTrue(any("Linha #9" in e for e in result["errors"]))
 
     def test_missing_sigstore_attestation_or_mismatched_bundle_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -160,7 +160,7 @@ class Gate0ReportVerifyTests(unittest.TestCase):
             )
             res2 = MOD.validate_gate0_report(report, attestation_path=bad_bundle)
             self.assertFalse(res2["eligible_to_close_m1"])
-            self.assertTrue(any("subjects do not contain" in e for e in res2["errors"]))
+            self.assertTrue(any("não contêm" in e for e in res2["errors"]))
 
     def test_unchecked_boundaries_are_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -168,7 +168,7 @@ class Gate0ReportVerifyTests(unittest.TestCase):
             report.write_text(make_valid_report(boundary_checked=False), encoding="utf-8")
             result = MOD.validate_gate0_report(report)
             self.assertFalse(result["eligible_to_close_m1"])
-            self.assertTrue(any("Section 4" in e for e in result["errors"]))
+            self.assertTrue(any("Seção 4" in e for e in result["errors"]))
 
     def test_results_md_checksum_loading_and_metadata_validation(self) -> None:
         results_md = ROOT / "docs" / "evidence" / "2026-11-25-phase-b-alpha-release" / "RESULTS.md"
@@ -188,7 +188,7 @@ class Gate0ReportVerifyTests(unittest.TestCase):
             report.write_text(tampered_meta, encoding="utf-8")
             res_bad_meta = MOD.validate_gate0_report(report, results_md_path=results_md)
             self.assertFalse(res_bad_meta["eligible_to_close_m1"])
-            self.assertTrue(any("missing expected commit" in e for e in res_bad_meta["errors"]))
+            self.assertTrue(any("não contém o commit esperado" in e for e in res_bad_meta["errors"]))
 
             # Tamper row command description token and leave untouched expected exit hint
             tampered_row = make_valid_report().replace("admission.json", "fake.json").replace(
@@ -197,8 +197,8 @@ class Gate0ReportVerifyTests(unittest.TestCase):
             report.write_text(tampered_row, encoding="utf-8")
             res_bad_row = MOD.validate_gate0_report(report, results_md_path=results_md)
             self.assertFalse(res_bad_row["eligible_to_close_m1"])
-            self.assertTrue(any("missing expected token 'admission.json'" in e for e in res_bad_row["errors"]))
-            self.assertTrue(any("Row #1 expected exit_code=0" in e for e in res_bad_row["errors"]))
+            self.assertTrue(any("não contém o token esperado 'admission.json'" in e for e in res_bad_row["errors"]))
+            self.assertTrue(any("Linha #1 esperava exit_code=0" in e for e in res_bad_row["errors"]))
 
 
 if __name__ == "__main__":
