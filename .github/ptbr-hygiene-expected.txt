@@ -46,7 +46,6 @@ doc-lang:docs/evidence/2026-10-19T040502Z-runtime-first-trial/REPORT.md
 doc-lang:docs/evidence/2026-10-22-preview1536-preseal-final/REPORT.md
 doc-lang:docs/evidence/2026-10-22-preview1536-preseal/REPORT.md
 doc-lang:docs/evidence/2026-10-24-gravit-review/BENCHMARK.md
-doc-lang:docs/evidence/2026-12-11-postgres-disposable-gate/RESULTS.md
 html-lang:aegis-main/aegis-main/apps/console/android/PlayStore/assets/feature-graphic.html
 html-lang:aegis-main/aegis-main/apps/console/android/PlayStore/assets/play-icon.html
 html-lang:aegis-main/aegis-main/apps/console/build/icon.html
@@ -57,7 +56,6 @@ html-lang:kernel/arkhe-chain/site/index.html
 html-lang:output/ppgi-2027-1/textos/45c2ef5a.html
 html-lang:packaging/skills/claims-ledger-workspace/review-iteration-1.html
 html-lang:packaging/skills/claims-ledger-workspace/review-iteration-2.html
-html-lang:tmp/gravit-handoff-5d9d143f/gravit-2026-10-26/upstream/hosted-docs.html
 html-lang:verification/interop/gravit-2026-10-26/upstream/hosted-docs.html
 pt-pt-term:aegis-main/aegis-main/CLAUDE.md
 pt-pt-term:aegis-main/aegis-main/README.md
@@ -154,21 +152,4 @@ pt-pt-term:stitch_arkhe_cockpit_design_system/stitch_arkhe_cockpit_design_system
 pt-pt-term:stitch_arkhe_os_design_system/stitch_arkhe_os_design_system/design.md
 pt-pt-term:stitch_arkhe_os_design_system/stitch_arkhe_os_design_system/galeria_de_artefactos_grafo_de_mem_ria_ecr_62/code.html
 pt-pt-term:stitch_arkhe_os_design_system/stitch_arkhe_os_design_system/institutional_rigor/DESIGN.md
-pt-pt-term:tmp/jobplan-build-context/integration/arkhe-kya/IMPLEMENTATION-REVIEW.md
-pt-pt-term:tmp/jobplan-build-context/integration/arkhe-kya/PILLAR-GATES.md
-pt-pt-term:tmp/jobplan-build-context/integration/arkhe-kya/README.md
-pt-pt-term:tmp/jobplan-build-context/integration/arkhe-kya/STATUS.md
-pt-pt-term:tmp/jobplan-build-context/integration/arkhe-kya/UPGRADE-REVIEW.md
-pt-pt-term:tmp/jobplan-build-context/integration/arkhe-kya/anchor/README.md
-pt-pt-term:tmp/jobplan-build-context/integration/arkhe-kya/docs/MATURITY.md
-pt-pt-term:tmp/jobplan-build-context/integration/arkhe-kya/docs/MIGRATION.md
-pt-pt-term:tmp/jobplan-build-context/integration/arkhe-kya/docs/PRESENTATION-SCHEMA.md
-pt-pt-term:tmp/jobplan-build-context/integration/arkhe-kya/docs/PUBLICATION.md
-pt-pt-term:tmp/jobplan-build-context/integration/arkhe-kya/docs/adr/ADR-006-verified-path.md
-pt-pt-term:tmp/jobplan-build-context/integration/arkhe-kya/docs/adr/ADR-007-presentation-and-state.md
-pt-pt-term:tmp/jobplan-build-context/integration/arkhe-kya/identity/REVIEW-INPUT.md
-pt-pt-term:tmp/jobplan-build-context/integration/arkhe-p2p/DEPENDENCY-REVIEW.md
-pt-pt-term:tmp/jobplan-build-context/integration/arkhe-p2p/README.md
-pt-pt-term:tmp/jobplan-build-context/integration/arkhe-p2p/phase0/README.md
-pt-pt-term:tmp/jobplan-build-context/integration/arkhe-pix/README.md
 pt-pt-term:verification/arkhe-native-control-lab/README.md

@@ -163,7 +163,7 @@ jobs:
           $ver = "${{ steps.ver.outputs.version }}"
           $distName = "Arkhe-$ver-windows-x64"
           python packaging/windows/verify-artifacts.py "dist/$distName.zip" "$env:RUNNER_TEMP/verify-extract"
-          $extracted = "$env:RUNNER_TEMP/verify-extract/$distName/$distName"
+          $extracted = "$env:RUNNER_TEMP/verify-extract/$distName"
           foreach ($bin in @("Arkhe.exe", "arkhe-cli.exe", "bin/arkhe-ollama.exe", "bin/arkhe-verify.exe")) {
             $sig = Get-AuthenticodeSignature (Join-Path $extracted $bin)
             if ($sig.Status -ne "Valid") {
@@ -171,13 +171,15 @@ jobs:
               exit 1
             }
           }
-          foreach ($installer in @("dist/$distName.msi", "dist/velopack/Arkhe-$env:ARKHE_RELEASE_CHANNEL-Setup.exe")) {
-            if (Test-Path $installer) {
-              $sig = Get-AuthenticodeSignature $installer
-              if ($sig.Status -ne "Valid") {
-                Write-Error "Invalid Authenticode signature for $installer: $($sig.Status)"
-                exit 1
-              }
+          foreach ($installer in @("dist/$distName.msi", "dist/velopack/ArkheIntra-$env:ARKHE_RELEASE_CHANNEL-Setup.exe")) {
+            if (-not (Test-Path $installer)) {
+              Write-Error "Missing expected signed installer: $installer"
+              exit 1
+            }
+            $sig = Get-AuthenticodeSignature $installer
+            if ($sig.Status -ne "Valid") {
+              Write-Error "Invalid Authenticode signature for $installer: $($sig.Status)"
+              exit 1
             }
           }
           # Smoke test upgrade/data-preservation invariant with isolated data directory

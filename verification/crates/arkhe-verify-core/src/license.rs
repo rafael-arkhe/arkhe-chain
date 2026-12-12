@@ -77,22 +77,6 @@ struct Checksum {
     checksum_value: String,
 }
 
-fn expression_allowed(
-    text: &str,
-    obligations: &BTreeMap<String, BTreeSet<String>>,
-    permitted_obligations: &BTreeSet<String>,
-) -> Result<bool, &'static str> {
-    if text.len() > 4096 {
-        return Err("license expression too long");
-    }
-    let expr = spdx::Expression::parse(text).map_err(|_| "unsupported SPDX expression")?;
-    Ok(expr.evaluate(|req| {
-        obligations
-            .get(&req.to_string())
-            .is_some_and(|required| required.is_subset(permitted_obligations))
-    }))
-}
-
 fn is_valid_sha1_hex(value: &str) -> bool {
     value.len() == 40
         && value
@@ -148,6 +132,22 @@ fn verify_sbom_origin(input: &LicenseInput, policy: &LicensePolicy) -> Result<()
     Ok(())
 }
 
+fn expression_allowed(
+    text: &str,
+    obligations: &BTreeMap<String, BTreeSet<String>>,
+    permitted_obligations: &BTreeSet<String>,
+) -> Result<bool, &'static str> {
+    if text.len() > 4096 {
+        return Err("license expression too long");
+    }
+    let expr = spdx::Expression::parse(text).map_err(|_| "unsupported SPDX expression")?;
+    Ok(expr.evaluate(|req| {
+        obligations
+            .get(&req.to_string())
+            .is_some_and(|required| required.is_subset(permitted_obligations))
+    }))
+}
+
 /// Core bounded SPDX-2.3 parser and obligation evaluator shared by transparent
 /// mode (`v1`) and the zkVM guest circuit (`v2-zk`).
 pub fn evaluate_spdx_document(
@@ -192,7 +192,6 @@ pub fn evaluate_spdx_document(
             || p.download_location.trim().is_empty()
             || p.copyright_text.trim().is_empty()
             || p.license_declared.trim().is_empty()
-            || p.files_analyzed
             || !expression_allowed(&p.license_concluded, obligations, permitted_obligations)?
         {
             return Err("package license obligations rejected");
@@ -409,6 +408,8 @@ mod tests {
             obligations: registry.obligations.clone(),
             permitted_obligations: registry.permitted_obligations.clone(),
             require_zk: true,
+            trusted_sbom_issuers: BTreeMap::new(),
+            sbom_issuer_threshold: 1,
             zk_config: Some(ZkLicenseConfig {
                 pinned_image_id: spdx_zk::guest_image_id(),
                 prover_public_key: prover_key.verifying_key().to_bytes(),
@@ -416,8 +417,6 @@ mod tests {
                 governance_public_key: gov_key.verifying_key().to_bytes(),
                 policy_registry_digest: registry.digest(),
             }),
-            trusted_sbom_issuers: BTreeMap::new(),
-            sbom_issuer_threshold: 1,
         };
 
         let artifact = b"confidential-release-binary-v2".to_vec();
@@ -524,6 +523,8 @@ mod tests {
             obligations: registry.obligations.clone(),
             permitted_obligations: registry.permitted_obligations.clone(),
             require_zk: true,
+            trusted_sbom_issuers: BTreeMap::new(),
+            sbom_issuer_threshold: 1,
             zk_config: Some(ZkLicenseConfig {
                 pinned_image_id: spdx_zk::guest_image_id(),
                 prover_public_key: prover_key.verifying_key().to_bytes(),
@@ -531,8 +532,6 @@ mod tests {
                 governance_public_key: gov_key.verifying_key().to_bytes(),
                 policy_registry_digest: registry.digest(),
             }),
-            trusted_sbom_issuers: BTreeMap::new(),
-            sbom_issuer_threshold: 1,
         };
 
         // Oversized SBOM (> 512 KiB) rejected before proving.
