@@ -137,8 +137,7 @@ fn unusable_policy_is_an_infrastructure_failure_not_a_decision() {
 
 #[test]
 fn emergency_stop_forces_reject_over_every_resolution() {
-    let mut gate = ContainmentGate::new(DevPolicyResolver);
-    gate.set_emergency_stop(true);
+    let gate = ContainmentGate::new_halted(DevPolicyResolver);
     let ok = source(Ok(dco_policy()));
     for (s, t) in [
         (&ok, "HEARTBEAT"),

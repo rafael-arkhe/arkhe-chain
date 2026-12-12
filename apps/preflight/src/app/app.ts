@@ -15,7 +15,7 @@ import {I18nService} from './services/i18n.service';
 import {SOLANA_CLUSTERS, SolanaCluster} from './models/solana.types';
 import {buildSampleScenarios, SampleScenario} from './services/sample-ledgers';
 import {clopperPearsonUpper, sha256Sync, base58Encode} from './services/crypto-utils';
-import {VERIFIER_METADATA} from '../verifier-metadata';
+import {PREFLIGHT_VERSION} from './preflight-version';
 
 export type NavGroup = 'verification' | 'proofs' | 'solana' | 'tools';
 
@@ -59,10 +59,10 @@ export interface MmrEdgeVisual {
   }
 })
 export class App {
-  readonly verifierMetadata = VERIFIER_METADATA;
   private verifier = inject(ArkheVerifierService);
   readonly solanaService = inject(SolanaWeb3Service);
   readonly i18n = inject(I18nService);
+  readonly preflightVersion = PREFLIGHT_VERSION;
 
   // Web3 & Solana signals
   readonly solanaCluster = this.solanaService.selectedCluster;
@@ -92,9 +92,9 @@ export class App {
   readonly online = signal<boolean>(false);
   readonly solanaRpcUrl = signal<string>('https://api.devnet.solana.com');
 
-  // Version metadata synchronized with /api/health (defaults from canonical VERIFIER_METADATA)
-  readonly appVersion = signal<string>(VERIFIER_METADATA.version);
-  readonly releaseDate = signal<string>(VERIFIER_METADATA.releaseDateLabel);
+  // Version metadata synchronized with /api/health (defaults from shared PREFLIGHT_VERSION manifest)
+  readonly appVersion = signal<string>(PREFLIGHT_VERSION.version);
+  readonly releaseDate = signal<string>(PREFLIGHT_VERSION.releaseDateDisplay);
 
   // Ledger state
   readonly currentLedger = signal<ArkheLedger>(this.scenarios()[0].ledger);

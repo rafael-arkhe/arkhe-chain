@@ -666,6 +666,7 @@ impl DispatchJournal for PgDispatchJournal {
         operation: Digest32,
         binding: Digest32,
         closed_mandate: Digest32,
+        nonce: Option<Digest32>,
     ) -> Result<Reservation, String> {
         let handle = self.handle.clone();
         tokio::task::block_in_place(|| {
@@ -674,7 +675,7 @@ impl DispatchJournal for PgDispatchJournal {
                 operation,
                 binding,
                 Some(closed_mandate),
-                None,
+                nonce,
             ))
         })
     }
