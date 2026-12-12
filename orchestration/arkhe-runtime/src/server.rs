@@ -6,14 +6,16 @@ use crate::{
     calibration::{self, CalibrationEndpoint, CalibrationProjectionService, DEFAULT_MINIMUM_SAMPLES},
     http_error::{resolve_locale, HttpApiError},
     http_routes,
+    lean_bridge::{AgiStateMetrics, FormalKernelVerifier, FormalVerdictRecord},
     pg_broker::PgDispatchJournal,
     policy::RuntimePolicyResolver,
     run_report::{self, RunEndpoint},
     task_admission::{self, TaskEndpoint},
     Runtime, WorkCommitError,
 };
+use arkhe_cognition_bridge::{PythonCognitionBridge, TelemetryInput};
 use arkhe_core::{
-    evidence::{EvidenceEnvelope, EvidenceReader},
+    evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
     review::{HumanReviewEvidence, ReviewDecision},
     work::{WorkIntent, WorkIntentType},
     worker::WorkerExecutionRecord,
@@ -26,6 +28,10 @@ use arkhe_kernel::{
     classify, AuthorizationDecision, Classification,
 };
 use arkhe_l10n::Locale;
+use arkhe_verify_core::pipeline_receipt::{
+    EXECUTION_RECEIPT_ENVELOPE_DOMAIN, KIND_COGNITIVE_PROPOSAL, KIND_EXECUTION_RECEIPT,
+    KIND_FORMAL_VERDICT, KIND_WORK_AUTHORIZATION,
+};
 use arkhe_wormgraph::{postgres::PgWormGraph, retention::RetentionPolicy};
 use axum::{
     extract::{DefaultBodyLimit, Path, State},
@@ -55,6 +61,8 @@ pub struct LiveState {
     pub actor: String,
     pub retention: RetentionPolicy,
     pub dispatch: Option<Arc<LiveDispatchPipeline>>,
+    pub cognition_bridge: Option<PythonCognitionBridge>,
+    pub formal_verifier: Option<Arc<dyn FormalKernelVerifier>>,
 }
 
 type ApiError = HttpApiError;
@@ -149,7 +157,12 @@ async fn retention(
 #[serde(deny_unknown_fields)]
 pub struct ProposedWork {
     pub intent: WorkIntent,
-    pub worker_record: WorkerExecutionRecord,
+    #[serde(default)]
+    pub worker_record: Option<WorkerExecutionRecord>,
+    #[serde(default)]
+    pub telemetry: Option<TelemetryInput>,
+    #[serde(default)]
+    pub formal_state: Option<AgiStateMetrics>,
     #[serde(default)]
     pub review_decision: Option<ReviewDecision>,
     #[serde(default)]
@@ -172,14 +185,144 @@ async fn commit(
         ));
     }
 
+    // Layer 1: Optional bounded cognitive proposal via PythonCognitionBridge.
+    let mut cognitive_proposal_hash: Option<Digest32> = None;
+    let mut derived_formal_state: Option<AgiStateMetrics> = work.formal_state;
+    let worker_record = if let Some(telemetry) = work.telemetry {
+        let Some(bridge) = s.cognition_bridge.clone() else {
+            return Err(HttpApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "COGNITION_BRIDGE_UNAVAILABLE",
+                "http.error.COGNITION_BRIDGE_UNAVAILABLE",
+            ));
+        };
+        let eval = s
+            .runtime
+            .evaluate_cognitive_proposal_async(
+                bridge,
+                work.intent.clone(),
+                telemetry,
+                s.policy.clone(),
+            )
+            .await;
+        let cog_hash = eval.proposal.proposal_digest;
+        s.store
+            .append_verified(EvidenceEnvelope {
+                record_hash: cog_hash,
+                kind: KIND_COGNITIVE_PROPOSAL.into(),
+                subject: work.intent.digest(),
+                payload_digest: eval.record.digest(),
+                policy_digest: Some(s.policy.policy_digest),
+                causal_parents: eval.record.evidence_refs.clone(),
+            })
+            .await
+            .map_err(|_| {
+                HttpApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    locale,
+                    "EVIDENCE_COMMIT_FAILED",
+                    "http.error.EVIDENCE_COMMIT_FAILED",
+                )
+            })?;
+        cognitive_proposal_hash = Some(cog_hash);
+        if derived_formal_state.is_none() {
+            derived_formal_state =
+                Some(AgiStateMetrics::from_cognitive_proposal(&eval.proposal).map_err(|_| {
+                    HttpApiError::new(
+                        StatusCode::FORBIDDEN,
+                        locale,
+                        "FORMAL_VERIFICATION_REJECTED",
+                        "http.error.FORMAL_VERIFICATION_REJECTED",
+                    )
+                })?);
+        }
+        work.worker_record.unwrap_or(eval.record)
+    } else {
+        work.worker_record.ok_or_else(|| {
+            HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                locale,
+                "MISSING_WORKER_OR_TELEMETRY",
+                "http.error.MISSING_WORKER_OR_TELEMETRY",
+            )
+        })?
+    };
+
     if classify(&work.intent.intent_type) == Classification::Protected {
         let now = current_unix_secs(locale)?;
+
+        // Layer 2: Lean 4 formal verification before ContainmentGate authorization.
+        let mut formal_verdict_hash: Option<Digest32> = None;
+        let mut formal_verdict_str: Option<String> = None;
+        if let Some(state) = derived_formal_state {
+            let Some(verifier) = &s.formal_verifier else {
+                return Err(HttpApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    locale,
+                    "FORMAL_VERIFIER_UNAVAILABLE",
+                    "http.error.FORMAL_VERIFIER_UNAVAILABLE",
+                ));
+            };
+            let verdict = verifier.verify_state(&state).map_err(|_| {
+                HttpApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    locale,
+                    "FORMAL_VERIFIER_UNAVAILABLE",
+                    "http.error.FORMAL_VERIFIER_UNAVAILABLE",
+                )
+            })?;
+            let proposal_ref = cognitive_proposal_hash.unwrap_or_else(|| worker_record.digest());
+            let formal_record = FormalVerdictRecord {
+                intent_digest: work.intent.digest(),
+                proposal_digest: proposal_ref,
+                state,
+                verdict,
+            };
+            let f_hash = formal_record.digest();
+            let mut f_parents = Vec::new();
+            if let Some(c_hash) = cognitive_proposal_hash {
+                f_parents.push(c_hash);
+            }
+            s.store
+                .append_verified(EvidenceEnvelope {
+                    record_hash: f_hash,
+                    kind: KIND_FORMAL_VERDICT.into(),
+                    subject: work.intent.digest(),
+                    payload_digest: f_hash,
+                    policy_digest: Some(s.policy.policy_digest),
+                    causal_parents: f_parents,
+                })
+                .await
+                .map_err(|_| {
+                    HttpApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        locale,
+                        "EVIDENCE_COMMIT_FAILED",
+                        "http.error.EVIDENCE_COMMIT_FAILED",
+                    )
+                })?;
+            if !verdict.is_ok() {
+                return Err(HttpApiError::new(
+                    StatusCode::FORBIDDEN,
+                    locale,
+                    "FORMAL_VERIFICATION_REJECTED",
+                    "http.error.FORMAL_VERIFICATION_REJECTED",
+                )
+                .with_field("formal_verdict", Value::String(verdict.to_string()))
+                .with_field("formal_verdict_hash", Value::String(f_hash.to_hex())));
+            }
+            formal_verdict_hash = Some(f_hash);
+            formal_verdict_str = Some(verdict.to_string());
+        }
+
+        // Layer 3: Containment (`Gate::decide` + `ContainmentGate`).
         let authorization_ref = match s
             .runtime
             .authorize_protected_work(
                 s.store.as_ref(),
                 &work.intent,
-                &work.worker_record,
+                &worker_record,
                 &s.policy,
                 work.review_decision.as_ref(),
                 work.human_review.as_ref(),
@@ -188,7 +331,26 @@ async fn commit(
             .await
         {
             AuthorizationDecision::Allow { authorization_ref } => authorization_ref,
-            AuthorizationDecision::Reject { .. } => {
+            AuthorizationDecision::Reject { reason } => {
+                let denial_hash = Digest32::blake3(
+                    b"AKG:RUNTIME:CONTAINMENT_DENIAL:v1\0",
+                    format!("{}:{}", work.intent.digest().to_hex(), reason).as_bytes(),
+                );
+                let mut denial_parents = Vec::new();
+                if let Some(f_hash) = formal_verdict_hash {
+                    denial_parents.push(f_hash);
+                }
+                let _ = s
+                    .store
+                    .append_verified(EvidenceEnvelope {
+                        record_hash: denial_hash,
+                        kind: "containment-denial".into(),
+                        subject: work.intent.digest(),
+                        payload_digest: worker_record.digest(),
+                        policy_digest: Some(s.policy.policy_digest),
+                        causal_parents: denial_parents,
+                    })
+                    .await;
                 return Err(HttpApiError::new(
                     StatusCode::FORBIDDEN,
                     locale,
@@ -198,7 +360,13 @@ async fn commit(
             }
         };
 
-        let mut causal_parents = vec![work.worker_record.digest()];
+        // Layer 4: Provenance commit in PgWormGraph.
+        let mut causal_parents = vec![worker_record.digest()];
+        if let Some(f_hash) = formal_verdict_hash {
+            if !causal_parents.contains(&f_hash) {
+                causal_parents.push(f_hash);
+            }
+        }
         if let Some(human) = &work.human_review {
             let h = human.attestation.digest();
             if !causal_parents.contains(&h) {
@@ -211,9 +379,9 @@ async fn commit(
                 &work.intent,
                 EvidenceEnvelope {
                     record_hash: authorization_ref,
-                    kind: "work-authorization".into(),
+                    kind: KIND_WORK_AUTHORIZATION.into(),
                     subject: work.intent.digest(),
-                    payload_digest: work.worker_record.digest(),
+                    payload_digest: worker_record.digest(),
                     policy_digest: Some(s.policy.policy_digest),
                     causal_parents,
                 },
@@ -231,9 +399,24 @@ async fn commit(
         let mut response = json!({
             "record_hash": receipt.to_hex(),
             "intent_digest": work.intent.digest().to_hex(),
-            "worker_digest": work.worker_record.digest().to_hex(),
+            "worker_digest": worker_record.digest().to_hex(),
         });
+        if let Some(obj) = response.as_object_mut() {
+            if let Some(c_hash) = cognitive_proposal_hash {
+                obj.insert(
+                    "cognitive_proposal_hash".into(),
+                    Value::String(c_hash.to_hex()),
+                );
+            }
+            if let Some(f_hash) = formal_verdict_hash {
+                obj.insert("formal_verdict_hash".into(), Value::String(f_hash.to_hex()));
+            }
+            if let Some(v) = formal_verdict_str {
+                obj.insert("formal_verdict".into(), Value::String(v));
+            }
+        }
 
+        // Layer 5: Host-side execution via LiveDispatchPipeline.
         if let Some(dispatch) = &s.dispatch {
             dispatch
                 .journal
@@ -305,8 +488,27 @@ async fn commit(
                     out
                 }
             };
-            let exec_receipt_digest =
-                Digest32::blake3(b"AKG:RUNTIME:RECEIPT:v1\0", &exec_receipt).to_hex();
+            let exec_receipt_hash =
+                Digest32::blake3(EXECUTION_RECEIPT_ENVELOPE_DOMAIN, &exec_receipt);
+            s.store
+                .append_verified(EvidenceEnvelope {
+                    record_hash: exec_receipt_hash,
+                    kind: KIND_EXECUTION_RECEIPT.into(),
+                    subject: work.intent.digest(),
+                    payload_digest: exec_receipt_hash,
+                    policy_digest: Some(s.policy.policy_digest),
+                    causal_parents: vec![authorization_ref],
+                })
+                .await
+                .map_err(|_| {
+                    HttpApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        locale,
+                        "EVIDENCE_COMMIT_FAILED",
+                        "http.error.EVIDENCE_COMMIT_FAILED",
+                    )
+                })?;
+            let exec_receipt_digest = exec_receipt_hash.to_hex();
             if let Some(obj) = response.as_object_mut() {
                 obj.insert(
                     "execution_receipt_digest".into(),
@@ -324,7 +526,7 @@ async fn commit(
 
     let receipt = s
         .runtime
-        .commit_proposed_work(&*s.store, &work.intent, &work.worker_record, &s.policy)
+        .commit_proposed_work(&*s.store, &work.intent, &worker_record, &s.policy)
         .await
         .map_err(|e| match e {
             WorkCommitError::Rejected(_) => HttpApiError::new(
@@ -343,7 +545,7 @@ async fn commit(
     Ok(Json(json!({
         "record_hash": receipt.to_hex(),
         "intent_digest": work.intent.digest().to_hex(),
-        "worker_digest": work.worker_record.digest().to_hex()
+        "worker_digest": worker_record.digest().to_hex()
     })))
 }
 
@@ -458,8 +660,8 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
         get(retention),
     )
     .with_state(state)
-    .merge(calibration)
     .merge(runs)
     .merge(tasks)
+    .merge(calibration)
     .layer(DefaultBodyLimit::max(262144))
 }
