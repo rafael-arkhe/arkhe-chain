@@ -2,7 +2,7 @@
 import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ShieldCheck,
   Search,
@@ -11,50 +11,89 @@ import {
   FileText,
   ScanLine,
   Fingerprint,
-  Sparkles,
   LogOut,
-  ChevronRight,
+  ChevronDown,
+  Check,
   Menu,
   X,
   KeyRound,
-  PanelsTopLeft,
+  FolderOpen,
+  Users,
+  Settings,
+  Landmark,
+  Layers3,
+  FileCheck2,
+  Plug,
   Layers,
 } from 'lucide-react';
+import {
+  SURFACES,
+  SURFACE_PALETTES,
+  resolveSurfaceFromPathname,
+  type SurfaceId,
+} from '@arkhe/ui-tokens';
 import { api } from '@/lib/client';
-import { useUi } from '@/lib/ui-store';
+import { useUi, type GovTab } from '@/lib/ui-store';
 import type { User, Dashboard } from '@/lib/types';
+import type { EnterpriseState, Preferences } from '@/lib/enterprise-types';
 import { Badge, Notice } from './ui';
 
-const sections = [
-  {
-    label: 'Superfícies',
-    links: [
-      ['/govtech', 'Arkhe GovTech', Scale],
-      ['/enterprise', 'Arkhe Enterprise', ShieldCheck],
-    ],
-  },
-  {
-    label: 'Trabalho',
-    links: [
-      ['/', 'Governança', LayoutDashboard],
-      ['/juridico', 'Jurídico & Compliance', Scale],
-      ['/documentos', 'Documentos', FileText],
-      ['/verificar', 'Verificação offline', ScanLine],
-      ['/auditoria', 'Trilha de auditoria', Fingerprint],
-      ['/assistente', 'Inteligência local', Sparkles],
-      ['/credenciais', 'Identidade & credenciais', KeyRound],
-    ],
-  },
-  {
-    label: 'Evolução',
-    links: [
-      ['/desenvolvimento', 'Desenvolvimento Arkhe', Sparkles],
-      ['/bancada', 'Bancada Arkhe', PanelsTopLeft],
-      ['/avaliacoes', 'Avaliações de capacidade', Fingerprint],
-      ['/cockpit', 'Componentes · Cockpit', Layers],
-    ],
-  },
+const SHOW_COCKPIT_DEV =
+  process.env.NODE_ENV !== 'production' ||
+  process.env.NEXT_PUBLIC_ARKHE_DEV_COCKPIT === '1';
+
+const CORE_LINKS = [
+  ['/', 'Governança', LayoutDashboard],
+  ['/documentos', 'Documentos', FileText],
+  ['/juridico', 'Jurídico & Compliance', Scale],
+  ['/verificar', 'Verificação offline', ScanLine],
+  ['/auditoria', 'Trilha de auditoria', Fingerprint],
+  ['/credenciais', 'Identidade & credenciais', KeyRound],
 ] as const;
+
+const ENTERPRISE_LINKS = [
+  ['/enterprise', 'Evidências', FolderOpen],
+  ['/enterprise/perfis', 'Setor & personas', Users],
+  ['/verificar/e02', 'Verificador E02', ShieldCheck],
+  ['/enterprise/onboarding', 'Configuração', Settings],
+] as const;
+
+const GOVTECH_GROUPS: readonly {
+  label: string;
+  items: readonly { tab: GovTab; label: string; Icon: typeof Landmark; matches: readonly GovTab[] }[];
+}[] = [
+  {
+    label: 'Operação',
+    items: [
+      { tab: 'overview', label: 'Visão geral', Icon: Landmark, matches: ['overview'] },
+      { tab: 'cases', label: 'Processos', Icon: Layers3, matches: ['cases'] },
+      { tab: 'queue', label: 'Aprovações', Icon: FileCheck2, matches: ['queue', 'execution'] },
+    ],
+  },
+  {
+    label: 'Governança',
+    items: [
+      { tab: 'policies', label: 'Políticas & alçadas', Icon: Scale, matches: ['policies'] },
+      { tab: 'evidence', label: 'Evidências', Icon: Fingerprint, matches: ['evidence'] },
+    ],
+  },
+  {
+    label: 'Qualificação',
+    items: [
+      {
+        tab: 'connectors',
+        label: 'Qualificação',
+        Icon: Plug,
+        matches: ['connectors', 'pilot', 'verify'],
+      },
+    ],
+  },
+];
+
+function surfaceIcon(surface: SurfaceId) {
+  if (surface === 'govtech') return Landmark;
+  return ShieldCheck;
+}
 
 function initials(name: string): string {
   return name
@@ -65,15 +104,78 @@ function initials(name: string): string {
     .join('');
 }
 
+function EnterpriseSidebarPersona() {
+  const queryClient = useQueryClient();
+  const query = useQuery({
+    queryKey: ['enterprise'],
+    queryFn: () => api<EnterpriseState>('enterprise'),
+  });
+  const mutation = useMutation({
+    mutationFn: (value: Preferences) => api<Preferences>('enterprise/personas', value),
+    onSuccess: preferences =>
+      queryClient.setQueryData<EnterpriseState>(['enterprise'], previous =>
+        previous ? { ...previous, preferences } : previous,
+      ),
+  });
+
+  if (!query.data) return null;
+  const data = query.data;
+  const activePersona =
+    data.personas.find(item => item.id === data.preferences.active) || data.personas[0];
+  const availablePersonas = data.personas.filter(item =>
+    data.preferences.available.includes(item.id),
+  );
+
+  return (
+    <div className="sidebar-persona">
+      <label className="sidebar-persona-label" htmlFor="sidebar-persona-select">
+        Sua persona
+      </label>
+      <div className="sidebar-persona-select-wrap">
+        <select
+          id="sidebar-persona-select"
+          aria-label="Persona ativa"
+          disabled={mutation.isPending}
+          value={activePersona.id}
+          onChange={event =>
+            mutation.mutate({ ...data.preferences, active: event.target.value })
+          }
+        >
+          {availablePersonas.map(item => (
+            <option key={item.id} value={item.id}>
+              {item.name}
+            </option>
+          ))}
+        </select>
+        <ChevronDown size={15} className="sidebar-persona-chevron" aria-hidden="true" />
+      </div>
+      {mutation.isError ? (
+        <p className="sidebar-persona-error" role="alert">
+          {mutation.error.message}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 export function Shell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname(),
     router = useRouter(),
     queryClient = useQueryClient();
   const [menuOpen, setMenuOpen] = useState(false),
+    [switcherOpen, setSwitcherOpen] = useState(false),
     [logoutError, setLogoutError] = useState('');
   const searchInput = useRef<HTMLInputElement>(null);
+  const switcherRef = useRef<HTMLDivElement>(null);
   const search = useUi(s => s.search),
-    setSearch = useUi(s => s.setSearch);
+    setSearch = useUi(s => s.setSearch),
+    govTab = useUi(s => s.govTab),
+    selectGovTabFromSidebar = useUi(s => s.selectGovTabFromSidebar);
+
+  const activeSurface: SurfaceId = resolveSurfaceFromPathname(pathname);
+  const currentSurface = SURFACE_PALETTES[activeSurface];
+  const ActiveSurfaceIcon = surfaceIcon(activeSurface);
+
   const publicAccess =
     pathname === '/login' ||
     pathname === '/registro' ||
@@ -93,13 +195,19 @@ export function Shell({ children }: { children: React.ReactNode }) {
   });
 
   useEffect(() => {
+    document.documentElement.dataset.surface = activeSurface;
+  }, [activeSurface]);
+
+  useEffect(() => {
     setMenuOpen(false);
+    setSwitcherOpen(false);
   }, [pathname]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape' && menuOpen) {
-        setMenuOpen(false);
+      if (event.key === 'Escape') {
+        if (switcherOpen) setSwitcherOpen(false);
+        if (menuOpen) setMenuOpen(false);
       }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         if (searchInput.current) {
@@ -109,14 +217,27 @@ export function Shell({ children }: { children: React.ReactNode }) {
         }
       }
     }
+    function onPointerDown(event: MouseEvent) {
+      if (
+        switcherOpen &&
+        switcherRef.current &&
+        !switcherRef.current.contains(event.target as Node)
+      ) {
+        setSwitcherOpen(false);
+      }
+    }
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [menuOpen]);
+    window.addEventListener('mousedown', onPointerDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('mousedown', onPointerDown);
+    };
+  }, [menuOpen, switcherOpen]);
 
   if (publicAccess) return <>{children}</>;
   if (user.isPending)
     return (
-      <main className="loading" role="status">
+      <main className="loading" role="status" data-surface={activeSurface}>
         <span className="spinner" aria-hidden="true" />
         <strong>Abrindo seu ambiente</strong>
         <p>Consultando sua sessão e preparando os documentos.</p>
@@ -124,7 +245,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
     );
   if (!user.data)
     return (
-      <main className="loading">
+      <main className="loading" data-surface={activeSurface}>
         <ShieldCheck size={40} />
         <h1>Seu ambiente verificável</h1>
         <p>Entre para acessar documentos e evidências.</p>
@@ -136,44 +257,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
         </Link>
       </main>
     );
-  if (pathname.startsWith('/govtech'))
-    return (
-      <>
-        <a className="skip" href="#conteudo">
-          Pular para o conteúdo
-        </a>
-        <div className="gov-account-bar">
-          <Link href="/">← Ambiente Arkhe</Link>
-          <span>
-            {user.data.name} ·{' '}
-            {user.data.role === 'owner'
-              ? 'Governança'
-              : user.data.role === 'reviewer'
-                ? 'Revisão'
-                : 'Autoria'}
-          </span>
-          <button
-            type="button"
-            onClick={async () => {
-              try {
-                await api('logout', {});
-                queryClient.clear();
-                router.push('/login');
-              } catch {
-                setLogoutError('Falha ao encerrar sessão.');
-              }
-            }}
-          >
-            Sair
-          </button>
-        </div>
-        {logoutError && <p role="alert">{logoutError}</p>}
-        <main id="conteudo">{children}</main>
-      </>
-    );
 
   return (
-    <>
+    <div className="arkhe-shell" data-surface={activeSurface}>
       <a className="skip" href="#conteudo">
         Pular para o conteúdo
       </a>
@@ -190,7 +276,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
         </button>
         <Link className="brand" href="/">
           <span>
-            <ShieldCheck size={26} />
+            <ShieldCheck size={24} />
           </span>
           Arkhe<span className="brand-light">-Intra</span>
         </Link>
@@ -278,37 +364,158 @@ export function Shell({ children }: { children: React.ReactNode }) {
       </div>
       <div className="workspace">
         <aside id="primary-sidebar" className="sidebar" data-open={menuOpen}>
-          <p className="eyebrow">WORKPLACE FIDUCIÁRIO</p>
-          <nav aria-label="Navegação principal">
-            {sections.map(section => (
-              <div className="nav-group" key={section.label}>
-                <p className="nav-section">{section.label}</p>
-                <div className="nav-links">
-                  {section.links.map(([href, label, Icon]) => {
-                    const active = href === '/' ? pathname === '/' : pathname.startsWith(href);
-                    return (
-                      <Link
-                        key={href}
-                        href={href}
-                        onClick={() => setMenuOpen(false)}
-                        aria-current={active ? 'page' : undefined}
-                        className={active ? 'active' : ''}
-                      >
-                        <Icon size={19} />
-                        <span>{label}</span>
-                        <ChevronRight size={13} className="nav-chevron" />
-                      </Link>
-                    );
-                  })}
-                </div>
+          <div className="surface-switcher" ref={switcherRef}>
+            <button
+              type="button"
+              className="surface-switcher-trigger"
+              aria-haspopup="menu"
+              aria-expanded={switcherOpen}
+              aria-label={`Trocar superfície ativa: ${currentSurface.name}`}
+              onClick={() => setSwitcherOpen(open => !open)}
+            >
+              <span className="surface-switcher-badge" aria-hidden="true">
+                <ActiveSurfaceIcon size={18} />
+              </span>
+              <span className="surface-switcher-copy">
+                <strong>{currentSurface.name}</strong>
+                <small>{currentSurface.subtitle}</small>
+              </span>
+              <ChevronDown
+                size={16}
+                className={switcherOpen ? 'surface-switcher-chevron open' : 'surface-switcher-chevron'}
+                aria-hidden="true"
+              />
+            </button>
+            {switcherOpen ? (
+              <div className="surface-switcher-menu" role="menu" aria-label="Superfícies Arkhe">
+                {SURFACES.map(surface => {
+                  const selected = surface.id === activeSurface;
+                  return (
+                    <button
+                      key={surface.id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      className={selected ? 'surface-switcher-item selected' : 'surface-switcher-item'}
+                      data-surface-option={surface.id}
+                      onClick={() => {
+                        setSwitcherOpen(false);
+                        setMenuOpen(false);
+                        if (surface.id === 'govtech') {
+                          selectGovTabFromSidebar('overview');
+                        }
+                        if (pathname !== surface.href) {
+                          router.push(surface.href);
+                        }
+                      }}
+                    >
+                      <span>
+                        <strong>{surface.name}</strong>
+                        <small>{surface.subtitle}</small>
+                      </span>
+                      {selected ? <Check size={16} aria-hidden="true" /> : null}
+                    </button>
+                  );
+                })}
               </div>
-            ))}
-          </nav>
-          <div className="sidebar-note">
-            <ShieldCheck size={25} />
-            <strong>Confiança verificável</strong>
-            <p>Cada estado informa o que foi efetivamente verificado.</p>
-            <Link href="/auditoria">Explorar evidências →</Link>
+            ) : null}
+          </div>
+
+          {activeSurface === 'core' ? (
+            <nav aria-label="Navegação Arkhe Core">
+              <div className="nav-links">
+                {CORE_LINKS.map(([href, label, Icon]) => {
+                  const active = href === '/' ? pathname === '/' : pathname.startsWith(href);
+                  return (
+                    <Link
+                      key={href}
+                      href={href}
+                      onClick={() => setMenuOpen(false)}
+                      aria-current={active ? 'page' : undefined}
+                      className={active ? 'active' : ''}
+                    >
+                      <Icon size={18} />
+                      <span>{label}</span>
+                    </Link>
+                  );
+                })}
+              </div>
+            </nav>
+          ) : null}
+
+          {activeSurface === 'enterprise' ? (
+            <nav aria-label="Navegação Enterprise">
+              <div className="nav-links">
+                {ENTERPRISE_LINKS.map(([href, label, Icon]) => {
+                  const active =
+                    href === '/enterprise'
+                      ? pathname === '/enterprise'
+                      : pathname.startsWith(href);
+                  return (
+                    <Link
+                      key={href}
+                      href={href}
+                      onClick={() => setMenuOpen(false)}
+                      aria-current={active ? 'page' : undefined}
+                      className={active ? 'active' : ''}
+                    >
+                      <Icon size={18} />
+                      <span>{label}</span>
+                    </Link>
+                  );
+                })}
+              </div>
+            </nav>
+          ) : null}
+
+          {activeSurface === 'govtech' ? (
+            <nav aria-label="Módulos GovTech">
+              {GOVTECH_GROUPS.map(group => (
+                <div className="nav-group" key={group.label}>
+                  <p className="nav-section">{group.label}</p>
+                  <div className="nav-links">
+                    {group.items.map(({ tab, label, Icon, matches }) => {
+                      const active = matches.includes(govTab);
+                      return (
+                        <button
+                          key={tab}
+                          type="button"
+                          onClick={() => {
+                            selectGovTabFromSidebar(tab);
+                            setMenuOpen(false);
+                            if (pathname !== '/govtech') {
+                              router.push('/govtech');
+                            }
+                          }}
+                          aria-current={active ? 'page' : undefined}
+                          className={active ? 'nav-button active' : 'nav-button'}
+                        >
+                          <Icon size={18} />
+                          <span>{label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </nav>
+          ) : null}
+
+          <div className="sidebar-footer">
+            {activeSurface === 'enterprise' ? <EnterpriseSidebarPersona /> : null}
+            <div className="sidebar-note">
+              <div className="sidebar-note-head">
+                <ShieldCheck size={17} />
+                <strong>Confiança verificável</strong>
+              </div>
+              <p>Trilha imutável ancorada em registro público e assinatura local.</p>
+              {SHOW_COCKPIT_DEV && activeSurface === 'core' ? (
+                <Link className="sidebar-dev-link" href="/cockpit" onClick={() => setMenuOpen(false)}>
+                  <Layers size={14} />
+                  <span>Cockpit (dev)</span>
+                </Link>
+              ) : null}
+            </div>
           </div>
         </aside>
         {menuOpen ? (
@@ -329,6 +536,6 @@ export function Shell({ children }: { children: React.ReactNode }) {
         <Link href="/verificar">Verificador offline</Link>
         <span>v0.1.0 · Local</span>
       </footer>
-    </>
+    </div>
   );
 }

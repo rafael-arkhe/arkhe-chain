@@ -10,6 +10,12 @@ importers:
 
   apps/arkhe-intra:
     dependencies:
+      '@arkhe/i18n-pt-br':
+        specifier: workspace:*
+        version: link:../../packages/i18n-pt-br
+      '@arkhe/ui-tokens':
+        specifier: workspace:*
+        version: link:../../packages/ui-tokens
       '@tanstack/react-query':
         specifier: 5.90.5
         version: 5.90.5(react@18.3.1)
@@ -92,6 +98,9 @@ importers:
       '@angular/ssr':
         specifier: ^21.0.0
         version: 21.2.27(@angular/common@21.2.25(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2))(rxjs@7.8.2))(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2))(@angular/platform-server@21.2.25(@angular/common@21.2.25(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2))(rxjs@7.8.2))(@angular/compiler@21.2.25)(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2))(@angular/platform-browser@21.2.25(@angular/common@21.2.25(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2))(rxjs@7.8.2))(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2)))(rxjs@7.8.2))(@angular/router@21.2.25(@angular/common@21.2.25(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2))(rxjs@7.8.2))(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2))(@angular/platform-browser@21.2.25(@angular/common@21.2.25(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2))(rxjs@7.8.2))(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2)))(rxjs@7.8.2))
+      '@arkhe/i18n-pt-br':
+        specifier: workspace:*
+        version: link:../../packages/i18n-pt-br
       '@google/genai':
         specifier: ^2.4.0
         version: 2.30.0(@modelcontextprotocol/sdk@1.32.1(supports-color@7.2.0)(zod@4.6.6))(bufferutil@4.1.0)(supports-color@7.2.0)(utf-8-validate@6.0.6)
@@ -192,6 +201,9 @@ importers:
       '@angular/ssr':
         specifier: ^21.0.0
         version: 21.2.27(@angular/common@21.2.25(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2))(rxjs@7.8.2))(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2))(@angular/platform-server@21.2.25(@angular/common@21.2.25(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2))(rxjs@7.8.2))(@angular/compiler@21.2.25)(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2))(@angular/platform-browser@21.2.25(@angular/common@21.2.25(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2))(rxjs@7.8.2))(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2)))(rxjs@7.8.2))(@angular/router@21.2.25(@angular/common@21.2.25(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2))(rxjs@7.8.2))(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2))(@angular/platform-browser@21.2.25(@angular/common@21.2.25(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2))(rxjs@7.8.2))(@angular/core@21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2)))(rxjs@7.8.2))
+      '@arkhe/i18n-pt-br':
+        specifier: workspace:*
+        version: link:../../packages/i18n-pt-br
       '@google/genai':
         specifier: ^2.4.0
         version: 2.30.0(@modelcontextprotocol/sdk@1.32.1(supports-color@7.2.0)(zod@4.6.6))(bufferutil@4.1.0)(supports-color@7.2.0)(utf-8-validate@6.0.6)
@@ -312,6 +324,17 @@ importers:
       typescript:
         specifier: ^5.6.0
         version: 5.9.3
+
+  packages/i18n-pt-br:
+    dependencies:
+      '@angular/core':
+        specifier: '>=19.0.0 <22.0.0'
+        version: 21.2.25(@angular/compiler@21.2.25)(rxjs@7.8.2)
+      react:
+        specifier: '>=18.0.0 <20.0.0'
+        version: 18.3.1
+
+  packages/ui-tokens: {}
 
 packages:
 
