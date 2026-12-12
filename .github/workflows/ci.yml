@@ -14,6 +14,9 @@ env:
   RUSTFLAGS: "-D warnings"
   CARGO_INCREMENTAL: "0"
 
+permissions:
+  contents: read
+
 jobs:
   fmt:
     name: "rustfmt"

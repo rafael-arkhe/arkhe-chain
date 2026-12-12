@@ -11,8 +11,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
-  id-token: write   # Cosign keyless OIDC
 
 env:
   REGISTRY: ghcr.io
@@ -23,6 +21,10 @@ jobs:
     name: "build & sign ${{ matrix.image }}"
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
