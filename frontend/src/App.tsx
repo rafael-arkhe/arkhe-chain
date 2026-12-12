@@ -1,6 +1,6 @@
-import WebGPUBenchmarkPage from "./ui/pages/WebGPUBenchmarkPage";
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
-import AppShellLayout from './ui/layout/AppShellLayout';
+import TopBarShell from './ui/components/TopBarShell';
+import WebGPUBenchmarkPage from './ui/pages/WebGPUBenchmarkPage';
 import CreatorDashboard from './pages/CreatorDashboard';
 import FullstackArchitecture from './pages/FullstackArchitecture';
 import ProvenanceWormgraph from './pages/ProvenanceWormgraph';
@@ -11,15 +11,16 @@ function App() {
   return (
     <BrowserRouter>
       <Routes>
-        <Route path="/" element={<Navigate to="/creator" />} />
-        <Route element={<AppShellLayout />}>
+        <Route element={<TopBarShell />}>
+          <Route path="/" element={<Navigate to="/creator" replace />} />
           <Route path="/creator" element={<CreatorDashboard />} />
+          <Route path="/registration" element={<WorkRegistrationC2Pa />} />
+          <Route path="/benchmark" element={<WebGPUBenchmarkPage />} />
           <Route path="/architecture" element={<FullstackArchitecture />} />
           <Route path="/wormgraph" element={<ProvenanceWormgraph />} />
           <Route path="/royalties" element={<RoyaltiesSolanaBlinks />} />
-          <Route path="/registration" element={<WorkRegistrationC2Pa />} />
+          <Route path="*" element={<Navigate to="/creator" replace />} />
         </Route>
-        <Route path="/benchmark" element={<WebGPUBenchmarkPage />} />
       </Routes>
     </BrowserRouter>
   );
