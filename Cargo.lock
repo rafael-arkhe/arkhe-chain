@@ -474,6 +474,7 @@ name = "arkhe-learning"
 version = "0.1.0"
 dependencies = [
  "arkhe-cognition-sdk",
+ "arkhe-world-model",
  "serde",
  "serde_json",
 ]
