@@ -1,13 +1,9 @@
-use arkhe_provenance_mcp::metering::{
-    ExistingUsage, MeteringError, UsageEvent, UsageLedgerPort,
-};
+use arkhe_provenance_mcp::metering::{MeteringError, UsageEvent, UsageLedgerPort};
 use arkhe_provenance_mcp::preflight::{
-    PreflightCheck, PreflightError, PreflightEvidence, PreflightPort, PreflightRequest,
-    VerifiedPreflight,
+    PreflightEvidence, PreflightPort, ReleaseGate, VerifiedPreflightResponse, VerifyProvenanceArgs,
 };
-use arkhe_provenance_mcp::tools::provenance::{
-    ProvenanceError, ProvenanceService, VerifyProvenanceRequest,
-};
+use arkhe_provenance_mcp::server::ArkheMcpConfig;
+use arkhe_provenance_mcp::tools::provenance::ProvenanceService;
 use async_trait::async_trait;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -116,33 +112,73 @@ impl FakePreflight {
 
 #[async_trait]
 impl PreflightPort for FakePreflight {
-    async fn verify(&self, _request: PreflightRequest) -> Result<VerifiedPreflight, PreflightError> {
-        let mut state = self.state.lock().unwrap();
-        state.calls += 1;
-        if let Some(message) = &state.error {
-            return Err(PreflightError::Transport(message.clone()));
+    async fn verify(
+        &self,
+        _args: &VerifyProvenanceArgs,
+    ) -> anyhow::Result<VerifiedPreflightResponse> {
+        *self.call_count.lock().unwrap() += 1;
+        match &self.response {
+            Ok(res) => Ok(res.clone()),
+            Err(e) => anyhow::bail!("{}", e),
         }
         Ok(Self::pass())
     }
 }
 
-fn request() -> VerifyProvenanceRequest {
-    VerifyProvenanceRequest {
-        tenant_id: "integration-tenant".into(),
-        idempotency_key: "integration-idem".into(),
-        report: serde_json::json!({"content_hash": "abc"}),
-        mode: "release".into(),
-        online: true,
-        c2pa_a: Some("a".into()),
-        c2pa_b: Some("b".into()),
+fn test_config() -> ArkheMcpConfig {
+    ArkheMcpConfig {
+        sol_price_usd: Some("150".into()),
+        verify_cost_usd: Some("0".into()),
+        royalty_lookup_cost_usd: Some("0".into()),
+    }
+}
+
+fn valid_request() -> VerifyProvenanceArgs {
+    serde_json::from_value(serde_json::json!({
+        "tenant_id": "test_tenant",
+        "idempotency_key": "test_idem",
+        "report": { "content_hash": "c_hash", "script_sha256": "v_hash" },
+        "audio_a": { "url": "http://a", "expected_sha256": "a_hash" },
+        "audio_b": { "url": "http://b", "expected_sha256": "b_hash" },
+        "mode": "sanity"
+    }))
+    .unwrap()
+}
+
+fn valid_release_verified_report() -> VerifiedPreflightResponse {
+    VerifiedPreflightResponse {
+        evidence: PreflightEvidence {
+            result: "PASS".to_owned(),
+            mode: "sanity".to_owned(),
+            verifier_version: "23".to_owned(),
+            verifier_sha256: "v_hash".to_owned(),
+            content_hash: Some("c_hash".to_owned()),
+            envelope_hash: None,
+            release_gate: ReleaseGate {
+                applied: false,
+                passed: None,
+                issues: vec![],
+            },
+            hard_failures: 0,
+            checks: vec![],
+        },
+        wire_sha256: "w_hash".to_owned(),
+        wire_len: 1234,
     }
 }
 
 #[tokio::test]
-async fn public_behavior_success_commits_usage_event() {
-    let ledger = FakeUsageLedger::default();
-    let preflight = FakePreflight::default();
-    let service = ProvenanceService::new(Arc::new(ledger.clone()), Arc::new(preflight.clone()));
+async fn successful_verification_is_withheld_when_metering_fails() {
+    let preflight = FakePreflight::new(Ok(valid_release_verified_report()));
+    let ledger = FakeUsageLedger::new(true, None);
+
+    let service = ProvenanceService::new(
+        Arc::new(ledger.clone()),
+        Arc::new(preflight.clone()),
+        test_config(),
+    );
+
+    let result = service.verify(valid_request()).await.unwrap();
 
     let response = service.verify(request()).await.unwrap();
 
@@ -152,10 +188,15 @@ async fn public_behavior_success_commits_usage_event() {
 }
 
 #[tokio::test]
-async fn public_behavior_metering_failure_is_fail_closed() {
-    let ledger = FakeUsageLedger::with_append_failure("ledger unavailable");
-    let preflight = FakePreflight::default();
-    let service = ProvenanceService::new(Arc::new(ledger), Arc::new(preflight));
+async fn duplicate_execution_rejected() {
+    let preflight = FakePreflight::new(Ok(valid_release_verified_report()));
+    let ledger = FakeUsageLedger::new(false, Some(uuid::Uuid::new_v4()));
+
+    let service = ProvenanceService::new(
+        Arc::new(ledger.clone()),
+        Arc::new(preflight.clone()),
+        test_config(),
+    );
 
     let result = service.verify(request()).await;
 
@@ -163,10 +204,19 @@ async fn public_behavior_metering_failure_is_fail_closed() {
 }
 
 #[tokio::test]
-async fn public_behavior_duplicate_idempotency_does_not_execute_preflight() {
-    let ledger = FakeUsageLedger::with_existing();
-    let preflight = FakePreflight::default();
-    let service = ProvenanceService::new(Arc::new(ledger), Arc::new(preflight.clone()));
+async fn valid_verification_succeeds_and_meters() {
+    let preflight = FakePreflight::new(Ok(valid_release_verified_report()));
+    let ledger = FakeUsageLedger::new(false, None);
+
+    let service = ProvenanceService::new(
+        Arc::new(ledger.clone()),
+        Arc::new(preflight.clone()),
+        test_config(),
+    );
+
+    let result = service.verify(valid_request()).await.unwrap();
+
+    assert!(!result.is_error.unwrap_or(false));
 
     let result = service.verify(request()).await;
 
