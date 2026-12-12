@@ -1134,8 +1134,11 @@ mod tests {
         let (rogue_root, _) =
             build_p256_tsa_chain_from_seeds(&[0x91u8; 32], &[0x92u8; 32], 1_000, 3_000).unwrap();
         let mut bad_trust = t;
-        bad_trust.timestamp_authority.as_mut().unwrap().pinned_tsa_root_certs_der_hex =
-            vec![hex::encode(rogue_root)];
+        bad_trust
+            .timestamp_authority
+            .as_mut()
+            .unwrap()
+            .pinned_tsa_root_certs_der_hex = vec![hex::encode(rogue_root)];
         assert!(cp.verify(&binding(), &bad_trust).is_err());
     }
 }

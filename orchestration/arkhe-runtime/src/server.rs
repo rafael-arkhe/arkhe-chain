@@ -15,9 +15,9 @@ use crate::{
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     review::{HumanReviewEvidence, ReviewDecision},
-    work::{WorkIntent, WorkIntentType},
+    work::{RequestIdentity, WorkIntent, WorkIntentType},
     worker::WorkerExecutionRecord,
-    Digest32,
+    CanonicalEncode, Digest32,
 };
 use arkhe_exec_adapter::{invariants::NoDirectIdentifier, InvariantProfile, Registry};
 use arkhe_governance::PolicyBinding;
@@ -455,6 +455,7 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
         get(retention),
     )
     .with_state(state)
+    .merge(calibration)
     .merge(runs)
     .merge(tasks)
     .merge(calibration)

@@ -1,10 +1,14 @@
 #![forbid(unsafe_code)]
 
-use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32, EvidenceReader};
+use arkhe_cognition_sdk::{
+    worker::WorkerExecutionRecord, CanonicalEncode, Digest32, EvidenceReader,
+};
+use serde::Serialize;
+use std::collections::HashSet;
 
 pub mod self_model;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SelfAssessment {
     pub confidence_bps: Option<u16>,
     pub evidence_coverage_bps: Option<u16>,
@@ -132,6 +136,109 @@ pub fn assess(
 ) -> (SelfAssessment, WorkerExecutionRecord) {
     assess_with_calibration(input_digest, output_digest, evidence_refs, None)
         .expect("uncalibrated assessment is infallible")
+}
+
+/// Cohort-backed metacognition assessment hydrated from a host-authenticated
+/// immutable `EvidenceReader` snapshot for a specific candidate `predicted_bps`.
+///
+/// Populates `confidence_bps` only when `CalibrationReport::status()` is
+/// `HistoryStatus::DescriptiveMetricsAvailable` and the candidate bin has at
+/// least one resolved sample. Never converts `None` to `0` and never grants
+/// execution authority outside `ContainmentGate`.
+#[allow(clippy::too_many_arguments)]
+pub fn assess_cohort_with_calibration(
+    input_digest: Digest32,
+    output_digest: Digest32,
+    evidence_refs: Vec<Digest32>,
+    cohort: Digest32,
+    predicted_bps: u16,
+    minimum_samples: u32,
+    samples: &[self_model::ResolvedPrediction],
+    evidence: &EvidenceReader,
+) -> Result<
+    (
+        SelfAssessment,
+        self_model::CalibrationReport,
+        WorkerExecutionRecord,
+    ),
+    &'static str,
+> {
+    if predicted_bps > 10_000 {
+        return Err("invalid predicted_bps");
+    }
+    let (report, cal_record) =
+        self_model::calibrate_history(cohort, minimum_samples, samples, evidence)?;
+    let bin_index = usize::from(predicted_bps / 1000).min(9);
+    let confidence_bps =
+        if report.status() == self_model::HistoryStatus::DescriptiveMetricsAvailable {
+            let bin = &report.bins()[bin_index];
+            if bin.count > 0 {
+                bin.observed_success_bps
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    let evidence_coverage_bps = if evidence_refs.is_empty() {
+        None
+    } else {
+        let present = evidence_refs
+            .iter()
+            .filter(|digest| evidence.get(**digest).is_some())
+            .count();
+        Some(((present as u64) * 10_000 / (evidence_refs.len() as u64)) as u16)
+    };
+    let report_digest = report.object_digest();
+    let uncertainty = match (report.status(), confidence_bps) {
+        (self_model::HistoryStatus::InsufficientHistory, _) => format!(
+            "insufficient cohort history (count={}, minimum_samples={}); calibration_report={}",
+            report.count(),
+            minimum_samples,
+            report_digest.to_hex()
+        ),
+        (self_model::HistoryStatus::DescriptiveMetricsAvailable, None) => format!(
+            "calibrated cohort has empty bin {} for predicted_bps={}; calibration_report={}",
+            bin_index,
+            predicted_bps,
+            report_digest.to_hex()
+        ),
+        (self_model::HistoryStatus::DescriptiveMetricsAvailable, Some(_)) => format!(
+            "descriptive cohort calibration (count={}, bin={}); calibration_report={}",
+            report.count(),
+            bin_index,
+            report_digest.to_hex()
+        ),
+    };
+    let mut seen = HashSet::with_capacity(evidence_refs.len() + cal_record.evidence_refs.len());
+    let mut bound_refs = Vec::with_capacity(evidence_refs.len() + cal_record.evidence_refs.len());
+    for digest in evidence_refs.into_iter().chain(cal_record.evidence_refs) {
+        if seen.insert(digest) {
+            bound_refs.push(digest);
+        }
+    }
+    let assessment = SelfAssessment {
+        confidence_bps,
+        evidence_coverage_bps,
+        brier_score_ppm: report.brier_score_ppm(),
+        expected_calibration_error_bps: report.expected_calibration_error_bps(),
+        calibration_status: report.status(),
+        sample_count: report.count(),
+        uncertainty,
+    };
+    let record = WorkerExecutionRecord {
+        classification: None,
+        operation: None,
+        module_id: "arkhe-metacognition".into(),
+        module_version: env!("CARGO_PKG_VERSION").into(),
+        input_digest,
+        output_digest,
+        evidence_refs: bound_refs,
+        confidence_bps: assessment.confidence_bps,
+        uncertainty_note: Some(assessment.uncertainty.clone()),
+        execution_id: format!("meta:{}", output_digest.to_hex()),
+    };
+    Ok((assessment, report, record))
 }
 
 pub const REJECTED_AUTHORITY_VIOLATION: &str = "REJECTED_AUTHORITY_VIOLATION";
