@@ -3,7 +3,7 @@ use arkhe_core::{
     worker::WorkerExecutionRecord,
     Digest32,
 };
-use arkhe_gate::{Decision as GateDecision, DenyReason, Gate as CapabilityGate};
+pub use arkhe_gate::{Capability, Decision as GateDecision, DenyReason, Gate as CapabilityGate};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
 use kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
@@ -225,6 +225,7 @@ pub struct ContainmentGate<R: PolicyResolver> {
     resolver: R,
     capability_gate: CapabilityGate,
     capability_checker: Option<Arc<dyn CapabilityChecker>>,
+    enforce_capability_gate: bool,
     safety_state: EStopState,
     emergency_stop: bool,
 }
@@ -248,12 +249,15 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 capabilities: Vec::new(),
             },
             capability_checker: None,
+            enforce_capability_gate: false,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
         }
     }
 
     /// Construct a `ContainmentGate` with explicit `arkhe-gate` capabilities and immutable external safety state.
+    ///
+    /// Enforces fail-closed `Gate::decide` checks on authorization paths.
     pub fn with_capability_gate(
         resolver: R,
         capability_gate: CapabilityGate,
@@ -263,6 +267,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             resolver,
             capability_gate,
             capability_checker: None,
+            enforce_capability_gate: true,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
         }
@@ -273,6 +278,32 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     pub fn with_capability_checker(mut self, checker: Arc<dyn CapabilityChecker>) -> Self {
         self.capability_checker = Some(checker);
         self
+    }
+
+    /// Returns `true` when fail-closed `arkhe-gate` capability enforcement is enabled.
+    pub fn capability_gate_enforced(&self) -> bool {
+        self.enforce_capability_gate
+    }
+
+    /// Evaluates a `WorkIntent` against the wired `arkhe-gate` fail-closed capability gate.
+    ///
+    /// Checks exact target digest scope first; if denied as `NoCapability`, falls back
+    /// to wildcard scope `"*"` for the same principal and action. An expired exact-scope
+    /// capability still fails closed as `Expired`.
+    pub fn check_work_capability(&self, intent: &WorkIntent, now: u64) -> GateDecision {
+        let action = format!("{:?}", intent.intent_type);
+        let scope = intent.target.to_hex();
+        match self
+            .capability_gate
+            .decide(&intent.requested_by, &action, &scope, now)
+        {
+            GateDecision::Deny {
+                reason: DenyReason::NoCapability,
+            } => self
+                .capability_gate
+                .decide(&intent.requested_by, &action, "*", now),
+            other => other,
+        }
     }
 
     /// Read-only observation of the external safety plane E-stop state.
@@ -452,6 +483,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         policy: &PolicyBinding,
         evidence: &E,
     ) -> AuthorizationDecision {
+        let now = u64::try_from(intent.claimed_created_at).unwrap_or(0);
+        if self.enforce_capability_gate {
+            if let GateDecision::Deny { reason } = self.check_work_capability(intent, now) {
+                return AuthorizationDecision::Reject {
+                    reason: format!("capability gate denied: {reason:?}"),
+                };
+            }
+        }
         if self.resolver.review_routing_required(intent, policy) {
             return AuthorizationDecision::Reject {
                 reason: "policy requires review routing".into(),
@@ -480,6 +519,15 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         let reject = |reason: &str| AuthorizationDecision::Reject {
             reason: reason.into(),
         };
+        if self.enforce_capability_gate {
+            let now_u64 = match u64::try_from(now) {
+                Ok(ts) => ts,
+                Err(_) => return reject("capability gate denied: negative timestamp"),
+            };
+            if let GateDecision::Deny { reason } = self.check_work_capability(intent, now_u64) {
+                return reject(&format!("capability gate denied: {reason:?}"));
+            }
+        }
         if decision.verdict == ReviewVerdict::AutoReject {
             return reject("review router rejected proposal");
         }
