@@ -298,6 +298,7 @@ async fn build_real_ap2_payment_bundle(
         now: now + 2,
         max_role_age: 60,
         max_checkpoint_age: 60,
+        pinned_jwks: None,
     };
 
     (intent, worker, payment_policy, proof)

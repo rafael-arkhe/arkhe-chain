@@ -36,7 +36,11 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -386,10 +390,57 @@ impl TimestampProvider for HttpTimestampProvider {
 pub struct WerTrust {
     pub worker_public_key: [u8; 32],
     pub checkpoint: CheckpointTrust,
+    /// Optional multi-key worker trust set supporting key rotation and time-bounded revocation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worker_keys: Vec<TrustedKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tee_policy: Option<TeeTrustPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_production_custody: Option<bool>,
+}
+
+impl WerTrust {
+    fn verify_worker_signer_pinned(&self, signer: &dyn WerSigner, issued_at: u64) -> Result<()> {
+        let pub_key = signer.public_key();
+        if !self.worker_keys.is_empty() {
+            let matched = self.worker_keys.iter().find(|k| {
+                k.public_key == pub_key && signer.key_id().is_none_or(|kid| kid == k.key_id)
+            });
+            let Some(entry) = matched else {
+                return Err("worker signer is not pinned in supplied trust policy".into());
+            };
+            entry.validate().map_err(|e| e.0)?;
+            if !entry.is_active_at(issued_at) {
+                return Err("worker signer key is expired or revoked".into());
+            }
+            return Ok(());
+        }
+        if pub_key != self.worker_public_key {
+            return Err("signer is not pinned in supplied trust policy".into());
+        }
+        Ok(())
+    }
+
+    fn verify_log_signer_pinned(&self, signer: &dyn WerSigner, issued_at: u64) -> Result<()> {
+        let pub_key = signer.public_key();
+        if !self.checkpoint.rotated_keys.is_empty() {
+            let matched = self.checkpoint.rotated_keys.iter().find(|k| {
+                k.public_key == pub_key && signer.key_id().is_none_or(|kid| kid == k.key_id)
+            });
+            let Some(entry) = matched else {
+                return Err("log signer is not pinned in supplied trust policy".into());
+            };
+            entry.validate().map_err(|e| e.0)?;
+            if !entry.is_active_at(issued_at) {
+                return Err("log signer key is expired or revoked".into());
+            }
+            return Ok(());
+        }
+        if pub_key != self.checkpoint.public_key {
+            return Err("signer is not pinned in supplied trust policy".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -603,6 +654,7 @@ impl TeeEnclaveSigner {
             intent,
             worker,
             signature_hex: String::new(),
+            key_id: None,
         };
         let sig = self.signing_key.sign(&signed.signing_bytes());
         signed.signature_hex = hex::encode(sig.to_bytes());
@@ -671,7 +723,10 @@ impl WormObjectStore for ReplicatedWormObjectStore {
             if path.exists() {
                 let existing = fs::read(&path).map_err(|e| e.to_string())?;
                 if sha256(&existing) != digest {
-                    return Err("WORM immutability violation: object already exists with different content".into());
+                    return Err(
+                        "WORM immutability violation: object already exists with different content"
+                            .into(),
+                    );
                 }
             } else {
                 let mut file = OpenOptions::new()
@@ -954,17 +1009,16 @@ pub async fn append_worm(
         .list_entries(&trust.checkpoint.tenant_id, &trust.checkpoint.stream_id)
         .await?;
     if existing.len() >= MAX_LEAVES
-        || existing.iter().any(|e| e.execution_id == worker.execution_id)
+        || existing
+            .iter()
+            .any(|e| e.execution_id == worker.execution_id)
     {
         return Err("duplicate execution ID or full WORM stream".into());
     }
     if existing.is_empty() && trust.checkpoint.minimum_leaf_count > 1 {
         return Err("WORM index below retained floor".into());
     }
-    if existing
-        .last()
-        .is_some_and(|e| ctx.issued_at < e.issued_at)
-    {
+    if existing.last().is_some_and(|e| ctx.issued_at < e.issued_at) {
         return Err("checkpoint time regression".into());
     }
 
@@ -990,7 +1044,8 @@ pub async fn append_worm(
         ctx.issued_at,
         String::new(),
     );
-    checkpoint.signature_hex = hex::encode(ctx.log_key.sign(&checkpoint.signing_bytes()).to_bytes());
+    checkpoint.signature_hex =
+        hex::encode(ctx.log_key.sign(&checkpoint.signing_bytes()).to_bytes());
     checkpoint.witness_signatures = ctx
         .witness_keys
         .iter()
@@ -1120,10 +1175,76 @@ pub fn read_log(path: &Path, trust: &WerTrust) -> Result<Vec<PortableWer>> {
     Ok(rows)
 }
 
-/// Legacy local JSONL append for local development fixtures only.
+#[allow(clippy::too_many_arguments)]
+fn build_signed_bundle(
+    existing_hashes: &[Digest32],
+    intent: WorkIntent,
+    worker: WorkerExecutionRecord,
+    worker_signer: &dyn WerSigner,
+    log_signer: &dyn WerSigner,
+    trust: &WerTrust,
+    issued_at: u64,
+    timestamp_provider: Option<&dyn TimestampProvider>,
+) -> Result<PortableWer> {
+    trust.verify_worker_signer_pinned(worker_signer, issued_at)?;
+    trust.verify_log_signer_pinned(log_signer, issued_at)?;
+
+    let mut signed_wer = SignedWer {
+        intent,
+        worker,
+        signature_hex: String::new(),
+        key_id: worker_signer.key_id().map(ToOwned::to_owned),
+    };
+    signed_wer.signature_hex = hex::encode(worker_signer.sign(&signed_wer.signing_bytes())?);
+    signed_wer.verify_with_trust(trust, issued_at)?;
+
+    let record_hash = signed_wer.record_hash();
+    let mut hashes = Vec::with_capacity(existing_hashes.len() + 1);
+    hashes.extend_from_slice(existing_hashes);
+    hashes.push(record_hash);
+    let mmr = rebuild(&hashes).map_err(|e| format!("{e:?}"))?;
+    let binding = CheckpointBinding {
+        tenant_id: trust.checkpoint.tenant_id.clone(),
+        stream_id: trust.checkpoint.stream_id.clone(),
+        leaf_count: mmr.leaf_count,
+        mmr_size: mmr.mmr_size,
+        root: mmr.root,
+        peaks: mmr.peaks,
+        profile_digest: Digest32(hex::decode(PROFILE_DIGEST_HEX).unwrap().try_into().unwrap()),
+        covered_up_to: record_hash,
+    };
+    let mut checkpoint =
+        SignedCheckpoint::from_binding(&binding, trust.checkpoint.log_id, issued_at, String::new());
+    checkpoint.key_id = log_signer.key_id().map(ToOwned::to_owned);
+    checkpoint.signature_hex = hex::encode(log_signer.sign(&checkpoint.signing_bytes())?);
+    if let Some(tsa) = timestamp_provider {
+        checkpoint.timestamp_proof = Some(tsa.timestamp_checkpoint(&checkpoint)?);
+    }
+
+    let leaves: Vec<Vec<u8>> = hashes.iter().map(|h| h.0.to_vec()).collect();
+    let (root, proof) =
+        build_root_and_proof(&leaves, existing_hashes.len()).map_err(|e| e.to_string())?;
+    if root != checkpoint.root {
+        return Err("MMR implementations disagree".into());
+    }
+    let bundle = PortableWer {
+        signed_wer,
+        record_hash,
+        leaf_index: existing_hashes.len(),
+        proof,
+        checkpoint,
+        tee_attestation: None,
+    };
+    bundle.verify(trust)?;
+    Ok(bundle)
+}
+
+/// Append a signed WER using abstract `WerSigner` implementations and optional external timestamping
+/// to a local JSONL file (for offline verification or local development).
 /// Production custody must use `append_worm` with replicated WORM storage,
 /// TEE remote attestation, k-of-n external witnesses, and external timestamps.
-pub fn append(
+#[allow(clippy::too_many_arguments)]
+pub fn append_with_signer(
     path: &Path,
     intent: WorkIntent,
     worker: WorkerExecutionRecord,
@@ -1162,41 +1283,12 @@ pub fn append(
         &existing_hashes,
         intent,
         worker,
-        signature_hex: String::new(),
-    };
-    signed_wer.signature_hex = hex::encode(worker_key.sign(&signed_wer.signing_bytes()).to_bytes());
-    signed_wer.verify(&trust.worker_public_key)?;
-    let record_hash = signed_wer.record_hash();
-    let mut hashes: Vec<Digest32> = old.iter().map(|r| r.record_hash).collect();
-    hashes.push(record_hash);
-    let mmr = rebuild(&hashes).map_err(|e| format!("{e:?}"))?;
-    let binding = CheckpointBinding {
-        tenant_id: trust.checkpoint.tenant_id.clone(),
-        stream_id: trust.checkpoint.stream_id.clone(),
-        leaf_count: mmr.leaf_count,
-        mmr_size: mmr.mmr_size,
-        root: mmr.root,
-        peaks: mmr.peaks,
-        profile_digest: Digest32(hex::decode(PROFILE_DIGEST_HEX).unwrap().try_into().unwrap()),
-        covered_up_to: record_hash,
-    };
-    let mut checkpoint =
-        SignedCheckpoint::from_binding(&binding, trust.checkpoint.log_id, issued_at, String::new());
-    checkpoint.signature_hex = hex::encode(log_key.sign(&checkpoint.signing_bytes()).to_bytes());
-    let leaves: Vec<Vec<u8>> = hashes.iter().map(|h| h.0.to_vec()).collect();
-    let (root, proof) = build_root_and_proof(&leaves, old.len()).map_err(|e| e.to_string())?;
-    if root != checkpoint.root {
-        return Err("MMR implementations disagree".into());
-    }
-    let bundle = PortableWer {
-        signed_wer,
-        record_hash,
-        leaf_index: old.len(),
-        proof,
-        checkpoint,
-        tee_attestation: None,
-    };
-    bundle.verify(trust)?;
+        worker_signer,
+        log_signer,
+        trust,
+        issued_at,
+        timestamp_provider,
+    )?;
     let mut bytes = serde_json::to_vec(&bundle).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
     let existing_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);

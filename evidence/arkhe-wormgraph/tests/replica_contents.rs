@@ -64,6 +64,8 @@ fn fixture() -> (ReplicaBundle, ReplicaTrust, SigningKey) {
             latest_issued_at: 2000,
             witness_quorum: None,
             timestamp_trust: None,
+            rotated_keys: vec![],
+            timestamp_authority: None,
         },
     };
     (bundle, trust, key)

@@ -1,13 +1,15 @@
 use arkhe_core::CanonicalEncode;
 use arkhe_kernel::ContainmentGate;
 use arkhe_runtime::{
+    broker_service::{HostPaymentConfig, HostPaymentExecutor},
     control_plane::{
         self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
         PgBrokerDispatchEnqueue,
     },
-    run_report::{self, RunEndpoint},
-    task_admission::{self, TaskEndpoint},
-    Runtime, WorkCommitError,
+    pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
+    policy::load_runtime_policy_from_env,
+    server::{build_router, LiveDispatchPipeline, LiveState},
+    Runtime,
 };
 use arkhe_verify_core::absence::ExpectationSpec;
 use arkhe_wormgraph::{
@@ -15,6 +17,7 @@ use arkhe_wormgraph::{
 };
 use serde_json::{json, Value};
 use std::{env, sync::Arc};
+use tokio::sync::Mutex;
 
 /// `audit-expectation <spec.json> [from_window]`: one audit pass. Prints the
 /// outcome; the caller keeps `next_window` and schedules the next pass.
@@ -124,37 +127,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         token: token.clone(),
         actor: actor.clone(),
     }));
-    let runs = run_report::router(Arc::new(RunEndpoint {
-        store: store.clone(),
-        token: token.clone(),
-        actor: actor.clone(),
-    }));
-    // A development profile, exactly as unproven as the policy below: one task
-    // class, one invariant, written in the binary. A real deployment supplies a
-    // signed profile and does not hardcode which invariant may stand as the
-    // analysis for which transition.
-    let tasks = task_admission::router(Arc::new(TaskEndpoint {
-        store: store.clone(),
-        token: token.clone(),
-        actor: actor.clone(),
-        registry: Registry::new().with(Box::new(NoDirectIdentifier)),
-        profile: InvariantProfile {
-            policy_id: "exec-adapter-dev-v1".into(),
-            version: 1,
-            allowed: vec![(
-                WorkIntentType::Publish,
-                "invariant.no-direct-identifier".into(),
-            )],
-        },
-    }));
-    let policy = PolicyBinding {
-        policy_id: "development-unprotected-v1".into(),
-        version: 1,
-        policy_digest: Digest32::blake3(
-            b"AKG:DEV-POLICY:v0-REF\0",
-            b"DraftDocument|QueryKnowledgeBase|Simulate",
-        ),
+    // Fail closed at startup unless a valid signed policy bundle and non-empty
+    // TrustStore are configured (SignaturePolicy::Required), optionally wrapped
+    // with AuthenticatedResolver when an authenticated policy profile is set.
+    let (policy_resolver, policy) =
+        load_runtime_policy_from_env().map_err(std::io::Error::other)?;
+
+    let initial_kill_switch = match env::var("ARKHE_BROKER_INITIAL_KILL_SWITCH")
+        .unwrap_or_else(|_| "halted".into())
+        .as_str()
+    {
+        "halted" => PgInitialKillSwitchMode::Halted,
+        "open" => PgInitialKillSwitchMode::Open,
+        other => {
+            return Err(format!("invalid ARKHE_BROKER_INITIAL_KILL_SWITCH: {other}").into());
+        }
     };
+    let dispatch = match env::var("ARKHE_BROKER_PROVIDER_API_KEY") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let journal =
+                PgDispatchJournal::connect(&dispatch_db_url, &tenant_id, initial_kill_switch)
+                    .await
+                    .map_err(std::io::Error::other)?;
+            let provider_config = HostPaymentConfig::from_env().map_err(std::io::Error::other)?;
+            let executor =
+                HostPaymentExecutor::new(provider_config).map_err(std::io::Error::other)?;
+            Some(Arc::new(Mutex::new(LiveDispatchPipeline {
+                journal,
+                executor: Box::new(executor),
+            })))
+        }
+        _ => None,
+    };
+
     let api_token_for_mount = token.clone();
     let actor_for_mount = actor.clone();
     let store_for_mount = store.clone();
@@ -167,20 +172,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         token,
         actor,
         retention: retention_policy,
-        dispatch: None,
+        dispatch,
     });
-    let app = arkhe_runtime::http_routes::versioned_routes(
-        get(health),
-        post(commit),
-        get(read),
-        get(object),
-        get(retention),
-    )
-    .with_state(state)
-    .merge(control_plane_routes)
-    .merge(runs)
-    .merge(tasks)
-    .layer(DefaultBodyLimit::max(262144));
+    let app = build_router(state).merge(control_plane_routes);
 
     #[cfg(feature = "sqlite-activation")]
     let app = match arkhe_runtime::solana_swap_gateway::build_router_from_env(&api_token_for_mount)

@@ -330,7 +330,7 @@ pub struct ParsedCoseSign1 {
     pub signature: Vec<u8>,
 }
 
-fn find_header<'a>(entries: &'a [(CborValue, CborValue)], label: i64) -> Option<&'a CborValue> {
+fn find_header(entries: &[(CborValue, CborValue)], label: i64) -> Option<&CborValue> {
     entries
         .iter()
         .find(|(k, _)| k.as_i64() == Some(label))

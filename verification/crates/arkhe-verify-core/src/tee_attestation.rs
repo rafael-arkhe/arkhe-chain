@@ -88,6 +88,7 @@ pub struct TeeTrustPolicy {
 
 /// Generate a signed TEE attestation report binding an enclave-held Ed25519
 /// worker public key and pinned GGUF model digest.
+#[allow(clippy::too_many_arguments)]
 pub fn generate_tee_attestation(
     platform: TeePlatform,
     measurement_pcr: [u8; 32],
