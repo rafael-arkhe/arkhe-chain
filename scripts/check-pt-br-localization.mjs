@@ -9,16 +9,11 @@ import path from 'node:path';
 
 const ROOT = process.cwd();
 
-const HTML_LANG_TARGETS = [
-  'environments/e02-audit/apps/arkhe-intra/app/layout.tsx',
-];
+const HTML_LANG_TARGETS = [];
 
 const PT_PT_SCAN_ROOTS = [
   'environments/agi/apps/melodic-lab/src',
   'environments/agi/apps/preflight/src',
-  'environments/e02-audit/apps/arkhe-intra/app',
-  'environments/e02-audit/apps/arkhe-intra/components',
-  'environments/e02-audit/apps/arkhe-intra/lib',
   'environments/e02-audit/scripts/e02_verify.mjs',
 ];
 

@@ -25,8 +25,4 @@ pt-pt-term:docs/ui-ux/04-mobile.md
 pt-pt-term:environments/agi/apps/preflight/src/app/app.html
 pt-pt-term:environments/agi/apps/preflight/src/app/app.ts
 pt-pt-term:environments/agi/apps/preflight/src/app/services/arkhe-verifier.service.ts
-pt-pt-term:environments/e02-audit/apps/arkhe-intra/app/api/e02/verify/route.ts
-pt-pt-term:environments/e02-audit/apps/arkhe-intra/components/e02-verifier.tsx
-pt-pt-term:environments/e02-audit/apps/arkhe-intra/lib/e02-browser.mjs
-pt-pt-term:environments/e02-audit/apps/arkhe-intra/tailwind.config.ts
 pt-pt-term:environments/e02-audit/scripts/e02_verify.mjs
