@@ -212,6 +212,46 @@ async fn main() -> anyhow::Result<()> {
                 }
                 _ => None,
             };
+            let mut payment_links = std::collections::BTreeMap::new();
+            if let Ok(raw_links) = std::env::var("ARKHE_STRIPE_PAYMENT_LINKS") {
+                if !raw_links.trim().is_empty() {
+                    let parsed: std::collections::BTreeMap<String, String> =
+                        serde_json::from_str(&raw_links).map_err(|e| {
+                            anyhow::anyhow!("invalid ARKHE_STRIPE_PAYMENT_LINKS JSON: {e}")
+                        })?;
+                    payment_links.extend(parsed);
+                }
+            }
+            for (tier, env_key) in [
+                ("starter", "ARKHE_STRIPE_PAYMENT_LINK_STARTER"),
+                ("pro", "ARKHE_STRIPE_PAYMENT_LINK_PRO"),
+                ("enterprise", "ARKHE_STRIPE_PAYMENT_LINK_ENTERPRISE"),
+            ] {
+                if let Ok(url) = std::env::var(env_key) {
+                    if !url.is_empty() {
+                        payment_links.insert(tier.to_string(), url);
+                    }
+                }
+            }
+            let customer_portal_url = std::env::var("ARKHE_STRIPE_CUSTOMER_PORTAL_URL")
+                .ok()
+                .filter(|v| !v.is_empty());
+
+            // Fail fast on invalid Stripe Payment Link or Customer Portal URLs even before binding.
+            for (tier, url) in &payment_links {
+                if !arkhe_platform::ALLOWED_PLAN_TIERS.contains(&tier.as_str()) {
+                    anyhow::bail!(
+                        "unsupported payment link tier '{tier}'; expected one of starter, pro, enterprise"
+                    );
+                }
+                arkhe_platform::validate_stripe_hosted_url(url)
+                    .map_err(|e| anyhow::anyhow!("invalid payment link for tier '{tier}': {e}"))?;
+            }
+            if let Some(portal_url) = &customer_portal_url {
+                arkhe_platform::validate_stripe_hosted_url(portal_url)
+                    .map_err(|e| anyhow::anyhow!("invalid ARKHE_STRIPE_CUSTOMER_PORTAL_URL: {e}"))?;
+            }
+
             let stripe_billing = match std::env::var("ARKHE_STRIPE_WEBHOOK_SECRET") {
                 Ok(secret) if !secret.is_empty() => {
                     let cfg = arkhe_platform::StripeBillingConfig {
@@ -227,6 +267,8 @@ async fn main() -> anyhow::Result<()> {
                             .and_then(|v| v.parse().ok())
                             .unwrap_or(100),
                         webhook_tolerance_seconds: 300,
+                        payment_links,
+                        customer_portal_url,
                     };
                     cfg.validate()?;
                     Some(cfg)

@@ -1,6 +1,8 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  computed,
+  DestroyRef,
   ElementRef,
   inject,
   signal,
@@ -12,6 +14,15 @@ import { MatIconModule } from '@angular/material/icon';
 import * as d3 from 'd3';
 import { PipelineService } from '../services/pipeline.service';
 import { AudioSynthService } from '../services/audio-synth.service';
+
+export interface ContourTableRow {
+  beat: number;
+  pitchA: number | null;
+  pitchNameA: string | null;
+  pitchB: number | null;
+  pitchNameB: string | null;
+  delta: number | null;
+}
 
 @Component({
   selector: 'app-melodic-contour-d3',
@@ -67,8 +78,21 @@ import { AudioSynthService } from '../services/audio-synth.service';
             (click)="toggleCurveType()"
             class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 transition"
           >
-            <mat-icon class="text-sm text-sky-400">gesture</mat-icon>
+            <mat-icon class="text-sm text-sky-400" aria-hidden="true">gesture</mat-icon>
             <span>{{ isStepped() ? 'Degrau' : 'Bézier Suave' }}</span>
+          </button>
+
+          <!-- Accessible Data Table Toggle -->
+          <button
+            type="button"
+            (click)="toggleDataTable()"
+            [attr.aria-expanded]="showDataTable()"
+            aria-controls="melodic-contour-data-table"
+            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border transition"
+            [class]="showDataTable() ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 font-bold' : 'border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200'"
+          >
+            <mat-icon class="text-sm text-amber-400" aria-hidden="true">table_chart</mat-icon>
+            <span>{{ showDataTable() ? 'Ocultar Tabela' : 'Tabela de Dados' }}</span>
           </button>
         </div>
       </div>
@@ -79,18 +103,18 @@ import { AudioSynthService } from '../services/audio-synth.service';
           <div class="flex items-center space-x-2">
             <span class="w-3.5 h-1.5 rounded bg-amber-400 inline-block shadow-sm shadow-amber-500"></span>
             <span class="text-amber-300 font-bold">Alvo A: {{ targetA().title }}</span>
-            <span class="text-slate-500">({{ targetA().artist }}, {{ targetA().year }})</span>
+            <span class="text-slate-400">({{ targetA().artist }}, {{ targetA().year }})</span>
           </div>
           <div class="flex items-center space-x-2">
             <span class="w-3.5 h-1.5 rounded bg-rose-400 inline-block shadow-sm shadow-rose-500"></span>
             <span class="text-rose-300 font-bold">Alvo B: {{ targetB().title }}</span>
-            <span class="text-slate-500">({{ targetB().artist }}, {{ targetB().year }})</span>
+            <span class="text-slate-400">({{ targetB().artist }}, {{ targetB().year }})</span>
           </div>
         </div>
 
         <div class="flex items-center space-x-2 text-[11px]">
           <span class="px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 font-bold flex items-center gap-1">
-            <mat-icon class="text-xs">check_circle</mat-icon>
+            <mat-icon class="text-xs" aria-hidden="true">check_circle</mat-icon>
             Alinhamento Smith-Waterman: {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%
             (Status: {{ pipeline.decisionStatus() === 'above_threshold' ? 'Acima do Limiar' : 'Abaixo do Limiar' }})
           </span>
@@ -98,8 +122,17 @@ import { AudioSynthService } from '../services/audio-synth.service';
       </div>
 
       <!-- D3 Chart Canvas Container -->
-      <div class="relative bg-slate-950 rounded-xl border border-slate-800/80 p-2 sm:p-4 overflow-hidden select-none">
+      <div
+        class="relative bg-slate-950 rounded-xl border border-slate-800/80 p-2 sm:p-4 overflow-hidden select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+        tabindex="0"
+        role="region"
+        [attr.aria-label]="chartSummary() + '. Use as setas esquerda e direita para inspecionar cada tempo.'"
+        (focus)="onChartFocus()"
+        (blur)="onChartBlur()"
+        (keydown)="onChartKeydown($event)"
+      >
         <div #chartContainer class="w-full h-80 sm:h-96"></div>
+        <p class="sr-only" aria-live="polite" aria-atomic="true">{{ keyboardAnnouncement() }}</p>
 
         <!-- Tooltip overlay -->
         @if (hoveredData()) {
@@ -128,6 +161,44 @@ import { AudioSynthService } from '../services/audio-synth.service';
           </div>
         }
       </div>
+
+      <!-- Accessible Companion Data Table -->
+      @if (showDataTable()) {
+        <div
+          id="melodic-contour-data-table"
+          class="bg-slate-950 rounded-xl border border-slate-800 overflow-x-auto custom-scrollbar"
+        >
+          <table class="w-full border-collapse text-xs font-mono text-left">
+            <caption class="px-4 py-2.5 text-left text-xs text-slate-300 border-b border-slate-800 bg-slate-900/60">
+              Tabela de contorno melódico comparando {{ targetA().title }} e {{ targetB().title }} ({{ contourRows().length }} tempos)
+            </caption>
+            <thead>
+              <tr class="border-b border-slate-800 text-slate-300 bg-slate-900/40">
+                <th scope="col" class="px-4 py-2.5 font-bold">Tempo (Beat)</th>
+                <th scope="col" class="px-4 py-2.5 font-bold text-amber-300">Alvo A ({{ targetA().title }})</th>
+                <th scope="col" class="px-4 py-2.5 font-bold text-rose-300">Alvo B ({{ targetB().title }})</th>
+                <th scope="col" class="px-4 py-2.5 font-bold text-emerald-300">Delta (&Delta; Semitons)</th>
+              </tr>
+            </thead>
+            <tbody>
+              @for (row of contourRows(); track row.beat) {
+                <tr class="border-b border-slate-800/60 hover:bg-slate-900/40">
+                  <td class="px-4 py-2 text-slate-200">{{ row.beat.toFixed(2) }}</td>
+                  <td class="px-4 py-2 text-amber-200">
+                    {{ row.pitchA !== null ? row.pitchNameA + ' (MIDI ' + row.pitchA + ')' : '—' }}
+                  </td>
+                  <td class="px-4 py-2 text-rose-200">
+                    {{ row.pitchB !== null ? row.pitchNameB + ' (MIDI ' + row.pitchB + ')' : '—' }}
+                  </td>
+                  <td class="px-4 py-2 font-bold" [class]="row.delta === 0 ? 'text-emerald-400' : 'text-slate-200'">
+                    {{ row.delta !== null ? row.delta + (row.delta === 1 ? ' semitom' : ' semitons') : '—' }}
+                  </td>
+                </tr>
+              }
+            </tbody>
+          </table>
+        </div>
+      }
 
       <!-- Visual Motif Explanation Footer -->
       <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs font-mono text-slate-300">
@@ -202,21 +273,89 @@ import { AudioSynthService } from '../services/audio-synth.service';
 export class MelodicContourD3 {
   readonly pipeline = inject(PipelineService);
   readonly audio = inject(AudioSynthService);
+  private readonly destroyRef = inject(DestroyRef);
 
   readonly chartContainer = viewChild<ElementRef<HTMLDivElement>>('chartContainer');
 
   readonly viewMode = signal<'superimposed' | 'split' | 'diff'>('superimposed');
   readonly isStepped = signal<boolean>(false);
+  readonly showDataTable = signal<boolean>(false);
+  readonly focusedRowIndex = signal<number>(-1);
 
   readonly hoveredData = signal<{ beat: number; pitchA: number | null; pitchB: number | null } | null>(null);
   readonly tooltipPos = signal<{ x: number; y: number }>({ x: 0, y: 0 });
+  readonly dismissedAnnouncement = signal<string>('');
 
   readonly Math = Math;
+
+  readonly contourRows = computed<ContourTableRow[]>(() => {
+    const notesA = this.pipeline.activeTargetA().notes;
+    const notesB = this.pipeline.activeTargetB().notes;
+    const mapA = new Map<number, { pitch: number; name: string }>();
+    const mapB = new Map<number, { pitch: number; name: string }>();
+    const beatSet = new Set<number>();
+
+    for (const note of notesA) {
+      const beat = Math.round(note.onset * 100) / 100;
+      beatSet.add(beat);
+      mapA.set(beat, { pitch: note.pitch, name: note.pitchName || this.pitchToName(note.pitch) });
+    }
+    for (const note of notesB) {
+      const beat = Math.round(note.onset * 100) / 100;
+      beatSet.add(beat);
+      mapB.set(beat, { pitch: note.pitch, name: note.pitchName || this.pitchToName(note.pitch) });
+    }
+
+    return Array.from(beatSet)
+      .sort((a, b) => a - b)
+      .map((beat) => {
+        const a = mapA.get(beat) ?? null;
+        const b = mapB.get(beat) ?? null;
+        return {
+          beat,
+          pitchA: a ? a.pitch : null,
+          pitchNameA: a ? a.name : null,
+          pitchB: b ? b.pitch : null,
+          pitchNameB: b ? b.name : null,
+          delta: a && b ? Math.abs(a.pitch - b.pitch) : null,
+        };
+      });
+  });
+
+  readonly availableBeats = computed<number[]>(() => this.contourRows().map((row) => row.beat));
+
+  readonly chartSummary = computed(() => {
+    const a = this.pipeline.activeTargetA();
+    const b = this.pipeline.activeTargetB();
+    const score = (this.pipeline.similarityResult().normalizedScore * 100).toFixed(1);
+    return `Gráfico de contorno melódico comparando ${a.title} (${a.artist}) e ${b.title} (${b.artist}), com ${this.contourRows().length} tempos e ${score}% de similaridade Smith-Waterman`;
+  });
+
+  readonly keyboardAnnouncement = computed(() => {
+    const data = this.hoveredData();
+    if (!data) return this.dismissedAnnouncement();
+    const partA =
+      data.pitchA !== null
+        ? `Alvo A ${this.pitchToName(data.pitchA)} MIDI ${data.pitchA}`
+        : 'Alvo A sem nota';
+    const partB =
+      data.pitchB !== null
+        ? `Alvo B ${this.pitchToName(data.pitchB)} MIDI ${data.pitchB}`
+        : 'Alvo B sem nota';
+    const delta =
+      data.pitchA !== null && data.pitchB !== null
+        ? `, diferença de ${Math.abs(data.pitchA - data.pitchB)} semitons`
+        : '';
+    return `Tempo ${data.beat.toFixed(2)}: ${partA}, ${partB}${delta}.`;
+  });
 
   constructor() {
     afterNextRender(() => {
       this.renderChart();
       window.addEventListener('resize', this.onResize);
+      this.destroyRef.onDestroy(() => {
+        window.removeEventListener('resize', this.onResize);
+      });
     });
 
     effect(() => {
@@ -225,6 +364,7 @@ export class MelodicContourD3 {
       this.pipeline.activeTargetB();
       this.viewMode();
       this.isStepped();
+      this.focusedRowIndex.set(-1);
       this.renderChart();
     });
 
@@ -249,6 +389,65 @@ export class MelodicContourD3 {
 
   toggleCurveType(): void {
     this.isStepped.update((v) => !v);
+  }
+
+  toggleDataTable(): void {
+    this.showDataTable.update((v) => !v);
+  }
+
+  onChartFocus(): void {
+    const rows = this.contourRows();
+    if (!rows.length) return;
+    const idx = this.focusedRowIndex() >= 0 && this.focusedRowIndex() < rows.length ? this.focusedRowIndex() : 0;
+    this.selectKeyboardRow(idx);
+  }
+
+  onChartBlur(): void {
+    this.hoveredData.set(null);
+  }
+
+  onChartKeydown(event: KeyboardEvent): void {
+    const rows = this.contourRows();
+    if (!rows.length) return;
+
+    let nextIndex = this.focusedRowIndex();
+    if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      nextIndex = nextIndex < rows.length - 1 ? nextIndex + 1 : 0;
+    } else if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      nextIndex = nextIndex > 0 ? nextIndex - 1 : rows.length - 1;
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      nextIndex = rows.length - 1;
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      this.focusedRowIndex.set(-1);
+      this.hoveredData.set(null);
+      this.dismissedAnnouncement.set('Inspeção do gráfico encerrada.');
+      return;
+    } else {
+      return;
+    }
+
+    this.selectKeyboardRow(nextIndex);
+  }
+
+  private selectKeyboardRow(index: number): void {
+    const rows = this.contourRows();
+    const row = rows[index];
+    if (!row) return;
+    this.dismissedAnnouncement.set('');
+    this.focusedRowIndex.set(index);
+    this.hoveredData.set({
+      beat: row.beat,
+      pitchA: row.pitchA,
+      pitchB: row.pitchB,
+    });
+    this.tooltipPos.set({ x: 16, y: 16 });
   }
 
   pitchToName(midi: number): string {
@@ -301,7 +500,11 @@ export class MelodicContourD3 {
       .attr('width', width)
       .attr('height', height)
       .attr('viewBox', `0 0 ${width} ${height}`)
+      .attr('role', 'img')
+      .attr('aria-label', this.chartSummary())
       .attr('class', 'overflow-visible');
+
+    svg.append('title').text(this.chartSummary());
 
     // Defs for gradients and glow filters
     const defs = svg.append('defs');

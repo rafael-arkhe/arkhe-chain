@@ -95,6 +95,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-billing-api"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arkhe-platform",
+ "axum",
+ "chrono",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
 name = "arkhe-flow"
 version = "0.1.0"
 dependencies = [
@@ -107,6 +129,10 @@ dependencies = [
  "serde_json",
  "sha2",
 ]
+
+[[package]]
+name = "arkhe-l10n"
+version = "0.1.0"
 
 [[package]]
 name = "arkhe-platform"
@@ -130,6 +156,7 @@ dependencies = [
  "anyhow",
  "arkhe-anonymize",
  "arkhe-flow",
+ "arkhe-l10n",
  "arkhe-platform",
  "axum",
  "chrono",

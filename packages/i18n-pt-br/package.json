@@ -70,7 +70,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "validate": "node scripts/validate-i18n.mjs",
-    "test": "node --test tests/*.test.mjs",
+    "test": "node scripts/build.mjs && node --test tests/*.test.mjs",
     "check": "pnpm run build && pnpm run validate && pnpm run test"
   }
 }

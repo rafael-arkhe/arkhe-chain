@@ -23,7 +23,10 @@ use arkhe_core::{
 };
 use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
-    broker::{CapabilityBroker, CapabilityExecutor, DispatchJournal, Reservation},
+    broker::{
+        AsyncCapabilityBroker, AsyncCapabilityExecutor, AsyncDispatchJournal, CapabilityExecutor,
+        DispatchJournal, Reservation,
+    },
     broker_sqlite::{
         AuthenticatedOperator, GlobalKillSwitchState, KillSwitchAuditEntry, SqliteDispatchJournal,
     },
@@ -35,7 +38,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::Mutex;
 
 /// Default sandboxed agent UID from `apps/arkhe-intra/lib/sandbox-policy.mjs`.
 pub const DEFAULT_SANDBOX_AGENT_UID: u32 = 10001;
@@ -200,6 +202,144 @@ impl HostPaymentExecutor {
         self.receipt_signer.verifying_key().to_bytes()
     }
 
+    async fn dispatch_to_rail_async(
+        &self,
+        url: &str,
+        credential_secret: &str,
+        idempotency_key: &str,
+        payload: &SettlementRailRequest,
+    ) -> Result<SettlementRailResponse, String> {
+        let resp = self
+            .client
+            .post(url)
+            .bearer_auth(credential_secret)
+            .header("Idempotency-Key", idempotency_key)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| format!("settlement rail transport error: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("settlement rail rejected payment: HTTP {status}"));
+        }
+        let parsed = resp
+            .json::<SettlementRailResponse>()
+            .await
+            .map_err(|e| format!("invalid settlement rail response JSON: {e}"))?;
+        if parsed.rail_receipt_id.trim().is_empty() {
+            return Err("settlement rail returned empty rail_receipt_id".into());
+        }
+        Ok(parsed)
+    }
+
+    fn prepare_payment_dispatch<'a>(
+        &'a self,
+        intent: &WorkIntent,
+        execution: &PaymentExecution,
+    ) -> Result<(&'a HostPaymentChannel, Digest32, SettlementRailRequest), String> {
+        // Strictly derive outbound payment from verified PaymentExecution fields.
+        let channel = self
+            .config
+            .channels
+            .get(&execution.network)
+            .ok_or_else(|| format!("unconfigured payment network: {}", execution.network))?;
+        if channel.credential_secret.trim().len() < 16 {
+            return Err("host payment channel credentials missing".into());
+        }
+        if !channel
+            .allowed_currencies
+            .iter()
+            .any(|c| c == &execution.currency)
+        {
+            return Err(format!(
+                "currency {} not permitted on network {}",
+                execution.currency, execution.network
+            ));
+        }
+        if execution.amount_minor == 0 || execution.amount_minor > channel.max_amount_minor {
+            return Err(format!(
+                "payment amount {} outside channel ceiling {}",
+                execution.amount_minor, channel.max_amount_minor
+            ));
+        }
+        if execution.payee.trim().is_empty() || execution.instrument_digest == Digest32::ZERO {
+            return Err("invalid verified payment execution payee or instrument".into());
+        }
+
+        let operation_id = intent.operation_id();
+        let operation_id_hex = operation_id.to_hex();
+        let rail_req = SettlementRailRequest {
+            operation_id: operation_id_hex,
+            channel_id: channel.channel_id.clone(),
+            network: execution.network.clone(),
+            payee: execution.payee.clone(),
+            currency: execution.currency.clone(),
+            amount_minor: execution.amount_minor,
+            instrument_digest: execution.instrument_digest.to_hex(),
+            checkout_sha256: hex::encode(execution.checkout_sha256),
+        };
+        Ok((channel, operation_id, rail_req))
+    }
+
+    fn finalize_payment_receipt(
+        &self,
+        channel: &HostPaymentChannel,
+        operation_id: Digest32,
+        execution: &PaymentExecution,
+        rail_resp: SettlementRailResponse,
+    ) -> Result<Vec<u8>, String> {
+        let receipt_id = rail_resp.rail_receipt_id;
+        let executed_at_ns = unix_now_ns();
+        let execution_digest = execution.digest();
+
+        // Sign canonical receipt commitment with host-only broker receipt key.
+        let mut commit_bytes = Vec::new();
+        commit_bytes.extend_from_slice(receipt_id.as_bytes());
+        commit_bytes.push(0);
+        commit_bytes.extend_from_slice(&operation_id.0);
+        commit_bytes.extend_from_slice(channel.channel_id.as_bytes());
+        commit_bytes.push(0);
+        commit_bytes.extend_from_slice(&execution_digest.0);
+        commit_bytes.extend_from_slice(&executed_at_ns.to_be_bytes());
+        let commit_digest = Digest32::blake3(b"AKG:BROKER:PAYMENT-RECEIPT:v1\0", &commit_bytes);
+        let signature = self.receipt_signer.sign(&commit_digest.0);
+
+        let receipt = HostPaymentReceipt {
+            schema: 1,
+            receipt_id,
+            operation_id,
+            channel_id: channel.channel_id.clone(),
+            network: execution.network.clone(),
+            payee: execution.payee.clone(),
+            currency: execution.currency.clone(),
+            amount_minor: execution.amount_minor,
+            instrument_digest: execution.instrument_digest,
+            checkout_sha256: execution.checkout_sha256,
+            execution_digest,
+            executed_at_ns,
+            broker_signature_hex: hex::encode(signature.to_bytes()),
+        };
+        serde_json::to_vec(&receipt).map_err(|e| format!("failed to serialize receipt: {e}"))
+    }
+
+    /// Native async payment execution without `block_in_place` or `block_on`.
+    pub async fn execute_payment_async(
+        &self,
+        intent: &WorkIntent,
+        execution: &PaymentExecution,
+    ) -> Result<Vec<u8>, String> {
+        let (channel, operation_id, rail_req) = self.prepare_payment_dispatch(intent, execution)?;
+        let rail_resp = self
+            .dispatch_to_rail_async(
+                &channel.settlement_rail,
+                &channel.credential_secret,
+                &rail_req.operation_id,
+                &rail_req,
+            )
+            .await?;
+        self.finalize_payment_receipt(channel, operation_id, execution, rail_resp)
+    }
+
     fn dispatch_to_rail(
         &self,
         url: String,
@@ -255,6 +395,21 @@ fn unix_now_ns() -> i64 {
         .unwrap_or(0)
 }
 
+#[async_trait]
+impl AsyncCapabilityExecutor for HostPaymentExecutor {
+    async fn execute(&self, _intent: &WorkIntent) -> Result<Vec<u8>, String> {
+        Err("host payment executor requires gate-verified PaymentExecution".into())
+    }
+
+    async fn execute_payment(
+        &self,
+        intent: &WorkIntent,
+        execution: &PaymentExecution,
+    ) -> Result<Vec<u8>, String> {
+        self.execute_payment_async(intent, execution).await
+    }
+}
+
 impl CapabilityExecutor for HostPaymentExecutor {
     fn execute(&mut self, _intent: &WorkIntent) -> Result<Vec<u8>, String> {
         Err("host payment executor requires gate-verified PaymentExecution".into())
@@ -265,86 +420,14 @@ impl CapabilityExecutor for HostPaymentExecutor {
         intent: &WorkIntent,
         execution: &PaymentExecution,
     ) -> Result<Vec<u8>, String> {
-        // Strictly derive outbound payment from verified PaymentExecution fields.
-        let channel = self
-            .config
-            .channels
-            .get(&execution.network)
-            .ok_or_else(|| format!("unconfigured payment network: {}", execution.network))?;
-        if channel.credential_secret.trim().len() < 16 {
-            return Err("host payment channel credentials missing".into());
-        }
-        if !channel
-            .allowed_currencies
-            .iter()
-            .any(|c| c == &execution.currency)
-        {
-            return Err(format!(
-                "currency {} not permitted on network {}",
-                execution.currency, execution.network
-            ));
-        }
-        if execution.amount_minor == 0 || execution.amount_minor > channel.max_amount_minor {
-            return Err(format!(
-                "payment amount {} outside channel ceiling {}",
-                execution.amount_minor, channel.max_amount_minor
-            ));
-        }
-        if execution.payee.trim().is_empty() || execution.instrument_digest == Digest32::ZERO {
-            return Err("invalid verified payment execution payee or instrument".into());
-        }
-
-        let operation_id = intent.operation_id();
-        let operation_id_hex = operation_id.to_hex();
-        let rail_req = SettlementRailRequest {
-            operation_id: operation_id_hex.clone(),
-            channel_id: channel.channel_id.clone(),
-            network: execution.network.clone(),
-            payee: execution.payee.clone(),
-            currency: execution.currency.clone(),
-            amount_minor: execution.amount_minor,
-            instrument_digest: execution.instrument_digest.to_hex(),
-            checkout_sha256: hex::encode(execution.checkout_sha256),
-        };
+        let (channel, operation_id, rail_req) = self.prepare_payment_dispatch(intent, execution)?;
         let rail_resp = self.dispatch_to_rail(
             channel.settlement_rail.clone(),
             channel.credential_secret.clone(),
-            operation_id_hex,
+            rail_req.operation_id.clone(),
             rail_req,
         )?;
-
-        let receipt_id = rail_resp.rail_receipt_id;
-        let executed_at_ns = unix_now_ns();
-        let execution_digest = execution.digest();
-
-        // Sign canonical receipt commitment with host-only broker receipt key.
-        let mut commit_bytes = Vec::new();
-        commit_bytes.extend_from_slice(receipt_id.as_bytes());
-        commit_bytes.push(0);
-        commit_bytes.extend_from_slice(&operation_id.0);
-        commit_bytes.extend_from_slice(channel.channel_id.as_bytes());
-        commit_bytes.push(0);
-        commit_bytes.extend_from_slice(&execution_digest.0);
-        commit_bytes.extend_from_slice(&executed_at_ns.to_be_bytes());
-        let commit_digest = Digest32::blake3(b"AKG:BROKER:PAYMENT-RECEIPT:v1\0", &commit_bytes);
-        let signature = self.receipt_signer.sign(&commit_digest.0);
-
-        let receipt = HostPaymentReceipt {
-            schema: 1,
-            receipt_id,
-            operation_id,
-            channel_id: channel.channel_id.clone(),
-            network: execution.network.clone(),
-            payee: execution.payee.clone(),
-            currency: execution.currency.clone(),
-            amount_minor: execution.amount_minor,
-            instrument_digest: execution.instrument_digest,
-            checkout_sha256: execution.checkout_sha256,
-            execution_digest,
-            executed_at_ns,
-            broker_signature_hex: hex::encode(signature.to_bytes()),
-        };
-        serde_json::to_vec(&receipt).map_err(|e| format!("failed to serialize receipt: {e}"))
+        self.finalize_payment_receipt(channel, operation_id, execution, rail_resp)
     }
 }
 
@@ -591,14 +674,14 @@ impl BrokerJournal {
     }
 
     pub async fn engage_global_kill_switch_as(
-        &mut self,
+        &self,
         operator: &AuthenticatedOperator,
         reason: &str,
         now_ns: i64,
     ) -> Result<GlobalKillSwitchState, String> {
         match self {
             Self::Sqlite(j) => j
-                .get_mut()
+                .lock()
                 .map_err(|_| "sqlite journal mutex poisoned".to_string())?
                 .engage_global_kill_switch_as(operator, reason, now_ns),
             Self::Postgres(j) => j
@@ -609,14 +692,14 @@ impl BrokerJournal {
     }
 
     pub async fn disengage_global_kill_switch_as(
-        &mut self,
+        &self,
         operator: &AuthenticatedOperator,
         reason: &str,
         now_ns: i64,
     ) -> Result<GlobalKillSwitchState, String> {
         match self {
             Self::Sqlite(j) => j
-                .get_mut()
+                .lock()
                 .map_err(|_| "sqlite journal mutex poisoned".to_string())?
                 .disengage_global_kill_switch_as(operator, reason, now_ns),
             Self::Postgres(j) => j
@@ -647,7 +730,7 @@ impl DispatchJournal for BrokerJournal {
                 .lock()
                 .map_err(|_| "sqlite journal mutex poisoned".to_string())?
                 .check_global_kill_switch(),
-            Self::Postgres(j) => j.check_global_kill_switch(),
+            Self::Postgres(j) => DispatchJournal::check_global_kill_switch(j),
         }
     }
 
@@ -775,15 +858,188 @@ impl DispatchJournal for BrokerJournal {
     }
 }
 
-/// Shared daemon state holding the fail-closed `CapabilityBroker` backed by
+#[async_trait]
+impl AsyncDispatchJournal for BrokerJournal {
+    async fn check_global_kill_switch(&self) -> Result<(), String> {
+        match self {
+            Self::Sqlite(j) => j
+                .lock()
+                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
+                .check_global_kill_switch(),
+            Self::Postgres(j) => AsyncDispatchJournal::check_global_kill_switch(j).await,
+        }
+    }
+
+    async fn reserve_authenticated(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        nonce: Digest32,
+    ) -> Result<Reservation, String> {
+        match self {
+            Self::Sqlite(j) => j
+                .lock()
+                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
+                .reserve_authenticated(caller, operation, binding, nonce),
+            Self::Postgres(j) => {
+                AsyncDispatchJournal::reserve_authenticated(j, caller, operation, binding, nonce)
+                    .await
+            }
+        }
+    }
+
+    async fn reserve_payment(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        closed_mandate: Digest32,
+        nonce: Option<Digest32>,
+    ) -> Result<Reservation, String> {
+        match self {
+            Self::Sqlite(j) => j
+                .lock()
+                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
+                .reserve_payment(caller, operation, binding, closed_mandate, nonce),
+            Self::Postgres(j) => {
+                AsyncDispatchJournal::reserve_payment(
+                    j,
+                    caller,
+                    operation,
+                    binding,
+                    closed_mandate,
+                    nonce,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn reserve_payment_authenticated(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        closed_mandate: Digest32,
+        nonce: Digest32,
+    ) -> Result<Reservation, String> {
+        match self {
+            Self::Sqlite(j) => j
+                .lock()
+                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
+                .reserve_payment_authenticated(caller, operation, binding, closed_mandate, nonce),
+            Self::Postgres(j) => {
+                AsyncDispatchJournal::reserve_payment_authenticated(
+                    j,
+                    caller,
+                    operation,
+                    binding,
+                    closed_mandate,
+                    nonce,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn reserve(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+    ) -> Result<Reservation, String> {
+        match self {
+            Self::Sqlite(j) => j
+                .lock()
+                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
+                .reserve(caller, operation, binding),
+            Self::Postgres(j) => AsyncDispatchJournal::reserve(j, caller, operation, binding).await,
+        }
+    }
+
+    async fn complete(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        receipt: &[u8],
+    ) -> Result<(), String> {
+        match self {
+            Self::Sqlite(j) => j
+                .lock()
+                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
+                .complete(caller, operation, binding, receipt),
+            Self::Postgres(j) => {
+                AsyncDispatchJournal::complete(j, caller, operation, binding, receipt).await
+            }
+        }
+    }
+
+    async fn complete_reconciled(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        expected_fence: u64,
+        receipt: &[u8],
+    ) -> Result<(), String> {
+        match self {
+            Self::Sqlite(j) => j
+                .lock()
+                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
+                .complete_reconciled(caller, operation, binding, expected_fence, receipt),
+            Self::Postgres(j) => {
+                AsyncDispatchJournal::complete_reconciled(
+                    j,
+                    caller,
+                    operation,
+                    binding,
+                    expected_fence,
+                    receipt,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn escalate_manual_reconciliation(
+        &self,
+        caller: &str,
+        operation: Digest32,
+        binding: Digest32,
+        expected_fence: u64,
+        reason: &str,
+    ) -> Result<(), String> {
+        match self {
+            Self::Sqlite(j) => j
+                .lock()
+                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
+                .escalate_manual_reconciliation(caller, operation, binding, expected_fence, reason),
+            Self::Postgres(j) => {
+                AsyncDispatchJournal::escalate_manual_reconciliation(
+                    j,
+                    caller,
+                    operation,
+                    binding,
+                    expected_fence,
+                    reason,
+                )
+                .await
+            }
+        }
+    }
+}
+
+/// Shared daemon state holding the fail-closed `AsyncCapabilityBroker` backed by
 /// either `SqliteDispatchJournal::open_halted` or `PgDispatchJournal` (halted).
-pub struct BrokerDaemonState<R: PolicyResolver, X: CapabilityExecutor> {
-    pub broker: Mutex<CapabilityBroker<R, BrokerJournal, X>>,
+pub struct BrokerDaemonState<R: PolicyResolver, X: AsyncCapabilityExecutor> {
+    pub broker: AsyncCapabilityBroker<R, BrokerJournal, X>,
     pub backend_description: String,
     pub allowed_admin_uids: Vec<u32>,
 }
 
-impl<R: PolicyResolver, X: CapabilityExecutor> BrokerDaemonState<R, X> {
+impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
     /// Open the broker fail-closed on SQLite (`SqliteDispatchJournal::open_halted`)
     /// so all dispatch requests are rejected until an authenticated OS peer
     /// disengages the kill switch.
@@ -794,9 +1050,9 @@ impl<R: PolicyResolver, X: CapabilityExecutor> BrokerDaemonState<R, X> {
         allowed_admin_uids: Vec<u32>,
     ) -> Result<Self, String> {
         let journal = BrokerJournal::sqlite(SqliteDispatchJournal::open_halted(db_path)?);
-        let broker = CapabilityBroker::new(ContainmentGate::new(resolver), journal, executor);
+        let broker = AsyncCapabilityBroker::new(ContainmentGate::new(resolver), journal, executor);
         Ok(Self {
-            broker: Mutex::new(broker),
+            broker,
             backend_description: format!("sqlite:{}", db_path.display()),
             allowed_admin_uids,
         })
@@ -816,9 +1072,9 @@ impl<R: PolicyResolver, X: CapabilityExecutor> BrokerDaemonState<R, X> {
             PgDispatchJournal::connect(database_url, tenant_id, PgInitialKillSwitchMode::Halted)
                 .await?;
         let journal = BrokerJournal::Postgres(pg);
-        let broker = CapabilityBroker::new(ContainmentGate::new(resolver), journal, executor);
+        let broker = AsyncCapabilityBroker::new(ContainmentGate::new(resolver), journal, executor);
         Ok(Self {
-            broker: Mutex::new(broker),
+            broker,
             backend_description: format!("postgres:{tenant_id}"),
             allowed_admin_uids,
         })
@@ -836,9 +1092,9 @@ impl<R: PolicyResolver, X: CapabilityExecutor> BrokerDaemonState<R, X> {
         let pg =
             PgDispatchJournal::from_pool(pool, tenant_id, PgInitialKillSwitchMode::Halted).await?;
         let journal = BrokerJournal::Postgres(pg);
-        let broker = CapabilityBroker::new(ContainmentGate::new(resolver), journal, executor);
+        let broker = AsyncCapabilityBroker::new(ContainmentGate::new(resolver), journal, executor);
         Ok(Self {
-            broker: Mutex::new(broker),
+            broker,
             backend_description: format!("postgres:{tenant_id}"),
             allowed_admin_uids,
         })
@@ -863,27 +1119,29 @@ impl<R: PolicyResolver, X: CapabilityExecutor> BrokerDaemonState<R, X> {
         }
         let operator = AuthenticatedOperator::from_os_peer(peer_uid, peer_pid);
         let now_ns = unix_now_ns();
-        let mut broker = self.broker.lock().await;
         match req {
-            BrokerAdminRequest::Status => match broker.journal().global_kill_switch_state().await {
-                Ok(state) => BrokerAdminResponse {
-                    ok: true,
-                    error: None,
-                    state: Some(state),
-                    audit: None,
-                    operator: Some(operator.as_str().to_owned()),
-                },
-                Err(e) => BrokerAdminResponse {
-                    ok: false,
-                    error: Some(e),
-                    state: None,
-                    audit: None,
-                    operator: Some(operator.as_str().to_owned()),
-                },
-            },
+            BrokerAdminRequest::Status => {
+                match self.broker.journal().global_kill_switch_state().await {
+                    Ok(state) => BrokerAdminResponse {
+                        ok: true,
+                        error: None,
+                        state: Some(state),
+                        audit: None,
+                        operator: Some(operator.as_str().to_owned()),
+                    },
+                    Err(e) => BrokerAdminResponse {
+                        ok: false,
+                        error: Some(e),
+                        state: None,
+                        audit: None,
+                        operator: Some(operator.as_str().to_owned()),
+                    },
+                }
+            }
             BrokerAdminRequest::Engage { reason } => {
-                match broker
-                    .journal_mut()
+                match self
+                    .broker
+                    .journal()
                     .engage_global_kill_switch_as(&operator, &reason, now_ns)
                     .await
                 {
@@ -904,8 +1162,9 @@ impl<R: PolicyResolver, X: CapabilityExecutor> BrokerDaemonState<R, X> {
                 }
             }
             BrokerAdminRequest::Disengage { reason } => {
-                match broker
-                    .journal_mut()
+                match self
+                    .broker
+                    .journal()
                     .disengage_global_kill_switch_as(&operator, &reason, now_ns)
                     .await
                 {
@@ -925,7 +1184,7 @@ impl<R: PolicyResolver, X: CapabilityExecutor> BrokerDaemonState<R, X> {
                     },
                 }
             }
-            BrokerAdminRequest::Audit => match broker.journal().kill_switch_audit_log().await {
+            BrokerAdminRequest::Audit => match self.broker.journal().kill_switch_audit_log().await {
                 Ok(audit) => BrokerAdminResponse {
                     ok: true,
                     error: None,
@@ -955,8 +1214,8 @@ impl<R: PolicyResolver, X: CapabilityExecutor> BrokerDaemonState<R, X> {
             policy_digest: policy.policy_digest,
             authenticated_policy_request: req.authenticated_policy_request,
         };
-        let mut broker = self.broker.lock().await;
-        match broker
+        match self
+            .broker
             .execute_payment(&req.intent, &req.worker, &policy, &evidence)
             .await
         {
@@ -1033,7 +1292,7 @@ pub mod unix_sockets {
         state: Arc<BrokerDaemonState<R, X>>,
     ) where
         R: PolicyResolver + Send + Sync + 'static,
-        X: CapabilityExecutor + Send + Sync + 'static,
+        X: AsyncCapabilityExecutor + Send + Sync + 'static,
     {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
@@ -1096,7 +1355,7 @@ pub mod unix_sockets {
         state: Arc<BrokerDaemonState<R, X>>,
     ) where
         R: PolicyResolver + Send + Sync + 'static,
-        X: CapabilityExecutor + Send + Sync + 'static,
+        X: AsyncCapabilityExecutor + Send + Sync + 'static,
     {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
