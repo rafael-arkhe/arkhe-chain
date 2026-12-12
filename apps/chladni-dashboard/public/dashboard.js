@@ -244,6 +244,17 @@ function hilbertXY(d, n) {
 
 // SUBSTRATES, SUBSTRATE_LIST, and substrateAt are imported from ./a11y.js
 
+function renderSubstratesList() {
+  const list = document.getElementById('chladniSubstratesList');
+  if (!list) return;
+  list.replaceChildren();
+  for (const [id, name] of Object.entries(SUBSTRATES)) {
+    const li = document.createElement('li');
+    li.textContent = `S${id} — ${name}`;
+    list.appendChild(li);
+  }
+}
+
 const threeVertex = `
 attribute float aHilbert;
 uniform float uTime;
@@ -1232,14 +1243,46 @@ function toggleShortcuts() {
 }
 
 document.addEventListener('keydown', (e) => {
-  const action = resolveShortcutAction(e, shortcutsEnabled);
-  if (!action) return;
-  if (action.preventDefault) e.preventDefault();
-  if (action.type === 'control') {
-    sendControl(action.metric, action.value);
-  } else if (action.type === 'ui') {
-    if (action.action === 'exportState') exportState();
-    else if (action.action === 'toggleTheme') toggleTheme();
+  // Require Alt+Shift modifiers per WCAG 2.2 SC 2.1.4 and ignore when typing in interactive controls
+  if (e.repeat || e.ctrlKey || e.metaKey || !e.altKey || !e.shiftKey || e.target?.closest?.('input,textarea,select,button,a,[contenteditable]')) return;
+  const key = (e.key === ' ' || e.code === 'Space')
+    ? ' '
+    : (e.key && e.key.length === 1 && /^[a-z]$/i.test(e.key)
+      ? e.key.toLowerCase()
+      : (e.code && e.code.startsWith('Key') ? e.code.slice(3).toLowerCase() : (e.key || '').toLowerCase()));
+  switch (key) {
+    case ' ':
+      e.preventDefault();
+      sendControl('start_loop');
+      break;
+    case 'c':
+      e.preventDefault();
+      sendControl('cycle', { count: 1 });
+      break;
+    case 'r':
+      e.preventDefault();
+      sendControl('reset');
+      break;
+    case 'a':
+      e.preventDefault();
+      sendControl('audit');
+      break;
+    case 'i':
+      e.preventDefault();
+      sendControl('attest_identity');
+      break;
+    case 's':
+      e.preventDefault();
+      sendControl('status');
+      break;
+    case 'e':
+      e.preventDefault();
+      exportState();
+      break;
+    case 't':
+      e.preventDefault();
+      toggleTheme();
+      break;
   }
 });
 
@@ -1294,6 +1337,7 @@ try {
 // ═══════════════════════════════════════════════════════════════
 // BOOT
 // ═══════════════════════════════════════════════════════════════
+renderSubstratesList();
 document.getElementById('themeToggle').addEventListener('click', toggleTheme);
 document.getElementById('themeToggle').setAttribute('aria-label', t('chladni.runtime.theme_toggle_aria'));
 const shortcutToggleEl = document.getElementById('shortcutToggle');

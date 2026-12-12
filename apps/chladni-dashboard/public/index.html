@@ -10,29 +10,18 @@
 <body class="shortcuts-disabled">
 <a href="#main-content" class="skip-link">Ir para o conteúdo principal</a>
 <header>
-  <div class="header-controls">
-    <button id="themeToggle" type="button" aria-label="Alternar tema claro ou escuro (atalho T)" title="Alternar tema (T)">🌓</button>
-    <button id="shortcutToggle" type="button" aria-pressed="false" aria-label="Atalhos de teclado de tecla única desligados; ative para usar ou pressione Alt+Shift com a tecla" title="Alternar atalhos de tecla única (quando desligados, use Alt+Shift)">
-      <svg class="shortcut-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <rect x="2" y="4" width="20" height="16" rx="2"></rect>
-        <path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"></path>
-      </svg>
-      <span id="shortcutToggleLabel">Atalhos: Desligados</span>
-    </button>
-  </div>
-  <h1><span aria-hidden="true">⚡</span> ARKHE Chladni Cloud + Cathedral v27.0</h1>
+  <button id="themeToggle" type="button" aria-label="Alternar tema claro ou escuro (atalho Alt+Shift+T)" title="Alternar tema (Alt+Shift+T)">🌓</button>
+  <h1>⚡ ARKHE Chladni Cloud + Cathedral v27.0</h1>
   <p>Painel Telegraph ξM-field | Parâmetros visuais: Ghost 0.577 / Convergência 0.800 | Identidade: não verificada | Observação de telemetria · UI sem autoridade</p>
-  <div class="header-status">
-    <div id="connStatus" role="status" aria-live="polite" aria-atomic="true">
-      <span class="status-dot inactive" id="connDot" aria-hidden="true"></span>
-      <span id="connLabel">Desconectado</span>
-    </div>
+  <div id="connStatus" role="status" aria-live="polite">
+    <span class="status-dot inactive" id="connDot"></span>
+    <span id="connLabel">Desconectado</span>
     <span id="connLatency"></span>
   </div>
 </header>
 <div id="toast-container" aria-live="polite"></div>
 
-<main id="main-content" class="container" tabindex="-1"><div id="deploymentNote" class="preview-banner" role="status">Pré-visualização v27 · aplicação ao serviço 7473 pendente de Administrador</div>
+<main class="container"><div id="deploymentNote" class="preview-banner" role="status">Pré-visualização v27 · aplicação ao serviço 7473 pendente de Administrador</div>
 
   <!-- ═══ CAMADA DE EVIDÊNCIAS ARKHE ═══ -->
   <section class="dashboard-section" aria-labelledby="section-evidence">
@@ -53,7 +42,7 @@
       <div class="meta">
         Folhas: <span id="mmrLeaves">—</span> | Perfil: <span id="mmrProfile">—</span>
       </div>
-      <canvas id="mmr-canvas" role="img" aria-label="Visualização da árvore MMR aguardando dados"></canvas>
+      <canvas id="mmr-canvas" role="img" aria-label="Visualização da árvore MMR de evidências"></canvas>
     </div>
     <div class="card">
       <h3><span aria-hidden="true">📜</span> Cadeia de Evidências</h3>
@@ -97,28 +86,25 @@
     <div class="card">
       <h3>Φ_interop</h3>
       <div class="value blue" id="phiInterop">—</div>
-      <div class="meta">Métrica legada de referência <span id="phiUpdated">Sem timestamp</span> <span id="sceneFps" class="text-dim"></span></div>
-      <div class="chladni-stage">
-        <canvas class="chladni-canvas" id="chladniCanvas" tabindex="0" role="img" aria-label="Placa Chladni 3D interativa com 15 substratos ilustrativos. Use setas esquerda e direita, Home, End ou Escape para inspecionar."></canvas>
-        <div id="conceptTip" class="concept-tip" aria-hidden="true"></div>
-      </div>
-      <div class="substrate-inspector" role="group" aria-label="Inspetor de substratos da placa Chladni por teclado">
-        <button type="button" id="substratePrev" class="inspector-btn" aria-label="Substrato anterior">Anterior</button>
-        <span id="substrateReadout" class="substrate-readout" role="status" aria-live="polite" aria-atomic="true">Substrato 1/15: 227-F Verifier</span>
-        <button type="button" id="substrateNext" class="inspector-btn" aria-label="Próximo substrato">Próximo</button>
-      </div>
-      <svg class="sparkline" id="phiSparkline" role="img" aria-label="Tendência de Φ_interop" viewBox="0 0 100 32" preserveAspectRatio="none">
-        <title>Tendência de Φ_interop</title>
+      <div class="meta">Métrica legada de referência <span id="phiUpdated">Sem timestamp</span> <span id="sceneFps" style="color:var(--text-dim)"></span></div>
+      <canvas class="chladni-canvas" id="chladniCanvas" role="img" aria-label="Mapa visual Chladni de coerência Φ_interop"></canvas>
+      <details class="chladni-substrates" id="chladniSubstrates">
+        <summary>Substratos do mapa Chladni (15)</summary>
+        <ul class="chladni-substrates-list" id="chladniSubstratesList"></ul>
+      </details>
+      <svg class="sparkline" id="phiSparkline" viewBox="0 0 100 32" preserveAspectRatio="none" role="img" aria-label="Gráfico de tendência histórica de Φ_interop">
+        <title>Gráfico de tendência histórica de Φ_interop</title>
         <path class="area" d=""/><path d=""/>
       </svg>
+      <div id="conceptTip"></div>
     </div>
     <div class="card">
       <h3>r_DSA</h3>
       <div class="value" id="rDSA">—</div>
       <div class="meta">Parâmetro DSA da simulação legada</div>
-      <div id="topicDSA" class="signal-row mt-10">Aguardando...</div>
-      <svg class="sparkline" id="dsaSparkline" role="img" aria-label="Tendência de r_DSA" viewBox="0 0 100 32" preserveAspectRatio="none">
-        <title>Tendência de r_DSA</title>
+      <div id="topicDSA" class="signal-row" style="margin-top:10px">Aguardando...</div>
+      <svg class="sparkline" id="dsaSparkline" viewBox="0 0 100 32" preserveAspectRatio="none" role="img" aria-label="Gráfico de tendência histórica de r_DSA">
+        <title>Gráfico de tendência histórica de r_DSA</title>
         <path class="area" d=""/><path d=""/>
       </svg>
     </div>
@@ -158,8 +144,8 @@
       <div class="value blue" id="cathConfidence">—</div>
       <div class="meta">Confiança da última ação</div>
       <div class="bar-bg"><div class="bar-fill" id="confBar" style="width:0%;background:var(--accent)"></div></div>
-      <svg class="sparkline" id="confSparkline" role="img" aria-label="Tendência de confiança" viewBox="0 0 100 32" preserveAspectRatio="none">
-        <title>Tendência de confiança</title>
+      <svg class="sparkline" id="confSparkline" viewBox="0 0 100 32" preserveAspectRatio="none" role="img" aria-label="Gráfico de tendência histórica de confiança">
+        <title>Gráfico de tendência histórica de confiança</title>
         <path class="area" d=""/><path d=""/>
       </svg>
     </div>
@@ -167,8 +153,8 @@
       <h3><span aria-hidden="true">⏱</span> Latência</h3>
       <div class="value yellow" id="cathLatency">—</div>
       <div class="meta">ms por ciclo</div>
-      <svg class="sparkline" id="latencySparkline" role="img" aria-label="Tendência de latência em milissegundos" viewBox="0 0 100 32" preserveAspectRatio="none">
-        <title>Tendência de latência em milissegundos</title>
+      <svg class="sparkline" id="latencySparkline" viewBox="0 0 100 32" preserveAspectRatio="none" role="img" aria-label="Gráfico de tendência histórica de latência">
+        <title>Gráfico de tendência histórica de latência</title>
         <path class="area" d=""/><path d=""/>
       </svg>
     </div>
@@ -208,11 +194,11 @@
         <span>Verificado: <span id="identityVerified" class="text-dim">—</span></span>
         <span>TTL: <span id="identityTTL" class="text-dim">—</span></span>
       </div>
-      <div class="identity-tpm-row">
-        Âncora TPM SRK: <span id="identityTpm" class="tpm-anchor-value">—</span>
+      <div style="font-size:0.72em;color:var(--text-dim);margin-top:6px">
+        Âncora TPM SRK: <span id="identityTpm" style="color:var(--gold)">—</span>
       </div>
-      <div class="mt-8">
-        <span id="identityHwBadge" class="hw-badge">⏳ AGUARDANDO ATESTAÇÃO…</span>
+      <div style="margin-top:8px">
+        <span id="identityHwBadge">⏳ AGUARDANDO ATESTAÇÃO…</span>
       </div>
     </div>
     <div class="card">
@@ -267,23 +253,23 @@
       <h3><span aria-hidden="true">🎮</span> Painel de Controle — Cathedral v27.0</h3>
       <div class="control-group">
         <h4>Ciclo de Vida</h4>
-        <button class="btn success" data-control="start_loop" data-value='{}'>▶ Iniciar Loop <kbd>Espaço</kbd></button>
+        <button class="btn success" data-control="start_loop" data-value='{}'>▶ Iniciar Loop <kbd>Alt+Shift+Espaço</kbd></button>
         <button class="btn danger" data-control="stop_loop" data-value='{}'>⏹ Parar Loop</button>
-        <button class="btn" data-control="cycle" data-value='{"count":1}'>⏭ 1 Ciclo <kbd>C</kbd></button>
+        <button class="btn" data-control="cycle" data-value='{"count":1}'>⏭ 1 Ciclo <kbd>Alt+Shift+C</kbd></button>
         <button class="btn" data-control="cycle" data-value='{"count":10}'>⏭ 10 Ciclos</button>
-        <button class="btn" data-control="reset" data-value='{}'>🔄 Reiniciar <kbd>Shift+R</kbd></button>
+        <button class="btn" data-control="reset" data-value='{}'>🔄 Reiniciar <kbd>Alt+Shift+R</kbd></button>
 
         <h4>Evolução e Auditoria</h4>
         <button class="btn" data-control="evolve" data-value='{"trigger":"Z3_UNSAT","success":false}'>🧬 Evoluir (Z3)</button>
         <button class="btn" data-control="evolve" data-value='{"trigger":"LOW_CONFIDENCE","success":false}'>🧬 Evoluir (Confiança)</button>
-        <button class="btn evidence" data-control="audit" data-value='{}'>🔬 Auditoria <kbd>A</kbd></button>
+        <button class="btn evidence" data-control="audit" data-value='{}'>🔬 Auditoria <kbd>Alt+Shift+A</kbd></button>
         <button class="btn" data-control="train" data-value='{}'>🎓 Treino DPO</button>
 
         <h4>Atestação</h4>
-        <button class="btn evidence" data-control="attest_identity" data-value='{}'>🆔 Atestar Identidade <kbd>I</kbd></button>
+        <button class="btn evidence" data-control="attest_identity" data-value='{}'>🆔 Atestar Identidade <kbd>Alt+Shift+I</kbd></button>
         <button class="btn evidence" data-control="multiplicity_check" data-value='{}'>🧩 Verificar Multiplicidade</button>
-        <button class="btn" data-control="status" data-value='{}'>📋 Status <kbd>S</kbd></button>
-        <button class="btn" data-ui="exportState">💾 Exportar Estado <kbd>E</kbd></button>
+        <button class="btn" data-control="status" data-value='{}'>📋 Status <kbd>Alt+Shift+S</kbd></button>
+        <button class="btn" data-ui="exportState">💾 Exportar Estado <kbd>Alt+Shift+E</kbd></button>
       </div>
       <div id="controlResponse" role="status" aria-live="polite">
         <button id="copyResponse" data-ui="copyResponse" style="display:none">📋 Copiar</button>
@@ -291,11 +277,10 @@
       </div>
     </div>
     <div class="card">
-      <h3><span aria-hidden="true">📡</span> Log de Eventos</h3>
-      <div id="event-log" role="log" aria-live="polite" aria-relevant="additions text"><i>Conectando ao Telegraph...</i></div>
+      <h3>📡 Log de Eventos</h3>
+      <div id="event-log" role="log" aria-live="polite"><i>Conectando ao Telegraph...</i></div>
     </div>
   </div>
-  </section>
 </main>
 
 <script src="three.min.js"></script>

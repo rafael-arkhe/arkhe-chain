@@ -84,7 +84,6 @@ pt-pt-term:aegis-main/aegis-main/verticals/hotelaria/LEIA-ME.md
 pt-pt-term:aegis-main/aegis-main/verticals/portaria-acesso/LEIA-ME.md
 pt-pt-term:agi-coder/design/DESIGN.md
 pt-pt-term:apps/arkhe-intra/lib/bench.mjs
-pt-pt-term:apps/arkhe-intra/tailwind.config.ts
 pt-pt-term:apps/arkhe-intra/tests/bench.test.mjs
 pt-pt-term:apps/arkhe-shmup-unity/docs/verification.md
 pt-pt-term:apps/chladni-dashboard/README.md
