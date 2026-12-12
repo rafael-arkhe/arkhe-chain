@@ -19,35 +19,39 @@ Antes de abrir um pull request, execute na raiz do repositório:
 python3 tools/scripts/check_ptbr_hygiene.py
 ```
 
-Workflow de CI: job `ptbr-hygiene` em `.github/workflows/ci.yml`.
+Workflow de CI: job `ptbr-localization` em `.github/workflows/ci.yml`.
 
-## Validação de Empacotamento (`.github/workflows/packaging.yml`)
+## Guardrails de `pre-commit` e Auditoria Centralizada
 
-O job `packaging-lint` valida os metadados Debian de `packaging/debian/` com `lintian --fail-on error` e verifica os arquivos de unidade `systemd` em modo estrito (*fail-closed*).
-
-Execute localmente na raiz do repositório (requer `lintian`, `dpkg-dev` e `systemd`):
+Este repositório consome o hub centralizado de guardrails em `rafael-arkhe/arkhe` por meio do workflow `.github/workflows/guardrail-audit.yml` (job `guardrail-audit`), que valida `.pre-commit-config.yaml`, a fixação por commit SHA de 40 caracteres e as referências de jobs em `AGENTS.md`.
 
 ```bash
-set -euo pipefail
-pkg_name=$(dpkg-parsechangelog -l packaging/debian/changelog -S Source)
-pkg_ver=$(dpkg-parsechangelog -l packaging/debian/changelog -S Version)
-upstream_ver="${pkg_ver%-*}"
-tmpdir=$(mktemp -d)
-trap 'rm -rf "$tmpdir"' EXIT
-mkdir -p "$tmpdir/${pkg_name}-${upstream_ver}/debian/source"
-cp README.md Cargo.toml "$tmpdir/${pkg_name}-${upstream_ver}/"
-tar -cJf "$tmpdir/${pkg_name}_${upstream_ver}.orig.tar.xz" -C "$tmpdir" "${pkg_name}-${upstream_ver}"
-cp -r packaging/debian/. "$tmpdir/${pkg_name}-${upstream_ver}/debian/"
-printf '3.0 (quilt)\n' > "$tmpdir/${pkg_name}-${upstream_ver}/debian/source/format"
-chmod +x "$tmpdir/${pkg_name}-${upstream_ver}/debian/rules"
-(cd "$tmpdir" && dpkg-source -b "${pkg_name}-${upstream_ver}")
-lintian --fail-on error "$tmpdir/${pkg_name}"_*.dsc
+pip install pre-commit
+pre-commit install
+pre-commit run --all-files
 ```
 
-Validação das unidades `systemd`:
+## Verificações Locais de Rust, Python e TypeScript/Node
+
+### Rust (`fmt`, `clippy`, `test`, `check-targets`)
+
+Workflow de CI: jobs `fmt`, `clippy`, `test` e `check-targets` em `.github/workflows/ci.yml` (executados com `RUSTFLAGS="-D warnings"`).
 
 ```bash
-for unit in packaging/arkhe-os/etc/systemd/system/*.service; do
-  systemd-analyze verify "$unit"
-done
+RUSTFLAGS="-D warnings" cargo fmt --all -- --check
+RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --all-features -- -D warnings
+RUSTFLAGS="-D warnings" cargo test --workspace --all-features
+RUSTFLAGS="-D warnings" cargo check --workspace --all-targets
+```
+
+### Python e TypeScript/Node (`ptbr-localization`)
+
+Workflow de CI: job `ptbr-localization` em `.github/workflows/ci.yml`.
+
+```bash
+python3 scripts/ci/check_pt_br_locale.py
+node i18n/scripts/build_i18n.mjs --check
+node scripts/ci/check_ptbr_localization.mjs
+node scripts/ci/check_i18n_catalogs.mjs
+node scripts/check-pt-br-localization.mjs
 ```
