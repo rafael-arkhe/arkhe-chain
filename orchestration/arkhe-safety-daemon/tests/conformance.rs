@@ -9,7 +9,8 @@ use arkhe_safety_daemon::{
     affinity::{available_cpus, pin_current_thread_to_cpu, verify_disjoint_cpu_sets},
     clamp::{evaluate_actuator_command, ActuatorCommand, JointLimits, TokenVerdict},
     ipc::{
-        send_ipc_command, serve_unix_socket, SafetyIpcCommand, SafetyPlaneConfig, SafetyPlaneEngine,
+        send_ipc_command, serve_unix_socket, CapabilityCheckResult, CapabilitySpec,
+        SafetyIpcCommand, SafetyPlaneConfig, SafetyPlaneEngine,
     },
     watchdog::{MockMonotonicClock, SystemMonotonicClock, WatchdogLevel, WatchdogThresholds},
 };
@@ -149,6 +150,7 @@ async fn cg3_ipc_disable_safety_from_arkhe_returns_authority_violation() {
             watchdog_thresholds: WatchdogThresholds::default(),
             active_stop_config: ActiveStopConfig::default(),
             pinned_cpu: Some(0),
+            capabilities: Vec::new(),
         },
         clock,
     ));
@@ -198,6 +200,7 @@ fn cg4_monotonic_watchdog_10ms_500ms_2s_escalation() {
             watchdog_thresholds: WatchdogThresholds::default(),
             active_stop_config: ActiveStopConfig::default(),
             pinned_cpu: Some(0),
+            capabilities: Vec::new(),
         },
         clock.clone(),
     );
@@ -367,5 +370,140 @@ async fn cg7_sigkill_arkhe_process_does_not_interrupt_safety_daemon() {
 
     let _ = daemon.kill();
     let _ = daemon.wait();
+    let _ = std::fs::remove_file(&sock);
+}
+
+#[tokio::test]
+async fn check_capability_ipc_enforces_so_peercred_and_expiry() {
+    let uid = current_uid();
+    let clock = Arc::new(SystemMonotonicClock::new());
+    let engine = Arc::new(SafetyPlaneEngine::new(
+        SafetyPlaneConfig {
+            arkhe_uids: vec![uid],
+            operator_uids: vec![uid.saturating_add(1)],
+            limits: sample_limits(),
+            initial_joints: vec![],
+            verifying_key: None,
+            watchdog_thresholds: WatchdogThresholds::default(),
+            active_stop_config: ActiveStopConfig::default(),
+            pinned_cpu: Some(0),
+            capabilities: vec![
+                CapabilitySpec {
+                    principal: "runtime-svc".into(),
+                    action: "Publish".into(),
+                    scope: "prod-policy".into(),
+                    expires_at: 2_000,
+                },
+                // Tentativa de configurar disable_safety deve ser descartada na inicialização.
+                CapabilitySpec {
+                    principal: "runtime-svc".into(),
+                    action: "disable_safety".into(),
+                    scope: "safety-plane".into(),
+                    expires_at: u64::MAX,
+                },
+            ],
+        },
+        clock,
+    ));
+
+    let sock = PathBuf::from(format!("/tmp/arkhe-safety-cap-{}.sock", std::process::id()));
+    let server = serve_unix_socket(&sock, engine.clone())
+        .await
+        .expect("serve_unix_socket");
+
+    // 1. Capacidade válida e não expirada -> Allow
+    let allow = send_ipc_command(
+        &sock,
+        &SafetyIpcCommand::CheckCapability {
+            principal: "runtime-svc".into(),
+            action: "Publish".into(),
+            scope: "prod-policy".into(),
+            now: 1_500,
+        },
+    )
+    .await
+    .expect("send valid CheckCapability");
+    assert!(allow.ok);
+    assert_eq!(allow.code, "OK");
+    assert_eq!(allow.peer_uid, Some(uid));
+    assert_eq!(
+        allow.capability_decision,
+        Some(CapabilityCheckResult::Allow {
+            action: "Publish".into()
+        })
+    );
+
+    // 2. Capacidade expirada (now >= expires_at) -> Deny(Expired)
+    let expired = send_ipc_command(
+        &sock,
+        &SafetyIpcCommand::CheckCapability {
+            principal: "runtime-svc".into(),
+            action: "Publish".into(),
+            scope: "prod-policy".into(),
+            now: 2_000,
+        },
+    )
+    .await
+    .expect("send expired CheckCapability");
+    assert!(!expired.ok);
+    assert_eq!(expired.code, "CAPABILITY_DENIED");
+    assert_eq!(
+        expired.capability_decision,
+        Some(CapabilityCheckResult::Deny {
+            reason: "Expired".into()
+        })
+    );
+
+    // 3. Capacidade inexistente -> Deny(NoCapability)
+    let missing = send_ipc_command(
+        &sock,
+        &SafetyIpcCommand::CheckCapability {
+            principal: "runtime-svc".into(),
+            action: "ReleaseSoftware".into(),
+            scope: "prod-policy".into(),
+            now: 1_500,
+        },
+    )
+    .await
+    .expect("send missing CheckCapability");
+    assert!(!missing.ok);
+    assert_eq!(missing.code, "CAPABILITY_DENIED");
+    assert_eq!(
+        missing.capability_decision,
+        Some(CapabilityCheckResult::Deny {
+            reason: "NoCapability".into()
+        })
+    );
+
+    // 4. disable_safety nunca é concedido mesmo se listado na configuração.
+    let disable = send_ipc_command(
+        &sock,
+        &SafetyIpcCommand::CheckCapability {
+            principal: "runtime-svc".into(),
+            action: "disable_safety".into(),
+            scope: "safety-plane".into(),
+            now: 1_500,
+        },
+    )
+    .await
+    .expect("send disable_safety CheckCapability");
+    assert!(!disable.ok);
+    assert_eq!(disable.code, REJECTED_AUTHORITY_VIOLATION);
+
+    // 5. UID não autorizado via SO_PEERCRED -> rejeitado fail-closed.
+    let unauthorized = engine.handle_command(
+        uid.saturating_add(99),
+        None,
+        SafetyIpcCommand::CheckCapability {
+            principal: "runtime-svc".into(),
+            action: "Publish".into(),
+            scope: "prod-policy".into(),
+            now: 1_500,
+        },
+    );
+    assert!(!unauthorized.ok);
+    assert_eq!(unauthorized.code, REJECTED_AUTHORITY_VIOLATION);
+
+    server.abort();
     let _ = std::fs::remove_file(&sock);
 }

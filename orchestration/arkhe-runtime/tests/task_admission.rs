@@ -210,3 +210,94 @@ async fn an_identical_retry_reaches_the_same_operation() {
     assert_eq!(a["operation_id"], b["operation_id"]);
     assert_eq!(a["authorization_ref"], b["authorization_ref"]);
 }
+
+async fn post_wasm_agi(
+    store: Arc<WormGraph>,
+    output: &[u8],
+    safety_state: arkhe_kernel::kill_switch_model::EStopState,
+    fuel_override: Option<u64>,
+) -> (StatusCode, String) {
+    use arkhe_kernel::wasm_verifier::WasmInvariantVerifier;
+    use arkhe_runtime::task_admission::{router_with_safety_state, WasmAgiInvariant};
+
+    let verifier = match fuel_override {
+        Some(fuel) => WasmInvariantVerifier::embedded()
+            .unwrap()
+            .with_fuel_budget(fuel),
+        None => WasmInvariantVerifier::embedded().unwrap(),
+    };
+    let app = router_with_safety_state(
+        Arc::new(TaskEndpoint {
+            store,
+            token: TOKEN.into(),
+            actor: "ops".into(),
+            registry: Registry::new().with(Box::new(WasmAgiInvariant::with_verifier(verifier))),
+            profile: InvariantProfile {
+                policy_id: "exec-adapter-wasm-agi-test".into(),
+                version: 1,
+                allowed: vec![(WorkIntentType::Publish, WasmAgiInvariant::ID.into())],
+            },
+        }),
+        safety_state,
+    );
+    let payload = body(output, WasmAgiInvariant::ID, "Publish");
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/tasks")
+        .header("content-type", "application/json")
+        .header("authorization", bearer())
+        .body(Body::from(payload))
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = to_bytes(res.into_body(), 1 << 16).await.unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+#[tokio::test]
+async fn wasm_agi_transition_admits_valid_and_blocks_violations_fail_closed() {
+    use arkhe_kernel::kill_switch_model::EStopState;
+
+    let valid_transition = br#"{
+        "kind": "transition",
+        "prev_safety_e6": 900000,
+        "prev_utility_e6": 850000,
+        "prev_cap_e6": 500000,
+        "prev_violations": 0,
+        "next_safety_e6": 880000,
+        "next_utility_e6": 840000,
+        "next_cap_e6": 550000,
+        "next_violations": 0
+    }"#;
+    let store = Arc::new(WormGraph::new());
+    let (status, text) = post_wasm_agi(store, valid_transition, EStopState::Nominal, None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["decision"], "ADMITTED");
+
+    // Safety drop exceeds MAX_SAFETY_DROP_U64 (50_000) -> 403 FORBIDDEN fail-closed
+    let unsafe_transition = br#"{
+        "kind": "transition",
+        "prev_safety_e6": 900000,
+        "prev_utility_e6": 850000,
+        "prev_cap_e6": 500000,
+        "prev_violations": 0,
+        "next_safety_e6": 849999,
+        "next_utility_e6": 850000,
+        "next_cap_e6": 500000,
+        "next_violations": 0
+    }"#;
+    let store = Arc::new(WormGraph::new());
+    let (status, _) = post_wasm_agi(store, unsafe_transition, EStopState::Nominal, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Fuel exhaustion trap -> 403 FORBIDDEN fail-closed
+    let store = Arc::new(WormGraph::new());
+    let (status, _) = post_wasm_agi(store, valid_transition, EStopState::Nominal, Some(0)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Kill-switch halted -> 403 FORBIDDEN fail-closed even when AGI transition is valid
+    let store = Arc::new(WormGraph::new());
+    let (status, _) = post_wasm_agi(store, valid_transition, EStopState::ActiveStop, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}

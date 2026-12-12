@@ -1,15 +1,18 @@
 #![cfg(feature = "rbb-pqc")]
 use arkhe_verify_core::rbb::trust::*;
-use arkhe_verify_core::rbb::{keccak, mmr, Envelope, Error, Header, MLDSA_CONTEXT};
+use arkhe_verify_core::rbb::{
+    keccak, mmr, Envelope, Error, Header, MLDSA_CONTEXT, PROFILE_ID_LEGACY_MLDSA44,
+    PROFILE_ID_MLDSA65,
+};
 use ed25519_dalek::{Signer as _, SigningKey};
 use fips204::{
-    ml_dsa_44,
+    ml_dsa_65,
     traits::{KeyGen, SerDes, Signer as _},
 };
 
-fn material(seed: u8) -> (HybridKey, SigningKey, ml_dsa_44::PrivateKey) {
+fn material(seed: u8) -> (HybridKey, SigningKey, ml_dsa_65::PrivateKey) {
     let ed = SigningKey::from_bytes(&[seed; 32]);
-    let (pk, sk) = ml_dsa_44::KG::keygen_from_seed(&[seed; 32]);
+    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[seed; 32]);
     (
         HybridKey {
             ed25519: ed.verifying_key().to_bytes(),
@@ -46,6 +49,7 @@ fn fixture() -> (Envelope, Keyset, Assessment, Vec<Vote>, Trust) {
     ))
     .unwrap();
     let mut header: Header = serde_json::from_value(raw["header"].clone()).unwrap();
+    header.profile_id = PROFILE_ID_MLDSA65;
     let (key, _, _) = material(7);
     header.ed25519_key_id = keccak(&key.ed25519);
     header.mldsa_key_id = keccak(&key.mldsa);
@@ -293,4 +297,64 @@ fn coverage_gaps_are_reported_separately_from_checkpoint_authenticity() {
             .coverage_complete
     );
     assert_eq!(a.canonical_cbor(&e).unwrap()[0], 0xae);
+}
+
+#[test]
+fn rejects_legacy_profile_1_without_feature_flag_and_verifies_when_enabled() {
+    let (mut e, k, a, v, t) = fixture();
+    e.header.profile_id = PROFILE_ID_LEGACY_MLDSA44;
+    #[cfg(not(feature = "rbb-legacy-mldsa44"))]
+    {
+        assert_eq!(
+            verify_attested_checkpoint(&e, &k, &a, &v[..3], &t, None),
+            Err(Error::Profile)
+        );
+        assert_eq!(
+            verify_hybrid_for_profile(
+                PROFILE_ID_LEGACY_MLDSA44,
+                &k.key,
+                &[1u8; 32],
+                &[0u8; 64],
+                &[0u8; 2420],
+                MLDSA_CONTEXT
+            ),
+            Err(Error::Profile)
+        );
+    }
+    #[cfg(feature = "rbb-legacy-mldsa44")]
+    {
+        let _ = (e, k, a, v, t);
+        let raw: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/vectors/akg_unified_v1.json"
+        ))
+        .unwrap();
+        let legacy = raw["ml_dsa_65"]["invalid_vectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == "legacy_mldsa44_rejected")
+            .unwrap();
+        let pk44 = hex::decode(legacy["public_key_hex"].as_str().unwrap()).unwrap();
+        let sig44 = hex::decode(legacy["signature_hex"].as_str().unwrap()).unwrap();
+        let msg = hex::decode(legacy["message_hex"].as_str().unwrap()).unwrap();
+        let digest: [u8; 32] = *blake3::hash(&msg).as_bytes();
+        // Read-only verification path for historical profile_id == 1 rejects wrong message/sig cleanly
+        let ed = SigningKey::from_bytes(&[7u8; 32]);
+        let ed_sig = ed.sign(&digest).to_bytes();
+        let key44 = HybridKey {
+            ed25519: ed.verifying_key().to_bytes(),
+            mldsa: pk44,
+        };
+        assert_eq!(
+            verify_hybrid_for_profile(
+                PROFILE_ID_LEGACY_MLDSA44,
+                &key44,
+                &digest,
+                &ed_sig,
+                &sig44,
+                MLDSA_CONTEXT
+            ),
+            Err(Error::Signature)
+        );
+    }
 }

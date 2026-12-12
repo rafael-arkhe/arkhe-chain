@@ -370,7 +370,6 @@ pub trait AsyncCapabilityExecutor: Send + Sync {
     }
 }
 
-
 #[async_trait::async_trait]
 impl<X: AsyncCapabilityExecutor + ?Sized> AsyncCapabilityExecutor for Arc<X> {
     async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {

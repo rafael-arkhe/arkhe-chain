@@ -231,7 +231,13 @@ async fn valid_human_review_and_budget_proof_are_both_required() {
         review,
         attestation,
     };
-    let gate = ContainmentGate::new(p.clone());
+    let gate = ContainmentGate::with_capability_gate(
+        p.clone(),
+        arkhe_gate::Gate {
+            capabilities: vec![arkhe_kernel::capability_for_intent(&i, &p.binding, u64::MAX)],
+        },
+        arkhe_kernel::kill_switch_model::EStopState::Nominal,
+    );
     assert!(matches!(
         gate.authorize_routed_admitted(&i, &w, &p.binding, &s, &route, Some(&human), 20)
             .await,
@@ -291,7 +297,17 @@ async fn generated_certificate_roundtrips_and_authorizes_only_after_admission() 
     let (intent, worker, policy, mut store) = fixture();
     let json = serde_json::to_string(store.proof.as_ref().unwrap()).unwrap();
     store.proof = Some(serde_json::from_str(&json).unwrap());
-    let gate = ContainmentGate::new(policy.clone());
+    let gate = ContainmentGate::with_capability_gate(
+        policy.clone(),
+        arkhe_gate::Gate {
+            capabilities: vec![arkhe_kernel::capability_for_intent(
+                &intent,
+                &policy.binding,
+                u64::MAX,
+            )],
+        },
+        arkhe_kernel::kill_switch_model::EStopState::Nominal,
+    );
     let first = gate
         .authorize_admitted(&intent, &worker, &policy.binding, &store)
         .await;

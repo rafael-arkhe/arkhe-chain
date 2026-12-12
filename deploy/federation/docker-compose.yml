@@ -1,0 +1,144 @@
+services:
+  cert-init:
+    image: alpine/openssl:3.3.2
+    entrypoint: ["/bin/sh", "/scripts/gen-certs.sh", "/certs"]
+    volumes:
+      - ./gen-certs.sh:/scripts/gen-certs.sh:ro
+      - federation-certs:/certs
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: arkhe
+      POSTGRES_PASSWORD: arkhe-federation-dev-password
+      POSTGRES_DB: arkhe_wormgraph
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U arkhe -d arkhe_wormgraph"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  arkhe-cognition:
+    build:
+      context: ${ARKHE_REPO_PATH:-../../../arkhe}
+      dockerfile: deploy/federation/Dockerfile.arkhe-services
+    entrypoint: ["/usr/local/bin/arkhe-cognition-server"]
+    depends_on:
+      cert-init:
+        condition: service_completed_successfully
+    environment:
+      ARKHE_LISTEN_ADDR: "0.0.0.0:50051"
+      ARKHE_MTLS_CA_CERT: "/certs/ca.crt"
+      ARKHE_MTLS_CERT: "/certs/cognition.crt"
+      ARKHE_MTLS_KEY: "/certs/cognition.key"
+      ARKHE_ALLOWED_PEERS: "runtime.arkhe.local"
+      ARKHE_SIGNING_KEY_HEX: "${ARKHE_COGNITION_SIGNING_KEY_HEX:-1616161616161616161616161616161616161616161616161616161616161616}"
+      ARKHE_TRUSTED_GATEWAY_KEY_HEX: "${ARKHE_GATEWAY_PUBKEY_HEX:-26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85}"
+      ARKHE_RPC_TIMEOUT_MS: "5000"
+    volumes:
+      - federation-certs:/certs:ro
+    networks:
+      federation:
+        aliases:
+          - cognition.arkhe.local
+
+  arkhe-lean-verifier:
+    build:
+      context: ${ARKHE_REPO_PATH:-../../../arkhe}
+      dockerfile: deploy/federation/Dockerfile.arkhe-services
+    entrypoint: ["/usr/local/bin/arkhe-lean-verifier-server"]
+    depends_on:
+      cert-init:
+        condition: service_completed_successfully
+    environment:
+      ARKHE_LISTEN_ADDR: "0.0.0.0:50052"
+      ARKHE_MTLS_CA_CERT: "/certs/ca.crt"
+      ARKHE_MTLS_CERT: "/certs/verifier.crt"
+      ARKHE_MTLS_KEY: "/certs/verifier.key"
+      ARKHE_ALLOWED_PEERS: "runtime.arkhe.local"
+      ARKHE_SIGNING_KEY_HEX: "${ARKHE_VERIFIER_SIGNING_KEY_HEX:-1717171717171717171717171717171717171717171717171717171717171717}"
+      ARKHE_TRUSTED_GATEWAY_KEY_HEX: "${ARKHE_GATEWAY_PUBKEY_HEX:-26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85}"
+      ARKHE_TRUSTED_COGNITION_KEY_HEX: "${ARKHE_COGNITION_PUBKEY_HEX:-7b7391d2b150e0a7e0a00a08f0a4f259296420f529f6174f139f7e58d22e25f3}"
+      ARKHE_LEAN_REQUIRE_FFI: "${ARKHE_LEAN_REQUIRE_FFI:-false}"
+      ARKHE_RPC_TIMEOUT_MS: "5000"
+    volumes:
+      - federation-certs:/certs:ro
+    networks:
+      federation:
+        aliases:
+          - verifier.arkhe.local
+
+  arkhe-evidence-anchor:
+    build:
+      context: ${ARKHE_REPO_PATH:-../../../arkhe}
+      dockerfile: deploy/federation/Dockerfile.arkhe-services
+    entrypoint: ["/usr/local/bin/arkhe-evidence-anchor-server"]
+    depends_on:
+      cert-init:
+        condition: service_completed_successfully
+    environment:
+      ARKHE_LISTEN_ADDR: "0.0.0.0:50053"
+      ARKHE_MTLS_CA_CERT: "/certs/ca.crt"
+      ARKHE_MTLS_CERT: "/certs/anchor.crt"
+      ARKHE_MTLS_KEY: "/certs/anchor.key"
+      ARKHE_ALLOWED_PEERS: "runtime.arkhe.local"
+      ARKHE_SIGNING_KEY_HEX: "${ARKHE_ANCHOR_SIGNING_KEY_HEX:-1818181818181818181818181818181818181818181818181818181818181818}"
+      ARKHE_EVIDENCE_USE_SIMULATOR: "${ARKHE_EVIDENCE_USE_SIMULATOR:-true}"
+      ARKHE_RPC_TIMEOUT_MS: "5000"
+    volumes:
+      - federation-certs:/certs:ro
+    networks:
+      federation:
+        aliases:
+          - anchor.arkhe.local
+
+  arkhe-runtime:
+    build:
+      context: ../..
+      dockerfile: deploy/federation/Dockerfile.arkhe-runtime
+    depends_on:
+      postgres:
+        condition: service_healthy
+      cert-init:
+        condition: service_completed_successfully
+      arkhe-cognition:
+        condition: service_started
+      arkhe-lean-verifier:
+        condition: service_started
+      arkhe-evidence-anchor:
+        condition: service_started
+    ports:
+      - "8788:8788"
+    environment:
+      ARKHE_LISTEN: "0.0.0.0:8788"
+      ARKHE_API_TOKEN: "${ARKHE_API_TOKEN:-0123456789abcdef0123456789abcdef}"
+      ARKHE_ACTOR: "${ARKHE_ACTOR:-operator@arkhe}"
+      ARKHE_TENANT_ID: "${ARKHE_TENANT_ID:-federation-dev}"
+      DATABASE_URL: "postgres://arkhe:arkhe-federation-dev-password@postgres:5432/arkhe_wormgraph"
+      ARKHE_COGNITION_GRPC_URL: "https://cognition.arkhe.local:50051"
+      ARKHE_COGNITION_SERVER_DOMAIN: "cognition.arkhe.local"
+      ARKHE_COGNITION_PUBKEY_HEX: "${ARKHE_COGNITION_PUBKEY_HEX:-7b7391d2b150e0a7e0a00a08f0a4f259296420f529f6174f139f7e58d22e25f3}"
+      ARKHE_VERIFIER_GRPC_URL: "https://verifier.arkhe.local:50052"
+      ARKHE_VERIFIER_SERVER_DOMAIN: "verifier.arkhe.local"
+      ARKHE_VERIFIER_PUBKEY_HEX: "${ARKHE_VERIFIER_PUBKEY_HEX:-3672cf2b5d5e195fb972d1be82e43479b6f0f029446e030f4c4cb610f7f29200}"
+      ARKHE_EVIDENCE_ANCHOR_GRPC_URL: "https://anchor.arkhe.local:50053"
+      ARKHE_EVIDENCE_ANCHOR_SERVER_DOMAIN: "anchor.arkhe.local"
+      ARKHE_EVIDENCE_ANCHOR_PUBKEY_HEX: "${ARKHE_EVIDENCE_ANCHOR_PUBKEY_HEX:-9c97b38471c5e5d8f01a8bc4f9c23c202a1019b8a1b5b4927ec76e658e8f3051}"
+      ARKHE_GATEWAY_PUBKEY_HEX: "${ARKHE_GATEWAY_PUBKEY_HEX:-26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85}"
+      ARKHE_RUNTIME_SIGNING_KEY_HEX: "${ARKHE_RUNTIME_SIGNING_KEY_HEX:-1919191919191919191919191919191919191919191919191919191919191919}"
+      ARKHE_FEDERATION_MTLS_CA_CERT: "/certs/ca.crt"
+      ARKHE_FEDERATION_MTLS_CERT: "/certs/runtime.crt"
+      ARKHE_FEDERATION_MTLS_KEY: "/certs/runtime.key"
+      ARKHE_FEDERATION_TIMEOUT_MS: "5000"
+    volumes:
+      - federation-certs:/certs:ro
+    networks:
+      - federation
+      - default
+
+volumes:
+  federation-certs:
+
+networks:
+  federation:
+    driver: bridge

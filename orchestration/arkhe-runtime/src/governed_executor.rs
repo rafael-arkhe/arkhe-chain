@@ -8,6 +8,7 @@
 //! - External network calls NEVER execute inside `SqliteDispatchJournal::transact_authenticated`.
 
 use arkhe_core::work::{WorkIntent, WorkIntentType};
+use arkhe_kernel::agi_gate::{AgiAuthorizationMetrics, AgiGateBinding};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::Path;
@@ -102,17 +103,27 @@ impl AllowlistedCapabilitiesConfig {
     }
 }
 
-/// Host-side capability executor enforcing the explicit allowlist and deterministic
-/// `intent.operation_id()` idempotency keys.
+/// Host-side capability executor enforcing the explicit allowlist, Lean 4 `AGIKernel`
+/// formal invariants, and deterministic `intent.operation_id()` idempotency keys.
 #[derive(Debug, Clone)]
 pub struct AllowlistedCapabilityExecutor {
     config: AllowlistedCapabilitiesConfig,
+    agi_gate: AgiGateBinding,
 }
 
 impl AllowlistedCapabilityExecutor {
     pub fn new(config: AllowlistedCapabilitiesConfig) -> Result<Self, String> {
         config.validate()?;
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            agi_gate: AgiGateBinding::from_env_if_configured(),
+        })
+    }
+
+    /// Attaches an explicit fail-closed Lean 4 `AgiGateBinding` enforced before any effect.
+    pub fn with_agi_gate(mut self, agi_gate: AgiGateBinding) -> Self {
+        self.agi_gate = agi_gate;
+        self
     }
 
     pub fn is_allowed(&self, intent_type: &WorkIntentType) -> bool {
@@ -126,6 +137,20 @@ impl AllowlistedCapabilityExecutor {
         intent: &WorkIntent,
         action_input: &[u8],
     ) -> Result<Vec<u8>, String> {
+        self.execute_with_agi_metrics(intent, action_input, &AgiAuthorizationMetrics::default())
+    }
+
+    /// Execute an allowlisted capability only after the bound Lean 4 `AGIKernel` gate
+    /// approves the supplied fixed-point state, causal transition, and contracting RSI step.
+    pub fn execute_with_agi_metrics(
+        &self,
+        intent: &WorkIntent,
+        action_input: &[u8],
+        metrics: &AgiAuthorizationMetrics,
+    ) -> Result<Vec<u8>, String> {
+        self.agi_gate
+            .check(metrics)
+            .map_err(|err| format!("AGI formal gate blocked capability execution: {err}"))?;
         let target = self
             .config
             .target_for(&intent.intent_type)

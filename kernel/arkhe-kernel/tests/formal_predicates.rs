@@ -131,10 +131,17 @@ fn base(
     (intent, worker)
 }
 async fn allowed(i: &WorkIntent, w: &WorkerExecutionRecord, p: &Policy, s: &Store) -> bool {
+    let pol = binding();
     matches!(
-        ContainmentGate::new(p.clone())
-            .authorize_admitted(i, w, &binding(), s)
-            .await,
+        ContainmentGate::with_capability_gate(
+            p.clone(),
+            arkhe_gate::Gate {
+                capabilities: vec![arkhe_kernel::capability_for_intent(i, &pol, u64::MAX)],
+            },
+            arkhe_kernel::kill_switch_model::EStopState::Nominal,
+        )
+        .authorize_admitted(i, w, &pol, s)
+        .await,
         AuthorizationDecision::Allow { .. }
     )
 }
@@ -796,7 +803,17 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
     ));
     let (di, dw, dp, ds) = payment_fixture(false);
     let mut default_broker = CapabilityBroker::new(
-        ContainmentGate::new(dp),
+        ContainmentGate::with_capability_gate(
+            dp,
+            arkhe_gate::Gate {
+                capabilities: vec![arkhe_kernel::capability_for_intent(
+                    &di,
+                    &binding(),
+                    u64::MAX,
+                )],
+            },
+            arkhe_kernel::kill_switch_model::EStopState::Nominal,
+        ),
         SqliteDispatchJournal::open(&default_path).unwrap(),
         DefaultOnlyExecutor,
     );
@@ -830,7 +847,17 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
     let count = Arc::new(AtomicUsize::new(0));
     {
         let mut broker = CapabilityBroker::new(
-            ContainmentGate::new(p.clone()),
+            ContainmentGate::with_capability_gate(
+                p.clone(),
+                arkhe_gate::Gate {
+                    capabilities: vec![arkhe_kernel::capability_for_intent(
+                        &i,
+                        &binding(),
+                        u64::MAX,
+                    )],
+                },
+                arkhe_kernel::kill_switch_model::EStopState::Nominal,
+            ),
             SqliteDispatchJournal::open(&path).unwrap(),
             Executor(count.clone()),
         );
@@ -843,7 +870,17 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
         );
     }
     let mut broker = CapabilityBroker::new(
-        ContainmentGate::new(p),
+        ContainmentGate::with_capability_gate(
+            p,
+            arkhe_gate::Gate {
+                capabilities: vec![arkhe_kernel::capability_for_intent(
+                    &i,
+                    &binding(),
+                    u64::MAX,
+                )],
+            },
+            arkhe_kernel::kill_switch_model::EStopState::Nominal,
+        ),
         SqliteDispatchJournal::open(&path).unwrap(),
         Executor(count.clone()),
     );
@@ -923,7 +960,17 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
     s.worker = w.clone();
     assert!(allowed(&i, &w, &p, &s).await);
     let mut broker = CapabilityBroker::new(
-        ContainmentGate::new(p),
+        ContainmentGate::with_capability_gate(
+            p,
+            arkhe_gate::Gate {
+                capabilities: vec![arkhe_kernel::capability_for_intent(
+                    &i,
+                    &binding(),
+                    u64::MAX,
+                )],
+            },
+            arkhe_kernel::kill_switch_model::EStopState::Nominal,
+        ),
         SqliteDispatchJournal::open(&path).unwrap(),
         Executor(count.clone()),
     );

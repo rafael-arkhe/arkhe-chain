@@ -419,15 +419,26 @@ async fn verify_preview<E: EvidenceReader>(
         worker: envelope(w, trust.policy_digest),
         human: envelope(&human.attestation, trust.policy_digest),
     };
-    let gate = ContainmentGate::new(PreviewPolicy {
-        policy: trust.policy_digest,
-        worker: trust.supervisor_module.clone(),
-    });
     let binding = PolicyBinding {
         policy_id: "arkhe-preview/v1".into(),
         version: 1,
         policy_digest: trust.policy_digest,
     };
+    let cap_expires = u64::try_from(now).unwrap_or(0).saturating_add(1);
+    let gate = ContainmentGate::with_capability_gate(
+        PreviewPolicy {
+            policy: trust.policy_digest,
+            worker: trust.supervisor_module.clone(),
+        },
+        arkhe_gate::Gate {
+            capabilities: vec![arkhe_kernel::capability_for_intent(
+                i,
+                &binding,
+                cap_expires,
+            )],
+        },
+        arkhe_kernel::kill_switch_model::EStopState::Nominal,
+    );
     match gate
         .authorize_routed_admitted(
             i,

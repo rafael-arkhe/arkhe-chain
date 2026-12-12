@@ -1,0 +1,13 @@
+[package]
+name = "arkhe-tla-trace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic Rust execution trace generator for TLC refinement checking against formal/spec/{admit,decide,resume}.tla"
+
+[dependencies]
+arkhe-barrier = { path = "../../barrier/arkhe-barrier" }
+arkhe-core = { path = "../../kernel/arkhe-core" }
+arkhe-governance = { path = "../../governance/arkhe-governance" }
+arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
+arkhe-state = { path = "../../state/arkhe-state" }

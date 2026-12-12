@@ -1,0 +1,174 @@
+syntax = "proto3";
+
+package arkhe.federation.v1;
+
+// Deterministic verdict codes mirrored from `arkhe-agi-lean-bridge::AgiVerdictCode`.
+enum AgiVerdictCode {
+  AGI_VERDICT_CODE_OK = 0;
+  AGI_VERDICT_CODE_OVERFLOW = 1;
+  AGI_VERDICT_CODE_SAFETY_LOW = 2;
+  AGI_VERDICT_CODE_UTILITY_LOW = 3;
+  AGI_VERDICT_CODE_CAPABILITY_HIGH = 4;
+  AGI_VERDICT_CODE_STEP_DELTA_EXCEEDED = 5;
+  AGI_VERDICT_CODE_SAFETY_DROP_EXCEEDED = 6;
+  AGI_VERDICT_CODE_UTILITY_DROP_EXCEEDED = 7;
+  AGI_VERDICT_CODE_VIOLATIONS_DECREASED = 8;
+  AGI_VERDICT_CODE_PERTURBATION_MARGIN = 9;
+  AGI_VERDICT_CODE_WEIGHT_NORM_EXCEEDED = 10;
+  AGI_VERDICT_CODE_CONTRACTION_VIOLATED = 11;
+  AGI_VERDICT_CODE_ENTROPY_OUT_OF_BOUNDS = 12;
+  AGI_VERDICT_CODE_LOSS_DELTA_EXCEEDED = 13;
+  AGI_VERDICT_CODE_UNKNOWN = 255;
+}
+
+// Layer 1: Operator / Gateway work intent with canonical BLAKE3 digest and Ed25519 signature.
+message WorkIntent {
+  string protocol_version = 1;
+  string requested_by = 2;
+  string intent_type = 3;
+  bytes target_digest = 4;
+  bytes parameters_digest = 5;
+  repeated bytes context_refs = 6;
+  bytes request_identity = 7;
+  int64 claimed_created_at = 8;
+  string prompt = 9;
+  bytes canonical_digest = 10;
+  bytes signer_public_key = 11;
+  bytes signature = 12;
+}
+
+// Layer 2: Signed cognitive proposal emitted by `arkhe-agi`.
+message CognitiveProposal {
+  string protocol_version = 1;
+  string proposal_id = 2;
+  bytes intent_digest = 3;
+  repeated string plan_steps = 4;
+  string proposed_output = 5;
+  bytes output_digest = 6;
+  uint64 safety_e6 = 7;
+  uint64 utility_e6 = 8;
+  uint64 capability_e6 = 9;
+  uint32 confidence_bps = 10;
+  string model_id = 11;
+  int64 created_at_unix = 12;
+  bytes canonical_digest = 13;
+  bytes signer_public_key = 14;
+  bytes signature = 15;
+}
+
+// Layer 3: Signed formal verification verdict emitted by `arkhe-agi-lean-bridge`.
+message FormalVerdict {
+  string protocol_version = 1;
+  string verdict_id = 2;
+  bytes intent_digest = 3;
+  bytes proposal_digest = 4;
+  AgiVerdictCode verdict_code = 5;
+  bool approved = 6;
+  uint64 kernel_scale = 7;
+  string kernel_mode = 8;
+  string reason = 9;
+  int64 evaluated_at_unix = 10;
+  bytes canonical_digest = 11;
+  bytes signer_public_key = 12;
+  bytes signature = 13;
+}
+
+// Layer 4: Signed provenance & containment envelope recorded in PgWormGraph and optional TEE log.
+message EvidenceEnvelope {
+  string protocol_version = 1;
+  bytes record_hash = 2;
+  string kind = 3;
+  bytes subject_digest = 4;
+  bytes payload_digest = 5;
+  bytes policy_digest = 6;
+  repeated bytes causal_parents = 7;
+  string tenant_id = 8;
+  bytes anchored_checkpoint_hash = 9;
+  bytes canonical_digest = 10;
+  bytes signer_public_key = 11;
+  bytes signature = 12;
+}
+
+// Layer 5: Signed execution receipt verifiable offline by `arkhe-verify-core`.
+message ExecutionReceipt {
+  string protocol_version = 1;
+  string receipt_id = 2;
+  bytes intent_digest = 3;
+  bytes proposal_digest = 4;
+  bytes verdict_digest = 5;
+  bytes evidence_record_hash = 6;
+  bytes policy_digest = 7;
+  bytes operation_id = 8;
+  bytes execution_output_digest = 9;
+  bytes evidence_anchor_digest = 10;
+  string status = 11;
+  int64 executed_at_unix = 12;
+  bytes canonical_digest = 13;
+  bytes signer_public_key = 14;
+  bytes signature = 15;
+}
+
+message ProposeRequest {
+  string protocol_version = 1;
+  WorkIntent intent = 2;
+}
+
+message ProposeResponse {
+  string protocol_version = 1;
+  CognitiveProposal proposal = 2;
+}
+
+message VerifyProposalRequest {
+  string protocol_version = 1;
+  WorkIntent intent = 2;
+  CognitiveProposal proposal = 3;
+}
+
+message VerifyProposalResponse {
+  string protocol_version = 1;
+  FormalVerdict verdict = 2;
+}
+
+message AnchorReceiptRequest {
+  string protocol_version = 1;
+  EvidenceEnvelope envelope = 2;
+  ExecutionReceipt receipt = 3;
+}
+
+message AnchorReceiptResponse {
+  string protocol_version = 1;
+  bytes anchor_record_hash = 2;
+  uint64 sequence_index = 3;
+  bytes checkpoint_root = 4;
+  bytes signer_public_key = 5;
+  bytes signature = 6;
+}
+
+message ExecuteWorkRequest {
+  string protocol_version = 1;
+  WorkIntent intent = 2;
+}
+
+message ExecuteWorkResponse {
+  string protocol_version = 1;
+  CognitiveProposal proposal = 2;
+  FormalVerdict verdict = 3;
+  EvidenceEnvelope evidence = 4;
+  ExecutionReceipt receipt = 5;
+}
+
+service CognitionService {
+  rpc Propose(ProposeRequest) returns (ProposeResponse);
+}
+
+service FormalVerificationService {
+  rpc VerifyProposal(VerifyProposalRequest) returns (VerifyProposalResponse);
+}
+
+service EvidenceAnchorService {
+  rpc AnchorReceipt(AnchorReceiptRequest) returns (AnchorReceiptResponse);
+}
+
+service RuntimeOrchestrationService {
+  rpc ExecuteWork(ExecuteWorkRequest) returns (ExecuteWorkResponse);
+}

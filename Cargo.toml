@@ -1,9 +1,21 @@
 [workspace]
 resolver = "2"
 members = [
-  # Kernel & Core Contracts
+  "work/arkhe-twin",
+  "integration/arkhe-crm-bridge",
+  "integration/arkhe-depin",
+  "integration/arkhe-p2p",
+  "integration/arkhe-network",
+  "integration/auth-md",
+  "integration/orkut",
+  "integration/arkhe-ollama",
+  "integration/arkhe-bugbounty",
+  "integration/arkhe-exec-adapter",
+  "integration/arkhe-ethercat-bus",
+  "integration/arkhe-federation-proto",
   "kernel/arkhe-core",
   "kernel/arkhe-l10n",
+  "kernel/arkhe-agi-lean-bridge",
   "kernel/arkhe-gate",
   "kernel/arkhe-kernel",
   "kernel/arkhe-chain",
@@ -45,8 +57,7 @@ members = [
   # Storage (SQL)
   "storage/sql/crates/arkhe-sql",
   "storage/sql/crates/arkhe-sql-migrate",
-
-  # Verification
+  "verification/crates/arkhe-mmr",
   "verification/crates/arkhe-verify-core",
   "verification/crates/arkhe-verify-cli",
   "verification/crates/arkhe-verify-wasm",
@@ -66,87 +77,7 @@ members = [
   "integration/arkhe-ethercat-bus",
   "integrations/arkhe-python-runtime/bridge",
   "apps/arkhe-ask",
-
-  # P2P (AGI-P2P L1-L4 Stack)
-  "p2p/crates/common/arkhe-p2p-core",
-  "p2p/crates/common/arkhe-tee",
-  "p2p/crates/common/arkhe-crypto",
-  "p2p/crates/common/arkhe-test-utils",
-  "p2p/crates/l1-distribution/arkhe-omninode-client",
-  "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
-  "p2p/crates/l1-distribution/arkhe-petals-adapter",
-  "p2p/crates/l2-provenance/arkhe-spice",
-  "p2p/crates/l2-provenance/arkhe-afir",
-  "p2p/crates/l2-provenance/arkhe-inference-router",
-  "p2p/crates/l3-evidence/arkhe-mobile-wer",
-  "p2p/crates/l3-evidence/arkhe-mobile-mmr",
-  "p2p/crates/l3-evidence/arkhe-mobile-verify",
-  "p2p/crates/l4-governance/arkhe-openclaw",
-  "p2p/crates/l4-governance/arkhe-ann-spec",
-  "p2p/crates/l4-governance/arkhe-ann-py",
-  "p2p/services/omninode",
-  "p2p/services/hyperspace-node",
-  "p2p/services/l4-governance-gateway",
-  "p2p/mobile/native",
-  "p2p/services/governance-sidecar",
-  "p2p/tests",
-  "p2p/arkhe-p2p-test",
-
-  # OS (Arkhe OS Zero-Trust & MCP)
-  "os/crates/arkhe-os-l10n",
-  "os/crates/arkhe-crypto-sharing",
-  "os/crates/arkhe-logos-blend",
-  "os/crates/arkhe-ipv7",
-  "os/crates/arkhe-os-core",
-  "os/crates/arkhe-os-config",
-  "os/crates/arkhe-os-modules",
-  "os/crates/arkhe-os-build",
-  "os/crates/arkhe-os-boot",
-  "os/crates/arkhe-os-verify",
-  "os/crates/arkhe-os-wormgraph",
-  "os/crates/arkhe-iso",
-  "os/crates/arkhe-image-builder",
-  "os/crates/arkhe-flock",
-  "os/crates/arkhe-consensus-tpm",
-  "os/crates/arkhe-ai-core",
-  "os/crates/arkhe-ai-context",
-  "os/crates/arkhe-ai-routing",
-  "os/crates/arkhe-ai-verify",
-  "os/crates/arkhe-ai-mcp",
-  "os/crates/arkhe-os-test",
-  "os/crates/arkhe-code-review",
-  "os/crates/arkhe-agents",
-  "os/crates/arkhe-eval",
-  "os/crates/arkhe-bughunter",
-  "os/crates/arkhe-web4",
-  "os/tools/mmr_oracle",
-  "os/crates/arkhe-dotnet",
-  "os/crates/arkhe-domains",
-  "os/crates/arkhe-pea",
-  "os/crates/arkhe-mobile",
-  "os/crates/arkhe-ffi",
-  "os/crates/arkhe-cli-tui",
-  "os/crates/arkhe-ventoy",
-  "os/crates/arkhe-hubble-ml",
-  "os/crates/arkhe-experiments",
-  "os/crates/arkhe-replay",
-  "os/crates/arkhe-e2e",
-  "os/crates/arkhe-exec",
-  "os/crates/arkhe-os-attest",
-
-  # Solana (Billing, Provenance MCP, Attestation, Finance, Boot)
-  "solana/crates/arkhe-solana-billing",
-  "solana/crates/arkhe-provenance-mcp",
-  "solana/crates/arkhe-attestation",
-  "solana/crates/arkhe-finance",
-  "solana/crates/arkhe-boot",
-]
-
-exclude = [
-  "solana/programs/arkhe-verify",
-  "solana/crates/arkhe-c2pa-bridge",
-  "solana/bridge/circle-gateway",
-  "solana/bridge/wormhole-ntt",
+  "formal/arkhe-tla-trace",
 ]
 
 [workspace.package]
@@ -201,7 +132,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"
 tracing = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 wasm-bindgen = "0.2"
-zeroize = "1.8"
+wasmi = "=0.40.0"
 
 # OS zk/crypto foundations
 ark-groth16 = "0.6.0"

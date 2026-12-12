@@ -1049,8 +1049,36 @@ impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
         executor: X,
         allowed_admin_uids: Vec<u32>,
     ) -> Result<Self, String> {
+        Self::open_halted_with_gate(
+            db_path,
+            resolver,
+            arkhe_gate::Gate {
+                capabilities: Vec::new(),
+            },
+            executor,
+            allowed_admin_uids,
+        )
+    }
+
+    /// Open the broker fail-closed (`SqliteDispatchJournal::open_halted`) with an
+    /// explicit `arkhe-gate` capability set.
+    pub fn open_halted_with_gate(
+        db_path: &Path,
+        resolver: R,
+        capability_gate: arkhe_gate::Gate,
+        executor: X,
+        allowed_admin_uids: Vec<u32>,
+    ) -> Result<Self, String> {
         let journal = BrokerJournal::sqlite(SqliteDispatchJournal::open_halted(db_path)?);
-        let broker = AsyncCapabilityBroker::new(ContainmentGate::new(resolver), journal, executor);
+        let broker = AsyncCapabilityBroker::new(
+            ContainmentGate::with_capability_gate(
+                resolver,
+                capability_gate,
+                arkhe_kernel::kill_switch_model::EStopState::Nominal,
+            ),
+            journal,
+            executor,
+        );
         Ok(Self {
             broker,
             backend_description: format!("sqlite:{}", db_path.display()),
