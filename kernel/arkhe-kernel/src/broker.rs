@@ -140,6 +140,16 @@ pub trait CapabilityExecutor {
     ) -> Result<Vec<u8>, String> {
         self.execute(intent)
     }
+    /// Optional idempotent upstream status probe keyed by deterministic operation ID.
+    /// Defaults to `None` (no status probe available; reconciler escalates to manual).
+    fn probe_status(
+        &mut self,
+        _caller: &str,
+        _operation_id: Digest32,
+        _binding: Digest32,
+    ) -> Option<Result<UpstreamStatus, String>> {
+        None
+    }
 }
 
 #[cfg(feature = "sqlite-broker")]
@@ -207,7 +217,7 @@ impl<R: PolicyResolver, X: CapabilityExecutor>
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn reconcile_uncertain(
+    pub fn reconcile_uncertain_verdict(
         &mut self,
         caller: &str,
         operation: Digest32,
@@ -483,5 +493,68 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
 
     pub fn journal_mut(&mut self) -> &mut J {
         &mut self.journal
+    }
+
+    /// Bounded reconciliation for an `UNCERTAIN` dispatch slot.
+    ///
+    /// Never retries `executor.execute(...)` blindly. Only transitions
+    /// `UNCERTAIN -> COMPLETED` when an authenticated upstream status probe
+    /// confirms completion with a receipt; otherwise escalates to
+    /// `manual_reconciliation_requests` after at most `max_probes` attempts.
+    pub fn reconcile_uncertain(
+        &mut self,
+        caller: &str,
+        operation_id: Digest32,
+        binding: Digest32,
+        expected_fence: u64,
+        max_probes: usize,
+    ) -> Result<ReconciliationOutcome, String> {
+        let attempts = max_probes.max(1);
+        let mut last_reason = "upstream status indeterminate".to_string();
+        for _ in 0..attempts {
+            match self.executor.probe_status(caller, operation_id, binding) {
+                None => {
+                    let reason = "executor lacks idempotent status probe".to_string();
+                    self.journal.escalate_manual_reconciliation(
+                        caller,
+                        operation_id,
+                        binding,
+                        expected_fence,
+                        &reason,
+                    )?;
+                    return Ok(ReconciliationOutcome::EscalatedToManual { reason });
+                }
+                Some(Ok(UpstreamStatus::Completed(receipt))) => {
+                    self.journal.complete_reconciled(
+                        caller,
+                        operation_id,
+                        binding,
+                        expected_fence,
+                        &receipt,
+                    )?;
+                    return Ok(ReconciliationOutcome::Completed(receipt));
+                }
+                Some(Ok(UpstreamStatus::Indeterminate(reason))) => {
+                    if !reason.trim().is_empty() {
+                        last_reason = reason;
+                    }
+                }
+                Some(Err(err)) => {
+                    if !err.trim().is_empty() {
+                        last_reason = format!("upstream probe error: {err}");
+                    }
+                }
+            }
+        }
+        self.journal.escalate_manual_reconciliation(
+            caller,
+            operation_id,
+            binding,
+            expected_fence,
+            &last_reason,
+        )?;
+        Ok(ReconciliationOutcome::EscalatedToManual {
+            reason: last_reason,
+        })
     }
 }

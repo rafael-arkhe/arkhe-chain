@@ -2126,7 +2126,7 @@ async fn admin_reconcile_uncertain(
             )
         })?;
         guard
-            .reconcile_uncertain(
+            .reconcile_uncertain_verdict(
                 &req.verdict.caller,
                 operation,
                 binding,

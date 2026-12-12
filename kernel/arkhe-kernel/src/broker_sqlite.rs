@@ -274,6 +274,16 @@ impl SqliteDispatchJournal {
             operation BLOB NOT NULL,
             reason TEXT NOT NULL,
             created_at_ns INTEGER NOT NULL,
+            PRIMARY KEY(caller, operation));
+          CREATE TABLE IF NOT EXISTS broker_reconciliation_log(
+            caller TEXT NOT NULL,
+            operation BLOB NOT NULL,
+            binding BLOB NOT NULL,
+            verdict TEXT NOT NULL CHECK(verdict IN ('COMPLETED', 'FAILED')),
+            operator TEXT NOT NULL,
+            resolution_digest BLOB NOT NULL,
+            resolution_json TEXT NOT NULL,
+            reconciled_at INTEGER NOT NULL,
             PRIMARY KEY(caller, operation));",
             )
             .map_err(|e| e.to_string())?;

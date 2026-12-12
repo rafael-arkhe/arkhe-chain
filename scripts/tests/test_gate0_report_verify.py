@@ -193,6 +193,47 @@ class Gate0ReportVerifyTests(unittest.TestCase):
                 result_en = MOD.validate_gate0_report(report)
             self.assertTrue(any("Section 4" in e for e in result_en["errors"]))
 
+    def test_results_md_checksum_loading_and_metadata_validation(self) -> None:
+        results_md = ROOT / "docs" / "evidence" / "2026-11-25-phase-b-alpha-release" / "RESULTS.md"
+        checksums = MOD.parse_release_checksums_from_results_md(results_md)
+        self.assertEqual(checksums, MOD.KNOWN_RELEASE_CHECKSUMS)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "report.md"
+            report.write_text(make_valid_report(), encoding="utf-8")
+            res_ok = MOD.validate_gate0_report(report, results_md_path=results_md)
+            self.assertTrue(res_ok["eligible_to_close_m1"], msg=res_ok["errors"])
+
+            # Tamper release commit & CI run ID
+            tampered_meta = make_valid_report().replace(
+                "cebf25e00ac253fb63615bc8073fb97ac382f1a7", "0000000000000000000000000000000000000000"
+            )
+            report.write_text(tampered_meta, encoding="utf-8")
+            with unittest.mock.patch.dict("os.environ", {"ARKHE_LANG": "pt-BR"}, clear=False):
+                res_bad_meta_pt = MOD.validate_gate0_report(report, results_md_path=results_md)
+            self.assertFalse(res_bad_meta_pt["eligible_to_close_m1"])
+            self.assertTrue(any("commit esperado" in e for e in res_bad_meta_pt["errors"]))
+            with unittest.mock.patch.dict("os.environ", {"ARKHE_LANG": "en-US"}, clear=False):
+                res_bad_meta_en = MOD.validate_gate0_report(report, results_md_path=results_md)
+            self.assertFalse(res_bad_meta_en["eligible_to_close_m1"])
+            self.assertTrue(any("missing expected commit" in e for e in res_bad_meta_en["errors"]))
+
+            # Tamper row command description token and leave untouched expected exit hint
+            tampered_row = make_valid_report().replace("admission.json", "fake.json").replace(
+                "| 0 (esperado `0`) |", "| (esperado `0`) |", 1
+            )
+            report.write_text(tampered_row, encoding="utf-8")
+            with unittest.mock.patch.dict("os.environ", {"ARKHE_LANG": "pt-BR"}, clear=False):
+                res_bad_row_pt = MOD.validate_gate0_report(report, results_md_path=results_md)
+            self.assertFalse(res_bad_row_pt["eligible_to_close_m1"])
+            self.assertTrue(any("token esperado 'admission.json'" in e for e in res_bad_row_pt["errors"]))
+            self.assertTrue(any("Linha #1 esperava exit_code=0" in e for e in res_bad_row_pt["errors"]))
+            with unittest.mock.patch.dict("os.environ", {"ARKHE_LANG": "en-US"}, clear=False):
+                res_bad_row_en = MOD.validate_gate0_report(report, results_md_path=results_md)
+            self.assertFalse(res_bad_row_en["eligible_to_close_m1"])
+            self.assertTrue(any("missing expected token 'admission.json'" in e for e in res_bad_row_en["errors"]))
+            self.assertTrue(any("Row #1 expected exit_code=0" in e for e in res_bad_row_en["errors"]))
+
 
 if __name__ == "__main__":
     unittest.main()

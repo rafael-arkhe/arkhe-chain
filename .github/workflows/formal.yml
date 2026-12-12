@@ -12,7 +12,7 @@ jobs:
     env:
       TLAPM_VERSION: "1.6.0-pre"
       TLAPM_TARBALL: "tlapm-1.6.0-pre-x86_64-linux-gnu.tar.gz"
-      TLAPM_SHA256: "738f25a594747e5d5dfe709d705843c0a1fbb31d4ac943c462743b861933b0a5"
+      TLAPM_SHA256: "3a9ab65b423faaa59bdd21190db76f6861df8f220a8201e80707804634a83785"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -21,7 +21,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/arkhe-formal/tlapm
-          key: tlapm-${{ runner.os }}-${{ runner.arch }}-1.6.0-pre-738f25a5
+          key: tlapm-${{ runner.os }}-${{ runner.arch }}-1.6.0-pre-3a9ab65b
       - name: Download, verify SHA-256, and extract pinned tlapm
         run: |
           set -euo pipefail
