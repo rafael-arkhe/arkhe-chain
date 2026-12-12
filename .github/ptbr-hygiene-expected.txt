@@ -6,8 +6,6 @@
 # remova a linha correspondente deste baseline para manter o CI verde.
 
 doc-lang:docs/rfcs/RFC-ARKHE-E5-IFOLD-0002.md
-html-lang:environments/agi/apps/melodic-lab/src/index.html
-html-lang:environments/agi/apps/preflight/src/index.html
 pt-pt-term:CHANGELOG.md
 pt-pt-term:README.md
 pt-pt-term:architecture/nfrs.md
@@ -22,7 +20,3 @@ pt-pt-term:docs/research-multi-language-bindings.md
 pt-pt-term:docs/rfcs/RFC-0001-ArkheOS-Distro.md
 pt-pt-term:docs/threat-model.md
 pt-pt-term:docs/ui-ux/04-mobile.md
-pt-pt-term:environments/agi/apps/preflight/src/app/app.html
-pt-pt-term:environments/agi/apps/preflight/src/app/app.ts
-pt-pt-term:environments/agi/apps/preflight/src/app/services/arkhe-verifier.service.ts
-pt-pt-term:environments/e02-audit/scripts/e02_verify.mjs

@@ -6,30 +6,60 @@ on:
       - "v[0-9]+.[0-9]+.[0-9]+"
 
 permissions:
-  contents: write
-  packages: write
-  id-token: write   # crates.io + Cosign
+  contents: read
 
 jobs:
   validate:
     name: "validate tag"
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
       version: ${{ steps.extract.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - id: extract
+        shell: bash
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "❌ Versão não-estável: $VERSION"; exit 1
+            echo "❌ Versao nao-estavel: $VERSION"; exit 1
           fi
-          CARGO_VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
-          if [ "$CARGO_VERSION" != "$VERSION" ]; then
-            echo "❌ Cargo.toml ($CARGO_VERSION) ≠ tag ($VERSION)"; exit 1
-          fi
+
+          ORDER=(
+            arkhe-ai-context
+            arkhe-ai-routing
+            arkhe-ai-core
+            arkhe-ai-verify
+            arkhe-code-review
+            arkhe-os-wormgraph
+            arkhe-replay
+            arkhe-exec
+            arkhe-cli-tui
+          )
+
+          RUSTUP_TOOLCHAIN=stable cargo metadata --no-deps --format-version 1 | python3 -c '
+          import json, sys
+
+          expected_version = sys.argv[1]
+          order = sys.argv[2:]
+          meta = json.load(sys.stdin)
+          pkgs = {p["name"]: p["version"] for p in meta["packages"]}
+
+          missing = [c for c in order if c not in pkgs]
+          if missing:
+              joined = ", ".join(missing)
+              raise SystemExit(f"❌ Crates ausentes no workspace Cargo.toml: {joined}")
+
+          cli_version = pkgs["arkhe-cli-tui"]
+          if cli_version != expected_version:
+              raise SystemExit(f"❌ arkhe-cli-tui ({cli_version}) != tag ({expected_version})")
+          ' "$VERSION" "${ORDER[@]}"
+
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
   build:
@@ -37,6 +67,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     needs: validate
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -50,18 +82,20 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: "Cross-compile deps"
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu
       - run: cargo build --release --workspace --target ${{ matrix.target }}
-      - name: "Empacotar binários"
+      - name: "Empacotar binarios"
         run: |
           mkdir -p dist
           for bin in arkhe arkhe-tui arkhe-mcp arkhe-verify; do
@@ -70,9 +104,9 @@ jobs:
                  "dist/${bin}-${{ matrix.target }}"
             fi
           done
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: binaries-${{ matrix.target }}
+          name: release-binaries-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
 
@@ -81,15 +115,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: validate
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - run: cargo install cargo-sbom --locked
       - run: cargo sbom --output-format spdx_json_2_3 > sbom.spdx.json
       - run: cargo sbom --output-format cyclone_dx_json_1_4 > sbom.cdx.json
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: sbom
+          name: release-sbom
           path: sbom.*
 
   publish-crates:
@@ -98,24 +136,45 @@ jobs:
     timeout-minutes: 30
     needs: [validate, build]
     environment: crates-io
+    permissions:
+      contents: read
+      id-token: write   # crates.io OIDC
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: rust-lang/crates-io-auth-action@v1
         id: auth
       - name: "Publish workspace crates em ordem"
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
-          # Ordem de dependências — cada crate publica após os seus deps
+          set -euo pipefail
+          # Ordem de dependencias — apenas os 9 crates existentes no workspace
           ORDER=(
-            arkhe-ai-context arkhe-ai-routing arkhe-ai-core
-            arkhe-ai-verify arkhe-code-review-diff arkhe-code-review-static
-            arkhe-code-review-context arkhe-code-review-judge
-            arkhe-code-review-agents arkhe-code-review-core arkhe-code-review
-            arkhe-os-wormgraph arkhe-replay arkhe-exec
-            arkhe-ego arkhe-gemma arkhe-mcp-server arkhe-cli-tui
+            arkhe-ai-context
+            arkhe-ai-routing
+            arkhe-ai-core
+            arkhe-ai-verify
+            arkhe-code-review
+            arkhe-os-wormgraph
+            arkhe-replay
+            arkhe-exec
+            arkhe-cli-tui
           )
+
+          cargo metadata --no-deps --format-version 1 | python3 -c '
+          import json, sys
+
+          order = sys.argv[1:]
+          pkgs = {p["name"] for p in json.load(sys.stdin)["packages"]}
+          missing = [c for c in order if c not in pkgs]
+          if missing:
+              joined = ", ".join(missing)
+              raise SystemExit(f"❌ Crates ausentes no workspace: {joined}")
+          ' "${ORDER[@]}"
+
           for crate in "${ORDER[@]}"; do
             echo "→ $crate"
             cargo publish -p "$crate" --locked || {
@@ -129,8 +188,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     needs: [validate, build]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write   # Cosign keyless OIDC
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: sigstore/cosign-installer@v3
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
@@ -155,19 +220,12 @@ jobs:
 
   release:
     name: "GitHub Release"
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
     needs: [validate, build, sbom]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          path: dist
-          merge-multiple: true
-      - uses: softprops/action-gh-release@v3
-        with:
-          generate_release_notes: true
-          files: |
-            dist/*
-            dist/sbom.spdx.json
-            dist/sbom.cdx.json
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-release-publish.yml@cb00eb621db512357df41b1340c77d5c6a050e04
+    with:
+      artifact_pattern: "release-*"
+      release_tag: ${{ github.ref_name }}

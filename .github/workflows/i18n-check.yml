@@ -3,26 +3,40 @@ name: i18n-pt-br & Canonical Consumer Check
 on:
   pull_request:
     paths:
-      - "environments/agi/apps/**"
+      - "environments/arkhe-chain"
+      - ".gitmodules"
       - "vendor/**"
       - ".npmrc"
       - ".github/workflows/i18n-check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+permissions:
+  contents: read
 
 jobs:
   verify-i18n-and-consumers:
-    name: Verify pt-BR Catalog Consumption & Deduplicated Apps
+    name: Verify pt-BR Catalog Consumption & Submodule Apps
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          token: ${{ secrets.ARKHE_CHAIN_SUBMODULE_TOKEN || github.token }}
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
 
-      - name: Verify melodic-lab canonical consumer
-        working-directory: environments/agi/apps/melodic-lab
-        run: npm install --ignore-scripts && npm run build && npm test
+      - name: Verify arkhe-os pt-BR localization against pinned submodule apps
+        run: node scripts/check-pt-br-localization.mjs
 
-      - name: Verify preflight canonical consumer
-        working-directory: environments/agi/apps/preflight
-        run: npm install --ignore-scripts && npm run build && npm test
+      - name: Verify upstream @arkhe/i18n-pt-br catalog and pt-BR checks in arkhe-chain
+        working-directory: environments/arkhe-chain
+        run: |
+          node packages/i18n-pt-br/scripts/build.mjs
+          node packages/i18n-pt-br/scripts/validate-i18n.mjs
+          node --test packages/i18n-pt-br/tests/*.test.mjs
+          node scripts/check-pt-br-localization.mjs
