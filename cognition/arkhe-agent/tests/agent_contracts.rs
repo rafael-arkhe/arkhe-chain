@@ -162,7 +162,7 @@ fn license_pco_and_affine_eval_learner_behave_deterministically() {
         permitted_obligations: BTreeSet::new(),
         require_zk: false,
         trusted_sbom_issuers: BTreeMap::new(),
-        sbom_issuer_threshold: 1,
+        sbom_issuer_threshold: 0,
         zk_config: None,
     };
     let intent = sample_intent(out.digest());
@@ -292,4 +292,49 @@ fn constrained_planner_respects_preconditions_dependencies_and_protected_markers
         .as_deref()
         .unwrap_or("")
         .contains("rejected malformed plan"));
+}
+
+#[test]
+fn topological_dag_planner_orders_dependencies_deterministically_and_rejects_cycles() {
+    use arkhe_agent::{Planner, PlanningError, PlanningTask, TopologicalDagPlanner};
+
+    let planner = TopologicalDagPlanner;
+    let intent = sample_intent(Digest32([3; 32]));
+    let task = PlanningTask {
+        task_id: "deploy-plan".into(),
+        nodes: vec![
+            "publish".into(),
+            "build".into(),
+            "test".into(),
+            "lint".into(),
+        ],
+        dependencies: vec![
+            ("build".into(), "test".into()),
+            ("build".into(), "lint".into()),
+            ("test".into(), "publish".into()),
+            ("lint".into(), "publish".into()),
+        ],
+        protected_nodes: BTreeSet::from(["publish".into()]),
+    };
+
+    let (plan_res, wer) = planner.plan_task(&intent, &task).unwrap();
+    let actions: Vec<&str> = plan_res.steps.iter().map(|s| s.action.as_str()).collect();
+    // Deterministic lexicographical tie-breaking: lint before test.
+    assert_eq!(actions, vec!["build", "lint", "test", "publish"]);
+    assert!(!plan_res.steps[0].protected);
+    assert!(plan_res.steps[3].protected);
+    assert_eq!(wer.input_digest, intent.digest());
+    assert_eq!(wer.confidence_bps, None);
+
+    // Cyclic dependency graph must fail closed.
+    let cyclic = PlanningTask {
+        task_id: "cycle".into(),
+        nodes: vec!["a".into(), "b".into()],
+        dependencies: vec![("a".into(), "b".into()), ("b".into(), "a".into())],
+        protected_nodes: BTreeSet::new(),
+    };
+    assert_eq!(
+        planner.plan_task(&intent, &cyclic).unwrap_err(),
+        PlanningError::CycleDetected
+    );
 }

@@ -247,3 +247,56 @@ fn assess_calibrated_attaches_cohort_bounds_or_insufficient_history_flag() {
         .unwrap_or("")
         .contains("rejected malformed assessment input"));
 }
+
+#[test]
+fn assess_with_calibration_reports_empirical_metrics_and_insufficient_history() {
+    use arkhe_metacognition::{assess_with_calibration, CalibrationContext};
+
+    let input_digest = Digest32::blake3(b"test:in", b"query-1");
+    let output_digest = Digest32::blake3(b"test:out", b"answer-1");
+
+    // Sufficient resolved cohort: perfect calibration (Brier = 0, ECE = 0).
+    let (samples, records) = fixture(&[(0, false), (10_000, true), (10_000, true)]);
+    let reader = EvidenceReader::from_snapshot(records).unwrap();
+    let ctx = CalibrationContext {
+        cohort: cohort(),
+        minimum_samples: 3,
+        samples: &samples,
+        evidence: &reader,
+    };
+    let (assessment, wer) =
+        assess_with_calibration(input_digest, output_digest, vec![], Some(&ctx)).unwrap();
+    assert_eq!(
+        assessment.calibration_status,
+        HistoryStatus::DescriptiveMetricsAvailable
+    );
+    assert_eq!(assessment.brier_score_ppm, Some(0));
+    assert_eq!(assessment.expected_calibration_error_bps, Some(0));
+    assert_eq!(assessment.confidence_bps, Some(10_000));
+    assert_eq!(assessment.evidence_coverage_bps, Some(10_000));
+    assert_eq!(wer.confidence_bps, Some(10_000));
+    assert!(assessment.uncertainty.contains("calibrated_cohort"));
+    assert_eq!(wer.evidence_refs.len(), 1);
+
+    // Below minimum sample threshold: explicit insufficient_history and None confidence.
+    let insufficient_ctx = CalibrationContext {
+        cohort: cohort(),
+        minimum_samples: 10,
+        samples: &samples,
+        evidence: &reader,
+    };
+    let (low_assessment, low_wer) =
+        assess_with_calibration(input_digest, output_digest, vec![], Some(&insufficient_ctx))
+            .unwrap();
+    assert_eq!(
+        low_assessment.calibration_status,
+        HistoryStatus::InsufficientHistory
+    );
+    assert_eq!(low_assessment.confidence_bps, None);
+    assert_eq!(low_wer.confidence_bps, None);
+    assert_eq!(low_assessment.evidence_coverage_bps, Some(3000));
+    assert!(low_assessment.uncertainty.contains("insufficient_history"));
+    assert!(low_assessment
+        .uncertainty
+        .contains("3 of 10 resolved cohort samples"));
+}

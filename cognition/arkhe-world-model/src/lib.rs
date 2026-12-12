@@ -1,6 +1,11 @@
 #![forbid(unsafe_code)]
 
+pub mod scm;
 pub mod simulator;
+pub use simulator::{
+    CapabilityTier, CausalEdge, CausalGraph, CausalScenario, CausalSimulator, Intervention,
+    LinearScmBaselineSimulator, SimulationError, SimulationOutcome,
+};
 
 use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32, EvidenceReader};
 use std::collections::BTreeMap;
@@ -18,16 +23,9 @@ pub struct Forecast {
 pub fn try_simulate(
     scenario: &[u8],
     evidence: &EvidenceReader,
-) -> Result<
-    (
-        Forecast,
-        simulator::SimulationOutcome,
-        WorkerExecutionRecord,
-    ),
-    &'static str,
-> {
-    let parsed = simulator::parse_scenario(scenario)?;
-    let (outcome, record) = simulator::simulate_causal(&parsed, evidence)?;
+) -> Result<(Forecast, scm::SimulationOutcome, WorkerExecutionRecord), &'static str> {
+    let parsed = scm::parse_scenario(scenario)?;
+    let (outcome, record) = scm::simulate_causal(&parsed, evidence)?;
     let forecast = Forecast {
         scenario_digest: outcome.scenario_digest,
         forecast_digest: outcome.outcome_digest,

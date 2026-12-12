@@ -1,5 +1,5 @@
 use arkhe_cognition_sdk::{CanonicalEncode, Digest32, EvidenceEnvelope, EvidenceReader};
-use arkhe_world_model::simulator::{
+use arkhe_world_model::scm::{
     simulate_causal, CausalScenario, CausalVariable, Intervention, StructuralEquation,
 };
 use arkhe_world_model::{simulate, try_simulate};
@@ -235,4 +235,91 @@ fn property_monotonic_horizon_never_decreases_structural_uncertainty() {
         assert!(out.uncertainty_bps >= prev_uncertainty);
         prev_uncertainty = out.uncertainty_bps;
     }
+}
+
+#[test]
+fn linear_scm_baseline_propagates_interventions_and_rejects_cycles() {
+    use arkhe_world_model::{
+        CapabilityTier, CausalEdge, CausalGraph, CausalScenario, CausalSimulator, Intervention,
+        LinearScmBaselineSimulator, SimulationError,
+    };
+    use std::collections::BTreeMap;
+
+    let sim = LinearScmBaselineSimulator;
+    assert_eq!(sim.capability_tier(), CapabilityTier::BaselineDeterministic);
+
+    // Graph: rain -> wet -> slip; intervention do(wet = 10_000) severs rain -> wet.
+    let graph = CausalGraph {
+        nodes: vec!["rain".into(), "wet".into(), "slip".into()],
+        edges: vec![
+            CausalEdge {
+                from: "rain".into(),
+                to: "wet".into(),
+                weight_bps: 8000,
+            },
+            CausalEdge {
+                from: "wet".into(),
+                to: "slip".into(),
+                weight_bps: 5000,
+            },
+        ],
+    };
+
+    let obs_scenario = CausalScenario {
+        graph: graph.clone(),
+        initial_values_bps: BTreeMap::from([("rain".into(), 10_000)]),
+        interventions: vec![],
+        target_variable: "slip".into(),
+    };
+    let (obs_out, obs_wer) = sim.simulate_causal(&obs_scenario).unwrap();
+    // rain = 10_000 -> wet = 8_000 -> slip = 4_000
+    assert_eq!(obs_out.predicted_value_bps, 4000);
+    assert_eq!(obs_out.topological_order, vec!["rain", "wet", "slip"]);
+    assert_eq!(obs_wer.confidence_bps, None);
+    assert!(obs_wer
+        .uncertainty_note
+        .as_deref()
+        .unwrap_or("")
+        .contains("not demonstrated"));
+
+    let do_scenario = CausalScenario {
+        graph,
+        initial_values_bps: BTreeMap::from([("rain".into(), 0)]),
+        interventions: vec![Intervention {
+            variable: "wet".into(),
+            value_bps: 10_000,
+        }],
+        target_variable: "slip".into(),
+    };
+    let (do_out, do_wer) = sim.simulate_causal(&do_scenario).unwrap();
+    // do(wet = 10_000) -> slip = 5_000
+    assert_eq!(do_out.predicted_value_bps, 5000);
+    assert_ne!(obs_out.forecast_digest, do_out.forecast_digest);
+    assert_eq!(do_wer.digest(), do_wer.object_digest());
+
+    // Cyclic graph must fail closed.
+    let cyclic = CausalScenario {
+        graph: CausalGraph {
+            nodes: vec!["a".into(), "b".into()],
+            edges: vec![
+                CausalEdge {
+                    from: "a".into(),
+                    to: "b".into(),
+                    weight_bps: 5000,
+                },
+                CausalEdge {
+                    from: "b".into(),
+                    to: "a".into(),
+                    weight_bps: 5000,
+                },
+            ],
+        },
+        initial_values_bps: BTreeMap::new(),
+        interventions: vec![],
+        target_variable: "b".into(),
+    };
+    assert_eq!(
+        sim.simulate_causal(&cyclic).unwrap_err(),
+        SimulationError::CycleDetected
+    );
 }

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod dream_rsi;
+pub mod shadow_eval;
 
 use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32, EvidenceReader};
 

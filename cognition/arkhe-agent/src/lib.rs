@@ -1,15 +1,14 @@
 #![forbid(unsafe_code)]
 
-use arkhe_cognition_sdk::{
-    work::WorkIntent, worker::WorkerExecutionRecord, CanonicalEncode, Digest32,
-};
-use serde_json::{json, Value};
+use arkhe_cognition_sdk::{work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
 use std::collections::BTreeSet;
 
 pub mod budget_pco;
 pub mod eval_learning;
 pub mod license_pco;
 pub mod planner;
+
+pub use planner::{Planner, PlanningError, PlanningTask, TopologicalDagPlanner};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanStep {
@@ -22,16 +21,6 @@ pub struct PlanStep {
 pub struct Plan {
     pub steps: Vec<PlanStep>,
     pub plan_digest: Digest32,
-}
-
-struct StepPlanProjection(Value);
-
-impl CanonicalEncode for StepPlanProjection {
-    const DOMAIN_OBJECT: &'static [u8] = b"AKG:PLAN:v0\0";
-
-    fn unsigned_projection(&self) -> Value {
-        self.0.clone()
-    }
 }
 
 fn validate_steps(steps: &[PlanStep]) -> Result<u32, &'static str> {
@@ -63,25 +52,15 @@ pub fn try_plan(
     intent: &WorkIntent,
     steps: Vec<PlanStep>,
 ) -> Result<(Plan, WorkerExecutionRecord), &'static str> {
-    let protected_count = validate_steps(&steps)?;
+    let _protected_count = validate_steps(&steps)?;
     let input_digest = intent.digest();
-    let plan_digest = StepPlanProjection(json!({
-        "schema": 1,
-        "input_digest": input_digest,
-        "steps": steps.iter().map(|s| json!({
-            "step_id": s.step_id,
-            "action": s.action,
-            "protected": s.protected,
-        })).collect::<Vec<_>>(),
-        "protected_steps": protected_count,
-    }))
-    .object_digest();
+    let repr = steps
+        .iter()
+        .map(|s| format!("{}:{}:{}", s.step_id, s.action, s.protected))
+        .collect::<Vec<_>>()
+        .join("|");
+    let plan_digest = Digest32::blake3(b"AKG:PLAN:v0\0", repr.as_bytes());
     let plan = Plan { steps, plan_digest };
-    let note = format!(
-        "validated plan ({} steps, {} protected); plan is a proposal, not authorization",
-        plan.steps.len(),
-        protected_count
-    );
     let record = WorkerExecutionRecord {
         classification: None,
         operation: None,
@@ -91,7 +70,7 @@ pub fn try_plan(
         output_digest: plan_digest,
         evidence_refs: vec![],
         confidence_bps: None,
-        uncertainty_note: Some(note),
+        uncertainty_note: Some("plan is a proposal, not authorization".into()),
         execution_id: format!("agent:{}", plan_digest.to_hex()),
     };
     Ok((plan, record))

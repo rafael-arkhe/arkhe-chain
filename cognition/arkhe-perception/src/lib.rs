@@ -8,6 +8,7 @@
 
 pub mod audit;
 pub mod clock;
+pub mod encoder;
 pub mod engine;
 pub mod lockfree;
 pub mod proprioceptive;
@@ -19,6 +20,10 @@ use arkhe_cognition_sdk::{
 pub use clock::{
     CaptureTiming, MonotonicClock, SkewRejectionEvent, TemporalAlignmentValidator,
     DEFAULT_MAX_SKEW_NS, MAX_CAPTURE_TO_TIMESTAMP_NS,
+};
+pub use encoder::{
+    EncodingError, FeatureEncoder, FeatureVector, StatisticalFeatureEncoder,
+    DEFAULT_MAX_INPUT_BYTES,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use engine::DualTierPerceptionEngine;

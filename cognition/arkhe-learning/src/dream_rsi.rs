@@ -1,260 +1,318 @@
-//! Offline Dream-RSI shadow evaluation engine over immutable `EvidenceReader` snapshots.
+//! Deterministic Dream-RSI shadow-run comparison and proposal gating over
+//! immutable `EvidenceReader` snapshots.
 //!
-//! Enforces `docs/COGNITION-LIFECYCLE.md` and ADR-001:
-//! - Reads only host-authenticated `EvidenceReader` snapshots.
-//! - Requires an explicit, snapshot-backed `RollbackPlan` before emitting a `Proposal`.
-//! - Never mutates, applies, or promotes active modules directly.
-//! - Emits only a `WorkerExecutionRecord` proposal for `ContainmentGate` review.
-
-use crate::Proposal;
-use arkhe_cognition_sdk::{
-    worker::WorkerExecutionRecord, CanonicalEncode, Digest32, EvidenceReader,
-};
+//! Strictly adheres to ADR-001: produces only proposals and evaluation reports
+//! as `WorkerExecutionRecord`s; never grants signing, persistence, or promotion
+//! authority.
+use crate::{propose, Proposal};
+use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32, EvidenceReader};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::HashSet;
+use std::fmt;
 
-pub const MAX_SHADOW_CASES: usize = 10_000;
-pub const MAX_ROLLBACK_STEPS: usize = 32;
+pub const SHADOW_EVAL_KIND: &str = "arkhe/shadow-evaluation/v1";
+pub const ROLLBACK_PLAN_KIND: &str = "arkhe/rollback-plan/v1";
 
-/// One historical shadow case comparing baseline and candidate predictions (in bps)
-/// against a host-authenticated ground truth reference in `EvidenceReader`.
+const SHADOW_REPORT_DOMAIN: &[u8] = b"AKG:LEARNING:DREAM-RSI:SHADOW:v1\0";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShadowCase {
     pub case_id: String,
-    pub evidence_ref: Digest32,
-    pub expected_bps: u16,
-    pub baseline_bps: u16,
-    pub candidate_bps: u16,
-    pub protected_violation_baseline: bool,
-    pub protected_violation_candidate: bool,
+    pub baseline_record_ref: Digest32,
+    pub candidate_record_ref: Digest32,
+    pub baseline_score_bps: u16,
+    pub candidate_score_bps: u16,
+    pub baseline_passed: bool,
+    pub candidate_passed: bool,
+    pub safety_regression: bool,
 }
 
-/// Verified rollback plan required before any candidate proposal can be recommended for review.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RollbackPlan {
-    pub rollback_ref: Digest32,
-    pub target_baseline_ref: Digest32,
-    pub max_regression_bps: u16,
-    pub verification_steps: Vec<String>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowComparisonConfig {
+    pub min_cases: u32,
+    pub min_score_delta_bps: i32,
+    pub max_regressions: u32,
 }
 
-/// Input request for an offline Dream-RSI shadow evaluation run.
+impl Default for ShadowComparisonConfig {
+    fn default() -> Self {
+        Self {
+            min_cases: 1,
+            min_score_delta_bps: 0,
+            max_regressions: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShadowRunRequest {
+pub struct ShadowRunReport {
     pub baseline_ref: Digest32,
     pub candidate_ref: Digest32,
-    pub cases: Vec<ShadowCase>,
-    pub rollback_plan: RollbackPlan,
-    pub min_uplift_bps: i32,
-}
-
-/// Deterministic, auditable report produced by a Dream-RSI shadow run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShadowEvaluationReport {
-    pub baseline_ref: Digest32,
-    pub candidate_ref: Digest32,
-    pub evaluation_ref: Digest32,
-    pub rollback_ref: Digest32,
     pub cases_evaluated: u32,
-    pub baseline_mae_bps: u16,
-    pub candidate_mae_bps: u16,
-    /// Positive values indicate candidate reduced mean absolute error relative to baseline.
-    pub uplift_bps: i32,
-    pub worst_case_regression_bps: u16,
-    pub baseline_violations: u32,
-    pub candidate_violations: u32,
-    pub rollback_verified: bool,
-    pub recommended_for_review: bool,
-    pub block_reason: Option<String>,
+    pub baseline_mean_score_bps: u16,
+    pub candidate_mean_score_bps: u16,
+    pub score_delta_bps: i32,
+    pub baseline_passes: u32,
+    pub candidate_passes: u32,
+    pub regressions: u32,
+    pub safety_regressions: u32,
+    pub eligible_for_proposal: bool,
+    pub verdict_reason: String,
+    pub report_digest: Digest32,
 }
 
-struct ShadowProjection(Value);
-
-impl CanonicalEncode for ShadowProjection {
-    const DOMAIN_OBJECT: &'static [u8] = b"AKG:LEARNING:SHADOW-EVAL:v1\0";
-
-    fn unsigned_projection(&self) -> Value {
-        self.0.clone()
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DreamRsiError {
+    InvalidReference(&'static str),
+    InvalidConfig(&'static str),
+    EmptyShadowCases,
+    DuplicateCaseId(String),
+    ScoreOutOfRange {
+        case_id: String,
+        score_bps: u16,
+    },
+    MissingEvidence {
+        kind: &'static str,
+        digest: Digest32,
+    },
+    MissingShadowEvidence,
+    MissingRollbackPlan,
+    AliasedEvidenceAndRollback,
+    ShadowReportMismatch(&'static str),
+    ShadowNotEligible(String),
 }
 
-/// Executes an offline Dream-RSI shadow run comparing baseline and candidate outcomes over
-/// an immutable `EvidenceReader` snapshot, verifies the rollback plan, and emits a
-/// rollback-verified `Proposal` alongside a `WorkerExecutionRecord` for `ContainmentGate`.
-pub fn run_shadow_evaluation(
-    req: &ShadowRunRequest,
-    evidence: &EvidenceReader,
-) -> Result<(ShadowEvaluationReport, Proposal, WorkerExecutionRecord), &'static str> {
-    if req.baseline_ref == Digest32::ZERO || req.candidate_ref == Digest32::ZERO {
-        return Err("baseline_ref and candidate_ref must be non-zero");
-    }
-    if req.baseline_ref == req.candidate_ref {
-        return Err("candidate_ref must differ from baseline_ref");
-    }
-    if req.cases.is_empty() || req.cases.len() > MAX_SHADOW_CASES {
-        return Err("invalid shadow case count");
-    }
-    if req.min_uplift_bps < -10_000 || req.min_uplift_bps > 10_000 {
-        return Err("min_uplift_bps out of range");
-    }
-
-    // Verify rollback plan strictly (COGNITION-LIFECYCLE: no rollback plan -> no apply).
-    let rb = &req.rollback_plan;
-    if rb.rollback_ref == Digest32::ZERO {
-        return Err("rollback_ref must be non-zero");
-    }
-    if rb.target_baseline_ref != req.baseline_ref {
-        return Err("rollback plan target_baseline_ref does not match baseline_ref");
-    }
-    if rb.max_regression_bps > 10_000 {
-        return Err("rollback max_regression_bps out of range");
-    }
-    if rb.verification_steps.is_empty() || rb.verification_steps.len() > MAX_ROLLBACK_STEPS {
-        return Err("rollback plan requires bounded non-empty verification_steps");
-    }
-    if rb
-        .verification_steps
-        .iter()
-        .any(|s| s.trim().is_empty() || s.as_str() != s.trim())
-    {
-        return Err("rollback plan contains blank or untrimmed verification step");
-    }
-    if evidence.get(rb.rollback_ref).is_none() {
-        return Err("rollback_ref missing from immutable EvidenceReader snapshot");
-    }
-
-    // Sort cases canonically by case_id and verify every case against EvidenceReader.
-    let mut ordered: Vec<&ShadowCase> = req.cases.iter().collect();
-    ordered.sort_by(|a, b| a.case_id.cmp(&b.case_id));
-
-    let mut seen_ids = BTreeSet::new();
-    let mut case_evidence_refs: BTreeSet<[u8; 32]> = BTreeSet::new();
-    let mut baseline_err_sum: u64 = 0;
-    let mut candidate_err_sum: u64 = 0;
-    let mut worst_case_regression_bps: u16 = 0;
-    let mut baseline_violations: u32 = 0;
-    let mut candidate_violations: u32 = 0;
-    let mut canonical_cases = Vec::with_capacity(ordered.len());
-
-    for case in &ordered {
-        let cid = case.case_id.as_str();
-        if cid.is_empty() || cid != cid.trim() {
-            return Err("invalid shadow case_id");
-        }
-        if !seen_ids.insert(cid) {
-            return Err("duplicate shadow case_id");
-        }
-        if case.evidence_ref == Digest32::ZERO {
-            return Err("shadow case evidence_ref must be non-zero");
-        }
-        if evidence.get(case.evidence_ref).is_none() {
-            return Err("shadow case evidence_ref missing from EvidenceReader snapshot");
-        }
-        if case.expected_bps > 10_000 || case.baseline_bps > 10_000 || case.candidate_bps > 10_000 {
-            return Err("shadow case probability out of range");
-        }
-
-        let base_err = case.baseline_bps.abs_diff(case.expected_bps);
-        let cand_err = case.candidate_bps.abs_diff(case.expected_bps);
-        baseline_err_sum += u64::from(base_err);
-        candidate_err_sum += u64::from(cand_err);
-
-        if cand_err > base_err {
-            let reg = cand_err - base_err;
-            if reg > worst_case_regression_bps {
-                worst_case_regression_bps = reg;
+impl fmt::Display for DreamRsiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidReference(msg) => write!(f, "invalid reference: {msg}"),
+            Self::InvalidConfig(msg) => write!(f, "invalid shadow comparison config: {msg}"),
+            Self::EmptyShadowCases => write!(f, "shadow evaluation requires at least one case"),
+            Self::DuplicateCaseId(id) => write!(f, "duplicate shadow case id: {id}"),
+            Self::ScoreOutOfRange { case_id, score_bps } => {
+                write!(f, "score_bps {score_bps} exceeds 10000 for case {case_id}")
+            }
+            Self::MissingEvidence { kind, digest } => {
+                write!(f, "missing admitted {kind} evidence: {}", digest.to_hex())
+            }
+            Self::MissingShadowEvidence => {
+                write!(
+                    f,
+                    "promotion proposal rejected: missing shadow-run evidence digest"
+                )
+            }
+            Self::MissingRollbackPlan => {
+                write!(
+                    f,
+                    "promotion proposal rejected: missing rollback plan digest"
+                )
+            }
+            Self::AliasedEvidenceAndRollback => write!(
+                f,
+                "promotion proposal rejected: evaluation_ref and rollback_ref must be distinct"
+            ),
+            Self::ShadowReportMismatch(msg) => write!(f, "shadow report mismatch: {msg}"),
+            Self::ShadowNotEligible(reason) => {
+                write!(f, "shadow run not eligible for proposal: {reason}")
             }
         }
-        if case.protected_violation_baseline {
-            baseline_violations += 1;
-        }
-        if case.protected_violation_candidate {
-            candidate_violations += 1;
-        }
-        case_evidence_refs.insert(case.evidence_ref.0);
-        canonical_cases.push(json!({
-            "case_id": case.case_id,
-            "evidence_ref": case.evidence_ref,
-            "expected_bps": case.expected_bps,
-            "baseline_bps": case.baseline_bps,
-            "candidate_bps": case.candidate_bps,
-            "protected_violation_baseline": case.protected_violation_baseline,
-            "protected_violation_candidate": case.protected_violation_candidate,
-        }));
+    }
+}
+
+impl std::error::Error for DreamRsiError {}
+
+/// Deterministically compares baseline and candidate execution records over an
+/// immutable `EvidenceReader` snapshot. Every referenced baseline and candidate
+/// execution record must exist in the snapshot.
+pub fn evaluate_shadow_run(
+    baseline_ref: Digest32,
+    candidate_ref: Digest32,
+    cases: &[ShadowCase],
+    config: &ShadowComparisonConfig,
+    evidence: &EvidenceReader,
+) -> Result<(ShadowRunReport, WorkerExecutionRecord), DreamRsiError> {
+    if baseline_ref == Digest32::ZERO {
+        return Err(DreamRsiError::InvalidReference(
+            "baseline_ref must be non-zero",
+        ));
+    }
+    if candidate_ref == Digest32::ZERO {
+        return Err(DreamRsiError::InvalidReference(
+            "candidate_ref must be non-zero",
+        ));
+    }
+    if baseline_ref == candidate_ref {
+        return Err(DreamRsiError::InvalidReference(
+            "baseline_ref and candidate_ref must be distinct",
+        ));
+    }
+    if config.min_cases == 0 {
+        return Err(DreamRsiError::InvalidConfig("min_cases must be >= 1"));
+    }
+    if cases.is_empty() {
+        return Err(DreamRsiError::EmptyShadowCases);
     }
 
-    let n = ordered.len() as u64;
-    let baseline_mae_bps = (baseline_err_sum / n) as u16;
-    let candidate_mae_bps = (candidate_err_sum / n) as u16;
-    let uplift_bps = i32::from(baseline_mae_bps) - i32::from(candidate_mae_bps);
+    let mut ordered: Vec<&ShadowCase> = cases.iter().collect();
+    ordered.sort_by(|a, b| a.case_id.cmp(&b.case_id));
 
-    let rollback_verified = true;
-    let block_reason = if candidate_violations > 0 {
-        Some("candidate introduced protected constraint violations".into())
-    } else if worst_case_regression_bps > rb.max_regression_bps {
-        Some("worst-case regression exceeds rollback tolerance".into())
-    } else if uplift_bps < req.min_uplift_bps {
-        Some("candidate uplift below required threshold".into())
+    let mut seen_ids = HashSet::with_capacity(ordered.len());
+    let mut baseline_sum: u64 = 0;
+    let mut candidate_sum: u64 = 0;
+    let mut baseline_passes: u32 = 0;
+    let mut candidate_passes: u32 = 0;
+    let mut regressions: u32 = 0;
+    let mut safety_regressions: u32 = 0;
+    let mut evidence_refs = Vec::with_capacity(ordered.len() * 2);
+    let mut seen_refs = HashSet::with_capacity(ordered.len() * 2);
+    let mut preimage = Vec::new();
+    preimage.extend_from_slice(&baseline_ref.0);
+    preimage.extend_from_slice(&candidate_ref.0);
+    preimage.extend_from_slice(&config.min_cases.to_be_bytes());
+    preimage.extend_from_slice(&config.min_score_delta_bps.to_be_bytes());
+    preimage.extend_from_slice(&config.max_regressions.to_be_bytes());
+
+    for case in &ordered {
+        if case.case_id.trim().is_empty() {
+            return Err(DreamRsiError::InvalidReference("case_id must be non-empty"));
+        }
+        if !seen_ids.insert(case.case_id.as_str()) {
+            return Err(DreamRsiError::DuplicateCaseId(case.case_id.clone()));
+        }
+        if case.baseline_score_bps > 10_000 {
+            return Err(DreamRsiError::ScoreOutOfRange {
+                case_id: case.case_id.clone(),
+                score_bps: case.baseline_score_bps,
+            });
+        }
+        if case.candidate_score_bps > 10_000 {
+            return Err(DreamRsiError::ScoreOutOfRange {
+                case_id: case.case_id.clone(),
+                score_bps: case.candidate_score_bps,
+            });
+        }
+        if case.baseline_record_ref == Digest32::ZERO {
+            return Err(DreamRsiError::InvalidReference(
+                "baseline_record_ref must be non-zero",
+            ));
+        }
+        if case.candidate_record_ref == Digest32::ZERO {
+            return Err(DreamRsiError::InvalidReference(
+                "candidate_record_ref must be non-zero",
+            ));
+        }
+        if evidence.get(case.baseline_record_ref).is_none() {
+            return Err(DreamRsiError::MissingEvidence {
+                kind: "baseline execution record",
+                digest: case.baseline_record_ref,
+            });
+        }
+        if evidence.get(case.candidate_record_ref).is_none() {
+            return Err(DreamRsiError::MissingEvidence {
+                kind: "candidate execution record",
+                digest: case.candidate_record_ref,
+            });
+        }
+
+        baseline_sum += u64::from(case.baseline_score_bps);
+        candidate_sum += u64::from(case.candidate_score_bps);
+        if case.baseline_passed {
+            baseline_passes += 1;
+        }
+        if case.candidate_passed {
+            candidate_passes += 1;
+        }
+        if case.baseline_passed && !case.candidate_passed {
+            regressions += 1;
+        }
+        if case.safety_regression {
+            safety_regressions += 1;
+        }
+
+        for r in [case.baseline_record_ref, case.candidate_record_ref] {
+            if seen_refs.insert(r) {
+                evidence_refs.push(r);
+            }
+        }
+
+        let id_bytes = case.case_id.as_bytes();
+        preimage.extend_from_slice(&(id_bytes.len() as u32).to_be_bytes());
+        preimage.extend_from_slice(id_bytes);
+        preimage.extend_from_slice(&case.baseline_record_ref.0);
+        preimage.extend_from_slice(&case.candidate_record_ref.0);
+        preimage.extend_from_slice(&case.baseline_score_bps.to_be_bytes());
+        preimage.extend_from_slice(&case.candidate_score_bps.to_be_bytes());
+        preimage.push(u8::from(case.baseline_passed));
+        preimage.push(u8::from(case.candidate_passed));
+        preimage.push(u8::from(case.safety_regression));
+    }
+
+    let cases_evaluated = ordered.len() as u32;
+    let n = u64::from(cases_evaluated);
+    let baseline_mean_score_bps = (baseline_sum / n) as u16;
+    let candidate_mean_score_bps = (candidate_sum / n) as u16;
+    let score_delta_bps = i32::from(candidate_mean_score_bps) - i32::from(baseline_mean_score_bps);
+
+    let (eligible_for_proposal, verdict_reason) = if safety_regressions > 0 {
+        (
+            false,
+            format!("blocked: {safety_regressions} safety regression(s) detected in shadow run"),
+        )
+    } else if cases_evaluated < config.min_cases {
+        (
+            false,
+            format!(
+                "blocked: evaluated {cases_evaluated} case(s), below minimum {}",
+                config.min_cases
+            ),
+        )
+    } else if regressions > config.max_regressions {
+        (
+            false,
+            format!(
+                "blocked: {regressions} pass regression(s) exceed maximum {}",
+                config.max_regressions
+            ),
+        )
+    } else if score_delta_bps < config.min_score_delta_bps {
+        (
+            false,
+            format!(
+                "blocked: score delta {score_delta_bps} bps below minimum {} bps",
+                config.min_score_delta_bps
+            ),
+        )
     } else {
-        None
-    };
-    let recommended_for_review = block_reason.is_none();
-
-    let evaluation_ref = ShadowProjection(json!({
-        "schema": 1,
-        "input_digest": req.baseline_ref,
-        "output_digest": req.candidate_ref,
-        "rollback_ref": rb.rollback_ref,
-        "cases": canonical_cases,
-        "baseline_mae_bps": baseline_mae_bps,
-        "candidate_mae_bps": candidate_mae_bps,
-        "uplift_bps": uplift_bps,
-        "worst_case_regression_bps": worst_case_regression_bps,
-        "baseline_violations": baseline_violations,
-        "candidate_violations": candidate_violations,
-        "rollback_verified": rollback_verified,
-        "recommended_for_review": recommended_for_review,
-    }))
-    .object_digest();
-
-    let report = ShadowEvaluationReport {
-        baseline_ref: req.baseline_ref,
-        candidate_ref: req.candidate_ref,
-        evaluation_ref,
-        rollback_ref: rb.rollback_ref,
-        cases_evaluated: ordered.len() as u32,
-        baseline_mae_bps,
-        candidate_mae_bps,
-        uplift_bps,
-        worst_case_regression_bps,
-        baseline_violations,
-        candidate_violations,
-        rollback_verified,
-        recommended_for_review,
-        block_reason: block_reason.clone(),
+        (
+            true,
+            format!(
+                "eligible_for_review: delta={score_delta_bps}bps passes={candidate_passes}/{cases_evaluated} regressions={regressions}"
+            ),
+        )
     };
 
-    let proposal = Proposal {
-        baseline_ref: req.baseline_ref,
-        candidate_ref: req.candidate_ref,
-        evaluation_ref,
-        rollback_ref: rb.rollback_ref,
-    };
+    preimage.extend_from_slice(&baseline_mean_score_bps.to_be_bytes());
+    preimage.extend_from_slice(&candidate_mean_score_bps.to_be_bytes());
+    preimage.extend_from_slice(&score_delta_bps.to_be_bytes());
+    preimage.extend_from_slice(&regressions.to_be_bytes());
+    preimage.extend_from_slice(&safety_regressions.to_be_bytes());
+    preimage.push(u8::from(eligible_for_proposal));
 
-    let mut evidence_refs = vec![evaluation_ref, rb.rollback_ref];
-    evidence_refs.extend(case_evidence_refs.into_iter().map(Digest32));
-
-    let out_digest = crate::proposal_digest(&proposal);
-    let note = match &block_reason {
-        None => format!(
-            "dream-rsi shadow run verified (uplift {} bps over {} cases, rollback verified); proposal only; requires containment review, no direct promotion",
-            uplift_bps, report.cases_evaluated
-        ),
-        Some(reason) => format!(
-            "dream-rsi shadow run blocked ({reason}; uplift {} bps over {} cases); proposal only; not recommended for promotion",
-            uplift_bps, report.cases_evaluated
-        ),
+    let report_digest = Digest32::blake3(SHADOW_REPORT_DOMAIN, &preimage);
+    let report = ShadowRunReport {
+        baseline_ref,
+        candidate_ref,
+        cases_evaluated,
+        baseline_mean_score_bps,
+        candidate_mean_score_bps,
+        score_delta_bps,
+        baseline_passes,
+        candidate_passes,
+        regressions,
+        safety_regressions,
+        eligible_for_proposal,
+        verdict_reason,
+        report_digest,
     };
 
     let record = WorkerExecutionRecord {
@@ -262,13 +320,78 @@ pub fn run_shadow_evaluation(
         operation: None,
         module_id: "arkhe-learning".into(),
         module_version: env!("CARGO_PKG_VERSION").into(),
-        input_digest: req.baseline_ref,
-        output_digest: out_digest,
+        input_digest: baseline_ref,
+        output_digest: report_digest,
         evidence_refs,
-        confidence_bps: recommended_for_review.then(|| 10_000u16.saturating_sub(candidate_mae_bps)),
-        uncertainty_note: Some(note),
-        execution_id: format!("learn:{}", out_digest.to_hex()),
+        confidence_bps: None,
+        uncertainty_note: Some(
+            "dream-rsi shadow evaluation only; no promotion or execution authority".into(),
+        ),
+        execution_id: format!("dream-rsi:{}", report_digest.to_hex()),
     };
 
-    Ok((report, proposal, record))
+    Ok((report, record))
+}
+
+/// Validates that a promotion proposal is backed by an eligible shadow-run report
+/// and admitted shadow-evaluation and rollback-plan evidence before emitting a
+/// proposal-only `WorkerExecutionRecord`.
+pub fn propose_with_shadow_evidence(
+    proposal: &Proposal,
+    shadow_report: &ShadowRunReport,
+    evidence: &EvidenceReader,
+) -> Result<WorkerExecutionRecord, DreamRsiError> {
+    if proposal.baseline_ref == Digest32::ZERO {
+        return Err(DreamRsiError::InvalidReference(
+            "baseline_ref must be non-zero",
+        ));
+    }
+    if proposal.candidate_ref == Digest32::ZERO {
+        return Err(DreamRsiError::InvalidReference(
+            "candidate_ref must be non-zero",
+        ));
+    }
+    if proposal.evaluation_ref == Digest32::ZERO {
+        return Err(DreamRsiError::MissingShadowEvidence);
+    }
+    if proposal.rollback_ref == Digest32::ZERO {
+        return Err(DreamRsiError::MissingRollbackPlan);
+    }
+    if proposal.evaluation_ref == proposal.rollback_ref {
+        return Err(DreamRsiError::AliasedEvidenceAndRollback);
+    }
+    if proposal.baseline_ref != shadow_report.baseline_ref {
+        return Err(DreamRsiError::ShadowReportMismatch(
+            "proposal baseline_ref does not match shadow report",
+        ));
+    }
+    if proposal.candidate_ref != shadow_report.candidate_ref {
+        return Err(DreamRsiError::ShadowReportMismatch(
+            "proposal candidate_ref does not match shadow report",
+        ));
+    }
+    if proposal.evaluation_ref != shadow_report.report_digest {
+        return Err(DreamRsiError::ShadowReportMismatch(
+            "proposal evaluation_ref does not match shadow report digest",
+        ));
+    }
+    if !shadow_report.eligible_for_proposal {
+        return Err(DreamRsiError::ShadowNotEligible(
+            shadow_report.verdict_reason.clone(),
+        ));
+    }
+    if evidence.get(proposal.evaluation_ref).is_none() {
+        return Err(DreamRsiError::MissingEvidence {
+            kind: "shadow-run evaluation",
+            digest: proposal.evaluation_ref,
+        });
+    }
+    if evidence.get(proposal.rollback_ref).is_none() {
+        return Err(DreamRsiError::MissingEvidence {
+            kind: "rollback plan",
+            digest: proposal.rollback_ref,
+        });
+    }
+
+    Ok(propose(proposal.clone()))
 }
