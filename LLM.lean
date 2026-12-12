@@ -250,56 +250,171 @@ theorem sgd_reduces_loss (state : TrainingState) (lr : ℝ)
 -- 8. INTEGRAÇÃO COM BOUNDARYSYSTEM (Auditoria Epistémica)
 -- ============================================================================
 
-/-- Piso positivo fixo de entropia usado na emenda epistémica. -/
+/-- Piso positivo fixo de entropia usado na emenda epistêmica. -/
 def MIN_ENTROPY : ℝ := 1
 
-/-- A dimensão padrão de embeddings é estritamente positiva. -/
-theorem default_embed_dim_pos : 0 < DEFAULT_EMBED_DIM := by
-  unfold DEFAULT_EMBED_DIM
-  decide
+/-- Teto positivo de variância para a projeção de curvatura limitada. -/
+def MAX_BELIEF_VARIANCE : ℝ := 1
 
-/-- Embedding uniforme de dimensão `d` (usado como fallback sem apagamento quando o lote está vazio). -/
+/-- Embedding nulo de dimensão `d`. -/
+def zero_embedding {d : Nat} : Embedding d := fun _ => 0
+
+/-- Embedding uniforme (não-nulo para `d > 0`, curvatura zero). -/
 noncomputable def uniform_embedding {d : Nat} : Embedding d :=
   fun _ => (1 : ℝ) / (d : ℝ)
 
-/-- Contração de variância preservadora de média: projeta cada coordenada para `mean v`,
-    eliminando a variância sem apagar a média semântica do embedding. -/
-noncomputable def contract_to_mean {d : Nat} (v : Embedding d) : Embedding d :=
-  fun _ => mean v
+/-- A curvatura proxy de um embedding uniforme (para `d > 0`) é 0. -/
+theorem uniform_embedding_curvature {d : Nat} (hd : 0 < d) :
+    belief_curvature (uniform_embedding (d := d)) = 0 :=
+  curvature_uniform hd
 
-/-- A média de um embedding constante é a própria constante (para `d > 0`). -/
-theorem mean_const {d : Nat} (hd : 0 < d) (c : ℝ) :
-    mean (fun _ : Fin d => c) = c := by
-  have hdR : (0 : ℝ) < (d : ℝ) := by exact_mod_cast hd
-  have hne : (d : ℝ) ≠ 0 := ne_of_gt hdR
-  unfold mean
-  rw [Finset.sum_const, Finset.card_univ, Fintype.card_fin, nsmul_eq_mul,
-    mul_div_cancel_left₀ c hne]
+/-- A curvatura proxy de um embedding nulo é 0. -/
+theorem zero_embedding_curvature {d : Nat} :
+    belief_curvature (zero_embedding (d := d)) = 0 := by
+  have hmean : mean (zero_embedding (d := d)) = 0 := by
+    unfold mean zero_embedding
+    simp
+  have hvar : variance (zero_embedding (d := d)) = 0 := by
+    unfold variance
+    rw [hmean]
+    simp [zero_embedding]
+  unfold belief_curvature
+  rw [hvar]
+  simp
 
-/-- A contração preserva exatamente a média do embedding (para `d > 0`). -/
-theorem mean_contract_to_mean {d : Nat} (hd : 0 < d) (v : Embedding d) :
-    mean (contract_to_mean v) = mean v :=
-  mean_const hd (mean v)
+/-- Projeção de variância limitada que preserva a média e a direção centrada:
+    mantém `v` inalterado se `variance v ≤ MAX_BELIEF_VARIANCE`; caso contrário,
+    contrai `v` em torno de `mean v` pelo fator `√(MAX_BELIEF_VARIANCE / variance v)`. -/
+noncomputable def contract_embedding {d : Nat} (v : Embedding d) : Embedding d :=
+  open Classical in
+  if variance v ≤ MAX_BELIEF_VARIANCE then
+    v
+  else
+    let μ := mean v
+    let scale := Real.sqrt (MAX_BELIEF_VARIANCE / variance v)
+    fun i => μ + scale * (v i - μ)
 
-/-- A contração preservadora de média é idempotente (para `d > 0`). -/
-theorem contract_to_mean_idempotent {d : Nat} (hd : 0 < d) (v : Embedding d) :
-    contract_to_mean (contract_to_mean v) = contract_to_mean v := by
-  funext _
-  exact mean_contract_to_mean hd v
+/-- `contract_embedding` preserva exatamente a média de qualquer embedding (com `d > 0`). -/
+theorem contract_embedding_mean {d : Nat} (hd : 0 < d) (v : Embedding d) :
+    mean (contract_embedding v) = mean v := by
+  classical
+  unfold contract_embedding
+  split_ifs with hle
+  · rfl
+  · have hdR : (d : ℝ) ≠ 0 := by exact_mod_cast (Nat.ne_of_gt hd)
+    have hsum_zero : (∑ i : Fin d, (v i - mean v)) = 0 := by
+      rw [Finset.sum_sub_distrib, Finset.sum_const, Finset.card_univ, Fintype.card_fin,
+        nsmul_eq_mul]
+      unfold mean
+      rw [mul_div_cancel₀ _ hdR, sub_self]
+    change (∑ i : Fin d, (mean v + Real.sqrt (MAX_BELIEF_VARIANCE / variance v) * (v i - mean v))) /
+        (d : ℝ) = mean v
+    rw [Finset.sum_add_distrib, Finset.sum_const, Finset.card_univ, Fintype.card_fin,
+      nsmul_eq_mul, ← Finset.mul_sum, hsum_zero, mul_zero, add_zero, mul_div_cancel_left₀ _ hdR]
 
-/-- A variância de um embedding constante é 0 (para `d > 0`). -/
-theorem variance_const {d : Nat} (hd : 0 < d) (c : ℝ) :
-    variance (fun _ : Fin d => c) = 0 := by
+/-- Quando `variance v > MAX_BELIEF_VARIANCE`, a variância após `contract_embedding` é
+    exatamente `MAX_BELIEF_VARIANCE`. -/
+theorem contract_embedding_variance_of_gt {d : Nat} (hd : 0 < d) (v : Embedding d)
+    (hgt : ¬ variance v ≤ MAX_BELIEF_VARIANCE) :
+    variance (contract_embedding v) = MAX_BELIEF_VARIANCE := by
+  have hmean : mean (contract_embedding v) = mean v := contract_embedding_mean hd v
+  have hvar_gt : MAX_BELIEF_VARIANCE < variance v := lt_of_not_ge hgt
+  have hmax_pos : (0 : ℝ) < MAX_BELIEF_VARIANCE := by unfold MAX_BELIEF_VARIANCE; norm_num
+  have hvar_pos : 0 < variance v := lt_trans hmax_pos hvar_gt
+  have hratio_nonneg : 0 ≤ MAX_BELIEF_VARIANCE / variance v := div_nonneg hmax_pos.le hvar_pos.le
+  have hsq : (Real.sqrt (MAX_BELIEF_VARIANCE / variance v)) ^ 2 = MAX_BELIEF_VARIANCE / variance v :=
+    Real.sq_sqrt hratio_nonneg
+  classical
   unfold variance
-  rw [mean_const hd c]
-  simp
+  rw [hmean]
+  unfold contract_embedding
+  rw [if_neg hgt]
+  have hterm :
+      (∑ i : Fin d,
+        (mean v + Real.sqrt (MAX_BELIEF_VARIANCE / variance v) * (v i - mean v) - mean v) ^ 2) =
+      (Real.sqrt (MAX_BELIEF_VARIANCE / variance v)) ^ 2 * ∑ i : Fin d, (v i - mean v) ^ 2 := by
+    rw [Finset.mul_sum]
+    apply Finset.sum_congr rfl
+    intro i _
+    ring
+  rw [hterm, hsq, mul_div_assoc]
+  change (MAX_BELIEF_VARIANCE / variance v) * variance v = MAX_BELIEF_VARIANCE
+  exact div_mul_cancel₀ _ (ne_of_gt hvar_pos)
 
-/-- A curvatura proxy após contração preservadora de média é 0 (para `d > 0`). -/
-theorem belief_curvature_contract_to_mean {d : Nat} (hd : 0 < d) (v : Embedding d) :
-    belief_curvature (contract_to_mean v) = 0 := by
-  unfold belief_curvature contract_to_mean
-  rw [variance_const hd (mean v)]
-  simp
+/-- Quando `variance v ≤ MAX_BELIEF_VARIANCE`, `contract_embedding` é a identidade. -/
+theorem contract_embedding_eq_self_of_le {d : Nat} (v : Embedding d)
+    (hle : variance v ≤ MAX_BELIEF_VARIANCE) :
+    contract_embedding v = v := by
+  classical
+  unfold contract_embedding
+  rw [if_pos hle]
+
+/-- `contract_embedding` garante variância limitada por `MAX_BELIEF_VARIANCE`. -/
+theorem contract_embedding_variance_le_max {d : Nat} (hd : 0 < d) (v : Embedding d) :
+    variance (contract_embedding v) ≤ MAX_BELIEF_VARIANCE := by
+  classical
+  by_cases hle : variance v ≤ MAX_BELIEF_VARIANCE
+  · unfold contract_embedding
+    rw [if_pos hle]
+    exact hle
+  · exact le_of_eq (contract_embedding_variance_of_gt hd v hle)
+
+/-- `contract_embedding` nunca aumenta a variância. -/
+theorem contract_embedding_variance_le {d : Nat} (hd : 0 < d) (v : Embedding d) :
+    variance (contract_embedding v) ≤ variance v := by
+  classical
+  by_cases hle : variance v ≤ MAX_BELIEF_VARIANCE
+  · unfold contract_embedding
+    rw [if_pos hle]
+  · rw [contract_embedding_variance_of_gt hd v hle]
+    exact le_of_lt (lt_of_not_ge hle)
+
+/-- `contract_embedding` reduz (nunca aumenta) a curvatura epistêmica `belief_curvature`. -/
+theorem contract_embedding_curvature_le {d : Nat} (hd : 0 < d) (v : Embedding d) :
+    belief_curvature (contract_embedding v) ≤ belief_curvature v := by
+  unfold belief_curvature
+  apply Real.log_le_log
+  · linarith [variance_nonneg (contract_embedding v)]
+  · linarith [contract_embedding_variance_le hd v]
+
+/-- `contract_embedding` é idempotente (para `d > 0`). -/
+theorem contract_embedding_idempotent {d : Nat} (hd : 0 < d) (v : Embedding d) :
+    contract_embedding (contract_embedding v) = contract_embedding v :=
+  contract_embedding_eq_self_of_le (contract_embedding v)
+    (contract_embedding_variance_le_max hd v)
+
+/-- `contract_embedding` preserva embeddings não-nulos (nunca colapsa um vetor não-nulo para zero). -/
+theorem contract_embedding_preserves_nonzero {d : Nat} (hd : 0 < d) (v : Embedding d)
+    (hne : ∃ k, v k ≠ 0) : ∃ k, contract_embedding v k ≠ 0 := by
+  classical
+  by_cases hle : variance v ≤ MAX_BELIEF_VARIANCE
+  · rw [contract_embedding_eq_self_of_le v hle]
+    exact hne
+  · by_contra hall
+    push Not at hall
+    have hvar_zero : variance (contract_embedding v) = 0 := by
+      have hmean_zero : mean (contract_embedding v) = 0 := by
+        unfold mean
+        simp [hall]
+      unfold variance
+      rw [hmean_zero]
+      simp [hall]
+    have hvar_max : variance (contract_embedding v) = MAX_BELIEF_VARIANCE :=
+      contract_embedding_variance_of_gt hd v hle
+    have hmax_pos : (0 : ℝ) < MAX_BELIEF_VARIANCE := by unfold MAX_BELIEF_VARIANCE; norm_num
+    linarith
+
+/-- `contract_embedding` preserva norma quadrática positiva. -/
+theorem contract_embedding_preserves_pos_norm_sq {d : Nat} (hd : 0 < d) (v : Embedding d)
+    (hpos : 0 < ∑ k, (v k) ^ 2) : 0 < ∑ k, (contract_embedding v k) ^ 2 := by
+  have hne : ∃ k, v k ≠ 0 := by
+    by_contra hall
+    push Not at hall
+    have hzero : (∑ k : Fin d, (v k) ^ 2) = 0 := by simp [hall]
+    linarith
+  obtain ⟨k, hk⟩ := contract_embedding_preserves_nonzero hd v hne
+  refine Finset.sum_pos' (fun j _ => sq_nonneg _) ⟨k, Finset.mem_univ k, ?_⟩
+  exact (sq_nonneg _).lt_of_ne (Ne.symm (pow_ne_zero 2 hk))
 
 /-- Curvatura agregada de um conjunto de embeddings, calculada via `belief_curvature`. -/
 noncomputable def embeddings_curvature {d : Nat} (es : Array (Embedding d)) : ℝ :=
@@ -330,24 +445,23 @@ theorem embeddings_curvature_drop_le {d : Nat} (es : Array (Embedding d)) :
     simp only [List.drop_succ_cons, List.drop_zero, List.map_cons, List.sum_cons]
     linarith [curvature_nonneg hd]
 
-/-- Adicionar um embedding de curvatura nula preserva a curvatura agregada. -/
-theorem embeddings_curvature_push_zero_curv {d : Nat} (es : Array (Embedding d))
-    (e : Embedding d) (he : belief_curvature e = 0) :
-    embeddings_curvature (es.push e) = embeddings_curvature es := by
+/-- Adicionar um embedding uniforme preserva a curvatura agregada. -/
+theorem embeddings_curvature_push_uniform {d : Nat} (hd : 0 < d) (es : Array (Embedding d)) :
+    embeddings_curvature (es.push (uniform_embedding (d := d))) = embeddings_curvature es := by
   unfold embeddings_curvature
   rw [Array.toList_push, List.map_append, List.sum_append]
-  simp [he]
+  simp [uniform_embedding_curvature hd]
 
-/-- Aplicar contração preservadora de média a todos os embeddings zera a curvatura agregada. -/
-theorem embeddings_curvature_map_contract {d : Nat} (hd : 0 < d) (es : Array (Embedding d)) :
-    embeddings_curvature (es.map contract_to_mean) = 0 := by
+/-- Aplicar `contract_embedding` a todos os embeddings reduz (nunca aumenta) a curvatura agregada. -/
+theorem embeddings_curvature_map_contract_le {d : Nat} (hd : 0 < d) (es : Array (Embedding d)) :
+    embeddings_curvature (es.map contract_embedding) ≤ embeddings_curvature es := by
   unfold embeddings_curvature
   rw [Array.toList_map, List.map_map]
-  have hconst : belief_curvature ∘ (contract_to_mean (d := d)) = fun _ => 0 := by
-    funext v
-    exact belief_curvature_contract_to_mean hd v
-  rw [hconst]
-  simp
+  induction es.toList with
+  | nil => simp
+  | cons e tl ih =>
+    simp only [List.map_cons, List.sum_cons, Function.comp_apply]
+    linarith [contract_embedding_curvature_le hd e]
 
 /-- Estado de um LLM como sistema de fronteira, com `curvature` acoplado a `embeddings`. -/
 structure LLMBoundaryState where
@@ -356,18 +470,36 @@ structure LLMBoundaryState where
   curvature : ℝ
   curvature_coupled : curvature = embeddings_curvature embeddings
 
+/-- Dimensão padrão é estritamente positiva (`768 > 0`). -/
+theorem default_embed_dim_pos : 0 < DEFAULT_EMBED_DIM := by
+  unfold DEFAULT_EMBED_DIM
+  norm_num
+
 /-- Invariante: entropia estritamente positiva e curvatura coerente com `embeddings`. -/
 def llm_invariant (s : LLMBoundaryState) : Prop :=
   0 < s.entropy ∧ s.curvature = embeddings_curvature s.embeddings
+
+/-- Visão de auditoria imutável: vetor das médias de todos os embeddings ativos. -/
+noncomputable def llm_audit (s : LLMBoundaryState) : Array ℝ :=
+  s.embeddings.map mean
+
+/-- Fidelidade de estado: preserva o número de embeddings, não reduz a entropia,
+    preserva a média e preserva a não-nulidade (e norma positiva) de cada embedding. -/
+def llm_preserves_fidelity (s s' : LLMBoundaryState) : Prop :=
+  s.embeddings.size = s'.embeddings.size ∧
+  s.entropy ≤ s'.entropy ∧
+  ∀ (i : Nat) (h1 : i < s.embeddings.size) (h2 : i < s'.embeddings.size),
+    mean (s'.embeddings[i]'h2) = mean (s.embeddings[i]'h1) ∧
+    ((∃ k, (s.embeddings[i]'h1) k ≠ 0) → ∃ k, (s'.embeddings[i]'h2) k ≠ 0)
 
 /-- Estresse: curvatura (clampada a ≥ 0). -/
 noncomputable def llm_stress (s : LLMBoundaryState) : Stress :=
   Real.toNNReal s.curvature
 
-/-- Emenda: satura a entropia em `MIN_ENTROPY`, aplica contração de variância
-    preservadora de média em todos os embeddings e mantém `curvature` acoplada. -/
+/-- Emenda: satura a entropia em `MIN_ENTROPY`, aplica a contração de variância
+    preservadora de média `contract_embedding` a cada embedding e mantém `curvature` acoplada. -/
 noncomputable def llm_amend (s : LLMBoundaryState) : LLMBoundaryState :=
-  let es := s.embeddings.map contract_to_mean
+  let es := s.embeddings.map contract_embedding
   { embeddings := es,
     entropy := max s.entropy MIN_ENTROPY,
     curvature := embeddings_curvature es,
@@ -379,13 +511,14 @@ theorem llm_amend_idempotent (s : LLMBoundaryState) :
   cases s with
   | mk embeddings entropy curvature coupled =>
     have hes :
-        (embeddings.map contract_to_mean).map contract_to_mean =
-        embeddings.map contract_to_mean := by
+        (embeddings.map contract_embedding).map contract_embedding =
+        embeddings.map contract_embedding := by
       rw [Array.map_map]
-      have hcomp : contract_to_mean (d := DEFAULT_EMBED_DIM) ∘ contract_to_mean =
-          contract_to_mean := by
+      have hcomp :
+          contract_embedding (d := DEFAULT_EMBED_DIM) ∘ contract_embedding =
+          contract_embedding := by
         funext v
-        exact contract_to_mean_idempotent default_embed_dim_pos v
+        exact contract_embedding_idempotent default_embed_dim_pos v
       rw [hcomp]
     have hent : max (max entropy MIN_ENTROPY) MIN_ENTROPY = max entropy MIN_ENTROPY := by
       simp
@@ -398,6 +531,26 @@ theorem llm_amend_twice_stable (s : LLMBoundaryState) :
   ⟨congrArg LLMBoundaryState.entropy (llm_amend_idempotent s),
    (llm_amend (llm_amend s)).curvature_coupled⟩
 
+/-- A emenda epistêmica preserva a visão de auditoria (médias de todos os embeddings). -/
+theorem llm_amend_preserves_audit (s : LLMBoundaryState) :
+    llm_audit (llm_amend s) = llm_audit s := by
+  unfold llm_audit llm_amend
+  dsimp only
+  rw [Array.map_map]
+  have hcomp : mean ∘ contract_embedding (d := DEFAULT_EMBED_DIM) = mean := by
+    funext v
+    exact contract_embedding_mean default_embed_dim_pos v
+  rw [hcomp]
+
+/-- A emenda epistêmica preserva a fidelidade dos embeddings (tamanho, médias e não-nulidade). -/
+theorem llm_amend_preserves_fidelity (s : LLMBoundaryState) :
+    llm_preserves_fidelity s (llm_amend s) := by
+  refine ⟨by simp [llm_amend], le_max_left _ _, ?_⟩
+  intro i h1 h2
+  simp only [llm_amend, Array.getElem_map]
+  exact ⟨contract_embedding_mean default_embed_dim_pos _,
+         contract_embedding_preserves_nonzero default_embed_dim_pos _⟩
+
 /-- Ejeção: descartar o embedding mais antigo e recalcular `curvature`. -/
 noncomputable def llm_eject (s : LLMBoundaryState) : LLMBoundaryState :=
   let es := s.embeddings.drop 1
@@ -406,45 +559,49 @@ noncomputable def llm_eject (s : LLMBoundaryState) : LLMBoundaryState :=
     curvature := embeddings_curvature es,
     curvature_coupled := rfl }
 
-/-- Embedding injetado sem apagamento: contração preservadora de média do último
-    embedding disponível, ou distribuição uniforme quando o lote está vazio. -/
-noncomputable def llm_next_embedding (es : Array (Embedding DEFAULT_EMBED_DIM)) :
-    Embedding DEFAULT_EMBED_DIM :=
-  match es.back? with
-  | some e => contract_to_mean e
-  | none => uniform_embedding
-
-/-- O embedding injetado por `llm_next_embedding` tem curvatura nula. -/
-theorem belief_curvature_llm_next_embedding (es : Array (Embedding DEFAULT_EMBED_DIM)) :
-    belief_curvature (llm_next_embedding es) = 0 := by
-  unfold llm_next_embedding
-  cases es.back? with
-  | none => exact curvature_uniform default_embed_dim_pos
-  | some e => exact belief_curvature_contract_to_mean default_embed_dim_pos e
-
-/-- Injeção: adiciona um embedding contraído preservador de média (ou uniforme se vazio)
-    e recalcula `curvature`. -/
-noncomputable def llm_inject (s : LLMBoundaryState) : LLMBoundaryState :=
-  let es := s.embeddings.push (llm_next_embedding s.embeddings)
+/-- Injeção parametrizada: projeta o embedding fornecido para curvatura limitada e o registra. -/
+noncomputable def llm_inject_embedding (s : LLMBoundaryState)
+    (e : Embedding DEFAULT_EMBED_DIM) : LLMBoundaryState :=
+  let es := s.embeddings.push (contract_embedding e)
   { embeddings := es,
     entropy := s.entropy,
     curvature := embeddings_curvature es,
     curvature_coupled := rfl }
 
+/-- Injeção padrão: registra o embedding uniforme normalizado (não-nulo, curvatura zero). -/
+noncomputable def llm_inject (s : LLMBoundaryState) : LLMBoundaryState :=
+  llm_inject_embedding s uniform_embedding
+
+/-- `uniform_embedding` é ponto fixo de `contract_embedding` (variância 0 ≤ `MAX_BELIEF_VARIANCE`). -/
+theorem contract_uniform_embedding {d : Nat} (hd : 0 < d) :
+    contract_embedding (uniform_embedding (d := d)) = uniform_embedding (d := d) := by
+  have hdR : (d : ℝ) ≠ 0 := by exact_mod_cast (Nat.ne_of_gt hd)
+  have hmean : mean (uniform_embedding (d := d)) = 1 / (d : ℝ) := by
+    unfold mean uniform_embedding
+    rw [Finset.sum_const, Finset.card_univ, Fintype.card_fin, nsmul_eq_mul, mul_one_div,
+      div_self hdR]
+  have hvar : variance (uniform_embedding (d := d)) = 0 := by
+    unfold variance
+    rw [hmean]
+    simp [uniform_embedding]
+  have hle : variance (uniform_embedding (d := d)) ≤ MAX_BELIEF_VARIANCE := by
+    rw [hvar]
+    unfold MAX_BELIEF_VARIANCE
+    norm_num
+  classical
+  unfold contract_embedding
+  rw [if_pos hle]
+
 /-- Projeção: (entropia, curvatura, tamanho, 0). -/
 noncomputable def llm_project (s : LLMBoundaryState) : ℝ × ℝ × ℝ × ℝ :=
   (s.entropy, s.curvature, (s.embeddings.size : ℝ), 0)
 
-/-- Instância: LLM como `BoundarySystem`. Todas as obrigações são provadas,
-    incluindo preservação de auditoria (tamanho do lote) e fidelidade de estado
-    (média de cada embedding). -/
-noncomputable def LLMSystem : BoundarySystem LLMBoundaryState where
-  Audit := Nat
-  Fidelity := Array ℝ
+/-- Instância: LLM como `BoundarySystem`. Todas as obrigações são provadas. -/
+noncomputable def LLMSystem : BoundarySystem LLMBoundaryState (Array ℝ) where
   invariant := llm_invariant
   stress := llm_stress
-  audit := fun s => s.embeddings.size
-  fidelity := fun s => s.embeddings.map mean
+  audit := llm_audit
+  preserves_fidelity := llm_preserves_fidelity
   amend := llm_amend
   eject := llm_eject
   inject := llm_inject
@@ -458,23 +615,12 @@ noncomputable def LLMSystem : BoundarySystem LLMBoundaryState where
   amend_reduces_stress := by
     intro s
     show Real.toNNReal (llm_amend s).curvature ≤ Real.toNNReal s.curvature
-    have hzero : (llm_amend s).curvature = 0 :=
-      embeddings_curvature_map_contract default_embed_dim_pos s.embeddings
-    rw [hzero, Real.toNNReal_zero]
-    exact zero_le
+    apply Real.toNNReal_mono
+    rw [s.curvature_coupled]
+    exact embeddings_curvature_map_contract_le default_embed_dim_pos s.embeddings
   amend_idempotent := llm_amend_idempotent
-  amend_preserves_audit := by
-    intro s
-    show (s.embeddings.map contract_to_mean).size = s.embeddings.size
-    exact Array.size_map
-  amend_preserves_fidelity := by
-    intro s
-    show (s.embeddings.map contract_to_mean).map mean = s.embeddings.map mean
-    rw [Array.map_map]
-    have hcomp : mean ∘ contract_to_mean (d := DEFAULT_EMBED_DIM) = mean := by
-      funext v
-      exact mean_contract_to_mean default_embed_dim_pos v
-    rw [hcomp]
+  amend_preserves_audit := llm_amend_preserves_audit
+  amend_preserves_fidelity := llm_amend_preserves_fidelity
   eject_preserves := by
     intro s h
     exact ⟨h.1, (llm_eject s).curvature_coupled⟩
@@ -492,9 +638,10 @@ noncomputable def LLMSystem : BoundarySystem LLMBoundaryState where
     show Real.toNNReal (llm_inject s).curvature ≤ Real.toNNReal s.curvature
     apply Real.toNNReal_mono
     rw [s.curvature_coupled]
-    exact le_of_eq (embeddings_curvature_push_zero_curv s.embeddings
-      (llm_next_embedding s.embeddings)
-      (belief_curvature_llm_next_embedding s.embeddings))
+    change embeddings_curvature (s.embeddings.push (contract_embedding uniform_embedding)) ≤
+      embeddings_curvature s.embeddings
+    rw [contract_uniform_embedding default_embed_dim_pos]
+    exact le_of_eq (embeddings_curvature_push_uniform default_embed_dim_pos s.embeddings)
 
 -- ============================================================================
 -- 9. EXEMPLOS E TESTES DE COMPILAÇÃO
@@ -519,6 +666,8 @@ example : cosine_similarity example_embedding example_embedding = 1 :=
 #check LLMSystem
 #check @platonic_convergence
 #check @belief_curvature
+#check llm_amend_preserves_audit
+#check llm_amend_preserves_fidelity
 
 -- ============================================================================
 -- 10. LIMITAÇÕES HONESTAS
@@ -534,7 +683,9 @@ example : cosine_similarity example_embedding example_embedding = 1 :=
     - não-negatividade da variância e da curvatura proxy; uniforme → 0;
     - convergência platónica ⇒ convergência consecutiva;
     - SGD reduz a perda (perda > 0, lr ∈ (0,1));
-    - a instância `LLMSystem : BoundarySystem` com TODAS as obrigações provadas.
+    - a instância `LLMSystem : BoundarySystem` com TODAS as obrigações provadas;
+    - anti-trivialidade: `llm_amend` contrai variância preservando a média e a não-nulidade
+      de cada embedding (`llm_amend_preserves_audit`, `llm_amend_preserves_fidelity`), sem zerar embeddings.
 -/
 
 end LLM
