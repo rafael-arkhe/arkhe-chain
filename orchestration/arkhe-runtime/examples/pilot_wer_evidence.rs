@@ -171,11 +171,41 @@ fn dev_key(path: &Path) -> Result<SigningKey, Box<dyn std::error::Error>> {
             .map_err(|_| "expected 32-byte signing seed")?,
     ))
 }
+
+type BuiltSigner = (Box<dyn WerSigner>, &'static str);
+
+#[allow(clippy::too_many_arguments)]
+fn build_signer(
+    role: &str,
+    kms_url: Option<String>,
+    key_id: Option<String>,
+    public_key_hex: Option<String>,
+    kms_token_env: Option<String>,
+    dev_key_file: Option<PathBuf>,
+) -> Result<BuiltSigner, Box<dyn std::error::Error>> {
+    if let Some(url) = kms_url {
+        let kid =
+            key_id.ok_or_else(|| format!("--{role}-key-id required with --{role}-kms-url"))?;
+        let pk_hex = public_key_hex
+            .ok_or_else(|| format!("--{role}-public-key-hex required with --{role}-kms-url"))?;
+        let pk = parse_pubkey_hex(&pk_hex)?;
+        let backend = Arc::new(HttpKmsBackend::new(url, kms_token_env)?);
+        let signer = KmsHsmSigner::new(kid, pk, backend)?;
+        return Ok((Box::new(signer), "KMS_HSM_ED25519_V1"));
+    }
+    if let Some(path) = dev_key_file {
+        let sk = dev_key(&path)?;
+        let signer = match key_id {
+            Some(kid) => InMemoryEd25519Signer::with_key_id(kid, sk),
+            None => InMemoryEd25519Signer::new(sk),
+        };
+        return Ok((Box::new(signer), "DEV_FILE_ED25519_V1"));
+    }
+    Err(format!("either --{role}-kms-url or --{role}-key-file is required").into())
+}
 fn hex32(raw: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
     let bytes = hex::decode(raw.trim())?;
-    Ok(bytes
-        .try_into()
-        .map_err(|_| "expected 32-byte hex value")?)
+    Ok(bytes.try_into().map_err(|_| "expected 32-byte hex value")?)
 }
 fn key_from_env(var: &str) -> Result<SigningKey, Box<dyn std::error::Error>> {
     let val = env::var(var).map_err(|_| format!("missing required key env var: {var}"))?;

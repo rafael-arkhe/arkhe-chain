@@ -847,7 +847,10 @@ impl WormObjectStore for ReplicatedWormObjectStore {
             if path.exists() {
                 let existing = fs::read(&path).map_err(|e| e.to_string())?;
                 if sha256(&existing) != digest {
-                    return Err("WORM immutability violation: object already exists with different content".into());
+                    return Err(
+                        "WORM immutability violation: object already exists with different content"
+                            .into(),
+                    );
                 }
             } else {
                 let mut file = OpenOptions::new()
@@ -1130,17 +1133,16 @@ pub async fn append_worm(
         .list_entries(&trust.checkpoint.tenant_id, &trust.checkpoint.stream_id)
         .await?;
     if existing.len() >= MAX_LEAVES
-        || existing.iter().any(|e| e.execution_id == worker.execution_id)
+        || existing
+            .iter()
+            .any(|e| e.execution_id == worker.execution_id)
     {
         return Err("duplicate execution ID or full WORM stream".into());
     }
     if existing.is_empty() && trust.checkpoint.minimum_leaf_count > 1 {
         return Err("WORM index below retained floor".into());
     }
-    if existing
-        .last()
-        .is_some_and(|e| ctx.issued_at < e.issued_at)
-    {
+    if existing.last().is_some_and(|e| ctx.issued_at < e.issued_at) {
         return Err("checkpoint time regression".into());
     }
 
@@ -1166,7 +1168,8 @@ pub async fn append_worm(
         ctx.issued_at,
         String::new(),
     );
-    checkpoint.signature_hex = hex::encode(ctx.log_key.sign(&checkpoint.signing_bytes()).to_bytes());
+    checkpoint.signature_hex =
+        hex::encode(ctx.log_key.sign(&checkpoint.signing_bytes()).to_bytes());
     checkpoint.witness_signatures = ctx
         .witness_keys
         .iter()

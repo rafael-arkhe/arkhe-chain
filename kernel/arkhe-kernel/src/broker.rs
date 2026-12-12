@@ -161,6 +161,15 @@ pub trait CapabilityExecutor {
     ) -> Option<Result<UpstreamStatus, String>> {
         None
     }
+    /// Optional idempotent upstream status probe keyed by `(caller, operation_id, binding)`.
+    fn probe_status(
+        &mut self,
+        _caller: &str,
+        _operation_id: Digest32,
+        _binding: Digest32,
+    ) -> Option<Result<UpstreamStatus, String>> {
+        None
+    }
 }
 
 #[cfg(feature = "sqlite-broker")]
