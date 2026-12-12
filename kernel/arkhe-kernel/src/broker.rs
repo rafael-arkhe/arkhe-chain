@@ -140,6 +140,16 @@ pub trait CapabilityExecutor {
     ) -> Result<Vec<u8>, String> {
         self.execute(intent)
     }
+    /// Optional authenticated read-only upstream status probe for bounded
+    /// reconciliation of `UNCERTAIN` dispatches. Returns `None` if unsupported.
+    fn probe_status(
+        &mut self,
+        _caller: &str,
+        _operation_id: Digest32,
+        _binding: Digest32,
+    ) -> Option<Result<UpstreamStatus, String>> {
+        None
+    }
 }
 
 #[cfg(feature = "sqlite-broker")]
