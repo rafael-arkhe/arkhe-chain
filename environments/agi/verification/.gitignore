@@ -1,4 +1,0 @@
-/target
-node_modules/
-crates/arkhe-verify-wasm/pkg/
-.env
