@@ -51,7 +51,9 @@ const sections = [
       ['/desenvolvimento', 'Desenvolvimento Arkhe', Sparkles],
       ['/bancada', 'Bancada Arkhe', PanelsTopLeft],
       ['/avaliacoes', 'Avaliações de capacidade', Fingerprint],
-      ['/cockpit', 'Componentes · Cockpit', Layers],
+      ...(process.env.NODE_ENV !== 'production'
+        ? ([['/cockpit', 'Componentes · Cockpit', Layers]] as const)
+        : []),
     ],
   },
 ] as const;
@@ -135,41 +137,6 @@ export function Shell({ children }: { children: React.ReactNode }) {
           {pathname.startsWith('/govtech') ? 'Entrar no Arkhe GovTech' : 'Entrar no Arkhe-Intra'}
         </Link>
       </main>
-    );
-  if (pathname.startsWith('/govtech'))
-    return (
-      <>
-        <a className="skip" href="#conteudo">
-          Pular para o conteúdo
-        </a>
-        <div className="gov-account-bar">
-          <Link href="/">← Ambiente Arkhe</Link>
-          <span>
-            {user.data.name} ·{' '}
-            {user.data.role === 'owner'
-              ? 'Governança'
-              : user.data.role === 'reviewer'
-                ? 'Revisão'
-                : 'Autoria'}
-          </span>
-          <button
-            type="button"
-            onClick={async () => {
-              try {
-                await api('logout', {});
-                queryClient.clear();
-                router.push('/login');
-              } catch {
-                setLogoutError('Falha ao encerrar sessão.');
-              }
-            }}
-          >
-            Sair
-          </button>
-        </div>
-        {logoutError && <p role="alert">{logoutError}</p>}
-        <main id="conteudo">{children}</main>
-      </>
     );
 
   return (
