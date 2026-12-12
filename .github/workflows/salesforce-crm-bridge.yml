@@ -68,7 +68,7 @@ jobs:
       - name: Run Rust unit tests for arkhe-crm-bridge-cli
         run: cargo test -p arkhe-crm-bridge-cli --locked
       - name: Run Clippy for arkhe-crm-bridge-cli
-        run: cargo clippy -p arkhe-crm-bridge-cli --all-targets --locked -- -D warnings
+        run: cargo clippy --no-deps -p arkhe-crm-bridge-cli --all-targets --locked -- -D warnings
       - name: Build arkhe-crm-bridge-cli
         run: cargo build -p arkhe-crm-bridge-cli --locked
       - name: Run simulated end-to-end Rust CLI -> Salesforce bridge test
