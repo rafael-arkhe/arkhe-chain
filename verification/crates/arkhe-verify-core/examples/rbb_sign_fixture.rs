@@ -3,10 +3,10 @@
 #[cfg(feature = "rbb-pqc")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use arkhe_verify_core::rbb::trust::{verify_hybrid, HybridKey};
-    use arkhe_verify_core::rbb::{keccak, Envelope, Header, MLDSA_CONTEXT};
+    use arkhe_verify_core::rbb::{keccak, Envelope, Header, MLDSA_CONTEXT, PROFILE_ID_MLDSA65};
     use ed25519_dalek::{Signer as _, SigningKey};
     use fips204::{
-        ml_dsa_44,
+        ml_dsa_65,
         traits::{KeyGen, SerDes, Signer as _},
     };
     use std::io::{self, Read};
@@ -16,8 +16,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("header input exceeds fixture limit".into());
     }
     let mut header: Header = serde_json::from_slice(&input)?;
+    header.profile_id = PROFILE_ID_MLDSA65;
     let ed = SigningKey::from_bytes(&[7; 32]);
-    let (pk, sk) = ml_dsa_44::KG::keygen_from_seed(&[7; 32]);
+    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[7; 32]);
     let key = HybridKey {
         ed25519: ed.verifying_key().to_bytes(),
         mldsa: pk.into_bytes().to_vec(),

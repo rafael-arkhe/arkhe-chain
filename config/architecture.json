@@ -15,6 +15,7 @@
     "integration/arkhe-ethercat-bus",
     "kernel/arkhe-core",
     "kernel/arkhe-l10n",
+    "kernel/arkhe-agi-lean-bridge",
     "kernel/arkhe-gate",
     "kernel/arkhe-kernel",
     "kernel/arkhe-chain",
@@ -40,13 +41,15 @@
     "orchestration/arkhe-safety-daemon",
     "storage/sql/crates/arkhe-sql",
     "storage/sql/crates/arkhe-sql-migrate",
+    "verification/crates/arkhe-mmr",
     "verification/crates/arkhe-verify-core",
     "verification/crates/arkhe-verify-cli",
     "verification/crates/arkhe-verify-wasm",
     "verification/crates/arkhe-license-issuer",
     "verification/arkhe-native-control-lab",
     "integrations/arkhe-python-runtime/bridge",
-    "apps/arkhe-ask"
+    "apps/arkhe-ask",
+    "formal/arkhe-tla-trace"
   ],
   "skeleton_members": [
     "barrier/arkhe-barrier",
@@ -273,13 +276,6 @@
       "path": "docs/normative-review",
       "layer": "documentation",
       "status": "review",
-      "authority": false
-    },
-    {
-      "id": "history",
-      "path": "archive",
-      "layer": "history",
-      "status": "excluded-from-active-build",
       "authority": false
     },
     {

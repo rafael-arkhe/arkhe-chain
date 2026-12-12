@@ -3,8 +3,9 @@
 //! What this is not: `/v1/runs` admits a `WorkerExecutionRecord` saying that a
 //! run happened, with `output_digest: ZERO` and no evidence refs. It proves a
 //! bearer of the token said so. This endpoint runs the invariant the task names
-//! over what the run actually produced, and answers with an authorization or an
-//! exclusion carrying its reason. The invariant decides; the endpoint carries.
+//! over what the run actually produced, enforces the Lean 4 `AGIKernel` formal
+//! gate over fixed-point state/transition/contracting metrics, and answers with
+//! an authorization or an exclusion carrying its reason.
 //!
 //! `requested_by` is the authenticated actor and is never a body field. A bearer
 //! of the token cannot propose work as someone else, and `deny_unknown_fields`
@@ -12,8 +13,9 @@
 //!
 //! Status codes, because the distinction is the product:
 //!
-//! - `200` ADMITTED. The invariant held and the kernel authorized.
+//! - `200` ADMITTED. The invariant held, the Lean 4 `AGIKernel` approved, and the kernel authorized.
 //! - `403` EXCLUDED. Well-formed, understood, and refused — a failed invariant,
+//!   a Lean 4 `AGIKernel` verdict rejection or fail-closed unavailability,
 //!   an invariant this process does not have, or a kernel rejection. The body
 //!   is the reason.
 //! - `400` the request names something unusable (a target that is not a digest,
@@ -22,13 +24,22 @@
 //! - `503` evidence could not be committed. Not a verdict about the run.
 
 use crate::http_error::{resolve_locale, HttpApiError};
+use arkhe_agi_lean_bridge::{
+    AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics, AgiStateMetrics, AgiTransitionMetrics,
+};
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceReader},
     work::WorkIntentType,
     Digest32,
 };
-use arkhe_exec_adapter::{admit, Exclusion, InvariantProfile, Registry, RunReport, TaskSpec};
-use arkhe_kernel::{AuthorizationDecision, ContainmentGate};
+use arkhe_exec_adapter::{
+    admit, Exclusion, Invariant, InvariantProfile, Outcome, Registry, RunReport, TaskSpec,
+};
+use arkhe_kernel::{
+    kill_switch_model::EStopState,
+    wasm_verifier::{AgiInvariantCheck, WasmInvariantVerifier},
+    AuthorizationDecision, ContainmentGate,
+};
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -51,14 +62,87 @@ pub struct TaskEndpoint<S> {
     pub profile: InvariantProfile,
 }
 
+/// Deterministic, fuel- and memory-bounded WASM invariant for AGI state, transition,
+/// perturbation, contraction, and RSI step-delta checks over `POST /v1/tasks`.
+pub struct WasmAgiInvariant {
+    verifier: WasmInvariantVerifier,
+}
+
+impl WasmAgiInvariant {
+    pub const ID: &'static str = "invariant.wasm-agi-kernel";
+    pub const VERSION: &'static str = "arkhe-verify-wasm/0.1.0";
+
+    /// Build using the embedded SHA-256-verified WASM verifier artifact.
+    pub fn embedded() -> Result<Self, arkhe_kernel::wasm_verifier::WasmVerifierError> {
+        Ok(Self {
+            verifier: WasmInvariantVerifier::embedded()?,
+        })
+    }
+
+    /// Build with an explicitly configured `WasmInvariantVerifier` (e.g. custom fuel cap).
+    pub fn with_verifier(verifier: WasmInvariantVerifier) -> Self {
+        Self { verifier }
+    }
+}
+
+impl Invariant for WasmAgiInvariant {
+    fn id(&self) -> &str {
+        Self::ID
+    }
+
+    fn version(&self) -> &str {
+        Self::VERSION
+    }
+
+    fn check(&self, _spec: &TaskSpec, output: &[u8]) -> Outcome {
+        let check: AgiInvariantCheck = match serde_json::from_slice(output) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return Outcome::Failed {
+                    reason: format!("FAIL_CLOSED: invalid AGI invariant payload: {err}"),
+                };
+            }
+        };
+        match self.verifier.verify_agi_check(&check) {
+            Ok(()) => Outcome::Held {
+                note: Some(format!("wasm-sha256:{}", self.verifier.artifact_sha256())),
+            },
+            Err(err) => Outcome::Failed {
+                reason: format!("FAIL_CLOSED: {err}"),
+            },
+        }
+    }
+}
+
+struct TaskRouteState<S> {
+    endpoint: Arc<TaskEndpoint<S>>,
+    safety_state: EStopState,
+}
+
 /// Same bearer token as the other runtime routes.
+/// Honors `ARKHE_AGI_KERNEL_LIB`, `ARKHE_AGI_KERNEL_SHA256`, and `ARKHE_AGI_KERNEL_REQUIRED`
+/// when present in the environment.
 pub fn router<S>(endpoint: Arc<TaskEndpoint<S>>) -> Router
+where
+    S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
+{
+    router_with_safety_state(endpoint, EStopState::Nominal)
+}
+
+/// Router observing an explicit immutable external safety plane `EStopState`.
+pub fn router_with_safety_state<S>(
+    endpoint: Arc<TaskEndpoint<S>>,
+    safety_state: EStopState,
+) -> Router
 where
     S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
 {
     Router::new()
         .route("/v1/tasks", post(propose))
-        .with_state(endpoint)
+        .with_state(Arc::new(TaskRouteState {
+            endpoint,
+            safety_state,
+        }))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -79,6 +163,9 @@ pub struct TaskRunReport {
     pub execution_id: String,
     /// Hex of the artifact the run produced.
     pub output: String,
+    /// Optional fixed-point state/transition metrics validated by the Lean 4 `AGIKernel`.
+    #[serde(default)]
+    pub agi_metrics: Option<TaskAgiMetrics>,
 }
 
 fn digest(value: &str) -> Option<Digest32> {
@@ -86,14 +173,40 @@ fn digest(value: &str) -> Option<Digest32> {
     Some(Digest32(bytes))
 }
 
+fn agi_gate_error_to_http(err: AgiGateError, locale: arkhe_l10n::Locale) -> HttpApiError {
+    match err {
+        AgiGateError::Rejected(verdict) => {
+            let verdict_str = verdict.to_string();
+            HttpApiError::with_args(
+                StatusCode::FORBIDDEN,
+                locale,
+                "AGI_INVARIANT_VIOLATED",
+                "http.error.AGI_INVARIANT_VIOLATED",
+                &[("verdict", verdict_str.as_str())],
+            )
+            .with_decision("EXCLUDED")
+            .with_field("verdict_code", Value::String(verdict_str))
+        }
+        AgiGateError::Unavailable(reason) => HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "AGI_KERNEL_UNAVAILABLE",
+            "http.error.AGI_KERNEL_UNAVAILABLE",
+        )
+        .with_decision("EXCLUDED")
+        .with_field("reason", Value::String(reason)),
+    }
+}
+
 async fn propose<S>(
-    State(e): State<Arc<TaskEndpoint<S>>>,
+    State(state): State<Arc<TaskRouteState<S>>>,
     headers: HeaderMap,
     Json(report): Json<TaskRunReport>,
 ) -> Result<Json<Value>, HttpApiError>
 where
     S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
 {
+    let e = &state.endpoint;
     let locale = resolve_locale(&headers);
     let expected = format!("Bearer {}", e.token);
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&expected) {
@@ -121,6 +234,16 @@ where
             "http.error.INVALID_OUTPUT_HEX",
         )
     })?;
+
+    let agi_metrics = report
+        .agi_metrics
+        .map(TaskAgiMetrics::into_authorization_metrics)
+        .unwrap_or_default();
+
+    // Enforce the Lean 4 AGIKernel formal gate fail-closed before committing or authorizing.
+    if let Err(err) = state.agi_gate.check(&agi_metrics) {
+        return Err(agi_gate_error_to_http(err, locale));
+    }
 
     let spec = TaskSpec {
         requested_by: e.actor.clone(),
@@ -169,26 +292,14 @@ where
     };
 
     let binding = e.profile.binding();
-    let cap_expires = u64::try_from(admission.intent.claimed_created_at)
-        .unwrap_or(0)
-        .saturating_add(1);
-    let gate = ContainmentGate::with_capability_gate(
-        e.profile.clone(),
-        arkhe_gate::Gate {
-            capabilities: vec![arkhe_kernel::capability_for_intent(
-                &admission.intent,
-                &binding,
-                cap_expires,
-            )],
-        },
-        arkhe_kernel::kill_switch_model::EStopState::Nominal,
-    );
+    let gate = ContainmentGate::with_external_safety_state(e.profile.clone(), state.safety_state);
     match gate
-        .authorize_admitted(
+        .authorize_admitted_with_metrics(
             &admission.intent,
             &admission.analysis,
             &binding,
             e.store.as_ref(),
+            &agi_metrics,
         )
         .await
     {

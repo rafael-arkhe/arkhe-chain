@@ -238,30 +238,29 @@ pub async fn revoke_token_http(
     headers: HeaderMap,
     Json(req): Json<RevokeRequest>,
 ) -> axum::response::Response {
-    let locale = crate::http_error::resolve_locale(&headers);
     let Some(revocations) = &state.cloud.revocations else {
-        return crate::http_error::HttpApiError::new(
+        return (
             StatusCode::NOT_IMPLEMENTED,
             Json(json!({"error": "o armazenamento de revogação de tokens não está habilitado"})),
         )
-        .into_response();
+            .into_response();
     };
     let auth_configured = state.caller_auth.is_some()
         || state.cloud.kms_keyring.is_some()
         || state.cloud.oidc.is_some();
     if auth_configured && crate::authenticate_request(&state, &headers).is_err() {
-        return crate::http_error::HttpApiError::new(
+        return (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error": "credencial de operador autenticada é obrigatória para revogar tokens"})),
         )
-        .into_response();
+            .into_response();
     }
-    if revocations.revoke(&req.token_id, req.expires_at).is_err() {
-        return crate::http_error::HttpApiError::new(
+    if let Err(err) = revocations.revoke(&req.token_id, req.expires_at) {
+        return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": format!("falha ao revogar token: {err}")})),
         )
-        .into_response();
+            .into_response();
     }
     (
         StatusCode::OK,
@@ -286,8 +285,8 @@ fn require_authenticated_tenant(
                 .fetch_add(1, Ordering::Relaxed);
             return Err((StatusCode::UNAUTHORIZED, "caller authentication required"));
         }
-        Err((status, msg)) => {
-            return Err((status, msg));
+        Err(err) => {
+            return Err((err.status, err.code));
         }
     };
     let tenant_id = caller.tenant.unwrap_or(caller.seat);
@@ -444,14 +443,13 @@ pub async fn stripe_webhook_http(
     headers: HeaderMap,
     body: Bytes,
 ) -> axum::response::Response {
-    let locale = crate::http_error::resolve_locale(&headers);
     let (Some(cfg), Some(ledger)) = (&state.cloud.stripe_billing, &state.cloud.billing_ledger)
     else {
-        return crate::http_error::HttpApiError::new(
+        return (
             StatusCode::NOT_IMPLEMENTED,
             Json(json!({"error": "o faturamento via Stripe não está configurado"})),
         )
-        .into_response();
+            .into_response();
     };
     let Some(sig_header) = headers
         .get("stripe-signature")
@@ -462,11 +460,11 @@ pub async fn stripe_webhook_http(
             .metrics
             .webhook_rejected
             .fetch_add(1, Ordering::Relaxed);
-        return crate::http_error::HttpApiError::new(
+        return (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error": "cabeçalho Stripe-Signature ausente"})),
         )
-        .into_response();
+            .into_response();
     };
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -486,25 +484,40 @@ pub async fn stripe_webhook_http(
             .metrics
             .webhook_rejected
             .fetch_add(1, Ordering::Relaxed);
-        return crate::http_error::HttpApiError::new(
+        return (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error": "falha na verificação do cabeçalho Stripe-Signature"})),
         )
-        .into_response();
+            .into_response();
     }
-    let event: arkhe_platform::StripeBillingWebhookEvent = match serde_json::from_slice(&body) {
-        Ok(ev) => ev,
-        Err(_) => {
+    let raw_json: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
             state
                 .cloud
                 .metrics
                 .webhook_rejected
                 .fetch_add(1, Ordering::Relaxed);
-            return crate::http_error::HttpApiError::new(
+            return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({"error": format!("payload de webhook do Stripe inválido: {err}")})),
             )
-            .into_response();
+                .into_response();
+        }
+    };
+    let event = match arkhe_platform::StripeBillingWebhookEvent::parse(&raw_json) {
+        Ok(ev) => ev,
+        Err(err) => {
+            state
+                .cloud
+                .metrics
+                .webhook_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("payload de webhook do Stripe inválido: {err}")})),
+            )
+                .into_response();
         }
     };
     match ledger.apply_billing_webhook(&event, cfg) {
@@ -545,17 +558,29 @@ pub async fn stripe_webhook_http(
                 .fetch_add(1, Ordering::Relaxed);
             (StatusCode::OK, Json(account)).into_response()
         }
-        Err(_) => {
+        Ok(arkhe_platform::WebhookApplyOutcome::Replayed { invoice, account }) => {
+            state
+                .cloud
+                .metrics
+                .webhook_accepted
+                .fetch_add(1, Ordering::Relaxed);
+            (
+                StatusCode::OK,
+                Json(json!({"replayed": true, "invoice": invoice, "account": account})),
+            )
+                .into_response()
+        }
+        Err(err) => {
             state
                 .cloud
                 .metrics
                 .webhook_rejected
                 .fetch_add(1, Ordering::Relaxed);
-            crate::http_error::HttpApiError::new(
+            (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(json!({"error": format!("falha ao aplicar webhook do Stripe no ledger de faturamento: {err}")})),
             )
-            .into_response()
+                .into_response()
         }
     }
 }

@@ -132,7 +132,7 @@ pub fn observe_verified_candidate(
         capture_timestamp_ns: None,
         capture_to_timestamp_ns: None,
         rejected: false,
-        feature_count: u32::try_from(candidate.facts.len()).unwrap_or(u32::MAX),
+        feature_count: candidate.facts.len() as u32,
     };
     let record = WorkerExecutionRecord {
         classification: None,
