@@ -3,40 +3,40 @@ name: i18n-pt-br & Canonical Consumer Check
 on:
   pull_request:
     paths:
-      - "environments/agi/apps/**"
-      - "environments/e02-audit/apps/arkhe-intra/**"
+      - "environments/arkhe-chain"
+      - ".gitmodules"
       - "vendor/**"
       - ".npmrc"
       - ".github/workflows/i18n-check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+permissions:
+  contents: read
 
 jobs:
   verify-i18n-and-consumers:
-    name: Verify pt-BR Catalog Consumption & Deduplicated Apps
+    name: Verify pt-BR Catalog Consumption & Submodule Apps
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          token: ${{ secrets.ARKHE_CHAIN_SUBMODULE_TOKEN || github.token }}
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 22
+          node-version: 24
 
-      - name: Verify melodic-lab canonical consumer
-        working-directory: environments/agi/apps/melodic-lab
-        run: npm install --ignore-scripts && npm run build && npm test
+      - name: Verify arkhe-os pt-BR localization against pinned submodule apps
+        run: node scripts/check-pt-br-localization.mjs
 
-      - name: Verify preflight canonical consumer
-        working-directory: environments/agi/apps/preflight
-        run: npm install --ignore-scripts && npm run build && npm test
-
-      - name: Verify E02 pt-BR catalog & no pt-PT regressions in arkhe-intra
-        working-directory: environments/e02-audit/apps/arkhe-intra
+      - name: Verify upstream @arkhe/i18n-pt-br catalog and pt-BR checks in arkhe-chain
+        working-directory: environments/arkhe-chain
         run: |
-          npm install --ignore-scripts
-          node -e "
-            const fs = require('node:fs');
-            const src = fs.readFileSync('components/e02-verifier.tsx', 'utf8');
-            if (/ficheiro|artefacto|corre no seu browser|A verificar/i.test(src)) {
-              throw new Error('pt-PT regression detected in e02-verifier.tsx');
-            }
-            console.log('E02 verifier pt-BR check OK');
-          "
+          node packages/i18n-pt-br/scripts/build.mjs
+          node packages/i18n-pt-br/scripts/validate-i18n.mjs
+          node --test packages/i18n-pt-br/tests/*.test.mjs
+          node scripts/check-pt-br-localization.mjs

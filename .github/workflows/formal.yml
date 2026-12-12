@@ -13,6 +13,9 @@ concurrency:
   group: formal-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   tla:
     name: "TLA+ model checking"
