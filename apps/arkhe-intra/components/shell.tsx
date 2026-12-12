@@ -18,21 +18,14 @@ import {
   X,
   KeyRound,
   PanelsTopLeft,
-  Layers,
 } from 'lucide-react';
+import { AppLauncher, resolveSurfaceUrls } from '@arkhe/design-system';
 import { api } from '@/lib/client';
 import { useUi } from '@/lib/ui-store';
 import type { User, Dashboard } from '@/lib/types';
 import { Badge, Notice } from './ui';
 
 const sections = [
-  {
-    label: 'Superfícies',
-    links: [
-      ['/govtech', 'Arkhe GovTech', Scale],
-      ['/enterprise', 'Arkhe Enterprise', ShieldCheck],
-    ],
-  },
   {
     label: 'Trabalho',
     links: [
@@ -51,7 +44,6 @@ const sections = [
       ['/desenvolvimento', 'Desenvolvimento Arkhe', Sparkles],
       ['/bancada', 'Bancada Arkhe', PanelsTopLeft],
       ['/avaliacoes', 'Avaliações de capacidade', Fingerprint],
-      ['/cockpit', 'Componentes · Cockpit', Layers],
     ],
   },
 ] as const;
@@ -128,48 +120,10 @@ export function Shell({ children }: { children: React.ReactNode }) {
         <ShieldCheck size={40} />
         <h1>Seu ambiente verificável</h1>
         <p>Entre para acessar documentos e evidências.</p>
-        <Link
-          className="button"
-          href={pathname.startsWith('/govtech') ? '/login?next=/govtech' : '/login'}
-        >
-          {pathname.startsWith('/govtech') ? 'Entrar no Arkhe GovTech' : 'Entrar no Arkhe-Intra'}
+        <Link className="button" href="/login">
+          Entrar no Arkhe-Intra
         </Link>
       </main>
-    );
-  if (pathname.startsWith('/govtech'))
-    return (
-      <>
-        <a className="skip" href="#conteudo">
-          Pular para o conteúdo
-        </a>
-        <div className="gov-account-bar">
-          <Link href="/">← Ambiente Arkhe</Link>
-          <span>
-            {user.data.name} ·{' '}
-            {user.data.role === 'owner'
-              ? 'Governança'
-              : user.data.role === 'reviewer'
-                ? 'Revisão'
-                : 'Autoria'}
-          </span>
-          <button
-            type="button"
-            onClick={async () => {
-              try {
-                await api('logout', {});
-                queryClient.clear();
-                router.push('/login');
-              } catch {
-                setLogoutError('Falha ao encerrar sessão.');
-              }
-            }}
-          >
-            Sair
-          </button>
-        </div>
-        {logoutError && <p role="alert">{logoutError}</p>}
-        <main id="conteudo">{children}</main>
-      </>
     );
 
   return (
@@ -188,6 +142,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
         >
           {menuOpen ? <X size={20} /> : <Menu size={20} />}
         </button>
+        <AppLauncher current="core" urls={resolveSurfaceUrls()} />
         <Link className="brand" href="/">
           <span>
             <ShieldCheck size={26} />

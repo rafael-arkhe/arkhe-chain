@@ -58,6 +58,8 @@
     "integrations/near-agent-market",
     "apps/chladni-dashboard",
     "apps/arkhe-intra",
+    "apps/arkhe-enterprise",
+    "apps/arkhe-govtech",
     "integrations/cosign",
     "integrations/solana-proof"
   ],

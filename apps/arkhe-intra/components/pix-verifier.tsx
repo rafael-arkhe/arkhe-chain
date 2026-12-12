@@ -1,7 +1,7 @@
  'use client';
 import { useState } from 'react';
 import { Notice } from './ui';
-import { api } from '@/lib/client';
+import { api } from '../lib/client';
 type Outcome={verdict?:string;[key:string]:unknown};
 let engine:Promise<typeof import('/pix/arkhe_pix_wasm.js')>|undefined;
 function loadEngine(){return engine??=(async()=>{try {const module=await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ '/pix/arkhe_pix_wasm.js');await module.default();return module;}catch(error){engine=undefined;throw error;}})();}

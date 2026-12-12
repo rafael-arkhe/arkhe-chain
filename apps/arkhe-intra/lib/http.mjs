@@ -17,6 +17,15 @@ import {nativeDraftStatus,registerNativeDraft,nativeDraftRecords} from './native
 import { evaluationOverview, readEvaluation, createStudy, createCycle, replayBaseline, evaluationChallenge, decideEvaluation } from './evaluations.mjs';
 import { createInvitation, inspectInvitation, requestCredential, credentialOverview, approvalChallenge, approveCredential, rejectCredential, exportTrust, keyFingerprint } from './credentials.mjs';
 export const origin = () => process.env.ARKHE_INTRA_ORIGIN || 'http://127.0.0.1:3003';
+export const allowedOrigins = () => new Set([
+  origin(),
+  process.env.ARKHE_ENTERPRISE_ORIGIN || 'http://127.0.0.1:3004',
+  process.env.ARKHE_GOVTECH_ORIGIN || 'http://127.0.0.1:3012',
+].map(value => value.replace(/\/$/, '')));
+function cookieDomainAttr() {
+  const domain = process.env.ARKHE_SESSION_COOKIE_DOMAIN?.trim();
+  return domain ? `; Domain=${domain}` : '';
+}
 function cookie(request) { return /(?:^|;\s*)arkhe_session=([a-f0-9]{64})(?:;|$)/.exec(request.headers.get('cookie') || '')?.[1]; }
 function json(value, status = 200, headers = {}) { return Response.json(value, { status, headers: { 'Cache-Control': 'no-store', ...headers } }); }
 async function body(request) {
@@ -35,7 +44,7 @@ async function dispatch(request, segments = []) {
     demand(['GET', 'POST', 'PUT'].includes(method), 405, 'Método não permitido.');
     if (path === 'metrics' && method === 'GET' && metricsAuthorized(request)) return metricsResponse();
     if (path === 'billing/webhook' && method === 'POST') return json(await stripeWebhook(request));
-    if (method !== 'GET') demand(request.headers.get('origin') === origin(), 403, 'Origem inválida. Reabra o endereço local configurado.');
+    if (method !== 'GET') demand(allowedOrigins().has((request.headers.get('origin') || '').replace(/\/$/, '')), 403, 'Origem inválida. Reabra o endereço local configurado.');
     if (path === 'ready' && method === 'GET') {
       const ready = !(process.env.ARKHE_DRAIN_FILE && existsSync(process.env.ARKHE_DRAIN_FILE)) && readiness();
       return json({ status: ready ? 'ready' : 'not-ready' }, ready ? 200 : 503);
@@ -49,7 +58,7 @@ async function dispatch(request, segments = []) {
       const data = await body(request);
       demand(typeof data.email === 'string' && data.email.length <= 254 && typeof data.password === 'string' && data.password.length <= 256, 400, 'Credenciais inválidas.');
       const result = login(data.email, data.password);
-      return json(result.user, 200, { 'Set-Cookie': `arkhe_session=${result.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800${origin().startsWith('https:') ? '; Secure' : ''}` });
+      return json(result.user, 200, { 'Set-Cookie': `arkhe_session=${result.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800${cookieDomainAttr()}${origin().startsWith('https:') ? '; Secure' : ''}` });
     }
     const user = session(cookie(request)); demand(user, 401, 'Entre com sua conta para continuar.');
     if (path === 'billing' && method === 'GET') {
@@ -112,7 +121,7 @@ async function dispatch(request, segments = []) {
       if (segments[3] === 'approve' && method === 'POST') return json(approveCredential(user, segments[2], await body(request)));
       if (segments[3] === 'reject' && method === 'POST') return json(rejectCredential(user, segments[2]));
     }
-    if (path === 'logout' && method === 'POST') { logout(cookie(request)); return json({ ok: true }, 200, { 'Set-Cookie': 'arkhe_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0' }); }
+    if (path === 'logout' && method === 'POST') { logout(cookie(request)); return json({ ok: true }, 200, { 'Set-Cookie': `arkhe_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${cookieDomainAttr()}` }); }
     if (path === 'dashboard' && method === 'GET') return json(summary(user));
     if (path === 'audit' && method === 'GET') return json(readAudit(user));
     if (path === 'assistant' && method === 'POST') return json(await askOllama((await body(request)).prompt));
