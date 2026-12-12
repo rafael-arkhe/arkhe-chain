@@ -52,6 +52,27 @@ describe('App (Arkhe Preflight Verifier)', () => {
     expect(el.querySelector('[data-testid="download-script-btn"]')?.textContent).toContain('Script Python v23');
   });
 
+  it('should render a single h1 main heading and keyboard-accessible audio file uploads', () => {
+    const fixture = TestBed.createComponent(App);
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const headings = el.querySelectorAll('h1');
+    expect(headings.length).toBe(1);
+    expect(headings[0].textContent?.trim().length).toBeGreaterThan(0);
+
+    fixture.componentInstance.setTab('audio');
+    fixture.detectChanges();
+    const fileInputs = Array.from(
+      el.querySelectorAll('app-accessible-file-upload input[type="file"]')
+    ) as HTMLInputElement[];
+    expect(fileInputs.length).toBe(2);
+    for (const input of fileInputs) {
+      expect(input.classList.contains('hidden')).toBe(false);
+      expect(input.classList.contains('sr-only')).toBe(true);
+    }
+  });
+
   it('should render no raw --require: flags in header and show 4 grouped workflow tabs', () => {
     const fixture = TestBed.createComponent(App);
     fixture.detectChanges();

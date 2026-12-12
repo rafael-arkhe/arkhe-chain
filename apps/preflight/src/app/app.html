@@ -1,14 +1,14 @@
 <div class="min-h-screen bg-[#090d16] text-slate-100 flex flex-col selection:bg-cyan-500/30 selection:text-cyan-200 font-sans">
   <a
     href="#preflight-main"
-    class="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:px-4 focus:py-2 focus:rounded-lg focus:bg-cyan-500 focus:text-slate-950 focus:font-semibold focus:shadow-lg">
+    class="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:px-4 focus:py-2 focus:rounded-lg focus:bg-cyan-400 focus:text-slate-950 focus:font-semibold focus:shadow-lg">
     {{ i18n.t('a11y.skipToMain') }}
   </a>
 
   <!-- Toast notification -->
   @if (copyNotification()) {
-    <div role="status" aria-live="polite" class="fixed bottom-6 right-6 z-50 flex items-center gap-2 bg-slate-900/95 border border-cyan-500/50 text-cyan-200 text-sm px-4 py-2.5 rounded-xl shadow-2xl backdrop-blur-md transition-all">
-      <mat-icon class="text-cyan-400 text-lg">check_circle</mat-icon>
+    <div role="status" aria-live="polite" class="fixed bottom-6 right-6 z-50 flex items-center gap-2 bg-[#151b2b]/95 border border-cyan-400/50 text-cyan-200 text-xs px-4 py-2.5 rounded-xl shadow-2xl backdrop-blur-md">
+      <mat-icon class="text-cyan-400 text-[18px] leading-none !w-[18px] !h-[18px]">check_circle</mat-icon>
       <span>{{ copyNotification() }}</span>
     </div>
   }
@@ -18,11 +18,11 @@
     <div class="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-4">
       <div class="flex items-center gap-3">
         <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500/20 via-slate-800 to-indigo-500/20 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shadow-inner">
-          <mat-icon class="text-2xl">verified_user</mat-icon>
+          <mat-icon class="text-2xl" aria-hidden="true">verified_user</mat-icon>
         </div>
         <div>
           <div class="flex items-center gap-2">
-            <span class="font-bold tracking-tight text-white text-base">{{ i18n.t('header.title') }}</span>
+            <h1 class="font-bold tracking-tight text-white text-base">{{ i18n.t('header.title') }}</h1>
             <span data-testid="header-version-badge" class="text-xs font-mono text-cyan-400 bg-cyan-950/60 border border-cyan-800/60 px-2 py-0.5 rounded">v{{ appVersion() }} · {{ releaseDate() }}</span>
           </div>
           <p class="text-xs text-slate-400">{{ i18n.t('header.subtitle') }}</p>
@@ -33,7 +33,7 @@
       <div class="flex flex-wrap items-center gap-2.5 text-xs">
         <!-- Mode switcher -->
         <div class="flex items-center bg-slate-900 border border-slate-800 rounded-lg p-0.5">
-          <button 
+          <button
             type="button"
             (click)="setMode('release')"
             class="px-3 py-1.5 rounded-md font-medium transition-colors flex items-center gap-1.5 cursor-pointer"
@@ -204,7 +204,8 @@
             type="button"
             data-testid="retry-verification-btn"
             (click)="executeVerification()"
-            class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-900/70 hover:bg-rose-800/80 border border-rose-400/50 text-rose-100 text-xs font-medium transition-colors cursor-pointer">
+            [disabled]="isVerifying()"
+            class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-900/70 hover:bg-rose-800/80 border border-rose-400/50 text-rose-100 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50">
             <mat-icon class="text-base" [class.animate-spin]="isVerifying()">refresh</mat-icon>
             <span>Tentar Novamente</span>
           </button>
@@ -768,13 +769,13 @@
               </div>
 
               <div class="flex items-center gap-2">
-                <label 
-                  class="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1 cursor-pointer"
-                  title="Substituir por arquivo local">
-                  <mat-icon class="text-sm">upload_file</mat-icon>
-                  <span>Carregar</span>
-                  <input type="file" class="hidden" accept="audio/*" (change)="handleAudioFileUpload('A', $event)">
-                </label>
+                <app-accessible-file-upload
+                  inputId="audio-a-upload-input"
+                  label="Carregar"
+                  srLabelSuffix="arquivo de áudio para Deck A"
+                  tooltip="Substituir por arquivo local"
+                  accept="audio/*"
+                  (fileSelected)="handleAudioFileUpload('A', $event)" />
                 <button 
                   type="button"
                   (click)="tamperAudio('A')"
@@ -879,13 +880,13 @@
               </div>
 
               <div class="flex items-center gap-2">
-                <label 
-                  class="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1 cursor-pointer"
-                  title="Substituir por arquivo local">
-                  <mat-icon class="text-sm">upload_file</mat-icon>
-                  <span>Carregar</span>
-                  <input type="file" class="hidden" accept="audio/*" (change)="handleAudioFileUpload('B', $event)">
-                </label>
+                <app-accessible-file-upload
+                  inputId="audio-b-upload-input"
+                  label="Carregar"
+                  srLabelSuffix="arquivo de áudio para Deck B"
+                  tooltip="Substituir por arquivo local"
+                  accept="audio/*"
+                  (fileSelected)="handleAudioFileUpload('B', $event)" />
                 <button 
                   type="button"
                   (click)="tamperAudio('B')"
@@ -991,13 +992,15 @@
 
           <!-- Search input -->
           <div class="relative w-64">
-            <mat-icon class="absolute left-2.5 top-2 text-slate-500 text-sm">search</mat-icon>
+            <label for="matrix-search-input" class="sr-only">Buscar verificação</label>
+            <mat-icon class="absolute left-2.5 top-2 text-slate-500 text-sm" aria-hidden="true">search</mat-icon>
             <input 
+              id="matrix-search-input"
               type="text"
               placeholder="Buscar verificação..."
               [value]="matrixSearchQuery()"
               (input)="matrixSearchQuery.set($any($event.target).value)"
-              class="w-full bg-slate-950 border border-slate-800 rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-500">
+              class="w-full bg-slate-950 border border-slate-800 rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-200 placeholder-slate-400 focus:border-cyan-500">
           </div>
         </div>
 
@@ -1157,9 +1160,12 @@
 
           <div class="overflow-x-auto bg-slate-950 rounded-xl p-4 border border-slate-800">
             <svg 
+              role="img"
+              aria-labelledby="mmr-tree-svg-title"
               [attr.width]="mmrSvgVisual().width" 
               [attr.height]="mmrSvgVisual().height" 
               class="mx-auto block">
+              <title id="mmr-tree-svg-title">Visualização da Merkle Mountain Range com {{ calcLeafCount() }} folhas e folha alvo {{ calcLeafIndex() }}</title>
               <!-- Render edges -->
               @for (edge of mmrSvgVisual().edges; track $index) {
                 <line 
@@ -1549,8 +1555,55 @@
             </div>
           </div>
 
-          <!-- Progress Alert Bar (if active or completed) -->
-          @if (anchorProgress().step !== 'idle') {
+          <!-- Progress Alert Bar (if active, completed, or error) -->
+          @if (anchorProgress().step === 'error') {
+            <div
+              role="alert"
+              class="p-4 rounded-xl border border-rose-500/40 bg-rose-950/30 text-xs space-y-3">
+              <div class="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div class="flex items-start gap-3">
+                  <div class="w-10 h-10 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-400 flex items-center justify-center shrink-0">
+                    <mat-icon>gpp_bad</mat-icon>
+                  </div>
+                  <div class="space-y-1">
+                    <div class="flex items-center gap-2">
+                      <strong class="text-sm font-bold text-rose-300">Ancoragem não confirmada</strong>
+                      <span class="text-[10px] font-mono uppercase font-bold px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                        FAIL-CLOSED
+                      </span>
+                    </div>
+                    <p class="text-rose-100/90 font-mono">
+                      {{ anchorProgress().error || anchorProgress().stepMessage }}
+                    </p>
+                  </div>
+                </div>
+                <div class="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    (click)="executeAnchorToSolana()"
+                    [disabled]="anchorProgress().active"
+                    class="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs cursor-pointer disabled:opacity-50">
+                    <mat-icon class="text-sm">refresh</mat-icon>
+                    <span>Tentar Novamente</span>
+                  </button>
+                </div>
+              </div>
+
+              @if (anchorProgress().txSignature) {
+                <div class="pt-2 border-t border-rose-500/20 flex flex-wrap items-center justify-between gap-2 font-mono">
+                  <div class="truncate text-rose-200">
+                    Assinatura enviada: <strong class="text-white">{{ anchorProgress().txSignature }}</strong>
+                  </div>
+                  <button
+                    type="button"
+                    (click)="prefillInspector(anchorProgress().txSignature || '')"
+                    class="inline-flex items-center gap-1 text-[11px] text-cyan-300 hover:text-cyan-200 underline font-bold cursor-pointer">
+                    <span>Inspecionar Assinatura</span>
+                  </button>
+                </div>
+              }
+            </div>
+          } @else if (anchorProgress().step !== 'idle') {
             <div 
               class="p-4 rounded-xl border text-xs font-mono space-y-2"
               [class.bg-emerald-950/40]="anchorProgress().step === 'completed'"
@@ -1558,15 +1611,12 @@
               [class.text-emerald-200]="anchorProgress().step === 'completed'"
               [class.bg-cyan-950/40]="anchorProgress().active"
               [class.border-cyan-800]="anchorProgress().active"
-              [class.text-cyan-200]="anchorProgress().active"
-              [class.bg-rose-950/40]="anchorProgress().step === 'error'"
-              [class.border-rose-800]="anchorProgress().step === 'error'"
-              [class.text-rose-200]="anchorProgress().step === 'error'">
+              [class.text-cyan-200]="anchorProgress().active">
               
               <div class="flex items-center justify-between">
                 <div class="flex items-center gap-2">
                   <mat-icon class="text-sm">
-                    {{ anchorProgress().step === 'completed' ? 'check_circle' : anchorProgress().step === 'error' ? 'error' : 'sync' }}
+                    {{ anchorProgress().step === 'completed' ? 'check_circle' : 'sync' }}
                   </mat-icon>
                   <strong class="font-bold">{{ anchorProgress().stepMessage }}</strong>
                 </div>
@@ -1628,14 +1678,16 @@
           <!-- Search Input Box -->
           <div class="flex items-center gap-2">
             <div class="relative flex-1">
-              <mat-icon class="absolute left-3 top-2.5 text-slate-500 text-sm">search</mat-icon>
+              <label for="solana-tx-signature-input" class="sr-only">Assinatura base58 da transação Solana</label>
+              <mat-icon class="absolute left-3 top-2.5 text-slate-500 text-sm" aria-hidden="true">search</mat-icon>
               <input 
+                id="solana-tx-signature-input"
                 type="text"
                 placeholder="Insira a assinatura base58 da transação Solana (64 bytes)..."
                 [value]="inspectSearchSignature()"
                 (input)="inspectSearchSignature.set($any($event.target).value)"
                 (keyup.enter)="runInspectTransaction()"
-                class="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-xs text-slate-100 font-mono placeholder-slate-600 focus:outline-none focus:border-cyan-500">
+                class="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-xs text-slate-100 font-mono placeholder-slate-400 focus:border-cyan-500">
             </div>
             <button
               type="button"
@@ -1651,6 +1703,34 @@
           @if (inspectedTx()) {
             @let tx = inspectedTx()!;
             <div class="space-y-4">
+              @if (!tx.fetching && (tx.error || !tx.found)) {
+                <div
+                  role="alert"
+                  class="p-4 rounded-xl border border-rose-500/40 bg-rose-950/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                  <div class="flex items-start gap-2.5">
+                    <mat-icon class="text-rose-400 text-lg shrink-0">error</mat-icon>
+                    <div>
+                      <div class="flex items-center gap-2">
+                        <span class="font-bold text-rose-300">Transação não confirmada no RPC</span>
+                        <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-rose-300">
+                          Não Encontrada
+                        </span>
+                      </div>
+                      <p class="text-rose-100/90 font-mono mt-1">
+                        {{ tx.error || 'Transação não encontrada no RPC selecionado.' }}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    (click)="runInspectTransaction(tx.signature)"
+                    [disabled]="isInspectingTx()"
+                    class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-semibold text-xs shrink-0 cursor-pointer disabled:opacity-50">
+                    <mat-icon class="text-sm text-cyan-400">refresh</mat-icon>
+                    <span>Inspecionar Novamente</span>
+                  </button>
+                </div>
+              }
               <!-- 4-Check Verification Scoreboard -->
               <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
                 <!-- Check I4 -->
@@ -1912,11 +1992,13 @@
             </div>
           </div>
 
+          <label for="ledger-json-editor" class="sr-only">Editor do Ledger JSON v1.1</label>
           <textarea 
+            id="ledger-json-editor"
             rows="16"
             [value]="rawJsonString()"
             (input)="onJsonEditorChange($any($event.target).value)"
-            class="w-full bg-slate-950 border border-slate-800 rounded-xl p-4 font-mono text-xs text-cyan-200 leading-relaxed focus:outline-none focus:border-cyan-500 selection:bg-cyan-500/30">
+            class="w-full bg-slate-950 border border-slate-800 rounded-xl p-4 font-mono text-xs text-cyan-200 leading-relaxed focus:border-cyan-500 selection:bg-cyan-500/30">
           </textarea>
         </div>
 
@@ -1939,7 +2021,6 @@
         </div>
       </div>
     }
-
   </main>
 
   <!-- Accessible Check Details Modal -->
