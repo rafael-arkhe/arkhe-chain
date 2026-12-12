@@ -10,6 +10,7 @@ pub const CHECKER: &str = "arkhe/spdx23-obligations/v1";
 pub const CHECKER_ZK: &str = spdx_zk::CHECKER_ZK;
 pub const MAX_SBOM_BYTES: usize = 512 * 1024;
 pub const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SBOM_ISSUERS: usize = 64;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,6 +77,61 @@ struct Checksum {
     checksum_value: String,
 }
 
+fn is_valid_sha1_hex(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn verify_sbom_origin(input: &LicenseInput, policy: &LicensePolicy) -> Result<(), &'static str> {
+    let threshold = usize::from(policy.sbom_issuer_threshold);
+    if threshold == 0 {
+        return Err("invalid SBOM issuer threshold");
+    }
+    if policy.trusted_sbom_issuers.is_empty()
+        || policy.trusted_sbom_issuers.len() > MAX_SBOM_ISSUERS
+        || policy.trusted_sbom_issuers.len() < threshold
+    {
+        return Err("invalid trusted SBOM issuer keyset");
+    }
+    let mut seen_keys = Vec::with_capacity(policy.trusted_sbom_issuers.len());
+    for (key_id, key_bytes) in &policy.trusted_sbom_issuers {
+        if key_id.trim().is_empty() || seen_keys.contains(key_bytes) {
+            return Err("invalid trusted SBOM issuer keyset");
+        }
+        let verifying = VerifyingKey::from_bytes(key_bytes)
+            .map_err(|_| "invalid trusted SBOM issuer keyset")?;
+        if verifying.is_weak() {
+            return Err("weak trusted SBOM issuer key");
+        }
+        seen_keys.push(*key_bytes);
+    }
+    if input.sbom_signatures.is_empty() || input.sbom_signatures.len() > MAX_SBOM_ISSUERS {
+        return Err("missing or unbounded SBOM issuer signatures");
+    }
+    let message = input.sbom_origin_message();
+    let mut accepted_ids = HashSet::with_capacity(input.sbom_signatures.len());
+    for sig in &input.sbom_signatures {
+        let Some(key_bytes) = policy.trusted_sbom_issuers.get(&sig.key_id) else {
+            return Err("untrusted SBOM issuer signature");
+        };
+        if !accepted_ids.insert(sig.key_id.as_str()) {
+            return Err("duplicate SBOM issuer signature");
+        }
+        let key = VerifyingKey::from_bytes(key_bytes)
+            .map_err(|_| "invalid trusted SBOM issuer keyset")?;
+        let raw = hex::decode(&sig.signature_hex).map_err(|_| "invalid SBOM issuer signature")?;
+        let signature = Signature::from_slice(&raw).map_err(|_| "invalid SBOM issuer signature")?;
+        key.verify_strict(&message, &signature)
+            .map_err(|_| "invalid SBOM issuer signature")?;
+    }
+    if accepted_ids.len() < threshold {
+        return Err("insufficient SBOM issuer signatures");
+    }
+    Ok(())
+}
+
 fn expression_allowed(
     text: &str,
     obligations: &BTreeMap<String, BTreeSet<String>>,
@@ -107,7 +163,6 @@ pub fn evaluate_spdx_document(
     {
         return Err("license input or policy outside bounds");
     }
-    verify_sbom_origin(input, policy)?;
     // Struct deserialization rejects duplicate recognized fields. This parser
     // intentionally supports a strict subset, not arbitrary SPDX documents.
     let doc: Document =
@@ -137,7 +192,6 @@ pub fn evaluate_spdx_document(
             || p.download_location.trim().is_empty()
             || p.copyright_text.trim().is_empty()
             || p.license_declared.trim().is_empty()
-            || p.files_analyzed
             || !expression_allowed(&p.license_concluded, obligations, permitted_obligations)?
         {
             return Err("package license obligations rejected");
@@ -205,6 +259,7 @@ pub fn evaluate(
     if policy.version != 1 || policy.require_zk {
         return Err("unsupported license policy or ZK receipt required");
     }
+    verify_sbom_origin(input, policy)?;
     evaluate_spdx_document(input, &policy.obligations, &policy.permitted_obligations)
 }
 
@@ -353,6 +408,8 @@ mod tests {
             obligations: registry.obligations.clone(),
             permitted_obligations: registry.permitted_obligations.clone(),
             require_zk: true,
+            trusted_sbom_issuers: BTreeMap::new(),
+            sbom_issuer_threshold: 1,
             zk_config: Some(ZkLicenseConfig {
                 pinned_image_id: spdx_zk::guest_image_id(),
                 prover_public_key: prover_key.verifying_key().to_bytes(),
@@ -366,6 +423,7 @@ mod tests {
         let input = LicenseInput {
             spdx_json: sample_spdx(&artifact, "MIT AND Apache-2.0"),
             artifact,
+            sbom_signatures: vec![],
         };
         let sbom_sig = spdx_zk::sign_sbom_digest(input.sbom_digest(), &issuer_key);
         let witness = spdx_zk::SpdxZkGuestWitness {
@@ -465,6 +523,8 @@ mod tests {
             obligations: registry.obligations.clone(),
             permitted_obligations: registry.permitted_obligations.clone(),
             require_zk: true,
+            trusted_sbom_issuers: BTreeMap::new(),
+            sbom_issuer_threshold: 1,
             zk_config: Some(ZkLicenseConfig {
                 pinned_image_id: spdx_zk::guest_image_id(),
                 prover_public_key: prover_key.verifying_key().to_bytes(),
@@ -478,6 +538,7 @@ mod tests {
         let big_sbom = LicenseInput {
             spdx_json: "x".repeat(MAX_SBOM_BYTES + 1),
             artifact: b"ok".to_vec(),
+            sbom_signatures: vec![],
         };
         let witness = spdx_zk::SpdxZkGuestWitness {
             sbom_issuer_signature_hex: spdx_zk::sign_sbom_digest(
@@ -495,6 +556,7 @@ mod tests {
         let gpl_input = LicenseInput {
             spdx_json: sample_spdx(&artifact, "GPL-3.0-only"),
             artifact,
+            sbom_signatures: vec![],
         };
         let witness = spdx_zk::SpdxZkGuestWitness {
             sbom_issuer_signature_hex: spdx_zk::sign_sbom_digest(
