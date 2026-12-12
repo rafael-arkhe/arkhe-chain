@@ -1,10 +1,15 @@
 use arkhe_core::Digest32;
+use arkhe_verify_primitives::{
+    parse_ml_dsa_65_public_key, verify_ml_dsa_65, verify_receipt_envelope, Fips204Context,
+    MmrProofRef, ReceiptEnvelope, SuitePolicy, FIPS204_CTX_CHAIN_MLDSA65_V1,
+    ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN,
+};
 
 use crate::error::ChainError;
 
-pub const MLDSA65_SIG_LEN: usize = 3309;
-pub const MLDSA65_PK_LEN: usize = 1952;
-pub const MLDSA65_CONTEXT: &[u8] = b"AKG:CHAIN:MLDSA65:v1";
+pub const MLDSA65_SIG_LEN: usize = ML_DSA_65_SIGNATURE_LEN;
+pub const MLDSA65_PK_LEN: usize = ML_DSA_65_PUBLIC_KEY_LEN;
+pub const MLDSA65_CONTEXT: &[u8] = FIPS204_CTX_CHAIN_MLDSA65_V1;
 pub const BLOCK_DOMAIN: &[u8] = b"AKG:CHAIN:BLOCK:v1\0";
 const TX_DOMAIN: &[u8] = b"AKG:CHAIN:TX:v1\0";
 
@@ -98,19 +103,46 @@ impl Transaction {
         if self.signature_mldsa.len() != MLDSA65_SIG_LEN {
             return Err(ChainError::UnverifiedSignature);
         }
-        use fips204::traits::{SerDes, Verifier};
-        let pk = fips204::ml_dsa_65::PublicKey::try_from_bytes(*public_key)
+        verify_ml_dsa_65(
+            &mldsa_message(self),
+            &self.signature_mldsa,
+            public_key,
+            Fips204Context::ChainMldsa65V1,
+        )
+        .map_err(|_| ChainError::UnverifiedSignature)
+    }
+
+    /// Emits a versioned [`ReceiptEnvelope`] for this transaction using
+    /// `SuiteId::MlDsa65` exclusively.
+    pub fn issue_receipt_envelope(
+        &self,
+        seed: &[u8; 32],
+        mmr_proof: Option<MmrProofRef>,
+    ) -> Result<(ReceiptEnvelope, [u8; MLDSA65_PK_LEN]), ChainError> {
+        use fips204::traits::{KeyGen, SerDes, Signer};
+        let (public, secret) = fips204::ml_dsa_65::KG::keygen_from_seed(seed);
+        let mut envelope = ReceiptEnvelope::new_ml_dsa_65(
+            Fips204Context::ChainMldsa65V1,
+            self.record(),
+            mmr_proof,
+            Vec::new(),
+        );
+        let digest = envelope.canonical_digest();
+        let sig = secret
+            .try_sign_with_seed(&[0u8; 32], &digest, envelope.context.as_bytes())
             .map_err(|_| ChainError::UnverifiedSignature)?;
-        let signature: [u8; MLDSA65_SIG_LEN] = self
-            .signature_mldsa
-            .as_slice()
-            .try_into()
-            .map_err(|_| ChainError::UnverifiedSignature)?;
-        if pk.verify(&mldsa_message(self), &signature, MLDSA65_CONTEXT) {
-            Ok(())
-        } else {
-            Err(ChainError::UnverifiedSignature)
-        }
+        envelope.signature = sig.to_vec();
+        Ok((envelope, public.into_bytes()))
+    }
+
+    /// Verifies a versioned [`ReceiptEnvelope`] under the fail-closed
+    /// production policy (`SuitePolicy::mldsa65_only()`).
+    pub fn verify_receipt_envelope(
+        envelope: &ReceiptEnvelope,
+        public_key: &[u8],
+    ) -> Result<[u8; 32], ChainError> {
+        verify_receipt_envelope(envelope, public_key, &SuitePolicy::mldsa65_only())
+            .map_err(|_| ChainError::UnverifiedSignature)
     }
 }
 
@@ -124,8 +156,7 @@ pub fn mldsa_message(tx: &Transaction) -> Vec<u8> {
 }
 
 pub fn decode_mldsa_public(public_key: &[u8; MLDSA65_PK_LEN]) -> Result<(), ChainError> {
-    use fips204::traits::SerDes;
-    fips204::ml_dsa_65::PublicKey::try_from_bytes(*public_key)
+    parse_ml_dsa_65_public_key(public_key)
         .map(|_| ())
         .map_err(|_| ChainError::UnverifiedSignature)
 }

@@ -1,0 +1,87 @@
+//! Multi-suite envelope verification, tenant Ed25519 legacy policy, and
+//! WormGraph evidence recording tests for `arkhe-provenance-mcp`.
+
+use arkhe_core::evidence::EvidenceReader;
+use arkhe_provenance_mcp::{
+    verify_and_record_envelope, Fips204Context, MmrProofRef, ReceiptEnvelope, SuiteId,
+    TenantRosters, RECEIPT_ENVELOPE_VERSION_V1, TENANT_ROSTERS_SCHEMA,
+};
+use arkhe_verify_primitives::blake3_bytes;
+use arkhe_wormgraph::WormGraph;
+use ed25519_dalek::{Signer as _, SigningKey};
+use fips204::traits::{KeyGen, SerDes, Signer};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[tokio::test]
+async fn verifies_ml_dsa_65_and_gates_ed25519_legacy_by_tenant_roster() {
+    let wormgraph = WormGraph::new();
+    let payload_digest = blake3_bytes(b"arkhe-cross-repo-golden-receipt-v1");
+    let mmr = Some(MmrProofRef {
+        root: [0x5Au8; 32],
+        leaf_index: 1,
+        total_leaves: 4,
+    });
+
+    // 1. ML-DSA-65 envelope succeeds with default policy and records into WormGraph.
+    let (pk65, sk65) = fips204::ml_dsa_65::KG::keygen_from_seed(&[0x65u8; 32]);
+    let mut env65 = ReceiptEnvelope::new_ml_dsa_65(
+        Fips204Context::ReceiptEnvelopeV1,
+        payload_digest,
+        mmr,
+        Vec::new(),
+    );
+    let d65 = env65.canonical_digest();
+    env65.signature = sk65
+        .try_sign_with_seed(&[0u8; 32], &d65, env65.context.as_bytes())
+        .expect("sign 65")
+        .to_vec();
+
+    let recorded = verify_and_record_envelope(&env65, &pk65.into_bytes(), None, None, &wormgraph)
+        .await
+        .expect("ml-dsa-65 must pass and record");
+    assert!(wormgraph.get(recorded).await.expect("read").is_some());
+
+    // 2. Legacy Ed25519 envelope is rejected by default (downgrade protection).
+    let sk_ed = SigningKey::from_bytes(&[0x25u8; 32]);
+    let pk_ed = sk_ed.verifying_key().to_bytes();
+    let mut env_ed = ReceiptEnvelope {
+        version: RECEIPT_ENVELOPE_VERSION_V1,
+        suite: SuiteId::Ed25519,
+        context: Fips204Context::LegacyEmpty,
+        payload_digest,
+        mmr_proof: mmr,
+        signature: Vec::new(),
+    };
+    let d_ed = env_ed.canonical_digest();
+    env_ed.signature = sk_ed.sign(&d_ed).to_bytes().to_vec();
+
+    let mut legacy_tenants = BTreeSet::new();
+    legacy_tenants.insert("tenant-legacy".to_string());
+    let rosters = TenantRosters {
+        schema: TENANT_ROSTERS_SCHEMA.to_string(),
+        tenants: BTreeMap::new(),
+        ed25519_legacy_tenants: legacy_tenants,
+    };
+
+    assert!(verify_and_record_envelope(
+        &env_ed,
+        &pk_ed,
+        Some("tenant-strict"),
+        Some(&rosters),
+        &wormgraph,
+    )
+    .await
+    .is_err());
+
+    // 3. Authorized legacy tenant can verify Ed25519 receipt and record into WormGraph.
+    let legacy_recorded = verify_and_record_envelope(
+        &env_ed,
+        &pk_ed,
+        Some("tenant-legacy"),
+        Some(&rosters),
+        &wormgraph,
+    )
+    .await
+    .expect("authorized legacy tenant must pass");
+    assert!(wormgraph.get(legacy_recorded).await.expect("read").is_some());
+}
