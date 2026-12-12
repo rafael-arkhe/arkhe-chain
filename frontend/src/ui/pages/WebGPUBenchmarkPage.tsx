@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { AlertTriangle, ArrowLeft, CheckCircle2, Cpu } from 'lucide-react';
 import HashBenchmarkUI from '../components/HashBenchmarkUI';
 import { detectBackend } from '../../gpu/backend';
 import { disposeWebGPUHasher } from '../../gpu/hash';
@@ -25,63 +24,75 @@ export default function WebGPUBenchmarkPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-outline-variant/30">
         <div>
-          <h1 className="font-headline-md text-2xl font-semibold text-on-surface tracking-tight">
-            Benchmark WebGPU BLAKE3
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-primary-container/20 border border-primary/35 font-code-sm text-xs text-primary mb-2">
+            <span className="material-symbols-outlined text-[14px]">speed</span>
+            <span>Benchmark Local BLAKE3</span>
+          </span>
+          <h1 className="font-headline-lg text-2xl sm:text-3xl font-bold tracking-tight text-on-surface">
+            Arkhe WebGPU Benchmark
           </h1>
-          <p className="text-sm text-on-surface-variant mt-0.5">
-            Medição local de vazão e latência de hash criptográfico BLAKE3 (WebGPU / WebAssembly).
+          <p className="text-body-sm text-on-surface-variant mt-1">
+            Fase 0: Prova de Conceito de Hash BLAKE3 acelerado por GPU com fallback WebAssembly
           </p>
         </div>
 
         <Link
           to="/creator"
-          className="h-9 px-3.5 rounded-lg bg-surface-container-low border border-outline-variant/70 text-sm font-medium text-on-surface hover:border-tertiary hover:text-tertiary transition-colors inline-flex items-center gap-1.5"
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-surface-container border border-outline-variant/50 hover:border-tertiary text-sm font-medium text-on-surface hover:text-tertiary transition-colors self-start sm:self-center shrink-0"
         >
-          <ArrowLeft className="w-4 h-4" />
+          <span className="material-symbols-outlined text-[18px]">
+            arrow_back
+          </span>
           <span>Voltar ao Painel</span>
         </Link>
-      </div>
+      </header>
 
-      {/* System Status Banner */}
-      <section className="rounded-xl bg-surface-container-low border border-outline-variant/60 p-5 flex flex-wrap items-center justify-between gap-4">
+      <section className="p-5 rounded-xl bg-surface-container border border-outline-variant/40 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="flex items-start gap-3">
-          <div className="w-10 h-10 rounded-lg bg-tertiary/10 border border-tertiary/30 flex items-center justify-center text-tertiary shrink-0">
-            <Cpu className="w-5 h-5" />
+          <div
+            className={`w-10 h-10 rounded-lg border flex items-center justify-center shrink-0 ${
+              isWebGPU
+                ? 'bg-secondary/10 border-secondary/35 text-secondary'
+                : 'bg-tertiary/10 border-tertiary/35 text-tertiary'
+            }`}
+          >
+            <span className="material-symbols-outlined text-[22px]">
+              {isWebGPU ? 'memory' : 'developer_board'}
+            </span>
           </div>
           <div>
             <h2 className="font-headline-sm text-base font-semibold text-on-surface">
-              Status do Sistema de Hash
+              Status do Sistema
             </h2>
             <p className="text-sm text-on-surface-variant mt-0.5">
-              Backend detectado:{' '}
-              <strong
-                data-testid="detected-backend"
-                className="font-code-md text-tertiary uppercase"
-              >
-                {backend}
-              </strong>
+              Capacidade de Backend Detectada:{' '}
+              <strong className="font-code-md text-on-surface">{backend}</strong>
             </p>
-            {isWebGPU ? (
-              <p className="text-xs text-secondary mt-1.5 inline-flex items-center gap-1.5">
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                <span>WebGPU totalmente suportado neste dispositivo.</span>
-              </p>
-            ) : (
-              <p className="text-xs text-primary mt-1.5 inline-flex items-center gap-1.5">
-                <AlertTriangle className="w-3.5 h-3.5" />
-                <span>
-                  WebGPU não detectado. Executando fallback em{' '}
-                  {backend === 'wasm' ? 'WebAssembly (blake3-wasm-rs)' : 'JavaScript'}.
-                </span>
-              </p>
-            )}
+            <p className="text-xs text-outline mt-1">
+              {isWebGPU
+                ? 'WebGPU totalmente suportado neste dispositivo.'
+                : `WebGPU não detectado. Usando fallback para ${
+                    backend === 'wasm' ? 'WebAssembly' : 'JavaScript'
+                  }.`}
+            </p>
           </div>
         </div>
 
-        <span className="px-3 py-1 rounded-full bg-secondary/10 border border-secondary/30 text-secondary font-code-sm text-xs uppercase">
-          {backend}
+        <span
+          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full font-code-sm text-xs border shrink-0 self-start sm:self-center ${
+            isWebGPU
+              ? 'bg-secondary/10 border-secondary/30 text-secondary'
+              : 'bg-surface-container-lowest border-outline-variant/50 text-tertiary'
+          }`}
+        >
+          <span
+            className={`w-1.5 h-1.5 rounded-full ${
+              isWebGPU ? 'bg-secondary' : 'bg-tertiary'
+            }`}
+          />
+          <span>{isWebGPU ? 'WebGPU Ativo' : 'Fallback Ativo'}</span>
         </span>
       </section>
 

@@ -4,27 +4,29 @@ import { computeHash } from '../../gpu/hash';
 
 interface BenchmarkResult {
   backend: string;
-  sizeMb: number;
   timeMs: number;
   hashHex: string;
+  sizeMb: number;
 }
 
 export default function HashBenchmarkUI() {
   const dataSizeId = useId();
   const [dataSize, setDataSize] = useState<number>(1024 * 1024 * 10); // 10MB default
+  const dataSizeMb = Math.round(dataSize / 1024 / 1024);
   const [results, setResults] = useState<BenchmarkResult[]>([]);
   const [isHashing, setIsHashing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const sizeMb = Math.round(dataSize / 1024 / 1024);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const runBenchmark = async () => {
     setIsHashing(true);
-    setError(null);
+    setErrorMessage(null);
 
     try {
       const data = new Uint8Array(dataSize);
-      crypto.getRandomValues(new Uint8Array(data.buffer, 0, Math.min(65536, dataSize)));
+      crypto.getRandomValues(
+        new Uint8Array(data.buffer, 0, Math.min(65536, dataSize))
+      );
+      // Copy pattern to fill rest
       for (let i = 65536; i < dataSize; i += 65536) {
         const copyLen = Math.min(65536, dataSize - i);
         data.set(data.subarray(0, copyLen), i);
@@ -39,56 +41,43 @@ export default function HashBenchmarkUI() {
       setResults((prev) => [
         {
           backend: result.backend,
-          sizeMb,
           timeMs: result.timeMs,
-          hashHex: `${hashHex.substring(0, 16)}...`,
+          hashHex: hashHex.substring(0, 16) + '...',
+          sizeMb: dataSize / (1024 * 1024),
         },
         ...prev,
       ]);
     } catch (e) {
       console.error(e);
-      setError('Erro ao executar benchmark BLAKE3 neste navegador.');
+      setErrorMessage('Erro ao executar benchmark BLAKE3.');
     } finally {
       setIsHashing(false);
     }
   };
 
   return (
-    <section className="rounded-xl bg-surface-container-low border border-outline-variant/60 p-6 space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-outline-variant/60">
-        <div className="flex items-center gap-2.5">
-          <Gauge className="w-5 h-5 text-primary" />
-          <div>
-            <h2 className="font-headline-sm text-lg font-semibold text-on-surface">
-              Hash BLAKE3 em WebGPU / WASM
-            </h2>
-            <p className="text-xs text-on-surface-variant">
-              Selecione o tamanho do payload aleatório e execute medições consecutivas.
-            </p>
-          </div>
+    <section className="p-6 bg-surface-container rounded-xl border border-outline-variant/40">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-5">
+        <div>
+          <h2 className="font-headline-md text-xl font-semibold text-on-surface">
+            Hash BLAKE3 em WebGPU (Fase 0 POC)
+          </h2>
+          <p className="text-body-sm text-on-surface-variant mt-0.5">
+            Gera payload aleatório em memória e mede latência e vazão do cálculo BLAKE3.
+          </p>
         </div>
-
-        {results.length > 0 && (
-          <button
-            type="button"
-            onClick={() => setResults([])}
-            className="h-8 px-3 rounded-lg bg-surface-container border border-outline-variant/60 text-xs font-medium text-on-surface-variant hover:text-on-surface hover:border-outline transition-colors inline-flex items-center gap-1.5"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-            <span>Limpar Resultados</span>
-          </button>
-        )}
+        <span className="font-code-md text-sm text-tertiary tabular-nums">
+          {Math.round(dataSize / 1024 / 1024)} MB
+        </span>
       </div>
 
-      <div className="space-y-2">
-        <div className="flex items-center justify-between text-sm">
-          <label htmlFor={dataSizeId} className="font-medium text-on-surface-variant">
-            Tamanho dos Dados
-          </label>
-          <span className="font-code-md text-tertiary font-semibold tabular-nums">
-            {sizeMb} MB
-          </span>
-        </div>
+      <div className="mb-5 bg-surface-container-lowest border border-outline-variant/40 rounded-lg p-4">
+        <label
+          htmlFor={dataSizeId}
+          className="block text-xs font-medium text-on-surface-variant mb-2"
+        >
+          Tamanho dos Dados: {dataSizeMb} MB
+        </label>
         <input
           id={dataSizeId}
           type="range"
@@ -96,78 +85,94 @@ export default function HashBenchmarkUI() {
           max={1024 * 1024 * 100}
           step={1024 * 1024}
           value={dataSize}
-          aria-valuetext={`${sizeMb} MB`}
+          aria-valuetext={`${dataSizeMb} MB`}
           onChange={(e) => setDataSize(parseInt(e.target.value, 10))}
-          className="w-full accent-primary-container"
+          className="w-full accent-primary-container cursor-pointer"
         />
-        <div className="flex justify-between font-code-sm text-[11px] text-outline">
+        <div className="flex justify-between font-code-sm text-[11px] text-outline mt-1">
           <span>1 MB</span>
           <span>50 MB</span>
           <span>100 MB</span>
         </div>
       </div>
 
-      {error && (
-        <div className="p-3 rounded-lg bg-error-container/40 border border-error/50 text-xs text-error">
-          {error}
-        </div>
+      <div className="flex items-center gap-3">
+        <button
+          type="button"
+          onClick={runBenchmark}
+          disabled={isHashing}
+          className="px-4 py-2.5 bg-primary-container hover:bg-inverse-primary text-on-primary-container text-sm font-medium rounded-lg disabled:opacity-50 inline-flex items-center gap-2 transition-colors"
+        >
+          <span className="material-symbols-outlined text-[18px]">bolt</span>
+          <span>{isHashing ? 'Calculando hash...' : 'Executar Benchmark'}</span>
+        </button>
+
+        {results.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setResults([])}
+            className="px-3.5 py-2.5 bg-surface-container-high hover:bg-surface-container-highest border border-outline-variant/50 text-on-surface-variant hover:text-on-surface text-xs font-medium rounded-lg transition-colors"
+          >
+            Limpar Resultados
+          </button>
+        )}
+      </div>
+
+      {errorMessage && (
+        <p className="mt-4 text-xs text-error bg-error/10 border border-error/30 rounded-lg px-3 py-2">
+          {errorMessage}
+        </p>
       )}
 
-      <button
-        type="button"
-        onClick={runBenchmark}
-        disabled={isHashing}
-        data-testid="run-benchmark-btn"
-        className="h-10 px-5 rounded-lg bg-primary-container text-on-primary-container text-sm font-medium hover:bg-inverse-primary disabled:opacity-50 transition-colors inline-flex items-center gap-2"
-      >
-        {isHashing ? (
-          <>
-            <Loader2 className="w-4 h-4 animate-spin" />
-            <span>Calculando hash...</span>
-          </>
-        ) : (
-          <>
-            <Play className="w-4 h-4" />
-            <span>Executar Benchmark</span>
-          </>
-        )}
-      </button>
-
       {results.length > 0 && (
-        <div className="space-y-3 pt-2">
-          <h3 className="font-headline-sm text-base font-semibold text-on-surface">
-            Resultados ({results.length})
+        <div className="mt-6">
+          <h3 className="font-headline-sm text-base font-semibold text-on-surface mb-3">
+            Resultados
           </h3>
-          <div className="overflow-x-auto rounded-lg border border-outline-variant/60">
-            <table className="w-full text-left border-collapse">
+          <div className="overflow-x-auto rounded-lg border border-outline-variant/40 bg-surface-container-lowest">
+            <table className="min-w-full divide-y divide-outline-variant/30 text-left">
               <thead>
-                <tr className="bg-surface-container/70 border-b border-outline-variant/60 text-xs font-medium text-on-surface-variant">
-                  <th className="px-4 py-3">Backend</th>
-                  <th className="px-4 py-3">Payload</th>
-                  <th className="px-4 py-3">Tempo (ms)</th>
-                  <th className="px-4 py-3">Hash (Prefixo)</th>
-                  <th className="px-4 py-3 text-right">Vazão (MB/s)</th>
+                <tr className="border-b border-outline-variant/40">
+                  <th className="px-4 py-3 font-code-sm text-xs font-medium text-on-surface-variant uppercase tracking-wider">
+                    Backend
+                  </th>
+                  <th className="px-4 py-3 font-code-sm text-xs font-medium text-on-surface-variant uppercase tracking-wider">
+                    Payload
+                  </th>
+                  <th className="px-4 py-3 font-code-sm text-xs font-medium text-on-surface-variant uppercase tracking-wider">
+                    Tempo (ms)
+                  </th>
+                  <th className="px-4 py-3 font-code-sm text-xs font-medium text-on-surface-variant uppercase tracking-wider">
+                    Hash (Prefixo)
+                  </th>
+                  <th className="px-4 py-3 text-right font-code-sm text-xs font-medium text-on-surface-variant uppercase tracking-wider">
+                    Vazão (MB/s)
+                  </th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-outline-variant/40 text-xs font-code-sm">
-                {results.map((r, i) => {
-                  const throughput = r.timeMs > 0 ? r.sizeMb / (r.timeMs / 1000) : 0;
-                  return (
-                    <tr key={`${r.hashHex}-${i}`} className="hover:bg-surface-container/40">
-                      <td className="px-4 py-3 text-primary uppercase font-semibold">
-                        {r.backend}
-                      </td>
-                      <td className="px-4 py-3 text-on-surface tabular-nums">{r.sizeMb} MB</td>
-                      <td className="px-4 py-3 text-on-surface-variant tabular-nums">
-                        {r.timeMs.toFixed(2)} ms
-                      </td>
-                      <td className="px-4 py-3 text-tertiary tabular-nums">{r.hashHex}</td>
-                      <td className="px-4 py-3 text-right text-secondary font-semibold tabular-nums">
-                        {throughput.toFixed(2)} MB/s
-                      </td>
-                    </tr>
-                  );
-                })}
+              <tbody className="divide-y divide-outline-variant/25">
+                {results.map((r, i) => (
+                  <tr
+                    key={i}
+                    className="hover:bg-surface-container-high/40 transition-colors"
+                  >
+                    <td className="px-4 py-3 whitespace-nowrap font-code-sm text-xs font-medium text-tertiary">
+                      {r.backend}
+                    </td>
+                    <td className="px-4 py-3 whitespace-nowrap font-code-sm text-xs text-on-surface-variant tabular-nums">
+                      {r.sizeMb.toFixed(0)} MB
+                    </td>
+                    <td className="px-4 py-3 whitespace-nowrap font-code-sm text-xs text-on-surface tabular-nums">
+                      {r.timeMs.toFixed(2)}
+                    </td>
+                    <td className="px-4 py-3 whitespace-nowrap font-code-sm text-xs text-on-surface-variant tabular-nums">
+                      {r.hashHex}
+                    </td>
+                    <td className="px-4 py-3 whitespace-nowrap text-right font-code-md text-sm font-medium text-secondary tabular-nums">
+                      {(r.sizeMb / (Math.max(r.timeMs, 0.01) / 1000)).toFixed(2)}
+                    </td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>

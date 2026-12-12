@@ -1,311 +1,181 @@
-import { useMemo, useState } from 'react';
-import { Check, Coins, Copy, RotateCcw, Save, Sparkles, Zap } from 'lucide-react';
-import { useArkheWorkspace } from '../context/useArkheWorkspace';
-import { INITIAL_WORKSPACE_STATE, type RoyaltySplit } from '../context/workspaceTypes';
+import PrototypeBanner from '../ui/components/PrototypeBanner';
+
+const ROYALTIES_DATA = {
+  splits: [
+    {
+      role: 'Criador (Proprietário)',
+      address: '0xAlice.sol',
+      icon: 'account_circle',
+      percentage: 75.0,
+      barClass: 'bg-primary-container',
+    },
+    {
+      role: 'Provedor de Dataset',
+      address: '0xBob.sol',
+      icon: 'database',
+      percentage: 15.0,
+      barClass: 'bg-secondary',
+    },
+    {
+      role: 'Ajuste Fino do Modelo',
+      address: '0xCharlie.sol',
+      icon: 'model_training',
+      percentage: 8.0,
+      barClass: 'bg-tertiary',
+    },
+    {
+      role: 'Taxa do Protocolo Arkhe',
+      address: 'arkhe.sol',
+      icon: 'toll',
+      percentage: 2.0,
+      barClass: 'bg-outline',
+    },
+  ],
+  history: [
+    {
+      id: 'tx1',
+      wallet: '7jRk...39Lp',
+      obra: 'Neural Latent Topography #042',
+      amount: '0,024',
+      signature: '5k1L...98Qw',
+      status: 'LIQUIDADO',
+    },
+    {
+      id: 'tx2',
+      wallet: '9mAq...11Nz',
+      obra: 'Quantum Entropy Soundscapes',
+      amount: '0,150',
+      signature: '3vNp...44Rt',
+      status: 'LIQUIDADO',
+    },
+    {
+      id: 'tx3',
+      wallet: '2bCv...88Xy',
+      obra: 'Neural Latent Topography #042',
+      amount: '0,024',
+      signature: '8xPq...11Wz',
+      status: 'PENDENTE',
+    },
+  ],
+};
 
 export default function RoyaltiesSolanaBlinks() {
-  const {
-    works,
-    royaltySplits,
-    micropayments,
-    updateRoyaltySplits,
-    recordMicropayment,
-  } = useArkheWorkspace();
-
-  const [draftSplits, setDraftSplits] = useState<RoyaltySplit[]>(royaltySplits);
-  const [selectedWorkId, setSelectedWorkId] = useState<string>(works[0]?.id ?? '');
-  const [blinkAmount, setBlinkAmount] = useState<number>(1.5);
-  const [copiedBlink, setCopiedBlink] = useState(false);
-  const [savedNotice, setSavedNotice] = useState<string | null>(null);
-
-  const totalPercentage = useMemo(
-    () => draftSplits.reduce((sum, item) => sum + item.percentage, 0),
-    [draftSplits],
-  );
-  const isValidTotal = Math.abs(totalPercentage - 100) < 0.01;
-
-  const activeWork = works.find((w) => w.id === selectedWorkId) ?? works[0];
-  const blinkUrl = activeWork
-    ? `https://dial.to/?action=solana-action:https://arkhe.network/api/blinks/${activeWork.id}?amount=${blinkAmount.toFixed(2)}`
-    : '';
-
-  const handlePercentageChange = (id: string, value: number) => {
-    const clamped = Math.max(0, Math.min(100, value));
-    setDraftSplits((prev) =>
-      prev.map((split) => (split.id === id ? { ...split, percentage: clamped } : split)),
-    );
-    setSavedNotice(null);
-  };
-
-  const handleSaveSplits = () => {
-    if (!isValidTotal) return;
-    updateRoyaltySplits(draftSplits);
-    setSavedNotice('Divisão de royalties salva no estado local.');
-    window.setTimeout(() => setSavedNotice(null), 3000);
-  };
-
-  const handleResetSplits = () => {
-    setDraftSplits(INITIAL_WORKSPACE_STATE.royaltySplits);
-    updateRoyaltySplits(INITIAL_WORKSPACE_STATE.royaltySplits);
-    setSavedNotice('Divisão padrão restaurada (75% / 15% / 8% / 2%).');
-    window.setTimeout(() => setSavedNotice(null), 3000);
-  };
-
-  const handleCopyBlink = async () => {
-    if (!blinkUrl) return;
-    try {
-      if (navigator.clipboard) {
-        await navigator.clipboard.writeText(blinkUrl);
-      }
-      setCopiedBlink(true);
-      window.setTimeout(() => setCopiedBlink(false), 1500);
-    } catch {
-      setCopiedBlink(true);
-      window.setTimeout(() => setCopiedBlink(false), 1500);
-    }
-  };
-
-  const handleSimulateBlink = () => {
-    if (!activeWork) return;
-    recordMicropayment(
-      activeWork.id,
-      'solana-blink-collector',
-      blinkAmount,
-      'Solana Blink → Token-2022',
-    );
-    setSavedNotice(
-      `Blink simulado: +${blinkAmount.toFixed(2)} USDC distribuídos para "${activeWork.title}".`,
-    );
-    window.setTimeout(() => setSavedNotice(null), 3500);
-  };
-
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="font-headline-md text-2xl font-semibold text-on-surface tracking-tight">
-          Royalties Token-2022 &amp; Solana Blinks
-        </h1>
-        <p className="text-sm text-on-surface-variant mt-0.5">
-          Ajuste a divisão de royalties on-chain e gere links compartilháveis de Solana Blinks.
-        </p>
-      </div>
+      <PrototypeBanner
+        title="Royalties Token-2022 e Solana Blinks"
+        description="Prévia somente leitura da divisão programável de royalties e histórico x402. A liquidação on-chain está fora do escopo do modo local."
+      />
 
-      {savedNotice && (
-        <div className="p-3.5 rounded-xl bg-secondary/10 border border-secondary/40 text-xs font-code-sm text-secondary">
-          {savedNotice}
-        </div>
-      )}
-
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
-        {/* Royalty Split Editor */}
-        <section className="xl:col-span-7 rounded-xl bg-surface-container-low border border-outline-variant/60 p-6 space-y-5">
-          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-outline-variant/50">
-            <div className="flex items-center gap-2">
-              <Coins className="w-5 h-5 text-secondary" />
-              <h2 className="font-headline-sm text-base font-semibold text-on-surface">
-                Divisão de Royalties (Transfer Hook)
-              </h2>
-            </div>
-            <span
-              className={`px-2.5 py-1 rounded-full text-xs font-code-sm tabular-nums border ${
-                isValidTotal
-                  ? 'bg-secondary/10 border-secondary/30 text-secondary'
-                  : 'bg-error-container/40 border-error/50 text-error'
-              }`}
-            >
-              Total: {totalPercentage.toFixed(0)}%
-            </span>
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Royalty Splits */}
+        <section className="lg:col-span-5 rounded-xl bg-surface-container border border-outline-variant/40 p-6 space-y-4">
+          <div>
+            <h2 className="font-headline-md text-lg font-semibold text-on-surface flex items-center gap-2">
+              <span className="material-symbols-outlined text-[20px] text-primary">
+                pie_chart
+              </span>
+              <span>Divisão de Royalties (Transfer Hook)</span>
+            </h2>
+            <p className="text-body-sm text-on-surface-variant mt-1">
+              Distribuição ilustrativa configurada para micropagamentos HTTP x402.
+            </p>
           </div>
 
-          <div className="space-y-4">
-            {draftSplits.map((split) => (
+          <div className="space-y-3.5">
+            {ROYALTIES_DATA.splits.map((split) => (
               <div
-                key={split.id}
-                className="p-4 rounded-lg bg-surface-container border border-outline-variant/50 space-y-2"
+                key={split.role}
+                className="rounded-lg bg-surface-container-lowest border border-outline-variant/40 p-3.5"
               >
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <p className="text-sm font-medium text-on-surface">{split.role}</p>
-                    <p className="font-code-sm text-xs text-outline">{split.address}</p>
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <div className="flex items-center gap-2.5">
+                    <span className="material-symbols-outlined text-[18px] text-tertiary">
+                      {split.icon}
+                    </span>
+                    <div>
+                      <div className="text-sm font-medium text-on-surface">
+                        {split.role}
+                      </div>
+                      <div className="font-code-sm text-xs text-outline">
+                        {split.address}
+                      </div>
+                    </div>
                   </div>
-                  <span className="font-code-md text-sm font-semibold text-tertiary tabular-nums">
-                    {split.percentage}%
+                  <span className="font-code-md text-sm font-semibold text-secondary tabular-nums">
+                    {split.percentage.toFixed(1).replace('.', ',')}%
                   </span>
                 </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={100}
-                  step={1}
-                  aria-label={`Porcentagem para ${split.role}`}
-                  value={split.percentage}
-                  onChange={(e) => handlePercentageChange(split.id, parseInt(e.target.value, 10))}
-                  className="w-full accent-primary-container"
-                />
+                <div className="h-1.5 w-full rounded-full bg-surface-container-high overflow-hidden">
+                  <div
+                    className={`h-full rounded-full ${split.barClass}`}
+                    style={{ width: `${split.percentage}%` }}
+                  />
+                </div>
               </div>
             ))}
-          </div>
-
-          {!isValidTotal && (
-            <p className="text-xs text-error">
-              A soma das participações deve ser exatamente 100% para salvar a divisão.
-            </p>
-          )}
-
-          <div className="flex flex-wrap items-center gap-3 pt-2">
-            <button
-              type="button"
-              disabled={!isValidTotal}
-              onClick={handleSaveSplits}
-              className="h-9 px-4 rounded-lg bg-primary-container text-on-primary-container text-sm font-medium hover:bg-inverse-primary disabled:opacity-40 transition-colors inline-flex items-center gap-2"
-            >
-              <Save className="w-4 h-4" />
-              <span>Salvar Divisão</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleResetSplits}
-              className="h-9 px-3.5 rounded-lg bg-surface-container border border-outline-variant/60 text-xs font-medium text-on-surface-variant hover:text-on-surface hover:border-outline transition-colors inline-flex items-center gap-1.5"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>Restaurar Padrão</span>
-            </button>
           </div>
         </section>
 
-        {/* Solana Blink Builder */}
-        <section className="xl:col-span-5 rounded-xl bg-surface-container-low border border-outline-variant/60 p-6 space-y-4">
-          <div className="flex items-center gap-2 pb-3 border-b border-outline-variant/50">
-            <Sparkles className="w-5 h-5 text-tertiary" />
-            <h2 className="font-headline-sm text-base font-semibold text-on-surface">
-              Gerador de Blink de Royalty
-            </h2>
-          </div>
-
-          <div className="space-y-1.5">
-            <label htmlFor="blink-work" className="block text-xs font-medium text-on-surface-variant">
-              Obra Vinculada
-            </label>
-            <select
-              id="blink-work"
-              value={activeWork?.id ?? ''}
-              onChange={(e) => setSelectedWorkId(e.target.value)}
-              className="w-full h-10 px-3 rounded-lg bg-surface-container-lowest border border-outline-variant/70 text-sm text-on-surface focus:outline-none focus:border-tertiary"
-            >
-              {works.map((work) => (
-                <option key={work.id} value={work.id}>
-                  {work.title}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="space-y-1.5">
-            <div className="flex justify-between text-xs">
-              <label htmlFor="blink-amount" className="font-medium text-on-surface-variant">
-                Valor da Licença / Gorjeta (USDC)
-              </label>
-              <span className="font-code-sm text-secondary font-medium tabular-nums">
-                {blinkAmount.toFixed(2)} USDC
+        {/* Settlement History */}
+        <section className="lg:col-span-7 rounded-xl bg-surface-container border border-outline-variant/40 p-6">
+          <div className="mb-4">
+            <h2 className="font-headline-md text-lg font-semibold text-on-surface flex items-center gap-2">
+              <span className="material-symbols-outlined text-[20px] text-secondary">
+                payments
               </span>
-            </div>
-            <input
-              id="blink-amount"
-              type="range"
-              min={0.5}
-              max={25}
-              step={0.5}
-              value={blinkAmount}
-              onChange={(e) => setBlinkAmount(parseFloat(e.target.value))}
-              className="w-full accent-secondary-container"
-            />
+              <span>Histórico de Liquidações (Demonstração)</span>
+            </h2>
+            <p className="text-body-sm text-on-surface-variant mt-1">
+              Registros ilustrativos de liquidação em USDC via Token-2022.
+            </p>
           </div>
 
-          <div className="space-y-1.5">
-            <span className="block text-xs font-medium text-on-surface-variant">
-              URL Solana Action / Blink
-            </span>
-            <div className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant/60">
-              <code className="font-code-sm text-xs text-tertiary truncate">{blinkUrl}</code>
-              <button
-                type="button"
-                onClick={handleCopyBlink}
-                aria-label="Copiar URL do Blink"
-                className="p-1.5 rounded text-on-surface-variant hover:text-tertiary hover:bg-surface-container shrink-0"
-              >
-                {copiedBlink ? (
-                  <Check className="w-4 h-4 text-secondary" />
-                ) : (
-                  <Copy className="w-4 h-4" />
-                )}
-              </button>
-            </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-outline-variant/40 font-code-sm text-xs text-on-surface-variant">
+                  <th className="py-2.5 pr-3">Carteira</th>
+                  <th className="py-2.5 px-3">Obra</th>
+                  <th className="py-2.5 px-3">Valor USDC</th>
+                  <th className="py-2.5 px-3">Assinatura</th>
+                  <th className="py-2.5 pl-3 text-right">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-outline-variant/25 font-code-sm text-xs">
+                {ROYALTIES_DATA.history.map((tx) => (
+                  <tr
+                    key={tx.id}
+                    className="hover:bg-surface-container-high/40 transition-colors"
+                  >
+                    <td className="py-3 pr-3 text-outline whitespace-nowrap">
+                      {tx.wallet}
+                    </td>
+                    <td className="py-3 px-3 text-on-surface">{tx.obra}</td>
+                    <td className="py-3 px-3 font-semibold text-secondary whitespace-nowrap tabular-nums">
+                      +{tx.amount} USDC
+                    </td>
+                    <td className="py-3 px-3 text-primary whitespace-nowrap">
+                      {tx.signature}
+                    </td>
+                    <td className="py-3 pl-3 text-right whitespace-nowrap">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                          tx.status === 'LIQUIDADO'
+                            ? 'bg-secondary/10 text-secondary border border-secondary/30'
+                            : 'bg-surface-container-highest text-outline border border-outline-variant/40'
+                        }`}
+                      >
+                        {tx.status}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
-
-          {/* Live distribution preview */}
-          <div className="p-3.5 rounded-lg bg-surface-container border border-outline-variant/50 space-y-2 text-xs">
-            <span className="block font-medium text-on-surface-variant">
-              Prévia da Distribuição ({blinkAmount.toFixed(2)} USDC)
-            </span>
-            {draftSplits.map((split) => (
-              <div key={split.id} className="flex justify-between font-code-sm">
-                <span className="text-on-surface-variant">{split.role}</span>
-                <span className="text-secondary tabular-nums">
-                  +{((blinkAmount * split.percentage) / 100).toFixed(2)} USDC
-                </span>
-              </div>
-            ))}
-          </div>
-
-          <button
-            type="button"
-            onClick={handleSimulateBlink}
-            className="w-full h-10 px-4 rounded-lg bg-surface-container-high border border-tertiary/50 text-tertiary text-sm font-medium hover:bg-tertiary/10 transition-colors inline-flex items-center justify-center gap-2"
-          >
-            <Zap className="w-4 h-4" />
-            <span>Simular Liquidação via Blink</span>
-          </button>
         </section>
       </div>
-
-      {/* Settlement History */}
-      <section className="rounded-xl bg-surface-container-low border border-outline-variant/60 overflow-hidden">
-        <div className="px-5 py-4 border-b border-outline-variant/60">
-          <h2 className="font-headline-sm text-base font-semibold text-on-surface">
-            Histórico de Liquidações ({micropayments.length})
-          </h2>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs font-code-sm">
-            <thead>
-              <tr className="bg-surface-container/60 border-b border-outline-variant/60 text-on-surface-variant">
-                <th className="px-5 py-3">Origem / Agente</th>
-                <th className="px-5 py-3">Obra</th>
-                <th className="px-5 py-3">Protocolo</th>
-                <th className="px-5 py-3">Valor</th>
-                <th className="px-5 py-3 text-right">Status</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-outline-variant/40">
-              {micropayments.map((tx) => (
-                <tr key={tx.id} className="hover:bg-surface-container/40">
-                  <td className="px-5 py-3 text-on-surface">{tx.agentName}</td>
-                  <td className="px-5 py-3 text-on-surface-variant font-body-sm">{tx.workTitle}</td>
-                  <td className="px-5 py-3 text-outline">{tx.protocol}</td>
-                  <td className="px-5 py-3 text-secondary tabular-nums">
-                    +{tx.amountUsdc.toFixed(2)} USDC
-                  </td>
-                  <td className="px-5 py-3 text-right">
-                    <span className="px-2 py-0.5 rounded-full bg-secondary/10 border border-secondary/30 text-secondary">
-                      {tx.status}
-                    </span>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
     </div>
   );
 }
