@@ -543,7 +543,20 @@ async fn isolated_broker_daemon_ap2_e2e_kill_switch_replay_and_presentation_reus
     };
     let my_uid = current_effective_uid().unwrap();
     let state = Arc::new(
-        BrokerDaemonState::open_halted(&db_path, resolver, executor, vec![my_uid]).unwrap(),
+        BrokerDaemonState::open_halted_with_gate(
+            &db_path,
+            resolver,
+            arkhe_gate::Gate {
+                capabilities: vec![arkhe_kernel::capability_for_intent(
+                    &intent,
+                    &policy_binding(),
+                    u64::MAX,
+                )],
+            },
+            executor,
+            vec![my_uid],
+        )
+        .unwrap(),
     );
 
     let admin_listener = bind_restricted_socket(&admin_sock, 0o600).unwrap();
@@ -824,7 +837,21 @@ async fn ap2_autonomous_flow_and_authenticated_profile_combined_mandate_nonce_co
         .disengage_global_kill_switch("os-uid:0", "test-activation", 1)
         .unwrap();
     let executor = rail.executor(keys.broker_receipt.clone());
-    let mut broker = CapabilityBroker::new(ContainmentGate::new(auth_resolver), journal, executor);
+    let mut broker = CapabilityBroker::new(
+        ContainmentGate::with_capability_gate(
+            auth_resolver,
+            arkhe_gate::Gate {
+                capabilities: vec![arkhe_kernel::capability_for_intent(
+                    &intent,
+                    &auth_policy_binding,
+                    u64::MAX,
+                )],
+            },
+            arkhe_kernel::kill_switch_model::EStopState::Nominal,
+        ),
+        journal,
+        executor,
+    );
 
     let evidence = AdmittedPaymentEvidence {
         worker: worker.clone(),
@@ -1162,11 +1189,18 @@ async fn fail_closed_startup_l1_uid_separation_so_peercred_and_uncertain_transpo
 
     // Restart with authorized admin UID and verify transport error preserves UNCERTAIN state.
     let state = Arc::new(
-        BrokerDaemonState::open_halted(
+        BrokerDaemonState::open_halted_with_gate(
             &db_path,
             HostPaymentPolicyResolver {
                 payment_policy,
                 allowed_modules: vec!["ap2-payment-worker".into()],
+            },
+            arkhe_gate::Gate {
+                capabilities: vec![arkhe_kernel::capability_for_intent(
+                    &intent,
+                    &policy_binding(),
+                    u64::MAX,
+                )],
             },
             rail.executor(keys.broker_receipt.clone()),
             vec![my_uid],

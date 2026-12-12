@@ -8,12 +8,15 @@ default-run = "arkhe-runtime"
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-l10n = { path = "../../kernel/arkhe-l10n" }
+arkhe-agi-lean-bridge = { version = "0.1.0", path = "../../kernel/arkhe-agi-lean-bridge" }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
+arkhe-gate = { path = "../../kernel/arkhe-gate" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 arkhe-agent = { path = "../../cognition/arkhe-agent" }
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
 arkhe-cognition-bridge = { path = "../../cognition/arkhe-cognition-bridge" }
+arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
 arkhe-metacognition = { path = "../../cognition/arkhe-metacognition" }
 arkhe-exec-adapter = { path = "../../integration/arkhe-exec-adapter" }
 arkhe-federation-proto = { path = "../../integration/arkhe-federation-proto" }
@@ -35,7 +38,17 @@ uuid.workspace = true
 reqwest.workspace = true
 
 [features]
-default = ["sqlite-dispatch"]
+default = ["sqlite-dispatch", "cognition-full"]
+cognition-full = [
+    "dep:arkhe-cognition-sdk",
+    "dep:arkhe-metacognition",
+    "dep:arkhe-perception",
+    "dep:arkhe-rag",
+    "dep:arkhe-world-model",
+    "dep:arkhe-learning",
+    "dep:arkhe-cognition-bridge",
+    "dep:arkhe-agent",
+]
 sqlite-dispatch = ["arkhe-kernel/sqlite-broker"]
 sqlite-activation = ["arkhe-kernel/sqlite-activation"]
 postgres-integration = []
@@ -61,10 +74,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = "0.26"
 tokio-stream = { version = "0.1", features = ["net"] }
 
-arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
 arkhe-perception = { path = "../../cognition/arkhe-perception" }
 arkhe-rag = { path = "../../cognition/arkhe-rag" }
-arkhe-metacognition = { path = "../../cognition/arkhe-metacognition" }
 arkhe-world-model = { path = "../../cognition/arkhe-world-model" }
 arkhe-learning = { path = "../../cognition/arkhe-learning" }
 

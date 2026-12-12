@@ -86,6 +86,8 @@ async fn main() -> anyhow::Result<()> {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(25),
                 webhook_tolerance_seconds: 300,
+                payment_links: Default::default(),
+                customer_portal_url: None,
             };
             stripe_config.validate()?;
 

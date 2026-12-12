@@ -152,6 +152,7 @@ async fn main() -> anyhow::Result<()> {
                 expect_invariant_version,
                 anchor_checkpoint,
                 anchor_inclusion,
+                pqc_envelope: None,
             });
             println!("{}", serde_json::to_string_pretty(&verdict)?);
             std::process::exit(verdict.exit_code());
@@ -346,6 +347,7 @@ async fn main() -> anyhow::Result<()> {
                     platform,
                     caller_auth,
                     tenant_rosters,
+                    wormgraph: std::sync::Arc::new(arkhe_wormgraph::WormGraph::new()),
                     cloud: arkhe_provenance_mcp::CloudState {
                         oidc,
                         kms_keyring,

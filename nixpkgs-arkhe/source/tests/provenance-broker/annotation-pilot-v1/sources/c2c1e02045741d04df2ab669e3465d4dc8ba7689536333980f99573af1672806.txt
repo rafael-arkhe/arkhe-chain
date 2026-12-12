@@ -1,1 +1,0 @@
-O serviço Atlas migrou para PostgreSQL 16.

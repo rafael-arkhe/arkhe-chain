@@ -1,4 +1,3 @@
 arkhe-barrier::admit returns Release::Held(HoldReason::Unmediated) for every channel.
-arkhe-state::resume returns Resume::Unavailable(UnavailableReason::NotImplemented) for every kind.
-The refinement obligation is: a future proof matches those two functions.
-formal/spec/admit.tla is TLC-checked in CI; Rust-to-TLA+ refinement is not proved here.
+arkhe-state::resume returns Resume::Unavailable for every kind (NotImplemented for Atomic, NotConfigured for unconfigured Journal).
+formal/spec/admit.tla is TLC-checked in CI and validated against deterministic Rust traces via formal/arkhe-tla-trace.

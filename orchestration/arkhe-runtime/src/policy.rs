@@ -214,3 +214,96 @@ pub fn load_runtime_policy_from_env() -> Result<(RuntimePolicyResolver, PolicyBi
 
     RuntimePolicyResolver::from_signed_bundle(bundle, trust_store, min_version, auth_ctx, now)
 }
+
+/// Serializable runtime capability entry converted into [`arkhe_gate::Capability`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeCapabilitySpec {
+    pub principal: String,
+    pub action: String,
+    pub scope: String,
+    pub expires_at: u64,
+}
+
+/// Parse and validate a JSON array of [`RuntimeCapabilitySpec`] into a fail-closed
+/// [`arkhe_gate::Gate`]. Rejects empty lists, blank fields, and already-expired entries.
+pub fn parse_capability_gate_json(raw: &str, now: u64) -> Result<arkhe_gate::Gate, String> {
+    let specs: Vec<RuntimeCapabilitySpec> =
+        serde_json::from_str(raw).map_err(|e| format!("invalid capability gate JSON: {e}"))?;
+    if specs.is_empty() {
+        return Err("capability gate configuration must contain at least one capability".into());
+    }
+    let mut capabilities = Vec::with_capacity(specs.len());
+    for (idx, spec) in specs.into_iter().enumerate() {
+        if spec.principal.trim().is_empty()
+            || spec.action.trim().is_empty()
+            || spec.scope.trim().is_empty()
+        {
+            return Err(format!(
+                "capability entry #{idx} must specify non-empty principal, action, and scope"
+            ));
+        }
+        if spec.expires_at <= now {
+            return Err(format!(
+                "capability entry #{idx} is already expired (expires_at={} <= now={now})",
+                spec.expires_at
+            ));
+        }
+        capabilities.push(arkhe_gate::Capability {
+            principal: spec.principal,
+            action: spec.action,
+            scope: spec.scope,
+            expires_at: spec.expires_at,
+        });
+    }
+    Ok(arkhe_gate::Gate { capabilities })
+}
+
+/// Load and validate the production `arkhe-gate` capability set from environment variables:
+/// - `ARKHE_CAPABILITIES_PATH` or `ARKHE_CAPABILITIES_JSON` (required, non-empty, unexpired)
+pub fn load_capability_gate_from_env() -> Result<arkhe_gate::Gate, String> {
+    let raw = read_env_json("ARKHE_CAPABILITIES_PATH", "ARKHE_CAPABILITIES_JSON")?
+        .ok_or("ARKHE_CAPABILITIES_PATH or ARKHE_CAPABILITIES_JSON is required")?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "system clock before unix epoch".to_string())?
+        .as_secs();
+    parse_capability_gate_json(&raw, now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_gate::{Decision, DenyReason};
+
+    #[test]
+    fn parse_capability_gate_rejects_empty_and_expired_and_accepts_valid() {
+        assert!(parse_capability_gate_json("[]", 100).is_err());
+        assert!(parse_capability_gate_json(
+            r#"[{"principal":"","action":"DraftDocument","scope":"pol-1","expires_at":200}]"#,
+            100
+        )
+        .is_err());
+        assert!(parse_capability_gate_json(
+            r#"[{"principal":"alice","action":"DraftDocument","scope":"pol-1","expires_at":100}]"#,
+            100
+        )
+        .is_err());
+
+        let gate = parse_capability_gate_json(
+            r#"[{"principal":"alice","action":"DraftDocument","scope":"pol-1","expires_at":200}]"#,
+            100,
+        )
+        .expect("valid capability config");
+        assert!(matches!(
+            gate.decide("alice", "DraftDocument", "pol-1", 150),
+            Decision::Allow { .. }
+        ));
+        assert!(matches!(
+            gate.decide("alice", "DraftDocument", "pol-1", 200),
+            Decision::Deny {
+                reason: DenyReason::Expired
+            }
+        ));
+    }
+}

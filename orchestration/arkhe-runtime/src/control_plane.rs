@@ -516,7 +516,18 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
         }
 
         // 3. Run ContainmentGate::authorize_routed_admitted against admitted evidence.
-        let gate = ContainmentGate::new(resolver);
+        let cap_expires = u64::try_from(now).unwrap_or(0).saturating_add(1);
+        let gate = ContainmentGate::with_capability_gate(
+            resolver,
+            arkhe_gate::Gate {
+                capabilities: vec![arkhe_kernel::capability_for_intent(
+                    &req.intent,
+                    &binding,
+                    cap_expires,
+                )],
+            },
+            arkhe_kernel::kill_switch_model::EStopState::Nominal,
+        );
         let authorization_ref = match gate
             .authorize_routed_admitted(
                 &req.intent,

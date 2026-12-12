@@ -597,8 +597,16 @@ async fn concurrent_eight_way_payment_dispatch_runs_in_parallel_under_600ms() {
     };
     let journal = Arc::new(ConcurrentMemoryJournal::default());
     let executor = make_host_payment_executor(provider_url);
+    let capabilities = bundles
+        .iter()
+        .map(|(intent, _)| arkhe_kernel::capability_for_intent(intent, &policy_binding, u64::MAX))
+        .collect();
     let broker = Arc::new(AsyncCapabilityBroker::new(
-        ContainmentGate::new(resolver),
+        ContainmentGate::with_capability_gate(
+            resolver,
+            arkhe_gate::Gate { capabilities },
+            arkhe_kernel::kill_switch_model::EStopState::Nominal,
+        ),
         journal,
         executor,
     ));
@@ -661,7 +669,17 @@ async fn concurrent_eight_way_duplicate_operation_executes_provider_at_most_once
     let journal = Arc::new(ConcurrentMemoryJournal::default());
     let executor = make_host_payment_executor(provider_url);
     let broker = Arc::new(AsyncCapabilityBroker::new(
-        ContainmentGate::new(resolver),
+        ContainmentGate::with_capability_gate(
+            resolver,
+            arkhe_gate::Gate {
+                capabilities: vec![arkhe_kernel::capability_for_intent(
+                    &intent,
+                    &policy_binding,
+                    u64::MAX,
+                )],
+            },
+            arkhe_kernel::kill_switch_model::EStopState::Nominal,
+        ),
         journal,
         executor,
     ));
@@ -745,7 +763,21 @@ async fn provider_failure_leaves_slot_uncertain_without_retrying() {
     };
     let journal = Arc::new(ConcurrentMemoryJournal::default());
     let executor = make_host_payment_executor(provider_url);
-    let broker = AsyncCapabilityBroker::new(ContainmentGate::new(resolver), journal, executor);
+    let broker = AsyncCapabilityBroker::new(
+        ContainmentGate::with_capability_gate(
+            resolver,
+            arkhe_gate::Gate {
+                capabilities: vec![arkhe_kernel::capability_for_intent(
+                    &intent,
+                    &policy_binding,
+                    u64::MAX,
+                )],
+            },
+            arkhe_kernel::kill_switch_model::EStopState::Nominal,
+        ),
+        journal,
+        executor,
+    );
 
     let first_err = broker
         .execute_payment(&intent, &worker, &policy_binding, evidence.as_ref())

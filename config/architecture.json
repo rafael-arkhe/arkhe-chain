@@ -16,6 +16,7 @@
     "integration/arkhe-federation-proto",
     "kernel/arkhe-core",
     "kernel/arkhe-l10n",
+    "kernel/arkhe-agi-lean-bridge",
     "kernel/arkhe-gate",
     "kernel/arkhe-kernel",
     "kernel/arkhe-chain",
@@ -41,13 +42,15 @@
     "orchestration/arkhe-safety-daemon",
     "storage/sql/crates/arkhe-sql",
     "storage/sql/crates/arkhe-sql-migrate",
+    "verification/crates/arkhe-mmr",
     "verification/crates/arkhe-verify-core",
     "verification/crates/arkhe-verify-cli",
     "verification/crates/arkhe-verify-wasm",
     "verification/crates/arkhe-license-issuer",
     "verification/arkhe-native-control-lab",
     "integrations/arkhe-python-runtime/bridge",
-    "apps/arkhe-ask"
+    "apps/arkhe-ask",
+    "formal/arkhe-tla-trace"
   ],
   "skeleton_members": [
     "barrier/arkhe-barrier",
@@ -277,13 +280,6 @@
       "authority": false
     },
     {
-      "id": "history",
-      "path": "archive",
-      "layer": "history",
-      "status": "excluded-from-active-build",
-      "authority": false
-    },
-    {
       "id": "chladni-dashboard",
       "path": "apps/chladni-dashboard",
       "layer": "surface",
@@ -449,7 +445,7 @@
     {
       "id": "runtime-does-not-release",
       "from_members": ["orchestration/arkhe-runtime"],
-      "forbids": ["arkhe-barrier", "arkhe-state", "arkhe-gate"]
+      "forbids": ["arkhe-barrier", "arkhe-state"]
     },
     {
       "id": "policy-does-not-record",
@@ -479,7 +475,7 @@
   "receipt": {
     "file": "orchestration/arkhe-runtime/src/lib.rs",
     "function": "commit_proposed_work",
-    "forbids": ["Command", "std::process", "tokio::process", "arkhe_barrier", "arkhe_gate", "arkhe_state"]
+    "forbids": ["Command", "std::process", "tokio::process", "arkhe_barrier", "arkhe_state"]
   },
   "unwired_sources": {
     "trees": ["kernel/arkhe-kernel/src", "kernel/arkhe-core/src", "governance/arkhe-governance/src"],

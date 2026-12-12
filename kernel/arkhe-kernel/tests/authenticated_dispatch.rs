@@ -237,7 +237,17 @@ fn broker(
     fail: bool,
 ) -> CapabilityBroker<AuthenticatedResolver<Allow>, SqliteDispatchJournal, Effect> {
     CapabilityBroker::new(
-        ContainmentGate::new(AuthenticatedResolver::new(Allow, f.ctx.clone())),
+        ContainmentGate::with_capability_gate(
+            AuthenticatedResolver::new(Allow, f.ctx.clone()),
+            arkhe_gate::Gate {
+                capabilities: vec![arkhe_kernel::capability_for_intent(
+                    &f.intent,
+                    &f.policy,
+                    u64::MAX,
+                )],
+            },
+            arkhe_kernel::kill_switch_model::EStopState::Nominal,
+        ),
         SqliteDispatchJournal::open(path).unwrap(),
         Effect {
             calls,
@@ -337,7 +347,17 @@ fn panic_after_external_effect_cannot_redispatch() {
     let path = db();
     let calls = Arc::new(AtomicUsize::new(0));
     let mut b = CapabilityBroker::new(
-        ContainmentGate::new(AuthenticatedResolver::new(Allow, f.ctx.clone())),
+        ContainmentGate::with_capability_gate(
+            AuthenticatedResolver::new(Allow, f.ctx.clone()),
+            arkhe_gate::Gate {
+                capabilities: vec![arkhe_kernel::capability_for_intent(
+                    &f.intent,
+                    &f.policy,
+                    u64::MAX,
+                )],
+            },
+            arkhe_kernel::kill_switch_model::EStopState::Nominal,
+        ),
         SqliteDispatchJournal::open(&path).unwrap(),
         Effect {
             calls: calls.clone(),
@@ -493,7 +513,17 @@ fn process_crash_child() {
     let f = fixture_at(3, now);
     let marker = path.with_extension("effect");
     let mut broker = CapabilityBroker::new(
-        ContainmentGate::new(AuthenticatedResolver::new(Allow, f.ctx.clone())),
+        ContainmentGate::with_capability_gate(
+            AuthenticatedResolver::new(Allow, f.ctx.clone()),
+            arkhe_gate::Gate {
+                capabilities: vec![arkhe_kernel::capability_for_intent(
+                    &f.intent,
+                    &f.policy,
+                    u64::MAX,
+                )],
+            },
+            arkhe_kernel::kill_switch_model::EStopState::Nominal,
+        ),
         SqliteDispatchJournal::open(&path).unwrap(),
         Abort(marker),
     );
