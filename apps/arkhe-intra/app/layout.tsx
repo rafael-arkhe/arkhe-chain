@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import { Providers } from '@/components/providers';
 import { Shell } from '@/components/shell';
+import '@arkhe/ui-tokens/tokens.css';
 import './globals.css';
 import './refinements.css';
 import './credentials.css';

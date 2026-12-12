@@ -1,16 +1,30 @@
 'use client';
-import Link from 'next/link';
 import { createContext, useContext } from 'react';
-import { usePathname } from 'next/navigation';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Building2, Fingerprint, Settings2, ScanLine } from 'lucide-react';
 import { api } from '@/lib/client';
 import type { EnterpriseState, Persona, Preferences } from '@/lib/enterprise-types';
 
-type Context = { data: EnterpriseState; persona: Persona; save: (value: Preferences) => void; saving: boolean };
+type Context = {
+  data: EnterpriseState;
+  persona: Persona;
+  save: (value: Preferences) => void;
+  saving: boolean;
+};
+
 const EnterpriseContext = createContext<Context | null>(null);
-export function useEnterprise() { const value = useContext(EnterpriseContext); if (!value) throw new Error('EnterpriseProvider ausente.'); return value; }
-export function useVocabulary() { const { persona } = useEnterprise(); return (key: string) => persona.vocabulary[key] || key; }
+
+export function useEnterprise() {
+  const value = useContext(EnterpriseContext);
+  if (!value) throw new Error('EnterpriseProvider ausente.');
+  return value;
+}
+
+export function useVocabulary() {
+  const { persona } = useEnterprise();
+  return (key: string) => persona.vocabulary[key] || key;
+}
+
 export function EnterpriseProvider({ children }: { children: React.ReactNode }) {
   const queryClient = useQueryClient(), path = usePathname();
   const query = useQuery({ queryKey: ['enterprise'], queryFn: () => api<EnterpriseState>('enterprise') });
