@@ -1,14 +1,15 @@
-use arkhe_pix_bcb::certificates::{
-    CertificateError, CertificateRegistry, Environment, Purpose, Registration,
+use arkhe_pix_bcb_native::certificates::{
+    Environment, NativeCertificateError as CertificateError,
+    NativeCertificateRegistry as CertificateRegistry, Purpose, Registration,
 };
-use arkhe_pix_bcb::psp::{
+use arkhe_pix_bcb_native::psp::{
     CobCalendario, CobDevedor, CobInfoAdicional, CobRequest, CobStatus, CobValor, PspHttpRequest,
     PspHttpResponse, PspTransport, TransportError,
 };
-use arkhe_pix_bcb::signer::{
+use arkhe_pix_bcb_native::signer::{
     KmsMessageSigner, KmsSigningBackend, MessageSigner, SignerError, SigningAlgorithm,
 };
-use arkhe_pix_bcb::{BcbClient, BcbError};
+use arkhe_pix_bcb_native::{NativeBcbClient as BcbClient, NativeBcbError as BcbError};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -102,19 +103,20 @@ impl PspTransport for MockTransport {
 
 fn sample_cob_request() -> CobRequest {
     CobRequest {
+        txid: None,
         calendario: CobCalendario { expiracao: 3600 },
         devedor: Some(CobDevedor {
             nome: "Maria Silva".into(),
             cpf: Some("12345678901".into()),
             cnpj: None,
         }),
-        valor: CobValor::from_cents(12_500),
+        valor: CobValor::from_cents(12_500).unwrap(),
         chave: "7d9f0335-8dcc-4054-9bf9-0dbd61d36906".into(),
         solicitacao_pagador: Some("Pedido #42".into()),
-        info_adicionais: vec![CobInfoAdicional {
+        info_adicionais: Some(vec![CobInfoAdicional {
             nome: "Pedido".into(),
             valor: "42".into(),
-        }],
+        }]),
     }
 }
 
@@ -317,7 +319,9 @@ fn create_cob_fails_closed_on_invalid_request_http_error_or_malformed_response()
     })));
     let client = BcbClient::new("https://psp.example.com/pix/v2").with_transport(transport.clone());
     let mut bad_req = sample_cob_request();
-    bad_req.valor = CobValor::from_cents(0);
+    bad_req.valor = CobValor {
+        original: "0.00".into(),
+    };
     assert!(matches!(
         client.create_cob(&registry, &certpic_fp, Environment::Pix, 2_000, &bad_req),
         Err(BcbError::InvalidRequest(_))

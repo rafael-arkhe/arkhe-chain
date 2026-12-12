@@ -1,13 +1,14 @@
 use arkhe_core::CanonicalEncode;
 use arkhe_kernel::ContainmentGate;
 use arkhe_runtime::{
+    ap2_role_connector::build_ap2_role_router_from_env,
     control_plane::{
         self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
         PgBrokerDispatchEnqueue,
     },
-    run_report::{self, RunEndpoint},
-    task_admission::{self, TaskEndpoint},
-    Runtime, WorkCommitError,
+    policy::load_runtime_policy_from_env,
+    server::{build_router, LiveState},
+    Runtime,
 };
 use arkhe_verify_core::absence::ExpectationSpec;
 use arkhe_wormgraph::{
@@ -88,6 +89,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if actor.trim().is_empty() {
         return Err("ARKHE_ACTOR is required".into());
     }
+    let (policy_resolver, policy) =
+        load_runtime_policy_from_env().map_err(std::io::Error::other)?;
     let tenant_id = env::var("ARKHE_TENANT_ID")?;
     let db_url = env::var("DATABASE_URL")?;
     let store = Arc::new(
@@ -124,37 +127,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         token: token.clone(),
         actor: actor.clone(),
     }));
-    let runs = run_report::router(Arc::new(RunEndpoint {
-        store: store.clone(),
-        token: token.clone(),
-        actor: actor.clone(),
-    }));
-    // A development profile, exactly as unproven as the policy below: one task
-    // class, one invariant, written in the binary. A real deployment supplies a
-    // signed profile and does not hardcode which invariant may stand as the
-    // analysis for which transition.
-    let tasks = task_admission::router(Arc::new(TaskEndpoint {
-        store: store.clone(),
-        token: token.clone(),
-        actor: actor.clone(),
-        registry: Registry::new().with(Box::new(NoDirectIdentifier)),
-        profile: InvariantProfile {
-            policy_id: "exec-adapter-dev-v1".into(),
-            version: 1,
-            allowed: vec![(
-                WorkIntentType::Publish,
-                "invariant.no-direct-identifier".into(),
-            )],
-        },
-    }));
-    let policy = PolicyBinding {
-        policy_id: "development-unprotected-v1".into(),
-        version: 1,
-        policy_digest: Digest32::blake3(
-            b"AKG:DEV-POLICY:v0-REF\0",
-            b"DraftDocument|QueryKnowledgeBase|Simulate",
-        ),
-    };
     let api_token_for_mount = token.clone();
     let actor_for_mount = actor.clone();
     let store_for_mount = store.clone();
@@ -169,18 +141,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         retention: retention_policy,
         dispatch: None,
     });
-    let app = arkhe_runtime::http_routes::versioned_routes(
-        get(health),
-        post(commit),
-        get(read),
-        get(object),
-        get(retention),
-    )
-    .with_state(state)
-    .merge(control_plane_routes)
-    .merge(runs)
-    .merge(tasks)
-    .layer(DefaultBodyLimit::max(262144));
+    let app = build_router(state).merge(control_plane_routes);
+
+    let app = match build_ap2_role_router_from_env(&api_token_for_mount)
+        .map_err(std::io::Error::other)?
+    {
+        Some((role_url, ap2_router)) => {
+            println!("Mounted /v1/ap2/* role connector proxy (upstream={role_url})");
+            app.merge(ap2_router)
+        }
+        None => app,
+    };
 
     #[cfg(feature = "sqlite-activation")]
     let app = match arkhe_runtime::solana_swap_gateway::build_router_from_env(&api_token_for_mount)
