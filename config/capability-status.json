@@ -64,11 +64,11 @@
     },
     {
       "id": "historical-calibration",
-      "status": "SYNTHETIC_CONTRACT_TESTED",
-      "source": "cognition/arkhe-metacognition/src/self_model.rs",
+      "status": "PROJECTION_AND_POSTGRES_E2E_TESTED",
+      "source": "cognition/arkhe-metacognition/src/self_model.rs; orchestration/arkhe-runtime/src/calibration.rs",
       "specification": "docs/METACOGNITION-CALIBRATION.md",
-      "claim": "Descriptive Brier/ECE for host-authenticated resolved cohorts; no prospective confidence, host ingestion or demonstrated RSI",
-      "validation": "cognition/arkhe-metacognition/tests/calibration.rs"
+      "claim": "Descriptive Brier/ECE with append-only PostgreSQL projection tables (calibration_pairs, calibration_snapshots), HostAdmission-validated native/Intra ingestion, and constant-time digest-verified assess_with_snapshot; no automatic approval, policy relaxation, or demonstrated RSI",
+      "validation": "cognition/arkhe-metacognition/tests/calibration.rs; orchestration/arkhe-runtime/tests/calibration_postgres.rs"
     },
     {
       "id": "mmr-anchor-devnet",

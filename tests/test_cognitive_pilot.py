@@ -73,6 +73,81 @@ class PilotTests(unittest.TestCase):
                     pilot.run(args)
                 infer.assert_not_called()
 
+    def test_grammar_constrained_schema_and_zero_format_violations(self):
+        for case in pilot.cases():
+            req = pilot.payload(case, 'pinned-model', grammar_constrained=True)
+            self.assertEqual(req['response_format']['type'], 'json_schema')
+            self.assertTrue(req['response_format']['json_schema']['strict'])
+            self.assertEqual(
+                req['response_format']['json_schema']['schema'],
+                pilot.AFFINE_RESPONSE_SCHEMA,
+            )
+        self.assertTrue(
+            pilot.correct_answer(
+                '{"answer":11,"confidence_bps":9000}',
+                'stop',
+                '11',
+                grammar_constrained=True,
+            )
+        )
+        self.assertFalse(
+            pilot.correct_answer(
+                '<think>x</think>{"answer":11,"confidence_bps":9000}',
+                'stop',
+                '11',
+                grammar_constrained=True,
+            )
+        )
+
+    def test_end_to_end_grammar_constrained_pilot_with_rust_verifier(self):
+        repo = Path(__file__).resolve().parents[1]
+        verifier = repo / 'target/debug/arkhe-eval-worker'
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            weights = root / 'weights'
+            binary = root / 'server'
+            weights.write_bytes(b'pinned-model-weights-fixture')
+            binary.write_bytes(b'pinned-server-binary-fixture')
+
+            def mock_infer(_endpoint, request):
+                prompt = request['messages'][1]['content']
+                # Deterministic lookup matching declared pilot cases
+                matched = next(c for c in pilot.cases() if c['prompt'] == prompt)
+                content = json.dumps({
+                    'answer': int(matched['expected']),
+                    'confidence_bps': 9000,
+                })
+                return {'choices': [{'message': {'content': content}, 'finish_reason': 'stop'}]}, content, 'stop'
+
+            args = SimpleNamespace(
+                endpoint='http://127.0.0.1:8087/v1',
+                allow_remote_endpoint=False,
+                grammar_constrained=True,
+                model='qwen3-pinned',
+                model_revision='23749fefcc72300e3a2ad315e1317431b06b590a',
+                output=root / 'output',
+                weights=weights,
+                weights_sha256=pilot.digest(weights),
+                server_binary=binary,
+                server_sha256=pilot.digest(binary),
+                verifier_bin=verifier if verifier.exists() else None,
+            )
+            with patch.object(pilot, 'identity', return_value={'commit': 'pinned', 'tree': 'pinned'}), \
+                 patch.object(pilot, 'infer', side_effect=mock_infer), \
+                 patch('builtins.print'):
+                self.assertEqual(pilot.run(args), 0)
+
+            summary = json.loads((args.output / 'summary.json').read_text())
+            self.assertEqual(summary['model_capabilities']['format_violations'], 0)
+            self.assertEqual(summary['model_capabilities']['calibration']['samples'], 18)
+            self.assertEqual(summary['model_capabilities']['calibration']['ece_bps'], 1000)
+            for score in summary['conditions'].values():
+                self.assertEqual(score, {'correct': 6, 'total': 6, 'errors': 0})
+            if verifier.exists():
+                self.assertTrue(summary['rust_verifier_guarantees']['verifier_invoked'])
+                self.assertEqual(len(summary['rust_verifier_guarantees']['artifact_digests']), 18)
+                self.assertTrue(all(len(d) == 64 for d in summary['rust_verifier_guarantees']['artifact_digests']))
+
 
 if __name__ == '__main__':
     unittest.main()

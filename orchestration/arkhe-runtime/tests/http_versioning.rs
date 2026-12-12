@@ -1,5 +1,5 @@
 //! HTTP route contract with test handlers; no assertion about PostgreSQL uptime.
-use arkhe_runtime::http_routes::versioned_routes;
+use arkhe_runtime::http_routes::{calibration_routes, versioned_routes};
 use axum::{
     body::{to_bytes, Body},
     http::{HeaderMap, Request, StatusCode},
@@ -75,4 +75,48 @@ async fn v1_and_legacy_routes_share_method_and_authentication_contract() {
         .await
         .unwrap();
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn calibration_routes_enforce_method_and_authentication_contract() {
+    let app = calibration_routes(
+        post(guarded),
+        post(guarded),
+        post(guarded),
+        get(guarded),
+        post(guarded),
+    );
+    for (method, path) in [
+        ("POST", "/v1/calibration/predictions"),
+        ("POST", "/v1/calibration/outcomes"),
+        ("POST", "/v1/calibration/pairs"),
+        ("GET", "/v1/calibration/cohorts/cohort-digest/snapshot"),
+        ("POST", "/v1/calibration/assess"),
+    ] {
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED, "{path}");
+        let accepted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", "Bearer synthetic-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK, "{path}");
+    }
 }
