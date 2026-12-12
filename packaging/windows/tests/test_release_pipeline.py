@@ -7,6 +7,8 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
+import xml.etree.ElementTree as ET
 
 WINDOWS_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = WINDOWS_DIR.parents[1]
@@ -118,6 +120,85 @@ class WindowsReleaseManifestTests(unittest.TestCase):
         self.assertIn("--require-signing", workflow_text)
         for binary in ("Arkhe.exe", "arkhe-cli.exe", "bin/arkhe-ollama.exe", "bin/arkhe-verify.exe"):
             self.assertIn(binary, workflow_text)
+
+    def test_to_msi_version_strips_prerelease_and_enforces_bounds(self) -> None:
+        self.assertEqual(win_build.to_msi_version("0.1.0"), "0.1.0")
+        self.assertEqual(win_build.to_msi_version("0.2.0-rc.1"), "0.2.0")
+        self.assertEqual(win_build.to_msi_version("1.4.0-beta.2"), "1.4.0")
+        self.assertEqual(win_build.to_msi_version("255.255.65535-alpha.1"), "255.255.65535")
+
+        for invalid in (
+            "256.0.0",
+            "0.256.0",
+            "0.0.65536",
+            "256.0.0-rc.1",
+            "v0.1.0",
+            "0.1",
+            "invalid",
+        ):
+            with self.subTest(version=invalid):
+                with self.assertRaises(ValueError):
+                    win_build.to_msi_version(invalid)
+
+    def test_installer_uses_numeric_msi_version_and_allows_same_version_upgrades(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dist = root / "dist" / "Arkhe-0.2.0-rc.1-windows-x64"
+            dist.mkdir(parents=True)
+            (dist / "Arkhe.exe").write_bytes(b"MZ")
+
+            with (
+                mock.patch.object(win_build, "ROOT", root),
+                mock.patch.object(win_build, "DIST", dist),
+                mock.patch.object(win_build, "VERSION", "0.2.0-rc.1"),
+                mock.patch.object(win_build, "run") as mock_run,
+            ):
+                win_build.installer("wix.exe")
+
+            wxs_path = root / "ops/local/packaging/Arkhe.wxs"
+            self.assertTrue(wxs_path.is_file())
+            ns = {"w": "http://wixtoolset.org/schemas/v4/wxs"}
+            tree = ET.parse(wxs_path)
+            package = tree.getroot().find("w:Package", ns)
+            self.assertIsNotNone(package)
+            assert package is not None
+            self.assertEqual(package.attrib["Version"], "0.2.0")
+            major_upgrade = package.find("w:MajorUpgrade", ns)
+            self.assertIsNotNone(major_upgrade)
+            assert major_upgrade is not None
+            self.assertEqual(major_upgrade.attrib.get("AllowSameVersionUpgrades"), "yes")
+
+            mock_run.assert_called_once_with(
+                "wix.exe",
+                "build",
+                wxs_path,
+                "-arch",
+                "x64",
+                "-pdbtype",
+                "none",
+                "-o",
+                root / "dist" / "Arkhe-0.2.0-rc.1-windows-x64.msi",
+            )
+
+    def test_windows_release_workflow_verification_paths_and_fail_closed_installers(self) -> None:
+        workflow_text = (REPO_ROOT / ".github/workflows/windows-release.yml").read_text(encoding="utf-8")
+        self.assertIn('$extracted = "$env:RUNNER_TEMP/verify-extract/$distName"', workflow_text)
+        self.assertNotIn("$distName/$distName", workflow_text)
+        self.assertIn("dist/velopack/ArkheIntra-$env:ARKHE_RELEASE_CHANNEL-Setup.exe", workflow_text)
+        self.assertNotIn("dist/velopack/Arkhe-$env:ARKHE_RELEASE_CHANNEL-Setup.exe", workflow_text)
+        self.assertIn("if (-not (Test-Path $installer))", workflow_text)
+
+    def test_windows_msi_workflow_has_no_tag_triggers_or_legacy_pfx_signing(self) -> None:
+        workflow_text = (REPO_ROOT / ".github/workflows/windows-msi.yml").read_text(encoding="utf-8")
+        on_section = workflow_text.split("jobs:")[0]
+        self.assertIn("branches: [main]", on_section)
+        self.assertIn("pull_request:", on_section)
+        self.assertIn("workflow_dispatch:", on_section)
+        self.assertNotIn("tags:", on_section)
+        self.assertNotIn("v*", on_section)
+        self.assertNotIn("WINDOWS_CERT_PFX_BASE64", workflow_text)
+        self.assertNotIn("WINDOWS_CERT_PASSWORD", workflow_text)
+        self.assertNotIn("arkhe-codesign.pfx", workflow_text)
 
 
 if __name__ == "__main__":

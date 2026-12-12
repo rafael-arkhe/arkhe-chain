@@ -82,6 +82,7 @@ fn write_header_body(out: &mut Vec<u8>, header: &BlockHeader) {
     push_str(out, &header.proposer);
 }
 
+/// Canonical public preimage covered by a block proposer's signature.
 pub fn proposer_message(block: &Block) -> Vec<u8> {
     let mut out = b"AKG:CHAIN:PROPOSER:v1\0".to_vec();
     write_header_body(&mut out, &block.header);

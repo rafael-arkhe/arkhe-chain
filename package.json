@@ -18,7 +18,7 @@
     "verify:wasm": "python scripts/build_verifier.py",
     "ensure:wasm": "node scripts/ensure_verifier_wasm.mjs",
     "verify:vectors": "python verification/scripts/verify-vectors.py",
-    "test": "pnpm ensure:wasm && pnpm -r test",
+    "test": "pnpm ensure:wasm && pnpm --filter @arkhe/i18n-pt-br build && pnpm -r test",
     "test:e02": "node --test scripts/e02_memo_commitment.test.mjs scripts/e02_mmr.test.mjs scripts/e02_verify.test.mjs scripts/e02_anchor.test.mjs",
     "dev:preflight": "pnpm --filter @arkhe/preflight-ui dev",
     "dev:melodic": "pnpm --filter @arkhe/melodic-lab dev",

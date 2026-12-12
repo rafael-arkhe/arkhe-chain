@@ -13,6 +13,10 @@ pub fn commitment(domain: &[u8], value: &impl Serialize) -> Digest32 {
 
 pub const SBOM_ORIGIN_DOMAIN: &[u8] = b"AKG:LICENSE:SBOM-ORIGIN:v1\0";
 
+fn default_sbom_issuer_threshold() -> u16 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SbomIssuerSignature {
@@ -106,10 +110,6 @@ pub struct ZkSpdxReceipt {
     pub prover_signature_hex: String,
 }
 
-fn default_sbom_issuer_threshold() -> u16 {
-    1
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LicensePolicy {
@@ -118,14 +118,14 @@ pub struct LicensePolicy {
     pub obligations: BTreeMap<String, BTreeSet<String>>,
     pub permitted_obligations: BTreeSet<String>,
     pub require_zk: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zk_config: Option<ZkLicenseConfig>,
     /// Pinned Ed25519 verifying keys of trusted SBOM issuers (`key_id -> [u8; 32]`).
     #[serde(default)]
     pub trusted_sbom_issuers: BTreeMap<String, [u8; 32]>,
     /// Minimum distinct issuer signatures required from `trusted_sbom_issuers`.
     #[serde(default = "default_sbom_issuer_threshold")]
     pub sbom_issuer_threshold: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zk_config: Option<ZkLicenseConfig>,
 }
 impl LicensePolicy {
     pub fn digest(&self) -> Digest32 {

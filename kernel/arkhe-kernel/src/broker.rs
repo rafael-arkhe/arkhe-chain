@@ -130,17 +130,6 @@ pub trait CapabilityExecutor {
     ) -> Result<Vec<u8>, String> {
         Err("executor lacks authenticated parameter adapter".into())
     }
-    /// Optional idempotent upstream status probe keyed by deterministic operation ID.
-    /// Defaults to `None` (no status probe available; reconciler escalates to manual).
-    fn probe_status(
-        &mut self,
-        _caller: &str,
-        _operation_id: Digest32,
-        _binding: Digest32,
-    ) -> Option<Result<UpstreamStatus, String>> {
-        None
-    }
-
     /// Executes an AP2 payment strictly from the gate-verified `PaymentExecution`
     /// fields (`network`, `payee`, `currency`, `amount_minor`, `instrument_digest`)
     /// rather than raw agent parameters.
@@ -150,6 +139,16 @@ pub trait CapabilityExecutor {
         _execution: &arkhe_core::formal_proof::PaymentExecution,
     ) -> Result<Vec<u8>, String> {
         self.execute(intent)
+    }
+    /// Optional idempotent upstream status probe keyed by deterministic operation ID.
+    /// Defaults to `None` (no status probe available; reconciler escalates to manual).
+    fn probe_status(
+        &mut self,
+        _caller: &str,
+        _operation_id: Digest32,
+        _binding: Digest32,
+    ) -> Option<Result<UpstreamStatus, String>> {
+        None
     }
 }
 
@@ -218,7 +217,7 @@ impl<R: PolicyResolver, X: CapabilityExecutor>
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn reconcile_uncertain_with_verdict(
+    pub fn reconcile_uncertain_verdict(
         &mut self,
         caller: &str,
         operation: Digest32,
