@@ -2,6 +2,11 @@
 # (AI/RAG/billing/gov-worker) does not apply to this repository layout.
 name: security
 on: [push, pull_request, workflow_dispatch]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
