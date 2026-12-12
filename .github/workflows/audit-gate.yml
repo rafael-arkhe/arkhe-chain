@@ -35,7 +35,7 @@ jobs:
       - name: Install demo verifier dependency
         run: python -m pip install -r scripts/requirements-demo.txt
       - name: Build ledger demo and public verifier
-        run: cargo build --locked --example delegated_audit_ledger
+        run: cargo build --locked -p arkhe-chain --example delegated_audit_ledger
       - name: Test delegation and adversarial evidence
         shell: bash
         run: python -B -m unittest discover -s tests -p test_delegated_audit.py -v > "$RUNNER_TEMP/delegated-adversarial.log" 2>&1
@@ -75,7 +75,7 @@ jobs:
     env:
       TESTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ env.TESTED_COMMIT }}
       - name: Install matching Rust toolchain
