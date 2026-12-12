@@ -74,6 +74,7 @@ rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio-rustls = "0.26"
 tokio-stream = { version = "0.1", features = ["net"] }
+arkhe-safety-daemon = { path = "../arkhe-safety-daemon" }
 
 arkhe-perception = { path = "../../cognition/arkhe-perception" }
 arkhe-rag = { path = "../../cognition/arkhe-rag" }
