@@ -20,3 +20,17 @@ python3 tools/scripts/check_ptbr_hygiene.py
 ```
 
 Workflow de CI: job `ptbr-hygiene` em `.github/workflows/ci.yml`.
+
+## Gate de CI do `arkhe-chain` (`.github/workflows/arkhe-chain-gate.yml`)
+
+Todos os jobs de `.github/workflows/arkhe-chain-gate.yml` rodam em modo estrito (*fail-closed*), incluindo a matriz completa `chain-suite` em `ubuntu-latest` e `windows-latest`.
+
+Execute localmente antes de abrir um pull request:
+
+```bash
+cargo test --locked -p arkhe-chain --test c1_reorg -- --nocapture
+cargo test --locked -p arkhe-chain --test audit_bundle -- --nocapture
+cargo test --locked -p arkhe-chain --test rekor_fixture -- --nocapture
+cargo test --locked -p arkhe-chain --test c2_canonical_vote -- --nocapture
+cargo test --locked -p arkhe-chain -- --test-threads=1
+```

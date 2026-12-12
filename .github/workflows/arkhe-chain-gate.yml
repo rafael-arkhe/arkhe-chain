@@ -64,10 +64,9 @@ jobs:
       - name: C2 canonical vote tests
         run: cargo test --locked -p arkhe-chain --test c2_canonical_vote -- --nocapture
 
-  # Full A1-thread suite; does not block C2 binary #1 (ubuntu p2p flake documented in homologacao).
+  # Full A1-thread suite; blocking on both ubuntu-latest and windows-latest.
   chain-suite:
     name: Full arkhe-chain suite (${{ matrix.os }})
-    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
