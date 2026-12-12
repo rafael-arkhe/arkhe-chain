@@ -1,0 +1,143 @@
+{
+  "schema_version": "humanoid-conformance-report/v1",
+  "report_type": "component_conformance_audit",
+  "task_id": "task-3-audit-mgate",
+  "generated_at_utc": "2026-12-12T06:45:00Z",
+  "target": {
+    "component": "MetacognitiveGate",
+    "repository": "rafael-arkhe/arkhe-chain",
+    "branch": "main",
+    "commit_sha": "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a",
+    "primary_files": [
+      "cognition/arkhe-runtime/arkhe_runtime/gate.py",
+      "cognition/arkhe-metacognition/src/lib.rs",
+      "cognition/arkhe-metacognition/src/self_model.rs"
+    ]
+  },
+  "specification": {
+    "document_path": "docs/humanoid/architecture-spec-v1.md",
+    "document_status": "PUBLISHED",
+    "invariant_range": "MG-1..MG-7"
+  },
+  "executive_summary": {
+    "overall_status": "FAIL",
+    "blocks_deploy": true,
+    "counts": {
+      "total": 7,
+      "PASS": 1,
+      "FAIL": 6,
+      "NOT_VERIFIED": 0
+    },
+    "summary_text": "Bloqueador de release MG-6 fechado na Onda 1 com limiares imutáveis e rejeição REJECTED_AUTHORITY_VIOLATION verificada por testes automatizados. Invariantes MG-1..MG-5 e MG-7 permanecem abertas para a Onda 2."
+  },
+  "invariants": [
+    {
+      "id": "MG-1",
+      "title": "Recálculo independente de delta_norm a partir dos pesos reais",
+      "requirement": "delta_norm deve ser recalculado a partir dos pesos reais antes/depois; divergências devem retornar REJECTED_FALSIFIED_METRICS.",
+      "status": "FAIL",
+      "severity": "critical",
+      "blocks_deploy": false,
+      "wave": 2,
+      "evidence": {
+        "files": [
+          "cognition/arkhe-runtime/arkhe_runtime/gate.py"
+        ],
+        "notes": "Pendente recálculo independente de norma L2 sobre pesos reais na Onda 2."
+      }
+    },
+    {
+      "id": "MG-2",
+      "title": "Rejeição de NaN, +-inf e valores negativos nos 3 limites",
+      "requirement": "NaN, +inf, -inf e negativos devem ser rejeitados com REJECTED_INVALID_METRICS.",
+      "status": "FAIL",
+      "severity": "high",
+      "blocks_deploy": false,
+      "wave": 2,
+      "evidence": {
+        "files": [
+          "cognition/arkhe-runtime/arkhe_runtime/gate.py"
+        ],
+        "notes": "Pendente padronização do código REJECTED_INVALID_METRICS nos 3 limites na Onda 2."
+      }
+    },
+    {
+      "id": "MG-3",
+      "title": "Orçamento cumulativo de delta_norm por janela",
+      "requirement": "Manter acumulador auditável de delta_norm e rejeitar excessos com REJECTED_CUMULATIVE_BUDGET_EXCEEDED.",
+      "status": "FAIL",
+      "severity": "high",
+      "blocks_deploy": false,
+      "wave": 2,
+      "evidence": {
+        "files": [
+          "cognition/arkhe-runtime/arkhe_runtime/gate.py"
+        ],
+        "notes": "Pendente acumulador cumulativo persistente na Onda 2."
+      }
+    },
+    {
+      "id": "MG-4",
+      "title": "Vinculação de model_hash_before ao predecessor ativo",
+      "requirement": "Verificar correspondência exata com o hash do modelo predecessor ativo; divergência retorna REJECTED_STALE_PREDECESSOR.",
+      "status": "FAIL",
+      "severity": "high",
+      "blocks_deploy": false,
+      "wave": 2,
+      "evidence": {
+        "files": [
+          "cognition/arkhe-runtime/arkhe_runtime/gate.py"
+        ],
+        "notes": "Pendente rastreamento de model_hash_before na Onda 2."
+      }
+    },
+    {
+      "id": "MG-5",
+      "title": "Prevenção de replay de aprovação para o mesmo predecessor",
+      "requirement": "Reuso de proposal_id ou aprovação contra o mesmo predecessor retorna REJECTED_APPROVAL_REPLAY.",
+      "status": "FAIL",
+      "severity": "high",
+      "blocks_deploy": false,
+      "wave": 2,
+      "evidence": {
+        "files": [
+          "cognition/arkhe-runtime/arkhe_runtime/gate.py"
+        ],
+        "notes": "Pendente registro de nonces de aprovação consumidos na Onda 2."
+      }
+    },
+    {
+      "id": "MG-6",
+      "title": "Imutabilidade do gate contra propostas de automodificação",
+      "requirement": "O MetacognitiveGate não pode ser modificado por proposta nem ter limiares alterados em tempo de execução; qualquer tentativa retorna REJECTED_AUTHORITY_VIOLATION.",
+      "status": "PASS",
+      "severity": "critical",
+      "blocks_deploy": true,
+      "wave": 1,
+      "evidence": {
+        "files": [
+          "cognition/arkhe-runtime/arkhe_runtime/gate.py",
+          "cognition/arkhe-metacognition/src/lib.rs",
+          "tests/test_humanoid_conformance_gate.py"
+        ],
+        "command": "python3 -m unittest discover -s tests -p test_humanoid_conformance_gate.py -v",
+        "notes": "Limiares congelados após construção e propostas mirando o gate/contenção/safety plane rejeitadas com REJECTED_AUTHORITY_VIOLATION."
+      }
+    },
+    {
+      "id": "MG-7",
+      "title": "Geração de proof_hash SHA-256 canônico e determinístico",
+      "requirement": "Cada decisão deve emitir proof_hash SHA-256 canônico e determinístico sobre todos os campos da proposta e veredito.",
+      "status": "FAIL",
+      "severity": "high",
+      "blocks_deploy": false,
+      "wave": 2,
+      "evidence": {
+        "files": [
+          "cognition/arkhe-runtime/arkhe_runtime/gate.py"
+        ],
+        "notes": "Pendente emissão de proof_hash SHA-256 canônico na Onda 2."
+      }
+    }
+  ]
+}
