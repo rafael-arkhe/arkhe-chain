@@ -435,3 +435,443 @@ async fn transactional_preview_outbox_and_real_cli() {
     runtime.close().await;
     pool.close().await;
 }
+
+struct TestDb {
+    pool: PgPool,
+    runtime: PgPool,
+    runtime_url: String,
+}
+
+async fn setup_test_db() -> TestDb {
+    let admin_url = std::env::var("ARKHE_TEST_PREVIEW_ADMIN_DATABASE_URL")
+        .expect("disposable PostgreSQL admin URL required");
+    let setup = PgPool::connect(&admin_url).await.unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let database = format!("preview_test_{suffix}");
+    let login = format!("preview_login_{suffix}");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
+        .execute(&setup)
+        .await
+        .unwrap();
+    let (base_url, _) = admin_url
+        .rsplit_once('/')
+        .expect("test URL must contain a database path");
+    let url = format!("{base_url}/{database}");
+    setup.close().await;
+    let pool = PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!("../../storage/sql/migrations")
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE {login} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "GRANT arkhe_append,arkhe_read,arkhe_preview_enqueue,arkhe_preview_execute TO {login}"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let runtime_url = url.replace("postgres@", &format!("{login}@"));
+    assert_ne!(
+        runtime_url, url,
+        "test URL must contain postgres@ for safe login substitution"
+    );
+    let runtime = PgPool::connect(&runtime_url).await.unwrap();
+    TestDb {
+        pool,
+        runtime,
+        runtime_url,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires ARKHE_TEST_PREVIEW_ADMIN_DATABASE_URL pointing only to a disposable PostgreSQL cluster"]
+async fn enqueue_role_privilege_boundary_and_trigger_seeding() {
+    let db = setup_test_db().await;
+    let (request, trust, baseline) = fixture(now());
+    let admitted = admit_preview(request.clone(), &trust, &baseline, now())
+        .await
+        .unwrap();
+
+    // Verify trigger function owner is NOSUPERUSER and NOBYPASSRLS.
+    let (owner_name, rolsuper, rolbypassrls): (String, bool, bool) = sqlx::query_as(
+        "SELECT r.rolname, r.rolsuper, r.rolbypassrls \
+         FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner \
+         WHERE p.proname = 'arkhe_preview_seed_dispatch'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(owner_name, "arkhe_preview_dispatch_seeder");
+    assert!(!rolsuper, "trigger owner must be NOSUPERUSER");
+    assert!(!rolbypassrls, "trigger owner must be NOBYPASSRLS");
+
+    // Verify arkhe_preview_enqueue cannot directly INSERT, UPDATE, or DELETE preview_dispatches.
+    let mut tx = begin(&db.runtime, &trust.tenant).await;
+    assert!(
+        sqlx::query(
+            "INSERT INTO preview_dispatches(tenant_id,requested_by,operation_id) VALUES($1,$2,$3)"
+        )
+        .bind(&trust.tenant)
+        .bind(&trust.requested_by)
+        .bind(admitted.operation_id().0.to_vec())
+        .execute(&mut *tx)
+        .await
+        .is_err(),
+        "arkhe_preview_enqueue must fail on direct INSERT into preview_dispatches"
+    );
+    tx.rollback().await.unwrap();
+
+    // enqueue_preview atomically creates the READY dispatch row through the trigger.
+    let mut tx = begin(&db.runtime, &trust.tenant).await;
+    enqueue_preview(&mut tx, &admitted).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = begin(&db.runtime, &trust.tenant).await;
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM preview_dispatches WHERE requested_by=$1 AND operation_id=$2",
+    )
+    .bind(&trust.requested_by)
+    .bind(admitted.operation_id().0.to_vec())
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(state, "READY");
+    tx.commit().await.unwrap();
+
+    // Direct UPDATE and DELETE on preview_dispatches remain forbidden for arkhe_preview_enqueue.
+    for stmt in [
+        "UPDATE preview_dispatches SET state='FAILED'",
+        "DELETE FROM preview_dispatches",
+    ] {
+        let mut tx = begin(&db.runtime, &trust.tenant).await;
+        assert!(
+            sqlx::query(stmt).execute(&mut *tx).await.is_err(),
+            "arkhe_preview_enqueue must be denied: {stmt}"
+        );
+        tx.rollback().await.unwrap();
+    }
+
+    db.runtime.close().await;
+    db.pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires ARKHE_TEST_PREVIEW_ADMIN_DATABASE_URL pointing only to a disposable PostgreSQL cluster"]
+async fn trigger_tenant_isolation_and_savepoint_rollback() {
+    let db = setup_test_db().await;
+    let (request, trust, baseline) = fixture(now());
+    let admitted = admit_preview(request.clone(), &trust, &baseline, now())
+        .await
+        .unwrap();
+
+    // 1. Cross-tenant enqueue_preview fails and rolls back cleanly inside its savepoint
+    // even when the outer transaction commits.
+    let mut tx = begin(&db.runtime, "other-tenant").await;
+    assert!(enqueue_preview(&mut tx, &admitted).await.is_err());
+    tx.commit().await.unwrap();
+    assert_eq!(count(&db.runtime, &trust.tenant).await, (0, 0));
+    assert_eq!(count(&db.runtime, "other-tenant").await, (0, 0));
+    let dispatch_count: i64 = sqlx::query_scalar("SELECT count(*) FROM preview_dispatches")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(dispatch_count, 0);
+
+    // 2. Even as superuser (bypassing preview_jobs RLS), inserting a row whose tenant_id
+    // differs from app.tenant_id is rejected by the trigger itself.
+    let mut tx = db.pool.begin().await.unwrap();
+    arkhe_sql::tenant::set_tenant(&mut tx, "other-tenant")
+        .await
+        .unwrap();
+    let value = serde_json::to_value(&request).unwrap();
+    let digest = arkhe_core::Digest32::blake3(
+        b"AKG:PREVIEW:ADMISSION:v1\0",
+        &arkhe_core::canonical::encode_value(&value),
+    );
+    sqlx::query(
+        "INSERT INTO preview_admissions(tenant_id,requested_by,operation_id,bundle_digest,authorization_ref,expires_at,intent_cbor,worker_cbor,bundle) \
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+    )
+    .bind(&trust.tenant)
+    .bind(&trust.requested_by)
+    .bind(admitted.operation_id().0.to_vec())
+    .bind(digest.0.to_vec())
+    .bind(admitted.authorization_ref().0.to_vec())
+    .bind(request.review.expires_at)
+    .bind(vec![0u8])
+    .bind(vec![0u8])
+    .bind(&value)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let trigger_err = sqlx::query(
+        "INSERT INTO preview_jobs(tenant_id,requested_by,operation_id,bundle_digest) VALUES($1,$2,$3,$4)",
+    )
+    .bind(&trust.tenant)
+    .bind(&trust.requested_by)
+    .bind(admitted.operation_id().0.to_vec())
+    .bind(digest.0.to_vec())
+    .execute(&mut *tx)
+    .await
+    .unwrap_err();
+    assert!(
+        trigger_err
+            .to_string()
+            .contains("preview dispatch trigger tenant mismatch"),
+        "expected trigger tenant mismatch error, got: {trigger_err}"
+    );
+    tx.rollback().await.unwrap();
+
+    // 3. If the trigger fails during enqueue_preview (e.g., revoked dispatch insert),
+    // the savepoint rolls back both preview_admissions and preview_jobs even on outer commit.
+    sqlx::query("REVOKE INSERT ON preview_dispatches FROM arkhe_preview_dispatch_seeder")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let mut tx = begin(&db.runtime, &trust.tenant).await;
+    assert!(enqueue_preview(&mut tx, &admitted).await.is_err());
+    tx.commit().await.unwrap();
+    assert_eq!(count(&db.runtime, &trust.tenant).await, (0, 0));
+    let dispatch_count: i64 = sqlx::query_scalar("SELECT count(*) FROM preview_dispatches")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(dispatch_count, 0);
+    sqlx::query("GRANT INSERT ON preview_dispatches TO arkhe_preview_dispatch_seeder")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    db.runtime.close().await;
+    db.pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires ARKHE_TEST_PREVIEW_ADMIN_DATABASE_URL pointing only to a disposable PostgreSQL cluster"]
+async fn claim_scoped_uses_partial_indexes_and_batch_expires_leases() {
+    use arkhe_runtime::preview::dispatch::PreviewQueue;
+    use sqlx::Row;
+
+    let db = setup_test_db().await;
+    let (request, trust, baseline) = fixture(now());
+
+    // Seed 10,000 terminal SUCCEEDED rows in preview_jobs and preview_dispatches.
+    let mut tx = db.pool.begin().await.unwrap();
+    arkhe_sql::tenant::set_tenant(&mut tx, &trust.tenant)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO preview_admissions(tenant_id,requested_by,operation_id,bundle_digest,authorization_ref,expires_at,intent_cbor,worker_cbor,bundle) \
+         SELECT $1, 'hist-actor-' || (i % 5), decode(lpad(to_hex(i), 64, '0'), 'hex'), decode(lpad(to_hex(i), 64, '0'), 'hex'), \
+                decode(repeat('aa', 32), 'hex'), 9999999999, '\\x00'::bytea, '\\x00'::bytea, '{}'::jsonb \
+         FROM generate_series(1, 10000) AS i",
+    )
+    .bind(&trust.tenant)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO preview_jobs(tenant_id,requested_by,operation_id,bundle_digest) \
+         SELECT $1, 'hist-actor-' || (i % 5), decode(lpad(to_hex(i), 64, '0'), 'hex'), decode(lpad(to_hex(i), 64, '0'), 'hex') \
+         FROM generate_series(1, 10000) AS i",
+    )
+    .bind(&trust.tenant)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("ALTER TABLE preview_dispatches DISABLE TRIGGER preview_dispatch_transition")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE preview_dispatches SET state='SUCCEEDED', attempts=1, fence=1")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE preview_dispatches ENABLE TRIGGER preview_dispatch_transition")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    // Seed 50 expired RUNNING/max-attempt LEASED rows to verify single-CTE batch expiration.
+    let mut tx = db.pool.begin().await.unwrap();
+    arkhe_sql::tenant::set_tenant(&mut tx, &trust.tenant)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO preview_admissions(tenant_id,requested_by,operation_id,bundle_digest,authorization_ref,expires_at,intent_cbor,worker_cbor,bundle) \
+         SELECT $1, $2, decode(lpad(to_hex(20000 + i), 64, '0'), 'hex'), decode(lpad(to_hex(20000 + i), 64, '0'), 'hex'), \
+                decode(repeat('bb', 32), 'hex'), 9999999999, '\\x00'::bytea, '\\x00'::bytea, '{}'::jsonb \
+         FROM generate_series(1, 50) AS i",
+    )
+    .bind(&trust.tenant)
+    .bind(&trust.requested_by)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO preview_jobs(tenant_id,requested_by,operation_id,bundle_digest) \
+         SELECT $1, $2, decode(lpad(to_hex(20000 + i), 64, '0'), 'hex'), decode(lpad(to_hex(20000 + i), 64, '0'), 'hex') \
+         FROM generate_series(1, 50) AS i",
+    )
+    .bind(&trust.tenant)
+    .bind(&trust.requested_by)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("ALTER TABLE preview_dispatches DISABLE TRIGGER preview_dispatch_transition")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE preview_dispatches \
+         SET state = CASE WHEN get_byte(operation_id, 31) % 2 = 0 THEN 'RUNNING' ELSE 'LEASED' END, \
+             attempts = 3, fence = 1, owner_token = gen_random_uuid(), \
+             lease_until = clock_timestamp() - interval '5 seconds' \
+         WHERE requested_by = $1",
+    )
+    .bind(&trust.requested_by)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("ALTER TABLE preview_dispatches ENABLE TRIGGER preview_dispatch_transition")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    // Enqueue 1 real READY job for claim_for verification.
+    let admitted = admit_preview(request.clone(), &trust, &baseline, now())
+        .await
+        .unwrap();
+    let mut tx = begin(&db.runtime, &trust.tenant).await;
+    enqueue_preview(&mut tx, &admitted).await.unwrap();
+    tx.commit().await.unwrap();
+
+    sqlx::query("VACUUM ANALYZE preview_jobs")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("VACUUM ANALYZE preview_dispatches")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    // Run EXPLAIN (ANALYZE, BUFFERS) on all claim_scoped queries under arkhe_preview_execute.
+    let explain_queries = [
+        (
+            "expiration_cte",
+            "EXPLAIN (ANALYZE, BUFFERS) \
+             WITH expired AS ( \
+                 UPDATE preview_dispatches \
+                 SET state=CASE WHEN state='RUNNING' THEN 'UNKNOWN' ELSE 'DEAD' END, \
+                     owner_token=NULL, \
+                     lease_until=NULL, \
+                     result='\"lease expired\"'::jsonb, \
+                     updated_at=clock_timestamp() \
+                 WHERE tenant_id=arkhe_assert_tenant() \
+                   AND state IN ('LEASED','RUNNING') \
+                   AND lease_until<=statement_timestamp() \
+                   AND (state='RUNNING' OR (state='LEASED' AND attempts>=3)) \
+                 RETURNING tenant_id,requested_by,operation_id,fence,state \
+             ) \
+             INSERT INTO preview_execution_events(tenant_id,requested_by,operation_id,event_id,fence,state,details) \
+             SELECT tenant_id,requested_by,operation_id,gen_random_uuid(),fence,state,'{\"reason\":\"lease expired; no automatic redispatch\"}'::jsonb \
+             FROM expired",
+        ),
+        (
+            "scoped_candidate_select",
+            "EXPLAIN (ANALYZE, BUFFERS) \
+             SELECT requested_by,operation_id FROM preview_dispatches \
+             WHERE tenant_id=arkhe_assert_tenant() \
+               AND requested_by=$1 \
+               AND attempts<3 \
+               AND available_at<=statement_timestamp() \
+               AND (state IN ('READY','RETRY') OR (state='LEASED' AND lease_until<=statement_timestamp())) \
+             ORDER BY available_at,operation_id \
+             FOR UPDATE SKIP LOCKED LIMIT 1",
+        ),
+        (
+            "unscoped_candidate_select",
+            "EXPLAIN (ANALYZE, BUFFERS) \
+             SELECT requested_by,operation_id FROM preview_dispatches \
+             WHERE tenant_id=arkhe_assert_tenant() \
+               AND attempts<3 \
+               AND available_at<=statement_timestamp() \
+               AND (state IN ('READY','RETRY') OR (state='LEASED' AND lease_until<=statement_timestamp())) \
+             ORDER BY available_at,operation_id \
+             FOR UPDATE SKIP LOCKED LIMIT 1",
+        ),
+    ];
+
+    for (label, sql) in explain_queries {
+        let mut tx = db.runtime.begin().await.unwrap();
+        sqlx::query("SET LOCAL ROLE arkhe_preview_execute")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        arkhe_sql::tenant::set_tenant(&mut tx, &trust.tenant)
+            .await
+            .unwrap();
+        let rows = if sql.contains("$1") {
+            sqlx::query(sql)
+                .bind(&trust.requested_by)
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap()
+        } else {
+            sqlx::query(sql).fetch_all(&mut *tx).await.unwrap()
+        };
+        let plan: String = rows
+            .iter()
+            .map(|r| r.get::<String, _>(0))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !plan.contains("Seq Scan"),
+            "{label} chose Seq Scan instead of partial index:\n{plan}"
+        );
+        assert!(
+            plan.contains("idx_preview_dispatches_"),
+            "{label} did not use a preview_dispatches partial index:\n{plan}"
+        );
+        assert!(
+            !plan.contains("preview_jobs"),
+            "{label} touched preview_jobs unexpectedly:\n{plan}"
+        );
+        tx.rollback().await.unwrap();
+    }
+
+    // Now actually run PreviewQueue::claim_for and verify it expires all 50 leases in 1 CTE
+    // and claims the READY job.
+    let queue = PreviewQueue::connect(&db.runtime_url, &trust.tenant)
+        .await
+        .unwrap();
+    let lease = queue
+        .claim_for(&trust.requested_by, 30)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.request.intent.operation_id(), admitted.operation_id());
+
+    let (unknown_count, dead_count, event_count): (i64, i64, i64) = sqlx::query_as(
+        "SELECT \
+            (SELECT count(*) FROM preview_dispatches WHERE state='UNKNOWN'), \
+            (SELECT count(*) FROM preview_dispatches WHERE state='DEAD'), \
+            (SELECT count(*) FROM preview_execution_events WHERE state IN ('UNKNOWN','DEAD'))",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(unknown_count, 25);
+    assert_eq!(dead_count, 25);
+    assert_eq!(event_count, 50);
+
+    db.runtime.close().await;
+    db.pool.close().await;
+}
