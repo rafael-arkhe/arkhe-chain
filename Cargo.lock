@@ -486,7 +486,6 @@ name = "arkhe-learning"
 version = "0.1.0"
 dependencies = [
  "arkhe-cognition-sdk",
- "arkhe-world-model",
  "serde",
  "serde_json",
 ]
@@ -666,6 +665,7 @@ name = "arkhe-runtime"
 version = "0.1.0"
 dependencies = [
  "arkhe-agent",
+ "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
  "arkhe-core",
  "arkhe-exec-adapter",
@@ -676,6 +676,7 @@ dependencies = [
  "arkhe-metacognition",
  "arkhe-perception",
  "arkhe-rag",
+ "arkhe-safety-daemon",
  "arkhe-sql",
  "arkhe-verify-core",
  "arkhe-world-model",

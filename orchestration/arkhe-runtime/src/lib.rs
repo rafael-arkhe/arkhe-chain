@@ -11,9 +11,12 @@ use arkhe_kernel::{classify, AuthorizationDecision, Classification, ContainmentG
 pub mod ap2_role_connector;
 #[cfg(feature = "sqlite-dispatch")]
 pub mod authenticated_dispatch;
+#[cfg(feature = "cognition-full")]
 pub mod calibration;
 #[cfg(feature = "sqlite-dispatch")]
 pub mod capability_broker_daemon;
+#[cfg(feature = "cognition-full")]
+pub mod cognition_bridge;
 pub mod cognitive_advisory;
 pub mod control_plane;
 #[cfg(feature = "sqlite-activation")]

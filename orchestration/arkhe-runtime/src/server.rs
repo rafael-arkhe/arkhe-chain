@@ -2,8 +2,11 @@
 //! `PgWormGraph`, `ContainmentGate::authorize_admitted` / `authorize_routed_admitted`,
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
+#[cfg(feature = "cognition-full")]
+use crate::calibration::{
+    self, CalibrationEndpoint, CalibrationProjectionService, DEFAULT_MINIMUM_SAMPLES,
+};
 use crate::{
-    calibration::{self, CalibrationEndpoint, CalibrationProjectionService, DEFAULT_MINIMUM_SAMPLES},
     http_error::{resolve_locale, HttpApiError},
     http_routes,
     pg_broker::PgDispatchJournal,
@@ -15,9 +18,9 @@ use crate::{
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     review::{HumanReviewEvidence, ReviewDecision},
-    work::{RequestIdentity, WorkIntent, WorkIntentType},
+    work::{WorkIntent, WorkIntentType},
     worker::WorkerExecutionRecord,
-    CanonicalEncode, Digest32,
+    Digest32,
 };
 use arkhe_exec_adapter::{invariants::NoDirectIdentifier, InvariantProfile, Registry};
 use arkhe_governance::PolicyBinding;
@@ -278,18 +281,14 @@ async fn commit(
                     ));
                 }
                 Reservation::Acquired => {
-                    let out = dispatch
-                        .executor
-                        .execute(&work.intent)
-                        .await
-                        .map_err(|_| {
-                            HttpApiError::new(
-                                StatusCode::BAD_GATEWAY,
-                                locale,
-                                "DISPATCH_EXTERNAL_UNCERTAIN",
-                                "http.error.DISPATCH_EXTERNAL_UNCERTAIN",
-                            )
-                        })?;
+                    let out = dispatch.executor.execute(&work.intent).await.map_err(|_| {
+                        HttpApiError::new(
+                            StatusCode::BAD_GATEWAY,
+                            locale,
+                            "DISPATCH_EXTERNAL_UNCERTAIN",
+                            "http.error.DISPATCH_EXTERNAL_UNCERTAIN",
+                        )
+                    })?;
                     dispatch
                         .journal
                         .complete(&work.intent.requested_by, op_id, binding, &out)
@@ -439,25 +438,29 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
             )],
         },
     }));
-    let calibration_service = Arc::new(
-        CalibrationProjectionService::new(state.store.clone(), DEFAULT_MINIMUM_SAMPLES)
-            .expect("default minimum samples is valid"),
-    );
-    let calibration = calibration::router(Arc::new(CalibrationEndpoint {
-        service: calibration_service,
-        token: state.token.clone(),
-    }));
-    http_routes::versioned_routes(
+    let router = http_routes::versioned_routes(
         get(health),
         post(commit),
         get(read),
         get(object),
         get(retention),
     )
-    .with_state(state)
-    .merge(calibration)
+    .with_state(state.clone())
     .merge(runs)
-    .merge(tasks)
-    .merge(calibration)
-    .layer(DefaultBodyLimit::max(262144))
+    .merge(tasks);
+
+    #[cfg(feature = "cognition-full")]
+    let router = {
+        let calibration_service = Arc::new(
+            CalibrationProjectionService::new(state.store.clone(), DEFAULT_MINIMUM_SAMPLES)
+                .expect("default minimum samples is valid"),
+        );
+        let calibration = calibration::router(Arc::new(CalibrationEndpoint {
+            service: calibration_service,
+            token: state.token.clone(),
+        }));
+        router.merge(calibration)
+    };
+
+    router.layer(DefaultBodyLimit::max(262144))
 }
