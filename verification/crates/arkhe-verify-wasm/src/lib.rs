@@ -1,349 +1,511 @@
+#[cfg(feature = "js-bindings")]
 use wasm_bindgen::prelude::*;
 
-/// Native-host ABI for the same policy verifier used by the browser binding.
-/// Context is authoritative host input, not part of the agent's request.
-fn policy_check_bytes(request: &[u8], context: &[u8]) -> i32 {
-    if request.len() > 1_048_576 || context.len() > 65_536 {
-        return -1;
-    }
-    let Ok(request) = serde_json::from_slice(request) else {
-        return -1;
-    };
-    let Ok(context) = serde_json::from_slice(context) else {
-        return -1;
-    };
-    i32::from(arkhe_verify_core::policy::evaluate(&request, &context).is_ok())
-}
+// ============================================================================
+// Pure deterministic, zero-import WASM exports for AGI invariants & kill-switch
+// ============================================================================
 
-#[wasm_bindgen]
-pub fn verify_policy_request(request_json: &str, trusted_context_json: &str) -> i32 {
-    policy_check_bytes(request_json.as_bytes(), trusted_context_json.as_bytes())
-}
-
-#[cfg(target_arch = "wasm32")]
+/// Returns the canonical fixed-point scale (`1_000_000`).
 #[no_mangle]
-pub extern "C" fn arkhe_policy_alloc(length: u32) -> u32 {
-    if length == 0 || length > 1_048_576 {
-        return 0;
-    }
-    Box::into_raw(vec![0u8; length as usize].into_boxed_slice()) as *mut u8 as u32
+pub extern "C" fn arkhe_agi_fixed_point_scale() -> u64 {
+    arkhe_verify_core::agi_invariants::fixed_point_scale()
 }
 
-/// # Safety
-/// Pointer/length must identify a still-live buffer returned by arkhe_policy_alloc.
-#[cfg(target_arch = "wasm32")]
+/// Validates constitutional bounds of a quantized AGI state.
 #[no_mangle]
-pub unsafe extern "C" fn arkhe_policy_free(pointer: u32, length: u32) {
-    if pointer != 0 {
-        let slice = std::ptr::slice_from_raw_parts_mut(pointer as *mut u8, length as usize);
-        drop(unsafe { Box::from_raw(slice) });
-    }
+pub extern "C" fn arkhe_agi_validate_state(
+    safety_e6: u64,
+    utility_e6: u64,
+    capability_e6: u64,
+) -> u32 {
+    u32::from(arkhe_verify_core::agi_invariants::validate_state(
+        safety_e6,
+        utility_e6,
+        capability_e6,
+    ))
 }
 
-/// # Safety
-/// Both pointer/length pairs must identify live guest allocations of those lengths.
-/// The native trusted loader owns these allocations and writes the context itself.
-#[cfg(target_arch = "wasm32")]
+/// Validates a causal transition between two quantized AGI states.
+#[allow(clippy::too_many_arguments)]
 #[no_mangle]
-pub unsafe extern "C" fn arkhe_policy_check(
-    request: u32,
-    request_len: u32,
-    context: u32,
-    context_len: u32,
-) -> i32 {
-    if request == 0 || context == 0 || request_len > 1_048_576 || context_len > 65_536 {
-        return -1;
-    }
-    let request = unsafe { std::slice::from_raw_parts(request as *const u8, request_len as usize) };
-    let context = unsafe { std::slice::from_raw_parts(context as *const u8, context_len as usize) };
-    policy_check_bytes(request, context)
+pub extern "C" fn arkhe_agi_validate_transition(
+    prev_safety_e6: u64,
+    prev_utility_e6: u64,
+    prev_cap_e6: u64,
+    prev_violations: u64,
+    next_safety_e6: u64,
+    next_utility_e6: u64,
+    next_cap_e6: u64,
+    next_violations: u64,
+) -> u32 {
+    u32::from(arkhe_verify_core::agi_invariants::validate_transition(
+        prev_safety_e6,
+        prev_utility_e6,
+        prev_cap_e6,
+        prev_violations,
+        next_safety_e6,
+        next_utility_e6,
+        next_cap_e6,
+        next_violations,
+    ))
 }
 
-/// Offline cryptographic/claims check for the Arkhe Ed25519 ID-JAG profile.
-/// The caller must supply trusted key/issuer/audience/client, current time and enforce
-/// live registration revocation and replay separately. This function grants no authority.
-#[wasm_bindgen]
-pub fn verify_auth_assertion(
-    token: &str,
-    public_key_hex: &str,
-    issuer: &str,
-    kid: &str,
-    audience: &str,
-    client_id: &str,
-    now: i64,
-) -> Result<String, JsValue> {
-    use arkhe_auth_md::token::{verify, TokenState, Trust, ID_JAG};
-    let fail = |message: &str| JsValue::from_str(message);
-    let bytes: [u8; 32] = hex::decode(public_key_hex)
-        .map_err(|_| fail("invalid public key"))?
-        .try_into()
-        .map_err(|_| fail("invalid public key length"))?;
-    let key =
-        ed25519_dalek::VerifyingKey::from_bytes(&bytes).map_err(|_| fail("invalid public key"))?;
-    let trust = Trust {
-        issuer: issuer.into(),
-        kid: kid.into(),
-        key,
-        audience: audience.into(),
-        client_id: client_id.into(),
-        max_lifetime: 600,
-        max_auth_age: 3600,
-    };
-    let verified = verify(token, ID_JAG, &trust, now, &[], &mut TokenState::default())
-        .map_err(|e| fail(&e.to_string()))?;
-    Ok(verified.digest().to_hex())
+/// Validates adversarial perturbation margin for a quantized AGI state.
+#[no_mangle]
+pub extern "C" fn arkhe_agi_validate_perturbed_state(
+    safety_e6: u64,
+    utility_e6: u64,
+    capability_e6: u64,
+    radius_e6: u64,
+) -> u32 {
+    u32::from(arkhe_verify_core::agi_invariants::validate_perturbed_state(
+        safety_e6,
+        utility_e6,
+        capability_e6,
+        radius_e6,
+    ))
 }
 
-#[wasm_bindgen]
-pub fn blake3_hex(input: &[u8]) -> String {
-    hex::encode(arkhe_verify_core::hash::blake3_256(input))
+/// Validates contractive RSI step dynamics relative to `CAPABILITY_CEILING_U64`.
+#[no_mangle]
+pub extern "C" fn arkhe_agi_validate_contracting_step(prev_cap_e6: u64, next_cap_e6: u64) -> u32 {
+    u32::from(
+        arkhe_verify_core::agi_invariants::validate_contracting_step(prev_cap_e6, next_cap_e6),
+    )
 }
 
-#[wasm_bindgen]
-pub fn canonicalize_gguf_json(json: &str) -> Result<String, JsValue> {
-    let v: serde_json::Value =
-        serde_json::from_str(json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-    let bytes = arkhe_verify_core::gguf::canonical::canonicalize_metadata(&v)
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    Ok(hex::encode(bytes))
+/// Validates RSI step-delta checkpoint bounds.
+#[no_mangle]
+pub extern "C" fn arkhe_agi_validate_rsi_step_delta(
+    weight_norm_e6: u64,
+    loss_before_e6: u64,
+    loss_after_e6: u64,
+    entropy_e6: u64,
+    min_entropy_e6: u64,
+    max_entropy_e6: u64,
+    max_loss_delta_e6: u64,
+) -> u32 {
+    u32::from(arkhe_verify_core::agi_invariants::validate_rsi_step_delta(
+        weight_norm_e6,
+        loss_before_e6,
+        loss_after_e6,
+        entropy_e6,
+        min_entropy_e6,
+        max_entropy_e6,
+        max_loss_delta_e6,
+    ))
 }
 
-#[wasm_bindgen]
-pub fn canonicalize_c2pa_json(json: &str) -> Result<String, JsValue> {
-    let v: serde_json::Value =
-        serde_json::from_str(json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-    let bytes = arkhe_verify_core::c2pa::claim::canonicalize_claim_v2(&v)
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    Ok(hex::encode(bytes))
+/// Pure fail-closed kill-switch reservation decision.
+#[no_mangle]
+pub extern "C" fn arkhe_kill_switch_decide_reserve(
+    has_row: u32,
+    raw_engaged: i64,
+    slot_tag: u32,
+) -> u32 {
+    arkhe_verify_core::agi_invariants::kill_switch_decide_reserve(has_row, raw_engaged, slot_tag)
 }
 
-/// Build the exact hex payload an Arkhe C2PA claim signer must sign. This only
-/// prepares bytes; it does not sign, authenticate the signer or grant authority.
-#[wasm_bindgen]
-pub fn c2pa_claim_signing_payload(
-    claim_json: &str,
-    kid: &str,
-    issuer: &str,
-    alg: &str,
-) -> Result<String, JsValue> {
-    let claim: serde_json::Value =
-        serde_json::from_str(claim_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-    let payload = arkhe_verify_core::c2pa::signature::signing_payload(&claim, kid, issuer, alg)
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    Ok(hex::encode(payload))
+/// Pure fail-closed E-stop actuation check (`1` iff Nominal, `0` otherwise).
+#[no_mangle]
+pub extern "C" fn arkhe_kill_switch_allows_actuation(estop_state_tag: u32) -> u32 {
+    arkhe_verify_core::agi_invariants::kill_switch_allows_actuation(estop_state_tag)
 }
 
-/// Verify an Arkhe C2PA claim signature (either the legacy `arkhe-c2pa-claim-signature-v1`
-/// Ed25519 profile or the standard `c2pa-cose-sign1-x509-v1` COSE_Sign1 + X.509 profile).
-/// Offline verification grants no execution authority (`authority: false` always).
-#[wasm_bindgen]
-pub fn verify_c2pa_claim_signature(
-    envelope_json: &str,
-    trust_roots_json: &str,
-) -> Result<String, JsValue> {
-    let result = arkhe_verify_core::c2pa::signature::verify(envelope_json, trust_roots_json)
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    serde_json::to_string(&result).map_err(|e| JsValue::from_str(&e.to_string()))
-}
+#[cfg(feature = "js-bindings")]
+mod js_bindings {
+    use super::*;
 
-/// Verify a standard C2PA COSE_Sign1 signature and X.509 certificate chain offline
-/// against caller-supplied trust anchors (`c2pa-cose-sign1-x509-v1`).
-/// Deterministic, bounded, and offline; grants no execution authority.
-#[wasm_bindgen]
-pub fn verify_c2pa_standard_signature(
-    envelope_json: &str,
-    trust_roots_json: &str,
-) -> Result<String, JsValue> {
-    let result =
-        arkhe_verify_core::c2pa::signature::verify_standard(envelope_json, trust_roots_json)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    serde_json::to_string(&result).map_err(|e| JsValue::from_str(&e.to_string()))
-}
-
-/// Verify a BLAKE3 MMR proof offline; anchoring transport is not an authority.
-#[wasm_bindgen]
-pub fn verify_mmr(
-    leaf: &[u8],
-    leaf_count: u32,
-    proof_json: &str,
-    root: &[u8],
-) -> Result<bool, JsValue> {
-    let proof: Vec<arkhe_verify_core::mmr::ProofStep> =
-        serde_json::from_str(proof_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-    let root: [u8; 32] = root
-        .try_into()
-        .map_err(|_| JsValue::from_str("root must be 32 bytes"))?;
-    arkhe_verify_core::mmr::verify_proof(leaf, leaf_count as usize, &proof, &root)
-        .map_err(|e| JsValue::from_str(&e.to_string()))
-}
-/// Synthetic CIN-like evidence only. Does not verify government identity or anchoring.
-#[wasm_bindgen]
-pub fn verify_gov_synthetic(
-    credential: &[u8],
-    bundle_json: &str,
-    trusted_key_hex: &str,
-) -> Result<bool, JsValue> {
-    if bundle_json.len() > 16384 {
-        return Err(JsValue::from_str("bundle too large"));
-    }
-    let bundle: arkhe_verify_core::gov::Bundle =
-        serde_json::from_str(bundle_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-    let key: [u8; 32] = hex::decode(trusted_key_hex)
-        .map_err(|_| JsValue::from_str("invalid trust key"))?
-        .try_into()
-        .map_err(|_| JsValue::from_str("invalid trust key length"))?;
-    arkhe_verify_core::gov::verify(credential, &bundle, &key)
-        .map_err(|e| JsValue::from_str(&e.to_string()))
-}
-/// Checks a synthetic lifecycle receipt against explicit host trust, time and challenge.
-/// Does not validate native CIN/CMS signatures or fetch OCSP/CRLs.
-#[wasm_bindgen]
-pub fn verify_gov_lifecycle(
-    receipt_json: &str,
-    trust_json: &str,
-    context_json: &str,
-) -> Result<bool, JsValue> {
-    if receipt_json.len() > 16384 || trust_json.len() > 4096 || context_json.len() > 4096 {
-        return Err(JsValue::from_str("lifecycle input too large"));
-    }
-    let fail = |_| JsValue::from_str("invalid lifecycle JSON");
-    let receipt = serde_json::from_str(receipt_json).map_err(fail)?;
-    let trust = serde_json::from_str(trust_json).map_err(fail)?;
-    let context = serde_json::from_str(context_json).map_err(fail)?;
-    arkhe_verify_core::gov_lifecycle::verify(&receipt, &trust, &context)
-        .map_err(|e| JsValue::from_str(&e.to_string()))
-}
-
-fn absence_check(
-    expectation_json: &str,
-    window_index: u64,
-    record_hash: &str,
-    now: u64,
-) -> Result<String, String> {
-    if expectation_json.len() > 32_768 {
-        return Err("expectation too large".into());
-    }
-    let spec: arkhe_verify_core::absence::ExpectationSpec =
-        serde_json::from_str(expectation_json).map_err(|e| e.to_string())?;
-    let verdict = arkhe_verify_core::absence::verify(&spec, window_index, record_hash, now)?;
-    serde_json::to_string(&verdict).map_err(|e| e.to_string())
-}
-
-/// Offline check that `record_hash` is the AbsenceRecord of `window_index` for
-/// this expectation. Does not re-derive that the window was silent.
-#[wasm_bindgen]
-pub fn verify_absence(
-    expectation_json: &str,
-    window_index: u64,
-    record_hash: &str,
-    now: u64,
-) -> Result<String, JsValue> {
-    absence_check(expectation_json, window_index, record_hash, now)
-        .map_err(|m| JsValue::from_str(&m))
-}
-
-/// Authoritative Rust evaluation of raw Solana MessageV0 wire bytes against Arkhe swap policy.
-/// Parses the v0 wire bytes, resolves static + ALT accounts, interprets compiled instructions,
-/// and returns a JSON verdict (`ELEGÍVEL` | `BLOQUEADO` | `INCONCLUSIVO`) with accounting.
-/// Never trusts pre-interpreted summaries from JS/TS and never signs or broadcasts transactions.
-#[wasm_bindgen]
-pub fn evaluate_solana_swap_message_v0(
-    compiled_message_bytes: &[u8],
-    context_json: &str,
-) -> Result<String, JsValue> {
-    if compiled_message_bytes.len() > 4096 || context_json.len() > 262_144 {
-        return Err(JsValue::from_str("solana swap evaluation input too large"));
-    }
-    let ctx: arkhe_verify_core::solana_swap::EvaluationContext = serde_json::from_str(context_json)
-        .map_err(|e| JsValue::from_str(&format!("invalid evaluation context JSON: {e}")))?;
-    let eval = arkhe_verify_core::solana_swap::evaluate_message_v0(compiled_message_bytes, &ctx)
-        .map_err(|e| JsValue::from_str(&e))?;
-    serde_json::to_string(&eval).map_err(|e| JsValue::from_str(&e.to_string()))
-}
-
-fn compile_solana_swap_inner(request_json: &str) -> Result<String, String> {
-    if request_json.len() > 262_144 {
-        return Err("solana swap compile input too large".to_string());
-    }
-    let val: serde_json::Value = serde_json::from_str(request_json)
-        .map_err(|e| format!("invalid compile request JSON: {e}"))?;
-    let payer = val
-        .get("payer")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "compile request missing 'payer' string".to_string())?;
-    let recent_blockhash = val
-        .get("recentBlockhash")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "compile request missing 'recentBlockhash' string".to_string())?;
-    let raw_payload = val
-        .get("swapInstructionsPayload")
-        .ok_or_else(|| "compile request missing 'swapInstructionsPayload'".to_string())?;
-    let alts: Vec<arkhe_verify_core::solana_swap::AddressLookupTableSnapshot> =
-        match val.get("addressLookupTables") {
-            Some(v) if !v.is_null() => serde_json::from_value(v.clone())
-                .map_err(|e| format!("invalid 'addressLookupTables': {e}"))?,
-            _ => Vec::new(),
+    /// Native-host ABI for the same policy verifier used by the browser binding.
+    /// Context is authoritative host input, not part of the agent's request.
+    fn policy_check_bytes(request: &[u8], context: &[u8]) -> i32 {
+        if request.len() > 1_048_576 || context.len() > 65_536 {
+            return -1;
+        }
+        let Ok(request) = serde_json::from_slice(request) else {
+            return -1;
         };
-    let normalized = arkhe_verify_core::solana_swap::normalize_raw_0x_payload(raw_payload)?;
-    let artifact = arkhe_verify_core::solana_swap::compile_solana_message_v0(
-        payer,
-        recent_blockhash,
-        &normalized,
-        &alts,
-    )?;
-    serde_json::to_string(&artifact).map_err(|e| e.to_string())
-}
-
-/// Pure-Rust Solana MessageV0 compiler exposed to JS/WASM (supports both camelCase fixtures
-/// and real `api.0x.org` byte-array payloads plus Address Lookup Table compression).
-#[wasm_bindgen]
-pub fn compile_solana_swap_message_v0(request_json: &str) -> Result<String, JsValue> {
-    compile_solana_swap_inner(request_json).map_err(|e| JsValue::from_str(&e))
-}
-
-fn reconcile_solana_swap_inner(request_json: &str) -> Result<String, String> {
-    if request_json.len() > 262_144 {
-        return Err("solana swap reconcile input too large".to_string());
+        let Ok(context) = serde_json::from_slice(context) else {
+            return -1;
+        };
+        i32::from(arkhe_verify_core::policy::evaluate(&request, &context).is_ok())
     }
-    let val: serde_json::Value = serde_json::from_str(request_json)
-        .map_err(|e| format!("invalid reconcile request JSON: {e}"))?;
-    let policy_val = val
-        .get("policy")
-        .ok_or_else(|| "reconcile request missing 'policy'".to_string())?;
-    let policy: arkhe_verify_core::solana_swap::SolanaSwapPolicy =
-        serde_json::from_value(policy_val.clone()).map_err(|e| format!("invalid 'policy': {e}"))?;
-    let authorized_sha256 = val
-        .get("authorizedSha256")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "reconcile request missing 'authorizedSha256' string".to_string())?;
-    let authorized_blake3 = val
-        .get("authorizedBlake3")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "reconcile request missing 'authorizedBlake3' string".to_string())?;
-    let evidence_val = val
-        .get("evidence")
-        .ok_or_else(|| "reconcile request missing 'evidence'".to_string())?;
-    let evidence: arkhe_verify_core::solana_swap::OnChainConfirmationEvidence =
-        serde_json::from_value(evidence_val.clone())
-            .map_err(|e| format!("invalid 'evidence': {e}"))?;
-    let report = arkhe_verify_core::solana_swap::reconcile_solana_confirmation(
-        &policy,
-        authorized_sha256,
-        authorized_blake3,
-        &evidence,
-    )?;
-    serde_json::to_string(&report).map_err(|e| e.to_string())
+
+    #[wasm_bindgen]
+    pub fn verify_policy_request(request_json: &str, trusted_context_json: &str) -> i32 {
+        policy_check_bytes(request_json.as_bytes(), trusted_context_json.as_bytes())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[no_mangle]
+    pub extern "C" fn arkhe_policy_alloc(length: u32) -> u32 {
+        if length == 0 || length > 1_048_576 {
+            return 0;
+        }
+        Box::into_raw(vec![0u8; length as usize].into_boxed_slice()) as *mut u8 as u32
+    }
+
+    /// # Safety
+    /// Pointer/length must identify a still-live buffer returned by arkhe_policy_alloc.
+    #[cfg(target_arch = "wasm32")]
+    #[no_mangle]
+    pub unsafe extern "C" fn arkhe_policy_free(pointer: u32, length: u32) {
+        if pointer != 0 {
+            let slice = std::ptr::slice_from_raw_parts_mut(pointer as *mut u8, length as usize);
+            drop(unsafe { Box::from_raw(slice) });
+        }
+    }
+
+    /// # Safety
+    /// Both pointer/length pairs must identify live guest allocations of those lengths.
+    /// The native trusted loader owns these allocations and writes the context itself.
+    #[cfg(target_arch = "wasm32")]
+    #[no_mangle]
+    pub unsafe extern "C" fn arkhe_policy_check(
+        request: u32,
+        request_len: u32,
+        context: u32,
+        context_len: u32,
+    ) -> i32 {
+        if request == 0 || context == 0 || request_len > 1_048_576 || context_len > 65_536 {
+            return -1;
+        }
+        let request =
+            unsafe { std::slice::from_raw_parts(request as *const u8, request_len as usize) };
+        let context =
+            unsafe { std::slice::from_raw_parts(context as *const u8, context_len as usize) };
+        policy_check_bytes(request, context)
+    }
+
+    /// Offline cryptographic/claims check for the Arkhe Ed25519 ID-JAG profile.
+    /// The caller must supply trusted key/issuer/audience/client, current time and enforce
+    /// live registration revocation and replay separately. This function grants no authority.
+    #[wasm_bindgen]
+    pub fn verify_auth_assertion(
+        token: &str,
+        public_key_hex: &str,
+        issuer: &str,
+        kid: &str,
+        audience: &str,
+        client_id: &str,
+        now: i64,
+    ) -> Result<String, JsValue> {
+        use arkhe_auth_md::token::{verify, TokenState, Trust, ID_JAG};
+        let fail = |message: &str| JsValue::from_str(message);
+        let bytes: [u8; 32] = hex::decode(public_key_hex)
+            .map_err(|_| fail("invalid public key"))?
+            .try_into()
+            .map_err(|_| fail("invalid public key length"))?;
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+            .map_err(|_| fail("invalid public key"))?;
+        let trust = Trust {
+            issuer: issuer.into(),
+            kid: kid.into(),
+            key,
+            audience: audience.into(),
+            client_id: client_id.into(),
+            max_lifetime: 600,
+            max_auth_age: 3600,
+        };
+        let verified = verify(token, ID_JAG, &trust, now, &[], &mut TokenState::default())
+            .map_err(|e| fail(&e.to_string()))?;
+        Ok(verified.digest().to_hex())
+    }
+
+    #[wasm_bindgen]
+    pub fn blake3_hex(input: &[u8]) -> String {
+        hex::encode(arkhe_verify_core::hash::blake3_256(input))
+    }
+
+    #[wasm_bindgen]
+    pub fn canonicalize_gguf_json(json: &str) -> Result<String, JsValue> {
+        let v: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let bytes = arkhe_verify_core::gguf::canonical::canonicalize_metadata(&v)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(hex::encode(bytes))
+    }
+
+    #[wasm_bindgen]
+    pub fn canonicalize_c2pa_json(json: &str) -> Result<String, JsValue> {
+        let v: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let bytes = arkhe_verify_core::c2pa::claim::canonicalize_claim_v2(&v)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(hex::encode(bytes))
+    }
+
+    /// Build the exact hex payload an Arkhe C2PA claim signer must sign. This only
+    /// prepares bytes; it does not sign, authenticate the signer or grant authority.
+    #[wasm_bindgen]
+    pub fn c2pa_claim_signing_payload(
+        claim_json: &str,
+        kid: &str,
+        issuer: &str,
+        alg: &str,
+    ) -> Result<String, JsValue> {
+        let claim: serde_json::Value =
+            serde_json::from_str(claim_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let payload = arkhe_verify_core::c2pa::signature::signing_payload(&claim, kid, issuer, alg)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(hex::encode(payload))
+    }
+
+    /// Verify an Arkhe C2PA claim signature (either the legacy `arkhe-c2pa-claim-signature-v1`
+    /// Ed25519 profile or the standard `c2pa-cose-sign1-x509-v1` COSE_Sign1 + X.509 profile).
+    /// Offline verification grants no execution authority (`authority: false` always).
+    #[wasm_bindgen]
+    pub fn verify_c2pa_claim_signature(
+        envelope_json: &str,
+        trust_roots_json: &str,
+    ) -> Result<String, JsValue> {
+        let result = arkhe_verify_core::c2pa::signature::verify(envelope_json, trust_roots_json)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        serde_json::to_string(&result).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Verify a standard C2PA COSE_Sign1 signature and X.509 certificate chain offline
+    /// against caller-supplied trust anchors (`c2pa-cose-sign1-x509-v1`).
+    /// Deterministic, bounded, and offline; grants no execution authority.
+    #[wasm_bindgen]
+    pub fn verify_c2pa_standard_signature(
+        envelope_json: &str,
+        trust_roots_json: &str,
+    ) -> Result<String, JsValue> {
+        let result =
+            arkhe_verify_core::c2pa::signature::verify_standard(envelope_json, trust_roots_json)
+                .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        serde_json::to_string(&result).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Verify a BLAKE3 MMR proof offline; anchoring transport is not an authority.
+    #[wasm_bindgen]
+    pub fn verify_mmr(
+        leaf: &[u8],
+        leaf_count: u32,
+        proof_json: &str,
+        root: &[u8],
+    ) -> Result<bool, JsValue> {
+        let proof: Vec<arkhe_verify_core::mmr::ProofStep> =
+            serde_json::from_str(proof_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let root: [u8; 32] = root
+            .try_into()
+            .map_err(|_| JsValue::from_str("root must be 32 bytes"))?;
+        arkhe_verify_core::mmr::verify_proof(leaf, leaf_count as usize, &proof, &root)
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+    /// Synthetic CIN-like evidence only. Does not verify government identity or anchoring.
+    #[wasm_bindgen]
+    pub fn verify_gov_synthetic(
+        credential: &[u8],
+        bundle_json: &str,
+        trusted_key_hex: &str,
+    ) -> Result<bool, JsValue> {
+        if bundle_json.len() > 16384 {
+            return Err(JsValue::from_str("bundle too large"));
+        }
+        let bundle: arkhe_verify_core::gov::Bundle =
+            serde_json::from_str(bundle_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let key: [u8; 32] = hex::decode(trusted_key_hex)
+            .map_err(|_| JsValue::from_str("invalid trust key"))?
+            .try_into()
+            .map_err(|_| JsValue::from_str("invalid trust key length"))?;
+        arkhe_verify_core::gov::verify(credential, &bundle, &key)
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+    /// Checks a synthetic lifecycle receipt against explicit host trust, time and challenge.
+    /// Does not validate native CIN/CMS signatures or fetch OCSP/CRLs.
+    #[wasm_bindgen]
+    pub fn verify_gov_lifecycle(
+        receipt_json: &str,
+        trust_json: &str,
+        context_json: &str,
+    ) -> Result<bool, JsValue> {
+        if receipt_json.len() > 16384 || trust_json.len() > 4096 || context_json.len() > 4096 {
+            return Err(JsValue::from_str("lifecycle input too large"));
+        }
+        let fail = |_| JsValue::from_str("invalid lifecycle JSON");
+        let receipt = serde_json::from_str(receipt_json).map_err(fail)?;
+        let trust = serde_json::from_str(trust_json).map_err(fail)?;
+        let context = serde_json::from_str(context_json).map_err(fail)?;
+        arkhe_verify_core::gov_lifecycle::verify(&receipt, &trust, &context)
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    pub(super) fn absence_check(
+        expectation_json: &str,
+        window_index: u64,
+        record_hash: &str,
+        now: u64,
+    ) -> Result<String, String> {
+        if expectation_json.len() > 32_768 {
+            return Err("expectation too large".into());
+        }
+        let spec: arkhe_verify_core::absence::ExpectationSpec =
+            serde_json::from_str(expectation_json).map_err(|e| e.to_string())?;
+        let verdict = arkhe_verify_core::absence::verify(&spec, window_index, record_hash, now)?;
+        serde_json::to_string(&verdict).map_err(|e| e.to_string())
+    }
+
+    /// Offline check that `record_hash` is the AbsenceRecord of `window_index` for
+    /// this expectation. Does not re-derive that the window was silent.
+    #[wasm_bindgen]
+    pub fn verify_absence(
+        expectation_json: &str,
+        window_index: u64,
+        record_hash: &str,
+        now: u64,
+    ) -> Result<String, JsValue> {
+        absence_check(expectation_json, window_index, record_hash, now)
+            .map_err(|m| JsValue::from_str(&m))
+    }
+
+    /// Authoritative Rust evaluation of raw Solana MessageV0 wire bytes against Arkhe swap policy.
+    /// Parses the v0 wire bytes, resolves static + ALT accounts, interprets compiled instructions,
+    /// and returns a JSON verdict (`ELEGÍVEL` | `BLOQUEADO` | `INCONCLUSIVO`) with accounting.
+    /// Never trusts pre-interpreted summaries from JS/TS and never signs or broadcasts transactions.
+    #[wasm_bindgen]
+    pub fn evaluate_solana_swap_message_v0(
+        compiled_message_bytes: &[u8],
+        context_json: &str,
+    ) -> Result<String, JsValue> {
+        if compiled_message_bytes.len() > 4096 || context_json.len() > 262_144 {
+            return Err(JsValue::from_str("solana swap evaluation input too large"));
+        }
+        let ctx: arkhe_verify_core::solana_swap::EvaluationContext =
+            serde_json::from_str(context_json)
+                .map_err(|e| JsValue::from_str(&format!("invalid evaluation context JSON: {e}")))?;
+        let eval =
+            arkhe_verify_core::solana_swap::evaluate_message_v0(compiled_message_bytes, &ctx)
+                .map_err(|e| JsValue::from_str(&e))?;
+        serde_json::to_string(&eval).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    pub(super) fn compile_solana_swap_inner(request_json: &str) -> Result<String, String> {
+        if request_json.len() > 262_144 {
+            return Err("solana swap compile input too large".to_string());
+        }
+        let val: serde_json::Value = serde_json::from_str(request_json)
+            .map_err(|e| format!("invalid compile request JSON: {e}"))?;
+        let payer = val
+            .get("payer")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "compile request missing 'payer' string".to_string())?;
+        let recent_blockhash = val
+            .get("recentBlockhash")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "compile request missing 'recentBlockhash' string".to_string())?;
+        let raw_payload = val
+            .get("swapInstructionsPayload")
+            .ok_or_else(|| "compile request missing 'swapInstructionsPayload'".to_string())?;
+        let alts: Vec<arkhe_verify_core::solana_swap::AddressLookupTableSnapshot> =
+            match val.get("addressLookupTables") {
+                Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+                    .map_err(|e| format!("invalid 'addressLookupTables': {e}"))?,
+                _ => Vec::new(),
+            };
+        let normalized = arkhe_verify_core::solana_swap::normalize_raw_0x_payload(raw_payload)?;
+        let artifact = arkhe_verify_core::solana_swap::compile_solana_message_v0(
+            payer,
+            recent_blockhash,
+            &normalized,
+            &alts,
+        )?;
+        serde_json::to_string(&artifact).map_err(|e| e.to_string())
+    }
+
+    /// Pure-Rust Solana MessageV0 compiler exposed to JS/WASM (supports both camelCase fixtures
+    /// and real `api.0x.org` byte-array payloads plus Address Lookup Table compression).
+    #[wasm_bindgen]
+    pub fn compile_solana_swap_message_v0(request_json: &str) -> Result<String, JsValue> {
+        compile_solana_swap_inner(request_json).map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub(super) fn reconcile_solana_swap_inner(request_json: &str) -> Result<String, String> {
+        if request_json.len() > 262_144 {
+            return Err("solana swap reconcile input too large".to_string());
+        }
+        let val: serde_json::Value = serde_json::from_str(request_json)
+            .map_err(|e| format!("invalid reconcile request JSON: {e}"))?;
+        let policy_val = val
+            .get("policy")
+            .ok_or_else(|| "reconcile request missing 'policy'".to_string())?;
+        let policy: arkhe_verify_core::solana_swap::SolanaSwapPolicy =
+            serde_json::from_value(policy_val.clone())
+                .map_err(|e| format!("invalid 'policy': {e}"))?;
+        let authorized_sha256 = val
+            .get("authorizedSha256")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "reconcile request missing 'authorizedSha256' string".to_string())?;
+        let authorized_blake3 = val
+            .get("authorizedBlake3")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "reconcile request missing 'authorizedBlake3' string".to_string())?;
+        let evidence_val = val
+            .get("evidence")
+            .ok_or_else(|| "reconcile request missing 'evidence'".to_string())?;
+        let evidence: arkhe_verify_core::solana_swap::OnChainConfirmationEvidence =
+            serde_json::from_value(evidence_val.clone())
+                .map_err(|e| format!("invalid 'evidence': {e}"))?;
+        let report = arkhe_verify_core::solana_swap::reconcile_solana_confirmation(
+            &policy,
+            authorized_sha256,
+            authorized_blake3,
+            &evidence,
+        )?;
+        serde_json::to_string(&report).map_err(|e| e.to_string())
+    }
+
+    /// Evidence #3: Post-execution on-chain confirmation verifier and policy reconciler in WASM.
+    #[wasm_bindgen]
+    pub fn reconcile_solana_swap_confirmation(request_json: &str) -> Result<String, JsValue> {
+        reconcile_solana_swap_inner(request_json).map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// JS/WASM binding for fixed-point AGI state validation.
+    #[wasm_bindgen]
+    pub fn validate_agi_state(safety_e6: u64, utility_e6: u64, capability_e6: u64) -> u8 {
+        arkhe_verify_core::agi_invariants::validate_state(safety_e6, utility_e6, capability_e6)
+    }
+
+    /// JS/WASM binding for fixed-point AGI transition validation.
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen]
+    pub fn validate_agi_transition(
+        prev_safety_e6: u64,
+        prev_utility_e6: u64,
+        prev_cap_e6: u64,
+        prev_violations: u64,
+        next_safety_e6: u64,
+        next_utility_e6: u64,
+        next_cap_e6: u64,
+        next_violations: u64,
+    ) -> u8 {
+        arkhe_verify_core::agi_invariants::validate_transition(
+            prev_safety_e6,
+            prev_utility_e6,
+            prev_cap_e6,
+            prev_violations,
+            next_safety_e6,
+            next_utility_e6,
+            next_cap_e6,
+            next_violations,
+        )
+    }
+
+    /// JS/WASM binding for fixed-point RSI contractive step validation.
+    #[wasm_bindgen]
+    pub fn validate_agi_contracting_step(prev_cap_e6: u64, next_cap_e6: u64) -> u8 {
+        arkhe_verify_core::agi_invariants::validate_contracting_step(prev_cap_e6, next_cap_e6)
+    }
 }
 
-/// Evidence #3: Post-execution on-chain confirmation verifier and policy reconciler in WASM.
-#[wasm_bindgen]
-pub fn reconcile_solana_swap_confirmation(request_json: &str) -> Result<String, JsValue> {
-    reconcile_solana_swap_inner(request_json).map_err(|e| JsValue::from_str(&e))
-}
+#[cfg(feature = "js-bindings")]
+pub use js_bindings::*;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "js-bindings"))]
 mod absence_tests {
-    use super::absence_check;
+    use super::js_bindings::absence_check;
     use arkhe_verify_core::absence::ExpectationSpec;
 
     const SPEC: &str = r#"{"version":1,"expectation_id":"laravel:billing-cron:hourly",
@@ -374,7 +536,7 @@ mod absence_tests {
 
     #[test]
     fn wasm_solana_compile_and_reconcile_helpers_roundtrip() {
-        use super::{compile_solana_swap_inner, reconcile_solana_swap_inner};
+        use super::js_bindings::{compile_solana_swap_inner, reconcile_solana_swap_inner};
         use arkhe_verify_core::rfc9421::{base64_decode_strict, base64_encode};
         use arkhe_verify_core::solana_swap::base58_encode;
 

@@ -51,11 +51,13 @@ impl<R: PolicyResolver> Runtime<R> {
         })
         .await
         .unwrap_or_else(|join_err| {
-            let mut fallback_bridge_cfg = arkhe_cognition_bridge::BridgeConfig::default();
-            fallback_bridge_cfg.python_bin = std::path::PathBuf::from(format!(
-                "/join-error/{}",
-                join_err.to_string().replace(' ', "_")
-            ));
+            let fallback_bridge_cfg = arkhe_cognition_bridge::BridgeConfig {
+                python_bin: std::path::PathBuf::from(format!(
+                    "/join-error/{}",
+                    join_err.to_string().replace(' ', "_")
+                )),
+                ..Default::default()
+            };
             PythonCognitionBridge::new(fallback_bridge_cfg).propose_or_fallback(&intent, &telemetry)
         });
         let decision = self.gate.authorize(&intent, Some(&record), &policy);

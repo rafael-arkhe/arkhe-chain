@@ -179,3 +179,53 @@ jobs:
           path: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/
           if-no-files-found: warn
           retention-days: 30
+
+  wasm-differential-and-tla-conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install wasm32-unknown-unknown target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Verify agi_params.rs matches canonical formal/agi_params.json
+        run: python3 scripts/sync_agi_params.py --check
+      - name: Rebuild pure WASM invariant module and verify SHA-256 parity
+        run: |
+          set -euo pipefail
+          cargo build -p arkhe-verify-wasm --target wasm32-unknown-unknown --no-default-features --release --locked
+          BUILT_SHA=$(sha256sum target/wasm32-unknown-unknown/release/arkhe_verify_wasm.wasm | awk '{print $1}')
+          PINNED_SHA=$(python3 -c "import json; print(json.load(open('verification/artifacts/arkhe_verify_invariants.sha256.json'))['sha256'])")
+          echo "Built SHA-256:  $BUILT_SHA"
+          echo "Pinned SHA-256: $PINNED_SHA"
+          test "$BUILT_SHA" = "$PINNED_SHA"
+      - name: Run Lean 4 vs Rust vs WASM differential verification suite
+        run: RUSTFLAGS="" cargo test -p arkhe-kernel --test wasm_agi_differential --locked
+      - name: Run TLA+ Rust trace conformance suites (admit, decide, resume)
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="" cargo test -p arkhe-barrier --test tla_admit_conformance --locked
+          RUSTFLAGS="" cargo test -p arkhe-kernel --test tla_decide_conformance --locked
+          RUSTFLAGS="" cargo test -p arkhe-state --test tla_resume_conformance --locked
+
+  kani-formal-proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install cargo-kani
+        run: |
+          set -euo pipefail
+          cargo install --locked kani-verifier
+          cargo kani setup
+      - name: Verify arkhe-gate Kani harnesses
+        run: RUSTFLAGS="" cargo kani -p arkhe-gate
+      - name: Verify arkhe-kernel kill-switch and AGI invariant Kani harnesses
+        run: RUSTFLAGS="" cargo kani -p arkhe-kernel

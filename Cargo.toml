@@ -14,6 +14,7 @@ members = [
   "integration/arkhe-ethercat-bus",
   "kernel/arkhe-core",
   "kernel/arkhe-l10n",
+  "kernel/arkhe-agi-lean-bridge",
   "kernel/arkhe-gate",
   "kernel/arkhe-kernel",
   "kernel/arkhe-chain",
@@ -46,6 +47,7 @@ members = [
   "verification/arkhe-native-control-lab",
   "integrations/arkhe-python-runtime/bridge",
   "apps/arkhe-ask",
+  "formal/arkhe-tla-trace",
 ]
 
 [workspace.package]
@@ -72,6 +74,7 @@ axum = "0.8"
 clap = { version = "4.5", features = ["derive"] }
 sha2 = "0.10"
 wasm-bindgen = "0.2"
+wasmi = "=0.40.0"
 
 # job-plan service (apps/arkhe-ask)
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

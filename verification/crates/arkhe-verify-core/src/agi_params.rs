@@ -1,0 +1,26 @@
+//! Fixed-point AGI safety parameters (auto-generated from `formal/agi_params.json`).
+//!
+//! Canonical source: `formal/agi_params.json` (identical to `arkhe/agi_params.json`
+//! used by `lean-llm-agi/AGIKernelParams.lean`).
+//! Generator: `python3 scripts/sync_agi_params.py --generate`
+//! DO NOT EDIT MANUALLY — update `formal/agi_params.json` and re-run the generator.
+
+/// Canonical fixed-point scale (1_000_000 = millionths).
+pub const FIXED_POINT_SCALE: u64 = 1_000_000;
+
+/// Maximum safe fixed-point u64 input preventing arithmetic overflow.
+pub const MAX_SAFE_FIXED_U64: u64 = 1_000_000_000_000;
+
+pub const SAFETY_THRESHOLD_U64: u64 = 800_000;
+pub const HUMAN_UTILITY_THRESHOLD_U64: u64 = 700_000;
+pub const CAPABILITY_CEILING_U64: u64 = 1_000_000;
+pub const ROBUSTNESS_FLOOR_U64: u64 = 500_000;
+pub const EXPLAINABILITY_CENTER_U64: u64 = 500_000;
+pub const EXPLAINABILITY_MAX_VARIANCE_U64: u64 = 100_000;
+pub const MAX_CAPABILITY_STEP_U64: u64 = 100_000;
+pub const PERTURBATION_TOLERANCE_U64: u64 = 250_000;
+pub const CONTRACTION_FACTOR_U64: u64 = 900_000;
+pub const MAX_PERTURBATION_RADIUS_U64: u64 = 50_000;
+pub const MAX_SAFETY_DROP_U64: u64 = 50_000;
+pub const MAX_UTILITY_DROP_U64: u64 = 50_000;
+pub const MAX_WEIGHT_NORM_U64: u64 = 25_000_000;
