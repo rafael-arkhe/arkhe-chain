@@ -36,3 +36,62 @@ python3 ../arkhe/tools/scripts/ptbr_guard.py \
   --exclude-paths "docs/en" \
   --update-baseline
 ```
+
+## Guarda de Permissões Mínimas em Workflows (`.github/workflows/`)
+
+Todos os workflows do GitHub Actions devem declarar `permissions: { contents: read }` no nível superior e restringir escopos de escrita apenas a jobs dedicados que não executam em `pull_request`.
+
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute localmente antes de abrir um pull request:
+
+```bash
+python3 ../arkhe/tools/scripts/workflow_permissions_guard.py --repo-root .
+```
+
+Workflow de CI: `.github/workflows/workflow-permissions-guard.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-permissions-guard.yml`).
+
+## Validação Local de Workflows (`.github/workflows/**`)
+
+Workflow de CI: `.github/workflows/workflow-lint.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-guard.yml`).
+
+Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`) e `actionlint`, `shellcheck` e `pyyaml` instalados, execute na raiz do repositório antes de abrir um pull request que altere `.github/workflows/**`:
+
+```bash
+python3 ../arkhe/tools/scripts/validate_workflows.py \
+  --repo-root . \
+  --baseline .github/workflow-lint-baseline.json \
+  --require-actionlint \
+  --strict-files .github/workflows/<arquivo-modificado>.yml
+```
+
+## Guardrails de `pre-commit` e Auditoria Centralizada
+
+Este repositório consome o hub centralizado de guardrails em `rafael-arkhe/arkhe` por meio do workflow `.github/workflows/guardrail-audit.yml` (job `guardrail-audit`), que valida `.pre-commit-config.yaml`, a fixação por commit SHA de 40 caracteres e as referências de jobs em `AGENTS.md`.
+
+```bash
+pip install pre-commit
+pre-commit install
+pre-commit run --all-files
+```
+
+## Verificações Locais de Rust, Python e TypeScript/Node
+
+### Rust (`build_and_test`)
+
+Workflow de CI: job `build_and_test` em `.github/workflows/ci.yml`.
+
+```bash
+cargo build --locked --workspace --verbose
+cargo nextest run --workspace
+cargo clippy --workspace -- -D warnings
+cargo fmt --all --check
+```
+
+### Python e TypeScript/Node (`ptbr-hygiene` e `pt-br-localization`)
+
+Workflow de CI: jobs `ptbr-hygiene` e `pt-br-localization` em `.github/workflows/ci.yml`.
+
+```bash
+python3 tools/scripts/check_ptbr_hygiene.py
+python3 scripts/check_pt_br_locale.py
+node scripts/check-pt-br-localization.mjs
+```
