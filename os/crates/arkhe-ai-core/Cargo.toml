@@ -1,0 +1,12 @@
+[package]
+name = "arkhe-ai-core"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+arkhe-os-core = { path = "../arkhe-os-core" }
+serde = { workspace = true }
+tokio = { workspace = true }
+arkhe-ai-context = { path = "../arkhe-ai-context" }
+arkhe-ai-routing = { path = "../arkhe-ai-routing" }

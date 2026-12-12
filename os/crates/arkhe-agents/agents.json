@@ -1,0 +1,86 @@
+{
+  "version": "1.0",
+  "spec_hash": "sha256:d8b7b25a3d00cd220c3ec813b194fb84758ab7df23023fb158ed6b219089e9f3",
+  "last_verified": "2026-10-31",
+  "agents": [
+    {
+      "id": 1,
+      "family": "AccessControl",
+      "severity": "Critical",
+      "tool": "Manual",
+      "falsifiers": {
+        "valid_poc_hash": "sha256:1a2b3c4d5e6f...",
+        "invalid_poc_hash": "sha256:2b3c4d5e6f7a..."
+      },
+      "decay_review": "2027-01-01",
+      "composes_with": [5, 6, 7],
+      "status": "fresh"
+    },
+    {
+      "id": 11,
+      "family": "BusinessLogic",
+      "severity": "Critical",
+      "tool": "Echidna",
+      "falsifiers": {
+        "valid_poc_hash": "sha256:3c4d5e6f7a8b...",
+        "invalid_poc_hash": "sha256:4d5e6f7a8b9c..."
+      },
+      "decay_review": "2027-01-01",
+      "composes_with": [3, 12],
+      "status": "fresh"
+    },
+    {
+      "id": 16,
+      "family": "BusinessLogic",
+      "severity": "Critical",
+      "tool": "Foundry",
+      "falsifiers": {
+        "valid_poc_hash": "sha256:5e6f7a8b9c0d...",
+        "invalid_poc_hash": "sha256:6f7a8b9c0d1e..."
+      },
+      "decay_review": "2027-01-01",
+      "composes_with": [19],
+      "status": "fresh"
+    },
+    {
+      "id": 107,
+      "family": "AiAgentSecurity",
+      "severity": "Critical",
+      "tool": "Foundry",
+      "falsifiers": {
+        "valid_poc_hash": "sha256:7a8b9c0d1e2f...",
+        "invalid_poc_hash": "sha256:8b9c0d1e2f3a..."
+      },
+      "decay_review": "2027-04-30",
+      "composes_with": [110],
+      "status": "fresh"
+    },
+    {
+      "id": 114,
+      "family": "PostQuantum",
+      "severity": "Critical",
+      "tool": "Halmos",
+      "falsifiers": {
+        "valid_poc_hash": "sha256:9c0d1e2f3a4b...",
+        "invalid_poc_hash": "sha256:0d1e2f3a4b5c..."
+      },
+      "decay_review": "2027-04-30",
+      "composes_with": [115],
+      "status": "fresh"
+    }
+  ],
+  "compositions": [
+    { "pair": [16, 19], "test": "test_compose_16_19", "status": "PENDING" },
+    { "pair": [5, 24],  "test": "test_compose_05_24", "status": "PENDING" },
+    { "pair": [8, 20],  "test": "test_compose_08_20", "status": "PENDING" },
+    { "pair": [79, 77], "test": "test_compose_79_77", "status": "PENDING" },
+    { "pair": [88, 89], "test": "test_compose_88_89", "status": "PENDING" },
+    { "pair": [91, 93], "test": "test_compose_91_93", "status": "PENDING" },
+    { "pair": [97, 98], "test": "test_compose_97_98", "status": "PENDING" },
+    { "pair": [103, 104], "test": "test_compose_103_104", "status": "PENDING" },
+    { "pair": [107, 110], "test": "test_compose_107_110", "status": "PENDING" },
+    { "pair": [111, 113], "test": "test_compose_111_113", "status": "PENDING" },
+    { "pair": [114, 115], "test": "test_compose_114_115", "status": "PENDING" },
+    { "pair": [117, 118], "test": "test_compose_117_118", "status": "PENDING" }
+  ]
+}

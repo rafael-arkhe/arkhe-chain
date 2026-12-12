@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.arkhe.Os</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0 OR MIT</project_license>
+  <name>Arkhe OS</name>
+  <summary>Deterministic Verified Operating System Interface</summary>
+  <description>
+    <p>Arkhe OS Terminal Control and Management Interface for zero-trust systems.</p>
+  </description>
+  <launchable type="desktop-id">org.arkhe.Os.desktop</launchable>
+  <releases>
+    <release version="0.1.0" date="2025-01-01"/>
+  </releases>
+</component>

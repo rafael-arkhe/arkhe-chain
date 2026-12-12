@@ -1,0 +1,12 @@
+[package]
+name = "arkhe-image-builder"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[[bin]]
+name = "arkhe-image-builder"
+path = "src/main.rs"
+
+[dependencies]
+arkhe-os-core = { path = "../arkhe-os-core" }

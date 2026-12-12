@@ -1,0 +1,9 @@
+FROM rust:1.100.1-slim-bookworm AS builder
+WORKDIR /app
+COPY . .
+RUN cargo build --release --bin arkhe-tui
+
+FROM debian:bookworm-slim
+COPY --from=builder /app/target/release/arkhe-tui /usr/bin/arkhe-tui
+USER 1000:1000
+ENTRYPOINT ["/usr/bin/arkhe-tui"]

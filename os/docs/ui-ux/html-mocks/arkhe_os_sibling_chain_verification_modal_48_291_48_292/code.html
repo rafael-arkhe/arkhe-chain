@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html class="dark" lang="pt-BR">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Arkhe OS — Modal de Verificação da Cadeia Irmã (#48.291 ↔ #48.292)</title>
+<!-- Material Symbols Outlined -->
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<!-- Fonts -->
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<!-- Tailwind CSS -->
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+  "darkMode": "class",
+  "theme": {
+    "extend": {
+      "borderRadius": {
+        "DEFAULT": "0.125rem",
+        "full": "0.75rem",
+        "lg": "0.25rem",
+        "xl": "0.5rem"
+      },
+      "colors": {
+        "background": "#10141a",
+        "error": "#ffb4ab",
+        "error-container": "#93000a",
+        "inverse-on-surface": "#2d3137",
+        "inverse-primary": "#00639a",
+        "inverse-surface": "#dfe2eb",
+        "on-background": "#dfe2eb",
+        "on-error": "#690005",
+        "on-error-container": "#ffdad6",
+        "on-primary": "#003353",
+        "on-primary-container": "#004e7b",
+        "on-primary-fixed": "#001d32",
+        "on-primary-fixed-variant": "#004a76",
+        "on-secondary": "#00315c",
+        "on-secondary-container": "#f0f4ff",
+        "on-secondary-fixed": "#001c38",
+        "on-secondary-fixed-variant": "#004882",
+        "on-surface": "#dfe2eb",
+        "on-surface-variant": "#c0c7d1",
+        "on-tertiary": "#41008b",
+        "on-tertiary-container": "#5e26ae",
+        "on-tertiary-fixed": "#270058",
+        "on-tertiary-fixed-variant": "#5a21ab",
+        "outline": "#8a919b",
+        "outline-variant": "#404750",
+        "primary": "#b5d9ff",
+        "primary-container": "#79c0ff",
+        "primary-fixed": "#cee5ff",
+        "primary-fixed-dim": "#96ccff",
+        "secondary": "#a2c9ff",
+        "secondary-container": "#0071c7",
+        "secondary-fixed": "#d3e4ff",
+        "secondary-fixed-dim": "#a2c9ff",
+        "surface": "#10141a",
+        "surface-bright": "#353940",
+        "surface-container": "#1c2026",
+        "surface-container-high": "#262a31",
+        "surface-container-highest": "#31353c",
+        "surface-container-low": "#181c22",
+        "surface-container-lowest": "#0a0e14",
+        "surface-dim": "#10141a",
+        "surface-tint": "#96ccff",
+        "surface-variant": "#31353c",
+        "tertiary": "#e1cdff",
+        "tertiary-container": "#caabff",
+        "tertiary-fixed": "#ecdcff",
+        "tertiary-fixed-dim": "#d5bbff"
+      },
+      "fontFamily": {
+        "body-lg": [
+          "Inter"
+        ],
+        "body-md": [
+          "Inter"
+        ],
+        "body-sm": [
+          "Inter"
+        ],
+        "headline-lg": [
+          "Inter"
+        ],
+        "headline-lg-mobile": [
+          "Inter"
+        ],
+        "headline-md": [
+          "Inter"
+        ],
+        "headline-sm": [
+          "Inter"
+        ],
+        "label-md": [
+          "JetBrains Mono"
+        ],
+        "label-sm": [
+          "JetBrains Mono"
+        ],
+        "mono-lg": [
+          "JetBrains Mono"
+        ],
+        "mono-md": [
+          "JetBrains Mono"
+        ],
+        "mono-sm": [
+          "JetBrains Mono"
+        ]
+      },
+      "fontSize": {
+        "body-lg": [
+          "0.9375rem",
+          {
+            "fontWeight": "400",
+            "lineHeight": "1.5rem"
+          }
+        ],
+        "body-md": [
+          "0.875rem",
+          {
+            "fontWeight": "400",
+            "lineHeight": "1.375rem"
+          }
+        ],
+        "body-sm": [
+          "0.8125rem",
+          {
+            "fontWeight": "400",
+            "lineHeight": "1.25rem"
+          }
+        ],
+        "headline-lg": [
+          "2rem",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "2.5rem"
+          }
+        ],
+        "headline-lg-mobile": [
+          "1.5rem",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.015em",
+            "lineHeight": "2rem"
+          }
+        ],
+        "headline-md": [
+          "1.25rem",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "1.75rem"
+          }
+        ],
+        "headline-sm": [
+          "1rem",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "0",
+            "lineHeight": "1.5rem"
+          }
+        ],
+        "label-md": [
+          "0.6875rem",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "0.06em",
+            "lineHeight": "0.875rem"
+          }
+        ],
+        "label-sm": [
+          "0.625rem",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "0.08em",
+            "lineHeight": "0.75rem"
+          }
+        ],
+        "mono-lg": [
+          "0.875rem",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "1.25rem"
+          }
+        ],
+        "mono-md": [
+          "0.8125rem",
+          {
+            "fontWeight": "400",
+            "lineHeight": "1.125rem"
+          }
+        ],
+        "mono-sm": [
+          "0.75rem",
+          {
+            "fontWeight": "400",
+            "lineHeight": "1rem"
+          }
+        ]
+      },
+      "spacing": {
+        "gutter": "1rem",
+        "gutter-mobile": "0.5rem",
+        "margin": "1.5rem",
+        "margin-mobile": "0.75rem",
+        "space-lg": "1rem",
+        "space-md": "0.75rem",
+        "space-sm": "0.5rem",
+        "space-xl": "1.5rem",
+        "space-xs": "0.25rem"
+      }
+    }
+  }
+};
+</script>
+<style>
+    .material-symbols-outlined {
+      font-family: 'Material Symbols Outlined';
+      font-weight: normal;
+      font-style: normal;
+      font-size: 1.125rem;
+      line-height: 1;
+      display: inline-block;
+      white-space: nowrap;
+      word-wrap: normal;
+      direction: ltr;
+      -webkit-font-feature-settings: 'liga';
+      -webkit-font-smoothing: antialiased;
+    }
+    /* Custom scrollbar for terminal micro-panes */
+    ::-webkit-scrollbar {
+      width: 3px;
+      height: 3px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #0a0e14;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #31353c;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-background text-on-surface antialiased selection:bg-primary-container selection:text-on-primary-container overflow-x-hidden min-h-screen pb-20">
+<!-- ================= TOP APP BAR (Shared Component JSON) ================= -->
+<header class="flex justify-between items-center w-full px-space-md py-space-xs fixed top-0 left-0 z-50 bg-surface-container-lowest border-b border-surface-container-highest">
+<div class="flex items-center gap-space-xs">
+<span class="material-symbols-outlined text-primary" data-icon="terminal">terminal</span>
+<span class="text-headline-sm font-mono-lg tracking-wider text-primary font-bold">ARKHE OS</span>
+<span class="text-on-surface-variant font-mono-sm text-mono-sm pl-1 hidden sm:inline">// WORMGRAPH</span>
+</div>
+<!-- Web Navigation cluster -->
+<nav class="hidden md:flex items-center gap-space-md">
+<a class="text-on-surface-variant hover:text-primary font-mono-md text-mono-md transition-colors" href="#">Visão Geral</a>
+<a class="text-on-surface-variant hover:text-primary font-mono-md text-mono-md transition-colors" href="#">Verificar</a>
+<a class="text-primary font-mono-md text-mono-md border-b border-primary pb-0.5" href="#">WormGraph</a>
+<a class="text-on-surface-variant hover:text-primary font-mono-md text-mono-md transition-colors" href="#">Invariantes</a>
+<a class="text-on-surface-variant hover:text-primary font-mono-md text-mono-md transition-colors" href="#">Políticas</a>
+</nav>
+<div class="flex items-center gap-space-xs">
+<span class="inline-flex items-center px-space-xs py-0.5 border border-primary-container/40 bg-surface-container-low text-primary font-label-md text-label-md">
+        [✓] VERIFICADO
+      </span>
+</div>
+</header>
+<!-- Status / Protocol Sub-bar -->
+<div class="fixed top-10 left-0 w-full z-40 bg-surface-container-lowest/90 backdrop-blur-xs border-b border-surface-container-highest px-space-md py-1 flex items-center justify-between text-on-surface-variant font-mono-sm text-mono-sm">
+<div class="flex items-center gap-space-xs truncate">
+<span class="inline-block w-1.5 h-1.5 bg-primary rounded-full animate-pulse"></span>
+<span class="truncate">• PROTOCOLO DE AUDITORIA IRMÃ | MODO: FAIL-CLOSED | ACUMULADOR: VALIDADO</span>
+</div>
+<span class="font-label-sm text-label-sm text-outline hidden sm:inline">ÉPOCA #904-DELTA</span>
+</div>
+<!-- ================= UNDERLYING WORMGRAPH LEDGER CANVAS (Dimmed/Blurred Backdrop) ================= -->
+<main class="pt-24 px-space-sm sm:px-space-md max-w-4xl mx-auto opacity-35 pointer-events-none select-none filter blur-[1px]">
+<div class="border border-surface-container-highest bg-surface-container-lowest p-space-md mb-space-md">
+<div class="flex justify-between items-center pb-space-xs border-b border-surface-container-highest font-mono-sm text-mono-sm text-outline">
+<span>BUFFER DE PICO DO LEDGER: 0x8f2a...c48a</span>
+<span>MMR_HEIGHT: 17</span>
+</div>
+<div class="py-space-md font-mono-sm text-mono-sm space-y-1 text-on-surface-variant">
+<div>[0x48290] LEAF_OK  :: SIG_ED25519_PASS :: ACC_ROOT: 0x11e4f...21c</div>
+<div>[0x48291] LEAF_ERR :: INV-WORM-03 BROKEN :: DETECTED_BY: node_e3</div>
+<div>[0x48292] TOMB_REC :: ZEROIZE_STAMP_OK  :: BYZ_VOTES: 6/6</div>
+<div>[0x48293] LEAF_OK  :: COMMITTED_CLEAN   :: HEIGHT: 48293</div>
+</div>
+</div>
+</main>
+<!-- ================= MODAL OVERLAY & MODAL WINDOW ================= -->
+<div class="fixed inset-0 z-50 flex items-start justify-center pt-14 pb-16 px-space-xs sm:px-space-md bg-surface-container-lowest/80 backdrop-blur-sm overflow-y-auto">
+<div class="w-full max-w-2xl bg-surface-container-low border border-surface-container-highest shadow-2xl relative my-auto">
+<!-- 1. Modal Header -->
+<div class="border-b border-surface-container-highest bg-surface-container p-space-md flex flex-col gap-space-xs">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-space-xs">
+<span class="text-tertiary-container font-label-md text-label-md tracking-wider">
+              [ AUDITORIA COMPARATIVA FORENSE // CADEIA IRMÃ #48.291 ↔ #48.292 ]
+            </span>
+</div>
+<button class="px-space-xs py-0.5 border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-high text-on-surface font-mono-sm text-mono-sm transition-colors cursor-pointer" onclick="window.history.back()">
+            [ESC] FECHAR
+          </button>
+</div>
+<div class="flex flex-wrap items-center justify-between gap-space-xs pt-1">
+<span class="inline-flex items-center gap-1 font-label-sm text-label-sm border border-error-container bg-error-container/20 text-error px-space-xs py-0.5">
+<span class="w-1.5 h-1.5 bg-error rounded-full"></span>
+            RAMO SECCIONADO // LÁPIDE ATESTADA
+          </span>
+<span class="font-mono-sm text-mono-sm text-outline">
+            TREE_INDEX: MMR_LEAF_PAIR_DUAL
+          </span>
+</div>
+</div>
+<!-- Modal Body Canvas -->
+<div class="p-space-md space-y-space-md text-body-sm font-body-sm">
+<!-- 2. MMR Sibling Pair Comparison (Structured Dual Cards) -->
+<div class="grid grid-cols-1 md:grid-cols-2 gap-space-sm">
+<!-- LEFT CARD (Leaf #48,291 - Tainted) -->
+<div class="border border-error-container/70 bg-surface-container-lowest relative p-space-sm flex flex-col justify-between">
+<div class="absolute top-0 left-0 w-1 h-full bg-error"></div>
+<div class="pl-space-xs space-y-space-xs">
+<div class="flex items-center justify-between border-b border-surface-container-highest pb-space-xs">
+<span class="font-label-md text-label-md text-error bg-error-container/25 border border-error-container px-space-xs py-0.5">
+                  [!] FALHA_MMR (IRMÃO CONTAMINADO)
+                </span>
+<span class="font-mono-sm text-mono-sm text-outline">#48,291</span>
+</div>
+<div class="space-y-1 font-mono-sm text-mono-sm pt-1">
+<div class="flex justify-between text-on-surface-variant">
+<span class="text-outline">PAPEL:</span>
+<span class="text-on-surface text-right">Alvo da Falha de Ingestão</span>
+</div>
+<div class="flex justify-between items-center text-on-surface-variant">
+<span class="text-outline">CID:</span>
+<span class="text-error font-mono-sm bg-surface-container px-1 cursor-pointer hover:border hover:border-outline" title="Clique para copiar o hash">
+                    0x4a7e9f2a...81c9b20
+                  </span>
+</div>
+<div class="flex justify-between text-on-surface-variant">
+<span class="text-outline">FALHA:</span>
+<span class="text-error text-right font-semibold">Deriva de Hash L2 (+4 bytes de adulteração)</span>
+</div>
+<div class="flex justify-between text-on-surface-variant">
+<span class="text-outline">INVARIANTE:</span>
+<span class="text-error">INV-WORM-03 VIOLADA</span>
+</div>
+<div class="flex justify-between text-on-surface-variant">
+<span class="text-outline">POS. NA ÁRVORE:</span>
+<span>Pos. 48291 (Irmão Esquerdo)</span>
+</div>
+</div>
+</div>
+<div class="mt-space-sm pl-space-xs pt-space-xs border-t border-surface-container-highest/60 font-mono-sm text-mono-sm text-outline flex items-center justify-between">
+<span>ESTADO:</span>
+<span class="text-error font-mono-sm">[✕] Severed &amp; Quarantined</span>
+</div>
+</div>
+<!-- RIGHT CARD (Leaf #48,292 - Remediation) -->
+<div class="border border-primary/40 bg-surface-container-lowest relative p-space-sm flex flex-col justify-between">
+<div class="absolute top-0 left-0 w-1 h-full bg-primary"></div>
+<div class="pl-space-xs space-y-space-xs">
+<div class="flex items-center justify-between border-b border-surface-container-highest pb-space-xs">
+<span class="font-label-md text-label-md text-primary bg-primary-container/20 border border-primary/50 px-space-xs py-0.5">
+                  [⊗] CONTAMINAÇÃO_REVOGADA
+                </span>
+<span class="font-mono-sm text-mono-sm text-outline">#48,292</span>
+</div>
+<div class="space-y-1 font-mono-sm text-mono-sm pt-1">
+<div class="flex justify-between text-on-surface-variant">
+<span class="text-outline">PAPEL:</span>
+<span class="text-on-surface text-right">NIST SP 800-88 Zeroization</span>
+</div>
+<div class="flex justify-between items-center text-on-surface-variant">
+<span class="text-outline">CID:</span>
+<span class="text-primary font-mono-sm bg-surface-container px-1 cursor-pointer hover:border hover:border-outline" title="Clique para copiar o hash">
+                    0x9e2a87bc...4b01
+                  </span>
+</div>
+<div class="flex justify-between text-on-surface-variant">
+<span class="text-outline">CONSENSO:</span>
+<span class="text-primary font-mono-sm font-semibold">Quórum Bizantino 6/6</span>
+</div>
+<div class="flex justify-between text-on-surface-variant">
+<span class="text-outline">REF. PAI:</span>
+<span class="text-outline-variant font-mono-sm">Folha #48.291 [FALHA_MMR]</span>
+</div>
+<div class="flex justify-between text-on-surface-variant">
+<span class="text-outline">POS. NA ÁRVORE:</span>
+<span>Pos. 48292 (Irmão Direito)</span>
+</div>
+</div>
+</div>
+<div class="mt-space-sm pl-space-xs pt-space-xs border-t border-surface-container-highest/60 font-mono-sm text-mono-sm text-outline flex items-center justify-between">
+<span>ÉPOCA:</span>
+<span class="text-primary font-mono-sm">[✓] Finalizado na Época #904</span>
+</div>
+</div>
+</div>
+<!-- 3. Merkle Mountain Range (MMR) Branch Severing Proof Matrix -->
+<div class="border border-surface-container-highest bg-surface-container-lowest p-space-sm">
+<div class="flex items-center justify-between border-b border-surface-container-highest pb-space-xs mb-space-xs">
+<span class="font-label-md text-label-md text-primary">
+              PROVA TOPOLÓGICA DE SECCIONAMENTO DE RAMO MMR
+            </span>
+<span class="font-label-sm text-label-sm text-outline">
+              CANONICAL_PEAK_01
+            </span>
+</div>
+<!-- Monospace Tree Representation -->
+<pre class="font-mono-sm text-mono-sm leading-tight text-on-surface-variant overflow-x-auto p-space-xs bg-surface-container-low border border-surface-container-highest">Peak 1 (0x8f2a...c48a)
+  ├── L1 Node (Valid accumulator branch)
+  │    ├── Leaf #48,290 <span class="text-primary">[✓ OK]</span>
+  │    └── <span class="text-error bg-error-container/20 px-1 font-semibold">[SEVERED ✕] Leaf #48,291 (Tainted branch isolated)</span>
+  └── Remediation Leaf #48,292 <span class="text-primary bg-primary-container/20 px-1 font-semibold">[⊗ TOMBSTONE COMMITTED]</span>
+          </pre>
+<!-- Mathematical Assertion & Hardware Enclave Verification -->
+<div class="mt-space-sm space-y-space-xs font-mono-sm text-mono-sm border-t border-surface-container-highest pt-space-xs">
+<div class="flex items-start gap-space-xs text-on-surface">
+<span class="text-primary font-bold text-mono-md">⊢</span>
+<p class="text-on-surface-variant font-mono-sm text-mono-sm">
+<span class="text-outline">Asserção Matemática:</span> Hash(Folha #48.291) foi criptograficamente invalidado e substituído pela Folha Lápide #48.292 na raiz do acumulador.
+              </p>
+</div>
+<div class="flex items-center justify-between px-space-xs py-1 bg-surface-container border border-surface-container-highest">
+<span class="text-outline">Atestação de Hardware:</span>
+<span class="text-primary font-label-md text-label-md">[APROVADO] Correspondência de Nonce Ed25519 SGX-v2</span>
+</div>
+</div>
+</div>
+<!-- 4. Verification Status & CLI Reproducibility -->
+<div class="space-y-space-xs">
+<!-- Dual-leaf status banner -->
+<div class="p-space-xs border border-primary/40 bg-surface-container flex items-center justify-between">
+<span class="font-label-md text-label-md text-primary truncate">
+              [✓] CONSISTÊNCIA DA CADEIA PROVADA: REMEDIAÇÃO FAIL-CLOSED CONCLUÍDA
+            </span>
+<span class="font-mono-sm text-mono-sm text-outline pl-2">0.42ms</span>
+</div>
+<!-- CLI Terminal Command Box -->
+<div class="bg-surface-container-lowest border border-surface-container-highest p-space-xs flex items-center justify-between gap-space-xs">
+<div class="font-mono-sm text-mono-sm text-on-surface truncate flex items-center gap-1">
+<span class="text-primary font-bold">&gt;</span>
+<code class="text-on-surface select-all truncate">arkhe-audit-ledger --verify-sibling-chain --leaf-a 48291 --leaf-b 48292</code>
+</div>
+<button class="px-space-xs py-0.5 border border-outline-variant bg-surface-container text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high font-mono-sm text-mono-sm transition-colors shrink-0 flex items-center gap-1" title="Copiar Comando CLI">
+<span class="material-symbols-outlined text-[13px]" data-icon="content_copy">content_copy</span>
+<span>COPIAR</span>
+</button>
+</div>
+</div>
+<!-- 5. Modal Actions -->
+<div class="pt-space-xs space-y-space-xs">
+<div class="grid grid-cols-1 sm:grid-cols-2 gap-space-xs">
+<button class="w-full h-8 px-space-md border border-transparent bg-primary-container text-on-primary-container font-mono-sm text-mono-sm font-semibold hover:bg-primary-fixed transition-colors flex items-center justify-center gap-1 active:bg-secondary-container">
+<span>[ ⤓ EXPORTAR ATESTAÇÃO DE FOLHA DUPLA (.JSON) ]</span>
+</button>
+<button class="w-full h-8 px-space-md border border-outline-variant bg-surface-container text-on-surface font-mono-sm text-mono-sm hover:bg-surface-container-high hover:border-outline transition-colors flex items-center justify-center gap-1">
+<span>[ ⬡ REAVALIAR PICOS DO ACUMULADOR ]</span>
+</button>
+</div>
+<!-- Footer Text Shortcut Hints -->
+<div class="text-center font-mono-sm text-mono-sm text-outline pt-1">
+            [Esc] fechar · [e] exportar prova dupla · [c] copiar CLI
+          </div>
+</div>
+</div>
+</div>
+</div>
+<!-- ================= BOTTOM NAVIGATION BAR (Shared Component JSON) ================= -->
+<!-- Contextual check: WormGraph tab active as specified in prompt and Shared Components JSON -->
+<nav class="fixed bottom-0 left-0 w-full z-50 flex justify-around items-center px-space-xs py-space-xs bg-surface-container-lowest border-t border-surface-container-highest md:hidden">
+<!-- Item 0: Overview -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors" href="#">
+<span class="material-symbols-outlined" data-icon="dashboard">dashboard</span>
+<span>Visão Geral</span>
+</a>
+<!-- Item 1: Verify -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors" href="#">
+<span class="material-symbols-outlined" data-icon="verified_user">verified_user</span>
+<span>Verificar</span>
+</a>
+<!-- Item 2: WormGraph (ACTIVE) -->
+<a class="flex flex-col items-center justify-center text-primary font-label-sm text-label-sm py-space-xs" href="#">
+<span class="material-symbols-outlined font-bold" data-icon="account_tree">account_tree</span>
+<span>WormGraph</span>
+</a>
+<!-- Item 3: Invariants -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors" href="#">
+<span class="material-symbols-outlined" data-icon="rule">rule</span>
+<span>Invariantes</span>
+</a>
+<!-- Item 4: Policies -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors" href="#">
+<span class="material-symbols-outlined" data-icon="policy">policy</span>
+<span>Políticas</span>
+</a>
+</nav>
+<!-- Interactive Hotkeys Script -->
+<script>
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        window.history.back();
+      } else if (e.key === 'c' || e.key === 'C') {
+        const cmd = 'arkhe-audit-ledger --verify-sibling-chain --leaf-a 48291 --leaf-b 48292';
+        navigator.clipboard.writeText(cmd);
+      }
+    });
+  </script>
+</body>
+</html>

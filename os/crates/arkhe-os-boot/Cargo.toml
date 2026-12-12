@@ -1,0 +1,10 @@
+[package]
+name = "arkhe-os-boot"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+arkhe-os-core = { path = "../arkhe-os-core" }
+serde = { workspace = true }
+thiserror.workspace = true

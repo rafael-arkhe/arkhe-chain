@@ -1,0 +1,6 @@
+version: "1.0"
+evolution_stages:
+  - stage: 1
+    name: "Core Foundation"
+  - stage: 2
+    name: "AI MCP Server"

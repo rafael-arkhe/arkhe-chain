@@ -1,0 +1,639 @@
+<!DOCTYPE html>
+<html class="dark" lang="pt-BR">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Arkhe OS — Invariant Breach &amp; Adversarial Simulation Audit</title>
+<!-- Material Symbols Outlined -->
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<!-- Fonts -->
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<!-- Tailwind CSS -->
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+  "darkMode": "class",
+  "theme": {
+    "extend": {
+      "borderRadius": {
+        "DEFAULT": "0.125rem",
+        "full": "0.75rem",
+        "lg": "0.25rem",
+        "xl": "0.5rem"
+      },
+      "colors": {
+        "background": "#10141a",
+        "error": "#ffb4ab",
+        "error-container": "#93000a",
+        "inverse-on-surface": "#2d3137",
+        "inverse-primary": "#00639a",
+        "inverse-surface": "#dfe2eb",
+        "on-background": "#dfe2eb",
+        "on-error": "#690005",
+        "on-error-container": "#ffdad6",
+        "on-primary": "#003353",
+        "on-primary-container": "#004e7b",
+        "on-primary-fixed": "#001d32",
+        "on-primary-fixed-variant": "#004a76",
+        "on-secondary": "#00315c",
+        "on-secondary-container": "#f0f4ff",
+        "on-secondary-fixed": "#001c38",
+        "on-secondary-fixed-variant": "#004882",
+        "on-surface": "#dfe2eb",
+        "on-surface-variant": "#c0c7d1",
+        "on-tertiary": "#41008b",
+        "on-tertiary-container": "#5e26ae",
+        "on-tertiary-fixed": "#270058",
+        "on-tertiary-fixed-variant": "#5a21ab",
+        "outline": "#8a919b",
+        "outline-variant": "#404750",
+        "primary": "#b5d9ff",
+        "primary-container": "#79c0ff",
+        "primary-fixed": "#cee5ff",
+        "primary-fixed-dim": "#96ccff",
+        "secondary": "#a2c9ff",
+        "secondary-container": "#0071c7",
+        "secondary-fixed": "#d3e4ff",
+        "secondary-fixed-dim": "#a2c9ff",
+        "surface": "#10141a",
+        "surface-bright": "#353940",
+        "surface-container": "#1c2026",
+        "surface-container-high": "#262a31",
+        "surface-container-highest": "#31353c",
+        "surface-container-low": "#181c22",
+        "surface-container-lowest": "#0a0e14",
+        "surface-dim": "#10141a",
+        "surface-tint": "#96ccff",
+        "surface-variant": "#31353c",
+        "tertiary": "#e1cdff",
+        "tertiary-container": "#caabff",
+        "tertiary-fixed": "#ecdcff",
+        "tertiary-fixed-dim": "#d5bbff"
+      },
+      "fontFamily": {
+        "body-lg": [
+          "Inter",
+          "sans-serif"
+        ],
+        "body-md": [
+          "Inter",
+          "sans-serif"
+        ],
+        "body-sm": [
+          "Inter",
+          "sans-serif"
+        ],
+        "headline-lg": [
+          "Inter",
+          "sans-serif"
+        ],
+        "headline-lg-mobile": [
+          "Inter",
+          "sans-serif"
+        ],
+        "headline-md": [
+          "Inter",
+          "sans-serif"
+        ],
+        "headline-sm": [
+          "Inter",
+          "sans-serif"
+        ],
+        "label-md": [
+          "JetBrains Mono",
+          "monospace"
+        ],
+        "label-sm": [
+          "JetBrains Mono",
+          "monospace"
+        ],
+        "mono-lg": [
+          "JetBrains Mono",
+          "monospace"
+        ],
+        "mono-md": [
+          "JetBrains Mono",
+          "monospace"
+        ],
+        "mono-sm": [
+          "JetBrains Mono",
+          "monospace"
+        ]
+      },
+      "fontSize": {
+        "body-lg": [
+          "0.9375rem",
+          {
+            "fontWeight": "400",
+            "lineHeight": "1.5rem"
+          }
+        ],
+        "body-md": [
+          "0.875rem",
+          {
+            "fontWeight": "400",
+            "lineHeight": "1.375rem"
+          }
+        ],
+        "body-sm": [
+          "0.8125rem",
+          {
+            "fontWeight": "400",
+            "lineHeight": "1.25rem"
+          }
+        ],
+        "headline-lg": [
+          "2rem",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "2.5rem"
+          }
+        ],
+        "headline-lg-mobile": [
+          "1.5rem",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.015em",
+            "lineHeight": "2rem"
+          }
+        ],
+        "headline-md": [
+          "1.25rem",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "1.75rem"
+          }
+        ],
+        "headline-sm": [
+          "1rem",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "0",
+            "lineHeight": "1.5rem"
+          }
+        ],
+        "label-md": [
+          "0.6875rem",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "0.06em",
+            "lineHeight": "0.875rem"
+          }
+        ],
+        "label-sm": [
+          "0.625rem",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "0.08em",
+            "lineHeight": "0.75rem"
+          }
+        ],
+        "mono-lg": [
+          "0.875rem",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "1.25rem"
+          }
+        ],
+        "mono-md": [
+          "0.8125rem",
+          {
+            "fontWeight": "400",
+            "lineHeight": "1.125rem"
+          }
+        ],
+        "mono-sm": [
+          "0.75rem",
+          {
+            "fontWeight": "400",
+            "lineHeight": "1rem"
+          }
+        ]
+      },
+      "spacing": {
+        "gutter": "1rem",
+        "gutter-mobile": "0.5rem",
+        "margin": "1.5rem",
+        "margin-mobile": "0.75rem",
+        "space-lg": "1rem",
+        "space-md": "0.75rem",
+        "space-sm": "0.5rem",
+        "space-xl": "1.5rem",
+        "space-xs": "0.25rem"
+      }
+    }
+  }
+};
+</script>
+<style>
+    /* Absolute Fail-Closed TUI styling constraints */
+    * {
+      -webkit-tap-highlight-color: transparent;
+      box-sizing: border-box;
+    }
+    body {
+      background-color: #0a0e14;
+      color: #dfe2eb;
+      font-family: 'Inter', sans-serif;
+      text-rendering: optimizeLegibility;
+      overflow-x: hidden;
+      margin: 0;
+      padding: 0;
+    }
+    .font-mono-raw {
+      font-family: 'JetBrains Mono', monospace;
+    }
+    /* Subtle scanline effect for high-assurance TUI audit workspace */
+    .terminal-grid {
+      background-size: 20px 20px;
+      background-image:
+        linear-gradient(to right, rgba(49, 53, 60, 0.15) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(49, 53, 60, 0.15) 1px, transparent 1px);
+    }
+    /* Custom scrollbar for raw payload buffers */
+    ::-webkit-scrollbar {
+      width: 3px;
+      height: 3px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #0a0e14;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #31353c;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-surface-container-lowest text-on-surface antialiased min-h-screen pb-24 selection:bg-primary-container selection:text-on-primary-container">
+<!-- ========================================================================= -->
+<!-- TOP APP BAR & KERNEL STATUS STRIP (Shared Component JSON Blueprint)        -->
+<!-- ========================================================================= -->
+<header class="fixed top-0 left-0 w-full z-50 bg-surface-container-lowest border-b border-surface-container-highest">
+<div class="flex justify-between items-center w-full px-space-md py-space-xs h-12">
+<!-- Brand & Leading Terminal Glyph -->
+<div class="flex items-center space-x-2">
+<span class="material-symbols-outlined text-primary text-[18px]" data-icon="terminal">terminal</span>
+<div class="flex items-baseline space-x-1.5">
+<span class="text-headline-sm font-mono-lg tracking-wider text-primary font-bold">ARKHE OS</span>
+<span class="font-mono-sm text-mono-sm text-outline-variant tracking-normal">// AUDITORIA</span>
+</div>
+</div>
+<!-- Trailing Breach Indicator Status Badge -->
+<div class="flex items-center">
+<span class="px-space-xs py-0.5 border border-error-container bg-error-container/30 text-error font-label-md text-label-md tracking-wider flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-error animate-pulse"></span>
+          [!] INV_BREACH_SIM
+        </span>
+</div>
+</div>
+<!-- Subsystem Telemetry Ticker Strip -->
+<div class="w-full bg-surface-container-low px-space-md py-1 border-t border-surface-container flex items-center justify-between overflow-x-auto whitespace-nowrap scrollbar-none font-mono-sm text-[10px] leading-tight text-on-surface-variant">
+<div class="flex items-center space-x-2 shrink-0">
+<span class="text-primary-container flex items-center gap-1 font-semibold">
+<span class="inline-block w-1.5 h-1.5 bg-primary-container"></span> MOTOR DE SIMULAÇÃO: ATIVO
+        </span>
+<span class="text-outline-variant">|</span>
+<span class="text-on-surface-variant">VETOR: <span class="text-error font-medium">BYZANTINE_SPLIT</span></span>
+<span class="text-outline-variant">|</span>
+<span class="text-outline">#SIM-8092</span>
+<span class="text-outline-variant">|</span>
+<span class="text-outline-variant">390px.tui</span>
+</div>
+<div class="shrink-0 pl-3 text-outline">
+<span class="text-primary font-mono-sm">TLA+ PASS</span>
+</div>
+</div>
+</header>
+<!-- Main Viewport Canvas (pt-20 accounting for fixed header + sub-bar) -->
+<main class="pt-20 px-space-md space-y-space-md max-w-md mx-auto terminal-grid">
+<!-- ========================================================================= -->
+<!-- SECTION 00: STATUS BANNER // INVARIANT BREACH ALERT (CRIMSON FAIL-CLOSED) -->
+<!-- ========================================================================= -->
+<section class="bg-surface-container-low border border-error-container p-space-md relative overflow-hidden">
+<!-- Structural status marker strip -->
+<div class="absolute top-0 left-0 bottom-0 w-1 bg-error"></div>
+<div class="flex items-start justify-between gap-2 mb-space-xs">
+<div class="flex flex-col">
+<span class="font-label-sm text-label-sm text-error uppercase tracking-wider font-semibold">
+            [ SIMULAÇÃO DE ESTRESSE ADVERSARIAL // INVARIANTE VIOLADO ]
+          </span>
+<h1 class="font-mono-lg text-mono-lg text-on-surface font-bold tracking-tight mt-0.5">
+            INV-WORM-03: CONTINUIDADE ESTRITA DO ACUMULADOR
+          </h1>
+</div>
+</div>
+<!-- State Chips -->
+<div class="flex flex-wrap items-center gap-1.5 my-space-xs">
+<span class="px-space-xs py-0.5 border border-error-container bg-error-container/20 text-error font-label-sm text-label-sm">
+          [!] ESPECIFICAÇÃO FORMAL COMPROMETIDA (SIMULADA)
+        </span>
+<span class="px-space-xs py-0.5 border border-surface-container-highest bg-surface-container text-on-surface-variant font-label-sm text-label-sm">
+          STATUS: VIOLADO
+        </span>
+<span class="px-space-xs py-0.5 border border-primary/30 bg-primary/10 text-primary-container font-label-sm text-label-sm">
+          [✓] CONTRAPROVA ENCONTRADA
+        </span>
+</div>
+<!-- Audit Context Description -->
+<p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed mt-space-xs">
+        A injeção sintética de modelo adversarial introduziu hashes de pico Merkle Mountain Range (MMR) conflitantes na posição <span class="font-mono-sm text-mono-sm text-on-surface font-semibold">Pos. 48.291</span>. Contraprova ZK formal gerada com sucesso comprovando a aplicação fail-closed do invariante.
+      </p>
+<!-- Metadata Key-Value Grid -->
+<div class="mt-space-sm pt-space-xs border-t border-surface-container-highest grid grid-cols-2 gap-x-2 gap-y-1 font-mono-sm text-mono-sm">
+<div>
+<span class="text-outline block text-[9px] uppercase tracking-wider">Timestamp (Determinístico)</span>
+<span class="text-on-surface text-[11px]">2025-05-18T14:32:09.412Z</span>
+</div>
+<div>
+<span class="text-outline block text-[9px] uppercase tracking-wider">Motor Solucionador</span>
+<span class="text-primary-container text-[11px]">TLA+ / Z3 SMT v4.12</span>
+</div>
+<div class="col-span-2 flex items-center justify-between">
+<span class="text-outline text-[9px] uppercase tracking-wider">Semente PRNG da Simulação:</span>
+<span class="text-on-surface-variant text-[10px] font-mono-raw bg-surface-container-lowest px-1 border border-surface-variant">0xdeadbeef7c91a004...c001</span>
+</div>
+</div>
+</section>
+<!-- ========================================================================= -->
+<!-- SECTION 01: BREACHED INVARIANT SPECIFICATION & FORMAL ASSERTION          -->
+<!-- ========================================================================= -->
+<section class="bg-surface border border-surface-container-highest">
+<!-- Card Header -->
+<div class="px-space-md py-space-xs bg-surface-container border-b border-surface-container-highest flex items-center justify-between">
+<div class="flex items-center space-x-1.5">
+<span class="w-1.5 h-1.5 bg-primary"></span>
+<h2 class="font-label-md text-label-md text-on-surface tracking-wider uppercase">
+            // 01 INVARIANT SPECIFICATION &amp; TLA+ ASSERTION
+          </h2>
+</div>
+<span class="font-label-sm text-label-sm text-outline-variant">TLA+/LTL</span>
+</div>
+<div class="p-space-md space-y-space-sm">
+<div class="flex items-center justify-between">
+<span class="font-mono-md text-mono-md text-primary font-bold">INV-WORM-03</span>
+<span class="px-1.5 py-0.5 border border-error-container bg-error-container/20 text-error font-label-sm text-label-sm">
+            NÍVEL 0 — CRÍTICO (GATILHO DE PARADA DO KERNEL)
+          </span>
+</div>
+<!-- Mathematical Monospace Code Block -->
+<div class="p-space-sm bg-surface-container-lowest border border-surface-variant relative group">
+<div class="text-[9px] font-mono-sm text-outline mb-1 flex justify-between">
+<span>PREDICADO FORMAL DE PRIMEIRA ORDEM</span>
+<span class="text-primary font-mono-sm">LATÊNCIA: 0,14ms</span>
+</div>
+<code class="font-mono-sm text-[11px] leading-relaxed text-primary-fixed-dim block overflow-x-auto whitespace-pre pb-1">
+∀ e1, e2 ∈ Ledger : (e1 ≺ e2) ∧ (Hash(e1) ≠ H_left)
+  ⇒ MMR_Peak(T) = FAIL_CLOSED ∧ Quarantine(e1)</code>
+</div>
+<!-- Audit Execution Parameters -->
+<div class="space-y-1 pt-1 font-mono-sm text-mono-sm">
+<div class="flex justify-between items-center text-body-sm text-on-surface-variant">
+<span class="text-outline text-[11px]">Modo de Verificação:</span>
+<span class="text-on-surface text-[11px] font-mono-sm">Vetor de Caos / Fuzzing (3,8M mut/s)</span>
+</div>
+<div class="flex justify-between items-center text-body-sm text-on-surface-variant">
+<span class="text-outline text-[11px]">Monotonicidade de Estado:</span>
+<span class="text-error font-mono-sm text-[11px]">VIOLADO NO PASSO #49.102</span>
+</div>
+<div class="flex justify-between items-center text-body-sm text-on-surface-variant">
+<span class="text-outline text-[11px]">Bloqueio de Enclave de Hardware:</span>
+<span class="text-primary font-mono-sm text-[11px]">ACIONADO (SIG_KILL_RING0)</span>
+</div>
+</div>
+</div>
+</section>
+<!-- ========================================================================= -->
+<!-- SECTION 02: COUNTER-PROOF MATRIX & SMT SOLVER TRACE                      -->
+<!-- ========================================================================= -->
+<section class="bg-surface border border-surface-container-highest">
+<!-- Card Header -->
+<div class="px-space-md py-space-xs bg-surface-container border-b border-surface-container-highest flex items-center justify-between">
+<div class="flex items-center space-x-1.5">
+<span class="w-1.5 h-1.5 bg-primary-container"></span>
+<h2 class="font-label-md text-label-md text-on-surface tracking-wider uppercase">
+            // 02 MATRIZ FORMAL DE CONTRAPROVA
+          </h2>
+</div>
+<span class="font-label-sm text-label-sm text-primary">SMT: UNSAT</span>
+</div>
+<div class="p-space-md space-y-space-sm">
+<!-- Cryptographic Attestation Block -->
+<div class="bg-surface-container-lowest border-l-2 border-l-error border-y border-r border-surface-container-highest p-space-sm font-mono-sm text-mono-sm space-y-2">
+<div class="flex items-center justify-between border-b border-surface-container pb-1 text-[10px]">
+<span class="text-outline uppercase tracking-wider">Validação de Resumo da Prova</span>
+<span class="text-error font-semibold">[!] SMT PROVADO FALSO</span>
+</div>
+<!-- Expected vs Injected Conflict -->
+<div class="space-y-1.5 text-[11px]">
+<div>
+<span class="text-outline block text-[9px]">PICO CANÔNICO ESPERADO [PROFUNDIDADE: 16]</span>
+<div class="flex items-center justify-between bg-surface-container-low px-1.5 py-1 border border-surface-container">
+<span class="text-primary truncate mr-2">0x8f2a673998b3c9f0...c48a</span>
+<span class="text-outline text-[9px] shrink-0">CANÔNICO</span>
+</div>
+</div>
+<div>
+<span class="text-error block text-[9px]">FORK ADVERSARIAL INJETADO [DERIVA: +4 BYTES]</span>
+<div class="flex items-center justify-between bg-error-container/10 px-1.5 py-1 border border-error-container/40">
+<span class="text-error truncate mr-2">0x4a7e9f2a08dc81c9...9b20</span>
+<span class="text-error text-[9px] shrink-0">[BIZANTINO]</span>
+</div>
+</div>
+</div>
+<!-- Trace Diagnostic Table -->
+<div class="pt-1 border-t border-surface-container space-y-1 text-[10px]">
+<div class="flex justify-between">
+<span class="text-outline">Probabilidade de Colisão (P):</span>
+<span class="text-on-surface">p &lt; 2^-256 (Deterministically Rejected)</span>
+</div>
+<div class="flex justify-between">
+<span class="text-outline">Satisfatibilidade do Modelo Axiomático:</span>
+<span class="text-primary-container font-semibold">UNSAT (Sem Solução Válida sob Continuidade)</span>
+</div>
+<div class="flex justify-between">
+<span class="text-outline">Voto de Consenso Bizantino:</span>
+<span class="text-primary font-mono-sm">6/6 Nós Acionaram Quarentena Imediata</span>
+</div>
+</div>
+</div>
+<!-- Verification Witness Hash Chip -->
+<div class="flex items-center justify-between bg-surface-container px-2 py-1.5 border border-surface-variant text-[11px] font-mono-sm">
+<div class="flex items-center space-x-1.5 overflow-hidden">
+<span class="text-outline text-[10px]">WITNESS_CID:</span>
+<span class="text-on-surface truncate">bafy2bzaced5q2...3m9v8</span>
+</div>
+<button class="text-primary hover:text-primary-container shrink-0 text-[10px] uppercase font-semibold px-1 py-0.5 bg-surface-container-high border border-surface-container-highest transition-colors active:bg-surface-container" onclick="navigator.clipboard?.writeText('bafy2bzaced5q24k7o8m3m9v8')">
+            [⧉ COPIAR]
+          </button>
+</div>
+</div>
+</section>
+<!-- ========================================================================= -->
+<!-- SECTION 03: SIMULATED EXPLOIT PROFILE & ATTACK VECTOR                     -->
+<!-- ========================================================================= -->
+<section class="bg-surface border border-surface-container-highest">
+<!-- Card Header -->
+<div class="px-space-md py-space-xs bg-surface-container border-b border-surface-container-highest flex items-center justify-between">
+<div class="flex items-center space-x-1.5">
+<span class="w-1.5 h-1.5 bg-outline"></span>
+<h2 class="font-label-md text-label-md text-on-surface tracking-wider uppercase">
+            // 03 PERFIL DE EXPLORAÇÃO SIMULADO
+          </h2>
+</div>
+<span class="font-label-sm text-label-sm text-outline">ENCLAVE SGX-v2</span>
+</div>
+<div class="p-space-md space-y-space-sm">
+<!-- Compact 2x2 Telemetry Grid -->
+<div class="grid grid-cols-2 gap-2 font-mono-sm">
+<div class="bg-surface-container-low p-2 border border-surface-variant">
+<span class="text-outline block text-[9px] uppercase tracking-wider">Classe de Exploração</span>
+<span class="text-on-surface text-[11px] font-semibold block mt-0.5">Inserção de Ramo Fantasma</span>
+<span class="text-[9px] text-error">Inode de Gasto Duplo</span>
+</div>
+<div class="bg-surface-container-low p-2 border border-surface-variant">
+<span class="text-outline block text-[9px] uppercase tracking-wider">Inode Alvo</span>
+<span class="text-primary-container text-[11px] font-mono-raw block mt-0.5 truncate">/dev/arkhe/dma_ch2</span>
+<span class="text-[9px] text-outline-variant">Memória Direta DMA</span>
+</div>
+<div class="bg-surface-container-low p-2 border border-surface-variant">
+<span class="text-outline block text-[9px] uppercase tracking-wider">Fator de Atenuação</span>
+<span class="text-primary text-[11px] font-semibold block mt-0.5">100% Contido</span>
+<span class="text-[9px] text-outline-variant">Barreira de Hardware SGX-v2</span>
+</div>
+<div class="bg-surface-container-low p-2 border border-surface-variant">
+<span class="text-outline block text-[9px] uppercase tracking-wider">Delta de Reação</span>
+<span class="text-on-surface text-[11px] font-semibold block mt-0.5">0.42 ms</span>
+<span class="text-[9px] text-primary">Bloqueio Fail-Closed</span>
+</div>
+</div>
+<!-- Attestation Signature Status Strip -->
+<div class="bg-surface-container-lowest p-2 border border-surface-container flex items-center justify-between text-[10px] font-mono-sm">
+<div class="flex items-center space-x-2">
+<span class="material-symbols-outlined text-[14px] text-primary" data-icon="verified_user">verified_user</span>
+<span class="text-on-surface-variant">ASSINATURA: <span class="text-on-surface">Ed25519_HARDENED</span></span>
+</div>
+<span class="text-primary font-mono-sm">BLOCK_HEIGHT: #8,491,029</span>
+</div>
+</div>
+</section>
+<!-- ========================================================================= -->
+<!-- SECTION 04: OPERATIONAL ACTIONS & DETERMINISTIC REPLAY CLI               -->
+<!-- ========================================================================= -->
+<section class="space-y-space-sm pt-1">
+<!-- Interactive Terminal Replay CLI Box -->
+<div class="bg-surface-container-lowest border border-surface-variant p-space-sm">
+<div class="flex items-center justify-between pb-1 border-b border-surface-container mb-1.5">
+<span class="font-label-sm text-label-sm text-outline uppercase tracking-wider flex items-center gap-1">
+<span class="material-symbols-outlined text-[12px]" data-icon="terminal">terminal</span>
+            CLI DE REPRODUÇÃO DE AUDITORIA DETERMINÍSTICA
+          </span>
+<span class="font-label-sm text-label-sm text-outline-variant">POSIX REPRO</span>
+</div>
+<div class="flex items-center justify-between gap-2">
+<code class="font-mono-sm text-[11px] text-primary truncate select-all" id="cli-cmd">
+&gt; arkhe-sim-audit --invariant INV-WORM-03 --run-id SIM-8092 --verify-smt
+          </code>
+<button class="px-2 py-1 bg-surface-container hover:bg-surface-container-high border border-surface-container-highest text-on-surface font-label-sm text-label-sm transition-colors active:bg-surface-variant shrink-0" id="copy-btn" onclick="copyCliCommand()">
+            [ ⧉ COPIAR CLI ]
+          </button>
+</div>
+</div>
+<!-- Action Buttons Cluster -->
+<div class="space-y-2">
+<!-- Primary Action: Export Proof -->
+<button class="w-full h-9 bg-primary-container text-on-primary-container font-mono-md text-mono-md font-semibold border border-transparent hover:bg-primary transition-colors flex items-center justify-center space-x-2 active:bg-primary-fixed-dim">
+<span class="material-symbols-outlined text-[16px]" data-icon="download">download</span>
+<span>[ ⤓ EXPORTAR CONTRAPROVA FORMAL (.JSON) ]</span>
+</button>
+<!-- Secondary Action: Rerun Chaos Fuzzer -->
+<button class="w-full h-8 bg-surface-container hover:bg-surface-container-high text-on-surface font-mono-sm text-mono-sm border border-surface-container-highest transition-colors flex items-center justify-center space-x-2 active:bg-surface-variant">
+<span class="material-symbols-outlined text-[15px] text-primary" data-icon="restart_alt">restart_alt</span>
+<span>[ ⟳ EXECUTAR FUZZER DE MUTAÇÃO ADVERSARIAL ]</span>
+</button>
+<!-- Back to Invariant Register Link -->
+<div class="text-center pt-1">
+<a class="font-mono-sm text-mono-sm text-outline hover:text-primary transition-colors inline-flex items-center space-x-1" href="#invariants">
+<span>&lt; RETURN TO SYSTEM INVARIANTS MATRIX</span>
+</a>
+</div>
+</div>
+<!-- TUI Footer Hotkeys Reference Strip -->
+<div class="bg-surface-container-lowest border border-surface-container px-2 py-1 text-center font-mono-sm text-[10px] text-outline">
+        ATALHOS: <span class="text-on-surface">[e]</span> exportar prova · <span class="text-on-surface">[r]</span> reexecutar sim · <span class="text-on-surface">[i]</span> invariantes · <span class="text-on-surface">[Esc]</span> painel
+      </div>
+</section>
+</main>
+<!-- ========================================================================= -->
+<!-- BOTTOM NAVIGATION BAR (Shared Component JSON Blueprint)                  -->
+<!-- Contextual Active: "Invariants" is ACTIVE                                -->
+<!-- ========================================================================= -->
+<nav class="fixed bottom-0 left-0 w-full z-50 flex justify-around items-center px-space-xs py-space-xs bg-surface-container-lowest dark:bg-surface-container-lowest border-t border-surface-container-highest">
+<!-- Tab 0: Overview -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors" href="#overview">
+<span class="material-symbols-outlined text-[20px]" data-icon="dashboard">dashboard</span>
+<span class="mt-0.5">Visão Geral</span>
+</a>
+<!-- Tab 1: Verify -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors" href="#verify">
+<span class="material-symbols-outlined text-[20px]" data-icon="verified_user">verified_user</span>
+<span class="mt-0.5">Verificar</span>
+</a>
+<!-- Tab 2: WormGraph -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors" href="#wormgraph">
+<span class="material-symbols-outlined text-[20px]" data-icon="account_tree">account_tree</span>
+<span class="mt-0.5">WormGraph</span>
+</a>
+<!-- Tab 3: Invariants (ACTIVE STATE MATCHING PAGE INTENT) -->
+<a class="flex flex-col items-center justify-center text-primary dark:text-primary font-label-sm text-label-sm py-space-xs relative" href="#invariants">
+<!-- Active breach state indicator pip -->
+<span class="absolute top-1 right-2 w-1.5 h-1.5 rounded-full bg-error animate-ping"></span>
+<span class="absolute top-1 right-2 w-1.5 h-1.5 rounded-full bg-error"></span>
+<span class="material-symbols-outlined text-[20px]" data-icon="rule">rule</span>
+<span class="mt-0.5 font-bold">Invariantes</span>
+</a>
+<!-- Tab 4: Policies -->
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant font-label-sm text-label-sm py-space-xs hover:text-primary transition-colors" href="#policies">
+<span class="material-symbols-outlined text-[20px]" data-icon="policy">policy</span>
+<span class="mt-0.5">Políticas</span>
+</a>
+</nav>
+<!-- Lightweight Inline Vanilla JS for TUI Micro-Interactions -->
+<script>
+    function copyCliCommand() {
+      const cmdText = "arkhe-sim-audit --invariant INV-WORM-03 --run-id SIM-8092 --verify-smt";
+      navigator.clipboard?.writeText(cmdText).then(() => {
+        const btn = document.getElementById('copy-btn');
+        const originalText = btn.innerText;
+        btn.innerText = "[ ✓ COPIED ]";
+        btn.classList.add('text-primary');
+        setTimeout(() => {
+          btn.innerText = originalText;
+          btn.classList.remove('text-primary');
+        }, 1500);
+      }).catch(err => {
+        console.error('Clipboard copy failed:', err);
+      });
+    }
+
+    // Keyboard navigation shortcuts matching TUI aesthetic
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'e' || e.key === 'E') {
+        console.log('Action: Exporting formal counter-proof (.JSON)...');
+      } else if (e.key === 'r' || e.key === 'R') {
+        console.log('Action: Initiating Adversarial Mutation Fuzzer iteration...');
+      } else if (e.key === 'i' || e.key === 'I') {
+        window.location.hash = 'invariants';
+      }
+    });
+  </script>
+</body>
+</html>

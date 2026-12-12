@@ -1,0 +1,12 @@
+[package]
+name = "arkhe-agents"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+arkhe-os-core = { path = "../arkhe-os-core" }
+serde = { version = "1.0", features = ["derive"] }
+
+[dependencies.arkhe-eval]
+path = "../arkhe-eval"
