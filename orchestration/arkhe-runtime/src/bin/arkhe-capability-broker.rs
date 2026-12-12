@@ -258,8 +258,6 @@ async fn run_serve(
     };
     let initial_ks = state
         .broker
-        .lock()
-        .await
         .journal()
         .global_kill_switch_state()
         .await?;

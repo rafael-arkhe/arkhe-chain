@@ -75,16 +75,6 @@ spec:
               value: "20"
             - name: ARKHE_BILLING_LEDGER
               value: "true"
-            - name: ARKHE_STRIPE_ACCOUNT_ID
-              valueFrom:
-                secretKeyRef:
-                  name: arkhe-stripe-billing
-                  key: account_id
-            - name: ARKHE_STRIPE_WEBHOOK_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: arkhe-stripe-billing
-                  key: webhook_secret
             - name: ARKHE_BILLING_CURRENCY
               value: "USD"
             - name: ARKHE_BILLING_UNIT_PRICE_MINOR

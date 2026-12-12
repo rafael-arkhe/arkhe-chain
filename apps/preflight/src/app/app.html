@@ -1,14 +1,14 @@
-<div class="min-h-screen bg-[#090d16] text-slate-100 flex flex-col selection:bg-cyan-500/30 selection:text-cyan-200 font-sans">
+<div class="min-h-screen lg:h-screen bg-[#0d1322] text-[#dde2f8] flex flex-col selection:bg-cyan-400/20 selection:text-cyan-300 ambient-grid lg:overflow-hidden">
   <a
     href="#preflight-main"
-    class="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:px-4 focus:py-2 focus:rounded-lg focus:bg-cyan-500 focus:text-slate-950 focus:font-semibold focus:shadow-lg">
+    class="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:px-4 focus:py-2 focus:rounded-lg focus:bg-cyan-400 focus:text-slate-950 focus:font-semibold focus:shadow-lg">
     {{ i18n.t('a11y.skipToMain') }}
   </a>
 
   <!-- Toast notification -->
   @if (copyNotification()) {
-    <div role="status" aria-live="polite" class="fixed bottom-6 right-6 z-50 flex items-center gap-2 bg-slate-900/95 border border-cyan-500/50 text-cyan-200 text-sm px-4 py-2.5 rounded-xl shadow-2xl backdrop-blur-md transition-all">
-      <mat-icon class="text-cyan-400 text-lg">check_circle</mat-icon>
+    <div role="status" aria-live="polite" class="fixed bottom-6 right-6 z-50 flex items-center gap-2 bg-[#151b2b]/95 border border-cyan-400/50 text-cyan-200 text-xs px-4 py-2.5 rounded-xl shadow-2xl backdrop-blur-md">
+      <mat-icon class="text-cyan-400 text-[18px] leading-none !w-[18px] !h-[18px]">check_circle</mat-icon>
       <span>{{ copyNotification() }}</span>
     </div>
   }
@@ -18,60 +18,21 @@
     <div class="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-4">
       <div class="flex items-center gap-3">
         <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500/20 via-slate-800 to-indigo-500/20 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shadow-inner">
-          <mat-icon class="text-2xl">verified_user</mat-icon>
+          <mat-icon class="text-2xl" aria-hidden="true">verified_user</mat-icon>
         </div>
         <div>
           <div class="flex items-center gap-2">
-            <span class="font-bold tracking-tight text-white text-base">{{ i18n.t('header.title') }}</span>
-            <span data-testid="header-version-badge" class="text-xs font-mono text-cyan-400 bg-cyan-950/60 border border-cyan-800/60 px-2 py-0.5 rounded">v{{ appVersion() }} · {{ releaseDate() }}</span>
+            <h1 class="font-bold tracking-tight text-white text-base">{{ i18n.t('header.title') }}</h1>
+            <span class="text-xs font-mono text-cyan-400 bg-cyan-950/60 border border-cyan-800/60 px-2 py-0.5 rounded">{{ preflightVersion.versionTag }} · {{ preflightVersion.releaseDateDisplay }}</span>
           </div>
-          <p class="text-xs text-slate-400">{{ i18n.t('header.subtitle') }}</p>
-        </div>
-      </div>
-
-      <!-- Controls bar in header -->
-      <div class="flex flex-wrap items-center gap-2.5 text-xs">
-        <!-- Mode switcher -->
-        <div class="flex items-center bg-slate-900 border border-slate-800 rounded-lg p-0.5">
-          <button 
+          <button
             type="button"
-            (click)="setMode('release')"
-            class="px-3 py-1.5 rounded-md font-medium transition-colors flex items-center gap-1.5 cursor-pointer"
-            [class.bg-cyan-500]="mode() === 'release'"
-            [class.text-slate-950]="mode() === 'release'"
-            [class.font-semibold]="mode() === 'release'"
-            [class.text-slate-400]="mode() !== 'release'"
-            [class.hover:text-slate-200]="mode() !== 'release'">
-            <mat-icon class="text-sm">verified</mat-icon>
-            {{ i18n.t('mode.release') }}
+            data-testid="top-error-retry-btn"
+            (click)="retryTopAlert()"
+            class="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#080e1d]/90 border border-rose-400/40 hover:border-rose-300 text-rose-300 font-mono text-xs transition-colors cursor-pointer">
+            <mat-icon class="text-[15px] leading-none !w-[15px] !h-[15px]">refresh</mat-icon>
+            <span>Tentar Novamente</span>
           </button>
-          <button 
-            type="button"
-            (click)="setMode('sanity')"
-            class="px-3 py-1.5 rounded-md font-medium transition-colors flex items-center gap-1.5 cursor-pointer"
-            [class.bg-slate-700]="mode() === 'sanity'"
-            [class.text-white]="mode() === 'sanity'"
-            [class.font-semibold]="mode() === 'sanity'"
-            [class.text-slate-400]="mode() !== 'sanity'"
-            [class.hover:text-slate-200]="mode() !== 'sanity'">
-            <mat-icon class="text-sm">flaky</mat-icon>
-            {{ i18n.t('mode.sanity') }}
-          </button>
-        </div>
-
-        <!-- Plain-language Trust Policy selector -->
-        <div class="flex items-center gap-1.5 bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5">
-          <label for="trust-policy-select" class="text-[11px] text-slate-400 whitespace-nowrap">Política de Confiança:</label>
-          <select
-            id="trust-policy-select"
-            data-testid="trust-policy-select"
-            [value]="requireTrustPolicy()"
-            (change)="onTrustPolicyChange($any($event.target).value)"
-            class="bg-transparent text-xs font-medium text-slate-100 focus:outline-none cursor-pointer pr-1">
-            <option value="none" class="bg-slate-900 text-slate-100">Livre (Qualquer)</option>
-            <option value="signer_trusted" class="bg-slate-900 text-slate-100">Signer Confiável</option>
-            <option value="integrity_only" class="bg-slate-900 text-slate-100">Somente Integridade</option>
-          </select>
         </div>
 
         <!-- Online toggle -->
@@ -343,7 +304,63 @@
           <mat-icon class="text-sm">science</mat-icon>
           <span>Vetores Dourados</span>
         </button>
-      </nav>
+
+        <button 
+          type="button"
+          role="tab"
+          [attr.aria-selected]="activeTab() === 'editor'"
+          (click)="setTab('editor')"
+          class="px-3.5 py-2.5 border-b-2 font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
+          [class.border-cyan-400]="activeTab() === 'editor'"
+          [class.text-cyan-400]="activeTab() === 'editor'"
+          [class.border-transparent]="activeTab() !== 'editor'"
+          [class.text-slate-400]="activeTab() !== 'editor'"
+          [class.hover:text-slate-200]="activeTab() !== 'editor'">
+          <mat-icon class="text-base">terminal</mat-icon>
+          <span>Estúdio JSON & CLI</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Content Area -->
+  <main id="preflight-main" class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6">
+    @if (verificationError(); as err) {
+      <div
+        role="alert"
+        class="mb-6 rounded-2xl border border-rose-500/40 bg-rose-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div class="flex items-start gap-3">
+          <div class="w-10 h-10 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-400 flex items-center justify-center shrink-0">
+            <mat-icon>gpp_bad</mat-icon>
+          </div>
+          <div>
+            <div class="flex items-center gap-2">
+              <h2 class="text-sm font-bold text-rose-300">Erro na verificação preflight</h2>
+              <span class="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-rose-300">
+                FAIL-CLOSED
+              </span>
+            </div>
+            <p class="text-xs text-rose-100/90 mt-1 break-words">{{ err }}</p>
+          </div>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            (click)="executeVerification()"
+            [disabled]="isVerifying()"
+            class="px-3.5 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50">
+            <mat-icon class="text-sm">refresh</mat-icon>
+            <span>Tentar Novamente</span>
+          </button>
+          <button
+            type="button"
+            (click)="verificationError.set(null)"
+            aria-label="Fechar alerta de erro"
+            class="px-2.5 py-2 rounded-xl bg-slate-900/80 hover:bg-slate-800 border border-slate-700 text-slate-300 text-xs cursor-pointer">
+            <mat-icon class="text-sm">close</mat-icon>
+          </button>
+        </div>
+      </div>
     }
 
     <!-- ========================================== -->
@@ -768,13 +785,13 @@
               </div>
 
               <div class="flex items-center gap-2">
-                <label 
-                  class="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1 cursor-pointer"
-                  title="Substituir por arquivo local">
-                  <mat-icon class="text-sm">upload_file</mat-icon>
-                  <span>Carregar</span>
-                  <input type="file" class="hidden" accept="audio/*" (change)="handleAudioFileUpload('A', $event)">
-                </label>
+                <app-accessible-file-upload
+                  inputId="audio-a-upload-input"
+                  label="Carregar"
+                  srLabelSuffix="arquivo de áudio para Deck A"
+                  tooltip="Substituir por arquivo local"
+                  accept="audio/*"
+                  (fileSelected)="handleAudioFileUpload('A', $event)" />
                 <button 
                   type="button"
                   (click)="tamperAudio('A')"
@@ -879,13 +896,13 @@
               </div>
 
               <div class="flex items-center gap-2">
-                <label 
-                  class="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1 cursor-pointer"
-                  title="Substituir por arquivo local">
-                  <mat-icon class="text-sm">upload_file</mat-icon>
-                  <span>Carregar</span>
-                  <input type="file" class="hidden" accept="audio/*" (change)="handleAudioFileUpload('B', $event)">
-                </label>
+                <app-accessible-file-upload
+                  inputId="audio-b-upload-input"
+                  label="Carregar"
+                  srLabelSuffix="arquivo de áudio para Deck B"
+                  tooltip="Substituir por arquivo local"
+                  accept="audio/*"
+                  (fileSelected)="handleAudioFileUpload('B', $event)" />
                 <button 
                   type="button"
                   (click)="tamperAudio('B')"
@@ -991,13 +1008,15 @@
 
           <!-- Search input -->
           <div class="relative w-64">
-            <mat-icon class="absolute left-2.5 top-2 text-slate-500 text-sm">search</mat-icon>
+            <label for="matrix-search-input" class="sr-only">Buscar verificação</label>
+            <mat-icon class="absolute left-2.5 top-2 text-slate-500 text-sm" aria-hidden="true">search</mat-icon>
             <input 
+              id="matrix-search-input"
               type="text"
               placeholder="Buscar verificação..."
               [value]="matrixSearchQuery()"
               (input)="matrixSearchQuery.set($any($event.target).value)"
-              class="w-full bg-slate-950 border border-slate-800 rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-500">
+              class="w-full bg-slate-950 border border-slate-800 rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-200 placeholder-slate-400 focus:border-cyan-500">
           </div>
         </div>
 
@@ -1073,6 +1092,52 @@
             </table>
           </div>
         </div>
+
+        <!-- Check Details Modal -->
+        @if (selectedCheck(); as chk) {
+          <app-accessible-dialog
+            [badge]="chk.id"
+            [dialogTitle]="chk.name"
+            titleId="check-details-dialog-title"
+            closeLabel="Fechar detalhes da verificação"
+            (closed)="selectedCheck.set(null)">
+            <div class="mt-4 space-y-3 text-xs">
+              <div>
+                <span class="text-slate-400 block text-[11px]">Resultado & Severidade</span>
+                <div class="flex items-center gap-2 mt-1">
+                  <span
+                    class="font-mono font-bold"
+                    [class.text-emerald-400]="chk.result === 'PASS'"
+                    [class.text-rose-400]="chk.result === 'FAIL'"
+                    [class.text-amber-400]="chk.result === 'WARN'"
+                    [class.text-slate-400]="chk.result === 'NOT_CHECKED'">{{ chk.result }}</span>
+                  <span class="text-slate-500">•</span>
+                  <span class="font-mono text-slate-300">severidade {{ chk.severity }}</span>
+                </div>
+              </div>
+              <div>
+                <span class="text-slate-400 block text-[11px]">Detalhe Criptográfico Executado</span>
+                <div class="p-3 bg-slate-950 rounded-xl border border-slate-800 font-mono text-[11px] text-slate-200 break-all mt-1">
+                  {{ chk.detail }}
+                </div>
+              </div>
+              <div>
+                <span class="text-slate-400 block text-[11px]">Especificação Arkhe Preflight {{ preflightVersion.versionTag }}</span>
+                <p class="text-slate-300 mt-1 leading-relaxed">
+                  Esta verificação cumpre o contrato do verificador em conformidade com o script oficial de release <code class="text-cyan-400">{{ preflightVersion.downloadFilename }}</code>.
+                </p>
+              </div>
+            </div>
+            <div class="mt-6 flex justify-end">
+              <button
+                type="button"
+                (click)="selectedCheck.set(null)"
+                class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-medium cursor-pointer">
+                Fechar
+              </button>
+            </div>
+          </app-accessible-dialog>
+        }
       </div>
     }
 
@@ -1157,9 +1222,12 @@
 
           <div class="overflow-x-auto bg-slate-950 rounded-xl p-4 border border-slate-800">
             <svg 
+              role="img"
+              aria-labelledby="mmr-tree-svg-title"
               [attr.width]="mmrSvgVisual().width" 
               [attr.height]="mmrSvgVisual().height" 
               class="mx-auto block">
+              <title id="mmr-tree-svg-title">Visualização da Merkle Mountain Range com {{ calcLeafCount() }} folhas e folha alvo {{ calcLeafIndex() }}</title>
               <!-- Render edges -->
               @for (edge of mmrSvgVisual().edges; track $index) {
                 <line 
@@ -1549,8 +1617,55 @@
             </div>
           </div>
 
-          <!-- Progress Alert Bar (if active or completed) -->
-          @if (anchorProgress().step !== 'idle') {
+          <!-- Progress Alert Bar (if active, completed, or error) -->
+          @if (anchorProgress().step === 'error') {
+            <div
+              role="alert"
+              class="p-4 rounded-xl border border-rose-500/40 bg-rose-950/30 text-xs space-y-3">
+              <div class="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div class="flex items-start gap-3">
+                  <div class="w-10 h-10 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-400 flex items-center justify-center shrink-0">
+                    <mat-icon>gpp_bad</mat-icon>
+                  </div>
+                  <div class="space-y-1">
+                    <div class="flex items-center gap-2">
+                      <strong class="text-sm font-bold text-rose-300">Ancoragem não confirmada</strong>
+                      <span class="text-[10px] font-mono uppercase font-bold px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                        FAIL-CLOSED
+                      </span>
+                    </div>
+                    <p class="text-rose-100/90 font-mono">
+                      {{ anchorProgress().error || anchorProgress().stepMessage }}
+                    </p>
+                  </div>
+                </div>
+                <div class="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    (click)="executeAnchorToSolana()"
+                    [disabled]="anchorProgress().active"
+                    class="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs cursor-pointer disabled:opacity-50">
+                    <mat-icon class="text-sm">refresh</mat-icon>
+                    <span>Tentar Novamente</span>
+                  </button>
+                </div>
+              </div>
+
+              @if (anchorProgress().txSignature) {
+                <div class="pt-2 border-t border-rose-500/20 flex flex-wrap items-center justify-between gap-2 font-mono">
+                  <div class="truncate text-rose-200">
+                    Assinatura enviada: <strong class="text-white">{{ anchorProgress().txSignature }}</strong>
+                  </div>
+                  <button
+                    type="button"
+                    (click)="prefillInspector(anchorProgress().txSignature || '')"
+                    class="inline-flex items-center gap-1 text-[11px] text-cyan-300 hover:text-cyan-200 underline font-bold cursor-pointer">
+                    <span>Inspecionar Assinatura</span>
+                  </button>
+                </div>
+              }
+            </div>
+          } @else if (anchorProgress().step !== 'idle') {
             <div 
               class="p-4 rounded-xl border text-xs font-mono space-y-2"
               [class.bg-emerald-950/40]="anchorProgress().step === 'completed'"
@@ -1558,15 +1673,12 @@
               [class.text-emerald-200]="anchorProgress().step === 'completed'"
               [class.bg-cyan-950/40]="anchorProgress().active"
               [class.border-cyan-800]="anchorProgress().active"
-              [class.text-cyan-200]="anchorProgress().active"
-              [class.bg-rose-950/40]="anchorProgress().step === 'error'"
-              [class.border-rose-800]="anchorProgress().step === 'error'"
-              [class.text-rose-200]="anchorProgress().step === 'error'">
+              [class.text-cyan-200]="anchorProgress().active">
               
               <div class="flex items-center justify-between">
                 <div class="flex items-center gap-2">
                   <mat-icon class="text-sm">
-                    {{ anchorProgress().step === 'completed' ? 'check_circle' : anchorProgress().step === 'error' ? 'error' : 'sync' }}
+                    {{ anchorProgress().step === 'completed' ? 'check_circle' : 'sync' }}
                   </mat-icon>
                   <strong class="font-bold">{{ anchorProgress().stepMessage }}</strong>
                 </div>
@@ -1628,14 +1740,16 @@
           <!-- Search Input Box -->
           <div class="flex items-center gap-2">
             <div class="relative flex-1">
-              <mat-icon class="absolute left-3 top-2.5 text-slate-500 text-sm">search</mat-icon>
+              <label for="solana-tx-signature-input" class="sr-only">Assinatura base58 da transação Solana</label>
+              <mat-icon class="absolute left-3 top-2.5 text-slate-500 text-sm" aria-hidden="true">search</mat-icon>
               <input 
+                id="solana-tx-signature-input"
                 type="text"
                 placeholder="Insira a assinatura base58 da transação Solana (64 bytes)..."
                 [value]="inspectSearchSignature()"
                 (input)="inspectSearchSignature.set($any($event.target).value)"
                 (keyup.enter)="runInspectTransaction()"
-                class="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-xs text-slate-100 font-mono placeholder-slate-600 focus:outline-none focus:border-cyan-500">
+                class="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-xs text-slate-100 font-mono placeholder-slate-400 focus:border-cyan-500">
             </div>
             <button
               type="button"
@@ -1651,6 +1765,34 @@
           @if (inspectedTx()) {
             @let tx = inspectedTx()!;
             <div class="space-y-4">
+              @if (!tx.fetching && (tx.error || !tx.found)) {
+                <div
+                  role="alert"
+                  class="p-4 rounded-xl border border-rose-500/40 bg-rose-950/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                  <div class="flex items-start gap-2.5">
+                    <mat-icon class="text-rose-400 text-lg shrink-0">error</mat-icon>
+                    <div>
+                      <div class="flex items-center gap-2">
+                        <span class="font-bold text-rose-300">Transação não confirmada no RPC</span>
+                        <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-rose-300">
+                          Não Encontrada
+                        </span>
+                      </div>
+                      <p class="text-rose-100/90 font-mono mt-1">
+                        {{ tx.error || 'Transação não encontrada no RPC selecionado.' }}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    (click)="runInspectTransaction(tx.signature)"
+                    [disabled]="isInspectingTx()"
+                    class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-semibold text-xs shrink-0 cursor-pointer disabled:opacity-50">
+                    <mat-icon class="text-sm text-cyan-400">refresh</mat-icon>
+                    <span>Inspecionar Novamente</span>
+                  </button>
+                </div>
+              }
               <!-- 4-Check Verification Scoreboard -->
               <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
                 <!-- Check I4 -->
@@ -1912,11 +2054,13 @@
             </div>
           </div>
 
+          <label for="ledger-json-editor" class="sr-only">Editor do Ledger JSON v1.1</label>
           <textarea 
+            id="ledger-json-editor"
             rows="16"
             [value]="rawJsonString()"
             (input)="onJsonEditorChange($any($event.target).value)"
-            class="w-full bg-slate-950 border border-slate-800 rounded-xl p-4 font-mono text-xs text-cyan-200 leading-relaxed focus:outline-none focus:border-cyan-500 selection:bg-cyan-500/30">
+            class="w-full bg-slate-950 border border-slate-800 rounded-xl p-4 font-mono text-xs text-cyan-200 leading-relaxed focus:border-cyan-500 selection:bg-cyan-500/30">
           </textarea>
         </div>
 
@@ -1939,117 +2083,5 @@
         </div>
       </div>
     }
-
-  </main>
-
-  <!-- Accessible Check Details Modal -->
-  @if (selectedCheck(); as chk) {
-    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6">
-      <button
-        type="button"
-        tabindex="-1"
-        aria-label="Fechar modal"
-        (click)="closeCheckModal()"
-        class="fixed inset-0 bg-slate-950/75 backdrop-blur-sm cursor-default">
-      </button>
-      <div
-        #checkModalDialog
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="check-modal-title"
-        tabindex="-1"
-        data-testid="check-details-modal"
-        (keydown)="onModalKeydown($event)"
-        class="relative z-10 w-full max-w-xl rounded-2xl bg-slate-900/95 backdrop-blur-xl border border-slate-700/80 shadow-2xl overflow-hidden">
-        <!-- Modal Header -->
-        <div class="px-6 py-4 border-b border-slate-800 flex items-center justify-between gap-4">
-          <div class="flex items-center gap-2.5 min-w-0">
-            <span
-              class="w-2.5 h-2.5 rounded-full shrink-0"
-              [class.bg-emerald-400]="chk.result === 'PASS'"
-              [class.bg-rose-400]="chk.result === 'FAIL'"
-              [class.bg-amber-400]="chk.result === 'WARN'"
-              [class.bg-slate-400]="chk.result === 'NOT_CHECKED'">
-            </span>
-            <h2 id="check-modal-title" class="text-base font-semibold text-white truncate">
-              {{ chk.id }} · {{ chk.name }}
-            </h2>
-          </div>
-          <button
-            type="button"
-            data-testid="modal-close-icon-btn"
-            aria-label="Fechar modal"
-            (click)="closeCheckModal()"
-            class="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer shrink-0">
-            <mat-icon class="text-xl">close</mat-icon>
-          </button>
-        </div>
-
-        <!-- Modal Body -->
-        <div class="p-6 space-y-5 text-xs">
-          <div>
-            <span class="block text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-2">
-              Resultado &amp; Severidade
-            </span>
-            <div class="flex items-center gap-3">
-              <span
-                data-testid="modal-check-status"
-                class="font-mono font-bold px-2.5 py-1 rounded-lg border text-xs"
-                [class.bg-emerald-500/15]="chk.result === 'PASS'"
-                [class.border-emerald-500/40]="chk.result === 'PASS'"
-                [class.text-emerald-300]="chk.result === 'PASS'"
-                [class.bg-rose-500/15]="chk.result === 'FAIL'"
-                [class.border-rose-500/40]="chk.result === 'FAIL'"
-                [class.text-rose-300]="chk.result === 'FAIL'"
-                [class.bg-amber-500/15]="chk.result === 'WARN'"
-                [class.border-amber-500/40]="chk.result === 'WARN'"
-                [class.text-amber-300]="chk.result === 'WARN'"
-                [class.bg-slate-800]="chk.result === 'NOT_CHECKED'"
-                [class.border-slate-600]="chk.result === 'NOT_CHECKED'"
-                [class.text-slate-300]="chk.result === 'NOT_CHECKED'">
-                {{ chk.result }}
-              </span>
-              <span class="text-slate-300">severidade {{ chk.severity }}</span>
-            </div>
-          </div>
-
-          <div>
-            <span class="block text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-2">
-              Detalhe Criptográfico Executado
-            </span>
-            <div class="rounded-xl bg-slate-950 border border-slate-800 p-4 font-mono text-xs text-slate-100 leading-relaxed break-words">
-              {{ chk.detail }}
-            </div>
-          </div>
-
-          <p class="text-slate-400 leading-relaxed">
-            Esta verificação cumpre o contrato do verificador em conformidade com o script oficial de release
-            <code class="text-cyan-300">arkhe_preflight_v{{ appVersion() }}.py</code>.
-          </p>
-        </div>
-
-        <!-- Modal Footer -->
-        <div class="px-6 py-4 bg-slate-950/70 border-t border-slate-800 flex items-center justify-between gap-4">
-          <span data-testid="modal-version-footer" class="text-xs text-slate-400">
-            Especificação Arkhe Preflight v{{ appVersion() }}
-          </span>
-          <button
-            type="button"
-            data-testid="modal-close-btn"
-            (click)="closeCheckModal()"
-            class="px-4 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 hover:border-cyan-500/50 text-white text-xs font-medium transition-colors cursor-pointer">
-            Fechar
-          </button>
-        </div>
-      </div>
-    </div>
-  }
-
-  <!-- Footer -->
-  <footer class="border-t border-slate-800/80 bg-slate-950/80 py-4 mt-auto">
-    <div class="max-w-7xl mx-auto px-4 sm:px-6 flex flex-wrap items-center justify-between text-xs text-slate-500 gap-2 font-mono">
-      <div>Arkhe Provenance Verifier · Especificação v{{ appVersion() }} · {{ releaseDate() }}</div>
-      <div>RFC 8785 Canonical JSON · C2PA JUMBF · Solana Program Memo v1</div>
-    </div>
-  </footer>
+  </div>
 </div>

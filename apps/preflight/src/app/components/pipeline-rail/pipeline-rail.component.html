@@ -1,0 +1,75 @@
+<aside
+  aria-label="Pipeline de Verificação"
+  class="w-full lg:w-[240px] shrink-0 bg-[#151b2b]/80 backdrop-blur-md border-b lg:border-b-0 lg:border-r border-slate-700/40 p-4 flex flex-col justify-between gap-4">
+  <div>
+    <div class="px-2 pb-3 mb-2 border-b border-slate-700/30 flex items-center justify-between">
+      <span class="font-mono text-[11px] font-medium tracking-wider text-slate-400 uppercase">Pipeline de Verificação</span>
+      <span class="font-mono text-[11px] font-medium text-slate-300">{{ activeStepIndex() }}/{{ steps().length }}</span>
+    </div>
+
+    <nav aria-label="Etapas do Pipeline" class="grid grid-cols-2 lg:grid-cols-1 gap-1.5">
+      @for (step of steps(); track step.id) {
+        @let isActive = activeStep() === step.id;
+        <button
+          type="button"
+          [attr.data-testid]="'pipeline-step-' + step.id"
+          [attr.aria-current]="isActive ? 'step' : null"
+          (click)="stepSelected.emit(step.id)"
+          class="w-full text-left p-2.5 rounded-xl border flex items-start gap-2.5 transition-colors cursor-pointer"
+          [class.bg-cyan-400/10]="isActive"
+          [class.border-cyan-400/40]="isActive"
+          [class.bg-[#191f2f]/50]="!isActive && step.tone !== 'pending'"
+          [class.border-slate-700/30]="!isActive && step.tone !== 'pending'"
+          [class.hover:border-slate-600/60]="!isActive"
+          [class.bg-transparent]="!isActive && step.tone === 'pending'"
+          [class.border-transparent]="!isActive && step.tone === 'pending'"
+          [class.opacity-70]="!isActive && step.tone === 'pending'">
+          <mat-icon
+            class="text-[18px] leading-none !w-[18px] !h-[18px] mt-0.5 shrink-0"
+            [class.text-cyan-400]="isActive"
+            [class.text-emerald-400]="!isActive && step.tone === 'pass'"
+            [class.text-rose-400]="!isActive && step.tone === 'fail'"
+            [class.text-amber-400]="!isActive && step.tone === 'warn'"
+            [class.text-slate-500]="!isActive && step.tone === 'pending'">
+            {{ iconFor(step, isActive) }}
+          </mat-icon>
+
+          <div class="min-w-0 flex-1">
+            <div
+              class="text-xs leading-snug truncate"
+              [class.font-semibold]="isActive"
+              [class.text-cyan-300]="isActive"
+              [class.font-medium]="!isActive"
+              [class.text-[#dde2f8]]="!isActive && step.tone !== 'pending'"
+              [class.text-slate-400]="!isActive && step.tone === 'pending'">
+              {{ step.label }}
+            </div>
+            <div
+              class="mt-1 inline-flex items-center px-1.5 py-0.5 rounded border font-mono text-[10px] font-medium"
+              [class.bg-emerald-500/10]="step.tone === 'pass'"
+              [class.border-emerald-400/30]="step.tone === 'pass'"
+              [class.text-emerald-300]="step.tone === 'pass'"
+              [class.bg-rose-950/60]="step.tone === 'fail'"
+              [class.border-rose-400/40]="step.tone === 'fail'"
+              [class.text-rose-300]="step.tone === 'fail'"
+              [class.bg-amber-950/50]="step.tone === 'warn'"
+              [class.border-amber-400/40]="step.tone === 'warn'"
+              [class.text-amber-300]="step.tone === 'warn'"
+              [class.bg-[#242a3a]]="step.tone === 'pending'"
+              [class.border-slate-700/40]="step.tone === 'pending'"
+              [class.text-slate-400]="step.tone === 'pending'">
+              {{ step.badge }}
+            </div>
+          </div>
+        </button>
+      }
+    </nav>
+  </div>
+
+  <!-- Target Artifact Metadata Footer -->
+  <div class="p-3 rounded-xl bg-[#080e1d]/90 border border-slate-700/40">
+    <div class="font-mono text-[10px] tracking-wider text-slate-400 uppercase">Artefato Alvo</div>
+    <div class="font-mono text-xs text-[#dde2f8] truncate mt-1" [title]="artifactName()">{{ artifactName() }}</div>
+    <div class="font-mono text-[11px] text-slate-400 mt-1">SHA-256 · {{ shortSha() }}</div>
+  </div>
+</aside>

@@ -30,6 +30,9 @@
             "loader": {
               ".py": "text"
             },
+            "externalDependencies": [
+              "node:crypto"
+            ],
             "styles": [
               "src/styles.css"
             ],
@@ -67,6 +70,14 @@
               "optimization": false,
               "extractLicenses": false,
               "sourceMap": true
+            },
+            "test": {
+              "optimization": false,
+              "extractLicenses": false,
+              "sourceMap": true,
+              "externalDependencies": [
+                "node:crypto"
+              ]
             }
           },
           "defaultConfiguration": "production"
@@ -84,7 +95,10 @@
           "defaultConfiguration": "development"
         },
         "test": {
-          "builder": "@angular/build:unit-test"
+          "builder": "@angular/build:unit-test",
+          "options": {
+            "buildTarget": "app:build:test"
+          }
         },
         "lint": {
           "builder": "@angular-eslint/builder:lint",

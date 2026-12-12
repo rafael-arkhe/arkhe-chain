@@ -129,12 +129,7 @@ impl AllowlistedCapabilityExecutor {
         let target = self
             .config
             .target_for(&intent.intent_type)
-            .ok_or_else(|| {
-                format!(
-                    "capability not in host allowlist: {:?}",
-                    intent.intent_type
-                )
-            })?;
+            .ok_or_else(|| format!("capability not in host allowlist: {:?}", intent.intent_type))?;
         let operation_id_hex = intent.operation_id().to_hex();
         match target {
             CapabilityTarget::LocalEcho => Ok(format!(
