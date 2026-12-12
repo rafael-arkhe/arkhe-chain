@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { Link, NavLink, Outlet } from 'react-router-dom';
 import { createReactI18n } from '@arkhe/i18n-pt-br/react';
 import solanaCatalog from '@arkhe/i18n-pt-br/catalogs/solana';
+import IconActionButton from '../components/IconActionButton';
 import SearchField from '../components/SearchField';
 import {
   DEFAULT_OPERATOR_AVATAR_URL,
@@ -89,48 +90,9 @@ export default function AppShellLayout() {
             </div>
             {/* Trailing Action Icons */}
             <div className="flex items-center gap-1">
-              <button
-                type="button"
-                aria-label={t('actions.terminal')}
-                title={t('actions.terminal')}
-                className="p-1.5 rounded hover:bg-surface-container-highest text-on-surface-variant hover:text-on-surface transition-colors"
-              >
-                <span
-                  className="material-symbols-outlined text-lg"
-                  aria-hidden="true"
-                  data-icon="terminal"
-                >
-                  terminal
-                </span>
-              </button>
-              <button
-                type="button"
-                aria-label={t('actions.yellowstone')}
-                title={t('actions.yellowstone')}
-                className="p-1.5 rounded hover:bg-surface-container-highest text-on-surface-variant hover:text-on-surface transition-colors"
-              >
-                <span
-                  className="material-symbols-outlined text-lg"
-                  aria-hidden="true"
-                  data-icon="hub"
-                >
-                  hub
-                </span>
-              </button>
-              <button
-                type="button"
-                aria-label={t('actions.settings')}
-                title={t('actions.settings')}
-                className="p-1.5 rounded hover:bg-surface-container-highest text-on-surface-variant hover:text-on-surface transition-colors"
-              >
-                <span
-                  className="material-symbols-outlined text-lg"
-                  aria-hidden="true"
-                  data-icon="settings"
-                >
-                  settings
-                </span>
-              </button>
+              <IconActionButton icon="terminal" ariaLabel={t('actions.terminal')} />
+              <IconActionButton icon="hub" ariaLabel={t('actions.yellowstone')} />
+              <IconActionButton icon="settings" ariaLabel={t('actions.settings')} />
             </div>
             {/* Solana Wallet Adapter Indicator Button (Phantom / Solflare Connected) */}
             <div className="flex items-center gap-2 pl-2 border-l border-outline-variant/40">
