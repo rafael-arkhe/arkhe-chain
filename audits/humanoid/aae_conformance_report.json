@@ -1,0 +1,130 @@
+{
+  "schema_version": "humanoid-conformance-report/v1",
+  "report_type": "component_conformance_audit",
+  "task_id": "task-2-audit-aae",
+  "generated_at_utc": "2026-12-12T06:45:00Z",
+  "target": {
+    "component": "AuthorizedActionExecutor",
+    "repository": "rafael-arkhe/arkhe",
+    "branch": "main",
+    "commit_sha": "3d8a7b7f377eb91195695670039670f553c93db9",
+    "primary_files": [
+      "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs"
+    ]
+  },
+  "specification": {
+    "document_path": "docs/humanoid/architecture-spec-v1.md",
+    "document_status": "PUBLISHED",
+    "invariant_range": "AAE-1..AAE-6"
+  },
+  "executive_summary": {
+    "overall_status": "FAIL",
+    "blocks_deploy": true,
+    "counts": {
+      "total": 6,
+      "PASS": 0,
+      "FAIL": 6,
+      "NOT_VERIFIED": 0
+    },
+    "summary_text": "0/6 invariantes AAE em conformidade completa de humanóide. Os substratos SQLite isolados de AAE-2, AAE-3 e AAE-5 estão validados pelos 16 testes de durabilidade em arkhe-kernel (broker_sqlite.rs) e serão integrados na Onda 2 junto à otimização AAE-6 (<= 100 us p99)."
+  },
+  "invariants": [
+    {
+      "id": "AAE-1",
+      "title": "Autorização assinada Ed25519 pré-atuação",
+      "requirement": "Toda atuação física exige token Ed25519 válido emitido pelo AuthorizedActionExecutor e verificado antes da aplicação de PWM.",
+      "status": "FAIL",
+      "severity": "critical",
+      "blocks_deploy": false,
+      "wave": 2,
+      "evidence": {
+        "files": [
+          "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs"
+        ],
+        "notes": "Pendente integração ponta a ponta do token Ed25519 com barramento CAN FD / MCU na Onda 2."
+      }
+    },
+    {
+      "id": "AAE-2",
+      "title": "Consumo transacional imediato de nonce",
+      "requirement": "Journal SQLite com TransactionBehavior::Immediate e PRIMARY KEY(caller, nonce) garantindo consumo atômico de nonce.",
+      "status": "FAIL",
+      "severity": "high",
+      "blocks_deploy": false,
+      "wave": 2,
+      "substrate_verified": true,
+      "evidence": {
+        "files": [
+          "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs:L20-L88",
+          "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs:L217-L248"
+        ],
+        "command": "cd verification/arkhe-proof-release && cargo test --locked -p arkhe-kernel --features sqlite-broker --test authenticated_dispatch --test broker_durable --test action_broker",
+        "notes": "Substrato isolado validado (16/16 testes broker_durable aprovados); pendente integração ao caminho de atuação humanóide na Onda 2."
+      }
+    },
+    {
+      "id": "AAE-3",
+      "title": "Replay idempotente e preservação de UNCERTAIN",
+      "requirement": "Falhas ou reinícios após início de efeito externo preservam UNCERTAIN sem redespacho duplicado.",
+      "status": "FAIL",
+      "severity": "high",
+      "blocks_deploy": false,
+      "wave": 2,
+      "substrate_verified": true,
+      "evidence": {
+        "files": [
+          "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs:L20-L88"
+        ],
+        "command": "cd verification/arkhe-proof-release && cargo test --locked -p arkhe-kernel --features sqlite-broker --test broker_durable",
+        "notes": "Substrato isolado validado pelos testes de crash/reinício; pendente integração ao executor de hardware na Onda 2."
+      }
+    },
+    {
+      "id": "AAE-4",
+      "title": "Vinculação criptográfica intenção-política-parâmetros",
+      "requirement": "Qualquer adulteração em campo assinado, policy_digest ou parâmetros resulta em rejeição fail-closed.",
+      "status": "FAIL",
+      "severity": "high",
+      "blocks_deploy": false,
+      "wave": 2,
+      "evidence": {
+        "files": [
+          "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs"
+        ],
+        "notes": "Pendente vinculação completa do envelope de intenção física na Onda 2."
+      }
+    },
+    {
+      "id": "AAE-5",
+      "title": "Isolamento concorrente at-most-once",
+      "requirement": "Conexões concorrentes sobre o journal nunca consomem o mesmo nonce nem reservam o mesmo slot duas vezes.",
+      "status": "FAIL",
+      "severity": "high",
+      "blocks_deploy": false,
+      "wave": 2,
+      "substrate_verified": true,
+      "evidence": {
+        "files": [
+          "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs:L217-L248"
+        ],
+        "command": "cd verification/arkhe-proof-release && cargo test --locked -p arkhe-kernel --features sqlite-broker --test broker_durable --test action_broker",
+        "notes": "Substrato isolado validado sob concorrência; pendente integração de sistema completo na Onda 2."
+      }
+    },
+    {
+      "id": "AAE-6",
+      "title": "Orçamento de latência <= 100 us p99",
+      "requirement": "O caminho crítico de verificação e admissão de autorização deve operar com latência p99 <= 100 us.",
+      "status": "FAIL",
+      "severity": "high",
+      "blocks_deploy": false,
+      "wave": 2,
+      "evidence": {
+        "files": [
+          "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs"
+        ],
+        "notes": "Benchmark e otimização do caminho crítico <= 100 us p99 planejados para a Onda 2."
+      }
+    }
+  ]
+}
