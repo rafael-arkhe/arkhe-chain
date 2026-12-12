@@ -37,12 +37,12 @@ jobs:
         -p arkhe-verify-cli
         -p arkhe-verify-wasm
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           submodules: true
           token: ${{ secrets.ARKHE_CHAIN_SUBMODULE_TOKEN || github.token }}
       - uses: dtolnay/rust-toolchain@1.120.0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with: { python-version: "3.12" }
       - name: Install pinned nextest binary
         run: |
@@ -73,7 +73,7 @@ jobs:
     env:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           submodules: true
           token: ${{ secrets.ARKHE_CHAIN_SUBMODULE_TOKEN || github.token }}
@@ -81,9 +81,9 @@ jobs:
         with: { targets: wasm32-unknown-unknown }
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with: { version: 11.25.0 }
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with: { node-version: "24", cache: pnpm, cache-dependency-path: environments/arkhe-chain/pnpm-lock.yaml }
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with: { python-version: "3.12" }
       - run: cargo install wasm-pack --locked
       - run: python scripts/record_gate.py node-install -- pnpm install --frozen-lockfile
@@ -105,12 +105,12 @@ jobs:
     env:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           submodules: true
           token: ${{ secrets.ARKHE_CHAIN_SUBMODULE_TOKEN || github.token }}
       - uses: dtolnay/rust-toolchain@1.120.0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with: { python-version: "3.12" }
       - name: Install pinned nextest binary
         run: |
