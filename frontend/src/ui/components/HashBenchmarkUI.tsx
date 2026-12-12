@@ -1,4 +1,5 @@
 import { useId, useState } from 'react';
+import { Gauge, Loader2, Play, Trash2 } from 'lucide-react';
 import { computeHash } from '../../gpu/hash';
 
 interface BenchmarkResult {
@@ -21,7 +22,6 @@ export default function HashBenchmarkUI() {
     setErrorMessage(null);
 
     try {
-      // Generate random data
       const data = new Uint8Array(dataSize);
       crypto.getRandomValues(
         new Uint8Array(data.buffer, 0, Math.min(65536, dataSize))
