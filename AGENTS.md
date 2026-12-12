@@ -19,16 +19,71 @@ Antes de abrir um pull request, execute na raiz do repositório:
 python3 tools/scripts/check_ptbr_hygiene.py
 ```
 
-Workflow de CI: job `ptbr-hygiene` em `.github/workflows/ci.yml`.
+Workflow de CI: job `ptbr-localization` em `.github/workflows/ci.yml`.
 
-## Guarda de Permissões Mínimas em Workflows (`.github/workflows/`)
+## Guardrails de `pre-commit` e Auditoria Centralizada
 
-Todos os workflows do GitHub Actions devem declarar `permissions: { contents: read }` no nível superior e restringir escopos de escrita apenas a jobs dedicados que não executam em `pull_request`.
-
-Com um clone local de `rafael-arkhe/arkhe` ao lado deste repositório (por exemplo em `../arkhe`), execute localmente antes de abrir um pull request:
+Este repositório consome o hub centralizado de guardrails em `rafael-arkhe/arkhe` por meio do workflow `.github/workflows/guardrail-audit.yml` (job `guardrail-audit`), que valida `.pre-commit-config.yaml`, a fixação por commit SHA de 40 caracteres e as referências de jobs em `AGENTS.md`.
 
 ```bash
-python3 ../arkhe/tools/scripts/workflow_permissions_guard.py --repo-root .
+pip install pre-commit
+pre-commit install
+pre-commit run --all-files
 ```
 
-Workflow de CI: `.github/workflows/workflow-permissions-guard.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-workflow-permissions-guard.yml`).
+## Verificações Locais de Rust, Python e TypeScript/Node
+
+### Rust (`fmt`, `clippy`, `test`, `check-targets`)
+
+Workflow de CI: jobs `fmt`, `clippy`, `test` e `check-targets` em `.github/workflows/ci.yml` (executados com `RUSTFLAGS="-D warnings"`).
+
+```bash
+RUSTFLAGS="-D warnings" cargo fmt --all -- --check
+RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --all-features -- -D warnings
+RUSTFLAGS="-D warnings" cargo test --workspace --all-features
+RUSTFLAGS="-D warnings" cargo check --workspace --all-targets
+```
+
+### Python e TypeScript/Node (`ptbr-localization`)
+
+Workflow de CI: job `ptbr-localization` em `.github/workflows/ci.yml`.
+
+```bash
+python3 scripts/ci/check_pt_br_locale.py
+node i18n/scripts/build_i18n.mjs --check
+node scripts/ci/check_ptbr_localization.mjs
+node scripts/ci/check_i18n_catalogs.mjs
+node scripts/check-pt-br-localization.mjs
+```
+
+## Verificação em Camadas (`packaging`)
+
+Workflow de CI: `.github/workflows/packaging.yml`.
+
+### Portão Rápido de Pull Request (`packaging-lint`, permissões somente leitura)
+
+Em pull requests que alteram `packaging/**`, o CI executa apenas `packaging-lint` (sem publicação Docker nem assinatura Cosign). Para validar localmente o empacotamento Debian e as unidades `systemd`:
+
+```bash
+pkg_name=$(dpkg-parsechangelog -l packaging/debian/changelog -S Source)
+pkg_ver=$(dpkg-parsechangelog -l packaging/debian/changelog -S Version)
+upstream_ver="${pkg_ver%-*}"
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+mkdir -p "$tmpdir/${pkg_name}-${upstream_ver}/debian/source"
+cp README.md Cargo.toml "$tmpdir/${pkg_name}-${upstream_ver}/"
+tar -cJf "$tmpdir/${pkg_name}_${upstream_ver}.orig.tar.xz" -C "$tmpdir" "${pkg_name}-${upstream_ver}"
+cp -r packaging/debian/. "$tmpdir/${pkg_name}-${upstream_ver}/debian/"
+printf '3.0 (quilt)\n' > "$tmpdir/${pkg_name}-${upstream_ver}/debian/source/format"
+chmod +x "$tmpdir/${pkg_name}-${upstream_ver}/debian/rules"
+(cd "$tmpdir" && dpkg-source -b "${pkg_name}-${upstream_ver}")
+lintian --fail-on error "$tmpdir/${pkg_name}"_*.dsc
+
+for unit in packaging/arkhe-os/etc/systemd/system/*.service; do
+  systemd-analyze verify "$unit"
+done
+```
+
+### Publicação Completa (`main` e `workflow_dispatch`)
+
+Em `push` para `main` e `workflow_dispatch`, o job `docker` constrói, publica e assina as imagens com Cosign além da validação `packaging-lint`.
