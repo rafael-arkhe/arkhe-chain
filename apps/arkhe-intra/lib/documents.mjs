@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { requireBillingAccess } from './billing.mjs';
-import { documents, getDocument, saveDocument, transaction, appendEvent, events, auditIntegrity } from './store.mjs';
+import { documents, getDocument, saveDocument, transaction, appendEvent, events, eventCount, auditIntegrity, documentCounts, documentSummaries, pendingTaskSummaries } from './store.mjs';
 import { digest, contentBytes, statement, verifySignature } from './crypto.mjs';
 import { anchor, checkReceipt, rekorConfig } from './rekor.mjs';
 import { trustAccounts } from './account-state.mjs';
@@ -97,10 +97,45 @@ export function exportDocument(id) {
   const doc = requireDocument(id);
   return { format: 'arkhe-intra/evidence/v1', exportedAt: new Date().toISOString(), document: doc, audit: events().filter(row => row.event.documentId === id), scope: 'Application evidence; not a WormGraph admission receipt or witnessed Rekor checkpoint.' };
 }
-export function summary(user) {
-  const docs = documents().filter(doc => canReadDocument(user, doc));
-  const tasks = docs.filter(doc => ['submit', 'review', 'approve'].some(action => allowed(user, doc, action)) || user.role === 'owner' && ['approved', 'anchoring'].includes(doc.state));
-  return { documents: docs, tasks, counts: { documents: docs.length, published: docs.filter(doc => doc.state === 'published').length, pending: tasks.length, events: user.role === 'owner' ? events().length : null }, auditIntegrity: auditIntegrity(), rekorConfigured: Boolean(rekorConfig()) };
+export function summary(user, options = {}) {
+  const mode = options?.mode ?? 'full';
+  const limit = options?.limit ?? null;
+  const eventsTotal = user?.role === 'owner' ? eventCount() : null;
+  const integrity = auditIntegrity();
+  const rekorConfigured = Boolean(rekorConfig());
+  if (mode === 'status') {
+    return {
+      documents: [],
+      tasks: [],
+      counts: { documents: null, published: null, pending: null, events: eventsTotal },
+      auditIntegrity: integrity,
+      rekorConfigured,
+    };
+  }
+  if (limit != null) {
+    const counts = documentCounts(user);
+    return {
+      documents: documentSummaries(user, { limit }),
+      tasks: pendingTaskSummaries(user, { limit }),
+      counts: { ...counts, events: eventsTotal },
+      auditIntegrity: integrity,
+      rekorConfigured,
+    };
+  }
+  const docs = documentSummaries(user);
+  const tasks = docs.filter(doc => ['submit', 'review', 'approve'].some(action => allowed(user, doc, action)) || user?.role === 'owner' && ['approved', 'anchoring'].includes(doc.state));
+  return {
+    documents: docs,
+    tasks,
+    counts: {
+      documents: docs.length,
+      published: docs.filter(doc => doc.state === 'published').length,
+      pending: tasks.length,
+      events: eventsTotal,
+    },
+    auditIntegrity: integrity,
+    rekorConfigured,
+  };
 }
 export async function verifyDocument(id) {
   const bundle = exportDocument(id);

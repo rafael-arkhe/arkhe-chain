@@ -78,14 +78,14 @@ const GOVTECH_GROUPS: readonly {
     ],
   },
   {
-    label: 'Qualificação',
-    items: [
-      {
-        tab: 'connectors',
-        label: 'Qualificação',
-        Icon: Plug,
-        matches: ['connectors', 'pilot', 'verify'],
-      },
+    label: 'Evolução',
+    links: [
+      ['/desenvolvimento', 'Desenvolvimento Arkhe', Sparkles],
+      ['/bancada', 'Bancada Arkhe', PanelsTopLeft],
+      ['/avaliacoes', 'Avaliações de capacidade', Fingerprint],
+      ...(process.env.NODE_ENV !== 'production'
+        ? ([['/cockpit', 'Componentes · Cockpit', Layers]] as const)
+        : []),
     ],
   },
 ];
@@ -189,8 +189,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
     enabled: !publicAccess,
   });
   const dashboard = useQuery({
-    queryKey: ['dashboard'],
-    queryFn: () => api<Dashboard>('dashboard'),
+    queryKey: ['dashboard', 'status'],
+    queryFn: () => api<Dashboard>('dashboard?mode=status'),
     enabled: Boolean(user.data) && !publicAccess,
   });
 

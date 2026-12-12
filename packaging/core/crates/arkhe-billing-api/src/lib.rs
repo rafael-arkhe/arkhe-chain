@@ -1,0 +1,1463 @@
+//! Dedicated Billing Control-Plane Service (`arkhe-billing-api`).
+//!
+//! Isolates Stripe API credentials, self-serve Checkout / Billing Portal session
+//! creation, Stripe webhook settlement, and asynchronous usage metering away from
+//! the verification data plane (`arkhe-provenance-mcp` / `arkhe-verify-api`).
+//!
+//! Security guardrails:
+//! - Every customer billing endpoint authenticates callers using OIDC EdDSA JWT
+//!   or KMS KeyRing / operator CallerToken verification from `arkhe-platform::cloud_auth`.
+//! - Every PostgreSQL read and write sets `app.tenant_id` inside a transaction to
+//!   satisfy `FORCE ROW LEVEL SECURITY` in `001_cloud_billing_rls.sql`.
+//! - All Stripe redirect URLs (`success_url`, `cancel_url`, `return_url`) are
+//!   validated against a strict origin allowlist.
+//! - Payment card details are NEVER accepted or persisted.
+
+pub mod db;
+pub mod stripe_client;
+pub mod worker;
+
+pub use stripe_client::{
+    CreateCheckoutRequest, CreatePortalRequest, HttpStripeClient, StripeApiError, StripeClient,
+    StripeSessionResponse,
+};
+pub use worker::{MeterSyncWorker, RetryPolicy, SyncPassReport};
+
+use arkhe_platform::{
+    BillingLedger, CallerAuthKey, CommercialPlan, KmsKeyRing, OidcConfig, RevocationList,
+    StripeBillingConfig, StripeWebhookEvent, TenantRateLimiter,
+};
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use url::Url;
+
+/// Lock-free Prometheus metrics for `arkhe-billing-api`.
+#[derive(Debug, Default)]
+pub struct BillingMetrics {
+    pub checkout_sessions_created: AtomicU64,
+    pub portal_sessions_created: AtomicU64,
+    pub webhook_accepted: AtomicU64,
+    pub webhook_replayed: AtomicU64,
+    pub webhook_rejected: AtomicU64,
+    pub auth_rejected: AtomicU64,
+    pub redirect_rejected: AtomicU64,
+    pub meter_sync_flushed: AtomicU64,
+    pub meter_sync_retries: AtomicU64,
+    pub meter_sync_failed: AtomicU64,
+}
+
+impl BillingMetrics {
+    pub fn render_prometheus(&self) -> String {
+        format!(
+            "# HELP arkhe_billing_checkout_sessions_total Stripe Checkout sessions created.\n\
+             # TYPE arkhe_billing_checkout_sessions_total counter\n\
+             arkhe_billing_checkout_sessions_total {}\n\
+             # HELP arkhe_billing_portal_sessions_total Stripe Billing Portal sessions created.\n\
+             # TYPE arkhe_billing_portal_sessions_total counter\n\
+             arkhe_billing_portal_sessions_total {}\n\
+             # HELP arkhe_billing_webhooks_total Stripe webhook deliveries by outcome.\n\
+             # TYPE arkhe_billing_webhooks_total counter\n\
+             arkhe_billing_webhooks_total{{status=\"accepted\"}} {}\n\
+             arkhe_billing_webhooks_total{{status=\"replayed\"}} {}\n\
+             arkhe_billing_webhooks_total{{status=\"rejected\"}} {}\n\
+             # HELP arkhe_billing_auth_rejections_total Unauthorized billing API requests.\n\
+             # TYPE arkhe_billing_auth_rejections_total counter\n\
+             arkhe_billing_auth_rejections_total {}\n\
+             # HELP arkhe_billing_redirect_rejections_total Disallowed Stripe redirect URLs rejected.\n\
+             # TYPE arkhe_billing_redirect_rejections_total counter\n\
+             arkhe_billing_redirect_rejections_total {}\n\
+             # HELP arkhe_billing_meter_sync_total Background meter sync events by outcome.\n\
+             # TYPE arkhe_billing_meter_sync_total counter\n\
+             arkhe_billing_meter_sync_total{{outcome=\"flushed\"}} {}\n\
+             arkhe_billing_meter_sync_total{{outcome=\"retried\"}} {}\n\
+             arkhe_billing_meter_sync_total{{outcome=\"failed\"}} {}\n",
+            self.checkout_sessions_created.load(Ordering::Relaxed),
+            self.portal_sessions_created.load(Ordering::Relaxed),
+            self.webhook_accepted.load(Ordering::Relaxed),
+            self.webhook_replayed.load(Ordering::Relaxed),
+            self.webhook_rejected.load(Ordering::Relaxed),
+            self.auth_rejected.load(Ordering::Relaxed),
+            self.redirect_rejected.load(Ordering::Relaxed),
+            self.meter_sync_flushed.load(Ordering::Relaxed),
+            self.meter_sync_retries.load(Ordering::Relaxed),
+            self.meter_sync_failed.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Shared application state for `arkhe-billing-api`.
+#[derive(Clone)]
+pub struct BillingAppState {
+    pub pool: Option<PgPool>,
+    pub oidc: Option<OidcConfig>,
+    pub kms_keyring: Option<KmsKeyRing>,
+    pub caller_auth: Option<CallerAuthKey>,
+    pub revocations: Option<Arc<RevocationList>>,
+    pub rate_limiter: Option<Arc<TenantRateLimiter>>,
+    pub stripe_config: StripeBillingConfig,
+    pub stripe_client: Arc<dyn StripeClient>,
+    pub ledger: Arc<BillingLedger>,
+    pub plans: Vec<CommercialPlan>,
+    pub allowed_redirect_origins: Vec<String>,
+    pub metrics: Arc<BillingMetrics>,
+}
+
+/// Build the Axum router for `arkhe-billing-api`.
+pub fn router(state: BillingAppState) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics_http))
+        .route("/v1/billing/plans", get(list_plans_http))
+        .route("/v1/billing/account", get(get_account_http))
+        .route(
+            "/v1/billing/checkout-sessions",
+            post(create_checkout_session_http),
+        )
+        .route(
+            "/v1/billing/portal-sessions",
+            post(create_portal_session_http),
+        )
+        .route("/v1/billing/webhooks/stripe", post(stripe_webhook_http))
+        .with_state(state)
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthenticatedCaller {
+    pub tenant_id: String,
+    pub seat: String,
+    pub subject: String,
+}
+
+fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Authenticate a customer request using OIDC EdDSA JWT or KMS KeyRing / CallerAuthKey
+/// from `arkhe-platform::cloud_auth`.
+pub fn authenticate_caller(
+    state: &BillingAppState,
+    headers: &HeaderMap,
+) -> Result<AuthenticatedCaller, (StatusCode, &'static str)> {
+    let auth_enabled =
+        state.oidc.is_some() || state.kms_keyring.is_some() || state.caller_auth.is_some();
+    if !auth_enabled {
+        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "billing authentication provider is not configured",
+        ));
+    }
+    let Some(auth_header) = header_text(headers, "authorization") else {
+        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+        return Err((StatusCode::UNAUTHORIZED, "caller authentication required"));
+    };
+    let now = now_unix();
+
+    // 1. Try OIDC EdDSA JWT if configured and bearer has 3 dot-separated segments.
+    if let Some(oidc_cfg) = &state.oidc {
+        if let Some(raw) = auth_header.strip_prefix("Bearer ").map(str::trim) {
+            if raw.split('.').count() == 3 {
+                let claims =
+                    arkhe_platform::verify_oidc_jwt(raw, oidc_cfg, now).map_err(|_| {
+                        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                        (StatusCode::UNAUTHORIZED, "oidc jwt verification failed")
+                    })?;
+                if state
+                    .revocations
+                    .as_ref()
+                    .is_some_and(|r| r.is_revoked(&claims.jti, now))
+                {
+                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                    return Err((StatusCode::UNAUTHORIZED, "caller token has been revoked"));
+                }
+                return Ok(AuthenticatedCaller {
+                    tenant_id: claims.tenant,
+                    seat: claims.seat,
+                    subject: claims.sub,
+                });
+            }
+        }
+    }
+
+    // 2. Try operator-signed CallerToken verified via KMS KeyRing or CallerAuthKey.
+    if state.kms_keyring.is_none() && state.caller_auth.is_none() {
+        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+        return Err((StatusCode::UNAUTHORIZED, "invalid caller credential format"));
+    }
+    let token = arkhe_platform::parse_bearer_caller_token(&auth_header).map_err(|_| {
+        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+        (StatusCode::UNAUTHORIZED, "invalid caller credential format")
+    })?;
+    if state
+        .revocations
+        .as_ref()
+        .is_some_and(|r| r.is_revoked(&token.nonce, now))
+    {
+        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+        return Err((StatusCode::UNAUTHORIZED, "caller token has been revoked"));
+    }
+    let verified = if let Some(ring) = &state.kms_keyring {
+        ring.verify_caller_token(&token, now).is_ok()
+    } else if let Some(auth_key) = &state.caller_auth {
+        arkhe_platform::verify_caller_token(&token, auth_key, now).is_ok()
+    } else {
+        false
+    };
+    if !verified {
+        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "caller credential verification failed",
+        ));
+    }
+    Ok(AuthenticatedCaller {
+        tenant_id: token.seat.clone(),
+        seat: token.seat,
+        subject: token.subject,
+    })
+}
+
+/// Validate a Stripe redirect URL (`success_url`, `cancel_url`, `return_url`)
+/// against a strict origin allowlist. Rejects embedded credentials, opaque URLs,
+/// and any `(scheme, host, port)` tuple not explicitly present in `allowed_origins`.
+pub fn validate_redirect_url(raw_url: &str, allowed_origins: &[String]) -> anyhow::Result<String> {
+    if allowed_origins.is_empty() {
+        anyhow::bail!("no allowed redirect origins configured");
+    }
+    let parsed = Url::parse(raw_url).map_err(|e| anyhow::anyhow!("invalid redirect url: {e}"))?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        anyhow::bail!("redirect url scheme must be https or http");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("redirect url must not contain userinfo");
+    }
+    let target_origin = parsed.origin();
+    if !target_origin.is_tuple() {
+        anyhow::bail!("redirect url must have a concrete host origin");
+    }
+    let matched = allowed_origins.iter().any(|allowed| {
+        Url::parse(allowed)
+            .ok()
+            .is_some_and(|a| a.origin().is_tuple() && a.origin() == target_origin)
+    });
+    if !matched {
+        anyhow::bail!(
+            "redirect url origin '{}' is not in the allowed origins list",
+            target_origin.ascii_serialization()
+        );
+    }
+    Ok(parsed.to_string())
+}
+
+fn check_rate_limit(state: &BillingAppState, tenant_id: &str) -> Option<axum::response::Response> {
+    let limiter = state.rate_limiter.as_ref()?;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let decision = limiter.check_at(tenant_id, now_ms);
+    if !decision.allowed {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": "tenant rate limit exceeded",
+                "retry_after_seconds": decision.retry_after_seconds
+            })),
+        )
+            .into_response();
+        if let Ok(hv) = HeaderValue::from_str(&decision.retry_after_seconds.to_string()) {
+            resp.headers_mut().insert("retry-after", hv);
+        }
+        return Some(resp);
+    }
+    None
+}
+
+async fn health(State(state): State<BillingAppState>) -> Json<Value> {
+    let auth_mode = if state.oidc.is_some() {
+        "oidc-jwt"
+    } else if state.kms_keyring.is_some() {
+        "kms-keyring"
+    } else if state.caller_auth.is_some() {
+        "operator-signed-token"
+    } else {
+        "absent"
+    };
+    Json(json!({
+        "service": "arkhe-billing-api",
+        "status": "ok",
+        "auth": auth_mode,
+        "postgres": if state.pool.is_some() { "ready" } else { "absent" },
+        "plans_count": state.plans.len(),
+    }))
+}
+
+async fn readyz(State(state): State<BillingAppState>) -> axum::response::Response {
+    if let Some(pool) = &state.pool {
+        if sqlx::query("SELECT 1").execute(pool).await.is_err() {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"ready": false, "postgres": "unavailable"})),
+            )
+                .into_response();
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ready": true,
+            "service": "arkhe-billing-api",
+            "postgres": if state.pool.is_some() { "ready" } else { "absent" }
+        })),
+    )
+        .into_response()
+}
+
+async fn metrics_http(State(state): State<BillingAppState>) -> axum::response::Response {
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )],
+        state.metrics.render_prometheus(),
+    )
+        .into_response()
+}
+
+/// `GET /v1/billing/plans`: return commercial tiers for authenticated callers.
+async fn list_plans_http(
+    State(state): State<BillingAppState>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let caller = match authenticate_caller(&state, &headers) {
+        Ok(c) => c,
+        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
+    };
+    if let Some(resp) = check_rate_limit(&state, &caller.tenant_id) {
+        return resp;
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "schema": "arkhe-billing-plans/v1",
+            "currency": state.stripe_config.currency,
+            "plans": state.plans,
+        })),
+    )
+        .into_response()
+}
+
+/// `GET /v1/billing/account`: return the authenticated caller's tenant billing account.
+/// Rejects any cross-tenant query parameter attempt.
+async fn get_account_http(
+    State(state): State<BillingAppState>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let caller = match authenticate_caller(&state, &headers) {
+        Ok(c) => c,
+        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
+    };
+    if let Some(resp) = check_rate_limit(&state, &caller.tenant_id) {
+        return resp;
+    }
+    // Reject explicit cross-tenant header spoofing if X-Arkhe-Tenant is supplied.
+    if let Some(hdr_tenant) = header_text(&headers, "x-arkhe-tenant") {
+        if hdr_tenant != caller.tenant_id {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "cross-tenant billing account access is forbidden"})),
+            )
+                .into_response();
+        }
+    }
+
+    let account = if let Some(pool) = &state.pool {
+        match db::get_tenant_account(pool, &caller.tenant_id).await {
+            Ok(Some(acc)) => Some(acc),
+            Ok(None) => state.ledger.get_account(&caller.tenant_id),
+            Err(err) => {
+                tracing::error!(tenant_id = %caller.tenant_id, error = %err, "postgres account lookup failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "failed to load tenant billing account"})),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        state.ledger.get_account(&caller.tenant_id)
+    };
+
+    let metered_units = if let Some(pool) = &state.pool {
+        db::count_meter_events_for_tenant(pool, &caller.tenant_id)
+            .await
+            .unwrap_or_else(|_| state.ledger.meter_event_count_for_tenant(&caller.tenant_id))
+    } else {
+        state.ledger.meter_event_count_for_tenant(&caller.tenant_id)
+    };
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "schema": "arkhe-billing-account/v1",
+            "tenant_id": caller.tenant_id,
+            "account": account,
+            "metered_units": metered_units,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckoutSessionInput {
+    pub plan_tier: String,
+    pub success_url: String,
+    pub cancel_url: String,
+    #[serde(default)]
+    pub customer_email: Option<String>,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CheckoutSessionOutput {
+    pub session_id: String,
+    pub url: String,
+    pub plan_tier: String,
+    pub tenant_id: String,
+}
+
+/// `POST /v1/billing/checkout-sessions`: create a Stripe Checkout Session for a commercial tier.
+async fn create_checkout_session_http(
+    State(state): State<BillingAppState>,
+    headers: HeaderMap,
+    Json(input): Json<CheckoutSessionInput>,
+) -> axum::response::Response {
+    let caller = match authenticate_caller(&state, &headers) {
+        Ok(c) => c,
+        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
+    };
+    if let Some(resp) = check_rate_limit(&state, &caller.tenant_id) {
+        return resp;
+    }
+    if let Some(req_tenant) = &input.tenant_id {
+        if req_tenant != &caller.tenant_id {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "cannot create checkout session for another tenant"})),
+            )
+                .into_response();
+        }
+    }
+
+    let Some(plan) = state.plans.iter().find(|p| p.plan_tier == input.plan_tier) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": format!("unknown plan_tier '{}'", input.plan_tier)})),
+        )
+            .into_response();
+    };
+
+    let success_url = match validate_redirect_url(&input.success_url, &state.allowed_redirect_origins)
+    {
+        Ok(u) => u,
+        Err(err) => {
+            state
+                .metrics
+                .redirect_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("invalid success_url: {err}")})),
+            )
+                .into_response();
+        }
+    };
+    let cancel_url = match validate_redirect_url(&input.cancel_url, &state.allowed_redirect_origins)
+    {
+        Ok(u) => u,
+        Err(err) => {
+            state
+                .metrics
+                .redirect_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("invalid cancel_url: {err}")})),
+            )
+                .into_response();
+        }
+    };
+
+    let existing_customer = if let Some(pool) = &state.pool {
+        db::get_tenant_account(pool, &caller.tenant_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|a| a.stripe_customer_id)
+    } else {
+        state
+            .ledger
+            .get_account(&caller.tenant_id)
+            .map(|a| a.stripe_customer_id)
+    };
+
+    let idempotency_key = header_text(&headers, "idempotency-key").unwrap_or_else(|| {
+        format!(
+            "chk:{}:{}:{}",
+            caller.tenant_id,
+            plan.plan_tier,
+            now_unix()
+        )
+    });
+
+    let stripe_req = CreateCheckoutRequest {
+        tenant_id: caller.tenant_id.clone(),
+        plan_tier: plan.plan_tier.clone(),
+        stripe_price_id: plan.stripe_price_id.clone(),
+        success_url,
+        cancel_url,
+        stripe_customer_id: existing_customer,
+        customer_email: input.customer_email,
+        idempotency_key,
+    };
+
+    match state.stripe_client.create_checkout_session(&stripe_req).await {
+        Ok(session) => {
+            state
+                .metrics
+                .checkout_sessions_created
+                .fetch_add(1, Ordering::Relaxed);
+            (
+                StatusCode::CREATED,
+                Json(CheckoutSessionOutput {
+                    session_id: session.id,
+                    url: session.url,
+                    plan_tier: plan.plan_tier.clone(),
+                    tenant_id: caller.tenant_id,
+                }),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            tracing::error!(tenant_id = %caller.tenant_id, error = %err, "stripe checkout session creation failed");
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("stripe checkout failed: {err}")})),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortalSessionInput {
+    pub return_url: String,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PortalSessionOutput {
+    pub session_id: String,
+    pub url: String,
+    pub stripe_customer_id: String,
+    pub tenant_id: String,
+}
+
+/// `POST /v1/billing/portal-sessions`: create a Stripe Billing Portal session
+/// for the authenticated tenant's Stripe customer.
+async fn create_portal_session_http(
+    State(state): State<BillingAppState>,
+    headers: HeaderMap,
+    Json(input): Json<PortalSessionInput>,
+) -> axum::response::Response {
+    let caller = match authenticate_caller(&state, &headers) {
+        Ok(c) => c,
+        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
+    };
+    if let Some(resp) = check_rate_limit(&state, &caller.tenant_id) {
+        return resp;
+    }
+    if let Some(req_tenant) = &input.tenant_id {
+        if req_tenant != &caller.tenant_id {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "cannot open billing portal for another tenant"})),
+            )
+                .into_response();
+        }
+    }
+
+    let return_url = match validate_redirect_url(&input.return_url, &state.allowed_redirect_origins)
+    {
+        Ok(u) => u,
+        Err(err) => {
+            state
+                .metrics
+                .redirect_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("invalid return_url: {err}")})),
+            )
+                .into_response();
+        }
+    };
+
+    let account = if let Some(pool) = &state.pool {
+        match db::get_tenant_account(pool, &caller.tenant_id).await {
+            Ok(Some(acc)) => Some(acc),
+            Ok(None) => state.ledger.get_account(&caller.tenant_id),
+            Err(err) => {
+                tracing::error!(tenant_id = %caller.tenant_id, error = %err, "postgres account lookup failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "failed to load tenant billing account"})),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        state.ledger.get_account(&caller.tenant_id)
+    };
+
+    let Some(account) = account else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "no billing account found for tenant; complete checkout first"})),
+        )
+            .into_response();
+    };
+
+    let idempotency_key = header_text(&headers, "idempotency-key")
+        .unwrap_or_else(|| format!("portal:{}:{}", caller.tenant_id, now_unix()));
+
+    let stripe_req = CreatePortalRequest {
+        tenant_id: caller.tenant_id.clone(),
+        stripe_customer_id: account.stripe_customer_id.clone(),
+        return_url,
+        idempotency_key,
+    };
+
+    match state.stripe_client.create_portal_session(&stripe_req).await {
+        Ok(session) => {
+            state
+                .metrics
+                .portal_sessions_created
+                .fetch_add(1, Ordering::Relaxed);
+            (
+                StatusCode::CREATED,
+                Json(PortalSessionOutput {
+                    session_id: session.id,
+                    url: session.url,
+                    stripe_customer_id: account.stripe_customer_id,
+                    tenant_id: caller.tenant_id,
+                }),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            tracing::error!(tenant_id = %caller.tenant_id, error = %err, "stripe portal session creation failed");
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("stripe portal failed: {err}")})),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// `POST /v1/billing/webhooks/stripe`: verify `Stripe-Signature` HMAC-SHA256,
+/// apply idempotently to `BillingLedger`, and persist to PostgreSQL under RLS.
+async fn stripe_webhook_http(
+    State(state): State<BillingAppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    let Some(sig_header) = headers
+        .get("stripe-signature")
+        .and_then(|v| v.to_str().ok())
+    else {
+        state
+            .metrics
+            .webhook_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "missing Stripe-Signature header"})),
+        )
+            .into_response();
+    };
+
+    if arkhe_platform::verify_stripe_webhook_signature(
+        sig_header,
+        &body,
+        &state.stripe_config.webhook_secret,
+        now_unix(),
+        state.stripe_config.webhook_tolerance_seconds,
+    )
+    .is_err()
+    {
+        state
+            .metrics
+            .webhook_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "Stripe-Signature verification failed"})),
+        )
+            .into_response();
+    }
+
+    let event: StripeWebhookEvent = match serde_json::from_slice(&body) {
+        Ok(ev) => ev,
+        Err(err) => {
+            state
+                .metrics
+                .webhook_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("invalid stripe webhook payload: {err}")})),
+            )
+                .into_response();
+        }
+    };
+
+    let settled_invoice = match state.ledger.apply_webhook(&event, &state.stripe_config) {
+        Ok(inv) => inv,
+        Err(err) => {
+            state
+                .metrics
+                .webhook_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"error": err.to_string()})),
+            )
+                .into_response();
+        }
+    };
+
+    let resolved_tenant = if !event.data.tenant_id.trim().is_empty() {
+        Some(event.data.tenant_id.clone())
+    } else {
+        state
+            .ledger
+            .list_accounts()
+            .into_iter()
+            .find(|a| a.stripe_customer_id == event.data.stripe_customer_id)
+            .map(|a| a.tenant_id)
+    };
+
+    let updated_account = resolved_tenant
+        .as_deref()
+        .and_then(|tid| state.ledger.get_account(tid));
+
+    if let (Some(pool), Some(tid)) = (&state.pool, &resolved_tenant) {
+        let payload_sha256 = hex::encode(Sha256::digest(&body));
+        match db::persist_webhook_atomically(
+            pool,
+            tid,
+            &event.id,
+            &event.event_type,
+            &payload_sha256,
+            updated_account.as_ref(),
+            settled_invoice.as_ref(),
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                state
+                    .metrics
+                    .webhook_replayed
+                    .fetch_add(1, Ordering::Relaxed);
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "received": true,
+                        "replayed": true,
+                        "event_id": event.id,
+                    })),
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                tracing::error!(event_id = %event.id, tenant_id = %tid, error = %err, "failed to persist stripe webhook under RLS");
+                state
+                    .metrics
+                    .webhook_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "failed to persist webhook state"})),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    state
+        .metrics
+        .webhook_accepted
+        .fetch_add(1, Ordering::Relaxed);
+
+    if let Some(invoice) = settled_invoice {
+        (StatusCode::OK, Json(invoice)).into_response()
+    } else {
+        (
+            StatusCode::OK,
+            Json(json!({
+                "received": true,
+                "event_id": event.id,
+                "event_type": event.event_type,
+                "account": updated_account,
+            })),
+        )
+            .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stripe_client::BoxFuture;
+    use arkhe_platform::{
+        commercial_plans, sign_caller_token, sign_oidc_jwt, sign_stripe_webhook_payload,
+        JwkEd25519, KmsKeyStatus, KmsKeyVersion, LedgerMeterEvent, OidcClaims, StripeUsagePayload,
+        KMS_KEYRING_SCHEMA, OIDC_CONFIG_SCHEMA,
+    };
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Default)]
+    struct MockStripeClient {
+        checkout_calls: Mutex<Vec<CreateCheckoutRequest>>,
+        portal_calls: Mutex<Vec<CreatePortalRequest>>,
+        meter_calls: Mutex<Vec<StripeUsagePayload>>,
+        /// Number of transient failures to inject before succeeding on `send_meter_event`.
+        fail_meter_attempts: Mutex<u32>,
+    }
+
+    impl StripeClient for MockStripeClient {
+        fn create_checkout_session<'a>(
+            &'a self,
+            req: &'a CreateCheckoutRequest,
+        ) -> BoxFuture<'a, Result<StripeSessionResponse, StripeApiError>> {
+            Box::pin(async move {
+                self.checkout_calls.lock().unwrap().push(req.clone());
+                Ok(StripeSessionResponse {
+                    id: format!("cs_test_{}", req.tenant_id),
+                    url: format!("https://checkout.stripe.com/c/pay/cs_test_{}", req.tenant_id),
+                })
+            })
+        }
+
+        fn create_portal_session<'a>(
+            &'a self,
+            req: &'a CreatePortalRequest,
+        ) -> BoxFuture<'a, Result<StripeSessionResponse, StripeApiError>> {
+            Box::pin(async move {
+                self.portal_calls.lock().unwrap().push(req.clone());
+                Ok(StripeSessionResponse {
+                    id: format!("bps_test_{}", req.stripe_customer_id),
+                    url: format!(
+                        "https://billing.stripe.com/p/session/bps_test_{}",
+                        req.stripe_customer_id
+                    ),
+                })
+            })
+        }
+
+        fn send_meter_event<'a>(
+            &'a self,
+            payload: &'a StripeUsagePayload,
+        ) -> BoxFuture<'a, Result<String, StripeApiError>> {
+            Box::pin(async move {
+                self.meter_calls.lock().unwrap().push(payload.clone());
+                let mut remaining = self.fail_meter_attempts.lock().unwrap();
+                if *remaining > 0 {
+                    *remaining -= 1;
+                    return Err(StripeApiError::transient(
+                        Some(429),
+                        "rate limited by stripe",
+                    ));
+                }
+                Ok(format!("mbur_{}", payload.identifier.replace(':', "_")))
+            })
+        }
+    }
+
+    async fn raw_http(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> (u16, String) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.write_all(body).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp).to_string();
+        let status = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, text)
+    }
+
+    fn test_state(
+        idp_seed: [u8; 32],
+        kms_seed: [u8; 32],
+        stripe_client: Arc<dyn StripeClient>,
+    ) -> BillingAppState {
+        let idp_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&idp_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let kms_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&kms_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let now = now_unix();
+        let oidc = OidcConfig {
+            schema: OIDC_CONFIG_SCHEMA.into(),
+            issuer: "https://idp.arkhe.cloud".into(),
+            audience: "arkhe-billing-api".into(),
+            clock_skew_seconds: 30,
+            jwks: vec![JwkEd25519 {
+                kid: "idp-1".into(),
+                public_key_hex: idp_pub,
+                active: true,
+            }],
+        };
+        let kms_keyring = KmsKeyRing {
+            schema: KMS_KEYRING_SCHEMA.into(),
+            custody_scope: "operator-auth-only".into(),
+            keys: vec![KmsKeyVersion {
+                kid: "kms-v1".into(),
+                kms_key_arn: "arn:aws:kms:us-east-1:111122223333:key/v1".into(),
+                public_key_hex: kms_pub,
+                status: KmsKeyStatus::Active,
+                created_at: now - 3600,
+                rotates_at: now + 3600,
+                expires_at: now + 7200,
+            }],
+        };
+        let stripe_config = StripeBillingConfig {
+            stripe_account_id: "acct_arkhe_test".into(),
+            meter_event_name: "arkhe_verify_units".into(),
+            webhook_secret: "whsec_billing_test_secret".into(),
+            currency: "USD".into(),
+            unit_price_minor: 25,
+            webhook_tolerance_seconds: 300,
+        };
+        BillingAppState {
+            pool: None,
+            oidc: Some(oidc),
+            kms_keyring: Some(kms_keyring),
+            caller_auth: None,
+            revocations: Some(Arc::new(RevocationList::new())),
+            rate_limiter: Some(Arc::new(TenantRateLimiter::new(50, 10).unwrap())),
+            stripe_config,
+            stripe_client,
+            ledger: Arc::new(BillingLedger::new()),
+            plans: commercial_plans(
+                "USD",
+                "price_starter".into(),
+                "price_pro".into(),
+                "price_enterprise".into(),
+            ),
+            allowed_redirect_origins: vec!["https://verify.arkhe.cloud".into()],
+            metrics: Arc::new(BillingMetrics::default()),
+        }
+    }
+
+    #[test]
+    fn redirect_url_allowlist_rejects_untrusted_origins_and_userinfo() {
+        let allowed = vec!["https://verify.arkhe.cloud".to_string()];
+        assert!(validate_redirect_url("https://verify.arkhe.cloud/billing/done", &allowed).is_ok());
+        assert!(validate_redirect_url("https://evil.example/phish", &allowed).is_err());
+        assert!(validate_redirect_url("http://verify.arkhe.cloud/downgrade", &allowed).is_err());
+        assert!(
+            validate_redirect_url("https://user:pass@verify.arkhe.cloud/ok", &allowed).is_err()
+        );
+        assert!(
+            validate_redirect_url("https://verify.arkhe.cloud.evil.com/ok", &allowed).is_err()
+        );
+        assert!(validate_redirect_url("javascript:alert(1)", &allowed).is_err());
+    }
+
+    #[tokio::test]
+    async fn end_to_end_self_serve_checkout_webhooks_portal_isolation_and_replay_safety() {
+        let idp_seed = [0x41u8; 32];
+        let kms_seed = [0x42u8; 32];
+        let mock_stripe = Arc::new(MockStripeClient::default());
+        let state = test_state(idp_seed, kms_seed, mock_stripe.clone());
+        let webhook_secret = state.stripe_config.webhook_secret.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router(state)).await.unwrap();
+        });
+
+        let now = now_unix();
+        let jwt_acme = format!(
+            "Bearer {}",
+            sign_oidc_jwt(
+                "idp-1",
+                &OidcClaims {
+                    iss: "https://idp.arkhe.cloud".into(),
+                    aud: "arkhe-billing-api".into(),
+                    sub: "user-acme".into(),
+                    jti: "jti-acme-1".into(),
+                    iat: now - 10,
+                    nbf: Some(now - 10),
+                    exp: now + 600,
+                    tenant: "acme".into(),
+                    seat: "acme-prod".into(),
+                    roles: vec!["billing_admin".into()],
+                },
+                idp_seed
+            )
+            .unwrap()
+        );
+        let jwt_beta = format!(
+            "Bearer {}",
+            sign_oidc_jwt(
+                "idp-1",
+                &OidcClaims {
+                    iss: "https://idp.arkhe.cloud".into(),
+                    aud: "arkhe-billing-api".into(),
+                    sub: "user-beta".into(),
+                    jti: "jti-beta-1".into(),
+                    iat: now - 10,
+                    nbf: Some(now - 10),
+                    exp: now + 600,
+                    tenant: "beta".into(),
+                    seat: "beta-prod".into(),
+                    roles: vec!["billing_admin".into()],
+                },
+                idp_seed
+            )
+            .unwrap()
+        );
+        let kms_tok = sign_caller_token("acme", "op-svc", now - 10, now + 600, "n-1", kms_seed)
+            .unwrap();
+        let kms_bearer = format!("Bearer {}", serde_json::to_string(&kms_tok).unwrap());
+
+        // 1. Health & readiness probes pass.
+        let (sh, th) = raw_http(addr, "GET", "/health", &[], b"").await;
+        assert_eq!(sh, 200, "{th}");
+        assert!(th.contains("arkhe-billing-api"));
+        let (sr, tr) = raw_http(addr, "GET", "/readyz", &[], b"").await;
+        assert_eq!(sr, 200, "{tr}");
+        assert!(tr.contains("\"ready\":true"));
+
+        // 2. Unauthenticated billing calls are rejected with 401.
+        let (su, _) = raw_http(addr, "GET", "/v1/billing/plans", &[], b"").await;
+        assert_eq!(su, 401);
+
+        // 3. Authenticated caller retrieves commercial plans (both OIDC JWT and KMS KeyRing work).
+        let (sp, tp) = raw_http(
+            addr,
+            "GET",
+            "/v1/billing/plans",
+            &[("Authorization", &jwt_acme)],
+            b"",
+        )
+        .await;
+        assert_eq!(sp, 200, "{tp}");
+        assert!(tp.contains("\"starter\"") && tp.contains("\"pro\"") && tp.contains("\"enterprise\""));
+
+        let (sp_kms, _) = raw_http(
+            addr,
+            "GET",
+            "/v1/billing/plans",
+            &[("Authorization", &kms_bearer)],
+            b"",
+        )
+        .await;
+        assert_eq!(sp_kms, 200);
+
+        // 4. Disallowed redirect URL is rejected with 400.
+        let bad_chk = serde_json::to_vec(&json!({
+            "plan_tier": "pro",
+            "success_url": "https://evil.attacker/steal",
+            "cancel_url": "https://verify.arkhe.cloud/cancel"
+        }))
+        .unwrap();
+        let (s_bad_url, _) = raw_http(
+            addr,
+            "POST",
+            "/v1/billing/checkout-sessions",
+            &[("Authorization", &jwt_acme)],
+            &bad_chk,
+        )
+        .await;
+        assert_eq!(s_bad_url, 400);
+
+        // 5. Cross-tenant checkout attempt is rejected with 403.
+        let cross_chk = serde_json::to_vec(&json!({
+            "plan_tier": "pro",
+            "tenant_id": "beta",
+            "success_url": "https://verify.arkhe.cloud/ok",
+            "cancel_url": "https://verify.arkhe.cloud/cancel"
+        }))
+        .unwrap();
+        let (s_cross, _) = raw_http(
+            addr,
+            "POST",
+            "/v1/billing/checkout-sessions",
+            &[("Authorization", &jwt_acme)],
+            &cross_chk,
+        )
+        .await;
+        assert_eq!(s_cross, 403);
+
+        // 6. Valid checkout session succeeds.
+        let ok_chk = serde_json::to_vec(&json!({
+            "plan_tier": "pro",
+            "success_url": "https://verify.arkhe.cloud/billing/success",
+            "cancel_url": "https://verify.arkhe.cloud/billing/cancel",
+            "customer_email": "billing@acme.example"
+        }))
+        .unwrap();
+        let (s_chk, t_chk) = raw_http(
+            addr,
+            "POST",
+            "/v1/billing/checkout-sessions",
+            &[("Authorization", &jwt_acme)],
+            &ok_chk,
+        )
+        .await;
+        assert_eq!(s_chk, 201, "{t_chk}");
+        assert!(t_chk.contains("cs_test_acme"));
+
+        // 7. Signed Stripe checkout.session.completed webhook activates acme's account.
+        let wh_body = serde_json::to_vec(&json!({
+            "id": "evt_chk_acme_1",
+            "type": "checkout.session.completed",
+            "data": {
+                "stripe_customer_id": "cus_acme_live",
+                "stripe_subscription_id": "sub_acme_live",
+                "tenant_id": "acme",
+                "plan_tier": "pro",
+                "subscription_status": "active"
+            }
+        }))
+        .unwrap();
+        // Bad signature -> 401.
+        let (sw_bad, _) = raw_http(
+            addr,
+            "POST",
+            "/v1/billing/webhooks/stripe",
+            &[("Stripe-Signature", "t=1,v1=deadbeef")],
+            &wh_body,
+        )
+        .await;
+        assert_eq!(sw_bad, 401);
+
+        let sig = sign_stripe_webhook_payload(&webhook_secret, now, &wh_body);
+        let (sw_ok, tw_ok) = raw_http(
+            addr,
+            "POST",
+            "/v1/billing/webhooks/stripe",
+            &[("Stripe-Signature", &sig)],
+            &wh_body,
+        )
+        .await;
+        assert_eq!(sw_ok, 200, "{tw_ok}");
+        assert!(tw_ok.contains("cus_acme_live"));
+
+        // Replay of same webhook event is idempotent and does not alter state.
+        let (sw_rep, _) = raw_http(
+            addr,
+            "POST",
+            "/v1/billing/webhooks/stripe",
+            &[("Stripe-Signature", &sig)],
+            &wh_body,
+        )
+        .await;
+        assert_eq!(sw_rep, 200);
+
+        // 8. Cross-tenant isolation: acme sees cus_acme_live, beta sees null and cannot access acme.
+        let (sa_acme, ta_acme) = raw_http(
+            addr,
+            "GET",
+            "/v1/billing/account",
+            &[("Authorization", &jwt_acme)],
+            b"",
+        )
+        .await;
+        assert_eq!(sa_acme, 200, "{ta_acme}");
+        assert!(ta_acme.contains("cus_acme_live"));
+
+        let (sa_beta, ta_beta) = raw_http(
+            addr,
+            "GET",
+            "/v1/billing/account",
+            &[("Authorization", &jwt_beta)],
+            b"",
+        )
+        .await;
+        assert_eq!(sa_beta, 200, "{ta_beta}");
+        assert!(!ta_beta.contains("cus_acme_live"));
+        assert!(ta_beta.contains("\"account\":null"));
+
+        let (sa_spoof, _) = raw_http(
+            addr,
+            "GET",
+            "/v1/billing/account",
+            &[("Authorization", &jwt_beta), ("X-Arkhe-Tenant", "acme")],
+            b"",
+        )
+        .await;
+        assert_eq!(sa_spoof, 403);
+
+        // 9. Portal session works for acme, returns 404 for beta (no account yet).
+        let portal_body = serde_json::to_vec(&json!({
+            "return_url": "https://verify.arkhe.cloud/settings/billing"
+        }))
+        .unwrap();
+        let (sp_acme, tp_acme) = raw_http(
+            addr,
+            "POST",
+            "/v1/billing/portal-sessions",
+            &[("Authorization", &jwt_acme)],
+            &portal_body,
+        )
+        .await;
+        assert_eq!(sp_acme, 201, "{tp_acme}");
+        assert!(tp_acme.contains("bps_test_cus_acme_live"));
+
+        let (sp_beta, _) = raw_http(
+            addr,
+            "POST",
+            "/v1/billing/portal-sessions",
+            &[("Authorization", &jwt_beta)],
+            &portal_body,
+        )
+        .await;
+        assert_eq!(sp_beta, 404);
+
+        // 10. Prometheus /metrics reports checkout, portal, and webhook counters.
+        let (sm, tm) = raw_http(addr, "GET", "/metrics", &[], b"").await;
+        assert_eq!(sm, 200);
+        assert!(tm.contains("arkhe_billing_checkout_sessions_total 1"), "{tm}");
+        assert!(tm.contains("arkhe_billing_portal_sessions_total 1"), "{tm}");
+        assert!(tm.contains("arkhe_billing_redirect_rejections_total 1"), "{tm}");
+    }
+
+    #[tokio::test]
+    async fn background_meter_worker_retries_with_backoff_and_marks_usage_record_id() {
+        let mock_stripe = Arc::new(MockStripeClient::default());
+        *mock_stripe.fail_meter_attempts.lock().unwrap() = 2;
+
+        let ledger = Arc::new(BillingLedger::new());
+        ledger
+            .upsert_account(arkhe_platform::TenantBillingAccount {
+                tenant_id: "acme".into(),
+                stripe_customer_id: "cus_acme_1".into(),
+                stripe_subscription_id: Some("sub_acme_1".into()),
+                plan_tier: "pro".into(),
+                status: "active".into(),
+                updated_at: chrono::Utc::now(),
+            })
+            .unwrap();
+        ledger
+            .record_event(LedgerMeterEvent::new_now(
+                "acme".into(),
+                "acme-prod".into(),
+                "idem-worker-1".into(),
+                "ab".repeat(32),
+                "PASS".into(),
+            ))
+            .unwrap();
+
+        let cfg = StripeBillingConfig {
+            stripe_account_id: "acct_test".into(),
+            meter_event_name: "arkhe_verify_units".into(),
+            webhook_secret: "whsec_test".into(),
+            currency: "USD".into(),
+            unit_price_minor: 25,
+            webhook_tolerance_seconds: 300,
+        };
+        let metrics = Arc::new(BillingMetrics::default());
+        let policy = RetryPolicy {
+            max_attempts: 4,
+            base_delay: Duration::from_millis(5),
+            max_delay: Duration::from_millis(50),
+        };
+        assert_eq!(policy.delay_for_attempt(0), Duration::from_millis(5));
+        assert_eq!(policy.delay_for_attempt(1), Duration::from_millis(10));
+        assert_eq!(policy.delay_for_attempt(2), Duration::from_millis(20));
+        assert_eq!(policy.delay_for_attempt(5), Duration::from_millis(50));
+
+        let worker = MeterSyncWorker::new(None, ledger.clone(), cfg, mock_stripe.clone(), metrics)
+            .with_retry_policy(policy);
+        let report = worker.flush_once().await;
+        assert_eq!(report.flushed, 1);
+        assert_eq!(report.retries, 2);
+        assert_eq!(report.failed, 0);
+        // All unsent events are now marked with stripe_usage_record_id.
+        assert!(ledger.unsent_meter_events(10).is_empty());
+        assert_eq!(mock_stripe.meter_calls.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn http_stripe_client_sends_form_requests_and_classifies_transient_errors() {
+        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen_clone = seen.clone();
+
+        let fake_stripe = Router::new()
+            .route(
+                "/v1/checkout/sessions",
+                post({
+                    let seen = seen_clone.clone();
+                    move |headers: HeaderMap, body: String| {
+                        let seen = seen.clone();
+                        async move {
+                            assert_eq!(
+                                headers.get("authorization").and_then(|v| v.to_str().ok()),
+                                Some("Bearer sk_test_123")
+                            );
+                            assert_eq!(
+                                headers.get("stripe-account").and_then(|v| v.to_str().ok()),
+                                Some("acct_test_1")
+                            );
+                            assert!(headers.get("idempotency-key").is_some());
+                            seen.lock().unwrap().push(("checkout".into(), body));
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "id": "cs_http_1",
+                                    "url": "https://checkout.stripe.com/c/pay/cs_http_1"
+                                })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/billing/meter_events",
+                post({
+                    let seen = seen_clone.clone();
+                    move |body: String| {
+                        let seen = seen.clone();
+                        async move {
+                            let mut guard = seen.lock().unwrap();
+                            let count = guard.iter().filter(|(k, _)| k == "meter").count();
+                            guard.push(("meter".into(), body));
+                            if count == 0 {
+                                (
+                                    StatusCode::TOO_MANY_REQUESTS,
+                                    Json(json!({"error": "rate_limited"})),
+                                )
+                            } else {
+                                (
+                                    StatusCode::OK,
+                                    Json(json!({"identifier": "acme:idem-http-1"})),
+                                )
+                            }
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, fake_stripe).await.unwrap();
+        });
+
+        let client = HttpStripeClient::new(
+            "sk_test_123".into(),
+            Some("acct_test_1".into()),
+            Some(format!("http://{addr}")),
+        )
+        .unwrap();
+
+        let session = client
+            .create_checkout_session(&CreateCheckoutRequest {
+                tenant_id: "acme".into(),
+                plan_tier: "pro".into(),
+                stripe_price_id: "price_pro".into(),
+                success_url: "https://verify.arkhe.cloud/ok".into(),
+                cancel_url: "https://verify.arkhe.cloud/cancel".into(),
+                stripe_customer_id: None,
+                customer_email: Some("ops@acme.example".into()),
+                idempotency_key: "idem-chk-1".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(session.id, "cs_http_1");
+
+        let cfg = StripeBillingConfig {
+            stripe_account_id: "acct_test_1".into(),
+            meter_event_name: "arkhe_verify_units".into(),
+            webhook_secret: "whsec_test".into(),
+            currency: "USD".into(),
+            unit_price_minor: 25,
+            webhook_tolerance_seconds: 300,
+        };
+        let ev = LedgerMeterEvent::new_now(
+            "acme".into(),
+            "acme-prod".into(),
+            "idem-http-1".into(),
+            "dd".repeat(32),
+            "PASS".into(),
+        );
+        let payload = arkhe_platform::build_stripe_usage_payload(&cfg, "cus_acme", &ev).unwrap();
+
+        let first = client.send_meter_event(&payload).await.unwrap_err();
+        assert!(first.retryable);
+        assert_eq!(first.status_code, Some(429));
+
+        let second = client.send_meter_event(&payload).await.unwrap();
+        assert_eq!(second, "acme:idem-http-1");
+    }
+}

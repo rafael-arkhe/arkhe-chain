@@ -11,14 +11,17 @@ use arkhe_kernel::{classify, AuthorizationDecision, Classification, ContainmentG
 pub mod ap2_role_connector;
 #[cfg(feature = "sqlite-dispatch")]
 pub mod authenticated_dispatch;
+pub mod broker_service;
 #[cfg(feature = "sqlite-dispatch")]
 pub mod capability_broker_daemon;
+pub mod control_plane;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_executor;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_gateway;
 pub mod http_routes;
 pub mod pg_broker;
+pub mod policy;
 pub mod portable_wer;
 pub mod preview;
 pub mod run_report;

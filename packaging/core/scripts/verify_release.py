@@ -30,7 +30,7 @@ def sha256_file(path: Path) -> str:
 def verify_checksums(kit: Path) -> int:
     sums_file = kit / "SHA256SUMS"
     if not sums_file.is_file():
-        print(f"FAIL: missing {sums_file}", file=sys.stderr)
+        print(f"FAIL: arquivo ausente: {sums_file}", file=sys.stderr)
         return 0
     checked = 0
     for raw in sums_file.read_text(encoding="utf-8").splitlines():
@@ -39,17 +39,17 @@ def verify_checksums(kit: Path) -> int:
             continue
         parts = line.split("  ", 1)
         if len(parts) != 2:
-            raise RuntimeError(f"Malformed SHA256SUMS line: {line}")
+            raise RuntimeError(f"Linha malformada em SHA256SUMS: {line}")
         expected_hex, rel = parts
         target = (kit / rel).resolve()
         if not target.is_relative_to(kit.resolve()) or not target.is_file():
-            raise RuntimeError(f"Missing or escaped file in SHA256SUMS: {rel}")
+            raise RuntimeError(f"Arquivo ausente ou fora do diretório em SHA256SUMS: {rel}")
         actual_hex = sha256_file(target)
         if actual_hex != expected_hex:
-            raise RuntimeError(f"Checksum mismatch for {rel}: expected {expected_hex}, got {actual_hex}")
+            raise RuntimeError(f"Divergência de checksum em {rel}: esperado {expected_hex}, obtido {actual_hex}")
         checked += 1
     if checked == 0:
-        raise RuntimeError("SHA256SUMS is empty")
+        raise RuntimeError("SHA256SUMS está vazio")
     return checked
 
 
@@ -58,23 +58,23 @@ def verify_no_secrets(kit: Path) -> None:
         if not path.is_file() or path.suffix.lower() in {".exe", ".bin"}:
             continue
         if path.name.endswith(".secret") or ".secret." in path.name:
-            raise RuntimeError(f"Private secret filename found in kit: {path}")
+            raise RuntimeError(f"Nome de arquivo com segredo privado encontrado no kit: {path}")
         if path.suffix.lower() == ".json":
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and (data.get("schema") == "arkhe-secret/v1" or "seed_hex" in data):
-                raise RuntimeError(f"Private secret JSON found in kit: {path}")
+                raise RuntimeError(f"JSON com segredo privado encontrado no kit: {path}")
         elif path.name not in {"AUDIT-1-PAGE.md", "verify_release.py"}:
             text = path.read_text(encoding="utf-8", errors="ignore")
             if "arkhe-secret/v1" in text or '"seed_hex"' in text:
-                raise RuntimeError(f"Private secret material found in kit: {path}")
+                raise RuntimeError(f"Material de segredo privado encontrado no kit: {path}")
 
 
 def verify_ed25519_signature(signed_file: Path, sig_file: Path, pub_file: Path) -> None:
     if not shutil.which("openssl"):
-        raise RuntimeError("openssl is required to verify Ed25519 release signatures")
-    for p, label in ((signed_file, "signed file"), (sig_file, "signature"), (pub_file, "public key")):
+        raise RuntimeError("openssl é obrigatório para verificar assinaturas Ed25519 de release")
+    for p, label in ((signed_file, "arquivo assinado"), (sig_file, "assinatura"), (pub_file, "chave pública")):
         if not p.is_file():
-            raise RuntimeError(f"Missing {label} for Ed25519 verification: {p}")
+            raise RuntimeError(f"Falta {label} para verificação Ed25519: {p}")
     proc = subprocess.run(
         [
             "openssl",
@@ -95,19 +95,19 @@ def verify_ed25519_signature(signed_file: Path, sig_file: Path, pub_file: Path) 
     )
     if proc.returncode != 0:
         raise RuntimeError(
-            f"Ed25519 signature verification failed for {signed_file}: {proc.stderr.strip() or proc.stdout.strip()}"
+            f"Falha na verificação de assinatura Ed25519 para {signed_file}: {proc.stderr.strip() or proc.stdout.strip()}"
         )
 
 
 def verify_sigstore_attestation(artifact: Path, bundle: Path, repo: str) -> None:
     if not shutil.which("gh"):
-        raise RuntimeError("GitHub CLI (gh) is required to verify Sigstore attestations")
+        raise RuntimeError("GitHub CLI (gh) é obrigatório para verificar atestações Sigstore")
     if not artifact.is_file():
-        raise RuntimeError(f"Missing artifact for Sigstore attestation check: {artifact}")
+        raise RuntimeError(f"Artefato ausente para verificação de atestação Sigstore: {artifact}")
     if not bundle.is_file():
-        raise RuntimeError(f"Missing Sigstore bundle: {bundle}")
+        raise RuntimeError(f"Pacote Sigstore ausente: {bundle}")
     if not repo:
-        raise RuntimeError("--repo is required when --sigstore-bundle is supplied")
+        raise RuntimeError("--repo é obrigatório quando --sigstore-bundle é informado")
     proc = subprocess.run(
         ["gh", "attestation", "verify", str(artifact), "--bundle", str(bundle), "--repo", repo],
         capture_output=True,
@@ -116,7 +116,7 @@ def verify_sigstore_attestation(artifact: Path, bundle: Path, repo: str) -> None
     )
     if proc.returncode != 0:
         raise RuntimeError(
-            f"Sigstore attestation verification failed for {artifact}: {proc.stderr.strip() or proc.stdout.strip()}"
+            f"Falha na verificação de atestação Sigstore para {artifact}: {proc.stderr.strip() or proc.stdout.strip()}"
         )
 
 
@@ -124,7 +124,7 @@ def run_gate0_checks(kit: Path) -> None:
     ext = ".exe" if platform.system().lower() == "windows" else ""
     binary = kit / f"arkhe-provenance-mcp{ext}"
     if not binary.is_file():
-        raise RuntimeError(f"Verifier binary missing: {binary}")
+        raise RuntimeError(f"Binário verificador ausente: {binary}")
     fx = kit / "fixtures"
     trust = str(fx / "trust.json")
 
@@ -229,23 +229,23 @@ def run_gate0_checks(kit: Path) -> None:
         proc = subprocess.run([str(binary), *cli_args], capture_output=True, text=True, check=False)
         if proc.returncode != expected_exit:
             raise RuntimeError(
-                f"Case {name}: expected exit {expected_exit}, got {proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}"
+                f"Caso {name}: código de saída esperado {expected_exit}, obtido {proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}"
             )
         verdict = json.loads(proc.stdout)
         if verdict.get("overall") != expected_overall:
-            raise RuntimeError(f"Case {name}: expected overall={expected_overall}, got {verdict.get('overall')}")
+            raise RuntimeError(f"Caso {name}: esperado overall={expected_overall}, obtido {verdict.get('overall')}")
         for comp, want in expected_components.items():
             got = verdict.get("components", {}).get(comp)
             if got != want:
-                raise RuntimeError(f"Case {name}: component {comp} expected {want}, got {got}")
+                raise RuntimeError(f"Caso {name}: componente {comp} esperado {want}, obtido {got}")
         notes_blob = "\n".join(verdict.get("notes", []))
         for substr in required_note_substrings:
             if substr not in notes_blob:
-                raise RuntimeError(f"Case {name}: expected {substr!r} in notes, got {verdict.get('notes')}")
+                raise RuntimeError(f"Caso {name}: esperado {substr!r} em notes, obtido {verdict.get('notes')}")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify Arkhe Verify buyer kit integrity before running.")
+    parser = argparse.ArgumentParser(description="Verifica a integridade do kit de comprador Arkhe Verify antes de executar.")
     parser.add_argument("--kit", type=Path, required=True)
     parser.add_argument("--run-gate0", action="store_true")
     parser.add_argument("--ed25519-sig", type=Path)
@@ -259,19 +259,19 @@ def main() -> int:
     kit = args.kit.resolve()
     if args.ed25519_sig or args.ed25519_pub:
         if not (args.ed25519_sig and args.ed25519_pub):
-            raise RuntimeError("Both --ed25519-sig and --ed25519-pub must be supplied together")
+            raise RuntimeError("--ed25519-sig e --ed25519-pub devem ser informados juntos")
         target_file = args.signed_file.resolve() if args.signed_file else (kit / "SHA256SUMS")
         verify_ed25519_signature(target_file, args.ed25519_sig.resolve(), args.ed25519_pub.resolve())
     if args.sigstore_bundle or args.artifact:
         if not (args.sigstore_bundle and args.artifact):
-            raise RuntimeError("Both --sigstore-bundle and --artifact must be supplied together")
+            raise RuntimeError("--sigstore-bundle e --artifact devem ser informados juntos")
         verify_sigstore_attestation(args.artifact.resolve(), args.sigstore_bundle.resolve(), args.repo)
 
     checked = verify_checksums(kit)
     verify_no_secrets(kit)
     if args.run_gate0:
         run_gate0_checks(kit)
-    print(f"PASS: verified {checked} files in {kit} (0 private secrets; gate0_executed={args.run_gate0})")
+    print(f"PASS: {checked} arquivos verificados em {kit} (0 segredos privados; gate0_executed={args.run_gate0})")
     return 0
 
 

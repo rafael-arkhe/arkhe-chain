@@ -96,11 +96,11 @@ def _read(stdout):
     while True:
         line = stdout.readline()
         if line == b"":
-            raise RuntimeError("mcp server closed stdout")
+            raise RuntimeError("servidor MCP fechou stdout")
         if line in (b"\r\n", b"\n"):
             break
         if line.lower().startswith(b"content-length:"):
             length = int(line.split(b":", 1)[1].strip())
     if length is None:
-        raise RuntimeError("mcp frame is missing Content-Length")
+        raise RuntimeError("quadro MCP sem cabeçalho Content-Length")
     return json.loads(stdout.read(length).decode())
