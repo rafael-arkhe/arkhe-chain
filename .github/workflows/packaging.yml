@@ -7,6 +7,10 @@ on:
       - "packaging/**"
       - "Dockerfile*"
       - ".github/workflows/packaging.yml"
+  pull_request:
+    paths:
+      - "packaging/**"
+      - ".github/workflows/packaging.yml"
   workflow_dispatch:
 
 permissions:
@@ -19,6 +23,7 @@ env:
 jobs:
   docker:
     name: "build & sign ${{ matrix.image }}"
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
