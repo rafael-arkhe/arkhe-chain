@@ -23,8 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
@@ -34,13 +34,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> target"
+          enable-sccache: "true"
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   test:
@@ -48,11 +50,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          toolchain: stable
           workspaces: ". -> target"
+          enable-sccache: "true"
       - run: cargo test --workspace --all-features
 
   check-targets:
@@ -60,9 +64,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check --workspace --all-targets
 
   invariants:
@@ -70,8 +74,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: "escape hatch presente em todos os crates"
         run: bash scripts/verify-escape-hatch.sh
       - name: "todos os INV-* têm falsificador"
@@ -88,8 +92,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check advisories bans licenses sources
           arguments: --all-features
@@ -99,8 +103,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
       - name: "Validate pt-BR templates, catalogs and zero HTML drift"
@@ -113,3 +117,41 @@ jobs:
         run: node scripts/check-pt-br-localization.mjs
       - name: "Validate pt-BR CLI/TUI/MCP strings"
         run: python3 scripts/ci/check_pt_br_locale.py
+
+  pre-commit-validate:
+    name: "Validate .pre-commit-config.yaml & SHA pinning"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: "Install pre-commit and PyYAML"
+        run: python -m pip install --no-cache-dir pre-commit pyyaml
+      - name: "Validate .pre-commit-config.yaml syntax"
+        run: pre-commit validate-config
+      - name: "Verify external pre-commit hooks use 40-char commit SHAs"
+        run: |
+          python3 - <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+          import yaml
+
+          sha_re = re.compile(r"^[0-9a-f]{40}$")
+          cfg = yaml.safe_load(Path(".pre-commit-config.yaml").read_text(encoding="utf-8")) or {}
+          errors = []
+          for repo in cfg.get("repos", []):
+              url = repo.get("repo", "")
+              if url in ("local", "meta"):
+                  continue
+              rev = str(repo.get("rev", ""))
+              if not sha_re.match(rev):
+                  errors.append(f"External repo {url!r} uses non-SHA rev {rev!r}; pin a 40-char commit SHA.")
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}")
+              sys.exit(1)
+          print("ok: all external pre-commit hooks are pinned to 40-character commit SHAs.")
+          PY

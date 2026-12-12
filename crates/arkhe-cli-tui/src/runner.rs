@@ -60,7 +60,7 @@ where
     }
 }
 
-fn handle_key(
+pub fn handle_key(
     app: &mut App,
     infer_state: &mut screens::InferState,
     data: &dyn DataSource,
@@ -69,6 +69,18 @@ fn handle_key(
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         app.quit();
         return;
+    }
+
+    match key.code {
+        KeyCode::Tab => {
+            app.next_screen();
+            return;
+        }
+        KeyCode::BackTab => {
+            app.prev_screen();
+            return;
+        }
+        _ => {}
     }
 
     if app.screen == Screen::Infer {
@@ -84,8 +96,6 @@ fn handle_key(
                 app.quit();
             }
         }
-        KeyCode::Tab => app.next_screen(),
-        KeyCode::BackTab => app.prev_screen(),
         KeyCode::Char('1') => app.set_screen(Screen::Dashboard),
         KeyCode::Char('2') => app.set_screen(Screen::Gates),
         KeyCode::Char('3') => app.set_screen(Screen::WormGraph),
@@ -109,9 +119,11 @@ fn handle_infer_key(
     key: KeyEvent,
 ) {
     match key.code {
+        KeyCode::Tab => app.next_screen(),
+        KeyCode::BackTab => app.prev_screen(),
         KeyCode::Esc => {
             if infer_state.phase == screens::InferPhase::Editing {
-                app.quit();
+                app.set_screen(Screen::Dashboard);
             } else {
                 infer_state.reset();
             }
@@ -124,15 +136,16 @@ fn handle_infer_key(
                 infer_state.backspace();
             }
         }
-        KeyCode::Enter => match infer_state.phase {
-            screens::InferPhase::Editing => {
-                if !infer_state.prompt.trim().is_empty() {
-                    let est = data.estimate_cost(&infer_state.prompt, &infer_state.capability);
-                    infer_state.request_preview(est);
+        KeyCode::Enter => {
+            let phase = infer_state.phase;
+            match phase {
+                screens::InferPhase::Editing => {
+                    if !infer_state.prompt.trim().is_empty() {
+                        let est = data.estimate_cost(&infer_state.prompt, &infer_state.capability);
+                        infer_state.request_preview(est);
+                    }
                 }
-            }
-            screens::InferPhase::Previewing => {
-                if infer_state.confirm() {
+                screens::InferPhase::Previewing if infer_state.confirm() => {
                     let prompt = infer_state.prompt.clone();
                     let capability = infer_state.capability.clone();
                     match data.execute(&prompt, &capability) {
@@ -140,9 +153,9 @@ fn handle_infer_key(
                         Err(e) => infer_state.fail(e),
                     }
                 }
+                _ => {}
             }
-            _ => {}
-        },
+        }
         KeyCode::Char('r') => {
             if matches!(
                 infer_state.phase,
@@ -153,16 +166,14 @@ fn handle_infer_key(
                 infer_state.type_char('r');
             }
         }
-        KeyCode::Char(c) => {
-            if infer_state.phase == screens::InferPhase::Editing {
-                infer_state.type_char(c);
-            }
+        KeyCode::Char(c) if infer_state.phase == screens::InferPhase::Editing => {
+            infer_state.type_char(c);
         }
         _ => {}
     }
 }
 
-fn draw(
+pub fn draw(
     frame: &mut Frame<'_>,
     app: &App,
     infer_state: &screens::InferState,
@@ -247,13 +258,17 @@ fn render_screen(
     }
 }
 
+pub fn status_bar_hints(screen: Screen) -> &'static str {
+    match screen {
+        Screen::Infer => arkhe_l10n::t("tui.status.hints.infer"),
+        Screen::WormGraph | Screen::Invariants => arkhe_l10n::t("tui.status.hints.list"),
+        _ => arkhe_l10n::t("tui.status.hints.default"),
+    }
+}
+
 fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App, data: &dyn DataSource) {
     let state = data.global_state();
-    let hints = match app.screen {
-        Screen::Infer => "[Tab] próxima · [Esc] reiniciar/sair",
-        Screen::WormGraph | Screen::Invariants => "[↑↓] navegar · [Enter] detalhe · [Tab] próxima",
-        _ => "[Tab] próxima · [1-5] ir para tela · [q] sair",
-    };
+    let hints = status_bar_hints(app.screen);
     let anchor_ok = state.trust_anchor.is_some();
     let anchor_marker = if anchor_ok { "\u{2713}" } else { "\u{2717}" };
     let anchor_colour = if anchor_ok {
@@ -267,7 +282,7 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App, data: &dyn Da
             anchor_marker.to_string(),
             Style::default().fg(anchor_colour),
         ),
-        Span::raw(" âncora  "),
+        Span::raw(arkhe_l10n::t("tui.status.anchor_label")),
         Span::styled(hints, Palette::dim()),
     ]);
 
@@ -292,4 +307,115 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vertical[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::MockDataSource;
+    use crate::screens::{InferPhase, InferState};
+    use ratatui::backend::TestBackend;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl_c() -> KeyEvent {
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn tab_and_backtab_leave_infer_screen() {
+        let data = MockDataSource::demo();
+        let mut app = App::new();
+        let mut infer_state = InferState::default();
+
+        app.set_screen(Screen::Infer);
+        handle_key(&mut app, &mut infer_state, &data, key(KeyCode::Tab));
+        assert_eq!(app.screen, Screen::Dashboard);
+        assert!(!app.should_quit);
+
+        app.set_screen(Screen::Infer);
+        handle_key(&mut app, &mut infer_state, &data, key(KeyCode::BackTab));
+        assert_eq!(app.screen, Screen::Invariants);
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn esc_in_infer_editing_returns_to_dashboard_without_quitting() {
+        let data = MockDataSource::demo();
+        let mut app = App::new();
+        let mut infer_state = InferState::default();
+
+        app.set_screen(Screen::Infer);
+        assert_eq!(infer_state.phase, InferPhase::Editing);
+
+        handle_key(&mut app, &mut infer_state, &data, key(KeyCode::Esc));
+        assert_eq!(app.screen, Screen::Dashboard);
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn esc_in_non_editing_infer_phases_resets_to_editing() {
+        let data = MockDataSource::demo();
+        let mut app = App::new();
+
+        for phase in [
+            InferPhase::Previewing,
+            InferPhase::Executing,
+            InferPhase::Done,
+            InferPhase::Failed,
+        ] {
+            app.set_screen(Screen::Infer);
+            let mut infer_state = InferState {
+                prompt: "teste".into(),
+                phase,
+                ..InferState::default()
+            };
+
+            handle_key(&mut app, &mut infer_state, &data, key(KeyCode::Esc));
+            assert_eq!(app.screen, Screen::Infer);
+            assert_eq!(infer_state.phase, InferPhase::Editing);
+            assert!(!app.should_quit);
+        }
+    }
+
+    #[test]
+    fn ctrl_c_quits_from_infer_and_other_screens() {
+        let data = MockDataSource::demo();
+        for screen in Screen::ALL {
+            let mut app = App::new();
+            let mut infer_state = InferState::default();
+            app.set_screen(screen);
+
+            handle_key(&mut app, &mut infer_state, &data, ctrl_c());
+            assert!(app.should_quit, "Ctrl+C should quit on {screen:?}");
+        }
+    }
+
+    #[test]
+    fn infer_status_bar_and_action_hints_match_key_bindings() {
+        let data = MockDataSource::demo();
+        let mut app = App::new();
+        app.set_screen(Screen::Infer);
+        let infer_state = InferState::default();
+
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).expect("create test terminal");
+        terminal
+            .draw(|f| draw(f, &app, &infer_state, &data))
+            .expect("draw infer screen");
+
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+
+        assert!(rendered.contains("Tab/Shift+Tab"));
+        assert!(rendered.contains("Esc: voltar ao painel"));
+        assert!(rendered.contains("[Ctrl+C] sair"));
+    }
 }
