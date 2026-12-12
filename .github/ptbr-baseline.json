@@ -1,27 +1,5 @@
 {
   "schemaVersion": "1.0.0",
   "glossaryVersion": "1.0.0",
-  "entries": [
-    "docs-language:docs/rfcs/RFC-ARKHE-E5-IFOLD-0002.md",
-    "docs-language:plan.md",
-    "pt-pt-term:README.md:artefacto",
-    "pt-pt-term:docs/ARCHITECTURE.md:canónico",
-    "pt-pt-term:docs/RELEASES_AND_PACKAGES.md:canónico",
-    "pt-pt-term:docs/RELEASES_AND_PACKAGES.md:registo",
-    "pt-pt-term:docs/architectural-research-report.md:utilizador",
-    "pt-pt-term:docs/invariants.md:ficheiro",
-    "pt-pt-term:docs/invariants.md:registo",
-    "pt-pt-term:docs/research-multi-language-bindings.md:ficheiro",
-    "pt-pt-term:docs/research-multi-language-bindings.md:ficheiros",
-    "pt-pt-term:docs/rfcs/RFC-0001-ArkheOS-Distro.md:artefacto",
-    "pt-pt-term:docs/rfcs/RFC-0001-ArkheOS-Distro.md:canónico",
-    "pt-pt-term:docs/rfcs/RFC-0001-ArkheOS-Distro.md:ecrãs",
-    "pt-pt-term:docs/rfcs/RFC-0001-ArkheOS-Distro.md:ficheiros",
-    "pt-pt-term:docs/rfcs/RFC-0001-ArkheOS-Distro.md:registado",
-    "pt-pt-term:docs/rfcs/RFC-0001-ArkheOS-Distro.md:registo",
-    "pt-pt-term:docs/rfcs/RFC-0001-ArkheOS-Distro.md:utilizadores",
-    "pt-pt-term:docs/rfcs/RFC-0002-ArkheOS-Conflicts.md:artefacto",
-    "pt-pt-term:docs/threat-model.md:utilizador",
-    "pt-pt-term:docs/ui-ux/04-mobile.md:ecrã"
-  ]
+  "entries": []
 }

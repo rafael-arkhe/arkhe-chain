@@ -55,3 +55,35 @@ node scripts/ci/check_ptbr_localization.mjs
 node scripts/ci/check_i18n_catalogs.mjs
 node scripts/check-pt-br-localization.mjs
 ```
+
+## Verificação em Camadas (`packaging`)
+
+Workflow de CI: `.github/workflows/packaging.yml`.
+
+### Portão Rápido de Pull Request (`packaging-lint`, permissões somente leitura)
+
+Em pull requests que alteram `packaging/**`, o CI executa apenas `packaging-lint` (sem publicação Docker nem assinatura Cosign). Para validar localmente o empacotamento Debian e as unidades `systemd`:
+
+```bash
+pkg_name=$(dpkg-parsechangelog -l packaging/debian/changelog -S Source)
+pkg_ver=$(dpkg-parsechangelog -l packaging/debian/changelog -S Version)
+upstream_ver="${pkg_ver%-*}"
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+mkdir -p "$tmpdir/${pkg_name}-${upstream_ver}/debian/source"
+cp README.md Cargo.toml "$tmpdir/${pkg_name}-${upstream_ver}/"
+tar -cJf "$tmpdir/${pkg_name}_${upstream_ver}.orig.tar.xz" -C "$tmpdir" "${pkg_name}-${upstream_ver}"
+cp -r packaging/debian/. "$tmpdir/${pkg_name}-${upstream_ver}/debian/"
+printf '3.0 (quilt)\n' > "$tmpdir/${pkg_name}-${upstream_ver}/debian/source/format"
+chmod +x "$tmpdir/${pkg_name}-${upstream_ver}/debian/rules"
+(cd "$tmpdir" && dpkg-source -b "${pkg_name}-${upstream_ver}")
+lintian --fail-on error "$tmpdir/${pkg_name}"_*.dsc
+
+for unit in packaging/arkhe-os/etc/systemd/system/*.service; do
+  systemd-analyze verify "$unit"
+done
+```
+
+### Publicação Completa (`main` e `workflow_dispatch`)
+
+Em `push` para `main` e `workflow_dispatch`, o job `docker` constrói, publica e assina as imagens com Cosign além da validação `packaging-lint`.
