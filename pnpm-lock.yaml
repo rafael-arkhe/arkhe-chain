@@ -8,8 +8,103 @@ importers:
 
   .: {}
 
+  apps/arkhe-enterprise:
+    dependencies:
+      '@arkhe/design-system':
+        specifier: workspace:*
+        version: link:../../packages/design-system
+      '@arkhe/i18n-pt-br':
+        specifier: workspace:*
+        version: link:../../packages/i18n-pt-br
+      '@tanstack/react-query':
+        specifier: 5.90.5
+        version: 5.90.5(react@18.3.1)
+      lucide-react:
+        specifier: 0.468.0
+        version: 0.468.0(react@18.3.1)
+      next:
+        specifier: 15.5.28
+        version: 15.5.28(@babel/core@7.29.7(supports-color@7.2.0))(@playwright/test@1.65.2)(@types/node@24.10.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(sass@1.97.3)
+      react:
+        specifier: 18.3.1
+        version: 18.3.1
+      react-dom:
+        specifier: 18.3.1
+        version: 18.3.1(react@18.3.1)
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
+      '@types/react':
+        specifier: 18.3.26
+        version: 18.3.26
+      '@types/react-dom':
+        specifier: 18.3.7
+        version: 18.3.7(@types/react@18.3.26)
+      autoprefixer:
+        specifier: 10.4.21
+        version: 10.4.21(postcss@8.5.6)
+      postcss:
+        specifier: 8.5.6
+        version: 8.5.6
+      tailwindcss:
+        specifier: 3.4.18
+        version: 3.4.18
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+
+  apps/arkhe-govtech:
+    dependencies:
+      '@arkhe/design-system':
+        specifier: workspace:*
+        version: link:../../packages/design-system
+      '@arkhe/i18n-pt-br':
+        specifier: workspace:*
+        version: link:../../packages/i18n-pt-br
+      '@tanstack/react-query':
+        specifier: 5.90.5
+        version: 5.90.5(react@18.3.1)
+      lucide-react:
+        specifier: 0.468.0
+        version: 0.468.0(react@18.3.1)
+      next:
+        specifier: 15.5.28
+        version: 15.5.28(@babel/core@7.29.7(supports-color@7.2.0))(@playwright/test@1.65.2)(@types/node@24.10.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(sass@1.97.3)
+      react:
+        specifier: 18.3.1
+        version: 18.3.1
+      react-dom:
+        specifier: 18.3.1
+        version: 18.3.1(react@18.3.1)
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.0
+        version: 24.10.0
+      '@types/react':
+        specifier: 18.3.26
+        version: 18.3.26
+      '@types/react-dom':
+        specifier: 18.3.7
+        version: 18.3.7(@types/react@18.3.26)
+      autoprefixer:
+        specifier: 10.4.21
+        version: 10.4.21(postcss@8.5.6)
+      postcss:
+        specifier: 8.5.6
+        version: 8.5.6
+      tailwindcss:
+        specifier: 3.4.18
+        version: 3.4.18
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+
   apps/arkhe-intra:
     dependencies:
+      '@arkhe/design-system':
+        specifier: workspace:*
+        version: link:../../packages/design-system
       '@arkhe/i18n-pt-br':
         specifier: workspace:*
         version: link:../../packages/i18n-pt-br
@@ -326,6 +421,21 @@ importers:
         version: 22.20.5
       typescript:
         specifier: ^5.6.0
+        version: 5.9.3
+
+  packages/design-system:
+    devDependencies:
+      '@types/react':
+        specifier: 18.3.26
+        version: 18.3.26
+      lucide-react:
+        specifier: 0.468.0
+        version: 0.468.0(react@18.3.1)
+      react:
+        specifier: 18.3.1
+        version: 18.3.1
+      typescript:
+        specifier: 5.9.3
         version: 5.9.3
 
   packages/i18n-pt-br:
@@ -6769,7 +6879,7 @@ snapshots:
       lru-cache: 11.5.3
       npm-pick-manifest: 11.0.3
       proc-log: 6.1.0
-      semver: 7.7.4
+      semver: 7.8.5
       which: 6.0.1
 
   '@npmcli/installed-package-contents@4.0.0':
@@ -6786,7 +6896,7 @@ snapshots:
       hosted-git-info: 9.0.3
       json-parse-even-better-errors: 5.0.0
       proc-log: 6.1.0
-      semver: 7.7.4
+      semver: 7.8.5
       spdx-expression-parse: 4.0.0
 
   '@npmcli/promise-spawn@9.0.1':
@@ -9480,7 +9590,7 @@ snapshots:
       npm-install-checks: 8.0.0
       npm-normalize-package-bin: 5.0.0
       npm-package-arg: 13.0.2
-      semver: 7.7.4
+      semver: 7.8.5
 
   npm-registry-fetch@19.1.1(supports-color@7.2.0):
     dependencies:
@@ -9644,30 +9754,30 @@ snapshots:
     dependencies:
       playwright-core: 1.65.2
 
-  postcss-import@15.1.0(postcss@8.5.30):
+  postcss-import@15.1.0(postcss@8.5.6):
     dependencies:
-      postcss: 8.5.30
+      postcss: 8.5.6
       postcss-value-parser: 4.2.0
       read-cache: 1.0.2
       resolve: 1.22.13
 
-  postcss-js@4.1.0(postcss@8.5.30):
+  postcss-js@4.1.0(postcss@8.5.6):
     dependencies:
       camelcase-css: 2.0.1
-      postcss: 8.5.30
+      postcss: 8.5.6
 
-  postcss-load-config@6.0.1(jiti@1.21.7)(postcss@8.5.30):
+  postcss-load-config@6.0.1(jiti@1.21.7)(postcss@8.5.6):
     dependencies:
       lilconfig: 3.1.4
     optionalDependencies:
       jiti: 1.21.7
-      postcss: 8.5.30
+      postcss: 8.5.6
 
   postcss-media-query-parser@0.2.3: {}
 
-  postcss-nested@6.2.0(postcss@8.5.30):
+  postcss-nested@6.2.0(postcss@8.5.6):
     dependencies:
-      postcss: 8.5.30
+      postcss: 8.5.6
       postcss-selector-parser: 6.1.4
 
   postcss-safe-parser@7.1.0(postcss@8.5.6):
@@ -10171,11 +10281,11 @@ snapshots:
       normalize-path: 3.0.0
       object-hash: 3.0.0
       picocolors: 1.1.1
-      postcss: 8.5.30
-      postcss-import: 15.1.0(postcss@8.5.30)
-      postcss-js: 4.1.0(postcss@8.5.30)
-      postcss-load-config: 6.0.1(jiti@1.21.7)(postcss@8.5.30)
-      postcss-nested: 6.2.0(postcss@8.5.30)
+      postcss: 8.5.6
+      postcss-import: 15.1.0(postcss@8.5.6)
+      postcss-js: 4.1.0(postcss@8.5.6)
+      postcss-load-config: 6.0.1(jiti@1.21.7)(postcss@8.5.6)
+      postcss-nested: 6.2.0(postcss@8.5.6)
       postcss-selector-parser: 6.1.4
       resolve: 1.22.13
       sucrase: 3.35.1
