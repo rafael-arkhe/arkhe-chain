@@ -1,5 +1,5 @@
 /**
- * Cryptographic & mathematical utilities for Arkhe Preflight v21.
+ * Cryptographic & mathematical utilities for Arkhe Preflight v23.
  * Strict implementations of RFC 8785 Canonical JSON, SHA-256,
  * Base58 decoding/encoding, and Clopper-Pearson binomial quantile.
  */

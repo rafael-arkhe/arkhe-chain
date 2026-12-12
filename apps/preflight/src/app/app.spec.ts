@@ -4,6 +4,7 @@ import {App} from './app';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
 import {sha256Sync} from './services/crypto-utils';
 import {PreflightVerificationReport} from './models/arkhe.types';
+import {VERIFIER_METADATA} from '../verifier-metadata';
 
 async function flushMicrotasks(): Promise<void> {
   for (let i = 0; i < 6; i++) {
@@ -219,5 +220,21 @@ describe('App', () => {
     resolveFirstDigest(firstDigestBytes.buffer);
     await flushMicrotasks();
     expect(app.audioAComputedSha()).toBe('bb'.repeat(32));
+  });
+
+  it('should render canonical verifier metadata from shared module', async () => {
+    const fixture = TestBed.createComponent(App);
+    fixture.detectChanges();
+    const compiled = fixture.nativeElement as HTMLElement;
+    const text = compiled.textContent ?? '';
+    expect(text).toContain(`${VERIFIER_METADATA.versionTag} · ${VERIFIER_METADATA.releaseDateLabel}`);
+    expect(text).toContain(`Script Python ${VERIFIER_METADATA.versionTag}`);
+    expect(text).toContain(`Especificação ${VERIFIER_METADATA.versionTag} · ${VERIFIER_METADATA.releaseDateLabel}`);
+    const downloadButton = compiled.querySelector(`button[title*="${VERIFIER_METADATA.scriptFilename}"]`);
+    expect(downloadButton).toBeTruthy();
+    await fixture.componentInstance.executeVerification();
+    expect(fixture.componentInstance.generateCliOutput()).toContain(
+      `ARKHE PREFLIGHT ${VERIFIER_METADATA.versionTag} — MODO`,
+    );
   });
 });
