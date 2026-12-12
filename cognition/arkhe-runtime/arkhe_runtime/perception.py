@@ -8,10 +8,181 @@ Those weights move by gradient from the cycle reward and the next state.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+import math
+import threading
 import time
-import numpy as np
+from typing import Callable
+
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - stdlib fallback for lightweight CI runners
+    np = None  # type: ignore[assignment]
 
 ANCHORS = ("CRITICAL_STRESS", "NOMINAL_IDLE", "NOMINAL_ACTIVE")
+CONTROL_LOOP_BUDGET_US = 1000.0
+
+
+@dataclass(frozen=True)
+class ProprioceptiveSample:
+    """Single 1 kHz IMU + joint encoder measurement with monotonic timestamp."""
+
+    capture_timestamp_ns: int
+    imu_accel_mps2: float
+    encoder_position_rad: float
+    encoder_velocity_radps: float
+
+
+@dataclass(frozen=True)
+class VisionHint:
+    """Asynchronous vision output decoupled from the 1 kHz control loop."""
+
+    capture_timestamp_ns: int
+    obstacle_distance_m: float
+    confidence: float
+    camera_online: bool = True
+
+
+@dataclass(frozen=True)
+class McuProprioceptiveFrame:
+    """Proprioceptive EKF state delivered continuously to the central MCU."""
+
+    cycle_index: int
+    capture_timestamp_ns: int
+    estimated_position_rad: float
+    estimated_velocity_radps: float
+    covariance: float
+    cycle_latency_us: float
+    vision_online: bool
+    latest_vision_hint: VisionHint | None
+
+
+class ProprioceptiveEkfLoop:
+    """1 kHz proprioceptive EKF isolated from the vision tier (PC-3, PC-6)."""
+
+    def __init__(
+        self,
+        dt_s: float = 0.001,
+        process_noise: float = 1e-4,
+        measurement_noise: float = 5e-4,
+    ):
+        self.dt_s = float(dt_s)
+        self.process_noise = float(process_noise)
+        self.measurement_noise = float(measurement_noise)
+        self.position_rad = 0.0
+        self.velocity_radps = 0.0
+        self.covariance = 1e-2
+        self.cycle_index = 0
+
+    def step(
+        self,
+        sample: ProprioceptiveSample,
+        vision_hint: VisionHint | None = None,
+        vision_online: bool = False,
+    ) -> McuProprioceptiveFrame:
+        start_ns = time.perf_counter_ns()
+        # Predict step using IMU acceleration
+        pred_pos = (
+            self.position_rad
+            + self.velocity_radps * self.dt_s
+            + 0.5 * sample.imu_accel_mps2 * (self.dt_s ** 2)
+        )
+        pred_vel = self.velocity_radps + sample.imu_accel_mps2 * self.dt_s
+        pred_cov = self.covariance + self.process_noise
+
+        # Update step using encoder measurement (finite guard)
+        if math.isfinite(sample.encoder_position_rad) and math.isfinite(
+            sample.encoder_velocity_radps
+        ):
+            gain = pred_cov / (pred_cov + self.measurement_noise)
+            self.position_rad = pred_pos + gain * (sample.encoder_position_rad - pred_pos)
+            self.velocity_radps = pred_vel + gain * (
+                sample.encoder_velocity_radps - pred_vel
+            )
+            self.covariance = (1.0 - gain) * pred_cov
+        else:
+            self.position_rad = pred_pos
+            self.velocity_radps = pred_vel
+            self.covariance = pred_cov
+
+        self.cycle_index += 1
+        elapsed_us = (time.perf_counter_ns() - start_ns) / 1000.0
+        return McuProprioceptiveFrame(
+            cycle_index=self.cycle_index,
+            capture_timestamp_ns=sample.capture_timestamp_ns,
+            estimated_position_rad=self.position_rad,
+            estimated_velocity_radps=self.velocity_radps,
+            covariance=self.covariance,
+            cycle_latency_us=elapsed_us,
+            vision_online=vision_online,
+            latest_vision_hint=vision_hint if vision_online else None,
+        )
+
+
+class AsyncVisionTier:
+    """Asynchronous vision tier (14-35 ms) that never blocks the 1 kHz EKF loop."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._latest: VisionHint | None = None
+        self._online = False
+        self._worker: threading.Thread | None = None
+
+    def publish_hint(self, hint: VisionHint) -> None:
+        with self._lock:
+            self._latest = hint
+            self._online = bool(hint.camera_online)
+
+    def mark_offline(self) -> None:
+        with self._lock:
+            self._online = False
+            self._latest = None
+
+    def start_async_capture(self, provider: Callable[[], VisionHint | None]) -> threading.Thread:
+        """Run a potentially slow or failing camera provider on a background thread."""
+
+        def _runner() -> None:
+            try:
+                hint = provider()
+                if hint is None or not hint.camera_online:
+                    self.mark_offline()
+                else:
+                    self.publish_hint(hint)
+            except Exception:
+                self.mark_offline()
+
+        thread = threading.Thread(target=_runner, daemon=True)
+        self._worker = thread
+        thread.start()
+        return thread
+
+    def snapshot_nonblocking(self) -> tuple[bool, VisionHint | None]:
+        """Non-blocking read so the 1 kHz EKF loop never stalls waiting on vision."""
+        if not self._lock.acquire(blocking=False):
+            return False, None
+        try:
+            return self._online, self._latest
+        finally:
+            self._lock.release()
+
+
+class DecoupledPerceptionPipeline:
+    """Combines 1 kHz proprioceptive EKF with an isolated async vision tier (PC-3, PC-6)."""
+
+    def __init__(
+        self,
+        ekf: ProprioceptiveEkfLoop | None = None,
+        vision: AsyncVisionTier | None = None,
+    ) -> None:
+        self.ekf = ekf or ProprioceptiveEkfLoop()
+        self.vision = vision or AsyncVisionTier()
+        self.delivered_frames: list[McuProprioceptiveFrame] = []
+
+    def tick_mcu(self, sample: ProprioceptiveSample) -> McuProprioceptiveFrame:
+        online, hint = self.vision.snapshot_nonblocking()
+        frame = self.ekf.step(sample, vision_hint=hint, vision_online=online)
+        self.delivered_frames.append(frame)
+        return frame
 
 
 def raw_vector(raw_telemetry: dict) -> np.ndarray:
