@@ -12,6 +12,18 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CRATE_PUBLISH_ORDER: >-
+    arkhe-ai-context
+    arkhe-ai-routing
+    arkhe-ai-core
+    arkhe-ai-verify
+    arkhe-code-review
+    arkhe-os-wormgraph
+    arkhe-replay
+    arkhe-exec
+    arkhe-cli-tui
+
 jobs:
   validate:
     name: "validate tag"
@@ -101,11 +113,12 @@ jobs:
       - run: cargo build --release --workspace --target ${{ matrix.target }}
       - name: "Empacotar binarios"
         run: |
+          set -euo pipefail
           mkdir -p dist
-          for bin in arkhe arkhe-tui arkhe-mcp arkhe-verify; do
-            if [ -f "target/${{ matrix.target }}/release/$bin" ]; then
-              cp "target/${{ matrix.target }}/release/$bin" \
-                 "dist/${bin}-${{ matrix.target }}"
+          for bin in arkhe arkhe-os arkhe-tui arkhe-mcp arkhe-verify; do
+            if [ -f "target/${TARGET}/release/${bin}" ]; then
+              cp "target/${TARGET}/release/${bin}" \
+                 "dist/${bin}-${TARGET}"
             fi
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -133,6 +146,7 @@ jobs:
         with:
           name: release-sbom
           path: sbom.*
+          if-no-files-found: error
 
   publish-crates:
     name: "publish crates.io"
@@ -218,9 +232,13 @@ jobs:
             ghcr.io/${{ github.repository_owner }}/arkhe-cli:latest
           provenance: true
           sbom: true
-      - run: |
-          cosign sign --yes \
-            "ghcr.io/${{ github.repository_owner }}/arkhe-cli@${{ steps.build-cli.outputs.digest }}"
+      - name: "Sign container image with Cosign"
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          IMAGE_DIGEST: ${{ steps.build-cli.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes "ghcr.io/${REPO_OWNER}/arkhe-cli@${IMAGE_DIGEST}"
 
   release:
     name: "GitHub Release"
