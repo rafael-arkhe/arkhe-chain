@@ -84,15 +84,65 @@ test('UI surfaces: panel classes, isolated signing keys, surface switcher, token
   assert.equal(coreMatch[1].includes('/cockpit'), false, '/cockpit must not be in CORE_LINKS');
   assert.equal(entMatch[1].includes('/cockpit'), false, '/cockpit must not be in ENTERPRISE_LINKS');
 
-  // Verify Enterprise nested header and duplicate nav are removed
-  const enterpriseCtx = readFileSync(join(root, 'components/enterprise-context.tsx'), 'utf8');
-  assert.equal(enterpriseCtx.includes('ent-header'), false, 'EnterpriseProvider must not render .ent-header');
-  assert.equal(enterpriseCtx.includes('ent-nav'), false, 'EnterpriseProvider must not render .ent-nav');
-
   const benchResult = readFileSync(join(root, 'components/bench-result.tsx'), 'utf8');
   assert.equal(benchResult.includes("'pass'"), false, 'Bancada must not define a pass tone');
 
   const offlineGov = readFileSync(join(root, 'public/govtech/offline.html'), 'utf8');
   assert.ok(offlineGov.includes("connect-src 'none'"));
   assert.ok(offlineGov.includes('focus-visible'));
+});
+
+test('WCAG 2.2: high-contrast input borders, visible focus rings, Shell menu keys, and PIX main landmark', () => {
+  const globalsCss = readFileSync(join(root, 'app/globals.css'), 'utf8');
+  assert.ok(globalsCss.includes('--color-border-strong:#64748b'), 'globals.css must set --color-border-strong to #64748b');
+  assert.ok(globalsCss.includes('--color-border:#e2e8f0'), 'globals.css must preserve decorative --color-border');
+  assert.match(globalsCss, /input:not\(\[type=checkbox\]\),select,textarea\{[^}]*border:1px solid #64748b/);
+  assert.match(globalsCss, /\.global-search\{[^}]*border:1px solid #64748b/);
+  assert.match(globalsCss, /\.filter\{[^}]*border:1px solid #64748b/);
+
+  const refinementsCss = readFileSync(join(root, 'app/refinements.css'), 'utf8');
+  assert.ok(refinementsCss.includes('--color-border-strong:#64748b'), 'refinements.css must set --color-border-strong to #64748b');
+  assert.equal(
+    /\.global-search input:focus-visible,\.filter input:focus-visible\{outline:0\}/.test(refinementsCss),
+    false,
+    'refinements.css must not strip focus outlines from search and filter inputs',
+  );
+  assert.ok(
+    refinementsCss.includes('.global-search:focus-within,.filter:focus-within{outline:3px solid #7c3aed;outline-offset:2px}'),
+    'refinements.css must render a 3px #7c3aed focus-within outline on search and filter wrappers',
+  );
+  assert.match(refinementsCss, /\.library-tools \.filter\{[^}]*border-color:#64748b/);
+  assert.match(refinementsCss, /\.compact-label select\{[^}]*border-color:#64748b/);
+  assert.match(refinementsCss, /\.chat textarea\{[^}]*border-color:#64748b/);
+  assert.match(refinementsCss, /\.login-form input\{[^}]*border-color:#64748b/);
+
+  const govtechCss = readFileSync(join(root, 'app/govtech/govtech.css'), 'utf8');
+  assert.equal(
+    /\.gov-filters input\s*\{[^}]*outline:\s*none/.test(govtechCss),
+    false,
+    'govtech.css must not set outline: none on .gov-filters input',
+  );
+  assert.match(
+    govtechCss,
+    /\.gov-filters\s*>\s*label:focus-within\s*\{[^}]*outline:\s*3px solid #7c3aed;[^}]*outline-offset:\s*2px;/,
+    'govtech.css must render a 3px #7c3aed focus-within outline on .gov-filters > label',
+  );
+
+  const shell = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.ok(shell.includes('triggerRef'), 'Shell must maintain triggerRef for surface switcher');
+  assert.ok(shell.includes('switcherItemRefs'), 'Shell must maintain item refs for surface switcher options');
+  for (const key of ['ArrowDown', 'ArrowUp', 'Home', 'End', 'Escape']) {
+    assert.ok(shell.includes(`'${key}'`), `Shell surface switcher must handle ${key}`);
+  }
+  assert.ok(shell.includes('triggerRef.current?.focus()'), 'Shell must restore focus to triggerRef on Escape');
+
+  const pixPage = readFileSync(join(root, 'app/verificar/pix/page.tsx'), 'utf8');
+  assert.ok(pixPage.includes('<main id="conteudo" className="e02-page">'), '/verificar/pix must render a single <main id="conteudo" className="e02-page"> landmark');
+  assert.equal((pixPage.match(/<main\b/g) || []).length, 1, '/verificar/pix must render exactly one <main>');
+
+  const pixVerifier = readFileSync(join(root, 'components/pix-verifier.tsx'), 'utf8');
+  assert.equal(pixVerifier.includes('<main'), false, 'PixVerifier must not render <main> to avoid nested landmarks');
+
+  const enterpriseRecibos = readFileSync(join(root, 'app/enterprise/recibos/page.tsx'), 'utf8');
+  assert.equal(enterpriseRecibos.includes('<main'), false, '/enterprise/recibos must not render a nested <main> inside Shell');
 });

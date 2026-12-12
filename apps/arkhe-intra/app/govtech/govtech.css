@@ -564,6 +564,10 @@
   flex: 1;
   margin: 0;
 }
+.gov-filters > label:focus-within {
+  outline: 3px solid #7c3aed;
+  outline-offset: 2px;
+}
 .gov-filters input {
   border: 0;
   background: none;
@@ -572,7 +576,6 @@
   margin: 0;
   padding: 10px 0;
   font-size: 13px;
-  outline: none;
 }
 .gov-filters select {
   width: auto;

@@ -78,14 +78,14 @@ const GOVTECH_GROUPS: readonly {
     ],
   },
   {
-    label: 'Evolução',
-    links: [
-      ['/desenvolvimento', 'Desenvolvimento Arkhe', Sparkles],
-      ['/bancada', 'Bancada Arkhe', PanelsTopLeft],
-      ['/avaliacoes', 'Avaliações de capacidade', Fingerprint],
-      ...(process.env.NODE_ENV !== 'production'
-        ? ([['/cockpit', 'Componentes · Cockpit', Layers]] as const)
-        : []),
+    label: 'Qualificação',
+    items: [
+      {
+        tab: 'connectors',
+        label: 'Qualificação',
+        Icon: Plug,
+        matches: ['connectors', 'pilot', 'verify'],
+      },
     ],
   },
 ];
@@ -167,6 +167,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
     [logoutError, setLogoutError] = useState('');
   const searchInput = useRef<HTMLInputElement>(null);
   const switcherRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const switcherItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const pendingFocusIndexRef = useRef<number | null>(null);
   const search = useUi(s => s.search),
     setSearch = useUi(s => s.setSearch),
     govTab = useUi(s => s.govTab),
@@ -204,9 +207,20 @@ export function Shell({ children }: { children: React.ReactNode }) {
   }, [pathname]);
 
   useEffect(() => {
+    if (!switcherOpen) return;
+    const activeIndex = SURFACES.findIndex(surface => surface.id === activeSurface);
+    const targetIndex = pendingFocusIndexRef.current ?? (activeIndex >= 0 ? activeIndex : 0);
+    pendingFocusIndexRef.current = null;
+    switcherItemRefs.current[targetIndex]?.focus();
+  }, [switcherOpen, activeSurface]);
+
+  useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       if (event.key === 'Escape') {
-        if (switcherOpen) setSwitcherOpen(false);
+        if (switcherOpen) {
+          setSwitcherOpen(false);
+          triggerRef.current?.focus();
+        }
         if (menuOpen) setMenuOpen(false);
       }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
@@ -366,12 +380,35 @@ export function Shell({ children }: { children: React.ReactNode }) {
         <aside id="primary-sidebar" className="sidebar" data-open={menuOpen}>
           <div className="surface-switcher" ref={switcherRef}>
             <button
+              ref={triggerRef}
               type="button"
               className="surface-switcher-trigger"
               aria-haspopup="menu"
               aria-expanded={switcherOpen}
               aria-label={`Trocar superfície ativa: ${currentSurface.name}`}
               onClick={() => setSwitcherOpen(open => !open)}
+              onKeyDown={event => {
+                if (event.key === 'ArrowDown') {
+                  event.preventDefault();
+                  const activeIndex = SURFACES.findIndex(surface => surface.id === activeSurface);
+                  const targetIndex = activeIndex >= 0 ? activeIndex : 0;
+                  if (switcherOpen) {
+                    switcherItemRefs.current[targetIndex]?.focus();
+                  } else {
+                    pendingFocusIndexRef.current = targetIndex;
+                    setSwitcherOpen(true);
+                  }
+                } else if (event.key === 'ArrowUp') {
+                  event.preventDefault();
+                  const lastIndex = SURFACES.length - 1;
+                  if (switcherOpen) {
+                    switcherItemRefs.current[lastIndex]?.focus();
+                  } else {
+                    pendingFocusIndexRef.current = lastIndex;
+                    setSwitcherOpen(true);
+                  }
+                }
+              }}
             >
               <span className="surface-switcher-badge" aria-hidden="true">
                 <ActiveSurfaceIcon size={18} />
@@ -387,15 +424,51 @@ export function Shell({ children }: { children: React.ReactNode }) {
               />
             </button>
             {switcherOpen ? (
-              <div className="surface-switcher-menu" role="menu" aria-label="Superfícies Arkhe">
-                {SURFACES.map(surface => {
+              <div
+                className="surface-switcher-menu"
+                role="menu"
+                aria-label="Superfícies Arkhe"
+                onKeyDown={event => {
+                  const count = SURFACES.length;
+                  if (count === 0) return;
+                  const currentIndex = switcherItemRefs.current.findIndex(
+                    item => item === document.activeElement,
+                  );
+                  if (event.key === 'ArrowDown') {
+                    event.preventDefault();
+                    const nextIndex = currentIndex >= 0 ? (currentIndex + 1) % count : 0;
+                    switcherItemRefs.current[nextIndex]?.focus();
+                  } else if (event.key === 'ArrowUp') {
+                    event.preventDefault();
+                    const prevIndex =
+                      currentIndex >= 0 ? (currentIndex - 1 + count) % count : count - 1;
+                    switcherItemRefs.current[prevIndex]?.focus();
+                  } else if (event.key === 'Home') {
+                    event.preventDefault();
+                    switcherItemRefs.current[0]?.focus();
+                  } else if (event.key === 'End') {
+                    event.preventDefault();
+                    switcherItemRefs.current[count - 1]?.focus();
+                  } else if (event.key === 'Escape') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setSwitcherOpen(false);
+                    triggerRef.current?.focus();
+                  }
+                }}
+              >
+                {SURFACES.map((surface, index) => {
                   const selected = surface.id === activeSurface;
                   return (
                     <button
                       key={surface.id}
+                      ref={element => {
+                        switcherItemRefs.current[index] = element;
+                      }}
                       type="button"
                       role="menuitemradio"
                       aria-checked={selected}
+                      tabIndex={selected ? 0 : -1}
                       className={selected ? 'surface-switcher-item selected' : 'surface-switcher-item'}
                       data-surface-option={surface.id}
                       onClick={() => {
