@@ -1127,16 +1127,16 @@
                   Esta verificação cumpre o contrato do verificador em conformidade com o script oficial de release <code class="text-cyan-400">{{ preflightVersion.downloadFilename }}</code>.
                 </p>
               </div>
+              <div class="mt-6 flex justify-end">
+                <button
+                  type="button"
+                  (click)="selectedCheck.set(null)"
+                  class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-medium cursor-pointer">
+                  Fechar
+                </button>
+              </div>
             </div>
-            <div class="mt-6 flex justify-end">
-              <button
-                type="button"
-                (click)="selectedCheck.set(null)"
-                class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-medium cursor-pointer">
-                Fechar
-              </button>
-            </div>
-          </app-accessible-dialog>
+          </div>
         }
       </div>
     }
@@ -2083,5 +2083,5 @@
         </div>
       </div>
     }
-  </div>
+  </main>
 </div>

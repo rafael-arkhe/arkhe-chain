@@ -109,6 +109,17 @@ export class App {
   readonly audioBName = signal<string>(this.scenarios()[0].audioBName);
   readonly audioABytes = signal<Uint8Array | null>(this.scenarios()[0].audioABytes);
   readonly audioBBytes = signal<Uint8Array | null>(this.scenarios()[0].audioBBytes);
+  readonly audioAComputedSha = signal<string>('—');
+  readonly audioBComputedSha = signal<string>('—');
+
+  private audioAId: string | null = null;
+  private audioBId: string | null = null;
+  private audioASeq = 0;
+  private audioBSeq = 0;
+  private audioARegistration: Promise<void> | null = null;
+  private audioBRegistration: Promise<void> | null = null;
+  private verificationSeq = 0;
+  private jsonDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Audio playback state
   private audioContext: AudioContext | null = null;
@@ -494,6 +505,7 @@ export class App {
   }
 
   toggleArtifactTrustPolicy() {
+    this.clearJsonDebounceTimer();
     const current = this.currentLedger();
     const nextPolicy: TrustPolicy = current.trust_policy === 'signer_trusted' ? 'integrity_only' : 'signer_trusted';
     const cloned = JSON.parse(JSON.stringify(current));
@@ -528,7 +540,13 @@ export class App {
     this.audioBName.set(found.audioBName);
     this.c2paAVerified.set(found.c2paAVerified);
     this.c2paBVerified.set(found.c2paBVerified);
-    this.executeVerification();
+    this.audioARegistration = this.registerAudioBuffer('A', found.audioABytes);
+    this.audioBRegistration = this.registerAudioBuffer('B', found.audioBBytes);
+    void this.executeVerification();
+  }
+
+  retryTopAlert() {
+    void this.executeVerification();
   }
 
   closeCheckModal() {
@@ -542,6 +560,9 @@ export class App {
     this.isVerifying.set(true);
     this.verificationError.set(null);
     try {
+      await Promise.all([this.audioARegistration, this.audioBRegistration]);
+      if (seq !== this.verificationSeq) return;
+
       const selectedReq = this.requireTrustPolicy();
       const reqPolicy: TrustPolicy | null = selectedReq === 'none' ? null : selectedReq;
       const audioA = this.audioABytes() || undefined;
@@ -695,9 +716,11 @@ export class App {
     if (target === 'A') {
       this.audioABytes.set(bytes);
       this.audioAName.set(file.name);
+      this.audioARegistration = this.registerAudioBuffer('A', bytes);
     } else {
       this.audioBBytes.set(bytes);
       this.audioBName.set(file.name);
+      this.audioBRegistration = this.registerAudioBuffer('B', bytes);
     }
     this.refreshAudioHash(target, bytes);
     this.executeVerification();
@@ -727,7 +750,7 @@ export class App {
     else this.audioBBytes.set(tampered);
     this.refreshAudioHash(target, tampered);
 
-    this.executeVerification();
+    void this.executeVerification();
     this.showToast(`Áudio ${target} corrompido com bytes de injeção (dispara falha em I1${target.toLowerCase()}).`);
   }
 
@@ -794,6 +817,7 @@ export class App {
   }
 
   recalculateContentHash() {
+    this.clearJsonDebounceTimer();
     try {
       const cloned = JSON.parse(this.rawJsonString());
       const updatedHash = this.verifier.computeContentHash(cloned);
