@@ -167,11 +167,22 @@ fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, St
         .map(|b| format!("{b:02x}"))
         .collect();
     let json = serde_json::json!({"spdxVersion":"SPDX-2.3","dataLicense":"CC0-1.0","SPDXID":"SPDXRef-DOCUMENT","name":"test","documentNamespace":"https://example.test/spdx/1","creationInfo":{"creators":["Tool: test"],"created":"2026-10-22T00:00:00Z"},"documentDescribes":["SPDXRef-root"],"packages":[{"SPDXID":"SPDXRef-root","name":"test","downloadLocation":"NOASSERTION","filesAnalyzed":false,"licenseConcluded":expr,"licenseDeclared":expr,"copyrightText":"test copyright","checksums":[{"algorithm":"SHA256","checksumValue":checksum}]}]});
-    let input = LicenseInput {
+    let issuer_key = SigningKey::from_bytes(&[52u8; 32]);
+    let mut input = LicenseInput {
         spdx_json: json.to_string(),
         artifact,
         sbom_signatures: vec![],
     };
+    let sbom_sig = issuer_key.sign(&input.sbom_origin_message());
+    let sbom_sig_hex: String = sbom_sig
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    input.sbom_signatures.push(SbomIssuerSignature {
+        key_id: "sbom-issuer-v1".into(),
+        signature_hex: sbom_sig_hex,
+    });
     let gov_key = SigningKey::from_bytes(&[51u8; 32]);
     let registry = governance_signed_registry(&gov_key);
     spdx_zk::verify_policy_registry(&registry, &gov_key.verifying_key().to_bytes()).unwrap();
@@ -180,6 +191,11 @@ fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, St
         obligations: registry.obligations,
         permitted_obligations: registry.permitted_obligations,
         require_zk: false,
+        trusted_sbom_issuers: BTreeMap::from([(
+            "sbom-issuer-v1".into(),
+            issuer_key.verifying_key().to_bytes(),
+        )]),
+        sbom_issuer_threshold: 1,
         zk_config: None,
         trusted_sbom_issuers: BTreeMap::new(),
         sbom_issuer_threshold: 1,
@@ -225,6 +241,8 @@ fn zk_license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy,
         obligations: registry.obligations.clone(),
         permitted_obligations: registry.permitted_obligations.clone(),
         require_zk: true,
+        trusted_sbom_issuers: BTreeMap::new(),
+        sbom_issuer_threshold: 1,
         zk_config: Some(ZkLicenseConfig {
             pinned_image_id: spdx_zk::guest_image_id(),
             prover_public_key: prover_key.verifying_key().to_bytes(),
@@ -364,8 +382,9 @@ async fn containment_gate_accepts_valid_zk_spdx_proof_and_rejects_tampering_or_u
     let FormalPredicate::License(spec) = &mut p.spec else {
         unreachable!()
     };
-    spec.zk_config.as_mut().unwrap().prover_public_key =
-        SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+    spec.zk_config.as_mut().unwrap().prover_public_key = SigningKey::from_bytes(&[99u8; 32])
+        .verifying_key()
+        .to_bytes();
     assert!(!allowed(&i, &w, &p, &s).await);
 }
 

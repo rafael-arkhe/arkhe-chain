@@ -64,12 +64,6 @@ releases/arkhe-kya-hashtree-check/
 releases/arkhe-kya-hashtree-check-v0.1.1/
 releases/arkhe-kya-poc-v0.1.0/
 salesforce-arkhe-integration/
-tmp/arkhe-chain-rad-standalone/
-tmp/arkhe-chain-rad-win/
-tmp/arkhe-chain-rad-wt/
-tmp/govtech-clean-check/
-tmp/gravit-verifier-arkhe-interop/
-tmp/n8n-local/
 work/a1-pr/
 work/arkhe-chain-devnet/
 work/arkhe-near/
@@ -83,21 +77,13 @@ work/rbb-arkhe/
 
 # Binários baixados, não construídos aqui. Os checksums ao lado continuam versionados.
 output/signing-tools/*.exe
-tmp/shmup-tools/Godot_v4.5.1-stable_win64.exe
 integrations/tucano-qvac/local/
 
-# Rascunho em tmp/ sem nada versionado dentro. Os arquivos soltos de tmp/ ficam
-# visíveis de propósito: há 120 deles já versionados, e uma regra por extensão
-# esconderia trabalho que hoje aparece no status.
-tmp/agpl-relicense/
-tmp/bounty-reports/
-tmp/bounty-review/
-tmp/mtbf-harness/
-tmp/pub-policy/
-tmp/pub-testnet/
-tmp/pub-testnet2/
-tmp/readme-pr/
-tmp/src/
+# Diretório temporário local e instaladores/arquivos compactados soltos na raiz.
+# Regras ancoradas na raiz preservam arquivos .exe e .zip versionados em subdiretórios.
+/tmp/
+/*.exe
+/*.zip
 
 # Playwright E2E reports and isolated fixture metadata
 /apps/arkhe-intra/playwright-report/
