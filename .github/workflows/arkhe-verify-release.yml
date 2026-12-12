@@ -13,6 +13,10 @@ on:
       - "arkhe-verify-v*"
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -204,7 +208,7 @@ jobs:
           pattern: arkhe-verify-*
           path: release-assets
           merge-multiple: false
-      - uses: sigstore/cosign-installer@v3.7.0
+      - uses: sigstore/cosign-installer@dc72c7d5c4d10cd6bcb8cf6e3fd625a9e5e537da # v3.7.0
         with:
           cosign-release: "v2.4.1"
       - uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
@@ -251,7 +255,6 @@ jobs:
             signed-bundle/oci-image-ref.txt
             signed-bundle/trusted_root.json
             ${{ steps.attest.outputs.bundle-path }}
-            ${{ steps.attest_image.outputs.bundle-path }}
           if-no-files-found: error
           retention-days: 30
 
@@ -271,7 +274,7 @@ jobs:
         with:
           name: arkhe-verify-release-attestation
           path: verified-release
-      - uses: sigstore/cosign-installer@v3.7.0
+      - uses: sigstore/cosign-installer@dc72c7d5c4d10cd6bcb8cf6e3fd625a9e5e537da # v3.7.0
         with:
           cosign-release: "v2.4.1"
       - uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0

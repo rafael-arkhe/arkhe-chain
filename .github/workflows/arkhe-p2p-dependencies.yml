@@ -9,6 +9,11 @@ on:
       - 'integration/arkhe-p2p/**'
       - '.github/workflows/arkhe-p2p-dependencies.yml'
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 jobs:

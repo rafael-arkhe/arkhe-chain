@@ -5,7 +5,7 @@ preflight_check.py — Sanity checker de camada 1 para relatórios Arkhe.
 Valida apenas formato, placeholders e consistência interna.
 Não consulta Solana, não verifica C2PA, não corre golden vectors.
 
-Para verificação release-grade, usar arkhe_preflight_v20.py --mode release.
+Para verificação release-grade, usar ../preflight/arkhe_preflight_v23.py --mode release.
 
 Uso:
   python3 preflight_check.py arkhe_report.json \

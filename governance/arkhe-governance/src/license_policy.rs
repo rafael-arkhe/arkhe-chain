@@ -172,11 +172,13 @@ mod tests {
             obligations,
             permitted_obligations,
             require_zk: false,
+            zk_config: None,
             trusted_sbom_issuers: BTreeMap::from([(
                 "release-sbom-issuer-v1".into(),
                 sbom_key.verifying_key().to_bytes(),
             )]),
             sbom_issuer_threshold: 1,
+            zk_config: None,
         }
     }
 
