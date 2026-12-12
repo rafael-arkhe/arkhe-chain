@@ -4,8 +4,8 @@
 //! revocation freshness checks fail closed.
 
 use crate::certificates::{
-    CertificateError, Environment, Purpose, Registration, RevocationCheckInput, RevocationChecker,
-    RevocationDecision,
+    Environment, NativeCertificateError as CertificateError, Purpose, Registration,
+    RevocationCheckInput, RevocationChecker, RevocationDecision,
 };
 use const_oid::db::rfc5280::{
     ID_CE_BASIC_CONSTRAINTS, ID_CE_CERTIFICATE_POLICIES, ID_CE_EXT_KEY_USAGE, ID_CE_KEY_USAGE,
