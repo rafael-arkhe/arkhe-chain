@@ -17,10 +17,11 @@ pub mod cloud_auth;
 pub mod customer_sla;
 
 pub use billing::{
-    build_stripe_usage_payload, hmac_sha256, sign_stripe_webhook_payload,
-    verify_stripe_webhook_signature, BillingLedger, LedgerMeterEvent, SettledInvoice,
-    StripeBillingConfig, StripeUsageEventData, StripeUsagePayload, StripeWebhookEvent,
-    StripeWebhookInvoiceData, CLOUD_INVOICE_SCHEMA, STRIPE_METER_EVENT_SCHEMA,
+    build_stripe_usage_payload, commercial_plans, hmac_sha256, sign_stripe_webhook_payload,
+    verify_stripe_webhook_signature, BillingLedger, CommercialPlan, LedgerMeterEvent,
+    SettledInvoice, StripeBillingConfig, StripeUsageEventData, StripeUsagePayload,
+    StripeWebhookEvent, StripeWebhookInvoiceData, TenantBillingAccount, CLOUD_INVOICE_SCHEMA,
+    STRIPE_METER_EVENT_SCHEMA,
 };
 pub use cloud_auth::{
     b64url_decode, b64url_encode, sign_oidc_jwt, verify_oidc_jwt, JwkEd25519, KmsKeyRing,
@@ -28,8 +29,7 @@ pub use cloud_auth::{
     TenantRateLimiter, KMS_KEYRING_SCHEMA, OIDC_CONFIG_SCHEMA,
 };
 pub use customer_sla::{
-    observe_customer_sla, CustomerSlaReport, CustomerSlaSpec, ExternalProbe,
-    CUSTOMER_SLA_REPORT_SCHEMA, CUSTOMER_SLA_SPEC_SCHEMA,
+    CustomerSlaReport, CustomerSlaSpec, CUSTOMER_SLA_REPORT_SCHEMA, CUSTOMER_SLA_SPEC_SCHEMA,
 };
 
 pub const CALLER_TOKEN_SCHEMA: &str = "arkhe-caller-token/v1";
