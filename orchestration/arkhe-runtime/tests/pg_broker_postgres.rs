@@ -1,33 +1,128 @@
-//! Tests for host-isolated `HostPaymentExecutor` and multi-node PostgreSQL
-//! `PgDispatchJournal` coordination with `FORCE RLS`, atomic combined
-//! `closed_mandate_id` + nonce consumption, and singleton global kill switch.
+//! Tests for host-isolated `HostPaymentExecutor` (HTTPS settlement rail) and
+//! multi-node PostgreSQL `PgDispatchJournal` coordination with `FORCE RLS`,
+//! atomic combined `closed_mandate_id` + nonce consumption, and singleton
+//! global kill switch.
 use arkhe_core::{
+    formal_proof::PaymentExecution,
     work::{RequestIdentity, WorkIntent, WorkIntentType},
     Digest32,
 };
 use arkhe_kernel::broker::{CapabilityExecutor, DispatchJournal, Reservation};
 use arkhe_runtime::{
-    broker_service::{HostPaymentConfig, HostPaymentExecutor},
+    capability_broker_daemon::{
+        HostPaymentChannel, HostPaymentChannelConfig, HostPaymentExecutor, SettlementRailRequest,
+        SettlementRailResponse,
+    },
     pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
 };
+use ed25519_dalek::SigningKey;
 use sqlx::PgPool;
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Barrier;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_payment_executor_isolates_provider_credentials() {
-    assert!(HostPaymentConfig::new("", None, "secret-api-key-0123456789").is_err());
-    assert!(HostPaymentConfig::new("ap2", None, "too-short").is_err());
-    assert!(HostPaymentConfig::new(
-        "ap2",
-        Some("http://evil.example.com/pay".into()),
-        "secret-api-key-0123456789"
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let signer = SigningKey::from_bytes(&[42; 32]);
+
+    // Missing URL, short credential, and non-HTTPS URL must fail closed.
+    let mk_cfg = |url: &str, secret: &str| {
+        let mut channels = BTreeMap::new();
+        channels.insert(
+            "ap2-settlement".into(),
+            HostPaymentChannel {
+                channel_id: "ch-ap2-1".into(),
+                settlement_rail: url.into(),
+                credential_secret: secret.into(),
+                allowed_currencies: vec!["USD".into()],
+                max_amount_minor: 100_000,
+            },
+        );
+        HostPaymentChannelConfig { channels }
+    };
+
+    assert!(HostPaymentExecutor::new(mk_cfg("", "secret-api-key-0123456789"), signer.clone()).is_err());
+    assert!(HostPaymentExecutor::new(
+        mk_cfg("https://rail.example.com/pay", "too-short"),
+        signer.clone()
+    )
+    .is_err());
+    assert!(HostPaymentExecutor::new(
+        mk_cfg("http://evil.example.com/pay", "secret-api-key-0123456789"),
+        signer.clone()
     )
     .is_err());
 
+    // Start a local HTTPS mock rail with self-signed TLS cert.
     let secret = "super-secret-provider-credential-99999";
-    let cfg = HostPaymentConfig::new("ap2-settlement", None, secret).unwrap();
-    let mut exec = HostPaymentExecutor::new(cfg).unwrap();
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into(), "localhost".into()]).unwrap();
+    let cert_der = certified.cert.der().clone();
+    let key_der =
+        rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+    let server_cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], key_der)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+    let client = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_der(cert_der.as_ref()).unwrap())
+        .build()
+        .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let rail_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = tls.read(&mut chunk).await.unwrap();
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        assert!(headers.contains(&format!("Bearer {secret}")));
+        let content_len: usize = headers
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = tls.read(&mut chunk).await.unwrap();
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let req: SettlementRailRequest =
+            serde_json::from_slice(&buf[header_end..header_end + content_len]).unwrap();
+        assert_eq!(req.network, "ap2-settlement");
+        assert_eq!(req.payee, "merchant-1");
+        assert_eq!(req.amount_minor, 4200);
+        let body = serde_json::to_vec(&SettlementRailResponse {
+            rail_receipt_id: "pg-rail-tx-1".into(),
+            status: Some("settled".into()),
+        })
+        .unwrap();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        tls.write_all(resp.as_bytes()).await.unwrap();
+        tls.write_all(&body).await.unwrap();
+        let _ = tls.shutdown().await;
+    });
+
+    let cfg = mk_cfg(&format!("https://{addr}/v1/settle"), secret);
+    let mut exec = HostPaymentExecutor::new_with_client(cfg, signer, client, false).unwrap();
     let intent = WorkIntent {
         requested_by: "agent-1".into(),
         intent_type: WorkIntentType::ApproveExpense,
@@ -38,13 +133,26 @@ async fn host_payment_executor_isolates_provider_credentials() {
         request_identity: RequestIdentity::new(b"op-1"),
         claimed_created_at: 0,
     };
-    let receipt = exec.execute(&intent).unwrap();
+    // Raw execute() without verified PaymentExecution must fail closed.
+    assert!(exec.execute(&intent).is_err());
+
+    let payment = PaymentExecution {
+        network: "ap2-settlement".into(),
+        payee: "merchant-1".into(),
+        currency: "USD".into(),
+        amount_minor: 4200,
+        instrument_digest: Digest32([9; 32]),
+        checkout_sha256: [8; 32],
+    };
+    let receipt = exec.execute_payment(&intent, &payment).unwrap();
     let receipt_str = String::from_utf8(receipt).unwrap();
-    assert!(receipt_str.contains("\"status\":\"dispatched\""));
+    assert!(receipt_str.contains("\"receipt_id\":\"pg-rail-tx-1\""));
     assert!(
         !receipt_str.contains(secret),
         "raw provider credential must never appear in execution receipt"
     );
+
+    rail_task.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -56,7 +164,7 @@ async fn multi_node_pg_broker_atomic_mandate_nonce_and_kill_switch() {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let database = format!("broker_test_{suffix}");
     let login = format!("broker_login_{suffix}");
-    sqlx::query(&format!("CREATE DATABASE {database}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
         .execute(&setup)
         .await
         .unwrap();
@@ -71,15 +179,15 @@ async fn multi_node_pg_broker_atomic_mandate_nonce_and_kill_switch() {
         .run(&admin_pool)
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE ROLE {login} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT"
-    ))
+    )))
     .execute(&admin_pool)
     .await
     .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "GRANT arkhe_append, arkhe_read, arkhe_broker TO {login}"
-    ))
+    )))
     .execute(&admin_pool)
     .await
     .unwrap();

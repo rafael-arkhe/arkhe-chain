@@ -88,6 +88,8 @@
   "http.error.POLICY_ACTIVATION_REJECTED": "Policy activation rejected.",
   "http.error.POLICY_CONCURRENCY_CONFLICT": "Concurrency conflict while activating policy.",
   "http.error.AP2_ATTESTATION_REJECTED": "AP2 attestation rejected during cryptographic or constraint validation.",
+  "http.error.AP2_CHALLENGE_FAILED": "Failed to issue AP2 cryptographic challenge.",
+  "http.error.AP2_UPSTREAM_FAILED": "Failed to communicate with the external AP2 role service.",
   "http.error.INVALID_CANDIDATE_BYTES_HEX": "Field candidate_bytes_hex must be valid hex.",
   "http.error.INVALID_TARGET_HEX": "Field target_hex must be 64 hexadecimal characters.",
   "http.error.INVALID_ACTION_INPUT_HEX": "Field action_input_hex must be valid hex.",

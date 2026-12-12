@@ -45,8 +45,15 @@ name = "arkhe-capability-broker"
 path = "src/bin/arkhe-capability-broker.rs"
 required-features = ["sqlite-dispatch"]
 
+[[bin]]
+name = "arkhe-ap2-role"
+path = "src/bin/arkhe-ap2-role.rs"
+
 [dev-dependencies]
 uuid.workspace = true
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio-rustls = "0.26"
 
 arkhe-perception = { path = "../../cognition/arkhe-perception" }
 arkhe-rag = { path = "../../cognition/arkhe-rag" }

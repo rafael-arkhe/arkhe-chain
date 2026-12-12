@@ -22,11 +22,14 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Accepted AP2 v0.2 Verifiable Credential Type (`vct`) identifiers.
 pub const AP2_V02_VCT_URI: &str = "https://ap2.dev/credentials/payment-mandate/v0.2";
 pub const AP2_V02_VCT_URN: &str = "ap2:payment_mandate:v0.2";
+/// Default validity window (seconds) for issued `kb+jwt` challenge nonces.
+pub const DEFAULT_CHALLENGE_TTL_SECS: i64 = 300;
 
 /// Minimal RFC 4648 base64url (no padding) encoder.
 pub fn b64url_encode(input: &[u8]) -> String {
@@ -134,6 +137,15 @@ pub struct Ap2RoleVerifierConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Ap2ChallengeResponse {
+    pub nonce: String,
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub aud: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Ap2AttestRequest {
     pub flow: Ap2Flow,
     pub principal: String,
@@ -233,12 +245,16 @@ fn extract_holder_ed25519_key(payload: &Map<String, Value>) -> Result<[u8; 32], 
         .map_err(|_| "cnf.jwk.x must decode to 32 bytes".into())
 }
 
-fn verify_sd_jwt(
+fn verify_sd_jwt<F>(
     compact_sd_jwt: &str,
     trusted_issuers: &BTreeMap<String, [u8; 32]>,
     expected_aud: &str,
     now: i64,
-) -> Result<VerifiedSdJwt, String> {
+    consume_nonce: F,
+) -> Result<VerifiedSdJwt, String>
+where
+    F: FnOnce(&str) -> Result<(), String>,
+{
     if compact_sd_jwt.is_empty() || compact_sd_jwt.len() > 65536 {
         return Err("SD-JWT empty or exceeds size limit".into());
     }
@@ -367,7 +383,6 @@ fn verify_sd_jwt(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or("missing kb+jwt nonce")?;
-    let _ = kb_nonce;
     let kb_iat = kb_payload
         .get("iat")
         .and_then(Value::as_i64)
@@ -384,6 +399,7 @@ fn verify_sd_jwt(
     if actual_sd_hash != expected_sd_hash {
         return Err("kb+jwt sd_hash does not bind presented SD-JWT".into());
     }
+    consume_nonce(kb_nonce)?;
 
     Ok(VerifiedSdJwt {
         iss,
@@ -410,8 +426,19 @@ fn require_hex_32(claims: &Map<String, Value>, key: &str) -> Result<[u8; 32], St
         .map_err(|_| format!("claim {key} must be 32 bytes (64 hex chars)"))
 }
 
+fn current_unix_secs() -> Result<i64, String> {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "system clock unavailable".to_owned())?
+        .as_secs();
+    i64::try_from(secs).map_err(|_| "system clock overflow".to_owned())
+}
+
 pub struct Ap2RoleVerifier {
     config: Ap2RoleVerifierConfig,
+    challenge_ttl_secs: i64,
+    /// Single-use `kb+jwt` challenge nonce store (`nonce -> expires_at_unix_secs`).
+    nonce_store: Mutex<BTreeMap<String, i64>>,
 }
 
 impl Ap2RoleVerifier {
@@ -425,7 +452,19 @@ impl Ap2RoleVerifier {
         if config.trusted_checkout_keys.is_empty() {
             return Err("at least one trusted checkout key is required".into());
         }
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            challenge_ttl_secs: DEFAULT_CHALLENGE_TTL_SECS,
+            nonce_store: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    pub fn with_challenge_ttl(mut self, ttl_secs: i64) -> Result<Self, String> {
+        if ttl_secs <= 0 || ttl_secs > 3600 {
+            return Err("challenge_ttl_secs must be between 1 and 3600".into());
+        }
+        self.challenge_ttl_secs = ttl_secs;
+        Ok(self)
     }
 
     pub fn role_id(&self) -> &str {
@@ -436,8 +475,52 @@ impl Ap2RoleVerifier {
         self.config.role_signing_key.verifying_key().to_bytes()
     }
 
-    /// Validate raw SD-JWT(s), selective disclosures, KB-JWT, and checkout JWT,
-    /// enforce AP2 v0.2 constraints, and emit a signed `Ap2RoleAttestation`.
+    /// Issue a fresh single-use `kb+jwt` challenge nonce bound to this role's audience.
+    pub fn issue_challenge(&self, now: i64) -> Result<Ap2ChallengeResponse, String> {
+        if now < 0 {
+            return Err("negative challenge timestamp".into());
+        }
+        let expires_at = now
+            .checked_add(self.challenge_ttl_secs)
+            .ok_or("challenge expiration overflow")?;
+        let mut raw = [0u8; 32];
+        raw[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        raw[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        let nonce = b64url_encode(&raw);
+
+        let mut store = self
+            .nonce_store
+            .lock()
+            .map_err(|_| "nonce store lock poisoned".to_owned())?;
+        store.retain(|_, exp| *exp > now);
+        store.insert(nonce.clone(), expires_at);
+
+        Ok(Ap2ChallengeResponse {
+            nonce,
+            issued_at: now,
+            expires_at,
+            aud: self.config.role_id.clone(),
+        })
+    }
+
+    fn consume_nonce(&self, nonce: &str, now: i64) -> Result<(), String> {
+        let mut store = self
+            .nonce_store
+            .lock()
+            .map_err(|_| "nonce store lock poisoned".to_owned())?;
+        let Some(expires_at) = store.remove(nonce) else {
+            return Err("unknown or already consumed kb+jwt nonce".into());
+        };
+        store.retain(|_, exp| *exp > now);
+        if expires_at <= now {
+            return Err("kb+jwt nonce expired".into());
+        }
+        Ok(())
+    }
+
+    /// Validate raw SD-JWT(s), selective disclosures, KB-JWT (including single-use
+    /// challenge nonce consumption), and checkout JWT, enforce AP2 v0.2 constraints,
+    /// and emit a signed `Ap2RoleAttestation`.
     pub fn attest(&self, req: &Ap2AttestRequest) -> Result<Ap2AttestResponse, String> {
         if req.principal.trim().is_empty() || req.policy_digest == Digest32::ZERO {
             return Err("invalid principal or zero policy_digest".into());
@@ -450,6 +533,7 @@ impl Ap2RoleVerifier {
             &self.config.trusted_issuer_keys,
             &self.config.role_id,
             req.now,
+            |nonce| self.consume_nonce(nonce, req.now),
         )?;
 
         // Verify signed checkout_jwt against configured Shopping Agent / Merchant keys.
@@ -509,6 +593,7 @@ impl Ap2RoleVerifier {
                     &self.config.trusted_issuer_keys,
                     &self.config.role_id,
                     req.now,
+                    |nonce| self.consume_nonce(nonce, req.now),
                 )?;
                 if open.iat >= closed.iat {
                     return Err("open mandate must be issued strictly before closed mandate".into());
@@ -592,6 +677,29 @@ async fn health_handler() -> Json<Value> {
     }))
 }
 
+async fn challenge_handler(
+    State(verifier): State<Arc<Ap2RoleVerifier>>,
+    headers: HeaderMap,
+) -> Result<Json<Ap2ChallengeResponse>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    let now = current_unix_secs().map_err(|_| {
+        HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "CLOCK_UNAVAILABLE",
+            "http.error.CLOCK_UNAVAILABLE",
+        )
+    })?;
+    verifier.issue_challenge(now).map(Json).map_err(|_| {
+        HttpApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            locale,
+            "AP2_CHALLENGE_FAILED",
+            "http.error.AP2_CHALLENGE_FAILED",
+        )
+    })
+}
+
 async fn attest_handler(
     State(verifier): State<Arc<Ap2RoleVerifier>>,
     headers: HeaderMap,
@@ -612,11 +720,13 @@ async fn attest_handler(
 pub fn ap2_role_service_router(verifier: Arc<Ap2RoleVerifier>) -> Router {
     Router::new()
         .route("/health", get(health_handler))
+        .route("/v1/ap2/challenge", post(challenge_handler))
         .route("/v1/ap2/attest", post(attest_handler))
         .with_state(verifier)
 }
 
 /// HTTP client connector for talking to an external AP2 v0.2 role service.
+#[derive(Clone)]
 pub struct HttpAp2RoleConnector {
     base_url: String,
     client: reqwest::Client,
@@ -633,6 +743,30 @@ impl HttpAp2RoleConnector {
             .build()
             .map_err(|e| format!("failed to build HTTP client: {e}"))?;
         Ok(Self { base_url, client })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub async fn request_challenge(&self) -> Result<Ap2ChallengeResponse, String> {
+        let url = format!("{}/v1/ap2/challenge", self.base_url);
+        let resp = self
+            .client
+            .post(&url)
+            .send()
+            .await
+            .map_err(|e| format!("AP2 role service challenge request failed: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "AP2 role service rejected challenge ({status}): {body}"
+            ));
+        }
+        resp.json::<Ap2ChallengeResponse>()
+            .await
+            .map_err(|e| format!("invalid AP2 role challenge response: {e}"))
     }
 
     pub async fn request_attestation(
@@ -656,6 +790,108 @@ impl HttpAp2RoleConnector {
             .await
             .map_err(|e| format!("invalid AP2 role attestation response: {e}"))
     }
+}
+
+struct RuntimeAp2ProxyState {
+    connector: HttpAp2RoleConnector,
+    api_token: String,
+}
+
+fn check_proxy_bearer(
+    headers: &HeaderMap,
+    expected_token: &str,
+    locale: arkhe_l10n::Locale,
+) -> Result<(), HttpApiError> {
+    let expected = format!("Bearer {expected_token}");
+    if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(expected.as_str()) {
+        return Err(HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            locale,
+            "AUTH_REQUIRED",
+            "http.error.AUTH_REQUIRED",
+        ));
+    }
+    Ok(())
+}
+
+async fn runtime_ap2_challenge_handler(
+    State(state): State<Arc<RuntimeAp2ProxyState>>,
+    headers: HeaderMap,
+) -> Result<Json<Ap2ChallengeResponse>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    check_proxy_bearer(&headers, &state.api_token, locale)?;
+    state
+        .connector
+        .request_challenge()
+        .await
+        .map(Json)
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::BAD_GATEWAY,
+                locale,
+                "AP2_UPSTREAM_FAILED",
+                "http.error.AP2_UPSTREAM_FAILED",
+            )
+        })
+}
+
+async fn runtime_ap2_attest_handler(
+    State(state): State<Arc<RuntimeAp2ProxyState>>,
+    headers: HeaderMap,
+    Json(req): Json<Ap2AttestRequest>,
+) -> Result<Json<Ap2AttestResponse>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    check_proxy_bearer(&headers, &state.api_token, locale)?;
+    state
+        .connector
+        .request_attestation(&req)
+        .await
+        .map(Json)
+        .map_err(|err| {
+            if err.contains("422") {
+                HttpApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    locale,
+                    "AP2_ATTESTATION_REJECTED",
+                    "http.error.AP2_ATTESTATION_REJECTED",
+                )
+            } else {
+                HttpApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    locale,
+                    "AP2_UPSTREAM_FAILED",
+                    "http.error.AP2_UPSTREAM_FAILED",
+                )
+            }
+        })
+}
+
+/// Authenticated runtime routes (`/v1/ap2/challenge` and `/v1/ap2/attest`) that
+/// delegate to the external `arkhe-ap2-role` service via `HttpAp2RoleConnector`.
+pub fn ap2_role_client_router(connector: HttpAp2RoleConnector, api_token: String) -> Router {
+    let state = Arc::new(RuntimeAp2ProxyState {
+        connector,
+        api_token,
+    });
+    Router::new()
+        .route("/v1/ap2/challenge", post(runtime_ap2_challenge_handler))
+        .route("/v1/ap2/attest", post(runtime_ap2_attest_handler))
+        .with_state(state)
+}
+
+/// Build the runtime's `/v1/ap2/*` router from `ARKHE_AP2_ROLE_URL` when set.
+pub fn build_ap2_role_router_from_env(api_token: &str) -> Result<Option<(String, Router)>, String> {
+    let Ok(url) = std::env::var("ARKHE_AP2_ROLE_URL") else {
+        return Ok(None);
+    };
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let connector = HttpAp2RoleConnector::new(trimmed)?;
+    let base_url = connector.base_url().to_owned();
+    let router = ap2_role_client_router(connector, api_token.to_owned());
+    Ok(Some((base_url, router)))
 }
 
 /// Helper to sign a compact EdDSA JWS (used for issuing real SD-JWTs, KB-JWTs, and checkout JWTs).

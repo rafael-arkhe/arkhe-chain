@@ -88,6 +88,8 @@
   "http.error.POLICY_ACTIVATION_REJECTED": "Ativação da política recusada.",
   "http.error.POLICY_CONCURRENCY_CONFLICT": "Conflito de concorrência ao ativar a política.",
   "http.error.AP2_ATTESTATION_REJECTED": "Atestação AP2 rejeitada na validação criptográfica ou de restrições.",
+  "http.error.AP2_CHALLENGE_FAILED": "Falha ao emitir desafio criptográfico AP2.",
+  "http.error.AP2_UPSTREAM_FAILED": "Falha ao comunicar com o serviço externo de papel AP2.",
   "http.error.INVALID_CANDIDATE_BYTES_HEX": "O campo candidate_bytes_hex deve conter hexadecimal válido.",
   "http.error.INVALID_TARGET_HEX": "O campo target_hex deve conter 64 caracteres hexadecimais.",
   "http.error.INVALID_ACTION_INPUT_HEX": "O campo action_input_hex deve conter hexadecimal válido.",

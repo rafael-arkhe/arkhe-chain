@@ -197,6 +197,8 @@ fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, St
         )]),
         sbom_issuer_threshold: 1,
         zk_config: None,
+        trusted_sbom_issuers: BTreeMap::new(),
+        sbom_issuer_threshold: 1,
     };
     let output = license_pco::propose_output(&input);
     let (i, w) = base(
@@ -218,6 +220,7 @@ fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, St
     (i, w, p, s)
 }
 
+#[cfg(feature = "dev-simulated-zk")]
 fn zk_license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, Store) {
     let artifact = b"confidential enterprise artifact".to_vec();
     let checksum: String = sha256(&artifact)
@@ -248,6 +251,8 @@ fn zk_license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy,
             governance_public_key: gov_key.verifying_key().to_bytes(),
             policy_registry_digest: registry.digest(),
         }),
+        trusted_sbom_issuers: BTreeMap::new(),
+        sbom_issuer_threshold: 1,
     };
     let sbom_sig = spdx_zk::sign_sbom_digest(input.sbom_digest(), &issuer_key);
     let witness = spdx_zk::SpdxZkGuestWitness {
@@ -341,6 +346,90 @@ async fn zk_requirement_and_governance_denial_cannot_be_bypassed() {
     assert!(!allowed(&i, &w, &p, &s).await);
 }
 
+#[cfg(not(feature = "dev-simulated-zk"))]
+#[tokio::test]
+async fn containment_gate_rejects_simulated_zk_spdx_proof_in_production_build() {
+    let artifact = b"confidential enterprise artifact".to_vec();
+    let checksum: String = sha256(&artifact)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let json = serde_json::json!({"spdxVersion":"SPDX-2.3","dataLicense":"CC0-1.0","SPDXID":"SPDXRef-DOCUMENT","name":"confidential-sbom","documentNamespace":"https://supplier.example/spdx/zk-1","creationInfo":{"creators":["Organization: Enterprise Supplier"],"created":"2026-12-11T00:00:00Z"},"documentDescribes":["SPDXRef-root"],"packages":[{"SPDXID":"SPDXRef-root","name":"confidential-pkg","downloadLocation":"NOASSERTION","filesAnalyzed":false,"licenseConcluded":"MIT","licenseDeclared":"MIT","copyrightText":"Copyright 2026 Supplier","checksums":[{"algorithm":"SHA256","checksumValue":checksum}]}]});
+    let input = LicenseInput {
+        spdx_json: json.to_string(),
+        artifact,
+        sbom_signatures: vec![],
+    };
+    let gov_key = SigningKey::from_bytes(&[51u8; 32]);
+    let issuer_key = SigningKey::from_bytes(&[52u8; 32]);
+    let prover_key = SigningKey::from_bytes(&[53u8; 32]);
+    let registry = governance_signed_registry(&gov_key);
+    let spec = LicensePolicy {
+        version: 1,
+        obligations: registry.obligations.clone(),
+        permitted_obligations: registry.permitted_obligations.clone(),
+        require_zk: true,
+        trusted_sbom_issuers: BTreeMap::new(),
+        sbom_issuer_threshold: 1,
+        zk_config: Some(ZkLicenseConfig {
+            pinned_image_id: spdx_zk::guest_image_id(),
+            prover_public_key: prover_key.verifying_key().to_bytes(),
+            sbom_issuer_public_key: issuer_key.verifying_key().to_bytes(),
+            governance_public_key: gov_key.verifying_key().to_bytes(),
+            policy_registry_digest: registry.digest(),
+        }),
+    };
+    let witness = spdx_zk::SpdxZkGuestWitness {
+        input: input.clone(),
+        sbom_issuer_signature_hex: spdx_zk::sign_sbom_digest(input.sbom_digest(), &issuer_key),
+        policy_registry: registry.clone(),
+        blinding_salt: [0xA5u8; 32],
+    };
+    let prove_err = spdx_zk::prove_spdx_zk(&witness, &spec, &prover_key).unwrap_err();
+    assert!(prove_err.contains("dev-simulated-zk"));
+
+    let public_inputs = arkhe_core::formal_proof::ZkSpdxPublicInputs {
+        checker: spdx_zk::CHECKER_ZK.into(),
+        guest_image_id: spdx_zk::guest_image_id(),
+        policy_digest: spec.digest(),
+        policy_registry_digest: registry.digest(),
+        governance_public_key: gov_key.verifying_key().to_bytes(),
+        sbom_issuer_public_key: issuer_key.verifying_key().to_bytes(),
+        sbom_digest: input.sbom_digest(),
+        artifact_digest: input.artifact_digest(),
+        compatible: true,
+    };
+    let receipt = arkhe_core::formal_proof::ZkSpdxReceipt {
+        guest_image_id: spdx_zk::guest_image_id(),
+        journal_digest: public_inputs.digest(),
+        public_inputs,
+        witness_commitment: [1u8; 32],
+        trace_root: [2u8; 32],
+        fiat_shamir_challenge: [3u8; 32],
+        constraint_proof: [4u8; 32],
+        prover_signature_hex: "00".repeat(64),
+    };
+    let output = license_pco::propose_output(&input);
+    let (i, w) = base(
+        receipt.journal_digest,
+        output.digest(),
+        output.artifact_digest,
+        vec![output.sbom_digest],
+    );
+    let proof = license_pco::package_license_zk(receipt, &spec, binding().policy_digest, &i, &w);
+    let p = Policy {
+        spec: FormalPredicate::License(spec),
+        deny: false,
+    };
+    let s = Store {
+        worker: w.clone(),
+        proof: Some(proof),
+        admitted: true,
+    };
+    assert!(!allowed(&i, &w, &p, &s).await);
+}
+
+#[cfg(feature = "dev-simulated-zk")]
 #[tokio::test]
 async fn containment_gate_accepts_valid_zk_spdx_proof_and_rejects_tampering_or_unpinned_image() {
     let (i, w, p, s) = zk_license_fixture("MIT AND BSD-2-Clause");
@@ -699,9 +788,43 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
+    struct DefaultOnlyExecutor;
+    impl CapabilityExecutor for DefaultOnlyExecutor {
+        fn execute(&mut self, _: &WorkIntent) -> Result<Vec<u8>, String> {
+            Ok(b"should-not-run".to_vec())
+        }
+    }
+    let default_path = std::env::temp_dir().join(format!(
+        "arkhe-ap2-default-fail-{}.sqlite",
+        uuid::Uuid::new_v4()
+    ));
+    let (di, dw, dp, ds) = payment_fixture(false);
+    let mut default_broker = CapabilityBroker::new(
+        ContainmentGate::new(dp),
+        SqliteDispatchJournal::open(&default_path).unwrap(),
+        DefaultOnlyExecutor,
+    );
+    let default_err = default_broker
+        .execute_payment(&di, &dw, &binding(), &ds)
+        .await
+        .expect_err("executor omitting execute_payment must fail closed");
+    assert!(
+        default_err.contains("executor lacks verified PaymentExecution adapter"),
+        "unexpected error: {default_err}"
+    );
+    let _ = std::fs::remove_file(&default_path);
+
     struct Executor(Arc<AtomicUsize>);
     impl CapabilityExecutor for Executor {
         fn execute(&mut self, _: &WorkIntent) -> Result<Vec<u8>, String> {
+            Err("payment must route through execute_payment".into())
+        }
+        fn execute_payment(
+            &mut self,
+            _: &WorkIntent,
+            execution: &arkhe_core::formal_proof::PaymentExecution,
+        ) -> Result<Vec<u8>, String> {
+            assert_eq!(execution.amount_minor, 100);
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(b"paid".to_vec())
         }

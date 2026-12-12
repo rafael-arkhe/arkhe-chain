@@ -1,0 +1,329 @@
+{
+  "schema_version": "humanoid-consolidated-conformance-report/v1",
+  "spec_document": "docs/humanoid/architecture-spec-v1.md",
+  "generated_at_utc": "2026-12-12T06:45:00Z",
+  "verdict": "BLOCKED",
+  "fail_closed": true,
+  "summary": {
+    "total_invariants": 26,
+    "passed_invariants": 5,
+    "failed_invariants": 21,
+    "not_verified_invariants": 0,
+    "release_blockers_total": 5,
+    "release_blockers_passed": 5,
+    "release_blockers_failing": [],
+    "wave1_complete": true,
+    "wave2_remaining_count": 21,
+    "wave2_remaining": [
+      "AAE-1",
+      "AAE-2",
+      "AAE-3",
+      "AAE-4",
+      "AAE-5",
+      "AAE-6",
+      "MG-1",
+      "MG-2",
+      "MG-3",
+      "MG-4",
+      "MG-5",
+      "MG-7",
+      "PC-1",
+      "PC-2",
+      "PC-4",
+      "PC-5",
+      "CG-1",
+      "CG-2",
+      "CG-4",
+      "CG-5",
+      "CG-6"
+    ],
+    "validation_errors_count": 0
+  },
+  "audited_commits": {
+    "rafael-arkhe/arkhe": "3d8a7b7f377eb91195695670039670f553c93db9",
+    "rafael-arkhe/arkhe-chain": "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a"
+  },
+  "validation_errors": [],
+  "components": [
+    {
+      "file": "aae_conformance_report.json",
+      "component": "AuthorizedActionExecutor",
+      "repository": "rafael-arkhe/arkhe",
+      "commit_sha": "3d8a7b7f377eb91195695670039670f553c93db9",
+      "overall_status": "FAIL",
+      "pass_count": 0,
+      "fail_count": 6,
+      "not_verified_count": 0,
+      "total_count": 6
+    },
+    {
+      "file": "mgate_conformance_report.json",
+      "component": "MetacognitiveGate",
+      "repository": "rafael-arkhe/arkhe-chain",
+      "commit_sha": "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a",
+      "overall_status": "FAIL",
+      "pass_count": 1,
+      "fail_count": 6,
+      "not_verified_count": 0,
+      "total_count": 7
+    },
+    {
+      "file": "perception_conformance_report.json",
+      "component": "PerceptionCore",
+      "repository": "rafael-arkhe/arkhe-chain",
+      "commit_sha": "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a",
+      "overall_status": "FAIL",
+      "pass_count": 2,
+      "fail_count": 4,
+      "not_verified_count": 0,
+      "total_count": 6
+    },
+    {
+      "file": "containment_conformance_report.json",
+      "component": "ContainmentGate",
+      "repository": "rafael-arkhe/arkhe-chain",
+      "commit_sha": "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a",
+      "overall_status": "FAIL",
+      "pass_count": 2,
+      "fail_count": 5,
+      "not_verified_count": 0,
+      "total_count": 7
+    }
+  ],
+  "invariants": [
+    {
+      "id": "AAE-1",
+      "component": "AuthorizedActionExecutor",
+      "title": "Autorização assinada Ed25519 pré-atuação",
+      "status": "FAIL",
+      "is_release_blocker": false,
+      "wave": 2,
+      "source_report": "aae_conformance_report.json"
+    },
+    {
+      "id": "AAE-2",
+      "component": "AuthorizedActionExecutor",
+      "title": "Consumo transacional imediato de nonce",
+      "status": "FAIL",
+      "is_release_blocker": false,
+      "wave": 2,
+      "source_report": "aae_conformance_report.json"
+    },
+    {
+      "id": "AAE-3",
+      "component": "AuthorizedActionExecutor",
+      "title": "Replay idempotente e preservação de UNCERTAIN",
+      "status": "FAIL",
+      "is_release_blocker": false,
+      "wave": 2,
+      "source_report": "aae_conformance_report.json"
+    },
+    {
+      "id": "AAE-4",
+      "component": "AuthorizedActionExecutor",
+      "title": "Vinculação criptográfica intenção-política-parâmetros",
+      "status": "FAIL",
+      "is_release_blocker": false,
+      "wave": 2,
+      "source_report": "aae_conformance_report.json"
+    },
+    {
+      "id": "AAE-5",
+      "component": "AuthorizedActionExecutor",
+      "title": "Isolamento concorrente at-most-once",
+      "status": "FAIL",
+      "is_release_blocker": false,
+      "wave": 2,
+      "source_report": "aae_conformance_report.json"
+    },
+    {
+      "id": "AAE-6",
+      "component": "AuthorizedActionExecutor",
+      "title": "Orçamento de latência <= 100 us p99",
+      "status": "FAIL",
+      "is_release_blocker": false,
+      "wave": 2,
+      "source_report": "aae_conformance_report.json"
+    },
+    {
+      "id": "MG-1",
+      "component": "MetacognitiveGate",
+      "title": "Recálculo independente de delta_norm a partir dos pesos reais",
+      "status": "FAIL",
+      "is_release_blocker": false,
+      "wave": 2,
+      "source_report": "mgate_conformance_report.json"
+    },
+    {
+      "id": "MG-2",
+      "component": "MetacognitiveGate",
+      "title": "Rejeição de NaN, +-inf e valores negativos nos 3 limites",
+      "status": "FAIL",
+      "is_release_blocker": false,
+      "wave": 2,
+      "source_report": "mgate_conformance_report.json"
+    },
+    {
+      "id": "MG-3",
+      "component": "MetacognitiveGate",
+      "title": "Orçamento cumulativo de delta_norm por janela",
+      "status": "FAIL",
+      "is_release_blocker": false,
+      "wave": 2,
+      "source_report": "mgate_conformance_report.json"
+    },
+    {
+      "id": "MG-4",
+      "component": "MetacognitiveGate",
+      "title": "Vinculação de model_hash_before ao predecessor ativo",
+      "status": "FAIL",
+      "is_release_blocker": false,
+      "wave": 2,
+      "source_report": "mgate_conformance_report.json"
+    },
+    {
+      "id": "MG-5",
+      "component": "MetacognitiveGate",
+      "title": "Prevenção de replay de aprovação para o mesmo predecessor",
+      "status": "FAIL",
+      "is_release_blocker": false,
+      "wave": 2,
+      "source_report": "mgate_conformance_report.json"
+    },
+    {
+      "id": "MG-6",
+      "component": "MetacognitiveGate",
+      "title": "Imutabilidade do gate contra propostas de automodificação",
+      "status": "PASS",
+      "is_release_blocker": true,
+      "wave": 1,
+      "source_report": "mgate_conformance_report.json"
+    },
+    {
+      "id": "MG-7",
+      "component": "MetacognitiveGate",
+      "title": "Geração de proof_hash SHA-256 canônico e determinístico",
+      "status": "FAIL",
+      "is_release_blocker": false,
+      "wave": 2,
+      "source_report": "mgate_conformance_report.json"
+    },
+    {
+      "id": "PC-1",
+      "component": "PerceptionCore",
+      "title": "Carimbo temporal monotônico comum",
+      "status": "FAIL",
+      "is_release_blocker": false,
+      "wave": 2,
+      "source_report": "perception_conformance_report.json"
+    },
+    {
+      "id": "PC-2",
+      "component": "PerceptionCore",
+      "title": "Fusão proprioceptiva EKF auditável",
+      "status": "FAIL",
+      "is_release_blocker": false,
+      "wave": 2,
+      "source_report": "perception_conformance_report.json"
+    },
+    {
+      "id": "PC-3",
+      "component": "PerceptionCore",
+      "title": "Isolamento do loop EKF 1 kHz do tier de visão",
+      "status": "PASS",
+      "is_release_blocker": true,
+      "wave": 1,
+      "source_report": "perception_conformance_report.json"
+    },
+    {
+      "id": "PC-4",
+      "component": "PerceptionCore",
+      "title": "Descarte fail-closed de leituras corrompidas ou expiradas",
+      "status": "FAIL",
+      "is_release_blocker": false,
+      "wave": 2,
+      "source_report": "perception_conformance_report.json"
+    },
+    {
+      "id": "PC-5",
+      "component": "PerceptionCore",
+      "title": "Proveniência e atestação de sensor",
+      "status": "FAIL",
+      "is_release_blocker": false,
+      "wave": 2,
+      "source_report": "perception_conformance_report.json"
+    },
+    {
+      "id": "PC-6",
+      "component": "PerceptionCore",
+      "title": "Entrega contínua ao MCU com câmeras offline",
+      "status": "PASS",
+      "is_release_blocker": true,
+      "wave": 1,
+      "source_report": "perception_conformance_report.json"
+    },
+    {
+      "id": "CG-1",
+      "component": "ContainmentGate",
+      "title": "Contenção fail-closed em duas fases",
+      "status": "FAIL",
+      "is_release_blocker": false,
+      "wave": 2,
+      "source_report": "containment_conformance_report.json"
+    },
+    {
+      "id": "CG-2",
+      "component": "ContainmentGate",
+      "title": "Clamps físicos determinísticos pré-PWM",
+      "status": "FAIL",
+      "is_release_blocker": false,
+      "wave": 2,
+      "source_report": "containment_conformance_report.json"
+    },
+    {
+      "id": "CG-3",
+      "component": "ContainmentGate",
+      "title": "Safety plane não desabilitável",
+      "status": "PASS",
+      "is_release_blocker": true,
+      "wave": 1,
+      "source_report": "containment_conformance_report.json"
+    },
+    {
+      "id": "CG-4",
+      "component": "ContainmentGate",
+      "title": "Watchdog hierárquico ativo",
+      "status": "FAIL",
+      "is_release_blocker": false,
+      "wave": 2,
+      "source_report": "containment_conformance_report.json"
+    },
+    {
+      "id": "CG-5",
+      "component": "ContainmentGate",
+      "title": "Precedência irrevogável da safety plane e E-stop",
+      "status": "FAIL",
+      "is_release_blocker": false,
+      "wave": 2,
+      "source_report": "containment_conformance_report.json"
+    },
+    {
+      "id": "CG-6",
+      "component": "ContainmentGate",
+      "title": "Trilha de auditoria imutável de contenção",
+      "status": "FAIL",
+      "is_release_blocker": false,
+      "wave": 2,
+      "source_report": "containment_conformance_report.json"
+    },
+    {
+      "id": "CG-7",
+      "component": "ContainmentGate",
+      "title": "Isolamento de processo/MCU da safety plane",
+      "status": "PASS",
+      "is_release_blocker": true,
+      "wave": 1,
+      "source_report": "containment_conformance_report.json"
+    }
+  ]
+}
