@@ -85,6 +85,7 @@ jobs:
       contents: read
       packages: write
     outputs:
+      oci_image_name: ${{ steps.publish.outputs.oci_image_name }}
       oci_image_ref: ${{ steps.publish.outputs.oci_image_ref }}
       oci_image_digest: ${{ steps.publish.outputs.oci_image_digest }}
     steps:
@@ -175,6 +176,7 @@ jobs:
           mkdir -p packaging/core/dist
           printf '%s\n' "$OCI_DIGEST" > packaging/core/dist/docker-image-digest.txt
           printf '%s\n' "$OCI_REF" > packaging/core/dist/oci-image-ref.txt
+          echo "oci_image_name=$REPO" >> "$GITHUB_OUTPUT"
           echo "oci_image_ref=$OCI_REF" >> "$GITHUB_OUTPUT"
           echo "oci_image_digest=$OCI_DIGEST" >> "$GITHUB_OUTPUT"
           cat packaging/core/dist/oci-image-ref.txt
@@ -242,6 +244,13 @@ jobs:
             signed-bundle/RELEASE-SHA256SUMS
             signed-bundle/*.zip
           create-storage-record: ${{ startsWith(github.ref, 'refs/tags/') }}
+      - name: Attest published OCI image digest via SLSA build provenance
+        id: attest_image
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-name: ${{ needs.docker-image.outputs.oci_image_name }}
+          subject-digest: ${{ needs.docker-image.outputs.oci_image_digest }}
+          push-to-registry: true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arkhe-verify-release-attestation
@@ -252,6 +261,18 @@ jobs:
             signed-bundle/trusted_root.json
             ${{ steps.attest.outputs.bundle-path }}
             ${{ steps.attest_image.outputs.bundle-path }}
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: arkhe-verify-release-assets
+          path: |
+            signed-bundle/*.zip
+            signed-bundle/RELEASE-SHA256SUMS
+            signed-bundle/RELEASE-SHA256SUMS.sigstore.json
+            signed-bundle/oci-image-ref.txt
+            signed-bundle/docker-image-digest.txt
+            signed-bundle/trusted_root.json
           if-no-files-found: error
           retention-days: 30
 
@@ -318,3 +339,18 @@ jobs:
             --bundle verified-release/RELEASE-SHA256SUMS.sigstore.json \
             --trusted-root verified-release/trusted_root.json \
             --policy /tmp/release-cosign-policy.json
+
+  publish-release:
+    name: publish-github-release
+    needs: [docker-image, sign-and-attest-release, verify-published-release]
+    if: startsWith(github.ref, 'refs/tags/arkhe-verify-v')
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-release-publish.yml@cb00eb621db512357df41b1340c77d5c6a050e04
+    with:
+      artifact_pattern: arkhe-verify-release-assets
+      release_tag: ${{ github.ref_name }}
+      oci_image_name: ${{ needs.docker-image.outputs.oci_image_name }}
+      oci_image_digest: ${{ needs.docker-image.outputs.oci_image_digest }}
