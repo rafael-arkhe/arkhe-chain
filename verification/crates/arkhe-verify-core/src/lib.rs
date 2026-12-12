@@ -16,6 +16,7 @@ pub mod memo_reconciliation;
 pub mod mmr;
 pub mod output_proof;
 pub mod payment;
+pub mod pipeline_receipt;
 pub mod policy;
 pub mod provenance_broker;
 pub mod rbb;
