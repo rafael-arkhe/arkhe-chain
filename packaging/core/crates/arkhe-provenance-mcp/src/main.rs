@@ -212,6 +212,46 @@ async fn main() -> anyhow::Result<()> {
                 }
                 _ => None,
             };
+            let mut payment_links = std::collections::BTreeMap::new();
+            if let Ok(raw_links) = std::env::var("ARKHE_STRIPE_PAYMENT_LINKS") {
+                if !raw_links.trim().is_empty() {
+                    let parsed: std::collections::BTreeMap<String, String> =
+                        serde_json::from_str(&raw_links).map_err(|e| {
+                            anyhow::anyhow!("invalid ARKHE_STRIPE_PAYMENT_LINKS JSON: {e}")
+                        })?;
+                    payment_links.extend(parsed);
+                }
+            }
+            for (tier, env_key) in [
+                ("starter", "ARKHE_STRIPE_PAYMENT_LINK_STARTER"),
+                ("pro", "ARKHE_STRIPE_PAYMENT_LINK_PRO"),
+                ("enterprise", "ARKHE_STRIPE_PAYMENT_LINK_ENTERPRISE"),
+            ] {
+                if let Ok(url) = std::env::var(env_key) {
+                    if !url.is_empty() {
+                        payment_links.insert(tier.to_string(), url);
+                    }
+                }
+            }
+            let customer_portal_url = std::env::var("ARKHE_STRIPE_CUSTOMER_PORTAL_URL")
+                .ok()
+                .filter(|v| !v.is_empty());
+
+            // Fail fast on invalid Stripe Payment Link or Customer Portal URLs even before binding.
+            for (tier, url) in &payment_links {
+                if !arkhe_platform::ALLOWED_PLAN_TIERS.contains(&tier.as_str()) {
+                    anyhow::bail!(
+                        "unsupported payment link tier '{tier}'; expected one of starter, pro, enterprise"
+                    );
+                }
+                arkhe_platform::validate_stripe_hosted_url(url)
+                    .map_err(|e| anyhow::anyhow!("invalid payment link for tier '{tier}': {e}"))?;
+            }
+            if let Some(portal_url) = &customer_portal_url {
+                arkhe_platform::validate_stripe_hosted_url(portal_url)
+                    .map_err(|e| anyhow::anyhow!("invalid ARKHE_STRIPE_CUSTOMER_PORTAL_URL: {e}"))?;
+            }
+
             let stripe_billing = match std::env::var("ARKHE_STRIPE_WEBHOOK_SECRET") {
                 Ok(secret) if !secret.is_empty() => {
                     let cfg = arkhe_platform::StripeBillingConfig {
@@ -227,13 +267,53 @@ async fn main() -> anyhow::Result<()> {
                             .and_then(|v| v.parse().ok())
                             .unwrap_or(100),
                         webhook_tolerance_seconds: 300,
+                        payment_links,
+                        customer_portal_url,
                     };
                     cfg.validate()?;
                     Some(cfg)
                 }
                 _ => None,
             };
+            let stripe_checkout = match std::env::var("ARKHE_STRIPE_SECRET_KEY") {
+                Ok(secret_key) if !secret_key.is_empty() => {
+                    let allowed_redirect_origins: Vec<String> =
+                        std::env::var("ARKHE_BILLING_ALLOWED_REDIRECT_ORIGINS")
+                            .unwrap_or_default()
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                    let cfg = arkhe_platform::StripeCheckoutConfig {
+                        api_base_url: std::env::var("ARKHE_STRIPE_API_BASE_URL")
+                            .ok()
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or_else(|| arkhe_platform::DEFAULT_STRIPE_API_BASE_URL.into()),
+                        secret_key,
+                        allowed_redirect_origins,
+                        starter_price_id: std::env::var("ARKHE_STRIPE_PRICE_STARTER")
+                            .unwrap_or_else(|_| "price_starter".into()),
+                        pro_price_id: std::env::var("ARKHE_STRIPE_PRICE_PRO")
+                            .unwrap_or_else(|_| "price_pro".into()),
+                        enterprise_price_id: std::env::var("ARKHE_STRIPE_PRICE_ENTERPRISE")
+                            .unwrap_or_else(|_| "price_enterprise".into()),
+                    };
+                    cfg.validate()?;
+                    Some(cfg)
+                }
+                _ => None,
+            };
+            let stripe_client: Option<
+                std::sync::Arc<dyn arkhe_provenance_mcp::StripeApiClient>,
+            > = match &stripe_checkout {
+                Some(cfg) => Some(std::sync::Arc::new(
+                    arkhe_provenance_mcp::HttpStripeClient::from_config(cfg)?,
+                )),
+                None => None,
+            };
             let billing_ledger = if stripe_billing.is_some()
+                || stripe_checkout.is_some()
                 || std::env::var("ARKHE_BILLING_LEDGER").is_ok_and(|v| v == "1" || v == "true")
             {
                 Some(std::sync::Arc::new(arkhe_platform::BillingLedger::new()))
@@ -272,6 +352,8 @@ async fn main() -> anyhow::Result<()> {
                         revocations,
                         rate_limiter,
                         stripe_billing,
+                        stripe_checkout,
+                        stripe_client,
                         billing_ledger,
                         metrics: std::sync::Arc::new(
                             arkhe_provenance_mcp::MetricsRegistry::default(),
