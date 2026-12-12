@@ -691,6 +691,7 @@ dependencies = [
  "arkhe-metacognition",
  "arkhe-perception",
  "arkhe-rag",
+ "arkhe-safety-daemon",
  "arkhe-sql",
  "arkhe-verify-core",
  "arkhe-world-model",

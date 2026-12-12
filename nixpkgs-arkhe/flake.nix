@@ -30,7 +30,7 @@
         pkgs:
         pkgs.callPackage ./lib/toolchain.nix {
           rust-bin = rust-overlay.lib.mkRustBin { } pkgs;
-          toolchainFile = ./source/rust-toolchain.toml;
+          toolchainFile = ../rust-toolchain.toml;
         };
 
       setFor =

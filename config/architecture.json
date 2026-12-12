@@ -277,13 +277,6 @@
       "authority": false
     },
     {
-      "id": "history",
-      "path": "archive",
-      "layer": "history",
-      "status": "excluded-from-active-build",
-      "authority": false
-    },
-    {
       "id": "chladni-dashboard",
       "path": "apps/chladni-dashboard",
       "layer": "surface",

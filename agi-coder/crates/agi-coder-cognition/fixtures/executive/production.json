@@ -1,6 +1,0 @@
-{
-  "goal": "Build agi.exe",
-  "completed": ["design", "implement", "test", "audit", "deploy"],
-  "production": true,
-  "editor": false
-}

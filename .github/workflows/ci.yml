@@ -421,6 +421,16 @@ jobs:
       - name: Run pt-BR hygiene checker
         run: python3 tools/scripts/check_ptbr_hygiene.py
 
+  repo-hygiene:
+    name: Repository Hygiene Guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: {persist-credentials: false}
+      - name: Run repository hygiene guard
+        run: python3 tools/scripts/check_repo_hygiene.py
+
   postgres-wormgraph-runtime:
     runs-on: ubuntu-latest
     timeout-minutes: 30

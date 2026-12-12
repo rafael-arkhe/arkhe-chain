@@ -424,6 +424,8 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
             executor: Arc::new(CountingExecutor(exec_calls.clone())),
         })),
         federation: None,
+        cognition_bridge: None,
+        formal_verifier: None,
     }));
 
     // Admit analysis record & human review attestation in PgWormGraph.
