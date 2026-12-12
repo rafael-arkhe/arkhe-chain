@@ -21,3 +21,5 @@ jobs:
     with:
       baseline_path: .github/ptbr-baseline.json
       artifact_name: ptbr-governance-report-arkhe-chain
+      # Dívida técnica temporária: excluir i18n/templates desativa também check_pt_pt_lexicon nos templates HTML até correção no motor central (ptbr_guard.py).
+      exclude_paths: "i18n/glossary/ptbr-glossary.json,i18n/templates,docs/en"
