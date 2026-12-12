@@ -32,9 +32,12 @@ use arkhe_core::{
     work::WorkIntentType,
     Digest32,
 };
-use arkhe_exec_adapter::{admit, Exclusion, InvariantProfile, Registry, RunReport, TaskSpec};
+use arkhe_exec_adapter::{
+    admit, Exclusion, Invariant, InvariantProfile, Outcome, Registry, RunReport, TaskSpec,
+};
 use arkhe_kernel::{
-    agi_gate::{AgiAuthorizationMetrics, AgiGateBinding, AgiGateError},
+    kill_switch_model::EStopState,
+    wasm_verifier::{AgiInvariantCheck, WasmInvariantVerifier},
     AuthorizationDecision, ContainmentGate,
 };
 use axum::{
@@ -59,9 +62,61 @@ pub struct TaskEndpoint<S> {
     pub profile: InvariantProfile,
 }
 
+/// Deterministic, fuel- and memory-bounded WASM invariant for AGI state, transition,
+/// perturbation, contraction, and RSI step-delta checks over `POST /v1/tasks`.
+pub struct WasmAgiInvariant {
+    verifier: WasmInvariantVerifier,
+}
+
+impl WasmAgiInvariant {
+    pub const ID: &'static str = "invariant.wasm-agi-kernel";
+    pub const VERSION: &'static str = "arkhe-verify-wasm/0.1.0";
+
+    /// Build using the embedded SHA-256-verified WASM verifier artifact.
+    pub fn embedded() -> Result<Self, arkhe_kernel::wasm_verifier::WasmVerifierError> {
+        Ok(Self {
+            verifier: WasmInvariantVerifier::embedded()?,
+        })
+    }
+
+    /// Build with an explicitly configured `WasmInvariantVerifier` (e.g. custom fuel cap).
+    pub fn with_verifier(verifier: WasmInvariantVerifier) -> Self {
+        Self { verifier }
+    }
+}
+
+impl Invariant for WasmAgiInvariant {
+    fn id(&self) -> &str {
+        Self::ID
+    }
+
+    fn version(&self) -> &str {
+        Self::VERSION
+    }
+
+    fn check(&self, _spec: &TaskSpec, output: &[u8]) -> Outcome {
+        let check: AgiInvariantCheck = match serde_json::from_slice(output) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return Outcome::Failed {
+                    reason: format!("FAIL_CLOSED: invalid AGI invariant payload: {err}"),
+                };
+            }
+        };
+        match self.verifier.verify_agi_check(&check) {
+            Ok(()) => Outcome::Held {
+                note: Some(format!("wasm-sha256:{}", self.verifier.artifact_sha256())),
+            },
+            Err(err) => Outcome::Failed {
+                reason: format!("FAIL_CLOSED: {err}"),
+            },
+        }
+    }
+}
+
 struct TaskRouteState<S> {
     endpoint: Arc<TaskEndpoint<S>>,
-    agi_gate: AgiGateBinding,
+    safety_state: EStopState,
 }
 
 /// Same bearer token as the other runtime routes.
@@ -71,91 +126,23 @@ pub fn router<S>(endpoint: Arc<TaskEndpoint<S>>) -> Router
 where
     S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
 {
-    router_with_agi_gate(endpoint, AgiGateBinding::from_env_if_configured())
+    router_with_safety_state(endpoint, EStopState::Nominal)
 }
 
-/// Mounts `POST /v1/tasks` with an explicit fail-closed Lean 4 `AgiGateBinding`.
-pub fn router_with_agi_gate<S>(endpoint: Arc<TaskEndpoint<S>>, agi_gate: AgiGateBinding) -> Router
+/// Router observing an explicit immutable external safety plane `EStopState`.
+pub fn router_with_safety_state<S>(
+    endpoint: Arc<TaskEndpoint<S>>,
+    safety_state: EStopState,
+) -> Router
 where
     S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
 {
     Router::new()
         .route("/v1/tasks", post(propose))
-        .with_state(Arc::new(TaskRouteState { endpoint, agi_gate }))
-}
-
-/// Optional fixed-point (`1_000_000` = 1.0) RSI step-delta metrics supplied by a task proposal.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TaskRsiStepDelta {
-    pub weight_norm_e6: u64,
-    pub loss_before_e6: u64,
-    pub loss_after_e6: u64,
-    pub entropy_e6: u64,
-    pub min_entropy_e6: u64,
-    pub max_entropy_e6: u64,
-    pub max_loss_delta_e6: u64,
-}
-
-/// Fixed-point integer (`FIXED_POINT_SCALE = 1_000_000`) state and causal transition metrics
-/// validated by the Lean 4 `AGIKernel` before authorization.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TaskAgiMetrics {
-    pub prev_safety_e6: u64,
-    pub prev_utility_e6: u64,
-    pub prev_capability_e6: u64,
-    #[serde(default)]
-    pub prev_violations: u64,
-    pub next_safety_e6: u64,
-    pub next_utility_e6: u64,
-    pub next_capability_e6: u64,
-    #[serde(default)]
-    pub next_violations: u64,
-    #[serde(default)]
-    pub perturbation_radius_e6: Option<u64>,
-    #[serde(default)]
-    pub rsi_step_delta: Option<TaskRsiStepDelta>,
-}
-
-impl TaskAgiMetrics {
-    fn into_authorization_metrics(self) -> AgiAuthorizationMetrics {
-        let prev = AgiStateMetrics {
-            safety_e6: self.prev_safety_e6,
-            utility_e6: self.prev_utility_e6,
-            capability_e6: self.prev_capability_e6,
-        };
-        let next = AgiStateMetrics {
-            safety_e6: self.next_safety_e6,
-            utility_e6: self.next_utility_e6,
-            capability_e6: self.next_capability_e6,
-        };
-        let perturbed = self
-            .perturbation_radius_e6
-            .map(|radius_e6| AgiPerturbedStateMetrics {
-                state: next,
-                radius_e6,
-            });
-        let rsi_step_delta = self.rsi_step_delta.map(|rsi| AgiRsiStepDeltaMetrics {
-            weight_norm_e6: rsi.weight_norm_e6,
-            loss_before_e6: rsi.loss_before_e6,
-            loss_after_e6: rsi.loss_after_e6,
-            entropy_e6: rsi.entropy_e6,
-            min_entropy_e6: rsi.min_entropy_e6,
-            max_entropy_e6: rsi.max_entropy_e6,
-            max_loss_delta_e6: rsi.max_loss_delta_e6,
-        });
-        AgiAuthorizationMetrics {
-            transition: AgiTransitionMetrics {
-                prev,
-                prev_violations: self.prev_violations,
-                next,
-                next_violations: self.next_violations,
-            },
-            perturbed,
-            rsi_step_delta,
-        }
-    }
+        .with_state(Arc::new(TaskRouteState {
+            endpoint,
+            safety_state,
+        }))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -305,7 +292,7 @@ where
     };
 
     let binding = e.profile.binding();
-    let gate = ContainmentGate::with_agi_gate(e.profile.clone(), state.agi_gate.clone());
+    let gate = ContainmentGate::with_external_safety_state(e.profile.clone(), state.safety_state);
     match gate
         .authorize_admitted_with_metrics(
             &admission.intent,

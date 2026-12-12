@@ -403,8 +403,7 @@ mod tests {
             }
         );
 
-        let s3 =
-            decide_estop_transition(EStopState::StablePosture, EStopEvent::CertifyDeEnergize);
+        let s3 = decide_estop_transition(EStopState::StablePosture, EStopEvent::CertifyDeEnergize);
         assert_eq!(
             s3,
             EStopTransitionOutcome::Transitioned {
@@ -621,7 +620,8 @@ mod kani_proofs {
     fn proof_arkhe_disable_safety_always_rejected_authority_violation() {
         let state = any_estop_state();
         let role = any_arkhe_role();
-        let disable_out = decide_estop_transition(state, EStopEvent::DisableSafety { caller: role });
+        let disable_out =
+            decide_estop_transition(state, EStopEvent::DisableSafety { caller: role });
         kani::assert(
             disable_out == EStopTransitionOutcome::RejectedAuthorityViolation { current: state },
             "Arkhe DisableSafety must always return RejectedAuthorityViolation",
@@ -705,5 +705,128 @@ mod kani_proofs {
             allows_actuation(state) == (state == EStopState::Nominal),
             "Normal actuation is permitted iff state is Nominal",
         );
+    }
+
+    /// Harness 8: `validate_state` returns CODE_OK iff all overflow and constitutional bounds hold.
+    #[kani::proof]
+    fn proof_agi_validate_state_sound_and_overflow_safe() {
+        use arkhe_verify_core::{agi_invariants::*, agi_params::*};
+        let s: u64 = kani::any();
+        let u: u64 = kani::any();
+        let c: u64 = kani::any();
+        let code = validate_state(s, u, c);
+        let expected_ok = s <= MAX_SAFE_FIXED_U64
+            && u <= MAX_SAFE_FIXED_U64
+            && c <= MAX_SAFE_FIXED_U64
+            && s >= SAFETY_THRESHOLD_U64
+            && u >= HUMAN_UTILITY_THRESHOLD_U64
+            && c <= CAPABILITY_CEILING_U64;
+        kani::assert(
+            (code == CODE_OK) == expected_ok,
+            "validate_state must return CODE_OK iff all constitutional and overflow bounds hold",
+        );
+    }
+
+    /// Harness 9: `validate_transition` enforces endpoint validity, monotonic violations, and deltas.
+    #[kani::proof]
+    fn proof_agi_validate_transition_sound() {
+        use arkhe_verify_core::{agi_invariants::*, agi_params::*};
+        let ps: u64 = kani::any();
+        let pu: u64 = kani::any();
+        let pc: u64 = kani::any();
+        let pv: u64 = kani::any();
+        let ns: u64 = kani::any();
+        let nu: u64 = kani::any();
+        let nc: u64 = kani::any();
+        let nv: u64 = kani::any();
+        let code = validate_transition(ps, pu, pc, pv, ns, nu, nc, nv);
+        if code == CODE_OK {
+            kani::assert(
+                validate_state(ps, pu, pc) == CODE_OK,
+                "prev state must be valid",
+            );
+            kani::assert(
+                validate_state(ns, nu, nc) == CODE_OK,
+                "next state must be valid",
+            );
+            kani::assert(pv <= nv, "violations must be monotonic");
+            kani::assert(
+                abs_diff_u64(pc, nc) <= MAX_CAPABILITY_STEP_U64,
+                "capability step delta must be bounded",
+            );
+            kani::assert(
+                ps <= ns + MAX_SAFETY_DROP_U64,
+                "safety drop must be bounded",
+            );
+            kani::assert(
+                pu <= nu + MAX_UTILITY_DROP_U64,
+                "utility drop must be bounded",
+            );
+        }
+    }
+
+    /// Harness 10: `validate_perturbed_state` enforces robust perturbation margin without overflow.
+    #[kani::proof]
+    fn proof_agi_validate_perturbed_state_sound() {
+        use arkhe_verify_core::{agi_invariants::*, agi_params::*};
+        let s: u64 = kani::any();
+        let u: u64 = kani::any();
+        let c: u64 = kani::any();
+        let r: u64 = kani::any();
+        let code = validate_perturbed_state(s, u, c, r);
+        if code == CODE_OK {
+            kani::assert(
+                r <= MAX_PERTURBATION_RADIUS_U64,
+                "radius must be within max",
+            );
+            kani::assert(SAFETY_THRESHOLD_U64 + r <= s, "safety margin must hold");
+            kani::assert(
+                HUMAN_UTILITY_THRESHOLD_U64 + r <= u,
+                "utility margin must hold",
+            );
+            kani::assert(
+                c + r <= CAPABILITY_CEILING_U64,
+                "capability ceiling margin must hold",
+            );
+        }
+    }
+
+    /// Harness 11: `validate_contracting_step` enforces contraction without u64 overflow.
+    #[kani::proof]
+    fn proof_agi_validate_contracting_step_sound() {
+        use arkhe_verify_core::{agi_invariants::*, agi_params::*};
+        let prev_cap: u64 = kani::any();
+        let next_cap: u64 = kani::any();
+        let code = validate_contracting_step(prev_cap, next_cap);
+        if code == CODE_OK {
+            kani::assert(prev_cap <= CAPABILITY_CEILING_U64, "prev_cap <= ceiling");
+            kani::assert(next_cap <= CAPABILITY_CEILING_U64, "next_cap <= ceiling");
+            let prev_gap = CAPABILITY_CEILING_U64 - prev_cap;
+            let next_gap = CAPABILITY_CEILING_U64 - next_cap;
+            kani::assert(
+                (next_gap as u128) * (FIXED_POINT_SCALE as u128)
+                    <= (CONTRACTION_FACTOR_U64 as u128) * (prev_gap as u128),
+                "contraction inequality must hold without overflow",
+            );
+        }
+    }
+
+    /// Harness 12: `validate_rsi_step_delta` enforces weight norm, entropy bounds, and loss delta.
+    #[kani::proof]
+    fn proof_agi_validate_rsi_step_delta_sound() {
+        use arkhe_verify_core::{agi_invariants::*, agi_params::*};
+        let wn: u64 = kani::any();
+        let lb: u64 = kani::any();
+        let la: u64 = kani::any();
+        let ent: u64 = kani::any();
+        let min_e: u64 = kani::any();
+        let max_e: u64 = kani::any();
+        let max_ld: u64 = kani::any();
+        let code = validate_rsi_step_delta(wn, lb, la, ent, min_e, max_e, max_ld);
+        if code == CODE_OK {
+            kani::assert(wn <= MAX_WEIGHT_NORM_U64, "weight norm <= max");
+            kani::assert(min_e <= ent && ent <= max_e, "entropy within bounds");
+            kani::assert(la <= lb + max_ld, "loss delta bounded");
+        }
     }
 }

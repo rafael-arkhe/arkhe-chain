@@ -1,3 +1,0 @@
-[alias]
-check-all = "clippy --locked --workspace --all-targets -- -D warnings"
-agi = "run -p agi-coder-cli --"

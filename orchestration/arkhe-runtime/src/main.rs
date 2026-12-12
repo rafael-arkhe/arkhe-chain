@@ -1,3 +1,4 @@
+use arkhe_cognition_bridge::{BridgeConfig, PythonCognitionBridge};
 use arkhe_core::CanonicalEncode;
 use arkhe_kernel::ContainmentGate;
 use arkhe_runtime::{
@@ -6,8 +7,11 @@ use arkhe_runtime::{
         self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
         PgBrokerDispatchEnqueue,
     },
+    exec_dispatch::ExecAdapterCapabilityExecutor,
+    lean_bridge::ConstitutionalLeanVerifier,
+    pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
     policy::load_runtime_policy_from_env,
-    server::{build_router, LiveState},
+    server::{build_router, LiveDispatchPipeline, LiveState},
     Runtime,
 };
 use arkhe_verify_core::absence::ExpectationSpec;
@@ -127,31 +131,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         token: token.clone(),
         actor: actor.clone(),
     }));
+    let initial_kill_switch_mode = match env::var("ARKHE_DISPATCH_INITIAL_MODE")
+        .ok()
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("open") => PgInitialKillSwitchMode::Open,
+        _ => PgInitialKillSwitchMode::Halted,
+    };
+    let dispatch_journal = Arc::new(
+        PgDispatchJournal::connect(&dispatch_db_url, &tenant_id, initial_kill_switch_mode)
+            .await
+            .map_err(std::io::Error::other)?,
+    );
+    let dispatch_executor = Arc::new(ExecAdapterCapabilityExecutor::default_with_store(
+        store.clone(),
+    ));
+    let dispatch_pipeline = Arc::new(LiveDispatchPipeline {
+        journal: dispatch_journal,
+        executor: dispatch_executor,
+    });
+    let cognition_bridge = PythonCognitionBridge::new(BridgeConfig::default());
+    let formal_verifier = ConstitutionalLeanVerifier::from_env();
+
     let api_token_for_mount = token.clone();
     let actor_for_mount = actor.clone();
     let store_for_mount = store.clone();
-    // Fail-closed startup: verify SHA-256 and FIXED_POINT_SCALE of libllm__agi_AGIKernel.{so,dylib}
-    // before accepting any HTTP request or authorizing any transition.
-    let agi_gate = arkhe_kernel::agi_gate::AgiInvariantGate::load_verified_from_env()
-        .map_err(|err| std::io::Error::other(format!("fail-closed AGIKernel startup error: {err}")))?;
-    println!(
-        "Loaded Lean 4 AGIKernel (scale={}, sha256={})",
-        agi_gate.fixed_point_scale(),
-        agi_gate.verified_sha256()
-    );
+    let capability_checker = Arc::new(arkhe_kernel::UnixSocketCapabilityChecker::from_env());
     let state = Arc::new(LiveState {
         runtime: Runtime {
-            gate: ContainmentGate::with_agi_gate(
-                policy_resolver,
-                arkhe_kernel::agi_gate::AgiGateBinding::Enforced(agi_gate),
-            ),
+            gate: ContainmentGate::new(policy_resolver).with_capability_checker(capability_checker),
         },
         store,
         policy,
         token,
         actor,
         retention: retention_policy,
-        dispatch: None,
+        dispatch: Some(dispatch_pipeline),
+        cognition_bridge: Some(cognition_bridge),
+        formal_verifier: Some(formal_verifier),
     });
     let app = build_router(state).merge(control_plane_routes);
 
