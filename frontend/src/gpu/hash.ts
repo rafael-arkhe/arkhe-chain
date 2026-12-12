@@ -1,6 +1,22 @@
-import { detectBackend, initWebGPU } from './backend';
-import blake3WGSL from './shaders/blake3.wgsl?raw';
+import { detectBackend } from './backend';
+import { WebGPUHasher } from './webgpuHasher';
 import { hash as blake3WasmHash } from 'blake3-wasm-rs';
+
+let sharedHasher: WebGPUHasher | null = null;
+
+function getSharedHasher(): WebGPUHasher {
+  if (!sharedHasher) {
+    sharedHasher = new WebGPUHasher();
+  }
+  return sharedHasher;
+}
+
+export function disposeWebGPUHasher(): void {
+  if (sharedHasher) {
+    sharedHasher.dispose();
+    sharedHasher = null;
+  }
+}
 
 export async function computeHash(data: Uint8Array): Promise<{ hash: Uint8Array; timeMs: number; backend: string }> {
   const backend = await detectBackend();
