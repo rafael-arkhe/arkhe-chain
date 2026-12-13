@@ -42,8 +42,13 @@ use x509_ocsp::{
 /// Default ICP-Brasil certificate policy OID prefix (`2.16.76.1.`, ITI/ICP-Brasil arc).
 pub const ICP_BRASIL_POLICY_OID_PREFIX: &str = "2.16.76.1.";
 
-/// Bundled ITI ICP-Brasil AC-Raiz root CA PEM bundle.
-pub const BUNDLED_ICP_BRASIL_ROOTS_PEM: &str = include_str!("../certs/icp-brasil-ac-raiz.pem");
+/// Official ITI ICP-Brasil AC-Raiz root CA PEM certificates (`v5`, `v10`, `v11`, `v12`).
+pub const BUNDLED_ICP_BRASIL_ROOT_PEMS: &[&str] = &[
+    include_str!("../certs/ICP-Brasilv5.pem"),
+    include_str!("../certs/ICP-Brasilv10.pem"),
+    include_str!("../certs/ICP-Brasilv11.pem"),
+    include_str!("../certs/ICP-Brasilv12.pem"),
+];
 
 const MAX_PEM_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -191,8 +196,8 @@ impl Default for TrustAnchorStore {
 impl TrustAnchorStore {
     /// Creates an empty trust anchor store (intended for explicit programmatic pinning
     /// and deterministic tests). For production ICP-Brasil validation, prefer
-    /// [`TrustAnchorStore::icp_brasil_default`] or
-    /// [`TrustAnchorStore::load_icp_brasil_or_override`].
+    /// [`TrustAnchorStore::bundled_icp_brasil`] or
+    /// [`TrustAnchorStore::with_override_or_default`].
     pub fn new() -> Self {
         Self::empty()
     }
@@ -250,24 +255,70 @@ impl TrustAnchorStore {
         Self::from_pem_bundle(&bytes)
     }
 
-    /// Loads the bundled ITI ICP-Brasil AC-Raiz root CA certificates.
-    /// Fails closed if the bundled PEM file has not been populated.
-    pub fn icp_brasil_default() -> Result<Self, CertificateError> {
-        Self::from_pem_bundle(BUNDLED_ICP_BRASIL_ROOTS_PEM.as_bytes()).map_err(|err| {
-            CertificateError::UntrustedChain(format!(
-                "bundled ITI ICP-Brasil AC-Raiz roots unavailable ({err}); populate certs/icp-brasil-ac-raiz.pem via scripts/fetch-icp-brasil-roots.sh or pass an operator override path"
-            ))
-        })
+    /// Loads root CA trust anchors from an operator-supplied override file or directory.
+    /// When `path` is a directory, loads all `.pem`, `.crt`, and `.cer` files in sorted order.
+    pub fn from_override_path(path: &Path) -> Result<Self, CertificateError> {
+        if path.is_dir() {
+            let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(path)
+                .map_err(|err| {
+                    CertificateError::UntrustedChain(format!(
+                        "failed to read root CA directory {}: {err}",
+                        path.display()
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| {
+                    CertificateError::UntrustedChain(format!(
+                        "failed to list root CA directory {}: {err}",
+                        path.display()
+                    ))
+                })?
+                .into_iter()
+                .map(|entry| entry.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| {
+                                ext.eq_ignore_ascii_case("pem")
+                                    || ext.eq_ignore_ascii_case("crt")
+                                    || ext.eq_ignore_ascii_case("cer")
+                            })
+                })
+                .collect();
+            entries.sort();
+
+            let mut store = Self::empty();
+            for file in entries {
+                let loaded = Self::from_pem_file(&file)?;
+                for root in loaded.roots {
+                    store.roots.push(root);
+                }
+            }
+            if store.is_empty() {
+                return Err(CertificateError::UntrustedChain(format!(
+                    "root CA directory {} contains no valid certificates",
+                    path.display()
+                )));
+            }
+            return Ok(store);
+        }
+        Self::from_pem_file(path)
     }
 
-    /// Loads root CA trust anchors from an operator-supplied override PEM file if provided,
-    /// otherwise loads the bundled ITI ICP-Brasil AC-Raiz root CA certificates.
-    pub fn load_icp_brasil_or_override(
+    /// Loads the bundled ITI ICP-Brasil AC-Raiz root CA certificates.
+    pub fn icp_brasil_default() -> Result<Self, CertificateError> {
+        Self::bundled_icp_brasil()
+    }
+
+    /// Loads root CA trust anchors from an operator-supplied override path (file or directory)
+    /// if provided, otherwise loads the bundled ITI ICP-Brasil AC-Raiz root CA certificates.
+    pub fn with_override_or_default(
         override_path: Option<&Path>,
     ) -> Result<Self, CertificateError> {
         match override_path {
-            Some(path) => Self::from_pem_file(path),
-            None => Self::icp_brasil_default(),
+            Some(path) => Self::from_override_path(path),
+            None => Self::bundled_icp_brasil(),
         }
     }
 
@@ -304,6 +355,13 @@ impl TrustAnchorStore {
 
     pub fn root_count(&self) -> usize {
         self.roots.len()
+    }
+
+    pub fn root_fingerprints(&self) -> Vec<[u8; 32]> {
+        self.roots
+            .iter()
+            .map(|root| certificate_sha256(&root.der))
+            .collect()
     }
 
     pub fn intermediate_count(&self) -> usize {
@@ -378,7 +436,7 @@ pub fn verify_certificate_for_registration(
 
     // Verify revocation status for leaf and every intermediate CA (fails closed)
     // and compute the minimum `good_until` across the entire chain.
-    let mut min_good_until = u64::MAX;
+    let mut earliest_good_until: Option<u64> = None;
     for (subject, issuer) in chain_links {
         let subject_fp = certificate_sha256(&subject.der);
         let revocation_input = RevocationCheckInput {
@@ -394,7 +452,9 @@ pub fn verify_certificate_for_registration(
         if decision.good_until <= now {
             return Err(CertificateError::TrustNotChecked);
         }
-        min_good_until = min_good_until.min(decision.good_until);
+        earliest_good_until = Some(
+            earliest_good_until.map_or(decision.good_until, |cur| cur.min(decision.good_until)),
+        );
     }
 
     Ok(Registration {
@@ -405,7 +465,7 @@ pub fn verify_certificate_for_registration(
         valid_from,
         valid_until,
         chain_checked: true,
-        revocation_good_until: Some(min_good_until),
+        revocation_good_until: Some(revocation_good_until),
         revoked: false,
     })
 }
@@ -1401,20 +1461,20 @@ impl RevocationSource for HttpOcspRevocationSource {
     }
 }
 
-/// Fail-closed live revocation checker (`x509` + `psp-http` features) that queries
-/// OCSP responder URLs from `AuthorityInfoAccess` first (verified with [`verify_ocsp`])
-/// and falls back to CRL Distribution Points (`CRLDistributionPoints`, verified with
-/// [`verify_crl`]) when no OCSP URL is present or the OCSP responder is unreachable.
+/// Fail-closed live [`RevocationChecker`] (`x509` + `psp-http` features) that extracts
+/// AIA (`id-ad-ocsp`) and CDP (`cRLDistributionPoints`) URLs from each certificate in the
+/// chain, queries OCSP first (verified with [`verify_ocsp`]), and falls back to CRL
+/// (verified with [`verify_crl`]) only when OCSP endpoints are absent or unreachable.
 ///
 /// Cryptographically verified OCSP `Revoked`, `Unknown`, or expired `nextUpdate`
 /// responses fail closed immediately without falling back to a potentially stale CRL.
 #[cfg(feature = "psp-http")]
-pub struct OcspWithCrlFallbackChecker {
+pub struct HttpOcspCrlRevocationChecker {
     agent: ureq::Agent,
 }
 
 #[cfg(feature = "psp-http")]
-impl OcspWithCrlFallbackChecker {
+impl HttpOcspCrlRevocationChecker {
     pub fn new(timeout: std::time::Duration) -> Result<Self, CertificateError> {
         let agent = build_revocation_http_agent(timeout)?;
         Ok(Self { agent })
@@ -1422,7 +1482,7 @@ impl OcspWithCrlFallbackChecker {
 }
 
 #[cfg(feature = "psp-http")]
-impl RevocationChecker for OcspWithCrlFallbackChecker {
+impl RevocationChecker for HttpOcspCrlRevocationChecker {
     fn check_revocation(
         &self,
         input: &RevocationCheckInput<'_>,
@@ -1460,7 +1520,7 @@ impl RevocationChecker for OcspWithCrlFallbackChecker {
         if crl_urls.is_empty() {
             return Err(last_ocsp_err.unwrap_or_else(|| {
                 CertificateError::RevocationCheckFailed(
-                    "certificate has neither AIA OCSP nor CDP CRL URLs".into(),
+                    "certificate has neither AIA OCSP nor CDP CRL HTTP(S) URLs".into(),
                 )
             }));
         }

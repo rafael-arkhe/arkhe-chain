@@ -125,10 +125,10 @@ def check_gate0_report(
         zip_sha256=payload["sha256"],
         sigstore_verified=bool(payload["sigstore_verified"]),
         commands_verified=int(payload["verdicts_passed"]),
-        error_codes=list(payload["error_codes"]),
-        error_details=list(payload["error_details"]),
-        errors=list(payload["errors"]),
-        warnings=list(payload["warnings"]),
+        error_codes=list(payload.get("error_codes", [])),
+        error_details=list(payload.get("error_details", [])),
+        errors=[_format_legacy_error(str(e)) for e in payload.get("errors", [])],
+        warnings=list(payload.get("warnings", [])),
     )
 
 

@@ -16,6 +16,7 @@ version = "0.1.0"
 [workspace.dependencies]
 anyhow = "1"
 arkhe-telemetry = { path = "../../kernel/arkhe-telemetry" }
+async-nats = "0.40"
 axum = "0.8"
 blake3 = "1.5"
 chrono = { version = "0.4", features = ["serde"] }
