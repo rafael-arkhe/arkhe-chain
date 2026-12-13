@@ -1,4 +1,4 @@
-use crate::receipt::{AfirReceipt, ReceiptError, AFIR_RECEIPT_VERSION};
+use crate::receipt::{AfirReceipt, ReceiptError, AFIR_RECEIPT_VERSION, AFIR_V2_FIPS204_CONTEXT};
 use arkhe_core::Digest32;
 use arkhe_crypto::{MlDsa65KeyPair, MlDsa65PublicKey};
 
@@ -42,7 +42,10 @@ impl AfirSigner {
             &inference_root,
             &self.keypair.public,
         )?;
-        let signature = self.keypair.sign(&payload);
+        let signature = self
+            .keypair
+            .sign_with_context(&payload, AFIR_V2_FIPS204_CONTEXT)
+            .expect("AFIR_V2_FIPS204_CONTEXT is within FIPS 204 255-byte limit");
 
         Ok(AfirReceipt {
             version: AFIR_RECEIPT_VERSION,

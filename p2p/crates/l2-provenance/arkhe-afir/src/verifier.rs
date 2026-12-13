@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::receipt::{AfirReceipt, ReceiptError, AFIR_RECEIPT_VERSION};
+use crate::receipt::{AfirReceipt, ReceiptError, AFIR_RECEIPT_VERSION, AFIR_V2_FIPS204_CONTEXT};
 use arkhe_crypto::MlDsa65PublicKey;
 use serde::{Deserialize, Serialize};
 
@@ -254,7 +254,7 @@ impl AfirVerifier {
             pinned_key,
         )?;
 
-        if !pinned_key.verify(&payload, &receipt.signature) {
+        if !pinned_key.verify_with_context(&payload, &receipt.signature, AFIR_V2_FIPS204_CONTEXT) {
             return Err(VerificationError::InvalidSignature);
         }
 
@@ -377,6 +377,47 @@ mod tests {
         assert!(matches!(
             AfirVerifier::verify_offline(&legacy, &trusted_keys),
             Err(VerificationError::UnsupportedVersion(1))
+        ));
+    }
+
+    #[test]
+    fn test_afir_rejects_legacy_empty_context_signature_without_fallback() {
+        let keypair = MlDsa65KeyPair::generate();
+        let trusted_keys = vec![keypair.public.clone()];
+        let d1 = hash_blake3(b"in");
+        let d2 = hash_blake3(b"out");
+        let d3 = hash_blake3(b"root");
+
+        let payload = AfirReceipt::compute_signing_payload(
+            "sess-empty-ctx",
+            1,
+            TEST_TIMESTAMP,
+            &TEST_NONCE,
+            "cid-1",
+            &d1,
+            &d2,
+            &d3,
+            &keypair.public,
+        )
+        .unwrap();
+        let legacy_empty_sig = keypair.sign_with_context(&payload, b"").unwrap();
+        let receipt = AfirReceipt {
+            version: AFIR_RECEIPT_VERSION,
+            session_id: "sess-empty-ctx".into(),
+            sequence_number: 1,
+            timestamp: TEST_TIMESTAMP,
+            nonce: TEST_NONCE,
+            model_weights_cid: "cid-1".into(),
+            input_digest: d1,
+            output_digest: d2,
+            inference_root: d3,
+            signer_public_key: keypair.public.clone(),
+            signature: legacy_empty_sig,
+        };
+
+        assert!(matches!(
+            AfirVerifier::verify_offline(&receipt, &trusted_keys),
+            Err(VerificationError::InvalidSignature)
         ));
     }
 

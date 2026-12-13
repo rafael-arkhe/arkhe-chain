@@ -13,50 +13,7 @@ use std::collections::HashSet;
 pub const ATTEST_CONTEXT: &[u8] = b"ARKHE_RBB_ATTEST_V1";
 
 /// Registro canônico de contextos FIPS 204 compartilhado com `arkhe-verify-primitives`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Fips204Context {
-    LegacyEmpty,
-    WormgraphV1,
-    EvidentialV2,
-    AfirV2,
-    Rfc0002V1,
-    C2paClaimV1,
-    RbbEvidenceV3,
-    RbbAttestV1,
-}
-
-impl Fips204Context {
-    pub const fn as_bytes(self) -> &'static [u8] {
-        match self {
-            Self::LegacyEmpty => b"",
-            Self::WormgraphV1 => b"arkhe-wormgraph-v1",
-            Self::EvidentialV2 => b"arkhe-evidential-v2",
-            Self::AfirV2 => b"arkhe-afir-v2",
-            Self::Rfc0002V1 => b"arkhe-rfc0002-v1",
-            Self::C2paClaimV1 => b"arkhe-c2pa-claim-v1",
-            Self::RbbEvidenceV3 => MLDSA_CONTEXT,
-            Self::RbbAttestV1 => ATTEST_CONTEXT,
-        }
-    }
-
-    pub fn from_bytes(ctx: &[u8]) -> Option<Self> {
-        match ctx {
-            b"" => Some(Self::LegacyEmpty),
-            b"arkhe-wormgraph-v1" => Some(Self::WormgraphV1),
-            b"arkhe-evidential-v2" => Some(Self::EvidentialV2),
-            b"arkhe-afir-v2" => Some(Self::AfirV2),
-            b"arkhe-rfc0002-v1" => Some(Self::Rfc0002V1),
-            b"arkhe-c2pa-claim-v1" => Some(Self::C2paClaimV1),
-            MLDSA_CONTEXT => Some(Self::RbbEvidenceV3),
-            ATTEST_CONTEXT => Some(Self::RbbAttestV1),
-            _ => None,
-        }
-    }
-
-    pub fn is_registered(ctx: &[u8]) -> bool {
-        Self::from_bytes(ctx).is_some()
-    }
-}
+pub use arkhe_verify_primitives::Fips204Context;
 
 /// Verifica assinatura ML-DSA-65 isolada usando um contexto registrado em [`Fips204Context`].
 pub fn verify_mldsa65(
