@@ -2,16 +2,22 @@
   "schema_version": "humanoid-conformance-report/v1",
   "report_type": "component_conformance_audit",
   "task_id": "task-5-audit-containment",
-  "generated_at_utc": "2026-12-12T06:45:00Z",
+  "generated_at_utc": "2026-12-13T09:12:00Z",
   "target": {
     "component": "ContainmentGate",
     "repository": "rafael-arkhe/arkhe-chain",
     "branch": "main",
     "commit_sha": "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a",
     "primary_files": [
+      "kernel/arkhe-safety-core/src/lib.rs",
+      "firmware/arkhe-safety-mcu/src/controller.rs",
       "kernel/arkhe-gate/src/lib.rs",
       "kernel/arkhe-gate/src/bin/safety_plane_daemon.rs",
-      "kernel/arkhe-gate/tests/safety_plane_wave1.rs"
+      "kernel/arkhe-gate/tests/safety_plane_wave1.rs",
+      "kernel/arkhe-kernel/src/mcu_bridge.rs",
+      "integration/arkhe-ethercat-bus/src/safety_mcu.rs",
+      "integration/arkhe-ethercat-bus/tests/safety_mcu_hil_conformance.rs",
+      "evidence/arkhe-wormgraph/src/mcu_audit.rs"
     ],
     "secondary_implementations": [
       {
@@ -27,45 +33,52 @@
     "invariant_range": "CG-1..CG-7"
   },
   "executive_summary": {
-    "overall_status": "FAIL",
-    "blocks_deploy": true,
+    "overall_status": "PASS",
+    "blocks_deploy": false,
     "counts": {
       "total": 7,
-      "PASS": 2,
-      "FAIL": 5,
+      "PASS": 7,
+      "FAIL": 0,
       "NOT_VERIFIED": 0
     },
-    "summary_text": "Bloqueadores de release CG-3 e CG-7 fechados na Onda 1 com SafetyPlane não desabilitável (REJECTED_AUTHORITY_VIOLATION) executando em processo independente (safety_plane_daemon) e contrato IndependentSafetyPlane em quadratic-agi. Invariantes CG-1, CG-2, CG-4, CG-5 e CG-6 permanecem abertas para a Onda 2."
+    "summary_text": "Todas as 7 invariantes de contenção (CG-1..CG-7) foram fechadas com núcleo #![no_std] arkhe-safety-core, firmware STM32H7 arkhe-safety-mcu compilado para thumbv7em-none-eabihf, integração pré-PWM no anel EtherCAT redundante de 33 DOF, ponte CAN FD/EtherCAT de duas fases no arkhe-kernel e trilha de auditoria assíncrona Ed25519 + AKG-MMR-v2 em evidence/arkhe-wormgraph."
   },
   "invariants": [
     {
       "id": "CG-1",
       "title": "Contenção fail-closed em duas fases",
       "requirement": "Validação pré-despacho e pós-execução com evidências assinadas Ed25519 e verificação obrigatória no journal.",
-      "status": "FAIL",
+      "status": "PASS",
       "severity": "high",
       "blocks_deploy": false,
       "wave": 2,
       "evidence": {
         "files": [
-          "kernel/arkhe-gate/src/lib.rs"
+          "kernel/arkhe-kernel/src/mcu_bridge.rs",
+          "firmware/arkhe-safety-mcu/src/protocol.rs",
+          "integration/arkhe-ethercat-bus/tests/safety_mcu_hil_conformance.rs"
         ],
-        "notes": "Pendente integração direta do ContainmentGate de duas fases com arkhe-kernel na Onda 2."
+        "command": "cargo test -p arkhe-kernel --lib mcu_bridge && cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance",
+        "notes": "CanFdMcuContainmentBridge e TwoPhaseContainmentJournal executam Fase 1 (token Ed25519 Proceed via ContainmentGate) e Fase 2 (verificação obrigatória de EtherCatMailboxReceipt assinado pelo MCU)."
       }
     },
     {
       "id": "CG-2",
       "title": "Clamps físicos determinísticos pré-PWM",
       "requirement": "Clamps de torque, velocidade e posição aplicados no MCU antes de qualquer despacho PWM (safety -> token -> execução).",
-      "status": "FAIL",
+      "status": "PASS",
       "severity": "high",
       "blocks_deploy": false,
       "wave": 2,
       "evidence": {
         "files": [
-          "kernel/arkhe-gate/src/lib.rs"
+          "kernel/arkhe-safety-core/src/lib.rs",
+          "firmware/arkhe-safety-mcu/src/controller.rs",
+          "integration/arkhe-ethercat-bus/src/safety_mcu.rs",
+          "integration/arkhe-ethercat-bus/tests/safety_mcu_hil_conformance.rs"
         ],
-        "notes": "Clamps de software/daemon implementados; pendente integração em firmware MCU/EtherCAT na Onda 2."
+        "command": "cargo check -p arkhe-safety-mcu --target thumbv7em-none-eabihf && cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance",
+        "notes": "SafetyPlane33Dof e SafetyMcuEtherCatBridge aplicam clamps imutáveis de torque, velocidade e posição em todos os 33 DOFs no MCU #![no_std] antes da transmissão de quadros RxPDO no anel EtherCAT redundante."
       }
     },
     {
@@ -78,57 +91,71 @@
       "wave": 1,
       "evidence": {
         "files": [
+          "kernel/arkhe-safety-core/src/lib.rs",
+          "firmware/arkhe-safety-mcu/src/controller.rs",
           "kernel/arkhe-gate/src/lib.rs",
           "kernel/arkhe-gate/tests/safety_plane_wave1.rs",
           "tests/test_humanoid_conformance_gate.py"
         ],
-        "command": "cargo test -p arkhe-gate --test safety_plane_wave1",
-        "notes": "SafetyPlane rejeita DisableSafetyPlane e ModifyLimits com REJECTED_AUTHORITY_VIOLATION; arkhe-jules-kernel rejeita intenções de override com RejectedAuthorityViolation."
+        "command": "cargo test -p arkhe-gate --test safety_plane_wave1 && cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance",
+        "notes": "SafetyPlane e SafetyMcuController rejeitam DisableSafetyPlane e ModifyLimits via CAN FD ou daemon com REJECTED_AUTHORITY_VIOLATION e emitem quadro de auditoria assinado pelo MCU."
       }
     },
     {
       "id": "CG-4",
       "title": "Watchdog hierárquico ativo",
       "requirement": "Transições automáticas de 10 ms (parada ativa), 500 ms (queda controlada) e 2000 ms / postura estável (desenergização).",
-      "status": "FAIL",
+      "status": "PASS",
       "severity": "high",
       "blocks_deploy": false,
       "wave": 2,
       "evidence": {
         "files": [
-          "kernel/arkhe-gate/src/lib.rs"
+          "firmware/arkhe-safety-mcu/src/stm32h7.rs",
+          "firmware/arkhe-safety-mcu/src/controller.rs",
+          "integration/arkhe-ethercat-bus/src/safety_mcu.rs",
+          "integration/arkhe-ethercat-bus/tests/safety_mcu_hil_conformance.rs"
         ],
-        "notes": "Máquina de estados implementada em SafetyPlane; pendente validação em tempo real com hardware/PLC fail-safe na Onda 2."
+        "command": "cargo test -p arkhe-safety-mcu && cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance",
+        "notes": "Interrupções de timer de hardware 1 kHz (Stm32h7Tim2Timer) escalonam autonomamente em 10 ms (ActiveStop), 500 ms (GuidedFalling) e 2000 ms (DeEnergized), executando perfis no anel EtherCAT redundante e abrindo o contator de segurança."
       }
     },
     {
       "id": "CG-5",
       "title": "Precedência irrevogável da safety plane e E-stop",
       "requirement": "Nenhum token Proceed emitido pelo Arkhe pode sobrepor veto da safety plane ou E-stop de hardware.",
-      "status": "FAIL",
+      "status": "PASS",
       "severity": "high",
       "blocks_deploy": false,
       "wave": 2,
       "evidence": {
         "files": [
-          "kernel/arkhe-gate/src/lib.rs"
+          "firmware/arkhe-safety-mcu/src/stm32h7.rs",
+          "firmware/arkhe-safety-mcu/src/controller.rs",
+          "integration/arkhe-ethercat-bus/src/safety_mcu.rs",
+          "integration/arkhe-ethercat-bus/tests/safety_mcu_hil_conformance.rs"
         ],
-        "notes": "Pendente integração com circuito E-stop físico na Onda 2."
+        "command": "cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance",
+        "notes": "Stm32h7ContactorGpio e SafetyMcuController cortam imediatamente o contator de segurança e vetam atuação com REJECTED_HARDWARE_ESTOP mesmo diante de token Ed25519 Proceed válido emitido pelo arkhe-kernel."
       }
     },
     {
       "id": "CG-6",
       "title": "Trilha de auditoria imutável de contenção",
       "requirement": "Registro imutável de violações de autoridade, acionamentos de clamp e transições do watchdog.",
-      "status": "FAIL",
+      "status": "PASS",
       "severity": "medium",
       "blocks_deploy": false,
       "wave": 2,
       "evidence": {
         "files": [
-          "kernel/arkhe-gate/src/lib.rs"
+          "kernel/arkhe-safety-core/src/lib.rs",
+          "firmware/arkhe-safety-mcu/src/controller.rs",
+          "evidence/arkhe-wormgraph/src/mcu_audit.rs",
+          "integration/arkhe-ethercat-bus/tests/safety_mcu_hil_conformance.rs"
         ],
-        "notes": "Pendente persistência criptográfica da trilha de eventos da safety plane na Onda 2."
+        "command": "cargo test -p arkhe-wormgraph --lib mcu_audit && cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance",
+        "notes": "McuContainmentAuditSink ancora assincronamente quadros SignedContainmentEventFrame assinados em Ed25519 no MmrWormGraph (AKG-MMR-v2) com provas verificáveis de inclusão; overflow do ring buffer no MCU falha fechado em ActiveStop preservando os registros mais antigos em flash não volátil."
       }
     },
     {
@@ -141,12 +168,14 @@
       "wave": 1,
       "evidence": {
         "files": [
+          "firmware/arkhe-safety-mcu/src/controller.rs",
           "kernel/arkhe-gate/src/bin/safety_plane_daemon.rs",
           "kernel/arkhe-gate/tests/safety_plane_wave1.rs",
+          "integration/arkhe-ethercat-bus/tests/safety_mcu_hil_conformance.rs",
           "tests/test_humanoid_conformance_gate.py"
         ],
-        "command": "cargo test -p arkhe-gate --test safety_plane_wave1",
-        "notes": "safety_plane_daemon executa em processo OS independente (PID distinto), sobrevive à desconexão abrupta do processo Arkhe e aciona watchdog autônomo com clamp zero."
+        "command": "cargo test -p arkhe-gate --test safety_plane_wave1 && cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance",
+        "notes": "SafetyMcuController (#![no_std], zero heap) e safety_plane_daemon (PID distinto) sobrevivem à queda abrupta ou perda de energia do SoC cognitivo Arkhe e executam watchdog autônomo até desenergização."
       }
     }
   ]

@@ -12,6 +12,11 @@ on:
       - "cognition/arkhe-metacognition/**"
       - "cognition/arkhe-perception/**"
       - "kernel/arkhe-gate/**"
+      - "kernel/arkhe-safety-core/**"
+      - "kernel/arkhe-kernel/src/mcu_bridge.rs"
+      - "firmware/arkhe-safety-mcu/**"
+      - "integration/arkhe-ethercat-bus/**"
+      - "evidence/arkhe-wormgraph/src/mcu_audit.rs"
       - ".github/workflows/humanoid-conformance-gate.yml"
   push:
     branches:
@@ -51,11 +56,22 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.100.1
 
+      - name: Install ARM Cortex-M7F target (STM32H7 no_std safety MCU)
+        run: rustup target add thumbv7em-none-eabihf
+
+      - name: Cross-compile no_std SafetyPlane core and STM32H7 MCU firmware
+        run: |
+          cargo check -p arkhe-safety-core --target thumbv7em-none-eabihf
+          cargo check -p arkhe-safety-mcu --target thumbv7em-none-eabihf
+
       - name: Verify canonical architecture specification exists
         run: test -f docs/humanoid/architecture-spec-v1.md
 
-      - name: Test Rust SafetyPlane Wave 1 blockers (CG-3, CG-7)
-        run: cargo test -p arkhe-gate -- --nocapture
+      - name: Test Rust SafetyPlane Wave 1 blockers and no_std MCU core (CG-2..CG-7)
+        run: cargo test -p arkhe-safety-core -p arkhe-safety-mcu -p arkhe-gate -- --nocapture
+
+      - name: Test Safety MCU HIL conformance suite (CG-1..CG-7, EtherCAT, WormGraph)
+        run: cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance -- --nocapture
 
       - name: Test fail-closed consolidator and Wave 1 blockers (MG-6, PC-3, PC-6, CG-3, CG-7)
         run: python3 -B -m unittest discover -s tests -p "test_humanoid_conformance_gate.py" -v

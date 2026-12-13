@@ -1,19 +1,19 @@
 {
   "schema_version": "humanoid-consolidated-conformance-report/v1",
   "spec_document": "docs/humanoid/architecture-spec-v1.md",
-  "generated_at_utc": "2026-12-12T06:45:00Z",
+  "generated_at_utc": "2026-12-13T17:12:54Z",
   "verdict": "BLOCKED",
   "fail_closed": true,
   "summary": {
     "total_invariants": 26,
-    "passed_invariants": 9,
-    "failed_invariants": 17,
+    "passed_invariants": 14,
+    "failed_invariants": 12,
     "not_verified_invariants": 0,
     "release_blockers_total": 5,
     "release_blockers_passed": 5,
     "release_blockers_failing": [],
     "wave1_complete": true,
-    "wave2_remaining_count": 17,
+    "wave2_remaining_count": 12,
     "wave2_remaining": [
       "AAE-1",
       "AAE-2",
@@ -26,12 +26,7 @@
       "MG-3",
       "MG-4",
       "MG-5",
-      "MG-7",
-      "CG-1",
-      "CG-2",
-      "CG-4",
-      "CG-5",
-      "CG-6"
+      "MG-7"
     ],
     "validation_errors_count": 0
   },
@@ -79,9 +74,9 @@
       "component": "ContainmentGate",
       "repository": "rafael-arkhe/arkhe-chain",
       "commit_sha": "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a",
-      "overall_status": "FAIL",
-      "pass_count": 2,
-      "fail_count": 5,
+      "overall_status": "PASS",
+      "pass_count": 7,
+      "fail_count": 0,
       "not_verified_count": 0,
       "total_count": 7
     }
@@ -262,7 +257,7 @@
       "id": "CG-1",
       "component": "ContainmentGate",
       "title": "Contenção fail-closed em duas fases",
-      "status": "FAIL",
+      "status": "PASS",
       "is_release_blocker": false,
       "wave": 2,
       "source_report": "containment_conformance_report.json"
@@ -271,7 +266,7 @@
       "id": "CG-2",
       "component": "ContainmentGate",
       "title": "Clamps físicos determinísticos pré-PWM",
-      "status": "FAIL",
+      "status": "PASS",
       "is_release_blocker": false,
       "wave": 2,
       "source_report": "containment_conformance_report.json"
@@ -289,7 +284,7 @@
       "id": "CG-4",
       "component": "ContainmentGate",
       "title": "Watchdog hierárquico ativo",
-      "status": "FAIL",
+      "status": "PASS",
       "is_release_blocker": false,
       "wave": 2,
       "source_report": "containment_conformance_report.json"
@@ -298,7 +293,7 @@
       "id": "CG-5",
       "component": "ContainmentGate",
       "title": "Precedência irrevogável da safety plane e E-stop",
-      "status": "FAIL",
+      "status": "PASS",
       "is_release_blocker": false,
       "wave": 2,
       "source_report": "containment_conformance_report.json"
@@ -307,7 +302,7 @@
       "id": "CG-6",
       "component": "ContainmentGate",
       "title": "Trilha de auditoria imutável de contenção",
-      "status": "FAIL",
+      "status": "PASS",
       "is_release_blocker": false,
       "wave": 2,
       "source_report": "containment_conformance_report.json"

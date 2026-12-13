@@ -7,8 +7,11 @@ description = "Mestre EtherCAT nativo em Rust baseado em EtherCrab com topologia
 
 [dependencies]
 arkhe-barrier = { path = "../../barrier/arkhe-barrier" }
+arkhe-safety-core = { path = "../../kernel/arkhe-safety-core" }
+arkhe-safety-mcu = { path = "../../firmware/arkhe-safety-mcu" }
 blake3.workspace = true
 chrono.workspace = true
+ed25519-dalek.workspace = true
 ethercrab = { version = "0.7.1", default-features = false, features = ["std"] }
 ethercrab-wire = { version = "0.3.0", features = ["std"] }
 serde.workspace = true
@@ -17,4 +20,7 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-ed25519-dalek.workspace = true
+arkhe-core = { path = "../../kernel/arkhe-core" }
+arkhe-governance = { path = "../../governance/arkhe-governance" }
+arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
+arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
