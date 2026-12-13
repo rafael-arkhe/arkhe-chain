@@ -4,3 +4,46 @@ export type Document = { id: string; title: string; body: string; department: st
 export type Dashboard = { documents: Document[]; tasks: Document[]; counts: { documents: number; published: number; pending: number; events: number }; auditIntegrity: boolean; rekorConfigured: boolean };
 export type AuditEvent = { seq: number; previous: string; hash: string; event: { at: string; actor: string; action: string; documentId: string; details: Record<string, unknown> } };
 export const stateNames: Record<string, string> = { draft: 'Rascunho', review: 'Em revisão', reviewed: 'Revisado', approved: 'Aprovado', anchoring: 'Reconciliação pendente', published: 'Publicado' };
+export type BillingUsageBucket = { bucket: string; units: number };
+export type BillingUsageResponse = {
+  schema: string;
+  source: 'local' | 'cloud';
+  tenantId: string;
+  plan: string | null;
+  planName: string | null;
+  status: string;
+  anchoringAllowed: boolean;
+  customerId: string | null;
+  granularity: 'day' | 'month';
+  from: string;
+  to: string;
+  currency: string;
+  totalUnits: number;
+  includedUnits: number;
+  overageUnits: number;
+  quotaUtilizationPct: number;
+  monthlyBaseMinor: number;
+  unitPriceMinor: number;
+  overageCostMinor: number;
+  estimatedCostMinor: number;
+  buckets: BillingUsageBucket[];
+};
+export type BillingInvoiceRow = {
+  id: string;
+  status: string;
+  currency: string;
+  totalMinor: number;
+  createdAt: string | null;
+  dueDate: string | null;
+  settledAt: string | null;
+  periodStart: string | null;
+  periodEnd: string | null;
+};
+export type BillingInvoicesResponse = {
+  schema: string;
+  source: 'local' | 'cloud';
+  tenantId: string;
+  invoices: BillingInvoiceRow[];
+  nextCursor: string | null;
+  hasMore: boolean;
+};
