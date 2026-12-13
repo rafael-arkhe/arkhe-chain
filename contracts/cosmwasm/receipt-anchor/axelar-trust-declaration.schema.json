@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.network/schemas/axelar-trust-declaration.v1.schema.json",
+  "title": "AxelarTrustDeclaration",
+  "description": "Esquema canônico da declaração de confiança Axelar (50 validadores, votação quadrática, limiar 2/3) para o contrato CosmWasm ReceiptAnchor.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "$schema",
+    "schema_version",
+    "contract",
+    "target_network",
+    "transport_mode",
+    "direct_relayer_trust_assumption",
+    "axelar_gmp_profile",
+    "reason_codes"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "minLength": 1
+    },
+    "schema_version": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "contract": {
+      "type": "string",
+      "const": "contracts/cosmwasm/receipt-anchor"
+    },
+    "target_network": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["testnet_chain_id", "mainnet_chain_id", "feepay_wallet_limit"],
+      "properties": {
+        "testnet_chain_id": {
+          "type": "string",
+          "const": "uni-7"
+        },
+        "mainnet_chain_id": {
+          "type": "string",
+          "const": "juno-1"
+        },
+        "feepay_wallet_limit": {
+          "type": "integer",
+          "const": 100
+        }
+      }
+    },
+    "transport_mode": {
+      "type": "string",
+      "const": "direct_relayer_with_staged_axelar_gmp"
+    },
+    "direct_relayer_trust_assumption": {
+      "type": "string",
+      "minLength": 20
+    },
+    "axelar_gmp_profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "validator_set_size",
+        "voting_mechanism",
+        "threshold",
+        "activation_procedure"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["inactive_until_governance_activation", "active"]
+        },
+        "validator_set_size": {
+          "type": "integer",
+          "const": 50
+        },
+        "voting_mechanism": {
+          "type": "string",
+          "const": "quadratic_voting"
+        },
+        "threshold": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["numerator", "denominator"],
+          "properties": {
+            "numerator": {
+              "type": "integer",
+              "const": 2
+            },
+            "denominator": {
+              "type": "integer",
+              "const": 3
+            }
+          }
+        },
+        "activation_procedure": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "reason_codes": {
+      "type": "array",
+      "minItems": 5,
+      "items": {
+        "type": "string"
+      },
+      "allOf": [
+        { "contains": { "const": "REJECTED_HIGH_S_SIGNATURE" } },
+        { "contains": { "const": "REJECTED_RATE_LIMIT_EXCEEDED" } },
+        { "contains": { "const": "REJECTED_UNAUTHORIZED_RELAYER" } },
+        { "contains": { "const": "REJECTED_SPONSOR_EXHAUSTED" } },
+        { "contains": { "const": "REJECTED_GMP_INACTIVE" } }
+      ]
+    }
+  }
+}

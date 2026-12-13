@@ -6,10 +6,10 @@ import {ReasonCodes} from "@agievm/ReasonCodes.sol";
 import {WormGraphReceiptAnchor} from "@agievm/WormGraphReceiptAnchor.sol";
 import {
     HumanDecisionInput,
-    HumanDecisionRecord,
     HumanDecisionType,
     IN1EpisodeAnchor,
-    N1EpisodeRecord
+    N1EpisodeRecord,
+    N1HumanDecisionRecord
 } from "./AgiN1Types.sol";
 
 /// @title N1EpisodeAnchor
@@ -149,7 +149,7 @@ contract N1EpisodeAnchor is IN1EpisodeAnchor {
 
         uint64 anchoredBlock = uint64(block.number);
 
-        HumanDecisionRecord memory decisionRecord = HumanDecisionRecord({
+        N1HumanDecisionRecord memory decisionRecord = N1HumanDecisionRecord({
             proposal_hash: proposalHash,
             receipt_hash: receiptHash,
             decision_type: humanDecision.decision_type,
