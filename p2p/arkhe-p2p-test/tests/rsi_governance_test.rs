@@ -1,18 +1,19 @@
 use arkhe_afir::AfirSigner;
 use arkhe_ann_spec::rsi_evidence::{
     compute_bundle_header_digest, compute_nostr_state_digest,
-    verify_rsi_evidence_bundle_with_policy,
+    verify_rsi_evidence_bundle_against_policy, verify_rsi_evidence_bundle_with_policy,
 };
 use arkhe_ann_spec::{
-    verify_rsi_evidence_bundle, verify_rsi_evidence_bundle_with_bounds, ConvergenceBounds,
-    RsiEvidenceBundle, RsiEvidenceError, RsiVerificationPolicy, StepMetrics,
+    ConvergenceBounds, RsiEvidenceBundle, RsiEvidenceError, RsiVerificationPolicy, StepMetrics,
     WindingAccumulatorState, FIXED_POINT_SCALE, RSI_STEP_DELTA_SCHEMA_VERSION,
 };
 use arkhe_core::{hash_blake3, Digest32};
 use arkhe_crypto::MlDsa65KeyPair;
 use arkhe_mobile_mmr::{SealedCheckpoint, StrongBoxKeyStore};
 use arkhe_openclaw::{
-    BftConsensusSimulator, BftRoundState, BftVote, SelfImprovementProposal, ValidatorSet,
+    AgentReputationTracker, BftConsensusSimulator, BftRoundState, BftVote,
+    SelfImprovementProposal, ValidatorSet, DEFAULT_MIN_VALIDATOR_BOND,
+    DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
 };
 use arkhe_test::rollback::{RollbackError, RollbackSimulator, RollbackState};
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -114,9 +115,9 @@ fn test_rsi_step_delta_fixture_winds_and_verifies_in_accumulator() {
     assert_eq!(bundle.script_version, "RSI-v3.3");
     assert_eq!(bundle.steps.len(), 6);
 
-    // 1. High-level canonical verifier replays all steps and checks kind:39000 binding
+    // 1. High-level canonical policy-mandatory verifier replays all steps and checks kind:39000 binding
     let policy = default_policy();
-    let verified_acc = verify_rsi_evidence_bundle(&bundle, &policy.trusted_pubkeys)
+    let verified_acc = verify_rsi_evidence_bundle_against_policy(&bundle, &policy)
         .expect("real RSI fixture must verify cleanly");
     assert_eq!(verified_acc.winding_index(), 6);
     assert_eq!(verified_acc.invariant_roots().len(), 6);
@@ -131,7 +132,7 @@ fn test_rsi_step_delta_fixture_winds_and_verifies_in_accumulator() {
         &bundle,
         policy.policy_ceiling,
         policy.max_grad_norm_fp,
-        Some(&policy.trusted_pubkeys),
+        &policy.trusted_pubkeys,
     )
     .expect("real signed RSI fixture must satisfy default RsiVerificationPolicy");
     assert_eq!(
@@ -185,13 +186,13 @@ fn test_rsi_step_delta_fixture_winds_and_verifies_in_accumulator() {
 /// and unsigned telemetry must all be rejected by L4 governance verification.
 #[test]
 fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
-    let trusted = default_policy().trusted_pubkeys;
+    let policy = default_policy();
 
     // 1. Mutating a metric breaks metric_delta_hash / canonical digest
     let mut tampered_metric = load_fixture();
     tampered_metric.steps[2].payload.entropy_e6 += 1;
     assert_eq!(
-        verify_rsi_evidence_bundle(&tampered_metric, &trusted),
+        verify_rsi_evidence_bundle_against_policy(&tampered_metric, &policy),
         Err(RsiEvidenceError::MetricDeltaHashMismatch { step: 3 })
     );
 
@@ -199,7 +200,7 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
     let mut tampered_param = load_fixture();
     tampered_param.steps[0].payload.param_delta_hash = "ff".repeat(32);
     assert_eq!(
-        verify_rsi_evidence_bundle(&tampered_param, &trusted),
+        verify_rsi_evidence_bundle_against_policy(&tampered_param, &policy),
         Err(RsiEvidenceError::DeltaDigestMismatch { step: 1 })
     );
 
@@ -207,7 +208,7 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
     let mut tampered_acc = load_fixture();
     tampered_acc.steps[1].accumulator_hash = "aa".repeat(32);
     assert_eq!(
-        verify_rsi_evidence_bundle(&tampered_acc, &trusted),
+        verify_rsi_evidence_bundle_against_policy(&tampered_acc, &policy),
         Err(RsiEvidenceError::AccumulatorHashMismatch { step: 2 })
     );
 
@@ -215,7 +216,7 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
     let mut tampered_winding = load_fixture();
     tampered_winding.steps[0].winding_index = 99;
     assert_eq!(
-        verify_rsi_evidence_bundle(&tampered_winding, &trusted),
+        verify_rsi_evidence_bundle_against_policy(&tampered_winding, &policy),
         Err(RsiEvidenceError::WindingIndexMismatch {
             step: 1,
             expected: 1,
@@ -227,14 +228,14 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
     let mut unsigned_nostr = load_fixture();
     unsigned_nostr.nostr_event.sig = "00".repeat(64);
     assert!(matches!(
-        verify_rsi_evidence_bundle(&unsigned_nostr, &trusted),
+        verify_rsi_evidence_bundle_against_policy(&unsigned_nostr, &policy),
         Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
     ));
 
     let mut unbound_nostr = load_fixture();
     unbound_nostr.nostr_event.id = "00".repeat(32);
     assert!(matches!(
-        verify_rsi_evidence_bundle(&unbound_nostr, &trusted),
+        verify_rsi_evidence_bundle_against_policy(&unbound_nostr, &policy),
         Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
     ));
 
@@ -242,7 +243,7 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
     let mut drifted_schema = load_fixture();
     drifted_schema.schema_version = "arkhe.rsi.step_delta.v1".to_string();
     assert!(matches!(
-        verify_rsi_evidence_bundle(&drifted_schema, &trusted),
+        verify_rsi_evidence_bundle_against_policy(&drifted_schema, &policy),
         Err(RsiEvidenceError::UnsupportedSchemaVersion { .. })
     ));
 
@@ -256,7 +257,12 @@ fn test_rsi_governance_rejects_tampered_transitions_and_unsigned_telemetry() {
     )
     .unwrap();
     assert!(matches!(
-        verify_rsi_evidence_bundle_with_bounds(&bundle, &stricter_policy, &trusted),
+        verify_rsi_evidence_bundle_with_policy(
+            &bundle,
+            stricter_policy,
+            policy.max_grad_norm_fp,
+            &policy.trusted_pubkeys,
+        ),
         Err(RsiEvidenceError::PolicyCeilingExceeded { .. })
     ));
 
@@ -296,7 +302,19 @@ fn test_openclaw_bft_enforces_rsi_admission_before_voting() {
     let (registry, keys) = make_validator_swarm(20);
     let validator_set =
         ValidatorSet::new("arkhe-rsi-governance", 1, registry, 4).expect("valid validator set");
-    let mut bft = BftConsensusSimulator::new(validator_set.clone()).expect("valid BFT simulator");
+    let mut tracker = AgentReputationTracker::new();
+    for (_, pubkey) in validator_set.validators() {
+        tracker
+            .enroll_validator(*pubkey, DEFAULT_MIN_VALIDATOR_BOND, 0)
+            .expect("enroll bonded validator");
+        tracker.get_mut(pubkey).unwrap().record_success();
+    }
+    let mut bft = BftConsensusSimulator::with_reputation_tracker(
+        validator_set.clone(),
+        tracker,
+        DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+    )
+    .expect("valid BFT simulator");
 
     // Tampered bundle is rejected before proposal admission
     let mut tampered = bundle.clone();
@@ -305,7 +323,7 @@ fn test_openclaw_bft_enforces_rsi_admission_before_voting() {
         &tampered,
         policy.policy_ceiling,
         policy.max_grad_norm_fp,
-        Some(&policy.trusted_pubkeys),
+        &policy.trusted_pubkeys,
     )
     .is_err());
 
@@ -314,7 +332,7 @@ fn test_openclaw_bft_enforces_rsi_admission_before_voting() {
         &bundle,
         policy.policy_ceiling,
         policy.max_grad_norm_fp,
-        Some(&policy.trusted_pubkeys),
+        &policy.trusted_pubkeys,
     )
     .expect("authentic signed RSI bundle must be verified");
     assert_eq!(
@@ -330,8 +348,6 @@ fn test_openclaw_bft_enforces_rsi_admission_before_voting() {
         1770000000,
         arkhe_openclaw::ProposalScope::ProtectedWeights,
     );
-
-    bft.bootstrap_genesis_validators();
 
     for (voter_id, signing_key) in &keys[0..14] {
         let vote = BftVote::new_signed(
@@ -367,7 +383,7 @@ fn test_rsi_governance_rejects_diverging_and_unphysical_bundles() {
             &neg_entropy,
             policy.policy_ceiling,
             policy.max_grad_norm_fp,
-            Some(trusted),
+            trusted,
         ),
         Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
     ));
@@ -382,7 +398,7 @@ fn test_rsi_governance_rejects_diverging_and_unphysical_bundles() {
             &exploding_loss,
             policy.policy_ceiling,
             policy.max_grad_norm_fp,
-            Some(trusted),
+            trusted,
         ),
         Err(RsiEvidenceError::ConvergenceViolation { step: 2, .. })
     ));
@@ -396,7 +412,7 @@ fn test_rsi_governance_rejects_diverging_and_unphysical_bundles() {
             &huge_grad,
             policy.policy_ceiling,
             policy.max_grad_norm_fp,
-            Some(trusted),
+            trusted,
         ),
         Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
     ));
@@ -409,7 +425,7 @@ fn test_rsi_governance_rejects_diverging_and_unphysical_bundles() {
             &neg_grad,
             policy.policy_ceiling,
             policy.max_grad_norm_fp,
-            Some(trusted),
+            trusted,
         ),
         Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
     ));
@@ -423,7 +439,7 @@ fn test_rsi_governance_rejects_diverging_and_unphysical_bundles() {
             &bad_rank,
             policy.policy_ceiling,
             policy.max_grad_norm_fp,
-            Some(trusted),
+            trusted,
         ),
         Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
     ));
@@ -436,7 +452,7 @@ fn test_rsi_governance_rejects_diverging_and_unphysical_bundles() {
             &bad_purity,
             policy.policy_ceiling,
             policy.max_grad_norm_fp,
-            Some(trusted),
+            trusted,
         ),
         Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
     ));
@@ -449,7 +465,7 @@ fn test_rsi_governance_rejects_diverging_and_unphysical_bundles() {
             &bad_visibility,
             policy.policy_ceiling,
             policy.max_grad_norm_fp,
-            Some(trusted),
+            trusted,
         ),
         Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
     ));
@@ -462,7 +478,7 @@ fn test_rsi_governance_rejects_diverging_and_unphysical_bundles() {
             &valid_bundle,
             policy.policy_ceiling,
             1_000 * FIXED_POINT_SCALE,
-            Some(trusted),
+            trusted,
         ),
         Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
     ));
@@ -474,8 +490,8 @@ fn test_rsi_governance_rejects_diverging_and_unphysical_bundles() {
 #[test]
 fn test_rsi_accumulator_roots_preserve_append_only_rollback_invariant() {
     let bundle = load_fixture();
-    let acc =
-        verify_rsi_evidence_bundle(&bundle, &default_policy().trusted_pubkeys).expect("valid fixture");
+    let policy = default_policy();
+    let acc = verify_rsi_evidence_bundle_against_policy(&bundle, &policy).expect("valid fixture");
     let keystore = StrongBoxKeyStore::init_keystore();
 
     let mut rollback_state = RollbackState::new("3.3.0");

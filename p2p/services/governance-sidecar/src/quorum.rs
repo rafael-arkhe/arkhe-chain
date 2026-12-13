@@ -14,16 +14,17 @@ use arkhe_ann_spec::RsiEvidenceBundle;
 use arkhe_core::Digest32;
 use arkhe_governance_journal::{GovernanceReplayJournal, ReplayJournalError};
 use arkhe_metacognition::{
-    GateDecision as WeightGateDecision, GateLedgerEntry as WeightGateLedgerEntry,
-    GatePolicy as WeightGatePolicy, GateProposal as WeightGateProposal,
+    GateDecision as WeightGateDecision, GatePolicy as WeightGatePolicy,
+    GateProposal as WeightGateProposal, LedgerEntry as WeightGateLedgerEntry,
     MetacognitiveGate as WeightMetacognitiveGate, WeightPayload,
 };
 use arkhe_openclaw::{
-    BftConsensusSimulator, BftError, BftRoundState, BftVote, GovernanceExecutionGate,
-    GovernanceExecutionPermit, GovernanceGateError, GovernanceVerificationContext,
-    HumanQuorumAttestation, HumanQuorumRegistry, ProposalVerdict, ReplayProtectionStore,
-    SelfImprovementProposal, SignedGovernanceEnvelope, ValidatorSet,
-    DEFAULT_MAX_ATTESTATION_AGE_SECS,
+    AgentReputationTracker, BftConsensusSimulator, BftError, BftRoundState, BftVote,
+    GovernanceExecutionGate, GovernanceExecutionPermit, GovernanceGateError,
+    GovernanceVerificationContext, HumanQuorumAttestation, HumanQuorumRegistry, ProposalVerdict,
+    ReplayProtectionStore, SelfImprovementProposal, SignedGovernanceEnvelope, ValidatorSet,
+    DEFAULT_MAX_ATTESTATION_AGE_SECS, DEFAULT_MIN_VALIDATOR_BOND,
+    DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -64,6 +65,10 @@ pub enum GovernanceError {
     WeightUpload(String),
     #[error("Erro no portão metacognitivo de pesos (MG-1..MG-7): {0}")]
     WeightGate(String),
+    #[error("Erro do diário de replay SQLite: {0}")]
+    ReplayJournal(#[from] ReplayJournalError),
+    #[error("Erro de recibo do avaliador: {0}")]
+    Receipt(#[from] ReceiptError),
 }
 
 /// Configuration for initializing the unified `GovernanceEngine`.
@@ -83,6 +88,8 @@ pub struct GovernanceConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProposalRecord {
     pub proposal: SelfImprovementProposal,
+    #[serde(default)]
+    pub admission_certificates: Vec<RsiAdmissionCertificate>,
     pub evidence_hash: String,
     #[serde(default)]
     pub evidence_bundle: Option<RsiEvidenceBundle>,
@@ -271,6 +278,7 @@ pub struct WeightGateStateSnapshot {
 
 /// Unified Rust governance authority embedding:
 /// - `L4GovernanceGate` (L4 metacognitive & teleological enforcement)
+/// - `arkhe_metacognition::MetacognitiveGate` (MG-1..MG-7 weight gating)
 /// - `BftConsensusSimulator` (`arkhe-openclaw`)
 /// - `GovernanceExecutionGate` (`arkhe-openclaw`, fail-closed Invariant I-07)
 /// - `verify_rsi_evidence_bundle` (`arkhe-ann-spec`)
@@ -304,6 +312,10 @@ impl GovernanceEngine {
             Some(path) => AuditLedger::open(path)?,
             None => AuditLedger::in_memory(),
         };
+        let replay_journal = match config.replay_journal_path {
+            Some(path) => GovernanceReplayJournal::open(path)?,
+            None => GovernanceReplayJournal::in_memory()?,
+        };
         let ledger = Arc::new(Mutex::new(ledger));
         let replay_journal = match config.replay_journal_path {
             Some(path) => GovernanceReplayJournal::open(path)?,
@@ -314,7 +326,8 @@ impl GovernanceEngine {
             config.human_operators.clone(),
             config.human_quorum_threshold,
             replay_store,
-        )?;
+        )?
+        .with_gateway_policy(config.gateway_policy.clone());
         let human_registry = HumanQuorumRegistry::new(
             SIDECAR_CHAIN_ID,
             SIDECAR_INITIAL_EPOCH,
@@ -334,8 +347,20 @@ impl GovernanceEngine {
             config.validators,
             config.byzantine_nodes,
         )?;
-        let mut bft = BftConsensusSimulator::new(validator_set.clone())?;
-        bft.bootstrap_genesis_validators();
+        let mut reputation_tracker = AgentReputationTracker::new();
+        for (_, pubkey) in validator_set.validators() {
+            reputation_tracker
+                .enroll_validator(*pubkey, DEFAULT_MIN_VALIDATOR_BOND, 0)
+                .map_err(|e| GovernanceError::InvalidProposal(e.to_string()))?;
+            if let Some(rep) = reputation_tracker.get_mut(pubkey) {
+                rep.record_success();
+            }
+        }
+        let bft = BftConsensusSimulator::with_reputation_tracker(
+            validator_set.clone(),
+            reputation_tracker,
+            DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+        )?;
 
         let gate = L4GovernanceGate::with_full_policy(
             policy.convergence_bounds,
@@ -442,11 +467,6 @@ impl GovernanceEngine {
         &self.replay_journal
     }
 
-    /// Constrói o snapshot canônico atual de reputação e validadores encarcerados.
-    pub fn reputation_state_snapshot(&self) -> Result<ReputationStateSnapshot, GovernanceError> {
-        Ok(self.bft.reputation_state_snapshot()?)
-    }
-
     /// Constrói a política de verificação RSI vinculada às chaves de telemetria confiáveis.
     pub fn rsi_verification_policy(&self) -> RsiVerificationPolicy {
         let trusted_hex: Vec<String> = self
@@ -457,79 +477,9 @@ impl GovernanceEngine {
         RsiVerificationPolicy::new(trusted_hex, self.convergence_bounds)
     }
 
-    /// Verifica offline um `SignedGovernanceEnvelope` v2 contra o conjunto de validadores,
-    /// registro humano e snapshot de reputação atuais do sidecar.
-    pub fn verify_governance_envelope(
-        &self,
-        envelope: &SignedGovernanceEnvelope,
-        now: u64,
-    ) -> Result<GovernanceExecutionPermit, GovernanceError> {
-        let snapshot = self.reputation_state_snapshot()?;
-        Ok(GovernanceExecutionGate::verify_envelope(
-            envelope,
-            self.bft.validator_set(),
-            &self.human_registry,
-            &snapshot,
-            self.bft.min_reputation_bps(),
-            now,
-            self.max_attestation_age_secs,
-        )?)
-    }
-
-    /// Sela um envelope v2, verifica-o completamente contra o snapshot de reputação e
-    /// registra `(chain_id, proposal_id, envelope_hash)` no diário SQLite WAL antes de
-    /// emitir qualquer permissão ou lease.
-    fn seal_verify_and_record_replay(
-        &mut self,
-        runtime_id: &str,
-        proposal: &SelfImprovementProposal,
-        qc: QuorumCertificate,
-        attestations: Vec<HumanQuorumAttestation>,
-        evidence_bundle: Option<&RsiEvidenceBundle>,
-        now: u64,
-    ) -> Result<(SignedGovernanceEnvelope, GovernanceExecutionPermit), GovernanceError> {
-        let bundle = evidence_bundle.ok_or(GovernanceError::MissingEvidenceBundle)?;
-        let snapshot = self.bft.reputation_state_snapshot()?;
-        let policy = self.rsi_verification_policy();
-
-        let sealed = SignedGovernanceEnvelope::seal(
-            self.bft.validator_set(),
-            &self.human_registry,
-            &snapshot,
-            self.bft.min_reputation_bps(),
-            &policy,
-            bundle,
-            proposal.clone(),
-            qc,
-            attestations,
-            now,
-            self.max_attestation_age_secs,
-        )?;
-        let permit = GovernanceExecutionGate::verify_envelope(
-            &sealed,
-            self.bft.validator_set(),
-            &self.human_registry,
-            &snapshot,
-            self.bft.min_reputation_bps(),
-            now,
-            self.max_attestation_age_secs,
-        )?;
-
-        self.replay_journal.record_execution_permit(
-            &sealed.chain_id,
-            &sealed.proposal.proposal_id.to_hex(),
-            &sealed.envelope_hash.to_hex(),
-            sealed.epoch,
-            now,
-            runtime_id,
-        )?;
-
-        Ok((sealed, permit))
-    }
-
     /// Configura o registro de chaves públicas confiáveis/revogadas do avaliador isolado.
     pub fn with_evaluator_keys(mut self, evaluator_keys: EvaluatorKeyRegistry) -> Self {
-        *self.gate.evaluator_keys_mut() = evaluator_keys;
+        *self.l4_gate.evaluator_keys_mut() = evaluator_keys;
         self
     }
 
@@ -539,7 +489,7 @@ impl GovernanceEngine {
         new_trusted: Vec<[u8; 32]>,
         revoke: Vec<[u8; 32]>,
     ) -> Result<(), GovernanceError> {
-        self.gate
+        self.l4_gate
             .evaluator_keys_mut()
             .rotate_keys(new_trusted, revoke)?;
         Ok(())
@@ -547,12 +497,61 @@ impl GovernanceEngine {
 
     /// Revoga uma chave pública de avaliador imediatamente sem recompilação.
     pub fn revoke_evaluator_key(&mut self, pubkey: [u8; 32]) {
-        self.gate.evaluator_keys_mut().revoke_key(pubkey);
+        self.l4_gate.evaluator_keys_mut().revoke_key(pubkey);
     }
 
     fn next_lease_id(&mut self, runtime_id: &str, now: u64) -> String {
         self.lease_counter += 1;
         format!("lease-{runtime_id}-{now}-{}", self.lease_counter)
+    }
+
+    /// Avalia um `EvaluationReceipt` atestado de forma independente junto com o `RsiEvidenceBundle`
+    /// obrigatório, registra a decisão no ledger encadeado e retorna um `GateDecisionLease` assinado.
+    pub fn evaluate_gate_attested(
+        &mut self,
+        runtime_id: &str,
+        checkpoint_digest: &str,
+        receipt: &EvaluationReceipt,
+        evidence_bundle: Option<&RsiEvidenceBundle>,
+    ) -> Result<GateDecisionLease, GovernanceError> {
+        let now = current_unix_timestamp();
+        let decision = self
+            .l4_gate
+            .enforce_attested(checkpoint_digest, receipt, evidence_bundle);
+        let evidence_hash = decision
+            .evidence_accumulator_hash
+            .clone()
+            .unwrap_or_else(|| Digest32::ZERO.to_hex());
+
+        let ledger_entry = self.append_ledger(
+            AuditEventType::GateDecision,
+            runtime_id,
+            json!({
+                "checkpoint_digest": checkpoint_digest,
+                "evidence_hash": evidence_hash,
+                "evaluator_receipt_hash": decision.evaluator_receipt_hash,
+                "benchmark_suite_digest": decision.benchmark_suite_digest,
+                "allowed": decision.allowed,
+                "action": decision.action.as_str(),
+                "reason": decision.reason,
+                "error": decision.error,
+            }),
+            now,
+        )?;
+
+        let lease_id = self.next_lease_id(runtime_id, now);
+        let lease = GateDecisionLease::new_signed(
+            lease_id,
+            runtime_id.to_string(),
+            checkpoint_digest.to_string(),
+            evidence_hash,
+            decision,
+            now,
+            now + self.lease_ttl_secs,
+            ledger_entry.entry_hash,
+            &self.signing_key,
+        )?;
+        Ok(lease)
     }
 
     /// Evaluates L4 metacognitive profile, teleological constraints, and optional
@@ -1159,20 +1158,23 @@ impl GovernanceEngine {
         Ok(entry.entry_hash)
     }
 
-    /// Submete uma `SelfImprovementProposal` com `RsiEvidenceBundle` opcional e votos BFT,
-    /// delegando toda autorização de execução ao `GovernanceExecutionGate` (`arkhe-openclaw`).
+    /// Submete uma `SelfImprovementProposal` com certificados de admissão de gateway,
+    /// `RsiEvidenceBundle` opcional e votos BFT, delegando toda autorização de execução
+    /// ao `GovernanceExecutionGate` (`arkhe-openclaw`).
     ///
     /// - Rejeita imediatamente propostas com `proposal_id` adulterado (`!proposal.verify_id()`)
     ///   ou `eval_verdict_hash == Digest32::ZERO`, registrando a rejeição no `AuditLedger`.
     /// - Deriva o escopo estritamente de `proposal.scope` (autenticado pelo `proposal_id`).
-    /// - Para propostas `ProposalScope::Standard` com `QuorumCertificate` BFT válido, sela e
-    ///   verifica um `SignedGovernanceEnvelope` v2, registra no diário SQLite WAL e só então emite `GateDecisionLease`.
+    /// - Para propostas `ProposalScope::Standard` com `QuorumCertificate` BFT válido, delega a
+    ///   `GovernanceExecutionGate::authorize_execution_with_envelope` (selando e verificando um
+    ///   `SignedGovernanceEnvelope` v2 registrado no diário SQLite WAL) antes de emitir `GateDecisionLease`.
     /// - Para escopos protegidos (`ProtectedWeights`, `ConstitutionalAmendment`), nunca emite
     ///   lease apenas com BFT; exige atestados humanos Ed25519 via `submit_human_quorum_signatures`.
     pub fn submit_proposal(
         &mut self,
         runtime_id: &str,
         proposal: SelfImprovementProposal,
+        admission_certificates: Vec<RsiAdmissionCertificate>,
         round: u64,
         evidence_bundle: Option<&RsiEvidenceBundle>,
         bft_votes: Vec<BftVote>,
@@ -1278,7 +1280,6 @@ impl GovernanceEngine {
         let mut execution_permit = None;
         let mut governance_envelope = None;
         let mut lease = None;
-        let mut governance_envelope = None;
 
         if !proposal.scope.requires_human_quorum() {
             if let Some(qc) = self
@@ -1287,16 +1288,26 @@ impl GovernanceEngine {
                 .cloned()
             {
                 if qc.approve {
+                    let bundle = evidence_bundle.ok_or_else(|| {
+                        GovernanceError::InvalidEvidence(
+                            "RsiEvidenceBundle verificado é obrigatório para autorização de execução"
+                                .to_string(),
+                        )
+                    })?;
                     let rsi_policy = self.rsi_verification_policy();
-                    let rsi_evidence = evidence_bundle.map(|bundle| (bundle, &rsi_policy));
-                    let permit = self.execution_gate.authorize_execution(
+                    let ctx = GovernanceVerificationContext {
+                        reputation: self.bft.reputation_tracker(),
+                        jailed_validators: self.bft.jailed_validators(),
+                        min_reputation_bps: self.bft.min_reputation_bps(),
+                        evidence_bundle: bundle,
+                        rsi_policy: &rsi_policy,
+                        gateway_policy: &self.gateway_policy,
+                    };
+                    let (sealed, permit) = self.execution_gate.authorize_execution_with_envelope(
                         &proposal,
+                        &admission_certificates,
                         &qc,
                         &self.validator_set,
-                        self.bft.reputation_tracker(),
-                        self.bft.jailed_validators(),
-                        self.bft.min_reputation_bps(),
-                        rsi_evidence,
                         &[],
                         &ctx,
                         now,
@@ -1328,13 +1339,13 @@ impl GovernanceEngine {
                     execution_permit = Some(permit);
                     governance_envelope = Some(sealed);
                     lease = Some(issued_lease);
-                    governance_envelope = Some(sealed);
                 }
             }
         }
 
         let record = ProposalRecord {
             proposal: proposal.clone(),
+            admission_certificates,
             evidence_hash,
             evidence_bundle: evidence_bundle.cloned(),
             round,
@@ -1343,8 +1354,7 @@ impl GovernanceEngine {
             human_attestations: Vec::new(),
             human_quorum_certificate: None,
             execution_permit: execution_permit.clone(),
-            governance_envelope: None,
-            evidence_bundle: evidence_bundle.cloned(),
+            governance_envelope: governance_envelope.clone(),
         };
         self.proposals.insert(proposal.proposal_id, record);
 
@@ -1509,32 +1519,28 @@ impl GovernanceEngine {
                 .quorum_certificate(&proposal_id, record.round)
                 .cloned()
             {
+                let bundle = record.evidence_bundle.as_ref().ok_or_else(|| {
+                    GovernanceError::InvalidEvidence(
+                        "RsiEvidenceBundle verificado é obrigatório para selagem e autorização"
+                            .to_string(),
+                    )
+                })?;
                 let rsi_policy = self.rsi_verification_policy();
-                let rsi_evidence = record
-                    .evidence_bundle
-                    .as_ref()
-                    .map(|bundle| (bundle, &rsi_policy));
-                let sealed = SignedGovernanceEnvelope::seal(
+                let ctx = GovernanceVerificationContext {
+                    reputation: self.bft.reputation_tracker(),
+                    jailed_validators: self.bft.jailed_validators(),
+                    min_reputation_bps: self.bft.min_reputation_bps(),
+                    evidence_bundle: bundle,
+                    rsi_policy: &rsi_policy,
+                    gateway_policy: &self.gateway_policy,
+                };
+                let (sealed, permit) = self.execution_gate.authorize_execution_with_envelope(
+                    &record.proposal,
+                    &record.admission_certificates,
+                    &qc,
                     self.bft.validator_set(),
-                    &self.human_registry,
-                    record.proposal.clone(),
-                    qc,
-                    updated_attestations.clone(),
-                    self.bft.reputation_tracker(),
-                    self.bft.jailed_validators(),
-                    self.bft.min_reputation_bps(),
-                    rsi_evidence,
-                    now,
-                    self.max_attestation_age_secs,
-                )?;
-                self.execution_gate.verify_and_consume_envelope(
-                    &sealed,
-                    self.bft.validator_set(),
-                    &self.human_registry,
-                    self.bft.reputation_tracker(),
-                    self.bft.jailed_validators(),
-                    self.bft.min_reputation_bps(),
-                    rsi_evidence,
+                    &updated_attestations,
+                    &ctx,
                     now,
                 )?;
 
@@ -1605,7 +1611,7 @@ impl GovernanceEngine {
     ///
     /// Valida cada atestado via `GovernanceExecutionGate::verify_attestation` e só emite
     /// `HumanQuorumCertificate` e `GateDecisionLease` após autorização bem-sucedida de
-    /// `GovernanceExecutionGate::authorize_execution` com um `QuorumCertificate` BFT verificado.
+    /// `GovernanceExecutionGate::authorize_execution_with_envelope` com um `QuorumCertificate` BFT verificado.
     pub fn submit_human_quorum_signatures(
         &mut self,
         runtime_id: &str,
@@ -1676,7 +1682,6 @@ impl GovernanceEngine {
             }
         }
 
-        let mut envelope = record.governance_envelope.clone();
         let mut cert = record.human_quorum_certificate.clone();
         let mut execution_permit = record.execution_permit.clone();
         let mut governance_envelope = record.governance_envelope.clone();
@@ -1690,19 +1695,26 @@ impl GovernanceEngine {
                 .quorum_certificate(&record.proposal.proposal_id, record.round)
                 .cloned()
             {
+                let bundle = record.evidence_bundle.as_ref().ok_or_else(|| {
+                    GovernanceError::InvalidEvidence(
+                        "RsiEvidenceBundle verificado é obrigatório para autorização de execução"
+                            .to_string(),
+                    )
+                })?;
                 let rsi_policy = self.rsi_verification_policy();
-                let rsi_evidence = record
-                    .evidence_bundle
-                    .as_ref()
-                    .map(|bundle| (bundle, &rsi_policy));
-                let permit = match self.execution_gate.authorize_execution(
+                let ctx = GovernanceVerificationContext {
+                    reputation: self.bft.reputation_tracker(),
+                    jailed_validators: self.bft.jailed_validators(),
+                    min_reputation_bps: self.bft.min_reputation_bps(),
+                    evidence_bundle: bundle,
+                    rsi_policy: &rsi_policy,
+                    gateway_policy: &self.gateway_policy,
+                };
+                let (sealed, permit) = match self.execution_gate.authorize_execution_with_envelope(
                     &record.proposal,
+                    &record.admission_certificates,
                     &qc,
                     &self.validator_set,
-                    self.bft.reputation_tracker(),
-                    self.bft.jailed_validators(),
-                    self.bft.min_reputation_bps(),
-                    rsi_evidence,
                     &updated_attestations,
                     &ctx,
                     now,
@@ -1718,7 +1730,7 @@ impl GovernanceEngine {
                             }),
                             now,
                         )?;
-                        return Err(err);
+                        return Err(err.into());
                     }
                 };
 
@@ -1799,16 +1811,6 @@ impl GovernanceEngine {
             lease,
             governance_envelope,
         })
-    }
-
-    /// Alias compatível para `submit_human_quorum_attestations`.
-    pub fn submit_human_quorum_signatures(
-        &mut self,
-        runtime_id: &str,
-        proposal_id_hex: &str,
-        attestations: Vec<HumanQuorumAttestation>,
-    ) -> Result<ProposalEvaluationResult, GovernanceError> {
-        self.submit_human_quorum_attestations(runtime_id, proposal_id_hex, attestations)
     }
 }
 

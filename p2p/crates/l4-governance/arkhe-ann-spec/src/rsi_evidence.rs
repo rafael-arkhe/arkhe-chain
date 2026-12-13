@@ -616,72 +616,45 @@ fn validate_step_physical_bounds(
 }
 
 /// Replay a canonical v2 RSI step-delta evidence bundle through `WindingAccumulatorState`
-/// using the default policy ceiling, default `max_grad_norm_fp`, and an explicit non-empty
-/// Nostr pubkey allowlist (fail-closed).
-pub fn verify_rsi_evidence_bundle(
+/// using an explicit [`RsiVerificationPolicy`] with a mandatory non-empty `trusted_pubkeys`
+/// allowlist.
+pub fn verify_rsi_evidence_bundle_against_policy(
     bundle: &RsiEvidenceBundle,
-    trusted_pubkeys: &[String],
+    policy: &RsiVerificationPolicy,
 ) -> Result<WindingAccumulatorState, RsiEvidenceError> {
     verify_rsi_evidence_bundle_with_policy(
         bundle,
-        ConvergenceBounds::default(),
-        DEFAULT_MAX_GRAD_NORM_FP,
-        Some(trusted_pubkeys),
-    )
-}
-
-/// Replay a canonical v2 RSI step-delta evidence bundle through `WindingAccumulatorState`
-/// using an explicit [`ConvergenceBounds`] policy ceiling, default `max_grad_norm_fp`, and
-/// an explicit non-empty Nostr pubkey allowlist (fail-closed).
-pub fn verify_rsi_evidence_bundle_with_bounds(
-    bundle: &RsiEvidenceBundle,
-    bounds: &ConvergenceBounds,
-    trusted_pubkeys: &[String],
-) -> Result<WindingAccumulatorState, RsiEvidenceError> {
-    verify_rsi_evidence_bundle_with_policy(
-        bundle,
-        *bounds,
-        DEFAULT_MAX_GRAD_NORM_FP,
-        Some(trusted_pubkeys),
+        policy.policy_ceiling,
+        policy.max_grad_norm_fp,
+        &policy.trusted_pubkeys,
     )
 }
 
 /// Replay a canonical v2 RSI step-delta evidence bundle through `WindingAccumulatorState`,
 /// enforcing committed convergence bounds against `policy_ceiling`, physical & gradient bounds,
-/// every step digest, state transition, and NIP-01/BIP-340 `kind:39000` telemetry binding.
-///
-/// Falha fechada (`UnsignedOrUnboundTelemetry`) caso `trusted_pubkeys` seja `None` ou vazio.
+/// every step digest, state transition, and NIP-01/BIP-340 `kind:39000` telemetry binding
+/// against a mandatory non-empty `trusted_pubkeys` allowlist.
 pub fn verify_rsi_evidence_bundle_with_policy(
     bundle: &RsiEvidenceBundle,
     policy_ceiling: ConvergenceBounds,
     max_grad_norm_fp: u64,
-    trusted_pubkeys: Option<&[String]>,
+    trusted_pubkeys: &[String],
 ) -> Result<WindingAccumulatorState, RsiEvidenceError> {
-    let trusted_set: HashSet<&str> = match trusted_pubkeys {
-        None => {
-            return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
-                "missing_trusted_pubkeys".to_string(),
-            ));
+    if trusted_pubkeys.is_empty() {
+        return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            "empty_trusted_pubkeys".to_string(),
+        ));
+    }
+    let mut trusted_set: HashSet<&str> = HashSet::with_capacity(trusted_pubkeys.len());
+    for pk in trusted_pubkeys {
+        if !is_lowercase_hex(pk, 64) {
+            return Err(RsiEvidenceError::InvalidDigest {
+                field: "trusted_pubkeys",
+                reason: "must be 64-char lowercase hex".to_string(),
+            });
         }
-        Some(keys) => {
-            if keys.is_empty() {
-                return Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
-                    "empty_trusted_pubkeys".to_string(),
-                ));
-            }
-            let mut set = HashSet::with_capacity(keys.len());
-            for pk in keys {
-                if !is_lowercase_hex(pk, 64) {
-                    return Err(RsiEvidenceError::InvalidDigest {
-                        field: "trusted_pubkeys",
-                        reason: "must be 64-char lowercase hex".to_string(),
-                    });
-                }
-                set.insert(pk.as_str());
-            }
-            set
-        }
-    };
+        trusted_set.insert(pk.as_str());
+    }
 
     if bundle.schema_version != RSI_STEP_DELTA_SCHEMA_VERSION {
         return Err(RsiEvidenceError::UnsupportedSchemaVersion {
@@ -1202,58 +1175,5 @@ mod tests {
                 })
             );
         }
-    }
-
-    #[test]
-    fn test_verify_rsi_evidence_bundle_requires_non_empty_trusted_pubkeys() {
-        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
-        let raw = std::fs::read_to_string(&fixture_path)
-            .expect("fixture rsi_step_delta_v3_3_sharp.json deve existir");
-        let bundle: RsiEvidenceBundle = serde_json::from_str(&raw).unwrap();
-        let trusted = vec![bundle.nostr_event.pubkey.clone()];
-        let untrusted = vec!["11".repeat(32)];
-
-        // 1. None falha fechado
-        assert_eq!(
-            verify_rsi_evidence_bundle_with_policy(
-                &bundle,
-                ConvergenceBounds::default(),
-                DEFAULT_MAX_GRAD_NORM_FP,
-                None,
-            ),
-            Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
-                "missing_trusted_pubkeys".to_string()
-            ))
-        );
-
-        // 2. Allowlist vazia falha fechado
-        assert_eq!(
-            verify_rsi_evidence_bundle(&bundle, &[]),
-            Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
-                "empty_trusted_pubkeys".to_string()
-            ))
-        );
-        assert_eq!(
-            verify_rsi_evidence_bundle_with_bounds(&bundle, &ConvergenceBounds::default(), &[]),
-            Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
-                "empty_trusted_pubkeys".to_string()
-            ))
-        );
-
-        // 3. Pubkey não confiável falha fechado
-        assert_eq!(
-            verify_rsi_evidence_bundle(&bundle, &untrusted),
-            Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(
-                "untrusted_nostr_pubkey".to_string()
-            ))
-        );
-
-        // 4. Pubkey explicitamente autorizada é aceita
-        let acc = verify_rsi_evidence_bundle(&bundle, &trusted).unwrap();
-        assert_eq!(
-            acc.accumulator_hash().to_hex(),
-            bundle.final_accumulator_hash
-        );
     }
 }

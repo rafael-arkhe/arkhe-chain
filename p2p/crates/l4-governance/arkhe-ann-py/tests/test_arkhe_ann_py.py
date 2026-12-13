@@ -39,56 +39,47 @@ def test_schema_constants_and_accumulator():
 
 def test_verify_v2_fixture_and_tamper_detection():
     bundle = _load_fixture()
-    raw = json.dumps(bundle)
     trusted = [bundle["nostr_event"]["pubkey"]]
-
-    # Omissão de trusted_pubkeys, lista vazia ou chave não autorizada falham fechadas
-    with pytest.raises(TypeError):
-        arkhe_ann_py.verify_rsi_evidence_bundle_json(raw)  # type: ignore[call-arg]
-    with pytest.raises(TypeError):
-        arkhe_ann_py.verify_rsi_evidence_bundle(raw)  # type: ignore[call-arg]
-    with pytest.raises(
-        arkhe_ann_py.AnnVerificationError, match=r"empty_trusted_pubkeys"
-    ):
-        arkhe_ann_py.verify_rsi_evidence_bundle_json(raw, trusted_pubkeys=[])
-    with pytest.raises(
-        arkhe_ann_py.AnnVerificationError, match=r"untrusted_nostr_pubkey"
-    ):
-        arkhe_ann_py.verify_rsi_evidence_bundle(raw, trusted_pubkeys=["11" * 32])
-
-    final_hash = arkhe_ann_py.verify_rsi_evidence_bundle_json(
-        raw, trusted_pubkeys=trusted
-    )
+    raw = json.dumps(bundle)
+    final_hash = arkhe_ann_py.verify_rsi_evidence_bundle_json(raw, trusted)
     assert final_hash == bundle["final_accumulator_hash"]
 
-    state = arkhe_ann_py.verify_rsi_evidence_bundle(raw, trusted_pubkeys=trusted)
+    state = arkhe_ann_py.verify_rsi_evidence_bundle_with_policy(raw, trusted)
     assert state.winding_index == 6
     assert state.accumulator_hash_hex == bundle["final_accumulator_hash"]
     assert len(state.invariant_roots) == 6
+
+    # Allowlist-free entrypoints must not exist, and empty/omitted allowlists must fail closed
+    assert not hasattr(arkhe_ann_py, "verify_rsi_evidence_bundle")
+    assert not hasattr(arkhe_ann_py, "verify_rsi_evidence_bundle_with_bounds")
+    with pytest.raises(TypeError):
+        arkhe_ann_py.verify_rsi_evidence_bundle_json(raw)  # type: ignore[call-arg]
+    with pytest.raises(arkhe_ann_py.AnnVerificationError, match="empty_trusted_pubkeys"):
+        arkhe_ann_py.verify_rsi_evidence_bundle_json(raw, [])
+    with pytest.raises(arkhe_ann_py.AnnVerificationError, match="empty_trusted_pubkeys"):
+        arkhe_ann_py.verify_rsi_evidence_bundle_with_policy(raw, [])
+    with pytest.raises(arkhe_ann_py.AnnVerificationError, match="untrusted_nostr_pubkey"):
+        arkhe_ann_py.verify_rsi_evidence_bundle_with_policy(raw, ["00" * 32])
 
     tampered = copy.deepcopy(bundle)
     tampered["steps"][1]["payload"]["entropy_e6"] += 1
     with pytest.raises(
         arkhe_ann_py.AnnVerificationError, match=r"step=2: metric_delta_hash_mismatch"
     ):
-        arkhe_ann_py.verify_rsi_evidence_bundle_json(
-            json.dumps(tampered), trusted_pubkeys=trusted
-        )
+        arkhe_ann_py.verify_rsi_evidence_bundle_json(json.dumps(tampered), trusted)
 
     tampered_acc = copy.deepcopy(bundle)
     tampered_acc["steps"][0]["accumulator_hash"] = "aa" * 32
     with pytest.raises(
         arkhe_ann_py.AnnVerificationError, match=r"step=1: accumulator_hash_mismatch"
     ):
-        arkhe_ann_py.verify_rsi_evidence_bundle_json(
-            json.dumps(tampered_acc), trusted_pubkeys=trusted
-        )
+        arkhe_ann_py.verify_rsi_evidence_bundle_json(json.dumps(tampered_acc), trusted)
 
 
 def test_verify_with_stricter_policy_bounds_rejects_fixture():
     bundle = _load_fixture()
-    raw = json.dumps(bundle)
     trusted = [bundle["nostr_event"]["pubkey"]]
+    raw = json.dumps(bundle)
     strict = arkhe_ann_py.ConvergenceBounds(
         max_weight_norm_fp=10 * arkhe_ann_py.FIXED_POINT_SCALE,
         max_loss_delta_fp=100_000,
@@ -96,9 +87,7 @@ def test_verify_with_stricter_policy_bounds_rejects_fixture():
         max_entropy_fp=100 * arkhe_ann_py.FIXED_POINT_SCALE,
     )
     with pytest.raises(arkhe_ann_py.ConvergenceViolationError):
-        arkhe_ann_py.verify_rsi_evidence_bundle_with_bounds(
-            raw, strict, trusted_pubkeys=trusted
-        )
+        arkhe_ann_py.verify_rsi_evidence_bundle_with_policy(raw, trusted, policy_ceiling=strict)
 
 
 def test_tampered_accumulator_state_json_rejected():
@@ -168,7 +157,5 @@ def test_forged_loss_delta_inconsistent_rejected():
     with pytest.raises(
         arkhe_ann_py.ConvergenceViolationError, match=r"step=2: loss_delta_inconsistent"
     ):
-        arkhe_ann_py.verify_rsi_evidence_bundle_json(
-            json.dumps(tampered), trusted_pubkeys=trusted
-        )
+        arkhe_ann_py.verify_rsi_evidence_bundle_json(json.dumps(tampered), trusted)
 

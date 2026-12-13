@@ -2,12 +2,11 @@
 mod tests {
     use arkhe_ann_spec::rsi_evidence::{
         compute_bundle_header_digest, compute_nostr_state_digest,
-        verify_rsi_evidence_bundle_with_policy,
+        verify_rsi_evidence_bundle_against_policy, verify_rsi_evidence_bundle_with_policy,
     };
     use arkhe_ann_spec::{
-        verify_rsi_evidence_bundle, verify_rsi_evidence_bundle_with_bounds, ConvergenceBounds,
-        RsiEvidenceBundle, RsiEvidenceError, RsiVerificationPolicy, WindingAccumulatorState,
-        FIXED_POINT_SCALE,
+        ConvergenceBounds, RsiEvidenceBundle, RsiEvidenceError, RsiVerificationPolicy,
+        WindingAccumulatorState, FIXED_POINT_SCALE,
     };
     use arkhe_core::{hash_blake3, Digest32};
 
@@ -79,17 +78,16 @@ mod tests {
         let bundle: RsiEvidenceBundle =
             serde_json::from_str(RSI_STEP_DELTA_FIXTURE).expect("parse RSI fixture");
 
-        let trusted_pubkeys = vec![TRUSTED_PUBKEY_HEX.to_string()];
-        let verified = verify_rsi_evidence_bundle(&bundle, &trusted_pubkeys)
-            .expect("canonical RSI step-delta fixture must verify cleanly");
-
         let policy =
             RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
+        let verified = verify_rsi_evidence_bundle_against_policy(&bundle, &policy)
+            .expect("canonical RSI step-delta fixture must verify cleanly");
+
         let verified_with_policy = verify_rsi_evidence_bundle_with_policy(
             &bundle,
             policy.policy_ceiling,
             policy.max_grad_norm_fp,
-            Some(&policy.trusted_pubkeys),
+            &policy.trusted_pubkeys,
         )
         .expect("canonical signed RSI fixture must satisfy default convergence policy");
         assert_eq!(
@@ -125,7 +123,7 @@ mod tests {
         let mut tampered = bundle.clone();
         tampered.nostr_event.sig = "00".repeat(64);
         assert!(matches!(
-            verify_rsi_evidence_bundle(&tampered, &trusted_pubkeys),
+            verify_rsi_evidence_bundle_against_policy(&tampered, &policy),
             Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
         ));
 
@@ -134,7 +132,12 @@ mod tests {
             ConvergenceBounds::try_new(10 * FIXED_POINT_SCALE, 100_000, 0, 100 * FIXED_POINT_SCALE)
                 .unwrap();
         assert!(matches!(
-            verify_rsi_evidence_bundle_with_bounds(&bundle, &stricter_policy, &trusted_pubkeys),
+            verify_rsi_evidence_bundle_with_policy(
+                &bundle,
+                stricter_policy,
+                policy.max_grad_norm_fp,
+                &policy.trusted_pubkeys,
+            ),
             Err(RsiEvidenceError::PolicyCeilingExceeded { .. })
         ));
     }
@@ -156,7 +159,7 @@ mod tests {
                 &excessive_grad,
                 policy.policy_ceiling,
                 policy.max_grad_norm_fp,
-                Some(trusted),
+                trusted,
             ),
             Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
         ));
@@ -171,7 +174,7 @@ mod tests {
                 &excessive_loss_jump,
                 policy.policy_ceiling,
                 policy.max_grad_norm_fp,
-                Some(trusted),
+                trusted,
             ),
             Err(RsiEvidenceError::ConvergenceViolation { step: 2, .. })
         ));
@@ -186,7 +189,7 @@ mod tests {
                 &out_of_range_entropy,
                 policy.policy_ceiling,
                 policy.max_grad_norm_fp,
-                Some(trusted),
+                trusted,
             ),
             Err(RsiEvidenceError::ConvergenceViolation { step: 3, .. })
         ));
@@ -200,7 +203,7 @@ mod tests {
                 &negative_entropy,
                 policy.policy_ceiling,
                 policy.max_grad_norm_fp,
-                Some(trusted),
+                trusted,
             ),
             Err(RsiEvidenceError::ConvergenceViolation { step: 4, .. })
         ));
@@ -214,7 +217,7 @@ mod tests {
                 &negative_grad,
                 policy.policy_ceiling,
                 policy.max_grad_norm_fp,
-                Some(trusted),
+                trusted,
             ),
             Err(RsiEvidenceError::ConvergenceViolation { step: 5, .. })
         ));

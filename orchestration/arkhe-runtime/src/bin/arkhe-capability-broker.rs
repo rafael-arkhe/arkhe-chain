@@ -18,13 +18,13 @@ use std::sync::Arc;
 
 use arkhe_core::formal_proof::PaymentPolicy;
 use arkhe_runtime::{
+    canonical_submission::{CanonicalPipelineClient, CanonicalRuntimeSubmissionConfig},
     capability_broker_daemon::{
         enforce_l1_uid_separation, BrokerAdminRequest, BrokerDaemonState, HostPaymentChannelConfig,
         HostPaymentExecutor, HostPaymentPolicyResolver, DEFAULT_SANDBOX_AGENT_UID,
     },
     portable_wer::{HttpKmsBackend, KmsHsmSigner, WerSigner},
 };
-use arkhe_runtime::portable_wer::{HttpKmsBackend, KmsHsmSigner, WerSigner};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
@@ -94,6 +94,12 @@ enum Commands {
         /// Allowed worker module ID(s) for payment evidence authorization.
         #[arg(long, default_value = "ap2-payment-worker")]
         allowed_module: Vec<String>,
+        /// URL base do `arkhe-runtime` canônico para submissão de ações protegidas (ou ARKHE_RUNTIME_URL).
+        #[arg(long)]
+        runtime_url: Option<String>,
+        /// Bearer token opcional para o `arkhe-runtime` canônico (ou ARKHE_RUNTIME_TOKEN).
+        #[arg(long)]
+        runtime_token: Option<String>,
     },
     /// Control the live broker kill switch over the restricted admin Unix domain socket.
     Admin {
@@ -102,6 +108,27 @@ enum Commands {
         socket: PathBuf,
         #[command(subcommand)]
         action: AdminAction,
+    },
+    /// Submete uma ação protegida do broker ao pipeline canônico `POST /v1/work` via `arkhe-runtime-client`.
+    SubmitAction {
+        /// URL base do `arkhe-runtime` canônico (ou ARKHE_RUNTIME_URL).
+        #[arg(long)]
+        runtime_url: Option<String>,
+        /// Bearer token opcional (ou ARKHE_RUNTIME_TOKEN).
+        #[arg(long)]
+        runtime_token: Option<String>,
+        /// Capacidade alvo (ex.: `payment`, `broker`, `tool`).
+        #[arg(long, default_value = "payment")]
+        capability: String,
+        /// Resumo determinístico da ação protegida.
+        #[arg(long)]
+        summary: String,
+        /// Âncora de confiança opcional (ex.: digest do recibo ou política).
+        #[arg(long)]
+        trust_anchor: Option<String>,
+        /// Identificador do ator solicitante.
+        #[arg(long, default_value = "arkhe-capability-broker")]
+        actor: String,
     },
 }
 
@@ -192,14 +219,31 @@ async fn run_serve(
     dispatch_socket: PathBuf,
     channels_config: PathBuf,
     payment_policy: PathBuf,
-    signing_key: Option<PathBuf>,
-    keys_dir: Option<PathBuf>,
+    kms_url: Option<String>,
+    kms_key_id: Option<String>,
+    kms_public_key_hex: Option<String>,
+    kms_token_env: Option<String>,
     agent_uid: u32,
     mut allowed_admin_uids: Vec<u32>,
     allowed_modules: Vec<String>,
+    runtime_url: Option<String>,
+    runtime_token: Option<String>,
 ) -> Result<(), String> {
     use arkhe_runtime::capability_broker_daemon::unix_sockets::{
         bind_restricted_socket, serve_admin_listener, serve_dispatch_listener,
+    };
+
+    let canonical_runtime_url = if let Some(cfg) = CanonicalRuntimeSubmissionConfig::from_cli_or_env(
+        runtime_url,
+        runtime_token,
+        "arkhe-capability-broker",
+    ) {
+        let _client = cfg
+            .build_client()
+            .map_err(|e| format!("configuração inválida de arkhe-runtime-client: {e}"))?;
+        Some(cfg.runtime_url)
+    } else {
+        None
     };
 
     let _telemetry = arkhe_runtime::telemetry::init("arkhe-capability-broker")
@@ -291,6 +335,7 @@ async fn run_serve(
             "dispatchSocket": dispatch_socket.display().to_string(),
             "receiptPublicKeyHex": receipt_vk_hex,
             "initialKillSwitch": initial_ks,
+            "canonicalRuntimeUrl": canonical_runtime_url,
         }))
         .unwrap()
     );
@@ -322,6 +367,8 @@ async fn run_serve(
     _agent_uid: u32,
     _allowed_admin_uids: Vec<u32>,
     _allowed_modules: Vec<String>,
+    _runtime_url: Option<String>,
+    _runtime_token: Option<String>,
 ) -> Result<(), String> {
     Err("arkhe-capability-broker Unix domain socket daemon requires a Unix/Linux host".into())
 }
@@ -351,6 +398,26 @@ async fn run_admin(_socket: PathBuf, _action: AdminAction) -> Result<(), String>
     Err("arkhe-capability-broker admin Unix socket requires a Unix/Linux host".into())
 }
 
+async fn run_submit_action(
+    runtime_url: Option<String>,
+    runtime_token: Option<String>,
+    capability: String,
+    summary: String,
+    trust_anchor: Option<String>,
+    actor: String,
+) -> Result<(), String> {
+    let cfg = CanonicalRuntimeSubmissionConfig::from_cli_or_env(runtime_url, runtime_token, &actor)
+        .ok_or_else(|| "--runtime-url ou ARKHE_RUNTIME_URL é obrigatório".to_string())?;
+    let client = CanonicalPipelineClient::new(cfg.runtime_url, cfg.runtime_token, actor)
+        .map_err(|e| format!("falha ao inicializar arkhe-runtime-client: {e}"))?;
+    let resp = client
+        .submit_protected_action(&capability, &summary, trust_anchor.as_deref())
+        .await
+        .map_err(|e| format!("falha ao submeter ação ao pipeline canônico: {e}"))?;
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -364,11 +431,15 @@ async fn main() {
             dispatch_socket,
             channels_config,
             payment_policy,
-            signing_key,
-            keys_dir,
+            kms_url,
+            kms_key_id,
+            kms_public_key_hex,
+            kms_token_env,
             agent_uid,
             allowed_admin_uid,
             allowed_module,
+            runtime_url,
+            runtime_token,
         } => {
             run_serve(
                 journal_backend,
@@ -379,15 +450,37 @@ async fn main() {
                 dispatch_socket,
                 channels_config,
                 payment_policy,
-                signing_key,
-                keys_dir,
+                kms_url,
+                kms_key_id,
+                kms_public_key_hex,
+                kms_token_env,
                 agent_uid,
                 allowed_admin_uid,
                 allowed_module,
+                runtime_url,
+                runtime_token,
             )
             .await
         }
         Commands::Admin { socket, action } => run_admin(socket, action).await,
+        Commands::SubmitAction {
+            runtime_url,
+            runtime_token,
+            capability,
+            summary,
+            trust_anchor,
+            actor,
+        } => {
+            run_submit_action(
+                runtime_url,
+                runtime_token,
+                capability,
+                summary,
+                trust_anchor,
+                actor,
+            )
+            .await
+        }
     };
     if let Err(err) = result {
         eprintln!("error: {err}");

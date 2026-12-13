@@ -1617,6 +1617,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-agi-lean-bridge",
  "arkhe-core",
+ "arkhe-ethercat-bus",
  "arkhe-gate",
  "arkhe-governance",
  "arkhe-safety-core",
@@ -1624,7 +1625,6 @@ dependencies = [
  "arkhe-verify-core",
  "async-trait",
  "base64 0.22.1",
- "blake3",
  "ed25519-dalek 2.2.0",
  "hex",
  "rusqlite",
@@ -2034,6 +2034,7 @@ dependencies = [
  "arkhe-observability",
  "arkhe-perception",
  "arkhe-rag",
+ "arkhe-runtime-client",
  "arkhe-safety-daemon",
  "arkhe-sql",
  "arkhe-telemetry",
@@ -2063,8 +2064,23 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tower 0.5.3",
+ "tracing",
  "tracing-opentelemetry",
  "uuid",
+]
+
+[[package]]
+name = "arkhe-runtime-client"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "axum 0.8.9",
+ "hex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -2195,6 +2211,8 @@ dependencies = [
  "anyhow",
  "clap",
  "hex",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
  "sqlx",
  "tokio",
@@ -6483,9 +6501,11 @@ version = "0.1.0"
 dependencies = [
  "arkhe-agi-lean-bridge",
  "arkhe-ann-spec",
+ "arkhe-crypto",
  "arkhe-governance-journal",
  "arkhe-health",
  "arkhe-metacognition",
+ "arkhe-observability",
  "arkhe-openclaw",
  "arkhe-p2p-core",
  "arkhe-sp1-prover",
