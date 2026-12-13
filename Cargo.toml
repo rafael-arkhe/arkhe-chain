@@ -134,6 +134,7 @@ exclude = [
   "verification/c2pa-sidecar",
   "verification/spdx-zk-guest",
   "apps/arkhe-shmup-unity/Tests/Conformance/native",
+  "contracts/agievm/stylus/p256-verifier",
 ]
 
 [workspace.package]

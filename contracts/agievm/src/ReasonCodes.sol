@@ -6,6 +6,10 @@ pragma solidity 0.8.28;
 library ReasonCodes {
     bytes32 internal constant APPROVED = keccak256("APPROVED");
     bytes32 internal constant REJECTED_SAFETY_PLANE = keccak256("REJECTED_SAFETY_PLANE");
+    bytes32 internal constant REJECTED_GUARDIAN_PAUSED = keccak256("REJECTED_GUARDIAN_PAUSED");
+    bytes32 internal constant REJECTED_RATE_LIMIT = keccak256("REJECTED_RATE_LIMIT");
+    bytes32 internal constant REJECTED_POLICY_VIOLATION = keccak256("REJECTED_POLICY_VIOLATION");
+    bytes32 internal constant REJECTED_MODEL_NOT_ALLOWED = keccak256("REJECTED_MODEL_NOT_ALLOWED");
     bytes32 internal constant REJECTED_UNSUPPORTED_SIGNATURE_SCHEME =
         keccak256("REJECTED_UNSUPPORTED_SIGNATURE_SCHEME");
     bytes32 internal constant REJECTED_INVALID_SIGNATURE = keccak256("REJECTED_INVALID_SIGNATURE");
@@ -22,6 +26,8 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_RATE_LIMIT = keccak256("REJECTED_RATE_LIMIT");
 
     bytes32 internal constant SCHEME_ECDSA_SECP256K1 = keccak256("ECDSA_SECP256K1");
+    bytes32 internal constant SCHEME_EIP1271 = keccak256("EIP1271");
+    bytes32 internal constant SCHEME_P256_SECP256R1 = keccak256("P256_SECP256R1");
     bytes32 internal constant SCHEME_ED25519 = keccak256("ED25519");
     bytes32 internal constant SCHEME_EIP1271 = keccak256("EIP1271");
     bytes32 internal constant SCHEME_P256 = keccak256("P256_SECP256R1");

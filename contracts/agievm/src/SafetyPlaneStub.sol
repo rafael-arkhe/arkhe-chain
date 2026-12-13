@@ -49,9 +49,9 @@ contract SafetyPlaneStub is ISafetyPlane {
         emit ModelVetoUpdated(modelId, veto);
     }
 
-    /// @notice Avalia se a ação é permitida pelo plano de segurança (stub Stage 0).
+    /// @inheritdoc ISafetyPlane
     function isActionAllowed(bytes32 proposalHash, bytes32 modelId)
-        external
+        public
         view
         override
         returns (bool allowed, bytes32 reasonCode)
@@ -60,5 +60,15 @@ contract SafetyPlaneStub is ISafetyPlane {
             return (false, ReasonCodes.REJECTED_SAFETY_PLANE);
         }
         return (true, ReasonCodes.APPROVED);
+    }
+
+    /// @inheritdoc ISafetyPlane
+    function evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32)
+        external
+        view
+        override
+        returns (bool allowed, bytes32 reasonCode)
+    {
+        return isActionAllowed(proposalHash, modelId);
     }
 }
