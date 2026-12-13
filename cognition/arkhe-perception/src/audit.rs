@@ -73,6 +73,122 @@ pub struct PerceptionConformanceReport {
     pub latency_breakdown: Vec<LatencyStageRow>,
 }
 
+/// Metadados dinâmicos da execução de auditoria (commit, timestamp UTC e branch).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditMetadata {
+    pub commit_sha: String,
+    pub generated_at_utc: String,
+    pub branch: String,
+}
+
+/// Formata um timestamp Unix (segundos desde 1970-01-01T00:00:00Z) em ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_utc_timestamp(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Conversão civil de dias desde a época Unix (algoritmo de Howard Hinnant).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_valid_hex40(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Retorna o timestamp UTC atual no formato `YYYY-MM-DDTHH:MM:SSZ`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn current_utc_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_utc_timestamp(secs)
+}
+
+/// Resolve o `commit_sha` atual via `GITHUB_SHA` ou `git rev-parse HEAD`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resolve_commit_sha() -> String {
+    if let Ok(env_sha) = std::env::var("GITHUB_SHA") {
+        let normalized = env_sha.trim().to_ascii_lowercase();
+        if is_valid_hex40(&normalized) {
+            return normalized;
+        }
+    }
+
+    if let Ok(output) = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .output()
+    {
+        if output.status.success() {
+            if let Ok(stdout) = String::from_utf8(output.stdout) {
+                let normalized = stdout.trim().to_ascii_lowercase();
+                if is_valid_hex40(&normalized) {
+                    return normalized;
+                }
+            }
+        }
+    }
+
+    "unknown".to_string()
+}
+
+/// Resolve o nome da branch atual via `GITHUB_REF_NAME` ou `git rev-parse --abbrev-ref HEAD`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resolve_branch() -> String {
+    if let Ok(branch) = std::env::var("GITHUB_REF_NAME") {
+        let trimmed = branch.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+
+    if let Ok(output) = std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+    {
+        if output.status.success() {
+            if let Ok(stdout) = String::from_utf8(output.stdout) {
+                let trimmed = stdout.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+    }
+
+    "main".to_string()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AuditMetadata {
+    /// Constrói metadados dinâmicos a partir de variáveis de ambiente (`GITHUB_SHA`, `GITHUB_REF_NAME`)
+    /// ou do repositório git local e do relógio UTC atual.
+    pub fn from_env_or_git() -> Self {
+        Self {
+            commit_sha: resolve_commit_sha(),
+            generated_at_utc: current_utc_timestamp(),
+            branch: resolve_branch(),
+        }
+    }
+}
+
 /// Calcula percentil linear (`0.0..=1.0`) em nanossegundos convertidos para milissegundos.
 pub fn percentile_ms(samples_ns: &[u64], quantile: f64) -> f64 {
     if samples_ns.is_empty() {
@@ -87,6 +203,12 @@ pub fn percentile_ms(samples_ns: &[u64], quantile: f64) -> f64 {
 /// Executa a suíte determinística com injeção de falhas e gera o relatório das 6 invariantes (`PC-1`..`PC-6`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_conformance_audit() -> PerceptionConformanceReport {
+    run_conformance_audit_with_metadata(AuditMetadata::from_env_or_git())
+}
+
+/// Executa a suíte determinística de conformidade usando metadados explícitos (`commit_sha`, `generated_at_utc`, `branch`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_conformance_audit_with_metadata(metadata: AuditMetadata) -> PerceptionConformanceReport {
     // PC-1: Base temporal comum e rejeição de skew.
     let validator = TemporalAlignmentValidator::new(DEFAULT_MAX_SKEW_NS);
     let aligned_ok = validator.validate_pair(10_000_000, 12_000_000).is_ok();
@@ -158,7 +280,8 @@ pub fn run_conformance_audit() -> PerceptionConformanceReport {
     let pc2_pass = cap_p99 <= 0.2;
     let pc3_pass = delayed_metrics.ekf_effective_hz >= 850.0 && delayed_metrics.ekf_cycles >= 450;
     let pc4_pass = prop_p99 <= 2.0 && nominal_metrics.ekf_cycles >= 150;
-    let pc5_pass = vis_p95 <= 35.0 && !vision_samples_ns.is_empty();
+    // PC-5 permanece NOT_VERIFIED enquanto VisionPipeline executar apenas o stub sintético 64x48.
+    let pc5_status = "NOT_VERIFIED".to_string();
     let pc6_pass = offline_mcu_packets >= 100
         && saw_stale_flag
         && !offline_metrics.vision_fault_records.is_empty();
@@ -224,10 +347,13 @@ pub fn run_conformance_audit() -> PerceptionConformanceReport {
             title: "Orçamento de latência do tier de detecção (estéreo + YOLOv8 + mapa de obstáculos)".into(),
             requirement: "O pipeline assíncrono de detecção (estéreo + YOLOv8 + mapa de obstáculos) deve manter latência p95 <= 35,000 ms.".into(),
             name: "Orçamento de latência do tier de detecção (estéreo + YOLOv8 + mapa de obstáculos)".into(),
-            status: status_str(pc5_pass),
+            status: pc5_status.clone(),
             threshold: "p95 <= 35.000 ms".into(),
             measured: format!("p50={vis_p50:.4} ms, p95={vis_p95:.4} ms, p99={vis_p99:.4} ms"),
-            details: format!("Pipeline assíncrono processou {} quadros estéreo com projeção 3D de obstáculos.", vision_samples_ns.len()),
+            details: format!(
+                "NOT_VERIFIED: VisionPipeline ainda executa o stub sintético 64x48 em escala de cinza ({} quadros); correspondência estéreo real e inferência YOLOv8 ainda não estão integradas.",
+                vision_samples_ns.len()
+            ),
         },
         InvariantAuditResult {
             id: "PC-6".into(),
@@ -287,7 +413,7 @@ pub fn run_conformance_audit() -> PerceptionConformanceReport {
             max_ms: vis_max,
             budget_metric: "p95".into(),
             budget_ms: 35.0,
-            status: status_str(pc5_pass),
+            status: pc5_status,
         },
     ];
 
@@ -295,12 +421,12 @@ pub fn run_conformance_audit() -> PerceptionConformanceReport {
         schema_version: "humanoid-conformance-report/v1".into(),
         report_type: "component_conformance_audit".into(),
         task_id: "task-4-audit-perception".into(),
-        generated_at_utc: "2026-12-12T06:45:00Z".into(),
+        generated_at_utc: metadata.generated_at_utc,
         target: AuditTargetMetadata {
             component: "PerceptionCore".into(),
             repository: "rafael-arkhe/arkhe-chain".into(),
-            branch: "main".into(),
-            commit_sha: "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a".into(),
+            branch: metadata.branch,
+            commit_sha: metadata.commit_sha,
             primary_files: vec![
                 "cognition/arkhe-perception/src/lib.rs".into(),
                 "cognition/arkhe-runtime/arkhe_runtime/perception.py".into(),
@@ -353,4 +479,16 @@ pub fn write_audit_artifacts(
     }
     std::fs::write(csv_path, csv)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_utc_timestamp;
+
+    #[test]
+    fn formata_timestamps_utc_iso8601_deterministamente() {
+        assert_eq!(format_utc_timestamp(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc_timestamp(1_709_251_199), "2024-02-29T23:59:59Z");
+        assert_eq!(format_utc_timestamp(1_765_521_900), "2025-12-12T06:45:00Z");
+    }
 }
