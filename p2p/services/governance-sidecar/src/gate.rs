@@ -1,5 +1,7 @@
+use crate::receipt::{EvaluationReceipt, EvaluatorKeyRegistry};
 use arkhe_ann_spec::{
     verify_rsi_evidence_bundle_with_policy, ConvergenceBounds, RsiEvidenceBundle,
+    DEFAULT_MAX_GRAD_NORM_FP,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -67,6 +69,10 @@ pub struct GateDecision {
     pub interrupt_signal: Option<InterruptSignal>,
     pub verdict: Option<TeleologicalVerdict>,
     pub evidence_accumulator_hash: Option<String>,
+    #[serde(default)]
+    pub evaluator_receipt_hash: Option<String>,
+    #[serde(default)]
+    pub benchmark_suite_digest: Option<String>,
     pub error: Option<String>,
 }
 
@@ -152,13 +158,16 @@ pub fn evaluate_teleological_constraints(
 /// Isolated L4 governance gate executing inside the governance sidecar.
 ///
 /// Enforces discrete `MetacognitiveProfile` interrupts, teleological constraints,
-/// and `RsiEvidenceBundle` verification (distinct from weight-proposal gating in
+/// and mandatory `RsiEvidenceBundle` verification (distinct from weight-proposal gating in
 /// `arkhe-metacognition::MetacognitiveGate`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct L4GovernanceGate {
     authority: InterruptAuthority,
     convergence_bounds: ConvergenceBounds,
+    max_grad_norm_fp: u64,
+    step_delta_bounds: AuthorityStepDeltaBounds,
     trusted_telemetry_pubkeys: Vec<[u8; 32]>,
+    evaluator_keys: EvaluatorKeyRegistry,
 }
 
 /// Deprecated alias retained during migration from `MetacognitiveGate` to `L4GovernanceGate`.
@@ -167,12 +176,21 @@ pub struct L4GovernanceGate {
 )]
 pub type MetacognitiveGate = L4GovernanceGate;
 
+impl Default for L4GovernanceGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl L4GovernanceGate {
     pub fn new() -> Self {
         Self {
             authority: InterruptAuthority::new(),
             convergence_bounds: ConvergenceBounds::default(),
+            max_grad_norm_fp: DEFAULT_MAX_GRAD_NORM_FP,
+            step_delta_bounds: AuthorityStepDeltaBounds::default(),
             trusted_telemetry_pubkeys: Vec::new(),
+            evaluator_keys: EvaluatorKeyRegistry::default(),
         }
     }
 
@@ -180,10 +198,34 @@ impl L4GovernanceGate {
         convergence_bounds: ConvergenceBounds,
         trusted_telemetry_pubkeys: Vec<[u8; 32]>,
     ) -> Self {
+        let step_delta_bounds = AuthorityStepDeltaBounds {
+            max_weight_norm_e6: convergence_bounds.max_weight_norm_fp,
+            max_loss_delta_e6: convergence_bounds.max_loss_delta_fp.max(0) as u64,
+            min_entropy_e6: convergence_bounds.min_entropy_fp,
+            max_entropy_e6: convergence_bounds.max_entropy_fp,
+        };
         Self {
             authority: InterruptAuthority::new(),
             convergence_bounds,
+            max_grad_norm_fp: DEFAULT_MAX_GRAD_NORM_FP,
+            step_delta_bounds,
             trusted_telemetry_pubkeys,
+        }
+    }
+
+    pub fn with_full_policy(
+        convergence_bounds: ConvergenceBounds,
+        max_grad_norm_fp: u64,
+        step_delta_bounds: AuthorityStepDeltaBounds,
+        trusted_telemetry_pubkeys: Vec<[u8; 32]>,
+    ) -> Self {
+        Self {
+            authority: InterruptAuthority::new(),
+            convergence_bounds,
+            max_grad_norm_fp,
+            step_delta_bounds,
+            trusted_telemetry_pubkeys,
+            evaluator_keys: EvaluatorKeyRegistry::default(),
         }
     }
 
@@ -221,6 +263,8 @@ impl L4GovernanceGate {
                 interrupt_signal: Some(signal),
                 verdict: None,
                 evidence_accumulator_hash: None,
+                evaluator_receipt_hash: None,
+                benchmark_suite_digest: None,
                 error: None,
             };
         }
@@ -234,6 +278,8 @@ impl L4GovernanceGate {
                 interrupt_signal: Some(signal),
                 verdict: Some(verdict),
                 evidence_accumulator_hash: None,
+                evaluator_receipt_hash: None,
+                benchmark_suite_digest: None,
                 error: None,
             };
         }
@@ -307,9 +353,10 @@ impl L4GovernanceGate {
         }
 
         GateDecision {
-            allowed: true,
-            action: GateAction::Continue,
-            reason: "Verificações do portão L4 aprovadas.".to_string(),
+            allowed: false,
+            action: GateAction::Rollback,
+            reason: "Recibo assinado do avaliador isolado é obrigatório (métricas autodeclaradas rejeitadas)."
+                .to_string(),
             interrupt_signal: Some(signal),
             verdict: Some(verdict),
             evidence_accumulator_hash: Some(acc.accumulator_hash().to_hex()),
@@ -432,6 +479,17 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert("safety".to_string(), VerificationOutcome::Pass);
         map
+    }
+
+    fn valid_bundle() -> RsiEvidenceBundle {
+        serde_json::from_str(REAL_RSI_FIXTURE).expect("parse valid RSI fixture")
+    }
+
+    fn configured_gate() -> L4GovernanceGate {
+        L4GovernanceGate::with_telemetry_policy(
+            ConvergenceBounds::default(),
+            vec![TRUSTED_PUBKEY_BYTES],
+        )
     }
 
     #[test]

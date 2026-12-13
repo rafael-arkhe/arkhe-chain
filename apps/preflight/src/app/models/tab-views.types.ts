@@ -1,9 +1,16 @@
-export interface C2paVerifiedStatus {
-  integrity: string;
-  signature: string;
-  hard_binding: string;
-  trust: string;
+import {JumbfScanResult} from './arkhe.types';
+import {C2PAVerifiedStatus} from '../services/preflight-verifier-core';
+
+export type C2paVerifiedStatus = C2PAVerifiedStatus;
+
+export interface LocalJumbfNotice {
+  target: 'A' | 'B';
+  fileName: string;
+  scan: JumbfScanResult;
+  status: C2PAVerifiedStatus;
 }
+
+export type C2paInspectState = 'demo' | 'inspecting' | 'verified' | 'failed' | 'unavailable';
 
 export interface MmrNodeVisual {
   id: string;

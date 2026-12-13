@@ -127,7 +127,36 @@ jobs:
             --artifact Cargo.lock \
             --policy-bundle config/license-policy.signed.json \
             --trust config/license-policy-trust.json \
-            --allow-unsigned-sbom
+            --verify-bundle-only
+          if [[ "${IS_FORK_PR}" == "true" && -z "${ARKHE_SBOM_ISSUER_KEY_HEX:-}" ]]; then
+            for spdx_file in "${shards[@]}"; do
+              ./target/debug/arkhe-verify verify-spdx \
+                --spdx "$spdx_file" \
+                --artifact Cargo.lock \
+                --policy-bundle config/license-policy.signed.json \
+                --trust config/license-policy-trust.json \
+                --allow-unsigned-sbom
+            done
+          else
+            if [[ -z "${ARKHE_SBOM_ISSUER_KEY_HEX:-}" ]]; then
+              echo "ERROR: ARKHE_SBOM_ISSUER_KEY_HEX secret is required for non-fork SBOM verification" >&2
+              exit 1
+            fi
+            for spdx_file in "${shards[@]}"; do
+              ./target/debug/arkhe-verify sign-sbom \
+                --spdx "$spdx_file" \
+                --artifact Cargo.lock \
+                --key-id arkhe-release-sbom-issuer-v1 \
+                --signing-key-env ARKHE_SBOM_ISSUER_KEY_HEX \
+                --out "${spdx_file}.sig.json"
+              ./target/debug/arkhe-verify verify-spdx \
+                --spdx "$spdx_file" \
+                --artifact Cargo.lock \
+                --policy-bundle config/license-policy.signed.json \
+                --trust config/license-policy-trust.json \
+                --signature "${spdx_file}.sig.json"
+            done
+          fi
       - name: Secret scan (crate sources)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:

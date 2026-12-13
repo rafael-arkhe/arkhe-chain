@@ -36,7 +36,8 @@ async fn governance_sidecar_ipc_health_and_check_health_cli() {
         lease_ttl_secs: 60,
         ledger_path: None,
         replay_journal_path: None,
-        trusted_telemetry_pubkeys: Vec::new(),
+        trusted_telemetry_pubkeys: vec![validator_key.verifying_key().to_bytes()],
+        policy_manifest: None,
     })
     .unwrap();
 
