@@ -13,7 +13,6 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 halo2-axiom = { version = "0.5.3", default-features = false, features = ["circuit-params"], optional = true }
-rand = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 arkhe-tee.workspace = true
@@ -22,11 +21,12 @@ risc0-zkvm = { version = "3.1.0", default-features = false, features = ["std", "
 
 [features]
 default = []
-zkml-halo2 = ["dep:halo2-axiom", "dep:rand"]
+zkml-halo2 = ["dep:halo2-axiom"]
 pccs = ["arkhe-tee/pccs"]
 zkml-risc0 = ["dep:risc0-zkvm"]
 
 [dev-dependencies]
+rand.workspace = true
 scale = { package = "parity-scale-codec", version = "3.7.5", features = ["std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

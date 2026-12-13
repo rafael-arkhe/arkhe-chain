@@ -2,6 +2,8 @@ pub mod inference_chain;
 pub mod tee;
 pub mod zkml;
 
+#[cfg(feature = "zkml-halo2")]
+pub use halo2_axiom;
 pub use inference_chain::{
     InferenceChain, InferenceChainError, InferenceInclusionProof, InferenceStepNode,
     MerkleProofStep, SiblingSide,
@@ -22,11 +24,15 @@ pub use tee::{
     not(target_arch = "wasm32")
 ))]
 pub use zkml::CompositeZkmlBackend;
+#[cfg(feature = "zkml-halo2")]
+pub use zkml::{
+    encode_halo2_kzg_v3_proof, halo2_public_instances, Halo2CeremonySrs, Halo2ModelArtifact,
+    Halo2ModelRegistry, Halo2VerifiedArtifact, Halo2ZkmlBackend, HALO2_KZG_MAGIC_V3, MAX_HALO2_K,
+    MAX_HALO2_PROOF_BYTES, MAX_HALO2_SRS_BYTES, MAX_HALO2_VK_BYTES,
+};
 pub use zkml::{
     FailClosedZkmlBackend, ZkmlBackend, ZkmlError, ZkmlProof, ZkmlVerifier, HALO2_PROOF_SYSTEM,
     RISC0_PROOF_SYSTEM,
 };
-#[cfg(feature = "zkml-halo2")]
-pub use zkml::{Halo2KzgZkmlProver, Halo2ZkmlBackend};
 #[cfg(all(feature = "zkml-risc0", not(target_arch = "wasm32")))]
 pub use zkml::{Risc0ProofEnvelope, Risc0ZkmlBackend, Risc0ZkmlJournal};
