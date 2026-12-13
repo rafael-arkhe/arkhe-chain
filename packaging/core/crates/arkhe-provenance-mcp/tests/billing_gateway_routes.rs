@@ -54,6 +54,20 @@ impl StripeApiClient for MockStripeClient {
             })
         })
     }
+
+    fn send_meter_event<'a>(
+        &'a self,
+        payload: &'a arkhe_platform::StripeUsagePayload,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<String, arkhe_provenance_mcp::billing_api::StripeApiError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        let id = format!("mev_{}", payload.identifier);
+        Box::pin(async move { Ok(id) })
+    }
 }
 
 fn build_oidc_and_jwt(tenant: &str) -> (OidcConfig, String) {
@@ -139,6 +153,7 @@ async fn mounted_billing_api_routes_enforce_auth_and_compute_entitlements() {
             stripe_client: Some(Arc::new(MockStripeClient)),
             billing_ledger: Some(Arc::clone(&ledger)),
             metrics: Arc::new(MetricsRegistry::default()),
+            ..CloudState::default()
         },
     };
 

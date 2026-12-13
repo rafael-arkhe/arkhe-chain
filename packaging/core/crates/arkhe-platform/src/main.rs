@@ -19,7 +19,10 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Check that a seat file loads and list the active count.
-    Seats { #[arg(long)] file: PathBuf },
+    Seats {
+        #[arg(long)]
+        file: PathBuf,
+    },
     /// Sum the file meter into a draft invoice (default) or a finalized commercial invoice (--issue).
     Bill {
         #[arg(long)]
@@ -198,7 +201,8 @@ fn main() -> anyhow::Result<()> {
             let book: PriceBook = serde_json::from_slice(&std::fs::read(price_book)?)?;
             let invoice = if issue {
                 let reconciliation_ok = if let Some(report_path) = reconcile_report {
-                    let report: ReconcileReport = serde_json::from_slice(&std::fs::read(report_path)?)?;
+                    let report: ReconcileReport =
+                        serde_json::from_slice(&std::fs::read(report_path)?)?;
                     if report.schema != RECONCILE_SCHEMA {
                         anyhow::bail!("reconcile report schema is not {RECONCILE_SCHEMA}");
                     }
@@ -210,11 +214,14 @@ fn main() -> anyhow::Result<()> {
                     anyhow::bail!("--issue requires --reconcile-report or --observations to verify reconciliation");
                 };
                 let issuance = CommercialIssuance {
-                    invoice_id: invoice_id.ok_or_else(|| anyhow::anyhow!("--invoice-id is required with --issue"))?,
-                    payment_reference: payment_reference
-                        .ok_or_else(|| anyhow::anyhow!("--payment-reference is required with --issue"))?,
-                    settlement_adapter: settlement_adapter
-                        .ok_or_else(|| anyhow::anyhow!("--settlement-adapter is required with --issue"))?,
+                    invoice_id: invoice_id
+                        .ok_or_else(|| anyhow::anyhow!("--invoice-id is required with --issue"))?,
+                    payment_reference: payment_reference.ok_or_else(|| {
+                        anyhow::anyhow!("--payment-reference is required with --issue")
+                    })?,
+                    settlement_adapter: settlement_adapter.ok_or_else(|| {
+                        anyhow::anyhow!("--settlement-adapter is required with --issue")
+                    })?,
                     reconciliation_ok,
                 };
                 bill_commercial(&meter, &book, &issuance)?
@@ -227,12 +234,21 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             std::fs::write(&out, serde_json::to_string_pretty(&invoice)? + "\n")?;
-            println!("{} {} {}", invoice.status, invoice.collects_payment, invoice.total_minor);
+            println!(
+                "{} {} {}",
+                invoice.status, invoice.collects_payment, invoice.total_minor
+            );
         }
-        Command::Sla { spec, probes, signed_window, window_auth_key } => {
+        Command::Sla {
+            spec,
+            probes,
+            signed_window,
+            window_auth_key,
+        } => {
             let report = if let Some(window_path) = signed_window {
-                let key_path = window_auth_key
-                    .ok_or_else(|| anyhow::anyhow!("--window-auth-key is required with --signed-window"))?;
+                let key_path = window_auth_key.ok_or_else(|| {
+                    anyhow::anyhow!("--window-auth-key is required with --signed-window")
+                })?;
                 let window: SignedSlaWindow = serde_json::from_slice(&std::fs::read(window_path)?)?;
                 let auth_key = load_caller_auth_key(&key_path)?;
                 let mut parsed = Vec::new();
@@ -244,7 +260,9 @@ fn main() -> anyhow::Result<()> {
                 }
                 observe_customer_sla(&window, &auth_key, &parsed)?
             } else {
-                let spec_path = spec.ok_or_else(|| anyhow::anyhow!("--spec is required when --signed-window is not provided"))?;
+                let spec_path = spec.ok_or_else(|| {
+                    anyhow::anyhow!("--spec is required when --signed-window is not provided")
+                })?;
                 let spec: SlaSpec = serde_json::from_slice(&std::fs::read(spec_path)?)?;
                 let mut parsed = Vec::new();
                 for line in std::fs::read_to_string(probes)?.lines() {
@@ -258,13 +276,16 @@ fn main() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::CustomerSla { spec, probes } => {
-            let spec: arkhe_platform::CustomerSlaSpec = serde_json::from_slice(&std::fs::read(spec)?)?;
+            let spec: arkhe_platform::CustomerSlaSpec =
+                serde_json::from_slice(&std::fs::read(spec)?)?;
             let mut parsed = Vec::new();
             for line in std::fs::read_to_string(probes)?.lines() {
                 if line.trim().is_empty() {
                     continue;
                 }
-                parsed.push(serde_json::from_str::<arkhe_platform::customer_sla::ExternalProbe>(line)?);
+                parsed.push(serde_json::from_str::<
+                    arkhe_platform::customer_sla::ExternalProbe,
+                >(line)?);
             }
             let report = arkhe_platform::customer_sla::observe_customer_sla(&spec, &parsed)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -280,7 +301,13 @@ fn main() -> anyhow::Result<()> {
         } => {
             let bytes = std::fs::read(payload)?;
             let now = Utc::now().timestamp();
-            let ts = verify_stripe_webhook_signature(&signature, &bytes, &secret, now, tolerance_seconds)?;
+            let ts = verify_stripe_webhook_signature(
+                &signature,
+                &bytes,
+                &secret,
+                now,
+                tolerance_seconds,
+            )?;
             println!("VERIFIED timestamp={ts}");
         }
         Command::KmsCheck { keyring } => {
@@ -298,7 +325,12 @@ fn main() -> anyhow::Result<()> {
                 }))?
             );
         }
-        Command::Reconcile { meter, observations, from, to } => {
+        Command::Reconcile {
+            meter,
+            observations,
+            from,
+            to,
+        } => {
             let rows = read_observation_rows(&observations)?;
             let report = reconcile(&meter, &rows, from, to)?;
             println!("{}", serde_json::to_string_pretty(&report)?);

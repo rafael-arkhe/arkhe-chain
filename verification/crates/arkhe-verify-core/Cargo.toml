@@ -20,6 +20,7 @@ serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 sha3 = { version = "=0.10.8", optional = true }
 spki = { version = "0.7.3", optional = true }
+subtle = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 spdx = { version = "=0.13.5", default-features = false, optional = true }
 x509-cert = { version = "0.2.5", default-features = false, optional = true }
@@ -27,6 +28,7 @@ x509-cert = { version = "0.2.5", default-features = false, optional = true }
 [dev-dependencies]
 proptest = "=1.9.0"
 fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44", "ml-dsa-65"] }
+rand.workspace = true
 
 [features]
 default = ["full"]
@@ -41,12 +43,16 @@ full = [
     "dep:fips204",
     "dep:getrandom",
     "dep:hex",
+    "dep:num-bigint",
     "dep:p256",
+    "dep:p384",
+    "dep:rsa",
     "dep:serde",
     "dep:serde_json",
     "dep:sha2",
     "dep:sha3",
     "dep:spki",
+    "dep:subtle",
     "dep:thiserror",
     "dep:spdx",
     "dep:x509-cert",
