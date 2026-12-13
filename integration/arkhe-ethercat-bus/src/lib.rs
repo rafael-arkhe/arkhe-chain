@@ -10,6 +10,7 @@ pub mod daemon;
 pub mod ipc;
 pub mod master;
 pub mod ring;
+pub mod safety_mcu;
 pub mod sdo;
 
 pub use actuators::{
@@ -33,6 +34,10 @@ pub use ring::{
     reconcile_ring_cycle, EtherCrabHardwareConfig, EtherCrabRedundantRing, EtherCrabTransportError,
     InMemoryRedundantRing, PortId, RedundantRingTransport, RingCycleReport, RingFaultEvent,
     RingHealth, TransportMode, EXPECTED_RING_WKC, WKC_PER_SLAVE,
+};
+pub use safety_mcu::{
+    safety_limits_from_actuator_map, SafetyMcuBusError, SafetyMcuCycleReport,
+    SafetyMcuEtherCatBridge,
 };
 pub use sdo::{
     coe_index, SdoAddress, SdoChannel, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue,

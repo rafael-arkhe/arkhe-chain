@@ -26,7 +26,7 @@ pub mod error;
 pub mod eth_sig_pilot;
 #[cfg(feature = "full")]
 pub mod federation;
-#[cfg(any(feature = "full", feature = "wasm-verifier"))]
+#[cfg(feature = "full")]
 pub mod gguf;
 #[cfg(any(feature = "full", feature = "wasm-verifier"))]
 pub mod gov;

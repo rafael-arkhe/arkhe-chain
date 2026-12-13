@@ -1,0 +1,8 @@
+[package]
+name = "arkhe-safety-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Allocation-free #![no_std] SafetyPlane core for external safety MCU (ISO 13849-1 / CG-2..CG-7)."
+
+[dependencies]

@@ -3,6 +3,7 @@ pub mod ipc;
 pub mod lease;
 pub mod ledger;
 pub mod quorum;
+pub mod receipt;
 
 #[allow(deprecated)]
 pub use gate::MetacognitiveGate;
@@ -25,4 +26,8 @@ pub use quorum::{
     current_unix_timestamp, GovernanceConfig, GovernanceEngine, GovernanceError,
     ProposalEvaluationResult, ProposalRecord, WeightGateEvaluationResult, WeightGateStateSnapshot,
     DEFAULT_WEIGHT_GATE_ID,
+};
+pub use receipt::{
+    ConstitutionalEnvelopeSummary, EvaluationReceipt, EvaluatorKeyRegistry,
+    GuardrailPolicyDeltaSummary, ReceiptError, StepMetricsSummary, RECEIPT_SCHEMA_VERSION,
 };

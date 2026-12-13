@@ -2,8 +2,11 @@ use arkhe_core::Digest32;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Identificador canônico do sistema de prova Halo2-KZG.
-pub const HALO2_PROOF_SYSTEM: &str = "Halo2-KZG";
+/// Identificador canônico do sistema de prova transparente Halo2-IPA (curvas Pasta, sem trusted setup).
+pub const HALO2_IPA_PROOF_SYSTEM: &str = "Halo2-IPA";
+
+/// Identificador legado do sistema Halo2-KZG, explicitamente rejeitado como não implementado.
+pub const LEGACY_HALO2_KZG_PROOF_SYSTEM: &str = "Halo2-KZG";
 
 /// Identificador canônico do sistema de prova RISC0-STARK.
 pub const RISC0_PROOF_SYSTEM: &str = "RISC0-STARK";
@@ -12,7 +15,7 @@ pub const RISC0_PROOF_SYSTEM: &str = "RISC0-STARK";
 /// Utilizada seletivamente em rotas críticas de verificação.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZkmlProof {
-    pub proof_system: String, // ex.: "Halo2-KZG" ou "RISC0-STARK"
+    pub proof_system: String, // ex.: "Halo2-IPA" ou "RISC0-STARK"
     pub model_commitment: Digest32,
     pub proof_bytes: Vec<u8>,
 }
@@ -283,7 +286,7 @@ mod tests {
         proof_bytes.extend_from_slice(b":halo2_snark");
 
         let proof = ZkmlProof {
-            proof_system: HALO2_PROOF_SYSTEM.into(),
+            proof_system: HALO2_IPA_PROOF_SYSTEM.into(),
             model_commitment: model_commit,
             proof_bytes,
         };
@@ -291,7 +294,7 @@ mod tests {
         assert_eq!(
             verifier.verify(&proof, &in_d, &out_d),
             Err(ZkmlError::UnimplementedProofSystem {
-                proof_system: HALO2_PROOF_SYSTEM.into(),
+                proof_system: HALO2_IPA_PROOF_SYSTEM.into(),
             })
         );
     }
@@ -300,7 +303,7 @@ mod tests {
     fn rejects_empty_proof_bytes() {
         let verifier = ZkmlVerifier::default();
         let proof = ZkmlProof {
-            proof_system: HALO2_PROOF_SYSTEM.into(),
+            proof_system: HALO2_IPA_PROOF_SYSTEM.into(),
             model_commitment: Digest32::ZERO,
             proof_bytes: Vec::new(),
         };
@@ -326,14 +329,14 @@ mod tests {
                     Ok(())
                 } else {
                     Err(ZkmlError::VerificationFailed {
-                        reason: "invalid pairing check".into(),
+                        reason: "invalid ipa check".into(),
                     })
                 }
             }
         }
 
         let proof = ZkmlProof {
-            proof_system: HALO2_PROOF_SYSTEM.into(),
+            proof_system: HALO2_IPA_PROOF_SYSTEM.into(),
             model_commitment: Digest32::ZERO,
             proof_bytes: vec![1, 2, 3],
         };
@@ -347,7 +350,7 @@ mod tests {
         assert_eq!(
             rejecting.verify(&proof, &Digest32::ZERO, &Digest32::ZERO),
             Err(ZkmlError::VerificationFailed {
-                reason: "invalid pairing check".into(),
+                reason: "invalid ipa check".into(),
             })
         );
     }
@@ -483,9 +486,8 @@ mod tests {
     #[test]
     fn risc0_verifier_rejects_halo2_kzg_and_unknown_proof_systems_fail_closed() {
         let image_id = arkhe_core::hash_blake3(b"risc0-guest-image");
-        let model = arkhe_core::hash_blake3(b"llama3-weights");
-        let in_d = arkhe_core::hash_blake3(b"prompt");
-        let out_d = arkhe_core::hash_blake3(b"completion");
+        let weights = sample_quantized_weights();
+        let input = [1, -2, 3, -4];
 
         let risc0_verifier = ZkmlVerifier::risc0_stark(vec![image_id]);
 
@@ -501,15 +503,15 @@ mod tests {
             })
         );
 
-        let unknown = ZkmlProof {
-            proof_system: "Unknown-ZKP".into(),
-            model_commitment: model,
-            proof_bytes: vec![1, 2, 3],
+        let legacy_kzg = ZkmlProof {
+            proof_system: LEGACY_HALO2_KZG_PROOF_SYSTEM.into(),
+            model_commitment: bundle.model_commitment,
+            proof_bytes: b"ARKHE-HALO2-KZG-v2legacy".to_vec(),
         };
         assert_eq!(
             risc0_verifier.verify(&unknown, &in_d, &out_d),
             Err(ZkmlError::UnimplementedProofSystem {
-                proof_system: "Unknown-ZKP".into(),
+                proof_system: LEGACY_HALO2_KZG_PROOF_SYSTEM.into(),
             })
         );
     }
