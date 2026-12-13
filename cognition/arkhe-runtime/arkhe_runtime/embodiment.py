@@ -307,6 +307,16 @@ class _RustEtherCatBridge:
             )
         return json.loads(self._buf.raw[:written].decode("utf-8"))
 
+    def snapshot(self) -> dict:
+        written = self._lib.arkhe_ethercat_snapshot_json(
+            self._handle,
+            self._buf,
+            self._BUFFER_CAPACITY,
+        )
+        if written < 0:
+            raise RuntimeError(f"erro ao ler snapshot da ponte EtherCAT (código {written})")
+        return json.loads(self._buf.raw[:written].decode("utf-8"))
+
     def inject_cable_break(self, segment: int) -> None:
         if not self._has_fault_injection:
             raise EtherCatTransportError(
@@ -399,6 +409,7 @@ class _InMemory33DofFallback:
         degraded = len(self._broken_segments) == 1
         return {
             "cycle_seq": self._cycle_seq,
+            "transport_mode": "simulation",
             "upper_dof_count": UPPER_DOF_COUNT,
             "lower_dof_count": LOWER_DOF_COUNT,
             "energized": self._energized,
@@ -411,7 +422,9 @@ class _InMemory33DofFallback:
                 "secondary_wkc": 99 if not degraded else 45,
                 "reconciled_wkc": 99,
                 "expected_wkc": 99,
-                "health": "Healthy" if not degraded else {"DegradedSingleBreak": {"primary_wkc": 54, "secondary_wkc": 45}},
+                "health": "Healthy"
+                if not degraded
+                else {"DegradedSingleBreak": {"primary_wkc": 54, "secondary_wkc": 45}},
                 "bidirectional_active": degraded,
                 "dc_offset_ns": 850,
             },
@@ -453,6 +466,9 @@ class _InMemory33DofFallback:
             "target_id": "python-runtime-preempt",
             "reason": "preempção acionada no fallback em memória",
         }
+
+    def close(self) -> None:
+        return None
 
 
 class SimulatedBody:
@@ -502,6 +518,7 @@ class EtherCatHumanoidBody:
         authorization_json: str | bytes | dict | None = None,
     ):
         self._legacy_projection = SimulatedBody()
+        self.transport = transport
         discovered = _discover_bridge_library(library_path)
         if discovered is not None:
             self._bridge: _RustEtherCatBridge | _InMemory33DofFallback = _RustEtherCatBridge(

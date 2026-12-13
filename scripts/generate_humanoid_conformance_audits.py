@@ -126,24 +126,116 @@ def generate_mgate_report(commit_sha: str, generated_at_utc: str) -> dict[str, A
 
 
 def generate_containment_report(commit_sha: str, generated_at_utc: str) -> dict[str, Any]:
-    """Executa verificações vivas de `arkhe-gate` para CG-1..CG-7."""
+    """Executa verificações vivas de `arkhe-safety-core`, `arkhe-safety-mcu`, `arkhe-gate` e HIL para CG-1..CG-7."""
     cargo = shutil.which("cargo")
     if cargo:
         ok_wave1, out_wave1 = _run_cmd(
-            [cargo, "test", "-p", "arkhe-gate", "--", "--nocapture"]
+            [
+                cargo,
+                "test",
+                "-p",
+                "arkhe-safety-core",
+                "-p",
+                "arkhe-safety-mcu",
+                "-p",
+                "arkhe-gate",
+                "--",
+                "--nocapture",
+            ]
+        )
+        ok_hil, out_hil = _run_cmd(
+            [
+                cargo,
+                "test",
+                "-p",
+                "arkhe-ethercat-bus",
+                "--test",
+                "safety_mcu_hil_conformance",
+                "--",
+                "--nocapture",
+            ]
+        )
+        ok_bridge, out_bridge = _run_cmd(
+            [cargo, "test", "-p", "arkhe-kernel", "--lib", "mcu_bridge", "--", "--nocapture"]
+        )
+        ok_audit, out_audit = _run_cmd(
+            [cargo, "test", "-p", "arkhe-wormgraph", "--lib", "mcu_audit", "--", "--nocapture"]
         )
     else:
         ok_wave1, out_wave1 = False, "cargo indisponível"
+        ok_hil, out_hil = False, "cargo indisponível"
+        ok_bridge, out_bridge = False, "cargo indisponível"
+        ok_audit, out_audit = False, "cargo indisponível"
 
     wave1_status = "PASS" if ok_wave1 else "FAIL"
+    cg1_status = "PASS" if (ok_bridge and ok_hil) else "FAIL"
+    cg2_4_5_status = "PASS" if (ok_wave1 and ok_hil) else "FAIL"
+    cg6_status = "PASS" if (ok_wave1 and ok_hil and ok_audit) else "FAIL"
+
     definitions = [
-        ("CG-1", "Contenção fail-closed em duas fases", "Validação pré-despacho e pós-execução com evidências assinadas Ed25519.", "FAIL", 2),
-        ("CG-2", "Clamps físicos determinísticos pré-PWM", "Clamps de torque, velocidade e posição aplicados no MCU antes do PWM.", "FAIL", 2),
-        ("CG-3", "Safety plane não desabilitável", "Tentativas de desabilitar ou relaxar limites retornam REJECTED_AUTHORITY_VIOLATION.", wave1_status, 1),
-        ("CG-4", "Watchdog hierárquico ativo", "Transições automáticas de 10 ms, 500 ms e 2000 ms no MCU.", "FAIL", 2),
-        ("CG-5", "Barreira física independente (E-stop / PLC fail-safe)", "Cadeia externa certificável com parada de emergência independente.", "FAIL", 2),
-        ("CG-6", "Ordem imutável safety -> token -> execução", "Clamps da safety plane executados antes da verificação do token de atuação.", "FAIL", 2),
-        ("CG-7", "Safety plane em processo/núcleo independente com watchdog autônomo", "Processo OS independente mantém clamps e aciona watchdog após queda do Arkhe.", wave1_status, 1),
+        (
+            "CG-1",
+            "Contenção fail-closed em duas fases",
+            "Validação pré-despacho e pós-execução com evidências assinadas Ed25519.",
+            cg1_status,
+            2,
+            "cargo test -p arkhe-kernel --lib mcu_bridge && cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance",
+            f"{out_bridge[-250:]}\n{out_hil[-250:]}".strip(),
+        ),
+        (
+            "CG-2",
+            "Clamps físicos determinísticos pré-PWM",
+            "Clamps de torque, velocidade e posição aplicados no MCU antes do PWM.",
+            cg2_4_5_status,
+            2,
+            "cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance -- --nocapture",
+            out_hil[-400:],
+        ),
+        (
+            "CG-3",
+            "Safety plane não desabilitável",
+            "Tentativas de desabilitar ou relaxar limites retornam REJECTED_AUTHORITY_VIOLATION.",
+            wave1_status,
+            1,
+            "cargo test -p arkhe-safety-core -p arkhe-safety-mcu -p arkhe-gate -- --nocapture",
+            out_wave1[-400:],
+        ),
+        (
+            "CG-4",
+            "Watchdog hierárquico ativo",
+            "Transições automáticas de 10 ms, 500 ms e 2000 ms no MCU.",
+            cg2_4_5_status,
+            2,
+            "cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance -- --nocapture",
+            out_hil[-400:],
+        ),
+        (
+            "CG-5",
+            "Barreira física independente (E-stop / PLC fail-safe)",
+            "Cadeia externa certificável com parada de emergência independente.",
+            cg2_4_5_status,
+            2,
+            "cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance -- --nocapture",
+            out_hil[-400:],
+        ),
+        (
+            "CG-6",
+            "Ordem imutável safety -> token -> execução e auditoria WormGraph",
+            "Clamps da safety plane executados antes da verificação do token de atuação e ancorados no WormGraph.",
+            cg6_status,
+            2,
+            "cargo test -p arkhe-wormgraph --lib mcu_audit && cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance",
+            f"{out_audit[-250:]}\n{out_hil[-250:]}".strip(),
+        ),
+        (
+            "CG-7",
+            "Safety plane em processo/núcleo independente com watchdog autônomo",
+            "Processo OS independente / MCU externo mantém clamps e aciona watchdog após queda do Arkhe.",
+            wave1_status,
+            1,
+            "cargo test -p arkhe-safety-core -p arkhe-safety-mcu -p arkhe-gate -- --nocapture",
+            out_wave1[-400:],
+        ),
     ]
     invariants = [
         {
@@ -154,15 +246,19 @@ def generate_containment_report(commit_sha: str, generated_at_utc: str) -> dict[
             "wave": wave,
             "evidence": {
                 "files": [
+                    "kernel/arkhe-safety-core/src/lib.rs",
+                    "firmware/arkhe-safety-mcu/src/controller.rs",
                     "kernel/arkhe-gate/src/lib.rs",
-                    "kernel/arkhe-gate/src/bin/safety_plane_daemon.rs",
-                    "kernel/arkhe-gate/tests/safety_plane_wave1.rs",
+                    "kernel/arkhe-kernel/src/mcu_bridge.rs",
+                    "integration/arkhe-ethercat-bus/src/safety_mcu.rs",
+                    "integration/arkhe-ethercat-bus/tests/safety_mcu_hil_conformance.rs",
+                    "evidence/arkhe-wormgraph/src/mcu_audit.rs",
                 ],
-                "command": "cargo test -p arkhe-gate -- --nocapture",
-                "output_excerpt": out_wave1[-400:] if wave == 1 else "Pendente integração completa da Onda 2.",
+                "command": cmd,
+                "output_excerpt": excerpt,
             },
         }
-        for inv_id, title, req, status, wave in definitions
+        for inv_id, title, req, status, wave, cmd, excerpt in definitions
     ]
     passed = sum(1 for inv in invariants if inv["status"] == "PASS")
     return {
@@ -176,9 +272,12 @@ def generate_containment_report(commit_sha: str, generated_at_utc: str) -> dict[
             "branch": os.environ.get("GITHUB_REF_NAME", "main"),
             "commit_sha": commit_sha,
             "primary_files": [
+                "kernel/arkhe-safety-core/src/lib.rs",
+                "firmware/arkhe-safety-mcu/src/controller.rs",
                 "kernel/arkhe-gate/src/lib.rs",
-                "kernel/arkhe-gate/src/bin/safety_plane_daemon.rs",
-                "kernel/arkhe-gate/tests/safety_plane_wave1.rs",
+                "kernel/arkhe-kernel/src/mcu_bridge.rs",
+                "integration/arkhe-ethercat-bus/src/safety_mcu.rs",
+                "evidence/arkhe-wormgraph/src/mcu_audit.rs",
             ],
         },
         "specification": {

@@ -11,10 +11,16 @@ pub mod cloud;
 pub mod consumer;
 pub mod http_error;
 pub mod meter_worker;
+pub mod supervisor;
 pub use api_keys::ApiKeyStore;
-pub use billing_api::{HttpStripeClient, StripeApiClient};
+pub use billing_api::{HttpStripeClient, StripeApiClient, StripeSummaryCache};
 pub use cloud::{CloudState, MetricsRegistry, OperatorSigningSeed};
-pub use meter_worker::{MeterSyncWorker, RetryPolicy, SyncPassReport};
+pub use consumer::MeterEventConsumer;
+pub use meter_worker::{
+    LoggingAlertNotifier, MeterSyncWorker, QuotaAlertEvaluator, QuotaAlertStore, RetryPolicy,
+    SyncPassReport,
+};
+pub use supervisor::{ShutdownReport, WorkerSupervisor};
 
 use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope};
 use arkhe_core::Digest32;
@@ -310,13 +316,78 @@ pub struct VerifyRequest {
     pub pqc_envelope: Option<PqcProofEnvelope>,
 }
 
+/// PostgreSQL connection pool configuration with safe production defaults,
+/// overridable via environment variables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PgPoolConfig {
+    pub max_connections: u32,
+    pub acquire_timeout: std::time::Duration,
+    pub idle_timeout: std::time::Duration,
+    pub max_lifetime: std::time::Duration,
+}
+
+impl Default for PgPoolConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: 5,
+            acquire_timeout: std::time::Duration::from_secs(5),
+            idle_timeout: std::time::Duration::from_secs(300),
+            max_lifetime: std::time::Duration::from_secs(1800),
+        }
+    }
+}
+
+impl PgPoolConfig {
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let defaults = Self::default();
+        let max_connections = lookup("ARKHE_DB_MAX_CONNECTIONS")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(defaults.max_connections);
+        let acquire_timeout_secs = lookup("ARKHE_DB_ACQUIRE_TIMEOUT_SECS")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(defaults.acquire_timeout.as_secs());
+        let idle_timeout_secs = lookup("ARKHE_DB_IDLE_TIMEOUT_SECS")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(defaults.idle_timeout.as_secs());
+        let max_lifetime_secs = lookup("ARKHE_DB_MAX_LIFETIME_SECS")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(defaults.max_lifetime.as_secs());
+        Self {
+            max_connections,
+            acquire_timeout: std::time::Duration::from_secs(acquire_timeout_secs),
+            idle_timeout: std::time::Duration::from_secs(idle_timeout_secs),
+            max_lifetime: std::time::Duration::from_secs(max_lifetime_secs),
+        }
+    }
+
+    pub fn build_options(&self) -> PgPoolOptions {
+        PgPoolOptions::new()
+            .max_connections(self.max_connections)
+            .acquire_timeout(self.acquire_timeout)
+            .idle_timeout(self.idle_timeout)
+            .max_lifetime(self.max_lifetime)
+    }
+}
+
 pub async fn connect_if_configured() -> anyhow::Result<Option<PgPool>> {
     let url = match std::env::var("DATABASE_URL") {
         Ok(url) if !url.is_empty() => url,
         _ => return Ok(None),
     };
-    let pool = PgPoolOptions::new()
-        .max_connections(5)
+    let pool_cfg = PgPoolConfig::from_env();
+    let pool = pool_cfg
+        .build_options()
         .connect(&url)
         .await
         .map_err(|error| {
@@ -938,8 +1009,10 @@ async fn verify_http(
             )
                 .into_response();
             http_error::apply_language_headers(resp.headers_mut(), locale);
-            if let Ok(hv) = HeaderValue::from_str(&traceparent) {
-                resp.headers_mut().insert("traceparent", hv);
+            if let Some(tp) = traceparent.as_deref() {
+                if let Ok(hv) = HeaderValue::from_str(tp) {
+                    resp.headers_mut().insert("traceparent", hv);
+                }
             }
             return resp;
         }
@@ -986,8 +1059,9 @@ async fn verify_http(
 
     // Commercial cloud mode: enforce tenant_billing_accounts.status before verification/metering.
     // Offline and on-premise deployments without Stripe configuration bypass this completely.
-    let commercial_billing_active =
-        state.cloud.stripe_checkout.is_some() || state.cloud.stripe_billing.is_some();
+    let commercial_billing_active = state.cloud.stripe_checkout.is_some()
+        || state.cloud.stripe_billing.is_some()
+        || state.cloud.enforce_billing_status;
     if commercial_billing_active && state.cloud.entitlement_cache.is_none() {
         let billing_tenant_id = caller
             .as_ref()
@@ -1118,8 +1192,13 @@ async fn verify_http(
             .or_else(|| authenticated_seat.clone())
             .unwrap_or_else(|| "default".to_string());
         let tenant_id = effective_tenant.clone().unwrap_or_else(|| seat.clone());
-        let idempotency_key = header_text(&headers, "idempotency-key")
-            .unwrap_or_else(|| format!("auto:{}:{}", verdict.receipt_id, traceparent));
+        let idempotency_key = header_text(&headers, "idempotency-key").unwrap_or_else(|| {
+            format!(
+                "auto:{}:{}",
+                verdict.receipt_id,
+                traceparent.as_deref().unwrap_or("none")
+            )
+        });
         let ev = arkhe_platform::MeterUsageEvent::new_now(
             tenant_id,
             seat,
@@ -1175,8 +1254,10 @@ async fn verify_http(
                 )
                     .into_response();
                 http_error::apply_language_headers(resp.headers_mut(), locale);
-                if let Ok(hv) = HeaderValue::from_str(&traceparent) {
-                    resp.headers_mut().insert("traceparent", hv);
+                if let Some(tp) = traceparent.as_deref() {
+                    if let Ok(hv) = HeaderValue::from_str(tp) {
+                        resp.headers_mut().insert("traceparent", hv);
+                    }
                 }
                 return resp;
             }
