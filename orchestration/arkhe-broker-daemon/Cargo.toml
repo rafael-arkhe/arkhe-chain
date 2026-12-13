@@ -13,6 +13,7 @@ arkhe-state = { path = "../../state/arkhe-state" }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel", features = ["sqlite-broker"] }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-sql = { path = "../../storage/sql/crates/arkhe-sql" }
+arkhe-supervisor = { path = "../arkhe-supervisor" }
 async-trait.workspace = true
 blake3.workspace = true
 clap.workspace = true

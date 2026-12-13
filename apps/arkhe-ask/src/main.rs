@@ -142,6 +142,12 @@ async fn main() {
         .await
         .expect("telemetry initialization");
     let listen = std::env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:3000".into());
+    let drain_timeout_secs = std::env::var("ARKHE_SHUTDOWN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(15);
+    let mut supervisor = WorkerSupervisor::new(Duration::from_secs(drain_timeout_secs));
+
     let (llm, embedder) = select_llm();
     let store = select_store(embedder);
     let auth = match std::env::var("ARKHE_AUTH_MODE")

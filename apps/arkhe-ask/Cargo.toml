@@ -10,6 +10,7 @@ arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
 arkhe-rag = { path = "../../cognition/arkhe-rag" }
 arkhe-runtime = { path = "../../orchestration/arkhe-runtime", default-features = false }
+arkhe-supervisor = { path = "../../orchestration/arkhe-supervisor", features = ["metrics"] }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 
 async-trait.workspace = true

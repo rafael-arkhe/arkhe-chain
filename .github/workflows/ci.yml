@@ -496,6 +496,9 @@ jobs:
           python scripts/record_gate.py wormgraph-memo-postgres -- cargo test --locked -p arkhe-wormgraph --test memo_postgres -- --ignored --nocapture
           python scripts/record_gate.py wormgraph-batch-and-conflict-postgres -- cargo test --locked -p arkhe-wormgraph --test postgres_batch_and_conflict -- --ignored --nocapture
           python scripts/record_gate.py wormgraph-regenerate-postgres -- cargo test --locked -p arkhe-wormgraph --test postgres_regenerate -- --ignored --nocapture
+      - name: Run arkhe-state PostgreSQL integration tests
+        run: |
+          python scripts/record_gate.py state-postgres-resume -- cargo test --locked -p arkhe-state --test postgres_resume -- --ignored --nocapture
       - name: Run arkhe-runtime PostgreSQL integration tests
         run: |
           python scripts/record_gate.py runtime-absence-postgres -- cargo test --locked -p arkhe-runtime --test absence_postgres -- --ignored --nocapture
