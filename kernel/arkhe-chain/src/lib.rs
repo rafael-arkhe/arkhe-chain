@@ -43,9 +43,10 @@ mod validity_bridge;
 
 pub use anchor::{
     btc_op_return, build_btc_merkle_branch, check_btc_op_return, compute_btc_merkle_root,
-    double_sha256, AbsentBitcoinTransport, AnchorGatewayClient, AnchorPlan, AnchorProof,
-    AnchorPublisher, BitcoinAnchorTransport, HttpAnchorGatewayClient, HttpBitcoinRpc,
-    BTC_OP_RETURN_LEN, MAX_BITCOIN_TX_BYTES, MAX_HEADER_CHAIN_DEPTH, MAX_MERKLE_BRANCH_DEPTH,
+    double_sha256, validate_bitcoin_custody_env, AbsentBitcoinTransport, AnchorGatewayClient,
+    AnchorPlan, AnchorProof, AnchorPublisher, BitcoinAnchorTransport, HttpAnchorGatewayClient,
+    HttpBitcoinRpc, HttpPsbtHsmSigner, BTC_OP_RETURN_LEN, FORBIDDEN_BITCOIN_PRIVKEY_ENV_VARS,
+    MAX_BITCOIN_TX_BYTES, MAX_HEADER_CHAIN_DEPTH, MAX_MERKLE_BRANCH_DEPTH,
 };
 pub use arkhe_p2p_guard::P2pGuardPolicy;
 pub use arkhe_verify_core::anchor_attestation::{
@@ -1337,7 +1338,6 @@ impl ArkheNode {
             .get(&height)
             .copied()
             .ok_or(ChainError::UnknownBlock)?;
-        let execution = stored.execution;
         let arkhe_block_hash = inner
             .by_height
             .get(&height)
@@ -1351,8 +1351,8 @@ impl ArkheNode {
         let mut link = ethereum_link_with_proof(
             &header,
             arkhe_block_hash,
-            execution.execution,
-            execution.proof_digest,
+            stored.execution,
+            stored.proof_digest,
         );
 
         let att_block_hash = attestation
