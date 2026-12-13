@@ -11,7 +11,8 @@ from __future__ import annotations
 from collections import deque
 import copy
 import math
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 
 import numpy as np
 
@@ -40,6 +41,7 @@ from arkhe_runtime.metacognition.rollback import RollbackManager
 from arkhe_runtime.metalearning import MetaController
 from arkhe_runtime.perception import cognitive_anchor, raw_vector
 from arkhe_runtime.planning import LEGAL_ACTIONS
+from arkhe_runtime.registry import Registry
 from arkhe_runtime.self_model import SelfModel
 from arkhe_runtime.social import TheoryOfMind
 from arkhe_runtime.teleology.constraint_engine import (
@@ -75,24 +77,22 @@ class _RuntimeSafetyConstraint:
 
 
 def _serialize_l4_decision(decision: L4GateDecision) -> dict[str, Any]:
+    restored = decision.restored_checkpoint
     return {
         "allowed": bool(decision.allowed),
         "action": decision.action,
         "reason": decision.reason,
         "error": decision.error,
         "restored_checkpoint_id": (
-            decision.restored_checkpoint.state_id
-            if decision.restored_checkpoint is not None
-            else None
+            restored.state_id if restored is not None else None
         ),
         "restored_checkpoint_digest": (
-            decision.restored_checkpoint.digest
-            if decision.restored_checkpoint is not None
-            else None
+            restored.digest if restored is not None else None
+        ),
+        "restored_handle_token": (
+            getattr(restored, "handle_token", None) if restored is not None else None
         ),
     }
-
-
 class AgenticCognitiveCycle:
     def __init__(
         self,
@@ -101,9 +101,12 @@ class AgenticCognitiveCycle:
         body: EtherCatHumanoidBody | SimulatedBody | None = None,
         *,
         l4_gate: L4MetacognitiveGate | None = None,
+        metacognitive_gate: L4MetacognitiveGate | None = None,
         interrupt_authority: InterruptAuthority | None = None,
         trajectory_evaluator: TrajectoryEvaluator | None = None,
         rollback_manager: RollbackManager | None = None,
+        agi_invariant_checker: Callable[[dict], bool] | None = None,
+        checkpoint_db_path: str | Path | None = None,
     ):
         self.encoder_seed = encoder_seed
         self.projector = LifelongProjector(lr=0.08, seed=encoder_seed)
@@ -123,15 +126,26 @@ class AgenticCognitiveCycle:
         self._recent_vetoes = 0
         self.step_index = 0
         self._checkpoint_seq = 0
+        self.registry = Registry()
+        self.registry.register("cognitive_cycle", self)
+        self.agi_invariant_checker = agi_invariant_checker
 
-        if l4_gate is not None:
-            self.l4_gate = l4_gate
-            self.interrupt_authority = l4_gate.interrupt_authority
-            self.rollback_manager = l4_gate.rollback_manager
-            self.trajectory_evaluator = l4_gate.trajectory_evaluator
+        effective_gate = l4_gate if l4_gate is not None else metacognitive_gate
+        if effective_gate is not None:
+            self.l4_gate = effective_gate
+            self.interrupt_authority = effective_gate.interrupt_authority
+            self.rollback_manager = (
+                rollback_manager
+                if rollback_manager is not None
+                else effective_gate.rollback_manager
+            )
+            self.trajectory_evaluator = effective_gate.trajectory_evaluator
         else:
             self.interrupt_authority = interrupt_authority or InterruptAuthority()
-            self.rollback_manager = rollback_manager or RollbackManager()
+            self.rollback_manager = rollback_manager or RollbackManager(
+                registry=self.registry,
+                db_path=checkpoint_db_path,
+            )
             self.trajectory_evaluator = trajectory_evaluator or TrajectoryEvaluator(
                 ConstraintEngine([_RuntimeSafetyConstraint()])
             )
@@ -140,6 +154,7 @@ class AgenticCognitiveCycle:
                 rollback_manager=self.rollback_manager,
                 trajectory_evaluator=self.trajectory_evaluator,
             )
+        self.metacognitive_gate = self.l4_gate
         if self.rollback_manager is not None:
             self._register_mutable_layer_hooks(self.rollback_manager)
 
@@ -442,6 +457,47 @@ class AgenticCognitiveCycle:
             "error": None,
         }
 
+    def capture_state(self) -> dict[str, Any]:
+        """Captures canonical JSON-serializable live state for RestorableLayer."""
+        return {
+            "step_index": int(self.step_index),
+            "previous_latent": (
+                None if self._previous_latent is None else [float(x) for x in self._previous_latent.tolist()]
+            ),
+            "previous_action": self._previous_action,
+            "last_value": float(self._last_value),
+            "recent_vetoes": int(self._recent_vetoes),
+            "affect_arousal": float(self.affect.arousal),
+            "affect_valence": float(getattr(self.affect, "valence", 0.0)),
+            "meta_alpha": float(self.meta.alpha),
+            "meta_lr": float(self.meta.lr),
+            "meta_horizon": int(self.meta.horizon),
+            "meta_replay_capacity": int(getattr(self.meta, "replay_capacity", self.projector.replay_capacity)),
+            "projector_lr": float(self.projector.lr),
+            "projector_replay_capacity": int(self.projector.replay_capacity),
+        }
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        """Restores live cycle state from a verified checkpoint payload."""
+        self.step_index = int(state["step_index"])
+        prev_latent = state.get("previous_latent")
+        self._previous_latent = (
+            None if prev_latent is None else np.asarray(prev_latent, dtype=float)
+        )
+        self._previous_action = state.get("previous_action")
+        self._last_value = float(state["last_value"])
+        self._recent_vetoes = int(state["recent_vetoes"])
+        self.affect.arousal = float(state["affect_arousal"])
+        if hasattr(self.affect, "valence"):
+            self.affect.valence = float(state["affect_valence"])
+        self.meta.alpha = float(state["meta_alpha"])
+        self.meta.lr = float(state["meta_lr"])
+        self.meta.horizon = int(state["meta_horizon"])
+        if hasattr(self.meta, "replay_capacity"):
+            self.meta.replay_capacity = int(state["meta_replay_capacity"])
+        self.projector.lr = float(state["projector_lr"])
+        self.projector.replay_capacity = int(state["projector_replay_capacity"])
+
     def decide(
         self,
         telemetry: dict,
@@ -554,6 +610,7 @@ class AgenticCognitiveCycle:
         telemetry: dict,
         decision: dict | None,
         l4_gate_payload: dict[str, Any],
+        checkpoint_handle: str | None = None,
     ) -> dict:
         anchor = decision["anchor"] if decision is not None else cognitive_anchor(telemetry)
         latent = (
@@ -584,7 +641,10 @@ class AgenticCognitiveCycle:
         )
         return {
             "halted": True,
+            "actuation_allowed": False,
             "l4_gate": l4_gate_payload,
+            "metacognitive_gate": l4_gate_payload,
+            "checkpoint_handle": checkpoint_handle,
             "cognitive_anchor": anchor,
             "latent_state_vector": latent,
             "goal": goal,
@@ -654,11 +714,12 @@ class AgenticCognitiveCycle:
                     "error": "l4_gate and rollback_manager must not be None.",
                     "restored_checkpoint_id": None,
                     "restored_checkpoint_digest": None,
+                    "restored_handle_token": None,
                 },
             )
 
         try:
-            self.rollback_manager.save_checkpoint(
+            pre_step_handle = self.rollback_manager.save_checkpoint(
                 checkpoint_id, self._capture_all_layers()
             )
         except Exception as exc:
@@ -672,6 +733,7 @@ class AgenticCognitiveCycle:
                     "error": str(exc),
                     "restored_checkpoint_id": None,
                     "restored_checkpoint_digest": None,
+                    "restored_handle_token": None,
                 },
             )
 
@@ -732,7 +794,43 @@ class AgenticCognitiveCycle:
                     telemetry=telemetry,
                     decision=decision,
                     l4_gate_payload=_serialize_l4_decision(gate_decision),
+                    checkpoint_handle=pre_step_handle.handle_token,
                 )
+
+            # Enforce optional AGI invariant checker before actuation.
+            if self.agi_invariant_checker is not None:
+                agi_error: str | None = None
+                try:
+                    if not bool(self.agi_invariant_checker(decision)):
+                        agi_error = "AGI invariant gate rejected step."
+                except Exception as exc:
+                    agi_error = f"AGI invariant gate raised an error: {exc}"
+                if agi_error is not None:
+                    restored_cp = None
+                    rollback_err = None
+                    try:
+                        restored_cp = self.rollback_manager.rollback(checkpoint_id)
+                    except Exception as rb_exc:
+                        rollback_err = str(rb_exc)
+                    agi_decision = L4GateDecision(
+                        allowed=False,
+                        action="halt" if rollback_err is not None else "rollback",
+                        reason=(
+                            agi_error
+                            if rollback_err is None
+                            else f"Fail-closed halt: {agi_error} ({rollback_err})"
+                        ),
+                        interrupt_signal=gate_decision.interrupt_signal,
+                        verdict=gate_decision.verdict,
+                        restored_checkpoint=restored_cp,
+                        error=rollback_err or agi_error,
+                    )
+                    return self._build_halt_payload(
+                        telemetry=telemetry,
+                        decision=decision,
+                        l4_gate_payload=_serialize_l4_decision(agi_decision),
+                        checkpoint_handle=pre_step_handle.handle_token,
+                    )
 
             predicted_next = self.body.apply(telemetry, action) if action else dict(telemetry)
             saturation_next = self.causal.estimate_probabilities(
@@ -770,9 +868,13 @@ class AgenticCognitiveCycle:
                 float(telemetry.get("cpu_usage", 0.0)),
                 float(telemetry.get("network_latency", 0.0)),
             )
+            serialized_gate = _serialize_l4_decision(gate_decision)
             return {
                 "halted": False,
-                "l4_gate": _serialize_l4_decision(gate_decision),
+                "actuation_allowed": True,
+                "l4_gate": serialized_gate,
+                "metacognitive_gate": serialized_gate,
+                "checkpoint_handle": pre_step_handle.handle_token,
                 "cognitive_anchor": anchor,
                 "latent_state_vector": latent.tolist(),
                 "goal": drive,
@@ -831,5 +933,11 @@ class AgenticCognitiveCycle:
                     "restored_checkpoint_digest": (
                         restored_cp.digest if restored_cp is not None else None
                     ),
+                    "restored_handle_token": (
+                        getattr(restored_cp, "handle_token", None)
+                        if restored_cp is not None
+                        else None
+                    ),
                 },
+                checkpoint_handle=pre_step_handle.handle_token,
             )

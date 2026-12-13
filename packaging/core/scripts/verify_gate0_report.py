@@ -26,7 +26,7 @@ if _SDK_DIR not in sys.path:
     sys.path.insert(0, _SDK_DIR)
 from arkhe_l10n import t
 
-SCHEMA = "arkhe-gate0-report-check/v1"
+SCHEMA = "arkhe-gate0-report-check/v2"
 DEFAULT_EXPECTED_TAG = "arkhe-verify-v0.1.0-alpha.1"
 DEFAULT_EXPECTED_COMMIT = "cebf25e00ac253fb63615bc8073fb97ac382f1a7"
 DEFAULT_EXPECTED_RUN_ID = "45625806852"
@@ -221,20 +221,86 @@ def _parse_verdict_table(text: str) -> dict[int, dict[str, Any]]:
     return rows
 
 
+def _record_error(
+    errors: list[str],
+    error_details: list[dict[str, Any]],
+    code: str,
+    message: str,
+    *,
+    section: int | None = None,
+    row: int | None = None,
+    field: str | None = None,
+    expected: Any = None,
+    actual: Any = None,
+) -> None:
+    errors.append(message)
+    detail: dict[str, Any] = {
+        "code": code,
+        "section": section,
+        "row": row,
+        "field": field,
+        "message": message,
+    }
+    if expected is not None:
+        detail["expected"] = expected
+        detail["actual"] = actual
+    elif actual is not None:
+        detail["actual"] = actual
+    error_details.append(detail)
+
+
 def verify_attestation_bundle(attestation_path: Path, archive_name: str, expected_sha256: str) -> list[str]:
+    errors, _ = verify_attestation_bundle_detailed(attestation_path, archive_name, expected_sha256)
+    return errors
+
+
+def verify_attestation_bundle_detailed(
+    attestation_path: Path, archive_name: str, expected_sha256: str
+) -> tuple[list[str], list[dict[str, Any]]]:
     errors: list[str] = []
+    details: list[dict[str, Any]] = []
     try:
         bundle = json.loads(attestation_path.read_text(encoding="utf-8"))
     except Exception as exc:
-        return [f"Falha ao interpretar JSON de atestação Sigstore ({attestation_path}): {exc}"]
+        _record_error(
+            errors,
+            details,
+            "GATE0_ATTESTATION_PARSE_ERROR",
+            f"Falha ao interpretar JSON de atestação Sigstore ({attestation_path}): {exc}",
+            section=2,
+            field="attestation",
+        )
+        return errors, details
 
     if not isinstance(bundle, dict):
-        return ["Pacote de atestação Sigstore deve ser um objeto JSON"]
+        _record_error(
+            errors,
+            details,
+            "GATE0_ATTESTATION_INVALID_TYPE",
+            "Pacote de atestação Sigstore deve ser um objeto JSON",
+            section=2,
+            field="attestation",
+        )
+        return errors, details
 
     if "mediaType" not in bundle or "sigstore" not in str(bundle.get("mediaType", "")):
-        errors.append("Pacote de atestação Sigstore sem mediaType Sigstore")
+        _record_error(
+            errors,
+            details,
+            "GATE0_ATTESTATION_MEDIA_TYPE_MISSING",
+            "Pacote de atestação Sigstore sem mediaType Sigstore",
+            section=2,
+            field="attestation.mediaType",
+        )
     if "verificationMaterial" not in bundle:
-        errors.append("Pacote de atestação Sigstore sem verificationMaterial")
+        _record_error(
+            errors,
+            details,
+            "GATE0_ATTESTATION_VERIFICATION_MATERIAL_MISSING",
+            "Pacote de atestação Sigstore sem verificationMaterial",
+            section=2,
+            field="attestation.verificationMaterial",
+        )
 
     envelope = bundle.get("dsseEnvelope")
     if isinstance(envelope, dict) and isinstance(envelope.get("payload"), str):
@@ -242,12 +308,26 @@ def verify_attestation_bundle(attestation_path: Path, archive_name: str, expecte
             payload_bytes = base64.b64decode(envelope["payload"])
             statement = json.loads(payload_bytes.decode("utf-8"))
         except Exception as exc:
-            errors.append(f"Falha ao decodificar payload DSSE no pacote de atestação: {exc}")
-            return errors
+            _record_error(
+                errors,
+                details,
+                "GATE0_ATTESTATION_DSSE_DECODE_ERROR",
+                f"Falha ao decodificar payload DSSE no pacote de atestação: {exc}",
+                section=2,
+                field="attestation.dsseEnvelope.payload",
+            )
+            return errors, details
         subjects = statement.get("subject", [])
         if not isinstance(subjects, list) or not subjects:
-            errors.append("Declaração DSSE Sigstore sem subjects")
-            return errors
+            _record_error(
+                errors,
+                details,
+                "GATE0_ATTESTATION_SUBJECTS_MISSING",
+                "Declaração DSSE Sigstore sem subjects",
+                section=2,
+                field="attestation.dsseEnvelope.subject",
+            )
+            return errors, details
         matched = False
         for subj in subjects:
             if not isinstance(subj, dict):
@@ -259,12 +339,25 @@ def verify_attestation_bundle(attestation_path: Path, archive_name: str, expecte
                 matched = True
                 break
         if not matched:
-            errors.append(
-                f"Subjects da atestação Sigstore não contêm {archive_name} com sha256={expected_sha256}"
+            _record_error(
+                errors,
+                details,
+                "GATE0_ATTESTATION_SUBJECT_MISMATCH",
+                f"Subjects da atestação Sigstore não contêm {archive_name} com sha256={expected_sha256}",
+                section=2,
+                field="attestation.dsseEnvelope.subject",
+                expected={"name": archive_name, "sha256": expected_sha256},
             )
     elif "messageSignature" not in bundle:
-        errors.append("Pacote de atestação Sigstore sem dsseEnvelope ou messageSignature")
-    return errors
+        _record_error(
+            errors,
+            details,
+            "GATE0_ATTESTATION_SIGNATURE_MISSING",
+            "Pacote de atestação Sigstore sem dsseEnvelope ou messageSignature",
+            section=2,
+            field="attestation.dsseEnvelope",
+        )
+    return errors, details
 
 
 def validate_gate0_report(
@@ -280,7 +373,12 @@ def validate_gate0_report(
 ) -> dict[str, Any]:
     text = report_path.read_text(encoding="utf-8")
     errors: list[str] = []
+    error_codes: list[str] = []
     warnings: list[str] = []
+
+    def _add_error(code: str, message: str) -> None:
+        error_codes.append(code)
+        errors.append(message)
 
     if checksums_path is not None:
         checksums = parse_checksums_file(checksums_path)
@@ -300,26 +398,28 @@ def validate_gate0_report(
     )
 
     if _is_placeholder(auditor):
-        errors.append("Seção 1: Auditor / Organização está ausente ou ainda é um placeholder")
+        _add_error("GATE0_AUDITOR_MISSING", "Seção 1: Auditor / Organização está ausente ou ainda é um placeholder")
     elif auditor and _is_author_identity(auditor):
-        errors.append(
-            f"Seção 1: Autoexecução pelo autor ({auditor!r}) é proibida; o Gate 0 exige um terceiro independente"
+        _add_error(
+            "GATE0_AUTHOR_SELF_AUDIT",
+            f"Seção 1: Autoexecução pelo autor ({auditor!r}) é proibida; o Gate 0 exige um terceiro independente",
         )
 
     if _is_placeholder(executed_at) or not (executed_at and _validate_utc_timestamp(executed_at)):
-        errors.append(
-            f"Seção 1: Timestamp UTC de execução deve estar em ISO-8601 válido YYYY-MM-DDTHH:MM:SSZ (obtido {executed_at!r})"
+        _add_error(
+            "GATE0_TIMESTAMP_INVALID",
+            f"Seção 1: Timestamp UTC de execução deve estar em ISO-8601 válido YYYY-MM-DDTHH:MM:SSZ (obtido {executed_at!r})",
         )
 
     if _is_placeholder(os_arch):
-        errors.append("Seção 1: Sistema operacional e arquitetura está ausente ou ainda é um placeholder")
+        _add_error("GATE0_OS_ARCH_MISSING", "Seção 1: Sistema operacional e arquitetura está ausente ou ainda é um placeholder")
 
     if not _checkbox_checked(text, r"Executado fora da máquina e da conta do autor"):
-        errors.append("Seção 1: Caixa de independência (fora da máquina/conta do autor) não está marcada")
+        _add_error("GATE0_INDEPENDENCE_UNCHECKED", "Seção 1: Caixa de independência (fora da máquina/conta do autor) não está marcada")
     if not _checkbox_checked(text, r"Sem `DATABASE_URL` e sem PostgreSQL configurado"):
-        errors.append("Seção 1: Caixa de ambiente limpo (sem DATABASE_URL / PostgreSQL) não está marcada")
+        _add_error("GATE0_CLEAN_ENV_UNCHECKED", "Seção 1: Caixa de ambiente limpo (sem DATABASE_URL / PostgreSQL) não está marcada")
     if not _checkbox_checked(text, r"Sem acesso a arquivos `arkhe-secret/v1`"):
-        errors.append("Seção 1: Caixa de ausência de segredos privados não está marcada")
+        _add_error("GATE0_NO_SECRETS_UNCHECKED", "Seção 1: Caixa de ausência de segredos privados não está marcada")
 
     # Section 2: Pre-execution integrity + Sigstore provenance
     release_line = _extract_raw_field(text, r"Release / Tag avaliada:")
@@ -328,44 +428,46 @@ def validate_gate0_report(
     sha256_value = _extract_backtick_field(text, r"SHA-256 calculado localmente do `\.zip`:")
 
     if not release_line:
-        errors.append("Seção 2: Linha Release / Tag avaliada está ausente")
+        _add_error("GATE0_RELEASE_LINE_MISSING", "Seção 2: Linha Release / Tag avaliada está ausente")
     else:
         if expected_tag and expected_tag not in release_line:
-            errors.append(f"Seção 2: Tag de release esperada {expected_tag!r} (obtida {release_tag!r})")
+            _add_error("GATE0_RELEASE_TAG_MISMATCH", f"Seção 2: Tag de release esperada {expected_tag!r} (obtida {release_tag!r})")
         if expected_commit and expected_commit not in release_line:
-            errors.append(f"Seção 2: Release / Tag avaliada não contém o commit esperado {expected_commit!r}")
+            _add_error("GATE0_RELEASE_COMMIT_MISMATCH", f"Seção 2: Release / Tag avaliada não contém o commit esperado {expected_commit!r}")
         if expected_run_id and expected_run_id not in release_line:
-            errors.append(f"Seção 2: Release / Tag avaliada não contém o run de CI esperado {expected_run_id!r}")
+            _add_error("GATE0_RELEASE_RUN_ID_MISMATCH", f"Seção 2: Release / Tag avaliada não contém o run de CI esperado {expected_run_id!r}")
 
     normalized_sha = sha256_value.lower() if sha256_value else ""
     if _is_placeholder(archive_name):
-        errors.append("Seção 2: Nome do arquivo .zip baixado está ausente ou ainda é um placeholder")
+        _add_error("GATE0_ARCHIVE_MISSING", "Seção 2: Nome do arquivo .zip baixado está ausente ou ainda é um placeholder")
     if _is_placeholder(sha256_value) or not HEX64_RE.match(normalized_sha):
-        errors.append(f"Seção 2: SHA-256 local deve ter 64 caracteres hexadecimais minúsculos (obtido {sha256_value!r})")
+        _add_error("GATE0_SHA256_INVALID", f"Seção 2: SHA-256 local deve ter 64 caracteres hexadecimais minúsculos (obtido {sha256_value!r})")
     elif archive_name:
         expected_sha = checksums.get(archive_name)
         if expected_sha is None:
-            errors.append(f"Seção 2: Arquivo {archive_name!r} não está listado em RELEASE-SHA256SUMS")
+            _add_error("GATE0_ARCHIVE_UNKNOWN", f"Seção 2: Arquivo {archive_name!r} não está listado em RELEASE-SHA256SUMS")
         elif normalized_sha != expected_sha:
-            errors.append(
-                f"Seção 2: Divergência de SHA-256 para {archive_name}: esperado {expected_sha}, obtido {normalized_sha}"
+            _add_error(
+                "GATE0_SHA256_MISMATCH",
+                f"Seção 2: Divergência de SHA-256 para {archive_name}: esperado {expected_sha}, obtido {normalized_sha}",
             )
 
     sha_yes, sha_no = _inline_option_checked(text, r"Bate com `RELEASE-SHA256SUMS`\?", r"Sim", r"N[ãa]o")
     if not sha_yes or sha_no:
-        errors.append("Seção 2: Correspondência com RELEASE-SHA256SUMS deve estar marcada como Sim (e não Não)")
+        _add_error("GATE0_SHA256_CONFIRM_UNCHECKED", "Seção 2: Correspondência com RELEASE-SHA256SUMS deve estar marcada como Sim (e não Não)")
 
     sig_yes, sig_no = _inline_option_checked(
         text, r"gh attestation verify", r"PASS\s*\(exit 0\)", r"N[ãa]o executado\s*/\s*FAIL"
     )
     sigstore_verified = False
     if sig_yes and sig_no:
-        errors.append("Seção 2: `gh attestation verify` do Sigstore tem tanto PASS quanto Não executado / FAIL marcados")
+        _add_error("GATE0_SIGSTORE_CONFLICT", "Seção 2: `gh attestation verify` do Sigstore tem tanto PASS quanto Não executado / FAIL marcados")
     elif sig_yes:
         sigstore_verified = True
     elif require_sigstore:
-        errors.append(
-            "Seção 2: `gh attestation verify` do Sigstore é obrigatório (`--require-sigstore`) e deve estar marcado como PASS (exit 0)"
+        _add_error(
+            "GATE0_SIGSTORE_REQUIRED",
+            "Seção 2: `gh attestation verify` do Sigstore é obrigatório (`--require-sigstore`) e deve estar marcado como PASS (exit 0)",
         )
     else:
         warnings.append("Seção 2: Atestação Sigstore (`gh attestation verify`) não foi marcada como PASS")
@@ -374,10 +476,11 @@ def validate_gate0_report(
         text, r"verify_release\.py --kit \. --run-gate0", r"PASS\s*\(exit 0", r"FAIL"
     )
     if not vr_yes or vr_no:
-        errors.append("Seção 2: `verify_release.py --kit . --run-gate0` deve estar marcado como PASS")
+        _add_error("GATE0_VERIFY_RELEASE_UNCHECKED", "Seção 2: `verify_release.py --kit . --run-gate0` deve estar marcado como PASS")
 
     if attestation_path is not None and archive_name and HEX64_RE.match(normalized_sha):
-        errors.extend(verify_attestation_bundle(attestation_path, archive_name, normalized_sha))
+        for att_err in verify_attestation_bundle(attestation_path, archive_name, normalized_sha):
+            _add_error("GATE0_ATTESTATION_BUNDLE_INVALID", att_err)
 
     # Section 3: 9 required verdicts table
     parsed_rows = _parse_verdict_table(text)
@@ -385,37 +488,40 @@ def validate_gate0_report(
     for row_num, required_tokens, want_overall, want_exit in EXPECTED_VERDICTS:
         row = parsed_rows.get(row_num)
         if row is None:
-            errors.append(f"Seção 3: Linha de veredito #{row_num} ausente")
+            _add_error("GATE0_VERDICT_ROW_MISSING", f"Seção 3: Linha de veredito #{row_num} ausente")
             continue
         row_ok = True
         cmd_lower = row["command"].lower()
         for token in required_tokens:
             if token.lower() not in cmd_lower:
-                errors.append(
-                    f"Seção 3: Descrição do comando na linha #{row_num} não contém o token esperado {token!r}"
+                _add_error(
+                    "GATE0_VERDICT_COMMAND_MISMATCH",
+                    f"Seção 3: Descrição do comando na linha #{row_num} não contém o token esperado {token!r}",
                 )
                 row_ok = False
         if row["overall"] != want_overall:
-            errors.append(
-                f"Seção 3: Linha #{row_num} esperava overall={want_overall}, obtido {row['overall']!r}"
+            _add_error(
+                "GATE0_VERDICT_OVERALL_MISMATCH",
+                f"Seção 3: Linha #{row_num} esperava overall={want_overall}, obtido {row['overall']!r}",
             )
             row_ok = False
         if row["exit_code"] != want_exit:
-            errors.append(
-                f"Seção 3: Linha #{row_num} esperava exit_code={want_exit}, obtido {row['exit_code']!r}"
+            _add_error(
+                "GATE0_VERDICT_EXIT_CODE_MISMATCH",
+                f"Seção 3: Linha #{row_num} esperava exit_code={want_exit}, obtido {row['exit_code']!r}",
             )
             row_ok = False
         if not row["confirmed"]:
-            errors.append(f"Seção 3: Caixa de confirmação da linha #{row_num} não está marcada")
+            _add_error("GATE0_VERDICT_UNCONFIRMED", f"Seção 3: Caixa de confirmação da linha #{row_num} não está marcada")
             row_ok = False
         if row_ok:
             verdicts_passed += 1
 
     # Section 4: Boundary confirmations
     if not _checkbox_checked(text, r"Confirmado que `PASS` verifica apenas assinatura Ed25519"):
-        errors.append("Seção 4: Caixa de fronteira exclusivamente criptográfica de PASS não está marcada")
+        _add_error("GATE0_BOUNDARY_PASS_UNCHECKED", "Seção 4: Caixa de fronteira exclusivamente criptográfica de PASS não está marcada")
     if not _checkbox_checked(text, r"Confirmado que `fixtures/` usa chaves públicas de laboratório"):
-        errors.append("Seção 4: Caixa de fronteira de fixtures de laboratório não está marcada")
+        _add_error("GATE0_BOUNDARY_LAB_UNCHECKED", "Seção 4: Caixa de fronteira de fixtures de laboratório não está marcada")
 
     return {
         "schema": SCHEMA,
@@ -430,6 +536,7 @@ def validate_gate0_report(
         "sigstore_verified": sigstore_verified,
         "verdicts_checked": len(EXPECTED_VERDICTS),
         "verdicts_passed": verdicts_passed,
+        "error_codes": error_codes,
         "errors": errors,
         "warnings": warnings,
     }

@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
-import re
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -40,6 +39,7 @@ EXPECTED_RUN_ID = _CANONICAL.DEFAULT_EXPECTED_RUN_ID
 
 @dataclass
 class CheckResult:
+    schema: str
     ok: bool
     report: str
     results_md: str
@@ -50,6 +50,8 @@ class CheckResult:
     zip_sha256: str | None
     sigstore_verified: bool
     commands_verified: int
+    error_codes: list[str]
+    error_details: list[dict[str, Any]]
     errors: list[str]
     warnings: list[str]
 
@@ -98,6 +100,7 @@ def check_gate0_report(
         require_sigstore=require_sigstore,
     )
     return CheckResult(
+        schema=str(payload["schema"]),
         ok=bool(payload["eligible_to_close_m1"]),
         report=str(payload["report_path"]),
         results_md=str(results_md),
@@ -108,7 +111,9 @@ def check_gate0_report(
         zip_sha256=payload["sha256"],
         sigstore_verified=bool(payload["sigstore_verified"]),
         commands_verified=int(payload["verdicts_passed"]),
-        errors=[_format_legacy_error(e) for e in payload["errors"]],
+        error_codes=list(payload["error_codes"]),
+        error_details=list(payload["error_details"]),
+        errors=list(payload["errors"]),
         warnings=list(payload["warnings"]),
     )
 

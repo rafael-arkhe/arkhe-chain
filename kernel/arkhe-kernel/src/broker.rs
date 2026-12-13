@@ -593,10 +593,7 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
         }
     }
 
-    pub fn with_agi_metrics(
-        mut self,
-        metrics: crate::agi_gate::AgiAuthorizationMetrics,
-    ) -> Self {
+    pub fn with_agi_metrics(mut self, metrics: crate::agi_gate::AgiAuthorizationMetrics) -> Self {
         self.agi_metrics = Some(metrics);
         self
     }
@@ -895,10 +892,7 @@ impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
         }
     }
 
-    pub fn with_agi_metrics(
-        mut self,
-        metrics: crate::agi_gate::AgiAuthorizationMetrics,
-    ) -> Self {
+    pub fn with_agi_metrics(mut self, metrics: crate::agi_gate::AgiAuthorizationMetrics) -> Self {
         self.agi_metrics = Some(metrics);
         self
     }
