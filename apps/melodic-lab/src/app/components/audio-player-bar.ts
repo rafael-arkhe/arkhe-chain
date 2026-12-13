@@ -1,13 +1,23 @@
-import { ChangeDetectionStrategy, Component, inject, signal, effect } from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  ElementRef,
+  afterRenderEffect,
+  effect,
+  inject,
+  signal,
+  viewChild,
+} from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { AudioSynthService } from '../services/audio-synth.service';
 import { PipelineService } from '../services/pipeline.service';
 import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
+import { MelodicLiveAnnouncer, MelodicStatusRegion } from '../shared/melodic-live-announcer';
 
 @Component({
   selector: 'app-audio-player-bar',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule, AccessibleRangeSlider],
+  imports: [MatIconModule, AccessibleRangeSlider, MelodicStatusRegion],
   template: `
     <div class="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 sm:p-5 space-y-4">
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -25,8 +35,9 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
         <div class="flex flex-wrap items-center gap-2 font-mono text-xs">
           <!-- Play A -->
           <button
+            #playABtn
             type="button"
-            (click)="playA()"
+            (click)="playA(playABtn)"
             [disabled]="audio.isPlaying() && audio.playingSide() === 'A'"
             class="flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 font-semibold transition disabled:opacity-50"
             [title]="'Reproduzir melodia do Alvo A (' + targetA().title + ' - ' + targetA().artist + ' · ' + targetA().bpm + ' BPM)'"
@@ -37,8 +48,9 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 
           <!-- Play B -->
           <button
+            #playBBtn
             type="button"
-            (click)="playB()"
+            (click)="playB(playBBtn)"
             [disabled]="audio.isPlaying() && audio.playingSide() === 'B'"
             class="flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 font-semibold transition disabled:opacity-50"
             [title]="'Reproduzir melodia do Alvo B (' + targetB().title + ' - ' + targetB().artist + ' · ' + targetB().bpm + ' BPM)'"
@@ -49,8 +61,9 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 
           <!-- Play Both Simultaneous -->
           <button
+            #playBothBtn
             type="button"
-            (click)="playBoth()"
+            (click)="playBoth(playBothBtn)"
             [disabled]="audio.isPlaying() && audio.playingSide() === 'both'"
             class="flex items-center space-x-1.5 px-3.5 py-2 rounded-xl border border-purple-500/40 bg-purple-500/20 hover:bg-purple-500/30 text-purple-200 font-bold transition shadow-lg shadow-purple-500/10 disabled:opacity-50"
             [title]="'Reproduzir ambos em estéreo simultâneo (Esquerda: ' + targetA().artist + ', Direita: ' + targetB().artist + ')'"
@@ -61,8 +74,9 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 
           <!-- Play Transposed Match -->
           <button
+            #playTransposedBtn
             type="button"
-            (click)="playBothTransposed()"
+            (click)="playBothTransposed(playTransposedBtn)"
             [disabled]="audio.isPlaying()"
             class="flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 font-semibold transition disabled:opacity-50"
             [title]="'Transpõe o Alvo A para a tonalidade do Alvo B para alinhamento auditivo direto sem deslocamento de escala'"
@@ -74,6 +88,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
           <!-- Stop -->
           @if (audio.isPlaying()) {
             <button
+              #stopBtn
               type="button"
               (click)="stop()"
               class="flex items-center space-x-1 px-3 py-2 rounded-xl border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium transition"
@@ -90,7 +105,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
         <!-- Progress Bar -->
         <div class="md:col-span-2 space-y-1.5">
           <div class="flex justify-between items-center text-[11px] font-mono text-slate-400">
-            <span>
+            <app-melodic-status-region>
               STATUS:
               @if (audio.isPlaying()) {
                 <span class="text-amber-300 font-bold uppercase animate-pulse">
@@ -99,7 +114,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
               } @else {
                 <span class="text-[color:var(--arkhe-dark-text-muted)]">Inativo / Pronto</span>
               }
-            </span>
+            </app-melodic-status-region>
             <span>{{ audio.playbackProgress().toFixed(0) }}%</span>
           </div>
           <div class="w-full bg-slate-950 rounded-full h-2 overflow-hidden border border-slate-800">
@@ -173,7 +188,15 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 export class AudioPlayerBar {
   readonly audio = inject(AudioSynthService);
   readonly pipeline = inject(PipelineService);
+  private readonly liveAnnouncer = inject(MelodicLiveAnnouncer);
+
   readonly playbackBpm = signal<number>(120);
+  readonly stopBtn = viewChild<ElementRef<HTMLButtonElement>>('stopBtn');
+
+  private lastPlayTrigger: HTMLButtonElement | null = null;
+  private wasPlaying = false;
+  private readonly focusStopRequest = signal<number>(0);
+  private handledFocusStopRequest = 0;
 
   constructor() {
     effect(() => {
@@ -182,6 +205,26 @@ export class AudioPlayerBar {
         this.playbackBpm.set(a.bpm);
       }
       this.audio.stop();
+    });
+
+    afterRenderEffect(() => {
+      const playing = this.audio.isPlaying();
+      const requestCount = this.focusStopRequest();
+      const stopButton = this.stopBtn()?.nativeElement ?? null;
+
+      if (playing) {
+        this.wasPlaying = true;
+        if (requestCount !== this.handledFocusStopRequest && stopButton) {
+          this.handledFocusStopRequest = requestCount;
+          stopButton.focus();
+        }
+      } else if (this.wasPlaying) {
+        this.wasPlaying = false;
+        this.liveAnnouncer.announce('Reprodução interrompida. Pronto.');
+        if (this.lastPlayTrigger?.isConnected && !this.lastPlayTrigger.disabled) {
+          this.lastPlayTrigger.focus();
+        }
+      }
     });
   }
 
@@ -193,23 +236,47 @@ export class AudioPlayerBar {
     return this.pipeline.activeTargetB();
   }
 
-  playA(): void {
+  playA(trigger?: HTMLButtonElement): void {
+    if (trigger) {
+      this.lastPlayTrigger = trigger;
+    }
     const notes = this.targetA().notes;
     this.audio.playMelody(notes, 'A', this.playbackBpm(), 0, 'warm');
+    if (this.audio.isPlaying()) {
+      this.focusStopRequest.update((n) => n + 1);
+      this.liveAnnouncer.announce(`Reproduzindo Alvo A: ${this.targetA().title}.`);
+    }
   }
 
-  playB(): void {
+  playB(trigger?: HTMLButtonElement): void {
+    if (trigger) {
+      this.lastPlayTrigger = trigger;
+    }
     const notes = this.targetB().notes;
     this.audio.playMelody(notes, 'B', this.playbackBpm(), 0, 'synth');
+    if (this.audio.isPlaying()) {
+      this.focusStopRequest.update((n) => n + 1);
+      this.liveAnnouncer.announce(`Reproduzindo Alvo B: ${this.targetB().title}.`);
+    }
   }
 
-  playBoth(): void {
+  playBoth(trigger?: HTMLButtonElement): void {
+    if (trigger) {
+      this.lastPlayTrigger = trigger;
+    }
     const notesA = this.targetA().notes;
     const notesB = this.targetB().notes;
     this.audio.playBothSimultaneously(notesA, notesB, this.playbackBpm());
+    if (this.audio.isPlaying()) {
+      this.focusStopRequest.update((n) => n + 1);
+      this.liveAnnouncer.announce('Reproduzindo ambos os alvos em estéreo duplo.');
+    }
   }
 
-  playBothTransposed(): void {
+  playBothTransposed(trigger?: HTMLButtonElement): void {
+    if (trigger) {
+      this.lastPlayTrigger = trigger;
+    }
     const notesA = this.targetA().notes;
     const notesB = this.targetB().notes;
     if (!notesA.length || !notesB.length) return;
@@ -222,6 +289,10 @@ export class AudioPlayerBar {
       pitchName: this.audio.pitchToName(n.pitch + diff),
     }));
     this.audio.playBothSimultaneously(transposedA, notesB, this.playbackBpm());
+    if (this.audio.isPlaying()) {
+      this.focusStopRequest.update((n) => n + 1);
+      this.liveAnnouncer.announce('Reproduzindo ambos os alvos na mesma tonalidade.');
+    }
   }
 
   stop(): void {

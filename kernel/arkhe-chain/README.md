@@ -1,77 +1,77 @@
 # arkhe-chain
 
-**Presentation site (GitHub Pages):** build from [`site/`](site/) — expected at <https://rafael-arkhe.github.io/arkhe-chain/> after Pages is enabled (Settings → Pages → GitHub Actions). See [`site/README.md`](site/README.md).
+**Site de apresentação (GitHub Pages):** compilado a partir de [`site/`](site/) — esperado em <https://rafael-arkhe.github.io/arkhe-chain/> após ativação do Pages (Settings → Pages → GitHub Actions). Veja [`site/README.md`](site/README.md).
 
-**arkhe-chain** is a local node that extends a tip. Admission is `ArkheNode::ingest`. Transaction payload is canonical CBOR of `DecisionVerdict` in domain `AKG:VERDICT:v1`.
+**arkhe-chain** é um nó local que estende uma ponta (tip). A admissão é `ArkheNode::ingest`. O payload da transação é CBOR canônico de `DecisionVerdict` no domínio `AKG:VERDICT:v1`.
 
-There is no type `ArkheChain` and no function `ingest_transaction`. The crate is **not homologated**. Gates **A3** and **A4** remain **PENDING** (a third person must rerun on the published commit). Full gate history, logs, and open items are in [docs/homologacao.md](docs/homologacao.md)—not summarized here.
+Não existe tipo `ArkheChain` nem função `ingest_transaction`. A crate **não está homologada**. Os gates **A3** e **A4** permanecem **PENDENTES** (uma terceira pessoa precisa reexecutar no commit publicado). O histórico completo de gates, logs e itens em aberto estão em [docs/homologacao.md](docs/homologacao.md) — não resumidos aqui.
 
-## Publication
+## Publicação
 
-| Mirror | Location |
+| Espelho | Localização |
 | --- | --- |
 | GitHub | <https://github.com/rafael-arkhe/arkhe-chain> |
 | Hashtree | `htree://npub16azl5mr3qp2tf6duv0z6uh2ky4cvp60gj30yhnm0882k420c5a6shjzett/arkhe-chain` |
 | Hashtree (web) | <https://git.iris.to/#/npub16azl5mr3qp2tf6duv0z6uh2ky4cvp60gj30yhnm0882k420c5a6shjzett/arkhe-chain> |
-| Radicle (lean mirror) | `rad:zC1r1HgkAcmHm8fLCqaNugjny8i1` — may lag the monorepo and may not include the latest **A1** gate artifacts |
+| Radicle (espelho enxuto) | `rad:zC1r1HgkAcmHm8fLCqaNugjny8i1` — pode ficar defasado em relação ao monorepo e não incluir os artefatos mais recentes do gate **A1** |
 
-This crate’s `Cargo.toml` inherits version, edition, and license from the Arkhe workspace. Tests below are run from the workspace root, not from an isolated clone of the GitHub standalone layout.
+O `Cargo.toml` desta crate herda versão, edição e licença do workspace Arkhe. Os testes abaixo são executados a partir da raiz do workspace, não de um clone isolado do layout autônomo do GitHub.
 
-## Build and test
+## Compilar e testar
 
-From the Arkhe workspace root:
+A partir da raiz do workspace Arkhe:
 
 ```text
 cargo test -p arkhe-chain -- --test-threads=1
 ```
 
-**Latest documented A1 gate** (15 November 2026): [docs/gate-2026-11-15-a1-tree.log](docs/gate-2026-11-15-a1-tree.log) — exit 0, **236** passed, **0** failed, **0** ignored; tree **T** at commit `076c9459a8f60117a3883a45b020312598c49009`. The homologation record and log are **T′** artifacts on the branch that contains them.
+**Último gate A1 documentado** (15 de novembro de 2026): [docs/gate-2026-11-15-a1-tree.log](docs/gate-2026-11-15-a1-tree.log) — saída 0, **236** aprovados, **0** falhas, **0** ignorados; árvore **T** no commit `076c9459a8f60117a3883a45b020312598c49009`. O registro de homologação e o log são artefatos **T′** no branch que os contém.
 
-After **C2** and **C1** (`tests/c2_canonical_vote.rs`, `tests/c1_reorg.rs`), the development branch reports **253** passed locally with the same command; there is **no published A1 log** yet for that suite size. Incremental Windows logs (e.g. 217 tests) are not the A1 source of truth—see [docs/homologacao.md](docs/homologacao.md).
+Após **C2** e **C1** (`tests/c2_canonical_vote.rs`, `tests/c1_reorg.rs`), o branch de desenvolvimento reporta **253** aprovados localmente com o mesmo comando; ainda **não há log A1 publicado** para esse tamanho de suíte. Logs incrementais no Windows (ex.: 217 testes) não são a fonte de verdade de A1 — veja [docs/homologacao.md](docs/homologacao.md).
 
-## Gate status (summary)
+## Status dos gates (resumo)
 
-| ID | Status | Notes |
+| ID | Status | Notas |
 | --- | --- | --- |
-| A1 | Logged (**T**) | 236/0/0 at `076c9459`; log SHA256 in [homologacao.md](docs/homologacao.md) |
-| A3 | **PENDING** | Third-person rerun on published **T′**; `arkhen` on this machine does not close A3 |
-| A4 | **PENDING** | Third-person rerun on published root when applicable |
-| C1 | **τ: VERIFIED (REFUTED)** | `tests/c1_reorg.rs` + CI C1 job: sibling stays `Fork`; quorum/`canonical_commit_verdict` do not tip-replace; no live reorg path |
-| C2 | Partial LEMMA | `CanonicalVote` + `consensus::bft_commit` and `ArkheNode::canonical_commit_verdict` (v4→verdict bridge) tested in CI via `.github/workflows/arkhe-chain-gate.yml`; live **Precommit v4** and tip unchanged; **CanonicalVote on the wire** still PENDING |
-| F1 | Open | Guest ELF, 32-byte `image_id`, verification key |
-| F2 | Open | No Bitcoin payout the crate declares; `broadcast` stays false |
-| F3 | Open | `settled` stays false; confirmation does not enter the file |
-| KMS | Open | No HSM custody; see [docs/seguranca_chaves.md](docs/seguranca_chaves.md) |
-| Testnet | Scaffolding | `testnet/` — not homologated; see [docs/testnet.md](docs/testnet.md) |
+| A1 | Registrado (**T**) | 236/0/0 em `076c9459`; SHA256 do log em [homologacao.md](docs/homologacao.md) |
+| A3 | **PENDENTE** | Reexecução por terceiros em **T′** publicado; `arkhen` nesta máquina não fecha A3 |
+| A4 | **PENDENTE** | Reexecução por terceiros na raiz publicada quando aplicável |
+| C1 | **τ: VERIFIED (REFUTED)** | `tests/c1_reorg.rs` + job C1 na CI: irmão permanece `Fork`; quórum/`canonical_commit_verdict` não substituem a ponta; sem caminho de reorg ao vivo |
+| C2 | LEMMA parcial | `CanonicalVote` + `consensus::bft_commit` e `ArkheNode::canonical_commit_verdict` (ponte v4→veredito) testados na CI via `.github/workflows/arkhe-chain-gate.yml`; **Precommit v4** ao vivo e ponta inalterados; **CanonicalVote no fio** ainda PENDENTE |
+| F1 | Aberto | ELF convidado, `image_id` de 32 bytes, chave de verificação |
+| F2 | Aberto | Nenhum pagamento Bitcoin declarado pela crate; `broadcast` permanece `false` |
+| F3 | Aberto | `settled` permanece `false`; confirmação não entra no arquivo |
+| KMS | Aberto | Sem custódia HSM; veja [docs/seguranca_chaves.md](docs/seguranca_chaves.md) |
+| Testnet | Andaime | `testnet/` — não homologada; veja [docs/testnet.md](docs/testnet.md) |
 
-Details and historical logs: [docs/homologacao.md](docs/homologacao.md).
+Detalhes e logs históricos: [docs/homologacao.md](docs/homologacao.md).
 
-## Documentation
+## Documentação
 
-- [Gate record](docs/homologacao.md)
-- [Admission](docs/admissao.md)
-- [Attestations](docs/atestados.md)
-- [State and snapshot](docs/estado.md)
-- [Tip, fork, and finality](docs/consenso.md)
-- [Synchronization](docs/sincronizacao.md)
-- [Proof and anchor](docs/liquidacao.md)
-- [Key hardening and contingency](docs/seguranca_chaves.md)
-- [Errors](docs/erros.md)
-- [Rules (A/P/R/R4)](docs/regras.md)
-- [Audit remediation](docs/audit-remediation.md)
-- [Local testnet (scaffolding)](docs/testnet.md) — `testnet/`; not homologated
+- [Registro de gates](docs/homologacao.md)
+- [Admissão](docs/admissao.md)
+- [Atestados](docs/atestados.md)
+- [Estado e snapshot](docs/estado.md)
+- [Ponta, fork e finalidade](docs/consenso.md)
+- [Sincronização](docs/sincronizacao.md)
+- [Prova e âncora](docs/liquidacao.md)
+- [Endurecimento de chaves e contingência](docs/seguranca_chaves.md)
+- [Erros](docs/erros.md)
+- [Regras (A/P/R/R4)](docs/regras.md)
+- [Remediação de auditoria](docs/audit-remediation.md)
+- [Testnet local (andaime)](docs/testnet.md) — `testnet/`; não homologada
 
-## Limits the code maintains
+## Limites que o código mantém
 
-- Every send requires Ed25519 and ML-DSA-65. Empty field, size other than 3309 bytes, invalid signature or missing key does not move balance.
-- A sibling block from another proposer, with the same parent and height, returns `Fork` and does not replace the tip.
-- Two distinct blocks from the same proposer at the same height return `Equivocation`.
-- `finality` is local depth. On the live path, `ArkheNode::bft_commit` counts only the highest round and passes only with more than two thirds of validators, weight 1 each, on the canonical hash; wire signatures use `AKG:CHAIN:PRECOMMIT:v4` (round, single part equal to block hash, identifier `arkhe-chain`). The `consensus` module also defines `CanonicalVote` and a pure `consensus::bft_commit` for quorum checks under test (**C2**); that path is not the live wire, and production precommit behavior on the tip is unchanged.
-- `submit_proof_and_bridge_assets` returns `VerifierAbsent`. Set `image_id` does not load. `verifyProof` in the contract returns false.
-- Accepted anchor is 37 bytes, `ARKHE` followed by `state_root`. `broadcast` stays false.
-- `cite_ethereum_execution` cites execution block reported by caller and stores that citation. Another citation at the same height is `EthereumConflict`. `confirm_ethereum_execution` confirms only when a client returns the same hash. Without client, response is `RpcAbsent`. `settled` stays false and confirmation does not enter the file.
-- `accepted_peers` lists node validators. There is no peer discovery on the network.
+- Todo envio exige Ed25519 e ML-DSA-65. Campo vazio, tamanho diferente de 3309 bytes, assinatura inválida ou chave ausente não movimenta saldo.
+- Um bloco irmão de outro proponente, com o mesmo pai e altura, retorna `Fork` e não substitui a ponta.
+- Dois blocos distintos do mesmo proponente na mesma altura retornam `Equivocation`.
+- `finality` é profundidade local. No caminho ao vivo, `ArkheNode::bft_commit` conta apenas a rodada mais alta e passa somente com mais de dois terços dos validadores, peso 1 cada, no hash canônico; assinaturas de rede usam `AKG:CHAIN:PRECOMMIT:v4` (rodada, parte única igual ao hash do bloco, identificador `arkhe-chain`). O módulo `consensus` também define `CanonicalVote` e um `consensus::bft_commit` puro para verificações de quórum em teste (**C2**); esse caminho não é o protocolo ao vivo, e o comportamento de precommit em produção na ponta permanece inalterado.
+- `submit_proof_and_bridge_assets` retorna `VerifierAbsent`. `image_id` definido não carrega. `verifyProof` no contrato retorna `false`.
+- Âncora aceita tem 37 bytes, `ARKHE` seguido por `state_root`. `broadcast` permanece `false`.
+- `cite_ethereum_execution` cita bloco de execução informado pelo chamador e armazena essa citação. Outra citação na mesma altura é `EthereumConflict`. `confirm_ethereum_execution` confirma apenas quando um cliente retorna o mesmo hash. Sem cliente, a resposta é `RpcAbsent`. `settled` permanece `false` e a confirmação não entra no arquivo.
+- `accepted_peers` lista os validadores do nó. Não há descoberta de pares na rede.
 
 ## Testnet
 
-Scaffolding and hygiene for a local devnet are in [docs/testnet.md](docs/testnet.md) and `testnet/README.md`. Running testnet scripts does not homologate the crate.
+Andaime e higiene para uma devnet local estão em [docs/testnet.md](docs/testnet.md) e `testnet/README.md`. Executar scripts de testnet não homologa a crate.

@@ -1,10 +1,10 @@
-# Execution results
+# Resultados de execução
 
-Local execution only; no remote CI, protocol freeze or production attestation
+Execução local apenas; sem CI remoto, congelamento de protocolo ou atestação de produção
 
-Latest attempt per gate; earlier failures remain in results.json.
+Última tentativa por portão; falhas anteriores permanecem em `results.json`.
 
-| Gate | Result | Exit | Log |
+| Portão | Resultado | Saída | Log |
 |---|---|---|---|
 | workspace-tests | PASS | 0 | [01-workspace-tests.log](01-workspace-tests.log) |
 | workspace-tests-final | PASS | 0 | [02-workspace-tests-final.log](02-workspace-tests-final.log) |

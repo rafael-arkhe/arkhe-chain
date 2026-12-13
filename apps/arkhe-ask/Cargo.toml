@@ -14,7 +14,7 @@ arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
 arkhe-rag = { path = "../../cognition/arkhe-rag" }
 arkhe-health = { path = "../../orchestration/arkhe-health", features = ["axum", "heartbeat"] }
 arkhe-runtime = { path = "../../orchestration/arkhe-runtime", default-features = false }
-arkhe-telemetry = { workspace = true, features = ["axum"] }
+arkhe-telemetry = { workspace = true, features = ["http"] }
 arkhe-supervisor = { path = "../../orchestration/arkhe-supervisor", features = ["metrics"] }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 
