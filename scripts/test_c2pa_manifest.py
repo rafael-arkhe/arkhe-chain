@@ -53,7 +53,9 @@ class C2paManifestTests(unittest.TestCase):
         self.assertEqual(report["signing_profile"], "arkhe-c2pa-claim-signature-v1")
         self.assertEqual(report["profile_claim_blake3"], LIVE_BLAKE3)
         self.assertEqual(report["signed_payload_hex"], SIGNED_PAYLOAD)
-        self.assertTrue(report["signed_payload_hex"].startswith("414b473a433250412d434c41494d2d5349473a763100"))
+        self.assertTrue(
+            report["signed_payload_hex"].startswith("414b473a433250412d434c41494d2d5349473a763100")
+        )
         self.assertFalse(report["signature_verified"])
         self.assertFalse(report["broadcast"])
 

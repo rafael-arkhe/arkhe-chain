@@ -123,8 +123,12 @@ class LifelongProjector:
             return 0.0
         distances = []
         for sample in self.replay:
-            old = self._latent(sample, self.star["W1"], self.star["b1"], self.star["W2"], self.star["b2"])
-            new = self._latent(sample, proposed["W1"], proposed["b1"], proposed["W2"], proposed["b2"])
+            old = self._latent(
+                sample, self.star["W1"], self.star["b1"], self.star["W2"], self.star["b2"]
+            )
+            new = self._latent(
+                sample, proposed["W1"], proposed["b1"], proposed["W2"], proposed["b2"]
+            )
             distances.append(1.0 - float(np.dot(old, new)))
         return float(np.mean(distances))
 
@@ -146,7 +150,7 @@ class LifelongProjector:
             "W_x": self.next_weight * np.outer(fwd["features"], next_error) / 4.0,
             "b_x": self.next_weight * next_error / 4.0,
         }
-        return grads, fwd, float(0.5 * reward_error ** 2), float(np.mean(next_error ** 2))
+        return grads, fwd, float(0.5 * reward_error**2), float(np.mean(next_error**2))
 
     def propose_and_apply(
         self,
@@ -159,7 +163,9 @@ class LifelongProjector:
         raw = np.asarray(raw, dtype=float)
         if next_raw is None:
             next_raw = raw
-        self.reward_replay.append((raw.copy(), float(reward), np.asarray(next_raw, dtype=float).copy()))
+        self.reward_replay.append(
+            (raw.copy(), float(reward), np.asarray(next_raw, dtype=float).copy())
+        )
         self._fit_reward_head()
         self._fit_next_head()
         grads, _fwd, reward_loss, next_loss = self._gradients(raw, reward, next_raw)
@@ -248,7 +254,9 @@ class LifelongProjector:
         if not self._fisher_count:
             return False
         self.star = {name: getattr(self, name).copy() for name in _ENCODER}
-        self.fisher = {name: self._fisher_acc[name] / float(self._fisher_count) for name in _ENCODER}
+        self.fisher = {
+            name: self._fisher_acc[name] / float(self._fisher_count) for name in _ENCODER
+        }
         self._fisher_acc = {name: np.zeros_like(self.star[name]) for name in _ENCODER}
         self._fisher_count = 0
         return True
@@ -303,7 +311,7 @@ class LifelongProjector:
         self.W_x = coef[:-1]
         self.b_x = coef[-1]
 
-    def copy_from(self, other: "LifelongProjector", reset_reward_head: bool = False) -> None:
+    def copy_from(self, other: LifelongProjector, reset_reward_head: bool = False) -> None:
         for name in ("W1", "b1", "W2", "b2", "w_r", "W_x", "b_x"):
             setattr(self, name, getattr(other, name).copy())
         if reset_reward_head:
@@ -313,7 +321,9 @@ class LifelongProjector:
             self.b_r = float(other.b_r)
 
 
-def _heldout_reward_error(model: LifelongProjector, inputs: np.ndarray, rewards: np.ndarray) -> float:
+def _heldout_reward_error(
+    model: LifelongProjector, inputs: np.ndarray, rewards: np.ndarray
+) -> float:
     predicted = np.array([model.predict_reward(sample) for sample in inputs])
     return float(np.mean((predicted - rewards) ** 2))
 
@@ -399,16 +409,26 @@ def measure_trunk_transfer(steps_a: int = 160, steps_b: int = 30, lr: float = 0.
     task_b = stream.uniform(0.0, 1.0, (steps_b, 4))
     heldout = stream.uniform(0.0, 1.0, (120, 4))
     trunk = LifelongProjector(
-        state_dim=2, hidden_dim=8, lr=lr, ewc_lambda=0.0,
-        enforce_gate=False, next_weight=0.0, seed=3,
+        state_dim=2,
+        hidden_dim=8,
+        lr=lr,
+        ewc_lambda=0.0,
+        enforce_gate=False,
+        next_weight=0.0,
+        seed=3,
     )
     for index, sample in enumerate(task_a):
         trunk.propose_and_apply(sample, f"a-{index}", reward=float(sample[0]))
 
     def fresh() -> LifelongProjector:
         return LifelongProjector(
-            state_dim=2, hidden_dim=8, lr=lr, ewc_lambda=0.0,
-            enforce_gate=False, next_weight=0.0, seed=11,
+            state_dim=2,
+            hidden_dim=8,
+            lr=lr,
+            ewc_lambda=0.0,
+            enforce_gate=False,
+            next_weight=0.0,
+            seed=11,
         )
 
     def run(channel: int, preserve: bool) -> float:
@@ -420,7 +440,10 @@ def measure_trunk_transfer(steps_a: int = 160, steps_b: int = 30, lr: float = 0.
             model.b_r = 0.0
         for index, sample in enumerate(task_b):
             model.propose_and_apply(
-                sample, f"b-{index}", reward=float(sample[channel]), update_encoder=not preserve,
+                sample,
+                f"b-{index}",
+                reward=float(sample[channel]),
+                update_encoder=not preserve,
             )
         return _heldout_reward_error(model, heldout, heldout[:, channel])
 

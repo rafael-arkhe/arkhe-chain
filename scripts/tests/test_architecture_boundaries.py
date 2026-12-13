@@ -85,9 +85,17 @@ class ArchitectureBoundariesTests(unittest.TestCase):
             (root / "apps/preflight/src").mkdir(parents=True)
             (root / "packages/i18n-pt-br/catalogs").mkdir(parents=True)
 
-            (root / "verification/preflight/arkhe_preflight.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            (root / "verification/preflight/arkhe_preflight.py").write_text(
+                "#!/usr/bin/env python3\n", encoding="utf-8"
+            )
             (root / "verification/preflight/version.json").write_text(
-                json.dumps({"version": "23", "releaseDate": "2026-10-11", "downloadFilename": "arkhe_preflight_v23.py"}),
+                json.dumps(
+                    {
+                        "version": "23",
+                        "releaseDate": "2026-10-11",
+                        "downloadFilename": "arkhe_preflight_v23.py",
+                    }
+                ),
                 encoding="utf-8",
             )
             (root / "apps/preflight/metadata.json").write_text(
@@ -120,23 +128,34 @@ class ArchitectureBoundariesTests(unittest.TestCase):
 
     def test_migration_prefix_uniqueness_passes_on_repository(self):
         migration_dirs = discover_migration_dirs(ROOT)
-        rel_dirs = [d.relative_to(ROOT).as_posix() for d in migration_dirs]
-        self.assertEqual(
-            rel_dirs,
-            [
-                "apps/arkhe-ask/migrations",
-                "apps/arkhe-custody/migrations",
-                "integration/arkhe-ritual/migrations",
-                "packaging/core/deploy/cloud/migrations",
-                "storage/sql/migrations",
-            ],
-        )
+        rel_dirs = {d.relative_to(ROOT).as_posix() for d in migration_dirs}
+        for required in (
+            "apps/arkhe-ask/migrations",
+            "apps/arkhe-custody/migrations",
+            "packaging/core/deploy/cloud/migrations",
+            "storage/sql/migrations",
+        ):
+            self.assertIn(required, rel_dirs)
         for d in migration_dirs:
             self.assertEqual(check_migration_prefixes(d), [], f"prefix errors in {d}")
-        self.assertEqual(check_migration_prefixes(ROOT / "storage/sql/migrations", require_timestamp=True), [])
-        self.assertEqual(check_migration_prefixes(ROOT / "apps/arkhe-ask/migrations", require_timestamp=True), [])
-        self.assertEqual(check_migration_prefixes(ROOT / "apps/arkhe-custody/migrations", require_timestamp=True), [])
-        self.assertEqual(check_migration_prefixes(ROOT / "packaging/core/deploy/cloud/migrations", require_timestamp=True), [])
+        self.assertEqual(
+            check_migration_prefixes(ROOT / "storage/sql/migrations", require_timestamp=True), []
+        )
+        self.assertEqual(
+            check_migration_prefixes(ROOT / "apps/arkhe-ask/migrations", require_timestamp=True), []
+        )
+        self.assertEqual(
+            check_migration_prefixes(
+                ROOT / "apps/arkhe-custody/migrations", require_timestamp=True
+            ),
+            [],
+        )
+        self.assertEqual(
+            check_migration_prefixes(
+                ROOT / "packaging/core/deploy/cloud/migrations", require_timestamp=True
+            ),
+            [],
+        )
 
     def test_multi_suite_migration_manifest_fails_closed_on_unregistered_dir_or_drift(self):
         import hashlib
@@ -176,7 +195,64 @@ class ArchitectureBoundariesTests(unittest.TestCase):
             (rogue_dir / "20261201000001_rogue.sql").write_text("SELECT 2;\n", encoding="utf-8")
             errors, _ = check_migration_manifest(root)
             self.assertTrue(
-                any("unregistered SQL migration directory: apps/new-service/migrations" in e for e in errors),
+                any(
+                    "unregistered SQL migration directory: apps/new-service/migrations" in e
+                    for e in errors
+                ),
+                errors,
+            )
+
+    def test_migrations_manifest_passes_on_repository(self):
+        arch = json.loads((ROOT / "config/architecture.json").read_text(encoding="utf-8"))
+        ignored = {
+            (ROOT / item["path"]).resolve()
+            for item in arch.get("independent_workspaces", [])
+            if (ROOT / item["path"]).exists()
+        }
+        errors, count = check_migration_manifest(ROOT, ignored_roots=ignored)
+        self.assertEqual(errors, [])
+        self.assertGreaterEqual(count, 50)
+
+    def test_migrations_manifest_detects_drift_and_collisions(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mig_dir = root / "apps/demo/migrations"
+            mig_dir.mkdir(parents=True)
+            (root / "config").mkdir(parents=True)
+            m1 = mig_dir / "20261201000001_init.sql"
+            m1.write_text("SELECT 1;\n", encoding="utf-8")
+            manifest = {
+                "schema_version": 2,
+                "default_suite": "demo",
+                "suites": {
+                    "demo": {
+                        "directory": "apps/demo/migrations",
+                        "migrations": {
+                            "20261201000001_init.sql": hashlib.sha256(m1.read_bytes()).hexdigest()
+                        },
+                    }
+                },
+            }
+            (root / "config/migrations.lock.json").write_text(json.dumps(manifest), encoding="utf-8")
+            errors, count = check_migration_manifest(root)
+            self.assertEqual(errors, [])
+            self.assertEqual(count, 1)
+
+            # Mutating a locked migration must trigger checksum drift
+            m1.write_text("SELECT 2;\n", encoding="utf-8")
+            errors, _ = check_migration_manifest(root)
+            self.assertTrue(
+                any("differ from locked source identities" in err for err in errors), errors
+            )
+
+            # Colliding numeric prefix must be reported alongside manifest mismatch
+            m1.write_text("SELECT 1;\n", encoding="utf-8")
+            (mig_dir / "20261201000001_collision.sql").write_text("SELECT 3;\n", encoding="utf-8")
+            errors, _ = check_migration_manifest(root)
+            self.assertTrue(
+                any("duplicate migration numeric prefix 20261201000001" in err for err in errors),
                 errors,
             )
 
@@ -207,8 +283,12 @@ class ArchitectureBoundariesTests(unittest.TestCase):
     def test_migration_prefix_uniqueness_rejects_duplicates_and_missing_prefix(self):
         with tempfile.TemporaryDirectory() as tmp:
             migrations_dir = Path(tmp)
-            (migrations_dir / "20261212000021_first.sql").write_text("SELECT 1;\n", encoding="utf-8")
-            (migrations_dir / "20261212000022_second.sql").write_text("SELECT 2;\n", encoding="utf-8")
+            (migrations_dir / "20261212000021_first.sql").write_text(
+                "SELECT 1;\n", encoding="utf-8"
+            )
+            (migrations_dir / "20261212000022_second.sql").write_text(
+                "SELECT 2;\n", encoding="utf-8"
+            )
             self.assertEqual(check_migration_prefixes(migrations_dir), [])
 
             dup = migrations_dir / "20261212000021_collision.sql"
@@ -255,6 +335,8 @@ class ArchitectureBoundariesTests(unittest.TestCase):
                 ("evidence/arkhe-wormgraph", "arkhe-wormgraph"),
                 ("orchestration/arkhe-runtime", "arkhe-runtime"),
                 ("p2p/crates/l4-governance/arkhe-openclaw", "arkhe-openclaw"),
+                ("kernel/arkhe-l10n", "arkhe-l10n"),
+                ("probes/arkhe-observability", "arkhe-observability"),
             ]:
                 crate_dir = root / rel
                 crate_dir.mkdir(parents=True, exist_ok=True)

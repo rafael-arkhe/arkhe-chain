@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 """Model a crash window using a copy of a real completed audit bundle."""
+
 import argparse
-from contextlib import closing
 import json
-from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
+from pathlib import Path
 
 from delegated_audit import digest, read_json, source_identity, write_json
 
 
 def artifact_hashes(bundle):
-    return {str(path.relative_to(bundle)): digest(path.read_bytes())
-            for path in sorted(bundle.rglob("*")) if path.is_file()}
+    return {
+        str(path.relative_to(bundle)): digest(path.read_bytes())
+        for path in sorted(bundle.rglob("*"))
+        if path.is_file()
+    }
 
 
 def reservation(state):
@@ -52,19 +56,30 @@ def main():
     with closing(sqlite3.connect(state)) as db, db:
         db.execute("UPDATE tasks SET status='running'")
     before = reservation(state)
-    command = [sys.executable, "-B", str(repo / "scripts/delegated_audit.py"),
-               "reconcile", "--output", str(copied), "--trust-sha256", original["trust_sha256"],
-               "--ledger-binary", str(args.ledger_binary.resolve())]
+    command = [
+        sys.executable,
+        "-B",
+        str(repo / "scripts/delegated_audit.py"),
+        "reconcile",
+        "--output",
+        str(copied),
+        "--trust-sha256",
+        original["trust_sha256"],
+        "--ledger-binary",
+        str(args.ledger_binary.resolve()),
+    ]
     results = []
     for name in ["first", "second"]:
-        result = subprocess.run(command, cwd=output, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        result = subprocess.run(command, cwd=output, capture_output=True, timeout=60)
         if result.returncode:
             raise ValueError("reconciliation failed: " + result.stderr.decode(errors="replace"))
         verified = json.loads(result.stdout)
         write_json(output / f"reconcile-{name}.json", verified)
         results.append(verified)
     after = reservation(state)
-    preserved = artifact_hashes(copied / "bundle") == original_hashes == artifact_hashes(source / "bundle")
+    preserved = (
+        artifact_hashes(copied / "bundle") == original_hashes == artifact_hashes(source / "bundle")
+    )
     if before != (1, "running") or after != (1, "completed") or not preserved:
         raise ValueError("recovery state or artifact preservation failed")
     if not results[0]["reservation_changed"] or results[1]["reservation_changed"]:
@@ -74,7 +89,8 @@ def main():
     if source_identity(repo) != (commit, tree):
         raise ValueError("verifier source changed")
     summary = {
-        "verifier_commit": commit, "verifier_tree": tree,
+        "verifier_commit": commit,
+        "verifier_tree": tree,
         "receipt_source_commit": original["commit"],
         "injection": "copied completed reservation changed to running after ledger publication",
         "before": {"attempts": before[0], "status": before[1]},

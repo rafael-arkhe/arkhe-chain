@@ -138,6 +138,10 @@ async fn task_admission_returns_pt_br_errors() {
                     "invariant.no-direct-identifier".into(),
                 )],
             },
+            capability_gate: arkhe_kernel::CapabilityGate {
+                capabilities: Vec::new(),
+            },
+            capability_checker: None,
         }))
     };
 
@@ -168,6 +172,7 @@ async fn control_plane_returns_pt_br_errors() {
                 min_policy_version: 1,
                 evidence: Arc::new(WormGraph::new()),
                 queue: Arc::new(FailingQueue),
+                telemetry_verifying_key: None,
             },
             token: TOKEN.into(),
             actor: "ops".into(),

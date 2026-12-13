@@ -2,6 +2,7 @@
 
 This is not a sandbox for arbitrary code or an authoritative model token meter.
 """
+
 import json
 import math
 import subprocess
@@ -30,11 +31,17 @@ class ToolBroker:
     provider adapter. It is not inferred from text or accepted from the agent.
     Unsettled grants retain their full reservation; no optimistic refunds.
     """
+
     def __init__(self, limits, data=None, clock=time.monotonic):
         self.max_tokens = natural(limits["max_tokens"], "max_tokens")
         self.max_tool_calls = natural(limits["max_tool_calls"], "max_tool_calls")
         wall = limits["max_wall_clock"]
-        if isinstance(wall, bool) or not isinstance(wall, (int, float)) or not math.isfinite(wall) or wall <= 0:
+        if (
+            isinstance(wall, bool)
+            or not isinstance(wall, (int, float))
+            or not math.isfinite(wall)
+            or wall <= 0
+        ):
             raise ValueError("max_wall_clock must be positive and finite")
         self._clock = clock
         self._started = clock()
@@ -74,7 +81,9 @@ class ToolBroker:
             self._next_grant += 1
             self._grants[grant] = upper_bound
             self._reserved += upper_bound
-            self.events.append({"event": "tokens_reserved", "grant": grant, "upper_bound": upper_bound})
+            self.events.append(
+                {"event": "tokens_reserved", "grant": grant, "upper_bound": upper_bound}
+            )
             return grant
 
     def settle_tokens(self, grant, measured):
@@ -101,8 +110,9 @@ class ToolBroker:
                 self._fail("tool_limit")
             if name not in ("lookup", "add"):
                 raise ValueError("tool not allowed")
-            payload = json.dumps({"name": name, "arguments": arguments, "data": self._data},
-                                 allow_nan=False).encode()
+            payload = json.dumps(
+                {"name": name, "arguments": arguments, "data": self._data}, allow_nan=False
+            ).encode()
             if len(payload) > 65536:
                 raise ValueError("tool input too large")
             self._calls += 1
@@ -114,8 +124,12 @@ class ToolBroker:
                 # Only this fixed worker runs: no candidate executable or shell.
                 process = subprocess.run(
                     [sys.executable, "-I", str(Path(__file__).resolve()), "--worker"],
-                    input=payload, capture_output=True, timeout=remaining, check=False,
-                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+                    input=payload,
+                    capture_output=True,
+                    timeout=remaining,
+                    check=False,
+                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+                )
             except subprocess.TimeoutExpired:
                 self._fail("timeout")
             self._check()
@@ -127,9 +141,13 @@ class ToolBroker:
 
     def usage(self):
         with self._lock:
-            return {"tokens": self._tokens + self._reserved, "tool_calls": self._calls,
-                    "wall_seconds": max(0, self._clock() - self._started),
-                    "measured_tokens": self._tokens, "reserved_tokens": self._reserved}
+            return {
+                "tokens": self._tokens + self._reserved,
+                "tool_calls": self._calls,
+                "wall_seconds": max(0, self._clock() - self._started),
+                "measured_tokens": self._tokens,
+                "reserved_tokens": self._reserved,
+            }
 
     def remaining_seconds(self):
         with self._lock:
@@ -163,7 +181,9 @@ def worker(payload):
         values = args["values"]
         if not isinstance(values, list) or len(values) > 256:
             raise ValueError("bounded list required")
-        if any(isinstance(v, bool) or not isinstance(v, int) or v.bit_length() > 1024 for v in values):
+        if any(
+            isinstance(v, bool) or not isinstance(v, int) or v.bit_length() > 1024 for v in values
+        ):
             raise ValueError("bounded integers required")
         return sum(values)
     raise ValueError("tool not allowed")

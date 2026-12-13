@@ -50,6 +50,7 @@ pub const BUNDLED_ICP_BRASIL_ROOT_PEMS: &[&str] = &[
     include_str!("../certs/ICP-Brasilv12.pem"),
 ];
 
+/// Concatenated PEM bundle of official ITI ICP-Brasil AC-Raiz root CA certificates.
 pub const BUNDLED_ICP_BRASIL_ROOTS_PEM: &str = concat!(
     include_str!("../certs/ICP-Brasilv5.pem"),
     "\n",
@@ -197,7 +198,6 @@ pub struct TrustAnchorStore {
 }
 
 impl Default for TrustAnchorStore {
-    /// Loads the bundled official ITI ICP-Brasil AC-Raiz root CA certificates.
     fn default() -> Self {
         Self::icp_brasil_default().expect("bundled official ITI ICP-Brasil AC-Raiz roots are valid")
     }
@@ -485,6 +485,7 @@ pub fn verify_certificate_for_registration(
     }
 
     let revocation_good_until = earliest_good_until.ok_or(CertificateError::TrustNotChecked)?;
+
     Ok(Registration {
         certificate_sha256: cert_fp,
         public_key_sha256: pubkey_fp,
@@ -493,7 +494,7 @@ pub fn verify_certificate_for_registration(
         valid_from,
         valid_until,
         chain_checked: true,
-        revocation_good_until: Some(revocation_good_until),
+        revocation_good_until: Some(earliest_good_until.ok_or(CertificateError::TrustNotChecked)?),
         revoked: false,
     })
 }

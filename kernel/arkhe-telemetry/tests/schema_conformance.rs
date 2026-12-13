@@ -48,6 +48,34 @@ fn telemetry_schema_conforms_across_workspaces() {
         );
     }
 
+    // Also verify sibling repositories when checked out side-by-side (e.g. /app/*).
+    if let Some(workspace_parent) = repo_root.parent() {
+        let sibling_modules = [
+            workspace_parent.join("arkhe-os/crates/arkhe-os-core/src/telemetry.rs"),
+            workspace_parent
+                .join("quadratic-agi/arkhe-jules/crates/arkhe-jules-daemon/src/telemetry.rs"),
+        ];
+        for path in &sibling_modules {
+            if path.is_file() {
+                let src = std::fs::read_to_string(path)
+                    .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+                assert_eq!(
+                    extract_const_array(&src, "JSON_LOG_FIELDS"),
+                    expected_log_fields,
+                    "JSON_LOG_FIELDS mismatch in {}",
+                    path.display()
+                );
+                assert_eq!(
+                    extract_const_array(&src, "HTTP_SPAN_ATTRIBUTES"),
+                    expected_http_attrs,
+                    "HTTP_SPAN_ATTRIBUTES mismatch in {}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    // Verify contract document mentions all canonical fields and attributes.
     let contract =
         std::fs::read_to_string(repo_root.join("docs/observability/TELEMETRY_CONTRACT.md"))
             .expect("missing docs/observability/TELEMETRY_CONTRACT.md");
