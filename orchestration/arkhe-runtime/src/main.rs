@@ -1,25 +1,27 @@
 use arkhe_cognition_bridge::{BridgeConfig, PythonCognitionBridge};
 use arkhe_core::CanonicalEncode;
-use arkhe_kernel::{AgiGateBinding, ContainmentGate, UnixSocketCapabilityChecker};
+use arkhe_kernel::{
+    AgiGateBinding, ContainmentGate, UnixSocketCapabilityChecker, kill_switch_model::EStopState,
+};
 use arkhe_runtime::{
-    ap2_role_connector::build_ap2_role_router_from_env,
+    Runtime,
+    ap2_role_connector::{build_required_ap2_role_router_from_env, is_ap2_required_from_env},
     control_plane::{
-        self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
-        PgBrokerDispatchEnqueue,
+        self, ControlPlaneAdmission, ControlPlaneEndpoint, PgBrokerDispatchEnqueue,
+        load_trust_store_from_json,
     },
     exec_dispatch::ExecAdapterCapabilityExecutor,
     lean_bridge::ConstitutionalLeanVerifier,
     pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
-    policy::load_runtime_policy_from_env,
-    server::{build_router, LiveDispatchPipeline, LiveState},
+    policy::{load_capability_gate_from_env, load_runtime_policy_from_env},
+    server::{LiveDispatchPipeline, LiveState, build_router},
     telemetry::init_json_logging,
-    Runtime,
 };
 use arkhe_verify_core::absence::ExpectationSpec;
 use arkhe_wormgraph::{
     absence::audit_and_record, postgres::PgWormGraph, retention::RetentionPolicy,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{env, sync::Arc};
 
 /// `audit-expectation <spec.json> [from_window]`: one audit pass. Prints the
@@ -104,6 +106,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (policy_resolver, policy) =
         load_runtime_policy_from_env().map_err(std::io::Error::other)?;
+    let capability_gate = load_capability_gate_from_env().map_err(std::io::Error::other)?;
     let tenant_id = env::var("ARKHE_TENANT_ID")?;
     let db_url = env::var("DATABASE_URL")?;
     let store = Arc::new(
@@ -154,9 +157,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await
             .map_err(std::io::Error::other)?,
     );
-    let dispatch_executor = Arc::new(ExecAdapterCapabilityExecutor::default_with_store(
-        store.clone(),
-    ));
+    let dispatch_executor = Arc::new(
+        ExecAdapterCapabilityExecutor::from_env_with_store(store.clone())
+            .map_err(std::io::Error::other)?,
+    );
     let dispatch_pipeline = Arc::new(LiveDispatchPipeline {
         journal: dispatch_journal,
         executor: dispatch_executor,
@@ -170,10 +174,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let capability_checker = Arc::new(UnixSocketCapabilityChecker::from_env());
     let state = Arc::new(LiveState {
         runtime: Runtime {
-            gate: ContainmentGate::with_agi_gate(
+            gate: ContainmentGate::with_capability_gate(
                 policy_resolver,
-                AgiGateBinding::from_env_strict(),
+                capability_gate,
+                EStopState::Nominal,
             )
+            .with_agi_gate_binding(AgiGateBinding::from_env_strict())
             .with_capability_checker(capability_checker),
         },
         store,
@@ -189,7 +195,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let app = build_router(state).merge(control_plane_routes);
 
-    let app = match build_ap2_role_router_from_env(&api_token_for_mount)
+    let ap2_required = is_ap2_required_from_env();
+    let app = match build_required_ap2_role_router_from_env(&api_token_for_mount, ap2_required)
         .map_err(std::io::Error::other)?
     {
         Some((role_url, ap2_router)) => {
