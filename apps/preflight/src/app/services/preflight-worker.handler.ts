@@ -1,3 +1,4 @@
+import {parseC2paManifestWithWasm} from './c2pa-wasm-parser';
 import {sha256} from './crypto-utils';
 import {JumbfScanResult, scanJumbfC2pa} from './jumbf-c2pa-scanner';
 import {runPreflightVerificationCore} from './preflight-verifier-core';

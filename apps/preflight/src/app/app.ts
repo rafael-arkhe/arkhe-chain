@@ -2,6 +2,7 @@ import {ChangeDetectionStrategy, Component, DestroyRef, ElementRef, computed, in
 import {MatIconModule} from '@angular/material/icon';
 import {
   ArkheLedger,
+  C2PAManifestDetail,
   GoldenVectorResult,
   JumbfScanResult,
   PreflightCheck,
@@ -114,6 +115,8 @@ export class App {
   readonly currentLedger = signal<ArkheLedger>(this.scenarios()[0].ledger);
   readonly rawJsonString = signal<string>(JSON.stringify(this.scenarios()[0].ledger, null, 2));
   readonly jsonError = signal<string | null>(null);
+  readonly ledgerFileName = signal<string>(`arkhe_ledger_${PREFLIGHT_VERSION.versionTag.replace('.', '')}.json`);
+  readonly ledgerSource = signal<'demo' | 'local'>('demo');
 
   // Audio payloads
   readonly audioAName = signal<string>(this.scenarios()[0].audioAName);
@@ -150,6 +153,12 @@ export class App {
   );
   readonly c2paBVerified = signal<C2PAVerifiedStatus>(
     this.scenarios()[0].c2paBVerified
+  );
+  readonly c2paAManifestDetail = signal<C2PAManifestDetail | null>(
+    this.scenarios()[0].c2paAVerified.manifestDetail ?? null
+  );
+  readonly c2paBManifestDetail = signal<C2PAManifestDetail | null>(
+    this.scenarios()[0].c2paBVerified.manifestDetail ?? null
   );
 
   readonly localJumbfNotices = computed<LocalJumbfNotice[]>(() => {
@@ -599,6 +608,11 @@ export class App {
     this.currentLedger.set(found.ledger);
     this.rawJsonString.set(JSON.stringify(found.ledger, null, 2));
     this.jsonError.set(null);
+    this.ledgerFileName.set(`arkhe_ledger_${found.id}.json`);
+    this.ledgerSource.set('demo');
+    this.audioASource.set('demo');
+    this.audioBSource.set('demo');
+    this.intakeMessages.set([]);
     this.audioABytes.set(found.audioABytes);
     this.audioBBytes.set(found.audioBBytes);
     this.audioAName.set(found.audioAName);
@@ -881,8 +895,6 @@ export class App {
       this.c2paBVerified.set(pendingStructuralStatus);
       this.audioBRegistration = this.registerAudioBuffer('B', bytes, true);
     }
-    void this.executeVerification();
-    this.showToast(`Áudio ${target} importado: ${file.name} (${bytes.length} bytes)`);
   }
 
   setAudioToMatchTarget(target: 'A' | 'B') {
@@ -890,6 +902,8 @@ export class App {
     if (scn) {
       const bytes = target === 'A' ? scn.audioABytes : scn.audioBBytes;
       if (target === 'A') {
+        this.audioASource.set('demo');
+        this.audioAName.set(scn.audioAName);
         this.audioABytes.set(bytes);
         this.audioAName.set(scn.audioAName);
         this.audioAIsLocalUpload.set(false);
@@ -897,6 +911,8 @@ export class App {
         this.c2paAVerified.set(scn.c2paAVerified);
         this.audioARegistration = this.registerAudioBuffer('A', bytes, false);
       } else {
+        this.audioBSource.set('demo');
+        this.audioBName.set(scn.audioBName);
         this.audioBBytes.set(bytes);
         this.audioBName.set(scn.audioBName);
         this.audioBIsLocalUpload.set(false);
@@ -928,9 +944,14 @@ export class App {
     this.showToast(`Áudio ${target} corrompido com bytes de injeção (dispara falha em I1${target.toLowerCase()}).`);
   }
 
-  // --- C2PA State Manipulations ---
+  // --- C2PA State Manipulations (Demo Scenarios Only) ---
 
   toggleC2paIntegrity(target: 'A' | 'B') {
+    const source = target === 'A' ? this.audioASource() : this.audioBSource();
+    if (source === 'local') {
+      this.showToast('Alternância manual de C2PA disponível apenas em cenários de demonstração.');
+      return;
+    }
     if (target === 'A') {
       this.c2paAVerified.update(c => ({
         ...c,
@@ -947,6 +968,11 @@ export class App {
   }
 
   toggleC2paTrust(target: 'A' | 'B') {
+    const source = target === 'A' ? this.audioASource() : this.audioBSource();
+    if (source === 'local') {
+      this.showToast('Alternância manual de C2PA disponível apenas em cenários de demonstração.');
+      return;
+    }
     if (target === 'A') {
       this.c2paAVerified.update(c => ({
         ...c,
@@ -1280,7 +1306,7 @@ export class App {
   ): Promise<void> | null {
     const existingId = target === 'A' ? this.audioAId : this.audioBId;
     const existingBytes = target === 'A' ? this.audioARegisteredBytes : this.audioBRegisteredBytes;
-    if (bytes && existingId && existingBytes === bytes) {
+    if (bytes && existingId && existingBytes === bytes && source === 'demo') {
       return null;
     }
 
@@ -1331,6 +1357,42 @@ export class App {
         this.audioBJumbfScan.set(result.jumbfScan);
         if (isLocalUpload) {
           this.c2paBVerified.set(this.buildStructuralC2paStatus('B', result.jumbfScan, result.sha256));
+        }
+      }
+
+      if (source === 'local') {
+        const normalizedStatus = {
+          integrity: result.c2paStatus.integrity,
+          signature: result.c2paStatus.signature,
+          hard_binding: result.c2paStatus.hard_binding,
+          trust: result.c2paStatus.trust ?? 'missing',
+        };
+        if (target === 'A') {
+          this.c2paAVerified.set(normalizedStatus);
+          this.c2paAManifestDetail.set(result.c2paManifestDetail);
+        } else {
+          this.c2paBVerified.set(normalizedStatus);
+          this.c2paBManifestDetail.set(result.c2paManifestDetail);
+        }
+        const labelName = fileName || (target === 'A' ? this.audioAName() : this.audioBName());
+        if (result.c2paError) {
+          this.intakeMessages.update(list => [
+            ...list,
+            this.createIntakeMessage(
+              'error',
+              `Erro no Manifesto C2PA de Alvo ${target} (${labelName})`,
+              result.c2paError!
+            ),
+          ]);
+        } else if (!result.hasC2paManifest) {
+          this.intakeMessages.update(list => [
+            ...list,
+            this.createIntakeMessage(
+              'warning',
+              `Manifesto C2PA ausente em Alvo ${target} (${labelName})`,
+              `Nenhum superbox JUMBF C2PA 2.4 foi encontrado neste áudio. Os cheques I10v${target} e I10c refletem status ausente.`
+            ),
+          ]);
         }
       }
     })().finally(() => {

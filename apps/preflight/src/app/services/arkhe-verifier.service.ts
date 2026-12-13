@@ -1,6 +1,7 @@
 import {DestroyRef, Injectable, InjectionToken, inject} from '@angular/core';
 import {
   ArkheLedger,
+  C2PAManifestDetail,
   GoldenVectorResult,
   JumbfScanResult,
   MMRPathStep,
@@ -10,6 +11,7 @@ import {
   TrustPolicy,
   VerificationMode
 } from '../models/arkhe.types';
+import {parseC2paManifestWithWasm} from './c2pa-wasm-parser';
 import {sha256} from './crypto-utils';
 import {scanJumbfC2pa} from './jumbf-c2pa-scanner';
 import {

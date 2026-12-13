@@ -136,6 +136,7 @@ export function matchesFileAccept(file: File, accept: string): boolean {
   `,
 })
 export class AccessibleFileUploadComponent {
+  readonly variant = input<'button' | 'dropzone'>('button');
   readonly label = input<string>('Carregar');
   readonly srLabelSuffix = input<string>('');
   readonly tooltip = input<string>('Substituir por arquivo local');
@@ -147,6 +148,12 @@ export class AccessibleFileUploadComponent {
   readonly ariaLabel = input<string>('Área de importação rápida de arquivos de áudio e Ledger JSON');
   readonly icon = input<PreflightIconName>('upload_file');
   readonly inputId = input<string>(`accessible-file-upload-${++nextUploadInputId}`);
+  readonly heading = input<string>('Arraste arquivos de áudio e Ledger JSON para verificar localmente');
+  readonly subtitle = input<string>(
+    'Processamento 100% offline no navegador via Web Worker com leitura de Manifesto C2PA'
+  );
+  readonly buttonLabel = input<string>('Selecionar Arquivos');
+  readonly ariaLabel = input<string>('');
 
   readonly fileSelected = output<Event>();
   readonly filesSelected = output<File[]>();
