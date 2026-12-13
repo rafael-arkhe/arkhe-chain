@@ -518,6 +518,7 @@ async fn run_serve(
         .map_err(|e| format!("server error: {e}"));
     if let Some(h) = worker_handle {
         h.abort();
+        let _ = h.await;
     }
     state.shutdown().await;
     if let Some(guard) = telemetry {

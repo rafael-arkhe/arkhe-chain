@@ -162,6 +162,8 @@ pub enum AgiBridgeError {
     QuantizationError(f64),
     #[error("atestação de telemetria do host inválida ou assinatura Ed25519 rejeitada: {0}")]
     InvalidTelemetryAttestation(String),
+    #[error("métricas explícitas ou estado formal anterior ausentes (fail-closed): {0}")]
+    MissingExplicitMetrics(String),
 }
 
 impl From<TelemetryAttestationError> for AgiBridgeError {
@@ -289,12 +291,12 @@ impl AgiStateMetrics {
             }
         }
 
-        let bps = record.and_then(|r| r.confidence_bps).ok_or_else(|| {
-            AgiBridgeError::InvalidTelemetryAttestation(
-                "confidence_bps ausente no WorkerExecutionRecord (fail-closed; sem fallback 0.96)"
+        let Some(bps) = record.and_then(|r| r.confidence_bps) else {
+            return Err(AgiBridgeError::MissingExplicitMetrics(
+                "WorkerExecutionRecord.confidence_bps ausente (fail-closed; sem fallback 0.96)"
                     .into(),
-            )
-        })?;
+            ));
+        };
         if bps > 10_000 {
             return Err(AgiBridgeError::InvalidTelemetryAttestation(format!(
                 "confidence_bps fora do intervalo [0, 10000]: {bps}"
@@ -354,36 +356,23 @@ pub fn derive_authorization_metrics(
 
     let mut next = AgiStateMetrics::from_execution_and_proposal(Some(record), proposal, telemetry)?;
 
-    let (prev, prev_violations) = match prior {
-        Some(committed) => {
-            // Advance capability contractively from committed prior state unless saturation
-            // pushes it over the constitutional ceiling or step bound.
-            let prev_cap = committed.state.capability_e6;
-            let gap = MAX_CAPABILITY_E6.saturating_sub(prev_cap);
-            let nominal_step = (gap / 10).max(if gap > 0 { 1 } else { 0 });
-            let sat_excess = if proposal.saturation > 0.75 {
-                quantize_e6_ceil((proposal.saturation - 0.75) * 0.80)?
-            } else {
-                0
-            };
-            next.capability_e6 = prev_cap
-                .saturating_add(nominal_step)
-                .saturating_add(sat_excess);
-            (committed.state, committed.violations)
-        }
-        None => (
-            AgiStateMetrics {
-                safety_e6: 920_000,
-                utility_e6: 880_000,
-                capability_e6: 750_000,
-            },
-            0,
-        ),
+    let Some(committed) = prior else {
+        return Err(AgiBridgeError::MissingExplicitMetrics(
+            "CommittedFormalState anterior ausente em derive_authorization_metrics (fail-closed)"
+                .into(),
+        ));
     };
-    next.capability_e6 = prev_cap
-        .saturating_add(nominal_step)
-        .saturating_add(sat_excess);
-    let (prev, prev_violations) = (committed.state, committed.violations);
+
+    // Advance capability contractively from committed prior state unless saturation
+    // pushes it over the constitutional ceiling or step bound.
+    let prev_cap = committed.state.capability_e6;
+    let gap = MAX_CAPABILITY_E6.saturating_sub(prev_cap);
+    let nominal_step = (gap / 10).max(if gap > 0 { 1 } else { 0 });
+    let sat_excess = if proposal.saturation > 0.75 {
+        quantize_e6_ceil((proposal.saturation - 0.75) * 0.80)?
+    } else {
+        0
+    };
 
     let next_violations = if next.safety_e6 < MIN_SAFETY_E6
         || next.utility_e6 < MIN_UTILITY_E6

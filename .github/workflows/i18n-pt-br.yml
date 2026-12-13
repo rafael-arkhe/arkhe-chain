@@ -44,6 +44,9 @@ jobs:
       - name: Run @arkhe/i18n-pt-br unit tests
         run: node --test packages/i18n-pt-br/tests/*.test.mjs
 
+      - name: Run site offline-assets guard tests
+        run: node --experimental-strip-types --test site/tests/*.test.ts
+
       - name: Upload built @arkhe/i18n-pt-br package directory
         if: github.event_name == 'release'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
