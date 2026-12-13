@@ -6,3 +6,4 @@ license.workspace = true
 description = "Minimal fail-closed capability gate. A specimen, not the Arkhe kernel."
 
 [dependencies]
+arkhe-safety-core = { path = "../arkhe-safety-core" }

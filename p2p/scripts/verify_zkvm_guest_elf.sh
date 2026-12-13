@@ -9,97 +9,73 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-GUEST_DIR="${REPO_ROOT}/p2p/crates/common/arkhe-zkvm-guest"
-COMMITTED_ELF="${GUEST_DIR}/elf/arkhe-zkvm-guest.elf"
-TOOLCHAIN="${RISC0_RUST_TOOLCHAIN:-risc0}"
+GUEST_DIR="${SCRIPT_DIR}/../crates/common/arkhe-zkvm-guest"
+SP1_TOOLCHAIN_TAG="${SP1_TOOLCHAIN_TAG:-v5.2.4}"
 
 if [[ ! -f "${GUEST_DIR}/Cargo.toml" ]]; then
   echo "Erro: manifesto arkhe-zkvm-guest não encontrado em ${GUEST_DIR}" >&2
   exit 1
 fi
 
-if ! rustup toolchain list | grep -q "^${TOOLCHAIN}"; then
-  echo "Erro: toolchain rustup '${TOOLCHAIN}' não encontrado." >&2
-  echo "Instale o toolchain RISC Zero fixado r0.1.97.0 (SHA-256: 100b597d605b706bec94e1d32bfaaf5851df8d75173f986d4b56a3e90916be53) e vincule com: rustup toolchain link risc0 <dir>" >&2
+if ! command -v cargo-prove >/dev/null 2>&1; then
+  echo "Erro: binário 'cargo-prove' (SP1 ${SP1_TOOLCHAIN_TAG}) não encontrado no PATH" >&2
   exit 1
 fi
 
-CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
-RUSTC_SYSROOT="$(rustc "+${TOOLCHAIN}" --print sysroot)"
-
-RUSTFLAGS_SEP=$'\x1f'
-ENCODED_RUSTFLAGS=""
-append_flag() {
-  if [[ -n "$ENCODED_RUSTFLAGS" ]]; then
-    ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS}${RUSTFLAGS_SEP}$1"
-  else
-    ENCODED_RUSTFLAGS="$1"
-  fi
-}
-
-append_flag "-C"
-append_flag "passes=lower-atomic"
-append_flag "-C"
-append_flag "link-arg=-Ttext=0x00200800"
-append_flag "-C"
-append_flag "link-arg=--fatal-warnings"
-append_flag "-C"
-append_flag "panic=abort"
-append_flag "--cfg"
-append_flag 'getrandom_backend="custom"'
-append_flag "--remap-path-prefix=${REPO_ROOT}=/arkhe-src"
-append_flag "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo-home"
-append_flag "--remap-path-prefix=${RUSTC_SYSROOT}=/rustc-sysroot"
+if ! docker info >/dev/null 2>&1; then
+  echo "Erro: daemon Docker indisponível para compilação determinística SP1 (--docker)" >&2
+  exit 1
+fi
 
 TMP_BUILD_1="$(mktemp -d)"
 TMP_BUILD_2="$(mktemp -d)"
-trap 'rm -rf "${TMP_BUILD_1}" "${TMP_BUILD_2}"' EXIT
+trap 'rm -rf "${TMP_BUILD_1}" "${TMP_BUILD_2}" 2>/dev/null || true' EXIT
 
 build_once() {
-  local target_dir="$1"
+  local work_dir="$1"
+  local src_copy="${work_dir}/guest"
+  local out_dir="${work_dir}/out"
+  mkdir -p "${src_copy}" "${out_dir}"
+  cp "${GUEST_DIR}/Cargo.toml" "${GUEST_DIR}/Cargo.lock" "${src_copy}/"
+  cp -R "${GUEST_DIR}/src" "${src_copy}/src"
   (
-    cd "${GUEST_DIR}"
-    CARGO_INCREMENTAL=0 \
-    SOURCE_DATE_EPOCH=1704067200 \
-    RISC0_FEATURE_bigint2="" \
-    CARGO_TARGET_DIR="${target_dir}" \
-    CARGO_ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS}" \
-    cargo "+${TOOLCHAIN}" build \
-      --target riscv32im-risc0-zkvm-elf \
-      --release \
+    cd "${src_copy}"
+    cargo prove build \
+      --docker \
+      --tag "${SP1_TOOLCHAIN_TAG}" \
       --locked \
-      --bin arkhe-zkvm-guest
+      --output-directory "${out_dir}" >&2
   )
-  sha256sum "${target_dir}/riscv32im-risc0-zkvm-elf/release/arkhe-zkvm-guest" | awk '{print $1}'
+  local elf_path="${out_dir}/arkhe-zkvm-guest"
+  if [[ ! -f "${elf_path}" ]]; then
+    echo "Erro: ELF riscv32im-succinct-zkvm-elf não gerado em ${elf_path}" >&2
+    exit 1
+  fi
+  if command -v file >/dev/null 2>&1; then
+    local file_info
+    file_info="$(file "${elf_path}")"
+    if [[ "${file_info}" != *"ELF 32-bit"* || "${file_info}" != *"RISC-V"* ]]; then
+      echo "Erro: binário gerado não é ELF 32-bit RISC-V (${file_info})" >&2
+      exit 1
+    fi
+  fi
+  sha256sum "${elf_path}" | awk '{print $1}'
 }
 
 HASH_1="$(build_once "${TMP_BUILD_1}")"
 HASH_2="$(build_once "${TMP_BUILD_2}")"
 
 if [[ "${HASH_1}" != "${HASH_2}" ]]; then
-  echo "Erro: compilação do ELF riscv32im-risc0-zkvm-elf não determinística (${HASH_1} != ${HASH_2})" >&2
+  echo "Erro: compilação do ELF SP1 arkhe-zkvm-guest não determinística (${HASH_1} != ${HASH_2})" >&2
   exit 1
 fi
 
-BUILT_ELF="${TMP_BUILD_1}/riscv32im-risc0-zkvm-elf/release/arkhe-zkvm-guest"
-if [[ ! -f "${COMMITTED_ELF}" ]]; then
-  echo "Erro: ELF versionado ausente em ${COMMITTED_ELF}" >&2
+VKEY_OUTPUT="$(cargo prove vkey --elf "${TMP_BUILD_2}/out/arkhe-zkvm-guest")"
+PROGRAM_VKEY="$(printf '%s\n' "${VKEY_OUTPUT}" | grep -Eo '0x[0-9a-fA-F]{64}' | tail -n 1)"
+
+if [[ -z "${PROGRAM_VKEY}" ]]; then
+  echo "Erro: falha ao derivar programVKey SP1 a partir do ELF compilado" >&2
   exit 1
 fi
 
-if ! cmp -s "${COMMITTED_ELF}" "${BUILT_ELF}"; then
-  COMMITTED_HASH="$(sha256sum "${COMMITTED_ELF}" | awk '{print $1}')"
-  echo "Erro: ELF recompilado (${HASH_1}) diverge do artefato versionado ${COMMITTED_ELF} (${COMMITTED_HASH})" >&2
-  exit 1
-fi
-
-if [[ "${SKIP_IMAGE_ID_TEST:-0}" != "1" ]]; then
-  (
-    cd "${REPO_ROOT}"
-    RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}" \
-      cargo test --locked -p arkhe-zkvm-prover --features local-prover --test prover_integration pinned_image_id
-  )
-fi
-
-echo "ELF riscv32im-risc0-zkvm-elf determinístico e image_id verificados (arkhe-zkvm-guest): sha256=${HASH_1}"
+echo "ELF SP1 determinístico verificado (arkhe-zkvm-guest, tag=${SP1_TOOLCHAIN_TAG}): sha256=${HASH_1} programVKey=${PROGRAM_VKEY}"

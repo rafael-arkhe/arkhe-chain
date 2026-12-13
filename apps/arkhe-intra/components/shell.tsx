@@ -18,6 +18,7 @@ import {
   X,
   KeyRound,
   ReceiptText,
+  Users,
 } from 'lucide-react';
 import {
   AppLauncher,
@@ -37,6 +38,7 @@ const sections = [
       ['/', 'Governança', LayoutDashboard, false],
       ['/juridico', 'Jurídico & Compliance', Scale, false],
       ['/documentos', 'Documentos', FileText, false],
+      ['/equipe', 'Equipe & acesso', Users, true],
       ['/verificar', 'Verificação offline', ScanLine, false],
       ['/faturamento', 'Faturamento', ReceiptText, true],
       ['/auditoria', 'Trilha de auditoria', Fingerprint, false],
@@ -84,6 +86,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
   const searchInput = useRef<HTMLInputElement>(null);
   const menuToggleRef = useRef<HTMLButtonElement>(null);
   const sidebarRef = useRef<HTMLElement>(null);
+  const restoreDrawerFocusRef = useRef(false);
+  const isMobileDrawerOpen = menuOpen && isMobileViewport;
   const search = useUi(s => s.search),
     setSearch = useUi(s => s.setSearch);
   const publicAccess =
