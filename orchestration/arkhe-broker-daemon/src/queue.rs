@@ -150,6 +150,25 @@ impl PgBrokerDispatchStore {
         })
     }
 
+    pub async fn from_pool(pool: PgPool, tenant_id: &str) -> Result<Self, String> {
+        if tenant_id.trim().is_empty() {
+            return Err("tenant_id is required".into());
+        }
+        let privileged: bool = sqlx::query_scalar(
+            "SELECT rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole FROM pg_roles WHERE rolname = current_user",
+        )
+        .fetch_one(&pool)
+        .await
+        .map_err(|_| "broker role check failed".to_owned())?;
+        if privileged {
+            return Err("broker daemon refuses administrative database roles".into());
+        }
+        Ok(Self {
+            pool,
+            tenant_id: tenant_id.to_owned(),
+        })
+    }
+
     async fn begin(&self) -> Result<Transaction<'_, Postgres>, String> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query("SET LOCAL ROLE arkhe_broker_execute")

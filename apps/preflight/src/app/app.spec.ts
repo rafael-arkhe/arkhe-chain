@@ -512,11 +512,12 @@ describe('App (Arkhe Preflight Studio)', () => {
 
     const mainEl = fixture.nativeElement.querySelector('main#preflight-main') as HTMLElement | null;
     expect(mainEl).toBeTruthy();
+    expect(mainEl!.classList.contains('flex-1')).toBe(true);
     expect(mainEl!.classList.contains('min-h-0')).toBe(true);
     expect(mainEl!.classList.contains('overflow-y-auto')).toBe(true);
   });
 
-  it('invokes loadHealthMetadata() on startup and syncs header badge, download button, and check modal metadata', async () => {
+  it('invokes loadHealthMetadata() on startup and syncs header badge, download button, check modal, and CLI output', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(JSON.stringify({status: 'ok', version: '24', releaseDate: '2026-11-05'}), {
         status: 200,
@@ -551,24 +552,34 @@ describe('App (Arkhe Preflight Studio)', () => {
     const downloadBtn = el.querySelector('[data-testid="download-script-btn"]') as HTMLButtonElement;
     expect(downloadBtn.textContent).toContain('Script Python v24');
     expect(downloadBtn.getAttribute('title')).toBe('Baixar arkhe_preflight_v24.py');
+    expect(app.generateCliOutput()).toContain('ARKHE PREFLIGHT v24 — MODO');
+    expect(app.generateCliOutput()).toContain('(5 nov 2026)');
     const dialog = el.querySelector('[role="dialog"]');
     expect(dialog?.textContent).toContain('Especificação Arkhe Preflight v24 (5 nov 2026)');
     expect(dialog?.textContent).toContain('arkhe_preflight_v24.py');
   });
 
   it('falls back to PREFLIGHT_VERSION metadata when /api/health fails on startup', async () => {
-    vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('Network offline'));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('Network offline'));
 
     const fixture = TestBed.createComponent(App);
     const app = fixture.componentInstance;
     fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith('/api/health');
+    });
     await flushMicrotasks();
     fixture.detectChanges();
 
     expect(app.appVersion()).toBe(PREFLIGHT_VERSION.version);
     expect(app.releaseDate()).toBe(PREFLIGHT_VERSION.releaseDateDisplay);
-    const badge = fixture.nativeElement.querySelector('[data-testid="header-version-badge"]')?.textContent?.trim();
-    expect(badge).toBe(`${PREFLIGHT_VERSION.versionTag} · ${PREFLIGHT_VERSION.releaseDateDisplay}`);
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.querySelector('[data-testid="header-version-badge"]')?.textContent?.trim()).toBe(
+      `${PREFLIGHT_VERSION.versionTag} · ${PREFLIGHT_VERSION.releaseDateDisplay}`
+    );
+    expect(el.querySelector('[data-testid="download-script-btn"]')?.textContent).toContain(
+      `Script Python ${PREFLIGHT_VERSION.versionTag}`
+    );
   });
 
   it('renders MatTabsModule workflow tabs with tablist, linked tabpanel, roving tabindex, and arrow-key navigation', async () => {

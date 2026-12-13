@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Standard Rust SPDX-2.3 and CycloneDX 1.5 SBOM generator for rafael-arkhe/arkhe-chain.
-# Usage: scripts/generate-sbom.sh [OUTPUT_DIR] [ARTIFACT_PATH] [PROJECT_DIR]
+# Usage: scripts/generate-sbom.sh [OUTPUT_DIR] [ARTIFACT_PATH] [PROJECT_DIR] [BASENAME]
 #
 # - Enforces strict license compliance via `cargo deny --locked check licenses`
 #   (fails closed on any missing or unapproved crate license).
@@ -10,6 +10,7 @@ set -euo pipefail
 #   pinned standard Rust SBOM tooling (`cargo-sbom`).
 # - Binds the real SHA-256 digest of ARTIFACT_PATH onto the described SPDX-2.3
 #   root package without truncating packages or fabricating missing licenses.
+# - Fails closed if the total SPDX package count exceeds MAX_SPDX_PACKAGES (4096).
 #
 # Pinned CI binary digests (Linux x86_64):
 # - cargo-sbom v0.10.0: sha256=860a50d3e009c72fefc12506869cc11ea34d240c65da65cda2c491ed2aaa34f3
@@ -20,6 +21,7 @@ ARTIFACT_PATH="${2:-Cargo.lock}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECT_DIR="${3:-$REPO_ROOT}"
+BASENAME="${4:-arkhe-os}"
 DENY_CONFIG="${ARKHE_DENY_CONFIG:-$REPO_ROOT/deny.toml}"
 
 if ! command -v cargo-deny >/dev/null 2>&1; then
@@ -34,8 +36,8 @@ fi
 
 mkdir -p "$OUTPUT_DIR"
 
-SPDX_FILE="$OUTPUT_DIR/arkhe-os.spdx.json"
-CYCLONEDX_FILE="$OUTPUT_DIR/arkhe-os.cdx.json"
+SPDX_FILE="$OUTPUT_DIR/${BASENAME}.spdx.json"
+CYCLONEDX_FILE="$OUTPUT_DIR/${BASENAME}.cdx.json"
 
 # 1. Fail closed on any missing or unapproved crate license before emitting SBOMs.
 cargo-deny --locked \
@@ -53,7 +55,8 @@ cargo-sbom --project-directory "$PROJECT_DIR" --output-format cyclone_dx_json_1_
 
 # 3. Bind the target artifact's real SHA-256 digest onto the single described root
 #    package and enforce zero truncation and zero license fabrication.
-python3 - "$REPO_ROOT" "$ARTIFACT_PATH" "$RAW_SPDX" "$SPDX_FILE" "$CYCLONEDX_FILE" <<'PY'
+PYTHON_BIN="$(command -v python3 || command -v python)"
+"$PYTHON_BIN" - "$REPO_ROOT" "$ARTIFACT_PATH" "$RAW_SPDX" "$SPDX_FILE" "$CYCLONEDX_FILE" <<'PY'
 import hashlib
 import json
 import re
@@ -114,6 +117,7 @@ root_pkg = {
     ],
 }
 
+MAX_SPDX_PACKAGES = 4096
 seen_ids = {"SPDXRef-DOCUMENT", root_spdx_id}
 normalized_packages = [root_pkg]
 relationships = [
@@ -161,6 +165,12 @@ for pkg in raw_packages:
             "relationshipType": "DEPENDS_ON",
             "relatedSpdxElement": spdx_id,
         }
+    )
+
+if len(normalized_packages) > MAX_SPDX_PACKAGES:
+    raise SystemExit(
+        f"ERROR: emitted SPDX package count ({len(normalized_packages)}) exceeds "
+        f"verifier limit ({MAX_SPDX_PACKAGES})"
     )
 
 doc["SPDXID"] = "SPDXRef-DOCUMENT"

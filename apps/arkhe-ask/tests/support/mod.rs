@@ -37,7 +37,7 @@ pub async fn fixture() -> (PgProofJournal, sqlx::PgPool, String) {
         .await
         .unwrap();
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "GRANT USAGE ON SCHEMA {schema} TO arkhe_ask_app, arkhe_ask_relay"
+        "GRANT USAGE ON SCHEMA {schema} TO arkhe_ask_app, arkhe_ask_relay, arkhe_ask_custody_worker"
     )))
     .execute(&admin_scoped)
     .await

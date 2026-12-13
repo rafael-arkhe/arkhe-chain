@@ -5,8 +5,7 @@ on:
     paths:
       - 'integrations/afir-anchor-evm/**'
       - 'integrations/quasar-anchor/**'
-      - 'architecture-registry.toml'
-      - '.github/actions/setup-foundry/**'
+      - 'integrations/agievm-core/**'
       - '.github/workflows/evm-anchors.yml'
   push:
     branches:
@@ -14,8 +13,7 @@ on:
     paths:
       - 'integrations/afir-anchor-evm/**'
       - 'integrations/quasar-anchor/**'
-      - 'architecture-registry.toml'
-      - '.github/actions/setup-foundry/**'
+      - 'integrations/agievm-core/**'
       - '.github/workflows/evm-anchors.yml'
 
 permissions:
@@ -41,6 +39,12 @@ jobs:
 
       - name: Build and test integrations/quasar-anchor
         working-directory: integrations/quasar-anchor
+        run: |
+          forge build --force
+          forge test -vv
+
+      - name: Build and test integrations/agievm-core
+        working-directory: integrations/agievm-core
         run: |
           forge build --force
           forge test -vv

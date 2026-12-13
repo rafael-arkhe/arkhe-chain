@@ -1,7 +1,7 @@
 import type { Metadata } from 'next';
-import '@arkhe/design-system/styles/tokens.css';
-import '@arkhe/design-system/styles/base.css';
-import '@arkhe/design-system/styles/govtech.css';
+import '@arkhe/ui/tokens.css';
+import '@arkhe/ui/styles/base.css';
+import '@arkhe/ui/styles/govtech.css';
 import { Providers } from '@/components/providers';
 import { GovtechShell } from '@/components/govtech-shell';
 

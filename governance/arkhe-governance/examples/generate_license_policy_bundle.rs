@@ -54,7 +54,7 @@ fn main() {
     // Valid 2026-01-01T00:00:00Z .. 2036-01-01T00:00:00Z
     let issued_at: i64 = 1_767_225_600;
     let expires_at: i64 = 2_082_758_400;
-    let key_id = "arkhe-gov-license-policy-v1";
+    let key_id = "arkhe-gov-license-root-v1";
 
     let bundle = sign_license_policy_bundle(
         &policy,

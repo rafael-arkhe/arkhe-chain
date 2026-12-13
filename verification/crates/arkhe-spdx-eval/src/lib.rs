@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub const CHECKER_ZK: &str = "arkhe/spdx23-obligations/v2-zk";
 pub const MAX_SBOM_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_SPDX_PACKAGES: usize = 4096;
 pub const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 const SBOM_ISSUER_DOMAIN: &[u8] = b"AKG:LICENSE:SBOM-ISSUER:v1\0";
 
@@ -167,7 +168,7 @@ pub fn evaluate_spdx_document(
         || doc.creation_info.created.trim().is_empty()
         || doc.document_describes.len() != 1
         || doc.packages.is_empty()
-        || doc.packages.len() > 4096
+        || doc.packages.len() > MAX_SPDX_PACKAGES
         || doc.files.len() > 4096
         || !doc.snippets.is_empty()
         || !doc.external_document_refs.is_empty()
