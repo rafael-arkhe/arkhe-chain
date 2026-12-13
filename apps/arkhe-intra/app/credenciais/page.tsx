@@ -1,8 +1,9 @@
 'use client';
 import { AccountManagement } from '@/components/account-management';
 import { ApiKeysTab } from '@/components/api-keys-tab';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { ArkheTabList, ArkheTabPanel } from '@arkhe/design-system';
 import { CheckCircle2, Clock3, Copy, Download, Eye, EyeOff, Fingerprint, KeyRound, Mail, ShieldCheck, UserPlus, XCircle } from 'lucide-react';
 import { api, signLocally } from '@/lib/client';
 import type { User } from '@/lib/types';
@@ -12,15 +13,16 @@ type RequestRow = { id: string; name: string; email: string; role: 'author' | 'r
 type Overview = { requests: RequestRow[]; invitations: { id: string; email: string; role: string; expiresAt: number; consumedAt: string | null }[] };
 type Invitation = { token: string; email: string; role: string; expiresAt: string };
 type CurrentCredential = User & { fingerprint: string; status: 'active' };
-type CredentialsTab = 'human' | 'api-tokens';
+type CredentialsTab = 'human' | 'api-keys';
+const CREDENTIALS_TABS: readonly CredentialsTab[] = ['human', 'api-keys'];
 export default function Credentials() {
   const client = useQueryClient();
-  const [activeTab, setActiveTab] = useState<'human' | 'api-keys'>('human');
+  const [activeTab, setActiveTab] = useState<CredentialsTab>('human');
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const current = useQuery({ queryKey: ['credential-me'], queryFn: () => api<CurrentCredential>('credentials/me') });
   const owner = user.data?.role === 'owner';
   const overview = useQuery({ queryKey: ['credentials'], queryFn: () => api<Overview>('credentials'), enabled: owner });
-  const [activeTab, setActiveTab] = useState<CredentialsTab>('human');
   const [invite, setInvite] = useState<Invitation | null>(null), [busy, setBusy] = useState(false), [error, setError] = useState(''), [success, setSuccess] = useState(''), [copied, setCopied] = useState(false);
   const [selected, setSelected] = useState('');
   const [showInvite, setShowInvite] = useState(false);
@@ -31,10 +33,21 @@ export default function Credentials() {
     setBusy(true); setError(''); setSuccess('');
     try { await task(); await refresh(); } catch (error) { setError((error as Error).message); } finally { setBusy(false); }
   }
+  function handleTabKeyDown(event: React.KeyboardEvent<HTMLButtonElement>, currentIndex: number) {
+    let nextIndex: number | null = null;
+    if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % CREDENTIALS_TABS.length;
+    else if (event.key === 'ArrowLeft') nextIndex = (currentIndex - 1 + CREDENTIALS_TABS.length) % CREDENTIALS_TABS.length;
+    else if (event.key === 'Home') nextIndex = 0;
+    else if (event.key === 'End') nextIndex = CREDENTIALS_TABS.length - 1;
+    if (nextIndex === null) return;
+    event.preventDefault();
+    setActiveTab(CREDENTIALS_TABS[nextIndex]);
+    tabRefs.current[nextIndex]?.focus();
+  }
   return <><PageTitle eyebrow="IDENTIDADE / ACESSO / CONFIANÇA" title="Identidade & credenciais"><span className="tag"><KeyRound size={14} />Registro local</span>{owner ? <a className="button secondary" href="/api/credentials/trust"><Download size={16} />Exportar confiança</a> : null}</PageTitle>
     <div className="credential-tabs-bar" role="tablist" aria-label="Abas de credenciais">
-      <button type="button" role="tab" id="tab-human" aria-selected={activeTab === 'human'} aria-controls="panel-human" className={'credential-tab' + (activeTab === 'human' ? ' active' : '')} onClick={() => setActiveTab('human')}>Identidade humana</button>
-      <button type="button" role="tab" id="tab-api-keys" aria-selected={activeTab === 'api-keys'} aria-controls="panel-api-keys" className={'credential-tab' + (activeTab === 'api-keys' ? ' active' : '')} onClick={() => setActiveTab('api-keys')}>Chaves de API</button>
+      <button ref={el => { tabRefs.current[0] = el; }} type="button" role="tab" id="tab-human" aria-selected={activeTab === 'human'} aria-controls="panel-human" tabIndex={activeTab === 'human' ? 0 : -1} className={'credential-tab' + (activeTab === 'human' ? ' active' : '')} onClick={() => setActiveTab('human')} onKeyDown={event => handleTabKeyDown(event, 0)}>Identidade humana</button>
+      <button ref={el => { tabRefs.current[1] = el; }} type="button" role="tab" id="tab-api-keys" aria-selected={activeTab === 'api-keys'} aria-controls="panel-api-keys" tabIndex={activeTab === 'api-keys' ? 0 : -1} className={'credential-tab' + (activeTab === 'api-keys' ? ' active' : '')} onClick={() => setActiveTab('api-keys')} onKeyDown={event => handleTabKeyDown(event, 1)}>Chaves de API</button>
     </div>
     {activeTab === 'api-keys' ? <div role="tabpanel" id="panel-api-keys" aria-labelledby="tab-api-keys"><ApiKeysTab /></div> : <div role="tabpanel" id="panel-human" aria-labelledby="tab-human">
     <p className="page-description credential-intro">Consulte sua identidade de assinatura e acompanhe como o acesso é concedido neste ambiente.</p>
@@ -55,6 +68,6 @@ export default function Credentials() {
         {overview.data?.requests.some(row => row.status !== 'pending') ? <details className="panel credential-history"><summary>Ver decisões anteriores</summary><div className="table-wrap"><table><thead><tr><th>Identidade</th><th>Papel</th><th>Decisão</th><th>Data</th></tr></thead><tbody>{overview.data.requests.filter(row => row.status !== 'pending').map(row => <tr key={row.id}><td>{row.name}<small className="credential-table-email">{row.email}</small></td><td>{row.role === 'author' ? 'Autoria' : 'Revisão'}</td><td><span className={'credential-status ' + (row.status === 'approved' ? 'active' : 'rejected')}>{row.status === 'approved' ? 'Ativada' : 'Rejeitada'}</span></td><td>{row.reviewedAt ? new Date(row.reviewedAt).toLocaleString('pt-BR') : '—'}</td></tr>)}</tbody></table></div></details> : null}
       </section>
     </> : <section className="panel credential-help"><ShieldCheck size={28} /><h2>Seu papel acompanha sua identidade.</h2><p>Sua senha abre a sessão. Sua chave Ed25519 assina as transições permitidas pelo seu papel. Novos convites e ativações são responsabilidade da governança.</p><Notice>A chave privada não pode ser recuperada pelo Arkhe. Mantenha uma cópia segura e não compartilhe o arquivo com outras pessoas.</Notice></section>}
-    </div>}
+    </ArkheTabPanel>}
   </>;
 }

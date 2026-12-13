@@ -261,7 +261,7 @@ jobs:
           mkdir -p signed-bundle
           find release-assets -type f \( -name '*.zip' -o -name '*.spdx.json' -o -name '*.cdx.json' -o -name 'docker-image-digest.txt' -o -name 'oci-image-ref.txt' \) -exec cp {} signed-bundle/ \;
           cd signed-bundle
-          sha256sum *.zip *.spdx.json *.cdx.json docker-image-digest.txt oci-image-ref.txt | tee RELEASE-SHA256SUMS
+          sha256sum -- *.zip *.spdx.json *.cdx.json docker-image-digest.txt oci-image-ref.txt | tee RELEASE-SHA256SUMS
           sha256sum --check --strict RELEASE-SHA256SUMS
           IMAGE_REF=$(tr -d '\r\n' < oci-image-ref.txt)
           [[ "$IMAGE_REF" =~ ^ghcr\.io/[a-z0-9._-]+/arkhe-provenance-mcp@sha256:[0-9a-f]{64}$ ]]
@@ -438,6 +438,21 @@ jobs:
                 --signature "${spdx_file}.sig.json"
             done
           done
+
+  promote-staging:
+    name: promote-staging
+    needs: [docker-image, verify-published-release]
+    if: startsWith(github.ref, 'refs/tags/arkhe-verify-v')
+    permissions:
+      contents: read
+      id-token: write
+      packages: read
+      attestations: write
+    uses: ./.github/workflows/staging-promotion.yml
+    with:
+      cloud: aws
+      image_repository: ${{ needs.docker-image.outputs.oci_image_name }}
+      image_digest: ${{ needs.docker-image.outputs.oci_image_digest }}
 
   publish-release:
     name: publish-github-release

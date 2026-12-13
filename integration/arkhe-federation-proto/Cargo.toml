@@ -9,7 +9,7 @@ description = "Canonical versioned Protobuf and gRPC contract across the five Ar
 blake3 = { workspace = true }
 ed25519-dalek = { workspace = true }
 prost = "0.13"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 thiserror = { workspace = true }
 tonic = { version = "0.12", features = ["transport", "tls"] }
 x509-parser = "0.16"

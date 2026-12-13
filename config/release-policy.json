@@ -1,0 +1,11 @@
+{
+  "schema": "arkhe-release-policy/v1",
+  "release_tag": "arkhe-verify-v0.1.0-alpha.1",
+  "image_repository": "ghcr.io/rafael-arkhe/arkhe-provenance-mcp",
+  "image_digest": "sha256:fc55e21615680ad014734b09b77f7f8acf242dbf6c4e896c76de005aae7fcb48",
+  "oidc_issuer": "https://token.actions.githubusercontent.com",
+  "workflow_ref": "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/arkhe-verify-release.yml",
+  "fulcio_url": "https://fulcio.sigstore.dev",
+  "rekor_url": "https://rekor.sigstore.dev",
+  "source_evidence": "docs/evidence/2026-11-25-phase-b-alpha-release/RESULTS.md"
+}
