@@ -624,10 +624,7 @@ impl Ap2NonceStore for PgAp2NonceStore {
 }
 
 pub struct Ap2RoleVerifier {
-    role_id: String,
-    role_signer: Arc<dyn WerSigner>,
-    trusted_issuer_keys: BTreeMap<String, [u8; 32]>,
-    trusted_checkout_keys: BTreeMap<String, [u8; 32]>,
+    config: Ap2RoleVerifierConfig,
     challenge_ttl_secs: i64,
     /// Single-use `kb+jwt` challenge nonce store (PostgreSQL in production).
     nonce_store: Arc<dyn Ap2NonceStore>,
@@ -645,17 +642,14 @@ impl Ap2RoleVerifier {
         if config.role_id.trim().is_empty() {
             return Err("role_id must be non-empty".into());
         }
-        if trusted_issuer_keys.is_empty() {
+        if config.trusted_issuer_keys.is_empty() {
             return Err("at least one trusted issuer key is required".into());
         }
-        if trusted_checkout_keys.is_empty() {
+        if config.trusted_checkout_keys.is_empty() {
             return Err("at least one trusted checkout key is required".into());
         }
         Ok(Self {
-            role_id,
-            role_signer,
-            trusted_issuer_keys,
-            trusted_checkout_keys,
+            config,
             challenge_ttl_secs: DEFAULT_CHALLENGE_TTL_SECS,
             nonce_store,
         })
@@ -678,11 +672,11 @@ impl Ap2RoleVerifier {
     }
 
     pub fn role_id(&self) -> &str {
-        &self.role_id
+        &self.config.role_id
     }
 
     pub fn role_public_key(&self) -> [u8; 32] {
-        self.role_signer.public_key()
+        self.config.role_signing_key.verifying_key().to_bytes()
     }
 
     /// Issue a fresh single-use `kb+jwt` challenge nonce bound to this role's audience.
@@ -691,7 +685,7 @@ impl Ap2RoleVerifier {
             return Err("negative challenge timestamp".into());
         }
         let expires_at = now
-            .checked_add(ttl_secs)
+            .checked_add(self.challenge_ttl_secs)
             .ok_or("challenge expiration overflow")?;
         let mut raw = [0u8; 32];
         raw[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
@@ -701,18 +695,11 @@ impl Ap2RoleVerifier {
         self.nonce_store
             .store_nonce(&self.config.role_id, &nonce, now, expires_at, now)
             .await?;
-
-    /// Issue a fresh single-use `kb+jwt` challenge nonce persisted in `nonce_store`.
-    pub async fn issue_challenge_async(&self, now: i64) -> Result<Ap2ChallengeResponse, String> {
-        let (nonce, expires_at) = Self::generate_nonce_material(now, self.challenge_ttl_secs)?;
-        self.nonce_store
-            .insert_nonce(&self.role_id, &nonce, now, expires_at)
-            .await?;
         Ok(Ap2ChallengeResponse {
             nonce,
             issued_at: now,
             expires_at,
-            aud: self.role_id.clone(),
+            aud: self.config.role_id.clone(),
         })
     }
 
@@ -740,15 +727,12 @@ impl Ap2RoleVerifier {
         )?;
         self.consume_nonce(&closed.kb_nonce, req.now).await?;
 
-    fn verify_and_build_attestation(
-        &self,
-        req: &Ap2AttestRequest,
-        closed: VerifiedSdJwt,
-        open_verified: Option<VerifiedSdJwt>,
-    ) -> Result<Ap2AttestResponse, String> {
+        self.consume_nonce(&closed.kb_nonce, req.now).await?;
+
         // Verify signed checkout_jwt against configured Shopping Agent / Merchant keys.
         let checkout_iss = peek_jws_iss(&req.checkout_jwt)?;
         let checkout_key = self
+            .config
             .trusted_checkout_keys
             .get(&checkout_iss)
             .ok_or_else(|| format!("emissor de checkout não confiável: {checkout_iss}"))?;
@@ -859,7 +843,7 @@ impl Ap2RoleVerifier {
         let role = Ap2RoleAttestation {
             bridge_profile: payment::BRIDGE.into(),
             ap2_version: "0.2".into(),
-            role_id: self.role_id.clone(),
+            role_id: self.config.role_id.clone(),
             flow: req.flow.clone(),
             principal: req.principal.clone(),
             operation_id: req.operation_id,
@@ -877,89 +861,15 @@ impl Ap2RoleVerifier {
             expires_at: closed.exp,
         };
         let role_signature = self
-            .role_signer
+            .config
+            .role_signing_key
             .sign(&role.digest().0)
-            .map_err(|e| format!("FAIL_CLOSED: assinatura de atestação AP2 via KMS falhou: {e}"))?
+            .to_bytes()
             .to_vec();
         Ok(Ap2AttestResponse {
             role,
             role_signature,
         })
-    }
-
-    /// Async production attestation path using the configured [`Ap2NonceStore`]
-    /// (atomic single-use consumption in PostgreSQL) and KMS/HSM [`WerSigner`].
-    pub async fn attest_async(&self, req: &Ap2AttestRequest) -> Result<Ap2AttestResponse, String> {
-        if req.principal.trim().is_empty() || req.policy_digest == Digest32::ZERO {
-            return Err("principal inválido ou policy_digest zerado".into());
-        }
-        if req.now < 0 {
-            return Err("timestamp de avaliação negativo".into());
-        }
-        // Verify cryptographic signatures & extract kb_nonce first, then consume atomically in store.
-        let closed = verify_sd_jwt(
-            &req.closed_sd_jwt,
-            &self.trusted_issuer_keys,
-            &self.role_id,
-            req.now,
-            |_| Ok(()),
-        )?;
-        self.nonce_store
-            .consume_nonce(&self.role_id, &closed.kb_nonce, req.now)
-            .await?;
-
-        let open_verified = match (&req.flow, &req.open_sd_jwt) {
-            (Ap2Flow::Direct, None) => None,
-            (Ap2Flow::Autonomous, Some(open_token)) => {
-                let open = verify_sd_jwt(
-                    open_token,
-                    &self.trusted_issuer_keys,
-                    &self.role_id,
-                    req.now,
-                    |_| Ok(()),
-                )?;
-                self.nonce_store
-                    .consume_nonce(&self.role_id, &open.kb_nonce, req.now)
-                    .await?;
-                Some(open)
-            }
-            _ => {
-                return Err("incompatibilidade entre flow e presença de open_sd_jwt".into());
-            }
-        };
-
-        self.verify_and_build_attestation(req, closed, open_verified)
-    }
-
-    /// Synchronous convenience attestation path for in-memory test verifiers.
-    pub fn attest(&self, req: &Ap2AttestRequest) -> Result<Ap2AttestResponse, String> {
-        if req.principal.trim().is_empty() || req.policy_digest == Digest32::ZERO {
-            return Err("principal inválido ou policy_digest zerado".into());
-        }
-        if req.now < 0 {
-            return Err("timestamp de avaliação negativo".into());
-        }
-        let closed = verify_sd_jwt(
-            &req.closed_sd_jwt,
-            &self.trusted_issuer_keys,
-            &self.role_id,
-            req.now,
-            |nonce| self.consume_nonce_sync(nonce, req.now),
-        )?;
-        let open_verified = match (&req.flow, &req.open_sd_jwt) {
-            (Ap2Flow::Direct, None) => None,
-            (Ap2Flow::Autonomous, Some(open_token)) => Some(verify_sd_jwt(
-                open_token,
-                &self.trusted_issuer_keys,
-                &self.role_id,
-                req.now,
-                |nonce| self.consume_nonce_sync(nonce, req.now),
-            )?),
-            _ => {
-                return Err("incompatibilidade entre flow e presença de open_sd_jwt".into());
-            }
-        };
-        self.verify_and_build_attestation(req, closed, open_verified)
     }
 }
 

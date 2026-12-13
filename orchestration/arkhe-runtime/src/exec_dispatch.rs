@@ -596,6 +596,26 @@ impl<
     }
 }
 
+fn is_external_effect_intent(intent_type: &arkhe_core::work::WorkIntentType) -> bool {
+    matches!(
+        intent_type,
+        arkhe_core::work::WorkIntentType::Publish
+            | arkhe_core::work::WorkIntentType::ApproveExpense
+            | arkhe_core::work::WorkIntentType::SignContract
+            | arkhe_core::work::WorkIntentType::ReleaseSoftware
+    )
+}
+
+fn intent_action_name(intent_type: &arkhe_core::work::WorkIntentType) -> &'static str {
+    match intent_type {
+        arkhe_core::work::WorkIntentType::Publish => "publish",
+        arkhe_core::work::WorkIntentType::ApproveExpense => "approve_expense",
+        arkhe_core::work::WorkIntentType::SignContract => "sign_contract",
+        arkhe_core::work::WorkIntentType::ReleaseSoftware => "release_software",
+        _ => "local_intent",
+    }
+}
+
 #[async_trait]
 impl<
         C: EvidenceCommitter + Send + Sync + 'static,

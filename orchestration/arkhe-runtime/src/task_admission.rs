@@ -164,6 +164,15 @@ where
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct TaskAgiMetrics(pub crate::lean_bridge::HostTelemetryPayload);
+
+impl TaskAgiMetrics {
+    pub fn into_authorization_metrics(self) -> AgiAuthorizationMetrics {
+        self.0.to_authorization_metrics()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskRunReport {
     pub intent_type: WorkIntentType,

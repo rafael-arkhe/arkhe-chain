@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arkhe_runtime::ap2_role_connector::{
@@ -18,8 +18,16 @@ use arkhe_runtime::ap2_role_connector::{
 };
 use arkhe_runtime::policy::load_strict_signing_key_file;
 use clap::Parser;
+use ed25519_dalek::SigningKey;
 use serde::Deserialize;
 use serde_json::json;
+
+fn decode_hex_32(raw: &str, label: &str) -> Result<[u8; 32], String> {
+    let bytes = hex::decode(raw.trim()).map_err(|e| format!("invalid hex for {label}: {e}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("{label} must be 32 bytes (64 hex chars)"))
+}
 
 #[derive(Parser)]
 #[command(
