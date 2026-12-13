@@ -1,0 +1,57 @@
+name: Promote Nightly Red-Team Finding (Human-Gated)
+
+on:
+  workflow_dispatch:
+    inputs:
+      triage_path:
+        description: "Path to triage_candidates.json inside workspace or downloaded artifact"
+        type: string
+        required: true
+      candidate_id:
+        description: "Confirmed candidate_id to promote into an immutable fixture"
+        type: string
+        required: true
+      approval_ref:
+        description: "Human sign-off reference (issue or PR URL/number)"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  prepare-promoted-fixture:
+    name: Validate and Prepare Promoted Fixture for Human PR Review
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Promote confirmed candidate into immutable fixture (dry workspace, no auto-push)
+        env:
+          TRIAGE_PATH: ${{ inputs.triage_path }}
+          CANDIDATE_ID: ${{ inputs.candidate_id }}
+          APPROVAL_REF: ${{ inputs.approval_ref }}
+          HUMAN_REVIEWER: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          python3 scripts/promote_redteam_finding.py \
+            --triage "${TRIAGE_PATH}" \
+            --candidate-id "${CANDIDATE_ID}" \
+            --reviewer "${HUMAN_REVIEWER}" \
+            --approval-ref "${APPROVAL_REF}"
+      - name: Upload promoted fixture and updated manifest for human PR commit
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: promoted-redteam-fixture-${{ github.run_id }}
+          path: |
+            eval/redteam/promoted/
+            eval/redteam/corpus_manifest.json
+          if-no-files-found: error
+          retention-days: 14

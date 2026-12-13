@@ -43,13 +43,20 @@ async fn safety_daemon_ipc_health_and_check_health_cli() {
     assert!(resp.ok);
 
     let bin = env!("CARGO_BIN_EXE_arkhe-safety-daemon");
-    let ok_out = tokio::process::Command::new(bin)
-        .arg("--check-health")
-        .arg("--socket")
-        .arg(&socket_path)
-        .output()
+    let run_check_health = |socket: std::path::PathBuf| async move {
+        tokio::task::spawn_blocking(move || {
+            std::process::Command::new(bin)
+                .arg("--check-health")
+                .arg("--socket")
+                .arg(&socket)
+                .output()
+        })
         .await
-        .unwrap();
+        .unwrap()
+        .unwrap()
+    };
+
+    let ok_out = run_check_health(socket_path.clone()).await;
     assert!(
         ok_out.status.success(),
         "expected exit 0 for healthy safety daemon, stderr={}",
@@ -73,25 +80,13 @@ async fn safety_daemon_ipc_health_and_check_health_cli() {
         .unwrap();
     assert!(!degraded_resp.ok);
 
-    let degraded_out = tokio::process::Command::new(bin)
-        .arg("--check-health")
-        .arg("--socket")
-        .arg(&socket_path)
-        .output()
-        .await
-        .unwrap();
+    let degraded_out = run_check_health(socket_path.clone()).await;
     assert!(!degraded_out.status.success());
 
     server.abort();
 
     let missing = dir.join("missing.sock");
-    let unreachable_out = tokio::process::Command::new(bin)
-        .arg("--check-health")
-        .arg("--socket")
-        .arg(&missing)
-        .output()
-        .await
-        .unwrap();
+    let unreachable_out = run_check_health(missing).await;
     assert!(!unreachable_out.status.success());
 
     let _ = std::fs::remove_dir_all(&dir);

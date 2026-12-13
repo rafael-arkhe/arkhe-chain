@@ -289,10 +289,7 @@ async fn main() {
     if let Some(handle) = outbox_worker {
         arkhe_ask::events::drain_outbox_worker(handle, worker_config.drain_timeout).await;
     }
-    if let Some(provider) = telemetry {
-        tokio::task::spawn_blocking(move || provider.shutdown())
-            .await
-            .expect("telemetry shutdown task")
-            .expect("telemetry export shutdown");
+    if let Some(guard) = telemetry {
+        let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
     }
 }

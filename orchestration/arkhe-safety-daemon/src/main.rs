@@ -204,6 +204,12 @@ fn main() -> Result<(), String> {
     let capabilities = load_capabilities(args.capabilities.as_ref())?;
 
     rt.block_on(async move {
+        let telemetry = arkhe_safety_daemon::telemetry::init()
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("arkhe-safety-daemon telemetry init warning: {e}");
+                None
+            });
         let clock = Arc::new(SystemMonotonicClock::new());
         let engine = Arc::new(SafetyPlaneEngine::new(
             SafetyPlaneConfig {
@@ -255,6 +261,9 @@ fn main() -> Result<(), String> {
         );
 
         let _ = tokio::signal::ctrl_c().await;
+        if let Some(guard) = telemetry {
+            let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
+        }
         Ok(())
     })
 }

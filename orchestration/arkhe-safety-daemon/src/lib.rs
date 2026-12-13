@@ -14,4 +14,5 @@ pub mod active_stop;
 pub mod affinity;
 pub mod clamp;
 pub mod ipc;
+pub mod telemetry;
 pub mod watchdog;

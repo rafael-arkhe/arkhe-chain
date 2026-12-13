@@ -72,7 +72,8 @@ def gpu_state():
     return {"source": "nvidia-smi", "available": process.returncode == 0 and bool(rows), "gpus": rows}
 
 
-def provider_worker(config, prompt, output_cap, timeout, device_placement="provider-default", response_format=None):
+def provider_worker(config, prompt, output_cap, timeout, device_placement="provider-default",
+                    response_format=None, system=None):
     base = local_endpoint(config["base_url"])
     pinned_model(request_json(base, "/api/tags", None, timeout), config)
     options = {"num_predict": output_cap, "temperature": SAMPLING_TEMPERATURE,
@@ -84,7 +85,9 @@ def provider_worker(config, prompt, output_cap, timeout, device_placement="provi
     elif device_placement != "provider-default":
         raise ValueError("device_placement must be provider-default or cpu")
     payload = {"model": config["model"], "prompt": prompt, "stream": False,
-               "raw": True, "options": options}
+               "raw": False, "options": options}
+    if system is not None:
+        payload["system"] = system
     if response_format is not None:
         payload["format"] = response_format
     result = request_json(base, "/api/generate", payload, timeout)
@@ -92,11 +95,11 @@ def provider_worker(config, prompt, output_cap, timeout, device_placement="provi
     # attestation that these weights actually performed this request.
     pinned_model(request_json(base, "/api/tags", None, timeout), config)
     return {"provider_response": result, "request_sha256": digest(payload),
-            "sampling": options, "raw_prompt": True}
+            "sampling": options, "raw_prompt": False}
 
 
 def generate(config, prompt, broker, *, output_cap=64, require_hard_total_cap=True,
-             device_placement="provider-default", response_format=None):
+             device_placement="provider-default", response_format=None, system=None):
     if require_hard_total_cap:
         raise UnsupportedBudget("Ollama adapter cannot pre-enforce prompt+output tokens; strict mode refused")
     local_endpoint(config["base_url"])
@@ -114,7 +117,7 @@ def generate(config, prompt, broker, *, output_cap=64, require_hard_total_cap=Tr
     grant = broker.reserve_tokens(available)
     timeout = broker.remaining_seconds()
     payload = {"config": config, "prompt": prompt, "output_cap": output_cap, "timeout": timeout,
-               "device_placement": device_placement, "response_format":response_format}
+               "device_placement": device_placement, "response_format": response_format, "system": system}
     try:
         process = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--worker"],
             input=json.dumps(payload, allow_nan=False).encode(), capture_output=True,
@@ -194,7 +197,7 @@ def main():
                 "allow_observed_total": args.allow_observed_total,
                 "device_placement_requested": args.device_placement,
                 "sampling": {"seed": SAMPLING_SEED, "temperature": SAMPLING_TEMPERATURE,
-                             "num_ctx": config["context_tokens"], "raw_prompt": True}}
+                             "num_ctx": config["context_tokens"], "raw_prompt": False}}
     (args.output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     record = {"phase": "adapter_smoke", "arm": "A", "capability_demonstrated": False,
               "grading": "NOT_PERFORMED", "native_wer": "NOT_INTEGRATED", "wormgraph_anchor": "NOT_INTEGRATED",
