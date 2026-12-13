@@ -1188,6 +1188,95 @@ pub fn build_ap2_role_router_from_env_strict(
     Ok(Some((base_url, router)))
 }
 
+/// Explicit startup policy controlling how `arkhe-runtime` handles an unset `ARKHE_AP2_ROLE_URL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ap2MountPolicy {
+    /// Default fail-closed production posture: refuse startup when `ARKHE_AP2_ROLE_URL` is unset.
+    Required,
+    /// Mount `/v1/ap2/challenge` and `/v1/ap2/attest` returning `503 Service Unavailable`.
+    FailClosed503,
+    /// Explicitly disable AP2 routes (only when operator explicitly opts out).
+    Disabled,
+}
+
+impl Ap2MountPolicy {
+    pub fn from_env() -> Result<Self, String> {
+        match std::env::var("ARKHE_AP2_POLICY")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None | Some("") | Some("required") => Ok(Self::Required),
+            Some("fail_closed_503") | Some("503") | Some("unavailable") => Ok(Self::FailClosed503),
+            Some("disabled") => Ok(Self::Disabled),
+            Some(other) => Err(format!(
+                "FAIL_CLOSED: valor inválido para ARKHE_AP2_POLICY '{other}' (esperado: required, fail_closed_503 ou disabled)"
+            )),
+        }
+    }
+}
+
+async fn runtime_ap2_unconfigured_handler(
+    State(api_token): State<Arc<String>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    check_proxy_bearer(&headers, &api_token, locale)?;
+    Err(HttpApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        locale,
+        "AP2_ROLE_UNCONFIGURED",
+        "http.error.AP2_ROLE_UNCONFIGURED",
+    ))
+}
+
+/// Fail-closed `/v1/ap2/*` router returning `503 Service Unavailable` when AP2 is unconfigured.
+pub fn ap2_role_unconfigured_router(api_token: String) -> Router {
+    let token = Arc::new(api_token);
+    Router::new()
+        .route("/v1/ap2/challenge", post(runtime_ap2_unconfigured_handler))
+        .route("/v1/ap2/attest", post(runtime_ap2_unconfigured_handler))
+        .with_state(token)
+}
+
+/// Build the runtime's `/v1/ap2/*` router according to an explicit [`Ap2MountPolicy`].
+pub fn build_ap2_role_router_with_policy(
+    role_url: Option<&str>,
+    policy: Ap2MountPolicy,
+    api_token: &str,
+) -> Result<Option<(String, Router)>, String> {
+    if let Some(raw) = role_url {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let connector = HttpAp2RoleConnector::new(trimmed)?;
+            let base_url = connector.base_url().to_owned();
+            let router = ap2_role_client_router(connector, api_token.to_owned());
+            return Ok(Some((base_url, router)));
+        }
+    }
+    match policy {
+        Ap2MountPolicy::Required => Err(
+            "FAIL_CLOSED: ARKHE_AP2_ROLE_URL é obrigatório com ARKHE_AP2_POLICY=required; configure ARKHE_AP2_ROLE_URL ou defina explicitamente ARKHE_AP2_POLICY=fail_closed_503|disabled".into(),
+        ),
+        Ap2MountPolicy::FailClosed503 => Ok(Some((
+            "unconfigured:503".to_owned(),
+            ap2_role_unconfigured_router(api_token.to_owned()),
+        ))),
+        Ap2MountPolicy::Disabled => Ok(None),
+    }
+}
+
+/// Build the runtime's `/v1/ap2/*` router from `ARKHE_AP2_ROLE_URL` and `ARKHE_AP2_POLICY`.
+///
+/// Defaults to [`Ap2MountPolicy::Required`] (fail-closed at startup if `ARKHE_AP2_ROLE_URL` is unset).
+pub fn build_ap2_role_router_from_env(api_token: &str) -> Result<Option<(String, Router)>, String> {
+    let policy = Ap2MountPolicy::from_env()?;
+    let url = std::env::var("ARKHE_AP2_ROLE_URL").ok();
+    build_ap2_role_router_with_policy(url.as_deref(), policy, api_token)
+}
+
 /// Helper to sign a compact EdDSA JWS (used for issuing real SD-JWTs, KB-JWTs, and checkout JWTs).
 pub fn sign_eddsa_jws(
     typ: Option<&str>,

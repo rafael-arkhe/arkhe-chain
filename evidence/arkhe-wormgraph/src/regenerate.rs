@@ -1,5 +1,6 @@
 use arkhe_core::Digest32;
-use arkhe_mmr::{Mmr, PROFILE_DIGEST_HEX};
+use arkhe_mmr::Mmr;
+pub use arkhe_mmr::PROFILE_DIGEST_HEX;
 use async_trait::async_trait;
 use std::collections::HashSet;
 
@@ -226,6 +227,55 @@ pub fn rebuild(record_hashes: &[Digest32]) -> Result<MmrSnapshot, RegenerationSt
     let mmr_size = mmr.node_count() as u64;
     let peaks = mmr.peaks().into_iter().map(Digest32).collect();
     let root = Digest32(mmr.root());
+
+    Ok(MmrSnapshot {
+        leaf_count,
+        mmr_size,
+        root,
+        peaks,
+    })
+}
+
+/// Advances a validated `(prev_leaf_count, prev_peaks)` MMR state incrementally
+/// over `new_leaves` in `O(delta + log N)` time using normative `AKG-MMR-v2`
+/// (`arkhe_mmr`) leaf, node, and bagging rules.
+///
+/// Produces bit-for-bit identical `MmrSnapshot` outputs to [`rebuild`] over the
+/// full concatenated leaf history.
+pub fn advance_peaks_batch(
+    prev_leaf_count: u64,
+    prev_peaks: &[Digest32],
+    new_leaves: &[Digest32],
+) -> Result<MmrSnapshot, RegenerationStatus> {
+    if prev_peaks.len() != prev_leaf_count.count_ones() as usize {
+        return Err(RegenerationStatus::Refused(
+            RefusalReason::PeakCountMismatch,
+        ));
+    }
+    let final_leaf_count = prev_leaf_count
+        .checked_add(new_leaves.len() as u64)
+        .ok_or(RegenerationStatus::Refused(RefusalReason::LimitExceeded))?;
+    if final_leaf_count == 0 {
+        return Err(RegenerationStatus::Refused(RefusalReason::EmptyCheckpoint));
+    }
+
+    let mut peaks: Vec<[u8; 32]> = prev_peaks.iter().map(|p| p.0).collect();
+    let mut leaf_count = prev_leaf_count;
+
+    for hash in new_leaves {
+        let mut cur = arkhe_mmr::leaf_hash(&hash.0);
+        let merges = leaf_count.trailing_ones() as usize;
+        for _ in 0..merges {
+            let left = peaks.pop().expect("peak count matches leaf_count popcount");
+            cur = arkhe_mmr::node_hash(&left, &cur);
+        }
+        peaks.push(cur);
+        leaf_count += 1;
+    }
+
+    let mmr_size = akg_mmr_size(leaf_count);
+    let root = Digest32(arkhe_mmr::bag_peaks(leaf_count, &peaks));
+    let peaks = peaks.into_iter().map(Digest32).collect();
 
     Ok(MmrSnapshot {
         leaf_count,
@@ -656,6 +706,10 @@ mod tests {
         assert_eq!(report.status, RegenerationStatus::Verified);
     }
 
+    fn deterministic_leaf(index: u64) -> Digest32 {
+        Digest32::blake3(b"AKG:TEST:MMR-LEAF:v1\0", &index.to_le_bytes())
+    }
+
     #[test]
     fn advance_peaks_matches_rebuild_bit_for_bit_1_to_2048() {
         let mut mmr = Mmr::new();
@@ -664,9 +718,12 @@ mod tests {
         let mut prev_peaks: Vec<Digest32> = Vec::new();
 
         for n in 1..=2048u64 {
-            let new_leaf = Digest32::blake3(b"TEST:ADVANCE_PEAKS:v1\0", &n.to_le_bytes());
+            let new_leaf = deterministic_leaf(n - 1);
             let snap = advance_peaks(prev_leaf_count, &prev_peaks, new_leaf)
                 .expect("advance_peaks must succeed");
+            let batch_snap = advance_peaks_batch(prev_leaf_count, &prev_peaks, &[new_leaf])
+                .expect("advance_peaks_batch must succeed");
+            assert_eq!(snap, batch_snap);
 
             mmr.append(new_leaf.0);
             hashes.push(new_leaf);
@@ -691,16 +748,53 @@ mod tests {
     }
 
     #[test]
-    fn advance_peaks_rejects_mismatched_peak_count() {
-        let err = advance_peaks(0, &[leaf(1)], leaf(2)).unwrap_err();
+    fn advance_peaks_batch_matches_rebuild_for_multi_leaf_delta_batches() {
+        let all_leaves: Vec<Digest32> = (0..2048u64).map(deterministic_leaf).collect();
+        let batch_sizes = [1usize, 2, 3, 5, 7, 8, 13, 16, 31, 32, 64, 127, 255, 513];
+
+        for &batch in &batch_sizes {
+            let mut prev_count = 0u64;
+            let mut prev_peaks: Vec<Digest32> = Vec::new();
+            let mut offset = 0usize;
+            while offset < all_leaves.len() {
+                let end = (offset + batch).min(all_leaves.len());
+                let snap =
+                    advance_peaks_batch(prev_count, &prev_peaks, &all_leaves[offset..end]).unwrap();
+                let full = rebuild(&all_leaves[..end]).unwrap();
+                assert_eq!(
+                    snap, full,
+                    "batch={batch} mismatch at offset={offset}..{end}"
+                );
+                prev_count = snap.leaf_count;
+                prev_peaks = snap.peaks;
+                offset = end;
+            }
+        }
+    }
+
+    #[test]
+    fn advance_peaks_handles_zero_delta_and_rejects_invalid_inputs() {
+        let hashes: Vec<Digest32> = (1..=7).map(leaf).collect();
+        let full = rebuild(&hashes).unwrap();
+        let same = advance_peaks_batch(full.leaf_count, &full.peaks, &[]).unwrap();
+        assert_eq!(same, full);
+
         assert_eq!(
-            err,
+            advance_peaks_batch(0, &[], &[]),
+            Err(RegenerationStatus::Refused(RefusalReason::EmptyCheckpoint))
+        );
+        assert_eq!(
+            advance_peaks_batch(7, &full.peaks[..2], &[leaf(8)]),
+            Err(RegenerationStatus::Refused(
+                RefusalReason::PeakCountMismatch
+            ))
+        );
+        assert_eq!(
+            advance_peaks(0, &[leaf(1)], leaf(2)).unwrap_err(),
             RegenerationStatus::Refused(RefusalReason::PeakCountMismatch)
         );
-
-        let err = advance_peaks(3, &[leaf(1)], leaf(2)).unwrap_err();
         assert_eq!(
-            err,
+            advance_peaks(3, &[leaf(1)], leaf(2)).unwrap_err(),
             RegenerationStatus::Refused(RefusalReason::PeakCountMismatch)
         );
     }

@@ -615,7 +615,7 @@ impl<
     > AsyncCapabilityExecutor for BrokerRoutedCapabilityExecutor<C, Q>
 {
     async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
-        if !is_external_effect_intent(&intent.intent_type) {
+        if !matches!(classify(&intent.intent_type), Classification::Protected) {
             return self.local_executor.execute(intent).await;
         }
 

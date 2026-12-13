@@ -201,9 +201,9 @@ impl AllowlistedCapabilityExecutor {
         action_input: &[u8],
         metrics: &AgiAuthorizationMetrics,
     ) -> Result<Vec<u8>, String> {
-        self.agi_gate
-            .check(metrics)
-            .map_err(|err| format!("FAIL_CLOSED: AGI formal gate blocked capability execution: {err}"))?;
+        self.agi_gate.check(metrics).map_err(|err| {
+            format!("FAIL_CLOSED: AGI formal gate blocked capability execution: {err}")
+        })?;
         let target = self
             .config
             .target_for(&intent.intent_type)
@@ -295,9 +295,6 @@ fn dispatch_http_webhook(
     operation_id_hex: &str,
     action_input: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let url = url.to_string();
-    let auth = authorization_header.map(str::to_string);
-    let op_id = operation_id_hex.to_string();
     let payload = json!({
         "operation_id": operation_id_hex,
         "intent_digest": intent.digest().to_hex(),
@@ -307,9 +304,49 @@ fn dispatch_http_webhook(
         "action_input_hex": hex::encode(action_input),
     });
 
-    // Execute the async reqwest call on an isolated current-thread runtime inside a
-    // dedicated OS thread so this works safely from both single-threaded tokio tests
-    // and multi-threaded tokio servers without blocking executor worker threads.
+    let mut req = client
+        .post(url)
+        .timeout(Duration::from_millis(timeout_ms))
+        .header("Idempotency-Key", operation_id_hex)
+        .header("X-Arkhe-Operation-Id", operation_id_hex)
+        .json(&payload);
+    if let Some(auth_val) = authorization_header {
+        req = req.header("Authorization", auth_val);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("upstream capability dispatch failed: {e}"))?;
+    let status = resp.status();
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("upstream capability response read failed: {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "upstream capability returned HTTP {}: {}",
+            status.as_u16(),
+            String::from_utf8_lossy(&body)
+        ));
+    }
+    Ok(body.to_vec())
+}
+
+fn dispatch_http_webhook(
+    url: &str,
+    timeout_ms: u64,
+    authorization_header: Option<&str>,
+    intent: &WorkIntent,
+    operation_id_hex: &str,
+    action_input: &[u8],
+) -> Result<Vec<u8>, String> {
+    let url = url.to_string();
+    let auth = authorization_header.map(str::to_string);
+    let op_id = operation_id_hex.to_string();
+    let intent = intent.clone();
+    let action_input = action_input.to_vec();
+
+    // Sync fallback for non-async callers: runs on an isolated thread/runtime.
     let handle = std::thread::spawn(move || -> Result<Vec<u8>, String> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -317,34 +354,18 @@ fn dispatch_http_webhook(
             .map_err(|e| format!("failed to build webhook runtime: {e}"))?;
         rt.block_on(async move {
             let client = reqwest::Client::builder()
-                .timeout(Duration::from_millis(timeout_ms))
                 .build()
                 .map_err(|e| format!("failed to build webhook http client: {e}"))?;
-            let mut req = client
-                .post(&url)
-                .header("Idempotency-Key", &op_id)
-                .header("X-Arkhe-Operation-Id", &op_id)
-                .json(&payload);
-            if let Some(auth_val) = auth {
-                req = req.header("Authorization", auth_val);
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| format!("upstream capability dispatch failed: {e}"))?;
-            let status = resp.status();
-            let body = resp
-                .bytes()
-                .await
-                .map_err(|e| format!("upstream capability response read failed: {e}"))?;
-            if !status.is_success() {
-                return Err(format!(
-                    "upstream capability returned HTTP {}: {}",
-                    status.as_u16(),
-                    String::from_utf8_lossy(&body)
-                ));
-            }
-            Ok(body.to_vec())
+            dispatch_http_webhook_async(
+                &client,
+                &url,
+                timeout_ms,
+                auth.as_deref(),
+                &intent,
+                &op_id,
+                &action_input,
+            )
+            .await
         })
     });
 
