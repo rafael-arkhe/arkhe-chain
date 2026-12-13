@@ -25,6 +25,14 @@ pub struct CalibrationPairRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SequencedCalibrationPair {
+    pub pair_sequence: u64,
+    pub pair: CalibrationPairRow,
+    pub prediction_envelope: EvidenceEnvelope,
+    pub outcome_envelope: EvidenceEnvelope,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CalibrationSnapshotRow {
     pub cohort_digest: Digest32,
     pub snapshot_sequence: u64,
@@ -165,26 +173,75 @@ impl PgWormGraph {
         .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
 
-        rows.iter()
-            .map(|row| {
-                let pair = pair_from_row(row)?;
-                let pred_val: serde_json::Value = row
-                    .try_get("prediction_envelope")
-                    .map_err(|e| e.to_string())?;
-                let out_val: serde_json::Value =
-                    row.try_get("outcome_envelope").map_err(|e| e.to_string())?;
-                let pred_env: EvidenceEnvelope =
-                    serde_json::from_value(pred_val).map_err(|e| e.to_string())?;
-                let out_env: EvidenceEnvelope =
-                    serde_json::from_value(out_val).map_err(|e| e.to_string())?;
-                if pred_env.record_hash != pair.prediction_ref
-                    || out_env.record_hash != pair.outcome_ref
-                {
-                    return Err("stored calibration pair envelope digest mismatch".into());
-                }
-                Ok((pair, pred_env, out_env))
-            })
-            .collect()
+        rows.iter().map(pair_and_envelopes_from_row).collect()
+    }
+
+    /// Load all resolved calibration pairs, their monotonic `pair_sequence` cursors,
+    /// and their admitted WormGraph envelopes for a cohort in sequence order.
+    pub async fn load_calibration_pairs_with_sequence(
+        &self,
+        cohort: Digest32,
+    ) -> Result<Vec<SequencedCalibrationPair>, String> {
+        let mut tx = self.begin("arkhe_read").await?;
+        let rows = sqlx::query(
+            "SELECT p.pair_sequence, p.cohort_digest, p.prediction_ref, p.outcome_ref,
+                    p.predicted_bps, p.observed, p.predicted_at, p.resolved_at,
+                    p.policy_digest, p.source,
+                    pred.envelope AS prediction_envelope,
+                    outc.envelope AS outcome_envelope
+             FROM public.calibration_pairs p
+             JOIN public.wormgraph_records pred
+               ON pred.tenant_id = p.tenant_id AND pred.record_hash = p.prediction_ref
+             JOIN public.wormgraph_records outc
+               ON outc.tenant_id = p.tenant_id AND outc.record_hash = p.outcome_ref
+             WHERE p.tenant_id = $1 AND p.cohort_digest = $2
+             ORDER BY p.pair_sequence ASC",
+        )
+        .bind(&self.tenant)
+        .bind(cohort.0.as_slice())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+
+        rows.iter().map(sequenced_pair_from_row).collect()
+    }
+
+    /// Load only calibration pairs appended after `after_sequence` for a cohort,
+    /// using the `(tenant_id, cohort_digest, pair_sequence)` index for O(delta) reads.
+    pub async fn load_calibration_pairs_since(
+        &self,
+        cohort: Digest32,
+        after_sequence: u64,
+    ) -> Result<Vec<SequencedCalibrationPair>, String> {
+        let after_sequence = i64::try_from(after_sequence)
+            .map_err(|_| "pair_sequence cursor exceeds bigint".to_string())?;
+        let mut tx = self.begin("arkhe_read").await?;
+        let rows = sqlx::query(
+            "SELECT p.pair_sequence, p.cohort_digest, p.prediction_ref, p.outcome_ref,
+                    p.predicted_bps, p.observed, p.predicted_at, p.resolved_at,
+                    p.policy_digest, p.source,
+                    pred.envelope AS prediction_envelope,
+                    outc.envelope AS outcome_envelope
+             FROM public.calibration_pairs p
+             JOIN public.wormgraph_records pred
+               ON pred.tenant_id = p.tenant_id AND pred.record_hash = p.prediction_ref
+             JOIN public.wormgraph_records outc
+               ON outc.tenant_id = p.tenant_id AND outc.record_hash = p.outcome_ref
+             WHERE p.tenant_id = $1
+               AND p.cohort_digest = $2
+               AND p.pair_sequence > $3
+             ORDER BY p.pair_sequence ASC",
+        )
+        .bind(&self.tenant)
+        .bind(cohort.0.as_slice())
+        .bind(after_sequence)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+
+        rows.iter().map(sequenced_pair_from_row).collect()
     }
 
     /// Atomically and idempotently persist a canonical `CalibrationReport`, its
@@ -364,6 +421,68 @@ impl PgWormGraph {
         }
     }
 
+    /// Constant-time O(1) lookup of only the latest snapshot metadata row for a
+    /// cohort (avoiding `work_objects` and `wormgraph_records` joins on write paths).
+    pub async fn load_latest_calibration_snapshot_summary(
+        &self,
+        cohort: Digest32,
+    ) -> Result<Option<CalibrationSnapshotRow>, String> {
+        let mut tx = self.begin("arkhe_read").await?;
+        let row = sqlx::query(
+            "SELECT cohort_digest, snapshot_sequence, report_digest, history_digest,
+                    worker_record_hash, sample_count, minimum_samples, status
+             FROM public.calibration_snapshots
+             WHERE tenant_id = $1 AND cohort_digest = $2
+             ORDER BY snapshot_sequence DESC
+             LIMIT 1",
+        )
+        .bind(&self.tenant)
+        .bind(cohort.0.as_slice())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+
+        row.as_ref().map(snapshot_from_row).transpose()
+    }
+
+    /// List all cohorts in the current tenant whose append-only `calibration_pairs`
+    /// count exceeds their latest materialized `calibration_snapshots.sample_count`
+    /// (or that have no snapshot yet). Used for startup recovery after unclean shutdown.
+    pub async fn list_stale_calibration_cohorts(&self) -> Result<Vec<Digest32>, String> {
+        let mut tx = self.begin("arkhe_read").await?;
+        let rows = sqlx::query(
+            "SELECT p.cohort_digest
+             FROM (
+                 SELECT cohort_digest, COUNT(*)::bigint AS pair_count
+                 FROM public.calibration_pairs
+                 WHERE tenant_id = $1
+                 GROUP BY cohort_digest
+             ) p
+             LEFT JOIN LATERAL (
+                 SELECT s.sample_count
+                 FROM public.calibration_snapshots s
+                 WHERE s.tenant_id = $1 AND s.cohort_digest = p.cohort_digest
+                 ORDER BY s.snapshot_sequence DESC
+                 LIMIT 1
+             ) latest ON TRUE
+             WHERE latest.sample_count IS NULL OR p.pair_count > latest.sample_count
+             ORDER BY p.cohort_digest ASC",
+        )
+        .bind(&self.tenant)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+
+        rows.iter()
+            .map(|row| {
+                let raw: Vec<u8> = row.try_get("cohort_digest").map_err(|e| e.to_string())?;
+                digest_from_bytes(&raw, "cohort_digest")
+            })
+            .collect()
+    }
+
     /// Return all historical snapshots for a cohort in append order for auditability.
     pub async fn list_calibration_snapshots(
         &self,
@@ -522,6 +641,34 @@ async fn insert_calibration_pair_tx(
         }
     }
     Ok(())
+}
+
+fn pair_and_envelopes_from_row(
+    row: &PgRow,
+) -> Result<(CalibrationPairRow, EvidenceEnvelope, EvidenceEnvelope), String> {
+    let pair = pair_from_row(row)?;
+    let pred_val: serde_json::Value = row
+        .try_get("prediction_envelope")
+        .map_err(|e| e.to_string())?;
+    let out_val: serde_json::Value = row.try_get("outcome_envelope").map_err(|e| e.to_string())?;
+    let pred_env: EvidenceEnvelope = serde_json::from_value(pred_val).map_err(|e| e.to_string())?;
+    let out_env: EvidenceEnvelope = serde_json::from_value(out_val).map_err(|e| e.to_string())?;
+    if pred_env.record_hash != pair.prediction_ref || out_env.record_hash != pair.outcome_ref {
+        return Err("stored calibration pair envelope digest mismatch".into());
+    }
+    Ok((pair, pred_env, out_env))
+}
+
+fn sequenced_pair_from_row(row: &PgRow) -> Result<SequencedCalibrationPair, String> {
+    let seq: i64 = row.try_get("pair_sequence").map_err(|e| e.to_string())?;
+    let pair_sequence = u64::try_from(seq).map_err(|_| "negative pair_sequence".to_string())?;
+    let (pair, prediction_envelope, outcome_envelope) = pair_and_envelopes_from_row(row)?;
+    Ok(SequencedCalibrationPair {
+        pair_sequence,
+        pair,
+        prediction_envelope,
+        outcome_envelope,
+    })
 }
 
 fn pair_from_row(row: &PgRow) -> Result<CalibrationPairRow, String> {

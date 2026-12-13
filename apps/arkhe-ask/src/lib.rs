@@ -14,12 +14,11 @@ pub mod pipeline;
 pub mod providers;
 pub mod telemetry;
 
-use arkhe_health::HealthRegistry;
 use auth::{KeycloakAuth, Tenant};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{middleware, Extension};
 use axum::{Json, Router};
 use pipeline::{AskError, AskPipeline, ChunkStore, LlmProvider};
@@ -316,7 +315,7 @@ pub fn router_with_journal(
     } else {
         app.route_layer(middleware::from_fn(auth::dev_identity))
     };
-    telemetry::instrument(app.merge(public_routes()))
+    telemetry::instrument(app.merge(public_routes(ReadinessState::default())))
 }
 
 /// Durable custody router backed by `arkhe-custody` (completely independent of `KAFKA_BROKERS`).
@@ -327,14 +326,13 @@ pub fn router_with_custody(
     custody: Arc<dyn custody_client::CustodyClient>,
     snapshot_trust: Option<providers::invariant::SnapshotCheckpointTrust>,
 ) -> Router {
-    router_with_readiness_and_snapshot_keys(
-        store,
-        llm,
-        auth,
-        Some(journal),
-        pinned_snapshot_keys,
-        ReadinessState::default(),
-    )
+    let app = routes(store, llm, None, Some(custody), snapshot_trust);
+    let app = if let Some(auth) = auth {
+        app.route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
+    } else {
+        app.route_layer(middleware::from_fn(auth::dev_identity))
+    };
+    telemetry::instrument(app.merge(public_routes(ReadinessState::default())))
 }
 
 pub fn router_with_readiness(
@@ -344,18 +342,7 @@ pub fn router_with_readiness(
     journal: Option<Arc<dyn events::ProofJournal>>,
     readiness: ReadinessState,
 ) -> Router {
-    router_with_readiness_and_snapshot_keys(store, llm, auth, journal, Vec::new(), readiness)
-}
-
-pub fn router_with_readiness_and_snapshot_keys(
-    store: Box<dyn ChunkStore>,
-    llm: Box<dyn LlmProvider>,
-    auth: Option<KeycloakAuth>,
-    journal: Option<Arc<dyn events::ProofJournal>>,
-    pinned_snapshot_keys: Vec<arkhe_rag::PinnedSnapshotKey>,
-    readiness: ReadinessState,
-) -> Router {
-    let app = routes_with_snapshot_keys(store, llm, journal, pinned_snapshot_keys);
+    let app = routes(store, llm, journal, None, None);
     let app = if let Some(auth) = auth {
         app.route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
     } else {
