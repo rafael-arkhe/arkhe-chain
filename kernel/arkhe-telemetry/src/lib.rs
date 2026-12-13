@@ -29,6 +29,17 @@ use tracing_subscriber::{
 pub const OTLP_EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default bounded timeout for flushing spans during graceful shutdown.
 pub const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(6);
+/// Canonical fields required in Arkhe structured JSON logs.
+pub const JSON_LOG_FIELDS: &[&str] = &["timestamp", "level", "fields", "target"];
+/// Canonical low-cardinality HTTP attributes recorded on `http.server` spans.
+pub const HTTP_SPAN_ATTRIBUTES: &[&str] = &[
+    "otel.name",
+    "otel.kind",
+    "http.request.method",
+    "http.route",
+    "http.response.status_code",
+    "otel.status_code",
+];
 
 /// Guard returned by [`init`] that flushes pending OTLP spans on [`TelemetryGuard::shutdown`].
 pub struct TelemetryGuard {
@@ -294,6 +305,11 @@ pub async fn init(service_name: &str, default_filter: &str) -> Result<TelemetryG
     })
 }
 
+/// Flush pending spans and shut down the OpenTelemetry tracer provider returned by [`init`].
+pub async fn shutdown(guard: TelemetryGuard) {
+    guard.shutdown().await;
+}
+
 /// Shared graceful shutdown signal future listening for `SIGINT` and (on Unix) `SIGTERM`.
 pub async fn shutdown_signal() {
     #[cfg(unix)]
@@ -454,7 +470,7 @@ mod http_axum {
         ))
     }
 
-    async fn http_span(request: Request, next: Next) -> Response {
+    pub async fn http_span(request: Request, next: Next) -> Response {
         let route = request
             .extensions()
             .get::<MatchedPath>()
@@ -512,6 +528,13 @@ mod http_axum {
         });
         response
     }
+}
+
+#[cfg(feature = "axum")]
+pub mod http {
+    pub use super::http_axum::{
+        http_span, instrument, instrument_layers, metrics_handle, render_metrics,
+    };
 }
 
 #[cfg(feature = "axum")]
