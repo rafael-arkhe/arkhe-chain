@@ -22,9 +22,6 @@ const VOTE_ENVELOPE_BUDGET: usize = 4096;
 const VOTE_BLOCK_LIMIT: usize = VOTE_REQUEST_LIMIT - VOTE_ENVELOPE_BUDGET;
 const MAX_INBOUND_WORKERS: usize = 32;
 const RESPONSE_CHANNEL_CAPACITY: usize = 128;
-// Allow an authorized validator peer to complete multi-pass catch-up bursts
-// (128 blocks per pass, >1024 headers) without false-positive throttling while
-// still bounding sustained per-peer request rates.
 const PEER_RATE_BURST: f64 = 2048.0;
 const PEER_RATE_REFILL_PER_SEC: f64 = 512.0;
 const MAX_TRACKED_PEERS: usize = 512;

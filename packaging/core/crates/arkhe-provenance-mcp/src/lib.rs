@@ -8,6 +8,7 @@
 pub mod billing_api;
 pub mod cloud;
 pub mod http_error;
+pub mod telemetry;
 pub use billing_api::{HttpStripeClient, StripeApiClient};
 pub use cloud::{CloudState, MetricsRegistry};
 

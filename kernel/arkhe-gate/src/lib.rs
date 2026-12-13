@@ -322,6 +322,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(16)]
     fn expired_always_denies() {
         let expires_at: u64 = kani::any();
         let now: u64 = kani::any();
@@ -348,6 +349,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(16)]
     fn non_matching_action_or_scope_always_denies() {
         let expires_at: u64 = kani::any();
         let now: u64 = kani::any();
@@ -370,6 +372,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(16)]
     fn capability_never_allows_at_exact_expiry_boundary() {
         let t: u64 = kani::any();
         let cap = Capability {
