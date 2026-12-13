@@ -20,6 +20,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arkhe_kernel::solana_swap_sqlite::SqliteSolanaSwapStore;
+use arkhe_runtime::canonical_submission::{
+    CanonicalPipelineClient, CanonicalRuntimeSubmissionConfig,
+};
 use arkhe_runtime::solana_swap_gateway::{
     openapi_spec, router, spawn_reconciliation_worker, validate_solana_swap_policy,
     verify_solana_swap_confirmation_receipt, verify_solana_swap_receipt_bundle, PublicKeysDocument,
@@ -78,6 +81,33 @@ enum Commands {
         /// Background reconciliation worker poll interval in seconds (0 disables worker).
         #[arg(long, default_value_t = 15)]
         reconcile_interval_secs: u64,
+        /// URL base do `arkhe-runtime` canônico para submissão governada de swaps (ou ARKHE_RUNTIME_URL).
+        #[arg(long)]
+        runtime_url: Option<String>,
+        /// Bearer token opcional para o `arkhe-runtime` canônico (ou ARKHE_RUNTIME_TOKEN).
+        #[arg(long)]
+        runtime_token: Option<String>,
+    },
+    /// Submete uma intenção protegida de swap ao pipeline canônico `POST /v1/work` via `arkhe-runtime-client`.
+    SubmitWork {
+        /// URL base do `arkhe-runtime` canônico (ou ARKHE_RUNTIME_URL).
+        #[arg(long)]
+        runtime_url: Option<String>,
+        /// Bearer token opcional (ou ARKHE_RUNTIME_TOKEN).
+        #[arg(long)]
+        runtime_token: Option<String>,
+        /// Capacidade alvo (ex.: `solana-swap`, `settlement`).
+        #[arg(long, default_value = "solana-swap")]
+        capability: String,
+        /// Resumo determinístico da intenção de swap.
+        #[arg(long)]
+        summary: String,
+        /// Âncora de confiança opcional (ex.: policyDigest ou receiptId).
+        #[arg(long)]
+        trust_anchor: Option<String>,
+        /// Identificador do ator solicitante.
+        #[arg(long, default_value = "arkhe-solana-swap-gateway")]
+        actor: String,
     },
     /// Verify an exported SolanaSwapOfflineBundle completely offline against pinned public keys.
     VerifyBundle {
@@ -308,7 +338,21 @@ async fn run_serve(
     alt_quorum_min: usize,
     alt_observer_key_id: Option<String>,
     reconcile_interval_secs: u64,
+    runtime_url: Option<String>,
+    runtime_token: Option<String>,
 ) -> Result<(), String> {
+    let canonical_runtime_url = if let Some(cfg) = CanonicalRuntimeSubmissionConfig::from_cli_or_env(
+        runtime_url,
+        runtime_token,
+        "arkhe-solana-swap-gateway",
+    ) {
+        let _client = cfg
+            .build_client()
+            .map_err(|e| format!("configuração inválida de arkhe-runtime-client: {e}"))?;
+        Some(cfg.runtime_url)
+    } else {
+        None
+    };
     let token = std::env::var("ARKHE_SOLANA_SWAP_TOKEN")
         .unwrap_or_default()
         .trim()
@@ -463,6 +507,7 @@ async fn run_serve(
                 "reconcileWorkerEnabled": worker_handle.is_some(),
             },
             "publicKeys": public_keys,
+            "canonicalRuntimeUrl": canonical_runtime_url,
         }))
         .unwrap()
     );
@@ -473,12 +518,33 @@ async fn run_serve(
         .map_err(|e| format!("server error: {e}"));
     if let Some(h) = worker_handle {
         h.abort();
+        let _ = h.await;
     }
     state.shutdown().await;
     if let Some(guard) = telemetry {
         let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
     }
     serve_res?;
+    Ok(())
+}
+
+async fn run_submit_work(
+    runtime_url: Option<String>,
+    runtime_token: Option<String>,
+    capability: String,
+    summary: String,
+    trust_anchor: Option<String>,
+    actor: String,
+) -> Result<(), String> {
+    let cfg = CanonicalRuntimeSubmissionConfig::from_cli_or_env(runtime_url, runtime_token, &actor)
+        .ok_or_else(|| "--runtime-url ou ARKHE_RUNTIME_URL é obrigatório".to_string())?;
+    let client = CanonicalPipelineClient::new(cfg.runtime_url, cfg.runtime_token, actor)
+        .map_err(|e| format!("falha ao inicializar arkhe-runtime-client: {e}"))?;
+    let resp = client
+        .submit_protected_action(&capability, &summary, trust_anchor.as_deref())
+        .await
+        .map_err(|e| format!("falha ao submeter swap ao pipeline canônico: {e}"))?;
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
     Ok(())
 }
 
@@ -497,6 +563,8 @@ async fn main() {
             alt_quorum_min,
             alt_observer_key_id,
             reconcile_interval_secs,
+            runtime_url,
+            runtime_token,
         } => {
             run_serve(
                 bind,
@@ -509,6 +577,26 @@ async fn main() {
                 alt_quorum_min,
                 alt_observer_key_id,
                 reconcile_interval_secs,
+                runtime_url,
+                runtime_token,
+            )
+            .await
+        }
+        Commands::SubmitWork {
+            runtime_url,
+            runtime_token,
+            capability,
+            summary,
+            trust_anchor,
+            actor,
+        } => {
+            run_submit_work(
+                runtime_url,
+                runtime_token,
+                capability,
+                summary,
+                trust_anchor,
+                actor,
             )
             .await
         }

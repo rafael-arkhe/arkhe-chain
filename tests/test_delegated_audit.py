@@ -1,9 +1,9 @@
 """Adversarial fixtures. The separate run command audits the real checkout."""
+
 import concurrent.futures
 import copy
 import json
 import os
-from pathlib import Path
 import secrets
 import shutil
 import sqlite3
@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -30,11 +31,18 @@ class DelegatedAuditTests(unittest.TestCase):
         cls.binary = target / "debug/examples" / name
         if not cls.binary.is_file():
             raise RuntimeError("build delegated_audit_ledger before running these tests")
-        cls.secrets = {name: list(secrets.token_bytes(32)) for name in ["delegate", "mldsa", "validator_a", "validator_b"]}
+        cls.secrets = {
+            name: list(secrets.token_bytes(32))
+            for name in ["delegate", "mldsa", "validator_a", "validator_b"]
+        }
         public = audit.ledger_call(cls.binary, "keys", cls.secrets)
         cls.authority = audit.Ed25519PrivateKey.generate()
         cls.delegate = audit.Ed25519PrivateKey.from_private_bytes(bytes(cls.secrets["delegate"]))
-        cls.trust = {"version": 1, "authority_public": cls.authority.public_key().public_bytes_raw().hex(), "network_keys": public}
+        cls.trust = {
+            "version": 1,
+            "authority_public": cls.authority.public_key().public_bytes_raw().hex(),
+            "network_keys": public,
+        }
         cls.trust_path = cls.root / "trust.json"
         audit.write_json(cls.trust_path, cls.trust)
         cls.pin = audit.digest(cls.trust_path.read_bytes())
@@ -42,14 +50,25 @@ class DelegatedAuditTests(unittest.TestCase):
         cls.bundle.mkdir()
         now = int(time.time())
         cls.grant = {
-            "version": 1, "task_id": "0" * 32, "source_commit": "a" * 40,
-            "source_tree": "b" * 40, "delegate_public": cls.delegate.public_key().public_bytes_raw().hex(),
-            "network_keys_digest": audit.digest(audit.canonical(public)), "action": audit.ACTION,
-            "max_attempts": 1, "max_seconds": 300, "issued_at": now - 1,
-            "expires_at": now + 600, "output_directory": str(cls.bundle),
+            "version": 1,
+            "task_id": "0" * 32,
+            "source_commit": "a" * 40,
+            "source_tree": "b" * 40,
+            "delegate_public": cls.delegate.public_key().public_bytes_raw().hex(),
+            "network_keys_digest": audit.digest(audit.canonical(public)),
+            "action": audit.ACTION,
+            "max_attempts": 1,
+            "max_seconds": 300,
+            "issued_at": now - 1,
+            "expires_at": now + 600,
+            "output_directory": str(cls.bundle),
         }
         cls.envelope = audit.sign(cls.grant, cls.authority)
-        cls.plan = {"task_id": cls.grant["task_id"], "action": audit.ACTION, "expected_commit": "a" * 40}
+        cls.plan = {
+            "task_id": cls.grant["task_id"],
+            "action": audit.ACTION,
+            "expected_commit": "a" * 40,
+        }
         audit.write_json(cls.bundle / "grant.json", cls.envelope)
         audit.write_json(cls.bundle / "plan.json", cls.plan)
         gate = cls.bundle / "gate"
@@ -57,28 +76,47 @@ class DelegatedAuditTests(unittest.TestCase):
         log = b"test result: ok. 1 passed; 0 failed; 0 ignored\n"
         (gate / "cargo-test.log").write_bytes(log)
         # This is deliberately a synthetic fixture, never reported as a real gate run.
-        audit.write_json(gate / "manifest.json", {
-            "commit": "a" * 40, "tree": "b" * 40, "test_exit_code": 0,
-            "checkout_unchanged": True, "command": ["cargo", "test", "--locked", "-p", "arkhe-chain", "--no-fail-fast"],
-            "log_sha256": audit.digest(log),
-        })
+        audit.write_json(
+            gate / "manifest.json",
+            {
+                "commit": "a" * 40,
+                "tree": "b" * 40,
+                "test_exit_code": 0,
+                "checkout_unchanged": True,
+                "command": ["cargo", "test", "--locked", "-p", "arkhe-chain", "--no-fail-fast"],
+                "log_sha256": audit.digest(log),
+            },
+        )
         (cls.bundle / "report.md").write_bytes(b"Synthetic adversarial-test fixture.\n")
         receipt = {
-            "version": 1, "task_id": cls.grant["task_id"], "source_commit": "a" * 40,
-            "source_tree": "b" * 40, "grant_digest": audit.digest(audit.canonical(cls.envelope)),
+            "version": 1,
+            "task_id": cls.grant["task_id"],
+            "source_commit": "a" * 40,
+            "source_tree": "b" * 40,
+            "grant_digest": audit.digest(audit.canonical(cls.envelope)),
             "plan_digest": audit.digest(audit.canonical(cls.plan)),
             "manifest_digest": audit.digest((gate / "manifest.json").read_bytes()),
-            "log_digest": audit.digest(log), "report_digest": audit.digest((cls.bundle / "report.md").read_bytes()),
-            "counts": {"passed": 1, "failed": 0, "ignored": 0}, "status": "success",
-            "started_at": now, "finished_at": now, "planner": "synthetic test fixture",
+            "log_digest": audit.digest(log),
+            "report_digest": audit.digest((cls.bundle / "report.md").read_bytes()),
+            "counts": {"passed": 1, "failed": 0, "ignored": 0},
+            "status": "success",
+            "started_at": now,
+            "finished_at": now,
+            "planner": "synthetic test fixture",
         }
         audit.write_json(cls.bundle / "receipt.json", audit.sign(receipt, cls.delegate))
         ledger = cls.bundle / "ledger"
         ledger.mkdir()
         cls.receipt_digest = audit.digest((cls.bundle / "receipt.json").read_bytes())
-        cls.evidence = audit.ledger_call(cls.binary, "seal", {
-            "secrets": cls.secrets, "receipt_digest": cls.receipt_digest,
-        }, ledger)
+        cls.evidence = audit.ledger_call(
+            cls.binary,
+            "seal",
+            {
+                "secrets": cls.secrets,
+                "receipt_digest": cls.receipt_digest,
+            },
+            ledger,
+        )
         audit.write_json(ledger / "evidence.json", cls.evidence)
 
     @classmethod
@@ -87,15 +125,26 @@ class DelegatedAuditTests(unittest.TestCase):
 
     def validate(self, grant=None, plan=None, commit=None, tree=None, now=None):
         envelope = self.envelope if grant is None else audit.sign(grant, self.authority)
-        return audit.validate_grant(envelope, self.trust, plan or self.plan,
-            commit or "a" * 40, tree or "b" * 40, self.bundle, now or int(time.time()))
+        return audit.validate_grant(
+            envelope,
+            self.trust,
+            plan or self.plan,
+            commit or "a" * 40,
+            tree or "b" * 40,
+            self.bundle,
+            now or int(time.time()),
+        )
 
     def ledger_verify(self, evidence=None, keys=None, digest=None):
-        return audit.ledger_call(self.binary, "verify", {
-            "public_keys": keys or self.trust["network_keys"],
-            "receipt_digest": digest or self.receipt_digest,
-            "evidence": evidence or self.evidence,
-        })
+        return audit.ledger_call(
+            self.binary,
+            "verify",
+            {
+                "public_keys": keys or self.trust["network_keys"],
+                "receipt_digest": digest or self.receipt_digest,
+                "evidence": evidence or self.evidence,
+            },
+        )
 
     def altered_bundle(self):
         temporary = tempfile.TemporaryDirectory()
@@ -157,8 +206,16 @@ class DelegatedAuditTests(unittest.TestCase):
     def test_historical_verification_preserves_foreign_execution_path(self):
         grant = dict(self.grant, output_directory="Z:\\original-host\\audit-bundle")
         envelope = audit.sign(grant, self.authority)
-        verified = audit.validate_grant(envelope, self.trust, self.plan, "a" * 40, "b" * 40,
-            grant["output_directory"], int(time.time()), check_execution_path=False)
+        verified = audit.validate_grant(
+            envelope,
+            self.trust,
+            self.plan,
+            "a" * 40,
+            "b" * 40,
+            grant["output_directory"],
+            int(time.time()),
+            check_execution_path=False,
+        )
         self.assertEqual(verified["output_directory"], grant["output_directory"])
 
     def test_invalid_budgets_are_rejected(self):
@@ -184,6 +241,7 @@ class DelegatedAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             reservations = audit.Reservations(Path(directory) / "state.sqlite")
             barrier = threading.Barrier(2)
+
             def reserve():
                 barrier.wait()
                 try:
@@ -191,6 +249,7 @@ class DelegatedAuditTests(unittest.TestCase):
                     return True
                 except ValueError:
                     return False
+
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                 results = list(pool.map(lambda _: reserve(), range(2)))
             self.assertEqual(sorted(results), [False, True])
@@ -217,20 +276,32 @@ class DelegatedAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "log"
             with self.assertRaises(ValueError):
-                audit.run_process([sys.executable, "-c", "raise SystemExit(99)"], directory, log, 10, lambda: True)
+                audit.run_process(
+                    [sys.executable, "-c", "raise SystemExit(99)"], directory, log, 10, lambda: True
+                )
             self.assertFalse(log.exists())
 
     def test_timeout_stops_running_process(self):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaisesRegex(ValueError, "timeout"):
-                audit.run_process([sys.executable, "-c", "import time;time.sleep(10)"], directory, Path(directory) / "log", 0.1)
+                audit.run_process(
+                    [sys.executable, "-c", "import time;time.sleep(10)"],
+                    directory,
+                    Path(directory) / "log",
+                    0.1,
+                )
 
     def test_cancellation_stops_running_process(self):
         with tempfile.TemporaryDirectory() as directory:
             started = time.monotonic()
             with self.assertRaisesRegex(ValueError, "cancelled"):
-                audit.run_process([sys.executable, "-c", "import time;time.sleep(10)"], directory, Path(directory) / "log", 10,
-                                  lambda: time.monotonic() - started > 0.1)
+                audit.run_process(
+                    [sys.executable, "-c", "import time;time.sleep(10)"],
+                    directory,
+                    Path(directory) / "log",
+                    10,
+                    lambda: time.monotonic() - started > 0.1,
+                )
 
     def test_altered_log_is_rejected(self):
         bundle = self.altered_bundle()
@@ -355,12 +426,16 @@ class DelegatedAuditTests(unittest.TestCase):
         output = self.recovery_output()
         other_grant = dict(self.grant, task_id="1" * 32)
         other_envelope = audit.sign(other_grant, self.authority)
-        audit.Reservations(output / "runtime/reservations.sqlite3").reserve(other_grant, other_envelope)
+        audit.Reservations(output / "runtime/reservations.sqlite3").reserve(
+            other_grant, other_envelope
+        )
         original_verifier = audit.verify_bundle
+
         def swap_after_verification(*arguments):
             verified = original_verifier(*arguments)
             (output / "bundle/grant.json").write_bytes(audit.canonical(other_envelope))
             return verified
+
         with mock.patch.object(audit, "verify_bundle", side_effect=swap_after_verification):
             with self.assertRaisesRegex(ValueError, "changed during reconciliation"):
                 audit.reconcile_task(output, self.pin, self.binary)
@@ -372,7 +447,10 @@ class DelegatedAuditTests(unittest.TestCase):
         for attempts in [0, 2]:
             with self.subTest(attempts=attempts):
                 output = self.recovery_output()
-                with audit.closing(sqlite3.connect(output / "runtime/reservations.sqlite3")) as db, db:
+                with (
+                    audit.closing(sqlite3.connect(output / "runtime/reservations.sqlite3")) as db,
+                    db,
+                ):
                     db.execute("UPDATE tasks SET attempts=?", (attempts,))
                 with self.assertRaisesRegex(ValueError, "identity or budget"):
                     audit.reconcile_task(output, self.pin, self.binary)
@@ -396,10 +474,23 @@ class DelegatedAuditTests(unittest.TestCase):
     def test_reconciliation_works_through_cli_without_private_keys(self):
         output = self.recovery_output()
         script = Path(audit.__file__).resolve()
-        result = subprocess.run([
-            sys.executable, "-B", str(script), "reconcile", "--output", str(output),
-            "--trust-sha256", self.pin, "--ledger-binary", str(self.binary.resolve()),
-        ], cwd=output, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(script),
+                "reconcile",
+                "--output",
+                str(output),
+                "--trust-sha256",
+                self.pin,
+                "--ledger-binary",
+                str(self.binary.resolve()),
+            ],
+            cwd=output,
+            capture_output=True,
+            timeout=60,
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["reservation_status"], "completed")
         self.assertEqual(self.reservation_row(output), (1, "completed"))
@@ -416,11 +507,23 @@ class DelegatedAuditTests(unittest.TestCase):
                 "audit.Reservations(payload['state']).reserve(payload['grant'],payload['envelope']);"
                 "Path(payload['ready']).write_text('reserved');time.sleep(60)"
             )
-            process = subprocess.Popen([sys.executable, "-B", "-c", child_code],
-                                       stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            process = subprocess.Popen(
+                [sys.executable, "-B", "-c", child_code],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
             try:
-                process.stdin.write(audit.canonical({"state": str(state), "ready": str(ready),
-                                                    "grant": self.grant, "envelope": self.envelope}))
+                process.stdin.write(
+                    audit.canonical(
+                        {
+                            "state": str(state),
+                            "ready": str(ready),
+                            "grant": self.grant,
+                            "envelope": self.envelope,
+                        }
+                    )
+                )
                 process.stdin.close()
                 deadline = time.monotonic() + 10
                 while not ready.exists() and process.poll() is None and time.monotonic() < deadline:

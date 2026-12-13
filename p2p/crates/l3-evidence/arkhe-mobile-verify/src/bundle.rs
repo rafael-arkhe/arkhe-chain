@@ -163,6 +163,18 @@ impl OfflineBundleVerifier {
         Self::verify_bundle_with_zkml(bundle, trust_root, &zkml_verifier)
     }
 
+    /// Verifica um bundle offline injetando um [`arkhe_spice::Halo2ZkmlBackend`] configurado
+    /// com SRS de cerimônia verificado e registro de artefatos de modelo.
+    #[cfg(feature = "zkml-halo2")]
+    pub fn verify_bundle_with_halo2(
+        bundle: &OfflineVerificationBundle,
+        trust_root: &OfflineTrustRoot,
+        halo2_backend: &arkhe_spice::Halo2ZkmlBackend,
+    ) -> VerificationReport {
+        let zkml_verifier = ZkmlVerifier::with_backend(halo2_backend.clone());
+        Self::verify_bundle_with_zkml(bundle, trust_root, &zkml_verifier)
+    }
+
     pub fn verify_bundle_with_zkml(
         bundle: &OfflineVerificationBundle,
         trust_root: &OfflineTrustRoot,
@@ -732,6 +744,317 @@ mod tests {
         assert!(report.overall_valid);
         assert!(report.afir_provenance_valid);
         assert!(report.tee_attestation_valid);
+    }
+
+    #[cfg(feature = "zkml-halo2")]
+    #[test]
+    fn test_offline_bundle_verifies_real_halo2_kzg_and_fails_closed_by_default() {
+        use arkhe_spice::halo2_axiom::circuit::{Layouter, SimpleFloorPlanner, Value};
+        use arkhe_spice::halo2_axiom::halo2curves::bn256::{Bn256, Fr, G1Affine};
+        use arkhe_spice::halo2_axiom::plonk::{
+            create_proof, keygen_pk, keygen_vk, Advice, Circuit, Column, ConstraintSystem,
+            Error as PlonkError, Fixed, Instance, Selector,
+        };
+        use arkhe_spice::halo2_axiom::poly::kzg::commitment::{KZGCommitmentScheme, ParamsKZG};
+        use arkhe_spice::halo2_axiom::poly::kzg::multiopen::ProverSHPLONK;
+        use arkhe_spice::halo2_axiom::poly::Rotation;
+        use arkhe_spice::halo2_axiom::transcript::{
+            Blake2bWrite, Challenge255, TranscriptWriterBuffer,
+        };
+        use arkhe_spice::halo2_axiom::SerdeFormat;
+        use arkhe_spice::{
+            encode_halo2_kzg_v3_proof, halo2_public_instances, Halo2CeremonySrs,
+            Halo2ModelArtifact, Halo2ModelRegistry, Halo2VerifiedArtifact, Halo2ZkmlBackend,
+        };
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+
+        const K: u32 = 5;
+
+        #[derive(Clone, Debug)]
+        struct MobileLinearConfig {
+            a: Column<Advice>,
+            b: Column<Advice>,
+            c: Column<Advice>,
+            fixed: Column<Fixed>,
+            s_mac: Selector,
+            instance: Column<Instance>,
+        }
+
+        #[derive(Clone)]
+        struct MobileLinearCircuit {
+            weight: u64,
+            bias: u64,
+            x: u64,
+        }
+
+        fn pair_digest(lo: u128, hi: u128) -> Digest32 {
+            let mut bytes = [0u8; 32];
+            bytes[..16].copy_from_slice(&lo.to_le_bytes());
+            bytes[16..].copy_from_slice(&hi.to_le_bytes());
+            Digest32(bytes)
+        }
+
+        impl Circuit<Fr> for MobileLinearCircuit {
+            type Config = MobileLinearConfig;
+            type FloorPlanner = SimpleFloorPlanner;
+            type Params = (u64, u64);
+
+            fn without_witnesses(&self) -> Self {
+                Self {
+                    weight: self.weight,
+                    bias: self.bias,
+                    x: 0,
+                }
+            }
+
+            fn params(&self) -> Self::Params {
+                (self.weight, self.bias)
+            }
+
+            fn configure_with_params(
+                meta: &mut ConstraintSystem<Fr>,
+                _params: Self::Params,
+            ) -> Self::Config {
+                let a = meta.advice_column();
+                let b = meta.advice_column();
+                let c = meta.advice_column();
+                let fixed = meta.fixed_column();
+                let instance = meta.instance_column();
+                let s_mac = meta.selector();
+
+                meta.enable_equality(a);
+                meta.enable_equality(b);
+                meta.enable_equality(c);
+                meta.enable_equality(fixed);
+                meta.enable_equality(instance);
+
+                meta.create_gate("mobile_linear", |meta| {
+                    let s = meta.query_selector(s_mac);
+                    let a = meta.query_advice(a, Rotation::cur());
+                    let b = meta.query_advice(b, Rotation::cur());
+                    let c = meta.query_advice(c, Rotation::cur());
+                    let w = meta.query_fixed(fixed, Rotation::cur());
+                    vec![s * (a * w + b - c)]
+                });
+
+                MobileLinearConfig {
+                    a,
+                    b,
+                    c,
+                    fixed,
+                    s_mac,
+                    instance,
+                }
+            }
+
+            fn configure(meta: &mut ConstraintSystem<Fr>) -> Self::Config {
+                Self::configure_with_params(meta, (0, 0))
+            }
+
+            fn synthesize(
+                &self,
+                config: Self::Config,
+                mut layouter: impl Layouter<Fr>,
+            ) -> Result<(), PlonkError> {
+                let cells = layouter.assign_region(
+                    || "mobile_linear_layer",
+                    |mut region| {
+                        let w = Fr::from(self.weight);
+                        let b = Fr::from(self.bias);
+                        let x = Fr::from(self.x);
+
+                        // Row 0: y = x * w + b
+                        config.s_mac.enable(&mut region, 0)?;
+                        let x_c = region.assign_advice(config.a, 0, Value::known(x));
+                        let b_adv = region.assign_advice(config.b, 0, Value::known(b));
+                        let w_fixed = region.assign_fixed(config.fixed, 0, w);
+                        let b_fixed = region.assign_fixed(config.fixed, 2, b);
+                        region.constrain_equal(b_adv.cell(), b_fixed);
+                        let y_val = x * w + b;
+                        let y_c = region.assign_advice(config.c, 0, Value::known(y_val));
+
+                        // Row 1: y2 = y * 1 + b
+                        config.s_mac.enable(&mut region, 1)?;
+                        y_c.copy_advice(&mut region, config.a, 1);
+                        b_adv.copy_advice(&mut region, config.b, 1);
+                        region.assign_fixed(config.fixed, 1, Fr::one());
+                        let y2_c = region.assign_advice(config.c, 1, Value::known(y_val + b));
+
+                        Ok([
+                            w_fixed,
+                            b_fixed,
+                            x_c.cell(),
+                            x_c.cell(),
+                            y_c.cell(),
+                            y2_c.cell(),
+                        ])
+                    },
+                )?;
+                for (row, cell) in cells.into_iter().enumerate() {
+                    layouter.constrain_instance(cell, config.instance, row);
+                }
+                Ok(())
+            }
+        }
+
+        let (weight, bias, x) = (9u64, 4u64, 12u64);
+        let y = (weight as u128) * (x as u128) + (bias as u128);
+        let model_commit = pair_digest(weight as u128, bias as u128);
+        let in_d = pair_digest(x as u128, x as u128);
+        let out_d = pair_digest(y, y + (bias as u128));
+
+        // Setup externo de teste (cerimônia simulada apenas em #[cfg(test)])
+        let params_kzg = ParamsKZG::<Bn256>::setup(K, StdRng::from_seed([0x51; 32]));
+        let mut srs_bytes = Vec::new();
+        params_kzg
+            .write_custom(&mut srs_bytes, SerdeFormat::RawBytes)
+            .unwrap();
+        let srs_digest = Halo2ModelArtifact::compute_srs_digest(&srs_bytes);
+        let srs = Halo2CeremonySrs::from_bytes(&srs_bytes, srs_digest).unwrap();
+
+        let empty = MobileLinearCircuit { weight, bias, x: 0 };
+        let vk = keygen_vk(&params_kzg, &empty).unwrap();
+        let vk_bytes = vk.to_bytes(SerdeFormat::RawBytes);
+        let vk_digest = Halo2ModelArtifact::compute_vk_digest(&vk_bytes);
+        let pk = keygen_pk(&params_kzg, vk, &empty).unwrap();
+
+        let artifact = Halo2ModelArtifact {
+            model_commitment: model_commit,
+            vk_digest,
+            vk_bytes,
+            circuit_k: K,
+            srs_digest,
+        };
+        let verified_artifact =
+            Halo2VerifiedArtifact::from_artifact::<MobileLinearCircuit>(&artifact, (weight, bias))
+                .unwrap();
+        let registry = Halo2ModelRegistry::new(vec![verified_artifact]).unwrap();
+        let halo2_backend = Halo2ZkmlBackend::new(srs, registry).unwrap();
+
+        let instances = halo2_public_instances(&model_commit, &in_d, &out_d);
+        let instance_slices: &[&[Fr]] = &[&instances];
+        let mut transcript = Blake2bWrite::<_, G1Affine, Challenge255<_>>::init(Vec::new());
+        create_proof::<
+            KZGCommitmentScheme<Bn256>,
+            ProverSHPLONK<'_, Bn256>,
+            Challenge255<G1Affine>,
+            _,
+            Blake2bWrite<Vec<u8>, G1Affine, Challenge255<G1Affine>>,
+            _,
+        >(
+            &params_kzg,
+            &pk,
+            &[MobileLinearCircuit { weight, bias, x }],
+            &[instance_slices],
+            StdRng::from_seed([0x52; 32]),
+            &mut transcript,
+        )
+        .unwrap();
+        let zkml_proof =
+            encode_halo2_kzg_v3_proof(model_commit, vk_digest, &transcript.finalize()).unwrap();
+
+        // Monta bundle offline com input_digest e output_digest correspondentes à prova Halo2
+        let keystore = StrongBoxKeyStore::init_keystore();
+        let nonce = 77777u64;
+        let app_meas = arkhe_core::hash_blake3(b"mobile_halo2_app");
+        let challenge = TitanM2AttestationBinding::compute_attestation_challenge(nonce, &app_meas);
+        let (attestation_blob, titan_root_cert) =
+            build_keymint_attestation_chain(b"mobile-device", &challenge, b"boot-key", true, 0);
+        let dev_hash = TitanM2AttestationBinding::compute_device_attestation_hash(
+            &attestation_blob,
+            nonce,
+            &app_meas,
+        );
+        let inference_root = arkhe_core::hash_blake3(b"mobile_halo2_root");
+        let afir_key = MlDsa65KeyPair::generate();
+        let afir_pub = afir_key.public.clone();
+        let signer = AfirSigner::new(afir_key);
+        let receipt = signer
+            .issue_receipt(
+                "sess-mobile-halo2",
+                1,
+                1770000000,
+                [0x6E; 16],
+                "bafk2-blake3-linear",
+                in_d,
+                out_d,
+                inference_root,
+            )
+            .unwrap();
+        let wer = MobileWER {
+            version: MOBILE_WER_VERSION,
+            device_attestation_hash: dev_hash,
+            app_id: arkhe_core::hash_blake3(b"arkhe.mobile"),
+            action: MobileAction::InferenceExecution {
+                model_name: "linear-v1".into(),
+                token_count: 1,
+            },
+            input_digest: in_d,
+            output_digest: out_d,
+            policy_digest: arkhe_core::hash_blake3(b"policy"),
+            performed_at: 1770000000,
+            evidence_refs: vec![inference_root],
+        };
+        let mut mmr = LocalMmr::new();
+        let idx = mmr.append_leaf(wer.compute_hash().unwrap());
+        let mmr_proof = mmr.generate_inclusion_proof(idx).unwrap();
+        let checkpoint = SealedCheckpoint::create_and_seal(
+            1,
+            &mmr,
+            1770000000,
+            keystore.strongbox_pqc(),
+            keystore.tee_ed25519(),
+        );
+        let bundle = OfflineVerificationBundle {
+            wer,
+            mmr_proof,
+            sealed_checkpoint: checkpoint,
+            afir_receipt: Some(receipt),
+            titan_m2_attestation_blob: attestation_blob,
+            first_wer_nonce: nonce,
+            app_measurement: app_meas,
+            tee_quote: None,
+            dcap_collateral: None,
+            zkml_proof: Some(zkml_proof),
+        };
+        let trust_root = OfflineTrustRoot::strict(
+            vec![keystore.strongbox_pqc().public.clone()],
+            vec![keystore.tee_ed25519().verifying_key().to_bytes()],
+            vec![afir_pub],
+        )
+        .with_titan_m2_roots(vec![titan_root_cert])
+        .with_zkml_required(true);
+
+        // 1. verify_bundle padrão DEVE falhar de forma fechada mesmo com prova Halo2 válida
+        let default_report = OfflineBundleVerifier::verify_bundle(&bundle, &trust_root);
+        assert!(!default_report.overall_valid);
+        assert!(!default_report.zkml_proof_valid);
+
+        // 2. verify_bundle_with_halo2 com backend configurado DEVE aceitar a prova real
+        let halo2_report =
+            OfflineBundleVerifier::verify_bundle_with_halo2(&bundle, &trust_root, &halo2_backend);
+        assert!(halo2_report.overall_valid);
+        assert!(halo2_report.zkml_proof_valid);
+
+        // 3. verify_bundle_with_zkml com ZkmlVerifier::with_backend(halo2_backend) também aceita
+        let zkml_verifier = ZkmlVerifier::with_backend(halo2_backend.clone());
+        let direct_report =
+            OfflineBundleVerifier::verify_bundle_with_zkml(&bundle, &trust_root, &zkml_verifier);
+        assert!(direct_report.overall_valid);
+        assert!(direct_report.zkml_proof_valid);
+
+        // 4. Envelope legado v2 DEVE ser rejeitado
+        let mut legacy_v2_bundle = bundle;
+        legacy_v2_bundle.zkml_proof.as_mut().unwrap().proof_bytes[..18]
+            .copy_from_slice(b"ARKHE-HALO2-KZG-v2");
+        let v2_report = OfflineBundleVerifier::verify_bundle_with_halo2(
+            &legacy_v2_bundle,
+            &trust_root,
+            &halo2_backend,
+        );
+        assert!(!v2_report.overall_valid);
+        assert!(!v2_report.zkml_proof_valid);
     }
 
     #[test]

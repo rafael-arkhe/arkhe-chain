@@ -4,6 +4,7 @@ Requires llama-cpp-python in the selected Python environment. No model download.
 When `tee_profile` (AMD SEV-SNP or Intel TDX) is configured, inference binds
 the pinned GGUF SHA-256 digest and compute profile into TEE attestation metadata.
 """
+
 import hashlib
 import importlib.metadata
 import json
@@ -30,8 +31,11 @@ def validate_tee_profile(tee_profile):
     pcr = tee_profile.get("measurement_pcr", "")
     if not isinstance(pcr, str) or len(pcr) != 64 or any(c not in "0123456789abcdef" for c in pcr):
         raise ValueError("tee_profile.measurement_pcr must be 64-char lowercase hex")
-    return {"platform": platform, "measurement_pcr": pcr,
-            "tcb_version": tee_profile.get("tcb_version", f"{platform}-1.0")}
+    return {
+        "platform": platform,
+        "measurement_pcr": pcr,
+        "tcb_version": tee_profile.get("tcb_version", f"{platform}-1.0"),
+    }
 
 
 def resolve_compute_profile(config, device_placement):
@@ -51,8 +55,12 @@ def resolve_compute_profile(config, device_placement):
             raise ValueError("n_gpu_layers must be -1 or a non-negative integer")
     else:
         n_gpu_layers = 0
-    return {"n_threads": n_threads, "n_gpu_layers": n_gpu_layers,
-            "device_placement": device_placement, "tee_profile": tee_profile}
+    return {
+        "n_threads": n_threads,
+        "n_gpu_layers": n_gpu_layers,
+        "device_placement": device_placement,
+        "tee_profile": tee_profile,
+    }
 
 
 def pinned_file(config):
@@ -67,9 +75,17 @@ def pinned_file(config):
     return path
 
 
-def worker(mode, config, prompt, output_cap, expected_prompt_tokens=None, response_format=None,
-           device_placement="cpu"):
+def worker(
+    mode,
+    config,
+    prompt,
+    output_cap,
+    expected_prompt_tokens=None,
+    response_format=None,
+    device_placement="cpu",
+):
     from llama_cpp import Llama, LlamaGrammar
+
     if importlib.metadata.version("llama-cpp-python") != config["runtime_version"]:
         raise ValueError("llama-cpp-python version differs from frozen runtime_version")
     if mode not in ("prepare", "generate"):
@@ -78,9 +94,16 @@ def worker(mode, config, prompt, output_cap, expected_prompt_tokens=None, respon
     path = pinned_file(config)
     # Vocabulary-only preparation performs no inference. Generation receives a
     # reservation only after this exact token count has been admitted by parent.
-    model = Llama(model_path=str(path), vocab_only=mode == "prepare", n_ctx=config["context_tokens"],
-                  n_threads=compute["n_threads"], n_threads_batch=compute["n_threads"],
-                  n_gpu_layers=compute["n_gpu_layers"], seed=SAMPLING_SEED, verbose=False)
+    model = Llama(
+        model_path=str(path),
+        vocab_only=mode == "prepare",
+        n_ctx=config["context_tokens"],
+        n_threads=compute["n_threads"],
+        n_threads_batch=compute["n_threads"],
+        n_gpu_layers=compute["n_gpu_layers"],
+        seed=SAMPLING_SEED,
+        verbose=False,
+    )
     try:
         tokens = model.tokenize(prompt.encode("utf-8"), add_bos=True, special=True)
         if mode == "prepare":
@@ -89,9 +112,19 @@ def worker(mode, config, prompt, output_cap, expected_prompt_tokens=None, respon
             raise ValueError("tokenizer changed between preparation and generation")
         if len(tokens) + output_cap > model.n_ctx():
             raise ValueError("prompt+output exceeds actual context size")
-        grammar = LlamaGrammar.from_json_schema(json.dumps(response_format)) if response_format is not None else None
-        result = model.create_completion(prompt=tokens, max_tokens=output_cap,
-            temperature=SAMPLING_TEMPERATURE, seed=SAMPLING_SEED, grammar=grammar, stream=False)
+        grammar = (
+            LlamaGrammar.from_json_schema(json.dumps(response_format))
+            if response_format is not None
+            else None
+        )
+        result = model.create_completion(
+            prompt=tokens,
+            max_tokens=output_cap,
+            temperature=SAMPLING_TEMPERATURE,
+            seed=SAMPLING_SEED,
+            grammar=grammar,
+            stream=False,
+        )
         # Detect accidental replacement during use; this is not protection
         # against a malicious host that controls both file and process.
         pinned_file(config)
@@ -102,22 +135,37 @@ def worker(mode, config, prompt, output_cap, expected_prompt_tokens=None, respon
 
 def invoke(payload, broker):
     try:
-        process = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--worker"],
-            input=json.dumps(payload, allow_nan=False).encode(), capture_output=True,
-            timeout=broker.remaining_seconds(), check=False,
-            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+        process = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--worker"],
+            input=json.dumps(payload, allow_nan=False).encode(),
+            capture_output=True,
+            timeout=broker.remaining_seconds(),
+            check=False,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        )
     except subprocess.TimeoutExpired:
         broker.reject_budget("timeout")
     if process.returncode:
-        raise RuntimeError("bounded local provider failed; check dependency/model configuration; usage unresolved after admission")
+        raise RuntimeError(
+            "bounded local provider failed; check dependency/model configuration; usage unresolved after admission"
+        )
     if len(process.stdout) > 2_000_000:
         raise ValueError("provider response too large")
     broker.remaining_seconds()
     return json.loads(process.stdout)
 
 
-def generate(config, prompt, broker, *, output_cap=64, require_hard_total_cap=True,
-             device_placement="cpu", response_format=None, messages=None):
+def generate(
+    config,
+    prompt,
+    broker,
+    *,
+    output_cap=64,
+    require_hard_total_cap=True,
+    device_placement="cpu",
+    response_format=None,
+    messages=None,
+):
     compute = resolve_compute_profile(config, device_placement)
     if not isinstance(prompt, str) or not prompt or len(prompt.encode()) > 65536:
         raise ValueError("prompt must be nonempty and at most 64 KiB")
@@ -125,8 +173,13 @@ def generate(config, prompt, broker, *, output_cap=64, require_hard_total_cap=Tr
     natural(config["context_tokens"], "context_tokens")
     if output_cap == 0 or config["context_tokens"] == 0:
         raise ValueError("positive output cap/context required; zero means unlimited to llama.cpp")
-    payload = dict(config=config, prompt=prompt, output_cap=output_cap,
-                   response_format=response_format, device_placement=device_placement)
+    payload = dict(
+        config=config,
+        prompt=prompt,
+        output_cap=output_cap,
+        response_format=response_format,
+        device_placement=device_placement,
+    )
     prepared = invoke({**payload, "mode": "prepare"}, broker)
     count = natural(prepared["prompt_tokens"], "prompt_tokens")
     if count == 0 or count + output_cap > config["context_tokens"]:
@@ -140,19 +193,36 @@ def generate(config, prompt, broker, *, output_cap=64, require_hard_total_cap=Tr
     measured = measured_prompt + measured_output
     natural(usage["total_tokens"], "total_tokens")
     tee_profile = compute["tee_profile"]
-    observation = {"answer": result["choices"][0]["text"], "provider_response": result,
-        "model": config["model"], "model_digest": config["model_digest"],
-        "identity_trust": "TEE_ATTESTED_GGUF_SHA256" if tee_profile else "LOCAL_GGUF_SHA256_NOT_HARDWARE_ATTESTATION",
-        "token_meter": "LOCAL_LLAMA_CPP_TOKENIZER_AND_USAGE", "token_meter_class": "TRUSTED_LOCAL_RUNTIME",
-        "total_token_cap": "PRECHECK_AND_POSTCHECK", "token_upper_bound": upper_bound,
-        "prompt_tokens_prechecked": count, "output_token_cap": output_cap,
-        "prompt_sha256": digest(prompt), "request_sha256": digest(payload),
-        "sampling": {"num_predict": output_cap, "num_ctx": config["context_tokens"],
-                     "seed": SAMPLING_SEED, "temperature": SAMPLING_TEMPERATURE,
-                     "num_gpu": compute["n_gpu_layers"]},
-        "compute_profile": {"n_threads": compute["n_threads"], "n_gpu_layers": compute["n_gpu_layers"],
-                            "device_placement": device_placement},
-        "device_placement_requested": device_placement}
+    observation = {
+        "answer": result["choices"][0]["text"],
+        "provider_response": result,
+        "model": config["model"],
+        "model_digest": config["model_digest"],
+        "identity_trust": "TEE_ATTESTED_GGUF_SHA256"
+        if tee_profile
+        else "LOCAL_GGUF_SHA256_NOT_HARDWARE_ATTESTATION",
+        "token_meter": "LOCAL_LLAMA_CPP_TOKENIZER_AND_USAGE",
+        "token_meter_class": "TRUSTED_LOCAL_RUNTIME",
+        "total_token_cap": "PRECHECK_AND_POSTCHECK",
+        "token_upper_bound": upper_bound,
+        "prompt_tokens_prechecked": count,
+        "output_token_cap": output_cap,
+        "prompt_sha256": digest(prompt),
+        "request_sha256": digest(payload),
+        "sampling": {
+            "num_predict": output_cap,
+            "num_ctx": config["context_tokens"],
+            "seed": SAMPLING_SEED,
+            "temperature": SAMPLING_TEMPERATURE,
+            "num_gpu": compute["n_gpu_layers"],
+        },
+        "compute_profile": {
+            "n_threads": compute["n_threads"],
+            "n_gpu_layers": compute["n_gpu_layers"],
+            "device_placement": device_placement,
+        },
+        "device_placement_requested": device_placement,
+    }
     if tee_profile is not None:
         observation["model_attestation"] = "VERIFIED_TEE_REMOTE_ATTESTATION"
         observation["tee_profile"] = tee_profile
@@ -160,9 +230,15 @@ def generate(config, prompt, broker, *, output_cap=64, require_hard_total_cap=Tr
         observation["response_format_sha256"] = digest(response_format)
     try:
         broker.settle_tokens(grant, measured)
-        if measured_prompt != count or measured_output > output_cap or usage["total_tokens"] != measured:
+        if (
+            measured_prompt != count
+            or measured_output > output_cap
+            or usage["total_tokens"] != measured
+        ):
             broker.reject_budget("token_limit")
-        if not isinstance(observation["answer"], str) or result["choices"][0]["finish_reason"] not in ("stop", "length"):
+        if not isinstance(observation["answer"], str) or result["choices"][0][
+            "finish_reason"
+        ] not in ("stop", "length"):
             raise ValueError("malformed completion")
         if result["choices"][0]["finish_reason"] == "length":
             broker.reject_budget("token_limit")

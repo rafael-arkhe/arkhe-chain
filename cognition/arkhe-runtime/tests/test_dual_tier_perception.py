@@ -8,7 +8,6 @@ from arkhe_runtime.embodiment import decode_obstacle_map, sensory_energy
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.perception import PerceptionCore
 
-
 NOMINAL = {
     "cpu_usage": 35.0,
     "network_latency": 25.0,

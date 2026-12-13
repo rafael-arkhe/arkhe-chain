@@ -49,14 +49,14 @@ import json
 import math
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 from .registry import VerifierRegistry, screen_evidence
-
 
 # ---------------------------------------------------------------------------
 # Core vocabulary
 # ---------------------------------------------------------------------------
+
 
 class EpistemicState(str, Enum):
     RAW = "RAW"
@@ -107,6 +107,7 @@ class BindingKind(str, Enum):
 # Data model
 # ---------------------------------------------------------------------------
 
+
 @dataclass
 class EvidenceRecord:
     record_id: str
@@ -116,27 +117,27 @@ class EvidenceRecord:
     timestamp: str
     provenance: str
     integrity_hash: str  # expected: SHA3-256
-    key_id: str = ""     # registry key that signed this Record (CANON-SIG-011)
+    key_id: str = ""  # registry key that signed this Record (CANON-SIG-011)
     signature: str = ""  # base64 Ed25519 signature over registry.signing_message()
 
 
 @dataclass
 class VerificationRequest:
     artifact_id: str
-    claimed_state: Optional[EpistemicState]
-    evidence: List[EvidenceRecord]
-    context: Dict[str, Any] = field(default_factory=dict)  # e.g. {"high_impact": True}
+    claimed_state: EpistemicState | None
+    evidence: list[EvidenceRecord]
+    context: dict[str, Any] = field(default_factory=dict)  # e.g. {"high_impact": True}
 
 
 @dataclass
 class DecisionRecord:
-    requirement_ids: List[str]
-    final_epistemic_state: Optional[EpistemicState]
+    requirement_ids: list[str]
+    final_epistemic_state: EpistemicState | None
     status: DecisionStatus
-    evidence_ids: List[str]
-    convergence_metrics: Dict[str, Any]
-    canon_trace: List[str]                       # forward trace (C_down)
-    reverse_trace: List[Dict[str, str]]           # C_up: Evidence -> Binding -> Canon
+    evidence_ids: list[str]
+    convergence_metrics: dict[str, Any]
+    canon_trace: list[str]  # forward trace (C_down)
+    reverse_trace: list[dict[str, str]]  # C_up: Evidence -> Binding -> Canon
     reason: str
     c_down: bool
     c_up: bool
@@ -144,9 +145,9 @@ class DecisionRecord:
     # Content address: first 16 hex chars of SHA3-256 over canonical_json()
     # of every other field. Same inputs -> same id, on any machine.
     decision_id: str = ""
-    excluded_evidence: List[Dict[str, str]] = field(default_factory=list)  # CANON-SIG-011
-    registry_digest: Optional[str] = None  # SHA-256 of the verifier registry used, if any
-    trust_root_digest: Optional[str] = None  # SHA-256 of the trust root that accepted it
+    excluded_evidence: list[dict[str, str]] = field(default_factory=list)  # CANON-SIG-011
+    registry_digest: str | None = None  # SHA-256 of the verifier registry used, if any
+    trust_root_digest: str | None = None  # SHA-256 of the trust root that accepted it
 
     def __post_init__(self) -> None:
         if not self.decision_id:
@@ -157,7 +158,7 @@ class DecisionRecord:
         body.pop("decision_id")
         return hashlib.sha3_256(canonical_json(body).encode("utf-8")).hexdigest()[:16]
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "decision_id": self.decision_id,
             "artifact_id": self.artifact_id,
@@ -178,7 +179,7 @@ class DecisionRecord:
             "trust_root_digest": self.trust_root_digest,
         }
 
-    def to_json(self, indent: Optional[int] = 2) -> str:
+    def to_json(self, indent: int | None = 2) -> str:
         return json.dumps(self.to_dict(), indent=indent, ensure_ascii=False)
 
 
@@ -200,7 +201,13 @@ def canonical_json(value: Any) -> str:
         return "[" + ",".join(canonical_json(v) for v in value) + "]"
     if isinstance(value, dict):
         keys = sorted(value, key=lambda k: k.encode("utf-16-be"))
-        return "{" + ",".join(json.dumps(k, ensure_ascii=False) + ":" + canonical_json(value[k]) for k in keys) + "}"
+        return (
+            "{"
+            + ",".join(
+                json.dumps(k, ensure_ascii=False) + ":" + canonical_json(value[k]) for k in keys
+            )
+            + "}"
+        )
     raise TypeError(f"not JSON: {type(value).__name__}")
 
 
@@ -237,17 +244,20 @@ def theta_is_well_formed(theta: Any) -> bool:
 
 
 def counted_evidence(
-    evidence: List["EvidenceRecord"],
-    screening: Optional[Tuple[List[Tuple["EvidenceRecord", str]], List[Dict[str, str]]]],
-) -> Tuple[List["EvidenceRecord"], List[Dict[str, str]]]:
+    evidence: list[EvidenceRecord],
+    screening: tuple[list[tuple[EvidenceRecord, str]], list[dict[str, str]]] | None,
+) -> tuple[list[EvidenceRecord], list[dict[str, str]]]:
     """The Records every rule counts, and the excluded ones with reasons.
     With a registry, only admissible Records count (GEVP Section 6);
     without one, every Record with a well-formed theta counts."""
     if screening is not None:
         return [e for e, _ in screening[0]], screening[1]
     counted = [e for e in evidence if theta_is_well_formed(e.theta)]
-    excluded = [{"record_id": e.record_id, "reason": "malformed"}
-                for e in evidence if not theta_is_well_formed(e.theta)]
+    excluded = [
+        {"record_id": e.record_id, "reason": "malformed"}
+        for e in evidence
+        if not theta_is_well_formed(e.theta)
+    ]
     return counted, excluded
 
 
@@ -255,7 +265,8 @@ def counted_evidence(
 # Freshness Bound (CANON-FRS-005)
 # ---------------------------------------------------------------------------
 
-def parse_utc_timestamp(ts: Any) -> Optional[int]:
+
+def parse_utc_timestamp(ts: Any) -> int | None:
     """Seconds since 1970-01-01 for exactly 'YYYY-MM-DDTHH:MM:SSZ', else None.
     Deliberately strict and hand-rolled so the Rust port matches exactly."""
     if not isinstance(ts, str) or len(ts) != 20:
@@ -281,7 +292,7 @@ def parse_utc_timestamp(ts: Any) -> Optional[int]:
     return days * 86400 + h * 3600 + mi * 60 + s
 
 
-def freshness_check(evidence: List["EvidenceRecord"], context: Dict[str, Any]) -> Dict[str, Any]:
+def freshness_check(evidence: list[EvidenceRecord], context: dict[str, Any]) -> dict[str, Any]:
     """Without a policy in `context`, only presence of a timestamp is checked.
     With `evaluation_time` and/or `freshness_max_age_seconds`, both must be
     valid and every Record must satisfy 0 <= evaluation_time - timestamp <= max."""
@@ -307,24 +318,26 @@ def freshness_check(evidence: List["EvidenceRecord"], context: Dict[str, Any]) -
 # Binding Registry
 # ---------------------------------------------------------------------------
 
+
 class BindingRegistry:
     def __init__(self) -> None:
-        self.bindings: Dict[str, Dict[str, Any]] = {}
+        self.bindings: dict[str, dict[str, Any]] = {}
 
-    def load(self, binding: Dict[str, Any]) -> None:
+    def load(self, binding: dict[str, Any]) -> None:
         rid = binding["requirement_id"]
         self.bindings[rid] = binding
 
-    def get(self, requirement_id: str) -> Optional[Dict[str, Any]]:
+    def get(self, requirement_id: str) -> dict[str, Any] | None:
         return self.bindings.get(requirement_id)
 
-    def all(self) -> List[Dict[str, Any]]:
+    def all(self) -> list[dict[str, Any]]:
         return list(self.bindings.values())
 
 
 # ---------------------------------------------------------------------------
 # Obligation Resolver
 # ---------------------------------------------------------------------------
+
 
 class ObligationResolver:
     """Finds which Binding records apply to a given VerificationRequest.
@@ -337,7 +350,7 @@ class ObligationResolver:
     def __init__(self, registry: BindingRegistry) -> None:
         self.registry = registry
 
-    def resolve(self, request: VerificationRequest) -> List[Dict[str, Any]]:
+    def resolve(self, request: VerificationRequest) -> list[dict[str, Any]]:
         return [b for b in self.registry.all() if b.get("status") == "normative"]
 
 
@@ -345,20 +358,24 @@ class ObligationResolver:
 # GEVP Evaluator (HOW: verification-state machine + convergence)
 # ---------------------------------------------------------------------------
 
+
 class GEVPEvaluator:
-    def evaluate(self, binding: Dict[str, Any], evidence: List[EvidenceRecord]) -> Dict[str, Any]:
+    def evaluate(self, binding: dict[str, Any], evidence: list[EvidenceRecord]) -> dict[str, Any]:
         cond = binding["verification_condition"]
         required_state = cond["required_verification_state"]
 
         if required_state == VerificationState.COMMITTED.value:
             return self._check_convergence(evidence)
-        elif required_state in (VerificationState.VERIFIED.value, VerificationState.VALIDATED.value):
+        elif required_state in (
+            VerificationState.VERIFIED.value,
+            VerificationState.VALIDATED.value,
+        ):
             return {"ok": len(evidence) >= 1, "metrics": {"record_count": len(evidence)}}
         elif required_state == VerificationState.RAW.value:
             return {"ok": True, "metrics": {"record_count": len(evidence)}}
         return {"ok": False, "metrics": {}}
 
-    def _check_convergence(self, evidence: List[EvidenceRecord]) -> Dict[str, Any]:
+    def _check_convergence(self, evidence: list[EvidenceRecord]) -> dict[str, Any]:
         """Convergence per GEVP §10.3-10.4: h > 0.7, f < 0.3, >= 2
         independent Records. Independence per CANON-IND-004 (VEDS §4.6.2):
         see independent_subset()."""
@@ -373,7 +390,7 @@ class GEVPEvaluator:
         }
 
     @staticmethod
-    def convergence(representatives: List[EvidenceRecord]) -> Tuple[bool, float, float]:
+    def convergence(representatives: list[EvidenceRecord]) -> tuple[bool, float, float]:
         """GEVP §10.3: (h > 0.7 and f < 0.3, h, f) over source representatives."""
         thetas = [e.theta for e in representatives]
         h = sum(1 for t in thetas if t >= 0.7) / len(thetas)
@@ -382,8 +399,8 @@ class GEVPEvaluator:
 
     @staticmethod
     def independent_subset(
-        evidence: List[EvidenceRecord], identities: Optional[List[str]] = None
-    ) -> List[EvidenceRecord]:
+        evidence: list[EvidenceRecord], identities: list[str] | None = None
+    ) -> list[EvidenceRecord]:
         """One representative Record per independent source.
 
         CANON-IND-004 requires distinct verifier-id AND distinct provenance
@@ -406,13 +423,13 @@ class GEVPEvaluator:
                 i = parent[i]
             return i
 
-        first_by_key: Dict[tuple, int] = {}
+        first_by_key: dict[tuple, int] = {}
         for i, e in enumerate(evidence):
             for key in (("identity", identities[i]), ("provenance", e.provenance)):
                 j = first_by_key.setdefault(key, i)
                 parent[find(i)] = find(j)
 
-        rep: Dict[int, int] = {}
+        rep: dict[int, int] = {}
         for i, e in enumerate(evidence):
             root = find(i)
             if root not in rep or e.theta < evidence[rep[root]].theta:
@@ -424,6 +441,7 @@ class GEVPEvaluator:
 # VEDS Classifier (WHAT: taxonomy + anti-elevation policy)
 # ---------------------------------------------------------------------------
 
+
 class VEDSClassifier:
     _PRIORITY = [
         EpistemicState.VERIFIED_FACT,
@@ -433,7 +451,9 @@ class VEDSClassifier:
         EpistemicState.RAW,
     ]
 
-    def classify(self, binding: Dict[str, Any], gevp_result: Dict[str, Any]) -> Optional[EpistemicState]:
+    def classify(
+        self, binding: dict[str, Any], gevp_result: dict[str, Any]
+    ) -> EpistemicState | None:
         if not gevp_result.get("ok"):
             return None
         allowed = binding["policy_obligation"].get("allowed_epistemic_states", [])
@@ -447,6 +467,7 @@ class VEDSClassifier:
 # Constraint Evaluator (cross-cutting checks that can only demote a state)
 # ---------------------------------------------------------------------------
 
+
 class ConstraintEvaluator:
     """Evaluates 'constraint' Bindings. These never grant a state on their
     own; they can only cap/demote a state already achieved by a state_gate.
@@ -454,12 +475,12 @@ class ConstraintEvaluator:
 
     def evaluate(
         self,
-        binding: Dict[str, Any],
+        binding: dict[str, Any],
         request: VerificationRequest,
-        achieved_state: Optional[EpistemicState],
-        gate_gevp_metrics: Dict[str, Any],
-        screening: Optional[Tuple[List[Tuple[EvidenceRecord, str]], List[Dict[str, str]]]] = None,
-    ) -> Dict[str, Any]:
+        achieved_state: EpistemicState | None,
+        gate_gevp_metrics: dict[str, Any],
+        screening: tuple[list[tuple[EvidenceRecord, str]], list[dict[str, str]]] | None = None,
+    ) -> dict[str, Any]:
         rid = binding["requirement_id"]
         counted, _ = counted_evidence(request.evidence, screening)
 
@@ -475,7 +496,10 @@ class ConstraintEvaluator:
             if not request.context.get("high_impact"):
                 return {"ok": True, "reason": ""}  # binding not applicable
             ok = all(e.integrity_hash and e.provenance for e in counted)
-            return {"ok": ok, "reason": "" if ok else "high-impact decision lacks strong provenance binding"}
+            return {
+                "ok": ok,
+                "reason": "" if ok else "high-impact decision lacks strong provenance binding",
+            }
 
         if rid == "CANON-SIG-011":
             return self._signed_evidence(achieved_state, screening)
@@ -493,9 +517,9 @@ class ConstraintEvaluator:
 
     @staticmethod
     def _signed_evidence(
-        achieved_state: Optional[EpistemicState],
-        screening: Optional[Tuple[List[Tuple[EvidenceRecord, str]], List[Dict[str, str]]]],
-    ) -> Dict[str, Any]:
+        achieved_state: EpistemicState | None,
+        screening: tuple[list[tuple[EvidenceRecord, str]], list[dict[str, str]]] | None,
+    ) -> dict[str, Any]:
         """CANON-SIG-011: Verified Fact must converge on signed Records from
         independent operators. Caps (never steps) the state at Probabilistic
         Assessment, so it does not stack with CANON-IND-004."""
@@ -512,7 +536,7 @@ class ConstraintEvaluator:
         admissible, _excluded = screening
         records = [e for e, _ in admissible]
         sources = GEVPEvaluator.independent_subset(records, [op for _, op in admissible])
-        metrics: Dict[str, Any] = {
+        metrics: dict[str, Any] = {
             "registry": True,
             "admissible_records": len(records),
             "independent_sources": len(sources),
@@ -536,13 +560,12 @@ class ConstraintEvaluator:
             "metrics": metrics,
         }
 
-
     @staticmethod
     def _signed_result(
-        achieved_state: Optional[EpistemicState],
-        counted_records: List[EvidenceRecord],
-        screening: Optional[Tuple[List[Tuple[EvidenceRecord, str]], List[Dict[str, str]]]],
-    ) -> Dict[str, Any]:
+        achieved_state: EpistemicState | None,
+        counted_records: list[EvidenceRecord],
+        screening: tuple[list[tuple[EvidenceRecord, str]], list[dict[str, str]]] | None,
+    ) -> dict[str, Any]:
         """CANON-RES-012: a Verified Fact needs 2 independent sources whose
         records report result=true and no counted record reporting false.
         Counted records are the admissible ones when a registry is loaded,
@@ -556,40 +579,53 @@ class ConstraintEvaluator:
             counted = [(e, e.verifier_id) for e in counted_records]
         supporting = [(e, op) for e, op in counted if e.result is True]
         contradicting = [e.record_id for e, _ in counted if e.result is False]
-        no_verdict = [e.record_id for e, _ in counted if e.result is not True and e.result is not False]
-        sources = GEVPEvaluator.independent_subset([e for e, _ in supporting], [op for _, op in supporting])
-        metrics: Dict[str, Any] = {
+        no_verdict = [
+            e.record_id for e, _ in counted if e.result is not True and e.result is not False
+        ]
+        sources = GEVPEvaluator.independent_subset(
+            [e for e, _ in supporting], [op for _, op in supporting]
+        )
+        metrics: dict[str, Any] = {
             "supporting_sources": len(sources),
             "contradicting_records": contradicting,
             "no_verdict_records": no_verdict,
         }
         if contradicting:
-            reason = f"{len(contradicting)} record(s) report result=false: the claim is contradicted"
+            reason = (
+                f"{len(contradicting)} record(s) report result=false: the claim is contradicted"
+            )
         elif no_verdict and len(sources) < 2:
-            reason = (f"only {len(sources)} independent source(s) report result=true"
-                      f" ({len(no_verdict)} record(s) report no verdict)")
+            reason = (
+                f"only {len(sources)} independent source(s) report result=true"
+                f" ({len(no_verdict)} record(s) report no verdict)"
+            )
         else:
             reason = ""
-        return {"ok": not reason, "cap": EpistemicState.PROBABILISTIC_ASSESSMENT, "reason": reason,
-                "metrics": metrics}
+        return {
+            "ok": not reason,
+            "cap": EpistemicState.PROBABILISTIC_ASSESSMENT,
+            "reason": reason,
+            "metrics": metrics,
+        }
 
 
 # ---------------------------------------------------------------------------
 # Decision Composer
 # ---------------------------------------------------------------------------
 
+
 class DecisionComposer:
     def compose(
         self,
-        state_gates: List[Dict[str, Any]],
-        constraints: List[Dict[str, Any]],
+        state_gates: list[dict[str, Any]],
+        constraints: list[dict[str, Any]],
         request: VerificationRequest,
-        gevp_results: Dict[str, Dict[str, Any]],
-        classifications: Dict[str, Optional[EpistemicState]],
-        constraint_results: Dict[str, Dict[str, Any]],
-        excluded_evidence: Optional[List[Dict[str, str]]] = None,
-        registry_digest: Optional[str] = None,
-        trust_root_digest: Optional[str] = None,
+        gevp_results: dict[str, dict[str, Any]],
+        classifications: dict[str, EpistemicState | None],
+        constraint_results: dict[str, dict[str, Any]],
+        excluded_evidence: list[dict[str, str]] | None = None,
+        registry_digest: str | None = None,
+        trust_root_digest: str | None = None,
     ) -> DecisionRecord:
         ranked_gates = sorted(
             state_gates,
@@ -599,8 +635,8 @@ class DecisionComposer:
             reverse=True,
         )
 
-        achieved_state: Optional[EpistemicState] = None
-        winning_gate_id: Optional[str] = None
+        achieved_state: EpistemicState | None = None
+        winning_gate_id: str | None = None
         for b in ranked_gates:
             rid = b["requirement_id"]
             state = classifications.get(rid)
@@ -609,7 +645,7 @@ class DecisionComposer:
                 winning_gate_id = rid
                 break
 
-        reasons: List[str] = []
+        reasons: list[str] = []
         if achieved_state is None:
             reasons.append("no state_gate Binding's verification condition was satisfied")
 
@@ -650,8 +686,13 @@ class DecisionComposer:
             status = DecisionStatus.SUCCESS
 
         all_bindings = state_gates + constraints
-        reverse_trace = self._build_reverse_trace(all_bindings, request, classifications, winning_gate_id)
-        c_down = status in (DecisionStatus.SUCCESS, DecisionStatus.DEGRADED) and achieved_state is not None
+        reverse_trace = self._build_reverse_trace(
+            all_bindings, request, classifications, winning_gate_id
+        )
+        c_down = (
+            status in (DecisionStatus.SUCCESS, DecisionStatus.DEGRADED)
+            and achieved_state is not None
+        )
         c_up = winning_gate_id is not None
 
         metrics = {rid: gevp_results[rid].get("metrics", {}) for rid in gevp_results}
@@ -663,7 +704,9 @@ class DecisionComposer:
             status=status,
             evidence_ids=[e.record_id for e in request.evidence],
             convergence_metrics=metrics,
-            canon_trace=[b["canonical_reference"][0] for b in all_bindings if b.get("canonical_reference")],
+            canon_trace=[
+                b["canonical_reference"][0] for b in all_bindings if b.get("canonical_reference")
+            ],
             reverse_trace=reverse_trace,
             reason="; ".join(reasons) if reasons else "All applicable Bindings satisfied",
             c_down=c_down,
@@ -675,11 +718,11 @@ class DecisionComposer:
 
     @staticmethod
     def _build_reverse_trace(
-        bindings: List[Dict[str, Any]],
+        bindings: list[dict[str, Any]],
         request: VerificationRequest,
-        classifications: Dict[str, Optional[EpistemicState]],
-        winning_gate_id: Optional[str],
-    ) -> List[Dict[str, str]]:
+        classifications: dict[str, EpistemicState | None],
+        winning_gate_id: str | None,
+    ) -> list[dict[str, str]]:
         trace = []
         for b in bindings:
             rid = b["requirement_id"]
@@ -703,8 +746,9 @@ class DecisionComposer:
 # Verifier Kernel
 # ---------------------------------------------------------------------------
 
+
 class VerifierKernel:
-    def __init__(self, verifier_registry: Optional[VerifierRegistry] = None) -> None:
+    def __init__(self, verifier_registry: VerifierRegistry | None = None) -> None:
         self.verifier_registry = verifier_registry
         self.registry = BindingRegistry()
         self.resolver = ObligationResolver(self.registry)
@@ -713,7 +757,7 @@ class VerifierKernel:
         self.constraints_eval = ConstraintEvaluator()
         self.composer = DecisionComposer()
 
-    def load_binding(self, binding: Dict[str, Any]) -> None:
+    def load_binding(self, binding: dict[str, Any]) -> None:
         self.registry.load(binding)
 
     def load_verifier_registry(self, registry: VerifierRegistry) -> None:
@@ -723,13 +767,17 @@ class VerifierKernel:
         bindings = self.resolver.resolve(request)
         screening = None
         if self.verifier_registry is not None:
-            screening = screen_evidence(self.verifier_registry, request.artifact_id, request.evidence)
-        state_gates = [b for b in bindings if b.get("kind", "state_gate") == BindingKind.STATE_GATE.value]
+            screening = screen_evidence(
+                self.verifier_registry, request.artifact_id, request.evidence
+            )
+        state_gates = [
+            b for b in bindings if b.get("kind", "state_gate") == BindingKind.STATE_GATE.value
+        ]
         constraints = [b for b in bindings if b.get("kind") == BindingKind.CONSTRAINT.value]
 
         counted, excluded = counted_evidence(request.evidence, screening)
-        gevp_results: Dict[str, Dict[str, Any]] = {}
-        classifications: Dict[str, Optional[EpistemicState]] = {}
+        gevp_results: dict[str, dict[str, Any]] = {}
+        classifications: dict[str, EpistemicState | None] = {}
 
         for b in state_gates:
             rid = b["requirement_id"]
@@ -750,16 +798,25 @@ class VerifierKernel:
                 tentative = state
                 break
 
-        constraint_results: Dict[str, Dict[str, Any]] = {}
+        constraint_results: dict[str, dict[str, Any]] = {}
         for c in constraints:
             rid = c["requirement_id"]
             result = self.constraints_eval.evaluate(c, request, tentative, gevp_results, screening)
             constraint_results[rid] = result
-            gevp_results[rid] = {"metrics": {"constraint_ok": result.get("ok"), **result.get("metrics", {})}}
+            gevp_results[rid] = {
+                "metrics": {"constraint_ok": result.get("ok"), **result.get("metrics", {})}
+            }
 
         return self.composer.compose(
-            state_gates, constraints, request, gevp_results, classifications, constraint_results,
+            state_gates,
+            constraints,
+            request,
+            gevp_results,
+            classifications,
+            constraint_results,
             excluded_evidence=excluded,
             registry_digest=self.verifier_registry.digest if self.verifier_registry else None,
-            trust_root_digest=self.verifier_registry.trust_root_digest if self.verifier_registry else None,
+            trust_root_digest=self.verifier_registry.trust_root_digest
+            if self.verifier_registry
+            else None,
         )

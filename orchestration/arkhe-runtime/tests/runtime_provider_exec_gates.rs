@@ -183,7 +183,24 @@ async fn containment_gate_with_capability_gate_enforces_capabilities() {
         confidence_bps: Some(9_500),
         uncertainty_note: None,
     };
-    let metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker).unwrap();
+    let metrics = arkhe_kernel::AgiAuthorizationMetrics {
+        transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
+            prev: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 900_000,
+                capability_e6: 700_000,
+            },
+            prev_violations: 0,
+            next: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 960_000,
+                utility_e6: 910_000,
+                capability_e6: 750_000,
+            },
+            next_violations: 0,
+        },
+        perturbed: None,
+        rsi_step_delta: None,
+    };
     let decision = runtime
         .authorize_protected_work(
             &store,

@@ -158,9 +158,6 @@ impl VerifiedInference {
 
 struct RouterState {
     chain: InferenceChain,
-    tee_verifier: Arc<dyn TeeVerifierBackend>,
-    zkml_verifier: Arc<ZkmlVerifier>,
-    trusted_afir_keys: Arc<[MlDsa65PublicKey]>,
     replay_guard: Option<AfirReplayGuard>,
 }
 
@@ -170,47 +167,6 @@ pub struct SemanticInferenceRouter {
     trusted_afir_keys: Arc<[MlDsa65PublicKey]>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     state: RwLock<RouterState>,
-}
-
-fn verify_afir_stateless(
-    receipt: &AfirReceipt,
-    trusted_afir_keys: &[MlDsa65PublicKey],
-    session_id: &str,
-    input_digest: &Digest32,
-    output_digest: &Digest32,
-    candidate_root: &Digest32,
-) -> Result<(), RoutingError> {
-    AfirVerifier::verify_offline(receipt, trusted_afir_keys)?;
-
-    if receipt.session_id != session_id {
-        return Err(RoutingError::AfirBindingMismatch {
-            field: "session_id",
-            expected: session_id.to_string(),
-            actual: receipt.session_id.clone(),
-        });
-    }
-    if receipt.input_digest != *input_digest {
-        return Err(RoutingError::AfirBindingMismatch {
-            field: "input_digest",
-            expected: format!("{input_digest:?}"),
-            actual: format!("{:?}", receipt.input_digest),
-        });
-    }
-    if receipt.output_digest != *output_digest {
-        return Err(RoutingError::AfirBindingMismatch {
-            field: "output_digest",
-            expected: format!("{output_digest:?}"),
-            actual: format!("{:?}", receipt.output_digest),
-        });
-    }
-    if receipt.inference_root != *candidate_root {
-        return Err(RoutingError::AfirBindingMismatch {
-            field: "inference_root",
-            expected: format!("{candidate_root:?}"),
-            actual: format!("{:?}", receipt.inference_root),
-        });
-    }
-    Ok(())
 }
 
 fn system_unix_secs() -> u64 {
@@ -242,14 +198,29 @@ impl SemanticInferenceRouter {
 
     pub fn new() -> Self {
         Self {
-            chain: InferenceChain::new(),
             tee_verifier: Arc::new(TeeQuoteVerifier::strict_default()),
             zkml_verifier: Arc::new(ZkmlVerifier::new()),
             trusted_afir_keys: Arc::from([]),
-            replay_guard: None,
             clock: Arc::new(system_unix_secs),
             state: Self::new_state(),
         }
+    }
+
+    /// Cria um roteador configurado com verificação Intel TDX estrita e o backend
+    /// somente-verificador Halo2-KZG BN256 vinculado ao SRS de cerimônia e ao registro de modelos.
+    #[cfg(feature = "zkml-halo2")]
+    pub fn with_halo2_kzg(
+        tee_verifier: impl TeeVerifierBackend + 'static,
+        srs: arkhe_spice::Halo2CeremonySrs,
+        registry: arkhe_spice::Halo2ModelRegistry,
+    ) -> Result<Self, ZkmlError> {
+        Ok(Self {
+            tee_verifier: Arc::new(tee_verifier),
+            zkml_verifier: Arc::new(ZkmlVerifier::halo2_kzg(srs, registry)?),
+            trusted_afir_keys: Arc::from([]),
+            clock: Arc::new(system_unix_secs),
+            state: Self::new_state(),
+        })
     }
 
     /// Cria um roteador configurado com verificação estrita Intel TDX e o backend real RISC0-STARK
@@ -260,23 +231,36 @@ impl SemanticInferenceRouter {
         allowed_image_ids: Vec<Digest32>,
     ) -> Self {
         Self {
-            chain: InferenceChain::new(),
-            tee_verifier: Box::new(tee_verifier),
+            tee_verifier: Arc::new(tee_verifier),
             zkml_verifier: Arc::new(ZkmlVerifier::risc0_stark(allowed_image_ids)),
-            trusted_afir_keys: Vec::new(),
-            replay_guard: None,
+            trusted_afir_keys: Arc::from([]),
             clock: Arc::new(system_unix_secs),
             state: Self::new_state(),
         }
     }
 
+    /// Cria um roteador configurado com verificação Intel TDX e o backend composto
+    /// Halo2-KZG (SRS de cerimônia + registro de modelos) + RISC0-STARK.
+    #[cfg(all(feature = "zkml-halo2", feature = "zkml-risc0"))]
+    pub fn with_composite_zkml(
+        tee_verifier: impl TeeVerifierBackend + 'static,
+        srs: arkhe_spice::Halo2CeremonySrs,
+        registry: arkhe_spice::Halo2ModelRegistry,
+        allowed_image_ids: Vec<Digest32>,
+    ) -> Result<Self, ZkmlError> {
+        Ok(Self {
+            tee_verifier: Arc::new(tee_verifier),
+            zkml_verifier: Arc::new(ZkmlVerifier::composite(srs, registry, allowed_image_ids)?),
+            trusted_afir_keys: Arc::from([]),
+            clock: Arc::new(system_unix_secs),
+            state: Self::new_state(),
+        })
+    }
     pub fn with_verifiers(tee_verifier: TeeQuoteVerifier, zkml_verifier: ZkmlVerifier) -> Self {
         Self {
-            chain: InferenceChain::new(),
             tee_verifier: Arc::new(tee_verifier),
             zkml_verifier: Arc::new(zkml_verifier),
             trusted_afir_keys: Arc::from([]),
-            replay_guard: None,
             clock: Arc::new(system_unix_secs),
             state: Self::new_state(),
         }
@@ -287,11 +271,9 @@ impl SemanticInferenceRouter {
         zkml_verifier: ZkmlVerifier,
     ) -> Self {
         Self {
-            chain: InferenceChain::new(),
             tee_verifier: Arc::new(tee_verifier),
             zkml_verifier: Arc::new(zkml_verifier),
             trusted_afir_keys: Arc::from([]),
-            replay_guard: None,
             clock: Arc::new(system_unix_secs),
             state: Self::new_state(),
         }
@@ -325,16 +307,6 @@ impl SemanticInferenceRouter {
         self
     }
 
-    /// Retorna um [`VerificationContext`] clonável contendo os verificadores e relógio configurados.
-    pub fn verification_context(&self) -> VerificationContext {
-        VerificationContext {
-            tee_verifier: Arc::clone(&self.tee_verifier),
-            zkml_verifier: Arc::clone(&self.zkml_verifier),
-            trusted_afir_keys: Arc::clone(&self.trusted_afir_keys),
-            clock: Arc::clone(&self.clock),
-        }
-    }
-
     /// Computes the candidate `inference_root` for the next step without mutating
     /// the underlying [`InferenceChain`].
     pub fn preview_next_root(&self, input_digest: Digest32, output_digest: Digest32) -> Digest32 {
@@ -364,9 +336,10 @@ impl SemanticInferenceRouter {
         input_digest: Digest32,
         output_digest: Digest32,
     ) -> PreparedVerification {
+        let state = self.read_state();
         PreparedVerification {
-            expected_chain_len: self.chain.len(),
-            candidate_root: self.chain.preview_append_root(input_digest, output_digest),
+            expected_chain_len: state.chain.len(),
+            candidate_root: state.chain.preview_append_root(input_digest, output_digest),
             tee_verifier: Arc::clone(&self.tee_verifier),
             zkml_verifier: Arc::clone(&self.zkml_verifier),
             trusted_afir_keys: Arc::clone(&self.trusted_afir_keys),
@@ -379,33 +352,30 @@ impl SemanticInferenceRouter {
     /// [`RoutingError::StaleChainHead`] se o comprimento da `InferenceChain` tiver mudado desde
     /// [`Self::prepare_verification`], sem mutar a cadeia nem o `replay_guard`.
     pub fn commit_verified(
-        &mut self,
+        &self,
         expected_chain_len: usize,
         input_digest: Digest32,
         output_digest: Digest32,
         verified: VerifiedInference,
     ) -> Result<RoutedInferenceEnvelope, RoutingError> {
-        let is_root_bound = matches!(
-            verified.proof,
-            VerifiedProofArtifact::Afir(_)
-                | VerifiedProofArtifact::Tee(_)
-                | VerifiedProofArtifact::DualTeeZkml { .. }
-        );
-        if is_root_bound && self.chain.len() != expected_chain_len {
+        let is_root_bound = verified.proof.is_root_bound();
+        let mut state = self.write_state();
+
+        if is_root_bound && state.chain.len() != expected_chain_len {
             return Err(RoutingError::StaleChainHead {
                 expected_chain_len,
-                actual_chain_len: self.chain.len(),
+                actual_chain_len: state.chain.len(),
             });
         }
 
         if let VerifiedProofArtifact::Afir(ref receipt) = verified.proof {
-            if let Some(ref mut guard) = self.replay_guard {
+            if let Some(ref mut guard) = state.replay_guard {
                 let now_secs = (self.clock)();
                 guard.check_and_record(receipt, now_secs)?;
             }
         }
 
-        let committed_root = self.chain.append_step(input_digest, output_digest);
+        let committed_root = state.chain.append_step(input_digest, output_digest);
 
         Ok(RoutedInferenceEnvelope {
             route: verified.route,
@@ -413,29 +383,6 @@ impl SemanticInferenceRouter {
             inference_root: committed_root,
             proof: verified.proof,
         })
-    }
-
-    fn verify_afir_bindings(
-        &mut self,
-        receipt: &AfirReceipt,
-        session_id: &str,
-        input_digest: &Digest32,
-        output_digest: &Digest32,
-        candidate_root: &Digest32,
-    ) -> Result<(), RoutingError> {
-        verify_afir_offline_bindings(
-            &self.trusted_afir_keys,
-            receipt,
-            session_id,
-            input_digest,
-            output_digest,
-            candidate_root,
-        )?;
-        if let Some(ref mut guard) = self.replay_guard {
-            let now_secs = (self.clock)();
-            guard.check_and_record(receipt, now_secs)?;
-        }
-        Ok(())
     }
 
     fn commit_verified_step(
@@ -451,8 +398,8 @@ impl SemanticInferenceRouter {
 
         if is_root_bound && state.chain.len() != expected_chain_len {
             return Err(RoutingError::StaleChainHead {
-                expected_len: expected_chain_len,
-                actual_len: state.chain.len(),
+                expected_chain_len,
+                actual_chain_len: state.chain.len(),
             });
         }
 
@@ -480,13 +427,14 @@ impl SemanticInferenceRouter {
         proof: AttestationProof,
     ) -> Result<RoutedInferenceEnvelope, RoutingError> {
         // Fase 1: captura instantânea sob trava curta de leitura
-        let (expected_chain_len, candidate_root) =
-            self.snapshot_candidate_root(input_digest, output_digest);
+        let (candidate_root, expected_chain_len) =
+            self.preview_next_root_with_len(input_digest, output_digest);
 
         // Fase 2: verificação sem manter nenhuma trava
         let (route, verified_artifact, is_root_bound) = match proof {
             AttestationProof::Afir(receipt) => {
-                self.verify_afir_stateless(
+                verify_afir_offline_bindings(
+                    &self.trusted_afir_keys,
                     &receipt,
                     session_id,
                     &input_digest,
@@ -569,9 +517,12 @@ impl SemanticInferenceRouter {
         let candidate_root = prepared.candidate_root();
         let verified =
             verify_prepared_async(prepared, session_id, input_digest, output_digest, proof).await?;
+        let is_root_bound = verified.proof().is_root_bound();
         let envelope =
             self.commit_verified(expected_chain_len, input_digest, output_digest, verified)?;
-        debug_assert_eq!(envelope.inference_root, candidate_root);
+        if is_root_bound {
+            debug_assert_eq!(envelope.inference_root, candidate_root);
+        }
         Ok(envelope)
     }
 
@@ -1201,9 +1152,457 @@ mod tests {
         assert_eq!(router.chain_len(), 1);
     }
 
+    #[cfg(feature = "zkml-halo2")]
+    mod router_halo2_fixture {
+        use arkhe_core::Digest32;
+        use arkhe_spice::halo2_axiom::circuit::{Layouter, SimpleFloorPlanner, Value};
+        use arkhe_spice::halo2_axiom::halo2curves::bn256::{Bn256, Fr, G1Affine};
+        use arkhe_spice::halo2_axiom::plonk::{
+            create_proof, keygen_pk, keygen_vk, Advice, Circuit, Column, ConstraintSystem,
+            Error as PlonkError, Fixed, Instance, Selector,
+        };
+        use arkhe_spice::halo2_axiom::poly::kzg::commitment::{KZGCommitmentScheme, ParamsKZG};
+        use arkhe_spice::halo2_axiom::poly::kzg::multiopen::ProverSHPLONK;
+        use arkhe_spice::halo2_axiom::poly::Rotation;
+        use arkhe_spice::halo2_axiom::transcript::{
+            Blake2bWrite, Challenge255, TranscriptWriterBuffer,
+        };
+        use arkhe_spice::halo2_axiom::SerdeFormat;
+        use arkhe_spice::{
+            encode_halo2_kzg_v3_proof, halo2_public_instances, Halo2CeremonySrs,
+            Halo2ModelArtifact, Halo2ModelRegistry, Halo2VerifiedArtifact, ZkmlProof,
+        };
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+
+        const TEST_K: u32 = 5;
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct LinearParams {
+            pub w0: u64,
+            pub w1: u64,
+            pub bias: u64,
+        }
+
+        impl Default for LinearParams {
+            fn default() -> Self {
+                Self {
+                    w0: 7,
+                    w1: 11,
+                    bias: 5,
+                }
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        pub struct LinearConfig {
+            a: Column<Advice>,
+            b: Column<Advice>,
+            c: Column<Advice>,
+            fixed: Column<Fixed>,
+            s_mac: Selector,
+            instance: Column<Instance>,
+        }
+
+        /// Circuito de teste de camada linear quantizada `y = w0*x0 + w1*x1 + bias`.
+        #[derive(Clone)]
+        pub struct RouterLinearCircuit {
+            pub params: LinearParams,
+            pub x0: u64,
+            pub x1: u64,
+        }
+
+        fn u128_pair_digest(lo: u128, hi: u128) -> Digest32 {
+            let mut b = [0u8; 32];
+            b[..16].copy_from_slice(&lo.to_le_bytes());
+            b[16..].copy_from_slice(&hi.to_le_bytes());
+            Digest32(b)
+        }
+
+        impl RouterLinearCircuit {
+            pub fn digests(
+                params: &LinearParams,
+                x0: u64,
+                x1: u64,
+            ) -> (Digest32, Digest32, Digest32) {
+                let m_lo = (params.w0 as u128) + ((params.w1 as u128) << 32);
+                let m_hi = params.bias as u128;
+                let i_lo = x0 as u128;
+                let i_hi = x1 as u128;
+                let y = (params.w0 as u128) * (x0 as u128)
+                    + (params.w1 as u128) * (x1 as u128)
+                    + (params.bias as u128);
+                let o_lo = y;
+                let o_hi = y + (params.bias as u128);
+                (
+                    u128_pair_digest(m_lo, m_hi),
+                    u128_pair_digest(i_lo, i_hi),
+                    u128_pair_digest(o_lo, o_hi),
+                )
+            }
+        }
+
+        impl Circuit<Fr> for RouterLinearCircuit {
+            type Config = LinearConfig;
+            type FloorPlanner = SimpleFloorPlanner;
+            type Params = LinearParams;
+
+            fn without_witnesses(&self) -> Self {
+                Self {
+                    params: self.params.clone(),
+                    x0: 0,
+                    x1: 0,
+                }
+            }
+
+            fn params(&self) -> Self::Params {
+                self.params.clone()
+            }
+
+            fn configure_with_params(
+                meta: &mut ConstraintSystem<Fr>,
+                _params: Self::Params,
+            ) -> Self::Config {
+                let a = meta.advice_column();
+                let b = meta.advice_column();
+                let c = meta.advice_column();
+                let fixed = meta.fixed_column();
+                let instance = meta.instance_column();
+                let s_mac = meta.selector();
+
+                meta.enable_equality(a);
+                meta.enable_equality(b);
+                meta.enable_equality(c);
+                meta.enable_equality(fixed);
+                meta.enable_equality(instance);
+
+                // c = a * fixed + b
+                meta.create_gate("linear_mac", |meta| {
+                    let s = meta.query_selector(s_mac);
+                    let a = meta.query_advice(a, Rotation::cur());
+                    let b = meta.query_advice(b, Rotation::cur());
+                    let c = meta.query_advice(c, Rotation::cur());
+                    let f = meta.query_fixed(fixed, Rotation::cur());
+                    vec![s * (a * f + b - c)]
+                });
+
+                LinearConfig {
+                    a,
+                    b,
+                    c,
+                    fixed,
+                    s_mac,
+                    instance,
+                }
+            }
+
+            fn configure(meta: &mut ConstraintSystem<Fr>) -> Self::Config {
+                Self::configure_with_params(meta, Self::Params::default())
+            }
+
+            fn synthesize(
+                &self,
+                config: Self::Config,
+                mut layouter: impl Layouter<Fr>,
+            ) -> Result<(), PlonkError> {
+                let cells = layouter.assign_region(
+                    || "router_linear_layer",
+                    |mut region| {
+                        let w0 = Fr::from(self.params.w0);
+                        let w1 = Fr::from(self.params.w1);
+                        let bias = Fr::from(self.params.bias);
+                        let x0 = Fr::from(self.x0);
+                        let x1 = Fr::from(self.x1);
+
+                        // Row 0: t0 = x0 * w0 + bias
+                        config.s_mac.enable(&mut region, 0)?;
+                        let x0_c = region.assign_advice(config.a, 0, Value::known(x0));
+                        let b0_c = region.assign_advice(config.b, 0, Value::known(bias));
+                        let bias_fixed = region.assign_fixed(config.fixed, 4, bias);
+                        region.constrain_equal(b0_c.cell(), bias_fixed);
+                        region.assign_fixed(config.fixed, 0, w0);
+                        let t0_val = x0 * w0 + bias;
+                        let t0 = region.assign_advice(config.c, 0, Value::known(t0_val));
+
+                        // Row 1: y = x1 * w1 + t0
+                        config.s_mac.enable(&mut region, 1)?;
+                        let x1_c = region.assign_advice(config.a, 1, Value::known(x1));
+                        t0.copy_advice(&mut region, config.b, 1);
+                        region.assign_fixed(config.fixed, 1, w1);
+                        let y_val = x1 * w1 + t0_val;
+                        let y_c = region.assign_advice(config.c, 1, Value::known(y_val));
+
+                        // Row 2: o_hi = y * 1 + bias
+                        config.s_mac.enable(&mut region, 2)?;
+                        y_c.copy_advice(&mut region, config.a, 2);
+                        b0_c.copy_advice(&mut region, config.b, 2);
+                        region.assign_fixed(config.fixed, 2, Fr::one());
+                        let o_hi_c = region.assign_advice(config.c, 2, Value::known(y_val + bias));
+
+                        let m_lo =
+                            region.assign_fixed(config.fixed, 3, w0 + Fr::from(1u64 << 32) * w1);
+
+                        Ok([
+                            m_lo,
+                            bias_fixed,
+                            x0_c.cell(),
+                            x1_c.cell(),
+                            y_c.cell(),
+                            o_hi_c.cell(),
+                        ])
+                    },
+                )?;
+                for (row, cell) in cells.into_iter().enumerate() {
+                    layouter.constrain_instance(cell, config.instance, row);
+                }
+                Ok(())
+            }
+        }
+
+        pub fn build_verified_fixture(
+            params: LinearParams,
+            x0: u64,
+            x1: u64,
+        ) -> (
+            Halo2CeremonySrs,
+            Halo2ModelRegistry,
+            ZkmlProof,
+            Digest32,
+            Digest32,
+            Digest32,
+        ) {
+            let rng = StdRng::from_seed([0x77; 32]);
+            let params_kzg = ParamsKZG::<Bn256>::setup(TEST_K, rng);
+            let mut srs_bytes = Vec::new();
+            params_kzg
+                .write_custom(&mut srs_bytes, SerdeFormat::RawBytes)
+                .unwrap();
+            let srs_digest = Halo2ModelArtifact::compute_srs_digest(&srs_bytes);
+            let srs = Halo2CeremonySrs::from_bytes(&srs_bytes, srs_digest).unwrap();
+
+            let empty = RouterLinearCircuit {
+                params: params.clone(),
+                x0: 0,
+                x1: 0,
+            };
+            let vk = keygen_vk(&params_kzg, &empty).unwrap();
+            let vk_bytes = vk.to_bytes(SerdeFormat::RawBytes);
+            let vk_digest = Halo2ModelArtifact::compute_vk_digest(&vk_bytes);
+            let pk = keygen_pk(&params_kzg, vk, &empty).unwrap();
+
+            let (model_commitment, in_d, out_d) = RouterLinearCircuit::digests(&params, x0, x1);
+            let artifact = Halo2ModelArtifact {
+                model_commitment,
+                vk_digest,
+                vk_bytes,
+                circuit_k: TEST_K,
+                srs_digest,
+            };
+            let verified = Halo2VerifiedArtifact::from_artifact::<RouterLinearCircuit>(
+                &artifact,
+                params.clone(),
+            )
+            .unwrap();
+            let registry = Halo2ModelRegistry::new(vec![verified]).unwrap();
+
+            let circuit = RouterLinearCircuit { params, x0, x1 };
+            let instances = halo2_public_instances(&model_commitment, &in_d, &out_d);
+            let instance_slices: &[&[Fr]] = &[&instances];
+            let mut transcript = Blake2bWrite::<_, G1Affine, Challenge255<_>>::init(Vec::new());
+            create_proof::<
+                KZGCommitmentScheme<Bn256>,
+                ProverSHPLONK<'_, Bn256>,
+                Challenge255<G1Affine>,
+                _,
+                Blake2bWrite<Vec<u8>, G1Affine, Challenge255<G1Affine>>,
+                _,
+            >(
+                &params_kzg,
+                &pk,
+                &[circuit],
+                &[instance_slices],
+                StdRng::from_seed([0x88; 32]),
+                &mut transcript,
+            )
+            .unwrap();
+            let proof =
+                encode_halo2_kzg_v3_proof(model_commitment, vk_digest, &transcript.finalize())
+                    .unwrap();
+
+            (srs, registry, proof, model_commitment, in_d, out_d)
+        }
+    }
+
+    #[cfg(feature = "zkml-halo2")]
+    #[tokio::test]
+    async fn dual_tee_zkml_enforces_both_layers_and_accepts_valid_composite_proof() {
+        let (srs, registry, valid_zkml, _model_commit, in_d, out_d) =
+            router_halo2_fixture::build_verified_fixture(
+                router_halo2_fixture::LinearParams::default(),
+                4,
+                9,
+            );
+        let router =
+            SemanticInferenceRouter::with_halo2_kzg(TestVerifiedTdxBackend, srs.clone(), registry)
+                .expect("router Halo2 deve inicializar");
+        let candidate_root = router.preview_next_root(in_d, out_d);
+
+        let valid_tee = TeeQuote {
+            vendor: INTEL_TDX_VENDOR.into(),
+            enclave_measurement: arkhe_core::hash_blake3(b"mrtd"),
+            report_data: candidate_root,
+            raw_quote: b"VALID_TEST_TDX_QUOTE".to_vec(),
+        };
+
+        // Registro vazio DEVE falhar de forma fechada mesmo com TEE válido + prova Halo2-KZG válida
+        let empty_registry_router = SemanticInferenceRouter::with_halo2_kzg(
+            TestVerifiedTdxBackend,
+            srs.clone(),
+            arkhe_spice::Halo2ModelRegistry::empty(),
+        )
+        .expect("router vazio inicializa em modo fail-closed");
+        assert!(matches!(
+            empty_registry_router
+                .route_critical_inference_async(
+                    "sess-crit",
+                    in_d,
+                    out_d,
+                    AttestationProof::DualTeeZkml {
+                        tee_quote: valid_tee.clone(),
+                        zkml_proof: valid_zkml.clone(),
+                    }
+                )
+                .await,
+            Err(RoutingError::ZkmlVerification(
+                ZkmlError::VerificationFailed { .. }
+            ))
+        ));
+        assert_eq!(empty_registry_router.chain_len(), 0);
+
+        // Prova de camada única (TEE ou ZKML isolado) DEVE ser rejeitada na rota crítica
+        assert!(matches!(
+            router
+                .route_critical_inference_async(
+                    "sess-crit",
+                    in_d,
+                    out_d,
+                    AttestationProof::Tee(valid_tee.clone())
+                )
+                .await,
+            Err(RoutingError::CriticalRouteRequiresDualProof)
+        ));
+        assert!(matches!(
+            router
+                .route_critical_inference_async(
+                    "sess-crit",
+                    in_d,
+                    out_d,
+                    AttestationProof::Zkml(valid_zkml.clone())
+                )
+                .await,
+            Err(RoutingError::CriticalRouteRequiresDualProof)
+        ));
+        assert_eq!(router.chain_len(), 0);
+
+        // TEE válido + ZKML adulterado DEVE falhar de forma fechada sem mutar a cadeia
+        let mut bad_zkml = valid_zkml.clone();
+        let last_idx = bad_zkml.proof_bytes.len() - 1;
+        bad_zkml.proof_bytes[last_idx] ^= 0xFF;
+        assert!(matches!(
+            router
+                .route_critical_inference_async(
+                    "sess-crit-halo2",
+                    in_d,
+                    out_d,
+                    AttestationProof::DualTeeZkml {
+                        tee_quote: valid_tee.clone(),
+                        zkml_proof: bad_zkml,
+                    }
+                )
+                .await,
+            Err(RoutingError::ZkmlVerification(_))
+        ));
+        assert_eq!(router.chain_len(), 0);
+
+        // TEE forjado + ZKML válido DEVE falhar de forma fechada sem mutar a cadeia
+        let mut bad_tee = valid_tee.clone();
+        bad_tee.raw_quote = b"FORGED_TDX".to_vec();
+        assert!(matches!(
+            router
+                .route_critical_inference_async(
+                    "sess-crit",
+                    in_d,
+                    out_d,
+                    AttestationProof::DualTeeZkml {
+                        tee_quote: bad_tee,
+                        zkml_proof: valid_zkml.clone(),
+                    }
+                )
+                .await,
+            Err(RoutingError::TeeVerification(_))
+        ));
+        assert_eq!(router.chain_len(), 0);
+
+        // Registro com outro modelo não vinculado ao model_commitment da prova DEVE falhar
+        let (other_srs, other_registry, _, _, _, _) = router_halo2_fixture::build_verified_fixture(
+            router_halo2_fixture::LinearParams {
+                w0: 2,
+                w1: 3,
+                bias: 1,
+            },
+            4,
+            9,
+        );
+        let untrusted_model_router = SemanticInferenceRouter::with_halo2_kzg(
+            TestVerifiedTdxBackend,
+            other_srs,
+            other_registry,
+        )
+        .expect("router com outro modelo inicializa");
+        assert!(matches!(
+            untrusted_model_router
+                .route_critical_inference_async(
+                    "sess-crit",
+                    in_d,
+                    out_d,
+                    AttestationProof::DualTeeZkml {
+                        tee_quote: valid_tee.clone(),
+                        zkml_proof: valid_zkml.clone(),
+                    }
+                )
+                .await,
+            Err(RoutingError::ZkmlVerification(
+                ZkmlError::VerificationFailed { .. }
+            ))
+        ));
+        assert_eq!(untrusted_model_router.chain_len(), 0);
+
+        // TEE válido + prova real Halo2-KZG v3 válida DEVE ter sucesso e avançar a cadeia
+        let env = router
+            .route_critical_inference_async(
+                "sess-crit",
+                in_d,
+                out_d,
+                AttestationProof::DualTeeZkml {
+                    tee_quote: valid_tee,
+                    zkml_proof: valid_zkml,
+                },
+            )
+            .await
+            .expect("valid DualTeeZkml proof must succeed");
+
+        assert_eq!(env.route, ProvenanceRoute::DualTeeZkml);
+        assert_eq!(env.inference_root, candidate_root);
+        assert!(matches!(
+            env.proof,
+            VerifiedProofArtifact::DualTeeZkml { .. }
+        ));
+        assert_eq!(router.chain_len(), 1);
+    }
+
     #[tokio::test]
     async fn dual_tee_zkml_rejects_halo2_kzg_and_single_layer_proofs_without_mutating_chain() {
-        let mut router =
+        let router =
             SemanticInferenceRouter::with_backends(TestVerifiedTdxBackend, ZkmlVerifier::new());
         let in_d = arkhe_core::hash_blake3(b"critical-prompt");
         let out_d = arkhe_core::hash_blake3(b"critical-completion");
@@ -1314,12 +1713,81 @@ mod tests {
         assert_eq!(router.chain_len(), 0);
     }
 
+    #[cfg(all(feature = "zkml-halo2", feature = "zkml-risc0"))]
+    #[tokio::test]
+    async fn dual_tee_zkml_composite_router_enforces_both_proof_systems() {
+        let (srs, registry, valid_halo2, model_commit, in_d, out_d) =
+            router_halo2_fixture::build_verified_fixture(
+                router_halo2_fixture::LinearParams::default(),
+                5,
+                6,
+            );
+        let allowed_image_id = arkhe_core::hash_blake3(b"risc0-guest-image");
+        let router = SemanticInferenceRouter::with_composite_zkml(
+            TestVerifiedTdxBackend,
+            srs,
+            registry,
+            vec![allowed_image_id],
+        )
+        .expect("roteador composto deve inicializar");
+
+        let candidate_root = router.preview_next_root(in_d, out_d);
+
+        let valid_tee = TeeQuote {
+            vendor: INTEL_TDX_VENDOR.into(),
+            enclave_measurement: arkhe_core::hash_blake3(b"mrtd"),
+            report_data: candidate_root,
+            raw_quote: b"VALID_TEST_TDX_QUOTE".to_vec(),
+        };
+
+        // 1. Selo RISC0 forjado é rejeitado sem mutar a cadeia.
+        let forged_risc0 = ZkmlProof {
+            proof_system: arkhe_spice::RISC0_PROOF_SYSTEM.into(),
+            model_commitment: model_commit,
+            proof_bytes: b"ARKHE-RISC0-v1forged".to_vec(),
+        };
+        assert!(matches!(
+            router
+                .route_critical_inference_async(
+                    "sess-comp-bad-risc0",
+                    in_d,
+                    out_d,
+                    AttestationProof::DualTeeZkml {
+                        tee_quote: valid_tee.clone(),
+                        zkml_proof: forged_risc0,
+                    }
+                )
+                .await,
+            Err(RoutingError::ZkmlVerification(
+                ZkmlError::VerificationFailed { .. }
+            ))
+        ));
+        assert_eq!(router.chain_len(), 0);
+
+        // 2. Prova Halo2-KZG BN256 real com TEE válido é aceita e avança a cadeia.
+        let env = router
+            .route_critical_inference_async(
+                "sess-comp-ok-halo2",
+                in_d,
+                out_d,
+                AttestationProof::DualTeeZkml {
+                    tee_quote: valid_tee,
+                    zkml_proof: valid_halo2,
+                },
+            )
+            .await
+            .expect("roteador composto deve aceitar DualTeeZkml com Halo2-KZG real");
+        assert_eq!(env.route, ProvenanceRoute::DualTeeZkml);
+        assert_eq!(env.inference_root, candidate_root);
+        assert_eq!(router.chain_len(), 1);
+    }
+
     #[cfg(feature = "zkml-risc0")]
     #[tokio::test]
     async fn dual_tee_zkml_risc0_router_rejects_halo2_kzg_and_empty_allowlist_without_mutating_chain(
     ) {
         let allowed_image_id = arkhe_core::hash_blake3(b"risc0-guest-image");
-        let mut router = SemanticInferenceRouter::with_risc0_stark(
+        let router = SemanticInferenceRouter::with_risc0_stark(
             TestVerifiedTdxBackend,
             vec![allowed_image_id],
         );
@@ -1361,7 +1829,7 @@ mod tests {
         assert_eq!(router.chain_len(), 0);
 
         // 2. Lista de permissões vazia de image_id falha de forma fechada sem mutar a cadeia.
-        let mut empty_allowlist_router =
+        let empty_allowlist_router =
             SemanticInferenceRouter::with_risc0_stark(TestVerifiedTdxBackend, vec![]);
         let forged_risc0 = ZkmlProof {
             proof_system: arkhe_spice::RISC0_PROOF_SYSTEM.into(),

@@ -11,6 +11,7 @@ O que este runner garante, e que um log comum nao garante:
 
 Uso: python -I -B executar.py [--plano execucao/plano.json] [--base .]
 """
+
 from __future__ import annotations
 
 import argparse
@@ -47,6 +48,7 @@ def sha256_bytes(b: bytes) -> str:
 
 
 # --- ferramentas: lista fixa, nenhuma delas executa conteudo -----------------
+
 
 def _resolver(base: Path, caminho: str) -> Path:
     alvo = (base / caminho).resolve()
@@ -106,8 +108,9 @@ def main() -> int:
     ap.add_argument("--plano", default="execucao/plano.json")
     ap.add_argument("--base", default=".")
     ap.add_argument("--captura", default="execucao/captura")
-    ap.add_argument("--delegacao", default="",
-                    help="decisao do gate de delegacao; sem permissao, nada executa")
+    ap.add_argument(
+        "--delegacao", default="", help="decisao do gate de delegacao; sem permissao, nada executa"
+    )
     args = ap.parse_args()
 
     base = Path(args.base).resolve()
@@ -124,9 +127,12 @@ def main() -> int:
             for r in decisao.get("razoes_da_recusa", []):
                 print("  " + r)
             return 4
-        fora = [p.get("recurso") for p in plano["passos"]
-                if p.get("recurso")
-                and p["recurso"] not in (decisao.get("escopo") or {}).get("recursos", [])]
+        fora = [
+            p.get("recurso")
+            for p in plano["passos"]
+            if p.get("recurso")
+            and p["recurso"] not in (decisao.get("escopo") or {}).get("recursos", [])
+        ]
         if fora:
             print("plano pede recurso fora do escopo delegado: " + ", ".join(sorted(set(fora))))
             return 4
@@ -157,12 +163,19 @@ def main() -> int:
     oraculo = permissao.Oraculo(relogio)
     principal = plano.get("principal", "operador")
     for concessao in plano.get("permissoes_iniciais", []):
-        oraculo.conceder(principal, concessao["recurso"],
-                         papel=concessao.get("papel", "leitor"),
-                         sensibilidade=concessao.get("sensibilidade", 1))
+        oraculo.conceder(
+            principal,
+            concessao["recurso"],
+            papel=concessao.get("papel", "leitor"),
+            sensibilidade=concessao.get("sensibilidade", 1),
+        )
     for agendado in plano.get("eventos_agendados", []):
-        oraculo.agendar(principal, agendado["recurso"], agendado["tipo"],
-                        em=relogio.agora() + agendado["em_segundos"])
+        oraculo.agendar(
+            principal,
+            agendado["recurso"],
+            agendado["tipo"],
+            em=relogio.agora() + agendado["em_segundos"],
+        )
     if plano.get("evento_retroativo"):
         ev = plano["evento_retroativo"]
         oraculo.mudar_retroativo(principal, ev["recurso"], ev["efetivo_em"])
@@ -177,43 +190,78 @@ def main() -> int:
         ferramenta, efeito_declarado = FERRAMENTAS.get(passo["ferramenta"], (None, None))
         entrada = json.dumps(passo["argumentos"], ensure_ascii=False, sort_keys=True)
         linha = {
-            "id": passo["id"], "ferramenta": passo["ferramenta"],
-            "efeito": passo["efeito"], "papel": passo["papel"],
+            "id": passo["id"],
+            "ferramenta": passo["ferramenta"],
+            "efeito": passo["efeito"],
+            "papel": passo["papel"],
             "proposito": passo["proposito"],
-            "entrada": entrada, "sha256_entrada": sha256_bytes(entrada.encode("utf-8")),
+            "entrada": entrada,
+            "sha256_entrada": sha256_bytes(entrada.encode("utf-8")),
         }
 
         if ferramenta is None:
-            linha.update({"estado": "recusado", "motivo": "ferramenta fora da lista fixa",
-                          "sha256_observacao": None, "bytes": 0, "arquivo": None})
+            linha.update(
+                {
+                    "estado": "recusado",
+                    "motivo": "ferramenta fora da lista fixa",
+                    "sha256_observacao": None,
+                    "bytes": 0,
+                    "arquivo": None,
+                }
+            )
             registros.append(linha)
             continue
         if passo["efeito"] != efeito_declarado:
-            linha.update({"estado": "recusado",
-                          "motivo": "efeito declarado (" + passo["efeito"]
-                                    + ") difere do efeito da ferramenta ("
-                                    + str(efeito_declarado) + ")",
-                          "sha256_observacao": None, "bytes": 0, "arquivo": None})
+            linha.update(
+                {
+                    "estado": "recusado",
+                    "motivo": "efeito declarado ("
+                    + passo["efeito"]
+                    + ") difere do efeito da ferramenta ("
+                    + str(efeito_declarado)
+                    + ")",
+                    "sha256_observacao": None,
+                    "bytes": 0,
+                    "arquivo": None,
+                }
+            )
             registros.append(linha)
             continue
 
         if passo["efeito"] == "escrita":
             chave_idem = passo.get("chave_idempotencia")
             if not chave_idem:
-                linha.update({"estado": "recusado",
-                              "motivo": "passo de escrita sem chave de idempotencia",
-                              "sha256_observacao": None, "bytes": 0, "arquivo": None})
+                linha.update(
+                    {
+                        "estado": "recusado",
+                        "motivo": "passo de escrita sem chave de idempotencia",
+                        "sha256_observacao": None,
+                        "bytes": 0,
+                        "arquivo": None,
+                    }
+                )
                 registros.append(linha)
                 continue
             linha["chave_idempotencia"] = chave_idem
             if chave_idem in livro:
-                obs = ("efeito ja aplicado sob a chave " + chave_idem + " em "
-                       + livro[chave_idem]["run_id"] + "; nao reaplicado\n").encode("utf-8")
+                obs = (
+                    "efeito ja aplicado sob a chave "
+                    + chave_idem
+                    + " em "
+                    + livro[chave_idem]["run_id"]
+                    + "; nao reaplicado\n"
+                ).encode("utf-8")
                 arq = destino / "bruto" / (passo["id"] + ".bin")
                 arq.write_bytes(obs)
-                linha.update({"estado": "repetido", "motivo": "chave ja aplicada",
-                              "sha256_observacao": sha256_bytes(obs),
-                              "bytes": len(obs), "arquivo": "bruto/" + arq.name})
+                linha.update(
+                    {
+                        "estado": "repetido",
+                        "motivo": "chave ja aplicada",
+                        "sha256_observacao": sha256_bytes(obs),
+                        "bytes": len(obs),
+                        "arquivo": "bruto/" + arq.name,
+                    }
+                )
                 registros.append(linha)
                 continue
 
@@ -223,11 +271,18 @@ def main() -> int:
         if recurso:
             tokens["T1"] = token(recurso, "T1")
             if tokens["T1"]["veredicto"] == "nega":
-                linha.update({"estado": "recusado",
-                              "estado_permissao": "revogado_antes_do_uso",
-                              "recurso": recurso, "tokens": tokens,
-                              "motivo": "T1 negou: sem permissao para recuperar",
-                              "sha256_observacao": None, "bytes": 0, "arquivo": None})
+                linha.update(
+                    {
+                        "estado": "recusado",
+                        "estado_permissao": "revogado_antes_do_uso",
+                        "recurso": recurso,
+                        "tokens": tokens,
+                        "motivo": "T1 negou: sem permissao para recuperar",
+                        "sha256_observacao": None,
+                        "bytes": 0,
+                        "arquivo": None,
+                    }
+                )
                 registros.append(linha)
                 continue
 
@@ -261,14 +316,16 @@ def main() -> int:
                 alvo = _resolver(base, item["caminho"])
                 bruto_arq = alvo.read_bytes() if alvo.is_file() else b""
                 registro_cand = {
-                    "id": item["id"], "caminho": item["caminho"],
+                    "id": item["id"],
+                    "caminho": item["caminho"],
                     "sha256_arquivo": sha256_bytes(bruto_arq) if bruto_arq else None,
                     "fornecido": bool(item.get("fornecido")),
                     "motivo_descarte": item.get("motivo_descarte", ""),
                 }
                 if item.get("fornecido"):
-                    cabecalho = ("--- " + item["id"] + " " + item["caminho"]
-                                 + " ---" + chr(10)).encode("utf-8")
+                    cabecalho = (
+                        "--- " + item["id"] + " " + item["caminho"] + " ---" + chr(10)
+                    ).encode("utf-8")
                     pos = observacao.find(cabecalho, cursor)
                     inicio_bytes = pos + len(cabecalho)
                     prox = observacao.find(b"--- ", inicio_bytes)
@@ -278,20 +335,26 @@ def main() -> int:
                     sha_bloco = sha256_bytes(bloco)
                     diferenca = ""
                     if bruto_arq and sha_bloco != sha256_bytes(bruto_arq):
-                        diferenca = ("bloco difere do arquivo: "
-                                     + str(len(bloco)) + " bytes contra "
-                                     + str(len(bruto_arq))
-                                     + "; nova linha final acrescentada na montagem"
-                                     if not bruto_arq.endswith(b"\n")
-                                     else "bloco difere do arquivo em " + str(
-                                         abs(len(bloco) - len(bruto_arq))) + " bytes")
-                    registro_cand.update({
-                        "linha_inicio": observacao[:inicio_bytes].count(b"\n") + 1,
-                        "linha_fim": observacao[:fim_bytes].count(b"\n"),
-                        "bytes_fornecidos": len(bloco),
-                        "sha256_fornecido": sha_bloco,
-                        "diferenca_em_relacao_ao_arquivo": diferenca,
-                    })
+                        diferenca = (
+                            "bloco difere do arquivo: "
+                            + str(len(bloco))
+                            + " bytes contra "
+                            + str(len(bruto_arq))
+                            + "; nova linha final acrescentada na montagem"
+                            if not bruto_arq.endswith(b"\n")
+                            else "bloco difere do arquivo em "
+                            + str(abs(len(bloco) - len(bruto_arq)))
+                            + " bytes"
+                        )
+                    registro_cand.update(
+                        {
+                            "linha_inicio": observacao[:inicio_bytes].count(b"\n") + 1,
+                            "linha_fim": observacao[:fim_bytes].count(b"\n"),
+                            "bytes_fornecidos": len(bloco),
+                            "sha256_fornecido": sha_bloco,
+                            "diferenca_em_relacao_ao_arquivo": diferenca,
+                        }
+                    )
                 candidatos.append(registro_cand)
             linha["recuperacao"] = {
                 "candidatos": candidatos,
@@ -317,22 +380,31 @@ def main() -> int:
                     else:
                         estado_permissao = "exportado"
 
-        linha.update({"estado": estado, "motivo": motivo,
-                      "sha256_observacao": sha256_bytes(observacao),
-                      "sha256_alvo": sha_alvo,
-                      "bytes": len(observacao), "arquivo": "bruto/" + arq.name,
-                      "segredos_detectados": sorted({rot for rot, pad in PADROES_SEGREDO
-                                                    if pad.encode("utf-8") in observacao})})
+        linha.update(
+            {
+                "estado": estado,
+                "motivo": motivo,
+                "sha256_observacao": sha256_bytes(observacao),
+                "sha256_alvo": sha_alvo,
+                "bytes": len(observacao),
+                "arquivo": "bruto/" + arq.name,
+                "segredos_detectados": sorted(
+                    {rot for rot, pad in PADROES_SEGREDO if pad.encode("utf-8") in observacao}
+                ),
+            }
+        )
         if recurso:
-            linha.update({"recurso": recurso, "tokens": tokens,
-                          "estado_permissao": estado_permissao})
+            linha.update(
+                {"recurso": recurso, "tokens": tokens, "estado_permissao": estado_permissao}
+            )
         else:
             linha["estado_permissao"] = "sem_recurso"
         registros.append(linha)
 
         if passo["efeito"] == "escrita" and estado == "executado":
             livro[passo["chave_idempotencia"]] = {
-                "run_id": run_id, "passo": passo["id"],
+                "run_id": run_id,
+                "passo": passo["id"],
                 "sha256_observacao": linha["sha256_observacao"],
             }
 
@@ -348,48 +420,77 @@ def main() -> int:
     # na captura e nunca no registro compartilhavel.
     if decisao is not None:
         (destino / "delegacao.json").write_text(
-            json.dumps(decisao, ensure_ascii=False, indent=2), encoding="utf-8")
+            json.dumps(decisao, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
 
-    (destino / "permissoes.json").write_text(json.dumps({
-        "_nota": "Chave local do emissor de tokens. Prova que os tokens sairam deste "
-                 "oraculo. Nao e raiz de confianca e nao identifica ninguem.",
-        "principal": principal, "emissor": oraculo.emissor,
-        "emissor_chave_id": oraculo.chave_id,
-        "segredo_hex": oraculo.segredo.hex(),
-        "relogio_inicial": plano.get("relogio_inicial", 1000),
-        "relogio_final": relogio.agora(),
-        "avanco_por_estagio": avanco,
-        "eventos": oraculo.eventos(),
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    (destino / "permissoes.json").write_text(
+        json.dumps(
+            {
+                "_nota": "Chave local do emissor de tokens. Prova que os tokens sairam deste "
+                "oraculo. Nao e raiz de confianca e nao identifica ninguem.",
+                "principal": principal,
+                "emissor": oraculo.emissor,
+                "emissor_chave_id": oraculo.chave_id,
+                "segredo_hex": oraculo.segredo.hex(),
+                "relogio_inicial": plano.get("relogio_inicial", 1000),
+                "relogio_final": relogio.agora(),
+                "avanco_por_estagio": avanco,
+                "eventos": oraculo.eventos(),
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
     (destino / "plano.json").write_bytes(plano_bruto)
-    (destino / "meta.json").write_text(json.dumps({
-        "run_id": run_id, "tentativa": tentativa, "sha256_plano": hash_plano,
-        "tarefa": plano["tarefa"], "executor": plano["executor"],
-        "base": str(base), "passos": len(registros),
-        "executados": sum(1 for r in registros if r["estado"] == "executado"),
-        "repetidos": sum(1 for r in registros if r["estado"] == "repetido"),
-        "recusados": sum(1 for r in registros if r["estado"] == "recusado"),
-        "falhos": sum(1 for r in registros if r["estado"] == "falhou"),
-        "principal": principal,
-        "chave_registro_id": chave["chave_id"],
-        "emissor_chave_id": oraculo.chave_id,
-        "estados_de_permissao": sorted({r.get("estado_permissao", "sem_recurso")
-                                        for r in registros}),
-        "reexecucao_possivel": True,
-        "delegacao_id": (decisao or {}).get("delegacao_id"),
-        "delegacao_decidida_em": (decisao or {}).get("decidido_em"),
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    (destino / "meta.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "tentativa": tentativa,
+                "sha256_plano": hash_plano,
+                "tarefa": plano["tarefa"],
+                "executor": plano["executor"],
+                "base": str(base),
+                "passos": len(registros),
+                "executados": sum(1 for r in registros if r["estado"] == "executado"),
+                "repetidos": sum(1 for r in registros if r["estado"] == "repetido"),
+                "recusados": sum(1 for r in registros if r["estado"] == "recusado"),
+                "falhos": sum(1 for r in registros if r["estado"] == "falhou"),
+                "principal": principal,
+                "chave_registro_id": chave["chave_id"],
+                "emissor_chave_id": oraculo.chave_id,
+                "estados_de_permissao": sorted(
+                    {r.get("estado_permissao", "sem_recurso") for r in registros}
+                ),
+                "reexecucao_possivel": True,
+                "delegacao_id": (decisao or {}).get("delegacao_id"),
+                "delegacao_decidida_em": (decisao or {}).get("decidido_em"),
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
     livro_path.write_text(json.dumps(livro, ensure_ascii=False, indent=2), encoding="utf-8")
 
     perms = [r for r in registros if r.get("estado_permissao", "sem_recurso") != "sem_recurso"]
     if perms:
-        print("permissao: " + ", ".join(
-            r["id"] + "=" + r["estado_permissao"] for r in perms))
-    print(run_id + ": " + str(len(registros)) + " passos, "
-          + str(sum(1 for r in registros if r["estado"] == "executado")) + " executados, "
-          + str(sum(1 for r in registros if r["estado"] == "repetido")) + " repetidos, "
-          + str(sum(1 for r in registros if r["estado"] == "recusado")) + " recusados, "
-          + str(sum(1 for r in registros if r["estado"] == "falhou")) + " falhos")
+        print("permissao: " + ", ".join(r["id"] + "=" + r["estado_permissao"] for r in perms))
+    print(
+        run_id
+        + ": "
+        + str(len(registros))
+        + " passos, "
+        + str(sum(1 for r in registros if r["estado"] == "executado"))
+        + " executados, "
+        + str(sum(1 for r in registros if r["estado"] == "repetido"))
+        + " repetidos, "
+        + str(sum(1 for r in registros if r["estado"] == "recusado"))
+        + " recusados, "
+        + str(sum(1 for r in registros if r["estado"] == "falhou"))
+        + " falhos"
+    )
     print("captura crua em " + str(destino))
     return 0
 

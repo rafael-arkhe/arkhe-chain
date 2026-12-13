@@ -11,14 +11,13 @@ arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus" }
 arkhe-gate = { path = "../../kernel/arkhe-gate" }
 arkhe-health = { workspace = true, features = ["ipc", "heartbeat"] }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
-arkhe-observability = { path = "../../probes/arkhe-observability", default-features = false, features = ["tokio-server"] }
 arkhe-telemetry.workspace = true
 blake3.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 libc = "0.2"
-metrics.workspace = true
+opentelemetry.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

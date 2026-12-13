@@ -103,7 +103,7 @@ pub enum WeightPayload {
 }
 
 /// Política imutável de limiares e escopos permitidos do gate (MG-6).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GatePolicy {
     max_delta_norm: f64,
     max_budget_ratio: f64,
@@ -215,7 +215,7 @@ impl GatePolicy {
 }
 
 /// Proposta de alteração de pesos ou hiperparâmetros avaliada pelo gate.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GateProposal {
     pub proposal_id: String,
     pub delta_norm: f64,

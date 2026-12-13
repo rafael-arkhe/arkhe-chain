@@ -5,6 +5,7 @@
 Cada passagem e independente e pode rodar sozinha; esta so garante a ordem e
 imprime o resumo. Tudo e deterministico: mesma entrada, mesmos hashes.
 """
+
 from __future__ import annotations
 
 import os
@@ -32,8 +33,10 @@ STAGES = [
 
 def main():
     corpus = sys.argv[1] if len(sys.argv) > 1 else "D:/arkhe/memory.md"
-    out = sys.argv[2] if len(sys.argv) > 2 else os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "out"
+    out = (
+        sys.argv[2]
+        if len(sys.argv) > 2
+        else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "out")
     )
     if not os.path.isfile(corpus):
         sys.exit(f"corpus nao encontrado: {corpus}")
@@ -54,8 +57,9 @@ def main():
     print(f"agent_identity : {ident['agent_identity']}")
     print(f"mmr_root       : {ident['mmr_root']}")
     print(f"trust_root_id  : {ident['trust_root_id']}")
-    print(f"nos            : {ident['nodes']} "
-          f"(Allow {ident['allows']} / Reject {ident['rejects']})")
+    print(
+        f"nos            : {ident['nodes']} (Allow {ident['allows']} / Reject {ident['rejects']})"
+    )
     print(f"verificacao    : {'OK' if ident['verification']['ok'] else 'FALHOU'}")
     print(f"total          : {time.time() - t_all:.1f}s")
     print("=" * 66)

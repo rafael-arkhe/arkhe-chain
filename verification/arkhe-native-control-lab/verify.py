@@ -1,10 +1,12 @@
 """Offline byte-integrity check. Supply a previously trusted Ed25519 public key."""
+
 import argparse
 import base64
 import hashlib
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
+
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 
@@ -36,9 +38,7 @@ if __name__ == "__main__":
     parser.add_argument("--trusted-key-base64", required=True)
     args = parser.parse_args()
     try:
-        count = verify(
-            args.directory, base64.b64decode(args.trusted_key_base64, validate=True)
-        )
+        count = verify(args.directory, base64.b64decode(args.trusted_key_base64, validate=True))
         print(
             f"INTEGRITY_VALID: {count} signed files. This does not validate control efficacy or completeness."
         )

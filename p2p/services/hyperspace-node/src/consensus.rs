@@ -5,7 +5,8 @@ use crate::p2p::{
 };
 use arkhe_core::Digest32;
 use arkhe_crypto::{
-    CryptoError, GatewayTrustPolicy, MlDsa65KeyPair, MlDsa65PublicKey, RsiAdmissionCertificate,
+    CryptoError, GatewayTrustPolicy, MlDsa65KeyPair, MlDsa65PublicKey, ProposalScope,
+    RsiAdmissionCertificate,
 };
 use arkhe_hyperspace_sdk::{ConsensusError, MysticetiDagState};
 use arkhe_p2p_guard::{
@@ -13,12 +14,13 @@ use arkhe_p2p_guard::{
     SubmitterAcl, TokenBucketRateLimiter,
 };
 use ed25519_dalek::SigningKey;
+use opentelemetry::KeyValue;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -33,6 +35,8 @@ pub struct SelfImprovementProposal {
     pub weights_cid: String,
     pub eval_verdict_hash: Digest32,
     pub created_at: u64,
+    #[serde(default)]
+    pub scope: ProposalScope,
 }
 
 impl SelfImprovementProposal {
@@ -42,6 +46,7 @@ impl SelfImprovementProposal {
         weights_cid: String,
         eval_verdict_hash: Digest32,
         created_at: u64,
+        scope: ProposalScope,
     ) -> Self {
         let proposal_id = Self::compute_id(
             &proposer_id,
@@ -49,6 +54,7 @@ impl SelfImprovementProposal {
             &weights_cid,
             &eval_verdict_hash,
             created_at,
+            scope,
         );
         Self {
             proposal_id,
@@ -57,6 +63,7 @@ impl SelfImprovementProposal {
             weights_cid,
             eval_verdict_hash,
             created_at,
+            scope,
         }
     }
 
@@ -66,14 +73,21 @@ impl SelfImprovementProposal {
         weights_cid: &str,
         eval_verdict_hash: &Digest32,
         created_at: u64,
+        scope: ProposalScope,
     ) -> Digest32 {
         let mut buf = Vec::new();
-        buf.extend_from_slice(b"ARKHE-RSI-PROPOSAL-V1:");
+        buf.extend_from_slice(b"ARKHE-RSI-PROPOSAL-V2:");
         buf.extend_from_slice(proposer_id.as_bytes());
         buf.extend_from_slice(description.as_bytes());
         buf.extend_from_slice(weights_cid.as_bytes());
         buf.extend_from_slice(eval_verdict_hash.as_bytes());
         buf.extend_from_slice(&created_at.to_be_bytes());
+        let scope_tag: u8 = match scope {
+            ProposalScope::Standard => 0,
+            ProposalScope::ProtectedWeights => 1,
+            ProposalScope::ConstitutionalAmendment => 2,
+        };
+        buf.push(scope_tag);
         arkhe_core::hash_blake3(&buf)
     }
 
@@ -85,6 +99,7 @@ impl SelfImprovementProposal {
                 &self.weights_cid,
                 &self.eval_verdict_hash,
                 self.created_at,
+                self.scope,
             )
     }
 }
@@ -307,19 +322,6 @@ impl MysticetiConsensusEngine {
         write_frame(&mut stream, &resp_frame).await
     }
 
-    fn record_hyperspace_metrics(message_type: &'static str, ok: bool, elapsed: Duration) {
-        let status = if ok { "ok" } else { "error" };
-        let _ = arkhe_observability::prometheus_handle();
-        metrics::histogram!(
-            "hyperspace_message_duration_seconds",
-            "service" => "hyperspace-node",
-            "message_type" => message_type,
-            "status" => status,
-        )
-        .record(elapsed.as_secs_f64());
-        arkhe_observability::record_rpc_request("hyperspace-node", message_type, status, elapsed);
-    }
-
     pub fn process_authenticated_frame(
         &self,
         frame: &SignedP2pFrame,
@@ -329,14 +331,18 @@ impl MysticetiConsensusEngine {
         let msg: HyperspaceMessage = match serde_json::from_slice(&frame.payload) {
             Ok(m) => m,
             Err(err) => {
-                Self::record_hyperspace_metrics("invalid_payload", false, start.elapsed());
+                arkhe_telemetry::record_rpc_duration(
+                    "decode",
+                    arkhe_telemetry::rpc_status(false),
+                    start.elapsed(),
+                );
                 return HyperspaceResponse::Rejected {
                     reason: format!("payload inválido: {err}"),
                 };
             }
         };
 
-        let message_type = match &msg {
+        let rpc_method = match &msg {
             HyperspaceMessage::QueryStatus => "query_status",
             HyperspaceMessage::SubmitAfirAnchor { .. } => "submit_afir_anchor",
             HyperspaceMessage::SubmitMmrAnchor { .. } => "submit_mmr_anchor",
@@ -419,8 +425,20 @@ impl MysticetiConsensusEngine {
             }
         };
 
-        let ok = !matches!(response, HyperspaceResponse::Rejected { .. });
-        Self::record_hyperspace_metrics(message_type, ok, start.elapsed());
+        let status =
+            arkhe_telemetry::rpc_status(!matches!(response, HyperspaceResponse::Rejected { .. }));
+        arkhe_telemetry::record_rpc_duration(rpc_method, status, start.elapsed());
+        arkhe_telemetry::meter("hyperspace-node")
+            .u64_counter("hyperspace.messages")
+            .with_description("Total authenticated Hyperspace P2P consensus messages processed")
+            .build()
+            .add(
+                1,
+                &[
+                    KeyValue::new("rpc.method", rpc_method),
+                    KeyValue::new("rpc.status", status),
+                ],
+            );
         response
     }
 
@@ -429,20 +447,8 @@ impl MysticetiConsensusEngine {
         &self,
         bind_addr: SocketAddr,
     ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), P2pError> {
-        let listener = TcpListener::bind(bind_addr).await?;
-        let local_addr = listener.local_addr()?;
-        let engine = self.clone();
-
-        let handle = tokio::spawn(async move {
-            while let Ok((stream, _remote)) = listener.accept().await {
-                let conn_engine = engine.clone();
-                let _ = engine.worker_pool.try_spawn(async move {
-                    let _ = conn_engine.handle_connection(stream).await;
-                });
-            }
-        });
-
-        Ok((local_addr, handle))
+        let health = HyperspaceHealthMonitor::new(self);
+        self.bind_and_serve_with_health(bind_addr, &health).await
     }
 
     /// Vincula o listener TCP e inicia o loop de aceite P2P autenticado atualizando o [`HyperspaceHealthMonitor`].
@@ -526,6 +532,7 @@ impl MysticetiConsensusEngine {
             &proposal.proposal_id,
             &proposal.eval_verdict_hash,
             expected_delta_bundle_digest,
+            proposal.scope,
         )?;
 
         let proposal_id = proposal.proposal_id;
@@ -535,17 +542,9 @@ impl MysticetiConsensusEngine {
 
     /// Starts the authenticated TCP listener for the Hyperspace node at `bind_addr`.
     pub async fn start(&self, bind_addr: SocketAddr) -> Result<(), P2pError> {
-        let (local_addr, handle) = self.bind_and_serve(bind_addr).await?;
-        tracing::info!(
-            service = "hyperspace-node",
-            node_id = %self.node_id,
-            local_addr = %local_addr,
-            "Advancing DAG consensus rounds"
-        );
-        let _ = handle.await;
-        Ok(())
+        let health = HyperspaceHealthMonitor::new(self);
+        self.start_with_health(bind_addr, &health).await
     }
-
     /// Inicia o listener TCP autenticado do Hyperspace Node atualizando o [`HyperspaceHealthMonitor`].
     pub async fn start_with_health(
         &self,
@@ -626,18 +625,22 @@ mod tests {
         let acc_hash = arkhe_core::hash_blake3(b"acc-final");
         let delta_digest = arkhe_core::hash_blake3(b"delta-bundle");
         let event_id = arkhe_core::hash_blake3(b"nostr-event-id");
+        let manifest_digest = arkhe_core::hash_blake3(b"weight-manifest-v1");
         let proposal = SelfImprovementProposal::new(
             "trainer-1".into(),
             "RSI v3.3 update".into(),
             "bafk2-blake3-weights".into(),
             acc_hash,
             1770000100,
+            ProposalScope::ProtectedWeights,
         );
         let cert = RsiAdmissionCertificate::issue(
             proposal.proposal_id,
             acc_hash,
             delta_digest,
             event_id,
+            ProposalScope::ProtectedWeights,
+            manifest_digest,
             1770000105,
             "gw-1".into(),
             &pqc,
@@ -671,6 +674,8 @@ mod tests {
             acc_hash,
             delta_digest,
             event_id,
+            ProposalScope::ProtectedWeights,
+            manifest_digest,
             1770000105,
             "gw-1".into(),
             &rogue_pqc,
@@ -681,6 +686,27 @@ mod tests {
             engine.admit_rsi_proposal(proposal.clone(), &[rogue_cert], &delta_digest),
             Err(ConsensusAdmissionError::InvalidCertificate(
                 CryptoError::UntrustedKey
+            ))
+        ));
+
+        // 3b. Scope mismatch between proposal and certificate is rejected
+        let wrong_scope_cert = RsiAdmissionCertificate::issue(
+            proposal.proposal_id,
+            acc_hash,
+            delta_digest,
+            event_id,
+            ProposalScope::Standard,
+            manifest_digest,
+            1770000105,
+            "gw-1".into(),
+            &pqc,
+            &ed,
+        )
+        .unwrap();
+        assert!(matches!(
+            engine.admit_rsi_proposal(proposal.clone(), &[wrong_scope_cert], &delta_digest),
+            Err(ConsensusAdmissionError::InvalidCertificate(
+                CryptoError::CertificateBindingMismatch("certified_scope")
             ))
         ));
 
@@ -725,33 +751,5 @@ mod tests {
         }
 
         handle.abort();
-    }
-
-    #[tokio::test]
-    async fn test_hyperspace_records_canonical_prometheus_metrics() {
-        let engine = MysticetiConsensusEngine::new("node-metrics".into());
-        let client_key = SigningKey::generate(&mut OsRng);
-        engine.allow_client(client_key.verifying_key().to_bytes());
-        let payload = serde_json::to_vec(&HyperspaceMessage::QueryStatus).unwrap();
-        let frame = sign_frame("client-metrics", &client_key, payload);
-        let resp =
-            engine.process_authenticated_frame(&frame, MysticetiConsensusEngine::now_unix_secs());
-        assert!(matches!(resp, HyperspaceResponse::Status { .. }));
-
-        let rendered = arkhe_observability::prometheus_handle().render();
-        assert!(
-            rendered.contains("hyperspace_message_duration_seconds_bucket"),
-            "deve expor histograma hyperspace_message_duration_seconds:\n{rendered}"
-        );
-        assert!(
-            rendered.contains("rpc_server_duration_seconds_bucket")
-                && rendered.contains("le=\"0.25\""),
-            "deve expor histograma rpc_server_duration_seconds com bucket 0.25s:\n{rendered}"
-        );
-        assert!(
-            rendered.contains("rpc_requests_total")
-                && rendered.contains("service=\"hyperspace-node\""),
-            "deve expor rpc_requests_total com label service=\"hyperspace-node\":\n{rendered}"
-        );
     }
 }

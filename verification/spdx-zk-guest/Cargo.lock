@@ -272,6 +272,7 @@ dependencies = [
  "arkhe-spdx-eval",
  "postcard",
  "risc0-zkvm",
+ "serde_json",
 ]
 
 [[package]]

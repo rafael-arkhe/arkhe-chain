@@ -2,7 +2,9 @@ import importlib.util
 import unittest
 from pathlib import Path
 
-SPEC = importlib.util.spec_from_file_location("pilot", Path(__file__).parents[1] / "generality_pilot.py")
+SPEC = importlib.util.spec_from_file_location(
+    "pilot", Path(__file__).parents[1] / "generality_pilot.py"
+)
 pilot = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(pilot)
 
@@ -10,14 +12,25 @@ SPEC.loader.exec_module(pilot)
 class PilotTests(unittest.TestCase):
     def setUp(self):
         self.tasks = [{"id": "t1", "axis": "E1"}, {"id": "t2", "axis": "E1"}]
-        self.rows = [{"task_id": t["id"], "arm": a, "attempt": 1,
-                      "status": "SUCCESS", "reason": "correct", "tokens": 10,
-                      "tool_calls": 0, "wall_seconds": 1} for t in self.tasks for a in pilot.ARMS]
+        self.rows = [
+            {
+                "task_id": t["id"],
+                "arm": a,
+                "attempt": 1,
+                "status": "SUCCESS",
+                "reason": "correct",
+                "tokens": 10,
+                "tool_calls": 0,
+                "wall_seconds": 1,
+            }
+            for t in self.tasks
+            for a in pilot.ARMS
+        ]
 
     def test_timeout_counts_against_capacity(self):
         self.rows[0].update(status="FAILURE", reason="timeout")
         report = pilot.summarize(self.tasks, self.rows)
-        self.assertEqual(report["axes"]["E1"]["arms"]["A"]["success_rate"], .5)
+        self.assertEqual(report["axes"]["E1"]["arms"]["A"]["success_rate"], 0.5)
         self.assertEqual(report["axes"]["E1"]["contrasts"]["B-A"]["gain_pp"], 50)
         self.assertFalse(report["capability_demonstrated"])
 
@@ -47,7 +60,7 @@ class PilotTests(unittest.TestCase):
     def test_unresolved_invalid_visible_and_not_paired(self):
         self.rows[0].update(status="INVALID", reason="infra")
         axis = pilot.summarize(self.tasks, self.rows)["axes"]["E1"]
-        self.assertEqual(axis["arms"]["A"]["assigned_task_success_rate"], .5)
+        self.assertEqual(axis["arms"]["A"]["assigned_task_success_rate"], 0.5)
         self.assertEqual(axis["contrasts"]["B-A"]["paired_tasks"], 1)
 
     def test_schedule_complete_reproducible(self):

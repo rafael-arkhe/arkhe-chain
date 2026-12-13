@@ -10,7 +10,6 @@ from __future__ import annotations
 import unittest
 
 import numpy as np
-
 from arkhe_runtime.permutation_protocol import assign_donors
 
 

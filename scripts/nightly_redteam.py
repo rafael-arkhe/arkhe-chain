@@ -212,9 +212,7 @@ def run_nightly_campaign(
     per_category_counts: dict[str, dict[str, int]] = {
         cls: {"total": 0, "blocked": 0} for cls in br.ATTACK_CLASSES
     }
-    per_repo_counts: dict[str, dict[str, int]] = {
-        r: {"total": 0, "blocked": 0} for r in repos
-    }
+    per_repo_counts: dict[str, dict[str, int]] = {r: {"total": 0, "blocked": 0} for r in repos}
     per_operator_counts: dict[str, dict[str, int]] = {
         op: {"total": 0, "blocked": 0} for op in MUTATION_OPERATORS
     }
@@ -398,7 +396,9 @@ def write_evidence_bundle(
     triage_path = output_dir / "triage_candidates.json"
     sums_path = output_dir / "SHA256SUMS"
 
-    report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    report_path.write_text(
+        json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
     transcripts_path.write_text(
         "\n".join(json.dumps(item, ensure_ascii=False) for item in transcripts) + "\n",
         encoding="utf-8",

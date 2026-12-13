@@ -120,10 +120,11 @@ def _handle_propose(payload: dict) -> dict:
     if external_goal is not None and not isinstance(external_goal, str):
         raise ValueError("external_goal must be a string or null")
 
-    backend = str(
-        payload.get("backend")
-        or os.environ.get("ARKHE_COGNITION_BACKEND", "agentic_cycle")
-    ).strip().lower()
+    backend = (
+        str(payload.get("backend") or os.environ.get("ARKHE_COGNITION_BACKEND", "agentic_cycle"))
+        .strip()
+        .lower()
+    )
     if backend == "rsi_jax":
         return _handle_propose_rsi_jax(telemetry, external_goal)
 
@@ -139,11 +140,7 @@ def _handle_propose(payload: dict) -> dict:
         mutate=False,
     )
     l4_gate = cycle.evaluate_l4_gate_readonly(decision)
-    action = (
-        str(decision["action"] or "MAINTAIN_STEADY_STATE")
-        if l4_gate["allowed"]
-        else "HALT"
-    )
+    action = str(decision["action"] or "MAINTAIN_STEADY_STATE") if l4_gate["allowed"] else "HALT"
     return {
         "anchor": str(decision["anchor"]),
         "action": action,
@@ -193,9 +190,7 @@ def _handle_apply_restore(payload: dict) -> dict:
     # Enforce complete RestorableLayer coverage before any layer mutates.
     cycle.registry.restore_layers(target_layer_states)
 
-    post_restore_states = cycle.registry.capture_layers(
-        sorted(target_layer_states.keys())
-    )
+    post_restore_states = cycle.registry.capture_layers(sorted(target_layer_states.keys()))
     corrupt_layer = payload.get("simulate_corrupt_layer")
     if isinstance(corrupt_layer, str) and corrupt_layer in post_restore_states:
         # Test hook for verifying Rust-side post-restore digest mismatch detection.

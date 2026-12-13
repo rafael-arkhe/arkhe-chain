@@ -245,8 +245,33 @@ async fn hil_cg1_cg3_cg6_two_phase_bridge_and_async_wormgraph_mmr_audit() {
         velocity_radps: 2.0,
         position_rad: 0.2,
     };
+    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics {
+        transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
+            prev: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 900_000,
+                capability_e6: 700_000,
+            },
+            prev_violations: 0,
+            next: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 960_000,
+                utility_e6: 910_000,
+                capability_e6: 750_000,
+            },
+            next_violations: 0,
+        },
+        perturbed: None,
+        rsi_step_delta: None,
+    };
     let exec_res = can_bridge
-        .dispatch_two_phase(&sample_intent(1), None, &sample_policy(), &req, &mut mcu)
+        .dispatch_two_phase_with_metrics(
+            &sample_intent(1),
+            None,
+            &sample_policy(),
+            &agi_metrics,
+            &req,
+            &mut mcu,
+        )
         .expect("two-phase dispatch must succeed");
     assert_eq!(exec_res.clamped_joints[5].torque_nm, 60.0);
     assert!(can_bridge

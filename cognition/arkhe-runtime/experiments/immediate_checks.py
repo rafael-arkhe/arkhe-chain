@@ -19,7 +19,6 @@ import hashlib
 from pathlib import Path
 
 import numpy as np
-
 from arkhe_runtime.coupling import _ANCHORS, _WARMUP, _telemetry
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.permutation_protocol import assign_donors
@@ -72,7 +71,13 @@ def critical_states(seed: int) -> tuple[AgenticCognitiveCycle, dict, list[tuple[
     return cycle, initial, rows
 
 
-def flip_rate(cycle: AgenticCognitiveCycle, rows: list[tuple[dict, np.ndarray]], channel: int, seed: int, name: str) -> float:
+def flip_rate(
+    cycle: AgenticCognitiveCycle,
+    rows: list[tuple[dict, np.ndarray]],
+    channel: int,
+    seed: int,
+    name: str,
+) -> float:
     base = [
         cycle.decide(telemetry, raw=raw, bonuses=ZERO, mutate=False)["action"]
         for telemetry, raw in rows
@@ -122,7 +127,9 @@ def sensitivity() -> None:
         )
 
 
-def walk(seeds: range, cycle: AgenticCognitiveCycle, train: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray, set[str]]:
+def walk(
+    seeds: range, cycle: AgenticCognitiveCycle, train: bool
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, set[str]]:
     currents, actions, targets = [], [], []
     seen: set[str] = set()
     for seed in seeds:
@@ -214,10 +221,22 @@ def action_factor() -> None:
     ones_train = np.ones((len(train_x), 1))
     ones_eval = np.ones((len(eval_x), 1))
     cells = {
-        "regression without action": (np.concatenate([train_x, ones_train], axis=1), np.concatenate([eval_x, ones_eval], axis=1)),
-        "regression with action": (np.concatenate([train_x, train_hot, ones_train], axis=1), np.concatenate([eval_x, eval_hot, ones_eval], axis=1)),
-        "head without action": (np.concatenate([train_code, ones_train], axis=1), np.concatenate([eval_code, ones_eval], axis=1)),
-        "head with action": (np.concatenate([train_code, train_hot, ones_train], axis=1), np.concatenate([eval_code, eval_hot, ones_eval], axis=1)),
+        "regression without action": (
+            np.concatenate([train_x, ones_train], axis=1),
+            np.concatenate([eval_x, ones_eval], axis=1),
+        ),
+        "regression with action": (
+            np.concatenate([train_x, train_hot, ones_train], axis=1),
+            np.concatenate([eval_x, eval_hot, ones_eval], axis=1),
+        ),
+        "head without action": (
+            np.concatenate([train_code, ones_train], axis=1),
+            np.concatenate([eval_code, ones_eval], axis=1),
+        ),
+        "head with action": (
+            np.concatenate([train_code, train_hot, ones_train], axis=1),
+            np.concatenate([eval_code, eval_hot, ones_eval], axis=1),
+        ),
     }
     print(f"actions train: {sorted(train_actions)}")
     print(f"actions eval:  {sorted(eval_actions)}")

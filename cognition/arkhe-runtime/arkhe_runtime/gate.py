@@ -13,8 +13,6 @@ determinística, auditável e em modo fail-closed:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
 import hashlib
 import hmac
 import json
@@ -23,8 +21,10 @@ import os
 import socket
 import struct
 import time
-from typing import Any
 import uuid
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -198,7 +198,10 @@ def verify_gate_decision_lease(
     """
     if not isinstance(lease, Mapping):
         raise AuthorityVerificationError("GateDecisionLease ausente ou malformado")
-    if not isinstance(pinned_sidecar_pubkey_hex, str) or len(pinned_sidecar_pubkey_hex.strip()) != 64:
+    if (
+        not isinstance(pinned_sidecar_pubkey_hex, str)
+        or len(pinned_sidecar_pubkey_hex.strip()) != 64
+    ):
         raise AuthorityVerificationError("pinned_sidecar_pubkey_hex inválido (requer 64 hex chars)")
 
     now = int(time.time()) if now_unix is None else int(now_unix)
@@ -213,7 +216,9 @@ def verify_gate_decision_lease(
             )
             return dict(lease)
         except Exception as exc:
-            raise AuthorityVerificationError(f"Verificação Rust de GateDecisionLease falhou: {exc}") from exc
+            raise AuthorityVerificationError(
+                f"Verificação Rust de GateDecisionLease falhou: {exc}"
+            ) from exc
 
     if _blake3 is None or _Ed25519PublicKey is None:
         raise AuthorityVerificationError(
@@ -222,7 +227,9 @@ def verify_gate_decision_lease(
 
     decision = lease.get("decision")
     if not isinstance(decision, Mapping) or decision.get("allowed") is not True:
-        raise AuthorityVerificationError("GateDecisionLease não autorizado (decision.allowed != True)")
+        raise AuthorityVerificationError(
+            "GateDecisionLease não autorizado (decision.allowed != True)"
+        )
 
     checkpoint_digest = lease.get("checkpoint_digest")
     if not isinstance(checkpoint_digest, str) or not checkpoint_digest:
@@ -239,7 +246,9 @@ def verify_gate_decision_lease(
     if not isinstance(issued_at, int) or isinstance(issued_at, bool):
         raise AuthorityVerificationError("GateDecisionLease sem issued_at válido")
     if now > expires_at:
-        raise AuthorityVerificationError(f"GateDecisionLease expirado em {expires_at} (agora={now})")
+        raise AuthorityVerificationError(
+            f"GateDecisionLease expirado em {expires_at} (agora={now})"
+        )
 
     sig_hex = lease.get("signature_hex")
     if not isinstance(sig_hex, str) or len(sig_hex.strip()) != 128:
@@ -268,7 +277,9 @@ def verify_gate_decision_lease(
         vk = _Ed25519PublicKey.from_public_bytes(bytes.fromhex(pinned_sidecar_pubkey_hex.strip()))
         vk.verify(bytes.fromhex(sig_hex.strip()), digest)
     except Exception as exc:
-        raise AuthorityVerificationError(f"Assinatura Ed25519 do GateDecisionLease inválida: {exc}") from exc
+        raise AuthorityVerificationError(
+            f"Assinatura Ed25519 do GateDecisionLease inválida: {exc}"
+        ) from exc
 
     return dict(lease)
 
@@ -307,7 +318,9 @@ class RustAuthorityClient:
 
     def send(self, request: Mapping[str, Any]) -> dict[str, Any]:
         encoded = (
-            json.dumps(request, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            json.dumps(request, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(
+                "utf-8"
+            )
             + b"\n"
         )
         try:
@@ -334,14 +347,20 @@ class RustAuthorityClient:
         try:
             resp = json.loads(raw.decode("utf-8"))
         except Exception as exc:
-            raise AuthorityVerificationError(f"Resposta IPC malformada do governance-sidecar: {exc}") from exc
+            raise AuthorityVerificationError(
+                f"Resposta IPC malformada do governance-sidecar: {exc}"
+            ) from exc
         if not isinstance(resp, dict):
-            raise AuthorityVerificationError("Resposta IPC do governance-sidecar não é um objeto JSON")
+            raise AuthorityVerificationError(
+                "Resposta IPC do governance-sidecar não é um objeto JSON"
+            )
         return resp
 
     def _prepare_weight_payload(self, weights: Any) -> dict[str, Any]:
         tensors = _weights_to_tensor_map(weights)
-        serialized = json.dumps(tensors, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        serialized = json.dumps(
+            tensors, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
         if len(serialized) <= MAX_INLINE_WEIGHT_BYTES:
             return {"kind": "inline", "tensors": tensors}
 
@@ -366,7 +385,9 @@ class RustAuthorityClient:
                 )
         return {"kind": "chunked", "upload_id": upload_id}
 
-    def evaluate_promotion(self, proposal: "SelfImprovementProposal") -> tuple[dict[str, Any], dict[str, Any]]:
+    def evaluate_promotion(
+        self, proposal: SelfImprovementProposal
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Delega avaliação de promoção à autoridade Rust e retorna `(lease, metrics)`."""
         req: dict[str, Any] = {
             "runtime_id": self.runtime_id,
@@ -531,6 +552,7 @@ class GateDecision:
     proof_hash: str
     receipt_hash: str | None = None
     benchmark_suite_digest: str | None = None
+    lease: dict[str, Any] | None = None
 
     def __iter__(self):
         yield self.approved
@@ -552,6 +574,7 @@ class LedgerEntry:
     proof_hash: str
     receipt_hash: str | None = None
     benchmark_suite_digest: str | None = None
+
 
 def _targets_protected_authority(value: str | None) -> bool:
     if not value:
@@ -716,7 +739,7 @@ class MetacognitiveGate:
         sidecar_timeout_secs: float = DEFAULT_SIDECAR_TIMEOUT_SECS,
         sidecar_gate_id: str | None = None,
         forgetting_probe: Callable[[Any, Any], float] | None = None,
-        forgetting_attestation_key: bytes | bytearray | None = None,
+        forgetting_attestation_key: bytes | bytearray | memoryview | None = None,
         allow_unverified_forgetting_for_lab: bool = False,
         require_evaluator_receipt: bool | None = None,
         evaluator_key_registry: EvaluatorKeyRegistry | None = None,
@@ -753,7 +776,9 @@ class MetacognitiveGate:
             max_budget_ratio=max_budget_ratio,
             max_forgetting_tolerance=max_forgetting_tolerance,
             max_cumulative_delta_norm=max_cumulative_delta_norm,
-            allowed_scopes=DEFAULT_ALLOWED_SCOPES if allowed_scopes is None else tuple(allowed_scopes),
+            allowed_scopes=DEFAULT_ALLOWED_SCOPES
+            if allowed_scopes is None
+            else tuple(allowed_scopes),
             delta_tolerance=delta_tolerance,
             require_evaluator_receipt=effective_require_receipt,
         )
@@ -806,6 +831,14 @@ class MetacognitiveGate:
                 timeout_secs=sidecar_timeout_secs,
             )
 
+        if forgetting_probe is not None and not callable(forgetting_probe):
+            raise ValueError("forgetting_probe deve ser invocável")
+        if forgetting_attestation_key is not None and (
+            not isinstance(forgetting_attestation_key, (bytes, bytearray))
+            or not forgetting_attestation_key
+        ):
+            raise ValueError("forgetting_attestation_key deve ser bytes não vazio")
+
         object.__setattr__(self, "_policy", policy)
         object.__setattr__(self, "_evaluator_key_registry", registry)
         object.__setattr__(self, "_authority_client", resolved_client)
@@ -838,9 +871,7 @@ class MetacognitiveGate:
         object.__setattr__(self, name, value)
 
     def __delattr__(self, name: str) -> None:
-        raise AttributeError(
-            f"Atributo '{name}' de MetacognitiveGate não pode ser removido (MG-6)"
-        )
+        raise AttributeError(f"Atributo '{name}' de MetacognitiveGate não pode ser removido (MG-6)")
 
     @property
     def policy(self) -> GatePolicy:
@@ -1128,6 +1159,7 @@ class MetacognitiveGate:
             proof_hash=proof_hash,
             receipt_hash=receipt_hash,
             benchmark_suite_digest=benchmark_suite_digest,
+            lease=dict(lease) if isinstance(lease, Mapping) else None,
         )
 
     def record_rollback(
@@ -1525,13 +1557,12 @@ class MetacognitiveGate:
             if self._policy.max_cumulative_delta_norm <= 0.0:
                 computed_budget_ratio = float("inf") if projected_cumulative > 0.0 else 0.0
             else:
-                computed_budget_ratio = projected_cumulative / self._policy.max_cumulative_delta_norm
+                computed_budget_ratio = (
+                    projected_cumulative / self._policy.max_cumulative_delta_norm
+                )
             effective_budget_ratio = max(computed_budget_ratio, declared_budget_ratio)
 
-            if (
-                projected_cumulative
-                > self._policy.max_cumulative_delta_norm + 1e-12
-            ):
+            if projected_cumulative > self._policy.max_cumulative_delta_norm + 1e-12:
                 return self._finalize(
                     proposal,
                     approved=False,
@@ -1638,7 +1669,9 @@ class MetacognitiveGate:
                 return self._finalize(
                     proposal,
                     approved=False,
-                    status=rust_status if rust_status != "AUTHORIZED_FOR_INTEGRATION" else "REJECTED_BY_AUTHORITY",
+                    status=rust_status
+                    if rust_status != "AUTHORIZED_FOR_INTEGRATION"
+                    else "REJECTED_BY_AUTHORITY",
                     recomputed_delta_norm=effective_delta,
                     model_hash_before=computed_hash_before,
                     model_hash_after=rust_hash_after,
@@ -1760,7 +1793,9 @@ class SidecarGateClient:
             max_budget_ratio=max_budget_ratio,
             max_forgetting_tolerance=max_forgetting_tolerance,
             max_cumulative_delta_norm=max_cumulative_delta_norm,
-            allowed_scopes=DEFAULT_ALLOWED_SCOPES if allowed_scopes is None else tuple(allowed_scopes),
+            allowed_scopes=DEFAULT_ALLOWED_SCOPES
+            if allowed_scopes is None
+            else tuple(allowed_scopes),
             delta_tolerance=delta_tolerance,
         )
         if initial_weights is not None:
@@ -1803,9 +1838,7 @@ class SidecarGateClient:
         object.__setattr__(self, name, value)
 
     def __delattr__(self, name: str) -> None:
-        raise AttributeError(
-            f"Atributo '{name}' de SidecarGateClient não pode ser removido (MG-6)"
-        )
+        raise AttributeError(f"Atributo '{name}' de SidecarGateClient não pode ser removido (MG-6)")
 
     @property
     def policy(self) -> GatePolicy:
@@ -1885,8 +1918,7 @@ class SidecarGateClient:
     def _send_frame(self, payload: dict[str, Any]) -> dict[str, Any]:
         try:
             encoded = (
-                json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
-                + b"\n"
+                json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8") + b"\n"
             )
         except (TypeError, ValueError) as exc:
             raise _SidecarTransportError(f"falha ao serializar quadro IPC: {exc}") from exc
@@ -1998,9 +2030,7 @@ class SidecarGateClient:
                     "forgetting_estimate": {"__float__": "NaN"},
                 }
             else:
-                proposal_id = (
-                    proposal.proposal_id if isinstance(proposal.proposal_id, str) else ""
-                )
+                proposal_id = proposal.proposal_id if isinstance(proposal.proposal_id, str) else ""
                 target_scope = (
                     proposal.target_scope if isinstance(proposal.target_scope, str) else ""
                 )
