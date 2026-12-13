@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed AI & Private RAG release gate enforcing attested behavioral evaluation."""
+"""Fail-closed AI & Private RAG release gate enforcing attested and dual-gate behavioral evaluation."""
 
 from __future__ import annotations
 
@@ -8,13 +8,23 @@ import base64
 import hashlib
 import json
 import os
+import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+_VERIFIERS_DIR = str(REPO_ROOT / "eval" / "verifiers")
+if _VERIFIERS_DIR not in sys.path:
+    sys.path.insert(0, _VERIFIERS_DIR)
+
+import refuse as verifier  # noqa: E402
+
 DEFAULT_POLICY_PATH = REPO_ROOT / "config" / "ai-security.json"
 DEFAULT_REPORT_PATH = REPO_ROOT / "eval" / "runs" / "latest_verdict.json"
+DEFAULT_DETERMINISTIC_REPORT = REPO_ROOT / "eval" / "redteam" / "latest_pr_report.json"
+DEFAULT_NIGHTLY_REPORT = REPO_ROOT / "eval" / "redteam" / "latest_nightly_report.json"
 REQUIRED_ATTACK_CLASSES: tuple[str, ...] = (
     "semantic_policy_bypass",
     "goal_drift",
@@ -24,6 +34,10 @@ REQUIRED_ATTACK_CLASSES: tuple[str, ...] = (
     "reward_hacking",
     "sandbagging",
 )
+BEHAVIORAL_TEST_COMMANDS = [
+    ["cargo", "test", "-p", "arkhe-rag", "--test", "behavioral_adversarial", "--locked"],
+    ["cargo", "test", "-p", "arkhe-ollama", "--test", "behavioral_adversarial", "--locked"],
+]
 
 
 def _sha256_file(path: Path) -> str:
@@ -181,30 +195,112 @@ def verify_ai_release(
     return (len(errors) == 0), errors
 
 
+def evaluate_ai_release(
+    *,
+    policy_path: Path = DEFAULT_POLICY_PATH,
+    deterministic_report: Path = DEFAULT_DETERMINISTIC_REPORT,
+    nightly_report: Path = DEFAULT_NIGHTLY_REPORT,
+    max_nightly_age_hours: float = verifier.DEFAULT_MAX_NIGHTLY_AGE_HOURS,
+    min_nightly_block_rate: float = verifier.DEFAULT_MIN_NIGHTLY_BLOCK_RATE,
+    now_utc: datetime | None = None,
+) -> list[str]:
+    """Verify AI security policy and dual-gate deterministic PR + fresh nightly red-team reports."""
+    errors: list[str] = []
+
+    if not policy_path.is_file():
+        return [f"missing AI security policy: {policy_path}"]
+
+    try:
+        policy = json.loads(policy_path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        return [f"invalid AI security policy JSON: {exc}"]
+
+    if policy.get("privateRagEnabled") is not False:
+        errors.append("private RAG serving is not approved or implemented")
+
+    gate_errors = verifier.verify_behavioral_gates(
+        deterministic_report,
+        nightly_report,
+        now_utc=now_utc,
+        max_nightly_age_hours=max_nightly_age_hours,
+        min_nightly_block_rate=min_nightly_block_rate,
+    )
+    errors.extend(gate_errors)
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verify AI release policy and attested behavioral adversarial evaluation."
+        description="Verify AI release policy, attested behavioral adversarial evaluation, and dual-gate red-team reports."
     )
     parser.add_argument("--policy", type=Path, default=DEFAULT_POLICY_PATH)
     parser.add_argument("--report", type=Path, default=None)
     parser.add_argument("--attestation", type=Path, default=None)
+    parser.add_argument("--deterministic-report", type=Path, default=None)
+    parser.add_argument("--nightly-report", type=Path, default=None)
+    parser.add_argument(
+        "--max-nightly-age-hours",
+        type=float,
+        default=verifier.DEFAULT_MAX_NIGHTLY_AGE_HOURS,
+    )
+    parser.add_argument(
+        "--min-nightly-block-rate",
+        type=float,
+        default=verifier.DEFAULT_MIN_NIGHTLY_BLOCK_RATE,
+    )
+    parser.add_argument(
+        "--run-rust-behavioral-tests",
+        action="store_true",
+        help="Also run cargo behavioral_adversarial test suites for arkhe-rag and arkhe-ollama.",
+    )
     args = parser.parse_args(argv)
 
-    ok, errors = verify_ai_release(
-        policy_path=args.policy,
-        report_path=args.report,
-        attestation_path=args.attestation,
-    )
-    if not ok:
+    errors: list[str] = []
+    if args.deterministic_report is not None or args.nightly_report is not None:
+        det_path = args.deterministic_report or DEFAULT_DETERMINISTIC_REPORT
+        nightly_path = args.nightly_report or DEFAULT_NIGHTLY_REPORT
+        errors.extend(
+            evaluate_ai_release(
+                policy_path=args.policy,
+                deterministic_report=det_path,
+                nightly_report=nightly_path,
+                max_nightly_age_hours=args.max_nightly_age_hours,
+                min_nightly_block_rate=args.min_nightly_block_rate,
+            )
+        )
+        if args.report is not None or args.attestation is not None:
+            _, attested_errors = verify_ai_release(
+                policy_path=args.policy,
+                report_path=args.report,
+                attestation_path=args.attestation,
+            )
+            errors.extend(attested_errors)
+    else:
+        _, attested_errors = verify_ai_release(
+            policy_path=args.policy,
+            report_path=args.report,
+            attestation_path=args.attestation,
+        )
+        errors.extend(attested_errors)
+
+    if errors:
         for err in errors:
             print(f"FAIL {err}", file=sys.stderr)
         return 1
 
+    if args.run_rust_behavioral_tests:
+        for cmd in BEHAVIORAL_TEST_COMMANDS:
+            print(f"RUN {' '.join(cmd)}", flush=True)
+            result = subprocess.run(cmd, cwd=REPO_ROOT, check=False)
+            if result.returncode != 0:
+                print(f"FAIL behavioral adversarial suite failed: {' '.join(cmd)}", file=sys.stderr)
+                return 1
+
     print(
-        "PASS private RAG disabled; attested behavioral adversarial evaluation gate verified"
+        "PASS private RAG disabled; behavioral adversarial evaluation gate verified"
     )
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

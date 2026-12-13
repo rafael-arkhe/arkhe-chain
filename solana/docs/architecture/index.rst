@@ -1,3 +1,0 @@
-Arkhe Architecture
-==================
-Hybrid model.
