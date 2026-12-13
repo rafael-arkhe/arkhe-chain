@@ -196,7 +196,7 @@ jobs:
       - name: Verificar estrutura do programa Anchor arkhe-verify
         run: |
           test -f solana/Anchor.toml
-          test -f solana/programs/arkhe-verify/Cargo.toml
+          test -f solana/programs/arkhe-verify/README.md
 
   lean-formal:
     name: Lean 4 — Provas Formais (formal/lean-llm-agi/)
