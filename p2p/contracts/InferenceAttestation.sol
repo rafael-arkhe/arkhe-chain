@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.20;
 
+import {IZkVerifier} from "./IZkVerifier.sol";
+
 /**
  * @title IAttestationVerifier
  * @dev Route-specific on-chain verifier interface for AFiR, Intel TDX, and ZKML
@@ -46,8 +48,11 @@ contract InferenceAttestation {
         ProvenanceRoute provenanceRoute;
         bytes32 proofDigest;
         bytes32 measurementDigest;
-        address attester;
+        bytes32 proverPubkeyHash;
+        address submitter;
         uint256 timestamp;
+        uint256 vkeyVersion;
+        bool cryptographicallyVerified;
         bool exists;
         bool revoked;
         bool proofVerified;
@@ -85,9 +90,13 @@ contract InferenceAttestation {
     error AdminTransferTimelockActive();
     error UnauthorizedAttester();
     error ZeroAddress();
+    error InvalidVKey();
     error EmptyModelWeightsCid();
-    error InvalidSignature();
-    error SignatureExpired();
+    error InvalidChainId();
+    error InvalidVerifyingContract();
+    error ModelWeightsCidMismatch();
+    error RouteVKeyNotConfigured();
+    error InvalidProof();
     error AttestationNotFound();
     error AttestationAlreadyRevoked();
     error VerifierNotConfigured();
@@ -108,7 +117,6 @@ contract InferenceAttestation {
     event AttesterGranted(address indexed attester, address indexed grantedBy);
     event AttesterRevoked(address indexed attester, address indexed revokedBy);
     event AttestationRevoked(bytes32 indexed attestationId, address indexed revokedBy);
-
     event InferenceAttested(
         bytes32 indexed attestationId,
         bytes32 indexed inferenceRoot,
@@ -116,34 +124,28 @@ contract InferenceAttestation {
         ProvenanceRoute provenanceRoute,
         bytes32 proofDigest,
         bytes32 measurementDigest,
-        address indexed attester,
+        bytes32 proverPubkeyHash,
+        address indexed submitter,
+        uint256 vkeyVersion,
         uint256 timestamp
     );
 
-    modifier onlyAdmin() {
-        if (msg.sender != admin) revert UnauthorizedAdmin();
+    modifier onlyGovernance() {
+        if (msg.sender != governance) revert UnauthorizedGovernance();
         _;
     }
 
-    modifier onlyAuthorizedAttester() {
-        if (!authorizedAttesters[msg.sender]) revert UnauthorizedAttester();
-        _;
-    }
-
-    constructor(address initialAdmin) {
-        if (initialAdmin == address(0)) revert ZeroAddress();
-        admin = initialAdmin;
-        DOMAIN_SEPARATOR = keccak256(
-            abi.encode(
-                EIP712_DOMAIN_TYPEHASH,
-                keccak256(bytes("ArkheInferenceAttestation")),
-                keccak256(bytes("1")),
-                block.chainid,
-                address(this)
-            )
-        );
-        emit AdminTransferred(address(0), initialAdmin);
-    }
+    constructor(
+        IZkVerifier _verifier,
+        address _governance,
+        bytes32 _afirVKey,
+        bytes32 _tdxVKey,
+        bytes32 _zkmlVKey
+    ) {
+        if (address(_verifier) == address(0) || _governance == address(0)) revert ZeroAddress();
+        if (_afirVKey == bytes32(0) || _tdxVKey == bytes32(0) || _zkmlVKey == bytes32(0)) {
+            revert InvalidVKey();
+        }
 
     function proposeAdmin(address newAdmin) external onlyAdmin {
         if (newAdmin == address(0)) revert ZeroAddress();
@@ -177,19 +179,24 @@ contract InferenceAttestation {
         emit RouteVerifierUpdated(route, verifier, msg.sender);
     }
 
-    function grantAttester(address attester) external onlyAdmin {
-        if (attester == address(0)) revert ZeroAddress();
-        authorizedAttesters[attester] = true;
-        emit AttesterGranted(attester, msg.sender);
+        _setRouteVKey(ProvenanceRoute.AfirDefault, _afirVKey);
+        _setRouteVKey(ProvenanceRoute.TeeAccelerated, _tdxVKey);
+        _setRouteVKey(ProvenanceRoute.ZkmlCertified, _zkmlVKey);
     }
 
-    function revokeAttester(address attester) external onlyAdmin {
-        if (attester == address(0)) revert ZeroAddress();
-        authorizedAttesters[attester] = false;
-        emit AttesterRevoked(attester, msg.sender);
+    /**
+     * @notice Rotates the program verification key for a provenance route.
+     * @dev Callable exclusively by `Governance.sol` after a timelocked BFT proposal passes.
+     */
+    function rotateRouteVKey(ProvenanceRoute route, bytes32 newVKey) external onlyGovernance {
+        if (newVKey == bytes32(0)) revert InvalidVKey();
+        _setRouteVKey(route, newVKey);
     }
 
-    function revokeAttestation(bytes32 attestationId) external onlyAdmin {
+    /**
+     * @notice Revokes an attestation anchor via timelocked governance action.
+     */
+    function revokeAttestation(bytes32 attestationId) external onlyGovernance {
         Attestation storage record = attestations[attestationId];
         if (!record.exists) revert AttestationNotFound();
         if (record.revoked) revert AttestationAlreadyRevoked();
@@ -206,8 +213,7 @@ contract InferenceAttestation {
      * @param measurementDigest Enclave measurement digest (e.g. MRTD digest for TDX, or bytes32(0)).
      * @param proof Route-specific proof payload verified on-chain by `routeVerifiers[provenanceRoute]`.
      */
-    function recordAttestation(
-        bytes32 inferenceRoot,
+    function recordAttestationWithProof(
         string calldata modelWeightsCid,
         ProvenanceRoute provenanceRoute,
         bytes32 proofDigest,
@@ -297,7 +303,11 @@ contract InferenceAttestation {
             sig
         );
 
-        nonces[attester] = currentNonce + 1;
+        if (pv.chainId != block.chainid) revert InvalidChainId();
+        if (pv.verifyingContract != address(this)) revert InvalidVerifyingContract();
+        if (pv.modelWeightsCidHash != keccak256(bytes(modelWeightsCid))) {
+            revert ModelWeightsCidMismatch();
+        }
 
         return _recordAttestation(
             inferenceRoot,
@@ -329,6 +339,7 @@ contract InferenceAttestation {
 
         uint256 sequence = attestationCount;
         attestationCount = sequence + 1;
+        uint256 version = routeVKeyVersion[pv.provenanceRoute];
 
         bytes32 attestationId = keccak256(
             abi.encode(
@@ -345,13 +356,16 @@ contract InferenceAttestation {
         );
 
         attestations[attestationId] = Attestation({
-            inferenceRoot: inferenceRoot,
+            inferenceRoot: pv.inferenceRoot,
             modelWeightsCid: modelWeightsCid,
-            provenanceRoute: provenanceRoute,
-            proofDigest: proofDigest,
-            measurementDigest: measurementDigest,
-            attester: attester,
+            provenanceRoute: pv.provenanceRoute,
+            proofDigest: pv.proofDigest,
+            measurementDigest: pv.measurementDigest,
+            proverPubkeyHash: pv.proverPubkeyHash,
+            submitter: msg.sender,
             timestamp: block.timestamp,
+            vkeyVersion: version,
+            cryptographicallyVerified: true,
             exists: true,
             revoked: false,
             proofVerified: true
@@ -359,12 +373,14 @@ contract InferenceAttestation {
 
         emit InferenceAttested(
             attestationId,
-            inferenceRoot,
+            pv.inferenceRoot,
             modelWeightsCid,
-            provenanceRoute,
-            proofDigest,
-            measurementDigest,
-            attester,
+            pv.provenanceRoute,
+            pv.proofDigest,
+            pv.measurementDigest,
+            pv.proverPubkeyHash,
+            msg.sender,
+            version,
             block.timestamp
         );
 
@@ -376,9 +392,9 @@ contract InferenceAttestation {
      * @dev Anchor existence and revocation check ONLY — explicitly distinct from
      *      cryptographic proof verification (`isAttestationProofVerified`).
      */
-    function isAttestationAnchorActive(bytes32 attestationId) public view returns (bool) {
+    function isAttestationVerified(bytes32 attestationId) public view returns (bool) {
         Attestation storage record = attestations[attestationId];
-        return record.exists && !record.revoked;
+        return record.exists && !record.revoked && record.cryptographicallyVerified;
     }
 
     /**

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.20;
 
+import {IZkVerifier} from "./IZkVerifier.sol";
+
 /**
  * @title PaymentChannel
  * @dev Streaming micropayment channels inspired by Hyperspace settlement.
@@ -29,6 +31,7 @@ contract PaymentChannel {
     struct Channel {
         address sender;
         address recipient;
+        bytes32 senderPubkeyHash;
         uint256 deposit;
         uint256 settledAmount;
         uint256 nonce;
@@ -115,6 +118,7 @@ contract PaymentChannel {
         channels[channelId] = Channel({
             sender: msg.sender,
             recipient: recipient,
+            senderPubkeyHash: senderPubkeyHash,
             deposit: msg.value,
             settledAmount: 0,
             nonce: 0,
@@ -177,12 +181,11 @@ contract PaymentChannel {
         return signer;
     }
 
-    function settlePayment(
-        bytes32 channelId,
-        uint256 amount,
-        uint256 nonce,
-        bytes calldata signature
-    ) external {
+    /**
+     * @notice Phase 1 of channel closure: starts the challenge window so the counterparty
+     *         can submit a fresher ML-DSA-65 settlement proof before funds are finalized.
+     */
+    function initiateClose(bytes32 channelId) external {
         Channel storage chan = channels[channelId];
         if (chan.sender == address(0)) revert ChannelNotFound();
         if (chan.state == ChannelState.Closed) revert ChannelAlreadyClosed();
@@ -196,10 +199,10 @@ contract PaymentChannel {
         address recovered = _recoverSigner(ethSignedMessageHash, signature);
         if (recovered != chan.sender) revert InvalidSignature();
 
-        chan.settledAmount = amount;
-        chan.nonce = nonce;
+        chan.closeInitiatedAt = block.timestamp;
+        chan.challengeDeadline = block.timestamp + challengePeriod;
 
-        emit ChannelSettled(channelId, amount, nonce);
+        emit ChannelCloseInitiated(channelId, msg.sender, chan.challengeDeadline);
     }
 
     function initiateClose(bytes32 channelId) external {
