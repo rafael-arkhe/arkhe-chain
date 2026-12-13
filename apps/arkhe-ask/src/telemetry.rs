@@ -1,7 +1,8 @@
-//! Public low-cardinality HTTP metrics and OTLP request/pipeline spans.
+//! Public low-cardinality OTLP push metrics and OTLP request/pipeline spans.
 //! Query strings, bodies, JWTs and tenant identifiers are not telemetry attributes.
 
-use axum::Router;
+use axum::{routing::get, Router};
+use opentelemetry::KeyValue;
 use std::sync::OnceLock;
 
 pub use arkhe_telemetry::{capture_context, restore_parent, shutdown_signal, TelemetryGuard};
@@ -58,22 +59,52 @@ fn describe_ask_metrics() {
             "arkhe_kafka_quarantine_rows",
             "Current number of quarantined Kafka records in ask_kafka_quarantine"
         );
+        metrics::describe_gauge!(
+            "arkhe_kafka_consumer_halted",
+            "1 when the Kafka proof consumer is latched halted due to a permanent poison-pill error, 0 otherwise"
+        );
+        metrics::gauge!("arkhe_kafka_consumer_halted").set(0.0);
     });
 }
 
 pub fn record_outbox_pending_rows(pending: u64) {
     metrics::gauge!("arkhe_outbox_pending_rows").set(pending as f64);
     metrics::gauge!("arkhe_ask_outbox_pending_rows").set(pending as f64);
+    arkhe_telemetry::meter("arkhe-ask")
+        .u64_gauge("arkhe.outbox.pending_rows")
+        .with_description("Number of unrelayed rows currently pending in ask_verified_outbox")
+        .build()
+        .record(pending, &[]);
 }
 
 pub fn record_outbox_worker_retry(stage: &'static str) {
     metrics::counter!("arkhe_outbox_worker_retries_total", "stage" => stage).increment(1);
     metrics::counter!("arkhe_ask_worker_retries_total", "phase" => stage).increment(1);
+    arkhe_telemetry::meter("arkhe-ask")
+        .u64_counter("arkhe.outbox.worker_retries")
+        .with_description("Total Kafka outbox worker retry attempts by stage")
+        .build()
+        .add(1, &[KeyValue::new("stage", stage)]);
 }
 
 pub fn record_kafka_consumer_offset_lag(lag: u64) {
     metrics::gauge!("arkhe_kafka_consumer_offset_lag").set(lag as f64);
     metrics::gauge!("arkhe_ask_kafka_offset_lag").set(lag as f64);
+    arkhe_telemetry::meter("arkhe-ask")
+        .u64_gauge("arkhe.kafka.consumer_offset_lag")
+        .with_description(
+            "Kafka consumer offset lag between partition high watermark and durable cursor",
+        )
+        .build()
+        .record(lag, &[]);
+}
+
+pub fn record_kafka_poison_pill(reason: &'static str) {
+    metrics::counter!("arkhe_kafka_poison_pills_total", "reason" => reason).increment(1);
+}
+
+pub fn record_kafka_quarantine_rows(rows: u64) {
+    metrics::gauge!("arkhe_kafka_quarantine_rows").set(rows as f64);
 }
 
 pub fn record_kafka_poison_pill(reason: &'static str) {
@@ -86,6 +117,18 @@ pub fn record_kafka_quarantine_rows(rows: u64) {
 
 pub fn instrument(app: Router) -> Router {
     describe_ask_metrics();
+    let app = app.route(
+        "/metrics",
+        get(|| async {
+            (
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    arkhe_observability::PROMETHEUS_CONTENT_TYPE,
+                )],
+                arkhe_observability::render_metrics(),
+            )
+        }),
+    );
     arkhe_telemetry::instrument(app)
 }
 

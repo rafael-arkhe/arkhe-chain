@@ -1,6 +1,7 @@
 //! At-least-once outbox transport with a durable idempotent proof projection.
 //! No answer, query or claim text is sent to Kafka.
 use crate::pipeline::CitationProof;
+use crate::rls::RlsPool;
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope},
     Digest32,
@@ -23,18 +24,98 @@ use rskafka::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::{
     collections::{BTreeMap, HashMap},
+    fmt,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tracing::Instrument;
 
+/// Default Postgres connection acquire timeout for both HTTP and worker pools.
+pub const DEFAULT_PG_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Default maximum connections for the HTTP + `/readyz` Postgres pool.
+pub const DEFAULT_HTTP_PG_MAX_CONNECTIONS: u32 = 5;
+/// Default maximum connections for the isolated background outbox worker Postgres pool.
+pub const DEFAULT_WORKER_PG_MAX_CONNECTIONS: u32 = 3;
+/// Default bounded timeout for external KMS, RFC 3161 TSA, and Rekor HTTP calls.
+pub const DEFAULT_EXTERNAL_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default lease duration held by an outbox relay worker while publishing to Kafka.
 pub const DEFAULT_OUTBOX_LEASE_DURATION: Duration = Duration::from_secs(30);
 
 const MAX_ANCHOR_COMMIT_RETRIES: usize = 5;
+
+fn parse_env_u32(name: &str) -> Option<u32> {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&n| n > 0)
+}
+
+fn parse_env_duration_ms(name: &str) -> Option<Duration> {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+}
+
+/// Resolve a bounded timeout for an external custody/transparency client from environment variables.
+pub fn external_client_timeout(specific_env: &str) -> Duration {
+    parse_env_duration_ms(specific_env)
+        .or_else(|| parse_env_duration_ms("ARKHE_ASK_EXTERNAL_TIMEOUT_MS"))
+        .unwrap_or(DEFAULT_EXTERNAL_CLIENT_TIMEOUT)
+}
+
+/// Configuration for the isolated HTTP/readiness and background worker Postgres pools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PgPoolConfig {
+    pub http_max_connections: u32,
+    pub http_acquire_timeout: Duration,
+    pub worker_max_connections: u32,
+    pub worker_acquire_timeout: Duration,
+}
+
+impl Default for PgPoolConfig {
+    fn default() -> Self {
+        Self {
+            http_max_connections: DEFAULT_HTTP_PG_MAX_CONNECTIONS,
+            http_acquire_timeout: DEFAULT_PG_ACQUIRE_TIMEOUT,
+            worker_max_connections: DEFAULT_WORKER_PG_MAX_CONNECTIONS,
+            worker_acquire_timeout: DEFAULT_PG_ACQUIRE_TIMEOUT,
+        }
+    }
+}
+
+impl PgPoolConfig {
+    pub fn from_env() -> Self {
+        let shared_timeout = parse_env_duration_ms("ARKHE_PG_ACQUIRE_TIMEOUT_MS")
+            .unwrap_or(DEFAULT_PG_ACQUIRE_TIMEOUT);
+        Self {
+            http_max_connections: parse_env_u32("ARKHE_HTTP_PG_MAX_CONNECTIONS")
+                .unwrap_or(DEFAULT_HTTP_PG_MAX_CONNECTIONS),
+            http_acquire_timeout: parse_env_duration_ms("ARKHE_HTTP_PG_ACQUIRE_TIMEOUT_MS")
+                .unwrap_or(shared_timeout),
+            worker_max_connections: parse_env_u32("ARKHE_WORKER_PG_MAX_CONNECTIONS")
+                .unwrap_or(DEFAULT_WORKER_PG_MAX_CONNECTIONS),
+            worker_acquire_timeout: parse_env_duration_ms("ARKHE_WORKER_PG_ACQUIRE_TIMEOUT_MS")
+                .unwrap_or(shared_timeout),
+        }
+    }
+
+    pub fn http_pool_options(&self) -> sqlx::postgres::PgPoolOptions {
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(self.http_max_connections)
+            .acquire_timeout(self.http_acquire_timeout)
+    }
+
+    pub fn worker_pool_options(&self) -> sqlx::postgres::PgPoolOptions {
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(self.worker_max_connections)
+            .acquire_timeout(self.worker_acquire_timeout)
+    }
+}
 
 /// Configurable PostgreSQL connection pool sizing and acquire timeout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,8 +180,9 @@ impl DbPoolConfig {
     }
 }
 
-/// Low-cardinality classification for permanent Kafka poison-pill records.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Low-cardinality classification of permanent Kafka poison-pill errors.
+/// Never carries tenant IDs, event IDs, or raw payloads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PoisonPillReason {
     Tombstone,
     InvalidJson,
@@ -111,7 +193,7 @@ pub enum PoisonPillReason {
 }
 
 impl PoisonPillReason {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Tombstone => "tombstone",
             Self::InvalidJson => "invalid_json",
@@ -120,6 +202,78 @@ impl PoisonPillReason {
             Self::UnadmittedEvent => "unadmitted_event",
             Self::AnchorCollision => "anchor_collision",
         }
+    }
+}
+
+/// Classification of errors produced during outbox consumption and anchoring.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutboxCycleError {
+    /// Recoverable database, network, broker, or external service failure.
+    Transient(String),
+    /// Permanent malformed or unauthorized Kafka record requiring operator intervention.
+    PoisonPill {
+        reason: PoisonPillReason,
+        detail: String,
+    },
+}
+
+impl OutboxCycleError {
+    pub fn transient(detail: impl Into<String>) -> Self {
+        Self::Transient(detail.into())
+    }
+
+    pub fn poison_pill(reason: PoisonPillReason, detail: impl Into<String>) -> Self {
+        Self::PoisonPill {
+            reason,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn poison_pill_reason(&self) -> Option<PoisonPillReason> {
+        match self {
+            Self::PoisonPill { reason, .. } => Some(*reason),
+            Self::Transient(_) => None,
+        }
+    }
+
+    /// Fallback classifier for legacy `Result<_, String>` backends.
+    pub fn from_message(msg: String) -> Self {
+        if msg.contains("Kafka tombstone is not a proof event") {
+            Self::poison_pill(PoisonPillReason::Tombstone, msg)
+        } else if msg.contains("Kafka key and event id differ") {
+            Self::poison_pill(PoisonPillReason::KeyMismatch, msg)
+        } else if msg.contains("Kafka event is not admitted by the verified outbox") {
+            Self::poison_pill(PoisonPillReason::UnadmittedEvent, msg)
+        } else if msg.contains("anchor id collision") {
+            Self::poison_pill(PoisonPillReason::AnchorCollision, msg)
+        } else {
+            Self::Transient(msg)
+        }
+    }
+}
+
+impl fmt::Display for OutboxCycleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Transient(detail) => f.write_str(detail),
+            Self::PoisonPill { reason, detail } => {
+                write!(f, "poison_pill({}): {}", reason.as_str(), detail)
+            }
+        }
+    }
+}
+
+impl std::error::Error for OutboxCycleError {}
+
+impl From<String> for OutboxCycleError {
+    fn from(value: String) -> Self {
+        Self::Transient(value)
+    }
+}
+
+impl From<&str> for OutboxCycleError {
+    fn from(value: &str) -> Self {
+        Self::Transient(value.to_string())
     }
 }
 
@@ -344,7 +498,9 @@ impl AskCustodyConfig {
         let kms_token_env = std::env::var("ARKHE_ASK_KMS_TOKEN_ENV")
             .ok()
             .filter(|v| !v.trim().is_empty());
-        let kms_backend = Arc::new(HttpKmsBackend::new(kms_url, kms_token_env)?);
+        let kms_timeout = external_client_timeout("ARKHE_ASK_KMS_TIMEOUT_MS");
+        let kms_backend =
+            Arc::new(HttpKmsBackend::new(kms_url, kms_token_env)?.with_timeout(kms_timeout));
         let signer: Arc<dyn WerSigner> =
             Arc::new(KmsHsmSigner::new(kms_key_id, kms_pk, kms_backend)?);
 
@@ -354,8 +510,10 @@ impl AskCustodyConfig {
         let tsa_token_env = std::env::var("ARKHE_ASK_TSA_TOKEN_ENV")
             .ok()
             .filter(|v| !v.trim().is_empty());
-        let tsa_provider: Arc<dyn TimestampProvider> =
-            Arc::new(Rfc3161TsaProvider::new(tsa_id, tsa_url, tsa_token_env)?);
+        let tsa_timeout = external_client_timeout("ARKHE_ASK_TSA_TIMEOUT_MS");
+        let tsa_provider: Arc<dyn TimestampProvider> = Arc::new(
+            Rfc3161TsaProvider::new(tsa_id, tsa_url, tsa_token_env)?.with_timeout(tsa_timeout),
+        );
 
         let roots_raw = std::env::var("ARKHE_ASK_TSA_ROOT_CERT_DER_HEX").map_err(|_| {
             "ARKHE_ASK_TSA_ROOT_CERT_DER_HEX is required for RFC 3161 CMS verification"
@@ -421,6 +579,23 @@ impl AskCustodyConfig {
         existing_hashes: &[Digest32],
         issued_at: u64,
     ) -> Result<(EvidenceEnvelope, AskAnchorCustodyProof), String> {
+        self.seal_event_with_timeout(
+            event,
+            existing_hashes,
+            issued_at,
+            external_client_timeout("ARKHE_ASK_EXTERNAL_TIMEOUT_MS"),
+        )
+    }
+
+    /// Bounded-timeout variant of [`Self::seal_event`] ensuring a hung KMS or TSA
+    /// endpoint cannot block callers or hold database connections indefinitely.
+    pub fn seal_event_with_timeout(
+        &self,
+        event: &VerifiedEvent,
+        existing_hashes: &[Digest32],
+        issued_at: u64,
+        timeout: Duration,
+    ) -> Result<(EvidenceEnvelope, AskAnchorCustodyProof), String> {
         let envelope = event.envelope_with_policy(Some(self.policy_digest))?;
         let mut hashes = Vec::with_capacity(existing_hashes.len() + 1);
         hashes.extend_from_slice(existing_hashes);
@@ -446,8 +621,18 @@ impl AskCustodyConfig {
         let mut checkpoint =
             SignedCheckpoint::from_binding(&binding, self.trust.log_id, issued_at, String::new());
         checkpoint.key_id = self.signer.key_id().map(ToOwned::to_owned);
-        checkpoint.signature_hex = hex::encode(self.signer.sign(&checkpoint.signing_bytes())?);
-        let ts_proof = self.tsa_provider.timestamp_checkpoint(&checkpoint)?;
+
+        let signing_bytes = checkpoint.signing_bytes();
+        let signer = Arc::clone(&self.signer);
+        let sig_bytes =
+            run_with_sync_timeout("KMS signing", timeout, move || signer.sign(&signing_bytes))?;
+        checkpoint.signature_hex = hex::encode(sig_bytes);
+
+        let tsa_provider = Arc::clone(&self.tsa_provider);
+        let checkpoint_for_tsa = checkpoint.clone();
+        let ts_proof = run_with_sync_timeout("RFC 3161 TSA timestamping", timeout, move || {
+            tsa_provider.timestamp_checkpoint(&checkpoint_for_tsa)
+        })?;
         checkpoint.timestamp_proof = Some(ts_proof);
 
         checkpoint
@@ -536,6 +721,16 @@ pub trait ProofJournal: Send + Sync {
         self.record(proof).await?;
         Ok(None)
     }
+
+    /// Durable persistence returning both the deterministic receipt ID and optional
+    /// synchronous custody proof in a single operation.
+    async fn record_with_receipt_and_custody(
+        &self,
+        proof: &CitationProof,
+    ) -> Result<(String, Option<AskAnchorCustodyProof>), String> {
+        let receipt_id = self.record(proof).await?;
+        Ok((receipt_id, None))
+    }
 }
 
 /// In-memory synchronous custody journal backed by [`AskCustodyConfig`] and an optional
@@ -575,9 +770,10 @@ impl InMemoryCustodyJournal {
         let (envelope, mut custody_proof) = self.custody.seal_event(&event, &hashes, now)?;
         if let Some(ref rekor) = self.rekor {
             let digest = AskCustodyConfig::checkpoint_sha256(&custody_proof.checkpoint);
-            let witness = rekor
-                .submit_digest(&digest)
+            let rekor_timeout = external_client_timeout("ARKHE_ASK_REKOR_TIMEOUT_MS");
+            let witness = tokio::time::timeout(rekor_timeout, rekor.submit_digest(&digest))
                 .await
+                .map_err(|_| "Rekor checkpoint submission timed out".to_string())?
                 .map_err(|e| format!("Rekor checkpoint submission failed: {e}"))?;
             custody_proof.rekor_witness = Some(witness);
         }
@@ -598,6 +794,15 @@ impl ProofJournal for InMemoryCustodyJournal {
     ) -> Result<Option<AskAnchorCustodyProof>, String> {
         self.seal_and_append(proof).await.map(|(_, p)| Some(p))
     }
+
+    async fn record_with_receipt_and_custody(
+        &self,
+        proof: &CitationProof,
+    ) -> Result<(String, Option<AskAnchorCustodyProof>), String> {
+        self.seal_and_append(proof)
+            .await
+            .map(|(id, p)| (id, Some(p)))
+    }
 }
 
 #[async_trait]
@@ -606,31 +811,35 @@ pub trait EventPublisher: Send + Sync {
 }
 
 pub struct PgProofJournal {
-    pool: PgPool,
+    pool: RlsPool,
     pub graph: Arc<WormGraph>,
     custody: Option<Arc<AskCustodyConfig>>,
     rekor: Option<Arc<dyn arkhe_chain::RekorSubmitter>>,
+    external_timeout: Duration,
 }
 impl PgProofJournal {
-    pub async fn connect(pool: PgPool) -> Result<Self, String> {
+    pub async fn connect(pool: impl Into<RlsPool>) -> Result<Self, String> {
         Self::connect_with_custody(pool, None).await
     }
 
     pub async fn connect_with_custody(
-        pool: PgPool,
+        pool: impl Into<RlsPool>,
         custody: Option<Arc<AskCustodyConfig>>,
     ) -> Result<Self, String> {
-        crate::providers::pgvector::run_migrations_if_privileged(&pool).await?;
+        let pool = pool.into();
+        pool.migrate_if_privileged().await?;
         let graph = Arc::new(WormGraph::new());
+        let mut tx = pool.begin_system().await?;
         let rows: Vec<(serde_json::Value, Option<String>, Option<serde_json::Value>)> =
             sqlx::query_as(
                 "SELECT envelope, policy_digest, custody_proof \
                  FROM ask_proof_anchors \
                  ORDER BY anchored_at ASC, event_id ASC",
             )
-            .fetch_all(&pool)
+            .fetch_all(tx.conn())
             .await
             .map_err(|e| e.to_string())?;
+        tx.commit().await?;
         for (value, policy_col, proof_val) in rows {
             let envelope: EvidenceEnvelope =
                 serde_json::from_value(value).map_err(|e| e.to_string())?;
@@ -652,6 +861,7 @@ impl PgProofJournal {
             graph,
             custody,
             rekor: None,
+            external_timeout: external_client_timeout("ARKHE_ASK_EXTERNAL_TIMEOUT_MS"),
         })
     }
 
@@ -660,48 +870,57 @@ impl PgProofJournal {
         self
     }
 
-    pub fn pool(&self) -> &PgPool {
+    pub fn rls_pool(&self) -> &RlsPool {
         &self.pool
     }
 
-    /// Return a handle sharing this journal's in-memory graph, custody config, and
-    /// Rekor submitter while using an isolated PostgreSQL connection pool.
+    pub fn pool(&self) -> &PgPool {
+        self.pool.raw_pool()
+    }
+
+    /// Override the bounded timeout enforced on KMS, TSA, and Rekor calls.
+    pub fn with_external_timeout(mut self, timeout: Duration) -> Self {
+        self.external_timeout = timeout;
+        self
+    }
+
+    /// Create a sibling journal view sharing the rehydrated graph, custody config,
+    /// and Rekor submitter, but backed by an isolated PostgreSQL connection pool.
     pub fn with_pool(&self, pool: PgPool) -> Self {
         Self {
-            pool,
+            pool: RlsPool::new(pool),
             graph: Arc::clone(&self.graph),
             custody: self.custody.clone(),
             rekor: self.rekor.clone(),
+            external_timeout: self.external_timeout,
         }
     }
 
     /// Count unpublished rows currently pending in `ask_verified_outbox`.
     pub async fn pending_outbox_count(&self) -> Result<u64, String> {
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-        sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.pool.begin_relay().await?;
         let (count,): (i64,) =
             sqlx::query_as("SELECT COUNT(*) FROM ask_verified_outbox WHERE published_at IS NULL")
-                .fetch_one(&mut *tx)
+                .fetch_one(tx.conn())
                 .await
                 .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         Ok(count.max(0) as u64)
     }
 
     /// Count quarantined poison-pill rows currently stored in `ask_kafka_quarantine`.
     pub async fn quarantine_row_count(&self) -> Result<u64, String> {
+        let mut tx = self.pool.begin_system().await?;
         let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM ask_kafka_quarantine")
-            .fetch_one(&self.pool)
+            .fetch_one(tx.conn())
             .await
             .map_err(|e| e.to_string())?;
+        tx.commit().await?;
         Ok(count.max(0) as u64)
     }
 
     async fn load_prior_anchor_hashes(
-        tx: &mut Transaction<'_, Postgres>,
+        conn: &mut PgConnection,
         exclude_event_id: &str,
     ) -> Result<Vec<Digest32>, String> {
         let existing: Vec<(serde_json::Value,)> = sqlx::query_as(
@@ -710,7 +929,7 @@ impl PgProofJournal {
              ORDER BY anchored_at ASC, event_id ASC",
         )
         .bind(exclude_event_id)
-        .fetch_all(&mut **tx)
+        .fetch_all(conn)
         .await
         .map_err(|e| e.to_string())?;
         let mut hashes = Vec::with_capacity(existing.len());
@@ -726,6 +945,7 @@ impl PgProofJournal {
         cfg: &Arc<AskCustodyConfig>,
         event: &VerifiedEvent,
         existing_hashes: &[Digest32],
+        timeout: Duration,
     ) -> Result<(EvidenceEnvelope, AskAnchorCustodyProof), String> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -734,9 +954,15 @@ impl PgProofJournal {
         let cfg = Arc::clone(cfg);
         let event = event.clone();
         let hashes = existing_hashes.to_vec();
-        tokio::task::spawn_blocking(move || cfg.seal_event(&event, &hashes, now))
-            .await
-            .map_err(|e| format!("custody sealing task failed: {e}"))?
+        tokio::time::timeout(
+            timeout,
+            tokio::task::spawn_blocking(move || {
+                cfg.seal_event_with_timeout(&event, &hashes, now, timeout)
+            }),
+        )
+        .await
+        .map_err(|_| "custody sealing timed out".to_string())?
+        .map_err(|e| format!("custody sealing task failed: {e}"))?
     }
 
     /// Persist `proof` into `ask_verified_outbox` and, when custody is configured,
@@ -757,12 +983,7 @@ impl PgProofJournal {
 
         // Step 1: Short transaction to persist outbox row and snapshot prior anchor hashes.
         let mut existing_hashes = {
-            let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-            sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
-                .bind(&event.proof.tenant_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut tx = self.pool.begin_tenant(&event.proof.tenant_id).await?;
             let outbox_res = sqlx::query(
                 "INSERT INTO ask_verified_outbox(event_id,tenant_id,payload,trace_context)
                 VALUES($1,$2,$3,$4) ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id
@@ -773,18 +994,18 @@ impl PgProofJournal {
             .bind(&event.proof.tenant_id)
             .bind(&payload)
             .bind(&trace_ctx)
-            .execute(&mut *tx)
+            .execute(tx.conn())
             .await
             .map_err(|e| e.to_string())?;
             if outbox_res.rows_affected() != 1 {
                 return Err("event id bound to different payload".into());
             }
             let hashes = if self.custody.is_some() {
-                Self::load_prior_anchor_hashes(&mut tx, &event.event_id).await?
+                Self::load_prior_anchor_hashes(tx.conn(), &event.event_id).await?
             } else {
                 Vec::new()
             };
-            tx.commit().await.map_err(|e| e.to_string())?;
+            tx.commit().await?;
             hashes
         };
 
@@ -792,16 +1013,17 @@ impl PgProofJournal {
             return Ok(None);
         };
 
+        let timeout = self.external_timeout;
         // Steps 2 & 3: Seal outside any DB transaction, then optimistically validate
         // and commit the anchor chain in a short serialized transaction.
         for _ in 0..MAX_ANCHOR_COMMIT_RETRIES {
             let (envelope, mut custody_proof) =
-                Self::seal_event_off_tx(cfg, &event, &existing_hashes).await?;
+                Self::seal_event_off_tx(cfg, &event, &existing_hashes, timeout).await?;
             if let Some(ref rekor) = self.rekor {
                 let digest = AskCustodyConfig::checkpoint_sha256(&custody_proof.checkpoint);
-                let witness = rekor
-                    .submit_digest(&digest)
+                let witness = tokio::time::timeout(timeout, rekor.submit_digest(&digest))
                     .await
+                    .map_err(|_| "Rekor checkpoint submission timed out".to_string())?
                     .map_err(|e| format!("Rekor checkpoint submission failed: {e}"))?;
                 custody_proof.rekor_witness = Some(witness);
             }
@@ -810,12 +1032,12 @@ impl PgProofJournal {
             let env_json = serde_json::to_value(&envelope).map_err(|e| e.to_string())?;
             let proof_json = serde_json::to_value(&custody_proof).map_err(|e| e.to_string())?;
 
-            let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+            let mut tx = self.pool.begin_system().await?;
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext('ask_proof_anchors_chain'))")
-                .execute(&mut *tx)
+                .execute(tx.conn())
                 .await
                 .map_err(|e| e.to_string())?;
-            let current_hashes = Self::load_prior_anchor_hashes(&mut tx, &event.event_id).await?;
+            let current_hashes = Self::load_prior_anchor_hashes(tx.conn(), &event.event_id).await?;
             if current_hashes != existing_hashes {
                 // Anchor chain advanced concurrently while sealing; close tx before retrying I/O.
                 drop(tx);
@@ -835,13 +1057,13 @@ impl PgProofJournal {
             .bind(&env_json)
             .bind(&policy_hex)
             .bind(&proof_json)
-            .execute(&mut *tx)
+            .execute(tx.conn())
             .await
             .map_err(|e| e.to_string())?;
             if anchor_res.rows_affected() != 1 {
                 return Err("anchor id collision".into());
             }
-            tx.commit().await.map_err(|e| e.to_string())?;
+            tx.commit().await?;
             self.graph.append_verified(envelope).await?;
             return Ok(Some(custody_proof));
         }
@@ -851,18 +1073,10 @@ impl PgProofJournal {
 
     pub async fn enqueue(&self, event: &VerifiedEvent) -> Result<(), String> {
         event.envelope()?;
-        if event.proof.tenant_id.trim().is_empty() {
-            return Err("tenant_id is required".into());
-        }
         let payload = serde_json::to_value(event).map_err(|e| e.to_string())?;
         let trace_context =
             serde_json::to_value(crate::telemetry::capture_context()).map_err(|e| e.to_string())?;
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
-            .bind(&event.proof.tenant_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.pool.begin_tenant(&event.proof.tenant_id).await?;
         let result = sqlx::query(
             "INSERT INTO ask_verified_outbox(event_id,tenant_id,payload,trace_context)
             VALUES($1,$2,$3,$4) ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id
@@ -873,13 +1087,13 @@ impl PgProofJournal {
         .bind(&event.proof.tenant_id)
         .bind(payload)
         .bind(trace_context)
-        .execute(&mut *tx)
+        .execute(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
         if result.rows_affected() != 1 {
             return Err("event id bound to different payload".into());
         }
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -897,12 +1111,7 @@ impl PgProofJournal {
         let trace_ctx =
             serde_json::to_value(crate::telemetry::capture_context()).map_err(|e| e.to_string())?;
 
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
-            .bind(&event.proof.tenant_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.pool.begin_tenant(&event.proof.tenant_id).await?;
         let outbox_res = sqlx::query(
             "INSERT INTO ask_verified_outbox(event_id,tenant_id,payload,trace_context)
              VALUES($1,$2,$3,$4) ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id
@@ -913,7 +1122,7 @@ impl PgProofJournal {
         .bind(&event.proof.tenant_id)
         .bind(&payload)
         .bind(trace_ctx)
-        .execute(&mut *tx)
+        .execute(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
         if outbox_res.rows_affected() != 1 {
@@ -932,14 +1141,14 @@ impl PgProofJournal {
         .bind(event.proof.record_digest.to_hex())
         .bind(&payload)
         .bind(&envelope_json)
-        .execute(&mut *tx)
+        .execute(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
         if receipt_res.rows_affected() != 1 {
             return Err("custody receipt id bound to different payload".into());
         }
 
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -964,11 +1173,7 @@ impl PgProofJournal {
 
         // Step 1: Short transaction to claim a single unleased/expired row.
         let claimed: Option<(String, serde_json::Value, serde_json::Value)> = {
-            let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-            sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut tx = self.pool.begin_relay().await?;
             let row: Option<(String, serde_json::Value, serde_json::Value)> = sqlx::query_as(
                 "WITH candidate AS ( \
                      SELECT event_id \
@@ -988,10 +1193,10 @@ impl PgProofJournal {
             )
             .bind(&claim_token)
             .bind(lease_ms)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(tx.conn())
             .await
             .map_err(|e| e.to_string())?;
-            tx.commit().await.map_err(|e| e.to_string())?;
+            tx.commit().await?;
             row
         };
 
@@ -1021,33 +1226,23 @@ impl PgProofJournal {
         if let Err(err) = publish_res {
             // Best-effort release so transient publish failures can retry immediately
             // while hard worker crashes still fall back to lease expiry.
-            if let Ok(mut tx) = self.pool.begin().await {
-                if sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
-                    .execute(&mut *tx)
-                    .await
-                    .is_ok()
-                {
-                    let _ = sqlx::query(
-                        "UPDATE ask_verified_outbox \
-                         SET claimed_until = NULL, claim_token = NULL \
-                         WHERE event_id = $1 AND claim_token = $2 AND published_at IS NULL",
-                    )
-                    .bind(&id)
-                    .bind(&claim_token)
-                    .execute(&mut *tx)
-                    .await;
-                    let _ = tx.commit().await;
-                }
+            if let Ok(mut tx) = self.pool.begin_relay().await {
+                let _ = sqlx::query(
+                    "UPDATE ask_verified_outbox \
+                     SET claimed_until = NULL, claim_token = NULL \
+                     WHERE event_id = $1 AND claim_token = $2 AND published_at IS NULL",
+                )
+                .bind(&id)
+                .bind(&claim_token)
+                .execute(tx.conn())
+                .await;
+                let _ = tx.commit().await;
             }
             return Err(err);
         }
 
         // Step 3: Short transaction to mark published_at only if our claim_token still owns the lease.
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-        sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.pool.begin_relay().await?;
         let updated = sqlx::query(
             "UPDATE ask_verified_outbox \
              SET published_at = now(), claimed_until = NULL, claim_token = NULL \
@@ -1055,10 +1250,10 @@ impl PgProofJournal {
         )
         .bind(&id)
         .bind(&claim_token)
-        .execute(&mut *tx)
+        .execute(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         if updated.rows_affected() == 0 {
             tracing::warn!(
                 event_id = %id,
@@ -1079,19 +1274,14 @@ impl PgProofJournal {
         let prior_hashes = {
             let mut tx = self
                 .pool
-                .begin()
+                .begin_tenant(&event.proof.tenant_id)
                 .await
-                .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-            sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
-                .bind(&event.proof.tenant_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                .map_err(ConsumeRecordError::Transient)?;
             let expected: Option<(String, serde_json::Value)> = sqlx::query_as(
                 "SELECT tenant_id,payload FROM ask_verified_outbox WHERE event_id=$1",
             )
             .bind(&event.event_id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(tx.conn())
             .await
             .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
             if expected != Some((event.proof.tenant_id.clone(), value.clone())) {
@@ -1111,7 +1301,7 @@ impl PgProofJournal {
                          FROM ask_proof_anchors WHERE event_id=$1",
                 )
                 .bind(&event.event_id)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(tx.conn())
                 .await
                 .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
                 if let Some((stored_payload, stored_env, stored_policy)) = already_anchored {
@@ -1126,22 +1316,16 @@ impl PgProofJournal {
                     }
                     let envelope: EvidenceEnvelope = serde_json::from_value(stored_env)
                         .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-                    tx.commit()
-                        .await
-                        .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                    tx.commit().await.map_err(ConsumeRecordError::Transient)?;
                     return Ok(PreparedAnchor::AlreadyAnchored(envelope));
                 }
-                let hashes = Self::load_prior_anchor_hashes(&mut tx, &event.event_id)
+                let hashes = Self::load_prior_anchor_hashes(tx.conn(), &event.event_id)
                     .await
                     .map_err(ConsumeRecordError::Transient)?;
-                tx.commit()
-                    .await
-                    .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                tx.commit().await.map_err(ConsumeRecordError::Transient)?;
                 Some(hashes)
             } else {
-                tx.commit()
-                    .await
-                    .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                tx.commit().await.map_err(ConsumeRecordError::Transient)?;
                 None
             }
         };
@@ -1149,7 +1333,7 @@ impl PgProofJournal {
         // External KMS/TSA sealing runs completely outside any database transaction.
         if let (Some(cfg), Some(expected_prior_hashes)) = (&self.custody, prior_hashes) {
             let (envelope, custody_proof) =
-                Self::seal_event_off_tx(cfg, event, &expected_prior_hashes)
+                Self::seal_event_off_tx(cfg, event, &expected_prior_hashes, self.external_timeout)
                     .await
                     .map_err(ConsumeRecordError::Transient)?;
             return Ok(PreparedAnchor::NewCustody {
@@ -1177,7 +1361,7 @@ impl PgProofJournal {
         entry: QuarantineRecord<'_>,
     ) -> Result<bool, String> {
         let headers_json = serialize_kafka_headers(&entry.record.record.headers);
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let mut tx = self.pool.begin_system().await?;
         sqlx::query(
             "INSERT INTO ask_kafka_quarantine( \
                  topic, partition, kafka_offset, raw_key, raw_value, headers, \
@@ -1193,7 +1377,7 @@ impl PgProofJournal {
         .bind(headers_json)
         .bind(entry.reason.as_str())
         .bind(entry.detail)
-        .execute(&mut *tx)
+        .execute(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
         let cursor_res = sqlx::query(
@@ -1203,14 +1387,14 @@ impl PgProofJournal {
         .bind(entry.topic)
         .bind(entry.next_cursor)
         .bind(entry.expected_cursor)
-        .execute(&mut *tx)
+        .execute(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
         if cursor_res.rows_affected() == 0 {
-            tx.rollback().await.map_err(|e| e.to_string())?;
+            tx.rollback().await?;
             return Ok(false);
         }
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         crate::telemetry::record_kafka_poison_pill(entry.reason.as_str());
         tracing::warn!(
             topic = %entry.topic,
@@ -1234,9 +1418,9 @@ impl PgProofJournal {
         for _ in 0..MAX_ANCHOR_COMMIT_RETRIES {
             let mut tx = self
                 .pool
-                .begin()
+                .begin_system()
                 .await
-                .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                .map_err(ConsumeRecordError::Transient)?;
 
             let envelope = match &prepared {
                 PreparedAnchor::AlreadyAnchored(env) => env.clone(),
@@ -1256,7 +1440,7 @@ impl PgProofJournal {
                     .bind(&event.event_id)
                     .bind(payload_json)
                     .bind(env_json)
-                    .execute(&mut *tx)
+                    .execute(tx.conn())
                     .await
                     .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
                     if result.rows_affected() != 1 {
@@ -1276,10 +1460,10 @@ impl PgProofJournal {
                     sqlx::query(
                         "SELECT pg_advisory_xact_lock(hashtext('ask_proof_anchors_chain'))",
                     )
-                    .execute(&mut *tx)
+                    .execute(tx.conn())
                     .await
                     .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-                    let current_hashes = Self::load_prior_anchor_hashes(&mut tx, &event.event_id)
+                    let current_hashes = Self::load_prior_anchor_hashes(tx.conn(), &event.event_id)
                         .await
                         .map_err(ConsumeRecordError::Transient)?;
                     if &current_hashes != expected_prior_hashes {
@@ -1290,10 +1474,14 @@ impl PgProofJournal {
                                 "custody config missing during retry".into(),
                             ));
                         };
-                        let (new_env, new_proof) =
-                            Self::seal_event_off_tx(cfg, event, &current_hashes)
-                                .await
-                                .map_err(ConsumeRecordError::Transient)?;
+                        let (new_env, new_proof) = Self::seal_event_off_tx(
+                            cfg,
+                            event,
+                            &current_hashes,
+                            self.external_timeout,
+                        )
+                        .await
+                        .map_err(ConsumeRecordError::Transient)?;
                         prepared = PreparedAnchor::NewCustody {
                             envelope: new_env,
                             custody_proof: Box::new(new_proof),
@@ -1326,7 +1514,7 @@ impl PgProofJournal {
                     .bind(env_json)
                     .bind(policy_hex)
                     .bind(proof_json)
-                    .execute(&mut *tx)
+                    .execute(tx.conn())
                     .await
                     .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
                     if result.rows_affected() != 1 {
@@ -1346,18 +1534,14 @@ impl PgProofJournal {
             .bind(topic)
             .bind(next_cursor)
             .bind(expected_cursor)
-            .execute(&mut *tx)
+            .execute(tx.conn())
             .await
             .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
             if cursor_res.rows_affected() == 0 {
-                tx.rollback()
-                    .await
-                    .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                tx.rollback().await.map_err(ConsumeRecordError::Transient)?;
                 return Ok(None);
             }
-            tx.commit()
-                .await
-                .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+            tx.commit().await.map_err(ConsumeRecordError::Transient)?;
             return Ok(Some(envelope));
         }
 
@@ -1376,30 +1560,32 @@ impl PgProofJournal {
     #[tracing::instrument(skip_all, name = "arkhe.ask.proof.poll")]
     pub async fn consume_once(&self, bus: &KafkaBus) -> Result<usize, String> {
         // Step 1: Short query to initialize and read durable cursor (no FOR UPDATE across I/O).
-        sqlx::query(
-            "INSERT INTO ask_kafka_cursors(topic,next_offset) VALUES($1,0) ON CONFLICT DO NOTHING",
-        )
-        .bind(&bus.topic)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        let (mut current_offset,): (i64,) =
-            sqlx::query_as("SELECT next_offset FROM ask_kafka_cursors WHERE topic=$1")
-                .bind(&bus.topic)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?;
+        let mut current_offset: i64 = {
+            let mut tx = self.pool.begin_system().await?;
+            sqlx::query(
+                "INSERT INTO ask_kafka_cursors(topic,next_offset) VALUES($1,0) ON CONFLICT DO NOTHING",
+            )
+            .bind(&bus.topic)
+            .execute(tx.conn())
+            .await
+            .map_err(|e| e.to_string())?;
+            let (offset,): (i64,) =
+                sqlx::query_as("SELECT next_offset FROM ask_kafka_cursors WHERE topic=$1")
+                    .bind(&bus.topic)
+                    .fetch_one(tx.conn())
+                    .await
+                    .map_err(|e| e.to_string())?;
+            tx.commit().await?;
+            offset
+        };
 
         // Step 2: Kafka broker RPCs completely outside any database transaction.
         let earliest = tokio::time::timeout(
             Duration::from_secs(10),
             bus.partition.get_offset(OffsetAt::Earliest),
         )
-        .bind(&event.event_id)
-        .bind(value)
-        .bind(env_json)
-        .execute(&mut *tx)
         .await
+        .map_err(|_| "Kafka earliest offset timed out".to_string())?
         .map_err(|e| e.to_string())?;
         if current_offset < earliest {
             tracing::error!(
@@ -1415,11 +1601,8 @@ impl PgProofJournal {
             bus.partition
                 .fetch_records(current_offset, 1..1_048_576, 100),
         )
-        .bind(topic)
-        .bind(partition)
-        .bind(next_offset)
-        .execute(&mut *tx)
         .await
+        .map_err(|_| "Kafka fetch timed out".to_string())?
         .map_err(|e| e.to_string())?;
 
         let mut processed = 0usize;
@@ -1520,7 +1703,6 @@ impl PgProofJournal {
                 }
             }
         }
-
         let lag = high_watermark.saturating_sub(current_offset).max(0) as u64;
         crate::telemetry::record_kafka_consumer_offset_lag(lag);
         if quarantined_any {
@@ -1535,14 +1717,16 @@ impl PgProofJournal {
     pub async fn kafka_offset_lag(&self, bus: &KafkaBus) -> Result<u64, String> {
         let mut total_lag = 0u64;
         for (&partition_id, partition_client) in &bus.partitions {
+            let mut tx = self.pool.begin_system().await?;
             let cursor: Option<(i64,)> = sqlx::query_as(
                 "SELECT next_offset FROM ask_kafka_cursors WHERE topic=$1 AND partition=$2",
             )
             .bind(&bus.topic)
             .bind(partition_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(tx.conn())
             .await
             .map_err(|e| e.to_string())?;
+            tx.commit().await?;
             let next_offset = cursor.map(|(offset,)| offset).unwrap_or(0);
             let latest = tokio::time::timeout(
                 Duration::from_secs(10),
@@ -1574,6 +1758,15 @@ pub trait OutboxWorkerDriver: Send + Sync {
 
     async fn connect(&self) -> Result<Self::Session, String>;
     async fn tick(&self, session: &Self::Session) -> Result<OutboxTickMetrics, String>;
+
+    async fn tick_classified(
+        &self,
+        session: &Self::Session,
+    ) -> Result<OutboxTickMetrics, OutboxCycleError> {
+        self.tick(session)
+            .await
+            .map_err(OutboxCycleError::from_message)
+    }
 }
 
 /// Production driver backed by [`PgProofJournal`] and [`KafkaBus`].
@@ -1624,22 +1817,52 @@ impl OutboxWorkerDriver for PgKafkaOutboxDriver {
     }
 
     async fn tick(&self, bus: &Self::Session) -> Result<OutboxTickMetrics, String> {
-        self.journal.relay_once(bus).await?;
-        self.journal.consume_once(bus).await?;
-        let pending_outbox_rows = self.journal.pending_outbox_count().await?;
-        let kafka_offset_lag = self.journal.kafka_offset_lag(bus).await?;
-        let quarantine_rows = self.journal.quarantine_row_count().await?;
-        Ok(OutboxTickMetrics {
-            pending_outbox_rows,
-            kafka_offset_lag,
-            quarantine_rows,
-        })
+        self.tick_classified(bus).await.map_err(|e| e.to_string())
+    }
+
+    async fn tick_classified(
+        &self,
+        bus: &Self::Session,
+    ) -> Result<OutboxTickMetrics, OutboxCycleError> {
+        let res: Result<OutboxTickMetrics, OutboxCycleError> = async {
+            self.journal
+                .relay_once(bus)
+                .await
+                .map_err(OutboxCycleError::transient)?;
+            self.journal
+                .consume_once(bus)
+                .await
+                .map_err(OutboxCycleError::from_message)?;
+            let pending_outbox_rows = self
+                .journal
+                .pending_outbox_count()
+                .await
+                .map_err(OutboxCycleError::transient)?;
+            let kafka_offset_lag = self
+                .journal
+                .kafka_offset_lag(bus)
+                .await
+                .map_err(OutboxCycleError::transient)?;
+            let quarantine_rows = self
+                .journal
+                .quarantine_row_count()
+                .await
+                .map_err(OutboxCycleError::transient)?;
+            Ok(OutboxTickMetrics {
+                pending_outbox_rows,
+                kafka_offset_lag,
+                quarantine_rows,
+            })
+        }
+        .await;
+        self.set_ready(res.is_ok());
+        res
     }
 }
 
 /// Run the proof outbox relay and consumer loop under [`arkhe_supervisor`] with
 /// capped exponential backoff, structured `tracing` events, low-cardinality
-/// Prometheus lag/retry metrics, and graceful shutdown drain.
+/// Prometheus lag/retry metrics, fail-closed poison-pill latch, and graceful shutdown drain.
 pub async fn run_outbox_worker<D: OutboxWorkerDriver>(
     driver: D,
     poll_interval: Duration,
@@ -1653,7 +1876,7 @@ pub async fn run_outbox_worker<D: OutboxWorkerDriver>(
             Ok(bus) => {
                 tracing::info!(worker = "proof_outbox", "Kafka outbox session connected");
                 while !shutdown.is_cancelled() {
-                    match driver.tick(&bus).await {
+                    match driver.tick_classified(&bus).await {
                         Ok(snapshot) => {
                             backoff_state.reset();
                             crate::telemetry::record_outbox_pending_rows(
@@ -1669,7 +1892,23 @@ pub async fn run_outbox_worker<D: OutboxWorkerDriver>(
                                 break;
                             }
                         }
-                        Err(err) => {
+                        Err(OutboxCycleError::PoisonPill { reason, detail }) => {
+                            crate::telemetry::record_kafka_poison_pill(reason.as_str());
+                            crate::telemetry::set_kafka_consumer_halted(true);
+                            tracing::error!(
+                                worker = "proof_outbox",
+                                reason = reason.as_str(),
+                                error = %detail,
+                                "permanent Kafka poison-pill error detected; latching consumer halted until operator intervention"
+                            );
+                            shutdown.cancelled().await;
+                            tracing::info!(
+                                worker = "proof_outbox",
+                                "halted proof outbox worker drained cleanly on shutdown"
+                            );
+                            return;
+                        }
+                        Err(OutboxCycleError::Transient(err)) => {
                             crate::telemetry::record_outbox_worker_retry("relay");
                             let delay = backoff_state.next_delay();
                             tracing::warn!(
@@ -1753,15 +1992,7 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
             Option<String>,
             Option<serde_json::Value>,
         );
-        if tenant_id.trim().is_empty() {
-            return Err("tenant_id is required".into());
-        }
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
-            .bind(tenant_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.pool.begin_tenant(tenant_id).await?;
         let row: Option<Row> = sqlx::query_as(
             "SELECT r.receipt_id, r.tenant_id, r.status, r.record_digest_hex, r.envelope, \
                     r.batch_id, r.leaf_index, r.leaf_count, r.mmr_inclusion_steps, \
@@ -1773,10 +2004,10 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         )
         .bind(tenant_id)
         .bind(receipt_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
 
         let Some((
             receipt_id,
@@ -1862,11 +2093,7 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         &self,
         limit: usize,
     ) -> Result<Vec<crate::custody::PendingCustodyReceipt>, String> {
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-        sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.pool.begin_custody_worker().await?;
         let rows: Vec<(String, String, serde_json::Value)> = sqlx::query_as(
             "SELECT receipt_id, tenant_id, payload \
              FROM ask_custody_receipts \
@@ -1875,10 +2102,10 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
              LIMIT $1",
         )
         .bind(limit as i64)
-        .fetch_all(&mut *tx)
+        .fetch_all(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
 
         let mut out = Vec::with_capacity(rows.len());
         for (receipt_id, tenant_id, payload) in rows {
@@ -1898,11 +2125,7 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         batch: &crate::custody::CustodyBatchRecord,
         updates: &[crate::custody::SealedReceiptUpdate],
     ) -> Result<(), String> {
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-        sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.pool.begin_custody_worker().await?;
         let checkpoint_json = serde_json::to_value(&batch.checkpoint).map_err(|e| e.to_string())?;
         let rekor_json = batch
             .rekor_witness
@@ -1929,7 +2152,7 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         .bind(batch.ots_bitcoin_block_height.map(|h| h as i64))
         .bind(&batch.ots_bitcoin_merkle_root_hex)
         .bind(rekor_json)
-        .execute(&mut *tx)
+        .execute(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
 
@@ -1951,12 +2174,12 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
             .bind(update.leaf_index as i64)
             .bind(update.leaf_count as i64)
             .bind(steps_json)
-            .execute(&mut *tx)
+            .execute(tx.conn())
             .await
             .map_err(|e| e.to_string())?;
         }
 
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1964,11 +2187,7 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         &self,
         limit: usize,
     ) -> Result<Vec<crate::custody::PendingOtsBatch>, String> {
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-        sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.pool.begin_custody_worker().await?;
         let rows: Vec<(String, serde_json::Value, String, String, String)> = sqlx::query_as(
             "SELECT batch_id, checkpoint, ots_proof_hex, ots_pending_commitment_hex, ots_calendar_url \
              FROM ask_custody_batches \
@@ -1980,10 +2199,10 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
              LIMIT $1",
         )
         .bind(limit as i64)
-        .fetch_all(&mut *tx)
+        .fetch_all(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
 
         let mut out = Vec::with_capacity(rows.len());
         for (
@@ -2014,11 +2233,7 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         block_height: u64,
         merkle_root_hex: &str,
     ) -> Result<(), String> {
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-        sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.pool.begin_custody_worker().await?;
         sqlx::query(
             "UPDATE ask_custody_batches \
              SET status = 'anchored', \
@@ -2033,17 +2248,17 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         .bind(ots_proof_hex)
         .bind(block_height as i64)
         .bind(merkle_root_hex)
-        .execute(&mut *tx)
+        .execute(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
 
         sqlx::query("UPDATE ask_custody_receipts SET status = 'anchored' WHERE batch_id = $1")
             .bind(batch_id)
-            .execute(&mut *tx)
+            .execute(tx.conn())
             .await
             .map_err(|e| e.to_string())?;
 
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         Ok(())
     }
 }
@@ -2392,10 +2607,19 @@ pub struct OutboxCycleMetrics {
 
 #[async_trait]
 pub trait OutboxWorkerBackend: Send + Sync + 'static {
-    type Connection: Send;
+    type Connection: Send + Sync;
 
     async fn connect(&self) -> Result<Self::Connection, String>;
     async fn run_cycle(&self, conn: &Self::Connection) -> Result<OutboxCycleMetrics, String>;
+
+    async fn run_cycle_classified(
+        &self,
+        conn: &Self::Connection,
+    ) -> Result<OutboxCycleMetrics, OutboxCycleError> {
+        self.run_cycle(conn)
+            .await
+            .map_err(OutboxCycleError::from_message)
+    }
 }
 
 pub struct PgKafkaOutboxBackend {
@@ -2436,11 +2660,34 @@ impl OutboxWorkerBackend for PgKafkaOutboxBackend {
     }
 
     async fn run_cycle(&self, bus: &Self::Connection) -> Result<OutboxCycleMetrics, String> {
-        let res: Result<OutboxCycleMetrics, String> = async {
-            self.journal.relay_once(bus).await?;
-            self.journal.consume_once(bus).await?;
-            let pending = self.journal.pending_outbox_count().await?;
-            let quarantine = self.journal.quarantine_row_count().await?;
+        self.run_cycle_classified(bus)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn run_cycle_classified(
+        &self,
+        bus: &Self::Connection,
+    ) -> Result<OutboxCycleMetrics, OutboxCycleError> {
+        let res: Result<OutboxCycleMetrics, OutboxCycleError> = async {
+            self.journal
+                .relay_once(bus)
+                .await
+                .map_err(OutboxCycleError::transient)?;
+            self.journal
+                .consume_once(bus)
+                .await
+                .map_err(OutboxCycleError::from_message)?;
+            let pending = self
+                .journal
+                .pending_outbox_count()
+                .await
+                .map_err(OutboxCycleError::transient)?;
+            let quarantine = self
+                .journal
+                .quarantine_row_count()
+                .await
+                .map_err(OutboxCycleError::transient)?;
             Ok(OutboxCycleMetrics {
                 pending_rows: Some(pending),
                 consumer_lag: None,
@@ -2468,6 +2715,34 @@ async fn sleep_or_shutdown(
     }
 }
 
+async fn wait_for_shutdown(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*shutdown.borrow() {
+        if shutdown.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+fn run_with_sync_timeout<T, F>(label: &'static str, timeout: Duration, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(format!("{label} timed out after {}ms", timeout.as_millis()))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(format!("{label} worker thread terminated unexpectedly"))
+        }
+    }
+}
+
 pub fn spawn_outbox_worker<B: OutboxWorkerBackend>(
     backend: Arc<B>,
     config: OutboxWorkerConfig,
@@ -2486,7 +2761,7 @@ pub fn spawn_outbox_worker<B: OutboxWorkerBackend>(
                         tracing::info!("proof outbox worker stopping cleanly");
                         return;
                     }
-                    match backend.run_cycle(&conn).await {
+                    match backend.run_cycle_classified(&conn).await {
                         Ok(cycle_metrics) => {
                             attempt = 0;
                             if let Some(pending) = cycle_metrics.pending_rows {
@@ -2503,7 +2778,21 @@ pub fn spawn_outbox_worker<B: OutboxWorkerBackend>(
                                 return;
                             }
                         }
-                        Err(err) => {
+                        Err(OutboxCycleError::PoisonPill { reason, detail }) => {
+                            crate::telemetry::record_kafka_poison_pill(reason.as_str());
+                            crate::telemetry::set_kafka_consumer_halted(true);
+                            tracing::error!(
+                                reason = reason.as_str(),
+                                error = %detail,
+                                "permanent Kafka poison-pill error detected; latching outbox worker halted until operator intervention"
+                            );
+                            wait_for_shutdown(&mut shutdown).await;
+                            tracing::info!(
+                                "halted proof outbox worker stopped cleanly on shutdown"
+                            );
+                            return;
+                        }
+                        Err(OutboxCycleError::Transient(err)) => {
                             crate::telemetry::record_outbox_worker_retry("cycle");
                             let delay = compute_backoff_delay(
                                 attempt,

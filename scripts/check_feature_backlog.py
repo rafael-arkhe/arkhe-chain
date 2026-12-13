@@ -1,4 +1,5 @@
 """Validate full input coverage, local evidence paths and deterministic backlog rendering."""
+
 import argparse
 import hashlib
 import json
@@ -10,22 +11,60 @@ BASE = ROOT / "docs/backlog"
 
 
 def render(data):
-    lines = ["# Backlog reconciliado do Arkhe", "", "Data: 22/10/2026. Escopo: checkout local, dois workspaces independentes.", "",
-             "A lista de entrada não é inventário de implementação. Evidência local não é CI remoto nem qualificação de produção. Nenhum item recebe THEOREM nesta execução.", "",
-             "[Critérios](../MATURITY-CRITERIA.md) · [Decisão do journal](../adr/ADR-018-journal-persistence.md) · [Perfis MMR](../MMR-PROFILE.md) · [Mandato e broker](../ACTION-BROKER.md) · [Resultados executados](../evidence/2026-10-22-feature-backlog/RESULTS.md)", "",
-             "A coluna P mostra prioridade original → revisada. P0 é bloqueador da capacidade indicada, não de todo o monorepo. Dependências originais estão no JSON; a ordem reconciliada substitui estimativas por semanas.", ""]
+    lines = [
+        "# Backlog reconciliado do Arkhe",
+        "",
+        "Data: 22/10/2026. Escopo: checkout local, dois workspaces independentes.",
+        "",
+        "A lista de entrada não é inventário de implementação. Evidência local não é CI remoto nem qualificação de produção. Nenhum item recebe THEOREM nesta execução.",
+        "",
+        "[Critérios](../MATURITY-CRITERIA.md) · [Decisão do journal](../adr/ADR-018-journal-persistence.md) · [Perfis MMR](../MMR-PROFILE.md) · [Mandato e broker](../ACTION-BROKER.md) · [Resultados executados](../evidence/2026-10-22-feature-backlog/RESULTS.md)",
+        "",
+        "A coluna P mostra prioridade original → revisada. P0 é bloqueador da capacidade indicada, não de todo o monorepo. Dependências originais estão no JSON; a ordem reconciliada substitui estimativas por semanas.",
+        "",
+    ]
     for section in sorted({int(x["id"].split(".")[0]) for x in data["items"]}):
-        lines += [f"## {section}. {data['sections'][str(section)]}", "", "| ID | Feature da entrada | P | Estado atual | Evidência e aceite restante |", "|---|---|---|---|---|"]
+        lines += [
+            f"## {section}. {data['sections'][str(section)]}",
+            "",
+            "| ID | Feature da entrada | P | Estado atual | Evidência e aceite restante |",
+            "|---|---|---|---|---|",
+        ]
         for x in data["items"]:
             if int(x["id"].split(".")[0]) != section:
                 continue
             links = "; ".join(f"[{p}](../../{p})" for p in x["evidence"])
-            note = x["assessment"] + (" Depende de: " + ", ".join(x["depends_on"]) + "." if x["depends_on"] else "")
-            lines.append("| " + " | ".join([x["id"], x["feature"].replace("|", "\\|"), x["original_priority"] + " → " + x["priority"], x["status"], ("Escopo: " + x["scope"] + ". " + note + " " + links).replace("\n", " ").replace("|", "\\|")]) + " |")
+            note = x["assessment"] + (
+                " Depende de: " + ", ".join(x["depends_on"]) + "." if x["depends_on"] else ""
+            )
+            lines.append(
+                "| "
+                + " | ".join(
+                    [
+                        x["id"],
+                        x["feature"].replace("|", "\\|"),
+                        x["original_priority"] + " → " + x["priority"],
+                        x["status"],
+                        ("Escopo: " + x["scope"] + ". " + note + " " + links)
+                        .replace("\n", " ")
+                        .replace("|", "\\|"),
+                    ]
+                )
+                + " |"
+            )
         lines.append("")
-    lines += ["## Ordem corrigida", "", *[f"{n}. {v}" for n, v in enumerate(data["execution_order"], 1)], "",
-              "## Limites e bloqueadores de ativação", "", *[f"- {v}" for v in data["activation_blockers"]], "",
-              "Os estados de fonte e execução têm eixos distintos. IMPLEMENTADO indica implementação e teste local identificado; PARCIAL não encerra o requisito integral; ALTERNATIVA preserva um contrato existente; PENDENTE/NÃO ADOTADO/ADIADO não contam como entrega.", ""]
+    lines += [
+        "## Ordem corrigida",
+        "",
+        *[f"{n}. {v}" for n, v in enumerate(data["execution_order"], 1)],
+        "",
+        "## Limites e bloqueadores de ativação",
+        "",
+        *[f"- {v}" for v in data["activation_blockers"]],
+        "",
+        "Os estados de fonte e execução têm eixos distintos. IMPLEMENTADO indica implementação e teste local identificado; PARCIAL não encerra o requisito integral; ALTERNATIVA preserva um contrato existente; PENDENTE/NÃO ADOTADO/ADIADO não contam como entrega.",
+        "",
+    ]
     return "\n".join(lines)
 
 
@@ -44,6 +83,7 @@ def main():
     allowed = {"IMPLEMENTADO", "PARCIAL", "ALTERNATIVA", "PENDENTE", "NÃO ADOTADO", "ADIADO"}
     graph = {x["id"]: x["depends_on"] for x in data["items"]}
     active, done = set(), set()
+
     def visit(node):
         if node in active:
             raise SystemExit("FAIL dependency cycle at " + node)
@@ -56,6 +96,7 @@ def main():
             visit(dep)
         active.remove(node)
         done.add(node)
+
     for x in data["items"]:
         if x["status"] not in allowed or not x["assessment"] or not x["evidence"]:
             raise SystemExit("FAIL missing assessment/evidence " + x["id"])
@@ -72,7 +113,9 @@ def main():
         output.write_text(text, encoding="utf-8", newline="\n")
     elif not output.exists() or output.read_text(encoding="utf-8") != text:
         raise SystemExit("FAIL stale rendered backlog; use --write")
-    print(f"PASS backlog: {len(ids)} items, unique coverage, source hash, evidence paths, acyclic dependencies and rendered content")
+    print(
+        f"PASS backlog: {len(ids)} items, unique coverage, source hash, evidence paths, acyclic dependencies and rendered content"
+    )
 
 
 if __name__ == "__main__":

@@ -11,10 +11,6 @@ const requiredPackages = [
     dir: join(packagesDir, 'i18n-pt-br'),
     distEntry: join(packagesDir, 'i18n-pt-br', 'dist', 'index.js'),
   },
-  {
-    dir: join(packagesDir, 'design-system'),
-    distEntry: join(packagesDir, 'design-system', 'dist', 'index.js'),
-  },
 ];
 
 for (const pkg of requiredPackages) {

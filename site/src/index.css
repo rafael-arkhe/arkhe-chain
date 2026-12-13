@@ -1,41 +1,32 @@
+@import '@fontsource-variable/instrument-sans';
+@import '@fontsource-variable/instrument-sans/wght-italic.css';
+@import '@fontsource-variable/syne';
+@import '@fontsource/ibm-plex-mono/400.css';
+@import '@fontsource/ibm-plex-mono/500.css';
 @import 'tailwindcss';
-@import '@arkhe/design-system/tokens.css';
-
-/* Thin CSS bridge: maps @arkhe/design-system semantic tokens into site's Tailwind v4 @theme inline */
-@theme inline {
-  --font-display: 'Syne', var(--arkhe-font-display);
-  --font-body: 'Instrument Sans', var(--arkhe-font-sans);
-  --font-mono: var(--arkhe-font-mono);
-
-  --color-surface: var(--arkhe-bg);
-  --color-surface-raised: var(--arkhe-surface);
-  --color-surface-line: var(--arkhe-border);
-  --color-ink: var(--arkhe-on-surface);
-  --color-ink-muted: var(--arkhe-on-surface-variant);
-  --color-accent: var(--arkhe-primary);
-  --color-accent-dim: var(--arkhe-primary-container);
-  --color-warn: var(--arkhe-warning);
-  --color-open: var(--arkhe-secondary);
-  --color-logged: var(--arkhe-pass);
-
-  --ease-amicro: cubic-bezier(0.16, 1, 0.3, 1);
-}
+@import '@arkhe/ui/theme.css';
+@source '../node_modules/@arkhe/ui/dist';
 
 @layer base {
   html {
-    @apply bg-surface text-ink antialiased;
+    background-color: var(--surface);
+    color: var(--text-primary);
     scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
   }
 
   body {
-    @apply m-0 min-h-dvh font-body;
+    margin: 0;
+    min-height: 100dvh;
+    font-family: var(--font-sans);
+    background-color: var(--surface);
+    color: var(--text-primary);
   }
 
   ::selection {
-    background: color-mix(in srgb, var(--color-accent) 35%, transparent);
+    background: color-mix(in srgb, var(--brand) 35%, transparent);
   }
 }
-
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

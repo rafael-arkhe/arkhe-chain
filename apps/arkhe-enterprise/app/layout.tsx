@@ -1,7 +1,7 @@
 import type { Metadata } from 'next';
-import '@arkhe/design-system/styles/tokens.css';
-import '@arkhe/design-system/styles/base.css';
-import '@arkhe/design-system/styles/enterprise.css';
+import '@arkhe/ui/tokens.css';
+import '@arkhe/ui/styles/base.css';
+import '@arkhe/ui/styles/enterprise.css';
 import { Providers } from '@/components/providers';
 import { EnterpriseProvider } from '@/components/enterprise-context';
 
@@ -15,7 +15,7 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="pt-BR">
+    <html lang="pt-BR" data-theme="light" data-surface="enterprise">
       <body>
         <Providers>
           <EnterpriseProvider>{children}</EnterpriseProvider>

@@ -1,2 +1,4 @@
 * -text
 /tests/golden_vectors.json text eol=lf
+Cargo.lock merge=binary
+**/Cargo.lock merge=binary

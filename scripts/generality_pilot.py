@@ -1,4 +1,5 @@
 """Offline pilot accounting harness. Not an agent, sandbox, WER or MMR adapter."""
+
 import argparse
 import hashlib
 import json
@@ -11,8 +12,11 @@ ARMS = ("A", "B", "C")
 
 
 def digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
-                                     ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+    return hashlib.sha256(
+        json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        ).encode()
+    ).hexdigest()
 
 
 def schedule(tasks, seed):
@@ -24,8 +28,7 @@ def schedule(tasks, seed):
     for task in tasks:
         arms = list(ARMS)
         rng.shuffle(arms)
-        rows.extend({"task_id": task["id"], "axis": task["axis"], "arm": arm}
-                    for arm in arms)
+        rows.extend({"task_id": task["id"], "axis": task["axis"], "arm": arm} for arm in arms)
     rng.shuffle(rows)
     return rows
 
@@ -79,7 +82,12 @@ def summarize(tasks, records, *, agenda=None, phase="fixture"):
             raise ValueError("INVALID requires an external failure reason")
         for metric in ("tokens", "tool_calls", "wall_seconds"):
             value = record[metric]
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value < 0
+            ):
                 raise ValueError("usage must be finite and nonnegative")
         grouped[(record["task_id"], record["arm"])].append(record)
     selected = {}
@@ -104,36 +112,53 @@ def summarize(tasks, records, *, agenda=None, phase="fixture"):
             valid = [r for r in final if r["status"] != "INVALID"]
             successes = sum(r["status"] == "SUCCESS" for r in valid)
             arms[arm] = {
-                "assigned_tasks": len(ids), "raw_attempts": len(all_attempts),
+                "assigned_tasks": len(ids),
+                "raw_attempts": len(all_attempts),
                 "invalid_attempts": sum(r["status"] == "INVALID" for r in all_attempts),
                 "unresolved_invalid_tasks": len(final) - len(valid),
-                "capacity_denominator": len(valid), "successes": successes,
+                "capacity_denominator": len(valid),
+                "successes": successes,
                 "success_rate": successes / len(valid) if valid else None,
                 "assigned_task_success_rate": successes / len(ids),
-                "usage_including_invalid": {k: sum(r[k] for r in all_attempts)
-                                            for k in ("tokens", "tool_calls", "wall_seconds")},
+                "usage_including_invalid": {
+                    k: sum(r[k] for r in all_attempts)
+                    for k in ("tokens", "tool_calls", "wall_seconds")
+                },
             }
         contrasts = {}
         for left, right in (("B", "A"), ("B", "C"), ("C", "A")):
-            differences = [int(selected[(i, left)]["status"] == "SUCCESS") -
-                           int(selected[(i, right)]["status"] == "SUCCESS") for i in ids
-                           if all(selected[(i, a)]["status"] != "INVALID" for a in (left, right))]
+            differences = [
+                int(selected[(i, left)]["status"] == "SUCCESS")
+                - int(selected[(i, right)]["status"] == "SUCCESS")
+                for i in ids
+                if all(selected[(i, a)]["status"] != "INVALID" for a in (left, right))
+            ]
             n = len(differences)
             mean = sum(differences) / n if n else None
             variance = sum((d - mean) ** 2 for d in differences) / (n - 1) if n > 1 else None
-            contrasts[f"{left}-{right}"] = {"paired_tasks": n, "unpaired_tasks": len(ids) - n,
-                                           "gain_pp": 100 * mean if n else None,
-                                           "sample_variance_of_paired_difference": variance}
+            contrasts[f"{left}-{right}"] = {
+                "paired_tasks": n,
+                "unpaired_tasks": len(ids) - n,
+                "gain_pp": 100 * mean if n else None,
+                "sample_variance_of_paired_difference": variance,
+            }
         axes[axis] = {"arms": arms, "contrasts": contrasts, "decision": "INCONCLUSIVE"}
-    return {"schema": "arkhe/generality-pilot-accounting/v2", "phase": phase,
-            "replication_status": "provisional", "decision": "INCONCLUSIVE",
-            "decision_reason": "confirmatory_inference_not_implemented",
-            "schedule_validation": "MATCHED_RECORD_ORDER" if agenda is not None else "NOT_VERIFIED",
-            "schedule_seed": agenda["seed"] if agenda is not None else None,
-            "schedule_sha256": digest(agenda) if agenda is not None else None,
-            "capability_demonstrated": False, "human_comparison": "NOT_MEASURED",
-            "native_wer": "NOT_INTEGRATED", "wormgraph_anchor": "NOT_INTEGRATED",
-            "input_sha256": {"tasks": digest(tasks), "records": digest(records)}, "axes": axes}
+    return {
+        "schema": "arkhe/generality-pilot-accounting/v2",
+        "phase": phase,
+        "replication_status": "provisional",
+        "decision": "INCONCLUSIVE",
+        "decision_reason": "confirmatory_inference_not_implemented",
+        "schedule_validation": "MATCHED_RECORD_ORDER" if agenda is not None else "NOT_VERIFIED",
+        "schedule_seed": agenda["seed"] if agenda is not None else None,
+        "schedule_sha256": digest(agenda) if agenda is not None else None,
+        "capability_demonstrated": False,
+        "human_comparison": "NOT_MEASURED",
+        "native_wer": "NOT_INTEGRATED",
+        "wormgraph_anchor": "NOT_INTEGRATED",
+        "input_sha256": {"tasks": digest(tasks), "records": digest(records)},
+        "axes": axes,
+    }
 
 
 def main():
@@ -147,9 +172,20 @@ def main():
     args = parser.parse_args()
     tasks = json.loads(args.tasks.read_text(encoding="utf-8"))
     agenda = json.loads(args.schedule.read_text(encoding="utf-8")) if args.schedule else None
-    result = summarize(tasks, json.loads(args.records.read_text(encoding="utf-8")),
-                       agenda=agenda, phase=args.phase) if args.records else {
-        "tasks_sha256": digest(tasks), "seed": args.seed, "schedule": schedule(tasks, args.seed)}
+    result = (
+        summarize(
+            tasks,
+            json.loads(args.records.read_text(encoding="utf-8")),
+            agenda=agenda,
+            phase=args.phase,
+        )
+        if args.records
+        else {
+            "tasks_sha256": digest(tasks),
+            "seed": args.seed,
+            "schedule": schedule(tasks, args.seed),
+        }
+    )
     # Exclusive creation preserves previous reports and schedules.
     with args.output.open("x", encoding="utf-8") as output:
         json.dump(result, output, ensure_ascii=False, indent=2, allow_nan=False)

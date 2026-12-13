@@ -54,11 +54,12 @@ class HierarchicalPlanner:
         saturation: float,
         horizon: int,
         discount: float,
-    ) -> tuple[float, float, str]:
+    ) -> tuple[float, float, str, list[dict]]:
         sim_telemetry = dict(telemetry)
         sim_sat = float(saturation)
         sim_anchor = cognitive_anchor(sim_telemetry)
         accumulated = 0.0
+        trajectory: list[dict] = []
 
         for depth in range(1, horizon):
             legal_next = LEGAL_ACTIONS.get(sim_anchor, ())
@@ -74,14 +75,22 @@ class HierarchicalPlanner:
                 cand_relief = 80.0 * (sim_sat - cand_sat)
                 cand_score = float(cand_relief - cand_ethics["penalty"])
                 if best_step is None or cand_score > best_step[0]:
-                    best_step = (cand_score, cand_nxt, cand_sat)
+                    best_step = (cand_score, cand_nxt, cand_sat, cand)
             if best_step is None:
                 break
-            step_score, sim_telemetry, sim_sat = best_step
-            accumulated += (discount ** depth) * step_score
+            step_score, sim_telemetry, sim_sat, step_action = best_step
+            accumulated += (discount**depth) * step_score
             sim_anchor = cognitive_anchor(sim_telemetry)
+            trajectory.append(
+                {
+                    "step": depth + 1,
+                    "action": step_action,
+                    "anchor": sim_anchor,
+                    "saturation": float(sim_sat),
+                }
+            )
 
-        return float(accumulated), float(sim_sat), sim_anchor
+        return float(accumulated), float(sim_sat), sim_anchor, trajectory
 
     def plan(
         self,
@@ -105,7 +114,9 @@ class HierarchicalPlanner:
             transition_model=transition_model,
             action_embeddings=action_embeddings,
         )
-        utility = {item["action"]: item["expected_utility"] for item in classic["all_evaluated_plans"]}
+        utility = {
+            item["action"]: item["expected_utility"] for item in classic["all_evaluated_plans"]
+        }
         legal = set(LEGAL_ACTIONS.get(anchor, ()))
         subgoal_names = _SUBGOALS.get(goal, _SUBGOALS["VIABILITY"]).get(
             anchor, ("HOLD_STABILITY", "OBSERVE")
@@ -130,6 +141,7 @@ class HierarchicalPlanner:
                             "ethics": ethics["verdict"],
                             "predicted_anchor_after": anchor,
                             "rollout_depth": effective_horizon,
+                            "rollout_trajectory": [],
                         }
                     )
                     continue
@@ -140,12 +152,23 @@ class HierarchicalPlanner:
                 relief = 80.0 * (saturation_now - saturation_next)
                 anchor_after = cognitive_anchor(nxt)
                 bonus = alpha * curiosity_bonus.get(action, 0.0)
-                continuation, horizon_sat, horizon_anchor = self._rollout_continuation(
-                    nxt,
-                    saturation_next,
-                    horizon=effective_horizon,
-                    discount=discount,
+                continuation, horizon_sat, horizon_anchor, cont_trajectory = (
+                    self._rollout_continuation(
+                        nxt,
+                        saturation_next,
+                        horizon=effective_horizon,
+                        discount=discount,
+                    )
                 )
+                rollout_trajectory = [
+                    {
+                        "step": 1,
+                        "action": action,
+                        "anchor": anchor_after,
+                        "saturation": float(saturation_next),
+                    },
+                    *cont_trajectory,
+                ]
                 value = utility.get(action, 0.0) + relief + bonus + continuation - ethics["penalty"]
                 scored.append(
                     {
@@ -157,6 +180,7 @@ class HierarchicalPlanner:
                         "predicted_saturation_horizon": horizon_sat,
                         "predicted_anchor_horizon": horizon_anchor,
                         "rollout_depth": effective_horizon,
+                        "rollout_trajectory": rollout_trajectory,
                     }
                 )
             scored.sort(key=lambda item: item["value"], reverse=True)

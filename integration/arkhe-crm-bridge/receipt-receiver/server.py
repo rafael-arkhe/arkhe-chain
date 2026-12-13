@@ -13,27 +13,29 @@ Security invariants:
   - Never logs bearer tokens or client secrets.
   - Durable SQLite WAL storage with BEGIN IMMEDIATE transactional batching.
 """
+
 from __future__ import annotations
 
 import argparse
 import base64
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import hashlib
 import hmac
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import os
-from pathlib import Path
 import re
 import secrets
 import sqlite3
 import threading
 import time
-from typing import Any, Callable
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
 
 REQUIRED_SCOPE = "receipts:write"
 MAX_BODY_BYTES = 1_048_576
@@ -86,7 +88,11 @@ def load_vault_config(
 
     clients: dict[str, dict[str, Any]] = {}
     for client_id, meta in clients_raw.items():
-        if not isinstance(meta, dict) or not isinstance(meta.get("secret"), str) or not meta["secret"]:
+        if (
+            not isinstance(meta, dict)
+            or not isinstance(meta.get("secret"), str)
+            or not meta["secret"]
+        ):
             raise ValueError(f"Invalid OAuth client entry for {client_id!r}")
         scopes = meta.get("scopes", [REQUIRED_SCOPE])
         if not isinstance(scopes, list) or not all(isinstance(s, str) for s in scopes):
@@ -104,7 +110,8 @@ def load_vault_config(
         issuer=str(raw_vault.get("issuer", "https://receipts.arkhe.internal")),
         audience=str(raw_vault.get("audience", "arkhe-crm-receipt-receiver")),
         token_ttl_seconds=int(raw_vault.get("token_ttl_seconds", 300)),
-        dead_letter_webhook_url=dead_letter_webhook_url or str(raw_vault.get("dead_letter_webhook_url", "")),
+        dead_letter_webhook_url=dead_letter_webhook_url
+        or str(raw_vault.get("dead_letter_webhook_url", "")),
     )
 
 
@@ -166,37 +173,43 @@ class MetricsRegistry:
                 "# TYPE arkhe_receipt_requests_total counter",
             ]
             for (route, status), count in sorted(self.requests_total.items()):
-                lines.append(f'arkhe_receipt_requests_total{{route="{route}",status="{status}"}} {count}')
-            lines.extend([
-                "# HELP arkhe_receipt_events_accepted_total Total new receipt events durably committed.",
-                "# TYPE arkhe_receipt_events_accepted_total counter",
-                f"arkhe_receipt_events_accepted_total {self.events_accepted_total}",
-                "# HELP arkhe_receipt_duplicates_total Total idempotently deduplicated receipt events.",
-                "# TYPE arkhe_receipt_duplicates_total counter",
-                f"arkhe_receipt_duplicates_total {self.duplicates_total}",
-                "# HELP arkhe_receipt_conflicts_total Total conflicting event_id receipt deliveries rejected.",
-                "# TYPE arkhe_receipt_conflicts_total counter",
-                f"arkhe_receipt_conflicts_total {self.conflicts_total}",
-                "# HELP arkhe_receipt_rejected_total Total rejected receipt batches by reason.",
-                "# TYPE arkhe_receipt_rejected_total counter",
-            ])
+                lines.append(
+                    f'arkhe_receipt_requests_total{{route="{route}",status="{status}"}} {count}'
+                )
+            lines.extend(
+                [
+                    "# HELP arkhe_receipt_events_accepted_total Total new receipt events durably committed.",
+                    "# TYPE arkhe_receipt_events_accepted_total counter",
+                    f"arkhe_receipt_events_accepted_total {self.events_accepted_total}",
+                    "# HELP arkhe_receipt_duplicates_total Total idempotently deduplicated receipt events.",
+                    "# TYPE arkhe_receipt_duplicates_total counter",
+                    f"arkhe_receipt_duplicates_total {self.duplicates_total}",
+                    "# HELP arkhe_receipt_conflicts_total Total conflicting event_id receipt deliveries rejected.",
+                    "# TYPE arkhe_receipt_conflicts_total counter",
+                    f"arkhe_receipt_conflicts_total {self.conflicts_total}",
+                    "# HELP arkhe_receipt_rejected_total Total rejected receipt batches by reason.",
+                    "# TYPE arkhe_receipt_rejected_total counter",
+                ]
+            )
             for reason, count in sorted(self.rejected_total.items()):
                 lines.append(f'arkhe_receipt_rejected_total{{reason="{reason}"}} {count}')
-            lines.extend([
-                "# HELP arkhe_receipt_dead_letter_alerts_total Total dead-letter alerts emitted.",
-                "# TYPE arkhe_receipt_dead_letter_alerts_total counter",
-                f"arkhe_receipt_dead_letter_alerts_total {self.dead_letter_alerts_total}",
-                "# HELP arkhe_receipt_oauth_tokens_issued_total Total OAuth 2.0 bearer tokens issued.",
-                "# TYPE arkhe_receipt_oauth_tokens_issued_total counter",
-                f"arkhe_receipt_oauth_tokens_issued_total {self.oauth_tokens_issued_total}",
-                "# HELP arkhe_receipt_oauth_auth_failures_total Total OAuth authentication/authorization failures.",
-                "# TYPE arkhe_receipt_oauth_auth_failures_total counter",
-                f"arkhe_receipt_oauth_auth_failures_total {self.oauth_auth_failures_total}",
-                "# HELP arkhe_receipt_request_duration_seconds Request latency summary.",
-                "# TYPE arkhe_receipt_request_duration_seconds summary",
-                f"arkhe_receipt_request_duration_seconds_sum {self.duration_sum:.6f}",
-                f"arkhe_receipt_request_duration_seconds_count {self.duration_count}",
-            ])
+            lines.extend(
+                [
+                    "# HELP arkhe_receipt_dead_letter_alerts_total Total dead-letter alerts emitted.",
+                    "# TYPE arkhe_receipt_dead_letter_alerts_total counter",
+                    f"arkhe_receipt_dead_letter_alerts_total {self.dead_letter_alerts_total}",
+                    "# HELP arkhe_receipt_oauth_tokens_issued_total Total OAuth 2.0 bearer tokens issued.",
+                    "# TYPE arkhe_receipt_oauth_tokens_issued_total counter",
+                    f"arkhe_receipt_oauth_tokens_issued_total {self.oauth_tokens_issued_total}",
+                    "# HELP arkhe_receipt_oauth_auth_failures_total Total OAuth authentication/authorization failures.",
+                    "# TYPE arkhe_receipt_oauth_auth_failures_total counter",
+                    f"arkhe_receipt_oauth_auth_failures_total {self.oauth_auth_failures_total}",
+                    "# HELP arkhe_receipt_request_duration_seconds Request latency summary.",
+                    "# TYPE arkhe_receipt_request_duration_seconds summary",
+                    f"arkhe_receipt_request_duration_seconds_sum {self.duration_sum:.6f}",
+                    f"arkhe_receipt_request_duration_seconds_count {self.duration_count}",
+                ]
+            )
             return "\n".join(lines) + "\n"
 
 
@@ -265,7 +278,10 @@ class ReceiptStore:
                     ).fetchone()
                     if row is not None:
                         existing_req, existing_chk = row
-                        if existing_req != event["request_hash"] or existing_chk != event["checkpoint_hash"]:
+                        if (
+                            existing_req != event["request_hash"]
+                            or existing_chk != event["checkpoint_hash"]
+                        ):
                             conn.execute("ROLLBACK")
                             raise ConflictError(event["event_id"])
                         conn.execute(
@@ -332,7 +348,9 @@ class ReceiptReceiverApp:
         self.alert_sink = alert_sink
         self.logger = logger or logging.getLogger("arkhe.receipt_receiver")
 
-    def issue_token(self, client_id: str, client_secret: str, requested_scope: str | None = None) -> dict[str, Any]:
+    def issue_token(
+        self, client_id: str, client_secret: str, requested_scope: str | None = None
+    ) -> dict[str, Any]:
         client = self.config.clients.get(client_id)
         if client is None or not hmac.compare_digest(client["secret"], client_secret):
             self.metrics.inc_oauth_failure()
@@ -357,7 +375,9 @@ class ReceiptReceiverApp:
             + "."
             + _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
         )
-        sig = hmac.new(self.config.signing_secret, signing_input.encode("ascii"), hashlib.sha256).digest()
+        sig = hmac.new(
+            self.config.signing_secret, signing_input.encode("ascii"), hashlib.sha256
+        ).digest()
         token = f"{signing_input}.{_b64url_encode(sig)}"
         self.metrics.inc_oauth_issued()
         return {
@@ -377,7 +397,9 @@ class ReceiptReceiverApp:
             self.metrics.inc_oauth_failure()
             raise PermissionError("malformed_token")
         signing_input = f"{parts[0]}.{parts[1]}"
-        expected_sig = hmac.new(self.config.signing_secret, signing_input.encode("ascii"), hashlib.sha256).digest()
+        expected_sig = hmac.new(
+            self.config.signing_secret, signing_input.encode("ascii"), hashlib.sha256
+        ).digest()
         try:
             actual_sig = _b64url_decode(parts[2])
         except Exception:
@@ -460,7 +482,9 @@ class ReceiptReceiverApp:
             "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         }
         # Never log any payload field values; log only structured metadata.
-        self.logger.warning("dead_letter_alert category=%s event_id=%s", category, event_id or "none")
+        self.logger.warning(
+            "dead_letter_alert category=%s event_id=%s", category, event_id or "none"
+        )
         if self.alert_sink is not None:
             self.alert_sink(alert)
         elif self.config.dead_letter_webhook_url:
@@ -523,7 +547,12 @@ def make_handler(app: ReceiptReceiverApp):
             length = int(self.headers.get("Content-Length", "0"))
             if length <= 0 or length > MAX_BODY_BYTES:
                 app.metrics.inc_rejected("payload_size")
-                self._send_json(413 if length > MAX_BODY_BYTES else 400, {"error": "invalid_content_length"}, self.path, start)
+                self._send_json(
+                    413 if length > MAX_BODY_BYTES else 400,
+                    {"error": "invalid_content_length"},
+                    self.path,
+                    start,
+                )
                 return
             raw = self.rfile.read(length)
 
@@ -595,7 +624,9 @@ def make_handler(app: ReceiptReceiverApp):
                 events = app.validate_payload(parsed)
             except ValueError as err:
                 # Never log raw payload values.
-                app.logger.warning("receipt_batch_rejected client=%s reason=%s", claims.get("sub"), err)
+                app.logger.warning(
+                    "receipt_batch_rejected client=%s reason=%s", claims.get("sub"), err
+                )
                 self._send_json(400, {"error": str(err)}, "/v1/receipts", start)
                 return
 
@@ -604,7 +635,12 @@ def make_handler(app: ReceiptReceiverApp):
             except ConflictError as err:
                 app.metrics.inc_conflict()
                 app.emit_dead_letter_alert("receipt_hash_conflict", event_id=err.event_id)
-                self._send_json(409, {"error": "event_id_conflict", "event_id": err.event_id}, "/v1/receipts", start)
+                self._send_json(
+                    409,
+                    {"error": "event_id_conflict", "event_id": err.event_id},
+                    "/v1/receipts",
+                    start,
+                )
                 return
 
             app.metrics.inc_accepted(inserted)
@@ -625,13 +661,19 @@ def create_server(host: str, port: int, app: ReceiptReceiverApp) -> ThreadingHTT
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run Arkhe OAuth 2.0 CRM receipt receiver service.")
+    parser = argparse.ArgumentParser(
+        description="Run Arkhe OAuth 2.0 CRM receipt receiver service."
+    )
     parser.add_argument("--host", default=os.environ.get("ARKHE_RECEIPT_HOST", "127.0.0.1"))
-    parser.add_argument("--port", type=int, default=int(os.environ.get("ARKHE_RECEIPT_PORT", "8443")))
+    parser.add_argument(
+        "--port", type=int, default=int(os.environ.get("ARKHE_RECEIPT_PORT", "8443"))
+    )
     parser.add_argument(
         "--db",
         type=Path,
-        default=Path(os.environ.get("ARKHE_RECEIPT_DB_PATH", "/var/lib/arkhe-receipts/receipts.sqlite")),
+        default=Path(
+            os.environ.get("ARKHE_RECEIPT_DB_PATH", "/var/lib/arkhe-receipts/receipts.sqlite")
+        ),
     )
     parser.add_argument(
         "--vault-file",
@@ -652,7 +694,9 @@ def main() -> None:
     )
     app = ReceiptReceiverApp(config)
     server = create_server(args.host, args.port, app)
-    logging.getLogger("arkhe.receipt_receiver").info("listening host=%s port=%d", args.host, args.port)
+    logging.getLogger("arkhe.receipt_receiver").info(
+        "listening host=%s port=%d", args.host, args.port
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:

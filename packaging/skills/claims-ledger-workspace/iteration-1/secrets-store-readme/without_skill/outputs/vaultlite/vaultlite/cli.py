@@ -1,4 +1,5 @@
 """vaultlite command line."""
+
 import sys
 
 

@@ -5,6 +5,7 @@ on:
     paths:
       - 'integrations/afir-anchor-evm/**'
       - 'integrations/quasar-anchor/**'
+      - 'integrations/agievm-core/**'
       - '.github/workflows/evm-anchors.yml'
   push:
     branches:
@@ -12,6 +13,7 @@ on:
     paths:
       - 'integrations/afir-anchor-evm/**'
       - 'integrations/quasar-anchor/**'
+      - 'integrations/agievm-core/**'
       - '.github/workflows/evm-anchors.yml'
 
 permissions:
@@ -21,20 +23,13 @@ jobs:
   foundry-build-and-test:
     name: Build & Test EVM Anchor Contracts
     runs-on: ubuntu-latest
-    env:
-      FOUNDRY_VERSION: v1.10.1
-      FOUNDRY_SHA256: 577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Install SHA-256 verified Foundry
-        run: |
-          set -euo pipefail
-          curl -fsSL "https://github.com/foundry-rs/foundry/releases/download/${FOUNDRY_VERSION}/foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz" -o /tmp/foundry.tar.gz
-          echo "${FOUNDRY_SHA256}  /tmp/foundry.tar.gz" | sha256sum -c -
-          mkdir -p "${HOME}/.foundry/bin"
-          tar -xzf /tmp/foundry.tar.gz -C "${HOME}/.foundry/bin"
-          echo "${HOME}/.foundry/bin" >> "${GITHUB_PATH}"
+      - name: Setup registry-pinned Foundry
+        uses: ./.github/actions/setup-foundry
 
       - name: Build and test integrations/afir-anchor-evm
         working-directory: integrations/afir-anchor-evm
@@ -44,6 +39,12 @@ jobs:
 
       - name: Build and test integrations/quasar-anchor
         working-directory: integrations/quasar-anchor
+        run: |
+          forge build --force
+          forge test -vv
+
+      - name: Build and test integrations/agievm-core
+        working-directory: integrations/agievm-core
         run: |
           forge build --force
           forge test -vv
