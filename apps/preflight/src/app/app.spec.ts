@@ -1,9 +1,7 @@
 import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
-import {App, MAX_LOCAL_AUDIO_BYTES} from './app';
+import {App} from './app';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
-import {generateMusicalWav} from './services/audio-synth';
-import {embedC2paManifestInWav} from './services/c2pa-wasm-parser';
 import {sha256Sync} from './services/crypto-utils';
 import {PreflightVerificationReport} from './models/arkhe.types';
 import {PREFLIGHT_VERSION} from './preflight-version';
@@ -803,5 +801,62 @@ describe('App (Arkhe Preflight Studio)', () => {
     onlineToggle!.click();
     fixture.detectChanges();
     expect(onlineToggle?.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('exposes aria-current="page" on active sub-navigation buttons across all three nav bars', async () => {
+    await TestBed.configureTestingModule({
+      imports: [App]
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const findNavBtn = (text: string) =>
+      Array.from(el.querySelectorAll('nav button')).find(b => b.textContent?.includes(text));
+
+    // Verification group: cockpit -> matrix -> audio
+    expect(findNavBtn('Cockpit Geral')?.getAttribute('aria-current')).toBe('page');
+    expect(findNavBtn('Matriz I1–I15b')?.getAttribute('aria-current')).toBeNull();
+    expect(findNavBtn('Laboratório de Áudio')?.getAttribute('aria-current')).toBeNull();
+
+    app.setTab('matrix');
+    fixture.detectChanges();
+    expect(findNavBtn('Matriz I1–I15b')?.getAttribute('aria-current')).toBe('page');
+    expect(findNavBtn('Cockpit Geral')?.getAttribute('aria-current')).toBeNull();
+
+    app.setTab('audio');
+    fixture.detectChanges();
+    expect(findNavBtn('Laboratório de Áudio')?.getAttribute('aria-current')).toBe('page');
+
+    // Proofs group: mmr -> c2pa
+    app.setTab('mmr');
+    fixture.detectChanges();
+    expect(findNavBtn('Árvore & MMR')?.getAttribute('aria-current')).toBe('page');
+    expect(findNavBtn('Manifesto C2PA')?.getAttribute('aria-current')).toBeNull();
+
+    app.setTab('c2pa');
+    fixture.detectChanges();
+    expect(findNavBtn('Manifesto C2PA')?.getAttribute('aria-current')).toBe('page');
+
+    // Tools group: editor -> calibration -> selftest
+    app.setTab('editor');
+    fixture.detectChanges();
+    expect(findNavBtn('Estúdio JSON')?.getAttribute('aria-current')).toBe('page');
+    expect(findNavBtn('Calibração')?.getAttribute('aria-current')).toBeNull();
+    expect(findNavBtn('Vetores Dourados')?.getAttribute('aria-current')).toBeNull();
+
+    app.setTab('calibration');
+    fixture.detectChanges();
+    expect(findNavBtn('Calibração')?.getAttribute('aria-current')).toBe('page');
+
+    app.setTab('selftest');
+    fixture.detectChanges();
+    expect(findNavBtn('Vetores Dourados')?.getAttribute('aria-current')).toBe('page');
   });
 });

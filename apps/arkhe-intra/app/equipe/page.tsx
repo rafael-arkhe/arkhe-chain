@@ -190,6 +190,9 @@ export default function EquipePage() {
 
   // Batch invite composer state
   const [showBatchForm, setShowBatchForm] = useState(false);
+  const batchToggleRef = useRef<HTMLButtonElement>(null);
+  const batchTriggerRef = useRef<HTMLElement | null>(null);
+  const batchCloseBtnRef = useRef<HTMLButtonElement>(null);
   const [batchRows, setBatchRows] = useState<Array<{ email: string; role: 'author' | 'reviewer' }>>([
     { email: '', role: 'author' },
     { email: '', role: 'reviewer' },
@@ -365,6 +368,9 @@ export default function EquipePage() {
       <p className="equipe-subtitle">
         Gestão de membros, papéis fiduciários e chaves criptográficas locais.
       </p>
+      <span className="sr-only" role="status" aria-live="polite">
+        {copyAnnouncement}
+      </span>
 
       {error ? <Notice error>{error}</Notice> : null}
       {success ? <Notice>{success}</Notice> : null}

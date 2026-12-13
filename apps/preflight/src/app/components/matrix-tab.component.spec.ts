@@ -1,3 +1,4 @@
+import {LiveAnnouncer} from '@angular/cdk/a11y';
 import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
 import {providePreflightIcons} from '../icons/preflight-icons';
@@ -5,6 +6,7 @@ import {PreflightCheck, PreflightVerificationReport} from '../models/arkhe.types
 import {MatrixTabComponent} from './matrix-tab.component';
 
 describe('MatrixTabComponent', () => {
+  let announceSpy: ReturnType<typeof vi.fn>;
   const sampleCheck: PreflightCheck = {
     id: 'I5',
     name: 'Validade On-Chain',
@@ -28,10 +30,18 @@ describe('MatrixTabComponent', () => {
   };
 
   beforeEach(async () => {
+    announceSpy = vi.fn().mockResolvedValue(undefined);
     await TestBed.configureTestingModule({
       imports: [MatrixTabComponent],
-      providers: [providePreflightIcons()],
+      providers: [
+        providePreflightIcons(),
+        {provide: LiveAnnouncer, useValue: {announce: announceSpy}},
+      ],
     }).compileComponents();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it('renders filter controls, check rows, and reactive check modal metadata', () => {
@@ -62,38 +72,32 @@ describe('MatrixTabComponent', () => {
     expect(dialog?.textContent).toContain('arkhe_preflight_v24.py');
 
     const searchInput = el.querySelector('#matrix-search-input') as HTMLInputElement;
+    expect(searchInput.closest('arkhe-form-field')).toBeTruthy();
+    expect(searchInput.classList.contains('arkhe-form-control')).toBe(true);
     searchInput.value = 'I5';
     searchInput.dispatchEvent(new Event('input'));
     expect(searchSpy).toHaveBeenCalledWith('I5');
 
-    const failFilterBtn = Array.from(el.querySelectorAll('button')).find(b =>
-      b.textContent?.includes('Falhas (1)')
-    );
-    failFilterBtn!.click();
-    expect(filterSpy).toHaveBeenCalledWith('fail');
+    const allButtons = Array.from(el.querySelectorAll('button'));
+    const allFilterBtn = allButtons.find(b => b.textContent?.includes('Todos (1)'));
+    const failFilterBtn = allButtons.find(b => b.textContent?.includes('Falhas (1)'));
+    const passFilterBtn = allButtons.find(b => b.textContent?.includes('Aprovados (0)'));
+    const warnFilterBtn = allButtons.find(b => b.textContent?.includes('Avisos (0)'));
 
-    const closeBtn = dialog?.querySelector('button[aria-label="Fechar detalhes da verificação"]') as HTMLButtonElement;
-    closeBtn.click();
-    expect(closeSpy).toHaveBeenCalledTimes(1);
-
-    // WCAG 2.2 consolidated primitive checks
-    expect(searchInput.closest('arkhe-form-field')).toBeTruthy();
-    expect(searchInput.classList.contains('arkhe-form-control')).toBe(true);
-
-    const allFilterBtn = Array.from(el.querySelectorAll('button')).find(b => b.textContent?.includes('Todos'));
     expect(allFilterBtn?.getAttribute('aria-pressed')).toBe('true');
     expect(allFilterBtn?.classList.contains('arkhe-chip-active-brand')).toBe(true);
     expect(failFilterBtn?.getAttribute('aria-pressed')).toBe('false');
+    expect(passFilterBtn?.getAttribute('aria-pressed')).toBe('false');
+    expect(warnFilterBtn?.getAttribute('aria-pressed')).toBe('false');
 
+    // Verify high-contrast classes when pass and warn chips are active
     fixture.componentRef.setInput('matrixFilter', 'pass');
     fixture.detectChanges();
-    const passFilterBtn = Array.from(el.querySelectorAll('button')).find(b => b.textContent?.includes('Aprovados'));
     expect(passFilterBtn?.getAttribute('aria-pressed')).toBe('true');
     expect(passFilterBtn?.classList.contains('arkhe-chip-active-pass')).toBe(true);
 
     fixture.componentRef.setInput('matrixFilter', 'warn');
     fixture.detectChanges();
-    const warnFilterBtn = Array.from(el.querySelectorAll('button')).find(b => b.textContent?.includes('Avisos'));
     expect(warnFilterBtn?.getAttribute('aria-pressed')).toBe('true');
     expect(warnFilterBtn?.classList.contains('arkhe-chip-active-warn')).toBe(true);
 
@@ -104,5 +108,35 @@ describe('MatrixTabComponent', () => {
 
     const countStatus = el.querySelector('arkhe-status-region [role="status"]');
     expect(countStatus?.getAttribute('aria-live')).toBe('polite');
+    expect(countStatus?.textContent).toContain('Exibindo 1 de 1 verificações');
+
+    failFilterBtn!.click();
+    expect(filterSpy).toHaveBeenCalledWith('fail');
+
+    const closeBtn = dialog?.querySelector('button[aria-label="Fechar detalhes da verificação"]') as HTMLButtonElement;
+    closeBtn.click();
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('announces filtered check count updates via LiveAnnouncer', () => {
+    const fixture = TestBed.createComponent(MatrixTabComponent);
+    fixture.componentRef.setInput('verificationReport', sampleReport);
+    fixture.componentRef.setInput('filteredChecks', [sampleCheck]);
+    fixture.componentRef.setInput('matrixFilter', 'all');
+    fixture.componentRef.setInput('matrixSearchQuery', '');
+    fixture.componentRef.setInput('passCount', 0);
+    fixture.componentRef.setInput('failCount', 1);
+    fixture.componentRef.setInput('warnCount', 0);
+    fixture.componentRef.setInput('selectedCheck', null);
+    fixture.componentRef.setInput('appVersion', '24');
+    fixture.componentRef.setInput('releaseDate', '1 nov 2026');
+    fixture.detectChanges();
+
+    fixture.componentRef.setInput('filteredChecks', []);
+    fixture.detectChanges();
+    expect(announceSpy).toHaveBeenCalledWith(
+      expect.stringContaining('Exibindo 0 de 1 verificações'),
+      'polite'
+    );
   });
 });

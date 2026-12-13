@@ -393,15 +393,15 @@ export default function Development() {
                   Rejeitar proposta
                 </button>
               )}
-            </section>
-          )}
+              </>
+            )}
+          </div>
 
-          {selected && (
-            <section className="panel development-panel">
-              <h2>Preview nativo protegido</h2>
-              {preview.error ? (
-                <Notice error>{preview.error.message}</Notice>
-              ) : (
+          <div className={selected ? 'panel development-panel' : undefined}>
+            {selected ? <h2>Preview nativo protegido</h2> : null}
+            {selected && preview.error ? <Notice error>{preview.error.message}</Notice> : null}
+            <div role="status" aria-live="polite">
+              {selected && !preview.error ? (
                 <>
                   <p>
                     Estado: {preview.data?.state || 'Consultando'} · tentativas:{' '}
@@ -412,6 +412,11 @@ export default function Development() {
                       Operação: {preview.data.operationId} · fencing: {preview.data.fence}
                     </p>
                   )}
+                </>
+              ) : null}
+            </div>
+            {selected && !preview.error ? (
+              <>
                   {preview.data?.result?.reason && <Notice>{preview.data.result.reason}</Notice>}
                   {!preview.data?.configured ? (
                     <p>Configure o supervisor e suas identidades para preparar um preview nativo.</p>
@@ -488,9 +493,8 @@ export default function Development() {
                     reconciliação e não é repetido automaticamente.
                   </p>
                 </>
-              )}
-            </section>
-          )}
+              ) : null}
+            </div>
 
           <section className="panel development-panel">
             <div className="catalog-toolbar">

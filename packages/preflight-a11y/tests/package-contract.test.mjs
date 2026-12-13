@@ -25,6 +25,9 @@ test('dist/a11y.css includes focus-visible, sr-only, focus-within, placeholder, 
 
   const css = readFileSync(cssPath, 'utf8');
   assert.match(css, /:focus-visible/);
+  assert.match(css, /--arkhe-a11y-focus-halo/);
+  assert.match(css, /box-shadow:\s*0 0 0 2px var\(--arkhe-a11y-focus-halo/);
+  assert.match(css, /\.arkhe-focus-ring:focus-visible/);
   assert.match(css, /\.arkhe-file-upload:focus-within/);
   assert.match(css, /\.arkhe-file-upload-dropzone/);
   assert.match(css, /\.arkhe-form-control/);
@@ -41,7 +44,7 @@ test('dist/a11y.css includes focus-visible, sr-only, focus-within, placeholder, 
   assert.match(css, /#22d3ee/);
 });
 
-test('built FESM bundle exports all accessibility components and directives', () => {
+test('built FESM bundle exports all accessibility components, services, and directives', () => {
   const bundlePath = resolve(distDir, 'fesm2022', 'arkhe-preflight-a11y.mjs');
   assert.ok(existsSync(bundlePath), 'FESM2022 bundle must exist');
 
@@ -53,8 +56,11 @@ test('built FESM bundle exports all accessibility components and directives', ()
   assert.match(bundle, /ArkheToggleButtonDirective/);
   assert.match(bundle, /ArkheCurrentPageDirective/);
   assert.match(bundle, /ArkheStatusRegionComponent/);
+  assert.match(bundle, /ArkheLiveAnnouncerService/);
+  assert.match(bundle, /ArkheScrollRegionDirective/);
   assert.match(bundle, /matchesArkheFileAccept/);
   assert.match(bundle, /LiveAnnouncer/);
+  assert.match(bundle, /arkheScrollRegion/);
   assert.match(bundle, /aria-pressed/);
   assert.match(bundle, /aria-current/);
   assert.match(bundle, /aria-invalid/);

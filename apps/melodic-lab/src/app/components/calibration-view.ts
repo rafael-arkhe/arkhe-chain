@@ -145,7 +145,7 @@ interface CalibrationScatterPoint {
 
           <!-- Threshold Line -->
           <div class="absolute inset-y-0 w-0.5 bg-purple-400 z-10 shadow-lg shadow-purple-500" [style.left.%]="cal().threshold * 100">
-            <span class="absolute -top-1 -translate-x-1/2 px-1.5 py-0.5 rounded bg-purple-700 text-white text-[9px] font-mono font-bold">
+            <span class="absolute -top-1 -translate-x-1/2 px-1.5 py-0.5 rounded bg-[var(--arkhe-badge-accent-bg,#6d28d9)] text-[color:var(--arkhe-badge-accent-fg,#ffffff)] text-[9px] font-mono font-bold">
               &tau; {{ (cal().threshold * 100).toFixed(0) }}%
             </span>
           </div>
@@ -165,7 +165,7 @@ interface CalibrationScatterPoint {
           @for (item of cal().val_scores; track $index) {
             <button
               type="button"
-              class="absolute p-0 rounded-full transition-transform hover:scale-150 focus-visible:scale-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-dark-focus-ring,#22d3ee)]"
+              class="absolute p-0 rounded-full transition-transform hover:scale-150 focus-visible:scale-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
               [class]="item.label === 'positive' ? 'w-3 h-3 bg-rose-400 border border-rose-200 z-10 bottom-4' : 'w-2.5 h-2.5 bg-slate-500 border border-slate-300 bottom-3'"
               [class.ring-2]="selectedPointIndex() === $index"
               [class.ring-cyan-400]="selectedPointIndex() === $index"
@@ -173,8 +173,8 @@ interface CalibrationScatterPoint {
               [attr.aria-label]="getScatterPointLabel(item)"
               [attr.aria-pressed]="selectedPoint() === item ? 'true' : 'false'"
               [title]="getScatterPointLabel(item)"
-              (focus)="selectPoint(item)"
-              (click)="selectPoint(item)"
+              (focus)="selectScatterPoint(item)"
+              (click)="selectScatterPoint(item)"
             ></button>
           }
         </div>
@@ -218,7 +218,7 @@ export class CalibrationView {
     return `${name} (${classLabel}): ${(item.score * 100).toFixed(1)}%`;
   }
 
-  selectPoint(item: CalibrationScatterPoint): void {
+  selectScatterPoint(item: CalibrationScatterPoint): void {
     this.selectedPoint.set(item);
   }
 

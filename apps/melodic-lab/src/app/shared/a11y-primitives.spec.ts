@@ -1,3 +1,4 @@
+import { ArkheLiveAnnouncerService } from '@arkhe/preflight-a11y';
 import { LiveAnnouncer } from '@angular/cdk/a11y';
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
@@ -14,7 +15,6 @@ import { YoutubeMusicExplorer } from '../components/youtube-music-explorer';
 import { AudioSynthService } from '../services/audio-synth.service';
 import { NativeDialogRef } from './accessible-dialog';
 import { AccessibleSelect, AccessibleTextInput } from './accessible-form-controls';
-import { MelodicLiveAnnouncer } from './melodic-live-announcer';
 
 describe('Melodic Lab shared accessibility primitives and WCAG 2.2 tokens', () => {
   afterEach(() => {
@@ -91,7 +91,7 @@ describe('Melodic Lab shared accessibility primitives and WCAG 2.2 tokens', () =
     });
   });
 
-  describe('Requirement 2: FocusableScrollRegion on ScriptViewerModal and ReportExportView', () => {
+  describe('Requirement 2: ArkheScrollRegionDirective on ScriptViewerModal and ReportExportView', () => {
     it('applies tabindex="0", role="region", and aria-label to scrollable code and JSON panes', async () => {
       vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('[]', { status: 200 }));
 
@@ -107,7 +107,7 @@ describe('Melodic Lab shared accessibility primitives and WCAG 2.2 tokens', () =
       );
       expect(codeRegion).toBeTruthy();
       expect(codeRegion?.getAttribute('aria-label')).toBeTruthy();
-      expect(codeRegion?.className).toContain('focus-visible:outline-2');
+      expect(codeRegion?.classList.contains('arkhe-scroll-region')).toBe(true);
 
       const reportFixture = TestBed.createComponent(ReportExportView);
       reportFixture.detectChanges();
@@ -116,12 +116,12 @@ describe('Melodic Lab shared accessibility primitives and WCAG 2.2 tokens', () =
       );
       expect(jsonPre).toBeTruthy();
       expect(jsonPre?.getAttribute('aria-label')).toBeTruthy();
-      expect(jsonPre?.className).toContain('focus-visible:outline-2');
+      expect(jsonPre?.classList.contains('arkhe-scroll-region')).toBe(true);
     });
   });
 
   describe('Requirement 3 & 5: CalibrationView scatter buttons and high-contrast threshold badge', () => {
-    it('renders scatter points as focusable buttons with accessible names, visible readout, and bg-purple-700 badge', async () => {
+    it('renders scatter points as focusable buttons with accessible names, visible readout, and semantic accent badge tokens', async () => {
       await TestBed.configureTestingModule({ imports: [CalibrationView] }).compileComponents();
       const fixture = TestBed.createComponent(CalibrationView);
       fixture.detectChanges();
@@ -131,8 +131,8 @@ describe('Melodic Lab shared accessibility primitives and WCAG 2.2 tokens', () =
         (s) => s.textContent?.includes('τ') && s.textContent?.includes('%') && !s.textContent?.includes('Limiar'),
       );
       expect(badge).toBeTruthy();
-      expect(badge?.classList.contains('bg-purple-700')).toBe(true);
-      expect(badge?.classList.contains('text-white')).toBe(true);
+      expect(badge?.className).toContain('--arkhe-badge-accent-bg');
+      expect(badge?.className).toContain('--arkhe-badge-accent-fg');
 
       const scatterButtons = Array.from(
         el.querySelectorAll<HTMLButtonElement>('button[aria-pressed]'),
@@ -152,8 +152,9 @@ describe('Melodic Lab shared accessibility primitives and WCAG 2.2 tokens', () =
     });
   });
 
-  describe('Requirement 4: AudioPlayerBar focus restoration and MelodicLiveAnnouncer', () => {
+  describe('Requirement 4: AudioPlayerBar focus restoration and ArkheLiveAnnouncerService', () => {
     it('moves focus to Stop on play, restores focus to triggering Play button on stop/end, and announces discrete states', async () => {
+      vi.useFakeTimers();
       const announceSpy = vi.fn().mockResolvedValue(undefined);
       await TestBed.configureTestingModule({
         imports: [AudioPlayerBar],
@@ -196,8 +197,7 @@ describe('Melodic Lab shared accessibility primitives and WCAG 2.2 tokens', () =
         playABtn.focus();
         playABtn.click();
         fixture.detectChanges();
-        await fixture.whenStable();
-        fixture.detectChanges();
+        vi.advanceTimersByTime(150);
 
         const stopBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
           b.textContent?.includes('Parar'),
@@ -209,39 +209,43 @@ describe('Melodic Lab shared accessibility primitives and WCAG 2.2 tokens', () =
         // Stop restores focus to Play A and announces stopped state
         stopBtn.click();
         fixture.detectChanges();
-        await fixture.whenStable();
-        fixture.detectChanges();
+        await Promise.resolve();
+        vi.advanceTimersByTime(150);
 
         expect(document.activeElement).toBe(playABtn);
-        expect(announceSpy).toHaveBeenCalledWith('Reprodução interrompida. Pronto.', 'polite');
+        expect(announceSpy).toHaveBeenCalledWith('Reprodução interrompida.', 'polite');
 
         // Natural playback end also restores focus to Play A
         playABtn.click();
         fixture.detectChanges();
-        await fixture.whenStable();
-        fixture.detectChanges();
+        vi.advanceTimersByTime(150);
 
         audio.stop();
         fixture.detectChanges();
-        await fixture.whenStable();
-        fixture.detectChanges();
+        await Promise.resolve();
+        vi.advanceTimersByTime(150);
 
         expect(document.activeElement).toBe(playABtn);
-        expect(TestBed.inject(MelodicLiveAnnouncer).statusMessage()).toBe('Reprodução interrompida. Pronto.');
+        expect(TestBed.inject(ArkheLiveAnnouncerService).getLastAnnouncement()).toBe('Reprodução interrompida.');
       } finally {
+        vi.useRealTimers();
         fixture.nativeElement.remove();
       }
     });
   });
 
   describe('Requirement 5: PianoRollView Target B and MelodicContourD3 token contrast', () => {
-    it('renders inactive Target B notes with bg-rose-400 text-slate-950', async () => {
+    it('renders inactive Target B notes with semantic note-target-b contrast tokens', async () => {
       await TestBed.configureTestingModule({ imports: [PianoRollView] }).compileComponents();
       const fixture = TestBed.createComponent(PianoRollView);
       fixture.detectChanges();
 
       const el = fixture.nativeElement as HTMLElement;
-      const targetBNotes = Array.from(el.querySelectorAll<HTMLElement>('div.bg-rose-400.text-slate-950'));
+      const targetBNotes = Array.from(el.querySelectorAll<HTMLElement>('div[title*="tempos"]')).filter(
+        (node) =>
+          node.className.includes('--arkhe-note-target-b-bg') &&
+          node.className.includes('--arkhe-note-target-b-fg'),
+      );
       expect(targetBNotes.length).toBeGreaterThan(0);
       expect(el.querySelectorAll('div.bg-rose-500\\/85').length).toBe(0);
     });
@@ -257,8 +261,8 @@ describe('Melodic Lab shared accessibility primitives and WCAG 2.2 tokens', () =
       const domains = Array.from(svg.querySelectorAll('.domain'));
       expect(domains.length).toBe(2);
       for (const domain of domains) {
-        expect(domain.getAttribute('stroke')).toBe('#71717a');
-        expect(domain.parentElement?.getAttribute('color')).toBe('#94a3b8');
+        expect(domain.getAttribute('stroke')).toContain('--arkhe-chart-axis-stroke');
+        expect(domain.parentElement?.getAttribute('color')).toContain('--arkhe-chart-tick-text');
       }
     });
   });

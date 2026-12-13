@@ -1479,7 +1479,7 @@ export async function runPreflightVerificationCore(
           name: `C2PA verificado ${suffix}`,
           result: ok ? 'PASS' : 'FAIL',
           detail,
-          severity: ok ? 'external' : 'hard',
+          severity: 'hard',
           category: 'c2pa'
         });
       }
@@ -1518,10 +1518,6 @@ export async function runPreflightVerificationCore(
           checks.push({id: 'I10c', name: 'C2PA declared == verified', result: 'FAIL', detail: 'declarado ≠ verificado', severity: 'hard', category: 'c2pa'});
         }
       }
-    } else if (ledger.c2pa) {
-      checks.push({id: 'I10c', name: 'C2PA declared == verified', result: 'NOT_CHECKED', detail: 'verificação incompleta', severity: 'external', category: 'c2pa'});
-    } else {
-      checks.push({id: 'I10c', name: 'C2PA declared == verified', result: 'FAIL', detail: 'bloco c2pa ausente', severity: 'hard', category: 'c2pa'});
     }
     }
   } else {

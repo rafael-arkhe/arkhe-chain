@@ -470,7 +470,7 @@ export class CockpitTabComponent {
     const rep = this.verificationReport();
     if (!rep) return null;
     return rep.overallStatus === 'PASS'
-      ? `Verificação aprovada para release em ${rep.executionTimeMs.toFixed(2)} ms.`
+      ? `Verificação concluída: Aprovado para Release (${rep.mode}) em ${rep.executionTimeMs.toFixed(2)} ms.`
       : `Verificação reprovada com ${rep.hardFailures.length} falha(s) impeditiva(s).`;
   });
 

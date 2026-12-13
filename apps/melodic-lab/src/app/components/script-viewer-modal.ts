@@ -9,8 +9,8 @@ import {
   viewChild,
 } from '@angular/core';
 import { NativeDialogRef } from '../shared/accessible-dialog';
-import { FocusableScrollRegion } from '../shared/focusable-scroll-region';
 import { MatIconModule } from '@angular/material/icon';
+import { ArkheScrollRegionDirective } from '@arkhe/preflight-a11y';
 import { PipelineService } from '../services/pipeline.service';
 
 export const SCRIPT_VIEWER_DIALOG_TITLE_ID = 'script-viewer-dialog-title';
@@ -23,7 +23,7 @@ interface KeyFunctionChip {
 @Component({
   selector: 'app-script-viewer-modal',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule, FocusableScrollRegion],
+  imports: [MatIconModule, ArkheScrollRegionDirective],
   template: `
     <div class="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-5xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden mx-auto">
       <!-- Header -->
@@ -73,21 +73,20 @@ interface KeyFunctionChip {
         @for (fn of keyFunctions; track fn.name) {
           <button
             type="button"
-            (click)="jumpToFunction(fn.name)"
             [disabled]="!scriptLoaded()"
             [attr.aria-pressed]="activeFunction() === fn.name ? 'true' : 'false'"
+            [attr.aria-label]="'Ir para a função ' + fn.name + ' no script'"
+            (click)="jumpToFunction(fn.name)"
             class="px-2 py-0.5 rounded bg-slate-800/80 hover:bg-slate-700/80 shrink-0 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             [class]="fn.colorClass + (activeFunction() === fn.name ? ' ring-1 ring-amber-400/70 bg-slate-800' : '')"
-          >
-            {{ fn.name }}()
-          </button>
+          >{{ fn.name }}()</button>
         }
       </div>
 
       <!-- Code Block -->
       <div
         #codeContainer
-        appFocusableScrollRegion="Código-fonte Python do pipeline Arkhe"
+        arkheScrollRegion="Código-fonte Python do pipeline melódico Arkhe"
         class="p-4 flex-1 overflow-y-auto custom-scrollbar bg-slate-950 font-mono text-xs text-slate-300 select-all leading-relaxed"
       >
         @for (line of codeLines(); track $index) {

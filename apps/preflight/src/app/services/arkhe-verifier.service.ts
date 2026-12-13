@@ -84,10 +84,10 @@ export interface RegisteredAudioResult {
   audioId: string;
   sha256: string;
   jumbfScan: JumbfScanResult;
+  hasC2paManifest: boolean;
   c2paStatus: C2PAVerifiedStatus;
   c2paManifestDetail: C2PAManifestDetail | null;
-  hasC2paManifest: boolean;
-  c2paError?: string;
+  c2paError: string | null;
 }
 
 export interface RunPreflightVerificationParams {
@@ -233,18 +233,20 @@ export class ArkheVerifierService {
     const worker = this.ensureWorker();
 
     if (!worker) {
-      const digest = await sha256(bytes);
+      const [digest, c2paParsed] = await Promise.all([
+        sha256(bytes),
+        parseC2paManifestWithWasm(bytes)
+      ]);
       const jumbfScan = scanJumbfC2pa(bytes);
-      const c2paParsed = await parseC2paManifestWithWasm(bytes, digest);
       this.audioDigestCache.set(audioId, digest);
       return {
         audioId,
         sha256: digest,
         jumbfScan,
+        hasC2paManifest: c2paParsed.hasManifest,
         c2paStatus: c2paParsed.status,
         c2paManifestDetail: c2paParsed.manifestDetail,
-        hasC2paManifest: c2paParsed.hasManifest,
-        c2paError: c2paParsed.parseError
+        c2paError: c2paParsed.parseError ?? null
       };
     }
 
@@ -428,9 +430,9 @@ export class ArkheVerifierService {
             audioId: message.audioId,
             sha256: message.sha256,
             jumbfScan: message.jumbfScan,
+            hasC2paManifest: message.hasC2paManifest,
             c2paStatus: message.c2paStatus,
             c2paManifestDetail: message.c2paManifestDetail,
-            hasC2paManifest: message.hasC2paManifest,
             c2paError: message.c2paError
           });
         }

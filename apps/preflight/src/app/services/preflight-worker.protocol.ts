@@ -55,10 +55,10 @@ export interface AudioRegisteredResponse {
   audioId: string;
   sha256: string;
   jumbfScan: JumbfScanResult;
+  hasC2paManifest: boolean;
   c2paStatus: C2PAVerifiedStatus;
   c2paManifestDetail: C2PAManifestDetail | null;
-  hasC2paManifest: boolean;
-  c2paError?: string;
+  c2paError: string | null;
 }
 
 export interface VerificationResultResponse {
