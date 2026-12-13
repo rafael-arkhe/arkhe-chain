@@ -213,6 +213,7 @@ pub fn router(pool: Option<PgPool>) -> Router {
 }
 
 pub fn router_with(state: AppState) -> Router {
+    let metrics = Arc::clone(&state.cloud.metrics);
     Router::new()
         .route("/health", get(health))
         .route("/readyz", get(cloud::readyz))
@@ -222,6 +223,11 @@ pub fn router_with(state: AppState) -> Router {
         .route("/v1/billing/plans", get(cloud::billing_plans_http))
         .route("/v1/billing/portal", get(cloud::billing_portal_http))
         .route("/v1/billing/webhooks/stripe", post(cloud::stripe_webhook_http))
+        .layer(axum::middleware::from_fn(cloud::http_trace_middleware))
+        .layer(axum::middleware::from_fn_with_state(
+            metrics,
+            cloud::http_metrics_middleware,
+        ))
         .with_state(state)
 }
 

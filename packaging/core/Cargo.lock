@@ -241,7 +241,6 @@ name = "arkhe-verify-core"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
- "arkhe-verify-primitives",
  "blake3",
  "const-oid 0.9.6",
  "der 0.7.10",
@@ -275,9 +274,11 @@ name = "arkhe-wormgraph"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-mmr",
  "arkhe-sql",
  "arkhe-verify-core",
  "async-trait",
+ "blake3",
  "ed25519-dalek",
  "hex",
  "k256",
@@ -851,6 +852,7 @@ checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
+ "rand_core 0.6.4",
  "serde",
  "sha2 0.10.9",
  "subtle",
@@ -2814,6 +2816,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tracing-serde"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "704b1aeb7be0d0a84fc9828cae51dab5970fee5088f83d1dd7ee6f6246fc6ff1"
+dependencies = [
+ "serde",
+ "tracing-core",
+]
+
+[[package]]
 name = "tracing-subscriber"
 version = "0.3.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2823,12 +2835,15 @@ dependencies = [
  "nu-ansi-term",
  "once_cell",
  "regex-automata",
+ "serde",
+ "serde_json",
  "sharded-slab",
  "smallvec",
  "thread_local",
  "tracing",
  "tracing-core",
  "tracing-log",
+ "tracing-serde",
 ]
 
 [[package]]

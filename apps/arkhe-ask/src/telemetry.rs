@@ -97,6 +97,33 @@ impl Extractor for Headers<'_> {
         self.0.keys().map(|k| k.as_str()).collect()
     }
 }
+fn parse_traceparent(headers: &axum::http::HeaderMap) -> Option<(String, String)> {
+    let raw = headers.get("traceparent")?.to_str().ok()?.trim();
+    let mut parts = raw.split('-');
+    let version = parts.next()?;
+    let trace_id = parts.next()?;
+    let parent_span_id = parts.next()?;
+    let flags = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let is_hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !is_hex(version, 2)
+        || version.eq_ignore_ascii_case("ff")
+        || !is_hex(trace_id, 32)
+        || !is_hex(parent_span_id, 16)
+        || !is_hex(flags, 2)
+        || trace_id.bytes().all(|b| b == b'0')
+        || parent_span_id.bytes().all(|b| b == b'0')
+    {
+        return None;
+    }
+    Some((
+        trace_id.to_ascii_lowercase(),
+        parent_span_id.to_ascii_lowercase(),
+    ))
+}
+
 async fn http_span(request: Request, next: Next) -> Response {
     let route = request
         .extensions()
@@ -115,19 +142,31 @@ async fn http_span(request: Request, next: Next) -> Response {
     } else {
         format!("{span_method} {route}")
     };
+    let parsed_tp = parse_traceparent(request.headers());
+    let trace_id = parsed_tp.as_ref().map(|(t, _)| t.as_str());
+    let parent_span_id = parsed_tp.as_ref().map(|(_, p)| p.as_str());
     let span = tracing::info_span!("http.server",
         otel.name=%name, otel.kind="server", http.request.method=method, http.route=route,
+        trace_id=trace_id, parent_span_id=parent_span_id,
         http.response.status_code=tracing::field::Empty, otel.status_code=tracing::field::Empty);
     let parent = global::get_text_map_propagator(|p| p.extract(&Headers(request.headers())));
     let _ = span.set_parent(parent);
     let response = next.run(request).instrument(span.clone()).await;
-    span.record(
-        "http.response.status_code",
-        response.status().as_u16() as i64,
-    );
+    let status = response.status().as_u16() as i64;
+    span.record("http.response.status_code", status);
     if response.status().is_server_error() {
         span.record("otel.status_code", "ERROR");
     }
+    span.in_scope(|| {
+        tracing::info!(
+            http.request.method = method,
+            http.route = route,
+            http.response.status_code = status,
+            trace_id = trace_id,
+            parent_span_id = parent_span_id,
+            "http request completed"
+        );
+    });
     response
 }
 pub async fn init() -> Result<Option<SdkTracerProvider>, String> {
@@ -135,7 +174,8 @@ pub async fn init() -> Result<Option<SdkTracerProvider>, String> {
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("arkhe_ask=info"));
     let fmt = tracing_subscriber::fmt::layer()
         .json()
-        .with_current_span(false)
+        .flatten_event(true)
+        .with_current_span(true)
         .with_span_list(false);
     let endpoint = std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
         .ok()
