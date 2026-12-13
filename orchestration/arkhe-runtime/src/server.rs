@@ -1316,7 +1316,7 @@ async fn cognition_handoff(
 
         match s
             .runtime
-            .authorize_protected_work(
+            .authorize_protected_work_with_attestation(
                 s.store.as_ref(),
                 &handoff_intent,
                 &record,
@@ -1324,7 +1324,7 @@ async fn cognition_handoff(
                 review_decision.as_ref(),
                 human_review.as_ref(),
                 now,
-                &verified_metrics,
+                attestation,
             )
             .await
         {

@@ -21,7 +21,6 @@ import os
 import sys
 from pathlib import Path
 
-
 REQUIRED = (
     "instanceID",
     "claim_generator_info",
@@ -182,9 +181,7 @@ def send_manifest(manifest_hash: str, canonical: bytes, args: argparse.Namespace
         if isinstance(item, dict) and item.get("type") == "function"
     }
     if args.function not in names:
-        raise SystemExit(
-            f"envio recusado: a ABI não declara {args.function}"
-        )
+        raise SystemExit(f"envio recusado: a ABI não declara {args.function}")
     web3 = Web3(Web3.HTTPProvider(rpc, request_kwargs={"timeout": 30}))
     if not web3.is_connected():
         raise SystemExit("envio recusado: RPC sem resposta")
@@ -255,9 +252,7 @@ def main() -> int:
             )
     if args.kid or args.issuer:
         try:
-            payload, profile_digest = signing_payload(
-                claim, args.kid, args.issuer, args.alg
-            )
+            payload, profile_digest = signing_payload(claim, args.kid, args.issuer, args.alg)
             import blake3
         except (ImportError, ValueError) as error:
             print(f"payload recusado: {error}", file=sys.stderr)

@@ -36,7 +36,9 @@ class InertChannelTests(unittest.TestCase):
                     if ethics.evaluate(action, "CRITICAL_STRESS", saturation)["verdict"] == "VETO":
                         continue
                     nxt = body.apply(telemetry, action)
-                    nxt_sat = causal.estimate_probabilities(nxt["cpu_usage"], nxt["network_latency"])["Saturação"]
+                    nxt_sat = causal.estimate_probabilities(
+                        nxt["cpu_usage"], nxt["network_latency"]
+                    )["Saturação"]
                     relief[action] = saturation - nxt_sat
                 if reference is None:
                     reference = (saturation, relief)

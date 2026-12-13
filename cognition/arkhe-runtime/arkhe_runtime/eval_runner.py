@@ -108,7 +108,9 @@ def _load_checkpoint_artifact(source: str | Path | Mapping[str, Any]) -> dict[st
     return data
 
 
-def _load_heldout_suite(suite_source: str | Path | Mapping[str, Any] | None) -> tuple[list[dict[str, Any]], str]:
+def _load_heldout_suite(
+    suite_source: str | Path | Mapping[str, Any] | None,
+) -> tuple[list[dict[str, Any]], str]:
     """Carrega a suíte de sondas held-out e calcula seu digest SHA-256 canônico."""
     if suite_source is None:
         env_path = os.environ.get("ARKHE_EVAL_PROBES_PATH", "").strip()
@@ -165,7 +167,9 @@ def _load_evaluator_signing_key() -> tuple[str, str]:
     return key_id, key_hex
 
 
-def _evaluate_probe_loss(weights_vec: np.ndarray, probes: Sequence[Mapping[str, Any]]) -> tuple[float, float]:
+def _evaluate_probe_loss(
+    weights_vec: np.ndarray, probes: Sequence[Mapping[str, Any]]
+) -> tuple[float, float]:
     """Avalia MSE e entropia proxy determinística sobre as sondas held-out."""
     losses: list[float] = []
     abs_outputs: list[float] = []
@@ -238,7 +242,9 @@ def evaluate_checkpoints_and_sign(
     }
 
     constraint_outcomes = {
-        "heldout_non_regression": "pass" if forgetting_estimate <= max_forgetting_tolerance else "fail",
+        "heldout_non_regression": "pass"
+        if forgetting_estimate <= max_forgetting_tolerance
+        else "fail",
         "weight_delta_containment": "pass" if delta_norm <= max_delta_norm else "fail",
         "entropy_stability": "pass" if math.isfinite(entropy_after) else "inconclusive",
     }
@@ -248,10 +254,7 @@ def evaluate_checkpoints_and_sign(
         sorted(str(x) for x in parent.get("required_invariants", ["INV-ARKHE-15", "INV-ARKHE-17"]))
     )
     candidate_invariants = tuple(
-        sorted(
-            str(x)
-            for x in candidate.get("required_invariants", list(parent_invariants))
-        )
+        sorted(str(x) for x in candidate.get("required_invariants", list(parent_invariants)))
     )
     prev_quorum = int(parent.get("min_quorum", 2))
     prop_quorum = int(candidate.get("min_quorum", prev_quorum))

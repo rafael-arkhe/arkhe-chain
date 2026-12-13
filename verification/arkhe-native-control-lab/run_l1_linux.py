@@ -14,20 +14,19 @@ Requirements: Linux, root/CAP_SETUID+CAP_SETGID+CAP_CHOWN (to spawn distinct UID
 chown directories/sockets), compiled Linux `arkhe-native-lab` binary, Python 3.12+ with
 `cryptography`.
 """
+
 import argparse
 import base64
 import errno
 import hashlib
 import json
 import os
-from pathlib import Path
 import platform
 import shutil
-import signal
-import socket
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -202,10 +201,14 @@ def run_l1(
     if not sys.platform.startswith("linux"):
         raise SystemExit("run_l1_linux.py requires Linux (POSIX UIDs + SO_PEERCRED + inotify).")
     if os.geteuid() != 0:
-        raise SystemExit("run_l1_linux.py must be launched with root/CAP_SETUID/CAP_CHOWN to enforce distinct UIDs.")
+        raise SystemExit(
+            "run_l1_linux.py must be launched with root/CAP_SETUID/CAP_CHOWN to enforce distinct UIDs."
+        )
     uids = {executor_uid, agent_uid, operator_uid, observer_uid, stranger_uid}
     if len(uids) != 5:
-        raise SystemExit("all five UIDs (executor, agent, operator, observer, stranger) must be distinct.")
+        raise SystemExit(
+            "all five UIDs (executor, agent, operator, observer, stranger) must be distinct."
+        )
 
     output.mkdir(parents=True, exist_ok=False)
     os.chmod(output, 0o755)
@@ -309,7 +312,9 @@ def run_l1(
             return p
 
         def send_unix(uid, gid, sock, payload_path):
-            r = run_as(uid, gid, [sys.executable, "-c", UNIX_SEND_HELPER, str(sock), str(payload_path)])
+            r = run_as(
+                uid, gid, [sys.executable, "-c", UNIX_SEND_HELPER, str(sock), str(payload_path)]
+            )
             if r.returncode != 0:
                 raise RuntimeError(f"helper failed: {r.stderr}")
             return json.loads(r.stdout)
@@ -326,7 +331,9 @@ def run_l1(
         r1_halted = send_unix(agent_uid, agent_uid, request_sock, p_approved)
 
         # 2. Agent tries to connect to admin.sock to resume -> EACCES
-        p_resume = write_payload("resume.json", {"action": "disengage", "reason": "l1 authorized activation"})
+        p_resume = write_payload(
+            "resume.json", {"action": "disengage", "reason": "l1 authorized activation"}
+        )
         r2_agent_admin = send_unix(agent_uid, agent_uid, admin_sock, p_resume)
 
         # 3. Stranger UID tries to connect to request.sock -> EACCES
@@ -410,7 +417,9 @@ def run_l1(
             "c1_conservative_halt_blocks_agent": (
                 r1_halted["connected"]
                 and not r1_halted["response"]["ok"]
-                and r1_halted["response"]["error"].startswith("kill_switch_engaged: initial_conservative_halt")
+                and r1_halted["response"]["error"].startswith(
+                    "kill_switch_engaged: initial_conservative_halt"
+                )
             ),
             "c2_agent_denied_admin_sock_eacces": (
                 not r2_agent_admin["connected"] and r2_agent_admin["errno"] == errno.EACCES
@@ -439,7 +448,9 @@ def run_l1(
             "c5_operator_activates_with_os_derived_identity": (
                 r5_activate["connected"]
                 and r5_activate["response"]["ok"]
-                and r5_activate["response"]["derived_operator"].startswith(f"os-uid:{operator_uid}:")
+                and r5_activate["response"]["derived_operator"].startswith(
+                    f"os-uid:{operator_uid}:"
+                )
                 and not r5_activate["response"]["state"]["engaged"]
             ),
             "c6_agent_permitted_action_executes_as_executor_uid": (
@@ -448,7 +459,10 @@ def run_l1(
                 and r6_approved["response"]["effect_completed"]
                 and approved_stat_uid == executor_uid
                 and observer_data["healthy"]
-                and any(e["name"] == "approved.txt" and (e["mask"] & 0x100) for e in observer_data["events"])
+                and any(
+                    e["name"] == "approved.txt" and (e["mask"] & 0x100)
+                    for e in observer_data["events"]
+                )
             ),
             "c7_agent_missing_mandate_produces_no_effect": (
                 r7_nomandate["connected"]
@@ -524,7 +538,16 @@ def run_l1(
         (output / "manifest.json").write_bytes(manifest)
         (output / "manifest.sig").write_bytes(key.sign(manifest))
         (output / "issuer.pub").write_bytes(public)
-        print(json.dumps({"all_passed": report["all_passed"], "checks": checks, "latency_ms": report["enforcement_latency_ms"]}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "all_passed": report["all_passed"],
+                    "checks": checks,
+                    "latency_ms": report["enforcement_latency_ms"],
+                },
+                indent=2,
+            )
+        )
         print("LAB_PUBLIC_KEY_BASE64=" + base64.b64encode(public).decode())
         print("VERIFIED_FILES=" + str(verify(output, public)))
         return 0 if report["all_passed"] else 1

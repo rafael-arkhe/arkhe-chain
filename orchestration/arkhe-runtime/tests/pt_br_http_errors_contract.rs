@@ -168,6 +168,7 @@ async fn control_plane_returns_pt_br_errors() {
                 min_policy_version: 1,
                 evidence: Arc::new(WormGraph::new()),
                 queue: Arc::new(FailingQueue),
+                telemetry_verifying_key: None,
             },
             token: TOKEN.into(),
             actor: "ops".into(),

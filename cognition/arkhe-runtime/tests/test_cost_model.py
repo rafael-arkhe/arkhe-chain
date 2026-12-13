@@ -1,6 +1,7 @@
 import pytest
 from arkhe_runtime.cost_model import CostModel, Plan
 
+
 def test_cost_model_evaluation():
     model = CostModel(energy_budget_twh=100.0, min_mfu=0.1)
 
@@ -15,6 +16,7 @@ def test_cost_model_evaluation():
     # Invalid energy (exceeds total budget alone)
     plan3 = Plan(name="plan3", operations=1000, energy_cost=150.0, expected_mfu=0.2)
     assert model.evaluate_plan(plan3) is False
+
 
 def test_cost_model_commit():
     model = CostModel(energy_budget_twh=100.0, min_mfu=0.1)

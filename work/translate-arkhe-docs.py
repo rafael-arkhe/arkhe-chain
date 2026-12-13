@@ -1,8 +1,8 @@
 from pathlib import Path
 
-root = Path(r'D:\arkhe\work\nixpkgs-arkhe-integration')
+root = Path(r"D:\arkhe\work\nixpkgs-arkhe-integration")
 docs = {}
-docs['ROOT'] = r'''# nixpkgs-arkhe
+docs["ROOT"] = r"""# nixpkgs-arkhe
 
 A fork of [NixOS/nixpkgs](https://github.com/NixOS/nixpkgs) hosting Nix
 packages for the Arkhe Rust crates: a flake, overlays, and NixOS modules.
@@ -65,8 +65,8 @@ maintained by `rafael-arkhe`. WASM, SDD, and the other packages remain in the ov
 
 The original README from this fork's upstream base follows.
 
-'''
-docs['arkhe/README.md'] = r'''# nixpkgs-arkhe
+"""
+docs["arkhe/README.md"] = r"""# nixpkgs-arkhe
 
 Arkhe packages for the Nix ecosystem: a flake, overlays, and NixOS modules,
 with reproducible builds and optional content-addressed derivations.
@@ -358,9 +358,9 @@ It includes the raw `lib/arkhe-verify.wasm` module and Node.js bindings at
 Consumer overlay verification and source isolation evidence are recorded in
 `docs/validation/rust-1.96.0/`. The source probe changes only a temporary snapshot
 copy. It also covers undeclared Cargo projects and generated wasm-bindgen files.
-'''
+"""
 
-docs['arkhe/CHANGELOG.md'] = r'''# Changelog
+docs["arkhe/CHANGELOG.md"] = r"""# Changelog
 
 ## [Unreleased]
 
@@ -425,8 +425,8 @@ docs['arkhe/CHANGELOG.md'] = r'''# Changelog
 - QEMU/KVM configuration and helpers reproduce builds in a separate store,
   without copying final Arkhe outputs.
 - Per-package evidence is stored under `docs/validation/`.
-'''
-docs['arkhe/SECURITY.md'] = r'''# Security
+"""
+docs["arkhe/SECURITY.md"] = r"""# Security
 
 ## Scope
 
@@ -466,8 +466,8 @@ assessment, or an independent audit. They provide builds from pinned sources,
 with reproducibility evidence for the documented configurations. Trust in
 released artifacts also depends on the custody of release signing keys,
 which is outside this repository's scope.
-'''
-docs['arkhe/docs/packages.md'] = r'''# Packages
+"""
+docs["arkhe/docs/packages.md"] = r"""# Packages
 
 All overlay packages use `lib/mk-arkhe-package.nix`, which enforces `--locked`,
 Cargo.lock, SOURCE_DATE_EPOCH, path remapping, and offline builds.
@@ -564,8 +564,8 @@ golden_vectors run. `arkhe-verify-cli` aliases the `arkhe-verify` package.
 There are no packages for arkhe-mmrd, arkhe-journald, arkhe-gate, arkhe-anchor,
 or arkhe-prove. These components appear in the Arkhe Linux architecture, but
 corresponding crates do not exist in this monorepo.
-'''
-docs['arkhe/docs/reproducibility.md'] = r'''# Reproducibility and content addressing
+"""
+docs["arkhe/docs/reproducibility.md"] = r"""# Reproducibility and content addressing
 
 ## Current configuration: Rust 1.96.0
 
@@ -674,9 +674,9 @@ preserves the cross-checkout observation recorded at revision 5cf45f52f.
 The [previous VM run](INTEGRATION-REVIEW.md) used Nixpkgs Rust 1.99.0. Those
 results remain historical; VM reproduction was not repeated for Rust 1.96.0.
 In this run, aarch64 was declared in the flake but its builds were not executed.
-'''
+"""
 
-docs['arkhe/docs/vm-reproduction.md'] = r'''# VM reproduction with a separate store
+docs["arkhe/docs/vm-reproduction.md"] = r"""# VM reproduction with a separate store
 
 This experiment uses QEMU/KVM and NixOS. The system source disk and the VM's
 writable disk are separate from the host Nix store. No host directory is
@@ -741,8 +741,8 @@ python3 scripts/compare-reproduction.py "$workdir/evidence/expected-host.json" \
 If host and VM builds ran concurrently, update the host hashes in the manifest
 before comparison. The comparison tool rejects incomplete results, binary
 substitution, and remote builders.
-'''
-docs['arkhe/docs/INTEGRATION-REVIEW.md'] = r'''# Historical review: Rust 1.99.0 — October 29, 2026
+"""
+docs["arkhe/docs/INTEGRATION-REVIEW.md"] = r"""# Historical review: Rust 1.99.0 — October 29, 2026
 
 This run corresponds to commit c52d666f1, before the Rust 1.96.0 pin and SDD
 parser were added. The VM results below are historical. For the current
@@ -820,8 +820,10 @@ a real source revision/hash before submission to official Nixpkgs. See the
 [current upstream proposal](../nixpkgs/README.md) for its updated status.
 This layer does not implement measured boot, TPM, IMA, or hybrid operating
 system signatures. Builds did not exercise database or external service integrations.
-'''
-docs['arkhe/docs/adr/0001-flake-overlay-e-pacotes.md'] = r'''# ADR 0001 — Flake, overlay, and buildRustPackage
+"""
+docs[
+    "arkhe/docs/adr/0001-flake-overlay-e-pacotes.md"
+] = r"""# ADR 0001 — Flake, overlay, and buildRustPackage
 
 ## Context
 
@@ -859,8 +861,10 @@ introducing floating dependency resolution.
 
 This decision describes the overlay. The separate upstream Nixpkgs proposal
 uses cargoHash; see [the contribution guide](../../nixpkgs/README.md).
-'''
-docs['arkhe/docs/adr/0002-builds-enderecados-por-conteudo.md'] = r'''# ADR 0002 — Content-addressed builds
+"""
+docs[
+    "arkhe/docs/adr/0002-builds-enderecados-por-conteudo.md"
+] = r"""# ADR 0002 — Content-addressed builds
 
 ## Context
 
@@ -895,8 +899,8 @@ nondeterminism.
   Determinism comes from the mechanisms in [reproducibility.md](../reproducibility.md).
 - Automated verification lives in scripts/verify-content-addressing.sh and
   the CI ca job.
-'''
-docs['arkhe/nixpkgs/README.md'] = r'''# Proposed NixOS/nixpkgs contribution
+"""
+docs["arkhe/nixpkgs/README.md"] = r"""# Proposed NixOS/nixpkgs contribution
 
 The initial proposal packages arkhe-verify at version
 0.1.0-unstable-2026-10-29, maintained by rafael-arkhe.
@@ -977,13 +981,13 @@ other packages remain in the overlay. Publishing this material in the fork
 does not establish acceptance in Nixpkgs. Before submission, the responsible
 contributor must review the diff and description under the
 [automation/AI policy](https://github.com/NixOS/nixpkgs/blob/0470df609861fede4cec47148a001f04513bdabc/CONTRIBUTING.md#automationai-policy).
-'''
+"""
 
 for rel, content in docs.items():
-    if rel == 'ROOT':
-        path = root / 'README.md'
-        original = path.read_text(encoding='utf-8')
-        upstream = original[original.index('<p align="center">'):]
-        path.write_text(content + upstream, encoding='utf-8', newline='\n')
+    if rel == "ROOT":
+        path = root / "README.md"
+        original = path.read_text(encoding="utf-8")
+        upstream = original[original.index('<p align="center">') :]
+        path.write_text(content + upstream, encoding="utf-8", newline="\n")
     else:
-        (root / rel).write_text(content, encoding='utf-8', newline='\n')
+        (root / rel).write_text(content, encoding="utf-8", newline="\n")

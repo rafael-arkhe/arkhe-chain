@@ -1,13 +1,14 @@
 """Assemble existing evidence and reproduce HTTP failure without changing the pilot."""
+
 import datetime
 import hashlib
 import http.server
 import json
-from pathlib import Path
 import subprocess
 import sys
 import threading
 import zipfile
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = ROOT.parents[1]
@@ -16,28 +17,53 @@ STAMP = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"
 OUT = ROOT / "review" / ("run-" + STAMP)
 OUT.mkdir()
 
+
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
+
 def command(label, args):
     result = subprocess.run([str(x) for x in args], cwd=ROOT, capture_output=True, text=True)
-    body = "COMMAND_JSON: " + json.dumps([str(x) for x in args]) + "\nEXIT_CODE: " + str(result.returncode) + "\nSTDOUT:\n" + result.stdout + "\nSTDERR:\n" + result.stderr
+    body = (
+        "COMMAND_JSON: "
+        + json.dumps([str(x) for x in args])
+        + "\nEXIT_CODE: "
+        + str(result.returncode)
+        + "\nSTDOUT:\n"
+        + result.stdout
+        + "\nSTDERR:\n"
+        + result.stderr
+    )
     (OUT / (label + ".log")).write_text(body, encoding="utf-8")
     print(label, "exit=", result.returncode, flush=True)
     return result
+
 
 # Verify existing snapshots rather than treating the written report as proof.
 checks = []
 for manifest, base in [(RUN / "source-hashes.json", REPO), (RUN / "artifact-hashes.json", ROOT)]:
     for name, expected in json.loads(manifest.read_text()).items():
         actual = sha(base / name)
-        checks.append({"path": name, "expected": expected, "actual": actual, "match": actual == expected})
+        checks.append(
+            {"path": name, "expected": expected, "actual": actual, "match": actual == expected}
+        )
 (OUT / "hash-checks.json").write_text(json.dumps(checks, indent=2), encoding="utf-8")
 if not all(c["match"] for c in checks):
     raise SystemExit("Snapshot mismatch; inspect hash-checks.json")
 
 package = json.loads((RUN / "demo/package.json").read_text())
-historical = command("historical-verification", [sys.executable, "verify_package.py", RUN / "demo/package.json", "--trust", RUN / "demo/DEMO-TRUST-NOT-PRODUCTION.json", "--historical-at", package["evaluated_at"]])
+historical = command(
+    "historical-verification",
+    [
+        sys.executable,
+        "verify_package.py",
+        RUN / "demo/package.json",
+        "--trust",
+        RUN / "demo/DEMO-TRUST-NOT-PRODUCTION.json",
+        "--historical-at",
+        package["evaluated_at"],
+    ],
+)
 if historical.returncode:
     raise SystemExit("historical verification failed")
 
@@ -47,6 +73,7 @@ if export.returncode:
     raise SystemExit("fresh export failed")
 artifact = (fresh / "artifact.json").read_bytes()
 
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -54,14 +81,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(artifact)))
         self.end_headers()
         self.wfile.write(artifact)
+
     def log_message(self, fmt, *args):
         pass
+
 
 server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
 url = f"http://127.0.0.1:{server.server_port}/artifact.json"
 thread = threading.Thread(target=server.serve_forever, daemon=True)
 thread.start()
-args = [ROOT / "target/release/run-client.exe", url, fresh / "DEMO-TRUST-NOT-PRODUCTION.json", OUT / "http-audit.jsonl", "camera"]
+args = [
+    ROOT / "target/release/run-client.exe",
+    url,
+    fresh / "DEMO-TRUST-NOT-PRODUCTION.json",
+    OUT / "http-audit.jsonl",
+    "camera",
+]
 try:
     online = command("http-online", args)
 finally:
@@ -74,7 +109,19 @@ after = sha(OUT / "http-audit.jsonl") if (OUT / "http-audit.jsonl").exists() els
 assert online.returncode == 0 and "WASM_EXECUTED result=1" in online.stdout
 assert offline.returncode != 0 and "no fallback" in offline.stderr
 assert "WASM_EXECUTED" not in offline.stdout and before == after
-(OUT / "http-result.json").write_text(json.dumps({"url": url, "online_exit": online.returncode, "offline_exit": offline.returncode, "audit_unchanged_after_failure": before == after, "scope": "local HTTP distribution; not remote compute or Akash"}, indent=2), encoding="utf-8")
+(OUT / "http-result.json").write_text(
+    json.dumps(
+        {
+            "url": url,
+            "online_exit": online.returncode,
+            "offline_exit": offline.returncode,
+            "audit_unchanged_after_failure": before == after,
+            "scope": "local HTTP distribution; not remote compute or Akash",
+        },
+        indent=2,
+    ),
+    encoding="utf-8",
+)
 
 guide = f"""# Material para revisão interna
 
@@ -98,7 +145,7 @@ no ZIP, com fontes e binários Windows. Não há PR aberto nem commit/tag.
 Reprodução histórica, na raiz do ZIP após extrair:
 
 ```powershell
-python sources/integrations/superapp-pilot/verify_package.py original-run/demo/package.json --trust original-run/demo/DEMO-TRUST-NOT-PRODUCTION.json --historical-at {package['evaluated_at']}
+python sources/integrations/superapp-pilot/verify_package.py original-run/demo/package.json --trust original-run/demo/DEMO-TRUST-NOT-PRODUCTION.json --historical-at {package["evaluated_at"]}
 ```
 
 Instale as dependências Python listadas em sources/integrations/superapp-pilot/requirements-verifier.txt.
@@ -117,9 +164,11 @@ validação interna executada, disponível para revisão externa.
 archive = ROOT / "review" / ("arkhe-superapp-review-" + STAMP + ".zip")
 entries = {}
 for file in RUN.rglob("*"):
-    if file.is_file(): entries["original-run/" + file.relative_to(RUN).as_posix()] = file
+    if file.is_file():
+        entries["original-run/" + file.relative_to(RUN).as_posix()] = file
 for file in OUT.rglob("*"):
-    if file.is_file(): entries["supplement/" + file.relative_to(OUT).as_posix()] = file
+    if file.is_file():
+        entries["supplement/" + file.relative_to(OUT).as_posix()] = file
 for name in json.loads((RUN / "source-hashes.json").read_text()):
     entries["sources/" + name] = REPO / name
 for name in ["export-package.exe", "run-client.exe"]:
@@ -129,13 +178,16 @@ entries["docs/prepare_review.py"] = Path(__file__)
 entries["REVIEW.md"] = OUT / "REVIEW.md"
 inventory = {name: sha(path) for name, path in sorted(entries.items())}
 with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED) as z:
-    for name, path in sorted(entries.items()): z.write(path, name)
+    for name, path in sorted(entries.items()):
+        z.write(path, name)
     z.writestr("SHA256SUMS.json", json.dumps(inventory, indent=2))
 with zipfile.ZipFile(archive) as z:
     assert z.testzip() is None
     for name, expected in inventory.items():
         assert hashlib.sha256(z.read(name)).hexdigest() == expected
-(archive.with_suffix(".zip.sha256")).write_text(sha(archive) + "  " + archive.name + "\n", encoding="ascii")
+(archive.with_suffix(".zip.sha256")).write_text(
+    sha(archive) + "  " + archive.name + "\n", encoding="ascii"
+)
 print("REVIEW_ARCHIVE", archive)
 print("SHA256", sha(archive))
 print("VERIFIED_FILES", len(inventory))

@@ -140,7 +140,15 @@ fn sign_host_telemetry(
         next_capability_e6,
         next_violations: 0,
         perturbation_radius_e6: Some(10_000),
-        rsi_step_delta: None,
+        rsi_step_delta: Some(arkhe_kernel::HostRsiStepDeltaPayload {
+            weight_norm_e6: 1_000_000,
+            loss_before_e6: 500_000,
+            loss_after_e6: 480_000,
+            entropy_e6: 500_000,
+            min_entropy_e6: 100_000,
+            max_entropy_e6: 900_000,
+            max_loss_delta_e6: 100_000,
+        }),
         issued_at: 1_700_000_000,
     };
     SignedHostTelemetryBundle::sign(payload, sk).unwrap()
@@ -336,6 +344,7 @@ async fn end_to_end_five_layer_pipeline_produces_verify_core_validated_receipt()
             expires_at: (now as u64) + 3600,
         }],
     };
+    let (sk, vk) = telemetry_keys();
     let binding = test_agi_gate_binding();
     let runtime = Runtime {
         gate: ContainmentGate::with_capability_gate(
@@ -343,7 +352,8 @@ async fn end_to_end_five_layer_pipeline_produces_verify_core_validated_receipt()
             capability_gate,
             EStopState::Nominal,
         )
-        .with_agi_gate_binding(binding.clone()),
+        .with_agi_gate_binding(binding.clone())
+        .with_telemetry_verifying_key(vk),
     };
 
     let journal = InMemoryDispatchJournal::default();
@@ -355,7 +365,6 @@ async fn end_to_end_five_layer_pipeline_produces_verify_core_validated_receipt()
     };
     let bridge = PythonCognitionBridge::new(BridgeConfig::default());
     let verifier = ConstitutionalLeanVerifier::from_binding(binding);
-    let (sk, vk) = telemetry_keys();
     let telemetry_bundle = sign_host_telemetry(&sk, intent.digest(), 950_000, 880_000, 720_000);
 
     let outcome = runtime

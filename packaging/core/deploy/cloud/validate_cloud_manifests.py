@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Validate managed cloud Kubernetes manifests and PostgreSQL RLS/append-only migration."""
 
-from pathlib import Path
 import sys
+from pathlib import Path
 
 CLOUD_DIR = Path(__file__).resolve().parent
 
@@ -89,7 +89,7 @@ def main() -> int:
         "allowPrivilegeEscalation: false",
         "path: /health",
         "path: /readyz",
-        "prometheus.io/scrape: \"true\"",
+        'prometheus.io/scrape: "true"',
         "ARKHE_OIDC_CONFIG",
         "ARKHE_KMS_KEYRING",
         "ARKHE_RATE_LIMIT_CAPACITY",
@@ -109,7 +109,13 @@ def main() -> int:
             errors.append(f"deployment.yaml missing required setting: {token}")
 
     netpol = (CLOUD_DIR / "networkpolicy.yaml").read_text(encoding="utf-8")
-    for token in ["app: arkhe-verify-api", "port: 5432", "port: 4222", "app: arkhe-nats", "port: 443"]:
+    for token in [
+        "app: arkhe-verify-api",
+        "port: 5432",
+        "port: 4222",
+        "app: arkhe-nats",
+        "port: 443",
+    ]:
         if token not in netpol:
             errors.append(f"networkpolicy.yaml missing required setting: {token}")
 
@@ -121,8 +127,8 @@ def main() -> int:
     ingress = (CLOUD_DIR / "ingress-tls-waf.yaml").read_text(encoding="utf-8")
     for token in [
         "TLSv1.3",
-        "enable-modsecurity: \"true\"",
-        "enable-owasp-core-rules: \"true\"",
+        'enable-modsecurity: "true"',
+        'enable-owasp-core-rules: "true"',
         "/v1/verify",
         "/v1/billing",
     ]:
@@ -140,7 +146,12 @@ def main() -> int:
         )
 
     pg_ha = (CLOUD_DIR / "postgres-ha.yaml").read_text(encoding="utf-8")
-    for token in ["instances: 3", "enableSuperuserAccess: false", "barmanObjectStore", "ScheduledBackup"]:
+    for token in [
+        "instances: 3",
+        "enableSuperuserAccess: false",
+        "barmanObjectStore",
+        "ScheduledBackup",
+    ]:
         if token not in pg_ha:
             errors.append(f"postgres-ha.yaml missing required setting: {token}")
 
@@ -209,7 +220,9 @@ def main() -> int:
                 f"20261201000004_meter_sync_discovery.sql missing required discovery invariant: {token}"
             )
     if "GRANT BYPASSRLS" in sql3.upper() or "ALTER ROLE" in sql3.upper():
-        errors.append("20261201000004_meter_sync_discovery.sql must not grant BYPASSRLS to any role")
+        errors.append(
+            "20261201000004_meter_sync_discovery.sql must not grant BYPASSRLS to any role"
+        )
 
     errors.extend(check_migration_prefixes(CLOUD_DIR / "migrations"))
 
