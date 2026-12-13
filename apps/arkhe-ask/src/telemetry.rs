@@ -2,13 +2,14 @@
 //! Query strings, bodies, JWTs and tenant identifiers are not telemetry attributes.
 
 use axum::Router;
-use std::sync::Once;
+use std::sync::OnceLock;
 
 pub use arkhe_telemetry::{capture_context, restore_parent, shutdown_signal, TelemetryGuard};
 
 fn describe_ask_metrics() {
-    static DESCRIBED: Once = Once::new();
-    DESCRIBED.call_once(|| {
+    let _ = arkhe_observability::prometheus_handle();
+    static DESCRIBED: OnceLock<()> = OnceLock::new();
+    DESCRIBED.get_or_init(|| {
         metrics::describe_counter!(
             "arkhe_gate_decisions_total",
             "Citation support gate outcomes, independent of HTTP journal success"
@@ -49,6 +50,14 @@ fn describe_ask_metrics() {
             "arkhe_db_pool_connections",
             "Current PostgreSQL connection pool size by pool role and state"
         );
+        metrics::describe_counter!(
+            "arkhe_kafka_poison_pills_total",
+            "Total Kafka poison-pill records quarantined by permanent error reason"
+        );
+        metrics::describe_gauge!(
+            "arkhe_kafka_quarantine_rows",
+            "Current number of quarantined Kafka records in ask_kafka_quarantine"
+        );
     });
 }
 
@@ -67,33 +76,10 @@ pub fn record_kafka_consumer_offset_lag(lag: u64) {
     metrics::gauge!("arkhe_ask_kafka_offset_lag").set(lag as f64);
 }
 
-pub fn record_kafka_partition_offset_lag(partition: i32, lag: u64) {
-    metrics::gauge!(
-        "arkhe_kafka_consumer_partition_offset_lag",
-        "partition" => partition.to_string()
-    )
-    .set(lag as f64);
-}
-
-pub fn record_kafka_dlq_published(reason: &'static str) {
-    metrics::counter!("arkhe_kafka_dlq_published_total", "reason" => reason).increment(1);
-}
-
-pub fn record_db_pool_metrics(pool_name: &'static str, pool: &sqlx::PgPool) {
-    let total = pool.size() as u64;
-    let idle = pool.num_idle() as u64;
-    let active = total.saturating_sub(idle);
-    metrics::gauge!("arkhe_db_pool_connections", "pool" => pool_name, "state" => "total")
-        .set(total as f64);
-    metrics::gauge!("arkhe_db_pool_connections", "pool" => pool_name, "state" => "idle")
-        .set(idle as f64);
-    metrics::gauge!("arkhe_db_pool_connections", "pool" => pool_name, "state" => "active")
-        .set(active as f64);
-}
-
 pub fn instrument(app: Router) -> Router {
+    let app = arkhe_telemetry::instrument(app);
     describe_ask_metrics();
-    arkhe_telemetry::instrument(app)
+    arkhe_telemetry::instrument_with_service(app, "arkhe-ask")
 }
 
 pub async fn init() -> Result<TelemetryGuard, String> {

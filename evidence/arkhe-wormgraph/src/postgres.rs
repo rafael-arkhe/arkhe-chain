@@ -164,6 +164,10 @@ impl PgWormGraph {
         tx.commit().await.map_err(|e| e.to_string())
     }
 
+    pub fn tenant(&self) -> &str {
+        &self.tenant
+    }
+
     pub async fn load_checkpoint(
         &self,
         stream_id: &str,

@@ -133,61 +133,28 @@ async fn main() {
     };
     let database_url = std::env::var("DATABASE_URL").unwrap_or_default();
     let brokers = std::env::var("KAFKA_BROKERS").unwrap_or_default();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let worker_config = arkhe_ask::events::OutboxWorkerConfig::from_env();
-    let mut supervisor = arkhe_supervisor::WorkerSupervisor::new(Duration::from_secs(30));
     let custody = arkhe_ask::events::AskCustodyConfig::from_env()
         .unwrap_or_else(|e| panic!("arkhe-ask custody configuration: {e}"))
         .map(Arc::new);
+    let mut outbox_worker = None;
     let app = if !database_url.trim().is_empty() {
-        use arkhe_ask::custody::{
-            run_batch_sealer_worker, BatchSealer, BatchSealerConfig, HttpOtsCalendarClient,
-            OtsCalendarClient,
-        };
         use arkhe_ask::events::{
-            run_outbox_worker, PgKafkaOutboxDriver, PgProofJournal, SplitPgPoolsConfig,
+            spawn_outbox_worker, DbPoolConfig, PgKafkaOutboxBackend, PgProofJournal,
         };
-        use arkhe_ask::telemetry::record_db_pool_metrics;
-        use arkhe_supervisor::BackoffPolicy;
         use std::sync::atomic::AtomicBool;
-
-        let pools = SplitPgPoolsConfig::from_env()
+        let http_pool_cfg = DbPoolConfig::http_from_env();
+        let http_pool = http_pool_cfg
+            .options()
             .connect(&database_url)
             .await
-            .expect("split proof journal database connections");
-        record_db_pool_metrics("http", &pools.http);
-        record_db_pool_metrics("worker", &pools.worker);
-
-        let metrics_pools = pools.clone();
-        supervisor.spawn("db_pool_metrics", move |shutdown| async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(5));
-            loop {
-                tokio::select! {
-                    _ = shutdown.cancelled() => {
-                        break;
-                    }
-                    _ = interval.tick() => {
-                        record_db_pool_metrics("http", &metrics_pools.http);
-                        record_db_pool_metrics("worker", &metrics_pools.worker);
-                    }
-                }
-            }
-        });
-
-        let readiness_pool = pools.http.clone();
-        let http_journal = Arc::new(
-            PgProofJournal::connect_with_custody(pools.http.clone(), custody.clone())
-                .await
-                .expect("outbox migrations and anchor replay verification"),
-        );
-        let worker_journal = Arc::new(
-            PgProofJournal::connect_with_custody(pools.worker.clone(), custody.clone())
-                .await
-                .expect("worker proof journal initialization"),
-        );
-
-        let rekor_submitter: Option<Arc<dyn arkhe_chain::RekorSubmitter>> = if let Ok(rekor_url) =
-            std::env::var("ARKHE_ASK_REKOR_URL")
-        {
+            .expect("HTTP proof journal database connection");
+        let readiness_pool = http_pool.clone();
+        let mut journal = PgProofJournal::connect_with_custody(http_pool, custody)
+            .await
+            .expect("outbox migrations and anchor replay verification");
+        if let Ok(rekor_url) = std::env::var("ARKHE_ASK_REKOR_URL") {
             if !rekor_url.trim().is_empty() {
                 let key_hex = std::env::var("ARKHE_ASK_REKOR_SIGNING_KEY_HEX").expect(
                     "ARKHE_ASK_REKOR_SIGNING_KEY_HEX is required when ARKHE_ASK_REKOR_URL is set",
@@ -257,14 +224,18 @@ async fn main() {
                 .map(str::to_string)
                 .collect();
             let flag = Arc::new(AtomicBool::new(false));
-            let driver = PgKafkaOutboxDriver::new(worker_journal.clone(), broker_list, topic)
-                .with_readiness_flag(Arc::clone(&flag));
-            let poll_interval = worker_config.idle_poll;
-            let backoff =
-                BackoffPolicy::new(worker_config.initial_backoff, worker_config.max_backoff);
-            supervisor.spawn("proof_outbox_relay", move |shutdown| async move {
-                run_outbox_worker(driver, poll_interval, backoff, shutdown).await;
-            });
+            let worker_pool_cfg = DbPoolConfig::worker_from_env();
+            let worker_pool = worker_pool_cfg
+                .options()
+                .connect(&database_url)
+                .await
+                .expect("outbox worker database connection");
+            let worker_journal = Arc::new(journal.with_pool(worker_pool));
+            let backend = Arc::new(
+                PgKafkaOutboxBackend::new(worker_journal, broker_list, topic)
+                    .with_readiness_flag(Arc::clone(&flag)),
+            );
+            outbox_worker = Some(spawn_outbox_worker(backend, worker_config, shutdown_rx));
             tracing::info!(
                 service = "arkhe-ask",
                 proof_journal = "postgres-outbox-kafka",

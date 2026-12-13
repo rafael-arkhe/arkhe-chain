@@ -6,8 +6,11 @@ members = [
   "kernel/arkhe-telemetry",
   "kernel/arkhe-agi-lean-bridge",
   "kernel/arkhe-gate",
+  "kernel/arkhe-safety-core",
   "kernel/arkhe-kernel",
+  "firmware/arkhe-safety-mcu",
   "kernel/arkhe-p2p-guard",
+  "kernel/arkhe-telemetry",
   "kernel/arkhe-consensus-core",
   "kernel/arkhe-chain",
 
@@ -89,6 +92,7 @@ members = [
   "p2p/crates/l3-evidence/arkhe-mobile-mmr",
   "p2p/crates/l3-evidence/arkhe-mobile-verify",
   "p2p/crates/l4-governance/arkhe-openclaw",
+  "p2p/crates/l4-governance/arkhe-governance-journal",
   "p2p/crates/l4-governance/arkhe-ann-spec",
   "p2p/crates/l4-governance/arkhe-ann-py",
 
@@ -117,7 +121,6 @@ version = "0.1.0"
 # Internal canonical & layer crates
 arkhe-health = { path = "orchestration/arkhe-health" }
 arkhe-observability = { path = "probes/arkhe-observability" }
-arkhe-telemetry = { path = "kernel/arkhe-telemetry" }
 arkhe-p2p-guard = { path = "kernel/arkhe-p2p-guard" }
 arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392" }
@@ -135,6 +138,7 @@ arkhe-mobile-wer = { path = "p2p/crates/l3-evidence/arkhe-mobile-wer" }
 arkhe-mobile-mmr = { path = "p2p/crates/l3-evidence/arkhe-mobile-mmr" }
 arkhe-mobile-verify = { path = "p2p/crates/l3-evidence/arkhe-mobile-verify" }
 arkhe-openclaw = { path = "p2p/crates/l4-governance/arkhe-openclaw" }
+arkhe-governance-journal = { path = "p2p/crates/l4-governance/arkhe-governance-journal" }
 arkhe-ann-spec = { path = "p2p/crates/l4-governance/arkhe-ann-spec" }
 arkhe-tee = { path = "p2p/crates/common/arkhe-tee", default-features = false }
 
@@ -171,7 +175,6 @@ opentelemetry = "0.33"
 opentelemetry_sdk = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
 metrics = "0.24"
-axum-prometheus = "0.10.1"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 uuid = { version = "1", features = ["v4", "serde"] }
 wasm-bindgen = "0.2"
