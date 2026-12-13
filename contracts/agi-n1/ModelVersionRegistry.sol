@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {IModelVersionPromotionTarget} from "@agievm/IModelVersionPromotionTarget.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {IModelVersionRegistry} from "@agi-n1/AgiN1Types.sol";
 
@@ -9,9 +10,10 @@ import {IModelVersionRegistry} from "@agi-n1/AgiN1Types.sol";
 ///         o `ModelRegistry` canônico da AGIEVM sem duplicá-lo.
 /// @dev Rejeita aliases mutáveis (como "latest", "prod", "stable", "default") e garante
 ///      resolução determinística exclusivamente por versão exata registrada.
-contract ModelVersionRegistry is IModelVersionRegistry {
+contract ModelVersionRegistry is IModelVersionRegistry, IModelVersionPromotionTarget {
     error Unauthorized();
     error ZeroAddress();
+    error BridgeReceiverAlreadySet();
     error EmptyModelName();
     error InvalidModelVersion(string version);
     error ModelVersionNotRegistered(string modelName, string modelVersion);
@@ -177,6 +179,59 @@ contract ModelVersionRegistry is IModelVersionRegistry {
             delete _pinnedVersionByNameHash[nameHash];
             emit ModelVersionUnpinned(modelName, previousPinned);
         }
+    }
+
+    /// @notice Registra os metadados de versão exata (já anexada ao `ModelRegistry` pelo receptor de ponte)
+    ///         e promove atomicamente a versão sob governança da ponte `uni-7`.
+    function recordAndPromoteFromBridge(
+        string calldata modelName,
+        string calldata modelVersion,
+        address modelAddress,
+        bool pinVersion
+    ) external override onlyBridgeReceiver returns (bytes32 modelId) {
+        if (bytes(modelName).length == 0) revert EmptyModelName();
+        if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
+        if (modelAddress == address(0)) revert ZeroAddress();
+
+        modelId = computeModelId(modelName, modelVersion);
+        address resolvedAddr = registry.resolve(modelId);
+        if (resolvedAddr != modelAddress) {
+            revert ModelAddressMismatch(modelId, modelAddress, resolvedAddr);
+        }
+
+        bytes32 nameHash = keccak256(bytes(modelName));
+        VersionRecord storage record = _records[modelId];
+        if (!record.registered) {
+            _records[modelId] = VersionRecord({
+                modelName: modelName,
+                modelVersion: modelVersion,
+                registered: true,
+                pinned: false,
+                promoted: false
+            });
+            _versionHistoryByNameHash[nameHash].push(modelVersion);
+            emit ModelVersionRegistered(modelId, modelName, modelVersion, modelAddress);
+        }
+
+        if (pinVersion) {
+            string memory previousPinned = _pinnedVersionByNameHash[nameHash];
+            if (bytes(previousPinned).length > 0) {
+                bytes32 prevId = keccak256(abi.encode(modelName, previousPinned));
+                _records[prevId].pinned = false;
+            }
+            record.pinned = true;
+            _pinnedVersionByNameHash[nameHash] = modelVersion;
+            emit ModelVersionPinned(modelId, modelName, modelVersion, modelAddress);
+        }
+
+        if (requirePinBeforePromote && !record.pinned) {
+            revert ModelVersionNotPinned(modelName, modelVersion);
+        }
+
+        record.promoted = true;
+        _activeVersionByNameHash[nameHash] = modelVersion;
+
+        emit ModelVersionPromoted(modelId, modelName, modelVersion, modelAddress);
     }
 
     /// @notice Promove uma versão exata já registrada como versão ativa recomendada para `modelName`.
