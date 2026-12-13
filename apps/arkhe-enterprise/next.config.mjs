@@ -1,7 +1,7 @@
 export default {
   output: 'standalone',
   serverExternalPackages: ['node:sqlite'],
-  transpilePackages: ['@arkhe/design-system'],
+  transpilePackages: ['@arkhe/ui'],
   poweredByHeader: false,
   experimental: { cpus: 2, externalDir: true },
   async headers() {
