@@ -409,6 +409,7 @@ mod tests {
             }),
             trusted_sbom_issuers: BTreeMap::new(),
             sbom_issuer_threshold: 1,
+            sigstore_oidc_policy: None,
         };
         let pub_in = TeeSpdxPublicInputs {
             checker: CHECKER_TEE.into(),
