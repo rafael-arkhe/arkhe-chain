@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import socket
 import subprocess
@@ -12,48 +11,35 @@ import time
 import unittest
 from pathlib import Path
 
-import blake3
 import numpy as np
-from arkhe_runtime.eval_receipt import (
-    ConstitutionalEnvelopeSummary,
-    EvaluationReceipt,
-    GuardrailPolicyDeltaSummary,
-    StepMetricsSummary,
-    quantize_e6,
-    sign_evaluation_receipt,
-)
+from arkhe_runtime.eval_receipt import EvaluationReceipt
 from arkhe_runtime.gate import (
-    GATE_LEASE_DOMAIN,
     REJECTED_PAYLOAD_TOO_LARGE,
     REJECTED_SIDECAR_UNAVAILABLE,
     SIDECAR_SOCKET_ENV,
+    AuthorityProvider,
     ForgettingAttestation,
     GateDecision,
     GatePolicy,
     GateProfile,
     MetacognitiveGate,
-    RustAuthorityClient,
     SelfImprovementProposal,
     SidecarGateClient,
     compute_weights_hash,
     sign_forgetting_attestation,
 )
 from arkhe_runtime.lifelong import LifelongProjector
-from arkhe_runtime.metalearning import MetaController
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import (
-    Encoding,
-    NoEncryption,
-    PrivateFormat,
-    PublicFormat,
+from arkhe_runtime.local_testing_authority import (
+    LocalAuthorityAdapter,
+    LocalReceiptIssuer,
 )
+from arkhe_runtime.metalearning import MetaController
 
-_TEST_EVAL_PRIV = Ed25519PrivateKey.generate()
-_TEST_EVAL_PRIV_HEX = _TEST_EVAL_PRIV.private_bytes(
-    Encoding.Raw, PrivateFormat.Raw, NoEncryption()
-).hex()
-_TEST_EVAL_PUB_HEX = _TEST_EVAL_PRIV.public_key().public_bytes_raw().hex()
-_TEST_SUITE_DIGEST = "a" * 64
+_TEST_RECEIPT_ISSUER = LocalReceiptIssuer(
+    key_id="eval-test-key",
+    default_issued_at=1_765_000_000,
+)
+_TEST_EVAL_PUB_HEX = _TEST_RECEIPT_ISSUER.pubkey_hex
 
 
 def _make_signed_receipt(
@@ -64,45 +50,17 @@ def _make_signed_receipt(
     delta_norm: float,
     budget_ratio: float,
     forgetting_estimate: float,
-    priv_key_hex: str = _TEST_EVAL_PRIV_HEX,
+    issuer: LocalReceiptIssuer = _TEST_RECEIPT_ISSUER,
+    target_scope: str = "lifelong_projector.encoder",
 ) -> EvaluationReceipt:
-    return sign_evaluation_receipt(
-        receipt_id=f"rcpt-{proposal_id}",
-        checkpoint_digest=compute_weights_hash(weights_after),
-        parent_digest=compute_weights_hash(weights_before),
-        delta_norm_e6=quantize_e6(delta_norm),
-        budget_ratio_e6=quantize_e6(budget_ratio),
-        forgetting_estimate_e6=quantize_e6(forgetting_estimate),
-        step_metrics=StepMetricsSummary(
-            weight_norm_e6=quantize_e6(float(np.linalg.norm(weights_after))),
-            loss_before_e6=1_000_000,
-            loss_after_e6=950_000,
-            loss_delta_e6=-50_000,
-            entropy_e6=500_000,
-        ),
-        metacognitive_profile={
-            "metacognitive_accuracy": "pass",
-            "error_recovery": "pass",
-        },
-        constraint_outcomes={"constitutional_safety": "pass"},
-        guardrail_policy_delta=GuardrailPolicyDeltaSummary(
-            previous_required_invariants=("constitutional_safety",),
-            proposed_required_invariants=("constitutional_safety",),
-            previous_min_quorum=2,
-            proposed_min_quorum=2,
-            weakens_rejecting_guardrail=False,
-        ),
-        constitutional_envelope=ConstitutionalEnvelopeSummary(
-            max_weight_delta_bps=500,
-            observed_weight_delta_bps=100,
-            allowed_capability_scope=("lifelong_projector.encoder",),
-            requested_capability_scope=("lifelong_projector.encoder",),
-            within_constitutional_bounds=True,
-        ),
-        benchmark_suite_digest=_TEST_SUITE_DIGEST,
-        evaluator_key_id="eval-test-key",
-        private_key_hex=priv_key_hex,
-        issued_at=1_765_000_000,
+    return issuer.issue_receipt(
+        proposal_id=proposal_id,
+        weights_before=weights_before,
+        weights_after=weights_after,
+        delta_norm=delta_norm,
+        budget_ratio=budget_ratio,
+        forgetting_estimate=forgetting_estimate,
+        target_scope=target_scope,
     )
 
 
@@ -117,6 +75,7 @@ def _make_valid_proposal(
     delta_norm: float | None = None,
     model_hash_before: str | None = None,
     attach_receipt: bool = True,
+    issuer: LocalReceiptIssuer = _TEST_RECEIPT_ISSUER,
 ) -> SelfImprovementProposal:
     weights_after = weights_before + step
     real_delta = float(np.linalg.norm(step))
@@ -130,6 +89,8 @@ def _make_valid_proposal(
                 delta_norm=real_delta,
                 budget_ratio=float(budget_ratio),
                 forgetting_estimate=float(forgetting_estimate),
+                issuer=issuer,
+                target_scope=target_scope,
             )
         except Exception:
             receipt = None
@@ -152,61 +113,6 @@ def _is_sha256_hex(value: str) -> bool:
     return (
         isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
     )
-
-
-class _SignedTestAuthorityClient(RustAuthorityClient):
-    """Autoridade de teste com assinatura Ed25519 real para validar verificação de lease no cliente."""
-
-    def __init__(self, *, forge_signature: bool = False, expired: bool = False) -> None:
-        self._sk = Ed25519PrivateKey.generate()
-        self._signer_sk = Ed25519PrivateKey.generate() if forge_signature else self._sk
-        self._expired = expired
-        self._seq = 0
-        pk_hex = self._sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
-        super().__init__("/tmp/test-authority.sock", pk_hex)
-
-    def evaluate_promotion(self, proposal: SelfImprovementProposal):
-        self._seq += 1
-        now = int(time.time())
-        expires_at = now - 10 if self._expired else now + 300
-        hash_after = compute_weights_hash(proposal.weights_after)
-        delta_norm = float(proposal.delta_norm)
-        payload = {
-            "action": "continue",
-            "allowed": True,
-            "checkpoint_digest": hash_after,
-            "evidence_hash": "a" * 64,
-            "expires_at": expires_at,
-            "issued_at": now,
-            "lease_id": f"test-lease-{self._seq}",
-            "ledger_entry_hash": "b" * 64,
-            "runtime_id": self.runtime_id,
-        }
-        canonical = json.dumps(
-            payload, sort_keys=True, separators=(",", ":"), allow_nan=False
-        ).encode("utf-8")
-        digest = blake3.blake3(GATE_LEASE_DOMAIN + canonical).digest()
-        lease = {
-            "lease_id": payload["lease_id"],
-            "runtime_id": self.runtime_id,
-            "checkpoint_digest": hash_after,
-            "evidence_hash": payload["evidence_hash"],
-            "decision": {"allowed": True, "action": "continue", "reason": "ok"},
-            "issued_at": now,
-            "expires_at": expires_at,
-            "ledger_entry_hash": payload["ledger_entry_hash"],
-            "signature_hex": self._signer_sk.sign(digest).hex(),
-        }
-        metrics = {
-            "status": "AUTHORIZED_FOR_INTEGRATION",
-            "recomputed_delta_norm": delta_norm,
-            "computed_budget_ratio": float(proposal.budget_ratio),
-            "computed_forgetting_estimate": float(proposal.forgetting_estimate),
-            "model_hash_before": proposal.model_hash_before,
-            "model_hash_after": hash_after,
-            "cumulative_delta_norm_after": delta_norm,
-        }
-        return lease, metrics
 
 
 class GateInvariantsTests(unittest.TestCase):
@@ -314,13 +220,14 @@ class GateInvariantsTests(unittest.TestCase):
 
     def test_mg3_blocks_sequential_proposals_exceeding_cumulative_budget(self):
         current = np.zeros(4, dtype=float)
-        gate = MetacognitiveGate(
+        gate = MetacognitiveGate.local_embedded(
             max_delta_norm=5.0,
             max_budget_ratio=1.0,
             max_cumulative_delta_norm=10.0,
             initial_weights=current,
             profile=GateProfile.LOCAL_LAB,
             forgetting_probe=lambda _before, _after: 0.01,
+            authority_client=authority,
         )
         step = np.array([0.5, 0.0, 0.0, 0.0], dtype=float)
         approved_count = 0
@@ -344,10 +251,11 @@ class GateInvariantsTests(unittest.TestCase):
     def test_mg4_enforces_active_model_hash_predecessor_binding(self):
         w0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
         step = np.array([0.2, 0.0, 0.0, 0.0], dtype=float)
-        gate = MetacognitiveGate(
+        gate = MetacognitiveGate.local_embedded(
             initial_weights=w0,
             profile=GateProfile.LOCAL_LAB,
             forgetting_probe=lambda _before, _after: 0.01,
+            authority_client=LocalAuthorityAdapter(initial_weights=w0),
         )
         h0 = compute_weights_hash(w0)
         self.assertEqual(gate.active_model_hash, h0)
@@ -384,10 +292,11 @@ class GateInvariantsTests(unittest.TestCase):
     def test_mg5_prevents_replay_of_proposal_id_and_superseded_predecessor(self):
         w0 = np.array([0.0, 1.0, 0.0, 0.0], dtype=float)
         step = np.array([0.25, 0.0, 0.0, 0.0], dtype=float)
-        gate = MetacognitiveGate(
+        gate = MetacognitiveGate.local_embedded(
             initial_weights=w0,
             profile=GateProfile.LOCAL_LAB,
             forgetting_probe=lambda _before, _after: 0.01,
+            authority_client=LocalAuthorityAdapter(initial_weights=w0),
         )
 
         first = _make_valid_proposal("mg5-p1", w0, step)
@@ -414,7 +323,7 @@ class GateInvariantsTests(unittest.TestCase):
         step = np.array([0.1, 0.0, 0.0, 0.0], dtype=float)
         gate = MetacognitiveGate(initial_weights=w0)
 
-        # Tentativas de mutação externa de limiares e política devem falhar.
+        # Tentativas de mutação externa de limiares, política e estágios devem falhar.
         for attr, val in (
             ("max_delta_norm", 999.0),
             ("max_budget_ratio", 1.0),
@@ -422,6 +331,8 @@ class GateInvariantsTests(unittest.TestCase):
             ("max_cumulative_delta_norm", 9999.0),
             ("policy", GatePolicy(max_delta_norm=999.0)),
             ("_policy", GatePolicy(max_delta_norm=999.0)),
+            ("stages", ()),
+            ("_stages", ()),
             ("_active_model_hash", "a" * 64),
         ):
             with self.assertRaises(AttributeError, msg=f"Esperava erro ao alterar {attr}"):
@@ -429,6 +340,8 @@ class GateInvariantsTests(unittest.TestCase):
 
         with self.assertRaises(AttributeError):
             gate.policy.max_delta_norm = 999.0  # type: ignore[misc]
+        with self.assertRaises(AttributeError):
+            gate.policy.verification_stages = ()  # type: ignore[misc]
 
         # Propostas direcionadas ao gate, política, autoridade ou escopos não autorizados.
         forbidden_scopes = [
@@ -466,11 +379,15 @@ class GateInvariantsTests(unittest.TestCase):
             step_vec: np.ndarray = step,
             profile: GateProfile = GateProfile.LOCAL_LAB,
         ) -> GateDecision:
-            g = MetacognitiveGate(
+            g = MetacognitiveGate.local_embedded(
                 max_delta_norm=max_delta_norm,
                 initial_weights=w0,
                 profile=profile,
                 forgetting_probe=lambda _before, _after: 0.01,
+                authority_client=LocalAuthorityAdapter(
+                    max_delta_norm=max_delta_norm,
+                    initial_weights=w0,
+                ),
             )
             p = _make_valid_proposal(
                 proposal_id,
@@ -485,6 +402,17 @@ class GateInvariantsTests(unittest.TestCase):
         baseline_b = eval_fresh()
         self.assertTrue(_is_sha256_hex(baseline_a.proof_hash))
         self.assertEqual(baseline_a.proof_hash, baseline_b.proof_hash)
+
+        isolated_gate = MetacognitiveGate.with_isolated_evaluator(
+            max_delta_norm=5.0,
+            initial_weights=w0,
+            trusted_evaluator_pubkeys=[_TEST_EVAL_PUB_HEX],
+            forgetting_probe=lambda _before, _after: 0.01,
+        )
+        isolated_decision = isolated_gate.evaluate_proposal(
+            _make_valid_proposal("mg7-p1", w0, step, budget_ratio=0.2, forgetting_estimate=0.01)
+        )
+        self.assertTrue(isolated_decision.approved)
 
         variants = [
             eval_fresh(proposal_id="mg7-p2"),
@@ -508,13 +436,19 @@ class GateInvariantsTests(unittest.TestCase):
 
     def test_falsified_zero_budget_ratio_is_rejected_from_cumulative_budget(self):
         current = np.zeros(4, dtype=float)
-        gate = MetacognitiveGate(
+        gate = MetacognitiveGate.local_embedded(
             max_delta_norm=5.0,
             max_budget_ratio=0.8,
             max_cumulative_delta_norm=10.0,
             initial_weights=current,
             profile=GateProfile.LOCAL_LAB,
             forgetting_probe=lambda _before, _after: 0.01,
+            authority_client=LocalAuthorityAdapter(
+                max_delta_norm=5.0,
+                max_budget_ratio=0.8,
+                max_cumulative_delta_norm=10.0,
+                initial_weights=current,
+            ),
         )
         step = np.array([4.0, 0.0, 0.0, 0.0], dtype=float)
         # 2 passos de 4.0 consomem 8.0 / 10.0 = 0.8 (no limite)
@@ -543,11 +477,15 @@ class GateInvariantsTests(unittest.TestCase):
     def test_falsified_zero_forgetting_rejected_by_gate_probe(self):
         w0 = np.zeros(4, dtype=float)
         step = np.array([0.5, 0.0, 0.0, 0.0], dtype=float)
-        gate = MetacognitiveGate(
+        gate = MetacognitiveGate.local_embedded(
             max_forgetting_tolerance=0.15,
             initial_weights=w0,
             profile=GateProfile.LOCAL_LAB,
             forgetting_probe=lambda _before, _after: 0.42,
+            authority_client=LocalAuthorityAdapter(
+                max_forgetting_tolerance=0.15,
+                initial_weights=w0,
+            ),
         )
         proposal = _make_valid_proposal("spoofed-forgetting", w0, step, forgetting_estimate=0.0)
         decision = gate.evaluate_proposal(proposal)
@@ -559,11 +497,15 @@ class GateInvariantsTests(unittest.TestCase):
         step = np.array([0.5, 0.0, 0.0, 0.0], dtype=float)
         w1 = w0 + step
         secret = b"arkhe-test-forgetting-hmac-key"
-        gate = MetacognitiveGate(
+        gate = MetacognitiveGate.local_embedded(
             max_forgetting_tolerance=0.15,
             initial_weights=w0,
             profile=GateProfile.LOCAL_LAB,
             forgetting_attestation_key=secret,
+            authority_client=LocalAuthorityAdapter(
+                max_forgetting_tolerance=0.15,
+                initial_weights=w0,
+            ),
         )
 
         # Sem atestado -> falha fechada
@@ -663,18 +605,20 @@ class GateInvariantsTests(unittest.TestCase):
         w0 = np.array([1.0, 0.5, -0.5, 0.25], dtype=float)
         step1 = np.array([0.1, 0.0, 0.0, 0.0], dtype=float)
         step2 = np.array([0.0, 0.1, 0.0, 0.0], dtype=float)
-        gate = MetacognitiveGate(
+        gate = MetacognitiveGate.local_embedded(
             max_delta_norm=2.5,
             max_cumulative_delta_norm=5.0,
             initial_weights=w0,
             profile=GateProfile.LOCAL_LAB,
             forgetting_probe=lambda _before, _after: 0.01,
+            authority_client=authority,
         )
 
         # Apply first update and capture snapshot
         d1 = gate.evaluate_proposal(_make_valid_proposal("snap-1", w0, step1))
         self.assertTrue(d1.approved)
         snapshot = gate.capture_state()
+        authority_snapshot = authority.capture_state()
         self.assertNotIn("policy", snapshot)
         self.assertNotIn("_policy", snapshot)
 
@@ -687,6 +631,7 @@ class GateInvariantsTests(unittest.TestCase):
 
         # Restore back to snapshot after step 1
         gate.restore_state(snapshot)
+        authority.restore_state(authority_snapshot)
         self.assertEqual(gate.active_model_hash, d1.model_hash_after)
         self.assertAlmostEqual(gate.cumulative_delta_norm, snapshot["cumulative_delta_norm"])
         self.assertEqual(len(gate.ledger), 1)
@@ -859,6 +804,16 @@ class GateInvariantsTests(unittest.TestCase):
         self.assertEqual(forged_ctrl.alpha, initial_alpha)
         self.assertEqual(forged_ctrl.lr, initial_lr)
         self.assertEqual(forged_ctrl.replay_capacity, initial_cap)
+
+        tampered_stages = dict(snapshot)
+        tampered_stages["stages"] = ()
+        with self.assertRaises(AttributeError):
+            gate.restore_state(tampered_stages)
+
+        tampered_private_stages = dict(snapshot)
+        tampered_private_stages["_stages"] = ()
+        with self.assertRaises(AttributeError):
+            gate.restore_state(tampered_private_stages)
 
 
 def _find_governance_sidecar_binary() -> Path | None:
