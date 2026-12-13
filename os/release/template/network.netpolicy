@@ -1,8 +1,0 @@
-# Arkhe Network Policy Specification
-version = "1.0"
-mode = "zero-trust"
-ingress_rate_limit_kbps = 10000
-egress_rate_limit_kbps = 10000
-allow_p2p_gossip = true
-enforce_mldsa_handshake = true
-trusted_subnets = ["127.0.0.1/32", "10.0.0.0/8"]
