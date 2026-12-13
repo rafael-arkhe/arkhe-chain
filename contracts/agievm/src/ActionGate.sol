@@ -2,19 +2,23 @@
 pragma solidity 0.8.28;
 
 import {IChatModel} from "./IChatModel.sol";
+import {IERC1271} from "./IERC1271.sol";
+import {IP256StylusVerifier} from "./IP256StylusVerifier.sol";
 import {ISafetyPlane} from "./ISafetyPlane.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
 import {ModelRegistry} from "./ModelRegistry.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
+import {WormGraphReceiptAnchor} from "./WormGraphReceiptAnchor.sol";
 
 /// @title ActionGate
 /// @notice Portão de execução on-chain do AGIEVM.
 /// @dev Delega verificação criptográfica a ISignatureVerifier e impõe a ordem estrita M1:
-///      ISafetyPlane.isActionAllowed -> ISignatureVerifier.verify -> nonce monotônico
+///      ISafetyPlane.evaluateAction -> ISignatureVerifier.verify -> nonce monotônico
 ///      -> ModelRegistry.resolve(modelId) -> IChatModel.chat(bytes).
 contract ActionGate {
     error ZeroAddress();
     error Unauthorized();
+    error InvalidScheme();
     error ReceiptAnchorAlreadySet();
 
     struct GateResult {
@@ -39,6 +43,24 @@ contract ActionGate {
         bytes32 signatureScheme
     );
 
+    event VerifierRegistered(bytes32 indexed signatureScheme, address indexed verifier);
+    event P256StylusVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
+    event Rip7212EnabledUpdated(bool enabled);
+
+    bytes4 internal constant EIP1271_MAGIC_VALUE = 0x1626ba7e;
+    uint256 internal constant EIP1271_GAS_CAP = 100_000;
+    uint256 internal constant P256_STYLUS_GAS_CAP = 250_000;
+    address internal constant RIP7212_PRECOMPILE = address(0x0100);
+
+    // Parâmetros canônicos da curva NIST P-256 (secp256r1) para defesa em profundidade.
+    uint256 internal constant P256_P =
+        0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF;
+    uint256 internal constant P256_N =
+        0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551;
+    uint256 internal constant P256_HALF_N =
+        0x7FFFFFFF800000007FFFFFFFFFFFFFFFDE737D56D38BCF4279DCE5617E3192A8;
+
+    address public immutable deployer;
     ISafetyPlane public immutable safetyPlane;
     ISignatureVerifier public immutable signatureVerifier;
     ModelRegistry public immutable modelRegistry;
@@ -300,7 +322,9 @@ contract ActionGate {
         returns (bool valid, bytes32 reasonCode)
     {
         if (!rip7212Enabled && p256StylusVerifier == address(0)) {
-            return (false, ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
+            return signatureVerifier.verify(
+                messageHash, signature, pubkey, ReasonCodes.SCHEME_P256_SECP256R1
+            );
         }
 
         if (signature.length != 64 || pubkey.length != 64) {
