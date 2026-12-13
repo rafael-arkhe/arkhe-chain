@@ -1,9 +1,0 @@
-print "Verifying cryptographic primitives for Arkhe OS...";
-
-let {{
-  gf28_add : [8] -> [8] -> [8];
-  gf28_add x y = x ^ y;
-}};
-
-theorem_gf28_identity = prove_print abc {{ \x -> gf28_add x zero == x }};
-print "GF(2^8) identity theorem verified.";

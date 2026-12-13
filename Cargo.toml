@@ -168,13 +168,6 @@ uuid = { version = "1", features = ["v4", "serde"] }
 wasm-bindgen = "0.2"
 wasmi = "=0.40.0"
 
-# OS zk/crypto foundations
-ark-groth16 = "0.6.0"
-ark-bls12-381 = "0.6.0"
-ark-ff = "0.6.0"
-ark-ec = "0.6.0"
-ark-snark = "0.6.0"
-
 # Unoptimized Ed25519 verification made exhaustive signature tests slow: the
 # arkhe-verify-core custody byte-flip test measured ~22 s in debug, ~0.5 s with
 # this. Optimizing only this dependency keeps debug assertions everywhere else.
