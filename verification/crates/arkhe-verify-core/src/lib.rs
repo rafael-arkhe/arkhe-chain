@@ -22,6 +22,7 @@ pub mod entitlement;
 pub mod error;
 #[cfg(feature = "full")]
 pub mod eth_sig_pilot;
+#[cfg(feature = "full")]
 pub mod federation;
 #[cfg(feature = "full")]
 pub mod gguf;
@@ -67,6 +68,8 @@ pub mod rfc9421;
 pub mod snapshot_checkpoint;
 #[cfg(feature = "full")]
 pub mod solana_swap;
+#[cfg(feature = "full")]
+pub mod spdx_tee;
 #[cfg(feature = "full")]
 pub mod spdx_zk;
 #[cfg(feature = "full")]

@@ -1,7 +1,7 @@
 //! Broker daemon configuration and OS UID / credential boundary enforcement.
 
-pub use crate::providers::ProviderAdapterConfig;
 use crate::kms::KmsSignerConfig;
+pub use crate::providers::ProviderAdapterConfig;
 use arkhe_barrier::{
     parse_sealed_digest_hex, verify_sealed_qualification_digest, BarrierQualification,
     ChannelPolicyBinding, HostIsolationPolicy,

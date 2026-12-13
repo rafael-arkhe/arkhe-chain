@@ -2,7 +2,10 @@ use arkhe_safety_daemon::{
     active_stop::{ActiveStopConfig, JointMotionState},
     affinity::{available_cpus, pin_current_thread_to_cpu, read_system_isolcpus},
     clamp::JointLimits,
-    ipc::{serve_unix_socket, CapabilitySpec, SafetyPlaneConfig, SafetyPlaneEngine},
+    ipc::{
+        send_ipc_command, serve_unix_socket, CapabilitySpec, SafetyIpcCommand, SafetyPlaneConfig,
+        SafetyPlaneEngine,
+    },
     watchdog::{SystemMonotonicClock, WatchdogThresholds},
 };
 use clap::Parser;
@@ -42,6 +45,10 @@ struct Args {
     /// Caminho para arquivo JSON de capacidades (`Vec<CapabilitySpec>` ou `{"capabilities": [...]}`).
     #[arg(long)]
     capabilities: Option<PathBuf>,
+
+    /// Executa verificação local de saúde via IPC no socket Unix e encerra com código 0 (saudável) ou != 0.
+    #[arg(long, default_value_t = false)]
+    check_health: bool,
 
     /// Caminho opcional do arquivo de heartbeat atualizado pelo loop de supervisao para o arkhe-health-agent.
     #[arg(long)]
@@ -132,18 +139,38 @@ fn default_joints() -> Vec<JointMotionState> {
 }
 
 fn main() -> Result<(), String> {
-    tracing_subscriber::fmt()
-        .json()
-        .flatten_event(true)
-        .with_current_span(true)
-        .with_span_list(false)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,arkhe_safety_daemon=info".into()),
-        )
-        .init();
-
     let args = Args::parse();
+
+    if args.check_health {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("failed to build health-check runtime: {e}"))?;
+        return rt.block_on(async move {
+            let resp = tokio::time::timeout(
+                Duration::from_secs(2),
+                send_ipc_command(&args.socket, &SafetyIpcCommand::Health),
+            )
+            .await
+            .map_err(|_| "safety daemon health check timed out".to_owned())??;
+            if resp.ok {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": true,
+                        "service": "arkhe-safety-daemon",
+                        "safety_state": resp.safety_state,
+                        "watchdog_level": resp.watchdog_level,
+                    })
+                );
+                Ok(())
+            } else {
+                Err(resp
+                    .error
+                    .unwrap_or_else(|| "safety daemon reported degraded".into()))
+            }
+        });
+    }
 
     let isolcpus = read_system_isolcpus();
     let target_core = match args.cpu_core {
@@ -166,12 +193,8 @@ fn main() -> Result<(), String> {
     let capabilities = load_capabilities(args.capabilities.as_ref())?;
 
     rt.block_on(async move {
-        let telemetry = arkhe_safety_daemon::telemetry::init()
-            .await
-            .unwrap_or_else(|e| {
-                eprintln!("arkhe-safety-daemon telemetry init warning: {e}");
-                None
-            });
+        let telemetry =
+            arkhe_telemetry::init("arkhe-safety-daemon", "info,arkhe_safety_daemon=info").await?;
         let clock = Arc::new(SystemMonotonicClock::new());
         let engine = Arc::new(SafetyPlaneEngine::new(
             SafetyPlaneConfig {
@@ -222,10 +245,8 @@ fn main() -> Result<(), String> {
             "arkhe-safety-daemon ready"
         );
 
-        let _ = tokio::signal::ctrl_c().await;
-        if let Some(guard) = telemetry {
-            let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
-        }
+        arkhe_telemetry::shutdown_signal().await;
+        arkhe_telemetry::shutdown(telemetry).await;
         Ok(())
     })
 }

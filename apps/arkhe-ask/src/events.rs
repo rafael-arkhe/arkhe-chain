@@ -1474,6 +1474,7 @@ pub struct PgKafkaOutboxBackend {
     journal: Arc<PgProofJournal>,
     brokers: Vec<String>,
     topic: String,
+    relay_ready: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl PgKafkaOutboxBackend {
@@ -1482,7 +1483,13 @@ impl PgKafkaOutboxBackend {
             journal,
             brokers,
             topic,
+            relay_ready: None,
         }
+    }
+
+    pub fn with_readiness_flag(mut self, relay_ready: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.relay_ready = Some(relay_ready);
+        self
     }
 }
 
@@ -1491,17 +1498,30 @@ impl OutboxWorkerBackend for PgKafkaOutboxBackend {
     type Connection = KafkaBus;
 
     async fn connect(&self) -> Result<Self::Connection, String> {
-        KafkaBus::connect(self.brokers.clone(), self.topic.clone()).await
+        let res = KafkaBus::connect(self.brokers.clone(), self.topic.clone()).await;
+        if res.is_err() {
+            if let Some(flag) = &self.relay_ready {
+                flag.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        res
     }
 
     async fn run_cycle(&self, bus: &Self::Connection) -> Result<OutboxCycleMetrics, String> {
-        self.journal.relay_once(bus).await?;
-        self.journal.consume_once(bus).await?;
-        let pending = self.journal.pending_outbox_count().await?;
-        Ok(OutboxCycleMetrics {
-            pending_rows: Some(pending),
-            consumer_lag: None,
-        })
+        let res: Result<OutboxCycleMetrics, String> = async {
+            self.journal.relay_once(bus).await?;
+            self.journal.consume_once(bus).await?;
+            let pending = self.journal.pending_outbox_count().await?;
+            Ok(OutboxCycleMetrics {
+                pending_rows: Some(pending),
+                consumer_lag: None,
+            })
+        }
+        .await;
+        if let Some(flag) = &self.relay_ready {
+            flag.store(res.is_ok(), std::sync::atomic::Ordering::Release);
+        }
+        res
     }
 }
 

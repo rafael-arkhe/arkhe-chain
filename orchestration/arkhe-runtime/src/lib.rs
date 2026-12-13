@@ -36,7 +36,6 @@ pub mod governed_executor;
 pub mod governed_gateway;
 pub mod http_error;
 pub mod http_routes;
-pub mod http_telemetry;
 pub mod key_custody;
 pub mod lean_bridge;
 pub mod pg_broker;

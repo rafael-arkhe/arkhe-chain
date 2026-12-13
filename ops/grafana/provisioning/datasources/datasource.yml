@@ -6,3 +6,14 @@ datasources:
     url: http://prometheus:9090
     access: proxy
     isDefault: true
+  - name: Tempo
+    uid: arkhe-tempo
+    type: tempo
+    url: http://tempo:3200
+    access: proxy
+    isDefault: false
+    jsonData:
+      tracesToMetrics:
+        datasourceUid: arkhe-prometheus
+      nodeGraph:
+        enabled: true

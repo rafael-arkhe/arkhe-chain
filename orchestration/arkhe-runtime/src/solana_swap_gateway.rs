@@ -411,7 +411,6 @@ pub struct SolanaSwapGatewayState {
     pub test_signer_calls: AtomicU64,
     pub real_signatures_produced: AtomicU64,
     pub broadcast_calls: AtomicU64,
-    pub http_metrics: Arc<crate::http_telemetry::HttpMetrics>,
 }
 
 impl SolanaSwapGatewayState {
@@ -449,7 +448,6 @@ impl SolanaSwapGatewayState {
             test_signer_calls: AtomicU64::new(0),
             real_signatures_produced: AtomicU64::new(0),
             broadcast_calls: AtomicU64::new(0),
-            http_metrics: Arc::new(crate::http_telemetry::HttpMetrics::default()),
         }
     }
 
@@ -690,7 +688,9 @@ pub fn verify_solana_swap_receipt_bundle(
         if auth.payload.compiled_message_sha256 != eval.compiled_message.sha256
             || auth.payload.compiled_message_blake3 != eval.compiled_message.blake3
         {
-            return Err("o digest da mensagem na autorização não corresponde à avaliação".to_string());
+            return Err(
+                "o digest da mensagem na autorização não corresponde à avaliação".to_string(),
+            );
         }
     } else if decoded_receipt.authorization.is_some() {
         return Err(format!(
@@ -735,7 +735,9 @@ pub fn verify_solana_swap_confirmation_receipt(
     let provided_val = serde_json::to_value(&signed.receipt)
         .map_err(|e| format!("falha ao converter recibo de confirmação fornecido: {e}"))?;
     if decoded_val != provided_val {
-        return Err("o objeto do recibo de confirmação não corresponde aos bytes assinados".to_string());
+        return Err(
+            "o objeto do recibo de confirmação não corresponde aos bytes assinados".to_string(),
+        );
     }
     Ok(())
 }
@@ -751,12 +753,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn swap_err(
-    status: StatusCode,
-    locale: Locale,
-    code: &'static str,
-    key: &str,
-) -> HttpApiError {
+fn swap_err(status: StatusCode, locale: Locale, code: &'static str, key: &str) -> HttpApiError {
     HttpApiError::new(status, locale, code, key)
 }
 
@@ -794,7 +791,9 @@ async fn health(
     store.health().map_err(|e| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": format!("falha na verificação de saúde do armazenamento: {e}") })),
+            Json(
+                json!({ "error": format!("falha na verificação de saúde do armazenamento: {e}") }),
+            ),
         )
     })?;
     let stats = store.stats().map_err(|e| {
@@ -2295,13 +2294,18 @@ async fn get_metrics_prometheus(
         state.real_signatures_produced.load(Ordering::SeqCst),
         state.broadcast_calls.load(Ordering::SeqCst),
     );
-    let body = format!("{body}{}", state.http_metrics.render_prometheus());
+    let http_metrics = arkhe_observability::render_metrics();
+    let combined = if http_metrics.is_empty() {
+        body
+    } else {
+        format!("{body}{http_metrics}")
+    };
     Ok((
         [(
             header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+            HeaderValue::from_static(arkhe_observability::PROMETHEUS_CONTENT_TYPE),
         )],
-        body,
+        combined,
     )
         .into_response())
 }
@@ -2990,7 +2994,7 @@ async fn wrap_with_guard_http(
 }
 
 pub fn router(state: Arc<SolanaSwapGatewayState>) -> Router {
-    Router::new()
+    let app = Router::new()
         .route("/v1/solana/swap/health", get(health))
         .route("/v1/solana/swap/metrics", get(get_metrics_prometheus))
         .route("/v1/solana/swap/openapi.json", get(get_openapi_spec))
@@ -3040,9 +3044,6 @@ pub fn router(state: Arc<SolanaSwapGatewayState>) -> Router {
         .route("/v1/solana/swap/verify-bundle", post(verify_bundle_http))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(middleware::from_fn(security_headers_middleware))
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(&state.http_metrics),
-            crate::http_telemetry::scoped_http_metrics_middleware,
-        ))
-        .with_state(state)
+        .with_state(state);
+    arkhe_observability::apply_http_metrics_layer(app, "arkhe-solana-swap-gateway")
 }

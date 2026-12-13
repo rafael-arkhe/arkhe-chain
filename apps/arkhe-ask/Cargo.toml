@@ -9,9 +9,12 @@ arkhe-chain = { path = "../../kernel/arkhe-chain" }
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-custody = { path = "../arkhe-custody" }
+arkhe-observability.workspace = true
 arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
 arkhe-rag = { path = "../../cognition/arkhe-rag" }
+arkhe-health = { path = "../../orchestration/arkhe-health", features = ["axum", "heartbeat"] }
 arkhe-runtime = { path = "../../orchestration/arkhe-runtime", default-features = false }
+arkhe-telemetry = { workspace = true, features = ["axum"] }
 arkhe-supervisor = { path = "../../orchestration/arkhe-supervisor", features = ["metrics"] }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 
@@ -25,14 +28,9 @@ pgvector.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 metrics = "0.24"
-axum-prometheus = "0.10.1"
-metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-tracing-opentelemetry = "0.34"
 opentelemetry = "0.33"
 opentelemetry_sdk = "0.33"
-opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
 rskafka = { version = "0.6", default-features = false }
 uuid.workspace = true
 serde.workspace = true
