@@ -3,7 +3,7 @@ import {vi} from 'vitest';
 import {App} from './app';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
 import {sha256Sync} from './services/crypto-utils';
-import {PreflightVerificationReport} from './models/arkhe.types';
+import {PreflightCheck, PreflightVerificationReport} from './models/arkhe.types';
 import {PREFLIGHT_VERSION} from './preflight-version';
 
 const flushMicrotasks = () => new Promise<void>(resolve => setTimeout(resolve, 0));
@@ -57,7 +57,9 @@ describe('App (Arkhe Preflight Studio)', () => {
     }).compileComponents();
 
     const verifier = TestBed.inject(ArkheVerifierService);
-    const spy = vi.spyOn(verifier, 'runPreflightVerification').mockRejectedValueOnce(new Error('Falha simulada no motor criptográfico'));
+    const spy = vi
+      .spyOn(verifier, 'runPreflightVerification')
+      .mockRejectedValueOnce(new Error('Falha simulada no motor criptográfico'));
 
     const fixture = TestBed.createComponent(App);
     fixture.detectChanges();
@@ -72,9 +74,9 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(banner?.getAttribute('role')).toBe('alert');
     expect(banner?.textContent).toContain('Falha simulada no motor criptográfico');
 
-    // Clicking retry re-runs verification and clears error when verifier succeeds
+    // Clicking retry inside the alert banner re-runs verification and clears error when verifier succeeds
     spy.mockRestore();
-    const retryBtn = el.querySelector('[data-testid="top-error-retry-btn"]') as HTMLButtonElement;
+    const retryBtn = banner?.querySelector('[data-testid="top-error-retry-btn"]') as HTMLButtonElement;
     expect(retryBtn).toBeTruthy();
     retryBtn.click();
     await vi.waitFor(() => {
@@ -83,6 +85,7 @@ describe('App (Arkhe Preflight Studio)', () => {
     fixture.detectChanges();
 
     expect(el.querySelector('[data-testid="top-error-banner"]')).toBeNull();
+    expect(el.querySelector('[data-testid="top-error-retry-btn"]')).toBeNull();
   });
 
   it('hashes uploaded audio buffer once and triggers zero buffer hashes on policy and C2PA toggles', async () => {
@@ -96,7 +99,7 @@ describe('App (Arkhe Preflight Studio)', () => {
     const uploadedBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x01, 0x02, 0x03, 0x04]);
     const fakeFile = {
       name: 'studio-take.wav',
-      arrayBuffer: async () => uploadedBytes.buffer.slice(0),
+      arrayBuffer: async () => uploadedBytes.buffer.slice(0)
     } as unknown as File;
 
     await app.handleAudioFileUpload('A', {target: {files: [fakeFile]}} as unknown as Event);
@@ -158,18 +161,20 @@ describe('App (Arkhe Preflight Studio)', () => {
   });
 
   it('clears pending JSON debounce timers on selectScenario, recalculateContentHash, and component destroy', async () => {
-    vi.useFakeTimers();
     const fixture = TestBed.createComponent(App);
     const app = fixture.componentInstance;
     const verifier = TestBed.inject(ArkheVerifierService);
-    const runSpy = vi.spyOn(verifier, 'runPreflightVerification');
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
 
-    await vi.advanceTimersByTimeAsync(0);
-    runSpy.mockClear();
+    vi.useFakeTimers();
+    const runSpy = vi.spyOn(verifier, 'runPreflightVerification');
 
     const validJson = app.rawJsonString();
     app.onJsonEditorChange(validJson);
     app.selectScenario(app.scenarios()[0].id);
+    await vi.advanceTimersByTimeAsync(0);
     expect(runSpy).toHaveBeenCalledTimes(1);
 
     await vi.advanceTimersByTimeAsync(300);
@@ -178,6 +183,7 @@ describe('App (Arkhe Preflight Studio)', () => {
     runSpy.mockClear();
     app.onJsonEditorChange(validJson);
     app.recalculateContentHash();
+    await vi.advanceTimersByTimeAsync(0);
     expect(runSpy).toHaveBeenCalledTimes(1);
 
     await vi.advanceTimersByTimeAsync(300);
@@ -195,7 +201,9 @@ describe('App (Arkhe Preflight Studio)', () => {
     const fixture = TestBed.createComponent(App);
     const app = fixture.componentInstance;
     const verifier = TestBed.inject(ArkheVerifierService);
-    await flushMicrotasks();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
 
     let resolveFirst!: (report: PreflightVerificationReport) => void;
     let resolveSecond!: (report: PreflightVerificationReport) => void;
@@ -210,19 +218,25 @@ describe('App (Arkhe Preflight Studio)', () => {
       hardFailures: [],
       releaseIssues: [],
       executionTimeMs: 1,
-      selftestPassed: true,
+      selftestPassed: true
     };
 
     const firstReport: PreflightVerificationReport = {...baseReport, overallStatus: 'FAIL', executionTimeMs: 100};
     const secondReport: PreflightVerificationReport = {...baseReport, overallStatus: 'PASS', executionTimeMs: 5};
 
     vi.spyOn(verifier, 'runPreflightVerification')
-      .mockImplementationOnce(() => new Promise<PreflightVerificationReport>(resolve => {
-        resolveFirst = resolve;
-      }))
-      .mockImplementationOnce(() => new Promise<PreflightVerificationReport>(resolve => {
-        resolveSecond = resolve;
-      }));
+      .mockImplementationOnce(
+        () =>
+          new Promise<PreflightVerificationReport>(resolve => {
+            resolveFirst = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<PreflightVerificationReport>(resolve => {
+            resolveSecond = resolve;
+          })
+      );
 
     const p1 = app.executeVerification();
     const p2 = app.executeVerification();
@@ -240,7 +254,9 @@ describe('App (Arkhe Preflight Studio)', () => {
   it('guards audioAComputedSha against late async hash resolutions overwriting newer uploads', async () => {
     const fixture = TestBed.createComponent(App);
     const app = fixture.componentInstance;
-    await flushMicrotasks();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
 
     let resolveFirstDigest!: (buf: ArrayBuffer) => void;
     let resolveSecondDigest!: (buf: ArrayBuffer) => void;
@@ -249,20 +265,26 @@ describe('App (Arkhe Preflight Studio)', () => {
     const secondDigestBytes = new Uint8Array(32).fill(0xbb);
 
     vi.spyOn(crypto.subtle, 'digest')
-      .mockImplementationOnce(() => new Promise<ArrayBuffer>(resolve => {
-        resolveFirstDigest = resolve;
-      }))
-      .mockImplementationOnce(() => new Promise<ArrayBuffer>(resolve => {
-        resolveSecondDigest = resolve;
-      }));
+      .mockImplementationOnce(
+        () =>
+          new Promise<ArrayBuffer>(resolve => {
+            resolveFirstDigest = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<ArrayBuffer>(resolve => {
+            resolveSecondDigest = resolve;
+          })
+      );
 
     const file1 = {
       name: 'first.wav',
-      arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer,
+      arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer
     } as unknown as File;
     const file2 = {
       name: 'second.wav',
-      arrayBuffer: async () => new Uint8Array([4, 5, 6]).buffer,
+      arrayBuffer: async () => new Uint8Array([4, 5, 6]).buffer
     } as unknown as File;
 
     await app.handleAudioFileUpload('A', {target: {files: [file1]}} as unknown as Event);
