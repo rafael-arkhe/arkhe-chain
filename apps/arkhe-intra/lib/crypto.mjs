@@ -12,7 +12,19 @@ export function digest(bytes) {
 export function contentBytes(document) {
   return JSON.stringify({ domain: 'arkhe-intra/document/v1', id: document.id, revision: document.revision, title: document.title, department: document.department, body: document.body, authorId: document.authorId });
 }
-export function statement(document, action, actorId) {
+export function statement(document, action, actorId, options = {}) {
+  if (action === 'request_changes' || options?.reasonDigest) {
+    return JSON.stringify({
+      domain: 'arkhe-intra/transition/v2',
+      documentId: document.id,
+      revision: document.revision,
+      digest: document.digest,
+      previousState: document.state,
+      action,
+      actorId,
+      reasonDigest: options.reasonDigest,
+    });
+  }
   return JSON.stringify({ domain: 'arkhe-intra/transition/v1', documentId: document.id, revision: document.revision, digest: document.digest, previousState: document.state, action, actorId });
 }
 const MAX_PUBLIC_KEY_CACHE_SIZE = 512;
