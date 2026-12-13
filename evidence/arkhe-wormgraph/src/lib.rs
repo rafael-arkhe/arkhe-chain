@@ -56,6 +56,7 @@ pub mod decision;
 pub mod detection;
 pub mod fencing;
 pub mod identity;
+pub mod mcu_audit;
 pub mod postgres;
 pub mod regenerate;
 pub mod replica;
