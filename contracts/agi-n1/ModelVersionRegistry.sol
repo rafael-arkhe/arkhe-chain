@@ -261,6 +261,42 @@ contract ModelVersionRegistry is IModelVersionRegistry {
         return _records[computeModelId(modelName, modelVersion)].pinned;
     }
 
+    /// @notice Resolve o endereço e a versão exata atualmente fixada via `pin` para `modelName`.
+    function resolvePinned(string calldata modelName)
+        external
+        view
+        returns (address modelAddress, string memory exactVersion, bool promoted)
+    {
+        string memory pinnedVersion = _pinnedVersionByNameHash[keccak256(bytes(modelName))];
+        if (bytes(pinnedVersion).length == 0) {
+            return (address(0), "", false);
+        }
+        bytes32 modelId = keccak256(abi.encode(modelName, pinnedVersion));
+        VersionRecord storage record = _records[modelId];
+        if (!record.registered) {
+            return (address(0), "", false);
+        }
+        modelAddress = registry.resolve(modelId);
+        if (modelAddress == address(0)) {
+            return (address(0), "", false);
+        }
+        return (modelAddress, record.modelVersion, record.promoted);
+    }
+
+    /// @notice Retorna a quantidade de versões históricas registradas (append-only) para `modelName`.
+    function versionHistoryCount(string calldata modelName) external view returns (uint256) {
+        return _versionHistoryByNameHash[keccak256(bytes(modelName))].length;
+    }
+
+    /// @notice Retorna a versão histórica na posição `index` do histórico append-only de `modelName`.
+    function versionHistoryAt(string calldata modelName, uint256 index)
+        external
+        view
+        returns (string memory)
+    {
+        return _versionHistoryByNameHash[keccak256(bytes(modelName))][index];
+    }
+
     /// @notice Resolve metadados completos de governança (`pin`, `promote` e `modelId`).
     function resolveGovernance(string calldata modelName, string calldata modelVersion)
         external
@@ -307,7 +343,7 @@ contract ModelVersionRegistry is IModelVersionRegistry {
 
         string memory pinnedVersion = _pinnedVersionByNameHash[keccak256(bytes(modelName))];
         if (
-            bytes(pinnedVersion).length > 0
+            requirePinBeforePromote && bytes(pinnedVersion).length > 0
                 && keccak256(bytes(pinnedVersion)) != keccak256(bytes(modelVersion))
         ) {
             return (address(0), "", false);

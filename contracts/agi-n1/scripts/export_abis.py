@@ -19,8 +19,8 @@ SCHEMA_VERSION = "agi-n1-abi-v1"
 SOLC_VERSION = "0.8.28"
 EVM_VERSION = "cancun"
 CONTRACTS: tuple[tuple[str, str], ...] = (
-    ("ActionGate", "src/ActionGate.sol:ActionGate"),
-    ("SafetyPlane", "src/SafetyPlane.sol:SafetyPlane"),
+    ("AgiN1ActionGate", "AgiN1ActionGate.sol:AgiN1ActionGate"),
+    ("AgiN1SafetyPlane", "AgiN1SafetyPlane.sol:AgiN1SafetyPlane"),
 )
 
 AGI_N1_ROOT = Path(__file__).resolve().parent.parent
@@ -118,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
 
-        print("ABIs AGI-N1 verificados sem drift (ActionGate, SafetyPlane, manifest).")
+        print("ABIs AGI-N1 verificados sem drift (AgiN1ActionGate, AgiN1SafetyPlane, manifest).")
         return 0
 
     ABI_DIR.mkdir(parents=True, exist_ok=True)
