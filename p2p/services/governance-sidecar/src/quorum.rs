@@ -302,17 +302,12 @@ impl GovernanceEngine {
             config.human_operators.clone(),
             config.human_quorum_threshold,
         )?;
-        let trusted_telemetry_pubkeys = if config.trusted_telemetry_pubkeys.is_empty() {
-            let mut keys: Vec<[u8; 32]> =
-                config.validators.values().map(|vk| vk.to_bytes()).collect();
-            let sidecar_pk = config.sidecar_signing_key.verifying_key().to_bytes();
-            if !keys.contains(&sidecar_pk) {
-                keys.push(sidecar_pk);
-            }
-            keys
-        } else {
-            config.trusted_telemetry_pubkeys
-        };
+        if config.trusted_telemetry_pubkeys.is_empty() {
+            return Err(GovernanceError::InvalidEvidence(
+                "Lista trusted_telemetry_pubkeys não pode ser vazia (fail-closed).".to_string(),
+            ));
+        }
+        let trusted_telemetry_pubkeys = config.trusted_telemetry_pubkeys;
         let convergence_bounds = ConvergenceBounds::default();
         let validator_set = ValidatorSet::new(
             SIDECAR_CHAIN_ID,

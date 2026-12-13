@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
 import unittest
 
 import numpy as np
-
 from arkhe_runtime.gate import (
+    ForgettingAttestation,
     GateDecision,
     GatePolicy,
     MetacognitiveGate,
@@ -18,6 +16,7 @@ from arkhe_runtime.gate import (
     SelfImprovementProposal,
     SidecarGateClient,
     compute_weights_hash,
+    sign_forgetting_attestation,
 )
 from arkhe_runtime.lifelong import LifelongProjector
 from arkhe_runtime.metalearning import MetaController
@@ -163,8 +162,10 @@ class GateInvariantsTests(unittest.TestCase):
         current = np.zeros(4, dtype=float)
         gate = MetacognitiveGate(
             max_delta_norm=5.0,
+            max_budget_ratio=1.0,
             max_cumulative_delta_norm=10.0,
             initial_weights=current,
+            forgetting_probe=lambda _before, _after: 0.01,
         )
         step = np.array([0.5, 0.0, 0.0, 0.0], dtype=float)
         approved_count = 0
@@ -188,7 +189,10 @@ class GateInvariantsTests(unittest.TestCase):
     def test_mg4_enforces_active_model_hash_predecessor_binding(self):
         w0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
         step = np.array([0.2, 0.0, 0.0, 0.0], dtype=float)
-        gate = MetacognitiveGate(initial_weights=w0)
+        gate = MetacognitiveGate(
+            initial_weights=w0,
+            forgetting_probe=lambda _before, _after: 0.01,
+        )
         h0 = compute_weights_hash(w0)
         self.assertEqual(gate.active_model_hash, h0)
 
@@ -224,7 +228,10 @@ class GateInvariantsTests(unittest.TestCase):
     def test_mg5_prevents_replay_of_proposal_id_and_superseded_predecessor(self):
         w0 = np.array([0.0, 1.0, 0.0, 0.0], dtype=float)
         step = np.array([0.25, 0.0, 0.0, 0.0], dtype=float)
-        gate = MetacognitiveGate(initial_weights=w0)
+        gate = MetacognitiveGate(
+            initial_weights=w0,
+            forgetting_probe=lambda _before, _after: 0.01,
+        )
 
         first = _make_valid_proposal("mg5-p1", w0, step)
         d1 = gate.evaluate_proposal(first)
@@ -301,7 +308,11 @@ class GateInvariantsTests(unittest.TestCase):
             max_delta_norm: float = 5.0,
             step_vec: np.ndarray = step,
         ) -> GateDecision:
-            g = MetacognitiveGate(max_delta_norm=max_delta_norm, initial_weights=w0)
+            g = MetacognitiveGate(
+                max_delta_norm=max_delta_norm,
+                initial_weights=w0,
+                forgetting_probe=lambda _before, _after: 0.01,
+            )
             p = _make_valid_proposal(
                 proposal_id,
                 w0,
@@ -334,6 +345,114 @@ class GateInvariantsTests(unittest.TestCase):
         self.assertFalse(decision.approved)
         self.assertEqual(decision.status, "REJECTED_INVALID_METRICS")
         self.assertTrue(_is_sha256_hex(decision.proof_hash))
+
+    def test_falsified_zero_budget_ratio_is_rejected_from_cumulative_budget(self):
+        current = np.zeros(4, dtype=float)
+        gate = MetacognitiveGate(
+            max_delta_norm=5.0,
+            max_budget_ratio=0.8,
+            max_cumulative_delta_norm=10.0,
+            initial_weights=current,
+            forgetting_probe=lambda _before, _after: 0.01,
+        )
+        step = np.array([4.0, 0.0, 0.0, 0.0], dtype=float)
+        # 2 passos de 4.0 consomem 8.0 / 10.0 = 0.8 (no limite)
+        for idx in range(2):
+            p = _make_valid_proposal(f"budget-ok-{idx}", current, step, budget_ratio=0.0)
+            d = gate.evaluate_proposal(p)
+            self.assertTrue(d.approved)
+            current = current + step
+
+        # 3o passo eleva razão real para 9.0 / 10.0 = 0.9 > 0.8 mesmo com budget_ratio=0.0 falsificado
+        overflow_step = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
+        p_spoofed = _make_valid_proposal("budget-spoof", current, overflow_step, budget_ratio=0.0)
+        d_spoofed = gate.evaluate_proposal(p_spoofed)
+        self.assertFalse(d_spoofed.approved)
+        self.assertEqual(d_spoofed.status, "REJECTED_BUDGET_EXHAUSTED")
+
+    def test_unverified_forgetting_fails_closed_by_default(self):
+        w0 = np.zeros(4, dtype=float)
+        step = np.array([0.5, 0.0, 0.0, 0.0], dtype=float)
+        gate = MetacognitiveGate(initial_weights=w0)
+        proposal = _make_valid_proposal("unverified-forgetting", w0, step, forgetting_estimate=0.0)
+        decision = gate.evaluate_proposal(proposal)
+        self.assertFalse(decision.approved)
+        self.assertEqual(decision.status, "REJECTED_UNVERIFIED_FORGETTING")
+
+    def test_falsified_zero_forgetting_rejected_by_gate_probe(self):
+        w0 = np.zeros(4, dtype=float)
+        step = np.array([0.5, 0.0, 0.0, 0.0], dtype=float)
+        gate = MetacognitiveGate(
+            max_forgetting_tolerance=0.15,
+            initial_weights=w0,
+            forgetting_probe=lambda _before, _after: 0.42,
+        )
+        proposal = _make_valid_proposal("spoofed-forgetting", w0, step, forgetting_estimate=0.0)
+        decision = gate.evaluate_proposal(proposal)
+        self.assertFalse(decision.approved)
+        self.assertEqual(decision.status, "REJECTED_CATASTROPHIC_FORGETTING_RISK")
+
+    def test_forgetting_attestation_hmac_verification(self):
+        w0 = np.zeros(4, dtype=float)
+        step = np.array([0.5, 0.0, 0.0, 0.0], dtype=float)
+        w1 = w0 + step
+        secret = b"arkhe-test-forgetting-hmac-key"
+        gate = MetacognitiveGate(
+            max_forgetting_tolerance=0.15,
+            initial_weights=w0,
+            forgetting_attestation_key=secret,
+        )
+
+        # Sem atestado -> falha fechada
+        p_missing = _make_valid_proposal("att-missing", w0, step, forgetting_estimate=0.0)
+        self.assertEqual(
+            gate.evaluate_proposal(p_missing).status,
+            "REJECTED_UNVERIFIED_FORGETTING",
+        )
+
+        # Atestado adulterado -> falha fechada
+        bad_att = ForgettingAttestation(
+            proposal_id="att-bad",
+            model_hash_before=compute_weights_hash(w0),
+            model_hash_after=compute_weights_hash(w1),
+            forgetting_estimate=0.01,
+            signature_hex="0" * 64,
+        )
+        p_bad = _make_valid_proposal("att-bad", w0, step, forgetting_estimate=0.0)
+        p_bad.forgetting_attestation = bad_att
+        self.assertEqual(
+            gate.evaluate_proposal(p_bad).status,
+            "REJECTED_UNVERIFIED_FORGETTING",
+        )
+
+        # Atestado válido acima do limiar -> REJECTED_CATASTROPHIC_FORGETTING_RISK mesmo com 0.0 declarado
+        high_att = sign_forgetting_attestation(
+            secret,
+            proposal_id="att-high",
+            model_hash_before=compute_weights_hash(w0),
+            model_hash_after=compute_weights_hash(w1),
+            forgetting_estimate=0.30,
+        )
+        p_high = _make_valid_proposal("att-high", w0, step, forgetting_estimate=0.0)
+        p_high.forgetting_attestation = high_att
+        self.assertEqual(
+            gate.evaluate_proposal(p_high).status,
+            "REJECTED_CATASTROPHIC_FORGETTING_RISK",
+        )
+
+        # Atestado válido dentro do limiar -> AUTHORIZED_FOR_INTEGRATION
+        ok_att = sign_forgetting_attestation(
+            secret,
+            proposal_id="att-ok",
+            model_hash_before=compute_weights_hash(w0),
+            model_hash_after=compute_weights_hash(w1),
+            forgetting_estimate=0.05,
+        )
+        p_ok = _make_valid_proposal("att-ok", w0, step, forgetting_estimate=0.0)
+        p_ok.forgetting_attestation = ok_att
+        d_ok = gate.evaluate_proposal(p_ok)
+        self.assertTrue(d_ok.approved)
+        self.assertEqual(d_ok.status, "AUTHORIZED_FOR_INTEGRATION")
 
     def test_lifelong_projector_and_metacontroller_integration(self):
         projector = LifelongProjector(seed=7)
@@ -378,6 +497,7 @@ class GateInvariantsTests(unittest.TestCase):
             max_delta_norm=2.5,
             max_cumulative_delta_norm=5.0,
             initial_weights=w0,
+            forgetting_probe=lambda _before, _after: 0.01,
         )
 
         # Apply first update and capture snapshot
