@@ -10,6 +10,9 @@
     "{{locale}}"
   ],
   "docsLanguageIgnoreGlobs": [
-    "docs/en/**"
+    "docs/en/**",
+    "docs/evidence/**",
+    "docs/audits/**/bundle/report.md",
+    "docs/ebook/**/*.en.md"
   ]
 }
