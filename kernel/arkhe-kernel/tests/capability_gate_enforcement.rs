@@ -68,10 +68,15 @@ fn test_agi_gate_binding() -> AgiGateBinding {
     static GATE: OnceLock<AgiInvariantGate> = OnceLock::new();
     let gate = GATE
         .get_or_init(|| {
-            let dir = std::env::temp_dir().join(format!("arkhe-kernel-cap-test-{}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("arkhe-kernel-cap-test-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let c_path = dir.join("kernel.c");
-            let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+            let ext = if cfg!(target_os = "macos") {
+                "dylib"
+            } else {
+                "so"
+            };
             let so_path = dir.join(format!("libllm__agi_AGIKernel.{ext}"));
             std::fs::write(&c_path, TEST_LEAN_ABI_C).unwrap();
             let status = Command::new("cc")
