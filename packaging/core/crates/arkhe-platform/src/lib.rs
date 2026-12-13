@@ -18,6 +18,7 @@ pub mod billing;
 pub mod broker;
 pub mod cloud_auth;
 pub mod customer_sla;
+pub mod telemetry;
 
 pub use billing::{
     build_payment_link_url, build_stripe_usage_payload, commercial_plans, default_plan_catalog,

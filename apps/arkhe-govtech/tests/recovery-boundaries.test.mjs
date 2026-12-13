@@ -1,0 +1,36 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+test('Arkhe GovTech defines tailored error, not-found, and loading recovery boundaries', () => {
+  for (const file of ['app/error.tsx', 'app/not-found.tsx', 'app/loading.tsx']) {
+    assert.ok(existsSync(join(root, file)), `Missing ${file}`);
+  }
+
+  const errorSrc = readFileSync(join(root, 'app/error.tsx'), 'utf8');
+  const notFoundSrc = readFileSync(join(root, 'app/not-found.tsx'), 'utf8');
+  const loadingSrc = readFileSync(join(root, 'app/loading.tsx'), 'utf8');
+
+  assert.match(errorSrc, /^'use client';/);
+  assert.match(errorSrc, /ArkheErrorView/);
+  assert.match(errorSrc, /onRetry=\{reset\}/);
+  assert.doesNotMatch(errorSrc, /error\.(message|stack|digest)/);
+
+  assert.match(notFoundSrc, /ArkheNotFoundView/);
+  assert.match(loadingSrc, /ArkheLoadingSkeleton/);
+
+  for (const [label, src] of [
+    ['error.tsx', errorSrc],
+    ['not-found.tsx', notFoundSrc],
+  ]) {
+    assert.ok(src.includes('homeHref="/"'), `${label} must link to /`);
+    assert.ok(
+      src.includes('/govtech/offline.html'),
+      `${label} must link to /govtech/offline.html`,
+    );
+  }
+});

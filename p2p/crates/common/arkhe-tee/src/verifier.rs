@@ -607,6 +607,82 @@ impl TdxVerifier {
         Ok(verification)
     }
 
+    /// Verify a quote deterministically against caller-supplied collateral and
+    /// an explicit timestamp `now_unix_us`, without performing network I/O or
+    /// reading the system clock.
+    ///
+    /// Collateral provenance is respected: [`CollateralSource::Pccs`] is
+    /// evaluated as a live fetch (`degraded = false`), while
+    /// [`CollateralSource::LocalCache`] is evaluated through the cache fallback
+    /// path (`degraded = true`, subject to `self.collateral_ttl` and
+    /// `self.collateral_policy`).
+    pub fn verify_with_collateral(
+        &self,
+        raw_quote: &[u8],
+        collateral: CachedCollateral,
+        now_unix_us: u64,
+    ) -> TeeResult<QuoteVerification> {
+        let metadata: TdxQuoteMetadata = parse_tdx_quote(raw_quote)?;
+        let (network, cache) = if collateral.source.is_pccs() {
+            (Ok(collateral), None)
+        } else {
+            (
+                Err("offline caller-supplied local cache collateral".to_string()),
+                Some(collateral),
+            )
+        };
+        let decision = select_collateral_with_policy(
+            network,
+            cache,
+            self.collateral_ttl,
+            now_unix_us,
+            self.collateral_policy,
+        )?;
+        let now_secs = now_unix_us / 1_000_000;
+        let report = dcap_qvl::verify::verify(raw_quote, decision.collateral(), now_secs)
+            .map_err(TeeError::verification_failed)?;
+        let td = report.report.as_td10().ok_or(TeeError::NotATdxQuote {
+            tee_type: metadata.tee_type,
+        })?;
+        let report_data = ReportData64::from(td.report_data);
+        if report_data != metadata.report_data {
+            return Err(TeeError::internal(format!(
+                "report_data divergence between the parsed quote ({}) and the verified report ({})",
+                metadata.report_data.to_hex(),
+                report_data.to_hex()
+            )));
+        }
+        Ok(QuoteVerification {
+            valid: true,
+            report_data,
+            tcb_status: report.status,
+            advisory_ids: report.advisory_ids,
+            qe_status: report.qe_status.status.to_string(),
+            platform_status: report.platform_status.status.to_string(),
+            quote_version: metadata.quote_version,
+            report_kind: metadata.report_kind,
+            collateral_source: decision.cached.source.clone(),
+            collateral_age: decision.age,
+            collateral_validity: decision.validity,
+            degraded: decision.degraded,
+            verified_at_unix_us: now_unix_us,
+        })
+    }
+
+    /// Strict deterministic verification against caller-supplied collateral:
+    /// runs [`Self::verify_with_collateral`] and enforces
+    /// [`enforce_strict_collateral`], failing closed on degraded or stale
+    /// collateral.
+    pub fn verify_strict_with_collateral(
+        &self,
+        raw_quote: &[u8],
+        collateral: CachedCollateral,
+        now_unix_us: u64,
+    ) -> TeeResult<QuoteVerification> {
+        let verification = self.verify_with_collateral(raw_quote, collateral, now_unix_us)?;
+        enforce_strict_collateral(verification)
+    }
+
     /// Synchronous [`Self::verify_async`], driven by a private current-thread
     /// Tokio runtime.
     ///

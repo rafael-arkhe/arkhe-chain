@@ -15,6 +15,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 anyhow = "1"
+arkhe-telemetry = { path = "../../kernel/arkhe-telemetry" }
 async-nats = "0.40"
 axum = "0.8"
 blake3 = "1.5"
@@ -37,4 +38,7 @@ tracing-opentelemetry = "0.34"
 opentelemetry = "0.33"
 opentelemetry_sdk = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
+metrics = "0.24"
+axum-prometheus = "0.10.1"
+metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 url = "2"
