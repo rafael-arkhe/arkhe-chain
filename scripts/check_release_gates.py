@@ -376,7 +376,7 @@ def _workflow_actions_all_pinned(workflow_path: Path) -> bool:
     return all(bool(PINNED_SHA_RE.search(u)) for u in external_uses)
 
 
-def inspect_windows_release_workflows(root: Path) -> dict[str, bool]:
+def inspect_windows_release_workflows(root: Path) -> dict[str, Any]:
     win_rel_path = root / WINDOWS_RELEASE_WORKFLOW_REL
     win_msi_path = root / WINDOWS_MSI_WORKFLOW_REL
     win_rel_paths, win_rel_text = _collect_workflow_texts(root, win_rel_path)
@@ -388,6 +388,7 @@ def inspect_windows_release_workflows(root: Path) -> dict[str, bool]:
         and "SHA256SUMS.json" in win_rel_text
         and ("actions/attest@" in win_rel_text or "actions/attest-build-provenance@" in win_rel_text)
     )
+    authenticode_present = "Get-AuthenticodeSignature" in win_rel_text
     msi_marked_unsigned = "unsigned preview" in win_msi_text.lower() or "unsigned-preview" in win_msi_text.lower()
     windows_pinned = (
         bool(win_rel_paths)
@@ -399,6 +400,11 @@ def inspect_windows_release_workflows(root: Path) -> dict[str, bool]:
         "windows_workflows_sha_pinned": windows_pinned,
         "cosign_oidc_attestation_configured": cosign_configured,
         "windows_msi_marked_unsigned_preview": msi_marked_unsigned,
+        "all_actions_pinned": windows_pinned,
+        "cosign_attestation_job_present": cosign_configured,
+        "authenticode_verification_present": authenticode_present,
+        "msi_ci_labeled_unsigned": msi_marked_unsigned,
+        "verified_release_attestations": verified_attestations,
     }
 
 
@@ -559,9 +565,9 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     }
     tp_code_ready = (
         m1_code_ready
-        and win_wf["windows_workflows_sha_pinned"]
-        and win_wf["cosign_oidc_attestation_configured"]
-        and win_wf["windows_msi_marked_unsigned_preview"]
+        and win["windows_workflows_sha_pinned"]
+        and win["cosign_oidc_attestation_configured"]
+        and win["windows_msi_marked_unsigned_preview"]
         and (root / ARKHE_VERIFY_RELEASE_WORKFLOW_REL).is_file()
     )
     tp_blocking = []
@@ -578,9 +584,20 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
         ga_blocking.append("M4")
     if not (sf_code_ready and sf_ext_closed):
         ga_blocking.append("salesforce_crm_bridge")
-    if onprem["status"] != "CLOSED":
+    if not (win_code_ready and win_ext_closed):
+        ga_blocking.append("windows_signed_release")
+    if not (podman_code_ready and podman_ext_closed):
+        ga_blocking.append("podman_runtime_containment")
+    if not onprem_ext_closed:
         ga_blocking.append("onprem_production_signoffs")
     ga_eligible = len(ga_blocking) == 0
+
+    onprem_tier_summary = {
+        "source": onprem["source"],
+        "required_count": onprem["required_count"],
+        "completed_count": onprem["completed_count"],
+        "status": "CLOSED" if onprem_ext_closed else "OPEN",
+    }
 
     return {
         "schema": SCHEMA,
@@ -613,9 +630,9 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
                     "unsigned_preview_workflows": [
                         WINDOWS_MSI_WORKFLOW_REL,
                     ],
-                    "windows_workflows_sha_pinned": win_wf["windows_workflows_sha_pinned"],
-                    "cosign_oidc_attestation_configured": win_wf["cosign_oidc_attestation_configured"],
-                    "windows_msi_marked_unsigned_preview": win_wf["windows_msi_marked_unsigned_preview"],
+                    "windows_workflows_sha_pinned": win["windows_workflows_sha_pinned"],
+                    "cosign_oidc_attestation_configured": win["cosign_oidc_attestation_configured"],
+                    "windows_msi_marked_unsigned_preview": win["windows_msi_marked_unsigned_preview"],
                 },
                 "external_evidence": {
                     "status": "CLOSED" if m1_ext_closed else "OPEN",
@@ -628,13 +645,16 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
                 "name": "Commercial GA (Production)",
                 "description": (
                     "Commercial production release requiring Technical Preview closure plus "
-                    "M4 external paying customer, live Salesforce org validation, and all 6 on-prem operational sign-offs."
+                    "M4 external paying customer, live Salesforce org validation, signed Windows release, "
+                    "22-vector Podman runtime verification, and all 6 on-prem operational sign-offs."
                 ),
                 "claims_production_readiness": True,
                 "required_gates": [
                     "technical_preview",
                     "M4",
                     "salesforce_crm_bridge",
+                    "windows_signed_release",
+                    "podman_runtime_containment",
                     "onprem_production_signoffs",
                 ],
                 "onprem_signoffs": onprem_tier_summary,
@@ -719,6 +739,8 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
                     "required_signoffs_count": onprem["required_signoffs_count"],
                     "pending_signoffs": onprem["pending_signoffs"],
                     "signoffs": onprem["signoffs"],
+                    "signed_evidence_bundles": onprem_signed_bundles,
+                    "staging_rehearsal_bundles": onprem_staging_bundles,
                     "evidence_source": ONPREM_PROFILE_REL,
                 },
                 "overall_status": "CLOSED" if (onprem_code_ready and onprem_ext_closed) else "OPEN",
@@ -736,10 +758,28 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
                 },
                 "external_evidence": {
                     "status": "CLOSED" if win_ext_closed else "OPEN",
-                    "verified_release_attestations": win["verified_release_attestations"],
-                    "verified_release_attestation_count": len(win["verified_release_attestations"]),
+                    "verified_release_attestations": win_all_attestations,
+                    "verified_release_attestation_count": len(win_all_attestations),
+                    "signed_evidence_bundles": win_signed_bundles,
+                    "evidence_schema": "schemas/release-evidence/windows-signed-release.v1.schema.json",
                 },
                 "overall_status": "CLOSED" if (win_code_ready and win_ext_closed) else "OPEN",
+            },
+            "podman_runtime_containment": {
+                "name": "Podman 22-Vector Runtime Containment — Rootless crun & Cosign OIDC",
+                "code_readiness": {
+                    "status": "READY" if podman_code_ready else "NOT_READY",
+                    "workflow": PODMAN_CONTAINMENT_WORKFLOW_REL,
+                    "prepare_script": PODMAN_PREPARE_SCRIPT_REL,
+                    "verifier_script": PODMAN_VERIFIER_SCRIPT_REL,
+                },
+                "external_evidence": {
+                    "status": "CLOSED" if podman_ext_closed else "OPEN",
+                    "runtime_verified": podman_ext_closed,
+                    "signed_evidence_bundles": podman_signed_bundles,
+                    "evidence_schema": "schemas/release-evidence/podman-containment.v1.schema.json",
+                },
+                "overall_status": "CLOSED" if (podman_code_ready and podman_ext_closed) else "OPEN",
             },
         },
     }
@@ -752,6 +792,7 @@ def render_status_summary_block(manifest: dict[str, Any]) -> str:
     sf = gates["salesforce_crm_bridge"]
     onprem = gates["onprem_operational_signoffs"]
     win = gates["windows_signed_release"]
+    podman = gates["podman_runtime_containment"]
 
     lines = [
         STATUS_SUMMARY_START,
@@ -764,7 +805,8 @@ def render_status_summary_block(manifest: dict[str, Any]) -> str:
         (
             f"| `M1` — Gate 0 (Auditoria Independente) | `{m1['code_readiness']['status']}` "
             f"| `{m1['external_evidence']['status']}` | `{m1['overall_status']}` "
-            f"| `{m1['external_evidence']['valid_third_party_report_count']}` relatórios válidos de terceiro independente |"
+            f"| `{m1['external_evidence']['valid_third_party_report_count']}` relatórios válidos de terceiro independente "
+            f"(`{len(m1['external_evidence']['signed_evidence_bundles'])}` pacotes assinados no ledger) |"
         ),
         (
             f"| `M4` — Gate 1 (Primeiro Cliente Pagante) | `{m4['code_readiness']['status']}` "
@@ -777,7 +819,8 @@ def render_status_summary_block(manifest: dict[str, Any]) -> str:
             f"| `salesforce_crm_bridge` — Sandbox & Governança | `{sf['code_readiness']['status']}` "
             f"| `{sf['external_evidence']['status']}` | `{sf['overall_status']}` "
             f"| `org_compilation_verified={str(sf['external_evidence']['org_compilation_verified']).lower()}` "
-            f"(`{len(sf['external_evidence']['sandbox_validation_evidence'])}` evidências de sandbox) |"
+            f"(`{len(sf['external_evidence']['sandbox_validation_evidence'])}` evidências de sandbox, "
+            f"`{len(sf['external_evidence']['signed_evidence_bundles'])}` no ledger) |"
         ),
         (
             f"| `onprem_operational_signoffs` — Perfil On-Prem | `{onprem['code_readiness']['status']}` "
@@ -791,6 +834,12 @@ def render_status_summary_block(manifest: dict[str, Any]) -> str:
             f"| `all_actions_pinned={str(win['code_readiness']['all_actions_pinned']).lower()}`, "
             f"`cosign_job={str(win['code_readiness']['cosign_attestation_job_present']).lower()}`, "
             f"`{win['external_evidence']['verified_release_attestation_count']}` atestações de release verificadas |"
+        ),
+        (
+            f"| `podman_runtime_containment` — Contenção Podman (22 vetores) | `{podman['code_readiness']['status']}` "
+            f"| `{podman['external_evidence']['status']}` | `{podman['overall_status']}` "
+            f"| `runtime_verified={str(podman['external_evidence']['runtime_verified']).lower()}` "
+            f"(`{len(podman['external_evidence']['signed_evidence_bundles'])}` pacotes assinados no ledger) |"
         ),
         STATUS_SUMMARY_END,
     ]
@@ -816,6 +865,10 @@ def sync_status_md(root: Path, manifest: dict[str, Any]) -> None:
             updated = "\n".join([lines[0], "", expected_block, ""] + lines[1:]) + "\n"
         else:
             updated = expected_block + "\n\n" + normalized
+
+    expected_fp = compute_release_surface_fingerprint(root, manifest)
+    if STATUS_FINGERPRINT_RE.search(updated):
+        updated = STATUS_FINGERPRINT_RE.sub(f"release-status-fingerprint: {expected_fp}", updated, count=1)
 
     status_path.write_bytes(updated.replace("\n", newline).encode("utf-8"))
 
@@ -1064,7 +1117,7 @@ def main(argv: list[str] | None = None) -> int:
     root = args.root.resolve()
     manifest = build_release_gate_manifest(root)
 
-    if args.write_manifest or args.sync:
+    if args.write_manifest:
         out_path = root / MANIFEST_REL
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(format_manifest_json(manifest), encoding="utf-8")
