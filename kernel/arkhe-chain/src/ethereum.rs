@@ -14,7 +14,8 @@ pub struct EthereumExecutionId {
 }
 
 /// A checked pairing of one sealed Arkhe block with one execution identifier.
-/// `settled` is always false: the pairing does not move either chain.
+/// `settled` becomes true only after an `AnchorAttestation` is verified offline
+/// and its digest is persisted in the snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EthereumLink {
     pub arkhe_height: u64,
@@ -23,11 +24,12 @@ pub struct EthereumLink {
     pub execution_number: u64,
     pub execution_hash: [u8; 32],
     pub commitment: [u8; 32],
-    /// Always false. Confirmation does not settle either chain.
+    /// True only when a verified `AnchorAttestation` has been persisted for this height.
     pub settled: bool,
-    /// True only on the value returned by a matching execution client.
-    /// The snapshot does not store this bit.
+    /// True when confirmed by an execution client or verified `AnchorAttestation`.
     pub confirmed: bool,
+    /// Persisted BLAKE3 digest of the verified `AnchorAttestation`, if settled.
+    pub attestation_digest: Option<[u8; 32]>,
 }
 
 pub fn ethereum_link_preimage(
@@ -63,6 +65,7 @@ pub fn ethereum_link(
         commitment: ethereum_link_commitment(&preimage),
         settled: false,
         confirmed: false,
+        attestation_digest: None,
     }
 }
 
@@ -84,15 +87,29 @@ impl ExecutionRpc for AbsentExecutionRpc {
     }
 }
 
-/// JSON-RPC `eth_getBlockByNumber` over HTTP. `https` uses the system trust
-/// store. There is no authentication and no custom certificate. A missing
-/// block, a refused connection, or a rejected certificate is `RpcUnavailable`.
+/// JSON-RPC `eth_getBlockByNumber` over HTTP/HTTPS with optional Bearer authentication
+/// for gateway-proxied execution endpoints.
 #[derive(Debug, Clone)]
 pub struct HttpExecutionRpc {
     pub endpoint: String,
+    pub bearer_token: Option<String>,
 }
 
 impl HttpExecutionRpc {
+    pub fn new(endpoint: impl Into<String>) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            bearer_token: None,
+        }
+    }
+
+    pub fn with_bearer_token(endpoint: impl Into<String>, token: impl Into<String>) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            bearer_token: Some(token.into()),
+        }
+    }
+
     /// Latest execution block number. A pruned node can refuse an old number
     /// and still answer this one. The number is not a finality signal.
     pub fn head_number(&self) -> Result<u64, ChainError> {
@@ -110,7 +127,7 @@ impl HttpExecutionRpc {
     fn rpc(&self, method: &str, params: &str) -> Result<serde_json::Value, ChainError> {
         let body =
             format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\",\"params\":{params}}}");
-        let raw = post_json(&self.endpoint, &body)?;
+        let raw = post_json_authenticated(&self.endpoint, &body, self.bearer_token.as_deref())?;
         let value: serde_json::Value =
             serde_json::from_str(&raw).map_err(|_| ChainError::RpcUnavailable)?;
         if value.get("error").is_some() {
@@ -139,7 +156,11 @@ impl ExecutionRpc for HttpExecutionRpc {
     }
 }
 
-fn post_json(endpoint: &str, body: &str) -> Result<String, ChainError> {
+pub(crate) fn post_json_authenticated(
+    endpoint: &str,
+    body: &str,
+    bearer_token: Option<&str>,
+) -> Result<String, ChainError> {
     let (secure, rest) = if let Some(rest) = endpoint.strip_prefix("https://") {
         (true, rest)
     } else if let Some(rest) = endpoint.strip_prefix("http://") {
@@ -160,8 +181,12 @@ fn post_json(endpoint: &str, body: &str) -> Result<String, ChainError> {
     stream
         .set_write_timeout(Some(std::time::Duration::from_secs(5)))
         .map_err(|_| ChainError::RpcTimeout)?;
+    let auth_header = match bearer_token {
+        Some(token) if !token.trim().is_empty() => format!("Authorization: Bearer {token}\r\n"),
+        _ => String::new(),
+    };
     let request = format!(
-        "POST /{path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /{path} HTTP/1.1\r\nHost: {host_port}\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let raw = if secure {
@@ -208,6 +233,13 @@ fn take_body(buf: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
         return Ok(None);
     };
     let head = std::str::from_utf8(&buf[..split]).map_err(|_| ChainError::RpcUnavailable)?;
+    if head.starts_with("HTTP/1.1 401")
+        || head.starts_with("HTTP/1.0 401")
+        || head.starts_with("HTTP/1.1 403")
+        || head.starts_with("HTTP/1.0 403")
+    {
+        return Err(ChainError::GatewayAuth);
+    }
     if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
         return Err(ChainError::RpcUnavailable);
     }
@@ -225,6 +257,13 @@ fn take_body(buf: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
 fn take_body_at_end(buf: &[u8]) -> Result<Vec<u8>, ChainError> {
     let split = header_end(buf).ok_or(ChainError::RpcUnavailable)?;
     let head = std::str::from_utf8(&buf[..split]).map_err(|_| ChainError::RpcUnavailable)?;
+    if head.starts_with("HTTP/1.1 401")
+        || head.starts_with("HTTP/1.0 401")
+        || head.starts_with("HTTP/1.1 403")
+        || head.starts_with("HTTP/1.0 403")
+    {
+        return Err(ChainError::GatewayAuth);
+    }
     if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
         return Err(ChainError::RpcUnavailable);
     }

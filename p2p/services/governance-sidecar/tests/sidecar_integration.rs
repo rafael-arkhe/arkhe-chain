@@ -1,10 +1,6 @@
-use arkhe_ann_spec::rsi_evidence::{
-    compute_nostr_state_digest, RsiEvidenceBundle, RsiNostrContent, RsiNostrEvent,
-    RsiStepDeltaPayload, RsiStepDeltaRecord, RSI_STEP_DELTA_SCHEMA_VERSION,
-};
-use arkhe_ann_spec::{ConvergenceBounds, StepMetrics, WindingAccumulatorState};
+use arkhe_ann_spec::rsi_evidence::RsiEvidenceBundle;
 use arkhe_core::hash_blake3;
-use arkhe_openclaw::{BftVote, ProposalVerdict, SelfImprovementProposal};
+use arkhe_openclaw::{BftVote, ProposalVerdict, SelfImprovementProposal, ValidatorSet};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use governance_sidecar::{
     current_unix_timestamp, GateAction, GovernanceConfig, GovernanceEngine, HumanQuorumSignature,
@@ -13,90 +9,21 @@ use governance_sidecar::{
 };
 use std::collections::{BTreeMap, HashMap};
 
+const REAL_RSI_FIXTURE: &str =
+    include_str!("../../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
+const TRUSTED_PUBKEY_BYTES: [u8; 32] = [
+    0x4f, 0x35, 0x5b, 0xdc, 0xb7, 0xcc, 0x0a, 0xf7, 0x28, 0xef, 0x3c, 0xce, 0xb9, 0x61, 0x5d, 0x90,
+    0x68, 0x4b, 0xb5, 0xb2, 0xca, 0x5f, 0x85, 0x9a, 0xb0, 0xf0, 0xb7, 0x04, 0x07, 0x58, 0x71, 0xaa,
+];
+
 fn deterministic_key(seed: u64) -> SigningKey {
     let mut bytes = [0u8; 32];
     bytes[..8].copy_from_slice(&seed.to_le_bytes());
     SigningKey::from_bytes(&bytes)
 }
 
-fn make_valid_evidence_bundle(telemetry_sk: &SigningKey) -> RsiEvidenceBundle {
-    let modulus = 64u64;
-    let mut acc =
-        WindingAccumulatorState::try_new(modulus, 8, ConvergenceBounds::default()).unwrap();
-    let prev_hash = acc.accumulator_hash.to_hex();
-
-    let mut payload = RsiStepDeltaPayload {
-        effective_rank_e6: 3_500_000,
-        entropy_e6: 1_200_000,
-        grad_norm_e6: 250_000,
-        loss_e6: 450_000,
-        metric_delta_hash: String::new(),
-        mode: "quadratic_rlvr".to_string(),
-        optimizer: "adamw".to_string(),
-        param_delta_hash: hash_blake3(b"param-delta-step-1").to_hex(),
-        purity_e6: 950_000,
-        schema_version: RSI_STEP_DELTA_SCHEMA_VERSION.to_string(),
-        script_version: "0.7.3".to_string(),
-        step_index: 1,
-        visibility_e6: 900_000,
-    };
-    payload.metric_delta_hash = payload.compute_metric_delta_hash().unwrap().to_hex();
-    let canonical_delta = payload.to_canonical_json_bytes().unwrap();
-    let delta_digest = hash_blake3(&canonical_delta);
-    let next_hash = acc
-        .wind_step(&canonical_delta, &StepMetrics::new(0, 0, 0))
-        .unwrap();
-
-    let record = RsiStepDeltaRecord {
-        accumulator_hash: next_hash.to_hex(),
-        delta_digest: delta_digest.to_hex(),
-        payload,
-        previous_accumulator_hash: prev_hash,
-        winding_index: acc.winding_index,
-    };
-
-    let delta_bundle_digest = hash_blake3(delta_digest.as_bytes()).to_hex();
-    let mut nostr_content = RsiNostrContent {
-        accumulator_hash: Some(next_hash.to_hex()),
-        delta_bundle_digest: Some(delta_bundle_digest),
-        dim: 4,
-        effective_rank: 3.5,
-        lambda_ratio: Some(0.1),
-        mode: "quadratic_rlvr".to_string(),
-        purity: 0.95,
-        s_measure: 0.99,
-        schema_version: Some(RSI_STEP_DELTA_SCHEMA_VERSION.to_string()),
-        state_digest: None,
-        timestamp: "2026-12-12T00:00:00Z".to_string(),
-        version: "0.7.3".to_string(),
-        visibility: 0.9,
-    };
-    nostr_content.state_digest = Some(compute_nostr_state_digest(&nostr_content).unwrap().to_hex());
-
-    let mut nostr_event = RsiNostrEvent {
-        content: nostr_content,
-        created_at: None,
-        kind: 39000,
-        pubkey: None,
-        signature: None,
-    };
-    nostr_event
-        .sign(telemetry_sk, current_unix_timestamp())
-        .unwrap();
-
-    RsiEvidenceBundle {
-        dim: 4,
-        final_accumulator_hash: next_hash.to_hex(),
-        mode: "quadratic_rlvr".to_string(),
-        n_samples: 16,
-        nostr_event,
-        optimizer: "adamw".to_string(),
-        quasi_periodic_modulus: modulus,
-        schema_version: RSI_STEP_DELTA_SCHEMA_VERSION.to_string(),
-        script_version: "0.7.3".to_string(),
-        seed: 42,
-        steps: vec![record],
-    }
+fn make_valid_evidence_bundle() -> RsiEvidenceBundle {
+    serde_json::from_str(REAL_RSI_FIXTURE).expect("parse valid NIP-01 RSI fixture")
 }
 
 type KeyList = Vec<(String, SigningKey)>;
@@ -121,7 +48,6 @@ fn build_test_engine() -> (GovernanceEngine, KeyList, KeyList) {
         op_keys.push((id, sk));
     }
 
-    let telemetry_sk = deterministic_key(500);
     let engine = GovernanceEngine::new(GovernanceConfig {
         sidecar_signing_key: sidecar_key,
         validators,
@@ -130,7 +56,7 @@ fn build_test_engine() -> (GovernanceEngine, KeyList, KeyList) {
         human_quorum_threshold: 2,
         lease_ttl_secs: 120,
         ledger_path: None,
-        trusted_telemetry_pubkeys: vec![telemetry_sk.verifying_key().to_bytes()],
+        trusted_telemetry_pubkeys: vec![TRUSTED_PUBKEY_BYTES],
     })
     .unwrap();
 
@@ -171,7 +97,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
     }
 
     // 2. Valid gate evaluation with valid RsiEvidenceBundle -> signed lease
-    let valid_bundle = make_valid_evidence_bundle(&deterministic_key(500));
+    let valid_bundle = make_valid_evidence_bundle();
     let mut constraints = BTreeMap::new();
     constraints.insert("non_harm".to_string(), VerificationOutcome::Pass);
     let gate_resp = client
@@ -237,10 +163,23 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
         current_unix_timestamp(),
     );
 
+    let validator_map: HashMap<String, VerifyingKey> = val_keys
+        .iter()
+        .map(|(vid, sk)| (vid.clone(), sk.verifying_key()))
+        .collect();
+    let validator_set = ValidatorSet::new("arkhe-governance-sidecar", 1, validator_map, 1).unwrap();
     let bft_votes: Vec<BftVote> = val_keys[0..3]
         .iter()
         .map(|(vid, sk)| {
-            BftVote::new_signed(vid.clone(), proposal.proposal_id, true, 1, sk).unwrap()
+            BftVote::new_signed(
+                &validator_set,
+                vid.clone(),
+                proposal.proposal_id,
+                true,
+                1,
+                sk,
+            )
+            .unwrap()
         })
         .collect();
 

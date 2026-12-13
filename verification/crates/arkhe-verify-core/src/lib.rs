@@ -7,6 +7,8 @@ pub mod agi_params;
 #[cfg(feature = "full")]
 pub mod aid;
 #[cfg(feature = "full")]
+pub mod anchor_attestation;
+#[cfg(feature = "full")]
 pub mod c2pa;
 #[cfg(feature = "full")]
 pub mod cbor;

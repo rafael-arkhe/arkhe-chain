@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { verify } from 'node:crypto';
-import { base58,unbase58,shortvec,newSigner,publicAddress,payload,transaction,checkReceipt,rpc,MEMO,GENESIS } from './e01_solana_transport.mjs';
+import { base58,unbase58,shortvec,newSigner,publicAddress,payload,transaction,checkReceipt,verifyReceiptTxSignature,clusterConfig,CLUSTERS,rpc,MEMO,GENESIS } from './e01_solana_transport.mjs';
 const args={runId:'test-1',leafCount:1000,rootHex:'ab'.repeat(32),datasetSha256:'cd'.repeat(32)};
 test('base58 roundtrips leading zeros and long memo bytes',()=>{
   for (const b of [Buffer.alloc(32),Buffer.from([0,0,1,255]),payload(args)]) assert.deepEqual(unbase58(base58(b)),b);
@@ -38,6 +38,21 @@ test('receipt matching rejects wrong status, signature, payer, blockhash, progra
     const bad=structuredClone(receipt); mutate(bad); assert.throws(()=>checkReceipt(bad,tx,memo,payer));
   }
 });
-test('RPC refuses mainnet and custom endpoints before network access',async()=>{
-  await assert.rejects(rpc('getVersion',[],'https://api.mainnet-beta.solana.com'),/allowlist/);
+test('clusterConfig supports devnet, testnet and mainnet-beta and RPC refuses custom endpoints',async()=>{
+  assert.equal(clusterConfig('devnet').rpc, CLUSTERS.devnet.rpc);
+  assert.equal(clusterConfig('testnet').rpc, CLUSTERS.testnet.rpc);
+  assert.equal(clusterConfig('mainnet-beta').rpc, CLUSTERS['mainnet-beta'].rpc);
+  assert.equal(JSON.parse(payload({...args, cluster: 'mainnet-beta'})).genesis, CLUSTERS['mainnet-beta'].genesis);
+  assert.throws(()=>clusterConfig('localnet'), /unsupported Solana cluster/);
+  await assert.rejects(rpc('getVersion',[],'https://rogue-rpc.example.com'),/allowlist/);
+});
+test('verifyReceiptTxSignature verifies real Ed25519 tx signature and rejects tampered memo',()=>{
+  const signer=newSigner(), memo=payload(args), payer=publicAddress(signer), tx=transaction(signer,base58(Buffer.alloc(32,3)),memo);
+  const receipt={slot:1,meta:{err:null,fee:5000},transaction:{signatures:[tx.signature],message:{recentBlockhash:tx.blockhash,
+    header:{numRequiredSignatures:1,numReadonlySignedAccounts:0,numReadonlyUnsignedAccounts:1},accountKeys:[payer,MEMO],
+    instructions:[{programIdIndex:1,accounts:[0],data:base58(memo)}]}}};
+  assert.equal(verifyReceiptTxSignature(receipt), true);
+  const tampered=structuredClone(receipt);
+  tampered.transaction.message.instructions[0].data=base58(Buffer.from('forged'));
+  assert.equal(verifyReceiptTxSignature(tampered), false);
 });

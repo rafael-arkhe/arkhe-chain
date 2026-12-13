@@ -216,12 +216,21 @@ impl MetacognitiveGate {
         }
 
         let evidence_accumulator_hash = if let Some(bundle) = evidence_bundle {
+            let trusted_hex: Vec<String> = self
+                .trusted_telemetry_pubkeys
+                .iter()
+                .map(|pk| pk.iter().map(|b| format!("{b:02x}")).collect())
+                .collect();
+            let max_grad_norm_fp =
+                arkhe_ann_spec::RsiVerificationPolicy::new(Vec::new(), self.convergence_bounds)
+                    .max_grad_norm_fp;
             match verify_rsi_evidence_bundle_with_policy(
                 bundle,
                 self.convergence_bounds,
-                &self.trusted_telemetry_pubkeys,
+                max_grad_norm_fp,
+                Some(&trusted_hex),
             ) {
-                Ok(acc) => Some(acc.accumulator_hash.to_hex()),
+                Ok(acc) => Some(acc.accumulator_hash().to_hex()),
                 Err(err) => {
                     return GateDecision {
                         allowed: false,
