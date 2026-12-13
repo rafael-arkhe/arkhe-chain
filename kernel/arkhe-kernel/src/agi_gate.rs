@@ -7,6 +7,7 @@
 //! `ContractingStep`, `PerturbedState`, and `RsiStepDelta`.
 
 use crate::wasm_verifier::{AgiInvariantCheck, WasmInvariantVerifier, WasmVerifierError};
+use crate::WorkerExecutionRecord;
 use arkhe_agi_lean_bridge::{
     AgiBridgeError, AgiKernelValidator, AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics,
     AgiStateMetrics, AgiTransitionMetrics, AgiVerdictCode, FIXED_POINT_SCALE,
@@ -409,12 +410,11 @@ impl AgiGateBinding {
         )
     }
 
-    /// Garante que o gate formal não esteja em estado `FailedClosed` (usado no fluxo síncrono).
+    /// Ensures the gate is available (rejecting fail-closed bindings).
     pub fn ensure_available(&self) -> Result<(), AgiGateError> {
         match self {
-            Self::Enforced(_) => Ok(()),
+            Self::Enforced(_) | Self::Disabled => Ok(()),
             Self::FailedClosed(reason) => Err(AgiGateError::Unavailable(reason.clone())),
-            Self::Disabled => Ok(()),
         }
     }
 

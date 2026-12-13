@@ -13,7 +13,6 @@ pub mod kms;
 pub mod providers;
 pub mod queue;
 pub mod reconciler;
-pub mod telemetry;
 
 use std::time::Duration;
 use tokio::task::JoinHandle;

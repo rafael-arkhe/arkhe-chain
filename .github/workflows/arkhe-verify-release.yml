@@ -62,6 +62,7 @@ jobs:
           cargo clippy --all-targets --locked -- -D warnings
           cargo clippy -p arkhe-flow --features external-signer --all-targets --locked -- -D warnings
           python -B audit_receipt.py fixtures/gate0
+          python -B deploy/cloud/validate_cloud_manifests.py
       - name: Build deterministic release binaries
         working-directory: packaging/core
         env:
@@ -259,6 +260,11 @@ jobs:
           cosign sign-blob --yes --new-bundle-format \
             --bundle signed-bundle/RELEASE-SHA256SUMS.sigstore.json \
             signed-bundle/RELEASE-SHA256SUMS
+          for sbom in signed-bundle/*.spdx.json signed-bundle/*.cdx.json; do
+            cosign sign-blob --yes --new-bundle-format \
+              --bundle "${sbom}.sigstore.json" \
+              "$sbom"
+          done
           cp "$HOME/.sigstore/root/targets/trusted_root.json" signed-bundle/trusted_root.json
       - name: Attest release archives, SBOMs, and checksums via Sigstore OIDC
         id: attest
@@ -296,8 +302,8 @@ jobs:
             signed-bundle/*.zip
             signed-bundle/*.spdx.json
             signed-bundle/*.cdx.json
+            signed-bundle/*.sigstore.json
             signed-bundle/RELEASE-SHA256SUMS
-            signed-bundle/RELEASE-SHA256SUMS.sigstore.json
             signed-bundle/oci-image-ref.txt
             signed-bundle/docker-image-digest.txt
             signed-bundle/trusted_root.json
@@ -367,11 +373,11 @@ jobs:
             --bundle verified-release/RELEASE-SHA256SUMS.sigstore.json \
             --trusted-root verified-release/trusted_root.json \
             --policy /tmp/release-cosign-policy.json
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arkhe-verify-release-assets
           path: verified-release-assets
-      - uses: dtolnay/rust-toolchain@d86e0fa8f147d6539442c26a61ebba8becc19489 # 1.96.0
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
       - name: Verify release SPDX-2.3 SBOMs against governance policy via arkhe-verify-cli
         shell: bash
         env:

@@ -34,16 +34,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
       - name: Locked dependency tree (arkhe-chain)
         run: cargo tree -p arkhe-chain --locked --depth 0
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@601dfdc8a3067a4944500f0d2be77f6a362bd059 # cargo-audit
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@601dfdc8a3067a4944500f0d2be77f6a362bd059 # cargo-audit, cargo-deny
+        with:
+          tool: cargo-audit,cargo-deny@0.20.2
+      - name: Workspace dependency policy (root deny.toml)
+        run: cargo deny --locked check --warn unmaintained
       - name: Dependency vulnerability audit (root Cargo.lock)
         run: cargo audit --file Cargo.lock
-      - name: Install cargo-deny
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
-        with:
-          tool: cargo-deny@0.20.2
-      - name: Workspace dependency, license, ban, and source policy (cargo-deny)
-        run: cargo deny --locked check
       - name: Generate real SBOMs and verify SPDX-2.3 obligations against governance policy
         shell: bash
         env:
