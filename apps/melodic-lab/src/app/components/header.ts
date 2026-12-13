@@ -13,7 +13,7 @@ import { AccessibleSelect } from '../shared/accessible-form-controls';
         <!-- Logo and Title -->
         <div class="flex items-center space-x-3">
           <div class="h-10 w-10 rounded-xl bg-gradient-to-br from-amber-500 via-orange-600 to-rose-600 flex items-center justify-center shadow-lg shadow-amber-500/20 text-white">
-            <mat-icon class="text-2xl">graphic_eq</mat-icon>
+            <mat-icon class="text-2xl" svgIcon="graphic_eq"></mat-icon>
           </div>
           <div>
             <div class="flex items-center space-x-2">
@@ -60,7 +60,7 @@ import { AccessibleSelect } from '../shared/accessible-form-controls';
             class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-800 bg-slate-900/80 hover:bg-slate-800 text-slate-300 hover:text-white text-xs font-mono transition"
             title="Inspecionar código-fonte Python arkhe_melodic_pipeline.py"
           >
-            <mat-icon class="text-sm text-amber-400">code</mat-icon>
+            <mat-icon class="text-sm text-amber-400" svgIcon="code"></mat-icon>
             <span class="hidden md:inline">arkhe_pipeline.py</span>
           </button>
 
@@ -70,7 +70,7 @@ import { AccessibleSelect } from '../shared/accessible-form-controls';
             (click)="viewReport.emit()"
             class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 text-xs font-medium transition"
           >
-            <mat-icon class="text-sm">verified</mat-icon>
+            <mat-icon class="text-sm" svgIcon="verified"></mat-icon>
             <span>Relatório e Hashes</span>
           </button>
         </div>

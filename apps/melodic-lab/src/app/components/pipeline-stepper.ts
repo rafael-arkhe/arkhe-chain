@@ -11,7 +11,7 @@ import { PipelineService } from '../services/pipeline.service';
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3">
         <div>
           <h2 class="text-base font-bold text-white flex items-center gap-2">
-            <mat-icon class="text-amber-400 text-lg">schema</mat-icon>
+            <mat-icon class="text-amber-400 text-lg" svgIcon="schema"></mat-icon>
             Arquitetura do Pipeline Arkhe (Etapas 1 – 5)
           </h2>
           <p class="text-xs text-slate-400">
@@ -38,7 +38,7 @@ import { PipelineService } from '../services/pipeline.service';
         >
           <div class="flex items-center justify-between">
             <span class="text-[10px] text-amber-400 font-bold">STG 1</span>
-            <mat-icon class="text-sm text-emerald-400">check_circle</mat-icon>
+            <mat-icon class="text-sm text-emerald-400" svgIcon="check_circle"></mat-icon>
           </div>
           <span class="font-bold text-slate-200 mt-1">MusicBrainz</span>
           <span class="text-[10px] text-slate-400">Metadados e MBID</span>
@@ -53,7 +53,7 @@ import { PipelineService } from '../services/pipeline.service';
         >
           <div class="flex items-center justify-between">
             <span class="text-[10px] text-amber-400 font-bold">ETAPA 2</span>
-            <mat-icon class="text-sm text-emerald-400">check_circle</mat-icon>
+            <mat-icon class="text-sm text-emerald-400" svgIcon="check_circle"></mat-icon>
           </div>
           <span class="font-bold text-slate-200 mt-1">Deezer ISRC</span>
           <span class="text-[10px] text-slate-400">Referência Cruzada</span>
@@ -68,7 +68,7 @@ import { PipelineService } from '../services/pipeline.service';
         >
           <div class="flex items-center justify-between">
             <span class="text-[10px] text-amber-400 font-bold">ETAPA 3</span>
-            <mat-icon class="text-sm text-emerald-400">verified</mat-icon>
+            <mat-icon class="text-sm text-emerald-400" svgIcon="verified"></mat-icon>
           </div>
           <span class="font-bold text-slate-200 mt-1">Portão AcoustID</span>
           <span class="text-[10px] text-slate-400">Impressão &ge; 0,90</span>
@@ -83,7 +83,7 @@ import { PipelineService } from '../services/pipeline.service';
         >
           <div class="flex items-center justify-between">
             <span class="text-[10px] text-amber-400 font-bold">ETAPA 4</span>
-            <mat-icon class="text-sm text-emerald-400">sensors</mat-icon>
+            <mat-icon class="text-sm text-emerald-400" svgIcon="sensors"></mat-icon>
           </div>
           <span class="font-bold text-slate-200 mt-1">ACRCloud</span>
           <span class="text-[10px] text-slate-400">ID de Transmissão</span>
@@ -98,7 +98,7 @@ import { PipelineService } from '../services/pipeline.service';
         >
           <div class="flex items-center justify-between">
             <span class="text-[10px] text-amber-400 font-bold">ETAPA 4b</span>
-            <mat-icon class="text-sm text-sky-400">scatter_plot</mat-icon>
+            <mat-icon class="text-sm text-sky-400" svgIcon="scatter_plot"></mat-icon>
           </div>
           <span class="font-bold text-slate-200 mt-1">CLAP 512-D</span>
           <span class="text-[10px] text-slate-400">Sim. Cosseno {{ pipeline.activeClapCosine().toFixed(3) }}</span>
@@ -113,7 +113,7 @@ import { PipelineService } from '../services/pipeline.service';
         >
           <div class="flex items-center justify-between">
             <span class="text-[10px] text-amber-400 font-bold">ETAPA 5</span>
-            <mat-icon class="text-sm text-amber-400">music_note</mat-icon>
+            <mat-icon class="text-sm text-amber-400" svgIcon="music_note"></mat-icon>
           </div>
           <span class="font-bold text-slate-200 mt-1">Melódico S-W</span>
           <span class="text-[10px] text-slate-400">Demucs &rarr; Skyline</span>
@@ -127,7 +127,7 @@ import { PipelineService } from '../services/pipeline.service';
             <div class="space-y-3">
               <div class="flex items-center justify-between">
                 <h3 class="font-bold text-sm text-white flex items-center gap-2">
-                  <mat-icon class="text-amber-400 text-base">library_music</mat-icon>
+                  <mat-icon class="text-amber-400 text-base" svgIcon="library_music"></mat-icon>
                   Etapa 1: Resolução MusicBrainz (<code class="text-amber-300 text-xs">resolve_musicbrainz</code>)
                 </h3>
                 <span class="text-slate-500 font-mono text-[11px]">musicbrainzngs 0.7.1 · RateLimiter 1.0s</span>
@@ -157,7 +157,7 @@ import { PipelineService } from '../services/pipeline.service';
             <div class="space-y-3">
               <div class="flex items-center justify-between">
                 <h3 class="font-bold text-sm text-white flex items-center gap-2">
-                  <mat-icon class="text-amber-400 text-base">sync_alt</mat-icon>
+                  <mat-icon class="text-amber-400 text-base" svgIcon="sync_alt"></mat-icon>
                   Etapa 2: Referência Cruzada Deezer (<code class="text-amber-300 text-xs">lookup_deezer_isrc</code>)
                 </h3>
                 <span class="text-slate-500 font-mono text-[11px]">API: api.deezer.com/track/isrc:&#123;isrc&#125;</span>
@@ -187,7 +187,7 @@ import { PipelineService } from '../services/pipeline.service';
             <div class="space-y-3">
               <div class="flex items-center justify-between">
                 <h3 class="font-bold text-sm text-white flex items-center gap-2">
-                  <mat-icon class="text-emerald-400 text-base">verified_user</mat-icon>
+                  <mat-icon class="text-emerald-400 text-base" svgIcon="verified_user"></mat-icon>
                   Etapa 3: Portão AcoustID (<code class="text-amber-300 text-xs">fingerprint_acoustid & gate_acoustid</code>)
                 </h3>
                 <span class="text-emerald-400 font-mono text-[11px] flex items-center gap-1">
@@ -224,7 +224,7 @@ import { PipelineService } from '../services/pipeline.service';
             <div class="space-y-3">
               <div class="flex items-center justify-between">
                 <h3 class="font-bold text-sm text-white flex items-center gap-2">
-                  <mat-icon class="text-amber-400 text-base">radar</mat-icon>
+                  <mat-icon class="text-amber-400 text-base" svgIcon="radar"></mat-icon>
                   Etapa 4: Identificação Comercial ACRCloud (<code class="text-amber-300 text-xs">acrcloud_identify</code>)
                 </h3>
                 <span class="text-purple-400 font-mono text-[11px] flex items-center gap-1">
@@ -257,7 +257,7 @@ import { PipelineService } from '../services/pipeline.service';
             <div class="space-y-3">
               <div class="flex items-center justify-between">
                 <h3 class="font-bold text-sm text-white flex items-center gap-2">
-                  <mat-icon class="text-sky-400 text-base">hub</mat-icon>
+                  <mat-icon class="text-sky-400 text-base" svgIcon="hub"></mat-icon>
                   Etapa 4b: Embeddings de Áudio CLAP (<code class="text-amber-300 text-xs">clap_embed & cosine_similarity</code>)
                 </h3>
                 <span class="text-slate-500 font-mono text-[11px]">Espaço Latente Contrastivo de 512 Dimensões</span>
@@ -283,7 +283,7 @@ import { PipelineService } from '../services/pipeline.service';
             <div class="space-y-3">
               <div class="flex items-center justify-between">
                 <h3 class="font-bold text-sm text-white flex items-center gap-2">
-                  <mat-icon class="text-amber-400 text-base">insights</mat-icon>
+                  <mat-icon class="text-amber-400 text-base" svgIcon="insights"></mat-icon>
                   Etapa 5: Extração Melódica e Alinhamento Smith-Waterman
                 </h3>
                 <span class="text-slate-500 font-mono text-[11px]">Demucs &rarr; basic-pitch &rarr; extract_skyline &rarr; SW</span>

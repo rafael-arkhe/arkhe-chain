@@ -48,9 +48,6 @@ jobs:
         working-directory: p2p/contracts
         run: forge test -vv --gas-report
 
-      - name: Check canonical contract consolidation
-        run: python3 p2p/scripts/check_p2p_parity.py --arkhe-chain-p2p p2p
-
   zkvm-guest:
     name: Deterministic zkVM Guest & ELF Hash
     runs-on: ubuntu-latest

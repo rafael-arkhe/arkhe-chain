@@ -87,19 +87,6 @@ impl IntoResponse for AskError {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 json!({"error": "unsupported_claim", "entity": entity, "chunk": chunk}),
             ),
-            UnsupportedClaim(pipeline::CitationError::PolarityMismatch {
-                claim,
-                claim_negations,
-                evidence_negations,
-            }) => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({
-                    "error": "polarity_mismatch",
-                    "claim": claim,
-                    "claim_negations": claim_negations,
-                    "evidence_negations": evidence_negations,
-                }),
-            ),
             UnsupportedClaim(pipeline::CitationError::InsufficientSupport { claim, score }) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 json!({"error": "insufficient_support", "claim": claim, "score": score}),
