@@ -28,4 +28,9 @@ impl ChunkStorage {
         let map = self.chunks.lock().unwrap();
         map.get(cid).cloned()
     }
+
+    /// Verifica se o armazenamento local de chunks está acessível (mutex não envenenado).
+    pub fn is_healthy(&self) -> bool {
+        self.chunks.lock().is_ok()
+    }
 }

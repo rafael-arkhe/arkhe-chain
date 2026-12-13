@@ -41,6 +41,7 @@ members = [
   "cognition/arkhe-agent",
 
   # Orchestration & Runtime
+  "orchestration/arkhe-health",
   "orchestration/arkhe-runtime",
   "orchestration/arkhe-supervisor",
   "orchestration/arkhe-broker-daemon",
@@ -88,6 +89,7 @@ members = [
   "p2p/crates/l3-evidence/arkhe-mobile-mmr",
   "p2p/crates/l3-evidence/arkhe-mobile-verify",
   "p2p/crates/l4-governance/arkhe-openclaw",
+  "p2p/crates/l4-governance/arkhe-governance-journal",
   "p2p/crates/l4-governance/arkhe-ann-spec",
   "p2p/crates/l4-governance/arkhe-ann-py",
 
@@ -103,6 +105,7 @@ members = [
 # Bindings FFI nativos Android JNI exigem SDK específico de plataforma e permanecem fora do CI Linux padrão.
 exclude = [
   "p2p/mobile/native",
+  "verification/spdx-zk-guest",
 ]
 
 [workspace.package]
@@ -132,6 +135,7 @@ arkhe-mobile-wer = { path = "p2p/crates/l3-evidence/arkhe-mobile-wer" }
 arkhe-mobile-mmr = { path = "p2p/crates/l3-evidence/arkhe-mobile-mmr" }
 arkhe-mobile-verify = { path = "p2p/crates/l3-evidence/arkhe-mobile-verify" }
 arkhe-openclaw = { path = "p2p/crates/l4-governance/arkhe-openclaw" }
+arkhe-governance-journal = { path = "p2p/crates/l4-governance/arkhe-governance-journal" }
 arkhe-ann-spec = { path = "p2p/crates/l4-governance/arkhe-ann-spec" }
 arkhe-tee = { path = "p2p/crates/common/arkhe-tee", default-features = false }
 
