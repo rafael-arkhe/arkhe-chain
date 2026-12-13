@@ -43,16 +43,7 @@ metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 
 [features]
 default = ["sqlite-dispatch", "cognition-full"]
-cognition-full = [
-    "dep:arkhe-cognition-sdk",
-    "dep:arkhe-metacognition",
-    "dep:arkhe-perception",
-    "dep:arkhe-rag",
-    "dep:arkhe-world-model",
-    "dep:arkhe-learning",
-    "dep:arkhe-cognition-bridge",
-    "dep:arkhe-agent",
-]
+cognition-full = []
 sqlite-dispatch = ["arkhe-kernel/sqlite-broker"]
 sqlite-activation = ["arkhe-kernel/sqlite-activation"]
 postgres-integration = []

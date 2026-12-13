@@ -1,17 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-  "work/arkhe-twin",
-  "integration/arkhe-crm-bridge",
-  "integration/arkhe-depin",
-  "integration/arkhe-p2p",
-  "integration/arkhe-network",
-  "integration/auth-md",
-  "integration/orkut",
-  "integration/arkhe-ollama",
-  "integration/arkhe-bugbounty",
-  "integration/arkhe-exec-adapter",
-  "integration/arkhe-ethercat-bus",
   "integration/arkhe-federation-proto",
   "kernel/arkhe-core",
   "kernel/arkhe-l10n",
@@ -58,7 +47,6 @@ members = [
   # Storage (SQL)
   "storage/sql/crates/arkhe-sql",
   "storage/sql/crates/arkhe-sql-migrate",
-  "verification/crates/arkhe-mmr",
   "verification/crates/arkhe-verify-core",
   "verification/crates/arkhe-verify-cli",
   "verification/crates/arkhe-verify-wasm",
@@ -79,6 +67,7 @@ members = [
   "integrations/arkhe-python-runtime/bridge",
   "apps/arkhe-ask",
   "formal/arkhe-tla-trace",
+  "p2p/services/hyperspace-node",
 ]
 
 [workspace.package]
