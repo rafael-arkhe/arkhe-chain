@@ -4,7 +4,7 @@
 
 use axum::Router;
 
-pub struct TelemetryGuard(Option<opentelemetry_sdk::trace::SdkTracerProvider>);
+pub struct TelemetryGuard(arkhe_telemetry::TelemetryGuard);
 
 impl TelemetryGuard {
     pub fn shutdown(self) {

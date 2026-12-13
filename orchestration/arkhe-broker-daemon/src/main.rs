@@ -27,9 +27,10 @@ use arkhe_kernel::broker_sqlite::InitialKillSwitchMode;
 use arkhe_supervisor::WorkerSupervisor;
 use clap::Parser;
 use std::{
+    net::SocketAddr,
     path::PathBuf,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Parser)]
@@ -157,7 +158,7 @@ async fn main() {
             "arkhe-broker-daemon exited with error"
         );
     }
-    arkhe_telemetry::shutdown(telemetry).await;
+    telemetry.shutdown().await;
     if result.is_err() {
         std::process::exit(1);
     }
@@ -211,6 +212,41 @@ async fn run() -> Result<(), String> {
         .map_err(|e| format!("failed to read config {}: {e}", config_path.display()))?;
     let config: BrokerDaemonConfig =
         serde_json::from_str(&raw_cfg).map_err(|e| format!("invalid daemon config: {e}"))?;
+
+    let _ = arkhe_observability::prometheus_handle();
+    metrics::describe_counter!(
+        "arkhe_broker_jobs_total",
+        "Total de jobs processados pelo arkhe-broker-daemon por resultado."
+    );
+    metrics::describe_counter!(
+        "arkhe_broker_dispatch_errors_total",
+        "Total de erros de despacho no loop do arkhe-broker-daemon."
+    );
+    let metrics_addr: SocketAddr = std::env::var("ARKHE_BROKER_METRICS_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:9105".into())
+        .parse()
+        .map_err(|e| format!("ARKHE_BROKER_METRICS_ADDR inválido: {e}"))?;
+    let _metrics_task =
+        match arkhe_observability::spawn_metrics_http_server(metrics_addr, "arkhe-broker-daemon")
+            .await
+        {
+            Ok((addr, handle)) => {
+                tracing::info!(
+                    service = "arkhe-broker-daemon",
+                    metrics_addr = %addr,
+                    "Endpoint /metrics do arkhe-broker-daemon ativo"
+                );
+                Some(handle)
+            }
+            Err(err) => {
+                tracing::error!(
+                    service = "arkhe-broker-daemon",
+                    error = %err,
+                    "Erro ao iniciar endpoint /metrics do arkhe-broker-daemon"
+                );
+                None
+            }
+        };
 
     // 1. Verify OS UID isolation, credential directory permissions, sealed
     //    BarrierQualification digest, host kernel isolation, and KMS signer handle.
@@ -328,6 +364,7 @@ async fn run() -> Result<(), String> {
         Duration::from_millis(config.reconcile_interval_ms),
         shutdown_rx,
     );
+    supervisor.track("reconcile_task", reconcile_task);
 
     // 6. Run broker dispatch loop bound to UnifiedBrokerProvider & KMS signer.
     let daemon = BrokerDaemon::new_with_signer(
@@ -350,7 +387,6 @@ async fn run() -> Result<(), String> {
         let _ = shutdown_tx.send(true);
         supervisor.trigger_shutdown();
         let _ = supervisor.drain().await;
-        let _ = tokio::time::timeout(drain_timeout, reconcile_task).await;
         return Ok(());
     }
 
@@ -368,12 +404,17 @@ async fn run() -> Result<(), String> {
 
     loop {
         tokio::select! {
-            _ = arkhe_telemetry::shutdown_signal() => {
+            _ = &mut shutdown => {
                 let _ = shutdown_tx.send(true);
                 supervisor.trigger_shutdown();
                 break;
             }
-            res = daemon.process_one(unix_now()) => {
+            res = async {
+                let start = Instant::now();
+                let out = daemon.process_one(unix_now()).await;
+                (out, start.elapsed())
+            } => {
+                let (res, elapsed) = res;
                 match res {
                     Ok(ProcessOutcome::Idle) => {
                         dispatch_lease.beat();
@@ -383,6 +424,31 @@ async fn run() -> Result<(), String> {
                     Ok(outcome) => {
                         dispatch_lease.beat();
                         touch_heartbeat(heartbeat_file.as_deref());
+                        let outcome_label = match &outcome {
+                            ProcessOutcome::Idle => "idle",
+                            ProcessOutcome::BlockedByKillSwitch(_) => "blocked_kill_switch",
+                            ProcessOutcome::DeniedByGate { .. } => "denied_by_gate",
+                            ProcessOutcome::HeldByBarrier { .. } => "held_by_barrier",
+                            ProcessOutcome::Succeeded { .. } => "succeeded",
+                            ProcessOutcome::Uncertain { .. } => "uncertain",
+                        };
+                        metrics::counter!(
+                            "arkhe_broker_jobs_total",
+                            "service" => "arkhe-broker-daemon",
+                            "outcome" => outcome_label,
+                        )
+                        .increment(1);
+                        let rpc_status = if matches!(outcome, ProcessOutcome::Uncertain { .. }) {
+                            "error"
+                        } else {
+                            "ok"
+                        };
+                        arkhe_observability::record_rpc_request(
+                            "arkhe-broker-daemon",
+                            "process_job",
+                            rpc_status,
+                            elapsed,
+                        );
                         tracing::info!(
                             event = "job_processed",
                             outcome = ?outcome,
@@ -391,6 +457,17 @@ async fn run() -> Result<(), String> {
                     }
                     Err(err) => {
                         dispatch_lease.mark_unhealthy();
+                        metrics::counter!(
+                            "arkhe_broker_dispatch_errors_total",
+                            "service" => "arkhe-broker-daemon",
+                        )
+                        .increment(1);
+                        arkhe_observability::record_rpc_request(
+                            "arkhe-broker-daemon",
+                            "process_job",
+                            "error",
+                            elapsed,
+                        );
                         tracing::error!(
                             error = %err,
                             "arkhe-broker-daemon dispatch error"
@@ -411,7 +488,5 @@ async fn run() -> Result<(), String> {
             "arkhe-broker-daemon drain finished with warnings"
         );
     }
-
-    let _ = tokio::time::timeout(drain_timeout, reconcile_task).await;
     Ok(())
 }

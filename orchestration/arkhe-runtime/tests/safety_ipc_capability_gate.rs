@@ -96,7 +96,7 @@ fn fixture(
         evidence_refs: vec![source],
         operation: Some(CognitiveOperation::Analyze),
         classification: None,
-        confidence_bps: None,
+        confidence_bps: Some(9_500),
         uncertainty_note: None,
         execution_id: "exec-safety-ipc-1".into(),
     };
@@ -190,7 +190,7 @@ async fn runtime_authorizes_protected_intent_when_safety_daemon_grants_capabilit
     let (intent, worker, policy, evidence) =
         fixture("svc-runtime", WorkIntentType::Publish, "prod-policy");
 
-    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker);
+    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker).unwrap();
     let decision = runtime
         .authorize_protected_work(
             &evidence,
@@ -215,7 +215,7 @@ async fn runtime_authorizes_protected_intent_when_safety_daemon_grants_capabilit
         "prod-policy",
     );
     let denied_metrics =
-        arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&denied_worker);
+        arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&denied_worker).unwrap();
     let denied = runtime
         .authorize_protected_work(
             &denied_evidence,
@@ -259,7 +259,7 @@ async fn runtime_fails_closed_when_safety_daemon_is_unavailable_or_unconfigured(
             UnixSocketCapabilityChecker::new(missing_sock, Duration::from_millis(200)),
         )),
     };
-    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker);
+    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&worker).unwrap();
     let offline_decision = offline_runtime
         .authorize_protected_work(
             &evidence,

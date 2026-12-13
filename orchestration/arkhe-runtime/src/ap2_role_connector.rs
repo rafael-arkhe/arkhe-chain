@@ -690,6 +690,26 @@ impl Ap2RoleVerifier {
         Ok(verifier)
     }
 
+    pub fn with_pg_nonce_store(
+        config: Ap2RoleVerifierConfig,
+        nonce_store: PgAp2NonceStore,
+    ) -> Result<Self, String> {
+        Self::with_nonce_store(config, Arc::new(nonce_store))
+    }
+
+    pub fn with_nonce_store(
+        config: Ap2RoleVerifierConfig,
+        nonce_store: Arc<dyn Ap2NonceStore>,
+    ) -> Result<Self, String> {
+        Self::new_with_signer_and_store(
+            config.role_id,
+            Arc::new(InMemoryEd25519Signer::new(config.role_signing_key)),
+            config.trusted_issuer_keys,
+            config.trusted_checkout_keys,
+            nonce_store,
+        )
+    }
+
     pub fn with_challenge_ttl(mut self, ttl_secs: i64) -> Result<Self, String> {
         if ttl_secs <= 0 || ttl_secs > 3600 {
             return Err("challenge_ttl_secs must be between 1 and 3600".into());
