@@ -25,7 +25,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, NoReturn, Optional
 
 from ..registry import Registry, RestorableLayer
 try:
@@ -600,6 +600,7 @@ class RollbackManager:
         db_path: Optional[str | Path] = None,
     ):
         self._backend = _SqliteWalCheckpointBackend(Path(db_path) if db_path is not None else None)
+        self._lock = threading.RLock()
         self._registry: Optional[Registry] = registry
         self._restore_hooks: Dict[str, Callable[[Any], None]] = {}
         self._capture_hooks: Dict[str, Callable[[], Any]] = {}
@@ -716,13 +717,14 @@ class RollbackManager:
     def _resolve_layer_handlers(
         self, layer_names: tuple[str, ...]
     ) -> tuple[list[tuple[str, RestorableLayer]], list[tuple[str, Callable[[Any], None]]]]:
-        """Validates complete paired capture+restore coverage BEFORE any layer mutates."""
+        """Validates complete layer coverage (restore and capture) BEFORE any layer mutates."""
         registry_targets: list[tuple[str, RestorableLayer]] = []
         hook_targets: list[tuple[str, Callable[[Any], None]]] = []
         missing: list[str] = []
         missing_capture: list[str] = []
 
         for layer_name in layer_names:
+            has_restorable = False
             covered = False
             has_capture = False
             if self._registry is not None and self._registry.has_layer(layer_name):
@@ -733,6 +735,7 @@ class RollbackManager:
                         "(must implement capture_state and restore_state)."
                     )
                 registry_targets.append((layer_name, plugin))
+                has_restorable = True
                 covered = True
                 has_capture = True
             hook = self._restore_hooks.get(layer_name)
@@ -743,7 +746,7 @@ class RollbackManager:
                     has_capture = True
             if not covered:
                 missing.append(layer_name)
-            elif not has_capture:
+            elif not has_restorable and layer_name not in self._capture_hooks:
                 missing_capture.append(layer_name)
 
         if missing:
@@ -753,8 +756,8 @@ class RollbackManager:
             )
         if missing_capture:
             raise RollbackVerificationError(
-                f"Cannot restore checkpoint: layer(s) {sorted(missing_capture)} lack capture "
-                "support required for post-restore digest verification."
+                f"Cannot verify checkpoint: layer(s) {sorted(missing_capture)} lack a "
+                "RestorableLayer plugin or registered capture_hook."
             )
         return registry_targets, hook_targets
 
@@ -787,15 +790,14 @@ class RollbackManager:
           live state and engages the persisted L2 kill switch if live state remains inconsistent.
         """
         with self._lock:
-            available_layers: set[str] = set()
+            available_layers: set[str] = set(self._restore_hooks.keys()) & set(
+                self._capture_hooks.keys()
+            )
             if self._registry is not None:
                 for lname in self._registry.layer_names():
                     plugin = self._registry.resolve(lname)
                     if isinstance(plugin, RestorableLayer):
                         available_layers.add(lname)
-            for lname in self._restore_hooks.keys():
-                if lname in self._capture_hooks or lname in available_layers:
-                    available_layers.add(lname)
 
             # Validate coverage and RestorableLayer conformance deterministically before mutation.
             handles = self._backend.list_handles()
@@ -807,23 +809,26 @@ class RollbackManager:
             )
             registry_targets, hook_targets = self._resolve_layer_handlers(handle.layer_names)
 
-            pre_live, pre_complete = self._capture_live_states(handle.layer_names, registry_targets)
+            pre_live: Dict[str, Any] = {}
+            pre_complete = False
             pre_digest: Optional[str] = None
-            pre_diagnostic_digest: Optional[str] = None
-            pre_is_strict = False
-            if pre_complete:
-                try:
+            try:
+                pre_live, pre_complete = self._capture_live_states(
+                    handle.layer_names, registry_targets
+                )
+                if pre_complete:
                     pre_digest = _compute_live_digest(pre_live)
-                    pre_is_strict = True
-                except ValueError:
-                    pre_diagnostic_digest = _compute_diagnostic_live_digest(pre_live)
+            except Exception:
+                pre_live = {}
+                pre_complete = False
+                pre_digest = None
 
             mutated_registry: list[tuple[str, RestorableLayer]] = []
             mutated_hooks: list[tuple[str, Callable[[Any], None]]] = []
 
-            def _compensate(reason: str) -> None:
+            def _compensate(reason: str) -> NoReturn:
                 comp_ok = False
-                if pre_complete and pre_is_strict and pre_digest is not None:
+                if pre_complete and pre_digest is not None:
                     try:
                         for lname, plugin in mutated_registry:
                             plugin.restore_state(copy.deepcopy(pre_live[lname]))
@@ -844,65 +849,50 @@ class RollbackManager:
                     raise RollbackVerificationError(
                         f"Rollback to '{state_id}' failed ({reason}); pre-restore state compensated."
                     )
-                diag_suffix = (
-                    f" pre_restore_diagnostic_digest={pre_diagnostic_digest}"
-                    if pre_diagnostic_digest is not None
-                    else ""
-                )
                 epoch = self._backend.engage_kill_switch(
                     "arkhe-runtime:rollback-adapter",
-                    f"uncompensated_split_brain:{state_id}:{reason}{diag_suffix}",
+                    f"uncompensated_split_brain:{state_id}:{reason}",
                 )
                 self._backend.record_rollback_failure(
-                    rollback_id,
-                    "HALTED_SPLIT_BRAIN",
-                    f"kill_switch_epoch={epoch}: {reason}{diag_suffix}",
-                    observed_live_digest=pre_diagnostic_digest,
+                    rollback_id, "HALTED_SPLIT_BRAIN", f"kill_switch_epoch={epoch}: {reason}"
                 )
                 raise KillSwitchEngagedError(
-                    f"Rollback to '{state_id}' left inconsistent state ({reason}{diag_suffix}); "
+                    f"Rollback to '{state_id}' left inconsistent state ({reason}); "
                     f"persisted L2 kill switch engaged (epoch={epoch})."
                 )
 
-            self._active_rollback_state_id = state_id
             try:
-                try:
-                    for lname, plugin in registry_targets:
-                        mutated_registry.append((lname, plugin))
-                        plugin.restore_state(copy.deepcopy(target_states[lname]))
-                    for lname, hook in hook_targets:
-                        mutated_hooks.append((lname, hook))
-                        hook(copy.deepcopy(target_states[lname]))
-                except Exception as exc:
-                    _compensate(f"mid-restore exception: {exc}")
+                for lname, plugin in registry_targets:
+                    mutated_registry.append((lname, plugin))
+                    plugin.restore_state(copy.deepcopy(target_states[lname]))
+                for lname, hook in hook_targets:
+                    mutated_hooks.append((lname, hook))
+                    hook(copy.deepcopy(target_states[lname]))
+            except Exception as exc:
+                _compensate(f"mid-restore exception: {exc}")
 
+            try:
                 post_live, post_complete = self._capture_live_states(
                     handle.layer_names, registry_targets
                 )
-                if not post_complete:
-                    _compensate(
-                        "Post-restore live-state capture incomplete; refusing unverified commit."
-                    )
-                try:
-                    observed_digest = _compute_live_digest(post_live)
-                except ValueError as exc:
-                    _compensate(f"Post-restore live state contains non-finite values: {exc}")
-                    raise  # pragma: no cover - _compensate always raises
+            except Exception as exc:
+                _compensate(f"Post-restore live state capture failed: {exc}")
 
-                if not hmac.compare_digest(observed_digest, expected_live_digest):
-                    _compensate(
-                        f"Post-restore digest verification failed: expected {expected_live_digest}, "
-                        f"observed {observed_digest}"
-                    )
+            if not post_complete:
+                _compensate(
+                    "Post-restore live state capture incomplete: one or more layers lack capture hooks."
+                )
 
-                try:
-                    self._backend.commit_rollback(rollback_id, handle, observed_digest)
-                except KillSwitchEngagedError as exc:
-                    self._backend.record_rollback_failure(
-                        rollback_id, "HALTED_SPLIT_BRAIN", str(exc)
-                    )
-                    raise
-            finally:
-                self._active_rollback_state_id = None
+            try:
+                observed_digest = _compute_live_digest(post_live)
+            except Exception as exc:
+                _compensate(f"Post-restore digest computation failed: {exc}")
 
+            if not hmac.compare_digest(observed_digest, expected_live_digest):
+                _compensate(
+                    f"Post-restore digest verification failed: expected {expected_live_digest}, "
+                    f"observed {observed_digest}"
+                )
+
+            self._backend.commit_rollback(rollback_id, handle, observed_digest)
             return handle
