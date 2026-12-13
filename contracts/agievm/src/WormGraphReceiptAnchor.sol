@@ -9,8 +9,11 @@ contract WormGraphReceiptAnchor {
     error Unauthorized();
     error ZeroAddress();
     error ActionGateAlreadySet();
+    error CheckpointSubmitterAlreadySet();
     error InvalidReceiptHash();
     error DuplicateReceipt();
+    error InvalidCheckpoint();
+    error ConflictingCheckpoint();
 
     struct AnchoredReceipt {
         bytes32 receiptHash;
@@ -21,7 +24,22 @@ contract WormGraphReceiptAnchor {
         bytes32 mmrRoot;
     }
 
+    /// @notice Registro imutável de checkpoint MMR ancorado pelo `checkpointSubmitter`.
+    /// @dev Mantém exatamente 8 campos estáticos (256 bytes em ABI) compatíveis com
+    ///      `decode_checkpoint_record` em `evidence/arkhe-wormgraph/src/evm_anchor.rs`.
+    struct CheckpointRecord {
+        uint64 leafCount;
+        uint64 mmrSize;
+        bytes32 mmrRoot;
+        bytes32 profileDigest;
+        bytes32 coveredUpTo;
+        bytes32 actionGateReceiptHash;
+        uint64 anchoredAt;
+        address submitter;
+    }
+
     event ActionGateBound(address indexed actionGate);
+    event CheckpointSubmitterBound(address indexed checkpointSubmitter);
 
     event ReceiptAnchored(
         bytes32 indexed receiptHash,
@@ -32,8 +50,22 @@ contract WormGraphReceiptAnchor {
         bytes32 mmrRoot
     );
 
+    event CheckpointAnchored(
+        bytes32 indexed tenantIdHash,
+        bytes32 indexed streamIdHash,
+        uint64 indexed leafCount,
+        uint64 mmrSize,
+        bytes32 mmrRoot,
+        bytes32 profileDigest,
+        bytes32 coveredUpTo,
+        bytes32 actionGateReceiptHash,
+        uint64 anchoredAt,
+        address submitter
+    );
+
     address public immutable deployer;
     address public actionGate;
+    address public checkpointSubmitter;
     uint64 public sequence;
     bytes32 public latestReceiptHash;
     bytes32 public mmrRoot;
@@ -42,6 +74,7 @@ contract WormGraphReceiptAnchor {
     mapping(uint8 => bytes32) public peaks;
     mapping(uint64 => AnchoredReceipt) private _receiptsBySequence;
     mapping(bytes32 => uint64) public sequenceByReceiptHash;
+    mapping(bytes32 => CheckpointRecord) private _checkpoints;
 
     constructor(address actionGate_) {
         deployer = msg.sender;
@@ -59,6 +92,16 @@ contract WormGraphReceiptAnchor {
 
         actionGate = actionGate_;
         emit ActionGateBound(actionGate_);
+    }
+
+    /// @notice Vincula o endereço `checkpointSubmitter` autorizado uma única vez; restrito ao deployer.
+    function setCheckpointSubmitter(address checkpointSubmitter_) external {
+        if (msg.sender != deployer) revert Unauthorized();
+        if (checkpointSubmitter_ == address(0)) revert ZeroAddress();
+        if (checkpointSubmitter != address(0)) revert CheckpointSubmitterAlreadySet();
+
+        checkpointSubmitter = checkpointSubmitter_;
+        emit CheckpointSubmitterBound(checkpointSubmitter_);
     }
 
     /// @notice Ancora um recibo de execução aprovado exclusivamente a partir do `ActionGate`.
@@ -101,6 +144,80 @@ contract WormGraphReceiptAnchor {
     /// @notice Retorna o recibo ancorado para um número de sequência específico.
     function getReceipt(uint64 seq) external view returns (AnchoredReceipt memory) {
         return _receiptsBySequence[seq];
+    }
+
+    /// @notice Ancora um checkpoint MMR do WormGraph exclusivamente a partir do `checkpointSubmitter`.
+    /// @dev Reenvios idênticos são idempotentes sem emitir evento; conflitos para a mesma chave
+    ///      `(tenantIdHash, streamIdHash, leafCount)` revertem com `ConflictingCheckpoint`.
+    function anchorCheckpoint(
+        bytes32 tenantIdHash,
+        bytes32 streamIdHash,
+        uint64 leafCount,
+        uint64 mmrSize,
+        bytes32 checkpointMmrRoot,
+        bytes32 profileDigest,
+        bytes32 coveredUpTo,
+        bytes32 actionGateReceiptHash
+    ) external {
+        if (msg.sender != checkpointSubmitter || checkpointSubmitter == address(0)) {
+            revert Unauthorized();
+        }
+        if (
+            leafCount == 0 || mmrSize < leafCount || checkpointMmrRoot == bytes32(0)
+                || profileDigest == bytes32(0) || coveredUpTo == bytes32(0)
+        ) {
+            revert InvalidCheckpoint();
+        }
+
+        bytes32 key = keccak256(abi.encode(tenantIdHash, streamIdHash, leafCount));
+        CheckpointRecord storage existing = _checkpoints[key];
+        if (existing.leafCount != 0) {
+            if (
+                existing.mmrSize == mmrSize && existing.mmrRoot == checkpointMmrRoot
+                    && existing.profileDigest == profileDigest
+                    && existing.coveredUpTo == coveredUpTo
+                    && existing.actionGateReceiptHash == actionGateReceiptHash
+            ) {
+                return;
+            }
+            revert ConflictingCheckpoint();
+        }
+
+        // Conversão para uint64 segura porque block.timestamp cabe em uint64 por ~584 bilhões de anos.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 anchoredAt = uint64(block.timestamp);
+        _checkpoints[key] = CheckpointRecord({
+            leafCount: leafCount,
+            mmrSize: mmrSize,
+            mmrRoot: checkpointMmrRoot,
+            profileDigest: profileDigest,
+            coveredUpTo: coveredUpTo,
+            actionGateReceiptHash: actionGateReceiptHash,
+            anchoredAt: anchoredAt,
+            submitter: msg.sender
+        });
+
+        emit CheckpointAnchored(
+            tenantIdHash,
+            streamIdHash,
+            leafCount,
+            mmrSize,
+            checkpointMmrRoot,
+            profileDigest,
+            coveredUpTo,
+            actionGateReceiptHash,
+            anchoredAt,
+            msg.sender
+        );
+    }
+
+    /// @notice Retorna o checkpoint ancorado para `(tenantIdHash, streamIdHash, leafCount)`.
+    function getCheckpoint(bytes32 tenantIdHash, bytes32 streamIdHash, uint64 leafCount)
+        external
+        view
+        returns (CheckpointRecord memory)
+    {
+        return _checkpoints[keccak256(abi.encode(tenantIdHash, streamIdHash, leafCount))];
     }
 
     function _appendMmrLeaf(bytes32 leaf, uint64 leafIndex) private returns (bytes32 root) {

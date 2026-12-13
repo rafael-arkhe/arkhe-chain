@@ -24,6 +24,7 @@ from arkhe_runtime.gate import (
     SelfImprovementProposal,
     compute_weights_hash,
 )
+from arkhe_runtime.local_testing_authority import LocalAuthorityAdapter
 
 
 def _write_json(path: Path, data: dict) -> Path:
@@ -92,10 +93,11 @@ class IsolatedEvalRunnerTests(unittest.TestCase):
         self.assertEqual(receipt.metacognitive_profile["metacognitive_accuracy"], "pass")
         self.assertEqual(receipt.metacognitive_profile["error_recovery"], "pass")
 
-        gate = MetacognitiveGate(
+        gate = MetacognitiveGate.with_isolated_evaluator(
             initial_weights=self.w_parent,
             profile=GateProfile.EVALUATOR_LOCAL,
             trusted_evaluator_pubkeys=[self.eval_pub_hex],
+            authority_client=LocalAuthorityAdapter(initial_weights=self.w_parent),
         )
         proposal = SelfImprovementProposal(
             proposal_id="prop-good-1",
@@ -133,7 +135,7 @@ class IsolatedEvalRunnerTests(unittest.TestCase):
         self.assertEqual(receipt.metacognitive_profile["metacognitive_accuracy"], "fail")
         self.assertEqual(receipt.constraint_outcomes["heldout_non_regression"], "fail")
 
-        gate = MetacognitiveGate(
+        gate = MetacognitiveGate.with_isolated_evaluator(
             initial_weights=self.w_parent,
             profile=GateProfile.EVALUATOR_LOCAL,
             trusted_evaluator_pubkeys=[self.eval_pub_hex],
@@ -186,7 +188,7 @@ class IsolatedEvalRunnerTests(unittest.TestCase):
             heldout_suite=self.probes_path,
             private_key_hex=self.train_priv_hex,
         )
-        gate = MetacognitiveGate(
+        gate = MetacognitiveGate.with_isolated_evaluator(
             initial_weights=self.w_parent,
             profile=GateProfile.EVALUATOR_LOCAL,
             trusted_evaluator_pubkeys=[self.eval_pub_hex],
@@ -238,10 +240,11 @@ class IsolatedEvalRunnerTests(unittest.TestCase):
         )
         new_priv_hex, new_pub_hex = generate_evaluator_keypair()
         registry = EvaluatorKeyRegistry(trusted_pubkeys=[self.eval_pub_hex])
-        gate = MetacognitiveGate(
+        gate = MetacognitiveGate.with_isolated_evaluator(
             initial_weights=self.w_parent,
             profile=GateProfile.EVALUATOR_LOCAL,
             evaluator_key_registry=registry,
+            authority_client=LocalAuthorityAdapter(initial_weights=self.w_parent),
         )
 
         old_receipt = evaluate_checkpoints_and_sign(
