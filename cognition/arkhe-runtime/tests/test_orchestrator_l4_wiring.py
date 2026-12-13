@@ -154,6 +154,88 @@ def test_bridge_worker_surfaces_l4_gate_and_halts_on_gate_failure(monkeypatch):
     assert halted_resp["action"] == "HALT"
 
 
+def test_bridge_worker_verify_rsi_evidence_delegates_to_arkhe_ann_py(monkeypatch):
+    import sys
+    import types
+
+    class _FakeState:
+        accumulator_hash_hex = "a" * 64
+        winding_index = 7
+        invariant_roots = ["b" * 64, "c" * 64]
+
+    class _FakeBounds:
+        def __init__(
+            self,
+            max_weight_norm_fp,
+            max_loss_delta_fp,
+            min_entropy_fp,
+            max_entropy_fp,
+        ):
+            self.max_weight_norm_fp = max_weight_norm_fp
+            self.max_loss_delta_fp = max_loss_delta_fp
+            self.min_entropy_fp = min_entropy_fp
+            self.max_entropy_fp = max_entropy_fp
+
+    calls = []
+    fake_mod = types.ModuleType("arkhe_ann_py")
+    fake_mod.ConvergenceBounds = _FakeBounds
+
+    def _verify(bundle_json):
+        calls.append(("default", bundle_json, None))
+        return _FakeState()
+
+    def _verify_with_bounds(bundle_json, bounds):
+        calls.append(("bounds", bundle_json, bounds))
+        return _FakeState()
+
+    fake_mod.verify_rsi_evidence_bundle = _verify
+    fake_mod.verify_rsi_evidence_bundle_with_bounds = _verify_with_bounds
+    monkeypatch.setitem(sys.modules, "arkhe_ann_py", fake_mod)
+
+    resp = handle_request(
+        {
+            "op": "verify_rsi_evidence",
+            "bundle": {"schema_version": "arkhe.rsi.step_delta.v2", "steps": []},
+        }
+    )
+    assert resp["verified"] is True
+    assert resp["accumulator_hash"] == "a" * 64
+    assert resp["winding_index"] == 7
+    assert resp["invariant_roots_count"] == 2
+    assert calls[0][0] == "default"
+
+    resp_bounds = handle_request(
+        {
+            "op": "verify_rsi_evidence",
+            "bundle": {"schema_version": "arkhe.rsi.step_delta.v2", "steps": []},
+            "bounds": {
+                "max_weight_norm_fp": 1000,
+                "max_loss_delta_fp": 50,
+                "min_entropy_fp": 0,
+                "max_entropy_fp": 2000,
+            },
+        }
+    )
+    assert resp_bounds["verified"] is True
+    assert calls[1][0] == "bounds"
+    assert calls[1][2].max_weight_norm_fp == 1000
+
+
+def test_bridge_worker_verify_rsi_evidence_fails_closed_without_wheel(monkeypatch):
+    import sys
+
+    import pytest
+
+    monkeypatch.setitem(sys.modules, "arkhe_ann_py", None)
+    with pytest.raises(RuntimeError, match="arkhe-ann-py"):
+        handle_request(
+            {
+                "op": "verify_rsi_evidence",
+                "bundle": {"steps": []},
+            }
+        )
+
+
 def test_broker_service_surfaces_readonly_l4_gate_and_blocks_action_on_halt():
     class _AlwaysHaltAuthority(InterruptAuthority):
         def analyze_profile(self, profile):

@@ -649,3 +649,80 @@ def test_gate_preserves_rollback_error_when_authority_raises():
     assert decision.error is not None
     assert "authority crashed" in decision.error
     assert "restore crashed" in decision.error
+
+
+def test_gate_evaluate_readonly_checks_kill_switch_halt_latch_and_signal_without_rollback():
+    from arkhe_runtime.metacognition.interrupt import InterruptSignal
+
+    rollback_calls = 0
+    live = {"v": 99}
+
+    def restore_core(state):
+        nonlocal rollback_calls
+        rollback_calls += 1
+        live.update(state)
+
+    rollback_manager = RollbackManager(
+        restore_hooks={"core": restore_core},
+        capture_hooks={"core": lambda: dict(live)},
+    )
+    rollback_manager.save_checkpoint("cp1", {"core": {"v": 1}})
+
+    healthy_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.PASS,
+    )
+
+    # 1. Nominal readonly check passes without mutating state
+    gate = MetacognitiveGate(
+        interrupt_authority=InterruptAuthority(),
+        rollback_manager=rollback_manager,
+        trajectory_evaluator=_passing_evaluator(),
+    )
+    ok = gate.evaluate_readonly(healthy_profile, trajectory={"step": 1}, objective="ok")
+    assert ok.allowed is True
+    assert ok.action == "continue"
+    assert rollback_calls == 0
+
+    # 2. Halt latch engaged -> allowed=False, action="halt", no rollback
+    latched = gate.evaluate_readonly(
+        healthy_profile, trajectory={"step": 1}, objective="ok", halted=True
+    )
+    assert latched.allowed is False
+    assert latched.action == "halt"
+    assert rollback_calls == 0
+
+    # 3. Malformed InterruptSignal -> allowed=False, action="halt", no rollback
+    class InconsistentAuthority(InterruptAuthority):
+        def analyze_profile(self, profile):
+            return InterruptSignal(
+                requires_interrupt=False,
+                reason="contradictory",
+                suggested_action="halt",
+            )
+
+    bad_sig_gate = MetacognitiveGate(
+        interrupt_authority=InconsistentAuthority(),
+        rollback_manager=rollback_manager,
+        trajectory_evaluator=_passing_evaluator(),
+    )
+    bad_sig = bad_sig_gate.evaluate_readonly(
+        healthy_profile, trajectory={"step": 1}, objective="ok"
+    )
+    assert bad_sig.allowed is False
+    assert bad_sig.action == "halt"
+    assert rollback_calls == 0
+    assert live == {"v": 99}
+
+    # 4. Kill switch engaged -> both evaluate_readonly and enforce return halt without rollback
+    rollback_manager._backend.engage_kill_switch("test-op", "kill switch test")
+    ks_ro = gate.evaluate_readonly(healthy_profile, trajectory={"step": 1}, objective="ok")
+    assert ks_ro.allowed is False
+    assert ks_ro.action == "halt"
+    assert "kill switch" in ks_ro.reason.lower()
+
+    ks_enf = gate.enforce(healthy_profile, trajectory={"step": 1}, objective="ok")
+    assert ks_enf.allowed is False
+    assert ks_enf.action == "halt"
+    assert rollback_calls == 0
+    assert live == {"v": 99}

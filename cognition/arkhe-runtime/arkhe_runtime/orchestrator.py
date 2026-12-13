@@ -53,8 +53,36 @@ from arkhe_runtime.teleology.constraint_engine import (
     ConstraintEngine,
     VerificationOutcome,
 )
-from arkhe_runtime.teleology.evaluator import TrajectoryEvaluator, Verdict
+from arkhe_runtime.teleology.evaluator import TrajectoryEvaluator
 from arkhe_runtime.transition import MOTOR_ACTIONS, DisagreementCuriosity
+
+_MUTABLE_LAYER_NAMES: tuple[str, ...] = (
+    "affect",
+    "social",
+    "curiosity",
+    "projector",
+    "meta",
+    "self_model",
+    "cycle",
+)
+
+
+class _CallableRestorableLayer:
+    """Adapter exposing paired capture/restore callbacks as a RestorableLayer."""
+
+    def __init__(
+        self,
+        capture_fn: Callable[[], Any],
+        restore_fn: Callable[[Any], None],
+    ) -> None:
+        self._capture_fn = capture_fn
+        self._restore_fn = restore_fn
+
+    def capture_state(self) -> Any:
+        return self._capture_fn()
+
+    def restore_state(self, state: Any) -> None:
+        self._restore_fn(state)
 
 
 class _RuntimeSafetyConstraint:
@@ -132,6 +160,7 @@ class AgenticCognitiveCycle:
         self._halted: bool = False
         self._halt_reason: str | None = None
         self.registry = Registry()
+        self._register_mutable_layers(self.registry)
         self.registry.register("cognitive_cycle", self)
         self.agi_invariant_checker = agi_invariant_checker
 
@@ -161,7 +190,10 @@ class AgenticCognitiveCycle:
             )
         self.metacognitive_gate = self.l4_gate
         if self.rollback_manager is not None:
-            self._register_mutable_layer_hooks(self.rollback_manager)
+            if self.rollback_manager._registry is None:
+                self.rollback_manager._registry = self.registry
+            elif self.rollback_manager._registry is not self.registry:
+                self._register_mutable_layers(self.rollback_manager._registry)
 
     @property
     def halted(self) -> bool:
@@ -330,27 +362,23 @@ class AgenticCognitiveCycle:
         self._recent_vetoes = int(state["recent_vetoes"])
         self.step_index = int(state["step_index"])
 
-    def _register_mutable_layer_hooks(self, manager: RollbackManager) -> None:
-        manager.register_layer_hooks("affect", self._capture_affect, self._restore_affect)
-        manager.register_layer_hooks("social", self._capture_social, self._restore_social)
-        manager.register_layer_hooks("curiosity", self._capture_curiosity, self._restore_curiosity)
-        manager.register_layer_hooks("projector", self._capture_projector, self._restore_projector)
-        manager.register_layer_hooks("meta", self._capture_meta, self._restore_meta)
-        manager.register_layer_hooks(
-            "self_model", self._capture_self_model, self._restore_self_model
-        )
-        manager.register_layer_hooks("cycle", self._capture_cycle_state, self._restore_cycle_state)
+    def _register_mutable_layers(self, registry: Registry) -> None:
+        adapters = {
+            "affect": _CallableRestorableLayer(self._capture_affect, self._restore_affect),
+            "social": _CallableRestorableLayer(self._capture_social, self._restore_social),
+            "curiosity": _CallableRestorableLayer(self._capture_curiosity, self._restore_curiosity),
+            "projector": _CallableRestorableLayer(self._capture_projector, self._restore_projector),
+            "meta": _CallableRestorableLayer(self._capture_meta, self._restore_meta),
+            "self_model": _CallableRestorableLayer(
+                self._capture_self_model, self._restore_self_model
+            ),
+            "cycle": _CallableRestorableLayer(self._capture_cycle_state, self._restore_cycle_state),
+        }
+        for name, adapter in adapters.items():
+            registry.register(name, adapter)
 
     def _capture_all_layers(self) -> dict[str, Any]:
-        return {
-            "affect": self._capture_affect(),
-            "social": self._capture_social(),
-            "curiosity": self._capture_curiosity(),
-            "projector": self._capture_projector(),
-            "meta": self._capture_meta(),
-            "self_model": self._capture_self_model(),
-            "cycle": self._capture_cycle_state(),
-        }
+        return self.registry.capture_layers(_MUTABLE_LAYER_NAMES)
 
     def _build_l4_inputs(
         self,
@@ -391,9 +419,9 @@ class AgenticCognitiveCycle:
         profile: MetacognitiveProfile | None = None,
     ) -> dict[str, Any]:
         """
-        Evaluates L4 interrupt and teleological constraints without mutating
-        cycle state or invoking RollbackManager. Used by read-only bridge and
-        broker advisory endpoints.
+        Evaluates L4 kill-switch, halt-latch, interrupt, and teleological
+        constraints without mutating cycle state or invoking RollbackManager.
+        Delegates to the shared MetacognitiveGate.evaluate_readonly core.
         """
         if self._halted:
             reason = self._halt_reason or "Cycle halted by previous L4 halt."
@@ -469,65 +497,35 @@ class AgenticCognitiveCycle:
             return {
                 "allowed": False,
                 "action": "halt",
-                "reason": "Fail-closed halt: trajectory_evaluator must not be None.",
-                "error": "trajectory_evaluator must not be None.",
+                "reason": "Fail-closed halt: l4_gate must not be None.",
+                "error": "l4_gate must not be None.",
             }
-        try:
-            verdict = evaluator.evaluate(trajectory, objective)
-        except Exception as exc:
-            return {
-                "allowed": False,
-                "action": "halt",
-                "reason": f"Fail-closed halt: TrajectoryEvaluator raised an error: {exc}",
-                "error": str(exc),
-            }
-        if not isinstance(verdict, Verdict):
-            return {
-                "allowed": False,
-                "action": "halt",
-                "reason": f"Fail-closed halt: invalid verdict {verdict!r}.",
-                "error": f"Invalid verdict type: {type(verdict).__name__}",
-            }
-        if verdict.veto or verdict.outcome is not VerificationOutcome.PASS:
-            return {
-                "allowed": False,
-                "action": "rollback",
-                "reason": verdict.reason,
-                "error": None,
-            }
+        effective_profile, trajectory, objective = self._build_l4_inputs(decision, profile)
+        gate_decision = self.l4_gate.evaluate_readonly(
+            effective_profile,
+            trajectory,
+            objective,
+            halted=self._halted,
+        )
         return {
-            "allowed": True,
-            "action": "continue",
-            "reason": "L4 gate checks passed.",
-            "error": None,
+            "allowed": bool(gate_decision.allowed),
+            "action": gate_decision.action,
+            "reason": gate_decision.reason,
+            "error": gate_decision.error,
         }
 
     def capture_state(self) -> dict[str, Any]:
-        """Captures canonical JSON-serializable live state for RestorableLayer."""
+        """Captures complete canonical JSON-serializable live state for RestorableLayer."""
         return {
             "step_index": int(self.step_index),
-            "previous_latent": (
-                None
-                if self._previous_latent is None
-                else [float(x) for x in self._previous_latent.tolist()]
-            ),
-            "previous_action": self._previous_action,
-            "last_value": float(self._last_value),
-            "recent_vetoes": int(self._recent_vetoes),
-            "affect_arousal": float(self.affect.arousal),
-            "affect_valence": float(getattr(self.affect, "valence", 0.0)),
-            "meta_alpha": float(self.meta.alpha),
-            "meta_lr": float(self.meta.lr),
-            "meta_horizon": int(self.meta.horizon),
-            "meta_replay_capacity": int(
-                getattr(self.meta, "replay_capacity", self.projector.replay_capacity)
-            ),
-            "projector_lr": float(self.projector.lr),
-            "projector_replay_capacity": int(self.projector.replay_capacity),
+            "layers": self._capture_all_layers(),
         }
 
     def restore_state(self, state: dict[str, Any]) -> None:
         """Restores live cycle state from a verified checkpoint payload."""
+        if "layers" in state and isinstance(state["layers"], dict):
+            self.registry.restore_layers(state["layers"])
+            return
         self.step_index = int(state["step_index"])
         prev_latent = state.get("previous_latent")
         self._previous_latent = (
@@ -874,6 +872,7 @@ class AgenticCognitiveCycle:
                 trajectory=trajectory,
                 objective=objective,
                 checkpoint_id=checkpoint_id,
+                halted=self._halted,
             )
             if not gate_decision.allowed:
                 if gate_decision.action == "halt":
@@ -932,7 +931,7 @@ class AgenticCognitiveCycle:
             )
             lifelong = self.projector.propose_and_apply(
                 raw,
-                f"enc-{self.step_index}",
+                f"enc-{self.step_index}-{self._checkpoint_seq}",
                 reward=cycle_reward,
                 next_raw=raw_vector(predicted_next),
             )
@@ -1008,6 +1007,7 @@ class AgenticCognitiveCycle:
                 "ethics_intact": self.ethics.intact(),
             }
         except Exception as exc:
+            self._halted = True
             restored_cp = None
             rollback_err = None
             try:

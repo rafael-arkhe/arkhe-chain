@@ -123,6 +123,46 @@ def _handle_apply_restore(payload: dict) -> dict:
     }
 
 
+def _handle_verify_rsi_evidence(payload: dict) -> dict:
+    try:
+        import arkhe_ann_py  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError(
+            "arkhe_ann_py is unavailable in arkhe-runtime; build "
+            "rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py"
+        ) from exc
+
+    bundle = payload.get("bundle")
+    if isinstance(bundle, str):
+        bundle_json = bundle
+    elif isinstance(bundle, dict):
+        bundle_json = json.dumps(bundle, sort_keys=True, separators=(",", ":"))
+    else:
+        raise ValueError("bundle must be a JSON object or string")
+
+    bounds = payload.get("bounds")
+    if bounds is not None:
+        if not isinstance(bounds, dict):
+            raise ValueError("bounds must be a JSON object or null")
+        py_bounds = arkhe_ann_py.ConvergenceBounds(
+            max_weight_norm_fp=int(bounds["max_weight_norm_fp"]),
+            max_loss_delta_fp=int(bounds["max_loss_delta_fp"]),
+            min_entropy_fp=int(bounds["min_entropy_fp"]),
+            max_entropy_fp=int(bounds["max_entropy_fp"]),
+        )
+        state = arkhe_ann_py.verify_rsi_evidence_bundle_with_bounds(bundle_json, py_bounds)
+    else:
+        state = arkhe_ann_py.verify_rsi_evidence_bundle(bundle_json)
+
+    return {
+        "verified": True,
+        "accumulator_hash": str(state.accumulator_hash_hex),
+        "winding_index": int(state.winding_index),
+        "invariant_roots_count": len(state.invariant_roots),
+        "env_keys_seen": sorted(os.environ.keys()),
+    }
+
+
 def handle_request(payload: dict) -> dict:
     op = payload.get("op", "propose")
     if op == "propose":
@@ -131,6 +171,8 @@ def handle_request(payload: dict) -> dict:
         return _handle_snapshot_layers(payload)
     if op == "apply_restore":
         return _handle_apply_restore(payload)
+    if op == "verify_rsi_evidence":
+        return _handle_verify_rsi_evidence(payload)
     raise ValueError(f"unsupported bridge operation: {op!r}")
 
 
