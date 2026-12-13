@@ -524,7 +524,7 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
                 "missing host-signed telemetry attestation for Lean 4 formal gate".into(),
             )
         })?;
-        let _agi_metrics = attestation.payload.to_authorization_metrics();
+        let agi_metrics = attestation.payload.to_authorization_metrics();
         let cap_expires = u64::try_from(now).unwrap_or(0).saturating_add(1);
         let gate = ContainmentGate::with_capability_gate(
             resolver,
@@ -537,8 +537,6 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
         );
-        let agi_metrics =
-            arkhe_kernel::AgiAuthorizationMetrics::from_admitted_worker(&req.worker_record);
         let authorization_ref = match gate
             .authorize_routed_admitted(
                 &req.intent,

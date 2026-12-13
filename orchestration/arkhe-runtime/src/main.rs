@@ -1,6 +1,8 @@
 use arkhe_cognition_bridge::{BridgeConfig, PythonCognitionBridge};
 use arkhe_core::CanonicalEncode;
-use arkhe_kernel::{kill_switch_model::EStopState, ContainmentGate};
+use arkhe_kernel::{
+    kill_switch_model::EStopState, AgiGateBinding, ContainmentGate, UnixSocketCapabilityChecker,
+};
 use arkhe_runtime::{
     ap2_role_connector::build_ap2_role_router_from_env_strict,
     control_plane::{
@@ -187,13 +189,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let api_token_for_mount = token.clone();
     let actor_for_mount = actor.clone();
     let store_for_mount = store.clone();
+    let capability_checker = Arc::new(UnixSocketCapabilityChecker::from_env());
     let state = Arc::new(LiveState {
         runtime: Runtime {
             gate: ContainmentGate::with_capability_gate(
                 policy_resolver,
                 capability_gate,
                 EStopState::Nominal,
-            ),
+            )
+            .with_agi_gate_binding(AgiGateBinding::from_env_strict())
+            .with_capability_checker(capability_checker),
         },
         store,
         policy,
@@ -203,9 +208,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         dispatch: Some(dispatch_pipeline),
         cognition_bridge: Some(cognition_bridge),
         formal_verifier: Some(formal_verifier),
-        federation: None,
         telemetry_verifying_key: None,
-        latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
+        federation: None,
     });
     let app = build_router(state).merge(control_plane_routes);
 

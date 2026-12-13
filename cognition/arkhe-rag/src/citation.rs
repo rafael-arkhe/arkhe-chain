@@ -321,6 +321,10 @@ pub fn count_negations(text: &str) -> usize {
     count
 }
 
+pub fn has_negation_mismatch(claim: &str, evidence: &str) -> bool {
+    count_negations(claim) % 2 != count_negations(evidence) % 2
+}
+
 fn keyword_set(text: &str) -> HashSet<String> {
     tokenize(text)
         .into_iter()
@@ -454,10 +458,6 @@ fn has_antonym_inversion(premise: &str, hypothesis: &str) -> bool {
         }
     }
     false
-}
-
-fn has_negation_mismatch(hypothesis: &str, premise: &str) -> bool {
-    count_negations(hypothesis) % 2 != count_negations(premise) % 2
 }
 
 fn cross_encoder_features(premise: &str, hypothesis: &str) -> [f32; 8] {

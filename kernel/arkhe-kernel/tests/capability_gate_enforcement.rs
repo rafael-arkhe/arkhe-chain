@@ -454,7 +454,7 @@ async fn authorize_admitted_enforces_capability_gate_fail_closed() {
 #[tokio::test]
 async fn authorize_routed_admitted_enforces_capability_gate_with_explicit_now() {
     let (intent, worker, pol, evidence, route, human) = admitted_fixture(100, true);
-    let metrics = arkhe_kernel::agi_gate::AgiAuthorizationMetrics::from_admitted_worker(&worker);
+    let metrics = valid_agi_metrics();
 
     // No capability -> reject.
     let no_cap_gate = ContainmentGate::new(AllowPolicy {
