@@ -9,6 +9,7 @@ members = [
   "kernel/arkhe-kernel",
   "firmware/arkhe-safety-mcu",
   "kernel/arkhe-p2p-guard",
+  "kernel/arkhe-telemetry",
   "kernel/arkhe-consensus-core",
   "kernel/arkhe-chain",
 
