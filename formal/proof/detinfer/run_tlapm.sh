@@ -94,6 +94,10 @@ if [ "$STATUS" -eq 0 ] && grep -q "All .* obligations proved" "$SRC_DIR/tlapm.ou
   echo "[OK] $(grep -o 'All .* obligations proved' "$SRC_DIR/tlapm.out")"
   echo "     SpecSafety is machine-checked: THEOREM, non-bounded."
 else
+  if [ "$STATUS" -eq 0 ]; then
+    echo "[FAIL] tlapm exited 0, but tlapm.out did not confirm 'All .* obligations proved'." >&2
+    STATUS=1
+  fi
   echo "[FAIL] tlapm exit $STATUS. The first failing step is the map of what to"
   echo "       adjust; see README_tlapm.md for the two historical sticking points."
 fi
