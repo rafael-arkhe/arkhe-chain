@@ -4,7 +4,7 @@ use arkhe_kernel::{
     kill_switch_model::EStopState, AgiGateBinding, ContainmentGate, UnixSocketCapabilityChecker,
 };
 use arkhe_runtime::{
-    ap2_role_connector::{build_required_ap2_role_router_from_env, is_ap2_required_from_env},
+    ap2_role_connector::build_ap2_role_router_from_env,
     control_plane::{
         self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
         PgBrokerDispatchEnqueue,
@@ -214,8 +214,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let app = build_router(state).merge(control_plane_routes);
 
-    let ap2_required = is_ap2_required_from_env();
-    let app = match build_required_ap2_role_router_from_env(&api_token_for_mount, ap2_required)
+    let app = match build_ap2_role_router_from_env(&api_token_for_mount)
         .map_err(std::io::Error::other)?
     {
         Some((role_url, ap2_router)) => {

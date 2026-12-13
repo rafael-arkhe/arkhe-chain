@@ -620,5 +620,6 @@ pub mod http {
 
 #[cfg(feature = "axum")]
 pub use http::{
-    instrument, instrument_layers, instrument_with_service, metrics_handle, render_metrics,
+    instrument, instrument_layers, instrument_layers_with_service, instrument_with_service,
+    metrics_handle, render_metrics, trace_layer,
 };
