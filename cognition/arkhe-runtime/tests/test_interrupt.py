@@ -4,7 +4,7 @@ import threading
 from dataclasses import FrozenInstanceError
 from types import MappingProxyType
 import pytest
-from arkhe_runtime.registry import Registry
+from arkhe_runtime.registry import Registry, RestorableLayer
 from arkhe_runtime.metacognition import (
     CheckpointHandle,
     InterruptAuthority,

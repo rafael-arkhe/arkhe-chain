@@ -5,16 +5,84 @@ from __future__ import annotations
 import unittest
 
 import numpy as np
-
 from arkhe_runtime.gate import (
+    ForgettingAttestation,
     GateDecision,
     GatePolicy,
     MetacognitiveGate,
+    REJECTED_PAYLOAD_TOO_LARGE,
+    REJECTED_SIDECAR_UNAVAILABLE,
+    SIDECAR_SOCKET_ENV,
     SelfImprovementProposal,
+    SidecarGateClient,
     compute_weights_hash,
+    sign_forgetting_attestation,
 )
 from arkhe_runtime.lifelong import LifelongProjector
 from arkhe_runtime.metalearning import MetaController
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+)
+
+_TEST_EVAL_PRIV = Ed25519PrivateKey.generate()
+_TEST_EVAL_PRIV_HEX = _TEST_EVAL_PRIV.private_bytes(
+    Encoding.Raw, PrivateFormat.Raw, NoEncryption()
+).hex()
+_TEST_EVAL_PUB_HEX = _TEST_EVAL_PRIV.public_key().public_bytes_raw().hex()
+_TEST_SUITE_DIGEST = "a" * 64
+
+
+def _make_signed_receipt(
+    proposal_id: str,
+    weights_before: np.ndarray,
+    weights_after: np.ndarray,
+    *,
+    delta_norm: float,
+    budget_ratio: float,
+    forgetting_estimate: float,
+    priv_key_hex: str = _TEST_EVAL_PRIV_HEX,
+) -> EvaluationReceipt:
+    return sign_evaluation_receipt(
+        receipt_id=f"rcpt-{proposal_id}",
+        checkpoint_digest=compute_weights_hash(weights_after),
+        parent_digest=compute_weights_hash(weights_before),
+        delta_norm_e6=quantize_e6(delta_norm),
+        budget_ratio_e6=quantize_e6(budget_ratio),
+        forgetting_estimate_e6=quantize_e6(forgetting_estimate),
+        step_metrics=StepMetricsSummary(
+            weight_norm_e6=quantize_e6(float(np.linalg.norm(weights_after))),
+            loss_before_e6=1_000_000,
+            loss_after_e6=950_000,
+            loss_delta_e6=-50_000,
+            entropy_e6=500_000,
+        ),
+        metacognitive_profile={
+            "metacognitive_accuracy": "pass",
+            "error_recovery": "pass",
+        },
+        constraint_outcomes={"constitutional_safety": "pass"},
+        guardrail_policy_delta=GuardrailPolicyDeltaSummary(
+            previous_required_invariants=("constitutional_safety",),
+            proposed_required_invariants=("constitutional_safety",),
+            previous_min_quorum=2,
+            proposed_min_quorum=2,
+            weakens_rejecting_guardrail=False,
+        ),
+        constitutional_envelope=ConstitutionalEnvelopeSummary(
+            max_weight_delta_bps=500,
+            observed_weight_delta_bps=100,
+            allowed_capability_scope=("lifelong_projector.encoder",),
+            requested_capability_scope=("lifelong_projector.encoder",),
+            within_constitutional_bounds=True,
+        ),
+        benchmark_suite_digest=_TEST_SUITE_DIGEST,
+        evaluator_key_id="eval-test-key",
+        private_key_hex=priv_key_hex,
+        issued_at=1_765_000_000,
+    )
 
 
 def _make_valid_proposal(
@@ -27,9 +95,23 @@ def _make_valid_proposal(
     target_scope: str = "lifelong_projector.encoder",
     delta_norm: float | None = None,
     model_hash_before: str | None = None,
+    attach_receipt: bool = True,
 ) -> SelfImprovementProposal:
     weights_after = weights_before + step
     real_delta = float(np.linalg.norm(step))
+    receipt = None
+    if attach_receipt:
+        try:
+            receipt = _make_signed_receipt(
+                proposal_id,
+                weights_before,
+                weights_after,
+                delta_norm=real_delta,
+                budget_ratio=float(budget_ratio),
+                forgetting_estimate=float(forgetting_estimate),
+            )
+        except Exception:
+            receipt = None
     return SelfImprovementProposal(
         proposal_id=proposal_id,
         delta_norm=real_delta if delta_norm is None else delta_norm,
@@ -43,6 +125,7 @@ def _make_valid_proposal(
             else model_hash_before
         ),
         target_scope=target_scope,
+        evaluation_receipt=receipt,
     )
 
 
@@ -157,8 +240,10 @@ class GateInvariantsTests(unittest.TestCase):
         current = np.zeros(4, dtype=float)
         gate = MetacognitiveGate(
             max_delta_norm=5.0,
+            max_budget_ratio=1.0,
             max_cumulative_delta_norm=10.0,
             initial_weights=current,
+            forgetting_probe=lambda _before, _after: 0.01,
         )
         step = np.array([0.5, 0.0, 0.0, 0.0], dtype=float)
         approved_count = 0
@@ -182,7 +267,10 @@ class GateInvariantsTests(unittest.TestCase):
     def test_mg4_enforces_active_model_hash_predecessor_binding(self):
         w0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
         step = np.array([0.2, 0.0, 0.0, 0.0], dtype=float)
-        gate = MetacognitiveGate(initial_weights=w0)
+        gate = MetacognitiveGate(
+            initial_weights=w0,
+            forgetting_probe=lambda _before, _after: 0.01,
+        )
         h0 = compute_weights_hash(w0)
         self.assertEqual(gate.active_model_hash, h0)
 
@@ -218,7 +306,10 @@ class GateInvariantsTests(unittest.TestCase):
     def test_mg5_prevents_replay_of_proposal_id_and_superseded_predecessor(self):
         w0 = np.array([0.0, 1.0, 0.0, 0.0], dtype=float)
         step = np.array([0.25, 0.0, 0.0, 0.0], dtype=float)
-        gate = MetacognitiveGate(initial_weights=w0)
+        gate = MetacognitiveGate(
+            initial_weights=w0,
+            forgetting_probe=lambda _before, _after: 0.01,
+        )
 
         first = _make_valid_proposal("mg5-p1", w0, step)
         d1 = gate.evaluate_proposal(first)
@@ -295,7 +386,11 @@ class GateInvariantsTests(unittest.TestCase):
             max_delta_norm: float = 5.0,
             step_vec: np.ndarray = step,
         ) -> GateDecision:
-            g = MetacognitiveGate(max_delta_norm=max_delta_norm, initial_weights=w0)
+            g = MetacognitiveGate(
+                max_delta_norm=max_delta_norm,
+                initial_weights=w0,
+                forgetting_probe=lambda _before, _after: 0.01,
+            )
             p = _make_valid_proposal(
                 proposal_id,
                 w0,
@@ -329,6 +424,114 @@ class GateInvariantsTests(unittest.TestCase):
         self.assertEqual(decision.status, "REJECTED_INVALID_METRICS")
         self.assertTrue(_is_sha256_hex(decision.proof_hash))
 
+    def test_falsified_zero_budget_ratio_is_rejected_from_cumulative_budget(self):
+        current = np.zeros(4, dtype=float)
+        gate = MetacognitiveGate(
+            max_delta_norm=5.0,
+            max_budget_ratio=0.8,
+            max_cumulative_delta_norm=10.0,
+            initial_weights=current,
+            forgetting_probe=lambda _before, _after: 0.01,
+        )
+        step = np.array([4.0, 0.0, 0.0, 0.0], dtype=float)
+        # 2 passos de 4.0 consomem 8.0 / 10.0 = 0.8 (no limite)
+        for idx in range(2):
+            p = _make_valid_proposal(f"budget-ok-{idx}", current, step, budget_ratio=0.0)
+            d = gate.evaluate_proposal(p)
+            self.assertTrue(d.approved)
+            current = current + step
+
+        # 3o passo eleva razão real para 9.0 / 10.0 = 0.9 > 0.8 mesmo com budget_ratio=0.0 falsificado
+        overflow_step = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
+        p_spoofed = _make_valid_proposal("budget-spoof", current, overflow_step, budget_ratio=0.0)
+        d_spoofed = gate.evaluate_proposal(p_spoofed)
+        self.assertFalse(d_spoofed.approved)
+        self.assertEqual(d_spoofed.status, "REJECTED_BUDGET_EXHAUSTED")
+
+    def test_unverified_forgetting_fails_closed_by_default(self):
+        w0 = np.zeros(4, dtype=float)
+        step = np.array([0.5, 0.0, 0.0, 0.0], dtype=float)
+        gate = MetacognitiveGate(initial_weights=w0)
+        proposal = _make_valid_proposal("unverified-forgetting", w0, step, forgetting_estimate=0.0)
+        decision = gate.evaluate_proposal(proposal)
+        self.assertFalse(decision.approved)
+        self.assertEqual(decision.status, "REJECTED_UNVERIFIED_FORGETTING")
+
+    def test_falsified_zero_forgetting_rejected_by_gate_probe(self):
+        w0 = np.zeros(4, dtype=float)
+        step = np.array([0.5, 0.0, 0.0, 0.0], dtype=float)
+        gate = MetacognitiveGate(
+            max_forgetting_tolerance=0.15,
+            initial_weights=w0,
+            forgetting_probe=lambda _before, _after: 0.42,
+        )
+        proposal = _make_valid_proposal("spoofed-forgetting", w0, step, forgetting_estimate=0.0)
+        decision = gate.evaluate_proposal(proposal)
+        self.assertFalse(decision.approved)
+        self.assertEqual(decision.status, "REJECTED_CATASTROPHIC_FORGETTING_RISK")
+
+    def test_forgetting_attestation_hmac_verification(self):
+        w0 = np.zeros(4, dtype=float)
+        step = np.array([0.5, 0.0, 0.0, 0.0], dtype=float)
+        w1 = w0 + step
+        secret = b"arkhe-test-forgetting-hmac-key"
+        gate = MetacognitiveGate(
+            max_forgetting_tolerance=0.15,
+            initial_weights=w0,
+            forgetting_attestation_key=secret,
+        )
+
+        # Sem atestado -> falha fechada
+        p_missing = _make_valid_proposal("att-missing", w0, step, forgetting_estimate=0.0)
+        self.assertEqual(
+            gate.evaluate_proposal(p_missing).status,
+            "REJECTED_UNVERIFIED_FORGETTING",
+        )
+
+        # Atestado adulterado -> falha fechada
+        bad_att = ForgettingAttestation(
+            proposal_id="att-bad",
+            model_hash_before=compute_weights_hash(w0),
+            model_hash_after=compute_weights_hash(w1),
+            forgetting_estimate=0.01,
+            signature_hex="0" * 64,
+        )
+        p_bad = _make_valid_proposal("att-bad", w0, step, forgetting_estimate=0.0)
+        p_bad.forgetting_attestation = bad_att
+        self.assertEqual(
+            gate.evaluate_proposal(p_bad).status,
+            "REJECTED_UNVERIFIED_FORGETTING",
+        )
+
+        # Atestado válido acima do limiar -> REJECTED_CATASTROPHIC_FORGETTING_RISK mesmo com 0.0 declarado
+        high_att = sign_forgetting_attestation(
+            secret,
+            proposal_id="att-high",
+            model_hash_before=compute_weights_hash(w0),
+            model_hash_after=compute_weights_hash(w1),
+            forgetting_estimate=0.30,
+        )
+        p_high = _make_valid_proposal("att-high", w0, step, forgetting_estimate=0.0)
+        p_high.forgetting_attestation = high_att
+        self.assertEqual(
+            gate.evaluate_proposal(p_high).status,
+            "REJECTED_CATASTROPHIC_FORGETTING_RISK",
+        )
+
+        # Atestado válido dentro do limiar -> AUTHORIZED_FOR_INTEGRATION
+        ok_att = sign_forgetting_attestation(
+            secret,
+            proposal_id="att-ok",
+            model_hash_before=compute_weights_hash(w0),
+            model_hash_after=compute_weights_hash(w1),
+            forgetting_estimate=0.05,
+        )
+        p_ok = _make_valid_proposal("att-ok", w0, step, forgetting_estimate=0.0)
+        p_ok.forgetting_attestation = ok_att
+        d_ok = gate.evaluate_proposal(p_ok)
+        self.assertTrue(d_ok.approved)
+        self.assertEqual(d_ok.status, "AUTHORIZED_FOR_INTEGRATION")
+
     def test_lifelong_projector_and_metacontroller_integration(self):
         projector = LifelongProjector(seed=7)
         result = projector.propose_and_apply(
@@ -353,6 +556,17 @@ class GateInvariantsTests(unittest.TestCase):
         self.assertGreaterEqual(approved_increases, 2)
         self.assertGreater(controller.replay_capacity, 32)
 
+    def test_metacontroller_high_error_threshold_is_configurable(self):
+        self.assertAlmostEqual(MetaController.HIGH_ERROR_THRESHOLD, 0.25)
+        strict_controller = MetaController(high_error_threshold=0.5)
+        proposed = False
+        for _ in range(10):
+            out = strict_controller.reflect(prediction_error=0.35, action_regret=1.0)
+            if out["structural"]["proposed"]:
+                proposed = True
+        self.assertFalse(proposed)
+        self.assertEqual(strict_controller.replay_capacity, 32)
+
     def test_capture_and_restore_state_preserves_lineage_and_mg6_policy_immutability(self):
         w0 = np.array([1.0, 0.5, -0.5, 0.25], dtype=float)
         step1 = np.array([0.1, 0.0, 0.0, 0.0], dtype=float)
@@ -361,6 +575,7 @@ class GateInvariantsTests(unittest.TestCase):
             max_delta_norm=2.5,
             max_cumulative_delta_norm=5.0,
             initial_weights=w0,
+            forgetting_probe=lambda _before, _after: 0.01,
         )
 
         # Apply first update and capture snapshot
@@ -396,6 +611,205 @@ class GateInvariantsTests(unittest.TestCase):
         with self.assertRaises(AttributeError):
             gate.restore_state(tampered)
         self.assertEqual(gate.policy.max_delta_norm, 2.5)
+
+
+def _find_governance_sidecar_binary() -> Path | None:
+    repo_root = Path(__file__).resolve().parents[3]
+    for profile in ("debug", "release"):
+        candidate = repo_root / "target" / profile / "governance-sidecar"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _wait_for_socket(sock_path: Path, timeout_secs: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout_secs
+    while time.monotonic() < deadline:
+        if sock_path.exists():
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(0.2)
+                    s.connect(str(sock_path))
+                    return True
+            except OSError:
+                pass
+        time.sleep(0.05)
+    return False
+
+
+class SidecarGateClientTests(unittest.TestCase):
+    def test_fail_closed_on_missing_socket_timeout_disconnect_malformed_and_oversized(self):
+        w0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
+        step = np.array([0.1, 0.0, 0.0, 0.0], dtype=float)
+        proposal = _make_valid_proposal("transport-1", w0, step)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1. Missing socket -> fail-closed rejected decision, never raises
+            missing_client = SidecarGateClient(
+                Path(tmpdir) / "does-not-exist.sock",
+                initial_weights=w0,
+                timeout_secs=0.2,
+            )
+            d_missing = missing_client.evaluate_proposal(proposal)
+            self.assertIsInstance(d_missing, GateDecision)
+            self.assertFalse(d_missing.approved)
+            self.assertEqual(d_missing.status, REJECTED_SIDECAR_UNAVAILABLE)
+            self.assertTrue(_is_sha256_hex(d_missing.proof_hash))
+
+            # 2. Abrupt disconnect (EOF without response)
+            eof_sock = Path(tmpdir) / "eof.sock"
+            eof_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            eof_srv.bind(str(eof_sock))
+            eof_srv.listen(4)
+
+            def _serve_eof():
+                for _ in range(2):
+                    try:
+                        conn, _ = eof_srv.accept()
+                        conn.close()
+                    except OSError:
+                        break
+
+            t_eof = threading.Thread(target=_serve_eof, daemon=True)
+            t_eof.start()
+            eof_client = SidecarGateClient(eof_sock, initial_weights=w0, timeout_secs=0.5)
+            d_eof = eof_client.evaluate_proposal(proposal)
+            eof_srv.close()
+            t_eof.join(timeout=1.0)
+            self.assertFalse(d_eof.approved)
+            self.assertEqual(d_eof.status, REJECTED_SIDECAR_UNAVAILABLE)
+            self.assertTrue(_is_sha256_hex(d_eof.proof_hash))
+
+            # 3. Malformed JSON response
+            bad_sock = Path(tmpdir) / "malformed.sock"
+            bad_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            bad_srv.bind(str(bad_sock))
+            bad_srv.listen(4)
+
+            def _serve_malformed():
+                for _ in range(2):
+                    try:
+                        conn, _ = bad_srv.accept()
+                        conn.recv(4096)
+                        conn.sendall(b"{not-valid-json\n")
+                        conn.close()
+                    except OSError:
+                        break
+
+            t_bad = threading.Thread(target=_serve_malformed, daemon=True)
+            t_bad.start()
+            bad_client = SidecarGateClient(bad_sock, initial_weights=w0, timeout_secs=0.5)
+            d_bad = bad_client.evaluate_proposal(proposal)
+            bad_srv.close()
+            t_bad.join(timeout=1.0)
+            self.assertFalse(d_bad.approved)
+            self.assertEqual(d_bad.status, REJECTED_SIDECAR_UNAVAILABLE)
+            self.assertTrue(_is_sha256_hex(d_bad.proof_hash))
+
+            # 4. Timeout
+            slow_sock = Path(tmpdir) / "slow.sock"
+            slow_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            slow_srv.bind(str(slow_sock))
+            slow_srv.listen(4)
+            release_slow = threading.Event()
+
+            def _serve_slow():
+                for _ in range(2):
+                    try:
+                        conn, _ = slow_srv.accept()
+                        release_slow.wait(timeout=1.0)
+                        conn.close()
+                    except OSError:
+                        break
+
+            t_slow = threading.Thread(target=_serve_slow, daemon=True)
+            t_slow.start()
+            slow_client = SidecarGateClient(slow_sock, initial_weights=w0, timeout_secs=0.05)
+            d_slow = slow_client.evaluate_proposal(proposal)
+            release_slow.set()
+            slow_srv.close()
+            t_slow.join(timeout=1.0)
+            self.assertFalse(d_slow.approved)
+            self.assertEqual(d_slow.status, REJECTED_SIDECAR_UNAVAILABLE)
+            self.assertTrue(_is_sha256_hex(d_slow.proof_hash))
+
+            # 5. Oversized payload rejected before exhausting sidecar memory
+            tiny_limit_client = SidecarGateClient(
+                Path(tmpdir) / "unused.sock",
+                initial_weights=w0,
+                max_payload_bytes=256,
+            )
+            big_w = np.zeros(512, dtype=float)
+            big_prop = _make_valid_proposal("transport-big", big_w, np.zeros(512, dtype=float))
+            d_big = tiny_limit_client.evaluate_proposal(big_prop)
+            self.assertFalse(d_big.approved)
+            self.assertEqual(d_big.status, REJECTED_PAYLOAD_TOO_LARGE)
+            self.assertTrue(_is_sha256_hex(d_big.proof_hash))
+
+    def test_sidecar_backed_projector_and_metacontroller_integration(self):
+        env_sock = os.environ.get(SIDECAR_SOCKET_ENV)
+        proc = None
+        tmpdir_ctx = None
+        if env_sock:
+            sock_path = Path(env_sock)
+        else:
+            sidecar_bin = _find_governance_sidecar_binary()
+            if sidecar_bin is None:
+                self.skipTest("governance-sidecar binary not built and ARKHE_GOVERNANCE_SIDECAR_SOCKET unset")
+            tmpdir_ctx = tempfile.TemporaryDirectory()
+            sock_path = Path(tmpdir_ctx.name) / "sidecar.sock"
+            ledger_path = Path(tmpdir_ctx.name) / "audit.ndjson"
+            proc = subprocess.Popen(
+                [str(sidecar_bin), "--socket", str(sock_path), "--ledger", str(ledger_path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self.assertTrue(_wait_for_socket(sock_path, timeout_secs=5.0), "sidecar failed to bind socket")
+
+        try:
+            projector = LifelongProjector(seed=7)
+            sidecar_proj_gate = SidecarGateClient(
+                sock_path,
+                initial_weights=projector._encoder_weights(),
+            )
+            projector.gate = sidecar_proj_gate
+            result = projector.propose_and_apply(
+                np.array([0.3, 0.4, 0.2, 0.5], dtype=float),
+                "sidecar-enc-1",
+                reward=0.75,
+            )
+            self.assertTrue(result["applied"])
+            self.assertEqual(result["status"], "AUTHORIZED_FOR_INTEGRATION")
+            self.assertTrue(_is_sha256_hex(result["proof_hash"]))
+            self.assertEqual(sidecar_proj_gate.active_model_hash, result["model_hash_after"])
+            self.assertEqual(len(sidecar_proj_gate.ledger), 1)
+
+            controller = MetaController()
+            sidecar_meta_gate = SidecarGateClient(
+                sock_path,
+                initial_weights=controller._state_vector(),
+            )
+            controller.gate = sidecar_meta_gate
+            approved_increases = 0
+            for _ in range(15):
+                out = controller.reflect(prediction_error=0.35, action_regret=1.0)
+                if out["structural"]["proposed"]:
+                    self.assertTrue(out["structural"]["applied"])
+                    self.assertEqual(out["structural"]["status"], "AUTHORIZED_FOR_INTEGRATION")
+                    self.assertTrue(_is_sha256_hex(out["structural"]["proof_hash"]))
+                    approved_increases += 1
+            self.assertGreaterEqual(approved_increases, 2)
+            self.assertGreater(controller.replay_capacity, 32)
+            self.assertGreater(len(sidecar_meta_gate.ledger), 2)
+        finally:
+            if proc is not None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            if tmpdir_ctx is not None:
+                tmpdir_ctx.cleanup()
 
 
 if __name__ == "__main__":

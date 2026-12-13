@@ -1,8 +1,8 @@
 use arkhe_metacognition::{
     compute_weights_hash as rust_compute_weights_hash, GateDecision as RustGateDecision, GateError,
     GatePolicy as RustGatePolicy, GateProposal as RustGateProposal, GateStateSnapshot,
-    LedgerEntry as RustLedgerEntry, MetacognitiveGate as RustMetacognitiveGate, WeightSnapshot,
-    WeightTensor, DEFAULT_ALLOWED_SCOPES, FORBIDDEN_AUTHORITY_TOKENS, REJECTED_AUTHORITY_VIOLATION,
+    LedgerEntry as RustLedgerEntry, MetacognitiveGate as RustMetacognitiveGate, WeightPayload,
+    DEFAULT_ALLOWED_SCOPES, FORBIDDEN_AUTHORITY_TOKENS, REJECTED_AUTHORITY_VIOLATION,
 };
 use pyo3::exceptions::{PyAttributeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -54,24 +54,22 @@ fn extract_float_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
     Ok(values)
 }
 
-fn extract_tensor(obj: &Bound<'_, PyAny>) -> PyResult<WeightTensor> {
+fn extract_tensor_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
     if let Ok(tup) = obj.downcast::<PyTuple>() {
         if tup.len() == 2 {
             let first = tup.get_item(0)?;
             let second = tup.get_item(1)?;
             if !first.is_instance_of::<PyString>() && !first.is_instance_of::<PyBytes>() {
-                if let Ok(shape) = first.extract::<Vec<usize>>() {
-                    let data = extract_float_vec(&second)?;
-                    return Ok(WeightTensor::new(shape, data));
+                if let Ok(_shape) = first.extract::<Vec<usize>>() {
+                    return extract_float_vec(&second);
                 }
             }
         }
     }
-    let data = extract_float_vec(obj)?;
-    Ok(WeightTensor::from_vec(data))
+    extract_float_vec(obj)
 }
 
-fn extract_weight_snapshot(obj: &Bound<'_, PyAny>) -> PyResult<WeightSnapshot> {
+fn extract_weight_payload(obj: &Bound<'_, PyAny>) -> PyResult<WeightPayload> {
     if obj.is_none()
         || obj.is_instance_of::<PyBool>()
         || obj.is_instance_of::<PyString>()
@@ -87,13 +85,13 @@ fn extract_weight_snapshot(obj: &Bound<'_, PyAny>) -> PyResult<WeightSnapshot> {
             let key: String = k
                 .extract()
                 .map_err(|_| PyValueError::new_err("invalid weight mapping key: expected str"))?;
-            let tensor = extract_tensor(&v)?;
+            let tensor = extract_tensor_vec(&v)?;
             map.insert(key, tensor);
         }
-        return Ok(WeightSnapshot::Mapping(map));
+        return Ok(WeightPayload::Map(map));
     }
-    let tensor = extract_tensor(obj)?;
-    Ok(WeightSnapshot::Array(tensor))
+    let tensor = extract_tensor_vec(obj)?;
+    Ok(WeightPayload::Vector(tensor))
 }
 
 fn extract_allowed_scopes(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<String>> {
@@ -181,8 +179,8 @@ impl PyGatePolicy {
             max_budget,
             max_forgetting,
             max_cumulative,
-            scopes,
             tol,
+            scopes,
         )
         .map_err(gate_error_to_py)?;
         Ok(Self { inner })
@@ -316,7 +314,7 @@ pub struct PyLedgerEntry {
 #[pymethods]
 impl PyLedgerEntry {
     #[getter]
-    fn sequence(&self) -> u64 {
+    fn sequence(&self) -> usize {
         self.inner.sequence
     }
 
@@ -416,7 +414,7 @@ impl PyMetacognitiveGate {
             delta_tolerance,
         )?;
         let weights_snapshot = match initial_weights {
-            Some(w) if !w.is_none() => Some(extract_weight_snapshot(w)?),
+            Some(w) if !w.is_none() => Some(extract_weight_payload(w)?),
             _ => None,
         };
         let model_hash = match initial_model_hash {
@@ -511,11 +509,11 @@ impl PyMetacognitiveGate {
         target_scope: Option<String>,
     ) -> PyResult<PyGateDecision> {
         let wb = match weights_before {
-            Some(w) if !w.is_none() => Some(extract_weight_snapshot(w)?),
+            Some(w) if !w.is_none() => Some(extract_weight_payload(w)?),
             _ => None,
         };
         let wa = match weights_after {
-            Some(w) if !w.is_none() => Some(extract_weight_snapshot(w)?),
+            Some(w) if !w.is_none() => Some(extract_weight_payload(w)?),
             _ => None,
         };
         let proposal = RustGateProposal {
@@ -543,8 +541,8 @@ impl PyMetacognitiveGate {
         PyGateDecision {
             inner: self.inner.record_invalid_proposal(
                 invalid_snapshot_json,
-                proposal_id,
-                target_scope,
+                proposal_id.as_deref(),
+                target_scope.as_deref(),
             ),
         }
     }
@@ -699,7 +697,7 @@ impl PyMetacognitiveGate {
                     "sequence inválido no ledger restaurado",
                 ));
             }
-            let sequence: u64 = seq_obj
+            let sequence: usize = seq_obj
                 .extract()
                 .map_err(|_| PyValueError::new_err("sequence inválido no ledger restaurado"))?;
             let proposal_id: Option<String> = entry_map.get_item("proposal_id")?.extract()?;
@@ -760,8 +758,8 @@ impl PyMetacognitiveGate {
 
 #[pyfunction]
 fn compute_weights_hash(weights: &Bound<'_, PyAny>) -> PyResult<String> {
-    let snapshot = extract_weight_snapshot(weights)?;
-    rust_compute_weights_hash(&snapshot).map_err(gate_error_to_py)
+    let payload = extract_weight_payload(weights)?;
+    rust_compute_weights_hash(&payload).map_err(gate_error_to_py)
 }
 
 #[pymodule]

@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub const CHECKER_ZK: &str = "arkhe/spdx23-obligations/v2-zk";
-pub const MAX_SBOM_BYTES: usize = 512 * 1024;
+pub const MAX_SBOM_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 const SBOM_ISSUER_DOMAIN: &[u8] = b"AKG:LICENSE:SBOM-ISSUER:v1\0";
 
@@ -29,6 +29,17 @@ pub struct SpdxZkGuestInput {
     pub sbom_issuer_signature_hex: String,
     pub policy_registry: SignedLicensePolicyRegistry,
     pub policy: LicensePolicy,
+}
+
+/// Encode `SpdxZkGuestInput` using self-describing JSON so `skip_serializing_if`
+/// optional fields on `LicensePolicy` round-trip reliably across host and guest.
+pub fn encode_guest_input(input: &SpdxZkGuestInput) -> Result<Vec<u8>, &'static str> {
+    serde_json::to_vec(input).map_err(|_| "failed to encode ZK guest input")
+}
+
+/// Decode `SpdxZkGuestInput` inside the zkVM guest.
+pub fn decode_guest_input(bytes: &[u8]) -> Result<SpdxZkGuestInput, &'static str> {
+    serde_json::from_slice(bytes).map_err(|_| "failed to decode SpdxZkGuestInput")
 }
 
 #[derive(Deserialize)]
@@ -156,7 +167,7 @@ pub fn evaluate_spdx_document(
         || doc.creation_info.created.trim().is_empty()
         || doc.document_describes.len() != 1
         || doc.packages.is_empty()
-        || doc.packages.len() > 256
+        || doc.packages.len() > 4096
         || doc.files.len() > 4096
         || !doc.snippets.is_empty()
         || !doc.external_document_refs.is_empty()

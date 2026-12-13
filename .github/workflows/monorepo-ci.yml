@@ -22,6 +22,7 @@ jobs:
       rust_core: ${{ steps.filter.outputs.rust_core }}
       rust_p2p: ${{ steps.filter.outputs.rust_p2p }}
       rust_os: ${{ steps.filter.outputs.rust_os }}
+      rust_isolated: ${{ steps.filter.outputs.rust_isolated }}
       lean_formal: ${{ steps.filter.outputs.lean_formal }}
       python_runtime: ${{ steps.filter.outputs.python_runtime }}
     steps:
@@ -37,6 +38,7 @@ jobs:
             echo "rust_core=true" >> "$GITHUB_OUTPUT"
             echo "rust_p2p=true" >> "$GITHUB_OUTPUT"
             echo "rust_os=true" >> "$GITHUB_OUTPUT"
+            echo "rust_isolated=true" >> "$GITHUB_OUTPUT"
             echo "lean_formal=true" >> "$GITHUB_OUTPUT"
             echo "python_runtime=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -55,6 +57,7 @@ jobs:
           echo "rust_core=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|kernel/|governance/|verification/|evidence/|cognition/|orchestration/|storage/|work/|barrier/|state/|probes/|config/architecture\.json)')" >> "$GITHUB_OUTPUT"
           echo "rust_p2p=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|p2p/)')" >> "$GITHUB_OUTPUT"
           echo "rust_os=$(check_match '^(\.gitmodules|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|os$|os/|evidence/arkhe-wormgraph/)')" >> "$GITHUB_OUTPUT"
+          echo "rust_isolated=$(check_match '^(apps/arkhe-shmup/backend/|arkhe-verify-self-demo/|integration/arkhe-kya/|integration/arkhe-ritual/|integrations/superapp-pilot/|verification/c2pa-sidecar/|verification/crates/arkhe-verify-core/|kernel/|governance/|evidence/|.github/workflows/monorepo-ci\.yml)')" >> "$GITHUB_OUTPUT"
           echo "lean_formal=$(check_match '^formal/lean-llm-agi/')" >> "$GITHUB_OUTPUT"
           echo "python_runtime=$(check_match '^(cognition/arkhe-runtime/|cognition/arkhe-metacognition/|cognition/arkhe-metacognition-py/|scripts/|tools/)')" >> "$GITHUB_OUTPUT"
 
@@ -228,6 +231,43 @@ jobs:
             -p arkhe-ai-core \
             -p arkhe-crypto-sharing
           cargo test --locked -p arkhe-os-wormgraph --test inv_os_03
+
+  rust-isolated-workspaces:
+    name: Rust — Workspaces Isolados (${{ matrix.workspace }})
+    needs: [detect-changes]
+    if: needs.detect-changes.outputs.rust_isolated == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        workspace:
+          - apps/arkhe-shmup/backend
+          - arkhe-verify-self-demo
+          - integration/arkhe-kya
+          - integration/arkhe-ritual
+          - integrations/superapp-pilot
+          - verification/c2pa-sidecar
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configurar Rust 1.100.1
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
+        with:
+          toolchain: "1.100.1"
+          enable-sccache: "true"
+      - name: Compilar e testar workspace isolado
+        working-directory: ${{ matrix.workspace }}
+        run: |
+          set -euo pipefail
+          if [[ -f Cargo.lock ]]; then
+            cargo check --locked --workspace
+            cargo test --locked --workspace
+          else
+            cargo check --workspace
+            cargo test --workspace
+          fi
 
   lean-formal:
     name: Lean 4 — Provas Formais (formal/lean-llm-agi/)
