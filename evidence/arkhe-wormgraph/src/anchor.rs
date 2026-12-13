@@ -518,8 +518,16 @@ impl SignedCheckpoint {
         let Some(ref ts_trust) = trust.timestamp_authority else {
             return Ok(());
         };
-        let require_cms =
-            ts_trust.require_rfc3161_cms || !ts_trust.pinned_tsa_root_certs_der_hex.is_empty();
+        let require_cms = if cfg!(feature = "dev-insecure-anchors") {
+            ts_trust.require_rfc3161_cms || !ts_trust.pinned_tsa_root_certs_der_hex.is_empty()
+        } else {
+            if !ts_trust.require_rfc3161_cms {
+                return Err(AnchorError(
+                    "FAIL_CLOSED: require_rfc3161_cms=false is rejected in production builds (requires dev-insecure-anchors feature)".into(),
+                ));
+            }
+            true
+        };
         if require_cms && ts_trust.pinned_tsa_root_certs_der_hex.is_empty() {
             return Err(AnchorError(
                 "RFC 3161 CMS policy requires pinned TSA root X.509 certificates".into(),
@@ -587,6 +595,7 @@ impl SignedCheckpoint {
                 key.verify_strict(&self.witness_signing_bytes(*timestamp), &sig)
                     .map_err(|_| AnchorError("witness cosignature rejected".into()))
             }
+            #[cfg(feature = "dev-insecure-anchors")]
             TimestampProof::Rfc3161Token {
                 tsa_id,
                 token_der_hex,
@@ -632,6 +641,10 @@ impl SignedCheckpoint {
                         .map_err(|_| AnchorError("RFC 3161 TSA signature rejected".into()))
                 }
             }
+            #[cfg(not(feature = "dev-insecure-anchors"))]
+            TimestampProof::Rfc3161Token { .. } => Err(AnchorError(
+                "FAIL_CLOSED: legacy Ed25519-only RFC 3161 DER fallback is disabled in production builds (requires dev-insecure-anchors feature)".into(),
+            )),
             TimestampProof::Rfc3161CmsToken {
                 tsa_id,
                 token_der_hex,
@@ -924,6 +937,7 @@ mod tests {
         assert!(checkpoint.verify(&binding(), &trust()).is_err());
     }
 
+    #[cfg(feature = "dev-insecure-anchors")]
     #[test]
     fn rfc3161_timestamp_token_verifies_and_rejects_tampering() {
         let tsa_key = SigningKey::from_bytes(&[88u8; 32]);
@@ -987,6 +1001,7 @@ mod tests {
         assert!(bad_cp.verify(&binding(), &t).is_err());
     }
 
+    #[cfg(feature = "dev-insecure-anchors")]
     #[test]
     fn witness_cosignature_verifies_and_rejects_untrusted_witness() {
         let witness_key = SigningKey::from_bytes(&[89u8; 32]);

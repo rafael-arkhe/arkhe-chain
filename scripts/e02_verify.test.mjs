@@ -483,3 +483,121 @@ test('a negative result never claims verification', () => {
   assert.equal(result.outcome, 'NOT_VERIFIABLE');
   assert.match(result.statement, /^Não verificável \(DATASET_INVALID\)/);
 });
+
+test('strict quorum mode verifies Ed25519 signatures and multi-RPC finalized slot agreement', async () => {
+  const { newSigner, publicAddress, sha256, transaction } = await import('./e01_solana_transport.mjs');
+  const { QUORUM_RECEIPT_SCHEMA } = await import('./e02_verify.mjs');
+  const signer = newSigner();
+  const realPayer = publicAddress(signer);
+  const blockhash = base58(Buffer.alloc(32, 7));
+  const state = scenario();
+
+  const anchorTx = transaction(signer, blockhash, Buffer.from(state.anchorMemo, 'ascii'));
+  const refMemo = encodeReference({
+    opId: blake3Hex(state.items[1].opIdPreimage),
+    leafHash: mmr.leafHash(state.leaves[1]).toString('hex'),
+    root: state.rootHex,
+    n: 3,
+    anchorRef: anchorTx.signature,
+  });
+  const refTx = transaction(signer, blockhash, Buffer.from(refMemo, 'ascii'));
+
+  const mkSignedReceipt = (tx, memoText, slot) => ({
+    slot,
+    meta: { err: null, fee: 5000 },
+    transaction: {
+      signatures: [tx.signature],
+      message: {
+        recentBlockhash: blockhash,
+        accountKeys: [realPayer, MEMO],
+        header: { numRequiredSignatures: 1, numReadonlySignedAccounts: 0, numReadonlyUnsignedAccounts: 1 },
+        instructions: [{ programIdIndex: 1, accounts: [0], data: base58(Buffer.from(memoText, 'ascii')) }],
+      },
+    },
+  });
+  const mkBundle = (rec, sig) => {
+    const digest = sha256(Buffer.from(JSON.stringify(rec), 'utf8'));
+    return {
+      schema: QUORUM_RECEIPT_SCHEMA,
+      cluster: 'mainnet-beta',
+      commitment: 'finalized',
+      quorum_threshold: 2,
+      receipt: rec,
+      quorum_attestations: [
+        { endpoint: 'https://rpc-1.example.com', slot: rec.slot, confirmation_status: 'finalized', signature: sig, receipt_sha256: digest },
+        { endpoint: 'https://rpc-2.example.com', slot: rec.slot, confirmation_status: 'finalized', signature: sig, receipt_sha256: digest },
+      ],
+    };
+  };
+
+  const anchorRec = mkSignedReceipt(anchorTx, state.anchorMemo, 500);
+  const refRec = mkSignedReceipt(refTx, refMemo, 501);
+  const anchorBundle = mkBundle(anchorRec, anchorTx.signature);
+  const refBundle = mkBundle(refRec, refTx.signature);
+
+  const ok = verifyReference({
+    signature: refTx.signature,
+    receipt: refBundle,
+    anchorReceipt: anchorBundle,
+    datasetText: state.datasetText,
+    cluster: 'mainnet-beta',
+    requireAuthenticatedQuorum: true,
+  });
+  assert.equal(ok.outcome, 'VERIFIED');
+
+  // Unauthenticated single-RPC receipt rejected in strict mode.
+  const singleRes = verifyReference({
+    signature: refTx.signature,
+    receipt: refRec,
+    anchorReceipt: anchorRec,
+    datasetText: state.datasetText,
+    cluster: 'mainnet-beta',
+    requireAuthenticatedQuorum: true,
+  });
+  assert.equal(singleRes.reason, 'UNAUTHENTICATED_RPC_RECEIPT');
+
+  // Slot mismatch across RPC providers rejected.
+  const badSlot = structuredClone(refBundle);
+  badSlot.quorum_attestations[1].slot = 999;
+  assert.equal(
+    verifyReference({
+      signature: refTx.signature,
+      receipt: badSlot,
+      anchorReceipt: anchorBundle,
+      datasetText: state.datasetText,
+      cluster: 'mainnet-beta',
+      requireAuthenticatedQuorum: true,
+    }).reason,
+    'QUORUM_SLOT_MISMATCH',
+  );
+
+  // Confirmed-only (non-finalized) bundle rejected.
+  const notFinalized = structuredClone(refBundle);
+  notFinalized.quorum_attestations[0].confirmation_status = 'confirmed';
+  assert.equal(
+    verifyReference({
+      signature: refTx.signature,
+      receipt: notFinalized,
+      anchorReceipt: anchorBundle,
+      datasetText: state.datasetText,
+      cluster: 'mainnet-beta',
+      requireAuthenticatedQuorum: true,
+    }).reason,
+    'NOT_FINALIZED',
+  );
+
+  // Forged Ed25519 signature rejected.
+  const forged = structuredClone(refRec);
+  forged.transaction.message.recentBlockhash = base58(Buffer.alloc(32, 9));
+  assert.equal(
+    verifyReference({
+      signature: refTx.signature,
+      receipt: mkBundle(forged, refTx.signature),
+      anchorReceipt: anchorBundle,
+      datasetText: state.datasetText,
+      cluster: 'mainnet-beta',
+      requireAuthenticatedQuorum: true,
+    }).reason,
+    'SIGNATURE_INVALID',
+  );
+});

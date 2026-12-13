@@ -1,9 +1,19 @@
+use base64::Engine;
+use sha2::{Digest, Sha256};
+
 use crate::error::ChainError;
 use crate::ethereum::post_json_authenticated;
 use arkhe_verify_core::anchor_attestation::{AnchorAttestation, AnchorChain, AnchorTrustPolicy};
 
 pub const BTC_OP_RETURN_LEN: usize = 37;
 const PREFIX: &[u8; 5] = b"ARKHE";
+
+/// Upper bound on raw Bitcoin transaction size accepted by offline SPV verification.
+pub const MAX_BITCOIN_TX_BYTES: usize = 100 * 1024;
+/// Upper bound on Merkle inclusion branch depth (2^32 transactions per block).
+pub const MAX_MERKLE_BRANCH_DEPTH: usize = 32;
+/// Upper bound on Bitcoin header chain length to bound CPU and memory during verification.
+pub const MAX_HEADER_CHAIN_DEPTH: usize = 256;
 
 pub fn btc_op_return(state_root: &[u8; 32]) -> [u8; 37] {
     let mut out = [0u8; BTC_OP_RETURN_LEN];
@@ -20,6 +30,433 @@ pub fn check_btc_op_return(bytes: &[u8], state_root: &[u8; 32]) -> Result<[u8; 3
         return Err(ChainError::InvalidAnchorPrefix);
     }
     Ok(expected)
+}
+
+/// Double-SHA256 as used by Bitcoin transaction IDs, Merkle trees, and block headers.
+pub fn double_sha256(data: &[u8]) -> [u8; 32] {
+    let first = Sha256::digest(data);
+    let second = Sha256::digest(first);
+    second.into()
+}
+
+/// Compute a Bitcoin Merkle root from a transaction hash (internal byte order),
+/// its sibling branch, and its 0-based index within the block.
+pub fn compute_btc_merkle_root(
+    txid: [u8; 32],
+    branch: &[[u8; 32]],
+    mut index: u32,
+) -> Result<[u8; 32], ChainError> {
+    if branch.len() > MAX_MERKLE_BRANCH_DEPTH {
+        return Err(ChainError::BitcoinProof("merkle_branch_too_deep"));
+    }
+    let mut current = txid;
+    for sibling in branch {
+        let mut combined = [0u8; 64];
+        if index & 1 == 0 {
+            combined[..32].copy_from_slice(&current);
+            combined[32..].copy_from_slice(sibling);
+        } else {
+            combined[..32].copy_from_slice(sibling);
+            combined[32..].copy_from_slice(&current);
+        }
+        current = double_sha256(&combined);
+        index >>= 1;
+    }
+    if index != 0 {
+        return Err(ChainError::BitcoinProof("tx_index_out_of_range"));
+    }
+    Ok(current)
+}
+
+/// Build a Merkle inclusion branch for `tx_index` from the list of internal-order txids in a block.
+pub fn build_btc_merkle_branch(
+    txids: &[[u8; 32]],
+    tx_index: usize,
+) -> Result<Vec<[u8; 32]>, ChainError> {
+    if txids.is_empty() || tx_index >= txids.len() {
+        return Err(ChainError::BitcoinProof("tx_index_out_of_range"));
+    }
+    let mut level = txids.to_vec();
+    let mut idx = tx_index;
+    let mut branch = Vec::new();
+    while level.len() > 1 {
+        if branch.len() >= MAX_MERKLE_BRANCH_DEPTH {
+            return Err(ChainError::BitcoinProof("merkle_branch_too_deep"));
+        }
+        let sibling_idx = if idx.is_multiple_of(2) {
+            if idx + 1 < level.len() {
+                idx + 1
+            } else {
+                idx
+            }
+        } else {
+            idx - 1
+        };
+        branch.push(level[sibling_idx]);
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        for pair in level.chunks(2) {
+            let left = pair[0];
+            let right = if pair.len() == 2 { pair[1] } else { pair[0] };
+            let mut combined = [0u8; 64];
+            combined[..32].copy_from_slice(&left);
+            combined[32..].copy_from_slice(&right);
+            next.push(double_sha256(&combined));
+        }
+        level = next;
+        idx /= 2;
+    }
+    Ok(branch)
+}
+
+/// Decode Bitcoin compact PoW target (`nBits`) into a 32-byte big-endian target.
+fn compact_bits_to_target_be(bits: u32) -> Result<[u8; 32], ChainError> {
+    let exponent = (bits >> 24) as usize;
+    let mantissa = bits & 0x007f_ffff;
+    // Reject zero target, negative sign bit, or overflow past 256 bits.
+    if mantissa == 0 || (bits & 0x0080_0000) != 0 || exponent == 0 || exponent > 32 {
+        return Err(ChainError::BitcoinProof("invalid_pow_bits"));
+    }
+    let mut target = [0u8; 32];
+    if exponent <= 3 {
+        let shifted = mantissa >> (8 * (3 - exponent));
+        target[29] = ((shifted >> 16) & 0xff) as u8;
+        target[30] = ((shifted >> 8) & 0xff) as u8;
+        target[31] = (shifted & 0xff) as u8;
+    } else {
+        let start = 32 - exponent;
+        if start + 3 > 32 {
+            return Err(ChainError::BitcoinProof("invalid_pow_bits"));
+        }
+        target[start] = ((mantissa >> 16) & 0xff) as u8;
+        target[start + 1] = ((mantissa >> 8) & 0xff) as u8;
+        target[start + 2] = (mantissa & 0xff) as u8;
+    }
+    Ok(target)
+}
+
+fn verify_header_pow(header: &[u8; 80]) -> Result<[u8; 32], ChainError> {
+    let bits = u32::from_le_bytes(
+        header[72..76]
+            .try_into()
+            .map_err(|_| ChainError::BitcoinProof("invalid_header"))?,
+    );
+    let target_be = compact_bits_to_target_be(bits)?;
+    let hash_le = double_sha256(header);
+    let mut hash_be = hash_le;
+    hash_be.reverse();
+    if hash_be > target_be {
+        return Err(ChainError::BitcoinProof("pow_target_not_met"));
+    }
+    Ok(hash_le)
+}
+
+/// Offline SPV inclusion proof for an `ARKHE` Bitcoin `OP_RETURN` anchor transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchorProof {
+    pub raw_tx: Vec<u8>,
+    /// Internal byte-order double-SHA256 of `raw_tx`.
+    pub txid: [u8; 32],
+    pub merkle_branch: Vec<[u8; 32]>,
+    pub tx_index: u32,
+    /// Chained 80-byte Bitcoin block headers starting with the block containing `txid`.
+    pub headers: Vec<[u8; 80]>,
+    pub confirmations: u32,
+}
+
+impl AnchorProof {
+    /// Verify the `OP_RETURN` payload, transaction ID, Merkle inclusion branch, header chain
+    /// continuity, proof-of-work targets, and minimum confirmation depth offline.
+    pub fn verify(&self, state_root: &[u8; 32], min_confirmations: u32) -> Result<(), ChainError> {
+        if min_confirmations == 0 {
+            return Err(ChainError::BitcoinProof("min_confirmations_zero"));
+        }
+        if self.raw_tx.is_empty() || self.raw_tx.len() > MAX_BITCOIN_TX_BYTES {
+            return Err(ChainError::BitcoinProof("tx_size_out_of_bounds"));
+        }
+        if self.merkle_branch.len() > MAX_MERKLE_BRANCH_DEPTH {
+            return Err(ChainError::BitcoinProof("merkle_branch_too_deep"));
+        }
+        if self.headers.is_empty() || self.headers.len() > MAX_HEADER_CHAIN_DEPTH {
+            return Err(ChainError::BitcoinProof("header_chain_out_of_bounds"));
+        }
+        if self.confirmations < min_confirmations
+            || self.headers.len() < min_confirmations as usize
+            || self.headers.len() as u32 != self.confirmations
+        {
+            return Err(ChainError::BitcoinProof("insufficient_confirmations"));
+        }
+
+        // Verify the exact OP_RETURN script (`OP_RETURN` 0x6a + `OP_PUSHBYTES_37` 0x25 + 37-byte payload).
+        let payload = btc_op_return(state_root);
+        let mut expected_script = [0u8; 2 + BTC_OP_RETURN_LEN];
+        expected_script[0] = 0x6a;
+        expected_script[1] = BTC_OP_RETURN_LEN as u8;
+        expected_script[2..].copy_from_slice(&payload);
+        if !self
+            .raw_tx
+            .windows(expected_script.len())
+            .any(|w| w == expected_script)
+        {
+            return Err(ChainError::InvalidAnchorPrefix);
+        }
+
+        // Verify transaction ID matches raw transaction bytes.
+        let computed_txid = double_sha256(&self.raw_tx);
+        if computed_txid != self.txid {
+            return Err(ChainError::BitcoinProof("txid_mismatch"));
+        }
+
+        // Verify Merkle inclusion against the first header's merkle_root (bytes 36..68).
+        let merkle_root = compute_btc_merkle_root(self.txid, &self.merkle_branch, self.tx_index)?;
+        if self.headers[0][36..68] != merkle_root {
+            return Err(ChainError::BitcoinProof("merkle_root_mismatch"));
+        }
+
+        // Verify PoW target and prev_block_hash continuity across the entire header chain.
+        let mut prev_hash = verify_header_pow(&self.headers[0])?;
+        for header in &self.headers[1..] {
+            if header[4..36] != prev_hash {
+                return Err(ChainError::BitcoinProof("header_chain_broken"));
+            }
+            prev_hash = verify_header_pow(header)?;
+        }
+
+        Ok(())
+    }
+}
+
+/// Transport responsible for broadcasting a 37-byte `ARKHE` `OP_RETURN` anchor transaction
+/// to Bitcoin and returning an offline-verifiable SPV [`AnchorProof`].
+pub trait BitcoinAnchorTransport {
+    fn broadcast_op_return(
+        &self,
+        op_return: &[u8; BTC_OP_RETURN_LEN],
+        min_confirmations: u32,
+    ) -> Result<AnchorProof, ChainError>;
+}
+
+/// Explicit offline opt-in transport that performs no network I/O and fails closed.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AbsentBitcoinTransport;
+
+impl BitcoinAnchorTransport for AbsentBitcoinTransport {
+    fn broadcast_op_return(
+        &self,
+        _op_return: &[u8; BTC_OP_RETURN_LEN],
+        _min_confirmations: u32,
+    ) -> Result<AnchorProof, ChainError> {
+        Err(ChainError::RpcAbsent)
+    }
+}
+
+/// Bitcoin Core JSON-RPC transport supporting bearer, basic, or API-key authentication and
+/// optional custom TLS root CA certificates.
+#[derive(Debug, Clone)]
+pub struct HttpBitcoinRpc {
+    pub endpoint: String,
+    pub auth: Option<RpcAuth>,
+    pub custom_root_ca_pem: Option<Vec<u8>>,
+}
+
+impl HttpBitcoinRpc {
+    pub fn new(endpoint: impl Into<String>) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            auth: None,
+            custom_root_ca_pem: None,
+        }
+    }
+
+    pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
+        self.auth = Some(RpcAuth::Bearer(token.into()));
+        self
+    }
+
+    pub fn with_basic_auth(mut self, username: &str, password: &str) -> Self {
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
+        self.auth = Some(RpcAuth::ApiKey {
+            header: "Authorization".to_string(),
+            value: format!("Basic {encoded}"),
+        });
+        self
+    }
+
+    pub fn with_api_key(mut self, header: impl Into<String>, value: impl Into<String>) -> Self {
+        self.auth = Some(RpcAuth::ApiKey {
+            header: header.into(),
+            value: value.into(),
+        });
+        self
+    }
+
+    pub fn with_root_ca_pem(mut self, pem: Vec<u8>) -> Self {
+        self.custom_root_ca_pem = Some(pem);
+        self
+    }
+
+    fn rpc(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, ChainError> {
+        let body = serde_json::json!({
+            "jsonrpc": "1.0",
+            "id": "arkhe",
+            "method": method,
+            "params": params,
+        })
+        .to_string();
+        let raw = post_json_with_config(
+            &self.endpoint,
+            &body,
+            self.auth.as_ref(),
+            self.custom_root_ca_pem.as_deref(),
+        )?;
+        let value: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|_| ChainError::RpcUnavailable)?;
+        if value.get("error").is_some_and(|err| !err.is_null()) {
+            return Err(ChainError::RpcUnavailable);
+        }
+        value
+            .get("result")
+            .cloned()
+            .ok_or(ChainError::RpcUnavailable)
+    }
+}
+
+fn decode_display_hash32(hex_str: &str) -> Result<[u8; 32], ChainError> {
+    let raw = hex::decode(hex_str).map_err(|_| ChainError::BitcoinProof("invalid_hash_hex"))?;
+    let mut bytes: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| ChainError::BitcoinProof("invalid_hash_length"))?;
+    bytes.reverse();
+    Ok(bytes)
+}
+
+impl BitcoinAnchorTransport for HttpBitcoinRpc {
+    fn broadcast_op_return(
+        &self,
+        op_return: &[u8; BTC_OP_RETURN_LEN],
+        min_confirmations: u32,
+    ) -> Result<AnchorProof, ChainError> {
+        if min_confirmations == 0 || min_confirmations as usize > MAX_HEADER_CHAIN_DEPTH {
+            return Err(ChainError::BitcoinProof("header_chain_out_of_bounds"));
+        }
+        let data_hex = hex::encode(op_return);
+        let unsigned_hex = self
+            .rpc(
+                "createrawtransaction",
+                serde_json::json!([[], [{"data": data_hex}]]),
+            )?
+            .as_str()
+            .ok_or(ChainError::RpcUnavailable)?
+            .to_string();
+
+        let funded = self.rpc("fundrawtransaction", serde_json::json!([unsigned_hex]))?;
+        let funded_hex = funded
+            .get("hex")
+            .and_then(|v| v.as_str())
+            .ok_or(ChainError::RpcUnavailable)?;
+
+        let signed = self.rpc(
+            "signrawtransactionwithwallet",
+            serde_json::json!([funded_hex]),
+        )?;
+        if !signed
+            .get("complete")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            return Err(ChainError::BitcoinProof("incomplete_signature"));
+        }
+        let signed_hex = signed
+            .get("hex")
+            .and_then(|v| v.as_str())
+            .ok_or(ChainError::RpcUnavailable)?;
+        let raw_tx =
+            hex::decode(signed_hex).map_err(|_| ChainError::BitcoinProof("invalid_tx_hex"))?;
+        if raw_tx.is_empty() || raw_tx.len() > MAX_BITCOIN_TX_BYTES {
+            return Err(ChainError::BitcoinProof("tx_size_out_of_bounds"));
+        }
+
+        let txid_hex = self
+            .rpc("sendrawtransaction", serde_json::json!([signed_hex]))?
+            .as_str()
+            .ok_or(ChainError::RpcUnavailable)?
+            .to_string();
+        let txid = decode_display_hash32(&txid_hex)?;
+
+        let tx_info = self.rpc("getrawtransaction", serde_json::json!([txid_hex, true]))?;
+        let blockhash = tx_info
+            .get("blockhash")
+            .and_then(|v| v.as_str())
+            .ok_or(ChainError::BitcoinProof("unconfirmed_transaction"))?
+            .to_string();
+        let confirmations = tx_info
+            .get("confirmations")
+            .and_then(|v| v.as_u64())
+            .ok_or(ChainError::BitcoinProof("insufficient_confirmations"))?
+            as u32;
+        if confirmations < min_confirmations {
+            return Err(ChainError::BitcoinProof("insufficient_confirmations"));
+        }
+
+        let block = self.rpc("getblock", serde_json::json!([blockhash, 1]))?;
+        let tx_list = block
+            .get("tx")
+            .and_then(|v| v.as_array())
+            .ok_or(ChainError::BitcoinProof("missing_block_txs"))?;
+        let mut txids = Vec::with_capacity(tx_list.len());
+        let mut tx_index = None;
+        for (idx, item) in tx_list.iter().enumerate() {
+            let item_hex = item
+                .as_str()
+                .ok_or(ChainError::BitcoinProof("invalid_hash_hex"))?;
+            let decoded = decode_display_hash32(item_hex)?;
+            if decoded == txid {
+                tx_index = Some(idx);
+            }
+            txids.push(decoded);
+        }
+        let tx_index = tx_index.ok_or(ChainError::BitcoinProof("tx_not_in_block"))?;
+        let merkle_branch = build_btc_merkle_branch(&txids, tx_index)?;
+
+        let target_headers = confirmations.min(MAX_HEADER_CHAIN_DEPTH as u32) as usize;
+        let mut headers = Vec::with_capacity(target_headers);
+        let mut current_hash = blockhash;
+        for step in 0..target_headers {
+            let header_hex = self
+                .rpc("getblockheader", serde_json::json!([current_hash, false]))?
+                .as_str()
+                .ok_or(ChainError::BitcoinProof("invalid_header"))?
+                .to_string();
+            let header_bytes: [u8; 80] = hex::decode(header_hex)
+                .map_err(|_| ChainError::BitcoinProof("invalid_header"))?
+                .try_into()
+                .map_err(|_| ChainError::BitcoinProof("invalid_header"))?;
+            headers.push(header_bytes);
+            if step + 1 < target_headers {
+                let header_meta =
+                    self.rpc("getblockheader", serde_json::json!([current_hash, true]))?;
+                current_hash = header_meta
+                    .get("nextblockhash")
+                    .and_then(|v| v.as_str())
+                    .ok_or(ChainError::BitcoinProof("header_chain_broken"))?
+                    .to_string();
+            }
+        }
+
+        Ok(AnchorProof {
+            raw_tx,
+            txid,
+            merkle_branch,
+            tx_index: u32::try_from(tx_index)
+                .map_err(|_| ChainError::BitcoinProof("tx_index_out_of_range"))?,
+            confirmations: headers.len() as u32,
+            headers,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +526,7 @@ pub struct AnchorPublisher {
 }
 
 impl AnchorPublisher {
+    /// Build an unbroadcasted anchor plan for local/offline inspection.
     pub fn plan(&self, state_root: &[u8; 32]) -> Result<AnchorPlan, ChainError> {
         if !evm_address(&self.evm_contract_address) {
             return Err(ChainError::AnchorAddress);
@@ -135,4 +573,253 @@ fn evm_address(value: &str) -> bool {
         return false;
     };
     rest.len() == 40 && rest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mine_header(prev_hash: [u8; 32], merkle_root: [u8; 32]) -> [u8; 80] {
+        // Regtest-like compact target (0x207fffff): ~50% of hashes satisfy PoW.
+        let bits: u32 = 0x207f_ffff;
+        let mut header = [0u8; 80];
+        header[0..4].copy_from_slice(&1u32.to_le_bytes());
+        header[4..36].copy_from_slice(&prev_hash);
+        header[36..68].copy_from_slice(&merkle_root);
+        header[68..72].copy_from_slice(&1_700_000_000u32.to_le_bytes());
+        header[72..76].copy_from_slice(&bits.to_le_bytes());
+        for nonce in 0u32..100_000 {
+            header[76..80].copy_from_slice(&nonce.to_le_bytes());
+            if verify_header_pow(&header).is_ok() {
+                return header;
+            }
+        }
+        panic!("failed to mine synthetic regtest header");
+    }
+
+    fn synthetic_raw_tx(op_return: &[u8; 37]) -> Vec<u8> {
+        let mut tx = Vec::new();
+        tx.extend_from_slice(&2u32.to_le_bytes()); // version
+        tx.push(0x01); // 1 input
+        tx.extend_from_slice(&[0x11; 32]); // prevout txid
+        tx.extend_from_slice(&0u32.to_le_bytes()); // vout
+        tx.push(0x00); // scriptSig len
+        tx.extend_from_slice(&0xffff_ffffu32.to_le_bytes()); // sequence
+        tx.push(0x01); // 1 output
+        tx.extend_from_slice(&0u64.to_le_bytes()); // value = 0
+        tx.push((2 + BTC_OP_RETURN_LEN) as u8); // scriptPubKey len
+        tx.push(0x6a); // OP_RETURN
+        tx.push(BTC_OP_RETURN_LEN as u8); // push 37 bytes
+        tx.extend_from_slice(op_return);
+        tx.extend_from_slice(&0u32.to_le_bytes()); // locktime
+        tx
+    }
+
+    struct MockTransport {
+        proof: AnchorProof,
+    }
+
+    impl BitcoinAnchorTransport for MockTransport {
+        fn broadcast_op_return(
+            &self,
+            _op_return: &[u8; BTC_OP_RETURN_LEN],
+            _min_confirmations: u32,
+        ) -> Result<AnchorProof, ChainError> {
+            Ok(self.proof.clone())
+        }
+    }
+
+    fn build_valid_proof(state_root: &[u8; 32], confirmations: u32) -> AnchorProof {
+        let op_return = btc_op_return(state_root);
+        let raw_tx = synthetic_raw_tx(&op_return);
+        let txid = double_sha256(&raw_tx);
+        let coinbase_txid = [0xaa; 32];
+        let txids = vec![coinbase_txid, txid];
+        let merkle_branch = build_btc_merkle_branch(&txids, 1).unwrap();
+        let merkle_root = compute_btc_merkle_root(txid, &merkle_branch, 1).unwrap();
+
+        let mut headers = Vec::new();
+        let mut prev = [0x01; 32];
+        for i in 0..confirmations {
+            let root = if i == 0 { merkle_root } else { [i as u8; 32] };
+            let h = mine_header(prev, root);
+            prev = double_sha256(&h);
+            headers.push(h);
+        }
+
+        AnchorProof {
+            raw_tx,
+            txid,
+            merkle_branch,
+            tx_index: 1,
+            headers,
+            confirmations,
+        }
+    }
+
+    #[test]
+    fn publish_broadcasts_and_verifies_spv_proof_offline() {
+        let state_root = [0x42; 32];
+        let publisher = AnchorPublisher {
+            evm_contract_address: "0x1111111111111111111111111111111111111111".into(),
+        };
+
+        // AbsentBitcoinTransport fails closed.
+        assert_eq!(
+            publisher
+                .publish(&state_root, 3, &AbsentBitcoinTransport)
+                .unwrap_err(),
+            ChainError::RpcAbsent
+        );
+
+        let proof = build_valid_proof(&state_root, 3);
+        let plan = publisher
+            .publish(
+                &state_root,
+                3,
+                &MockTransport {
+                    proof: proof.clone(),
+                },
+            )
+            .unwrap();
+        assert!(plan.broadcast);
+        assert_eq!(plan.proof, Some(proof));
+    }
+
+    #[test]
+    fn spv_proof_rejects_unconfirmed_malformed_or_tampered_inputs() {
+        let state_root = [0x55; 32];
+        let publisher = AnchorPublisher {
+            evm_contract_address: "0x1111111111111111111111111111111111111111".into(),
+        };
+
+        // Insufficient confirmations.
+        let short_proof = build_valid_proof(&state_root, 1);
+        assert_eq!(
+            publisher
+                .publish(&state_root, 2, &MockTransport { proof: short_proof })
+                .unwrap_err(),
+            ChainError::BitcoinProof("insufficient_confirmations")
+        );
+
+        // Wrong state root payload.
+        let wrong_root_proof = build_valid_proof(&[0x99; 32], 2);
+        assert_eq!(
+            publisher
+                .publish(
+                    &state_root,
+                    2,
+                    &MockTransport {
+                        proof: wrong_root_proof
+                    }
+                )
+                .unwrap_err(),
+            ChainError::InvalidAnchorPrefix
+        );
+
+        // Tampered Merkle branch.
+        let mut bad_merkle = build_valid_proof(&state_root, 2);
+        bad_merkle.merkle_branch[0][0] ^= 0xff;
+        assert_eq!(
+            bad_merkle.verify(&state_root, 2).unwrap_err(),
+            ChainError::BitcoinProof("merkle_root_mismatch")
+        );
+
+        // Broken header chain.
+        let mut broken_chain = build_valid_proof(&state_root, 2);
+        broken_chain.headers[1][4] ^= 0x01;
+        assert_eq!(
+            broken_chain.verify(&state_root, 2).unwrap_err(),
+            ChainError::BitcoinProof("header_chain_broken")
+        );
+    }
+
+    #[test]
+    fn http_bitcoin_rpc_broadcasts_with_auth_and_builds_verified_spv_proof() {
+        let state_root = [0x77; 32];
+        let proof = build_valid_proof(&state_root, 2);
+        let raw_tx_hex = hex::encode(&proof.raw_tx);
+        let mut txid_display = proof.txid;
+        txid_display.reverse();
+        let txid_hex = hex::encode(txid_display);
+        let mut coinbase_display = [0xaa; 32];
+        coinbase_display.reverse();
+        let coinbase_hex = hex::encode(coinbase_display);
+
+        let mut h0_display = double_sha256(&proof.headers[0]);
+        h0_display.reverse();
+        let h0_hex = hex::encode(h0_display);
+        let mut h1_display = double_sha256(&proof.headers[1]);
+        h1_display.reverse();
+        let h1_hex = hex::encode(h1_display);
+
+        let hdr0_raw_hex = hex::encode(proof.headers[0]);
+        let hdr1_raw_hex = hex::encode(proof.headers[1]);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..16 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = [0u8; 8192];
+                let n = std::io::Read::read(&mut sock, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if !req.contains("Authorization: Bearer btc-secret") {
+                    let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = std::io::Write::write_all(&mut sock, resp.as_bytes());
+                    continue;
+                }
+                let body = if req.contains("createrawtransaction") {
+                    format!(r#"{{"result":"{raw_tx_hex}","error":null}}"#)
+                } else if req.contains("fundrawtransaction") {
+                    format!(r#"{{"result":{{"hex":"{raw_tx_hex}"}},"error":null}}"#)
+                } else if req.contains("signrawtransactionwithwallet") {
+                    format!(r#"{{"result":{{"hex":"{raw_tx_hex}","complete":true}},"error":null}}"#)
+                } else if req.contains("sendrawtransaction") {
+                    format!(r#"{{"result":"{txid_hex}","error":null}}"#)
+                } else if req.contains("getrawtransaction") {
+                    format!(
+                        r#"{{"result":{{"blockhash":"{h0_hex}","confirmations":2,"hex":"{raw_tx_hex}"}},"error":null}}"#
+                    )
+                } else if req.contains("\"getblock\"") {
+                    format!(r#"{{"result":{{"tx":["{coinbase_hex}","{txid_hex}"]}},"error":null}}"#)
+                } else if req.contains("getblockheader") && req.contains("false") {
+                    if req.contains(&h0_hex) {
+                        format!(r#"{{"result":"{hdr0_raw_hex}","error":null}}"#)
+                    } else {
+                        format!(r#"{{"result":"{hdr1_raw_hex}","error":null}}"#)
+                    }
+                } else if req.contains("getblockheader") && req.contains("true") {
+                    format!(r#"{{"result":{{"nextblockhash":"{h1_hex}"}},"error":null}}"#)
+                } else {
+                    r#"{"result":null,"error":{"code":-32601,"message":"unknown"}}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut sock, resp.as_bytes());
+            }
+        });
+
+        let publisher = AnchorPublisher {
+            evm_contract_address: "0x2222222222222222222222222222222222222222".into(),
+        };
+        // Unauthenticated client rejected with RpcAuth.
+        let unauth = HttpBitcoinRpc::new(format!("http://127.0.0.1:{port}"));
+        assert_eq!(
+            publisher.publish(&state_root, 2, &unauth).unwrap_err(),
+            ChainError::RpcAuth
+        );
+
+        // Authenticated client succeeds and validates SPV proof.
+        let authed =
+            HttpBitcoinRpc::new(format!("http://127.0.0.1:{port}")).with_bearer_token("btc-secret");
+        let plan = publisher.publish(&state_root, 2, &authed).unwrap();
+        assert!(plan.broadcast);
+        assert_eq!(plan.proof.as_ref().unwrap().confirmations, 2);
+    }
 }

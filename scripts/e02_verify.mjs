@@ -206,7 +206,59 @@ export function verifyAnchorAttestation(
   };
 }
 
-export function receiptFacts(receipt, signature) {
+export function isQuorumBundle(candidate) {
+  return Boolean(
+    candidate
+    && typeof candidate === 'object'
+    && candidate.schema === QUORUM_RECEIPT_SCHEMA,
+  );
+}
+
+export function verifyQuorumBundle(bundle, expectedSignature, expectedCluster, minQuorum = 2) {
+  if (!isQuorumBundle(bundle)) {
+    return { ok: false, error: 'UNAUTHENTICATED_RPC_RECEIPT' };
+  }
+  if (bundle.commitment !== 'finalized') {
+    return { ok: false, error: 'NOT_FINALIZED' };
+  }
+  if (bundle.cluster !== expectedCluster) {
+    return { ok: false, error: 'CLUSTER_NOT_ALLOWED' };
+  }
+  const receipt = bundle.receipt;
+  if (!receipt || typeof receipt !== 'object' || !Number.isSafeInteger(receipt.slot)) {
+    return { ok: false, error: 'RECEIPT_MISMATCH' };
+  }
+  const attestations = bundle.quorum_attestations;
+  if (!Array.isArray(attestations) || attestations.length < minQuorum) {
+    return { ok: false, error: 'UNAUTHENTICATED_RPC_RECEIPT' };
+  }
+  const expectedDigest = sha256(Buffer.from(JSON.stringify(receipt), 'utf8'));
+  const distinctEndpoints = new Set();
+  for (const att of attestations) {
+    if (!att || typeof att !== 'object' || typeof att.endpoint !== 'string' || !att.endpoint.trim()) {
+      return { ok: false, error: 'UNAUTHENTICATED_RPC_RECEIPT' };
+    }
+    if (att.confirmation_status !== 'finalized') {
+      return { ok: false, error: 'NOT_FINALIZED' };
+    }
+    if (!Number.isSafeInteger(att.slot) || att.slot !== receipt.slot) {
+      return { ok: false, error: 'QUORUM_SLOT_MISMATCH' };
+    }
+    if (att.signature !== expectedSignature) {
+      return { ok: false, error: 'RECEIPT_MISMATCH' };
+    }
+    if (att.receipt_sha256 !== expectedDigest) {
+      return { ok: false, error: 'QUORUM_RECEIPT_MISMATCH' };
+    }
+    distinctEndpoints.add(att.endpoint.trim());
+  }
+  if (distinctEndpoints.size < minQuorum) {
+    return { ok: false, error: 'UNAUTHENTICATED_RPC_RECEIPT' };
+  }
+  return { ok: true, receipt, quorumCount: distinctEndpoints.size };
+}
+
+export function receiptFacts(receipt, signature, { verifySignatures = false } = {}) {
   if (!receipt || typeof receipt !== 'object') return { ok: false, error: 'RECEIPT_MISSING' };
   if (!receipt.meta || typeof receipt.meta !== 'object') return { ok: false, error: 'RECEIPT_MISSING' };
   if (receipt.meta.err !== null) return { ok: false, error: 'TX_FAILED' };
@@ -312,7 +364,9 @@ function verifyReferenceUnchecked({
   if (!isSignature(signature)) return failure('INVALID_INPUT');
   if (!ALLOWED_CLUSTERS.has(cluster)) return failure('CLUSTER_NOT_ALLOWED');
 
-  const refFacts = receiptFacts(receipt, signature);
+  const refFacts = receiptFacts(refReceipt, signature, {
+    verifySignatures: verifySignatures || requireAuthenticatedQuorum || refHasQuorum,
+  });
   if (!refFacts.ok) return failure(refFacts.error);
 
   const memo = parseMemo(refFacts.bytes);
@@ -354,7 +408,21 @@ function verifyReferenceUnchecked({
 
   const anchorRef = memo.fields.anchorRef;
   if (!anchorReceipt) return failure('ANCHOR_NOT_FOUND');
-  const anchorFacts = receiptFacts(anchorReceipt, anchorRef);
+
+  let unwrappedAnchor = anchorReceipt;
+  let anchorHasQuorum = false;
+  if (isQuorumBundle(anchorReceipt)) {
+    const checked = verifyQuorumBundle(anchorReceipt, anchorRef, cluster, minQuorum);
+    if (!checked.ok) return failure(checked.error);
+    unwrappedAnchor = checked.receipt;
+    anchorHasQuorum = true;
+  } else if (requireAuthenticatedQuorum) {
+    return failure('UNAUTHENTICATED_RPC_RECEIPT');
+  }
+
+  const anchorFacts = receiptFacts(unwrappedAnchor, anchorRef, {
+    verifySignatures: verifySignatures || requireAuthenticatedQuorum || anchorHasQuorum,
+  });
   if (!anchorFacts.ok) {
     return failure(anchorFacts.error === 'RECEIPT_MISMATCH' ? 'ANCHOR_NOT_FOUND' : anchorFacts.error);
   }
@@ -445,7 +513,9 @@ function main() {
     return;
   }
   const receipt = readJson(receiptPath);
-  const signature = option(args, '--signature') ?? receipt.transaction?.signatures?.[0];
+  const rawReceipt = isQuorumBundle(receipt) ? receipt.receipt : receipt;
+  const signature = option(args, '--signature') ?? rawReceipt?.transaction?.signatures?.[0];
+  const allowUnauthenticatedRpc = args.includes('--allow-unauthenticated-rpc');
   const result = verifyReference({
     signature,
     receipt,
