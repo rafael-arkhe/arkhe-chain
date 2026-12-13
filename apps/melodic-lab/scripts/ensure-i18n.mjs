@@ -12,8 +12,8 @@ const requiredPackages = [
     distEntry: join(packagesDir, 'i18n-pt-br', 'dist', 'index.js'),
   },
   {
-    dir: join(packagesDir, 'ui-tokens'),
-    distEntry: join(packagesDir, 'ui-tokens', 'dist', 'tokens.css'),
+    dir: join(packagesDir, 'design-system'),
+    distEntry: join(packagesDir, 'design-system', 'dist', 'index.js'),
   },
 ];
 

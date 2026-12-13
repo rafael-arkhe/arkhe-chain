@@ -262,6 +262,25 @@ impl SafetyPlaneEngine {
                 inner.safety_state = next;
             }
         }
+        let state_label = match inner.safety_state {
+            EStopState::Nominal => "nominal",
+            EStopState::Degraded => "degraded",
+            EStopState::SafeStop => "safe_stop",
+            EStopState::Halted => "halted",
+        };
+        let level_label = match inner.watchdog_level {
+            WatchdogLevel::Healthy => "healthy",
+            WatchdogLevel::Warn => "warn",
+            WatchdogLevel::Critical => "critical",
+            WatchdogLevel::ClockFault => "clock_fault",
+        };
+        metrics::counter!(
+            "arkhe_safety_watchdog_ticks_total",
+            "service" => "arkhe-safety-daemon",
+            "state" => state_label,
+            "level" => level_label,
+        )
+        .increment(1);
         (inner.safety_state, inner.watchdog_level)
     }
 
@@ -278,6 +297,41 @@ impl SafetyPlaneEngine {
 
     /// Process a single command from an OS-authenticated peer (`SO_PEERCRED`).
     pub fn handle_command(
+        &self,
+        peer_uid: u32,
+        peer_pid: Option<i32>,
+        command: SafetyIpcCommand,
+    ) -> SafetyIpcResponse {
+        let start = std::time::Instant::now();
+        let cmd_label = match &command {
+            SafetyIpcCommand::Heartbeat { .. } => "heartbeat",
+            SafetyIpcCommand::ActuatorCommand { .. } => "actuator_command",
+            SafetyIpcCommand::TriggerActiveStop { .. } => "trigger_active_stop",
+            SafetyIpcCommand::DisableSafety { .. } => "disable_safety",
+            SafetyIpcCommand::OperatorReset { .. } => "operator_reset",
+            SafetyIpcCommand::QueryCapability { .. } => "query_capability",
+            SafetyIpcCommand::Health => "health",
+        };
+        let response = self.handle_command_inner(peer_uid, peer_pid, command);
+        let status = if response.ok { "ok" } else { "error" };
+        let _ = arkhe_observability::prometheus_handle();
+        metrics::counter!(
+            "arkhe_safety_ipc_requests_total",
+            "service" => "arkhe-safety-daemon",
+            "command" => cmd_label,
+            "status" => status,
+        )
+        .increment(1);
+        arkhe_observability::record_rpc_request(
+            "arkhe-safety-daemon",
+            cmd_label,
+            status,
+            start.elapsed(),
+        );
+        response
+    }
+
+    fn handle_command_inner(
         &self,
         peer_uid: u32,
         peer_pid: Option<i32>,
@@ -834,10 +888,8 @@ mod health_tests {
 
     #[tokio::test]
     async fn unix_socket_health_probe_reflects_watchdog_state() {
-        let dir = std::env::temp_dir().join(format!(
-            "arkhe-safety-health-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("arkhe-safety-health-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let socket_path = dir.join("safety.sock");
 

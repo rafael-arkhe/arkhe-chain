@@ -22,7 +22,7 @@ def main():
     contexts=set(protection.get("required_status_checks",{}).get("contexts",[]))
     if not {"offline","sandbox"}.issubset(contexts) or not protection.get("required_pull_request_reviews"):
         raise SystemExit("Branch protection on main must require PR reviews and offline/sandbox status checks")
-    runs=get(f"repos/{repo}/actions/workflows/salesforce-ci.yml/runs?head_sha={sha}&event=push&status=success&per_page=30")
+    runs=get(f"repos/{repo}/actions/workflows/salesforce-crm-bridge.yml/runs?head_sha={sha}&event=push&status=success&per_page=30")
     for run in runs.get("workflow_runs",[]):
         if run.get("head_branch")!="main" or run.get("head_sha")!=sha:
             continue
