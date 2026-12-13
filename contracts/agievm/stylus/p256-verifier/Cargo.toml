@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "agievm-p256-stylus-verifier"
 version = "0.1.0"

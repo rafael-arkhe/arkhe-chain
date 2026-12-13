@@ -104,5 +104,21 @@ describe('CockpitTabComponent', () => {
     expect(audioBtn).toBeTruthy();
     audioBtn!.click();
     expect(openAudioSpy).toHaveBeenCalledTimes(1);
+    // WCAG 2.2 consolidated primitive checks
+    const dropzoneSection = el.querySelector('arkhe-file-upload section.arkhe-file-upload-dropzone');
+    expect(dropzoneSection).toBeTruthy();
+    expect(dropzoneSection?.getAttribute('aria-label')?.trim().length).toBeGreaterThan(0);
+
+    const restoreButtons = Array.from(el.querySelectorAll('arkhe-icon-button button'));
+    expect(restoreButtons.length).toBe(2);
+    for (const btn of restoreButtons) {
+      expect(btn.getAttribute('aria-label')?.trim().length).toBeGreaterThan(0);
+    }
+
+    const statusRegions = Array.from(el.querySelectorAll('arkhe-status-region [role="status"]'));
+    expect(statusRegions.length).toBeGreaterThanOrEqual(2);
+    for (const region of statusRegions) {
+      expect(region.getAttribute('aria-live')).toBe('polite');
+    }
   });
 });

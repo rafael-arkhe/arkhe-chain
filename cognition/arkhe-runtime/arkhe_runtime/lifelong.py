@@ -23,7 +23,7 @@ import json
 import math
 import os
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 from urllib import request as urllib_request
@@ -508,7 +508,10 @@ class LifelongProjector:
         reward_weight: float = 1.0,
         next_weight: float = 0.25,
         gate: MetacognitiveGate | None = None,
-        authority_client: object | None = None,
+        authority_client: AuthorityProvider | None = None,
+        receipt_issuer: Any | None = None,
+        evaluator_key_registry: EvaluatorKeyRegistry | None = None,
+        trusted_evaluator_pubkeys: Iterable[str] | None = None,
         enforce_gate: bool = True,
         seed: int = 42,
         onchain_adapter: MetacognitiveGateSubmissionAdapter | None = None,
@@ -561,12 +564,13 @@ class LifelongProjector:
         )
         self.gate = (
             gate
-            if (gate is not None or not enforce_gate or stylus_client is not None)
-            else MetacognitiveGate(
+            if (gate is not None or not enforce_gate)
+            else MetacognitiveGate.local_embedded(
                 initial_weights=self._encoder_weights(),
                 profile=effective_profile,
                 forgetting_probe=lambda _before, after: self.forgetting_of(after),
                 authority_client=authority_client,
+                forgetting_probe=lambda _before, after: self.forgetting_of(after),
             )
         )
         self.star = {name: getattr(self, name).copy() for name in _ENCODER}
@@ -748,6 +752,20 @@ class LifelongProjector:
         forgetting = self.forgetting_of(proposed)
         budget_ratio = float(min(0.5, self.lr))
         model_hash_before = compute_weights_hash(weights_before)
+        target_scope = "lifelong_projector.encoder"
+        evaluation_receipt = (
+            self.receipt_issuer.issue_receipt(
+                proposal_id=proposal_id,
+                weights_before=weights_before,
+                weights_after=proposed,
+                delta_norm=delta_norm,
+                budget_ratio=budget_ratio,
+                forgetting_estimate=forgetting,
+                target_scope=target_scope,
+            )
+            if (self.receipt_issuer is not None and update_encoder and self.enforce_gate)
+            else None
+        )
         proposal = SelfImprovementProposal(
             proposal_id=proposal_id,
             delta_norm=delta_norm,
@@ -756,7 +774,8 @@ class LifelongProjector:
             weights_before=weights_before,
             weights_after=proposed,
             model_hash_before=model_hash_before,
-            target_scope="lifelong_projector.encoder",
+            target_scope=target_scope,
+            evaluation_receipt=evaluation_receipt,
         )
         proof_hash: str | None = None
         model_hash_after: str | None = None

@@ -51,6 +51,7 @@ members = [
   "orchestration/arkhe-supervisor",
   "orchestration/arkhe-broker-daemon",
   "orchestration/arkhe-safety-daemon",
+  "orchestration/arkhe-health-agent",
 
   # Storage (SQL)
   "storage/sql/crates/arkhe-sql",
@@ -60,8 +61,19 @@ members = [
   "verification/crates/arkhe-verify-core",
   "verification/crates/arkhe-verify-cli",
   "verification/crates/arkhe-verify-wasm",
+  "verification/crates/arkhe-policy-verify-wasm",
+  "verification/crates/arkhe-host-dispatch",
   "verification/crates/arkhe-license-issuer",
   "verification/arkhe-native-control-lab",
+  "verification/c2pa-sidecar",
+  "verification/spdx-zk-guest",
+
+  # Packaging Core
+  "packaging/core/crates/arkhe-flow",
+  "packaging/core/crates/arkhe-storage",
+  "packaging/core/crates/arkhe-provenance-mcp",
+  "packaging/core/crates/arkhe-platform",
+  "packaging/core/crates/arkhe-anonymize",
 
   # Integrations & Apps
   "integration/arkhe-anchor-gateway",
@@ -76,13 +88,7 @@ members = [
   "integration/arkhe-exec-adapter",
   "integration/arkhe-ethercat-bus",
   "integration/arkhe-federation-proto",
-  "integrations/arkhe-python-runtime/bridge",
-  "apps/arkhe-ask",
-  "apps/arkhe-custody",
-  "formal/arkhe-tla-trace",
-
-  # Workspaces consolidados no workspace raiz
-  "apps/arkhe-shmup/backend",
+  "integration/arkhe-ritual",
   "integration/arkhe-kya",
   "integration/arkhe-kya/crates/arkhe-kya-primitives",
   "integration/arkhe-kya/crates/arkhe-kya-status",
@@ -92,22 +98,20 @@ members = [
   "integration/arkhe-pix/crates/arkhe-pix-gateway",
   "integration/arkhe-pix/crates/arkhe-pix-cli",
   "integration/arkhe-pix/crates/arkhe-pix-wasm",
-  "integration/arkhe-ritual",
+  "integrations/arkhe-python-runtime/bridge",
   "integrations/superapp-pilot",
-  "orchestration/arkhe-health-agent",
-  "packaging/core/crates/arkhe-flow",
-  "packaging/core/crates/arkhe-storage",
-  "packaging/core/crates/arkhe-provenance-mcp",
-  "packaging/core/crates/arkhe-platform",
-  "packaging/core/crates/arkhe-anonymize",
+  "apps/arkhe-ask",
+  "apps/arkhe-custody",
+  "apps/arkhe-shmup/backend",
+  "apps/arkhe-shmup-unity/Tests/Conformance/native",
+  "formal/arkhe-tla-trace",
 ]
 
-# Bindings FFI nativos Android JNI, o guest SP1 (riscv32im-succinct-zkvm-elf) e o verificador Stylus Ed25519 permanecem isolados do workspace raiz.
+# Contratos isolados Arbitrum Stylus (subárvore contracts/agievm) permanecem excluídos do workspace raiz.
 exclude = [
-  "verification/c2pa-sidecar",
-  "verification/spdx-zk-guest",
-  "apps/arkhe-shmup-unity/Tests/Conformance/native",
   "contracts/agievm/stylus/p256-verifier",
+  "contracts/agievm/stylus-ed25519",
+  "contracts/agievm/stylus-metacognitive-gate",
 ]
 
 [workspace.package]
@@ -186,6 +190,14 @@ url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 wasm-bindgen = "0.2"
 wasmi = "=0.40.0"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
 
 # Unoptimized Ed25519 verification made exhaustive signature tests slow: the
 # arkhe-verify-core custody byte-flip test measured ~22 s in debug, ~0.5 s with

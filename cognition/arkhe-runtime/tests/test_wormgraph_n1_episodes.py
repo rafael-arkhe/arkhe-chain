@@ -1,0 +1,125 @@
+"""Testes unitários do cliente WormGraph N1 para episódios `HumanDecision` e conformidade M6."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+import pytest
+
+_WORMGRAPH_CLIENT_PATH = (
+    Path(__file__).resolve().parents[1] / "arkhe_runtime" / "wormgraph_client.py"
+)
+_SPEC = importlib.util.spec_from_file_location("wormgraph_client_n1", _WORMGRAPH_CLIENT_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+_MODULE = importlib.util.module_from_spec(_SPEC)
+sys.modules["wormgraph_client_n1"] = _MODULE
+_SPEC.loader.exec_module(_MODULE)
+AnchoredEpisode = _MODULE.AnchoredEpisode
+InMemoryWormGraphClient = _MODULE.InMemoryWormGraphClient
+
+
+def _valid_human_decision(
+    *,
+    record_hash: str = "0x" + "11" * 32,
+    consent_scope: str | None = "consent-lgpd-atendimento-v1",
+    pinned_model_version: str | None = "1.1.0",
+    finalized_onchain: bool = True,
+    attendant_id: str | None = "attendant-001",
+) -> AnchoredEpisode:
+    return AnchoredEpisode(
+        record_hash=record_hash,
+        kind="HumanDecision",
+        goal="atendimento-suporte",
+        anchor_state="APPROVED",
+        action="DRAFT_ASSIST",
+        outcome="APPROVED_BY_HUMAN",
+        causal_parents=("0x" + "aa" * 32,),
+        mmr_leaf_count=2,
+        mmr_root="0x" + "22" * 32,
+        action_gate_receipt_hash="0x" + "33" * 32,
+        evm_tx_hash="0x" + "44" * 32,
+        evm_block_number=1024,
+        finalized_onchain=finalized_onchain,
+        consent_scope=consent_scope,
+        pinned_model_version=pinned_model_version,
+        pii_commitment="0x" + "55" * 32,
+        regulatory_trail_hash="0x" + "66" * 32,
+        human_decision_kind="APPROVED_BY_HUMAN",
+        attendant_id=attendant_id,
+        handle_time_ms=48_000,
+    )
+
+
+def test_query_human_decisions_returns_only_valid_finalized_n1_episodes() -> None:
+    valid = _valid_human_decision()
+    missing_consent = _valid_human_decision(
+        record_hash="0x" + "12" * 32,
+        consent_scope=None,
+    )
+    missing_pin = _valid_human_decision(
+        record_hash="0x" + "13" * 32,
+        pinned_model_version=None,
+    )
+    not_finalized = _valid_human_decision(
+        record_hash="0x" + "14" * 32,
+        finalized_onchain=False,
+    )
+    generic_receipt = AnchoredEpisode(
+        record_hash="0x" + "15" * 32,
+        kind="ActionGateReceipt",
+        mmr_root="0x" + "22" * 32,
+        evm_tx_hash="0x" + "44" * 32,
+        finalized_onchain=True,
+    )
+
+    client = InMemoryWormGraphClient(
+        [valid, missing_consent, missing_pin, not_finalized, generic_receipt]
+    )
+
+    decisions = client.query_human_decisions(
+        consent_scope="consent-lgpd-atendimento-v1",
+        pinned_model_version="1.1.0",
+    )
+
+    assert len(decisions) == 1
+    assert decisions[0].record_hash == valid.record_hash
+    assert decisions[0].is_valid_n1_human_decision is True
+    assert decisions[0].handle_time_ms == 48_000
+
+
+def test_anchored_episode_from_dict_preserves_n1_compliance_fields() -> None:
+    payload = {
+        "record_hash": "0x" + "77" * 32,
+        "kind": "HumanDecision",
+        "mmr_root": "0x" + "88" * 32,
+        "action_gate_receipt_hash": "0x" + "99" * 32,
+        "evm_tx_hash": "0x" + "aa" * 32,
+        "evm_block_number": 42,
+        "finalized_onchain": True,
+        "consent_scope": "consent-lgpd-v2",
+        "pinned_model_version": "1.2.0",
+        "pii_commitment": "0x" + "bb" * 32,
+        "regulatory_trail_hash": "0x" + "cc" * 32,
+        "human_decision_kind": "EDITED_BY_HUMAN",
+        "attendant_id": "attendant-senior-02",
+        "handle_time_ms": 51_200,
+    }
+    ep = AnchoredEpisode.from_dict(payload)
+    assert ep.is_valid_n1_human_decision is True
+    assert ep.consent_scope == "consent-lgpd-v2"
+    assert ep.pinned_model_version == "1.2.0"
+    assert ep.human_decision_kind == "EDITED_BY_HUMAN"
+    assert ep.attendant_id == "attendant-senior-02"
+    assert ep.handle_time_ms == 51_200
+
+
+@pytest.mark.parametrize(
+    "missing_field",
+    ["consent_scope", "pinned_model_version", "attendant_id"],
+)
+def test_human_decision_fail_closed_when_required_n1_field_missing(missing_field: str) -> None:
+    kwargs = {missing_field: None}
+    ep = _valid_human_decision(**kwargs)
+    assert ep.is_valid_n1_human_decision is False

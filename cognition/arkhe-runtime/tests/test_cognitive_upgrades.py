@@ -8,7 +8,12 @@ import unittest
 
 import numpy as np
 from arkhe_runtime.decision import CausalDecisionEngine, SaturationCalibration
+from arkhe_runtime.embodiment import SimulatedBody
 from arkhe_runtime.hierarchy import HierarchicalPlanner
+from arkhe_runtime.local_testing_authority import (
+    LocalAuthorityAdapter,
+    LocalReceiptIssuer,
+)
 from arkhe_runtime.metalearning import MetaController
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.planning import PlanningCore
@@ -94,13 +99,16 @@ class CognitiveUpgradesTests(unittest.TestCase):
         self.assertIsNotNone(chosen_h3)
         self.assertEqual(len(chosen_h3["rollout_trajectory"]), 3)
 
-        cycle = AgenticCognitiveCycle()
+        cycle = AgenticCognitiveCycle(body=SimulatedBody())
         cycle.meta.horizon = 4
         decision = cycle.decide(telemetry, mutate=False)
         self.assertEqual(decision["plan"]["horizon"], 4)
 
     def test_continuous_gated_meta_controller_adapts_alpha_lr_and_horizon(self):
-        ctrl = MetaController()
+        ctrl = MetaController(
+            authority_client=LocalAuthorityAdapter(),
+            receipt_issuer=LocalReceiptIssuer(),
+        )
         initial_alpha = ctrl.alpha
         initial_lr = ctrl.lr
         initial_horizon = ctrl.horizon
