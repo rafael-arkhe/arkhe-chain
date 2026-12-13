@@ -1,7 +1,97 @@
 'use client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { useState } from 'react';
-export function Providers({ children }: { children: React.ReactNode }) {
-  const [client] = useState(() => new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 10000, refetchOnWindowFocus: false }, mutations: { retry: false } } }));
-  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+
+type AnnounceFn = (message: string) => void;
+
+const LiveAnnouncerContext = createContext<AnnounceFn>(() => {});
+
+const QUEUE_INTERVAL_MS = 200;
+
+export function LiveAnnouncerProvider({ children }: { children: React.ReactNode }) {
+  const [announcement, setAnnouncement] = useState('');
+  const queueRef = useRef<string[]>([]);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const repeatTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeMessageRef = useRef('');
+
+  const flushNext = useCallback(() => {
+    const next = queueRef.current.shift();
+    if (!next) {
+      timerRef.current = null;
+      return;
+    }
+
+    if (next === activeMessageRef.current) {
+      setAnnouncement('');
+      if (repeatTimerRef.current) clearTimeout(repeatTimerRef.current);
+      repeatTimerRef.current = setTimeout(() => {
+        setAnnouncement(next);
+        repeatTimerRef.current = null;
+      }, 20);
+    } else {
+      activeMessageRef.current = next;
+      setAnnouncement(next);
+    }
+
+    timerRef.current = setTimeout(flushNext, QUEUE_INTERVAL_MS);
+  }, []);
+
+  const announce = useCallback<AnnounceFn>(
+    raw => {
+      const message = raw.trim();
+      if (!message) return;
+      const queue = queueRef.current;
+      if (queue[queue.length - 1] === message) return;
+      queue.push(message);
+      if (!timerRef.current) {
+        flushNext();
+      }
+    },
+    [flushNext],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+      if (repeatTimerRef.current) clearTimeout(repeatTimerRef.current);
+    };
+  }, []);
+
+  return (
+    <LiveAnnouncerContext.Provider value={announce}>
+      {children}
+      <div
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        className="arkhe-live-announcer"
+        data-testid="live-announcer"
+      >
+        {announcement}
+      </div>
+    </LiveAnnouncerContext.Provider>
+  );
 }
+
+export function useAnnounce(): AnnounceFn {
+  return useContext(LiveAnnouncerContext);
+}
+
+export function Providers({ children }: { children: React.ReactNode }) {
+  const [client] = useState(
+    () =>
+      new QueryClient({
+        defaultOptions: {
+          queries: { retry: false, staleTime: 10000, refetchOnWindowFocus: false },
+          mutations: { retry: false },
+        },
+      }),
+  );
+  return (
+    <QueryClientProvider client={client}>
+      <LiveAnnouncerProvider>{children}</LiveAnnouncerProvider>
+    </QueryClientProvider>
+  );
+}
+
