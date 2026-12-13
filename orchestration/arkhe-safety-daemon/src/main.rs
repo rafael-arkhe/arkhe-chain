@@ -2,7 +2,10 @@ use arkhe_safety_daemon::{
     active_stop::{ActiveStopConfig, JointMotionState},
     affinity::{available_cpus, pin_current_thread_to_cpu, read_system_isolcpus},
     clamp::JointLimits,
-    ipc::{serve_unix_socket, CapabilitySpec, SafetyPlaneConfig, SafetyPlaneEngine},
+    ipc::{
+        send_ipc_command, serve_unix_socket, CapabilitySpec, SafetyIpcCommand, SafetyPlaneConfig,
+        SafetyPlaneEngine,
+    },
     watchdog::{SystemMonotonicClock, WatchdogThresholds},
 };
 use clap::Parser;
@@ -42,6 +45,10 @@ struct Args {
     /// Caminho para arquivo JSON de capacidades (`Vec<CapabilitySpec>` ou `{"capabilities": [...]}`).
     #[arg(long)]
     capabilities: Option<PathBuf>,
+
+    /// Executa verificação local de saúde via IPC no socket Unix e encerra com código 0 (saudável) ou != 0.
+    #[arg(long, default_value_t = false)]
+    check_health: bool,
 
     /// Caminho opcional do arquivo de heartbeat atualizado pelo loop de supervisao para o arkhe-health-agent.
     #[arg(long)]
@@ -144,6 +151,37 @@ fn main() -> Result<(), String> {
         .init();
 
     let args = Args::parse();
+
+    if args.check_health {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("failed to build health-check runtime: {e}"))?;
+        return rt.block_on(async move {
+            let resp = tokio::time::timeout(
+                Duration::from_secs(2),
+                send_ipc_command(&args.socket, &SafetyIpcCommand::Health),
+            )
+            .await
+            .map_err(|_| "safety daemon health check timed out".to_owned())??;
+            if resp.ok {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": true,
+                        "service": "arkhe-safety-daemon",
+                        "safety_state": resp.safety_state,
+                        "watchdog_level": resp.watchdog_level,
+                    })
+                );
+                Ok(())
+            } else {
+                Err(resp
+                    .error
+                    .unwrap_or_else(|| "safety daemon reported degraded".into()))
+            }
+        });
+    }
 
     let isolcpus = read_system_isolcpus();
     let target_core = match args.cpu_core {

@@ -1,3 +1,4 @@
+use omninode_service::health::{spawn_loopback_health_server, OmniNodeHealthState};
 use omninode_service::server::OmniNodeServer;
 use omninode_service::storage::ChunkStorage;
 use std::net::SocketAddr;
@@ -30,12 +31,14 @@ async fn main() {
     }
     let storage = ChunkStorage::new();
     let server = OmniNodeServer::new(storage, 9001);
+    health_state.set_ready(true);
     tracing::info!(
         service = "omninode",
         port = 9001,
         "Servidor OmniNode inicializado"
     );
     if let Err(err) = server.run().await {
+        health_state.set_ready(false);
         tracing::error!(service = "omninode", error = %err, "Erro ao executar servidor OmniNode");
         std::process::exit(1);
     }

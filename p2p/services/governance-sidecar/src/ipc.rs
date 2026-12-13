@@ -100,14 +100,21 @@ pub async fn dispatch_request(
 ) -> IpcResponse {
     let mut guard = engine.lock().await;
     match request {
-        IpcRequest::Health => IpcResponse::Health {
-            sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
-            validator_count: guard.validator_count(),
-            human_operator_count: guard.human_operator_count(),
-            human_quorum_threshold: guard.human_quorum_threshold(),
-            ledger_len: guard.ledger().len(),
-            ledger_head_hash: guard.ledger().head_hash().to_hex(),
-        },
+        IpcRequest::Health => {
+            if let Err(err) = guard.ledger().verify_chain() {
+                return IpcResponse::Error {
+                    message: format!("cadeia do ledger de auditoria íntegra falhou: {err}"),
+                };
+            }
+            IpcResponse::Health {
+                sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
+                validator_count: guard.validator_count(),
+                human_operator_count: guard.human_operator_count(),
+                human_quorum_threshold: guard.human_quorum_threshold(),
+                ledger_len: guard.ledger().len(),
+                ledger_head_hash: guard.ledger().head_hash().to_hex(),
+            }
+        }
         IpcRequest::EvaluateGate {
             runtime_id,
             checkpoint_digest,

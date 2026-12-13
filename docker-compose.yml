@@ -32,6 +32,12 @@ services:
       OTEL_SERVICE_NAME: arkhe-runtime
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
     ports: ["127.0.0.1:8788:8080"]
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
     depends_on:
       postgres:
         condition: service_healthy
@@ -65,6 +71,11 @@ services:
     container_name: arkhe-live-redis
     labels: {io.arkhe.environment: live-v1}
     ports: ["127.0.0.1:6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
   mcp:
     image: localhost/arkhe-mcp-health:dev
     build: {context: ., dockerfile: ops/mcp/Dockerfile}
@@ -73,6 +84,12 @@ services:
     environment:
       RUST_LOG: info
     ports: ["127.0.0.1:8787:8787"]
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8787/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
   otel-collector:
     image: docker.io/otel/opentelemetry-collector-contrib:0.135.0
     container_name: arkhe-live-otel-collector
