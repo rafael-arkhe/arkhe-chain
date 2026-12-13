@@ -146,6 +146,8 @@ arkhe-health = { path = "orchestration/arkhe-health" }
 arkhe-runtime-client = { path = "orchestration/arkhe-runtime-client" }
 arkhe-telemetry = { path = "kernel/arkhe-telemetry" }
 arkhe-observability = { path = "probes/arkhe-observability" }
+arkhe-health = { path = "orchestration/arkhe-health" }
+arkhe-telemetry = { path = "kernel/arkhe-telemetry" }
 arkhe-p2p-guard = { path = "kernel/arkhe-p2p-guard" }
 arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392" }

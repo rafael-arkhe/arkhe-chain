@@ -711,7 +711,7 @@ impl Ap2RoleVerifier {
     pub async fn issue_challenge(&self, now: i64) -> Result<Ap2ChallengeResponse, String> {
         let (nonce, expires_at) = Self::generate_nonce_material(now, self.challenge_ttl_secs)?;
         self.nonce_store
-            .store_nonce(&self.role_id, &nonce, now, expires_at, now)
+            .insert_nonce(&self.role_id, &nonce, now, expires_at)
             .await?;
 
         Ok(Ap2ChallengeResponse {
