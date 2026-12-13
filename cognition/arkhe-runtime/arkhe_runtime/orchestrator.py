@@ -51,6 +51,11 @@ from arkhe_runtime.teleology.constraint_engine import (
 )
 from arkhe_runtime.teleology.evaluator import TrajectoryEvaluator
 from arkhe_runtime.transition import MOTOR_ACTIONS, DisagreementCuriosity
+from arkhe_runtime.wormgraph_client import (
+    ActionGateClient,
+    AnchoredEpisode,
+    WormGraphReceiptClient,
+)
 
 
 _MUTABLE_LAYER_NAMES: tuple[str, ...] = (
@@ -137,6 +142,9 @@ class AgenticCognitiveCycle:
         rollback_manager: RollbackManager | None = None,
         agi_invariant_checker: Callable[[dict], bool] | None = None,
         checkpoint_db_path: str | Path | None = None,
+        wormgraph_client: WormGraphReceiptClient | None = None,
+        action_gate_client: ActionGateClient | None = None,
+        strict_onchain_finality: bool = True,
     ):
         self.encoder_seed = encoder_seed
         self.projector = LifelongProjector(lr=0.08, seed=encoder_seed)
@@ -162,6 +170,9 @@ class AgenticCognitiveCycle:
         self._register_mutable_layers(self.registry)
         self.registry.register("cognitive_cycle", self)
         self.agi_invariant_checker = agi_invariant_checker
+        self.wormgraph_client = wormgraph_client
+        self.action_gate_client = action_gate_client
+        self.strict_onchain_finality = bool(strict_onchain_finality)
 
         effective_gate = l4_gate if l4_gate is not None else metacognitive_gate
         if effective_gate is not None:
@@ -613,6 +624,25 @@ class AgenticCognitiveCycle:
             recent_vetoes=self._recent_vetoes,
             external_goal=external_goal,
         )
+        anchored_episodes: list[AnchoredEpisode] = []
+        wormgraph_query_error: str | None = None
+        if self.wormgraph_client is not None:
+            try:
+                queried = self.wormgraph_client.query_anchored_receipts(
+                    goal=drive["goal"],
+                    anchor_state=anchor,
+                    require_onchain_finality=self.strict_onchain_finality,
+                )
+                anchored_episodes = (
+                    [ep for ep in queried if ep.is_onchain_finalized]
+                    if self.strict_onchain_finality
+                    else list(queried)
+                )
+            except Exception as exc:
+                # Fail-closed: erro ou atraso do WormGraph impede uso de episódios não confirmados.
+                wormgraph_query_error = str(exc)
+                anchored_episodes = []
+
         hierarchy = self.planner.plan(
             goal=drive["goal"],
             anchor=anchor,
@@ -623,6 +653,8 @@ class AgenticCognitiveCycle:
             horizon=self.meta.horizon,
             transition_model=self.curiosity.fast,
             action_embeddings=self.curiosity.embeddings,
+            anchored_episodes=anchored_episodes,
+            strict_onchain_finality=self.strict_onchain_finality,
         )
         action = hierarchy["selected_action"]
         legal = LEGAL_ACTIONS.get(anchor, ())
@@ -659,6 +691,8 @@ class AgenticCognitiveCycle:
             "ethics": ethics,
             "vetoed_first": vetoed_first,
             "saturation": float(saturation),
+            "anchored_episodes": anchored_episodes,
+            "wormgraph_query_error": wormgraph_query_error,
         }
 
     def _build_halt_payload(
@@ -931,6 +965,29 @@ class AgenticCognitiveCycle:
                         checkpoint_handle=pre_step_handle.handle_token,
                     )
 
+            action_gate_payload: dict[str, Any] | None = None
+            if self.action_gate_client is not None and action is not None:
+                causal_parents = tuple(
+                    ep.record_hash
+                    for ep in (decision.get("anchored_episodes") or [])[:4]
+                )
+                ag_res = self.action_gate_client.execute_action(
+                    goal=drive["goal"],
+                    anchor_state=anchor,
+                    action=action,
+                    telemetry=telemetry,
+                    step_index=self.step_index,
+                    causal_parents=causal_parents,
+                )
+                action_gate_payload = {
+                    "approved": bool(ag_res.approved),
+                    "reason_code": ag_res.reason_code,
+                    "receipt_hash": ag_res.receipt_hash if ag_res.approved else None,
+                    "chat_seed": ag_res.chat_seed if ag_res.approved else None,
+                    "reply_hash": ag_res.reply_hash if ag_res.approved else None,
+                    "reply": ag_res.reply if ag_res.approved else "",
+                }
+
             predicted_next = self.body.apply(telemetry, action) if action else dict(telemetry)
             saturation_next = self.causal.estimate_probabilities(
                 float(predicted_next["cpu_usage"]),
@@ -989,6 +1046,15 @@ class AgenticCognitiveCycle:
                     "selected_action": action,
                     "selected_value": hierarchy["selected_value"],
                     "classic_utility": hierarchy["classic_utility"],
+                    "htn_method": hierarchy.get("htn_method"),
+                    "htn_fallback": hierarchy.get("htn_fallback", True),
+                    "anchored_episodes_considered": hierarchy.get("anchored_episodes_considered", 0),
+                },
+                "action_gate": action_gate_payload,
+                "episodic_recall": {
+                    "episodes_count": len(decision.get("anchored_episodes") or []),
+                    "strict_onchain_finality": self.strict_onchain_finality,
+                    "query_error": decision.get("wormgraph_query_error"),
                 },
                 "ethics": ethics,
                 "affect": affect,

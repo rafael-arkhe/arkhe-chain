@@ -9,6 +9,8 @@ default = []
 # Opt-in development/test-only feature enabling legacy substring-based RFC 3161 DER
 # fallback and issuer-only CheckpointTrust policies without external TSA/witness quorum.
 dev-insecure-anchors = []
+# Feature opcional para ancoragem EVM on-chain em WormGraphReceiptAnchor.sol.
+evm-anchor = ["dep:reqwest", "dep:sha3"]
 
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
@@ -27,6 +29,8 @@ k256 = { version = "0.14", default-features = false, features = ["schnorr", "std
 sqlx.workspace = true
 arkhe-sql = { path = "../../storage/sql/crates/arkhe-sql" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
+reqwest = { workspace = true, optional = true }
+sha3 = { version = "0.10", optional = true }
 
 [lints.rust]
 # `cargo kani` sets this cfg; register it so normal builds don't warn.
