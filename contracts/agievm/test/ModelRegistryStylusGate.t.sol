@@ -9,6 +9,7 @@ import {ReasonCodes} from "../src/ReasonCodes.sol";
 
 interface VmStylus {
     function expectRevert(bytes4 selector) external;
+    function expectRevert(bytes calldata revertData) external;
     function prank(address msgSender) external;
 }
 
@@ -115,7 +116,7 @@ contract MockStylusMetacognitiveGate is IStylusMetacognitiveGate {
         activeModelHash = modelHashAfter;
         activeModelId = modelIdAfter;
 
-        registry.registerVersion(modelIdAfter, target_model_address);
+        registry.registerModel(modelIdAfter, target_model_address);
 
         return (true, STATUS_AUTHORIZED, recomputedDeltaNormFp, modelHashAfter, proofHash);
     }
@@ -188,33 +189,33 @@ contract ModelRegistryStylusGateTest {
             abi.encodePacked(keccak256("lifelong_projector.encoder"))
         );
 
-        registry.setStylusGate(address(stylusGate));
+        registry.setGateAdapter(address(stylusGate));
     }
 
-    /// 1. Bloqueia chamadas diretas a registerVersion/setModel por endereços que não sejam o Stylus gate.
+    /// 1. Bloqueia chamadas diretas a registerModel/setModel por endereços que não sejam o Stylus gate.
     function test_blocks_direct_calls_from_non_gate_addresses() public {
-        // Endereço arbitrário não pode chamar registerVersion.
+        // Endereço arbitrário não pode chamar registerModel.
         vm.prank(address(0xBEEF));
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
-        registry.registerVersion(MODEL_ID_V2, address(modelV2));
+        registry.registerModel(MODEL_ID_V2, address(modelV2));
 
-        // Mesmo o deployer original não pode chamar registerVersion nem setModel após setStylusGate.
+        // Mesmo o deployer original não pode chamar registerModel nem setModel após setGateAdapter.
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
-        registry.registerVersion(MODEL_ID_V2, address(modelV2));
+        registry.registerModel(MODEL_ID_V2, address(modelV2));
 
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
         registry.setModel(MODEL_ID_V2, address(modelV2));
 
         // Vinculação do Stylus gate é única e não pode ser reescrita.
-        vm.expectRevert(ModelRegistry.StylusGateAlreadySet.selector);
-        registry.setStylusGate(address(0xCAFE));
+        vm.expectRevert(ModelRegistry.GateAdapterAlreadySet.selector);
+        registry.setGateAdapter(address(0xCAFE));
     }
 
     /// 2. Avança activeModelId em transições aprovadas pelo Stylus gate e preserva todo histórico para replay().
     function test_stylus_gate_advances_active_model_and_preserves_historical_replay() public {
         bytes memory dummySig = new bytes(64);
         assert(registry.activeModelId() == MODEL_ID_V1);
-        assert(registry.versionCount() == 1);
+        assert(registry.modelCount() == 1);
 
         // Transição v1 -> v2 via Stylus gate.
         (bool ok2, uint8 status2,,,) = stylusGate.submitTransition(
@@ -230,8 +231,9 @@ contract ModelRegistryStylusGateTest {
         assert(ok2);
         assert(status2 == 0);
         assert(registry.activeModelId() == MODEL_ID_V2);
-        assert(registry.resolveActive() == address(modelV2));
-        assert(registry.versionCount() == 2);
+        (, address activeV2) = registry.resolveActive();
+        assert(activeV2 == address(modelV2));
+        assert(registry.modelCount() == 2);
 
         // Transição v2 -> v3 via Stylus gate.
         (bool ok3, uint8 status3,,,) = stylusGate.submitTransition(
@@ -247,11 +249,12 @@ contract ModelRegistryStylusGateTest {
         assert(ok3);
         assert(status3 == 0);
         assert(registry.activeModelId() == MODEL_ID_V3);
-        assert(registry.resolveActive() == address(modelV3));
-        assert(registry.versionCount() == 3);
-        assert(registry.versionAt(0) == MODEL_ID_V1);
-        assert(registry.versionAt(1) == MODEL_ID_V2);
-        assert(registry.versionAt(2) == MODEL_ID_V3);
+        (, address activeV3) = registry.resolveActive();
+        assert(activeV3 == address(modelV3));
+        assert(registry.modelCount() == 3);
+        assert(registry.modelIdAt(0) == MODEL_ID_V1);
+        assert(registry.modelIdAt(1) == MODEL_ID_V2);
+        assert(registry.modelIdAt(2) == MODEL_ID_V3);
 
         // Todas as entradas históricas model_id -> address permanecem intactas e determinísticas para replay().
         address resolvedV1 = registry.resolve(MODEL_ID_V1);
@@ -277,8 +280,8 @@ contract ModelRegistryStylusGateTest {
     /// 3. Registro estritamente append-only impede sobrescrever um modelId já existente.
     function test_append_only_rejects_duplicate_model_id_even_from_stylus_gate() public {
         vm.prank(address(stylusGate));
-        vm.expectRevert(ModelRegistry.ModelAlreadyRegistered.selector);
-        registry.registerVersion(MODEL_ID_V1, address(modelV2));
+        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelAlreadyRegistered.selector, MODEL_ID_V1));
+        registry.registerModel(MODEL_ID_V1, address(modelV2));
 
         // Mapeamento original de MODEL_ID_V1 permanece inalterado.
         assert(registry.resolve(MODEL_ID_V1) == address(modelV1));
@@ -303,6 +306,6 @@ contract ModelRegistryStylusGateTest {
         assert(status == 1);
         assert(registry.activeModelId() == MODEL_ID_V1);
         assert(registry.resolve(MODEL_ID_V2) == address(0));
-        assert(registry.versionCount() == 1);
+        assert(registry.modelCount() == 1);
     }
 }
