@@ -609,16 +609,6 @@ impl PgProofJournal {
         Ok(records.len())
     }
 
-    /// Count unpublished rows currently pending in `ask_verified_outbox`.
-    pub async fn pending_outbox_count(&self) -> Result<u64, String> {
-        let (count,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM ask_verified_outbox WHERE published_at IS NULL")
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?;
-        Ok(count.max(0) as u64)
-    }
-
     /// Compute non-negative offset lag between Kafka latest offset and durable cursor.
     pub async fn kafka_offset_lag(&self, bus: &KafkaBus) -> Result<u64, String> {
         let cursor: Option<(i64,)> =
@@ -711,14 +701,18 @@ pub async fn run_outbox_worker<D: OutboxWorkerDriver>(
                     match driver.tick(&bus).await {
                         Ok(snapshot) => {
                             backoff_state.reset();
-                            crate::telemetry::set_outbox_pending_rows(snapshot.pending_outbox_rows);
-                            crate::telemetry::set_kafka_offset_lag(snapshot.kafka_offset_lag);
+                            crate::telemetry::record_outbox_pending_rows(
+                                snapshot.pending_outbox_rows,
+                            );
+                            crate::telemetry::record_kafka_consumer_offset_lag(
+                                snapshot.kafka_offset_lag,
+                            );
                             if backoff.sleep_or_shutdown(poll_interval, &shutdown).await {
                                 break;
                             }
                         }
                         Err(err) => {
-                            crate::telemetry::record_worker_retry("relay");
+                            crate::telemetry::record_outbox_worker_retry("relay");
                             let delay = backoff_state.next_delay();
                             tracing::warn!(
                                 worker = "proof_outbox",
@@ -737,7 +731,7 @@ pub async fn run_outbox_worker<D: OutboxWorkerDriver>(
                 }
             }
             Err(err) => {
-                crate::telemetry::record_worker_retry("connect");
+                crate::telemetry::record_outbox_worker_retry("connect");
                 let delay = backoff_state.next_delay();
                 tracing::warn!(
                     worker = "proof_outbox",

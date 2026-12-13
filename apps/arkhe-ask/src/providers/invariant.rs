@@ -5,6 +5,9 @@ use crate::pipeline::{ChunkStore, RetrievalBatch, StoredChunk};
 use arkhe_core::{canonical::encode_value, Digest32};
 use arkhe_rag::retrieval::{Bm25Index, Document, HybridRetriever, OverlapReranker, Reranker};
 use arkhe_verify_core::mmr::{build_root_and_proof, verify_proof_at, ProofStep};
+pub use arkhe_verify_core::snapshot_checkpoint::{
+    SignedSnapshotCheckpoint, SnapshotCheckpointTrust,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -24,6 +27,9 @@ pub struct ChunkEvidence {
     pub text: String,
     pub content_digest: Digest32,
     pub inclusion_proof: InclusionProof,
+    /// Optional signed corpus snapshot checkpoint authenticating `inclusion_proof.root`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_checkpoint: Option<SignedSnapshotCheckpoint>,
 }
 
 fn leaf(tenant: &str, id: &str, text: &str) -> Vec<u8> {
@@ -50,6 +56,28 @@ impl ChunkEvidence {
             )
             .unwrap_or(false)
     }
+
+    /// Enforce signed corpus snapshot checkpoint verification before trusting any
+    /// MMR inclusion proof. Rejects missing, unsigned, untrusted, or mismatched checkpoints.
+    pub fn verify_with_checkpoint(
+        &self,
+        tenant: &str,
+        trust: &SnapshotCheckpointTrust,
+    ) -> Result<(), String> {
+        let checkpoint = self.snapshot_checkpoint.as_ref().ok_or_else(|| {
+            "unauthenticated MMR root: missing signed snapshot checkpoint".to_string()
+        })?;
+        checkpoint.verify(
+            tenant,
+            &self.inclusion_proof.root,
+            Some(self.inclusion_proof.leaf_count),
+            trust,
+        )?;
+        if !self.verify(tenant, &checkpoint.mmr_root) {
+            return Err("invalid MMR inclusion proof for authenticated snapshot checkpoint".into());
+        }
+        Ok(())
+    }
 }
 
 struct TenantSnapshot {
@@ -57,6 +85,7 @@ struct TenantSnapshot {
     leaves: Vec<Vec<u8>>,
     positions: BTreeMap<String, usize>,
     root: [u8; 32],
+    checkpoint: Option<SignedSnapshotCheckpoint>,
 }
 
 pub struct InvariantRetriever<S> {
@@ -109,14 +138,38 @@ impl<S: ChunkStore> InvariantRetriever<S> {
                     leaves,
                     positions,
                     root,
+                    checkpoint: None,
                 },
             );
         }
         Ok(Self { dense, snapshots })
     }
 
+    /// Attach signed corpus snapshot checkpoints (keyed by tenant id) verified against `trust`.
+    /// Rejects any checkpoint that fails signature verification or does not match the local snapshot root.
+    pub fn with_signed_checkpoints(
+        mut self,
+        checkpoints: BTreeMap<String, SignedSnapshotCheckpoint>,
+        trust: &SnapshotCheckpointTrust,
+    ) -> Result<Self, String> {
+        for (tenant, snapshot) in &mut self.snapshots {
+            let cp = checkpoints
+                .get(tenant)
+                .ok_or_else(|| format!("missing signed snapshot checkpoint for tenant {tenant}"))?;
+            cp.verify(tenant, &snapshot.root, Some(snapshot.leaves.len()), trust)?;
+            snapshot.checkpoint = Some(cp.clone());
+        }
+        Ok(self)
+    }
+
     pub fn snapshot_root(&self, tenant: &str) -> Option<[u8; 32]> {
         self.snapshots.get(tenant).map(|s| s.root)
+    }
+
+    pub fn snapshot_checkpoint(&self, tenant: &str) -> Option<&SignedSnapshotCheckpoint> {
+        self.snapshots
+            .get(tenant)
+            .and_then(|s| s.checkpoint.as_ref())
     }
 
     async fn search(&self, tenant: &str, query: &str, k: usize) -> Result<RetrievalBatch, String> {
@@ -193,6 +246,7 @@ impl<S: ChunkStore> InvariantRetriever<S> {
                     leaf_count: snapshot.leaves.len(),
                     steps,
                 },
+                snapshot_checkpoint: snapshot.checkpoint.clone(),
             });
         }
         Ok(batch)

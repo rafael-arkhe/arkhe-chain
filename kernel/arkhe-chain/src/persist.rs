@@ -14,6 +14,7 @@ const MAGIC_V8: &[u8; 8] = b"AKGCHNS8";
 const MAGIC_V9: &[u8; 8] = b"AKGCHNS9";
 const MAGIC_V10: &[u8; 8] = b"AKGCHN10";
 const MAGIC_V11: &[u8; 8] = b"AKGCHN11";
+const MAGIC_V12: &[u8; 8] = b"AKGCHN12";
 const MAX_SNAPSHOT: usize = 64 * 1024 * 1024;
 const MAX_MEMPOOL: usize = 1000;
 
@@ -36,7 +37,7 @@ pub(crate) struct Snapshot {
     pub(crate) mldsa: BTreeMap<String, [u8; MLDSA65_PK_LEN]>,
     pub(crate) forks: Vec<Vec<u8>>,
     pub(crate) precommits: Vec<DecodedPrecommit>,
-    pub(crate) ethereum_links: BTreeMap<u64, EthereumExecutionId>,
+    pub(crate) ethereum_links: BTreeMap<u64, StoredEthereumLink>,
     pub(crate) ethereum_attestations: BTreeMap<u64, [u8; 32]>,
     pub(crate) sync: Option<DecodedSync>,
     pub(crate) committed: u64,
@@ -69,7 +70,7 @@ pub(crate) fn encode_snapshot(
     mempool: &VecDeque<Transaction>,
     forks: &[Vec<u8>],
     precommits: &BTreeMap<(u64, String), crate::StoredPrecommit>,
-    ethereum_links: &BTreeMap<u64, EthereumExecutionId>,
+    ethereum_links: &BTreeMap<u64, StoredEthereumLink>,
     ethereum_attestations: &BTreeMap<u64, [u8; 32]>,
     sync: Option<&SyncView<'_>>,
     committed: u64,
@@ -91,8 +92,13 @@ pub(crate) fn encode_snapshot(
         return Err(ChainError::Snapshot);
     }
     let mut out = Vec::new();
+    let has_eth_proofs = ethereum_links
+        .values()
+        .any(|stored| stored.proof_digest.is_some());
     let has_attestations = !ethereum_attestations.is_empty();
-    let magic = if has_attestations {
+    let magic = if has_eth_proofs {
+        MAGIC_V12
+    } else if has_attestations {
         MAGIC_V11
     } else {
         match (sync.is_some(), committed > 0) {
@@ -143,8 +149,8 @@ pub(crate) fn encode_snapshot(
         out.extend_from_slice(fork);
     }
     write_precommits(&mut out, precommits)?;
-    write_ethereum_links(&mut out, ethereum_links)?;
-    if has_attestations {
+    write_ethereum_links(&mut out, ethereum_links, has_eth_proofs)?;
+    if has_attestations || has_eth_proofs {
         let mut flags = 0u8;
         if sync.is_some() {
             flags |= 1;
@@ -174,21 +180,23 @@ pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, ChainError> {
     }
     let mut rd = Rd { buf: bytes, i: 0 };
     let magic = rd.take(8)?;
-    let (citations, rounds, mut sync_trailer, mut commit_trailer, attestation_trailer) =
-        if magic == MAGIC_V11 {
-            (true, true, false, false, true)
+    let (citations, rounds, mut sync_trailer, mut commit_trailer, attestation_trailer, eth_proofs) =
+        if magic == MAGIC_V12 {
+            (true, true, false, false, true, true)
+        } else if magic == MAGIC_V11 {
+            (true, true, false, false, true, false)
         } else if magic == MAGIC_V10 {
-            (true, true, true, true, false)
+            (true, true, true, true, false, false)
         } else if magic == MAGIC_V9 {
-            (true, true, false, true, false)
+            (true, true, false, true, false, false)
         } else if magic == MAGIC_V8 {
-            (true, true, true, false, false)
+            (true, true, true, false, false, false)
         } else if magic == MAGIC_V7 {
-            (true, true, false, false, false)
+            (true, true, false, false, false, false)
         } else if magic == MAGIC_V6 {
-            (true, false, false, false, false)
+            (true, false, false, false, false, false)
         } else if magic == MAGIC_V5 {
-            (false, false, false, false, false)
+            (false, false, false, false, false, false)
         } else {
             return Err(ChainError::Snapshot);
         };
@@ -458,7 +466,7 @@ fn read_ethereum_links(
 fn write_ethereum_attestations(
     out: &mut Vec<u8>,
     attestations: &BTreeMap<u64, [u8; 32]>,
-    links: &BTreeMap<u64, EthereumExecutionId>,
+    links: &BTreeMap<u64, StoredEthereumLink>,
 ) -> Result<(), ChainError> {
     let n = u32::try_from(attestations.len()).map_err(|_| ChainError::Snapshot)?;
     if attestations.len() > 100_000 {
@@ -477,7 +485,7 @@ fn write_ethereum_attestations(
 
 fn read_ethereum_attestations(
     rd: &mut Rd<'_>,
-    links: &BTreeMap<u64, EthereumExecutionId>,
+    links: &BTreeMap<u64, StoredEthereumLink>,
 ) -> Result<BTreeMap<u64, [u8; 32]>, ChainError> {
     let n = rd.u32()? as usize;
     if n > 100_000 {

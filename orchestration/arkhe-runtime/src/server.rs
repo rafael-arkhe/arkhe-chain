@@ -3,11 +3,12 @@
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
 use crate::{
-    federation::{FederationCoordinator, FederationError},
+    federation::FederationCoordinator,
     http_error::{resolve_locale, HttpApiError},
     http_routes,
     lean_bridge::{
-        AgiStateMetrics, FormalKernelVerifier, FormalVerdictRecord, SignedHostTelemetryBundle,
+        AgiStateMetrics, CommittedFormalState, FormalKernelVerifier, FormalVerdictRecord,
+        SignedHostTelemetryBundle,
     },
     pg_broker::PgDispatchJournal,
     policy::RuntimePolicyResolver,
@@ -65,6 +66,8 @@ pub struct LiveState {
     pub dispatch: Option<Arc<LiveDispatchPipeline>>,
     pub cognition_bridge: Option<PythonCognitionBridge>,
     pub formal_verifier: Option<Arc<dyn FormalKernelVerifier>>,
+    pub telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
+    pub latest_formal_state: Mutex<Option<CommittedFormalState>>,
     pub federation: Option<Arc<FederationCoordinator>>,
 }
 
@@ -188,7 +191,7 @@ async fn commit(
         ));
     }
 
-    let prior_formal_state = s
+    let _prior_formal_state = s
         .latest_formal_state
         .lock()
         .ok()
@@ -205,7 +208,7 @@ async fn commit(
                 "http.error.COGNITION_BRIDGE_UNAVAILABLE",
             ));
         };
-        let telemetry_for_metrics = telemetry.clone();
+        let _telemetry_for_metrics = telemetry.clone();
         let eval = s
             .runtime
             .evaluate_cognitive_proposal_async(
@@ -428,7 +431,7 @@ async fn commit(
         if let Ok(mut guard) = s.latest_formal_state.lock() {
             *guard = Some(CommittedFormalState {
                 state,
-                violations: agi_metrics.transition.next_violations,
+                violations: verified_metrics.transition.next_violations,
             });
         }
 

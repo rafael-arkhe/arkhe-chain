@@ -7,13 +7,14 @@
 //! `pipeline` and `providers`); the verification layer is the real one.
 
 pub mod auth;
+pub mod custody_client;
 pub mod events;
 pub mod pipeline;
 pub mod providers;
 pub mod telemetry;
 
 use auth::{KeycloakAuth, Tenant};
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -28,6 +29,7 @@ use tracing::Instrument;
 #[derive(Clone)]
 struct AppState {
     journal: Option<Arc<dyn events::ProofJournal>>,
+    custody: Option<Arc<dyn custody_client::CustodyClient>>,
     pipeline: Arc<AskPipeline<Box<dyn ChunkStore>, Box<dyn LlmProvider>>>,
 }
 
@@ -42,8 +44,40 @@ async fn ask(
     Json(req): Json<AskRequest>,
 ) -> Response {
     match state.pipeline.ask(&tenant, &req.query).await {
-        Ok(response) => {
+        Ok(mut response) => {
             metrics::counter!("arkhe_gate_decisions_total","decision"=>"accepted").increment(1);
+            if let Some(custody) = &state.custody {
+                let commit_req = match custody_client::build_custody_commit_request(
+                    &tenant, &req.query, &response,
+                ) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        tracing::error!(error = %err, "custody commit request rejected");
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error":"custody_commit_invalid","detail":err})),
+                        )
+                            .into_response();
+                    }
+                };
+                match custody
+                    .commit(&commit_req)
+                    .instrument(tracing::info_span!("arkhe.ask.custody.commit"))
+                    .await
+                {
+                    Ok(receipt) => {
+                        response.custody_receipt = Some(receipt);
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "arkhe-custody commit failed");
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error":"custody_service_unavailable"})),
+                        )
+                            .into_response();
+                    }
+                }
+            }
             if let Some(journal) = &state.journal {
                 if let Err(err) = journal
                     .record(&response.citation_proof)
@@ -130,10 +164,40 @@ impl IntoResponse for AskError {
     }
 }
 
+async fn get_proof(
+    State(state): State<AppState>,
+    Extension(Tenant(_tenant)): Extension<Tenant>,
+    Path(receipt_id): Path<String>,
+) -> Response {
+    let Some(custody) = &state.custody else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "custody_service_not_configured"})),
+        )
+            .into_response();
+    };
+    match custody.get_proof(&receipt_id).await {
+        Ok(Some(bundle)) => (StatusCode::OK, Json(bundle)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "proof_not_found"})),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "arkhe-custody proof lookup failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "custody_service_unavailable"})),
+            )
+                .into_response()
+        }
+    }
+}
+
 /// Explicit development/test router using the X-Tenant-Id placeholder.
 pub fn router(store: Box<dyn ChunkStore>, llm: Box<dyn LlmProvider>) -> Router {
     telemetry::instrument(
-        routes(store, llm, None)
+        routes(store, llm, None, None, None)
             .route_layer(middleware::from_fn(auth::dev_identity))
             .merge(public_routes()),
     )
@@ -146,7 +210,7 @@ pub fn router_with_auth(
     auth: KeycloakAuth,
 ) -> Router {
     telemetry::instrument(
-        routes(store, llm, None)
+        routes(store, llm, None, None, None)
             .route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
             .merge(public_routes()),
     )
@@ -162,7 +226,24 @@ pub fn router_with_journal(
     auth: Option<KeycloakAuth>,
     journal: Arc<dyn events::ProofJournal>,
 ) -> Router {
-    let app = routes(store, llm, Some(journal));
+    let app = routes(store, llm, Some(journal), None, None);
+    let app = if let Some(auth) = auth {
+        app.route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
+    } else {
+        app.route_layer(middleware::from_fn(auth::dev_identity))
+    };
+    telemetry::instrument(app.merge(public_routes()))
+}
+
+/// Durable custody router backed by `arkhe-custody` (completely independent of `KAFKA_BROKERS`).
+pub fn router_with_custody(
+    store: Box<dyn ChunkStore>,
+    llm: Box<dyn LlmProvider>,
+    auth: Option<KeycloakAuth>,
+    custody: Arc<dyn custody_client::CustodyClient>,
+    snapshot_trust: Option<providers::invariant::SnapshotCheckpointTrust>,
+) -> Router {
+    let app = routes(store, llm, None, Some(custody), snapshot_trust);
     let app = if let Some(auth) = auth {
         app.route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
     } else {
@@ -175,11 +256,19 @@ fn routes(
     store: Box<dyn ChunkStore>,
     llm: Box<dyn LlmProvider>,
     journal: Option<Arc<dyn events::ProofJournal>>,
+    custody: Option<Arc<dyn custody_client::CustodyClient>>,
+    snapshot_trust: Option<providers::invariant::SnapshotCheckpointTrust>,
 ) -> Router {
+    let mut pipeline = AskPipeline::new(store, llm);
+    if let Some(trust) = snapshot_trust {
+        pipeline = pipeline.with_snapshot_trust(trust);
+    }
     Router::new()
         .route("/v1/ask", post(ask))
+        .route("/v1/proofs/{receipt_id}", get(get_proof))
         .with_state(AppState {
             journal,
-            pipeline: Arc::new(AskPipeline::new(store, llm)),
+            custody,
+            pipeline: Arc::new(pipeline),
         })
 }

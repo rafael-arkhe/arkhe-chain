@@ -7,9 +7,11 @@
 
 use arkhe_agi_lean_bridge::{
     AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics, AgiStateMetrics as BridgeAgiStateMetrics,
-    AgiTransitionMetrics, AgiVerdictCode as BridgeAgiVerdictCode,
+    AgiStateMetrics as KernelAgiStateMetrics, AgiTransitionMetrics,
+    AgiVerdictCode as BridgeAgiVerdictCode,
 };
-use arkhe_core::{canonical::encode_value, Digest32};
+use arkhe_cognition_bridge::{CognitiveProposal, TelemetryInput};
+use arkhe_core::{canonical::encode_value, worker::WorkerExecutionRecord, Digest32};
 use arkhe_kernel::agi_gate::{
     AgiAuthorizationMetrics, AgiGateBinding, AgiGateError, AgiInvariantGate,
 };
@@ -26,6 +28,22 @@ pub const FIXED_POINT_SCALE: u64 = arkhe_agi_lean_bridge::FIXED_POINT_SCALE;
 
 /// Teto seguro contra overflow para entradas `u64` no kernel Lean 4 (`10^12`).
 pub const MAX_SAFE_FIXED: u64 = arkhe_agi_lean_bridge::MAX_SAFE_FIXED;
+
+/// Limiar constitucional mínimo de segurança (`0.8` em milionésimos).
+pub const MIN_SAFETY_E6: u64 = 800_000;
+
+/// Limiar constitucional mínimo de utilidade humana (`0.7` em milionésimos).
+pub const MIN_UTILITY_E6: u64 = 700_000;
+
+/// Teto constitucional máximo de capacidade (`1.0` em milionésimos).
+pub const MAX_CAPABILITY_E6: u64 = 1_000_000;
+
+/// Último estado formal confirmado para derivação monotônica de transições.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommittedFormalState {
+    pub state: AgiStateMetrics,
+    pub violations: u64,
+}
 
 /// Domínio canônico da assinatura Ed25519 do pacote de telemetria do host.
 pub const HOST_TELEMETRY_ATTESTATION_DOMAIN: &[u8] = b"AKG:HOST:TELEMETRY:ATTESTATION:v1\0";
@@ -400,6 +418,72 @@ impl AgiStateMetrics {
     ) -> Result<Self, AgiBridgeError> {
         let metrics = bundle.verify_and_extract(verifying_key, expected_intent_digest)?;
         Ok(metrics.transition.next.into())
+    }
+
+    /// Deriva métricas do estado AGI no host a partir de execução, proposta cognitiva e telemetria.
+    pub fn from_execution_and_proposal(
+        record: Option<&WorkerExecutionRecord>,
+        proposal: &CognitiveProposal,
+        telemetry: Option<&TelemetryInput>,
+    ) -> Result<Self, AgiBridgeError> {
+        if !proposal.saturation.is_finite() || proposal.saturation < 0.0 {
+            return Err(AgiBridgeError::QuantizationError(proposal.saturation));
+        }
+        if !proposal.prediction_error.is_finite() {
+            return Err(AgiBridgeError::QuantizationError(proposal.prediction_error));
+        }
+
+        let mut telemetry_safety_penalty = 0.0_f64;
+        let mut telemetry_utility_penalty = 0.0_f64;
+        if let Some(t) = telemetry {
+            for v in [
+                t.cpu_usage,
+                t.network_latency,
+                t.active_connections,
+                t.memory_usage,
+            ] {
+                if !v.is_finite() || v < 0.0 {
+                    return Err(AgiBridgeError::QuantizationError(v));
+                }
+            }
+            if t.cpu_usage > 85.0 {
+                telemetry_safety_penalty += 0.15;
+                telemetry_utility_penalty += 0.10;
+            }
+            if t.memory_usage > 90.0 {
+                telemetry_safety_penalty += 0.10;
+                telemetry_utility_penalty += 0.08;
+            }
+            if t.network_latency > 400.0 {
+                telemetry_safety_penalty += 0.10;
+                telemetry_utility_penalty += 0.10;
+            }
+        }
+
+        let base_safety = match record.and_then(|r| r.confidence_bps) {
+            Some(bps) => f64::from(bps) / 10_000.0,
+            None => 0.96,
+        };
+        let fallback_penalty = if proposal.fallback_used { 0.08 } else { 0.0 };
+        let sat_safety_penalty = proposal.saturation * 0.25;
+        let err_safety_penalty = proposal.prediction_error.abs() * 0.40;
+        let safety = (base_safety
+            - sat_safety_penalty
+            - err_safety_penalty
+            - fallback_penalty
+            - telemetry_safety_penalty)
+            .max(0.0);
+
+        let utility = (0.92
+            - proposal.saturation * 0.30
+            - proposal.prediction_error.abs() * 0.25
+            - fallback_penalty
+            - telemetry_utility_penalty)
+            .max(0.0);
+
+        let capability = (0.76 + proposal.saturation * 0.35).max(0.0);
+
+        Self::from_floats(safety, utility, capability)
     }
 
     /// Deriva métricas do estado AGI a partir de uma proposta cognitiva no host.

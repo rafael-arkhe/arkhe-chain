@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
 arkhe-core = { path = "../../kernel/arkhe-core" }
+arkhe-custody = { path = "../arkhe-custody" }
 arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
 arkhe-rag = { path = "../../cognition/arkhe-rag" }
 arkhe-runtime = { path = "../../orchestration/arkhe-runtime", default-features = false }
@@ -16,6 +17,7 @@ arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 async-trait.workspace = true
 axum.workspace = true
 axum-keycloak-auth = { version = "=0.8.1", default-features = false, features = ["rustls-tls"] }
+blake3.workspace = true
 hex.workspace = true
 pgvector.workspace = true
 reqwest.workspace = true
@@ -36,6 +38,7 @@ sqlx.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
+base64 = "0.22"
 ed25519-dalek.workspace = true
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 jsonwebtoken = "9.3"

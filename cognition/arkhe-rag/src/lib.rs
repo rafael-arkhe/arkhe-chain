@@ -1,4 +1,7 @@
 use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32};
+pub use arkhe_verify_core::snapshot_checkpoint::{
+    SignedSnapshotCheckpoint, SnapshotCheckpointTrust,
+};
 
 pub mod citation;
 pub mod decoder;
@@ -179,6 +182,34 @@ pub fn ground_included(
         false,
         Some("citation is not included under the supplied MMR root"),
     ))
+}
+
+/// Grounds a retrieved hit only when the supplied `arkhe-mmr` root is backed by a
+/// valid [`SignedSnapshotCheckpoint`] verified against `trust` before checking
+/// MMR inclusion. Rejects unsigned, forged, untrusted, or mismatched roots.
+#[allow(clippy::too_many_arguments)]
+pub fn ground_included_with_checkpoint(
+    query: &[u8],
+    answer: &[u8],
+    citations: Vec<Citation>,
+    index: &retrieval::Bm25Index,
+    hits: &[retrieval::Hit],
+    tenant: &str,
+    subject: &str,
+    leaf_index: usize,
+    proof: &[arkhe_verify_core::mmr::ProofStep],
+    root: &[u8; 32],
+    checkpoint: Option<&SignedSnapshotCheckpoint>,
+    trust: &SnapshotCheckpointTrust,
+) -> Result<(RagResponse, WorkerExecutionRecord), &'static str> {
+    let checkpoint =
+        checkpoint.ok_or("unauthenticated MMR root: missing signed snapshot checkpoint")?;
+    checkpoint
+        .verify(tenant, root, Some(hits.len()), trust)
+        .map_err(|_| "unauthenticated MMR root: invalid signed snapshot checkpoint")?;
+    ground_included(
+        query, answer, citations, index, hits, tenant, subject, leaf_index, proof, root,
+    )
 }
 /// A candidate must be authorized before its bytes are used to assemble a prompt.
 /// This does not classify malicious natural language; retrieved content remains untrusted.

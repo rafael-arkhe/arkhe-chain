@@ -69,6 +69,7 @@ members = [
   "integration/arkhe-federation-proto",
   "integrations/arkhe-python-runtime/bridge",
   "apps/arkhe-ask",
+  "apps/arkhe-custody",
   "formal/arkhe-tla-trace",
 
   # P2P Crates (Common, L1-L4)
@@ -101,8 +102,6 @@ members = [
 # Bindings FFI nativos Android JNI exigem SDK específico de plataforma e permanecem fora do CI Linux padrão.
 exclude = [
   "p2p/mobile/native",
-]
-exclude = [
   "verification/crates/arkhe-mmr",
 ]
 
