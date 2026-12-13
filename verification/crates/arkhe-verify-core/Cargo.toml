@@ -43,6 +43,7 @@ rand.workspace = true
 
 [features]
 default = ["full", "tee-tdx"]
+dev-simulated-zk = []
 full = [
     "dep:arkhe-core",
     "dep:arkhe-mmr",

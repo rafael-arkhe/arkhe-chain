@@ -66,15 +66,12 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: p2p/crates/common/arkhe-zkvm-guest
 
       - name: Format, clippy, and integration tests (arkhe-zkvm-guest)
-        working-directory: p2p/crates/common/arkhe-zkvm-guest
         run: |
-          cargo fmt --all -- --check
-          cargo clippy --all-targets --locked -- -D warnings
-          cargo test --locked
+          cargo fmt -p arkhe-zkvm-guest -- --check
+          cargo clippy -p arkhe-zkvm-guest --all-targets --locked -- -D warnings
+          cargo test -p arkhe-zkvm-guest --locked
 
       - name: Verify deterministic guest ELF SHA-256
         run: bash p2p/scripts/verify_zkvm_guest_elf.sh

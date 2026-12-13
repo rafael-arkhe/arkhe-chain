@@ -3,6 +3,3 @@ name = "arkhe-shmup-validation"
 version = "0.1.0"
 edition = "2021"
 publish = false
-
-# Isolated starter: does not change the repository workspace or lockfile.
-[workspace]

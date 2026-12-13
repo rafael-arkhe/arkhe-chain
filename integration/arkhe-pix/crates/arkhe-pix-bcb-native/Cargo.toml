@@ -21,7 +21,6 @@ x509 = [
     "dep:x509-ocsp",
 ]
 psp-http = [
-    "dep:base64",
     "dep:rustls",
     "dep:rustls-pemfile",
     "dep:rustls-pki-types",
@@ -49,7 +48,6 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 # Optional: shared crypto/encoding for psp-http and cloud-kms
-base64 = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 hmac = { version = "0.12", optional = true }
 
@@ -76,9 +74,7 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 # Optional: hsm-pkcs11 (PKCS#11 HSM signing adapter)
 cryptoki = { version = "0.10", optional = true }
 
-# Optional: kms-aws (AWS KMS SigV4 signing adapter)
-hex = { workspace = true, optional = true }
-hmac = { version = "0.12", optional = true }
+# Optional: kms-aws (AWS KMS SigV4 signing adapter) uses hex and hmac above.
 
 [dev-dependencies]
 rand_core = { version = "0.6", features = ["getrandom"] }
