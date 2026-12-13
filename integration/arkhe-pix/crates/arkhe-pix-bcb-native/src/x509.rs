@@ -175,10 +175,17 @@ pub fn parse_pem_certificates(input: &[u8]) -> Result<Vec<ParsedCertificate>, Ce
 }
 
 /// Operator-pinned ICP-Brasil root and intermediate CA certificates.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct TrustAnchorStore {
     roots: Vec<ParsedCertificate>,
     intermediates: Vec<ParsedCertificate>,
+}
+
+impl Default for TrustAnchorStore {
+    /// Loads the bundled official ITI ICP-Brasil AC-Raiz root CA certificates.
+    fn default() -> Self {
+        Self::bundled_icp_brasil().expect("bundled official ITI ICP-Brasil AC-Raiz roots are valid")
+    }
 }
 
 impl TrustAnchorStore {
@@ -380,6 +387,8 @@ pub fn verify_certificate_for_registration(
         min_good_until = min_good_until.min(decision.good_until);
     }
 
+    let revocation_good_until = earliest_good_until.ok_or(CertificateError::TrustNotChecked)?;
+
     Ok(Registration {
         certificate_sha256: cert_fp,
         public_key_sha256: pubkey_fp,
@@ -426,6 +435,9 @@ fn verify_chain_to_root<'a>(
         let mut next_issuer: Option<&'a ParsedCertificate> = None;
         for inter in intermediates {
             if visited_ders.contains(&inter.der.as_slice()) {
+                continue;
+            }
+            if links.iter().any(|(seen, _)| seen.der == inter.der) {
                 continue;
             }
             if current.cert.tbs_certificate.issuer == inter.cert.tbs_certificate.subject
@@ -1452,6 +1464,233 @@ impl RevocationChecker for OcspWithCrlFallbackChecker {
 
         Err(last_crl_err.or(last_ocsp_err).unwrap_or_else(|| {
             CertificateError::RevocationCheckFailed("all OCSP and CRL checks failed".into())
+        }))
+    }
+}
+
+/// Live HTTP OCSP client (`x509` + `psp-http` features) that posts RFC 6960 `OCSPRequest`
+/// payloads to a responder URL and feeds [`verify_ocsp`].
+#[cfg(feature = "psp-http")]
+pub struct HttpOcspRevocationSource {
+    ocsp_url: Option<String>,
+    agent: ureq::Agent,
+}
+
+#[cfg(feature = "psp-http")]
+impl HttpOcspRevocationSource {
+    /// Creates an HTTP OCSP source that resolves responder URLs dynamically from each
+    /// certificate's AIA (`id-ad-ocsp`) extension.
+    pub fn from_aia(timeout: std::time::Duration) -> Result<Self, CertificateError> {
+        if timeout.is_zero() {
+            return Err(CertificateError::RevocationCheckFailed(
+                "OCSP HTTP timeout must be non-zero".into(),
+            ));
+        }
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .build();
+        Ok(Self {
+            ocsp_url: None,
+            agent: ureq::Agent::new_with_config(config),
+        })
+    }
+
+    /// Creates an HTTP OCSP source targeting a pinned responder URL.
+    pub fn with_url(
+        ocsp_url: impl Into<String>,
+        timeout: std::time::Duration,
+    ) -> Result<Self, CertificateError> {
+        let ocsp_url = ocsp_url.into();
+        if timeout.is_zero() {
+            return Err(CertificateError::RevocationCheckFailed(
+                "OCSP HTTP timeout must be non-zero".into(),
+            ));
+        }
+        if !ocsp_url.starts_with("http://") && !ocsp_url.starts_with("https://") {
+            return Err(CertificateError::RevocationCheckFailed(
+                "OCSP URL must use http:// or https://".into(),
+            ));
+        }
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .build();
+        Ok(Self {
+            ocsp_url: Some(ocsp_url),
+            agent: ureq::Agent::new_with_config(config),
+        })
+    }
+
+    fn query_url(&self, url: &str, req_der: &[u8]) -> Result<Vec<u8>, CertificateError> {
+        let mut response = self
+            .agent
+            .post(url)
+            .header("Content-Type", "application/ocsp-request")
+            .header("Accept", "application/ocsp-response")
+            .send(req_der)
+            .map_err(|err| {
+                CertificateError::RevocationCheckFailed(format!("OCSP HTTP POST failed: {err}"))
+            })?;
+        let der = response.body_mut().read_to_vec().map_err(|err| {
+            CertificateError::RevocationCheckFailed(format!("OCSP HTTP read failed: {err}"))
+        })?;
+        Ok(der)
+    }
+}
+
+#[cfg(feature = "psp-http")]
+impl RevocationSource for HttpOcspRevocationSource {
+    fn fetch_evidence(
+        &self,
+        input: &RevocationCheckInput<'_>,
+    ) -> Result<RevocationEvidence, CertificateError> {
+        let leaf = Certificate::from_der(input.certificate_der)
+            .map_err(|err| CertificateError::ParseError(format!("leaf DER: {err}")))?;
+        let issuer = Certificate::from_der(input.issuer_der)
+            .map_err(|err| CertificateError::ParseError(format!("issuer DER: {err}")))?;
+        let req_der = build_ocsp_request_der(&leaf, &issuer)?;
+
+        let urls = if let Some(url) = &self.ocsp_url {
+            vec![url.clone()]
+        } else {
+            extract_ocsp_responders(&leaf)?
+        };
+        if urls.is_empty() {
+            return Err(CertificateError::RevocationCheckFailed(
+                "certificate contains no HTTP(S) AIA OCSP responder URLs".into(),
+            ));
+        }
+
+        let mut last_err = None;
+        for url in urls {
+            match self.query_url(&url, &req_der) {
+                Ok(der) => return Ok(RevocationEvidence::OcspDer(der)),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err
+            .unwrap_or_else(|| CertificateError::RevocationCheckFailed("OCSP fetch failed".into())))
+    }
+}
+
+/// Fail-closed live [`RevocationChecker`] (`x509` + `psp-http` features) that extracts
+/// AIA (`id-ad-ocsp`) and CDP (`cRLDistributionPoints`) URLs from each certificate in the
+/// chain, queries OCSP first, and falls back to CRL only when OCSP endpoints are absent or
+/// unreachable.
+///
+/// Cryptographic freshness failures (`TrustNotChecked`, e.g. expired `nextUpdate` or OCSP
+/// `Unknown` status) and revoked decisions fail closed immediately without downgrading.
+#[cfg(feature = "psp-http")]
+pub struct HttpOcspCrlRevocationChecker {
+    agent: ureq::Agent,
+}
+
+#[cfg(feature = "psp-http")]
+impl HttpOcspCrlRevocationChecker {
+    pub fn new(timeout: std::time::Duration) -> Result<Self, CertificateError> {
+        if timeout.is_zero() {
+            return Err(CertificateError::RevocationCheckFailed(
+                "revocation HTTP timeout must be non-zero".into(),
+            ));
+        }
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .build();
+        Ok(Self {
+            agent: ureq::Agent::new_with_config(config),
+        })
+    }
+
+    fn fetch_ocsp(&self, url: &str, req_der: &[u8]) -> Result<Vec<u8>, CertificateError> {
+        let mut response = self
+            .agent
+            .post(url)
+            .header("Content-Type", "application/ocsp-request")
+            .header("Accept", "application/ocsp-response")
+            .send(req_der)
+            .map_err(|err| {
+                CertificateError::RevocationCheckFailed(format!("OCSP HTTP POST failed: {err}"))
+            })?;
+        response.body_mut().read_to_vec().map_err(|err| {
+            CertificateError::RevocationCheckFailed(format!("OCSP HTTP read failed: {err}"))
+        })
+    }
+
+    fn fetch_crl(&self, url: &str) -> Result<Vec<u8>, CertificateError> {
+        let mut response = self.agent.get(url).call().map_err(|err| {
+            CertificateError::RevocationCheckFailed(format!("CRL HTTP GET failed: {err}"))
+        })?;
+        response.body_mut().read_to_vec().map_err(|err| {
+            CertificateError::RevocationCheckFailed(format!("CRL HTTP read failed: {err}"))
+        })
+    }
+}
+
+#[cfg(feature = "psp-http")]
+impl RevocationChecker for HttpOcspCrlRevocationChecker {
+    fn check_revocation(
+        &self,
+        input: &RevocationCheckInput<'_>,
+    ) -> Result<RevocationDecision, CertificateError> {
+        let leaf = Certificate::from_der(input.certificate_der)
+            .map_err(|err| CertificateError::ParseError(format!("leaf DER: {err}")))?;
+        let issuer = Certificate::from_der(input.issuer_der)
+            .map_err(|err| CertificateError::ParseError(format!("issuer DER: {err}")))?;
+
+        let ocsp_urls = extract_ocsp_responders(&leaf)?;
+        let crl_urls = extract_crl_distribution_points(&leaf)?;
+
+        if ocsp_urls.is_empty() && crl_urls.is_empty() {
+            return Err(CertificateError::RevocationCheckFailed(
+                "certificate has neither AIA OCSP nor CDP CRL HTTP(S) URLs".into(),
+            ));
+        }
+
+        let mut last_err: Option<CertificateError> = None;
+
+        // 1. OCSP-first: query AIA OCSP responder URLs.
+        if !ocsp_urls.is_empty() {
+            let req_der = build_ocsp_request_der(&leaf, &issuer)?;
+            for url in &ocsp_urls {
+                match self.fetch_ocsp(url, &req_der) {
+                    Ok(ocsp_der) => match verify_ocsp(&ocsp_der, &leaf, &issuer, input.now) {
+                        Ok(decision) => return Ok(decision),
+                        // Explicit cryptographic freshness / Unknown status must fail closed immediately.
+                        Err(CertificateError::TrustNotChecked) => {
+                            return Err(CertificateError::TrustNotChecked);
+                        }
+                        Err(err) => {
+                            last_err = Some(err);
+                        }
+                    },
+                    Err(err) => {
+                        last_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        // 2. CRL fallback: query CDP CRL URLs.
+        for url in &crl_urls {
+            match self.fetch_crl(url) {
+                Ok(crl_der) => match verify_crl(&crl_der, &leaf, &issuer, input.now) {
+                    Ok(decision) => return Ok(decision),
+                    Err(CertificateError::TrustNotChecked) => {
+                        return Err(CertificateError::TrustNotChecked);
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                    }
+                },
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            CertificateError::RevocationCheckFailed(
+                "all OCSP and CRL revocation endpoints failed".into(),
+            )
         }))
     }
 }

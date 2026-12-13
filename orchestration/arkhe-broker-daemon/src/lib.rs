@@ -9,6 +9,8 @@
 pub mod config;
 pub mod daemon;
 pub mod kill_switch;
+pub mod kms;
+pub mod providers;
 pub mod queue;
 pub mod reconciler;
 pub mod telemetry;

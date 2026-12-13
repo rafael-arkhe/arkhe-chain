@@ -116,18 +116,40 @@ fn canonical_http_origin(raw: &str) -> anyhow::Result<String> {
     Ok(parsed.origin().ascii_serialization())
 }
 
+fn validate_stripe_price_id(tier: &str, raw: &str) -> anyhow::Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("{tier} Stripe price ID must be non-empty");
+    }
+    if !trimmed.starts_with("price_") {
+        anyhow::bail!("{tier} Stripe price ID '{trimmed}' must start with 'price_'");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "price_starter" | "price_pro" | "price_enterprise"
+    ) || lower.starts_with("price_arkhe_")
+        || lower.starts_with("price_placeholder")
+        || lower.starts_with("price_changeme")
+        || lower.starts_with("price_todo")
+        || lower.starts_with("price_replace")
+    {
+        anyhow::bail!(
+            "{tier} Stripe price ID '{trimmed}' is a placeholder; configure a real Stripe price ID"
+        );
+    }
+    Ok(())
+}
+
 impl StripeCheckoutConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.secret_key.trim().is_empty() {
             anyhow::bail!("stripe secret_key must be non-empty");
         }
         canonical_http_origin(&self.api_base_url)?;
-        if self.starter_price_id.trim().is_empty()
-            || self.pro_price_id.trim().is_empty()
-            || self.enterprise_price_id.trim().is_empty()
-        {
-            anyhow::bail!("starter, pro, and enterprise Stripe price IDs must be non-empty");
-        }
+        validate_stripe_price_id("starter", &self.starter_price_id)?;
+        validate_stripe_price_id("pro", &self.pro_price_id)?;
+        validate_stripe_price_id("enterprise", &self.enterprise_price_id)?;
         for origin in &self.allowed_redirect_origins {
             canonical_http_origin(origin)?;
         }
@@ -373,15 +395,27 @@ fn json_nested_metadata_str(obj: &serde_json::Value, path: &[&str], key: &str) -
     json_metadata_str(cur, key)
 }
 
+fn json_datetime(val: &serde_json::Value) -> Option<DateTime<Utc>> {
+    if let Some(ts) = val.as_i64() {
+        return DateTime::<Utc>::from_timestamp(ts, 0);
+    }
+    if let Some(raw) = val.as_str() {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(raw.trim()) {
+            return Some(dt.with_timezone(&Utc));
+        }
+    }
+    None
+}
+
 fn parse_invoice_webhook_data(
     obj: &serde_json::Value,
 ) -> anyhow::Result<StripeWebhookInvoiceData> {
     let stripe_invoice_id = json_str(obj, "stripe_invoice_id")
         .or_else(|| json_str(obj, "id"))
-        .ok_or_else(|| anyhow::anyhow!("invoice webhook missing stripe_invoice_id/id"))?;
+        .ok_or_else(|| anyhow::anyhow!("invoice webhook missing stripe_invoice_id / id"))?;
     let stripe_customer_id = json_str(obj, "stripe_customer_id")
         .or_else(|| json_str(obj, "customer"))
-        .ok_or_else(|| anyhow::anyhow!("invoice webhook missing stripe_customer_id/customer"))?;
+        .ok_or_else(|| anyhow::anyhow!("invoice webhook missing stripe_customer_id / customer"))?;
     let stripe_payment_intent_id = json_str(obj, "stripe_payment_intent_id")
         .or_else(|| json_str(obj, "payment_intent"));
     let stripe_subscription_id = json_str(obj, "stripe_subscription_id")
@@ -396,6 +430,12 @@ fn parse_invoice_webhook_data(
         .or_else(|| json_nested_metadata_str(obj, &["subscription_details"], "tenant_id"))
         .or_else(|| {
             json_nested_metadata_str(obj, &["parent", "subscription_details"], "tenant_id")
+        })
+        .or_else(|| {
+            obj.get("lines")
+                .and_then(|l| l.get("data"))
+                .and_then(serde_json::Value::as_array)
+                .and_then(|arr| arr.iter().find_map(|item| json_metadata_str(item, "tenant_id")))
         })
         .unwrap_or_default();
     let plan_tier = json_str(obj, "plan_tier")
@@ -415,19 +455,12 @@ fn parse_invoice_webhook_data(
         .unwrap_or(0);
     let paid_at = obj
         .get("paid_at")
-        .and_then(|v| {
-            v.as_str()
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.with_timezone(&Utc))
-                .or_else(|| v.as_i64().and_then(|ts| DateTime::from_timestamp(ts, 0)))
-        })
+        .and_then(json_datetime)
         .or_else(|| {
             obj.get("status_transitions")
                 .and_then(|st| st.get("paid_at"))
-                .and_then(serde_json::Value::as_i64)
-                .and_then(|ts| DateTime::from_timestamp(ts, 0))
+                .and_then(json_datetime)
         });
-
     Ok(StripeWebhookInvoiceData {
         stripe_invoice_id,
         stripe_customer_id,
@@ -1224,6 +1257,15 @@ impl BillingLedger {
                 }
             }
             StripeWebhookKind::CheckoutSessionCompleted(data) => {
+                {
+                    let guard = self.inner.lock().expect("billing ledger lock");
+                    if guard.processed_webhooks.contains(&event.id) {
+                        return Ok(WebhookApplyOutcome::Replayed {
+                            invoice: None,
+                            account: guard.accounts.get(&data.tenant_id).cloned(),
+                        });
+                    }
+                }
                 let account = TenantBillingAccount {
                     tenant_id: data.tenant_id.clone(),
                     stripe_customer_id: data.stripe_customer_id.clone(),
@@ -1242,6 +1284,25 @@ impl BillingLedger {
             }
             StripeWebhookKind::SubscriptionChanged(data)
             | StripeWebhookKind::SubscriptionDeleted(data) => {
+                {
+                    let guard = self.inner.lock().expect("billing ledger lock");
+                    if guard.processed_webhooks.contains(&event.id) {
+                        let existing_acct = data
+                            .tenant_id
+                            .as_deref()
+                            .or_else(|| {
+                                guard
+                                    .customer_to_tenant
+                                    .get(&data.stripe_customer_id)
+                                    .map(String::as_str)
+                            })
+                            .and_then(|t| guard.accounts.get(t).cloned());
+                        return Ok(WebhookApplyOutcome::Replayed {
+                            invoice: None,
+                            account: existing_acct,
+                        });
+                    }
+                }
                 let tenant_id = match &data.tenant_id {
                     Some(t) if !t.trim().is_empty() => t.clone(),
                     _ => {
@@ -1300,8 +1361,30 @@ impl BillingLedger {
 
         match event.event_type.as_str() {
             "invoice.paid" | "invoice.payment_failed" | "invoice.voided" => {
+                let resolved_tenant = if !event.data.tenant_id.trim().is_empty() {
+                    event.data.tenant_id.clone()
+                } else {
+                    let guard = self.inner.lock().expect("billing ledger lock");
+                    guard
+                        .customer_to_tenant
+                        .get(&event.data.stripe_customer_id)
+                        .cloned()
+                        .or_else(|| {
+                            guard
+                                .accounts
+                                .values()
+                                .find(|a| a.stripe_customer_id == event.data.stripe_customer_id)
+                                .map(|a| a.tenant_id.clone())
+                        })
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "cannot resolve tenant_id for invoice customer {}",
+                                event.data.stripe_customer_id
+                            )
+                        })?
+                };
                 let mut invoice = self.build_invoice(
-                    &event.data.tenant_id,
+                    &resolved_tenant,
                     &event.data.stripe_customer_id,
                     &event.data.stripe_invoice_id,
                     config,
@@ -1974,6 +2057,105 @@ mod tests {
                 assert_eq!(inv.settled_at, Some(now));
             }
             other => panic!("expected Invoice, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_stripe_data_object_invoice_and_checkout_webhooks() {
+        let raw_paid = serde_json::json!({
+            "id": "evt_inv_paid_nested_1",
+            "type": "invoice.paid",
+            "data": {
+                "object": {
+                    "id": "in_nested_1",
+                    "customer": "cus_nested_1",
+                    "payment_intent": "pi_nested_1",
+                    "subscription": "sub_nested_1",
+                    "currency": "usd",
+                    "amount_paid": 250,
+                    "metadata": {
+                        "tenant_id": "acme",
+                        "plan_tier": "pro"
+                    },
+                    "status_transitions": {
+                        "paid_at": 1764590400
+                    }
+                }
+            }
+        });
+        let parsed = StripeBillingWebhookEvent::parse(&raw_paid).unwrap();
+        assert_eq!(parsed.id, "evt_inv_paid_nested_1");
+        assert_eq!(parsed.event_type, "invoice.paid");
+        match parsed.kind {
+            StripeWebhookKind::Invoice(inv) => {
+                assert_eq!(inv.stripe_invoice_id, "in_nested_1");
+                assert_eq!(inv.stripe_customer_id, "cus_nested_1");
+                assert_eq!(inv.stripe_payment_intent_id.as_deref(), Some("pi_nested_1"));
+                assert_eq!(inv.stripe_subscription_id.as_deref(), Some("sub_nested_1"));
+                assert_eq!(inv.tenant_id, "acme");
+                assert_eq!(inv.currency, "USD");
+                assert_eq!(inv.amount_paid_minor, 250);
+                assert_eq!(
+                    inv.paid_at,
+                    DateTime::<Utc>::from_timestamp(1764590400, 0)
+                );
+            }
+            other => panic!("expected Invoice variant, got {other:?}"),
+        }
+
+        let raw_failed = serde_json::json!({
+            "id": "evt_inv_fail_nested_1",
+            "type": "invoice.payment_failed",
+            "data": {
+                "object": {
+                    "id": "in_fail_1",
+                    "customer": "cus_nested_1",
+                    "currency": "brl",
+                    "amount_paid": 0,
+                    "subscription_details": {
+                        "metadata": { "tenant_id": "acme" }
+                    }
+                }
+            }
+        });
+        let parsed_fail = StripeBillingWebhookEvent::parse(&raw_failed).unwrap();
+        match parsed_fail.kind {
+            StripeWebhookKind::Invoice(inv) => {
+                assert_eq!(inv.stripe_invoice_id, "in_fail_1");
+                assert_eq!(inv.tenant_id, "acme");
+                assert_eq!(inv.currency, "BRL");
+            }
+            other => panic!("expected Invoice variant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stripe_checkout_config_rejects_placeholder_price_ids() {
+        let valid = StripeCheckoutConfig {
+            api_base_url: DEFAULT_STRIPE_API_BASE_URL.into(),
+            secret_key: "sk_test_12345".into(),
+            allowed_redirect_origins: vec!["https://verify.arkhe.cloud".into()],
+            starter_price_id: "price_1QkStarterReal".into(),
+            pro_price_id: "price_1QkProReal".into(),
+            enterprise_price_id: "price_1QkEnterpriseReal".into(),
+        };
+        assert!(valid.validate().is_ok());
+
+        for bad in [
+            "",
+            "starter_123",
+            "price_starter",
+            "price_pro",
+            "price_enterprise",
+            "price_arkhe_starter",
+            "price_placeholder_1",
+        ] {
+            let mut invalid = valid.clone();
+            invalid.starter_price_id = bad.into();
+            assert!(
+                invalid.validate().is_err(),
+                "expected placeholder/invalid price ID '{bad}' to be rejected"
+            );
         }
     }
 }

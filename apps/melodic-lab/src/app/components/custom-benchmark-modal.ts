@@ -1,5 +1,5 @@
 import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
-import { DialogRef } from '@angular/cdk/dialog';
+import { NativeDialogRef } from '../shared/accessible-dialog';
 import { MatIconModule } from '@angular/material/icon';
 import { PipelineService } from '../services/pipeline.service';
 import { MelodicNote } from '../models/pipeline.model';
@@ -127,7 +127,7 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
 })
 export class CustomBenchmarkModal {
   readonly pipeline = inject(PipelineService);
-  readonly dialogRef = inject(DialogRef<void>);
+  readonly dialogRef = inject(NativeDialogRef<void>);
   readonly titleId = CUSTOM_BENCHMARK_DIALOG_TITLE_ID;
 
   readonly error = signal('');

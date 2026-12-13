@@ -48,6 +48,9 @@ pub use customer_sla::{
 pub const CALLER_TOKEN_SCHEMA: &str = "arkhe-caller-token/v1";
 pub const CALLER_AUTH_KEY_SCHEMA: &str = "arkhe-caller-auth-key/v1";
 pub const CALLER_TOKEN_DOMAIN: &[u8] = b"ARKHE-CALLER-TOKEN-V1\n";
+pub const DEFAULT_CALLER_TOKEN_TTL_SECONDS: i64 = 3_600;
+pub const MAX_CALLER_TOKEN_TTL_SECONDS: i64 = 86_400;
+pub const ALLOWED_CALLER_TOKEN_SCOPES: &[&str] = &["verify:read", "billing:read"];
 pub const RECONCILE_SCHEMA: &str = "arkhe-reconcile/v1";
 pub const PRICE_BOOK_SCHEMA: &str = "arkhe-price-book/v1";
 pub const PRICE_BOOK_STATUS_OPERATOR: &str = "operator-supplied";
@@ -76,21 +79,89 @@ pub struct CallerToken {
     pub issued_at: i64,
     pub expires_at: i64,
     pub nonce: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
     pub signature: String,
 }
 
 fn caller_token_preimage(token: &CallerToken) -> Vec<u8> {
-    let body = serde_json::json!({
-        "expires_at": token.expires_at,
-        "issued_at": token.issued_at,
-        "nonce": token.nonce,
-        "schema": token.schema,
-        "seat": token.seat,
-        "subject": token.subject,
-    });
+    let body = if token.scopes.is_empty() {
+        serde_json::json!({
+            "expires_at": token.expires_at,
+            "issued_at": token.issued_at,
+            "nonce": token.nonce,
+            "schema": token.schema,
+            "seat": token.seat,
+            "subject": token.subject,
+        })
+    } else {
+        serde_json::json!({
+            "expires_at": token.expires_at,
+            "issued_at": token.issued_at,
+            "nonce": token.nonce,
+            "schema": token.schema,
+            "scopes": token.scopes,
+            "seat": token.seat,
+            "subject": token.subject,
+        })
+    };
     let mut out = CALLER_TOKEN_DOMAIN.to_vec();
     out.extend_from_slice(serde_json::to_string(&body).expect("json").as_bytes());
     out
+}
+
+/// Validate a requested CallerToken TTL in seconds (`1..=86_400`, max 24 hours).
+pub fn validate_caller_token_ttl(ttl_seconds: i64) -> anyhow::Result<i64> {
+    if ttl_seconds <= 0 || ttl_seconds > MAX_CALLER_TOKEN_TTL_SECONDS {
+        anyhow::bail!(
+            "ttl_seconds must be between 1 and {MAX_CALLER_TOKEN_TTL_SECONDS} seconds (24 hours)"
+        );
+    }
+    Ok(ttl_seconds)
+}
+
+/// Validate and deduplicate explicit CallerToken scopes.
+pub fn validate_caller_token_scopes(scopes: &[String]) -> anyhow::Result<Vec<String>> {
+    if scopes.is_empty() {
+        anyhow::bail!("at least one scope is required");
+    }
+    let mut normalized = Vec::with_capacity(scopes.len());
+    for raw in scopes {
+        let scope = raw.trim();
+        if !ALLOWED_CALLER_TOKEN_SCOPES.contains(&scope) {
+            anyhow::bail!(
+                "unsupported scope '{scope}'; allowed scopes: {}",
+                ALLOWED_CALLER_TOKEN_SCOPES.join(", ")
+            );
+        }
+        if !normalized.iter().any(|existing: &String| existing == scope) {
+            normalized.push(scope.to_string());
+        }
+    }
+    Ok(normalized)
+}
+
+/// Generate a cryptographically random `nc_<hex>` nonce for a minted [`CallerToken`].
+pub fn generate_caller_token_nonce() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    format!("nc_{}", hex::encode(bytes))
+}
+
+/// Parse a 32-byte Ed25519 signing seed from a 64-character hex string.
+pub fn parse_signing_seed_hex(raw: &str) -> anyhow::Result<[u8; 32]> {
+    let trimmed = raw.trim();
+    let bytes = hex::decode(trimmed)
+        .map_err(|_| anyhow::anyhow!("signing seed must be valid 64-character hex"))?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("signing seed must decode to exactly 32 bytes"))
+}
+
+/// Encode a signed [`CallerToken`] as a hex string suitable for `Authorization: Bearer <token>`.
+pub fn encode_caller_token_bearer(token: &CallerToken) -> anyhow::Result<String> {
+    Ok(hex::encode(serde_json::to_vec(token)?))
 }
 
 /// Sign a [`CallerToken`] using the operator's Ed25519 signing seed.
@@ -100,6 +171,52 @@ pub fn sign_caller_token(
     issued_at: i64,
     expires_at: i64,
     nonce: &str,
+    seed: [u8; 32],
+) -> anyhow::Result<CallerToken> {
+    sign_caller_token_inner(
+        seat,
+        subject,
+        issued_at,
+        expires_at,
+        nonce,
+        Vec::new(),
+        seed,
+    )
+}
+
+/// Sign a short-lived [`CallerToken`] with explicit scope claims and bounded TTL (max 24h).
+pub fn sign_caller_token_with_scopes(
+    seat: &str,
+    subject: &str,
+    issued_at: i64,
+    expires_at: i64,
+    nonce: &str,
+    scopes: &[String],
+    seed: [u8; 32],
+) -> anyhow::Result<CallerToken> {
+    let ttl = expires_at
+        .checked_sub(issued_at)
+        .ok_or_else(|| anyhow::anyhow!("expires_at overflow"))?;
+    validate_caller_token_ttl(ttl)?;
+    let validated_scopes = validate_caller_token_scopes(scopes)?;
+    sign_caller_token_inner(
+        seat,
+        subject,
+        issued_at,
+        expires_at,
+        nonce,
+        validated_scopes,
+        seed,
+    )
+}
+
+fn sign_caller_token_inner(
+    seat: &str,
+    subject: &str,
+    issued_at: i64,
+    expires_at: i64,
+    nonce: &str,
+    scopes: Vec<String>,
     seed: [u8; 32],
 ) -> anyhow::Result<CallerToken> {
     if !valid_id(seat) {
@@ -118,6 +235,7 @@ pub fn sign_caller_token(
         issued_at,
         expires_at,
         nonce: nonce.to_string(),
+        scopes,
         signature: String::new(),
     };
     let key = SigningKey::from_bytes(&seed);
@@ -153,8 +271,15 @@ pub fn verify_caller_token(
     if token.schema != CALLER_TOKEN_SCHEMA {
         anyhow::bail!("caller token schema is not {CALLER_TOKEN_SCHEMA}");
     }
-    if !valid_id(&token.seat) || token.subject.is_empty() || token.subject.len() > 128 || !valid_key(&token.nonce) {
+    if !valid_id(&token.seat)
+        || token.subject.is_empty()
+        || token.subject.len() > 128
+        || !valid_key(&token.nonce)
+    {
         anyhow::bail!("caller token fields out of range");
+    }
+    if !token.scopes.is_empty() {
+        validate_caller_token_scopes(&token.scopes)?;
     }
     if now_unix < token.issued_at || now_unix >= token.expires_at {
         anyhow::bail!("caller token is outside validity window");
@@ -254,7 +379,12 @@ pub fn reconcile(
     for row in &filtered_obs {
         let seat = row.seat.clone().unwrap_or_else(|| "unknown".into());
         by_seat.entry(seat.clone()).or_default().db_rows += 1;
-        let key = (seat, row.receipt_id.clone(), row.overall.clone(), row.idempotency_key.clone());
+        let key = (
+            seat,
+            row.receipt_id.clone(),
+            row.overall.clone(),
+            row.idempotency_key.clone(),
+        );
         *db_counts.entry(key).or_insert(0) += 1;
     }
 
@@ -267,8 +397,18 @@ pub fn reconcile(
             ev.overall.clone(),
             Some(ev.idempotency_key.clone()),
         );
-        let fallback_key = (ev.seat.clone(), ev.receipt_id.clone(), ev.overall.clone(), None);
-        let unknown_seat_key = ("unknown".into(), ev.receipt_id.clone(), ev.overall.clone(), None);
+        let fallback_key = (
+            ev.seat.clone(),
+            ev.receipt_id.clone(),
+            ev.overall.clone(),
+            None,
+        );
+        let unknown_seat_key = (
+            "unknown".into(),
+            ev.receipt_id.clone(),
+            ev.overall.clone(),
+            None,
+        );
 
         let matched = if let Some(c) = db_counts.get_mut(&exact_key).filter(|c| **c > 0) {
             *c -= 1;
@@ -651,7 +791,8 @@ pub fn record(dir: &Path, event: &MeterEvent) -> anyhow::Result<MeterOutcome> {
     if event.schema != "arkhe-meter/v1" || event.units != 1 {
         anyhow::bail!("meter event must be one unit of arkhe-meter/v1");
     }
-    if !valid_key(&event.idempotency_key) || !valid_id(&event.seat) || !is_hex64(&event.receipt_id) {
+    if !valid_key(&event.idempotency_key) || !valid_id(&event.seat) || !is_hex64(&event.receipt_id)
+    {
         anyhow::bail!("meter identity is out of range");
     }
     if !matches!(event.overall.as_str(), "PASS" | "FAIL" | "INCONCLUSIVE") {
@@ -701,11 +842,16 @@ fn validate_price_book_common(book: &PriceBook) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn compute_invoice_lines(dir: &Path, unit_price_minor: i64) -> anyhow::Result<(Vec<InvoiceLine>, i64)> {
+fn compute_invoice_lines(
+    dir: &Path,
+    unit_price_minor: i64,
+) -> anyhow::Result<(Vec<InvoiceLine>, i64)> {
     let mut units_by_seat: BTreeMap<String, u64> = BTreeMap::new();
     for event in read_events(&dir.join("events.jsonl"))? {
         let total = units_by_seat.entry(event.seat).or_insert(0);
-        *total = total.checked_add(event.units).ok_or_else(|| anyhow::anyhow!("unit overflow"))?;
+        *total = total
+            .checked_add(event.units)
+            .ok_or_else(|| anyhow::anyhow!("unit overflow"))?;
     }
     let mut lines = Vec::new();
     let mut total_minor: i64 = 0;
@@ -714,8 +860,14 @@ fn compute_invoice_lines(dir: &Path, unit_price_minor: i64) -> anyhow::Result<(V
             .ok()
             .and_then(|count| count.checked_mul(unit_price_minor))
             .ok_or_else(|| anyhow::anyhow!("amount overflow"))?;
-        total_minor = total_minor.checked_add(amount).ok_or_else(|| anyhow::anyhow!("amount overflow"))?;
-        lines.push(InvoiceLine { seat, units, amount_minor: amount });
+        total_minor = total_minor
+            .checked_add(amount)
+            .ok_or_else(|| anyhow::anyhow!("amount overflow"))?;
+        lines.push(InvoiceLine {
+            seat,
+            units,
+            amount_minor: amount,
+        });
     }
     Ok((lines, total_minor))
 }
@@ -759,7 +911,9 @@ pub fn bill_commercial(
         anyhow::bail!("commercial price book unit_price_minor must be positive");
     }
     if !issuance.reconciliation_ok {
-        anyhow::bail!("cannot issue commercial invoice before meter/database reconciliation passes");
+        anyhow::bail!(
+            "cannot issue commercial invoice before meter/database reconciliation passes"
+        );
     }
     if !valid_key(&issuance.invoice_id) {
         anyhow::bail!("invoice_id is out of range");
@@ -793,13 +947,20 @@ fn validate_sla_spec(spec: &SlaSpec) -> anyhow::Result<()> {
     if spec.schema != "arkhe-sla/v1" {
         anyhow::bail!("sla schema is not arkhe-sla/v1");
     }
-    if spec.window_end <= spec.window_start || spec.probe_interval_seconds == 0 || spec.probe_interval_seconds > 86_400 {
+    if spec.window_end <= spec.window_start
+        || spec.probe_interval_seconds == 0
+        || spec.probe_interval_seconds > 86_400
+    {
         anyhow::bail!("sla window or interval is out of range");
     }
     Ok(())
 }
 
-fn evaluate_probes(spec: &SlaSpec, probes: &[Probe], notes: &mut Vec<String>) -> (&'static str, u64) {
+fn evaluate_probes(
+    spec: &SlaSpec,
+    probes: &[Probe],
+    notes: &mut Vec<String>,
+) -> (&'static str, u64) {
     if probes.is_empty() {
         notes.push("no probes in the window".into());
         return ("INCONCLUSIVE", 0);
@@ -808,14 +969,21 @@ fn evaluate_probes(spec: &SlaSpec, probes: &[Probe], notes: &mut Vec<String>) ->
     ordered.sort_by_key(|probe| probe.at);
     let interval = spec.probe_interval_seconds as i64;
     let gap = |left: DateTime<Utc>, right: DateTime<Utc>| (right - left).num_seconds() > interval;
-    if gap(spec.window_start, ordered[0].at) || gap(ordered[ordered.len() - 1].at, spec.window_end) {
+    if gap(spec.window_start, ordered[0].at) || gap(ordered[ordered.len() - 1].at, spec.window_end)
+    {
         notes.push("probes do not cover the window".into());
-        return ("INCONCLUSIVE", ordered.iter().filter(|probe| !probe.ok).count() as u64);
+        return (
+            "INCONCLUSIVE",
+            ordered.iter().filter(|probe| !probe.ok).count() as u64,
+        );
     }
     for pair in ordered.windows(2) {
         if gap(pair[0].at, pair[1].at) {
             notes.push("probes leave a gap inside the window".into());
-            return ("INCONCLUSIVE", ordered.iter().filter(|probe| !probe.ok).count() as u64);
+            return (
+                "INCONCLUSIVE",
+                ordered.iter().filter(|probe| !probe.ok).count() as u64,
+            );
         }
     }
     let failed = ordered.iter().filter(|probe| !probe.ok).count() as u64;
@@ -828,14 +996,19 @@ fn evaluate_probes(spec: &SlaSpec, probes: &[Probe], notes: &mut Vec<String>) ->
 
 pub fn observe_sla(spec: &SlaSpec, probes: &[Probe]) -> anyhow::Result<SlaReport> {
     validate_sla_spec(spec)?;
-    let mut notes = vec!["this report is the operator's own probes, not a commitment sold to a customer".into()];
+    let mut notes = vec![
+        "this report is the operator's own probes, not a commitment sold to a customer".into(),
+    ];
     let (observed, failed) = evaluate_probes(spec, probes, &mut notes);
     Ok(report_with(observed, false, failed, notes))
 }
 
 fn is_internal_probe_source(source: &str) -> bool {
     let lower = source.to_ascii_lowercase();
-    lower.is_empty() || lower == "internal" || lower.starts_with("internal-") || lower.contains("operator-internal")
+    lower.is_empty()
+        || lower == "internal"
+        || lower.starts_with("internal-")
+        || lower.contains("operator-internal")
 }
 
 fn sla_window_preimage(window: &SignedSlaWindow) -> Vec<u8> {
@@ -892,7 +1065,9 @@ pub fn verify_sla_window(window: &SignedSlaWindow, auth_key: &CallerAuthKey) -> 
         anyhow::bail!("customer_id is out of range");
     }
     validate_sla_spec(&window.spec)?;
-    if !valid_key(&window.external_probe_source) || is_internal_probe_source(&window.external_probe_source) {
+    if !valid_key(&window.external_probe_source)
+        || is_internal_probe_source(&window.external_probe_source)
+    {
         anyhow::bail!("external_probe_source must name a non-internal synthetic probe source");
     }
     let vk = validate_caller_auth_key(auth_key)?;
@@ -915,7 +1090,9 @@ pub fn observe_customer_sla(
     verify_sla_window(window, auth_key)?;
     let mut notes = Vec::new();
     if probes.is_empty() {
-        notes.push("no external synthetic probes in the window; customer_commitment remains false".into());
+        notes.push(
+            "no external synthetic probes in the window; customer_commitment remains false".into(),
+        );
         return Ok(report_with("INCONCLUSIVE", false, 0, notes));
     }
     let mut has_internal = false;
@@ -930,7 +1107,10 @@ pub fn observe_customer_sla(
                 window.external_probe_source
             );
         }
-        raw_probes.push(Probe { at: probe.at, ok: probe.ok });
+        raw_probes.push(Probe {
+            at: probe.at,
+            ok: probe.ok,
+        });
     }
     let customer_commitment = !has_internal;
     if has_internal {
@@ -945,7 +1125,12 @@ pub fn observe_customer_sla(
     Ok(report_with(observed, customer_commitment, failed, notes))
 }
 
-fn report_with(observed: &str, customer_commitment: bool, failed: u64, notes: Vec<String>) -> SlaReport {
+fn report_with(
+    observed: &str,
+    customer_commitment: bool,
+    failed: u64,
+    notes: Vec<String>,
+) -> SlaReport {
     SlaReport {
         schema: "arkhe-sla-report/v1".to_string(),
         observed: observed.to_string(),
@@ -972,7 +1157,11 @@ fn read_events(path: &Path) -> anyhow::Result<Vec<MeterEvent>> {
 }
 
 pub(crate) fn valid_id(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 64 && value.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 pub(crate) fn valid_key(value: &str) -> bool {
@@ -980,7 +1169,10 @@ pub(crate) fn valid_key(value: &str) -> bool {
 }
 
 pub(crate) fn is_hex64(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 #[cfg(test)]
@@ -992,7 +1184,11 @@ mod tests {
         SeatFile {
             schema: "arkhe-seats/v1".to_string(),
             seat_limit: limit,
-            seats: vec![Seat { id: "lab".into(), label: "Lab".into(), active }],
+            seats: vec![Seat {
+                id: "lab".into(),
+                label: "Lab".into(),
+                active,
+            }],
         }
     }
 
@@ -1013,7 +1209,11 @@ mod tests {
         assert!(require_active(&file, "other").is_err());
         assert!(require_active(&seats(1, false), "lab").is_err());
         let mut over = seats(1, true);
-        over.seats.push(Seat { id: "two".into(), label: "Two".into(), active: true });
+        over.seats.push(Seat {
+            id: "two".into(),
+            label: "Two".into(),
+            active: true,
+        });
         assert!(validate_seats(&over).is_err());
     }
 
@@ -1023,7 +1223,14 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(record(&dir, &event("k1")).unwrap(), MeterOutcome::Appended);
         assert_eq!(record(&dir, &event("k1")).unwrap(), MeterOutcome::Replay);
-        assert!(record(&dir, &MeterEvent { receipt_id: "cd".repeat(32), ..event("k1") }).is_err());
+        assert!(record(
+            &dir,
+            &MeterEvent {
+                receipt_id: "cd".repeat(32),
+                ..event("k1")
+            }
+        )
+        .is_err());
         let book = PriceBook {
             schema: "arkhe-price-book/v1".into(),
             status: "operator-supplied".into(),
@@ -1036,7 +1243,10 @@ mod tests {
         assert_eq!(invoice.total_minor, 100);
         assert!(!invoice.collects_payment);
         assert_eq!(invoice.status, "draft");
-        let adopted = PriceBook { status: "not-adopted".into(), ..book };
+        let adopted = PriceBook {
+            status: "not-adopted".into(),
+            ..book
+        };
         assert!(bill(&dir, &adopted).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1080,11 +1290,17 @@ mod tests {
         assert_eq!(issued.settlement_adapter.as_deref(), Some("wire-transfer"));
 
         // Must refuse commercial issuance if reconciliation failed.
-        let un_reconciled = CommercialIssuance { reconciliation_ok: false, ..issuance.clone() };
+        let un_reconciled = CommercialIssuance {
+            reconciliation_ok: false,
+            ..issuance.clone()
+        };
         assert!(bill_commercial(&dir, &commercial_book, &un_reconciled).is_err());
 
         // Must refuse commercial issuance with operator-supplied price book.
-        let operator_book = PriceBook { status: PRICE_BOOK_STATUS_OPERATOR.into(), ..commercial_book };
+        let operator_book = PriceBook {
+            status: PRICE_BOOK_STATUS_OPERATOR.into(),
+            ..commercial_book
+        };
         assert!(bill_commercial(&dir, &operator_book, &issuance).is_err());
 
         let _ = fs::remove_dir_all(&dir);
@@ -1106,13 +1322,29 @@ mod tests {
             probe_interval_seconds: 60,
             max_failed_probes: 0,
         };
-        let window = sign_sla_window("partner-acme", spec.clone(), "synthetic-external-v1", seed).unwrap();
+        let window =
+            sign_sla_window("partner-acme", spec.clone(), "synthetic-external-v1", seed).unwrap();
 
         // External probes with valid signed window -> customer_commitment: true.
         let external_probes = vec![
-            ExternalProbe { at: start, ok: true, probe_source: "synthetic-external-v1".into(), external: true },
-            ExternalProbe { at: start + chrono::Duration::seconds(60), ok: true, probe_source: "synthetic-external-v1".into(), external: true },
-            ExternalProbe { at: spec.window_end, ok: true, probe_source: "synthetic-external-v1".into(), external: true },
+            ExternalProbe {
+                at: start,
+                ok: true,
+                probe_source: "synthetic-external-v1".into(),
+                external: true,
+            },
+            ExternalProbe {
+                at: start + chrono::Duration::seconds(60),
+                ok: true,
+                probe_source: "synthetic-external-v1".into(),
+                external: true,
+            },
+            ExternalProbe {
+                at: spec.window_end,
+                ok: true,
+                probe_source: "synthetic-external-v1".into(),
+                external: true,
+            },
         ];
         let report = observe_customer_sla(&window, &auth_key, &external_probes).unwrap();
         assert_eq!(report.observed, "COVERED");
@@ -1155,13 +1387,33 @@ mod tests {
         assert_eq!(empty.observed, "INCONCLUSIVE");
         assert!(!empty.customer_commitment);
         let probes = vec![
-            Probe { at: start, ok: true },
-            Probe { at: start + chrono::Duration::seconds(60), ok: false },
-            Probe { at: spec.window_end, ok: true },
+            Probe {
+                at: start,
+                ok: true,
+            },
+            Probe {
+                at: start + chrono::Duration::seconds(60),
+                ok: false,
+            },
+            Probe {
+                at: spec.window_end,
+                ok: true,
+            },
         ];
         let failed = observe_sla(&spec, &probes).unwrap();
         assert_eq!(failed.observed, "FAIL");
-        let covered = observe_sla(&spec, &[probes[0].clone(), Probe { at: probes[1].at, ok: true }, probes[2].clone()]).unwrap();
+        let covered = observe_sla(
+            &spec,
+            &[
+                probes[0].clone(),
+                Probe {
+                    at: probes[1].at,
+                    ok: true,
+                },
+                probes[2].clone(),
+            ],
+        )
+        .unwrap();
         assert_eq!(covered.observed, "COVERED");
         assert!(!covered.customer_commitment);
     }
@@ -1174,7 +1426,15 @@ mod tests {
             schema: CALLER_AUTH_KEY_SCHEMA.into(),
             public_key_hex: pub_hex,
         };
-        let token = sign_caller_token("lab", "ops-client", 1_700_000_000, 1_700_003_600, "n1", seed).unwrap();
+        let token = sign_caller_token(
+            "lab",
+            "ops-client",
+            1_700_000_000,
+            1_700_003_600,
+            "n1",
+            seed,
+        )
+        .unwrap();
         verify_caller_token(&token, &auth_key, 1_700_000_100).unwrap();
 
         // Expired token rejected.
@@ -1186,8 +1446,72 @@ mod tests {
         assert!(verify_caller_token(&tampered, &auth_key, 1_700_000_100).is_err());
 
         // Round-trip Bearer hex parsing.
-        let header = format!("Bearer {}", hex::encode(serde_json::to_vec(&token).unwrap()));
+        let header = format!(
+            "Bearer {}",
+            hex::encode(serde_json::to_vec(&token).unwrap())
+        );
         let parsed = parse_bearer_caller_token(&header).unwrap();
+        assert_eq!(parsed, token);
+    }
+
+    #[test]
+    fn scoped_caller_token_enforces_ttl_bounds_and_binds_scopes_to_signature() {
+        let seed = [0x44u8; 32];
+        let pub_hex = hex::encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+        let auth_key = CallerAuthKey {
+            schema: CALLER_AUTH_KEY_SCHEMA.into(),
+            public_key_hex: pub_hex,
+        };
+        let nonce = generate_caller_token_nonce();
+        assert!(nonce.starts_with("nc_"));
+        assert!(valid_key(&nonce));
+
+        let scopes = vec!["verify:read".to_string(), "billing:read".to_string()];
+        let token = sign_caller_token_with_scopes(
+            "prod-core-01",
+            "agent-verifier-ci",
+            1_700_000_000,
+            1_700_003_600,
+            &nonce,
+            &scopes,
+            seed,
+        )
+        .unwrap();
+        assert_eq!(token.scopes, scopes);
+        verify_caller_token(&token, &auth_key, 1_700_000_100).unwrap();
+
+        // Scope tamper must fail signature verification.
+        let mut tampered = token.clone();
+        tampered.scopes = vec!["verify:read".to_string()];
+        assert!(verify_caller_token(&tampered, &auth_key, 1_700_000_100).is_err());
+
+        // TTL > 24h must be rejected.
+        assert!(sign_caller_token_with_scopes(
+            "prod-core-01",
+            "agent-verifier-ci",
+            1_700_000_000,
+            1_700_000_000 + MAX_CALLER_TOKEN_TTL_SECONDS + 1,
+            &nonce,
+            &scopes,
+            seed,
+        )
+        .is_err());
+
+        // Unknown scope must be rejected.
+        assert!(sign_caller_token_with_scopes(
+            "prod-core-01",
+            "agent-verifier-ci",
+            1_700_000_000,
+            1_700_003_600,
+            &nonce,
+            &["admin:all".to_string()],
+            seed,
+        )
+        .is_err());
+
+        // Bearer round-trip.
+        let bearer = encode_caller_token_bearer(&token).unwrap();
+        let parsed = parse_bearer_caller_token(&format!("Bearer {bearer}")).unwrap();
         assert_eq!(parsed, token);
     }
 
@@ -1251,10 +1575,8 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "arkhe-meter-{label}-{}-{n}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("arkhe-meter-{label}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
     }
