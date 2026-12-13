@@ -262,7 +262,7 @@ export function processStripeEvent(event, api = stripeRequest) {
     check(row, 503, 'Cliente Stripe ainda não vinculado; reenvie o evento após o cadastro.');
     const subscriptions = await api(`subscriptions?customer=${encodeURIComponent(row.customer_id)}&status=all&limit=100`);
     check(!subscriptions.has_more, 503, 'Reconciliação exige paginação de assinaturas.');
-    const active = subscriptions.data.find(s => s.status === 'active') ?? subscriptions.data[0];
+    const active = subscriptions.data.find(s => s.status === 'active' || s.status === 'trialing') ?? subscriptions.data[0];
     let invoice;
     if (event.type.startsWith('invoice.')) invoice = await api(`invoices/${object.id}`);
     transaction(() => {

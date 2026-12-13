@@ -303,3 +303,102 @@ test('HTTP BFF proxy enforces session, owner role, Origin and routes /api/billin
     delete process.env.ARKHE_BILLING_API_TOKEN;
   }
 });
+
+test('trialing subscription grants anchoringAllowed unless an overdue invoice exists', async () => {
+  sql.prepare('DELETE FROM billing_invoices WHERE tenant_id=?').run('test-tenant');
+  status = 'trialing';
+  invoice.status = 'paid';
+  invoice.metadata = {};
+  await processStripeEvent(event('evt_trialing', 'customer.subscription.updated'), api);
+  assert.equal(billingState().status, 'trialing');
+  assert.equal(billingState().anchoringAllowed, true);
+  assert.doesNotThrow(requireBillingAccess);
+
+  invoice.status = 'open';
+  await processStripeEvent(event('evt_trialing_debt', 'invoice.payment_failed'), api);
+  assert.equal(billingState().status, 'past_due');
+  assert.equal(billingState().anchoringAllowed, false);
+  assert.throws(requireBillingAccess, { status: 402 });
+
+  invoice.status = 'paid';
+  await processStripeEvent(event('evt_trialing_recovered', 'invoice.paid'), api);
+  assert.equal(billingState().status, 'trialing');
+  assert.equal(billingState().anchoringAllowed, true);
+});
+
+test('ARKHE_STRIPE_MODE toggles live vs test keys and webhook livemode', async () => {
+  const originalFetch = globalThis.fetch;
+  const sign = payload => {
+    const raw = Buffer.from(JSON.stringify(payload));
+    const sig = createHmac('sha256', process.env.STRIPE_WEBHOOK_SECRET).update(`${stamp}.`).update(raw).digest('hex');
+    return { raw, header: `t=${stamp},v1=${sig}` };
+  };
+  const liveEvent = { ...event('evt_live_mode'), livemode: true };
+  const testEvent = { ...event('evt_test_mode'), livemode: false };
+
+  try {
+    // Explicit test mode rejects live events and live keys
+    process.env.ARKHE_STRIPE_MODE = 'test';
+    const liveSigned = sign(liveEvent);
+    const testSigned = sign(testEvent);
+    assert.throws(() => verifyStripeEvent(liveSigned.raw, liveSigned.header), { status: 400 });
+    assert.equal(verifyStripeEvent(testSigned.raw, testSigned.header).id, 'evt_test_mode');
+
+    process.env.STRIPE_SECRET_KEY = 'sk_live_fixture_only';
+    await assert.rejects(
+      billingAction('portal', { operationId: 'portal-mode-test-01' }, { role: 'owner' }, 'http://127.0.0.1:3003'),
+      { status: 503 },
+    );
+
+    // Explicit live mode accepts live events and sk_live_ keys, rejects test events and sk_test_ keys
+    process.env.ARKHE_STRIPE_MODE = 'live';
+    assert.equal(verifyStripeEvent(liveSigned.raw, liveSigned.header).id, 'evt_live_mode');
+    assert.throws(() => verifyStripeEvent(testSigned.raw, testSigned.header), { status: 400 });
+
+    process.env.STRIPE_SECRET_KEY = 'sk_test_fixture_only';
+    await assert.rejects(
+      billingAction('portal', { operationId: 'portal-mode-live-01' }, { role: 'owner' }, 'http://127.0.0.1:3003'),
+      { status: 503 },
+    );
+
+    process.env.STRIPE_SECRET_KEY = 'sk_live_fixture_only';
+    let capturedReturnUrl = '';
+    globalThis.fetch = async (url, options) => {
+      assert.equal(new URL(url).pathname, '/v1/billing_portal/sessions');
+      capturedReturnUrl = options.body.get('return_url');
+      return Response.json({ url: 'https://billing.stripe.com/p/session/live_fixture' });
+    };
+    const portal = await billingAction('portal', { operationId: 'portal-mode-live-02' }, { role: 'owner' }, 'http://127.0.0.1:3003');
+    assert.equal(portal.url, 'https://billing.stripe.com/p/session/live_fixture');
+    assert.equal(capturedReturnUrl, 'http://127.0.0.1:3003/faturamento');
+  } finally {
+    globalThis.fetch = originalFetch;
+    delete process.env.ARKHE_STRIPE_MODE;
+    delete process.env.STRIPE_SECRET_KEY;
+  }
+});
+
+test('checkout redirects back to /faturamento?billing=success and /faturamento?billing=canceled', async () => {
+  const originalFetch = globalThis.fetch;
+  process.env.STRIPE_SECRET_KEY = 'sk_test_fixture_only';
+  process.env.STRIPE_PRICE_PRO = 'price_pro_fixture';
+  sql.prepare("UPDATE tenant_billing SET checkout_session_id=NULL, subscription_id=NULL, subscription_status='incomplete' WHERE tenant_id=?").run('test-tenant');
+  let capturedSuccess = '';
+  let capturedCancel = '';
+  globalThis.fetch = async (url, options) => {
+    assert.equal(new URL(url).pathname, '/v1/checkout/sessions');
+    capturedSuccess = options.body.get('success_url');
+    capturedCancel = options.body.get('cancel_url');
+    return Response.json({ id: 'cs_faturamento', url: 'https://checkout.stripe.com/c/pay/cs_faturamento' });
+  };
+  try {
+    const result = await billingAction('checkout', { operationId: 'checkout-return-001', plan: 'pro' }, { role: 'owner' }, 'http://127.0.0.1:3003/');
+    assert.equal(result.id, 'cs_faturamento');
+    assert.equal(capturedSuccess, 'http://127.0.0.1:3003/faturamento?billing=success');
+    assert.equal(capturedCancel, 'http://127.0.0.1:3003/faturamento?billing=canceled');
+  } finally {
+    globalThis.fetch = originalFetch;
+    delete process.env.STRIPE_SECRET_KEY;
+    delete process.env.STRIPE_PRICE_PRO;
+  }
+});
