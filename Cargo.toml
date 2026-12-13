@@ -41,6 +41,7 @@ members = [
   "cognition/arkhe-agent",
 
   # Orchestration & Runtime
+  "orchestration/arkhe-health",
   "orchestration/arkhe-runtime",
   "orchestration/arkhe-supervisor",
   "orchestration/arkhe-broker-daemon",
@@ -102,8 +103,9 @@ members = [
 
 # Bindings FFI nativos Android JNI exigem SDK específico de plataforma e permanecem fora do CI Linux padrão.
 exclude = [
-  "p2p/mobile/native",
   "orchestration/arkhe-telemetry",
+  "p2p/mobile/native",
+  "verification/spdx-zk-guest",
 ]
 
 [workspace.package]

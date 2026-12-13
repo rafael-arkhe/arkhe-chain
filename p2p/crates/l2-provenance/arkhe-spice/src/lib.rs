@@ -16,17 +16,9 @@ pub use tee::{
     evaluate_verification_policies, CollateralPolicy, TeeQuoteVerifier, TeeVerificationError,
     TeeVerifierBackend, TeeVerifierConfig, VerifiedTeeAttestation,
 };
-#[cfg(all(
-    feature = "zkml-halo2",
-    feature = "zkml-risc0",
-    not(target_arch = "wasm32")
-))]
-pub use zkml::CompositeZkmlBackend;
 pub use zkml::{
     FailClosedZkmlBackend, ZkmlBackend, ZkmlError, ZkmlProof, ZkmlVerifier, HALO2_PROOF_SYSTEM,
     RISC0_PROOF_SYSTEM,
 };
-#[cfg(feature = "zkml-halo2")]
-pub use zkml::{Halo2KzgZkmlProver, Halo2ZkmlBackend};
 #[cfg(all(feature = "zkml-risc0", not(target_arch = "wasm32")))]
 pub use zkml::{Risc0ProofEnvelope, Risc0ZkmlBackend, Risc0ZkmlJournal};
