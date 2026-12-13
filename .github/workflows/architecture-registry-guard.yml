@@ -4,16 +4,6 @@ on:
   push:
   pull_request:
   workflow_dispatch:
-  workflow_call:
-    inputs:
-      repo:
-        description: "Identificador owner/repo do repositório avaliado (padrão: github.repository)"
-        type: string
-        default: ""
-      registry_ref:
-        description: "Commit SHA de 40 caracteres de rafael-arkhe/arkhe-chain para o registro e o validador"
-        type: string
-        default: ""
 
 permissions:
   contents: read
