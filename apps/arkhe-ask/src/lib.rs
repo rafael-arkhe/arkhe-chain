@@ -351,7 +351,17 @@ pub fn router_with_journal(
     auth: Option<KeycloakAuth>,
     journal: Arc<dyn events::ProofJournal>,
 ) -> Router {
-    let app = routes(store, llm, Some(journal), None, None);
+    router_with_readiness(store, llm, auth, Some(journal), ReadinessState::default())
+}
+
+pub fn router_with_journal_and_snapshot_trust(
+    store: Box<dyn ChunkStore>,
+    llm: Box<dyn LlmProvider>,
+    auth: Option<KeycloakAuth>,
+    journal: Arc<dyn events::ProofJournal>,
+    snapshot_trust: providers::invariant::SnapshotCheckpointTrust,
+) -> Router {
+    let app = routes(store, llm, Some(journal), None, None, Some(snapshot_trust));
     let app = if let Some(auth) = auth {
         app.route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
     } else {
