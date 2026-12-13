@@ -1,9 +1,10 @@
 use arkhe_platform::{
-    BillingLedger, OidcClaims, OidcConfig, StripeCheckoutConfig, TenantBillingAccount,
+    BillingLedger, OidcClaims, OidcConfig, StripeCheckoutConfig, StripeUsagePayload,
+    TenantBillingAccount,
 };
 use arkhe_provenance_mcp::billing_api::{
-    is_anchoring_allowed_status, CreateCheckoutParams, StripeApiClient, StripeCheckoutSession,
-    StripeCustomer, StripePortalSession,
+    is_anchoring_allowed_status, CreateCheckoutParams, StripeApiClient, StripeApiError,
+    StripeCheckoutSession, StripeCustomer, StripePortalSession,
 };
 use arkhe_provenance_mcp::{router_with, AppState, CloudState, MetricsRegistry};
 use chrono::Utc;
@@ -57,16 +58,9 @@ impl StripeApiClient for MockStripeClient {
 
     fn send_meter_event<'a>(
         &'a self,
-        payload: &'a arkhe_platform::StripeUsagePayload,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<String, arkhe_provenance_mcp::billing_api::StripeApiError>>
-                + Send
-                + 'a,
-        >,
-    > {
-        let id = format!("mtr_{}", payload.identifier);
-        Box::pin(async move { Ok(id) })
+        payload: &'a StripeUsagePayload,
+    ) -> Pin<Box<dyn Future<Output = Result<String, StripeApiError>> + Send + 'a>> {
+        Box::pin(async move { Ok(format!("mtr_{}", payload.identifier)) })
     }
 }
 

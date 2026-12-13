@@ -178,7 +178,7 @@ pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, ChainError> {
     }
     let mut rd = Rd { buf: bytes, i: 0 };
     let magic = rd.take(8)?;
-    let (citations, rounds, mut sync_trailer, mut commit_trailer, attestation_trailer, eth_proofs) =
+    let (citations, rounds, mut sync_trailer, mut commit_trailer, attestation_trailer, _eth_proofs) =
         if magic == MAGIC_V12 {
             (true, true, false, false, true, true)
         } else if magic == MAGIC_V11 {

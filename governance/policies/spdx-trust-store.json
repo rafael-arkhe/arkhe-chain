@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "anchors": [
+    {
+      "key_id": "arkhe-governance-spdx-root-v1",
+      "public_key_hex": "5d921b7f6895367ea7a5050b5dfc2292bc504ea20a5584097fa64954b6bdf890"
+    }
+  ]
+}
