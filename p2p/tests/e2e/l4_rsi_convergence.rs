@@ -1,11 +1,20 @@
 #[cfg(test)]
 mod tests {
+    use arkhe_ann_spec::rsi_evidence::{
+        compute_bundle_header_digest, compute_nostr_state_digest,
+        verify_rsi_evidence_bundle_with_policy,
+    };
     use arkhe_ann_spec::{
         verify_rsi_evidence_bundle, verify_rsi_evidence_bundle_with_bounds, ConvergenceBounds,
-        RsiEvidenceBundle, RsiEvidenceError, WindingAccumulatorState, FIXED_POINT_SCALE,
+        RsiEvidenceBundle, RsiEvidenceError, RsiVerificationPolicy, WindingAccumulatorState,
+        FIXED_POINT_SCALE,
     };
+    use arkhe_core::{hash_blake3, Digest32};
 
     const RSI_STEP_DELTA_FIXTURE: &str = include_str!("../fixtures/rsi_step_delta_v3_3_sharp.json");
+    const TRUSTED_PRIVKEY_BYTES: [u8; 32] = [0x11; 32];
+    const TRUSTED_PUBKEY_HEX: &str =
+        "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa";
 
     fn recompute_bundle_hashes(bundle: &mut RsiEvidenceBundle) {
         let mut prev_hash = Digest32::ZERO;
@@ -40,15 +49,29 @@ mod tests {
         }
 
         bundle.final_accumulator_hash = prev_hash.to_hex();
-        bundle.nostr_event.content.accumulator_hash = Some(prev_hash.to_hex());
-        bundle.nostr_event.content.delta_bundle_digest =
-            Some(hash_blake3(&concatenated_delta_digests).to_hex());
-        let signing_key = Ed25519SigningKey::from_bytes(&[0x42u8; 32]);
-        let created_at = bundle.nostr_event.created_at.unwrap_or(1_765_423_038);
-        bundle
+        let mut content = bundle
             .nostr_event
-            .sign(&signing_key, created_at)
-            .expect("re-sign nostr telemetry");
+            .parsed_content()
+            .expect("parse nostr content");
+        content.accumulator_hash = Some(prev_hash.to_hex());
+        content.delta_bundle_digest = Some(hash_blake3(&concatenated_delta_digests).to_hex());
+        content.bundle_header_digest = compute_bundle_header_digest(bundle)
+            .expect("compute bundle header digest")
+            .to_hex();
+        content.state_digest = Some(
+            compute_nostr_state_digest(&content)
+                .expect("compute nostr state digest")
+                .to_hex(),
+        );
+        let created_at = bundle.nostr_event.created_at;
+        let tags = bundle.nostr_event.tags.clone();
+        bundle.nostr_event = arkhe_ann_spec::RsiNostrEvent::sign_nip01(
+            &content,
+            &TRUSTED_PRIVKEY_BYTES,
+            created_at,
+            tags,
+        )
+        .expect("re-sign nostr telemetry");
     }
 
     #[test]
@@ -59,13 +82,18 @@ mod tests {
         let verified = verify_rsi_evidence_bundle(&bundle)
             .expect("canonical RSI step-delta fixture must verify cleanly");
 
-        let policy = RsiConvergencePolicy::default();
-        let verified_with_bounds =
-            verify_rsi_evidence_bundle_with_bounds(&bundle, &policy, &[trusted_pubkey])
-                .expect("canonical signed RSI fixture must satisfy default convergence policy");
+        let policy =
+            RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
+        let verified_with_policy = verify_rsi_evidence_bundle_with_policy(
+            &bundle,
+            policy.policy_ceiling,
+            policy.max_grad_norm_fp,
+            Some(&policy.trusted_pubkeys),
+        )
+        .expect("canonical signed RSI fixture must satisfy default convergence policy");
         assert_eq!(
-            verified_with_bounds.accumulator_hash,
-            verified.accumulator_hash
+            verified_with_policy.accumulator_hash(),
+            verified.accumulator_hash()
         );
 
         let mut acc = WindingAccumulatorState::try_new(
@@ -81,7 +109,6 @@ mod tests {
             let next = acc
                 .wind_step(&delta, &metrics)
                 .expect("wind_step must succeed");
-            prev_loss_e6 = Some(rec.payload.loss_e6);
             assert!(acc
                 .verify_state_transition(&prev, &delta, &next, rec.winding_index, &metrics)
                 .is_ok());
@@ -115,78 +142,80 @@ mod tests {
     fn test_e2e_l4_rsi_rejects_divergent_payload_metrics() {
         let base: RsiEvidenceBundle =
             serde_json::from_str(RSI_STEP_DELTA_FIXTURE).expect("parse RSI fixture");
-        let trusted_pubkey = Ed25519SigningKey::from_bytes(&[0x42u8; 32])
-            .verifying_key()
-            .to_bytes();
-        let v1_bounds = default_v1_convergence_bounds();
+        let policy =
+            RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
+        let trusted = policy.trusted_pubkeys.as_slice();
 
         // grad_norm_e6 excessivo
         let mut excessive_grad = base.clone();
-        excessive_grad.steps[0].payload.grad_norm_e6 = (DEFAULT_V1_MAX_GRAD_NORM_FP + 1) as i64;
+        excessive_grad.steps[0].payload.grad_norm_e6 = (policy.max_grad_norm_fp + 1) as i64;
         recompute_bundle_hashes(&mut excessive_grad);
-        assert_eq!(
-            verify_rsi_evidence_bundle_with_policy(&excessive_grad, v1_bounds, &[trusted_pubkey]),
-            Err(RsiEvidenceError::ConvergenceViolation {
-                step: 1,
-                source: AnnSpecError::ConvergenceViolation,
-            })
-        );
+        assert!(matches!(
+            verify_rsi_evidence_bundle_with_policy(
+                &excessive_grad,
+                policy.policy_ceiling,
+                policy.max_grad_norm_fp,
+                Some(trusted),
+            ),
+            Err(RsiEvidenceError::ConvergenceViolation { step: 1, .. })
+        ));
 
-        // Salto positivo excessivo em loss_e6
+        // Salto positivo excessivo em loss_delta_e6
         let mut excessive_loss_jump = base.clone();
-        excessive_loss_jump.steps[1].payload.loss_e6 =
-            excessive_loss_jump.steps[0].payload.loss_e6 + 100_001;
+        excessive_loss_jump.steps[1].payload.loss_delta_e6 =
+            excessive_loss_jump.convergence_bounds.max_loss_delta_fp + 1;
         recompute_bundle_hashes(&mut excessive_loss_jump);
-        assert_eq!(
+        assert!(matches!(
             verify_rsi_evidence_bundle_with_policy(
                 &excessive_loss_jump,
-                v1_bounds,
-                &[trusted_pubkey]
+                policy.policy_ceiling,
+                policy.max_grad_norm_fp,
+                Some(trusted),
             ),
-            Err(RsiEvidenceError::ConvergenceViolation {
-                step: 2,
-                source: AnnSpecError::ConvergenceViolation,
-            })
-        );
+            Err(RsiEvidenceError::ConvergenceViolation { step: 2, .. })
+        ));
 
         // entropy_e6 fora dos limites
         let mut out_of_range_entropy = base.clone();
-        out_of_range_entropy.steps[2].payload.entropy_e6 = (100 * FIXED_POINT_SCALE + 1) as i64;
+        out_of_range_entropy.steps[2].payload.entropy_e6 =
+            (out_of_range_entropy.convergence_bounds.max_entropy_fp + 1) as i64;
         recompute_bundle_hashes(&mut out_of_range_entropy);
-        assert_eq!(
+        assert!(matches!(
             verify_rsi_evidence_bundle_with_policy(
                 &out_of_range_entropy,
-                v1_bounds,
-                &[trusted_pubkey]
+                policy.policy_ceiling,
+                policy.max_grad_norm_fp,
+                Some(trusted),
             ),
-            Err(RsiEvidenceError::ConvergenceViolation {
-                step: 3,
-                source: AnnSpecError::ConvergenceViolation,
-            })
-        );
+            Err(RsiEvidenceError::ConvergenceViolation { step: 3, .. })
+        ));
 
         // entropy_e6 negativo
         let mut negative_entropy = base.clone();
         negative_entropy.steps[3].payload.entropy_e6 = -1;
         recompute_bundle_hashes(&mut negative_entropy);
-        assert_eq!(
-            verify_rsi_evidence_bundle_with_policy(&negative_entropy, v1_bounds, &[trusted_pubkey]),
-            Err(RsiEvidenceError::ConvergenceViolation {
-                step: 4,
-                source: AnnSpecError::ConvergenceViolation,
-            })
-        );
+        assert!(matches!(
+            verify_rsi_evidence_bundle_with_policy(
+                &negative_entropy,
+                policy.policy_ceiling,
+                policy.max_grad_norm_fp,
+                Some(trusted),
+            ),
+            Err(RsiEvidenceError::ConvergenceViolation { step: 4, .. })
+        ));
 
         // grad_norm_e6 negativo
         let mut negative_grad = base;
         negative_grad.steps[4].payload.grad_norm_e6 = -1;
         recompute_bundle_hashes(&mut negative_grad);
-        assert_eq!(
-            verify_rsi_evidence_bundle_with_policy(&negative_grad, v1_bounds, &[trusted_pubkey]),
-            Err(RsiEvidenceError::ConvergenceViolation {
-                step: 5,
-                source: AnnSpecError::ConvergenceViolation,
-            })
-        );
+        assert!(matches!(
+            verify_rsi_evidence_bundle_with_policy(
+                &negative_grad,
+                policy.policy_ceiling,
+                policy.max_grad_norm_fp,
+                Some(trusted),
+            ),
+            Err(RsiEvidenceError::ConvergenceViolation { step: 5, .. })
+        ));
     }
 }

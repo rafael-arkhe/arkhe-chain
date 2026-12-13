@@ -53,6 +53,8 @@
   "chain.error.HALT_CONFIG": "Invalid emergency halt configuration.",
   "chain.error.P2P": "P2P layer error: {detail}.",
   "chain.error.SNAPSHOT": "Failed to create, validate, or restore the state snapshot.",
+  "chain.error.ANCHOR_ATTESTATION": "Anchor attestation rejected: {detail}.",
+  "chain.error.GATEWAY_AUTH": "Anchor gateway authentication failed.",
   "http.error.AUTH_REQUIRED": "Authentication required.",
   "http.error.OPERATOR_AUTH_REQUIRED": "Operator authentication required.",
   "http.error.INVALID_OPERATOR_IDENTITY": "Invalid operator identity.",

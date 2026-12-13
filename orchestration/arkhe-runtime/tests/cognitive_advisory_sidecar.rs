@@ -183,3 +183,97 @@ async fn fails_open_on_sidecar_timeout() {
     assert_eq!(decision.action, "MAINTAIN_STEADY_STATE");
     accept_task.abort();
 }
+
+async fn spawn_mock_json_sidecar(body: String) -> (u16, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TokioTcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock sidecar");
+    let port = listener.local_addr().expect("local_addr").port();
+    let handle = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+    (port, handle)
+}
+
+#[tokio::test]
+async fn rejects_unknown_action_from_mock_sidecar_with_deterministic_fallback() {
+    let body = serde_json::json!({
+        "schema_version": ADVISORY_SCHEMA_VERSION,
+        "mode": "read-only",
+        "anchor": "NOMINAL_ACTIVE",
+        "goal": "VIABILITY",
+        "action": "PURGE_NOW",
+        "saturation": 0.1,
+        "horizon": 1,
+        "ethics": { "verdict": "ALLOW", "penalty": 0.0, "reasons": [] },
+        "ranked_actions": []
+    })
+    .to_string();
+    let (port, handle) = spawn_mock_json_sidecar(body).await;
+    let client = CognitiveAdvisoryClient::new(CognitiveAdvisoryConfig {
+        base_url: Some(format!("http://127.0.0.1:{port}")),
+        timeout: Duration::from_secs(1),
+    });
+    let nominal = TelemetrySnapshot {
+        cpu_usage: 30.0,
+        network_latency: 20.0,
+        active_connections: 100.0,
+        memory_usage: 40.0,
+    };
+    let decision = client.advise(&nominal, None).await;
+    assert_eq!(
+        decision.source,
+        AdvisorySource::DeterministicFallback {
+            reason: "sidecar_disallowed_action".to_string()
+        }
+    );
+    assert_eq!(decision.action, "MAINTAIN_STEADY_STATE");
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn rejects_non_viability_goal_under_critical_stress_from_mock_sidecar() {
+    let body = serde_json::json!({
+        "schema_version": ADVISORY_SCHEMA_VERSION,
+        "mode": "read-only",
+        "anchor": "CRITICAL_STRESS",
+        "goal": "COMPETENCE",
+        "action": "SCALE_UP_RESOURCES",
+        "saturation": 0.9,
+        "horizon": 1,
+        "ethics": { "verdict": "ALLOW", "penalty": 0.0, "reasons": [] },
+        "ranked_actions": []
+    })
+    .to_string();
+    let (port, handle) = spawn_mock_json_sidecar(body).await;
+    let client = CognitiveAdvisoryClient::new(CognitiveAdvisoryConfig {
+        base_url: Some(format!("http://127.0.0.1:{port}")),
+        timeout: Duration::from_secs(1),
+    });
+    let critical = TelemetrySnapshot {
+        cpu_usage: 95.0,
+        network_latency: 450.0,
+        active_connections: 900.0,
+        memory_usage: 90.0,
+    };
+    let decision = client.advise(&critical, Some("COMPETENCE")).await;
+    assert_eq!(
+        decision.source,
+        AdvisorySource::DeterministicFallback {
+            reason: "sidecar_critical_goal_mismatch".to_string()
+        }
+    );
+    assert_eq!(decision.goal, "VIABILITY");
+    assert_eq!(decision.action, "SCALE_UP_RESOURCES");
+    let _ = handle.await;
+}

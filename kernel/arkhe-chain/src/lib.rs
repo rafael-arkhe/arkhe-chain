@@ -42,10 +42,11 @@ mod validity;
 mod validity_bridge;
 
 pub use anchor::{
-    btc_op_return, build_btc_merkle_branch, check_btc_op_return, compute_btc_merkle_root,
-    double_sha256, AbsentBitcoinTransport, AnchorPlan, AnchorProof, AnchorPublisher,
-    BitcoinAnchorTransport, HttpBitcoinRpc, BTC_OP_RETURN_LEN, MAX_BITCOIN_TX_BYTES,
-    MAX_HEADER_CHAIN_DEPTH, MAX_MERKLE_BRANCH_DEPTH,
+    btc_op_return, check_btc_op_return, AnchorGatewayClient, AnchorPlan, AnchorPublisher,
+    HttpAnchorGatewayClient, BTC_OP_RETURN_LEN,
+};
+pub use arkhe_verify_core::anchor_attestation::{
+    AnchorAttestation, AnchorChain, AnchorTimestampProof, AnchorTrustPolicy, AnchorWitnessSignature,
 };
 pub use attest::{
     build_rotation_proof, check_rotation, sign_attestation, AttestOp, AttestPolicy, AttestRegistry,
@@ -134,7 +135,8 @@ struct Inner {
     precommits: BTreeMap<(u64, String), StoredPrecommit>,
     round_tracker: BTreeMap<u64, RoundState>,
     round_timeout: Duration,
-    ethereum_links: BTreeMap<u64, persist::StoredEthereumLink>,
+    ethereum_links: BTreeMap<u64, EthereumExecutionId>,
+    ethereum_attestations: BTreeMap<u64, [u8; 32]>,
     committed: u64,
     genesis_hash: [u8; 32],
 }
@@ -271,6 +273,7 @@ impl ArkheNode {
                 round_tracker: BTreeMap::new(),
                 round_timeout: DEFAULT_ROUND_TIMEOUT,
                 ethereum_links: BTreeMap::new(),
+                ethereum_attestations: BTreeMap::new(),
                 committed: 0,
                 genesis_hash,
             }),
@@ -387,6 +390,12 @@ impl ArkheNode {
             if node.lock()?.ethereum_links != snap.ethereum_links {
                 return Err(ChainError::Snapshot);
             }
+            for (height, digest) in &snap.ethereum_attestations {
+                if *digest == [0u8; 32] || !snap.ethereum_links.contains_key(height) {
+                    return Err(ChainError::Snapshot);
+                }
+            }
+            node.lock()?.ethereum_attestations = snap.ethereum_attestations;
             for tx in snap.mempool {
                 node.ingest(tx)?;
             }
@@ -1282,12 +1291,88 @@ impl ArkheNode {
             return Ok(link);
         }
         link.confirmed = true;
-        link.settled = link.proof_digest.is_some();
+        link.settled = link.attestation_digest.is_some();
+        Ok(link)
+    }
+
+    /// Verifica offline uma `AnchorAttestation` emitida pelo `arkhe-anchor-gateway`
+    /// para a citação Ethereum em `height`, valida o hash do bloco finalizado e o
+    /// resumo da prova de armazenamento/estado, persiste o resumo da atestação no
+    /// snapshot e retorna o vínculo com `settled: true`.
+    pub fn settle_ethereum_execution(
+        &self,
+        height: u64,
+        attestation: &AnchorAttestation,
+        trust: &AnchorTrustPolicy,
+    ) -> Result<EthereumLink, ChainError> {
+        attestation
+            .verify(trust)
+            .map_err(|_| ChainError::AnchorAttestation("unverified"))?;
+        if attestation.chain != AnchorChain::Ethereum {
+            return Err(ChainError::AnchorAttestation("chain_mismatch"));
+        }
+        let path = self.store_path()?;
+        let mut inner = self.lock()?;
+        let execution = inner
+            .ethereum_links
+            .get(&height)
+            .copied()
+            .ok_or(ChainError::UnknownBlock)?;
+        let arkhe_block_hash = inner
+            .by_height
+            .get(&height)
+            .copied()
+            .ok_or(ChainError::UnknownBlock)?;
+        let bytes = inner
+            .blocks
+            .get(&arkhe_block_hash)
+            .ok_or(ChainError::UnknownBlock)?;
+        let header = decode_block(bytes)?.header;
+        let mut link = ethereum_link(&header, arkhe_block_hash, execution);
+
+        let att_block_hash = attestation
+            .finalized_block_hash
+            .strip_prefix("0x")
+            .unwrap_or(&attestation.finalized_block_hash);
+        if attestation.finalized_block_height != link.execution_number
+            || !att_block_hash.eq_ignore_ascii_case(&hex::encode(link.execution_hash))
+        {
+            return Err(ChainError::EthereumConflict);
+        }
+
+        let att_payload = attestation
+            .payload_digest
+            .strip_prefix("0x")
+            .unwrap_or(&attestation.payload_digest);
+        let matches_commitment = att_payload.eq_ignore_ascii_case(&hex::encode(link.commitment));
+        let matches_state_root = att_payload.eq_ignore_ascii_case(&hex::encode(link.state_root));
+        if !matches_commitment && !matches_state_root {
+            return Err(ChainError::AnchorAttestation("payload_mismatch"));
+        }
+
+        let digest = attestation.attestation_digest();
+        let previous = inner.ethereum_attestations.insert(height, digest);
+        if let Some(path) = path.as_deref() {
+            let written = encode_from(&inner.state, &inner, &inner.mempool)
+                .and_then(|encoded| persist::write_atomic(path, &encoded));
+            if let Err(error) = written {
+                if let Some(old) = previous {
+                    inner.ethereum_attestations.insert(height, old);
+                } else {
+                    inner.ethereum_attestations.remove(&height);
+                }
+                return Err(error);
+            }
+        }
+        link.confirmed = true;
+        link.settled = true;
+        link.attestation_digest = Some(digest);
         Ok(link)
     }
 
     /// Stored citation for `height`. `None` means this chain has not cited one.
-    /// `settled` is true only when a verified finalized storage proof digest was persisted.
+    /// When a verified `AnchorAttestation` digest was persisted, `settled` and
+    /// `confirmed` survive reload.
     pub fn ethereum_citation(&self, height: u64) -> Result<Option<EthereumLink>, ChainError> {
         let inner = self.lock()?;
         let Some(stored) = inner.ethereum_links.get(&height).copied() else {
@@ -1303,12 +1388,13 @@ impl ArkheNode {
             .get(&arkhe_block_hash)
             .ok_or(ChainError::UnknownBlock)?;
         let header = decode_block(bytes)?.header;
-        Ok(Some(ethereum_link_with_proof(
-            &header,
-            arkhe_block_hash,
-            stored.execution,
-            stored.proof_digest,
-        )))
+        let mut link = ethereum_link(&header, arkhe_block_hash, execution);
+        if let Some(digest) = inner.ethereum_attestations.get(&height).copied() {
+            link.settled = true;
+            link.confirmed = true;
+            link.attestation_digest = Some(digest);
+        }
+        Ok(Some(link))
     }
 
     /// Seal a block from the mempool and the attestation pool. The block
@@ -1731,6 +1817,7 @@ fn encode_from(
         &inner.fork_blocks,
         &inner.precommits,
         &inner.ethereum_links,
+        &inner.ethereum_attestations,
         sync.as_ref(),
         inner.committed,
         inner.genesis_hash,

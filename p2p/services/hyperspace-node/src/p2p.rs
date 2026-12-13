@@ -173,6 +173,7 @@ pub enum AnchorPayload {
 
 /// Wire messages handled by [`crate::consensus::MysticetiConsensusEngine`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum HyperspaceMessage {
     SubmitAfirAnchor {
         receipt: Box<AfirReceipt>,

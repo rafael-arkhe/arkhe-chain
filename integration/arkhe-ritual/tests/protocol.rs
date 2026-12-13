@@ -602,8 +602,63 @@ async fn retry_requires_new_auth_and_durable_destination(pool: PgPool) {
 }
 #[sqlx::test(migrations = "./migrations")]
 async fn signed_checkpoint_offline_wrong_root_and_key(pool: PgPool) {
-    use arkhe_ritual::anchor;
-    use arkhe_wormgraph::anchor::CheckpointTrust;
+    use arkhe_ritual::anchor::{self, GatewayCosignOutcome, RitualAnchorGateway};
+    use arkhe_verify_core::release_keyset::message_with_domain;
+    use arkhe_verify_core::rfc3161::{
+        build_p256_tsa_chain_from_seeds, build_rfc3161_cms_token_from_seed,
+    };
+    use arkhe_wormgraph::anchor::{
+        CheckpointTrust, TimestampAuthorityTrust, TimestampProof, WitnessCosignature,
+        WitnessQuorumTrust,
+    };
+    use std::collections::BTreeMap;
+
+    struct TestGateway {
+        witnesses: Vec<SigningKey>,
+        leaf_seed: [u8; 32],
+        leaf_der: Vec<u8>,
+        gen_time: u64,
+    }
+
+    #[async_trait::async_trait]
+    impl RitualAnchorGateway for TestGateway {
+        async fn timestamp_and_cosign(
+            &self,
+            checkpoint_digest: [u8; 32],
+            timestamp_imprint: [u8; 32],
+            witness_domain: &[u8],
+        ) -> arkhe_ritual::Result<GatewayCosignOutcome> {
+            let cms_der = build_rfc3161_cms_token_from_seed(
+                &timestamp_imprint,
+                1,
+                self.gen_time,
+                &self.leaf_seed,
+                std::slice::from_ref(&self.leaf_der),
+            )
+            .map_err(|_| arkhe_ritual::Error::Rejected("cms"))?;
+            let msg = message_with_domain(witness_domain, &checkpoint_digest);
+            use ed25519_dalek::Signer;
+            let witness_signatures = self
+                .witnesses
+                .iter()
+                .map(|w| WitnessCosignature {
+                    public_key: w.verifying_key().to_bytes(),
+                    signature_hex: hex::encode(w.sign(&msg).to_bytes()),
+                })
+                .collect();
+            Ok(GatewayCosignOutcome {
+                timestamp_proof: TimestampProof::Rfc3161CmsToken {
+                    tsa_id: "tsa-protocol-test".into(),
+                    token_der_hex: hex::encode(cms_der),
+                    gen_time: self.gen_time,
+                    message_imprint_hex: hex::encode(timestamp_imprint),
+                },
+                gen_time: self.gen_time,
+                witness_signatures,
+            })
+        }
+    }
+
     let f = Fixture::new(pool).await;
     f.accept().await.unwrap();
     let a = f.store.acquire("worker", 30).await.unwrap().unwrap();
@@ -615,14 +670,19 @@ async fn signed_checkpoint_offline_wrong_root_and_key(pool: PgPool) {
         .unwrap();
     let key = SigningKey::from_bytes(&[20; 32]);
     let log = [21; 32];
-    let attester = anchor::WitnessQuorumAttester::new(
-        vec![
-            SigningKey::from_bytes(&[31; 32]),
-            SigningKey::from_bytes(&[32; 32]),
-        ],
-        2,
-    )
-    .unwrap();
+    let w1 = SigningKey::from_bytes(&[31; 32]);
+    let w2 = SigningKey::from_bytes(&[32; 32]);
+    let w3 = SigningKey::from_bytes(&[33; 32]);
+    let root_seed = [0x41u8; 32];
+    let leaf_seed = [0x42u8; 32];
+    let (root_der, leaf_der) =
+        build_p256_tsa_chain_from_seeds(&root_seed, &leaf_seed, 1_000, 3_000).unwrap();
+    let gw = TestGateway {
+        witnesses: vec![w1.clone(), w2.clone()],
+        leaf_seed,
+        leaf_der,
+        gen_time: 1_800,
+    };
     let mut p = anchor::append_receipt(
         f.store.pool(),
         f.request.tenant,
@@ -630,7 +690,7 @@ async fn signed_checkpoint_offline_wrong_root_and_key(pool: PgPool) {
         log,
         &key,
         &f.store.audit_key(),
-        &attester,
+        &gw,
     )
     .await
     .unwrap();
@@ -641,12 +701,25 @@ async fn signed_checkpoint_offline_wrong_root_and_key(pool: PgPool) {
         stream_id: "ritual-receipts-v1".into(),
         minimum_leaf_count: 1,
         maximum_leaf_count: 100,
-        earliest_issued_at: 0,
-        latest_issued_at: u64::MAX,
+        earliest_issued_at: 1_000,
+        latest_issued_at: 3_000,
         rotated_keys: vec![],
-        witness_quorum: Some(attester.trust()),
+        witness_quorum: Some(WitnessQuorumTrust {
+            witness_public_keys: vec![
+                w1.verifying_key().to_bytes(),
+                w2.verifying_key().to_bytes(),
+                w3.verifying_key().to_bytes(),
+            ],
+            threshold: 2,
+        }),
         timestamp_trust: None,
-        timestamp_authority: None,
+        timestamp_authority: Some(TimestampAuthorityTrust {
+            trusted_authorities: BTreeMap::new(),
+            pinned_tsa_root_certs_der_hex: vec![hex::encode(&root_der)],
+            max_skew_secs: 60,
+            required: true,
+            require_rfc3161_cms: true,
+        }),
     };
     anchor::verify(&p, &trust, &f.store.audit_key()).unwrap();
     anchor::verify_authorization(&p, &trust, &f.store.audit_key(), &f.issuer.public_key()).unwrap();

@@ -37,6 +37,10 @@ uuid.workspace = true
 reqwest.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+tracing-opentelemetry.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+opentelemetry-otlp.workspace = true
 metrics = "0.24"
 axum-prometheus = "0.10.1"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
@@ -68,10 +72,5 @@ rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio-rustls = "0.26"
 tokio-stream = { version = "0.1", features = ["net"] }
-
-arkhe-perception = { path = "../../cognition/arkhe-perception" }
-arkhe-rag = { path = "../../cognition/arkhe-rag" }
-arkhe-world-model = { path = "../../cognition/arkhe-world-model" }
-arkhe-learning = { path = "../../cognition/arkhe-learning" }
 
 tower = { version = "0.5", features = ["util"] }

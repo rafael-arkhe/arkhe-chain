@@ -2,7 +2,8 @@ use base64::Engine;
 use sha2::{Digest, Sha256};
 
 use crate::error::ChainError;
-use crate::ethereum::{post_json_with_config, RpcAuth};
+use crate::ethereum::post_json_authenticated;
+use arkhe_verify_core::anchor_attestation::{AnchorAttestation, AnchorChain, AnchorTrustPolicy};
 
 pub const BTC_OP_RETURN_LEN: usize = 37;
 const PREFIX: &[u8; 5] = b"ARKHE";
@@ -462,10 +463,61 @@ impl BitcoinAnchorTransport for HttpBitcoinRpc {
 pub struct AnchorPlan {
     pub op_return: [u8; 37],
     pub evm_contract_address: String,
-    /// True only after verified broadcast and SPV inclusion proof validation.
+    /// Verdadeiro somente após submissão via `AnchorGatewayClient` e verificação offline da `AnchorAttestation`.
     pub broadcast: bool,
-    /// Offline-verifiable Bitcoin SPV inclusion proof when broadcast succeeded.
-    pub proof: Option<AnchorProof>,
+    /// Atestação k-of-n verificada offline retornada pelo gateway de ancoragem.
+    pub attestation: Option<AnchorAttestation>,
+}
+
+/// Cliente do gateway unificado de ancoragem (`arkhe-anchor-gateway`).
+pub trait AnchorGatewayClient {
+    fn submit_anchor(&self, plan: &AnchorPlan) -> Result<AnchorAttestation, ChainError>;
+}
+
+/// Cliente HTTP/HTTPS autenticado com token Bearer para o `arkhe-anchor-gateway`.
+#[derive(Debug, Clone)]
+pub struct HttpAnchorGatewayClient {
+    pub endpoint: String,
+    pub bearer_token: String,
+    pub chain: AnchorChain,
+    pub chain_id: String,
+    pub raw_tx_hex: Option<String>,
+}
+
+impl AnchorGatewayClient for HttpAnchorGatewayClient {
+    fn submit_anchor(&self, plan: &AnchorPlan) -> Result<AnchorAttestation, ChainError> {
+        if self.bearer_token.trim().is_empty() {
+            return Err(ChainError::GatewayAuth);
+        }
+        let payload_digest = hex::encode(&plan.op_return[5..]);
+        let body = match self.chain {
+            AnchorChain::Bitcoin => serde_json::json!({
+                "chain": "bitcoin",
+                "chain_id": self.chain_id,
+                "payload_digest": payload_digest,
+                "raw_tx_hex": self.raw_tx_hex,
+            }),
+            AnchorChain::Ethereum => serde_json::json!({
+                "chain": "ethereum",
+                "chain_id": self.chain_id,
+                "payload_digest": payload_digest,
+                "raw_tx_hex": self.raw_tx_hex,
+                "contract_address": plan.evm_contract_address,
+            }),
+            AnchorChain::Solana => serde_json::json!({
+                "chain": "solana",
+                "chain_id": self.chain_id,
+                "payload_digest": payload_digest,
+                "raw_tx_base64": self.raw_tx_hex,
+            }),
+        };
+        let raw = post_json_authenticated(
+            &self.endpoint,
+            &body.to_string(),
+            Some(self.bearer_token.as_str()),
+        )?;
+        serde_json::from_str(&raw).map_err(|_| ChainError::AnchorAttestation("malformed"))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -484,31 +536,35 @@ impl AnchorPublisher {
             op_return,
             evm_contract_address: self.evm_contract_address.clone(),
             broadcast: false,
-            proof: None,
+            attestation: None,
         })
     }
 
-    /// Broadcast the 37-byte `ARKHE` `OP_RETURN` anchor via `transport`, verify the returned
-    /// SPV Merkle inclusion proof and header chain offline, and mark `broadcast: true` only
-    /// after verification succeeds.
-    pub fn publish<T: BitcoinAnchorTransport>(
+    /// Submete o `AnchorPlan` ao gateway de ancoragem e marca `broadcast: true`
+    /// somente após verificar a `AnchorAttestation` retornada contra as chaves
+    /// de testemunhas fixadas e o `state_root` esperado.
+    pub fn publish<C: AnchorGatewayClient>(
         &self,
         state_root: &[u8; 32],
-        min_confirmations: u32,
-        transport: &T,
+        gateway: &C,
+        trust: &AnchorTrustPolicy,
     ) -> Result<AnchorPlan, ChainError> {
-        if !evm_address(&self.evm_contract_address) {
-            return Err(ChainError::AnchorAddress);
+        let mut plan = self.plan(state_root)?;
+        let attestation = gateway.submit_anchor(&plan)?;
+        attestation
+            .verify(trust)
+            .map_err(|_| ChainError::AnchorAttestation("unverified"))?;
+        let expected_digest = hex::encode(state_root);
+        let actual_digest = attestation
+            .payload_digest
+            .strip_prefix("0x")
+            .unwrap_or(&attestation.payload_digest);
+        if !actual_digest.eq_ignore_ascii_case(&expected_digest) {
+            return Err(ChainError::AnchorAttestation("payload_mismatch"));
         }
-        let op_return = check_btc_op_return(&btc_op_return(state_root), state_root)?;
-        let proof = transport.broadcast_op_return(&op_return, min_confirmations)?;
-        proof.verify(state_root, min_confirmations)?;
-        Ok(AnchorPlan {
-            op_return,
-            evm_contract_address: self.evm_contract_address.clone(),
-            broadcast: true,
-            proof: Some(proof),
-        })
+        plan.broadcast = true;
+        plan.attestation = Some(attestation);
+        Ok(plan)
     }
 }
 
