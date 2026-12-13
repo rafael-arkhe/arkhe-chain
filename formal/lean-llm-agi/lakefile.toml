@@ -35,3 +35,7 @@ name = "AGI"
 
 [[lean_lib]]
 name = "Percolation"
+
+[[lean_exe]]
+name = "generate_agi_vectors"
+root = "GenerateVectors"
