@@ -18,6 +18,7 @@ ignore = [
     { id = "RUSTSEC-2024-0384", reason = "transitive unmaintained instant crate" },
     { id = "RUSTSEC-2024-0436", reason = "transitive unmaintained paste crate" },
     { id = "RUSTSEC-2025-0134", reason = "transitive unmaintained rustls-pemfile via tonic 0.12" },
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9.10 used strictly for public-key RFC 3161 signature verification in arkhe-verify-core; private-key decryption is never performed" },
 ]
 
 [licenses]

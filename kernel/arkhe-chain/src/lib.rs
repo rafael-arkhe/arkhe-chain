@@ -47,10 +47,10 @@ pub use anchor::{
     AnchorPublisher, BitcoinAnchorTransport, HttpAnchorGatewayClient, HttpBitcoinRpc,
     BTC_OP_RETURN_LEN, MAX_BITCOIN_TX_BYTES, MAX_HEADER_CHAIN_DEPTH, MAX_MERKLE_BRANCH_DEPTH,
 };
+pub use arkhe_p2p_guard::P2pGuardPolicy;
 pub use arkhe_verify_core::anchor_attestation::{
     AnchorAttestation, AnchorChain, AnchorTimestampProof, AnchorTrustPolicy, AnchorWitnessSignature,
 };
-pub use arkhe_p2p_guard::P2pGuardPolicy;
 pub use attest::{
     build_rotation_proof, check_rotation, sign_attestation, AttestOp, AttestPolicy, AttestRegistry,
     AttestStatus, Attestation, Claim, Grant, Receipt, Role, RotationOutcome, ATTEST_AUDIENCE,
@@ -94,9 +94,11 @@ pub use proof_verification::{
     check_shape, Groth16Verifier, RejectingVerifier, UndeployedVerifier, PHASE0_SELECTOR, SEAL_LEN,
 };
 pub use rekor_witness::{
-    hashedrekord_sha256_digest, synthetic_witness_for_digest, verify_recorded_witness,
-    verify_recorded_witness_rekor_log, witness_from_rekor_entry_json, RekorInclusionWitness,
-    DEFAULT_REKOR_BASE_URL, DEFAULT_REKOR_ORIGIN,
+    build_hashedrekord_submission, hashedrekord_sha256_digest, synthetic_witness_for_digest,
+    verify_live_witness_rekor_log, verify_recorded_witness, verify_recorded_witness_rekor_log,
+    witness_from_rekor_entry_json, FileRekorWitnessStore, HttpRekorSubmitter,
+    RekorInclusionWitness, RekorSubmitter, RekorWitnessStore, DEFAULT_REKOR_BASE_URL,
+    DEFAULT_REKOR_ORIGIN,
 };
 pub use replay_log::{format_replay, parse_replay, ReplayRecord};
 pub use state::{apply_transfer, ChainState, GENESIS_ACCOUNT, GENESIS_SUPPLY};
@@ -1345,8 +1347,12 @@ impl ArkheNode {
             .get(&arkhe_block_hash)
             .ok_or(ChainError::UnknownBlock)?;
         let header = decode_block(bytes)?.header;
-        let mut link =
-            ethereum_link_with_proof(&header, arkhe_block_hash, stored.execution, stored.proof_digest);
+        let mut link = ethereum_link_with_proof(
+            &header,
+            arkhe_block_hash,
+            stored.execution,
+            stored.proof_digest,
+        );
 
         let att_block_hash = attestation
             .finalized_block_hash
@@ -1406,8 +1412,12 @@ impl ArkheNode {
             .get(&arkhe_block_hash)
             .ok_or(ChainError::UnknownBlock)?;
         let header = decode_block(bytes)?.header;
-        let mut link =
-            ethereum_link_with_proof(&header, arkhe_block_hash, stored.execution, stored.proof_digest);
+        let mut link = ethereum_link_with_proof(
+            &header,
+            arkhe_block_hash,
+            stored.execution,
+            stored.proof_digest,
+        );
         if let Some(digest) = inner.ethereum_attestations.get(&height).copied() {
             link.settled = true;
             link.confirmed = true;

@@ -18,6 +18,7 @@ axum.workspace = true
 blake3.workspace = true
 chrono.workspace = true
 clap.workspace = true
+ed25519-dalek.workspace = true
 fips204.workspace = true
 hex.workspace = true
 reqwest.workspace = true
