@@ -401,7 +401,7 @@ impl SignedCheckpoint {
         let peaks: Vec<String> = self.peaks.iter().map(hex::encode).collect();
         let mut bytes = CHECKPOINT_DOMAIN.to_vec();
         let mut value = json!({
-            "profile": "arkhe-mmr@1",
+            "profile": arkhe_mmr::PROFILE_ID,
             "tenant_id": &self.tenant_id,
             "stream_id": &self.stream_id,
             "leaf_count": self.leaf_count,
@@ -821,8 +821,9 @@ impl CheckpointAnchor for SignedCheckpointAnchor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::regenerate::rebuild;
     use arkhe_core::Digest32;
-    use arkhe_sql::mmr::profile::{mmr_size, PROFILE_DIGEST_HEX};
+    use arkhe_mmr::PROFILE_DIGEST_HEX;
     use ed25519_dalek::{Signer, SigningKey};
 
     fn digest(hex: &str) -> Digest32 {
@@ -840,17 +841,15 @@ mod tests {
     }
 
     fn binding() -> CheckpointBinding {
+        let hashes: Vec<Digest32> = (1..=7).map(leaf).collect();
+        let snapshot = rebuild(&hashes).unwrap();
         CheckpointBinding {
             tenant_id: "tenant-a".into(),
             stream_id: "wormgraph".into(),
-            leaf_count: 7,
-            mmr_size: mmr_size(7),
-            root: digest("5b72738d4f0581752327a48be16dae227da624f7e0316b39f512f1f787fbdb64"),
-            peaks: vec![
-                digest("ff55b1c86c203cbc5c84a79803d4f921e317a8e72c0645535db4c1cc2e7d5d94"),
-                digest("3e405514d5bd48d670e457b92c484d3f6089cb692472e9c2ffc6a68415ba1543"),
-                digest("fbb0dc973121b4536952de0370b3dfd5cc1eb45c432d8b7c33e8142cc9fb91ed"),
-            ],
+            leaf_count: snapshot.leaf_count,
+            mmr_size: snapshot.mmr_size,
+            root: snapshot.root,
+            peaks: snapshot.peaks,
             profile_digest: digest(PROFILE_DIGEST_HEX),
             covered_up_to: leaf(7),
         }

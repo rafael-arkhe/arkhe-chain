@@ -142,7 +142,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo install --locked kani-verifier
+          cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup
           cargo kani -p arkhe-kernel --exact --harness kill_switch_model::kani_proofs::proof_unavailable_kill_switch_always_refuses_reserve \
             | tee artifacts/l3/kani-1.log

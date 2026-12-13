@@ -1,4 +1,4 @@
-import { DialogRef } from '@angular/cdk/dialog';
+import { NativeDialogRef } from '../shared/accessible-dialog';
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
 import { AudioPlayerBar } from './audio-player-bar';
@@ -38,7 +38,7 @@ describe('Labeled form controls across Melodic Lab components', () => {
   it('binds unique labels to all 6 inputs in CustomBenchmarkModal', () => {
     TestBed.configureTestingModule({
       imports: [CustomBenchmarkModal],
-      providers: [{ provide: DialogRef, useValue: { close: vi.fn() } }],
+      providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
     });
     const fixture = TestBed.createComponent(CustomBenchmarkModal);
     fixture.detectChanges();

@@ -23,6 +23,7 @@ use rskafka::{
     record::Record,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -101,6 +102,8 @@ pub struct AskAnchorCustodyProof {
     pub policy_digest_hex: String,
     pub envelope_hash_hex: String,
     pub checkpoint: SignedCheckpoint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rekor_witness: Option<arkhe_chain::RekorInclusionWitness>,
 }
 
 /// Production custody configuration for `arkhe-ask` proof anchoring.
@@ -287,14 +290,23 @@ impl AskCustodyConfig {
             policy_digest_hex: self.policy_digest.to_hex(),
             envelope_hash_hex: envelope.record_hash.to_hex(),
             checkpoint,
+            rekor_witness: None,
         };
         Ok((envelope, custody_proof))
+    }
+
+    /// Compute the 32-byte SHA-256 digest of a signed checkpoint's canonical signing bytes.
+    /// Used when anchoring a checkpoint to Sigstore Rekor without transmitting raw user data.
+    pub fn checkpoint_sha256(checkpoint: &SignedCheckpoint) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(checkpoint.signing_bytes());
+        hasher.finalize().into()
     }
 
     /// Verify a replayed `ask_proof_anchors` row offline.
     ///
     /// Rejects null `policy_digest`, missing/unsigned `custody_proof`, mismatched hashes,
-    /// invalid KMS signatures, or invalid/non-CMS RFC 3161 timestamps.
+    /// invalid KMS signatures, invalid/non-CMS RFC 3161 timestamps, or invalid Rekor witnesses.
     pub fn verify_replayed_anchor(
         &self,
         envelope: &EvidenceEnvelope,
@@ -329,15 +341,94 @@ impl AskCustodyConfig {
             .checkpoint
             .verify(&proof.checkpoint.binding(), &self.trust)
             .map_err(|e| format!("replayed anchor custody verification failed: {}", e.0))?;
+        if let Some(ref witness) = proof.rekor_witness {
+            let digest = Self::checkpoint_sha256(&proof.checkpoint);
+            arkhe_chain::verify_live_witness_rekor_log(&digest, witness)
+                .map_err(|e| format!("replayed anchor Rekor witness verification failed: {e}"))?;
+        }
         Ok(())
     }
 }
 
 #[async_trait]
 pub trait ProofJournal: Send + Sync {
-    /// Persist a verified citation proof and return its deterministic `custody_receipt_id`.
-    async fn record(&self, proof: &CitationProof) -> Result<String, String>;
+    async fn record(&self, proof: &CitationProof) -> Result<(), String>;
+
+    /// Durable persistence with optional synchronous cryptographic custody sealing.
+    /// Default implementation delegates to [`Self::record`] and returns `Ok(None)`.
+    async fn record_with_custody(
+        &self,
+        proof: &CitationProof,
+    ) -> Result<Option<AskAnchorCustodyProof>, String> {
+        self.record(proof).await?;
+        Ok(None)
+    }
 }
+
+/// In-memory synchronous custody journal backed by [`AskCustodyConfig`] and an optional
+/// [`arkhe_chain::RekorSubmitter`]. Seals custody proofs synchronously during `/v1/ask`
+/// without requiring Kafka or an external database daemon.
+pub struct InMemoryCustodyJournal {
+    custody: Arc<AskCustodyConfig>,
+    rekor: Option<Arc<dyn arkhe_chain::RekorSubmitter>>,
+    hashes: tokio::sync::Mutex<Vec<Digest32>>,
+}
+
+impl InMemoryCustodyJournal {
+    pub fn new(custody: Arc<AskCustodyConfig>) -> Self {
+        Self {
+            custody,
+            rekor: None,
+            hashes: tokio::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn with_rekor_submitter(
+        mut self,
+        rekor: Arc<dyn arkhe_chain::RekorSubmitter>,
+    ) -> Self {
+        self.rekor = Some(rekor);
+        self
+    }
+
+    async fn seal_and_append(
+        &self,
+        proof: &CitationProof,
+    ) -> Result<AskAnchorCustodyProof, String> {
+        let event = VerifiedEvent::new(proof.clone());
+        let mut hashes = self.hashes.lock().await;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "system clock before unix epoch".to_string())?
+            .as_secs();
+        let (envelope, mut custody_proof) = self.custody.seal_event(&event, &hashes, now)?;
+        if let Some(ref rekor) = self.rekor {
+            let digest = AskCustodyConfig::checkpoint_sha256(&custody_proof.checkpoint);
+            let witness = rekor
+                .submit_digest(&digest)
+                .await
+                .map_err(|e| format!("Rekor checkpoint submission failed: {e}"))?;
+            custody_proof.rekor_witness = Some(witness);
+        }
+        hashes.push(envelope.record_hash);
+        Ok(custody_proof)
+    }
+}
+
+#[async_trait]
+impl ProofJournal for InMemoryCustodyJournal {
+    async fn record(&self, proof: &CitationProof) -> Result<(), String> {
+        self.seal_and_append(proof).await.map(|_| ())
+    }
+
+    async fn record_with_custody(
+        &self,
+        proof: &CitationProof,
+    ) -> Result<Option<AskAnchorCustodyProof>, String> {
+        self.seal_and_append(proof).await.map(Some)
+    }
+}
+
 #[async_trait]
 pub trait EventPublisher: Send + Sync {
     async fn publish(&self, event: &VerifiedEvent) -> Result<(), String>;
@@ -347,6 +438,7 @@ pub struct PgProofJournal {
     pool: PgPool,
     pub graph: Arc<WormGraph>,
     custody: Option<Arc<AskCustodyConfig>>,
+    rekor: Option<Arc<dyn arkhe_chain::RekorSubmitter>>,
 }
 impl PgProofJournal {
     pub async fn connect(pool: PgPool) -> Result<Self, String> {
@@ -391,10 +483,121 @@ impl PgProofJournal {
             pool,
             graph,
             custody,
+            rekor: None,
         })
     }
+
+    pub fn with_rekor_submitter(
+        mut self,
+        rekor: Arc<dyn arkhe_chain::RekorSubmitter>,
+    ) -> Self {
+        self.rekor = Some(rekor);
+        self
+    }
+
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    /// Count unpublished rows currently pending in `ask_verified_outbox`.
+    pub async fn pending_outbox_count(&self) -> Result<u64, String> {
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM ask_verified_outbox WHERE published_at IS NULL")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        Ok(count.max(0) as u64)
+    }
+
+    /// Persist `proof` into `ask_verified_outbox` and, when custody is configured,
+    /// synchronously seal and persist the custody proof into `ask_proof_anchors`
+    /// within the same PostgreSQL transaction (independent of Kafka).
+    pub async fn record_and_seal(
+        &self,
+        proof: &CitationProof,
+    ) -> Result<Option<AskAnchorCustodyProof>, String> {
+        let event = VerifiedEvent::new(proof.clone());
+        event.envelope()?;
+        let payload = serde_json::to_value(&event).map_err(|e| e.to_string())?;
+        let trace_ctx =
+            serde_json::to_value(crate::telemetry::capture_context()).map_err(|e| e.to_string())?;
+
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let outbox_res = sqlx::query(
+            "INSERT INTO ask_verified_outbox(event_id,tenant_id,payload,trace_context)
+            VALUES($1,$2,$3,$4) ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id
+            WHERE ask_verified_outbox.payload=EXCLUDED.payload
+                AND ask_verified_outbox.tenant_id=EXCLUDED.tenant_id",
+        )
+        .bind(&event.event_id)
+        .bind(&event.proof.tenant_id)
+        .bind(&payload)
+        .bind(&trace_ctx)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if outbox_res.rows_affected() != 1 {
+            return Err("event id bound to different payload".into());
+        }
+
+        if let Some(ref cfg) = self.custody {
+            let existing: Vec<(serde_json::Value,)> = sqlx::query_as(
+                "SELECT envelope FROM ask_proof_anchors \
+                 WHERE event_id <> $1 \
+                 ORDER BY anchored_at ASC, event_id ASC",
+            )
+            .bind(&event.event_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            let mut existing_hashes = Vec::with_capacity(existing.len());
+            for (env_val,) in existing {
+                let env: EvidenceEnvelope =
+                    serde_json::from_value(env_val).map_err(|e| e.to_string())?;
+                existing_hashes.push(env.record_hash);
+            }
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "system clock before unix epoch".to_string())?
+                .as_secs();
+            let (envelope, mut custody_proof) = cfg.seal_event(&event, &existing_hashes, now)?;
+            if let Some(ref rekor) = self.rekor {
+                let digest = AskCustodyConfig::checkpoint_sha256(&custody_proof.checkpoint);
+                let witness = rekor
+                    .submit_digest(&digest)
+                    .await
+                    .map_err(|e| format!("Rekor checkpoint submission failed: {e}"))?;
+                custody_proof.rekor_witness = Some(witness);
+            }
+            let policy_hex = cfg.policy_digest.to_hex();
+            let env_json = serde_json::to_value(&envelope).map_err(|e| e.to_string())?;
+            let proof_json = serde_json::to_value(&custody_proof).map_err(|e| e.to_string())?;
+            let anchor_res = sqlx::query(
+                "INSERT INTO ask_proof_anchors(event_id,payload,envelope,policy_digest,custody_proof) \
+                 VALUES($1,$2,$3,$4,$5) \
+                 ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id \
+                 WHERE ask_proof_anchors.payload=EXCLUDED.payload \
+                   AND ask_proof_anchors.envelope=EXCLUDED.envelope \
+                   AND ask_proof_anchors.policy_digest=EXCLUDED.policy_digest",
+            )
+            .bind(&event.event_id)
+            .bind(&payload)
+            .bind(&env_json)
+            .bind(&policy_hex)
+            .bind(&proof_json)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            if anchor_res.rows_affected() != 1 {
+                return Err("anchor id collision".into());
+            }
+            tx.commit().await.map_err(|e| e.to_string())?;
+            self.graph.append_verified(envelope).await?;
+            return Ok(Some(custody_proof));
+        }
+
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(None)
     }
 
     pub async fn enqueue(&self, event: &VerifiedEvent) -> Result<(), String> {
@@ -525,6 +728,26 @@ impl PgProofJournal {
             return Err("Kafka event is not admitted by the verified outbox".into());
         }
         if let Some(ref cfg) = self.custody {
+            // If this event was already synchronously sealed during `/v1/ask`,
+            // verify the persisted anchor row matches and return it idempotently.
+            let already_anchored: Option<(serde_json::Value, serde_json::Value, Option<String>)> =
+                sqlx::query_as(
+                    "SELECT payload, envelope, policy_digest \
+                     FROM ask_proof_anchors WHERE event_id=$1",
+                )
+                .bind(&event.event_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Some((stored_payload, stored_env, stored_policy)) = already_anchored {
+                let policy_hex = cfg.policy_digest.to_hex();
+                if stored_payload != value || stored_policy.as_deref() != Some(policy_hex.as_str()) {
+                    return Err("anchor id collision".into());
+                }
+                let envelope: EvidenceEnvelope =
+                    serde_json::from_value(stored_env).map_err(|e| e.to_string())?;
+                return Ok(envelope);
+            }
             let existing: Vec<(serde_json::Value,)> = sqlx::query_as(
                 "SELECT envelope FROM ask_proof_anchors \
                  WHERE event_id <> $1 \
@@ -670,16 +893,6 @@ impl PgProofJournal {
         Ok(records.len())
     }
 
-    /// Count unpublished rows currently pending in `ask_verified_outbox`.
-    pub async fn pending_outbox_count(&self) -> Result<u64, String> {
-        let (count,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM ask_verified_outbox WHERE published_at IS NULL")
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?;
-        Ok(count.max(0) as u64)
-    }
-
     /// Compute non-negative offset lag between Kafka latest offset and durable cursor.
     pub async fn kafka_offset_lag(&self, bus: &KafkaBus) -> Result<u64, String> {
         let cursor: Option<(i64,)> =
@@ -772,12 +985,8 @@ pub async fn run_outbox_worker<D: OutboxWorkerDriver>(
                     match driver.tick(&bus).await {
                         Ok(snapshot) => {
                             backoff_state.reset();
-                            crate::telemetry::record_outbox_pending_rows(
-                                snapshot.pending_outbox_rows,
-                            );
-                            crate::telemetry::record_kafka_consumer_offset_lag(
-                                snapshot.kafka_offset_lag,
-                            );
+                            crate::telemetry::record_outbox_pending_rows(snapshot.pending_outbox_rows);
+                            crate::telemetry::record_kafka_consumer_offset_lag(snapshot.kafka_offset_lag);
                             if backoff.sleep_or_shutdown(poll_interval, &shutdown).await {
                                 break;
                             }
@@ -1105,6 +1314,13 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
 
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    async fn record_with_custody(
+        &self,
+        proof: &CitationProof,
+    ) -> Result<Option<AskAnchorCustodyProof>, String> {
+        self.record_and_seal(proof).await
     }
 }
 

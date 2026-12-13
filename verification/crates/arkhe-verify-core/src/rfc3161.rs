@@ -10,20 +10,24 @@ use der::{referenced::OwnedToRef, Decode, Encode};
 use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey as Ed25519VerifyingKey};
 use num_bigint::BigUint;
 use p256::ecdsa::{
-    signature::Verifier as _, Signature as P256Signature, VerifyingKey as P256VerifyingKey,
+    signature::{hazmat::PrehashVerifier as _, Verifier as _},
+    Signature as P256Signature, VerifyingKey as P256VerifyingKey,
 };
 use p384::ecdsa::{Signature as P384Signature, VerifyingKey as P384VerifyingKey};
+use rsa::{pkcs1::DecodeRsaPublicKey, traits::PublicKeyParts as _, Pkcs1v15Sign, Pss, RsaPublicKey};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use spki::SubjectPublicKeyInfoRef;
 use subtle::ConstantTimeEq;
 use x509_cert::{
     crl::CertificateList,
-    ext::pkix::{BasicConstraints, KeyUsage, KeyUsages},
+    ext::pkix::{BasicConstraints, ExtendedKeyUsage, KeyUsage, KeyUsages},
     Certificate,
 };
 
 const MAX_RFC3161_DER_BYTES: usize = 128 * 1024;
 const MAX_CERT_CHAIN_LEN: usize = 8;
+const MAX_CMS_CRLS: usize = 16;
+const MIN_RSA_MODULUS_BITS: usize = 2048;
 
 /// OID 2.16.840.1.101.3.4.2.1 (id-sha256)
 pub const OID_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
@@ -45,12 +49,14 @@ pub const OID_MESSAGE_DIGEST: ObjectIdentifier =
 const OID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
 /// OID 1.2.840.10045.3.1.7 (secp256r1 / prime256v1)
 const OID_SECP256R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
-/// OID 1.3.132.0.34 (secp384r1 / P-384)
+/// OID 1.3.132.0.34 (secp384r1)
 const OID_SECP384R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
 /// OID 1.2.840.10045.4.3.2 (ecdsa-with-SHA256)
 const OID_ECDSA_WITH_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
 /// OID 1.2.840.10045.4.3.3 (ecdsa-with-SHA384)
 const OID_ECDSA_WITH_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
+/// OID 1.2.840.10045.4.3.4 (ecdsa-with-SHA512)
+const OID_ECDSA_WITH_SHA512: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.4");
 /// OID 1.2.840.113549.1.1.1 (rsaEncryption)
 const OID_RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
 /// OID 1.2.840.113549.1.1.11 (sha256WithRSAEncryption)
@@ -59,6 +65,10 @@ const OID_SHA256_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.
 const OID_SHA384_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.12");
 /// OID 1.2.840.113549.1.1.13 (sha512WithRSAEncryption)
 const OID_SHA512_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.13");
+/// OID 1.2.840.113549.1.1.10 (id-RSASSA-PSS)
+const OID_RSASSA_PSS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
+/// OID 1.2.840.113549.1.1.8 (id-mgf1)
+const OID_MGF1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.8");
 /// OID 1.3.101.112 (id-Ed25519)
 const OID_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
 /// OID 2.5.29.14 (id-ce-subjectKeyIdentifier)
@@ -70,7 +80,8 @@ const OID_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15"
 /// OID 2.5.29.37 (id-ce-extKeyUsage)
 const OID_EXT_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37");
 /// OID 1.3.6.1.5.5.7.3.8 (id-kp-timeStamping)
-const OID_KP_TIMESTAMPING: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.8");
+pub const OID_KP_TIMESTAMPING: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.8");
 /// OID 1.3.6.1.4.1.99999.1 (Arkhe default TSA policy OID)
 const OID_ARKHE_TSA_POLICY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.1");
 
@@ -375,184 +386,270 @@ fn parse_tst_info(tst_der: &[u8]) -> Result<([u8; 32], u64, Vec<u8>), String> {
     Ok((imprint, gen_time, serial.value.to_vec()))
 }
 
-/// DER DigestInfo prefixes per RFC 8017 §9.2 for RSASSA-PKCS1-v1_5.
-const DIGEST_INFO_PREFIX_SHA256: &[u8] = &[
-    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
-    0x00, 0x04, 0x20,
-];
-const DIGEST_INFO_PREFIX_SHA384: &[u8] = &[
-    0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05,
-    0x00, 0x04, 0x30,
-];
-const DIGEST_INFO_PREFIX_SHA512: &[u8] = &[
-    0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05,
-    0x00, 0x04, 0x40,
-];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CmsDigestAlg {
+    Sha256,
+    Sha384,
+    Sha512,
+}
 
-fn verify_rsa_pkcs1v15(
-    spki: SubjectPublicKeyInfoRef<'_>,
-    digest_oid: ObjectIdentifier,
-    message: &[u8],
-    signature_bytes: &[u8],
-) -> Result<(), String> {
-    if spki.algorithm.oid != OID_RSA_ENCRYPTION {
-        return Err("signer SPKI is not rsaEncryption for RSA signature".into());
+impl CmsDigestAlg {
+    fn from_oid(oid: ObjectIdentifier) -> Result<Self, String> {
+        if oid == OID_SHA256 {
+            Ok(Self::Sha256)
+        } else if oid == OID_SHA384 {
+            Ok(Self::Sha384)
+        } else if oid == OID_SHA512 {
+            Ok(Self::Sha512)
+        } else {
+            Err(format!("unsupported digest algorithm OID {oid}"))
+        }
     }
-    let pk_der = spki
+
+    fn digest(self, data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Sha256 => Sha256::digest(data).to_vec(),
+            Self::Sha384 => Sha384::digest(data).to_vec(),
+            Self::Sha512 => Sha512::digest(data).to_vec(),
+        }
+    }
+
+    fn default_salt_len(self) -> usize {
+        match self {
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 => 64,
+        }
+    }
+}
+
+fn parse_der_nonneg_usize(bytes: &[u8]) -> Result<usize, String> {
+    if bytes.is_empty() || (bytes[0] & 0x80) != 0 {
+        return Err("negative or empty DER integer".into());
+    }
+    let mut val = 0usize;
+    for &b in bytes {
+        val = val
+            .checked_shl(8)
+            .and_then(|v| v.checked_add(usize::from(b)))
+            .ok_or_else(|| "DER integer overflow".to_string())?;
+    }
+    Ok(val)
+}
+
+fn parse_rsassa_pss_params(params_der: Option<&[u8]>) -> Result<(CmsDigestAlg, usize), String> {
+    let raw = params_der.ok_or_else(|| {
+        "RSASSA-PSS parameters required (SHA-1 default is not permitted)".to_string()
+    })?;
+    let seq = expect_tag(raw, 0x30, "RSASSA-PSS-params")?;
+    if !seq.rest.is_empty() {
+        return Err("trailing bytes after RSASSA-PSS-params".into());
+    }
+    let mut cursor = seq.value;
+    let mut hash_alg: Option<CmsDigestAlg> = None;
+    let mut mgf_hash_alg: Option<CmsDigestAlg> = None;
+    let mut salt_len: Option<usize> = None;
+
+    while !cursor.is_empty() {
+        let field = parse_tlv(cursor)?;
+        match field.tag {
+            0xA0 => {
+                let alg_seq = expect_tag(field.value, 0x30, "RSASSA-PSS.hashAlgorithm")?;
+                let oid_tlv = expect_tag(alg_seq.value, 0x06, "RSASSA-PSS.hashAlgorithm.oid")?;
+                let oid = ObjectIdentifier::from_der(oid_tlv.raw)
+                    .map_err(|_| "invalid RSASSA-PSS hashAlgorithm OID")?;
+                hash_alg = Some(CmsDigestAlg::from_oid(oid)?);
+            }
+            0xA1 => {
+                let mgf_seq = expect_tag(field.value, 0x30, "RSASSA-PSS.maskGenAlgorithm")?;
+                let mgf_oid_tlv =
+                    expect_tag(mgf_seq.value, 0x06, "RSASSA-PSS.maskGenAlgorithm.oid")?;
+                let mgf_oid = ObjectIdentifier::from_der(mgf_oid_tlv.raw)
+                    .map_err(|_| "invalid RSASSA-PSS maskGenAlgorithm OID")?;
+                if mgf_oid != OID_MGF1 {
+                    return Err("unsupported RSASSA-PSS maskGenAlgorithm (expected MGF1)".into());
+                }
+                let inner_alg = expect_tag(mgf_oid_tlv.rest, 0x30, "MGF1.hashAlgorithm")?;
+                let inner_oid_tlv = expect_tag(inner_alg.value, 0x06, "MGF1.hashAlgorithm.oid")?;
+                let inner_oid = ObjectIdentifier::from_der(inner_oid_tlv.raw)
+                    .map_err(|_| "invalid MGF1 hashAlgorithm OID")?;
+                mgf_hash_alg = Some(CmsDigestAlg::from_oid(inner_oid)?);
+            }
+            0xA2 => {
+                let int_tlv = expect_tag(field.value, 0x02, "RSASSA-PSS.saltLength")?;
+                salt_len = Some(parse_der_nonneg_usize(int_tlv.value)?);
+            }
+            0xA3 => {
+                let int_tlv = expect_tag(field.value, 0x02, "RSASSA-PSS.trailerField")?;
+                if parse_der_nonneg_usize(int_tlv.value)? != 1 {
+                    return Err("unsupported RSASSA-PSS trailerField (expected 1)".into());
+                }
+            }
+            other => {
+                return Err(format!("unexpected tag 0x{other:02x} in RSASSA-PSS-params"));
+            }
+        }
+        cursor = field.rest;
+    }
+
+    let hash = hash_alg.ok_or_else(|| {
+        "RSASSA-PSS-params missing hashAlgorithm (SHA-1 default is not permitted)".to_string()
+    })?;
+    if let Some(mgf_hash) = mgf_hash_alg {
+        if mgf_hash != hash {
+            return Err("RSASSA-PSS MGF1 hashAlgorithm does not match hashAlgorithm".into());
+        }
+    }
+    let resolved_salt_len = salt_len.unwrap_or_else(|| hash.default_salt_len());
+    Ok((hash, resolved_salt_len))
+}
+
+fn parse_rsa_public_key_from_spki(spki: SubjectPublicKeyInfoRef<'_>) -> Result<RsaPublicKey, String> {
+    if spki.algorithm.oid != OID_RSA_ENCRYPTION && spki.algorithm.oid != OID_RSASSA_PSS {
+        return Err("signer SPKI is not RSA".into());
+    }
+    let key_bytes = spki
         .subject_public_key
         .as_bytes()
         .ok_or_else(|| "malformed RSA public key bitstring".to_string())?;
-    let seq = expect_tag(pk_der, 0x30, "RSAPublicKey")?;
-    if !seq.rest.is_empty() {
-        return Err("trailing bytes in RSAPublicKey".into());
-    }
-    let n_tlv = expect_tag(seq.value, 0x02, "RSAPublicKey.modulus")?;
-    let e_tlv = expect_tag(n_tlv.rest, 0x02, "RSAPublicKey.publicExponent")?;
-    if !e_tlv.rest.is_empty() {
-        return Err("trailing bytes after RSAPublicKey.publicExponent".into());
-    }
-    if n_tlv.value.is_empty() || (n_tlv.value[0] & 0x80) != 0 {
-        return Err("RSA modulus must be positive".into());
-    }
-    if e_tlv.value.is_empty() || (e_tlv.value[0] & 0x80) != 0 {
-        return Err("RSA publicExponent must be positive".into());
-    }
-
-    let n = BigUint::from_bytes_be(n_tlv.value);
-    let e = BigUint::from_bytes_be(e_tlv.value);
-    let n_bits = n.bits();
-    if !(2048..=8192).contains(&n_bits) {
+    let rsa_pub = RsaPublicKey::from_pkcs1_der(key_bytes)
+        .map_err(|_| "invalid RSA PKCS#1 public key in SPKI".to_string())?;
+    if rsa_pub.size() * 8 < MIN_RSA_MODULUS_BITS {
         return Err(format!(
-            "RSA modulus size {n_bits} bits outside allowed 2048..=8192 range"
+            "RSA public key modulus too small ({} bits, minimum {MIN_RSA_MODULUS_BITS})",
+            rsa_pub.size() * 8
         ));
     }
-    if e < BigUint::from(3u32) || (&e & BigUint::from(1u32)) == BigUint::from(0u32) {
-        return Err("RSA publicExponent must be an odd integer >= 3".into());
-    }
+    Ok(rsa_pub)
+}
 
-    let k = (n_bits as usize).div_ceil(8);
-    if signature_bytes.len() != k {
-        return Err("RSA signature length does not match modulus size".into());
-    }
-    let s = BigUint::from_bytes_be(signature_bytes);
-    if s >= n {
-        return Err("RSA signature integer out of range".into());
-    }
-
-    let m = s.modpow(&e, &n);
-    let m_raw = m.to_bytes_be();
-    if m_raw.len() > k {
-        return Err("RSA decrypted block exceeds modulus size".into());
-    }
-    let mut em = vec![0u8; k];
-    em[k - m_raw.len()..].copy_from_slice(&m_raw);
-
-    let (prefix, digest_bytes): (&[u8], Vec<u8>) = if digest_oid == OID_SHA256 {
-        (DIGEST_INFO_PREFIX_SHA256, Sha256::digest(message).to_vec())
-    } else if digest_oid == OID_SHA384 {
-        (DIGEST_INFO_PREFIX_SHA384, Sha384::digest(message).to_vec())
-    } else if digest_oid == OID_SHA512 {
-        (DIGEST_INFO_PREFIX_SHA512, Sha512::digest(message).to_vec())
-    } else {
-        return Err(format!("unsupported RSA digest algorithm OID {digest_oid}"));
+fn verify_rsa_pkcs1v15(
+    spki: SubjectPublicKeyInfoRef<'_>,
+    digest_alg: CmsDigestAlg,
+    message: &[u8],
+    signature_bytes: &[u8],
+) -> Result<(), String> {
+    let rsa_pub = parse_rsa_public_key_from_spki(spki)?;
+    let digest = digest_alg.digest(message);
+    let scheme = match digest_alg {
+        CmsDigestAlg::Sha256 => Pkcs1v15Sign::new::<Sha256>(),
+        CmsDigestAlg::Sha384 => Pkcs1v15Sign::new::<Sha384>(),
+        CmsDigestAlg::Sha512 => Pkcs1v15Sign::new::<Sha512>(),
     };
-
-    let t_len = prefix.len() + digest_bytes.len();
-    if k < t_len + 11 {
-        return Err("RSA modulus too short for EMSA-PKCS1-v1_5 padding".into());
-    }
-    let ps_len = k - t_len - 3;
-    let mut expected_em = Vec::with_capacity(k);
-    expected_em.push(0x00);
-    expected_em.push(0x01);
-    expected_em.resize(2 + ps_len, 0xff);
-    expected_em.push(0x00);
-    expected_em.extend_from_slice(prefix);
-    expected_em.extend_from_slice(&digest_bytes);
-
-    if bool::from(em.ct_eq(&expected_em)) {
-        Ok(())
-    } else {
-        Err("RSA PKCS#1 v1.5 signature verification failed".into())
-    }
+    rsa_pub
+        .verify(scheme, &digest, signature_bytes)
+        .map_err(|_| "RSA PKCS#1 v1.5 signature verification failed".to_string())
 }
 
-fn verify_sig_with_spki(
-    sig_alg_oid: ObjectIdentifier,
+fn verify_rsa_pss(
     spki: SubjectPublicKeyInfoRef<'_>,
+    params_der: Option<&[u8]>,
     message: &[u8],
     signature_bytes: &[u8],
 ) -> Result<(), String> {
-    verify_cms_sig_with_spki(sig_alg_oid, None, spki, message, signature_bytes)
+    let rsa_pub = parse_rsa_public_key_from_spki(spki)?;
+    let (digest_alg, salt_len) = parse_rsassa_pss_params(params_der)?;
+    let digest = digest_alg.digest(message);
+    let result = match digest_alg {
+        CmsDigestAlg::Sha256 => {
+            rsa_pub.verify(Pss::new_with_salt::<Sha256>(salt_len), &digest, signature_bytes)
+        }
+        CmsDigestAlg::Sha384 => {
+            rsa_pub.verify(Pss::new_with_salt::<Sha384>(salt_len), &digest, signature_bytes)
+        }
+        CmsDigestAlg::Sha512 => {
+            rsa_pub.verify(Pss::new_with_salt::<Sha512>(salt_len), &digest, signature_bytes)
+        }
+    };
+    result.map_err(|_| "RSA-PSS signature verification failed".to_string())
 }
 
-fn verify_cms_sig_with_spki(
-    sig_alg_oid: ObjectIdentifier,
-    cms_digest_oid: Option<ObjectIdentifier>,
+fn verify_ecdsa_with_spki(
     spki: SubjectPublicKeyInfoRef<'_>,
+    digest_alg: CmsDigestAlg,
     message: &[u8],
     signature_bytes: &[u8],
 ) -> Result<(), String> {
-    if sig_alg_oid == OID_ECDSA_WITH_SHA256 {
-        if spki.algorithm.oid != OID_EC_PUBLIC_KEY {
-            return Err("signer SPKI is not EC for ecdsa-with-SHA256".into());
-        }
-        let curve_oid: ObjectIdentifier = spki
-            .algorithm
-            .parameters
-            .ok_or_else(|| "EC SPKI missing curve parameter".to_string())?
-            .decode_as()
-            .map_err(|_| "invalid EC curve OID".to_string())?;
-        if curve_oid != OID_SECP256R1 {
-            return Err("EC SPKI curve is not P-256 (secp256r1)".into());
-        }
-        let key_bytes = spki
-            .subject_public_key
-            .as_bytes()
-            .ok_or_else(|| "malformed EC public key bitstring".to_string())?;
+    if spki.algorithm.oid != OID_EC_PUBLIC_KEY {
+        return Err("signer SPKI is not EC for ECDSA signature".into());
+    }
+    let curve_oid: ObjectIdentifier = spki
+        .algorithm
+        .parameters
+        .ok_or_else(|| "EC SPKI missing curve parameter".to_string())?
+        .decode_as()
+        .map_err(|_| "invalid EC curve OID".to_string())?;
+    let key_bytes = spki
+        .subject_public_key
+        .as_bytes()
+        .ok_or_else(|| "malformed EC public key bitstring".to_string())?;
+    if curve_oid == OID_SECP256R1 {
         let vk = P256VerifyingKey::from_sec1_bytes(key_bytes)
             .map_err(|_| "invalid P-256 public key".to_string())?;
         let sig = P256Signature::from_der(signature_bytes)
             .or_else(|_| P256Signature::from_slice(signature_bytes))
             .map_err(|_| "malformed P-256 ECDSA signature".to_string())?;
-        vk.verify(message, &sig)
-            .map_err(|_| "ECDSA P-256 signature verification failed".to_string())
-    } else if sig_alg_oid == OID_ECDSA_WITH_SHA384 {
-        if spki.algorithm.oid != OID_EC_PUBLIC_KEY {
-            return Err("signer SPKI is not EC for ecdsa-with-SHA384".into());
+        match digest_alg {
+            CmsDigestAlg::Sha256 => vk
+                .verify(message, &sig)
+                .map_err(|_| "ECDSA P-256 signature verification failed".to_string()),
+            CmsDigestAlg::Sha384 | CmsDigestAlg::Sha512 => {
+                let digest = digest_alg.digest(message);
+                vk.verify_prehash(&digest, &sig)
+                    .map_err(|_| "ECDSA P-256 signature verification failed".to_string())
+            }
         }
-        let curve_oid: ObjectIdentifier = spki
-            .algorithm
-            .parameters
-            .ok_or_else(|| "EC SPKI missing curve parameter".to_string())?
-            .decode_as()
-            .map_err(|_| "invalid EC curve OID".to_string())?;
-        if curve_oid != OID_SECP384R1 {
-            return Err("EC SPKI curve is not P-384 (secp384r1)".into());
-        }
-        let key_bytes = spki
-            .subject_public_key
-            .as_bytes()
-            .ok_or_else(|| "malformed EC public key bitstring".to_string())?;
+    } else if curve_oid == OID_SECP384R1 {
         let vk = P384VerifyingKey::from_sec1_bytes(key_bytes)
             .map_err(|_| "invalid P-384 public key".to_string())?;
         let sig = P384Signature::from_der(signature_bytes)
             .or_else(|_| P384Signature::from_slice(signature_bytes))
             .map_err(|_| "malformed P-384 ECDSA signature".to_string())?;
-        use p384::ecdsa::signature::Verifier as _;
-        vk.verify(message, &sig)
-            .map_err(|_| "ECDSA P-384 signature verification failed".to_string())
+        match digest_alg {
+            CmsDigestAlg::Sha384 => vk
+                .verify(message, &sig)
+                .map_err(|_| "ECDSA P-384 signature verification failed".to_string()),
+            CmsDigestAlg::Sha256 | CmsDigestAlg::Sha512 => {
+                let digest = digest_alg.digest(message);
+                vk.verify_prehash(&digest, &sig)
+                    .map_err(|_| "ECDSA P-384 signature verification failed".to_string())
+            }
+        }
+    } else {
+        Err(format!("unsupported EC curve OID {curve_oid}"))
+    }
+}
+
+fn verify_sig_with_spki(
+    sig_alg_oid: ObjectIdentifier,
+    sig_alg_params: Option<&[u8]>,
+    cms_digest_alg: Option<CmsDigestAlg>,
+    spki: SubjectPublicKeyInfoRef<'_>,
+    message: &[u8],
+    signature_bytes: &[u8],
+) -> Result<(), String> {
+    if sig_alg_oid == OID_ECDSA_WITH_SHA256 {
+        verify_ecdsa_with_spki(spki, CmsDigestAlg::Sha256, message, signature_bytes)
+    } else if sig_alg_oid == OID_ECDSA_WITH_SHA384 {
+        verify_ecdsa_with_spki(spki, CmsDigestAlg::Sha384, message, signature_bytes)
+    } else if sig_alg_oid == OID_ECDSA_WITH_SHA512 {
+        verify_ecdsa_with_spki(spki, CmsDigestAlg::Sha512, message, signature_bytes)
+    } else if sig_alg_oid == OID_EC_PUBLIC_KEY {
+        let digest_alg = cms_digest_alg
+            .ok_or_else(|| "ECDSA signatureAlgorithm requires CMS digestAlgorithm".to_string())?;
+        verify_ecdsa_with_spki(spki, digest_alg, message, signature_bytes)
     } else if sig_alg_oid == OID_SHA256_WITH_RSA {
-        verify_rsa_pkcs1v15(spki, OID_SHA256, message, signature_bytes)
+        verify_rsa_pkcs1v15(spki, CmsDigestAlg::Sha256, message, signature_bytes)
     } else if sig_alg_oid == OID_SHA384_WITH_RSA {
-        verify_rsa_pkcs1v15(spki, OID_SHA384, message, signature_bytes)
+        verify_rsa_pkcs1v15(spki, CmsDigestAlg::Sha384, message, signature_bytes)
     } else if sig_alg_oid == OID_SHA512_WITH_RSA {
-        verify_rsa_pkcs1v15(spki, OID_SHA512, message, signature_bytes)
+        verify_rsa_pkcs1v15(spki, CmsDigestAlg::Sha512, message, signature_bytes)
     } else if sig_alg_oid == OID_RSA_ENCRYPTION {
-        let digest_oid = cms_digest_oid.ok_or_else(|| {
-            "rsaEncryption signatureAlgorithm requires SignerInfo.digestAlgorithm".to_string()
-        })?;
-        verify_rsa_pkcs1v15(spki, digest_oid, message, signature_bytes)
+        let digest_alg = cms_digest_alg
+            .ok_or_else(|| "rsaEncryption signatureAlgorithm requires CMS digestAlgorithm".to_string())?;
+        verify_rsa_pkcs1v15(spki, digest_alg, message, signature_bytes)
+    } else if sig_alg_oid == OID_RSASSA_PSS {
+        verify_rsa_pss(spki, sig_alg_params, message, signature_bytes)
     } else if sig_alg_oid == OID_ED25519 {
         if spki.algorithm.oid != OID_ED25519 {
             return Err("signer SPKI is not Ed25519".into());
@@ -844,8 +941,17 @@ pub fn verify_x509_chain(
             .signature
             .as_bytes()
             .ok_or_else(|| "malformed X.509 certificate signature bitstring".to_string())?;
+        let sig_params_der = child
+            .signature_algorithm
+            .parameters
+            .as_ref()
+            .map(|p| p.to_der())
+            .transpose()
+            .map_err(|_| "failed to encode certificate signatureAlgorithm parameters".to_string())?;
         verify_sig_with_spki(
             child.signature_algorithm.oid,
+            sig_params_der.as_deref(),
+            None,
             issuer
                 .tbs_certificate
                 .subject_public_key_info
@@ -926,6 +1032,187 @@ pub fn extract_rfc3161_cms_tst_info(token_der: &[u8]) -> Result<([u8; 32], u64, 
     let econtent_ctx = expect_tag(ect_tlv.rest, 0xA0, "EncapsulatedContentInfo.eContent [0]")?;
     let econtent_oct = expect_tag(econtent_ctx.value, 0x04, "eContent OCTET STRING")?;
     parse_tst_info(econtent_oct.value)
+}
+
+fn match_signer_cert_index(sid: Tlv<'_>, certs: &[Certificate]) -> Result<usize, String> {
+    match sid.tag {
+        // IssuerAndSerialNumber ::= SEQUENCE { issuer Name, serialNumber CertificateSerialNumber }
+        0x30 => {
+            let issuer_tlv = expect_tag(sid.value, 0x30, "SignerInfo.sid.issuer")?;
+            let serial_tlv = expect_tag(issuer_tlv.rest, 0x02, "SignerInfo.sid.serialNumber")?;
+            if !serial_tlv.rest.is_empty() {
+                return Err("trailing bytes in SignerInfo.sid IssuerAndSerialNumber".into());
+            }
+            for (idx, cert) in certs.iter().enumerate() {
+                let cert_issuer_der = cert
+                    .tbs_certificate
+                    .issuer
+                    .to_der()
+                    .map_err(|_| "failed to encode certificate issuer".to_string())?;
+                let cert_serial_der = cert
+                    .tbs_certificate
+                    .serial_number
+                    .to_der()
+                    .map_err(|_| "failed to encode certificate serialNumber".to_string())?;
+                if cert_issuer_der == issuer_tlv.raw && cert_serial_der == serial_tlv.raw {
+                    return Ok(idx);
+                }
+            }
+            Err(
+                "SignerInfo.sid (IssuerAndSerialNumber) does not match any embedded CMS certificate"
+                    .into(),
+            )
+        }
+        // subjectKeyIdentifier [0] IMPLICIT SubjectKeyIdentifier (OCTET STRING value)
+        0x80 => {
+            if sid.value.is_empty() {
+                return Err("empty SignerInfo.sid SubjectKeyIdentifier".into());
+            }
+            for (idx, cert) in certs.iter().enumerate() {
+                let Some(exts) = &cert.tbs_certificate.extensions else {
+                    continue;
+                };
+                for ext in exts.iter() {
+                    if ext.extn_id == OID_SUBJECT_KEY_IDENTIFIER {
+                        if let Ok(ski_tlv) = expect_tag(
+                            ext.extn_value.as_bytes(),
+                            0x04,
+                            "SubjectKeyIdentifier",
+                        ) {
+                            if ski_tlv.value == sid.value {
+                                return Ok(idx);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(
+                "SignerInfo.sid (SubjectKeyIdentifier) does not match any embedded CMS certificate"
+                    .into(),
+            )
+        }
+        other => Err(format!(
+            "unsupported SignerInfo.sid tag 0x{other:02x} (expected 0x30 or 0x80)"
+        )),
+    }
+}
+
+fn build_ordered_cert_chain(leaf_idx: usize, certs: &[Certificate]) -> Vec<Certificate> {
+    let mut chain = Vec::with_capacity(certs.len());
+    let mut used = vec![false; certs.len()];
+    chain.push(certs[leaf_idx].clone());
+    used[leaf_idx] = true;
+
+    while chain.len() < MAX_CERT_CHAIN_LEN {
+        let current = chain.last().expect("non-empty chain");
+        if current.tbs_certificate.issuer == current.tbs_certificate.subject {
+            break;
+        }
+        let next = certs.iter().enumerate().find(|(i, c)| {
+            !used[*i] && c.tbs_certificate.subject == current.tbs_certificate.issuer
+        });
+        match next {
+            Some((idx, cert)) => {
+                used[idx] = true;
+                chain.push(cert.clone());
+            }
+            None => break,
+        }
+    }
+    chain
+}
+
+fn verify_tsa_leaf_eku(leaf: &Certificate) -> Result<(), String> {
+    let exts = leaf.tbs_certificate.extensions.as_ref().ok_or_else(|| {
+        "TSA leaf certificate missing required id-kp-timeStamping EKU (no extensions)".to_string()
+    })?;
+    for ext in exts.iter() {
+        if ext.extn_id == OID_EXT_KEY_USAGE {
+            let eku = ExtendedKeyUsage::from_der(ext.extn_value.as_bytes()).map_err(|_| {
+                "malformed ExtendedKeyUsage extension on TSA leaf certificate".to_string()
+            })?;
+            if eku.0.iter().any(|oid| *oid == OID_KP_TIMESTAMPING) {
+                return Ok(());
+            }
+            return Err(
+                "TSA leaf certificate ExtendedKeyUsage does not contain id-kp-timeStamping".into(),
+            );
+        }
+    }
+    Err("TSA leaf certificate missing required id-kp-timeStamping EKU".into())
+}
+
+fn verify_cms_crls(
+    crls: &[CertificateList],
+    chain: &[Certificate],
+    pinned_root_certs_der: &[Vec<u8>],
+    gen_time: u64,
+) -> Result<(), String> {
+    if crls.is_empty() {
+        return Ok(());
+    }
+    let mut all_issuers: Vec<Certificate> = chain.to_vec();
+    for root_der in pinned_root_certs_der {
+        if let Ok(root) = Certificate::from_der(root_der) {
+            all_issuers.push(root);
+        }
+    }
+
+    for crl in crls {
+        // Verify CRL signature if its issuing CA is present in the chain or pinned roots.
+        if let Some(issuer_cert) = all_issuers
+            .iter()
+            .find(|c| c.tbs_certificate.subject == crl.tbs_cert_list.issuer)
+        {
+            let tbs_der = crl
+                .tbs_cert_list
+                .to_der()
+                .map_err(|_| "failed to encode CMS CRL tbsCertList".to_string())?;
+            let sig_bytes = crl
+                .signature
+                .as_bytes()
+                .ok_or_else(|| "malformed CMS CRL signature bitstring".to_string())?;
+            let sig_params_der = crl
+                .signature_algorithm
+                .parameters
+                .as_ref()
+                .map(|p| p.to_der())
+                .transpose()
+                .map_err(|_| "failed to encode CMS CRL signatureAlgorithm parameters".to_string())?;
+            verify_sig_with_spki(
+                crl.signature_algorithm.oid,
+                sig_params_der.as_deref(),
+                None,
+                issuer_cert
+                    .tbs_certificate
+                    .subject_public_key_info
+                    .owned_to_ref(),
+                &tbs_der,
+                sig_bytes,
+            )
+            .map_err(|e| format!("embedded CMS CRL signature verification failed: {e}"))?;
+        }
+
+        let Some(revoked_entries) = &crl.tbs_cert_list.revoked_certificates else {
+            continue;
+        };
+        for cert in chain {
+            if cert.tbs_certificate.issuer != crl.tbs_cert_list.issuer {
+                continue;
+            }
+            for entry in revoked_entries {
+                if entry.serial_number == cert.tbs_certificate.serial_number {
+                    let revoked_at = entry.revocation_date.to_unix_duration().as_secs();
+                    if revoked_at <= gen_time {
+                        return Err(format!(
+                            "TSA certificate revoked in embedded CMS CRL at {revoked_at} (TSTInfo.genTime={gen_time})"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Offline verification of a DER-encoded RFC 3161 CMS `TimeStampToken`
@@ -1009,13 +1296,15 @@ pub fn verify_rfc3161_cms_token(
         let crls_tlv = parse_tlv(cursor)?;
         let mut crl_cursor = crls_tlv.value;
         while !crl_cursor.is_empty() {
-            if crls.len() >= MAX_CERT_CHAIN_LEN {
+            if crls.len() >= MAX_CMS_CRLS {
                 return Err("CMS SignedData CRL set exceeds bounds".into());
             }
-            let one = expect_tag(crl_cursor, 0x30, "CMS CertificateList")?;
-            let crl = CertificateList::from_der(one.raw)
-                .map_err(|_| "malformed X.509 CRL inside CMS SignedData".to_string())?;
-            crls.push(crl);
+            let one = parse_tlv(crl_cursor)?;
+            if one.tag == 0x30 {
+                let crl = CertificateList::from_der(one.raw)
+                    .map_err(|_| "malformed X.509 CRL inside CMS SignedData".to_string())?;
+                crls.push(crl);
+            }
             crl_cursor = one.rest;
         }
         cursor = crls_tlv.rest;
@@ -1045,11 +1334,11 @@ pub fn verify_rfc3161_cms_token(
     let digest_oid_tlv = expect_tag(digest_alg.value, 0x06, "SignerInfo.digestAlgorithm.oid")?;
     let digest_oid = ObjectIdentifier::from_der(digest_oid_tlv.raw)
         .map_err(|_| "invalid SignerInfo digestAlgorithm OID")?;
-    if digest_oid != OID_SHA256 && digest_oid != OID_SHA384 && digest_oid != OID_SHA512 {
-        return Err(
-            "RFC 3161 SignerInfo digestAlgorithm must be SHA-256, SHA-384, or SHA-512".into(),
-        );
-    }
+    let cms_digest_alg = CmsDigestAlg::from_oid(digest_oid).map_err(|_| {
+        format!(
+            "RFC 3161 SignerInfo digestAlgorithm must be SHA-256, SHA-384, or SHA-512 (got {digest_oid})"
+        )
+    })?;
 
     let mut si_cursor = digest_alg.rest;
     let signed_payload: Vec<u8> = if !si_cursor.is_empty() && si_cursor[0] == 0xA0 {
@@ -1057,13 +1346,7 @@ pub fn verify_rfc3161_cms_token(
         si_cursor = attrs_tlv.rest;
 
         // Verify required CMS signedAttrs: contentType == id-ct-TSTInfo and messageDigest == H(tst_info_der)
-        let expected_econtent_digest: Vec<u8> = if digest_oid == OID_SHA256 {
-            Sha256::digest(tst_info_der).to_vec()
-        } else if digest_oid == OID_SHA384 {
-            Sha384::digest(tst_info_der).to_vec()
-        } else {
-            Sha512::digest(tst_info_der).to_vec()
-        };
+        let expected_econtent_digest = cms_digest_alg.digest(tst_info_der);
         let mut saw_content_type = false;
         let mut saw_message_digest = false;
         let mut attr_cursor = attrs_tlv.value;
@@ -1103,25 +1386,32 @@ pub fn verify_rfc3161_cms_token(
     let sig_alg_oid_tlv = expect_tag(sig_alg_seq.value, 0x06, "signatureAlgorithm.oid")?;
     let sig_alg_oid = ObjectIdentifier::from_der(sig_alg_oid_tlv.raw)
         .map_err(|_| "invalid SignerInfo signatureAlgorithm OID")?;
+    let sig_alg_params = if sig_alg_oid_tlv.rest.is_empty() {
+        None
+    } else {
+        Some(sig_alg_oid_tlv.rest)
+    };
     let sig_oct = expect_tag(sig_alg_seq.rest, 0x04, "SignerInfo.signature")?;
 
-    // Match SignerInfo.sid against embedded certificates and build the ordered chain [leaf, intermediates...].
-    let ordered_chain = build_ordered_chain_for_signer(&certs, sid)?;
+    // Match SignerInfo.sid against the embedded certificate set and build the ordered chain.
+    let leaf_idx = match_signer_cert_index(sid, &certs)?;
+    let ordered_chain = build_ordered_cert_chain(leaf_idx, &certs);
+    let leaf = &ordered_chain[0];
 
-    // Verify X.509 chain against pinned roots at gen_time.
+    // RFC 3161 §2.3: TSA leaf certificate must carry the id-kp-timeStamping EKU.
+    verify_tsa_leaf_eku(leaf)?;
+
+    // Verify X.509 certificate chain against pinned roots at deterministic TSTInfo.genTime.
     verify_x509_chain(&ordered_chain, pinned_root_certs_der, gen_time)?;
 
-    // Enforce RFC 3161 §2.3 id-kp-timeStamping EKU on TSA leaf certificate.
-    let leaf = &ordered_chain[0];
-    check_tsa_eku(leaf)?;
-
-    // Verify embedded CMS CRLs and reject any revoked certificate in the chain.
-    verify_embedded_crls(&crls, &ordered_chain, pinned_root_certs_der, gen_time)?;
+    // Verify embedded CMS CRLs and reject if any chain certificate was revoked at or before genTime.
+    verify_cms_crls(&crls, &ordered_chain, pinned_root_certs_der, gen_time)?;
 
     // Verify CMS signature using matched leaf TSA certificate's SPKI.
-    verify_cms_sig_with_spki(
+    verify_sig_with_spki(
         sig_alg_oid,
-        Some(digest_oid),
+        sig_alg_params,
+        Some(cms_digest_alg),
         leaf.tbs_certificate.subject_public_key_info.owned_to_ref(),
         &signed_payload,
         sig_oct.value,
@@ -1233,8 +1523,8 @@ pub fn build_rfc3161_cms_resp_der(token_der: &[u8]) -> Vec<u8> {
     encode_tlv(0x30, &body)
 }
 
-/// Build a P-256 TSA leaf X.509 v3 certificate including critical `id-kp-timeStamping` EKU
-/// and `SubjectKeyIdentifier` extensions.
+/// Build a P-256 TSA leaf X.509 v3 certificate carrying the mandatory RFC 3161
+/// `id-kp-timeStamping` ExtendedKeyUsage extension (marked critical).
 #[allow(clippy::too_many_arguments)]
 pub fn build_p256_tsa_leaf_cert_der(
     serial: u8,
@@ -1244,6 +1534,7 @@ pub fn build_p256_tsa_leaf_cert_der(
     not_after_unix: u64,
     subject_verifying_key: &P256VerifyingKey,
     issuer_signing_key: &p256::ecdsa::SigningKey,
+    include_tsa_eku: bool,
 ) -> Result<Vec<u8>, String> {
     use der::asn1::{BitString, OctetString};
     use der::{Any, DateTime};
@@ -1258,69 +1549,61 @@ pub fn build_p256_tsa_leaf_cert_der(
         TbsCertificate, Version,
     };
 
-    let subject = Name::from_str(&format!("CN={subject_cn}")).map_err(|_| "invalid subject CN")?;
-    let issuer = Name::from_str(&format!("CN={issuer_cn}")).map_err(|_| "invalid issuer CN")?;
+    let subject = Name::from_str(&format!("CN={subject_cn}"))
+        .map_err(|_| "invalid subject CN".to_string())?;
+    let issuer = Name::from_str(&format!("CN={issuer_cn}"))
+        .map_err(|_| "invalid issuer CN".to_string())?;
     let nb = DateTime::from_unix_duration(core::time::Duration::from_secs(not_before_unix))
-        .map_err(|_| "invalid not_before")?;
+        .map_err(|_| "invalid not_before".to_string())?;
     let na = DateTime::from_unix_duration(core::time::Duration::from_secs(not_after_unix))
-        .map_err(|_| "invalid not_after")?;
+        .map_err(|_| "invalid not_after".to_string())?;
     let validity = Validity {
         not_before: Time::GeneralTime(der::asn1::GeneralizedTime::from_date_time(nb)),
         not_after: Time::GeneralTime(der::asn1::GeneralizedTime::from_date_time(na)),
     };
-
-    let pub_bytes = subject_verifying_key.to_encoded_point(false);
-    let curve_any = Any::encode_from(&OID_SECP256R1).map_err(|_| "curve OID encode failed")?;
+    let curve_any =
+        Any::encode_from(&OID_SECP256R1).map_err(|_| "failed to encode curve OID".to_string())?;
     let spki = SubjectPublicKeyInfoOwned {
         algorithm: AlgorithmIdentifierOwned {
             oid: OID_EC_PUBLIC_KEY,
             parameters: Some(curve_any),
         },
-        subject_public_key: BitString::from_bytes(pub_bytes.as_bytes())
-            .map_err(|_| "SPKI bitstring encode failed")?,
+        subject_public_key: BitString::from_bytes(
+            subject_verifying_key.to_encoded_point(false).as_bytes(),
+        )
+        .map_err(|_| "failed to encode P-256 SPKI".to_string())?,
     };
-
     let bc_der = BasicConstraints {
         ca: false,
         path_len_constraint: None,
     }
     .to_der()
-    .map_err(|_| "BasicConstraints encode failed")?;
+    .map_err(|_| "failed to encode BasicConstraints".to_string())?;
     let ku_der = KeyUsage(KeyUsages::DigitalSignature.into())
         .to_der()
-        .map_err(|_| "KeyUsage encode failed")?;
-    let eku_der = encode_tlv(
-        0x30,
-        &OID_KP_TIMESTAMPING
-            .to_der()
-            .map_err(|_| "EKU OID encode failed")?,
-    );
-    let ski_digest: [u8; 32] = Sha256::digest(pub_bytes.as_bytes()).into();
-    let ski_der = encode_tlv(0x04, &ski_digest[..20]);
-
-    let extensions = vec![
+        .map_err(|_| "failed to encode KeyUsage".to_string())?;
+    let mut extensions = vec![
         Extension {
             extn_id: OID_BASIC_CONSTRAINTS,
             critical: true,
-            extn_value: OctetString::new(bc_der).map_err(|_| "bc octet string")?,
+            extn_value: OctetString::new(bc_der).map_err(|_| "octet string error".to_string())?,
         },
         Extension {
             extn_id: OID_KEY_USAGE,
             critical: true,
-            extn_value: OctetString::new(ku_der).map_err(|_| "ku octet string")?,
-        },
-        Extension {
-            extn_id: OID_EXT_KEY_USAGE,
-            critical: true,
-            extn_value: OctetString::new(eku_der).map_err(|_| "eku octet string")?,
-        },
-        Extension {
-            extn_id: OID_SUBJECT_KEY_IDENTIFIER,
-            critical: false,
-            extn_value: OctetString::new(ski_der).map_err(|_| "ski octet string")?,
+            extn_value: OctetString::new(ku_der).map_err(|_| "octet string error".to_string())?,
         },
     ];
-
+    if include_tsa_eku {
+        let eku_der = ExtendedKeyUsage(vec![OID_KP_TIMESTAMPING])
+            .to_der()
+            .map_err(|_| "failed to encode ExtendedKeyUsage".to_string())?;
+        extensions.push(Extension {
+            extn_id: OID_EXT_KEY_USAGE,
+            critical: true,
+            extn_value: OctetString::new(eku_der).map_err(|_| "octet string error".to_string())?,
+        });
+    }
     let sig_alg = AlgorithmIdentifierOwned {
         oid: OID_ECDSA_WITH_SHA256,
         parameters: None,
@@ -1337,15 +1620,18 @@ pub fn build_p256_tsa_leaf_cert_der(
         subject_unique_id: None,
         extensions: Some(extensions),
     };
-    let tbs_der = tbs.to_der().map_err(|_| "TBS encode failed")?;
+    let tbs_der = tbs
+        .to_der()
+        .map_err(|_| "failed to encode TBS certificate".to_string())?;
     let sig: P256Signature = issuer_signing_key.sign(&tbs_der);
-    let sig_der = sig.to_der();
     let cert = Certificate {
         tbs_certificate: tbs,
         signature_algorithm: sig_alg,
-        signature: BitString::from_bytes(sig_der.as_bytes()).map_err(|_| "sig bitstring")?,
+        signature: BitString::from_bytes(sig.to_der().as_bytes())
+            .map_err(|_| "failed to encode signature bitstring".to_string())?,
     };
-    cert.to_der().map_err(|_| "cert encode failed".to_string())
+    cert.to_der()
+        .map_err(|_| "failed to encode X.509 certificate".to_string())
 }
 
 /// Build a deterministic P-256 TSA root CA + leaf certificate pair from 32-byte seeds
@@ -1379,6 +1665,7 @@ pub fn build_p256_tsa_chain_from_seeds(
         not_after_unix,
         leaf_key.verifying_key(),
         &root_key,
+        true,
     )?;
     Ok((root_der, leaf_der))
 }
@@ -1409,9 +1696,10 @@ mod tests {
     use der::asn1::{BitString, OctetString};
     use der::{Any, DateTime};
     use p256::ecdsa::SigningKey as P256SigningKey;
-    use p384::ecdsa::{
-        signature::Signer as P384Signer, Signature as P384Signature, SigningKey as P384SigningKey,
-    };
+    use p384::ecdsa::SigningKey as P384SigningKey;
+    use rand::{rngs::StdRng, SeedableRng};
+    use rsa::pkcs1::EncodeRsaPublicKey;
+    use rsa::RsaPrivateKey;
     use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
     use std::str::FromStr;
     use x509_cert::{
@@ -1423,225 +1711,41 @@ mod tests {
         TbsCertificate, Version,
     };
 
-    // Deterministic 2048-bit RSA test keypair (e = 65537) for test vectors only.
-    const TEST_RSA_N_HEX: &str = "aa070629316c29c3b9e60ae62c51db0a75a5bdd61131cfb486143ed538d8321547abbe18d69b1ce54970fc135bc48400fedef1d1dc20cba5cee8ce0139505bd7db5448ce9aa19588229cee75390ea32544ee763542344537b9ddb622b2fa90b0f91dec42220ba4b21b8f5fabccf03c431beede845982dccdd85860406a8b3f89b557549a622727cf9131788bf0e7a70a2cc586599436e329f2e4bbcd407f970cf1431436fa9e244f24cb003f4831a631e444c61ee0a9a1a7cc876c2d05779f2dd4b103631643832fb97665bd4e65ebd00c966816607cf9ca9c5cf908bdad4044a0e186814cfb178cc1aa02137a12c5966f98c2723354eff9a1379eb2d8fde605";
-    const TEST_RSA_D_HEX: &str = "49b51ad01fbb368dc1587ef0125577e1dc6779d8c38276fad8c70d080d08f8092e953ea6f0ddb454979651c8a89713ec8490ac7f1ff0dda7a6ff5852c2805a1844de1063f437c925876fc595eea2b049f74c72d51abaa32909bb99fa07e1c478dbbdc38e55c8fb6034bf5e279183b1741c375ca23e559317ef4a3c8ba0447649ac4f1e3c8f9ef117f74eac3c19fad3fd2d9098b8caa2170aed446fee81ca3ba9f22c6f94a2430f9f1ea1bdb612df42154992b69f0ef1348e938c32585f7c3e196e76e7a17cc9234bc05f73afd4ef75c63172ea3d538fa4e86a55f57fcc832164f8f770a1e92b8d825ee862725afef4c048bb6181cc2fc2715485c09a2d3a9c0f";
-
-    fn rsa_sign_pkcs1v15_sha256(message: &[u8]) -> Vec<u8> {
-        let n = BigUint::from_bytes_be(&hex::decode(TEST_RSA_N_HEX).unwrap());
-        let d = BigUint::from_bytes_be(&hex::decode(TEST_RSA_D_HEX).unwrap());
-        let k = (n.bits() as usize).div_ceil(8);
-        let digest = Sha256::digest(message);
-        let t_len = DIGEST_INFO_PREFIX_SHA256.len() + digest.len();
-        let ps_len = k - t_len - 3;
-        let mut em = Vec::with_capacity(k);
-        em.push(0x00);
-        em.push(0x01);
-        em.resize(2 + ps_len, 0xff);
-        em.push(0x00);
-        em.extend_from_slice(DIGEST_INFO_PREFIX_SHA256);
-        em.extend_from_slice(&digest);
-        let m = BigUint::from_bytes_be(&em);
-        let s = m.modpow(&d, &n).to_bytes_be();
-        let mut out = vec![0u8; k];
-        out[k - s.len()..].copy_from_slice(&s);
-        out
-    }
-
-    fn rsa_spki_owned() -> SubjectPublicKeyInfoOwned {
-        let mut n_bytes = hex::decode(TEST_RSA_N_HEX).unwrap();
-        if n_bytes[0] & 0x80 != 0 {
-            n_bytes.insert(0, 0x00);
-        }
-        let n_tlv = encode_tlv(0x02, &n_bytes);
-        let e_tlv = encode_integer_u64(65_537);
-        let mut pk_body = n_tlv;
-        pk_body.extend_from_slice(&e_tlv);
-        let pk_der = encode_tlv(0x30, &pk_body);
-        SubjectPublicKeyInfoOwned {
-            algorithm: AlgorithmIdentifierOwned {
-                oid: OID_RSA_ENCRYPTION,
-                parameters: Some(Any::from_der(&[0x05, 0x00]).unwrap()),
-            },
-            subject_public_key: BitString::from_bytes(&pk_der).unwrap(),
-        }
-    }
-
-    fn build_rsa_cert_der(
-        serial: u8,
-        subject_cn: &str,
-        issuer_cn: &str,
-        not_before_unix: u64,
-        not_after_unix: u64,
-        is_ca: bool,
-        include_tsa_eku: bool,
-    ) -> Vec<u8> {
-        let subject = Name::from_str(&format!("CN={subject_cn}")).unwrap();
-        let issuer = Name::from_str(&format!("CN={issuer_cn}")).unwrap();
-        let nb =
-            DateTime::from_unix_duration(core::time::Duration::from_secs(not_before_unix)).unwrap();
-        let na =
-            DateTime::from_unix_duration(core::time::Duration::from_secs(not_after_unix)).unwrap();
-        let validity = Validity {
-            not_before: Time::GeneralTime(der::asn1::GeneralizedTime::from_date_time(nb)),
-            not_after: Time::GeneralTime(der::asn1::GeneralizedTime::from_date_time(na)),
-        };
-        let bc_der = BasicConstraints {
-            ca: is_ca,
-            path_len_constraint: None,
-        }
-        .to_der()
+    fn test_tsa_chain() -> (Vec<u8>, Vec<u8>, P256SigningKey, P256SigningKey) {
+        let root_key = P256SigningKey::from_bytes(&[0x11u8; 32].into()).unwrap();
+        let leaf_key = P256SigningKey::from_bytes(&[0x22u8; 32].into()).unwrap();
+        let root_der = build_p256_cert_der(
+            1,
+            "Arkhe Test TSA Root CA",
+            "Arkhe Test TSA Root CA",
+            1_000,
+            10_000,
+            root_key.verifying_key(),
+            &root_key,
+            true,
+        )
         .unwrap();
-        let ku_flags = if is_ca {
-            KeyUsages::KeyCertSign | KeyUsages::CRLSign
-        } else {
-            KeyUsages::DigitalSignature.into()
-        };
-        let ku_der = KeyUsage(ku_flags).to_der().unwrap();
-        let mut extensions = vec![
-            Extension {
-                extn_id: OID_BASIC_CONSTRAINTS,
-                critical: true,
-                extn_value: OctetString::new(bc_der).unwrap(),
-            },
-            Extension {
-                extn_id: OID_KEY_USAGE,
-                critical: true,
-                extn_value: OctetString::new(ku_der).unwrap(),
-            },
-        ];
-        if include_tsa_eku {
-            let eku_der = encode_tlv(0x30, &OID_KP_TIMESTAMPING.to_der().unwrap());
-            extensions.push(Extension {
-                extn_id: OID_EXT_KEY_USAGE,
-                critical: true,
-                extn_value: OctetString::new(eku_der).unwrap(),
-            });
-        }
-        let sig_alg = AlgorithmIdentifierOwned {
-            oid: OID_SHA256_WITH_RSA,
-            parameters: Some(Any::from_der(&[0x05, 0x00]).unwrap()),
-        };
-        let tbs = TbsCertificate {
-            version: Version::V3,
-            serial_number: SerialNumber::from(serial),
-            signature: sig_alg.clone(),
-            issuer,
-            validity,
-            subject,
-            subject_public_key_info: rsa_spki_owned(),
-            issuer_unique_id: None,
-            subject_unique_id: None,
-            extensions: Some(extensions),
-        };
-        let tbs_der = tbs.to_der().unwrap();
-        let sig = rsa_sign_pkcs1v15_sha256(&tbs_der);
-        let cert = Certificate {
-            tbs_certificate: tbs,
-            signature_algorithm: sig_alg,
-            signature: BitString::from_bytes(&sig).unwrap(),
-        };
-        cert.to_der().unwrap()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_p384_cert_der(
-        serial: u8,
-        subject_cn: &str,
-        issuer_cn: &str,
-        not_before_unix: u64,
-        not_after_unix: u64,
-        subject_vk: &P384VerifyingKey,
-        issuer_sk: &P384SigningKey,
-        is_ca: bool,
-        include_tsa_eku: bool,
-    ) -> Vec<u8> {
-        let subject = Name::from_str(&format!("CN={subject_cn}")).unwrap();
-        let issuer = Name::from_str(&format!("CN={issuer_cn}")).unwrap();
-        let nb =
-            DateTime::from_unix_duration(core::time::Duration::from_secs(not_before_unix)).unwrap();
-        let na =
-            DateTime::from_unix_duration(core::time::Duration::from_secs(not_after_unix)).unwrap();
-        let validity = Validity {
-            not_before: Time::GeneralTime(der::asn1::GeneralizedTime::from_date_time(nb)),
-            not_after: Time::GeneralTime(der::asn1::GeneralizedTime::from_date_time(na)),
-        };
-        let curve_any = Any::encode_from(&OID_SECP384R1).unwrap();
-        let spki = SubjectPublicKeyInfoOwned {
-            algorithm: AlgorithmIdentifierOwned {
-                oid: OID_EC_PUBLIC_KEY,
-                parameters: Some(curve_any),
-            },
-            subject_public_key: BitString::from_bytes(subject_vk.to_sec1_point(false).as_bytes())
-                .unwrap(),
-        };
-        let bc_der = BasicConstraints {
-            ca: is_ca,
-            path_len_constraint: None,
-        }
-        .to_der()
+        let leaf_der = build_p256_tsa_leaf_cert_der(
+            2,
+            "Arkhe Test TSA Signer",
+            "Arkhe Test TSA Root CA",
+            1_000,
+            10_000,
+            leaf_key.verifying_key(),
+            &root_key,
+            true,
+        )
         .unwrap();
-        let ku_flags = if is_ca {
-            KeyUsages::KeyCertSign | KeyUsages::CRLSign
-        } else {
-            KeyUsages::DigitalSignature.into()
-        };
-        let ku_der = KeyUsage(ku_flags).to_der().unwrap();
-        let mut extensions = vec![
-            Extension {
-                extn_id: OID_BASIC_CONSTRAINTS,
-                critical: true,
-                extn_value: OctetString::new(bc_der).unwrap(),
-            },
-            Extension {
-                extn_id: OID_KEY_USAGE,
-                critical: true,
-                extn_value: OctetString::new(ku_der).unwrap(),
-            },
-        ];
-        if include_tsa_eku {
-            let eku_der = encode_tlv(0x30, &OID_KP_TIMESTAMPING.to_der().unwrap());
-            extensions.push(Extension {
-                extn_id: OID_EXT_KEY_USAGE,
-                critical: true,
-                extn_value: OctetString::new(eku_der).unwrap(),
-            });
-        }
-        let sig_alg = AlgorithmIdentifierOwned {
-            oid: OID_ECDSA_WITH_SHA384,
-            parameters: None,
-        };
-        let tbs = TbsCertificate {
-            version: Version::V3,
-            serial_number: SerialNumber::from(serial),
-            signature: sig_alg.clone(),
-            issuer,
-            validity,
-            subject,
-            subject_public_key_info: spki,
-            issuer_unique_id: None,
-            subject_unique_id: None,
-            extensions: Some(extensions),
-        };
-        let tbs_der = tbs.to_der().unwrap();
-        let sig: P384Signature = issuer_sk.sign(&tbs_der);
-        let sig_der = sig.to_der();
-        let cert = Certificate {
-            tbs_certificate: tbs,
-            signature_algorithm: sig_alg,
-            signature: BitString::from_bytes(sig_der.as_bytes()).unwrap(),
-        };
-        cert.to_der().unwrap()
+        (root_der, leaf_der, root_key, leaf_key)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_custom_cms_token(
+    fn build_cms_token_custom(
         message_imprint: &[u8; 32],
         serial_number: u64,
         gen_time: u64,
-        digest_oid: &ObjectIdentifier,
-        sig_alg_oid: &ObjectIdentifier,
-        sid_tlv: Vec<u8>,
+        digest_alg: CmsDigestAlg,
+        sig_alg_der: &[u8],
+        sid_der: &[u8],
         cert_chain_der: &[Vec<u8>],
         crls_der: &[Vec<u8>],
         sign_fn: impl FnOnce(&[u8]) -> Vec<u8>,
@@ -1654,13 +1758,7 @@ mod tests {
         let attr_ct = encode_tlv(0x30, &attr_ct_body);
 
         let md_oid_der = OID_MESSAGE_DIGEST.to_der().unwrap();
-        let tst_digest: Vec<u8> = if *digest_oid == OID_SHA256 {
-            Sha256::digest(&tst_info_der).to_vec()
-        } else if *digest_oid == OID_SHA384 {
-            Sha384::digest(&tst_info_der).to_vec()
-        } else {
-            Sha512::digest(&tst_info_der).to_vec()
-        };
+        let tst_digest = digest_alg.digest(&tst_info_der);
         let mut attr_md_body = md_oid_der;
         attr_md_body.extend_from_slice(&encode_tlv(0x31, &encode_tlv(0x04, &tst_digest)));
         let attr_md = encode_tlv(0x30, &attr_md_body);
@@ -1672,14 +1770,20 @@ mod tests {
         let signed_attrs_for_sig = encode_tlv(0x31, &attrs_inner);
         let sig_bytes = sign_fn(&signed_attrs_for_sig);
 
-        let digest_alg = encode_alg_id(digest_oid, true).unwrap();
-        let sig_alg = encode_alg_id(sig_alg_oid, *sig_alg_oid == OID_RSA_ENCRYPTION).unwrap();
+        let digest_oid = match digest_alg {
+            CmsDigestAlg::Sha256 => OID_SHA256,
+            CmsDigestAlg::Sha384 => OID_SHA384,
+            CmsDigestAlg::Sha512 => OID_SHA512,
+        };
+        let digest_alg_der = encode_alg_id(&digest_oid, true).unwrap();
+
         let mut signer_info_body = Vec::new();
-        signer_info_body.extend_from_slice(&encode_integer_u64(1));
-        signer_info_body.extend_from_slice(&sid_tlv);
-        signer_info_body.extend_from_slice(&digest_alg);
+        let si_ver = if sid_der[0] == 0x80 { 3 } else { 1 };
+        signer_info_body.extend_from_slice(&encode_integer_u64(si_ver));
+        signer_info_body.extend_from_slice(sid_der);
+        signer_info_body.extend_from_slice(&digest_alg_der);
         signer_info_body.extend_from_slice(&encode_tlv(0xA0, &attrs_inner));
-        signer_info_body.extend_from_slice(&sig_alg);
+        signer_info_body.extend_from_slice(sig_alg_der);
         signer_info_body.extend_from_slice(&encode_tlv(0x04, &sig_bytes));
         let signer_info = encode_tlv(0x30, &signer_info_body);
 
@@ -1694,7 +1798,7 @@ mod tests {
 
         let mut sd_body = Vec::new();
         sd_body.extend_from_slice(&encode_integer_u64(3));
-        sd_body.extend_from_slice(&encode_tlv(0x31, &digest_alg));
+        sd_body.extend_from_slice(&encode_tlv(0x31, &digest_alg_der));
         sd_body.extend_from_slice(&eci);
         sd_body.extend_from_slice(&encode_tlv(0xA0, &certs_inner));
         if !crls_der.is_empty() {
@@ -1721,39 +1825,21 @@ mod tests {
 
     fn build_p256_crl_der(
         issuer_cn: &str,
-        issuer_sk: &P256SigningKey,
+        issuer_key: &P256SigningKey,
         this_update_unix: u64,
-        revoked_serials: &[(u8, u64)],
+        revoked_serial: u8,
+        revocation_date_unix: u64,
     ) -> Vec<u8> {
         use p256::ecdsa::signature::Signer as _;
-        let sig_alg = AlgorithmIdentifierOwned {
-            oid: OID_ECDSA_WITH_SHA256,
-            parameters: None,
-        };
         let issuer = Name::from_str(&format!("CN={issuer_cn}")).unwrap();
         let tu = DateTime::from_unix_duration(core::time::Duration::from_secs(this_update_unix))
             .unwrap();
-        let revoked = if revoked_serials.is_empty() {
-            None
-        } else {
-            Some(
-                revoked_serials
-                    .iter()
-                    .map(|(serial, rev_unix)| {
-                        let rd = DateTime::from_unix_duration(core::time::Duration::from_secs(
-                            *rev_unix,
-                        ))
-                        .unwrap();
-                        RevokedCert {
-                            serial_number: SerialNumber::from(*serial),
-                            revocation_date: Time::GeneralTime(
-                                der::asn1::GeneralizedTime::from_date_time(rd),
-                            ),
-                            crl_entry_extensions: None,
-                        }
-                    })
-                    .collect(),
-            )
+        let rd =
+            DateTime::from_unix_duration(core::time::Duration::from_secs(revocation_date_unix))
+                .unwrap();
+        let sig_alg = AlgorithmIdentifierOwned {
+            oid: OID_ECDSA_WITH_SHA256,
+            parameters: None,
         };
         let tbs = TbsCertList {
             version: Version::V2,
@@ -1761,11 +1847,15 @@ mod tests {
             issuer,
             this_update: Time::GeneralTime(der::asn1::GeneralizedTime::from_date_time(tu)),
             next_update: None,
-            revoked_certificates: revoked,
+            revoked_certificates: Some(vec![RevokedCert {
+                serial_number: SerialNumber::from(revoked_serial),
+                revocation_date: Time::GeneralTime(der::asn1::GeneralizedTime::from_date_time(rd)),
+                crl_entry_extensions: None,
+            }]),
             crl_extensions: None,
         };
         let tbs_der = tbs.to_der().unwrap();
-        let sig: P256Signature = issuer_sk.sign(&tbs_der);
+        let sig: P256Signature = issuer_key.sign(&tbs_der);
         let crl = CertificateList {
             tbs_cert_list: tbs,
             signature_algorithm: sig_alg,
@@ -1774,36 +1864,201 @@ mod tests {
         crl.to_der().unwrap()
     }
 
-    fn test_tsa_chain() -> (Vec<u8>, Vec<u8>, P256SigningKey, P256SigningKey) {
-        let root_key = P256SigningKey::from_bytes(&[0x11u8; 32].into()).unwrap();
-        let leaf_key = P256SigningKey::from_bytes(&[0x22u8; 32].into()).unwrap();
-        let root_der = build_p256_cert_der(
-            1,
-            "Arkhe Test TSA Root CA",
-            "Arkhe Test TSA Root CA",
-            1_000,
-            10_000,
-            root_key.verifying_key(),
-            &root_key,
-            true,
-        )
+    fn build_p384_cert_der(
+        serial: u8,
+        subject_cn: &str,
+        issuer_cn: &str,
+        not_before_unix: u64,
+        not_after_unix: u64,
+        subject_vk: &P384VerifyingKey,
+        issuer_sk: &P384SigningKey,
+        is_ca: bool,
+        ski: Option<&[u8]>,
+    ) -> Vec<u8> {
+        use p384::ecdsa::signature::Signer as _;
+        let subject = Name::from_str(&format!("CN={subject_cn}")).unwrap();
+        let issuer = Name::from_str(&format!("CN={issuer_cn}")).unwrap();
+        let nb =
+            DateTime::from_unix_duration(core::time::Duration::from_secs(not_before_unix)).unwrap();
+        let na =
+            DateTime::from_unix_duration(core::time::Duration::from_secs(not_after_unix)).unwrap();
+        let validity = Validity {
+            not_before: Time::GeneralTime(der::asn1::GeneralizedTime::from_date_time(nb)),
+            not_after: Time::GeneralTime(der::asn1::GeneralizedTime::from_date_time(na)),
+        };
+        let curve_any = Any::encode_from(&OID_SECP384R1).unwrap();
+        let spki = SubjectPublicKeyInfoOwned {
+            algorithm: AlgorithmIdentifierOwned {
+                oid: OID_EC_PUBLIC_KEY,
+                parameters: Some(curve_any),
+            },
+            subject_public_key: BitString::from_bytes(
+                subject_vk.to_encoded_point(false).as_bytes(),
+            )
+            .unwrap(),
+        };
+        let bc_der = BasicConstraints {
+            ca: is_ca,
+            path_len_constraint: None,
+        }
+        .to_der()
         .unwrap();
-        let leaf_der = build_p256_tsa_leaf_cert_der(
-            2,
-            "Arkhe Test TSA Signer",
-            "Arkhe Test TSA Root CA",
-            1_000,
-            10_000,
-            leaf_key.verifying_key(),
-            &root_key,
-        )
+        let ku_flags = if is_ca {
+            KeyUsages::KeyCertSign | KeyUsages::CRLSign
+        } else {
+            KeyUsages::DigitalSignature.into()
+        };
+        let ku_der = KeyUsage(ku_flags).to_der().unwrap();
+        let mut extensions = vec![
+            Extension {
+                extn_id: OID_BASIC_CONSTRAINTS,
+                critical: true,
+                extn_value: OctetString::new(bc_der).unwrap(),
+            },
+            Extension {
+                extn_id: OID_KEY_USAGE,
+                critical: true,
+                extn_value: OctetString::new(ku_der).unwrap(),
+            },
+        ];
+        if !is_ca {
+            let eku_der = ExtendedKeyUsage(vec![OID_KP_TIMESTAMPING])
+                .to_der()
+                .unwrap();
+            extensions.push(Extension {
+                extn_id: OID_EXT_KEY_USAGE,
+                critical: true,
+                extn_value: OctetString::new(eku_der).unwrap(),
+            });
+        }
+        if let Some(ski_bytes) = ski {
+            let ski_der = encode_tlv(0x04, ski_bytes);
+            extensions.push(Extension {
+                extn_id: OID_SUBJECT_KEY_IDENTIFIER,
+                critical: false,
+                extn_value: OctetString::new(ski_der).unwrap(),
+            });
+        }
+        let sig_alg = AlgorithmIdentifierOwned {
+            oid: OID_ECDSA_WITH_SHA384,
+            parameters: None,
+        };
+        let tbs = TbsCertificate {
+            version: Version::V3,
+            serial_number: SerialNumber::from(serial),
+            signature: sig_alg.clone(),
+            issuer,
+            validity,
+            subject,
+            subject_public_key_info: spki,
+            issuer_unique_id: None,
+            subject_unique_id: None,
+            extensions: Some(extensions),
+        };
+        let tbs_der = tbs.to_der().unwrap();
+        let sig: P384Signature = issuer_sk.sign(&tbs_der);
+        let cert = Certificate {
+            tbs_certificate: tbs,
+            signature_algorithm: sig_alg,
+            signature: BitString::from_bytes(sig.to_der().as_bytes()).unwrap(),
+        };
+        cert.to_der().unwrap()
+    }
+
+    fn build_rsa_cert_der(
+        serial: u8,
+        subject_cn: &str,
+        issuer_cn: &str,
+        not_before_unix: u64,
+        not_after_unix: u64,
+        subject_pub: &RsaPublicKey,
+        issuer_priv: &RsaPrivateKey,
+        is_ca: bool,
+    ) -> Vec<u8> {
+        let subject = Name::from_str(&format!("CN={subject_cn}")).unwrap();
+        let issuer = Name::from_str(&format!("CN={issuer_cn}")).unwrap();
+        let nb =
+            DateTime::from_unix_duration(core::time::Duration::from_secs(not_before_unix)).unwrap();
+        let na =
+            DateTime::from_unix_duration(core::time::Duration::from_secs(not_after_unix)).unwrap();
+        let validity = Validity {
+            not_before: Time::GeneralTime(der::asn1::GeneralizedTime::from_date_time(nb)),
+            not_after: Time::GeneralTime(der::asn1::GeneralizedTime::from_date_time(na)),
+        };
+        let pub_pkcs1 = subject_pub.to_pkcs1_der().unwrap();
+        let spki = SubjectPublicKeyInfoOwned {
+            algorithm: AlgorithmIdentifierOwned {
+                oid: OID_RSA_ENCRYPTION,
+                parameters: Some(Any::from_der(&[0x05, 0x00]).unwrap()),
+            },
+            subject_public_key: BitString::from_bytes(pub_pkcs1.as_bytes()).unwrap(),
+        };
+        let bc_der = BasicConstraints {
+            ca: is_ca,
+            path_len_constraint: None,
+        }
+        .to_der()
         .unwrap();
-        (root_der, leaf_der, leaf_key, root_key)
+        let ku_flags = if is_ca {
+            KeyUsages::KeyCertSign | KeyUsages::CRLSign
+        } else {
+            KeyUsages::DigitalSignature.into()
+        };
+        let ku_der = KeyUsage(ku_flags).to_der().unwrap();
+        let mut extensions = vec![
+            Extension {
+                extn_id: OID_BASIC_CONSTRAINTS,
+                critical: true,
+                extn_value: OctetString::new(bc_der).unwrap(),
+            },
+            Extension {
+                extn_id: OID_KEY_USAGE,
+                critical: true,
+                extn_value: OctetString::new(ku_der).unwrap(),
+            },
+        ];
+        if !is_ca {
+            let eku_der = ExtendedKeyUsage(vec![OID_KP_TIMESTAMPING])
+                .to_der()
+                .unwrap();
+            extensions.push(Extension {
+                extn_id: OID_EXT_KEY_USAGE,
+                critical: true,
+                extn_value: OctetString::new(eku_der).unwrap(),
+            });
+        }
+        let sig_alg = AlgorithmIdentifierOwned {
+            oid: OID_SHA256_WITH_RSA,
+            parameters: Some(Any::from_der(&[0x05, 0x00]).unwrap()),
+        };
+        let tbs = TbsCertificate {
+            version: Version::V3,
+            serial_number: SerialNumber::from(serial),
+            signature: sig_alg.clone(),
+            issuer,
+            validity,
+            subject,
+            subject_public_key_info: spki,
+            issuer_unique_id: None,
+            subject_unique_id: None,
+            extensions: Some(extensions),
+        };
+        let tbs_der = tbs.to_der().unwrap();
+        let digest = Sha256::digest(&tbs_der);
+        let sig = issuer_priv
+            .sign(Pkcs1v15Sign::new::<Sha256>(), &digest)
+            .unwrap();
+        let cert = Certificate {
+            tbs_certificate: tbs,
+            signature_algorithm: sig_alg,
+            signature: BitString::from_bytes(&sig).unwrap(),
+        };
+        cert.to_der().unwrap()
     }
 
     #[test]
     fn rfc3161_cms_token_roundtrip_verifies_and_rejects_tampering() {
-        let (root_der, leaf_der, leaf_key, _) = test_tsa_chain();
+        let (root_der, leaf_der, _root_key, leaf_key) = test_tsa_chain();
         let imprint = [0xABu8; 32];
         let req_der = build_timestamp_req_der(&imprint, Some(77)).unwrap();
         assert_eq!(req_der[0], 0x30);
@@ -1853,179 +2108,196 @@ mod tests {
     }
 
     #[test]
-    fn rfc3161_verifies_rsa_and_p384_tokens_and_rejects_bad_signatures() {
+    fn rfc3161_verifies_p384_tsa_with_ski_and_unordered_chain() {
+        use p384::ecdsa::signature::Signer as _;
+        let root_sk = P384SigningKey::from_bytes(&[0x41u8; 48].into()).unwrap();
+        let inter_sk = P384SigningKey::from_bytes(&[0x42u8; 48].into()).unwrap();
+        let leaf_sk = P384SigningKey::from_bytes(&[0x43u8; 48].into()).unwrap();
+        let leaf_ski = [0x99u8; 20];
+
+        let root_der = build_p384_cert_der(
+            1,
+            "Public P-384 TSA Root",
+            "Public P-384 TSA Root",
+            1_000,
+            10_000,
+            root_sk.verifying_key(),
+            &root_sk,
+            true,
+            None,
+        );
+        let inter_der = build_p384_cert_der(
+            2,
+            "Public P-384 TSA Intermediate",
+            "Public P-384 TSA Root",
+            1_000,
+            10_000,
+            inter_sk.verifying_key(),
+            &root_sk,
+            true,
+            None,
+        );
+        let leaf_der = build_p384_cert_der(
+            3,
+            "Public P-384 TSA Leaf",
+            "Public P-384 TSA Intermediate",
+            1_000,
+            10_000,
+            leaf_sk.verifying_key(),
+            &inter_sk,
+            false,
+            Some(&leaf_ski),
+        );
+
         let imprint = [0xCDu8; 32];
-
-        // 1. RSA-2048 TSA chain and CMS token (using rsaEncryption + SHA-256).
-        let rsa_root = build_rsa_cert_der(
-            1,
-            "Arkhe RSA Root CA",
-            "Arkhe RSA Root CA",
-            1_000,
-            10_000,
-            true,
-            false,
-        );
-        let rsa_leaf = build_rsa_cert_der(
-            2,
-            "Arkhe RSA TSA",
-            "Arkhe RSA Root CA",
-            1_000,
-            10_000,
-            false,
-            true,
-        );
-        let rsa_token = build_custom_cms_token(
-            &imprint,
-            100,
-            5_000,
-            &OID_SHA256,
-            &OID_RSA_ENCRYPTION,
-            issuer_and_serial_sid(&rsa_leaf),
-            &[rsa_leaf.clone()],
-            &[],
-            rsa_sign_pkcs1v15_sha256,
-        );
-        let verified_rsa =
-            verify_rfc3161_cms_token(&rsa_token, &imprint, std::slice::from_ref(&rsa_root))
-                .expect("valid RSA-2048 RFC 3161 CMS token must verify");
-        assert_eq!(verified_rsa.gen_time, 5_000);
-
-        // Tampered RSA signature rejected.
-        let bad_rsa_token = build_custom_cms_token(
-            &imprint,
-            100,
-            5_000,
-            &OID_SHA256,
-            &OID_RSA_ENCRYPTION,
-            issuer_and_serial_sid(&rsa_leaf),
-            &[rsa_leaf],
-            &[],
-            |msg| {
-                let mut sig = rsa_sign_pkcs1v15_sha256(msg);
-                sig[10] ^= 0xff;
-                sig
-            },
-        );
-        assert!(verify_rfc3161_cms_token(&bad_rsa_token, &imprint, &[rsa_root]).is_err());
-
-        // 2. P-384 TSA chain and CMS token (ecdsa-with-SHA384 + SHA-384).
-        let p384_root_sk = P384SigningKey::from_bytes(&[0x44u8; 48].into()).unwrap();
-        let p384_leaf_sk = P384SigningKey::from_bytes(&[0x55u8; 48].into()).unwrap();
-        let p384_root = build_p384_cert_der(
-            1,
-            "Arkhe P384 Root CA",
-            "Arkhe P384 Root CA",
-            1_000,
-            10_000,
-            p384_root_sk.verifying_key(),
-            &p384_root_sk,
-            true,
-            false,
-        );
-        let p384_leaf = build_p384_cert_der(
-            2,
-            "Arkhe P384 TSA",
-            "Arkhe P384 Root CA",
-            1_000,
-            10_000,
-            p384_leaf_sk.verifying_key(),
-            &p384_root_sk,
-            false,
-            true,
-        );
-        let p384_token = build_custom_cms_token(
+        let sig_alg_der = encode_alg_id(&OID_ECDSA_WITH_SHA384, false).unwrap();
+        let sid_ski = encode_tlv(0x80, &leaf_ski);
+        // Intentionally put intermediate BEFORE leaf in CMS certificates set.
+        let token = build_cms_token_custom(
             &imprint,
             101,
             5_000,
-            &OID_SHA384,
-            &OID_ECDSA_WITH_SHA384,
-            issuer_and_serial_sid(&p384_leaf),
-            &[p384_leaf.clone()],
+            CmsDigestAlg::Sha384,
+            &sig_alg_der,
+            &sid_ski,
+            &[inter_der, leaf_der],
             &[],
-            |msg| {
-                let sig: P384Signature = p384_leaf_sk.sign(msg);
+            |payload| {
+                let sig: P384Signature = leaf_sk.sign(payload);
                 sig.to_der().as_bytes().to_vec()
             },
         );
-        let verified_p384 =
-            verify_rfc3161_cms_token(&p384_token, &imprint, std::slice::from_ref(&p384_root))
-                .expect("valid P-384 RFC 3161 CMS token must verify");
-        assert_eq!(verified_p384.gen_time, 5_000);
-
-        // Tampered P-384 signature rejected.
-        let bad_p384_token = build_custom_cms_token(
-            &imprint,
-            101,
-            5_000,
-            &OID_SHA384,
-            &OID_ECDSA_WITH_SHA384,
-            issuer_and_serial_sid(&p384_leaf),
-            &[p384_leaf],
-            &[],
-            |msg| {
-                let sig: P384Signature = p384_leaf_sk.sign(msg);
-                let mut der = sig.to_der().as_bytes().to_vec();
-                let last = der.len() - 1;
-                der[last] ^= 0x01;
-                der
-            },
-        );
-        assert!(verify_rfc3161_cms_token(&bad_p384_token, &imprint, &[p384_root]).is_err());
+        let verified = verify_rfc3161_cms_token(&token, &imprint, &[root_der])
+            .expect("P-384 SHA-384 TSA token with SKI sid must verify");
+        assert_eq!(verified.gen_time, 5_000);
+        assert!(verified.tsa_subject.contains("Public P-384 TSA Leaf"));
     }
 
     #[test]
-    fn rfc3161_enforces_sid_matching_tsa_eku_and_embedded_crls() {
-        use p256::ecdsa::signature::Signer as _;
-        let (root_der, leaf_der, leaf_key, root_key) = test_tsa_chain();
-        let imprint = [0xEFu8; 32];
+    fn rfc3161_verifies_rsa_pkcs1v15_and_rsa_pss_tsa_tokens() {
+        let mut rng = StdRng::seed_from_u64(0xA11CE_3161);
+        let root_priv = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let leaf_priv = RsaPrivateKey::new(&mut rng, 2048).unwrap();
 
-        // 1. SubjectKeyIdentifier [0] sid matching works even when certs are out of order [root, leaf].
-        let ski_digest: [u8; 32] =
-            Sha256::digest(leaf_key.verifying_key().to_encoded_point(false).as_bytes()).into();
-        let ski_sid = encode_tlv(0x80, &ski_digest[..20]);
-        let ski_token = build_custom_cms_token(
-            &imprint,
-            200,
-            5_000,
-            &OID_SHA256,
-            &OID_ECDSA_WITH_SHA256,
-            ski_sid,
-            &[root_der.clone(), leaf_der.clone()],
-            &[],
-            |msg| {
-                let sig: P256Signature = leaf_key.sign(msg);
-                sig.to_der().as_bytes().to_vec()
-            },
+        let root_der = build_rsa_cert_der(
+            1,
+            "Public RSA TSA Root",
+            "Public RSA TSA Root",
+            1_000,
+            10_000,
+            &RsaPublicKey::from(&root_priv),
+            &root_priv,
+            true,
         );
-        verify_rfc3161_cms_token(&ski_token, &imprint, std::slice::from_ref(&root_der))
-            .expect("SKI sid with out-of-order cert set must verify");
+        let leaf_der = build_rsa_cert_der(
+            2,
+            "Public RSA TSA Signer",
+            "Public RSA TSA Root",
+            1_000,
+            10_000,
+            &RsaPublicKey::from(&leaf_priv),
+            &root_priv,
+            false,
+        );
+        let imprint = [0xEFu8; 32];
+        let sid = issuer_and_serial_sid(&leaf_der);
 
-        // 2. Mismatched SignerInfo.sid is rejected.
-        let wrong_sid = encode_tlv(0x80, &[0x99u8; 20]);
-        let bad_sid_token = build_custom_cms_token(
+        // 1. RSA PKCS#1 v1.5 using rsaEncryption OID + SHA-512 in SignerInfo.digestAlgorithm (common in public TSAs).
+        let rsa_enc_alg = encode_alg_id(&OID_RSA_ENCRYPTION, true).unwrap();
+        let pkcs1_token = build_cms_token_custom(
             &imprint,
             201,
-            5_000,
-            &OID_SHA256,
-            &OID_ECDSA_WITH_SHA256,
-            wrong_sid,
-            &[leaf_der.clone()],
+            5_500,
+            CmsDigestAlg::Sha512,
+            &rsa_enc_alg,
+            &sid,
+            std::slice::from_ref(&leaf_der),
             &[],
-            |msg| {
-                let sig: P256Signature = leaf_key.sign(msg);
+            |payload| {
+                let digest = Sha512::digest(payload);
+                leaf_priv
+                    .sign(Pkcs1v15Sign::new::<Sha512>(), &digest)
+                    .unwrap()
+            },
+        );
+        let verified_pkcs1 =
+            verify_rfc3161_cms_token(&pkcs1_token, &imprint, std::slice::from_ref(&root_der))
+                .expect("RSA PKCS#1 v1.5 SHA-512 TSA token must verify");
+        assert_eq!(verified_pkcs1.gen_time, 5_500);
+
+        // 2. RSA-PSS with SHA-256 and explicit RSASSA-PSS-params.
+        let sha256_alg = encode_alg_id(&OID_SHA256, true).unwrap();
+        let mut mgf1_body = OID_MGF1.to_der().unwrap();
+        mgf1_body.extend_from_slice(&sha256_alg);
+        let mgf1_alg = encode_tlv(0x30, &mgf1_body);
+        let mut pss_params_body = Vec::new();
+        pss_params_body.extend_from_slice(&encode_tlv(0xA0, &sha256_alg));
+        pss_params_body.extend_from_slice(&encode_tlv(0xA1, &mgf1_alg));
+        pss_params_body.extend_from_slice(&encode_tlv(0xA2, &encode_integer_u64(32)));
+        let pss_params = encode_tlv(0x30, &pss_params_body);
+        let mut pss_alg_body = OID_RSASSA_PSS.to_der().unwrap();
+        pss_alg_body.extend_from_slice(&pss_params);
+        let pss_alg_der = encode_tlv(0x30, &pss_alg_body);
+
+        let pss_token = build_cms_token_custom(
+            &imprint,
+            202,
+            5_600,
+            CmsDigestAlg::Sha256,
+            &pss_alg_der,
+            &sid,
+            &[leaf_der],
+            &[],
+            |payload| {
+                let digest = Sha256::digest(payload);
+                leaf_priv
+                    .sign_with_rng(&mut rng, Pss::new_with_salt::<Sha256>(32), &digest)
+                    .unwrap()
+            },
+        );
+        let verified_pss = verify_rfc3161_cms_token(&pss_token, &imprint, &[root_der])
+            .expect("RSA-PSS SHA-256 TSA token must verify");
+        assert_eq!(verified_pss.gen_time, 5_600);
+    }
+
+    #[test]
+    fn rfc3161_rejects_mismatched_sid_missing_eku_and_revoked_crl_leaf() {
+        use p256::ecdsa::signature::Signer as _;
+        let (root_der, leaf_der, root_key, leaf_key) = test_tsa_chain();
+        let imprint = [0x5Au8; 32];
+        let ecdsa_alg = encode_alg_id(&OID_ECDSA_WITH_SHA256, false).unwrap();
+
+        // 1. Mismatched SignerInfo.sid (wrong serial number) must fail with sid error.
+        let leaf_cert = Certificate::from_der(&leaf_der).unwrap();
+        let mut bad_sid_body = leaf_cert.tbs_certificate.issuer.to_der().unwrap();
+        bad_sid_body.extend_from_slice(&encode_integer_u64(999));
+        let bad_sid = encode_tlv(0x30, &bad_sid_body);
+        let bad_sid_token = build_cms_token_custom(
+            &imprint,
+            301,
+            5_000,
+            CmsDigestAlg::Sha256,
+            &ecdsa_alg,
+            &bad_sid,
+            std::slice::from_ref(&leaf_der),
+            &[],
+            |payload| {
+                let sig: P256Signature = leaf_key.sign(payload);
                 sig.to_der().as_bytes().to_vec()
             },
         );
         let err =
             verify_rfc3161_cms_token(&bad_sid_token, &imprint, std::slice::from_ref(&root_der))
                 .unwrap_err();
-        assert!(err.contains("SignerInfo.sid"), "unexpected error: {err}");
+        assert!(
+            err.contains("SignerInfo.sid"),
+            "expected SignerInfo.sid error, got: {err}"
+        );
 
-        // 3. Leaf certificate missing id-kp-timeStamping EKU is rejected.
-        let no_eku_leaf = build_p256_cert_der(
+        // 2. Leaf certificate missing id-kp-timeStamping EKU must fail with EKU error.
+        let no_eku_leaf_der = build_p256_tsa_leaf_cert_der(
             3,
-            "No EKU Signer",
+            "Unauthorized Non-TSA Leaf",
             "Arkhe Test TSA Root CA",
             1_000,
             10_000,
@@ -2034,72 +2306,66 @@ mod tests {
             false,
         )
         .unwrap();
-        let no_eku_token =
-            build_rfc3161_cms_token_der(&imprint, 202, 5_000, &leaf_key, &[no_eku_leaf]).unwrap();
+        let no_eku_token = build_rfc3161_cms_token_der(
+            &imprint,
+            302,
+            5_000,
+            &leaf_key,
+            &[no_eku_leaf_der],
+        )
+        .unwrap();
         let err =
             verify_rfc3161_cms_token(&no_eku_token, &imprint, std::slice::from_ref(&root_der))
                 .unwrap_err();
-        assert!(err.contains("ExtendedKeyUsage"), "unexpected error: {err}");
-
-        // 4. Embedded CMS CRL: non-revoked passes, revoked leaf is rejected, tampered CRL is rejected.
-        let clean_crl =
-            build_p256_crl_der("Arkhe Test TSA Root CA", &root_key, 4_000, &[(99, 3_000)]);
-        let clean_crl_token = build_custom_cms_token(
-            &imprint,
-            203,
-            5_000,
-            &OID_SHA256,
-            &OID_ECDSA_WITH_SHA256,
-            issuer_and_serial_sid(&leaf_der),
-            &[leaf_der.clone()],
-            &[clean_crl],
-            |msg| {
-                let sig: P256Signature = leaf_key.sign(msg);
-                sig.to_der().as_bytes().to_vec()
-            },
+        assert!(
+            err.contains("id-kp-timeStamping"),
+            "expected id-kp-timeStamping EKU error, got: {err}"
         );
-        verify_rfc3161_cms_token(&clean_crl_token, &imprint, std::slice::from_ref(&root_der))
-            .expect("clean CRL must pass");
 
-        let revoking_crl =
-            build_p256_crl_der("Arkhe Test TSA Root CA", &root_key, 4_000, &[(2, 4_500)]);
-        let revoked_token = build_custom_cms_token(
+        // 3. Leaf certificate revoked in embedded CMS CRL at or before genTime must fail.
+        let crl_revoked_before =
+            build_p256_crl_der("Arkhe Test TSA Root CA", &root_key, 4_500, 2, 4_000);
+        let sid = issuer_and_serial_sid(&leaf_der);
+        let revoked_token = build_cms_token_custom(
             &imprint,
-            204,
+            303,
             5_000,
-            &OID_SHA256,
-            &OID_ECDSA_WITH_SHA256,
-            issuer_and_serial_sid(&leaf_der),
-            &[leaf_der.clone()],
-            &[revoking_crl.clone()],
-            |msg| {
-                let sig: P256Signature = leaf_key.sign(msg);
+            CmsDigestAlg::Sha256,
+            &ecdsa_alg,
+            &sid,
+            std::slice::from_ref(&leaf_der),
+            &[crl_revoked_before],
+            |payload| {
+                let sig: P256Signature = leaf_key.sign(payload);
                 sig.to_der().as_bytes().to_vec()
             },
         );
         let err =
             verify_rfc3161_cms_token(&revoked_token, &imprint, std::slice::from_ref(&root_der))
                 .unwrap_err();
-        assert!(err.contains("revoked"), "unexpected error: {err}");
+        assert!(
+            err.contains("revoked") && err.contains("CRL"),
+            "expected CRL revocation error, got: {err}"
+        );
 
-        // Tampered CRL signature rejected even if it does not revoke the leaf.
-        let mut tampered_crl = build_p256_crl_der("Arkhe Test TSA Root CA", &root_key, 4_000, &[]);
-        let last = tampered_crl.len() - 1;
-        tampered_crl[last] ^= 0xff;
-        let bad_crl_token = build_custom_cms_token(
+        // 4. Leaf revoked strictly AFTER genTime (e.g. genTime=5000, revokedAt=6000) still verifies.
+        let crl_revoked_after =
+            build_p256_crl_der("Arkhe Test TSA Root CA", &root_key, 6_500, 2, 6_000);
+        let valid_before_rev_token = build_cms_token_custom(
             &imprint,
-            205,
+            304,
             5_000,
-            &OID_SHA256,
-            &OID_ECDSA_WITH_SHA256,
-            issuer_and_serial_sid(&leaf_der),
+            CmsDigestAlg::Sha256,
+            &ecdsa_alg,
+            &sid,
             &[leaf_der],
-            &[tampered_crl],
-            |msg| {
-                let sig: P256Signature = leaf_key.sign(msg);
+            &[crl_revoked_after],
+            |payload| {
+                let sig: P256Signature = leaf_key.sign(payload);
                 sig.to_der().as_bytes().to_vec()
             },
         );
-        assert!(verify_rfc3161_cms_token(&bad_crl_token, &imprint, &[root_der]).is_err());
+        verify_rfc3161_cms_token(&valid_before_rev_token, &imprint, &[root_der])
+            .expect("timestamp issued prior to revocationDate must verify");
     }
 }

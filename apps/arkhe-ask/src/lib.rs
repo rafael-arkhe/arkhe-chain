@@ -48,15 +48,15 @@ async fn ask(
             metrics::counter!("arkhe_gate_decisions_total","decision"=>"accepted").increment(1);
             if let Some(journal) = &state.journal {
                 match journal
-                    .record(&response.citation_proof)
+                    .record_with_custody(&response.citation_proof)
                     .instrument(tracing::info_span!("arkhe.ask.proof.enqueue"))
                     .await
                 {
-                    Ok(receipt_id) => {
-                        response.custody_receipt_id = Some(receipt_id);
+                    Ok(custody_proof) => {
+                        response.custody_proof = custody_proof;
                     }
                     Err(err) => {
-                        tracing::error!(error = %err, "verified outbox persistence failed");
+                        tracing::error!(error = %err, "verified outbox persistence or custody sealing failed");
                         return (
                             StatusCode::SERVICE_UNAVAILABLE,
                             Json(json!({"error":"proof_journal_unavailable"})),
@@ -199,23 +199,17 @@ pub fn router_with_journal(
     auth: Option<KeycloakAuth>,
     journal: Arc<dyn events::ProofJournal>,
 ) -> Router {
-    let app = routes(store, llm, Some(journal), None);
-    let app = if let Some(auth) = auth {
-        app.route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
-    } else {
-        app.route_layer(middleware::from_fn(auth::dev_identity))
-    };
-    telemetry::instrument(app.merge(public_routes()))
+    router_with_journal_and_snapshot_keys(store, llm, auth, journal, Vec::new())
 }
 
-pub fn router_with_custody(
+pub fn router_with_journal_and_snapshot_keys(
     store: Box<dyn ChunkStore>,
     llm: Box<dyn LlmProvider>,
     auth: Option<KeycloakAuth>,
     journal: Arc<dyn events::ProofJournal>,
-    custody_store: Arc<dyn custody::CustodyReceiptStore>,
+    pinned_snapshot_keys: Vec<arkhe_rag::PinnedSnapshotKey>,
 ) -> Router {
-    let app = routes(store, llm, Some(journal), Some(custody_store));
+    let app = routes_with_snapshot_keys(store, llm, Some(journal), pinned_snapshot_keys);
     let app = if let Some(auth) = auth {
         app.route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
     } else {
@@ -230,12 +224,22 @@ fn routes(
     journal: Option<Arc<dyn events::ProofJournal>>,
     custody_store: Option<Arc<dyn custody::CustodyReceiptStore>>,
 ) -> Router {
+    routes_with_snapshot_keys(store, llm, journal, Vec::new())
+}
+
+fn routes_with_snapshot_keys(
+    store: Box<dyn ChunkStore>,
+    llm: Box<dyn LlmProvider>,
+    journal: Option<Arc<dyn events::ProofJournal>>,
+    pinned_snapshot_keys: Vec<arkhe_rag::PinnedSnapshotKey>,
+) -> Router {
     Router::new()
         .route("/v1/ask", post(ask))
         .route("/v1/ask/receipts/{receipt_id}", get(get_receipt))
         .with_state(AppState {
             journal,
-            custody_store,
-            pipeline: Arc::new(AskPipeline::new(store, llm)),
+            pipeline: Arc::new(
+                AskPipeline::new(store, llm).with_pinned_snapshot_keys(pinned_snapshot_keys),
+            ),
         })
 }
