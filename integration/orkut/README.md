@@ -1,42 +1,42 @@
 # arkhe-orkut
 
-Local integration candidate; no API contract or relationship with orkut.com is
-assumed. `propose` checks an access token and host-verified humanity evidence and
-returns a sealed proposal for CommunityJoin or CommunityPost. The token, humanity
-and optional content provenance appear only as typed digest references. The host
-chooses its resource and minimum score (20 for the specification's sample policy).
+Candidato local de integração; nenhum contrato de API ou relação com `orkut.com` é
+assumido. `propose` verifica um token de acesso e evidência de humanidade verificada pelo host e
+retorna uma proposta selada para `CommunityJoin` ou `CommunityPost`. O token, a humanidade
+e a proveniência opcional de conteúdo aparecem apenas como referências tipadas de digest. O host
+escolhe seu recurso e pontuação mínima (20 para a política de exemplo da especificação).
 
-The `HumanityVerifier` port must verify real Passport/ZK proof data. No fake score
-or accepting production implementation is supplied. Evidence must bind the token's
-subject and audience and be unexpired. A provenance digest is a reference, never
-an automatically verified C2PA badge. Post content remains untrusted text; a UI must
-escape/sanitize it for its output context.
+A porta `HumanityVerifier` deve verificar dados reais de prova Passport/ZK. Nenhuma pontuação falsa
+ou implementação de produção permissiva é fornecida. A evidência deve vincular o sujeito
+e a audiência do token e não estar expirada. Um digest de proveniência é uma referência, nunca
+um selo C2PA verificado automaticamente. O conteúdo da publicação permanece texto não confiável; uma UI deve
+escapá-lo/sanitizá-lo para seu contexto de saída.
 
-`executor::Executor` reuses the existing Journal/Kernel ports and ContainmentGate:
+`executor::Executor` reutiliza as portas existentes `Journal`/`Kernel` e o `ContainmentGate`:
 
-1. Reserve operation identity and detect parameter conflicts or completed replay.
-2. Bind the entire proposal snapshot to a worker validation record.
-3. Require kernel admission and explicit governance module/operation permission.
-4. Require host revalidation against current token/humanity/revocation state.
-5. Mark DISPATCHED before the backend write.
-6. Admit execution evidence and complete the journal.
+1. Reservar identidade da operação e detectar conflitos de parâmetros ou replay concluído.
+2. Vincular todo o snapshot da proposta a um registro de validação de worker.
+3. Exigir admissão do kernel e permissão explícita de módulo/operação pela governança.
+4. Exigir revalidação pelo host contra o estado atual de token/humanidade/revogação.
+5. Marcar `DISPATCHED` antes da escrita no backend.
+6. Admitir evidência de execução e concluir o journal.
 
-Failure requires manual reconciliation; the executor does not retry uncertain
-writes. Cancellation leaves the reservation/dispatch journal entry pending, which
-also blocks automatic retry. Supply PgOperations for durable journaling and an
-independent signed WorkerVerifier-backed kernel. The shared ports currently live
-in arkhe-bugbounty; they are reused rather than introducing a divergent journal.
-Analysis uses ContextKind::SourceReport as the existing generic snapshot slot;
-its digest here describes the entire community proposal, not a bug report.
+Falha exige reconciliação manual; o executor não retenta escritas incertas.
+Cancelamento deixa pendente a entrada de reserva/despacho no journal, o que
+também bloqueia retentativa automática. Forneça `PgOperations` para journaling durável e um
+kernel apoiado por `WorkerVerifier` assinado independente. As portas compartilhadas atualmente vivem
+em `arkhe-bugbounty`; elas são reutilizadas em vez de introduzir um journal divergente.
+A análise usa `ContextKind::SourceReport` como o slot genérico existente de snapshot;
+seu digest aqui descreve toda a proposta comunitária, não um relatório de bug.
 
-The backend and revalidator are mandatory host ports. No concrete upstream Orkut
-write, Passport verification key, ZK circuit or production signing custody was
-invented. Development governance continues to deny all these protected transitions.
+O backend e o revalidador são portas obrigatórias do host. Nenhuma escrita upstream concreta no Orkut,
+chave de verificação Passport, circuito ZK ou custódia de assinatura de produção foi
+inventada. A governança de desenvolvimento continua negando todas essas transições protegidas.
 
 ```powershell
 cargo test -p arkhe-orkut --locked
 ```
 
-Tests use explicitly synthetic humanity/admission/backends. They verify credential
-and humanity rejection, admitted execution, completed replay and a revalidation
-failure before dispatch; they do not establish real upstream authorization.
+Os testes usam humanidade/admissão/backends explicitamente sintéticos. Eles verificam rejeição
+de credencial e humanidade, execução admitida, replay concluído e falha de revalidação
+antes do despacho; não estabelecem autorização upstream real.

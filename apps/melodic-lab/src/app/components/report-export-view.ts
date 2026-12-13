@@ -3,11 +3,12 @@ import { MatIconModule } from '@angular/material/icon';
 import { reportPreimage } from '../services/report-integrity';
 import { PipelineReport } from '../models/pipeline.model';
 import { PipelineService } from '../services/pipeline.service';
+import { FocusableScrollRegion } from '../shared/focusable-scroll-region';
 
 @Component({
   selector: 'app-report-export-view',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule],
+  imports: [MatIconModule, FocusableScrollRegion],
   template: `
     <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-5 space-y-5">
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
@@ -180,10 +181,8 @@ import { PipelineService } from '../services/pipeline.service';
           <span class="text-[10px] text-[color:var(--arkhe-dark-text-muted)]">Carimbo de data/hora ISO 8601: {{ report().generated_at }}</span>
         </div>
         <pre
-          tabindex="0"
-          role="region"
-          aria-label="Relatório forense JSON da análise"
-          class="p-4 rounded-xl bg-slate-950 border border-slate-800 text-[11px] font-mono text-slate-300 max-h-96 overflow-y-auto custom-scrollbar select-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-dark-focus-ring,#22d3ee)]"
+          appFocusableScrollRegion="Visualização do relatório forense em JSON"
+          class="p-4 rounded-xl bg-slate-950 border border-slate-800 text-[11px] font-mono text-slate-300 max-h-96 overflow-y-auto custom-scrollbar select-all"
         >{{ formattedJson() }}</pre>
       </div>
     </div>

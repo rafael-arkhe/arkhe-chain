@@ -3,6 +3,12 @@ import { MatIconModule } from '@angular/material/icon';
 import { PipelineService } from '../services/pipeline.service';
 import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 
+interface CalibrationScatterPoint {
+  score: number;
+  label: string;
+  name?: string;
+}
+
 @Component({
   selector: 'app-calibration-view',
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -159,33 +165,39 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
           @for (item of cal().val_scores; track $index) {
             <button
               type="button"
-              class="absolute rounded-full transition-transform hover:scale-150 focus-visible:scale-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-dark-focus-ring,#22d3ee)]"
+              class="absolute p-0 rounded-full transition-transform hover:scale-150 focus-visible:scale-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-dark-focus-ring,#22d3ee)]"
               [class]="item.label === 'positive' ? 'w-3 h-3 bg-rose-400 border border-rose-200 z-10 bottom-4' : 'w-2.5 h-2.5 bg-slate-500 border border-slate-300 bottom-3'"
-              [class.ring-2]="selectedPointIndex() === $index"
-              [class.ring-cyan-400]="selectedPointIndex() === $index"
               [style.left.%]="item.score * 100"
-              [attr.aria-label]="getPointAriaLabel(item)"
-              [attr.aria-pressed]="selectedPointIndex() === $index"
-              [title]="getPointAriaLabel(item)"
-              (click)="selectPoint($index)"
-              (focus)="selectPoint($index)"
+              [attr.aria-label]="getScatterPointLabel(item)"
+              [attr.aria-pressed]="selectedPoint() === item ? 'true' : 'false'"
+              [title]="getScatterPointLabel(item)"
+              (focus)="selectPoint(item)"
+              (click)="selectPoint(item)"
             ></button>
           }
         </div>
 
-        <p
-          class="text-[11px] font-mono text-slate-300 min-h-[1.25rem]"
+        <div
           role="status"
           aria-live="polite"
           data-testid="calibration-selected-point"
+          class="min-h-[1.75rem]"
         >
           @if (selectedPoint(); as point) {
-            Ponto selecionado: <strong class="text-white">{{ point.name || (point.label === 'positive' ? 'Precedente positivo' : 'Par negativo') }}</strong>
-            ({{ point.label === 'positive' ? 'Positivo' : 'Negativo' }}) &mdash; {{ (point.score * 100).toFixed(1) }}%
+            <div class="px-3 py-1.5 rounded-lg bg-slate-950 border border-purple-500/40 text-xs font-mono text-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Ponto selecionado: <strong class="text-white">{{ point.name || (point.label === 'positive' ? 'Precedente Positivo' : 'Negativo Nulo') }}</strong>
+              </span>
+              <span [class]="point.label === 'positive' ? 'text-rose-300 font-bold' : 'text-slate-300 font-bold'">
+                {{ point.label === 'positive' ? 'Positivo' : 'Negativo' }} &bull; {{ (point.score * 100).toFixed(1) }}%
+              </span>
+            </div>
           } @else {
-            <span class="text-slate-400">Selecione ou foque um ponto no espectro acima para inspecionar o escore do par.</span>
+            <p class="text-[11px] font-mono text-slate-400">
+              Selecione ou foque um ponto no espectro acima para inspecionar o escore do par.
+            </p>
           }
-        </p>
+        </div>
 
         <div class="flex justify-between items-center text-[10px] font-mono text-[color:var(--arkhe-dark-text-muted)]">
           <span>0,0% (Obras Nulas Não Relacionadas)</span>
@@ -198,26 +210,20 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
 })
 export class CalibrationView {
   readonly pipeline = inject(PipelineService);
-  readonly selectedPointIndex = signal<number | null>(null);
+  readonly selectedPoint = signal<CalibrationScatterPoint | null>(null);
 
   cal() {
     return this.pipeline.calibrationResult();
   }
 
-  selectedPoint() {
-    const idx = this.selectedPointIndex();
-    if (idx === null) return null;
-    return this.cal().val_scores[idx] ?? null;
+  getScatterPointLabel(item: CalibrationScatterPoint): string {
+    const classLabel = item.label === 'positive' ? 'precedente positivo' : 'negativo nulo';
+    const name = item.name || (item.label === 'positive' ? 'Precedente positivo' : 'Negativo nulo');
+    return `${name} (${classLabel}): ${(item.score * 100).toFixed(1)}%`;
   }
 
-  getPointAriaLabel(item: { name?: string; label: string; score: number }): string {
-    const kind = item.label === 'positive' ? 'Positivo' : 'Negativo';
-    const name = item.name || (item.label === 'positive' ? 'Precedente positivo' : 'Par negativo');
-    return `${name} (${kind}): ${(item.score * 100).toFixed(1)}%`;
-  }
-
-  selectPoint(index: number): void {
-    this.selectedPointIndex.set(index);
+  selectPoint(item: CalibrationScatterPoint): void {
+    this.selectedPoint.set(item);
   }
 
   onAlphaChange(val: number): void {
@@ -229,7 +235,7 @@ export class CalibrationView {
   }
 
   shuffleSeed(): void {
-    this.selectedPointIndex.set(null);
+    this.selectedPoint.set(null);
     this.pipeline.randomSeed.update((s) => (s * 31 + 17) % 9999);
   }
 }

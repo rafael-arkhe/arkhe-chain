@@ -14,7 +14,7 @@ Não existe função de upload, descoberta de confiança ou aquisição automát
 ## Contrato do compromisso
 
 O `checkpoint` do anchor tem exatamente `profile`, `label`, `mmr_root`,
-`leaf_count`. O artefacto assinado é UTF-8, sem newline, do array JSON:
+`leaf_count`. O artefato assinado é UTF-8, sem newline, do array JSON:
 
 ```json
 ["ARKHE:KYA:ANCHOR:v1","arkhe-kya-experimental@1","synthetic-poc","<root hex lowercase>",3]
@@ -24,7 +24,7 @@ Não contém CPF/CNPJ, nome, mandato ou passaporte. A assinatura do publisher é
 P-256 e a chave SPKI tem SHA-256 fixado na policy. Isto autentica o publisher
 configurado, não a identidade legal do principal do passaporte.
 
-O adaptador exige um único `hashedrekord 0.0.1`, assinatura do artefacto,
+O adaptador exige um único `hashedrekord 0.0.1`, assinatura do artefato,
 digest vinculado aos bytes exatos, SET, caminho de inclusão e checkpoint
 assinado. O SDK verifica os componentes criptográficos; o adaptador aplica
 os pins, URL do log, limites e associação dos campos. Índice global e índice
@@ -57,7 +57,7 @@ O consumidor deve definir uma janela apropriada; não é garantia de estado atua
 
 As assinaturas são afirmações dos witnesses sobre a consistência histórica.
 Este cliente não reexecuta o histórico, não opera o protocolo `add-checkpoint`,
-não mantém estado monotónico nem busca provas de consistência. A independência
+não mantém estado monotônico nem busca provas de consistência. A independência
 dos operadores é uma premissa de governança do trust set, **não** algo que se
 deduz de duas chaves. Não há alegação de não-equivocação global.
 
@@ -84,10 +84,10 @@ node --import ./integrations/cosign/test/deny-network.mjs --test integration/ark
 node integration/arkhe-kya/anchor/cli.mjs passport.json context-without-root.json anchor.json trusted-root.json log-policy.json witness-note.txt witness-policy.json
 ```
 
-Os nomes da segunda linha são ficheiros de entrada que o operador deve fornecer,
-não artefactos de publicação existentes. A CLI não emite nem revoga credenciais.
+Os nomes da segunda linha são arquivos de entrada que o operador deve fornecer,
+não artefatos de publicação existentes. A CLI não emite nem revoga credenciais.
 O exit code é 0 só quando todas as verificações passam; erros produzem
-`NOT_VERIFIABLE`. A leitura de todos os ficheiros tem limites explícitos.
+`NOT_VERIFIABLE`. A leitura de todos os arquivos tem limites explícitos.
 
 Executados: 13 testes Node, incluindo a CLI offline. O positivo gera um log de teste de uma folha em formato
 Sigstore v1, SET/checkpoint assinados e três witnesses locais (também testa 2-of-3),

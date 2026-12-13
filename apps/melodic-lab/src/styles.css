@@ -154,3 +154,9 @@ dialog.melodic-dialog::backdrop {
   gap: 0.5rem;
   white-space: nowrap;
 }
+
+@media (max-width: 480px), (max-height: 500px) {
+  .melodic-sticky-header {
+    position: static;
+  }
+}

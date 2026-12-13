@@ -1,0 +1,58 @@
+name: AGI-N1 Stage 0 Contracts (Foundry)
+
+on:
+  pull_request:
+    paths:
+      - 'contracts/agi-n1/**'
+      - 'test/agi-n1/**'
+      - 'contracts/agievm/src/ISignatureVerifier.sol'
+      - 'contracts/agievm/src/ECDSAVerifier.sol'
+      - 'contracts/agievm/src/ModelRegistry.sol'
+      - 'contracts/agievm/src/ReasonCodes.sol'
+      - '.gitmodules'
+      - '.github/actions/setup-foundry/**'
+      - '.github/workflows/agi-n1-stage0.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'contracts/agi-n1/**'
+      - 'test/agi-n1/**'
+      - 'contracts/agievm/src/ISignatureVerifier.sol'
+      - 'contracts/agievm/src/ECDSAVerifier.sol'
+      - 'contracts/agievm/src/ModelRegistry.sol'
+      - 'contracts/agievm/src/ReasonCodes.sol'
+      - '.gitmodules'
+      - '.github/actions/setup-foundry/**'
+      - '.github/workflows/agi-n1-stage0.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  agi-n1-foundry:
+    name: Build & Test (AGI-N1 Stage 0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository with pinned Foundry submodules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Setup SHA-256 verified Foundry
+        uses: ./.github/actions/setup-foundry
+
+      - name: Build and run AGI-N1 Stage 0 tests
+        working-directory: contracts/agi-n1
+        run: |
+          forge build --force
+          forge test -vv

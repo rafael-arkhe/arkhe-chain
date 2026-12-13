@@ -561,6 +561,9 @@ export class MelodicContourD3 {
       .attr('stroke-dasharray', '2 3');
 
     // Axes
+    const axisTickColor = this.resolveCssToken('--arkhe-dark-text-muted', '#94a3b8');
+    const axisDomainColor = this.resolveCssToken('--arkhe-input-border', '#71717a');
+
     // Y-Axis
     const yAxis = d3
       .axisLeft(yScale)
@@ -571,11 +574,11 @@ export class MelodicContourD3 {
       .append('g')
       .attr('transform', `translate(${margin.left}, 0)`)
       .call(yAxis)
-      .attr('color', '#94a3b8')
+      .attr('color', axisTickColor)
       .attr('font-family', 'JetBrains Mono, monospace')
       .attr('font-size', '10px')
       .select('.domain')
-      .attr('stroke', '#64748b');
+      .attr('stroke', axisDomainColor);
 
     // X-Axis
     const xAxis = d3
@@ -587,11 +590,11 @@ export class MelodicContourD3 {
       .append('g')
       .attr('transform', `translate(0, ${margin.top + innerHeight})`)
       .call(xAxis)
-      .attr('color', '#94a3b8')
+      .attr('color', axisTickColor)
       .attr('font-family', 'JetBrains Mono, monospace')
       .attr('font-size', '10px')
       .select('.domain')
-      .attr('stroke', '#64748b');
+      .attr('stroke', axisDomainColor);
 
     // Data points converter
     const dataPointsA = notesA.map((n) => ({ beat: n.onset, pitch: n.pitch, name: n.pitchName, dur: n.duration }));
@@ -822,5 +825,13 @@ export class MelodicContourD3 {
     overlay.on('mouseleave', () => {
       this.hoveredData.set(null);
     });
+  }
+
+  private resolveCssToken(tokenName: string, fallback: string): string {
+    if (typeof document === 'undefined' || typeof getComputedStyle !== 'function') {
+      return fallback;
+    }
+    const resolved = getComputedStyle(document.documentElement).getPropertyValue(tokenName).trim();
+    return resolved || fallback;
   }
 }

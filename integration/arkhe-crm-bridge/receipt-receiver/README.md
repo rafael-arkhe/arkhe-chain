@@ -1,14 +1,14 @@
-# Arkhe CRM Bridge — Managed OAuth 2.0 Receipt Receiver
+# Arkhe CRM Bridge — Receptor Gerenciado de Recibos OAuth 2.0
 
-Hardened HTTP service for `POST /v1/receipts` implementing the Salesforce CRM Bridge outbox contract (`../salesforce/docs/OPERATIONS.md`).
+Serviço HTTP endurecido para `POST /v1/receipts` implementando o contrato outbox do Salesforce CRM Bridge (`../salesforce/docs/OPERATIONS.md`).
 
-## Capabilities
-- **OAuth 2.0 `client_credentials`** (`POST /oauth/token`) backed by vault-mounted client credentials (`ARKHE_RECEIPT_VAULT_CREDENTIALS_FILE`) and restricted `receipts:write` scope.
-- **Strict Zero-Lead-Field Contract** (`POST /v1/receipts`): accepts ONLY `{schema: 1, events: [{event_id, request_hash, checkpoint_hash, consumed_at}]}`, rejecting any extra/Lead keys with HTTP `400` without logging payload values.
-- **Persistent Deduplication**: SQLite WAL (`BEGIN IMMEDIATE`) deduplicates retries by `event_id`, returning `204 No Content` on idempotent replay and `409 Conflict` (with full batch rollback + dead-letter alert) if hashes diverge.
-- **Observability & Alerting**: Prometheus metrics at `GET /metrics`, health probes at `/healthz` and `/readyz`, webhook dead-letter notifications (`ARKHE_DEAD_LETTER_WEBHOOK_URL`), and Alertmanager rules in `deploy/prometheus-alerts.yml`.
+## Capacidades
+- **OAuth 2.0 `client_credentials`** (`POST /oauth/token`) apoiado por credenciais de cliente montadas via vault (`ARKHE_RECEIPT_VAULT_CREDENTIALS_FILE`) e escopo restrito `receipts:write`.
+- **Contrato Estrito Zero-Lead-Field** (`POST /v1/receipts`): aceita APENAS `{schema: 1, events: [{event_id, request_hash, checkpoint_hash, consumed_at}]}`, rejeitando qualquer chave extra ou de Lead com HTTP `400` sem registrar valores de payload em log.
+- **Deduplicação Persistente**: SQLite WAL (`BEGIN IMMEDIATE`) deduplica retentativas por `event_id`, retornando `204 No Content` em replay idempotente e `409 Conflict` (com rollback completo do lote + alerta dead-letter) se os hashes divergirem.
+- **Observabilidade e Alertas**: métricas Prometheus em `GET /metrics`, sondas de saúde em `/healthz` e `/readyz`, notificações webhook dead-letter (`ARKHE_DEAD_LETTER_WEBHOOK_URL`) e regras Alertmanager em `deploy/prometheus-alerts.yml`.
 
-## Run tests
+## Executar testes
 ```bash
 pnpm test:crm-receiver
 ```

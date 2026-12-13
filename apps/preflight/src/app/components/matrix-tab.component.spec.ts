@@ -75,5 +75,28 @@ describe('MatrixTabComponent', () => {
     const closeBtn = dialog?.querySelector('button[aria-label="Fechar detalhes da verificação"]') as HTMLButtonElement;
     closeBtn.click();
     expect(closeSpy).toHaveBeenCalledTimes(1);
+
+    // Contrast, aria-pressed, and persistent live region checks
+    expect(searchInput.className).toContain('border-slate-500');
+    const allFilterBtn = Array.from(el.querySelectorAll('button')).find(b => b.textContent?.includes('Todos (1)'));
+    expect(allFilterBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(failFilterBtn?.getAttribute('aria-pressed')).toBe('false');
+
+    fixture.componentRef.setInput('matrixFilter', 'pass');
+    fixture.detectChanges();
+    const passFilterBtn = Array.from(el.querySelectorAll('button')).find(b => b.textContent?.includes('Aprovados (0)'));
+    expect(passFilterBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(passFilterBtn?.classList.contains('bg-emerald-500')).toBe(true);
+    expect(passFilterBtn?.classList.contains('text-slate-950')).toBe(true);
+
+    fixture.componentRef.setInput('matrixFilter', 'warn');
+    fixture.detectChanges();
+    const warnFilterBtn = Array.from(el.querySelectorAll('button')).find(b => b.textContent?.includes('Avisos (0)'));
+    expect(warnFilterBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(warnFilterBtn?.classList.contains('bg-amber-500')).toBe(true);
+    expect(warnFilterBtn?.classList.contains('text-slate-950')).toBe(true);
+
+    const statusRegion = el.querySelector('[role="status"][aria-live="polite"]');
+    expect(statusRegion?.textContent).toContain('Exibindo 1 de 1 verificações');
   });
 });

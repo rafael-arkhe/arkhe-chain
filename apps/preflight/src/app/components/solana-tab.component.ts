@@ -46,6 +46,7 @@ import {
             @for (c of availableClusters(); track c.id) {
               <button
                 type="button"
+                [attr.aria-pressed]="solanaCluster() === c.id"
                 (click)="switchCluster.emit(c.id)"
                 class="px-2.5 py-1 rounded-lg text-xs font-mono transition-colors cursor-pointer"
                 [class.bg-emerald-500]="solanaCluster() === c.id"
@@ -86,10 +87,11 @@ import {
                   <span>Chave Pública: <strong class="text-purple-300">{{ solanaWallet().publicKey?.slice(0, 8) }}…{{ solanaWallet().publicKey?.slice(-8) }}</strong></span>
                   <button
                     type="button"
+                    aria-label="Copiar chave pública"
                     (click)="copyPublicKey.emit(solanaWallet().publicKey || '')"
                     class="text-slate-400 hover:text-white cursor-pointer"
                     title="Copiar chave pública">
-                    <mat-icon class="text-xs" svgIcon="content_copy"></mat-icon>
+                    <mat-icon class="text-xs" aria-hidden="true" svgIcon="content_copy"></mat-icon>
                   </button>
                 } @else {
                   <span>Nenhuma carteira ativa</span>
@@ -165,7 +167,7 @@ import {
             type="button"
             (click)="anchorToSolana.emit()"
             [disabled]="anchorProgress().active"
-            class="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold text-xs shadow-lg shadow-emerald-950/50 cursor-pointer disabled:opacity-50">
+            class="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 font-bold text-xs shadow-lg shadow-emerald-950/50 cursor-pointer disabled:opacity-50">
             <mat-icon class="text-base" [svgIcon]="anchorProgress().active ? 'hourglass_top' : 'rocket_launch'"></mat-icon>
             <span>{{ anchorProgress().active ? 'Ancorando na Blockchain…' : 'Ancorar Ledger na Solana Agora' }}</span>
           </button>
@@ -193,6 +195,7 @@ import {
         </div>
 
         <!-- Progress Alert Bar (if active, completed, or error) -->
+        <div role="status" aria-live="polite" [class.!mt-0]="anchorProgress().step === 'idle'">
         @if (anchorProgress().step === 'error') {
           <div
             role="alert"
@@ -276,6 +279,7 @@ import {
             }
           </div>
         }
+        </div>
       </div>
 
       <!-- Deep On-Chain Transaction Inspector -->
@@ -321,19 +325,20 @@ import {
               [value]="inspectSearchSignature()"
               (input)="onSignatureInput($event)"
               (keyup.enter)="inspectTransaction.emit(undefined)"
-              class="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-xs text-slate-100 font-mono placeholder-slate-400 focus:border-cyan-500">
+              class="w-full bg-slate-950 border border-slate-500 rounded-xl pl-9 pr-3 py-2 text-xs text-slate-100 font-mono placeholder-slate-400 focus:border-cyan-500">
           </div>
           <button
             type="button"
             (click)="inspectTransaction.emit(undefined)"
             [disabled]="isInspectingTx()"
-            class="flex items-center gap-1 px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white font-bold text-xs cursor-pointer disabled:opacity-50">
+            class="flex items-center gap-1 px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs cursor-pointer disabled:opacity-50">
             <mat-icon class="text-sm" svgIcon="manage_search"></mat-icon>
             <span>{{ isInspectingTx() ? 'Consultando…' : 'Inspecionar On-Chain' }}</span>
           </button>
         </div>
 
         <!-- Inspection Output Dashboard -->
+        <div role="status" aria-live="polite" [class.!mt-0]="!inspectedTx()">
         @if (inspectedTx(); as tx) {
           <div class="space-y-4">
             @if (!tx.fetching && (tx.error || !tx.found)) {
@@ -489,6 +494,7 @@ import {
             </div>
           </div>
         }
+        </div>
       </div>
     </div>
   `,

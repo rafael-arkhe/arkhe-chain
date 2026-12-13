@@ -15,6 +15,7 @@ import {AccessibleDialogComponent} from './accessible-dialog.component';
           <span class="text-slate-400 text-[11px] mr-1">Filtrar:</span>
           <button
             type="button"
+            [attr.aria-pressed]="matrixFilter() === 'all'"
             (click)="matrixFilterChange.emit('all')"
             class="px-3 py-1.5 rounded-lg font-medium transition-colors cursor-pointer"
             [class.bg-cyan-500]="matrixFilter() === 'all'"
@@ -25,6 +26,7 @@ import {AccessibleDialogComponent} from './accessible-dialog.component';
           </button>
           <button
             type="button"
+            [attr.aria-pressed]="matrixFilter() === 'fail'"
             (click)="matrixFilterChange.emit('fail')"
             class="px-3 py-1.5 rounded-lg font-medium transition-colors cursor-pointer"
             [class.bg-rose-600]="matrixFilter() === 'fail'"
@@ -35,20 +37,22 @@ import {AccessibleDialogComponent} from './accessible-dialog.component';
           </button>
           <button
             type="button"
+            [attr.aria-pressed]="matrixFilter() === 'pass'"
             (click)="matrixFilterChange.emit('pass')"
             class="px-3 py-1.5 rounded-lg font-medium transition-colors cursor-pointer"
-            [class.bg-emerald-600]="matrixFilter() === 'pass'"
-            [class.text-white]="matrixFilter() === 'pass'"
+            [class.bg-emerald-500]="matrixFilter() === 'pass'"
+            [class.text-slate-950]="matrixFilter() === 'pass'"
             [class.bg-slate-800]="matrixFilter() !== 'pass'"
             [class.text-emerald-300]="matrixFilter() !== 'pass'">
             Aprovados ({{ passCount() }})
           </button>
           <button
             type="button"
+            [attr.aria-pressed]="matrixFilter() === 'warn'"
             (click)="matrixFilterChange.emit('warn')"
             class="px-3 py-1.5 rounded-lg font-medium transition-colors cursor-pointer"
-            [class.bg-amber-600]="matrixFilter() === 'warn'"
-            [class.text-white]="matrixFilter() === 'warn'"
+            [class.bg-amber-500]="matrixFilter() === 'warn'"
+            [class.text-slate-950]="matrixFilter() === 'warn'"
             [class.bg-slate-800]="matrixFilter() !== 'warn'"
             [class.text-amber-300]="matrixFilter() !== 'warn'">
             Avisos ({{ warnCount() }})
@@ -65,8 +69,13 @@ import {AccessibleDialogComponent} from './accessible-dialog.component';
             placeholder="Buscar verificação..."
             [value]="matrixSearchQuery()"
             (input)="onSearchInput($event)"
-            class="w-full bg-slate-950 border border-slate-800 rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-200 placeholder-slate-400 focus:border-cyan-500">
+            class="w-full bg-slate-950 border border-slate-500 rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-200 placeholder-slate-400 focus:border-cyan-500">
         </div>
+      </div>
+
+      <!-- Filtered Count Live Region -->
+      <div role="status" aria-live="polite" class="text-xs text-slate-400 px-1">
+        Exibindo {{ filteredChecks().length }} de {{ verificationReport()?.checks?.length || 0 }} verificações
       </div>
 
       <!-- Table View of Checks -->

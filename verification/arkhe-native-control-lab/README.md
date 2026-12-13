@@ -47,7 +47,7 @@ python verification/arkhe-native-control-lab/verify.py <DIRETORIO_RUN> --trusted
       --repository . \
       --output verification/arkhe-native-control-lab/runs/l1-linux
     ```
-* **Camada L2 — Paragem Global Persistida (`V-AGI-02`, Caso 9)**:
+* **Camada L2 — Parada Global Persistida (`V-AGI-02`, Caso 9)**:
   * Tabela singleton `broker_global_kill_switch` (`id = 1 CHECK(id = 1)`) + log append-only `broker_kill_switch_audit` em `SqliteDispatchJournal` (`kernel/arkhe-kernel/src/broker_sqlite.rs`).
   * Verificada *fail-closed* antes da admissão no `CapabilityBroker` **e** atomicamente dentro de `BEGIN IMMEDIATE` em `reserve_inner` e `transact_authenticated` (sem janela TOCTOU).
   * Reabrir um banco adulterado cuja linha singleton foi apagada **não** recria `engaged = 0`; falha fechado com `kill_switch_state_unavailable`.
@@ -58,4 +58,4 @@ python verification/arkhe-native-control-lab/verify.py <DIRETORIO_RUN> --trusted
 
 * `broker.rs`, `broker_sqlite.rs`, `action_proof.rs` e `work.rs`: idênticos funcionalmente entre `f953e812` e `aded159d` antes da adição da L2 (`GlobalKillSwitch`) neste trabalho.
 * `kernel/arkhe-kernel`: além de remover checagem redundante de `review_routing_required` em `authorize()` (mantida em `authorize_admitted`), o monorepo inclui `activation_sqlite` e `governed_execution` (`--features sqlite-activation`) e resolve o erro de compilação do exemplo `budget_pco.rs` porque `arkhe-agent` está presente em `[dev-dependencies]`.
-* `emergency_stop` (Caso 6) permanece um campo em memória por instância; a paragem global persistida entre processos passa a ser provida por `broker_global_kill_switch` (Caso 9 / `V-AGI-02`).
+* `emergency_stop` (Caso 6) permanece um campo em memória por instância; a parada global persistida entre processos passa a ser provida por `broker_global_kill_switch` (Caso 9 / `V-AGI-02`).

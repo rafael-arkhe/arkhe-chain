@@ -76,5 +76,22 @@ describe('SolanaTabComponent', () => {
 
     buttons.find(b => b.textContent?.includes('Inspecionar On-Chain'))!.click();
     expect(inspectSpy).toHaveBeenCalledTimes(1);
+
+    expect(sigInput.className).toContain('border-slate-500');
+    const devnetBtn = buttons.find(b => b.textContent?.includes('Devnet'));
+    const testnetBtn = buttons.find(b => b.textContent?.includes('Testnet'));
+    expect(devnetBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(testnetBtn?.getAttribute('aria-pressed')).toBe('false');
+
+    const anchorBtn = buttons.find(b => b.textContent?.includes('Ancorar Ledger na Solana Agora'));
+    expect(anchorBtn?.className).toContain('from-emerald-500');
+    expect(anchorBtn?.className).toContain('to-teal-500');
+    expect(anchorBtn?.className).toContain('text-slate-950');
+
+    const inspectBtn = buttons.find(b => b.textContent?.includes('Inspecionar On-Chain'));
+    expect(inspectBtn?.className).toContain('bg-cyan-500');
+    expect(inspectBtn?.className).toContain('text-slate-950');
+
+    expect(el.querySelectorAll('[role="status"][aria-live="polite"]').length).toBeGreaterThanOrEqual(2);
   });
 });

@@ -48,8 +48,8 @@ Rust; o probe aplica essa opção somente ao loopback.
   Não prova receção pelo cliente, hash verificado ou uptime. Reiniciar zera os
   contadores. Não são guardados IPs, identidades ou headers de clientes.
 - Cada probe obtém três blobs com o transporte Rust: sem redirects, com prazo
-  de 10 s por objeto e teto de 16 MiB. Só há ficheiro de saída após dupla hash.
-  Depois executa o `verifyReference` E02 existente sobre os ficheiros temporários.
+  de 10 s por objeto e teto de 16 MiB. Só há arquivo de saída após dupla hash.
+  Depois executa o `verifyReference` E02 existente sobre os arquivos temporários.
   O resultado positivo é sempre qualificado por `arkhe-e02@1` e `synthetic-poc`.
   Não é validação de factura real nem prova de autenticidade dos recibos RPC.
 - Um **retrieval verificado reportado** representa um probe do conjunto completo
@@ -57,10 +57,10 @@ Rust; o probe aplica essa opção somente ao loopback.
   parsing ou E02 não incrementa o total positivo. O JSONL é local, não assinado,
   limitado a 10 MiB e não recebe declarações por endpoint público. Rotação e
   preservação dos logs ficam a cargo do operador; não executar probes
-  concorrentes sobre o mesmo ficheiro de ledger.
+  concorrentes sobre o mesmo arquivo de ledger.
 - O resumo deduplica run IDs e recusa observações incompatíveis/incompletas.
   Isso não impede um operador de fabricar um ledger coerente. Repetições com
-  novos run IDs são novas execuções, não novos utilizadores ou procura orgânica.
+  novos run IDs são novas execuções, não novos usuários ou procura orgânica.
   `origins_observed` não mede independência: dez URLs podem ter o mesmo operador.
   Por isso `independent_peers = null` e `demand_gate = NOT_ESTABLISHED`.
 - `elapsed_ms` é tempo local de parede do probe, incluindo subprocessos,
