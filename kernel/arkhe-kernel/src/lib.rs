@@ -26,6 +26,10 @@ pub use constitutional_matrix::{
     ConstitutionalAuthorizationReceipt, ConstitutionalEnforcementMatrix, InvariantBinding,
     InvariantEvaluationRecord, MatrixCompletenessError, VerifierEngine,
 };
+pub use safety_plane_client::{
+    SafetyPlaneIpcClient, SafetyPlaneReceipt, SafetyPlaneStatus, DEFAULT_SAFETY_PLANE_TIMEOUT_MS,
+    SAFETY_PLANE_SOCKET_ENV, SAFETY_PLANE_TIMEOUT_MS_ENV,
+};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -288,6 +292,7 @@ pub struct ContainmentGate<R: PolicyResolver> {
     capability_gate: CapabilityGate,
     enforce_capability_gate: bool,
     capability_checker: Option<Arc<dyn CapabilityChecker>>,
+    safety_plane_client: Option<Arc<SafetyPlaneIpcClient>>,
     safety_state: EStopState,
     emergency_stop: bool,
     wasm_verifier: Result<wasm_verifier::WasmInvariantVerifier, String>,
@@ -295,7 +300,6 @@ pub struct ContainmentGate<R: PolicyResolver> {
     constitutional_enforcer: ConstitutionalEnforcer,
     constitutional_matrix: ConstitutionalEnforcementMatrix,
     matrix_completeness: Result<(), MatrixCompletenessError>,
-    constitutional_enforcer: ConstitutionalEnforcer,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
@@ -342,6 +346,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             },
             enforce_capability_gate: false,
             capability_checker: None,
+            safety_plane_client: None,
             safety_state: EStopState::Nominal,
             emergency_stop: !allows_actuation(EStopState::Nominal),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
@@ -350,7 +355,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
-            constitutional_enforcer: ConstitutionalEnforcer::default(),
         }
     }
 
@@ -385,6 +389,23 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         self
     }
 
+    /// Attach a live fail-closed `SafetyPlaneIpcClient` talking to `safety_plane_daemon`
+    /// over a Unix domain socket (CG-1, CG-5).
+    pub fn with_safety_plane_client(mut self, client: Arc<SafetyPlaneIpcClient>) -> Self {
+        self.safety_plane_client = Some(client);
+        self
+    }
+
+    /// Convenience builder attaching a `SafetyPlaneIpcClient` for the given Unix socket path.
+    pub fn with_safety_plane_socket(self, socket_path: PathBuf, timeout: Duration) -> Self {
+        self.with_safety_plane_client(Arc::new(SafetyPlaneIpcClient::new(socket_path, timeout)))
+    }
+
+    /// Read-only access to the attached `SafetyPlaneIpcClient`, if configured.
+    pub fn safety_plane_client(&self) -> Option<&Arc<SafetyPlaneIpcClient>> {
+        self.safety_plane_client.as_ref()
+    }
+
     /// Constrói um `ContainmentGate` tipado com `AgiGateBinding` explícito e
     /// verificador externo de capacidade (`CapabilityChecker`).
     pub fn with_agi_gate_and_capability_checker(
@@ -412,6 +433,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             },
             enforce_capability_gate: false,
             capability_checker: None,
+            safety_plane_client: None,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
@@ -420,7 +442,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
-            constitutional_enforcer: ConstitutionalEnforcer::default(),
         }
     }
 
@@ -439,6 +460,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             capability_gate,
             enforce_capability_gate: true,
             capability_checker: None,
+            safety_plane_client: None,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
@@ -447,7 +469,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
-            constitutional_enforcer: ConstitutionalEnforcer::default(),
         }
     }
 
@@ -675,6 +696,17 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 reason: "emergency stop".into(),
             };
         }
+        if let Some(client) = &self.safety_plane_client {
+            if let Err(err) = client.pre_dispatch_blocking(
+                &intent.digest().to_hex(),
+                intent_action_name(&intent.intent_type),
+                &intent.requested_by,
+            ) {
+                return AuthorizationDecision::Reject {
+                    reason: format!("safety plane pre-dispatch rejected: {err}"),
+                };
+            }
+        }
         if let Err(err) = self.agi_gate.ensure_available() {
             return AuthorizationDecision::Reject {
                 reason: format!("AGI formal gate rejected: {err}"),
@@ -700,7 +732,21 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 reason: "integration requires admitted evidence lookup".into(),
             };
         }
-        self.authorize_checked(intent, worker_record, policy)
+        let decision = self.authorize_checked(intent, worker_record, policy);
+        if let (Some(client), AuthorizationDecision::Allow { authorization_ref }) =
+            (&self.safety_plane_client, &decision)
+        {
+            if let Err(err) = client.record_post_execution_blocking(
+                &intent.digest().to_hex(),
+                &authorization_ref.to_hex(),
+                "ALLOW",
+            ) {
+                return AuthorizationDecision::Reject {
+                    reason: format!("safety plane post-execution receipt failed: {err}"),
+                };
+            }
+        }
+        decision
     }
 
     /// Autoriza uma intenção e emite um [`ConstitutionalAuthorizationReceipt`] estruturado
@@ -962,6 +1008,18 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         if self.emergency_stop {
             return reject("emergency stop");
         }
+        if let Some(client) = &self.safety_plane_client {
+            if let Err(err) = client
+                .pre_dispatch(
+                    &intent.digest().to_hex(),
+                    intent_action_name(&intent.intent_type),
+                    &intent.requested_by,
+                )
+                .await
+            {
+                return reject(&format!("safety plane pre-dispatch rejected: {err}"));
+            }
+        }
         if let Err(err) = self.agi_gate.check(metrics) {
             return reject(&format!("AGI formal gate rejected: {err}"));
         }
@@ -1135,7 +1193,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             } else {
                 None
             };
-        self.authorize_checked_with_proof(
+        let decision = self.authorize_checked_with_proof(
             intent,
             Some(worker),
             policy,
@@ -1143,7 +1201,24 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             formal_digest,
             now,
             true,
-        )
+        );
+        if let (Some(client), AuthorizationDecision::Allow { authorization_ref }) =
+            (&self.safety_plane_client, &decision)
+        {
+            if let Err(err) = client
+                .record_post_execution(
+                    &intent.digest().to_hex(),
+                    &authorization_ref.to_hex(),
+                    "ALLOW",
+                )
+                .await
+            {
+                return reject(&format!(
+                    "safety plane post-execution receipt failed: {err}"
+                ));
+            }
+        }
+        decision
     }
 
     fn authorize_checked(
@@ -1279,11 +1354,11 @@ pub mod authorized_action_executor;
 pub mod broker;
 #[cfg(feature = "sqlite-broker")]
 pub mod broker_sqlite;
-pub mod constitutional;
 pub mod constitutional_matrix;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_execution;
 pub mod kill_switch_model;
+pub mod safety_plane_client;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_sqlite;
 pub mod wasm_verifier;
