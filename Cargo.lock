@@ -552,6 +552,8 @@ dependencies = [
  "tokio",
  "tower 0.5.3",
  "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber 0.3.23",
  "uuid",
 ]
 
@@ -590,6 +592,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-health",
  "arkhe-kernel",
+ "arkhe-observability",
  "arkhe-sql",
  "arkhe-state",
  "arkhe-supervisor",
@@ -599,6 +602,7 @@ dependencies = [
  "clap",
  "ed25519-dalek 2.2.0",
  "hex",
+ "metrics",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -795,6 +799,12 @@ name = "arkhe-ethercat-bus"
 version = "0.1.0"
 dependencies = [
  "arkhe-barrier",
+ "arkhe-core",
+ "arkhe-governance",
+ "arkhe-kernel",
+ "arkhe-safety-core",
+ "arkhe-safety-mcu",
+ "arkhe-wormgraph",
  "blake3",
  "clap",
  "ed25519-dalek 2.2.0",
@@ -842,6 +852,9 @@ dependencies = [
 [[package]]
 name = "arkhe-gate"
 version = "0.1.0"
+dependencies = [
+ "arkhe-safety-core",
+]
 
 [[package]]
 name = "arkhe-governance"
@@ -856,6 +869,16 @@ dependencies = [
  "hex",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "arkhe-governance-journal"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -913,9 +936,12 @@ dependencies = [
  "arkhe-core",
  "arkhe-gate",
  "arkhe-governance",
+ "arkhe-safety-core",
+ "arkhe-safety-mcu",
  "arkhe-verify-core",
  "async-trait",
  "base64 0.22.1",
+ "blake3",
  "ed25519-dalek 2.2.0",
  "hex",
  "rusqlite",
@@ -950,6 +976,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arkhe-observability",
+ "arkhe-telemetry",
  "arkhe-verify-core",
  "axum 0.8.9",
  "chrono",
@@ -1284,7 +1311,6 @@ dependencies = [
  "hex",
  "serde",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -1332,7 +1358,6 @@ dependencies = [
  "arkhe-wormgraph",
  "async-trait",
  "axum 0.8.9",
- "axum-prometheus",
  "clap",
  "ed25519-dalek 2.2.0",
  "hex",
@@ -1354,30 +1379,46 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tower 0.5.3",
- "tracing",
  "tracing-opentelemetry",
- "tracing-subscriber 0.3.23",
  "uuid",
 ]
+
+[[package]]
+name = "arkhe-safety-core"
+version = "0.1.0"
 
 [[package]]
 name = "arkhe-safety-daemon"
 version = "0.1.0"
 dependencies = [
+ "arkhe-barrier",
+ "arkhe-core",
+ "arkhe-ethercat-bus",
  "arkhe-gate",
+ "arkhe-governance",
  "arkhe-health",
  "arkhe-kernel",
+ "arkhe-observability",
  "arkhe-telemetry",
  "blake3",
  "clap",
  "ed25519-dalek 2.2.0",
  "hex",
  "libc",
+ "metrics",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "arkhe-safety-mcu"
+version = "0.1.0"
+dependencies = [
+ "arkhe-safety-core",
+ "ed25519-dalek 2.2.0",
 ]
 
 [[package]]
@@ -1492,10 +1533,9 @@ dependencies = [
 name = "arkhe-telemetry"
 version = "0.1.0"
 dependencies = [
+ "arkhe-observability",
  "axum 0.8.9",
- "axum-prometheus",
  "http-body-util",
- "metrics",
  "metrics-exporter-prometheus",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -1699,6 +1739,8 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-mmr",
+ "arkhe-safety-core",
+ "arkhe-safety-mcu",
  "arkhe-sql",
  "arkhe-verify-core",
  "async-trait",
@@ -2277,26 +2319,6 @@ dependencies = [
  "typed-builder",
  "url",
  "uuid",
-]
-
-[[package]]
-name = "axum-prometheus"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27e29a21d8a876465c009f1a69883fdfdf428a3ea42719a0c96021076c34cdf0"
-dependencies = [
- "axum 0.8.9",
- "bytes",
- "futures-core",
- "http",
- "http-body",
- "matchit 0.8.4",
- "metrics",
- "metrics-exporter-prometheus",
- "pin-project-lite",
- "tokio",
- "tower 0.5.3",
- "tower-http 0.7.1",
 ]
 
 [[package]]
@@ -4769,6 +4791,7 @@ name = "governance-sidecar"
 version = "0.1.0"
 dependencies = [
  "arkhe-ann-spec",
+ "arkhe-governance-journal",
  "arkhe-health",
  "arkhe-metacognition",
  "arkhe-openclaw",
@@ -4777,6 +4800,7 @@ dependencies = [
  "blake3",
  "ed25519-dalek 2.2.0",
  "hex",
+ "metrics",
  "rand 0.8.8",
  "serde",
  "serde_json",
@@ -5896,6 +5920,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-ann-spec",
  "arkhe-crypto",
+ "arkhe-governance-journal",
  "arkhe-observability",
  "arkhe-openclaw",
  "arkhe-p2p-core",
@@ -7260,6 +7285,7 @@ dependencies = [
  "arkhe-p2p-core",
  "arkhe-spice",
  "arkhe-tee",
+ "arkhe-telemetry",
  "async-trait",
  "ed25519-dalek 2.2.0",
  "hex",
@@ -8531,7 +8557,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tower 0.5.3",
- "tower-http 0.6.11",
+ "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -8572,7 +8598,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower 0.5.3",
- "tower-http 0.6.11",
+ "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -10932,21 +10958,6 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "url",
-]
-
-[[package]]
-name = "tower-http"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
-dependencies = [
- "bitflags 2.13.2",
- "bytes",
- "http",
- "percent-encoding",
- "pin-project-lite",
- "tower-layer",
- "tower-service",
 ]
 
 [[package]]

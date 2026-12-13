@@ -23,14 +23,14 @@
     height: 6px;
   }
   ::-webkit-scrollbar-track {
-    background: #0f172a;
+    background: var(--arkhe-surface-low);
   }
   ::-webkit-scrollbar-thumb {
-    background: #334155;
+    background: var(--arkhe-border-strong);
     border-radius: 3px;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: #475569;
+    background: var(--arkhe-input-border);
   }
 }
 

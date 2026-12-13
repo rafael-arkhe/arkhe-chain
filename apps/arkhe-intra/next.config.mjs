@@ -18,6 +18,8 @@ export default {
   experimental: { cpus: 2 },
   async redirects() {
     return [
+      { source: '/bancada', destination: '/desenvolvimento', permanent: false },
+      { source: '/bancada/:path*', destination: '/desenvolvimento', permanent: false },
       { source: '/enterprise', destination: `${enterpriseOrigin}/`, permanent: false },
       { source: '/enterprise/:path*', destination: `${enterpriseOrigin}/:path*`, permanent: false },
       { source: '/govtech', destination: `${govtechOrigin}/`, permanent: false },
