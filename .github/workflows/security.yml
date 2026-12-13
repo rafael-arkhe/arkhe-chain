@@ -103,3 +103,43 @@ jobs:
           cargo test --locked -p arkhe-chain --test audit_regressions -- --nocapture
           cargo test --locked -p arkhe-chain --test replay_log -- --nocapture
           cargo test --locked -p arkhe-chain --test contingency -- --nocapture
+
+  spdx-zkvm-reproducible-guest:
+    name: spdx-zkvm-reproducible-guest
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install pinned RISC Zero Rust toolchain (r0.1.97.0) with SHA-256 verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          URL="https://github.com/risc0/rust/releases/download/r0.1.97.0/rust-toolchain-x86_64-unknown-linux-gnu.tar.gz"
+          EXPECTED_SHA256="100b597d605b706bec94e1d32bfaaf5851df8d75173f986d4b56a3e90916be53"
+          ARCHIVE="${RUNNER_TEMP}/risc0-toolchain-r0.1.97.0.tar.gz"
+          curl -fsSL -o "${ARCHIVE}" "${URL}"
+          printf '%s  %s\n' "${EXPECTED_SHA256}" "${ARCHIVE}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/risc0-toolchain"
+          tar -xzf "${ARCHIVE}" -C "${RUNNER_TEMP}/risc0-toolchain"
+          rustup toolchain link risc0 "${RUNNER_TEMP}/risc0-toolchain"
+      - name: Rebuild zkVM SPDX guest ELF and verify bit-for-bit reproducibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/build-spdx-zk-guest.sh "${RUNNER_TEMP}/spdx-zk-guest.elf"
+          sha256sum verification/spdx-zk-guest/elf/spdx-zk-guest.elf "${RUNNER_TEMP}/spdx-zk-guest.elf"
+          cmp -s verification/spdx-zk-guest/elf/spdx-zk-guest.elf "${RUNNER_TEMP}/spdx-zk-guest.elf" || {
+            echo "ERROR: rebuilt zkVM guest ELF differs from committed verification/spdx-zk-guest/elf/spdx-zk-guest.elf" >&2
+            echo "Run ./scripts/build-spdx-zk-guest.sh and update PINNED_SPDX_ZK_IMAGE_ID if evaluate_spdx_document changed." >&2
+            exit 1
+          }
+      - name: Verify pinned guest image ID and golden RISC Zero STARK SPDX proof
+        run: |
+          cargo test --locked -p arkhe-verify-core --lib spdx_zk::tests -- --nocapture
+          cargo test --locked -p arkhe-verify-core --lib license::tests -- --nocapture
+      - name: Verify verifier-only WASM target builds without native prover dependencies
+        run: cargo check --locked -p arkhe-verify-wasm --target wasm32-unknown-unknown
+

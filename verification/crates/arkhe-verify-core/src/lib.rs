@@ -30,6 +30,8 @@ pub mod federation;
 #[cfg(feature = "full")]
 pub mod federation;
 #[cfg(feature = "full")]
+pub mod federation;
+#[cfg(feature = "full")]
 pub mod gguf;
 #[cfg(feature = "full")]
 pub mod gov;
