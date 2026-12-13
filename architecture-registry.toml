@@ -42,9 +42,11 @@ evm_version = "cancun"
 [repositories.arkhe-chain]
 repo = "rafael-arkhe/arkhe-chain"
 license = "Apache-2.0 OR MIT"
-role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição e dos contratos AGIEVM"
+role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição, dos contratos EVM AGIEVM/Juno (ActionGate, PinnedSkillRegistry.sol) e dos contratos CosmWasm Juno (ReceiptAnchor, futuro MetacognitiveGate)"
 min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
 agievm_contracts_path = "contracts/agievm"
+juno_onchain_evm_contracts = ["ActionGate", "PinnedSkillRegistry.sol"]
+juno_onchain_cosmwasm_contracts = ["ReceiptAnchor", "MetacognitiveGate"]
 
 [repositories.arkhe]
 repo = "rafael-arkhe/arkhe"
@@ -60,21 +62,30 @@ ovb_pqc_workspace = "crates"
 [repositories.quadratic-agi]
 repo = "rafael-arkhe/quadratic-agi"
 license = "MIT"
-role = "Fonte canônica para pesquisa, especificações de protocolo e o workspace P2P arkhe-agi-p2p (crates e serviços P2P)"
+role = "Fonte canônica para pesquisa, especificações de protocolo, o workspace P2P arkhe-agi-p2p (crates e serviços P2P) e relayers/clientes off-chain Juno (anchor_relayer.py, cliente MCP de skill-registry e leitor de agent-registry)"
 min_rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32"
 p2p_workspace = "arkhe-agi-p2p"
+juno_offchain_components = [
+    "anchor_relayer.py",
+    "mcp-skill-registry-client",
+    "agent-registry-reader",
+]
 
 [repositories.arkhe-os]
 repo = "rafael-arkhe/arkhe-os"
 license = "AGPL-3.0-only"
-role = "Consumidor de sistema operacional integrado aos contratos canônicos de arkhe-chain"
+role = "Consumidor de sistema operacional integrado aos contratos canônicos de arkhe-chain (sem propriedade de contratos Solidity ou CosmWasm)"
 min_rev = "484a096409bc3b242061fd405c623249b563f61a"
+solidity_contract_ownership = false
+cosmwasm_contract_ownership = false
 
 [repositories.arkhe-solana]
 repo = "rafael-arkhe/arkhe-solana"
 license = "Apache-2.0 OR MIT"
-role = "Integração Solana e faturamento Stripe Connect (arkhe-solana-billing)"
+role = "Integração Solana e faturamento Stripe Connect (arkhe-solana-billing; sem propriedade de contratos Solidity ou CosmWasm)"
 min_rev = "eed05f6adb137d0f6e90915d34e31574a86f9a7c"
+solidity_contract_ownership = false
+cosmwasm_contract_ownership = false
 
 [reserved_crates.arkhe-core]
 owner_repo = "rafael-arkhe/arkhe-chain"

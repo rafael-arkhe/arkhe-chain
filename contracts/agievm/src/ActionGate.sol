@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {AegisPolicyRegistry} from "./AegisPolicyRegistry.sol";
 import {IChatModel} from "./IChatModel.sol";
 import {IERC1271} from "./IERC1271.sol";
 import {IP256StylusVerifier} from "./IP256StylusVerifier.sol";
@@ -10,6 +11,10 @@ import {ModelRegistry} from "./ModelRegistry.sol";
 import {PinnedSkillRegistry} from "./PinnedSkillRegistry.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 import {WormGraphReceiptAnchor} from "./WormGraphReceiptAnchor.sol";
+
+interface IPolicyRegistryProvider {
+    function policyRegistry() external view returns (AegisPolicyRegistry);
+}
 
 /// @title ActionGate
 /// @notice Portão de execução on-chain do AGIEVM.
@@ -21,14 +26,8 @@ contract ActionGate {
     error Unauthorized();
     error InvalidScheme();
     error ReceiptAnchorAlreadySet();
-    error InvalidTrustScore();
-    error InvalidTrustThreshold();
-
-    struct TrustRecord {
-        uint256 trustScore;
-        uint64 updatedAt;
-        bool exists;
-    }
+    error InvalidTrustConfig();
+    error InvalidTrustAttestation();
 
     enum ActionType {
         CHAT,
@@ -67,10 +66,18 @@ contract ActionGate {
         bytes32 skillHash;
     }
 
+    struct TrustAttestation {
+        uint256 trustScore;
+        uint64 lastVerifiedAt;
+        bool attested;
+    }
+
     event ReceiptAnchorBound(address indexed receiptAnchor);
+    event GovernanceUpdated(address indexed previousGovernance, address indexed newGovernance);
     event PinnedSkillRegistryUpdated(
         address indexed previousRegistry, address indexed newRegistry
     );
+    event PolicyRegistryUpdated(address indexed previousRegistry, address indexed newRegistry);
 
     event ReceiptAnchored(
         bytes32 indexed receiptHash,
@@ -100,16 +107,12 @@ contract ActionGate {
     event VerifierRegistered(bytes32 indexed signatureScheme, address indexed verifier);
     event P256StylusVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
     event Rip7212EnabledUpdated(bool enabled);
-    event TrustDecayConfigured(
-        bool enabled, uint256 lambdaPerDay, uint256 minEffectiveTrustThreshold
-    );
-    event SignerTrustUpdated(bytes32 indexed signerKey, uint256 trustScore, uint64 updatedAt);
+    event TrustDecayConfigUpdated(uint256 lambdaWad, uint256 minEffectiveTrust, bool enabled);
+    event AgentTrustAttested(bytes32 indexed signerKey, uint256 trustScore, uint64 lastVerifiedAt);
 
-    uint256 public constant TRUST_SCALE = 1_000_000;
-    uint256 public constant SECONDS_PER_DAY = 86_400;
-    uint256 internal constant WAD = 1e18;
-    uint256 internal constant E_WAD = 2_718_281_828_459_045_235;
-    uint256 internal constant MAX_DECAY_EXPONENT_FP = 20_000_000; // 20.0 * 1e6 (e^-20 < 1e-8)
+    uint256 public constant TRUST_DECAY_SCALE = 1e18;
+    uint256 internal constant LN2_WAD = 693_147_180_559_945_309;
+    uint256 internal constant MAX_DECAY_X = 42 * 1e18;
 
     bytes4 internal constant EIP1271_MAGIC_VALUE = 0x1626ba7e;
     uint256 internal constant EIP1271_GAS_CAP = 100_000;
@@ -125,6 +128,7 @@ contract ActionGate {
         0x7FFFFFFF800000007FFFFFFFFFFFFFFFDE737D56D38BCF4279DCE5617E3192A8;
 
     address public immutable deployer;
+    address public governance;
     ISafetyPlane public immutable safetyPlane;
     ISignatureVerifier public immutable signatureVerifier;
     ModelRegistry public immutable modelRegistry;
@@ -132,6 +136,7 @@ contract ActionGate {
     bytes32 public immutable policyId;
     WormGraphReceiptAnchor public receiptAnchor;
     PinnedSkillRegistry public pinnedSkillRegistry;
+    AegisPolicyRegistry public policyRegistry;
 
     mapping(bytes32 => address) public verifiers;
     address public p256StylusVerifier;
@@ -142,6 +147,11 @@ contract ActionGate {
     bool public trustDecayEnabled;
     uint256 public trustDecayLambda;
     uint256 public minEffectiveTrust;
+
+    uint256 public trustDecayLambdaWad;
+    uint256 public minEffectiveTrust;
+    bool public trustEnforcementEnabled;
+    mapping(bytes32 => TrustAttestation) public agentTrust;
 
     constructor(
         ISafetyPlane safetyPlane_,
@@ -157,12 +167,14 @@ contract ActionGate {
             revert ZeroAddress();
         }
         deployer = msg.sender;
+        governance = msg.sender;
         safetyPlane = safetyPlane_;
         signatureVerifier = signatureVerifier_;
         modelRegistry = modelRegistry_;
         gateVersion = gateVersion_;
         policyId = policyId_;
 
+        emit GovernanceUpdated(address(0), msg.sender);
         verifiers[ReasonCodes.SCHEME_ECDSA_SECP256K1] = address(signatureVerifier_);
         emit VerifierRegistered(ReasonCodes.SCHEME_ECDSA_SECP256K1, address(signatureVerifier_));
     }
@@ -170,6 +182,19 @@ contract ActionGate {
     modifier onlyDeployer() {
         if (msg.sender != deployer) revert Unauthorized();
         _;
+    }
+
+    modifier onlyGovernance() {
+        if (msg.sender != governance) revert Unauthorized();
+        _;
+    }
+
+    /// @notice Transfere o endereço de governança autorizado a vincular `PinnedSkillRegistry`.
+    function setGovernance(address newGovernance) external onlyGovernance {
+        if (newGovernance == address(0)) revert ZeroAddress();
+        address previous = governance;
+        governance = newGovernance;
+        emit GovernanceUpdated(previous, newGovernance);
     }
 
     /// @notice Registra ou atualiza um verificador compatível com ISignatureVerifier na tabela de despacho.
@@ -203,10 +228,10 @@ contract ActionGate {
         emit ReceiptAnchorBound(address(receiptAnchor_));
     }
 
-    /// @notice Configura o contrato `PinnedSkillRegistry` usado para verificação fail-closed de skills em `TOOL_CALL`.
+    /// @notice Configura o contrato `PinnedSkillRegistry` usado para verificação fail-closed de skills; restrito à governança.
     function setPinnedSkillRegistry(PinnedSkillRegistry pinnedSkillRegistry_)
         external
-        onlyDeployer
+        onlyGovernance
     {
         if (address(pinnedSkillRegistry_) == address(0)) revert ZeroAddress();
         address previous = address(pinnedSkillRegistry);
@@ -214,90 +239,26 @@ contract ActionGate {
         emit PinnedSkillRegistryUpdated(previous, address(pinnedSkillRegistry_));
     }
 
-    /// @notice Configura o decaimento monotônico de confiança em ponto fixo (`1e6`):
-    ///         `effective_trust = trust_score * exp(-lambda * days)`.
-    /// @dev Só pode aumentar o rigor (rejeitar com `REJECTED_INSUFFICIENT_TRUST`) e jamais relaxar `SafetyPlane`.
-    function configureTrustDecay(
-        bool enabled,
-        uint256 lambdaPerDay,
-        uint256 minTrustThreshold
-    ) external onlyDeployer {
-        if (minTrustThreshold > TRUST_SCALE) revert InvalidTrustThreshold();
-        trustDecayEnabled = enabled;
-        trustDecayLambda = lambdaPerDay;
-        minEffectiveTrust = minTrustThreshold;
-        emit TrustDecayConfigured(enabled, lambdaPerDay, minTrustThreshold);
+    /// @notice Configura explicitamente o contrato `AegisPolicyRegistry` para verificação fail-closed de skills.
+    function setPolicyRegistry(AegisPolicyRegistry policyRegistry_) external onlyDeployer {
+        if (address(policyRegistry_) == address(0)) revert ZeroAddress();
+        address previous = address(policyRegistry);
+        policyRegistry = policyRegistry_;
+        emit PolicyRegistryUpdated(previous, address(policyRegistry_));
     }
 
-    /// @notice Registra a pontuação base de confiança (`[0, 1_000_000]`) e o timestamp de atualização
-    ///         lidos do `agent-registry` (`codeId 69`) na Juno `uni-7`.
-    function setSignerTrust(bytes32 signerKey, uint256 trustScore, uint64 updatedAt)
-        external
-        onlyDeployer
-    {
-        if (trustScore > TRUST_SCALE) revert InvalidTrustScore();
-        signerTrustRecords[signerKey] =
-            TrustRecord({trustScore: trustScore, updatedAt: updatedAt, exists: true});
-        emit SignerTrustUpdated(signerKey, trustScore, updatedAt);
-    }
-
-    /// @notice Calcula `effective_trust = trust_score * exp(-lambda * days)` em aritmética inteira
-    ///         determinística de ponto fixo (`1e6`), usando `1 / exp(x)` em precisão interna `1e18`
-    ///         para garantir monotonicidade não-crescente estrita e limite superior `<= trust_score`.
-    function computeEffectiveTrust(
-        uint256 trustScore,
-        uint256 lambdaPerDay,
-        uint256 elapsedDays
-    ) public pure returns (uint256) {
-        if (trustScore == 0) {
-            return 0;
+    /// @notice Resolve o `AegisPolicyRegistry` vinculado diretamente ou exposto por `safetyPlane`.
+    function resolvePolicyRegistry() public view returns (AegisPolicyRegistry) {
+        if (address(policyRegistry) != address(0)) {
+            return policyRegistry;
         }
-        if (lambdaPerDay == 0 || elapsedDays == 0) {
-            return trustScore;
+        try IPolicyRegistryProvider(address(safetyPlane)).policyRegistry() returns (
+            AegisPolicyRegistry resolved
+        ) {
+            return resolved;
+        } catch {
+            return AegisPolicyRegistry(address(0));
         }
-        // Evita overflow em `lambdaPerDay * elapsedDays` e zera para expoentes >= 20.0 (e^-20 < 2.1e-9).
-        if (elapsedDays > MAX_DECAY_EXPONENT_FP / lambdaPerDay) {
-            return 0;
-        }
-        uint256 xFp = lambdaPerDay * elapsedDays;
-        if (xFp >= MAX_DECAY_EXPONENT_FP) {
-            return 0;
-        }
-
-        uint256 k = xFp / TRUST_SCALE;
-        uint256 rFp = xFp % TRUST_SCALE;
-        uint256 rWad = rFp * 1e12; // 0 <= rWad < 1e18
-
-        // exp(r) via série de Taylor com termos estritamente não-negativos (monotônica crescente em r).
-        uint256 expRWad = WAD;
-        uint256 term = WAD;
-        for (uint256 i = 1; i <= 12; i++) {
-            term = (term * rWad) / (i * WAD);
-            expRWad += term;
-        }
-
-        // exp(k) = e^k em WAD (k <= 19 => e^19 ~ 1.78e8, sem risco de overflow).
-        uint256 expKWad = WAD;
-        for (uint256 j = 0; j < k; j++) {
-            expKWad = (expKWad * E_WAD) / WAD;
-        }
-
-        uint256 expXWad = (expKWad * expRWad) / WAD;
-        if (expXWad <= WAD) {
-            return trustScore;
-        }
-        return (trustScore * WAD) / expXWad;
-    }
-
-    /// @notice Retorna a confiança efetiva atual de um `signerKey` considerando `block.timestamp`.
-    function getEffectiveTrust(bytes32 signerKey) public view returns (uint256) {
-        TrustRecord memory rec = signerTrustRecords[signerKey];
-        if (!rec.exists) {
-            return 0;
-        }
-        uint256 elapsedDays =
-            block.timestamp > rec.updatedAt ? (block.timestamp - rec.updatedAt) / SECONDS_PER_DAY : 0;
-        return computeEffectiveTrust(rec.trustScore, trustDecayLambda, elapsedDays);
     }
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura de ação tipada (inclui `actionType`, `dappName` e `skillHash`).
@@ -348,6 +309,31 @@ contract ActionGate {
         );
     }
 
+    /// @notice Calcula o digest canônico separado por domínio vinculando `skillId` e `skillHash` à assinatura da ação.
+    function computeMessageHash(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
+        bytes calldata prompt,
+        bytes32 skillId,
+        bytes32 skillHash
+    ) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                block.chainid,
+                address(this),
+                gateVersion,
+                policyId,
+                proposalHash,
+                modelId,
+                nonce,
+                keccak256(prompt),
+                skillId,
+                skillHash
+            )
+        );
+    }
+
     /// @notice Executa uma ação condicionada à aprovação integral do pipeline M1.
     /// @dev Qualquer rejeição (REJECTED_*) retorna imediatamente sem invocar IChatModel.chat().
     function executeAction(
@@ -377,6 +363,14 @@ contract ActionGate {
                 _verifySignature(messageHash, signature, pubkey, signatureScheme);
             if (!validSig) {
                 return _rejected(verifyReason);
+            }
+        }
+
+        // 2.5 Endurecimento por decaimento monotônico de confiança (após SafetyPlane e assinatura, antes de nonce/chat)
+        {
+            (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
+            if (!trustOk) {
+                return _rejected(trustReason);
             }
         }
 
@@ -448,11 +442,118 @@ contract ActionGate {
         });
     }
 
+    /// @notice Executa uma ação vinculada a `(skillId, skillHash)` com verificação fail-closed em `PinnedSkillRegistry`.
+    /// @dev Rejeita antes de mutar `lastNonce` e antes de invocar `IChatModel.chat(prompt)` caso o skill
+    ///      não esteja pinado, esteja revogado (incluindo timelock de 48h expirado) ou apresente hash divergente.
+    function executeAction(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
+        bytes calldata prompt,
+        bytes calldata signature,
+        bytes calldata pubkey,
+        bytes32 signatureScheme,
+        bytes32 skillId,
+        bytes32 skillHash
+    ) external returns (GateResult memory result) {
+        bytes32 signerKey = keccak256(abi.encodePacked(signatureScheme, pubkey));
+
+        // 1. Verificação única do plano de segurança (M1: antes de qualquer verificador ou chat())
+        {
+            (bool allowed, bytes32 safetyReason) =
+                safetyPlane.evaluateAction(proposalHash, modelId, signerKey);
+            if (!allowed) {
+                return _rejected(safetyReason);
+            }
+        }
+
+        // 2. Verificação de assinatura sobre digest vinculando `skillId` e `skillHash`
+        {
+            bytes32 messageHash =
+                computeMessageHash(proposalHash, modelId, nonce, prompt, skillId, skillHash);
+            (bool validSig, bytes32 verifyReason) =
+                _verifySignature(messageHash, signature, pubkey, signatureScheme);
+            if (!validSig) {
+                return _rejected(verifyReason);
+            }
+        }
+
+        // 3. Verificação monotônica de nonce por signatário + esquema
+        if (nonce <= lastNonce[signerKey]) {
+            return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
+        }
+
+        // 4. Verificação fail-closed do skill pinado em PinnedSkillRegistry (antes de mutar nonce ou chamar chat())
+        {
+            (bool skillValid, bytes32 skillReason) = _verifySkill(skillId, skillHash);
+            if (!skillValid) {
+                return _rejected(skillReason);
+            }
+        }
+
+        // 5. Resolução do modelo via ModelRegistry
+        address modelAddr = modelRegistry.resolve(modelId);
+        if (modelAddr == address(0)) {
+            return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
+        }
+
+        // 6. Registro do nonce monotônico e invocação de IChatModel.chat(bytes)
+        lastNonce[signerKey] = nonce;
+        IChatModel.Answer memory answer = IChatModel(modelAddr).chat(prompt);
+
+        // 7. Ancoragem do recibo (ReceiptAnchored)
+        bytes32 replyHash = keccak256(answer.reply);
+        bytes32 receiptHash = keccak256(
+            abi.encode(
+                proposalHash,
+                modelId,
+                nonce,
+                answer.seed,
+                replyHash,
+                gateVersion,
+                policyId,
+                signatureScheme,
+                skillId,
+                skillHash
+            )
+        );
+
+        // O evento ReceiptAnchored depende de answer.seed e answer.reply retornados por IChatModel.chat (view),
+        // e lastNonce já foi atualizado antes da chamada externa.
+        // forge-lint: disable-next-line(reentrancy-events)
+        emit ReceiptAnchored(
+            receiptHash,
+            proposalHash,
+            modelId,
+            answer.seed,
+            replyHash,
+            gateVersion,
+            policyId,
+            signatureScheme
+        );
+
+        if (address(receiptAnchor) != address(0)) {
+            (uint64 anchoredSeq, bytes32 parentHash, bytes32 newMmrRoot) =
+                receiptAnchor.anchorReceipt(receiptHash, modelId, answer.seed);
+            assert(
+                anchoredSeq > 0 && newMmrRoot != bytes32(0)
+                    && (anchoredSeq == 1 || parentHash != bytes32(0))
+            );
+        }
+
+        return GateResult({
+            approved: true,
+            reasonCode: ReasonCodes.APPROVED,
+            receiptHash: receiptHash,
+            chatSeed: answer.seed,
+            replyHash: replyHash,
+            reply: answer.reply
+        });
+    }
+
     /// @notice Executa uma ação tipada (`CHAT` ou `TOOL_CALL`) aplicando verificação fail-closed de skill pinado para `TOOL_CALL`.
-    /// @dev Para `ActionType.TOOL_CALL`, consulta `pinnedSkillRegistry.verifySkill(dappName, skillHash)` e exige
-    ///      `bytes32("APPROVED")` e `skillHash != bytes32(0)`; caso contrário rejeita em modo fail-closed com o
-    ///      código exato retornado (`REJECTED_UNPINNED_SKILL`, `REJECTED_REVOKED_SKILL` ou
-    ///      `REJECTED_SKILL_HASH_MISMATCH`) sem consumir nonce nem invocar `IChatModel.chat()`.
+    /// @dev Para `ActionType.TOOL_CALL`, exige `skillHash != bytes32(0)` e `pinnedSkillRegistry.isPinned(dappName, skillHash)`;
+    ///      caso contrário retorna `REJECTED_UNPINNED_SKILL` sem consumir nonce nem invocar `IChatModel.chat()`.
     function executeTypedAction(TypedActionRequest calldata req)
         external
         returns (TypedGateResult memory result)
@@ -483,6 +584,14 @@ contract ActionGate {
                 _verifySignature(messageHash, req.signature, req.pubkey, req.signatureScheme);
             if (!validSig) {
                 return _rejectedTyped(verifyReason);
+            }
+        }
+
+        // 2.5 Endurecimento por decaimento monotônico de confiança (após SafetyPlane e assinatura, antes de nonce/chat)
+        {
+            (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
+            if (!trustOk) {
+                return _rejectedTyped(trustReason);
             }
         }
 
@@ -585,26 +694,8 @@ contract ActionGate {
         });
     }
 
-    function _verifyTrustDecay(bytes32 signerKey)
-        internal
-        view
-        returns (bool valid, bytes32 reasonCode)
-    {
-        TrustRecord memory rec = signerTrustRecords[signerKey];
-        if (!rec.exists) {
-            return (false, ReasonCodes.REJECTED_INSUFFICIENT_TRUST);
-        }
-        uint256 effectiveTrust = getEffectiveTrust(signerKey);
-        if (effectiveTrust < minEffectiveTrust) {
-            return (false, ReasonCodes.REJECTED_INSUFFICIENT_TRUST);
-        }
-        return (true, ReasonCodes.APPROVED);
-    }
-
-    /// @dev Verifica em modo fail-closed o estado do pin e a correspondência de `skillHash` para `ActionType.TOOL_CALL`
-    ///      via `pinnedSkillRegistry.verifySkill(dappName, skillHash)`. Se o código retornado for diferente de
-    ///      `bytes32("APPROVED")`, rejeita com o código exato (`REJECTED_UNPINNED_SKILL`, `REJECTED_REVOKED_SKILL` ou
-    ///      `REJECTED_SKILL_HASH_MISMATCH`). Ações diferentes de `TOOL_CALL` não exigem pin de skill.
+    /// @dev Verifica em modo fail-closed o pin de skill para ações `ActionType.TOOL_CALL`.
+    ///      Delega a `_verifySkill(keccak256(bytes(dappName)), skillHash)`. Ações diferentes de `TOOL_CALL` não exigem pin.
     function _verifySkillPin(
         ActionType actionType,
         string calldata dappName,
@@ -616,16 +707,55 @@ contract ActionGate {
         if (bytes(dappName).length == 0) {
             return (false, ReasonCodes.REJECTED_UNPINNED_SKILL);
         }
+        return _verifySkill(keccak256(bytes(dappName)), skillHash);
+    }
+
+    /// @dev Verifica em modo fail-closed `(skillId, skillHash)` no `PinnedSkillRegistry`.
+    ///      Rejeita caso o registro não esteja configurado, possua código vazio ou reverta em `verifySkill`.
+    function _verifySkill(bytes32 skillId, bytes32 skillHash)
+        internal
+        view
+        returns (bool valid, bytes32 reasonCode)
+    {
         address registryAddr = address(pinnedSkillRegistry);
         if (registryAddr == address(0) || registryAddr.code.length == 0) {
             return (false, ReasonCodes.REJECTED_UNPINNED_SKILL);
         }
-        try pinnedSkillRegistry.verifySkill(dappName, skillHash) returns (bytes32 verifyCode) {
-            if (verifyCode != ReasonCodes.SKILL_APPROVED) {
-                return (false, verifyCode);
+        try pinnedSkillRegistry.verifySkill(skillId, skillHash) returns (
+            bool allowed, bytes32 registryReason
+        ) {
+            if (!allowed) {
+                return (
+                    false,
+                    registryReason == bytes32(0)
+                        ? ReasonCodes.REJECTED_UNPINNED_SKILL
+                        : registryReason
+                );
             }
             if (skillHash == bytes32(0)) {
                 return (false, ReasonCodes.REJECTED_SKILL_HASH_MISMATCH);
+            }
+            return (true, ReasonCodes.APPROVED);
+        } catch {
+            return (false, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        }
+    }
+
+    /// @dev Valida `(skillId, skillHash)` em modo fail-closed no `AegisPolicyRegistry` resolvido.
+    function _verifyAegisSkill(bytes32 skillId, bytes32 skillHash)
+        internal
+        view
+        returns (bool allowed, bytes32 reasonCode)
+    {
+        AegisPolicyRegistry registry = resolvePolicyRegistry();
+        address registryAddr = address(registry);
+        if (registryAddr == address(0) || registryAddr.code.length == 0) {
+            return (false, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        }
+
+        try registry.verifySkill(skillId, skillHash) returns (bool ok, bytes32 reason) {
+            if (!ok) {
+                return (false, reason == bytes32(0) ? ReasonCodes.REJECTED_UNPINNED_SKILL : reason);
             }
             return (true, ReasonCodes.APPROVED);
         } catch {

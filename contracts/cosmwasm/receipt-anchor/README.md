@@ -1,6 +1,6 @@
 # `ReceiptAnchor` — Protótipo 2 (Integração 5: `x/feepay` Arkhe–Juno, Esquema v1.3 / Documentação v1.5)
 
-Contrato CosmWasm responsável por ancorar recibos imutáveis de proveniência/execução gerados em cadeias Arkhe na rede **Juno**, utilizando o módulo nativo `x/feepay` para patrocínio de taxas de gás (*gasless relayer execution* com `--fees 0ujuno`).
+Contrato CosmWasm responsável por ancorar recibos imutáveis de execução do `ActionGate` na rede **Juno**, utilizando o módulo nativo `x/feepay` para patrocínio de taxas de gás (`--fees 0ujuno` com `wallet_limit = 100`), verificação estrita `is_low_s` (`REJECTED_HIGH_S_SIGNATURE`) antes de `secp256k1_verify`, rate limiting por emissor (`REJECTED_RATE_LIMIT_EXCEEDED`), allowlist de relayers (`REJECTED_UNAUTHORIZED_RELAYER`), encadeamento monotônico (`sequence`, `parent_hash`, `mmr_root` Keccak-256 compatível com `WormGraphReceiptAnchor.sol`) e um hook inativo para futura ativação do Axelar GMP via governança sem migração de estado.
 
 ## Arquitetura e Interface do Contrato (v1.3)
 
@@ -103,28 +103,24 @@ cargo build --release --target wasm32-unknown-unknown --lib
 
 ---
 
-## Registro e Operação no Módulo `x/feepay` (Juno)
+## Implantação na Juno e Registro no `x/feepay` (`wallet_limit = 100`)
 
-> Substitua as variáveis de ambiente abaixo pelos valores da sua rede Juno (`uni-6` em testnet ou `juno-1` em mainnet).
+Utilize o script [`scripts/deploy_juno_feepay.sh`](./scripts/deploy_juno_feepay.sh) para publicar o contrato na testnet Juno (`uni-7`) ou mainnet (`juno-1`), registrá-lo no módulo `x/feepay` e impor explicitamente `wallet_limit = 100` via `junod tx feepay update-wallet-limit`:
 
 ```bash
-export JUNO_CHAIN_ID="uni-6"
-export JUNO_NODE="https://rpc.uni.junonetwork.io:443"
-export ADMIN_KEY="arkhe-admin"
-export RELAYER_KEY="arkhe-relayer"
-export ADMIN_ADDR="$(junod keys show "$ADMIN_KEY" -a)"
-export RELAYER_ADDR="$(junod keys show "$RELAYER_KEY" -a)"
-export EMITTER_PUBKEY_HEX="0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+# Simulação local (dry-run)
+./scripts/deploy_juno_feepay.sh --dry-run
+
+# Implantação na testnet Juno (uni-7)
+JUNO_CHAIN_ID=uni-7 \
+JUNO_NODE="https://rpc.uni.junonetwork.io:443" \
+ADMIN_KEY="arkhe-admin" \
+RELAYER_ADDR="juno1..." \
+EMITTER_PUBKEY_HEX="0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798" \
+./scripts/deploy_juno_feepay.sh
 ```
 
-### 1. Publicar e Instanciar o Contrato
-```bash
-# Enviar o bytecode WASM
-junod tx wasm store artifacts/receipt_anchor.wasm \
-  --from "$ADMIN_KEY" \
-  --chain-id "$JUNO_CHAIN_ID" \
-  --node "$JUNO_NODE" \
-  --gas auto --gas-adjustment 1.3 --gas-prices 0.025ujunox -y
+Comandos individuais de atualização do limite por carteira e execução patrocinada:
 
 # Instanciar definindo admin, allowlist de relayers e allowlist de emissores ActionGate
 export CODE_ID="<CODE_ID_RETORNADO>"
@@ -165,30 +161,21 @@ junod tx feepay update-wallet-limit "$CONTRACT_ADDR" 100 \
 
 ### 3. Financiar o Saldo Patrocinador do Contrato (`x/feepay fund`)
 ```bash
-# Deposita fundos na carteira patrocinadora vinculada ao contrato no módulo x/feepay
-junod tx feepay fund "$CONTRACT_ADDR" 10000000ujunox \
+# Imposição explícita de wallet_limit = 100 em testnet (uni-7) e mainnet (juno-1)
+junod tx feepay update-wallet-limit "$CONTRACT_ADDR" 100 \
   --from "$ADMIN_KEY" \
-  --chain-id "$JUNO_CHAIN_ID" \
+  --chain-id uni-7 \
   --node "$JUNO_NODE" \
   --gas auto --gas-adjustment 1.3 --gas-prices 0.025ujunox -y
-```
 
-### 4. Executar `anchor_receipt` com Taxa Zero (`--fees 0ujuno`)
-```bash
+# Execução patrocinada (gasless) pelo relayer off-chain (anchor_relayer.py)
 junod tx wasm execute "$CONTRACT_ADDR" \
-  '{"anchor_receipt":{"source_chain":"arkhe-mainnet","receipt_hash":"0x9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","timestamp":1765000000,"emitter_address":"0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","signature":"<ASSINATURA_COMPACTA_ECDSA_SECP256K1_64_BYTES_LOW_S_EM_BASE64>"}}' \
+  '{"anchor_receipt":{"source_chain":"arkhe-mainnet","receipt_hash":"0x...","timestamp":1765000000,"emitter_address":"0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","signature":"<BASE64>"}}' \
   --from "$RELAYER_KEY" \
-  --chain-id "$JUNO_CHAIN_ID" \
+  --chain-id uni-7 \
   --node "$JUNO_NODE" \
   --gas 250000 \
   --fees 0ujuno -y
-```
-
-### 5. Consultar Recibo Ancorado
-```bash
-junod query wasm contract-state smart "$CONTRACT_ADDR" \
-  '{"get_receipt":{"receipt_hash":"0x9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}}' \
-  --node "$JUNO_NODE"
 ```
 
 ---

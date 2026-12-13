@@ -65,9 +65,6 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      FOUNDRY_VERSION: v1.10.1
-      FOUNDRY_SHA256: 577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc
     steps:
       - name: Checkout repository with pinned AGIEVM submodules
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -75,16 +72,8 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
-      - name: Install SHA-256 verified Foundry
-        run: |
-          set -euo pipefail
-          curl --fail --location --silent --show-error --retry 3 \
-            "https://github.com/foundry-rs/foundry/releases/download/${FOUNDRY_VERSION}/foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz" \
-            -o /tmp/foundry.tar.gz
-          echo "${FOUNDRY_SHA256}  /tmp/foundry.tar.gz" | sha256sum -c -
-          mkdir -p "${HOME}/.local/bin"
-          tar -xzf /tmp/foundry.tar.gz -C "${HOME}/.local/bin" forge cast anvil
-          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+      - name: Setup registry-pinned Foundry
+        uses: ./.github/actions/setup-foundry
 
       - name: Run M4 Arbitrum Sepolia replay() fork verification
         working-directory: contracts/agievm

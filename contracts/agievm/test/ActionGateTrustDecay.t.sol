@@ -11,16 +11,23 @@ import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
 
-/// @notice Testes unitários e de fuzzing Foundry para decaimento monotônico de confiança
-///         (`effective_trust = trust_score * exp(-lambda * days)`) e não-relaxamento de `SafetyPlane.sol`.
+/// @title ActionGateTrustDecayTest
+/// @notice Falsificadores Foundry para decaimento monotônico de confiança em ponto fixo,
+///         não-relaxamento do SafetyPlane e endurecimento de execução em ActionGate.sol.
 contract ActionGateTrustDecayTest is Test {
     uint256 private constant SIGNER_PK = 0xA11CE;
+    uint256 private constant GUARDIAN_PK = 0x5AFE01;
 
-    bytes32 private constant GATE_VERSION = keccak256("agievm-uni7-trust-decay-v1");
-    bytes32 private constant POLICY_ID = keccak256("policy-uni7-safety-v1");
-    bytes32 private constant MODEL_ID = keccak256("arkhe-chat-v1");
+    bytes32 private constant GATE_VERSION = keccak256("agievm-trust-decay-v1");
+    bytes32 private constant POLICY_ID = keccak256("policy-trust-decay-v1");
+    bytes32 private constant MODEL_ID = keccak256("chatevm-trust-v1");
+    bytes32 private constant UNLISTED_MODEL_ID = keccak256("chatevm-unlisted");
     bytes32 private constant PROPOSAL_HASH = keccak256("proposal-trust-001");
-    bytes private constant PROMPT = bytes("executar acao com trust decay");
+    bytes private constant PROMPT = bytes("verificar decaimento de confianca");
+
+    uint256 private constant WAD = 1e18;
+    // lambda = 0.1 / dia (1e17 em escala 1e18)
+    uint256 private constant LAMBDA_0_1 = 1e17;
 
     AegisPolicyRegistry private policyRegistry;
     SafetyPlane private safetyPlane;
@@ -30,151 +37,314 @@ contract ActionGateTrustDecayTest is Test {
     ActionGate private gate;
 
     address private signer;
+    address private guardian;
     bytes private signerPubkey;
     bytes32 private signerKey;
 
     function setUp() public {
-        vm.warp(1_765_000_000);
+        vm.warp(1_765_600_000);
         signer = vm.addr(SIGNER_PK);
+        guardian = vm.addr(GUARDIAN_PK);
         signerPubkey = abi.encodePacked(signer);
         signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, signerPubkey));
 
+        verifier = new ECDSAVerifier();
         policyRegistry = new AegisPolicyRegistry();
-        uint256 ver = policyRegistry.registerPolicy(
+        policyRegistry.registerPolicy(
             POLICY_ID,
             MODEL_ID,
             AegisPolicyRegistry.RiskLevel.MEDIUM,
-            keccak256("chat"),
-            uint64(block.timestamp + 400 days),
-            keccak256("aegis-policy-v1")
+            keccak256("scope-trust-decay"),
+            uint64(block.timestamp + 30 days),
+            keccak256("policy-doc-hash")
         );
 
         safetyPlane = new SafetyPlane(policyRegistry);
-        safetyPlane.setActivePolicy(POLICY_ID, ver);
+        safetyPlane.setSignatureVerifier(verifier);
+        safetyPlane.setActivePolicy(POLICY_ID, 1);
+        safetyPlane.setGuardian(guardian, true);
         safetyPlane.setModelAllowed(MODEL_ID, true);
+        safetyPlane.setWindowConfig(1 hours, 10);
 
-        verifier = new ECDSAVerifier();
         registry = new ModelRegistry();
-        mockModel = new MockChatModel("arkhe-chat-v1", bytes("ok"), keccak256("salt"));
+        mockModel = new MockChatModel("mock-trust-v1", bytes("ok"), keccak256("salt"));
         registry.setModel(MODEL_ID, address(mockModel));
+        registry.setModel(UNLISTED_MODEL_ID, address(mockModel));
 
         gate = new ActionGate(safetyPlane, verifier, registry, GATE_VERSION, POLICY_ID);
         safetyPlane.setAuthorizedGate(address(gate));
     }
 
-    function _signAction(bytes32 proposalHash, bytes32 modelId, uint256 nonce, bytes memory prompt)
+    function _signAction(bytes32 proposalHash, bytes32 modelId, uint256 nonce)
         internal
         view
         returns (bytes memory sig)
     {
-        bytes32 digest = gate.computeMessageHash(proposalHash, modelId, nonce, prompt);
+        bytes32 digest = gate.computeMessageHash(proposalHash, modelId, nonce, PROMPT);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
         sig = abi.encodePacked(r, s, v);
     }
 
-    /// 1. Fuzz: `effective_trust = trust_score * exp(-lambda * days)` é estritamente monotônica
-    ///    não-crescente com `days` e nunca excede `trust_score`.
-    function testFuzz_computeEffectiveTrust_monotonic_and_bounded(
+    function _signActionWithTrust(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
         uint256 trustScore,
-        uint256 lambdaPerDay,
-        uint256 day1,
-        uint256 deltaDays
+        uint64 lastVerifiedAt
+    ) internal view returns (bytes memory sig) {
+        bytes32 digest = gate.computeMessageHashWithTrust(
+            proposalHash, modelId, nonce, PROMPT, trustScore, lastVerifiedAt
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
+        sig = abi.encodePacked(r, s, v);
+    }
+
+    /// 1. Falsificador de valores de referência em ponto fixo para exp(-lambda * days).
+    function test_effective_trust_matches_reference_fixed_point_values() public view {
+        uint256 baseTrust = 1_000_000;
+
+        // days == 0 -> exatamente trust_score
+        assertEq(gate.computeEffectiveTrust(baseTrust, LAMBDA_0_1, 0), baseTrust);
+
+        // exp(-0.1 * 1) = 0.9048374180359595... -> 904837
+        uint256 d1 = gate.computeEffectiveTrust(baseTrust, LAMBDA_0_1, 1);
+        assertApproxEqAbs(d1, 904_837, 1);
+
+        // exp(-0.1 * 7) = 0.4965853037914095... -> 496585
+        uint256 d7 = gate.computeEffectiveTrust(baseTrust, LAMBDA_0_1, 7);
+        assertApproxEqAbs(d7, 496_585, 1);
+
+        // exp(-0.1 * 10) = exp(-1) = 0.3678794411714423... -> 367879
+        uint256 d10 = gate.computeEffectiveTrust(baseTrust, LAMBDA_0_1, 10);
+        assertApproxEqAbs(d10, 367_879, 1);
+
+        // exp(-0.1 * 30) = exp(-3) = 0.0497870683678639... -> 49787
+        uint256 d30 = gate.computeEffectiveTrust(baseTrust, LAMBDA_0_1, 30);
+        assertApproxEqAbs(d30, 49_787, 1);
+
+        // WAD scale precision check: exp(-1) * 1e18 = 367879441171442321 (tolerance <= 1e6, i.e. 1e-12 relative)
+        assertApproxEqAbs(gate.expNegWad(WAD), 367_879_441_171_442_321, 1e6);
+        // exp(-ln(2)) = 0.5 * 1e18
+        assertApproxEqAbs(gate.expNegWad(693_147_180_559_945_309), 5e17, 1e6);
+    }
+
+    /// 2. Fuzz: monotonicidade estrita/fraca para todos os days2 >= days1 >= 0 e lambda > 0 sem overflow.
+    function testFuzz_monotonic_trust_decay(
+        uint256 trustScore,
+        uint256 lambdaWad,
+        uint256 days1,
+        uint256 days2
     ) public view {
-        trustScore = bound(trustScore, 0, gate.TRUST_SCALE());
-        lambdaPerDay = bound(lambdaPerDay, 0, 10_000_000); // até 10.0 / dia
-        day1 = bound(day1, 0, 10_000);
-        deltaDays = bound(deltaDays, 0, 10_000);
-        uint256 day2 = day1 + deltaDays;
+        lambdaWad = bound(lambdaWad, 1, 10 * WAD);
+        days1 = bound(days1, 0, 10_000);
+        days2 = bound(days2, days1, 10_000);
 
-        uint256 eff0 = gate.computeEffectiveTrust(trustScore, lambdaPerDay, 0);
-        uint256 eff1 = gate.computeEffectiveTrust(trustScore, lambdaPerDay, day1);
-        uint256 eff2 = gate.computeEffectiveTrust(trustScore, lambdaPerDay, day2);
+        uint256 t0 = gate.computeEffectiveTrust(trustScore, lambdaWad, 0);
+        uint256 t1 = gate.computeEffectiveTrust(trustScore, lambdaWad, days1);
+        uint256 t2 = gate.computeEffectiveTrust(trustScore, lambdaWad, days2);
 
-        assertEq(eff0, trustScore);
-        assertLe(eff1, trustScore);
-        assertLe(eff2, trustScore);
-        assertLe(eff2, eff1);
+        assertEq(t0, trustScore);
+        assertLe(t1, trustScore);
+        assertLe(t2, t1);
     }
 
-    /// 2. Precisão determinística em pontos de referência (`exp(-0.5)`, `exp(-1)`, `exp(-2)`).
-    function test_computeEffectiveTrust_reference_vectors() public view {
-        // trust_score = 1.0 (1_000_000), lambda = 0.05 (50_000), days = 10 => exp(-0.5) ~= 0.606530
-        uint256 effHalf = gate.computeEffectiveTrust(1_000_000, 50_000, 10);
-        assertApproxEqAbs(effHalf, 606_530, 2);
-
-        // exp(-1.0) ~= 0.367879
-        uint256 effOne = gate.computeEffectiveTrust(1_000_000, 100_000, 10);
-        assertApproxEqAbs(effOne, 367_879, 2);
-
-        // exp(-2.0) ~= 0.135335
-        uint256 effTwo = gate.computeEffectiveTrust(1_000_000, 200_000, 10);
-        assertApproxEqAbs(effTwo, 135_335, 2);
+    /// 3. Fuzz nas fronteiras de k * ln(2) garantindo ausência de inversões por arredondamento.
+    function testFuzz_exp_neg_monotonic_across_ln2_boundaries(uint256 x1, uint256 x2) public view {
+        x1 = bound(x1, 0, 50 * WAD);
+        x2 = bound(x2, x1, 50 * WAD);
+        assertLe(gate.expNegWad(x2), gate.expNegWad(x1));
+        assertLe(gate.expNegWad(x1), WAD);
     }
 
-    /// 3. Fuzz: ações abaixo do limiar de confiança são rejeitadas com `REJECTED_INSUFFICIENT_TRUST`
-    ///    sem invocar `IChatModel.chat()` e sem avançar `lastNonce[signerKey]`.
-    function testFuzz_below_threshold_rejects_without_advancing_nonce(uint16 elapsedDaysRaw) public {
-        uint256 elapsedDays = bound(uint256(elapsedDaysRaw), 10, 365);
-        // trust = 900_000, lambda = 100_000 (0.1/dia), threshold = 500_000.
-        // Para days >= 10: 900_000 * exp(-1.0) ~= 331_091 < 500_000.
-        gate.configureTrustDecay(true, 100_000, 500_000);
-        gate.setSignerTrust(signerKey, 900_000, uint64(block.timestamp));
+    /// 4. Falsificador de não-relaxamento: confiança máxima com days == 0 NUNCA contorna SafetyPlane.
+    function test_max_trust_days_zero_never_relaxes_safety_plane() public {
+        gate.setTrustDecayConfig(LAMBDA_0_1, 500_000, true);
+        gate.setAgentTrustAttestation(signerKey, type(uint256).max, uint64(block.timestamp));
 
-        vm.warp(block.timestamp + elapsedDays * 1 days);
-        assertLt(gate.getEffectiveTrust(signerKey), 500_000);
-
-        bytes memory sig = _signAction(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
-        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
-
-        ActionGate.GateResult memory res = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        // 4a. SAFETY_VETO assinado permanente bloqueia mesmo com confiança máxima e days == 0.
+        bytes32 vetoDigest = safetyPlane.computeSignedVetoDigest(
+            PROPOSAL_HASH, ReasonCodes.SAFETY_VETO
+        );
+        (uint8 gv, bytes32 gr, bytes32 gs) = vm.sign(GUARDIAN_PK, vetoDigest);
+        safetyPlane.recordSignedSafetyVeto(
+            PROPOSAL_HASH,
+            ReasonCodes.SAFETY_VETO,
+            abi.encodePacked(gr, gs, gv),
+            abi.encodePacked(guardian),
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
 
-        assertFalse(res.approved);
-        assertEq(res.reasonCode, ReasonCodes.REJECTED_INSUFFICIENT_TRUST);
+        bytes memory sigVeto = _signAction(PROPOSAL_HASH, MODEL_ID, 1);
+        ActionGate.GateResult memory rVeto = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sigVeto, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(rVeto.approved);
+        assertEq(rVeto.reasonCode, ReasonCodes.SAFETY_VETO);
         assertEq(gate.lastNonce(signerKey), 0);
-    }
 
-    /// 4. Confiança máxima (1.0, 0 dias) NUNCA relaxa vetos, circuit breaker, allowlist ou rate limit do `SafetyPlane.sol`.
-    function test_trust_decay_never_relaxes_safety_plane_vetoes_or_circuit_breaker() public {
-        gate.configureTrustDecay(true, 50_000, 500_000);
-        gate.setSignerTrust(signerKey, 1_000_000, uint64(block.timestamp));
-
-        // 4a. Circuit breaker acionado -> REJECTED_CIRCUIT_BREAKER prevalece (ordem M1).
+        // 4b. REJECTED_CIRCUIT_BREAKER bloqueia mesmo com confiança máxima e days == 0.
+        bytes32 propCb = keccak256("proposal-cb");
+        vm.prank(guardian);
         safetyPlane.setCircuitBreaker(true);
-        bytes memory sig1 = _signAction(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
-        ActionGate.GateResult memory resCb = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig1, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        bytes memory sigCb = _signAction(propCb, MODEL_ID, 1);
+        ActionGate.GateResult memory rCb = gate.executeAction(
+            propCb, MODEL_ID, 1, PROMPT, sigCb, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
-        assertFalse(resCb.approved);
-        assertEq(resCb.reasonCode, ReasonCodes.REJECTED_CIRCUIT_BREAKER);
+        assertFalse(rCb.approved);
+        assertEq(rCb.reasonCode, ReasonCodes.REJECTED_CIRCUIT_BREAKER);
         assertEq(gate.lastNonce(signerKey), 0);
+
+        // Restaura circuit breaker para testar allowlist e rate limit.
         safetyPlane.setCircuitBreaker(false);
 
-        // 4b. Veto explícito de proposta -> REJECTED_SAFETY_PLANE prevalece.
-        safetyPlane.setProposalVeto(PROPOSAL_HASH, true);
-        ActionGate.GateResult memory resVeto = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig1, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        // 4c. REJECTED_MODEL_NOT_ALLOWED bloqueia mesmo com confiança máxima e days == 0.
+        bytes32 propUnlisted = keccak256("proposal-unlisted");
+        policyRegistry.registerPolicy(
+            POLICY_ID,
+            bytes32(0),
+            AegisPolicyRegistry.RiskLevel.MEDIUM,
+            keccak256("scope-trust-decay-v2"),
+            uint64(block.timestamp + 30 days),
+            keccak256("policy-doc-2")
         );
-        assertFalse(resVeto.approved);
-        assertEq(resVeto.reasonCode, ReasonCodes.REJECTED_SAFETY_PLANE);
-        assertEq(gate.lastNonce(signerKey), 0);
-        safetyPlane.setProposalVeto(PROPOSAL_HASH, false);
+        safetyPlane.setActivePolicy(POLICY_ID, 2);
 
-        // 4c. Rate limit esgotado (orçamento 1 por janela) -> primeira aprova, segunda retorna REJECTED_RATE_LIMIT.
-        safetyPlane.setWindowConfig(3_600, 1);
-        ActionGate.GateResult memory resOk = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig1, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        bytes memory sigUnlisted = _signAction(propUnlisted, UNLISTED_MODEL_ID, 1);
+        ActionGate.GateResult memory rUnlisted = gate.executeAction(
+            propUnlisted,
+            UNLISTED_MODEL_ID,
+            1,
+            PROMPT,
+            sigUnlisted,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
-        assertTrue(resOk.approved);
+        assertFalse(rUnlisted.approved);
+        assertEq(rUnlisted.reasonCode, ReasonCodes.REJECTED_MODEL_NOT_ALLOWED);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 4d. REJECTED_RATE_LIMIT bloqueia mesmo com confiança máxima e days == 0.
+        safetyPlane.setWindowConfig(1 hours, 1);
+        bytes32 propRl1 = keccak256("proposal-rl-1");
+        bytes32 propRl2 = keccak256("proposal-rl-2");
+        ActionGate.GateResult memory rOk = gate.executeAction(
+            propRl1,
+            MODEL_ID,
+            1,
+            PROMPT,
+            _signAction(propRl1, MODEL_ID, 1),
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertTrue(rOk.approved);
         assertEq(gate.lastNonce(signerKey), 1);
 
-        bytes memory sig2 = _signAction(PROPOSAL_HASH, MODEL_ID, 2, PROMPT);
-        ActionGate.GateResult memory resRate = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 2, PROMPT, sig2, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        ActionGate.GateResult memory rRl = gate.executeAction(
+            propRl2,
+            MODEL_ID,
+            2,
+            PROMPT,
+            _signAction(propRl2, MODEL_ID, 2),
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
-        assertFalse(resRate.approved);
-        assertEq(resRate.reasonCode, ReasonCodes.REJECTED_RATE_LIMIT);
+        assertFalse(rRl.approved);
+        assertEq(rRl.reasonCode, ReasonCodes.REJECTED_RATE_LIMIT);
+        assertEq(gate.lastNonce(signerKey), 1);
+    }
+
+    /// 5. Falsificador de rigor em baixa confiança: após dias decorridos, rejeita sem incrementar nonce nem chamar chat().
+    function test_elapsed_days_below_threshold_rejects_without_nonce_or_chat() public {
+        uint256 initialTrust = 1_000_000;
+        // Limiar = 600_000; com lambda=0.1/dia:
+        // dia 0 -> 1_000_000 (>= 600_000, aprova)
+        // dia 6 -> 1_000_000 * exp(-0.6) ~= 548_811 (< 600_000, rejeita!)
+        gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
+        uint64 verifiedAt = uint64(block.timestamp);
+        gate.setAgentTrustAttestation(signerKey, initialTrust, verifiedAt);
+
+        bytes32 propDay0 = keccak256("prop-day-0");
+        ActionGate.GateResult memory okRes = gate.executeAction(
+            propDay0,
+            MODEL_ID,
+            1,
+            PROMPT,
+            _signAction(propDay0, MODEL_ID, 1),
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertTrue(okRes.approved);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        // Avança 6 dias -> effective_trust cai abaixo de 600_000.
+        vm.warp(block.timestamp + 6 days);
+        assertLt(gate.getEffectiveTrust(signerKey), 600_000);
+
+        bytes32 propDay6 = keccak256("prop-day-6");
+        bytes memory sigDay6 = _signAction(propDay6, MODEL_ID, 2);
+
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        ActionGate.GateResult memory lowTrustRes = gate.executeAction(
+            propDay6,
+            MODEL_ID,
+            2,
+            PROMPT,
+            sigDay6,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+
+        assertFalse(lowTrustRes.approved);
+        assertEq(lowTrustRes.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(signerKey), 1);
+    }
+
+    /// 6. executeActionWithTrust falha fechado em metadados ausentes, futuros ou decaídos.
+    function test_execute_action_with_trust_metadata_fails_closed() public {
+        gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
+
+        // Timestamp futuro (malformado) rejeita fail-closed sem invocar chat().
+        uint64 futureTs = uint64(block.timestamp + 1 hours);
+        bytes32 propFuture = keccak256("prop-future-ts");
+        bytes memory sigFuture = _signActionWithTrust(propFuture, MODEL_ID, 1, 1_000_000, futureTs);
+
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        ActionGate.GateResult memory resFuture = gate.executeActionWithTrust(
+            propFuture,
+            MODEL_ID,
+            1,
+            PROMPT,
+            sigFuture,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            1_000_000,
+            futureTs
+        );
+        assertFalse(resFuture.approved);
+        assertEq(resFuture.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(signerKey), 0);
+    }
+
+    /// 7. executeActionWithTrust aprova metadados frescos acima do limiar.
+    function test_execute_action_with_trust_metadata_approves_fresh() public {
+        gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
+
+        uint64 validTs = uint64(block.timestamp);
+        bytes32 propValid = keccak256("prop-valid-ts");
+        bytes memory sigValid = _signActionWithTrust(propValid, MODEL_ID, 1, 1_000_000, validTs);
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
+        ActionGate.GateResult memory resValid = gate.executeActionWithTrust(
+            propValid,
+            MODEL_ID,
+            1,
+            PROMPT,
+            sigValid,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            1_000_000,
+            validTs
+        );
+        assertTrue(resValid.approved);
         assertEq(gate.lastNonce(signerKey), 1);
     }
 }

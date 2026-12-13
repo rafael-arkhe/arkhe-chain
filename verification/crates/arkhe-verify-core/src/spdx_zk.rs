@@ -1,5 +1,4 @@
-//! Real RISC Zero zkVM guest prover and receipt verifier for
-//! `arkhe/spdx23-obligations/v2-zk`.
+//! Real RISC Zero zkVM receipt verifier for `arkhe/spdx23-obligations/v2-zk`.
 //!
 //! Inside the reproducible RISC Zero guest ELF (`verification/spdx-zk-guest`):
 //! 1. Enforces strict input size caps (512 KiB SBOM, 16 MiB artifact).
@@ -12,14 +11,12 @@
 //!    `sbom_digest`, `artifact_digest`, and `policy_registry_digest` without
 //!    disclosing raw SBOM JSON or artifact bytes to the verifier.
 //!
-//! Proving is compute-intensive and must run asynchronously outside the
-//! synchronous `arkhe-kernel` admission path. Verification is fast, hardware-
-//! independent, and works on both native and `wasm32-unknown-unknown` targets.
+//! Proving is compute-intensive and lives exclusively in the separate
+//! `arkhe-spdx-prover` crate so it runs asynchronously outside the synchronous
+//! `arkhe-kernel` admission path. Verification is fast, hardware-independent,
+//! and works on both native and `wasm32-unknown-unknown` targets.
 
-use arkhe_core::formal_proof::{
-    LicenseInput, LicensePolicy, SignedLicensePolicyRegistry, ZkLicenseConfig, ZkSpdxPublicInputs,
-    ZkSpdxReceipt,
-};
+use arkhe_core::formal_proof::{LicensePolicy, ZkLicenseConfig, ZkSpdxPublicInputs, ZkSpdxReceipt};
 pub use arkhe_spdx_eval::{
     sign_policy_registry, sign_sbom_digest, verify_policy_registry, verify_sbom_issuer_signature,
     CHECKER_ZK,
