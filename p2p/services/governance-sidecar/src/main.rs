@@ -6,6 +6,7 @@ use governance_sidecar::{
 use rand::rngs::OsRng;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 #[derive(Deserialize)]
@@ -296,6 +297,36 @@ async fn main() {
         }
     };
     let pubkey_hex = engine.sidecar_pubkey_hex();
+    let _ = arkhe_observability::prometheus_handle();
+    metrics::describe_counter!(
+        "arkhe_governance_sidecar_requests_total",
+        "Total de requisições IPC processadas pelo governance-sidecar."
+    );
+    let metrics_addr: SocketAddr = std::env::var("GOVERNANCE_SIDECAR_METRICS_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:9107".into())
+        .parse()
+        .expect("GOVERNANCE_SIDECAR_METRICS_ADDR must be a valid SocketAddr");
+    let _metrics_task =
+        match arkhe_observability::spawn_metrics_http_server(metrics_addr, "governance-sidecar")
+            .await
+        {
+            Ok((addr, handle)) => {
+                tracing::info!(
+                    service = "governance-sidecar",
+                    metrics_addr = %addr,
+                    "Endpoint /metrics do governance-sidecar ativo"
+                );
+                Some(handle)
+            }
+            Err(err) => {
+                tracing::error!(
+                    service = "governance-sidecar",
+                    error = %err,
+                    "Erro ao iniciar endpoint /metrics do governance-sidecar"
+                );
+                None
+            }
+        };
     let server = match SidecarServer::bind(&socket_path, engine) {
         Ok(server) => server,
         Err(e) => {

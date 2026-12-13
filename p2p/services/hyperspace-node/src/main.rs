@@ -1,17 +1,17 @@
-use arkhe_health::{HealthRegistry, SyncHealthCheck};
 use hyperspace_node_service::consensus::MysticetiConsensusEngine;
 use hyperspace_node_service::health::{spawn_loopback_health_server, HyperspaceHealthState};
 use std::net::SocketAddr;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
 
 #[tokio::main]
 async fn main() {
     let telemetry = arkhe_telemetry::init("hyperspace-node", "info,hyperspace_node_service=info")
         .await
         .expect("falha ao inicializar telemetria do Hyperspace Node");
+    let _ = arkhe_observability::prometheus_handle();
+    metrics::describe_histogram!(
+        "hyperspace_message_duration_seconds",
+        "Latência de processamento de mensagens P2P do Hyperspace Node em segundos."
+    );
     tracing::info!(
         service = "hyperspace-node",
         "Iniciando serviço Arkhe Hyperspace Node"
@@ -55,10 +55,14 @@ async fn main() {
     if let Err(err) =
         arkhe_observability::spawn_metrics_http_server(metrics_addr, "hyperspace-node").await
     {
-        eprintln!("Hyperspace metrics listener error: {err}");
+        tracing::error!(
+            service = "hyperspace-node",
+            error = %err,
+            "Erro ao iniciar endpoint /metrics do Hyperspace Node"
+        );
     }
 
-    let engine = MysticetiConsensusEngine::new(node_id);
+    let engine = MysticetiConsensusEngine::new(node_id.clone());
     health_state.set_ready(true);
     tracing::info!(
         service = "hyperspace-node",
@@ -66,9 +70,16 @@ async fn main() {
         %bind_addr,
         "Motor de consenso Mysticeti DAG inicializado"
     );
-    if let Err(err) = engine.start(bind_addr).await {
-        health_state.set_ready(false);
-        tracing::error!(service = "hyperspace-node", error = %err, "Hyperspace node error");
-        std::process::exit(1);
+    let exit_code = match engine.start(bind_addr).await {
+        Ok(()) => 0,
+        Err(err) => {
+            health_state.set_ready(false);
+            tracing::error!(service = "hyperspace-node", error = %err, "Hyperspace node error");
+            1
+        }
+    };
+    arkhe_telemetry::shutdown(telemetry).await;
+    if exit_code != 0 {
+        std::process::exit(exit_code);
     }
 }

@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use arkhe_core::Digest32;
 use arkhe_inference_router::{AttestationProof, RoutedInferenceEnvelope, SemanticInferenceRouter};
@@ -83,9 +84,28 @@ impl OmniNodeServer {
         (router.current_inference_root(), router.chain_len())
     }
 
+    fn record_omninode_metrics(op: &'static str, ok: bool, elapsed: std::time::Duration) {
+        let status = if ok { "ok" } else { "error" };
+        let _ = arkhe_observability::prometheus_handle();
+        metrics::histogram!(
+            "omninode_request_duration_seconds",
+            "service" => "omninode",
+            "op" => op,
+            "status" => status,
+        )
+        .record(elapsed.as_secs_f64());
+        arkhe_observability::record_rpc_request("omninode", op, status, elapsed);
+    }
+
     pub async fn handle_request(&self, request: OmniNodeRequest) -> OmniNodeResponse {
+        let start = Instant::now();
+        let op = match &request {
+            OmniNodeRequest::PreviewNextRoot { .. } => "preview_next_root",
+            OmniNodeRequest::RouteInference { .. } => "route_inference",
+            OmniNodeRequest::ChainStatus => "chain_status",
+        };
         let mut router = self.router.lock().await;
-        match request {
+        let response = match request {
             OmniNodeRequest::PreviewNextRoot {
                 input_digest,
                 output_digest,
@@ -111,7 +131,10 @@ impl OmniNodeServer {
                 inference_root: router.current_inference_root(),
                 chain_len: router.chain_len(),
             },
-        }
+        };
+        let ok = !matches!(response, OmniNodeResponse::Error { .. });
+        Self::record_omninode_metrics(op, ok, start.elapsed());
+        response
     }
 
     /// Abre o `TcpListener` no endereço configurado (`0.0.0.0:{port}`).
@@ -137,6 +160,7 @@ impl OmniNodeServer {
                 Err(_) => break,
             };
             if read_bytes > MAX_REQUEST_BYTES {
+                Self::record_omninode_metrics("oversize", false, std::time::Duration::ZERO);
                 let resp = OmniNodeResponse::Error {
                     message: "Requisição excede o tamanho máximo permitido".to_string(),
                 };
@@ -155,9 +179,12 @@ impl OmniNodeServer {
 
             let response = match serde_json::from_str::<OmniNodeRequest>(trimmed) {
                 Ok(req) => server.handle_request(req).await,
-                Err(err) => OmniNodeResponse::Error {
-                    message: format!("Requisição JSON inválida: {err}"),
-                },
+                Err(err) => {
+                    Self::record_omninode_metrics("invalid_json", false, std::time::Duration::ZERO);
+                    OmniNodeResponse::Error {
+                        message: format!("Requisição JSON inválida: {err}"),
+                    }
+                }
             };
 
             match serde_json::to_string(&response) {
@@ -387,5 +414,27 @@ mod tests {
 
         let _ = tx.send(());
         server_task.await.expect("server join").expect("clean exit");
+    }
+
+    #[tokio::test]
+    async fn test_omninode_records_canonical_prometheus_metrics() {
+        let server = OmniNodeServer::new(ChunkStorage::new(), 0);
+        let resp = server.handle_request(OmniNodeRequest::ChainStatus).await;
+        assert!(matches!(resp, OmniNodeResponse::ChainStatus { .. }));
+
+        let rendered = arkhe_observability::prometheus_handle().render();
+        assert!(
+            rendered.contains("omninode_request_duration_seconds_bucket"),
+            "deve expor histograma omninode_request_duration_seconds:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("rpc_server_duration_seconds_bucket")
+                && rendered.contains("le=\"0.25\""),
+            "deve expor histograma rpc_server_duration_seconds com bucket 0.25s:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("rpc_requests_total") && rendered.contains("service=\"omninode\""),
+            "deve expor rpc_requests_total com label service=\"omninode\":\n{rendered}"
+        );
     }
 }

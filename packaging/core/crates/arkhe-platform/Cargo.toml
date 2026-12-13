@@ -8,23 +8,19 @@ publish = false
 [features]
 default = []
 http = [
+    "dep:arkhe-observability",
     "dep:axum",
-    "dep:axum-prometheus",
-    "dep:metrics",
-    "dep:metrics-exporter-prometheus",
 ]
 
 [dependencies]
 anyhow.workspace = true
+arkhe-observability = { path = "../../../../probes/arkhe-observability", default-features = false, features = ["axum"], optional = true }
 axum = { workspace = true, optional = true }
-axum-prometheus = { workspace = true, optional = true }
 chrono.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
 futures-util.workspace = true
 hex.workspace = true
-metrics = { workspace = true, optional = true }
-metrics-exporter-prometheus = { workspace = true, optional = true }
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 opentelemetry-otlp.workspace = true

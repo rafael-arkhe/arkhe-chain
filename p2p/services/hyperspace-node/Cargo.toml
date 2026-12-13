@@ -13,6 +13,7 @@ arkhe-hyperspace-sdk.workspace = true
 arkhe-observability = { path = "../../../probes/arkhe-observability", default-features = false, features = ["tokio-server"] }
 arkhe-openclaw.workspace = true
 arkhe-p2p-guard.workspace = true
+arkhe-telemetry.workspace = true
 ed25519-dalek.workspace = true
 metrics = "0.24"
 hex.workspace = true

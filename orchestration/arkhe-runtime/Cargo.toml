@@ -42,17 +42,13 @@ sqlx.workspace = true
 arkhe-sql = { path = "../../storage/sql/crates/arkhe-sql" }
 async-trait.workspace = true
 clap.workspace = true
-arkhe-telemetry = { workspace = true, features = ["http"] }
-tracing.workspace = true
 uuid.workspace = true
 reqwest.workspace = true
-tracing-subscriber.workspace = true
 tracing-opentelemetry.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 opentelemetry-otlp.workspace = true
 metrics = "0.24"
-axum-prometheus = "0.10.1"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 
 [features]
