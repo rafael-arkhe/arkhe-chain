@@ -121,6 +121,7 @@ impl AllowlistedCapabilityExecutor {
         Ok(Self {
             config,
             agi_gate: AgiGateBinding::embedded_wasm(),
+            http_client,
         })
     }
 
@@ -243,51 +244,6 @@ impl arkhe_kernel::broker::CapabilityExecutor for AllowlistedCapabilityExecutor 
 
 async fn dispatch_http_webhook_async(
     client: &reqwest::Client,
-    url: &str,
-    timeout_ms: u64,
-    authorization_header: Option<&str>,
-    intent: &WorkIntent,
-    operation_id_hex: &str,
-    action_input: &[u8],
-) -> Result<Vec<u8>, String> {
-    let payload = json!({
-        "operation_id": operation_id_hex,
-        "intent_digest": intent.digest().to_hex(),
-        "intent_type": intent.intent_type,
-        "requested_by": intent.requested_by,
-        "target_hex": intent.target.to_hex(),
-        "action_input_hex": hex::encode(action_input),
-    });
-
-    let mut req = client
-        .post(url)
-        .timeout(Duration::from_millis(timeout_ms))
-        .header("Idempotency-Key", operation_id_hex)
-        .header("X-Arkhe-Operation-Id", operation_id_hex)
-        .json(&payload);
-    if let Some(auth_val) = authorization_header {
-        req = req.header("Authorization", auth_val);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("upstream capability dispatch failed: {e}"))?;
-    let status = resp.status();
-    let body = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("upstream capability response read failed: {e}"))?;
-    if !status.is_success() {
-        return Err(format!(
-            "upstream capability returned HTTP {}: {}",
-            status.as_u16(),
-            String::from_utf8_lossy(&body)
-        ));
-    }
-    Ok(body.to_vec())
-}
-
-fn dispatch_http_webhook(
     url: &str,
     timeout_ms: u64,
     authorization_header: Option<&str>,

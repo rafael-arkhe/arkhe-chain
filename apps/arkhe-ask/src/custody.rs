@@ -8,11 +8,9 @@
 use crate::events::{AskCustodyConfig, ProofJournal, VerifiedEvent};
 use crate::pipeline::CitationProof;
 use arkhe_core::{evidence::EvidenceEnvelope, Digest32};
-use arkhe_verify_core::{
-    mmr::{verify_inclusion_proof, InclusionProof, Mmr},
-    ots::{build_ots_proof, upgrade_ots_proof, verify_ots_proof},
-};
+use arkhe_verify_core::ots::{build_ots_proof, upgrade_ots_proof, verify_ots_proof};
 use arkhe_wormgraph::{
+    akg_mmr::{verify_inclusion_proof, InclusionProof, Mmr},
     anchor::{CheckpointTrust, SignedCheckpoint},
     regenerate::{rebuild, CheckpointBinding, PROFILE_DIGEST_HEX},
 };
@@ -67,6 +65,8 @@ pub struct CustodyBundle {
     pub ots_bitcoin_block_height: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ots_bitcoin_merkle_root_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rekor_witness: Option<arkhe_chain::RekorInclusionWitness>,
 }
 
 impl CustodyBundle {
@@ -98,10 +98,12 @@ impl CustodyBundle {
             .verify(&self.checkpoint.binding(), trust)
             .map_err(|e| format!("checkpoint verification failed: {}", e.0))?;
 
-        if self.mmr_inclusion_steps.leaf_index as usize != self.leaf_index
-            || self.mmr_inclusion_steps.total_leaves as usize != self.leaf_count
+        if self.mmr_inclusion_steps.leaf_index != self.leaf_index as u64
+            || self.mmr_inclusion_steps.total_leaves != self.leaf_count as u64
         {
-            return Err("MMR inclusion proof metadata does not match custody bundle".into());
+            return Err(
+                "MMR inclusion proof metadata does not match bundle leaf coordinates".into(),
+            );
         }
         let included = verify_inclusion_proof(
             &envelope.record_hash.0,
@@ -133,6 +135,11 @@ impl CustodyBundle {
                     }
                 }
             }
+        }
+        if let Some(ref witness) = self.rekor_witness {
+            let digest = AskCustodyConfig::checkpoint_sha256(&self.checkpoint);
+            arkhe_chain::verify_live_witness_rekor_log(&digest, witness)
+                .map_err(|e| format!("Rekor witness offline verification failed: {e}"))?;
         }
         Ok(())
     }
@@ -330,6 +337,7 @@ pub struct CustodyBatchRecord {
     pub ots_calendar_url: Option<String>,
     pub ots_bitcoin_block_height: Option<u64>,
     pub ots_bitcoin_merkle_root_hex: Option<String>,
+    pub rekor_witness: Option<arkhe_chain::RekorInclusionWitness>,
 }
 
 /// Per-receipt inclusion update committed atomically with a sealed batch.
@@ -459,6 +467,7 @@ pub struct BatchSealer {
     store: Arc<dyn CustodyReceiptStore>,
     custody: Arc<AskCustodyConfig>,
     ots_client: Option<Arc<dyn OtsCalendarClient>>,
+    rekor_submitter: Option<Arc<dyn arkhe_chain::RekorSubmitter>>,
     batch_max_size: usize,
 }
 
@@ -473,8 +482,14 @@ impl BatchSealer {
             store,
             custody,
             ots_client,
+            rekor_submitter: None,
             batch_max_size: batch_max_size.max(1),
         }
+    }
+
+    pub fn with_rekor_submitter(mut self, rekor: Arc<dyn arkhe_chain::RekorSubmitter>) -> Self {
+        self.rekor_submitter = Some(rekor);
+        self
     }
 
     /// Seal up to `batch_max_size` pending receipts into a single KMS-signed,
@@ -493,13 +508,13 @@ impl BatchSealer {
 
         let mut envelopes = Vec::with_capacity(pending.len());
         let mut record_hashes = Vec::with_capacity(pending.len());
-        let mut mmr_builder = Mmr::new();
+        let mut akg_mmr = Mmr::new();
         for item in &pending {
             let env = item
                 .event
                 .envelope_with_policy(Some(self.custody.policy_digest))?;
             record_hashes.push(env.record_hash);
-            mmr_builder.append(env.record_hash.0);
+            akg_mmr.append(env.record_hash.0);
             envelopes.push(env);
         }
 
@@ -545,21 +560,21 @@ impl BatchSealer {
             .await
             .map_err(|e| format!("batch checkpoint signing task failed: {e}"))??;
 
-        if mmr_builder.root() != checkpoint.root {
+        if akg_mmr.root() != checkpoint.root {
             return Err("batch MMR root mismatch between rebuild and inclusion builder".into());
         }
-        let total_leaves = pending.len();
-        let mut updates = Vec::with_capacity(total_leaves);
+        let leaf_count = record_hashes.len();
+        let mut updates = Vec::with_capacity(pending.len());
         for (idx, (item, env)) in pending.into_iter().zip(envelopes).enumerate() {
-            let proof = mmr_builder
+            let steps = akg_mmr
                 .generate_proof(idx)
                 .map_err(|e| format!("MMR inclusion proof build failed: {e:?}"))?;
             updates.push(SealedReceiptUpdate {
                 receipt_id: item.receipt_id,
                 envelope: env,
                 leaf_index: idx,
-                leaf_count: total_leaves,
-                mmr_inclusion_steps: proof,
+                leaf_count,
+                mmr_inclusion_steps: steps,
             });
         }
 
@@ -589,18 +604,29 @@ impl BatchSealer {
             }
         }
 
+        let mut rekor_witness = None;
+        if let Some(ref rekor) = self.rekor_submitter {
+            let digest = AskCustodyConfig::checkpoint_sha256(&checkpoint);
+            let witness = rekor
+                .submit_digest(&digest)
+                .await
+                .map_err(|e| format!("Rekor batch checkpoint submission failed: {e}"))?;
+            rekor_witness = Some(witness);
+        }
+
         let batch_id = uuid::Uuid::new_v4().to_string();
         let batch = CustodyBatchRecord {
             batch_id: batch_id.clone(),
             status,
             policy_digest_hex: self.custody.policy_digest.to_hex(),
-            leaf_count: total_leaves,
+            leaf_count,
             checkpoint,
             ots_proof_hex,
             ots_pending_commitment_hex,
             ots_calendar_url,
             ots_bitcoin_block_height,
             ots_bitcoin_merkle_root_hex,
+            rekor_witness,
         };
         self.store.commit_sealed_batch(&batch, &updates).await?;
 
@@ -768,7 +794,7 @@ impl InMemoryCustodyStore {
 
 #[async_trait]
 impl ProofJournal for InMemoryCustodyStore {
-    async fn record(&self, proof: &CitationProof) -> Result<(), String> {
+    async fn record(&self, proof: &CitationProof) -> Result<String, String> {
         let event = VerifiedEvent::deterministic(proof.clone());
         let envelope = event.envelope_with_policy(self.policy_digest)?;
         let receipt_id = event.event_id.clone();
@@ -780,7 +806,7 @@ impl ProofJournal for InMemoryCustodyStore {
             if existing.event != event {
                 return Err("receipt id bound to different payload".into());
             }
-            return Ok(());
+            return Ok(receipt_id);
         }
         guard.order.push(receipt_id.clone());
         guard.receipts.insert(
@@ -797,7 +823,7 @@ impl ProofJournal for InMemoryCustodyStore {
                 mmr_inclusion_steps: None,
             },
         );
-        Ok(())
+        Ok(receipt_id)
     }
 }
 
@@ -835,6 +861,7 @@ impl CustodyReceiptStore for InMemoryCustodyStore {
                     ots_proof_hex: b.ots_proof_hex.clone(),
                     ots_bitcoin_block_height: b.ots_bitcoin_block_height,
                     ots_bitcoin_merkle_root_hex: b.ots_bitcoin_merkle_root_hex.clone(),
+                    rekor_witness: b.rekor_witness.clone(),
                 })
             }
             _ => None,

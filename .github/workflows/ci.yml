@@ -34,6 +34,7 @@ jobs:
       - run: python scripts/record_gate.py readiness-tests -- python -m unittest discover -s scripts/tests -v
       - run: python scripts/record_gate.py ci-ignored-tests -- python scripts/check_ci_ignored_tests.py
       - run: python scripts/record_gate.py architecture -- python scripts/check_architecture.py
+      - run: python scripts/record_gate.py cargo-manifests -- python3 scripts/check_cargo_manifests.py
       - run: python scripts/record_gate.py telemetry-deps -- python scripts/check_telemetry_deps.py
       - run: python scripts/record_gate.py evm-artifacts -- python scripts/check_evm_artifacts.py
       - run: python scripts/record_gate.py feature-backlog -- python scripts/check_feature_backlog.py
@@ -232,6 +233,7 @@ jobs:
           components: rustfmt, clippy
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
+      - run: python scripts/record_gate.py cargo-manifests -- python3 scripts/check_cargo_manifests.py
       - run: python scripts/record_gate.py pix-format -- cargo fmt --manifest-path integration/arkhe-pix/Cargo.toml --all --check
       - run: python scripts/record_gate.py pix-clippy -- cargo clippy --manifest-path integration/arkhe-pix/Cargo.toml --workspace --all-targets --locked -- -D warnings
       - run: python scripts/record_gate.py pix-clippy-native -- cargo clippy --manifest-path integration/arkhe-pix/Cargo.toml -p arkhe-pix-bcb-native --all-targets --all-features --locked -- -D warnings
@@ -675,12 +677,9 @@ jobs:
           python scripts/record_gate.py ask-crash-recovery -- cargo test --locked -p arkhe-ask --test crash_recovery -- --ignored --nocapture
           python scripts/record_gate.py ask-providers-pgvector -- cargo test --locked -p arkhe-ask --test providers -- --ignored --skip azure_generate_returns_text --skip full_pipeline_real_llm_rejects_hallucination --nocapture
           python scripts/record_gate.py ask-rls-isolation -- cargo test --locked -p arkhe-ask --test rls_isolation -- --ignored --nocapture
-      - name: Build and test arkhe-custody and arkhe-ask custody suites
-        run: |
-          python scripts/record_gate.py custody-build -- cargo build --locked -p arkhe-custody
+          python scripts/record_gate.py custody-build -- cargo build --locked -p arkhe-custody --all-targets
           python scripts/record_gate.py custody-tests -- cargo test --locked -p arkhe-custody -- --nocapture
-          python scripts/record_gate.py custody-multi-rail-e2e -- cargo test --locked -p arkhe-custody --test multi_rail_e2e -- --nocapture
-          KAFKA_BROKERS="" python scripts/record_gate.py ask-custody-e2e -- cargo test --locked -p arkhe-ask --test custody_e2e -- --nocapture
+          python scripts/record_gate.py ask-custody-e2e -- cargo test --locked -p arkhe-ask --test custody_e2e -- --nocapture
           python scripts/record_gate.py ask-custody-snapshot-auth -- cargo test --locked -p arkhe-ask --test custody_and_snapshot_auth -- --nocapture
           python scripts/record_gate.py ask-custody-receipts -- cargo test --locked -p arkhe-ask --test custody_receipts -- --nocapture
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

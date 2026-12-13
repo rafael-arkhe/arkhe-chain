@@ -7,9 +7,7 @@
 
 use crate::CustodyError;
 use arkhe_verify_core::rfc3161::{
-    build_ocsp_request_der, embed_crls_in_cms_token, extract_cms_certificates_der,
-    extract_crl_distribution_points, extract_ocsp_urls, extract_rfc3161_cms_tst_info,
-    find_issuer_cert_der, verify_ocsp_response_for_cert_chain,
+    embed_crls_in_cms_token, extract_cms_certificates_der, extract_crl_distribution_points,
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -112,25 +110,15 @@ impl RevocationFetcher for HttpRevocationFetcher {
         all_candidates.extend(self.trust_anchors_der.iter().cloned());
 
         let mut cdp_urls = BTreeSet::new();
-        let mut ocsp_targets: Vec<(Vec<u8>, String)> = Vec::new();
-        let mut seen_ocsp = BTreeSet::new();
         for cert_der in &certs {
             for url in extract_crl_distribution_points(cert_der) {
                 if url.starts_with("http://") || url.starts_with("https://") {
                     cdp_urls.insert(url);
                 }
             }
-            for url in extract_ocsp_urls(cert_der) {
-                if (url.starts_with("http://") || url.starts_with("https://"))
-                    && seen_ocsp.insert((cert_der.clone(), url.clone()))
-                {
-                    ocsp_targets.push((cert_der.clone(), url));
-                }
-            }
         }
 
         let mut crls_der_b64 = Vec::new();
-        let mut ocsp_responses_der_b64 = Vec::new();
         let mut source_urls = Vec::new();
 
         for url in &cdp_urls {
@@ -154,52 +142,15 @@ impl RevocationFetcher for HttpRevocationFetcher {
             source_urls.push(url.clone());
         }
 
-        for (cert_der, url) in &ocsp_targets {
-            let issuer_der = find_issuer_cert_der(cert_der, &all_candidates).ok_or_else(|| {
-                CustodyError::Revocation(format!(
-                    "cannot build RFC 6960 OCSPRequest for {url}: issuer certificate not found"
-                ))
-            })?;
-            let ocsp_req_der = build_ocsp_request_der(cert_der, issuer_der).map_err(|e| {
-                CustodyError::Revocation(format!("failed to build RFC 6960 OCSPRequest: {e}"))
-            })?;
-            let resp = self
-                .client
-                .post(url)
-                .header(reqwest::header::CONTENT_TYPE, "application/ocsp-request")
-                .header(reqwest::header::ACCEPT, "application/ocsp-response")
-                .body(ocsp_req_der)
-                .send()
-                .await
-                .map_err(|e| CustodyError::Revocation(format!("OCSP POST {url} failed: {e}")))?;
-            if !resp.status().is_success() {
-                return Err(CustodyError::Revocation(format!(
-                    "OCSP POST {url} returned HTTP {}",
-                    resp.status()
-                )));
-            }
-            let bytes = resp.bytes().await.map_err(|e| {
-                CustodyError::Revocation(format!("OCSP body read {url} failed: {e}"))
-            })?;
-            verify_ocsp_response_for_cert_chain(&bytes, &certs, &self.trust_anchors_der, gen_time)
-                .map_err(|e| {
-                    CustodyError::Revocation(format!(
-                        "RFC 6960 OCSP response from {url} rejected: {e}"
-                    ))
-                })?;
-            ocsp_responses_der_b64.push(STANDARD.encode(&bytes));
-            source_urls.push(url.clone());
-        }
-
-        if self.require_collateral && crls_der_b64.is_empty() && ocsp_responses_der_b64.is_empty() {
+        if self.require_collateral && crls_der_b64.is_empty() {
             return Err(CustodyError::Revocation(
-                "no CRL or OCSP revocation collateral captured for TSA certificate chain".into(),
+                "no valid DER CRL captured from TSA certificate CDP URLs".into(),
             ));
         }
 
         Ok(RevocationCollateral {
             crls_der_b64,
-            ocsp_responses_der_b64,
+            ocsp_responses_der_b64: Vec::new(),
             captured_at_unix: chrono::Utc::now().timestamp(),
             source_urls,
         })

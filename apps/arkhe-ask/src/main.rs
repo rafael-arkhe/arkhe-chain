@@ -7,14 +7,121 @@
 //!   available; otherwise falls back to the in-memory corpus (logged).
 //! - Identity defaults to Keycloak JWT; dev-header mode requires explicit opt-in.
 
-use arkhe_ask::custody_client::{CustodyClient, HttpCustodyClient};
+use arkhe_ask::custody::{
+    run_batch_sealer_worker, BatchSealer, BatchSealerConfig, CustodyReceiptStore,
+    HttpOtsCalendarClient, OtsCalendarClient,
+};
 use arkhe_ask::events::AskCustodyConfig;
 use arkhe_ask::pipeline::{ChunkStore, Embedder, LlmProvider, StoredChunk};
 use arkhe_ask::providers::azure::AzureOpenAiProvider;
 use arkhe_ask::providers::invariant::SnapshotCheckpointTrust;
 use arkhe_ask::providers::pgvector::PgVectorStore;
 use arkhe_ask::providers::{EchoProvider, InMemoryStore};
-use std::{sync::Arc, time::Duration};
+use arkhe_chain::{
+    ChainError, FileRekorWitnessStore, HttpRekorSubmitter, RekorEntrySigner, RekorInclusionWitness,
+    RekorSubmitter, RekorWitnessStore,
+};
+use arkhe_supervisor::{BackoffPolicy, WorkerSupervisor};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+
+/// Remote HTTP KMS signer adapter for Rekor `hashedrekord` entries (zero raw keys in env).
+struct HttpRekorKmsSigner {
+    endpoint: String,
+    bearer_token: String,
+    key_id: String,
+    public_key_pem_b64: String,
+}
+
+impl RekorEntrySigner for HttpRekorKmsSigner {
+    fn sign_hashedrekord_digest(
+        &self,
+        artifact_sha256: &[u8; 32],
+    ) -> Result<(String, String), ChainError> {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|_| ChainError::RpcUnavailable)?;
+        let resp = client
+            .post(&self.endpoint)
+            .bearer_auth(&self.bearer_token)
+            .json(&serde_json::json!({
+                "key_id": self.key_id,
+                "digest_b64": STANDARD.encode(artifact_sha256),
+            }))
+            .send()
+            .map_err(|_| ChainError::RpcUnavailable)?;
+        if !resp.status().is_success() {
+            return Err(ChainError::RpcAuth);
+        }
+        #[derive(serde::Deserialize)]
+        struct SignResp {
+            signature_b64: String,
+        }
+        let body: SignResp = resp.json().map_err(|_| ChainError::RpcUnavailable)?;
+        Ok((body.signature_b64, self.public_key_pem_b64.clone()))
+    }
+}
+
+/// Async [`RekorSubmitter`] adapter backed by [`HttpRekorSubmitter`] + [`HttpRekorKmsSigner`].
+struct KmsRekorSubmitter {
+    submitter: HttpRekorSubmitter,
+    signer: Arc<dyn RekorEntrySigner>,
+    store: Option<Arc<dyn RekorWitnessStore>>,
+}
+
+impl RekorSubmitter for KmsRekorSubmitter {
+    fn submit_digest<'a>(
+        &'a self,
+        digest: &'a [u8; 32],
+    ) -> Pin<Box<dyn Future<Output = Result<RekorInclusionWitness, ChainError>> + Send + 'a>> {
+        let submitter = self.submitter.clone();
+        let signer = Arc::clone(&self.signer);
+        let store = self.store.clone();
+        let digest = *digest;
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let witness = submitter.submit_hashedrekord(&digest, signer.as_ref())?;
+                if let Some(store) = store {
+                    store.persist(&digest, &witness)?;
+                }
+                Ok(witness)
+            })
+            .await
+            .map_err(|_| ChainError::ExternalAnchorRekor("join"))?
+        })
+    }
+}
+
+fn require_non_empty_env(primary: &str, fallback: Option<&str>) -> String {
+    if let Ok(val) = std::env::var(primary) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Some(fb) = fallback {
+        if let Ok(val) = std::env::var(fb) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        panic!("{primary} (or {fb}) is required when ARKHE_ASK_REKOR_URL is set");
+    }
+    panic!("{primary} is required when ARKHE_ASK_REKOR_URL is set");
+}
+
+fn reject_raw_rekor_signing_key_env() {
+    if std::env::var("ARKHE_ASK_REKOR_SIGNING_KEY_HEX")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        panic!(
+            "ARKHE_ASK_REKOR_SIGNING_KEY_HEX is forbidden: raw private keys must not be read from env; configure KMS-backed Rekor signing instead"
+        );
+    }
+}
 
 fn reject_raw_rekor_key_env() -> Result<(), String> {
     if std::env::var("ARKHE_ASK_REKOR_SIGNING_KEY_HEX")
@@ -160,11 +267,7 @@ fn select_store(embedder: Option<Arc<dyn Embedder>>) -> Box<dyn ChunkStore> {
 
 #[tokio::main]
 async fn main() {
-    if let Err(err) = reject_raw_rekor_key_env() {
-        eprintln!("FATAL: {err}");
-        std::process::exit(1);
-    }
-
+    reject_raw_rekor_signing_key_env();
     let telemetry = arkhe_ask::telemetry::init()
         .await
         .expect("telemetry initialization");
@@ -229,7 +332,68 @@ async fn main() {
         let journal = PgProofJournal::connect_with_custody(http_pool, legacy_custody)
             .await
             .expect("outbox migrations and anchor replay verification");
-        let journal = Arc::new(journal);
+        if let Ok(rekor_url) = std::env::var("ARKHE_ASK_REKOR_URL") {
+            if !rekor_url.trim().is_empty() {
+                let kms_endpoint =
+                    require_non_empty_env("ARKHE_ASK_REKOR_KMS_URL", Some("ARKHE_ASK_KMS_URL"));
+                let kms_token =
+                    require_non_empty_env("ARKHE_ASK_REKOR_KMS_TOKEN", Some("ARKHE_KMS_TOKEN"));
+                let kms_key_id = require_non_empty_env(
+                    "ARKHE_ASK_REKOR_KMS_KEY_ID",
+                    Some("ARKHE_ASK_KMS_KEY_ID"),
+                );
+                let public_key_pem_b64 = require_non_empty_env(
+                    "ARKHE_ASK_REKOR_PUBKEY_PEM_B64",
+                    Some("ARKHE_REKOR_PUBKEY_PEM_B64"),
+                );
+                let origin = std::env::var("ARKHE_ASK_REKOR_ORIGIN")
+                    .unwrap_or_else(|_| arkhe_chain::DEFAULT_REKOR_ORIGIN.into());
+                let mut http_submitter = HttpRekorSubmitter::new(rekor_url, origin);
+                if let Ok(root_json) = std::env::var("ARKHE_ASK_REKOR_TRUSTED_ROOT_JSON") {
+                    if !root_json.trim().is_empty() {
+                        http_submitter = http_submitter.with_trusted_root_json(root_json);
+                    }
+                }
+                Some(Arc::new(submitter))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(custody_cfg) = custody.clone() {
+            let sealer_cfg = BatchSealerConfig::from_env();
+            let ots_client: Option<Arc<dyn OtsCalendarClient>> =
+                if !sealer_cfg.ots_calendars.is_empty() {
+                    Some(Arc::new(
+                        HttpOtsCalendarClient::new(sealer_cfg.ots_calendars.clone())
+                            .expect("valid OpenTimestamps calendar URLs"),
+                    ))
+                } else {
+                    None
+                };
+            let mut sealer = BatchSealer::new(
+                worker_journal.clone(),
+                custody_cfg,
+                ots_client,
+                sealer_cfg.batch_max_size,
+            );
+            if let Some(rekor) = rekor_submitter {
+                sealer = sealer.with_rekor_submitter(rekor);
+            }
+            let sealer = Arc::new(sealer);
+            supervisor.spawn("custody_batch_sealer", move |shutdown| async move {
+                run_batch_sealer_worker(sealer, sealer_cfg, BackoffPolicy::default(), shutdown)
+                    .await;
+            });
+            tracing::info!(
+                service = "arkhe-ask",
+                custody_sealing = "async-batch-sealer",
+                "background custody batch sealer enabled on worker pool"
+            );
+        }
+
         let relay_ready = if !brokers.trim().is_empty() {
             let topic =
                 std::env::var("KAFKA_TOPIC").unwrap_or_else(|_| "arkhe.ask.verified.v1".into());
@@ -255,7 +419,7 @@ async fn main() {
             tracing::info!(
                 service = "arkhe-ask",
                 proof_journal = "postgres-outbox-kafka",
-                "proof journal enabled with optional Kafka relay"
+                "proof journal enabled with multi-partition Kafka relay and DLQ routing"
             );
             Some(flag)
         } else {
@@ -267,13 +431,12 @@ async fn main() {
             None
         };
         let readiness = arkhe_ask::ReadinessState::new(Some(readiness_pool), relay_ready);
-        arkhe_ask::router_with_readiness_and_custody(
+        arkhe_ask::router_with_readiness_and_receipts(
             store,
             llm,
             auth,
-            Some(journal),
-            custody_client,
-            snapshot_trust,
+            Some(http_journal.clone()),
+            Some(http_journal),
             readiness,
         )
     } else {
@@ -289,15 +452,7 @@ async fn main() {
             "proof journal disabled (DATABASE_URL absent in dev mode)"
         );
         let readiness = arkhe_ask::ReadinessState::new(None, None);
-        arkhe_ask::router_with_readiness_and_custody(
-            store,
-            llm,
-            auth,
-            None,
-            custody_client,
-            snapshot_trust,
-            readiness,
-        )
+        arkhe_ask::router_with_readiness(store, llm, auth, None, readiness)
     };
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
@@ -307,17 +462,14 @@ async fn main() {
         .with_graceful_shutdown(arkhe_ask::telemetry::shutdown_signal())
         .await
         .expect("server error");
-    let _ = shutdown_tx.send(true);
-    if let Some(worker) = outbox_worker {
-        if tokio::time::timeout(Duration::from_secs(10), worker)
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                service = "arkhe-ask",
-                "proof outbox worker timed out while draining"
-            );
-        }
+    let report = supervisor.drain().await;
+    if !report.is_clean() {
+        tracing::warn!(
+            service = "arkhe-ask",
+            timed_out = ?report.timed_out,
+            panicked = ?report.panicked,
+            "background workers did not drain cleanly"
+        );
     }
     telemetry.shutdown().await;
 }

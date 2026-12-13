@@ -7,7 +7,6 @@ description = "Shared OpenTelemetry OTLP trace export, structured JSON logging, 
 
 [features]
 default = []
-http = ["axum"]
 axum = [
     "dep:axum",
     "dep:arkhe-observability",
