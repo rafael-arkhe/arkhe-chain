@@ -28,6 +28,7 @@ com habilidade e excesso de confianca explicitos. Os numeros de calibracao
 sao mecanicamente corretos DADA a simulacao -- eles demonstram que o pipeline
 mede, nao que algum humano tenha esses numeros.
 """
+
 from __future__ import annotations
 
 import json
@@ -41,6 +42,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import mmr  # noqa: E402
+
 from specs import SPECS  # noqa: E402
 
 DOM_SPEC = b"ARKHE/LEARN/SPEC/v1"
@@ -59,19 +61,26 @@ def h(*parts):
 
 
 def canon(obj):
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
-                      ensure_ascii=False)
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 # ---------------------------------------------------------------------------
 # Banco de itens
 # ---------------------------------------------------------------------------
 
+
 def spec_digest(spec):
-    return h(DOM_SPEC, canon({
-        "id": spec["id"], "requirement": spec["requirement"],
-        "entry": spec["entry"], "cases": spec["cases"],
-    }))
+    return h(
+        DOM_SPEC,
+        canon(
+            {
+                "id": spec["id"],
+                "requirement": spec["requirement"],
+                "entry": spec["entry"],
+                "cases": spec["cases"],
+            }
+        ),
+    )
 
 
 def build_bank(exercises_path):
@@ -92,20 +101,32 @@ def build_bank(exercises_path):
         sd = digests[e["spec"]]
         if e["spec"] not in seen_base:
             seen_base.add(e["spec"])
-            bank.append({
-                "item_id": h(DOM_ITEM, sd, e["baseline"], str(e["budget"]), pyver),
-                "spec": e["spec"], "spec_digest": sd,
-                "source": e["baseline"], "correto": True,
-                "tipo": "baseline", "erro_nomeado": None,
-                "budget": e["budget"], "python": pyver,
-            })
-        bank.append({
-            "item_id": h(DOM_ITEM, sd, e["candidato"], str(e["budget"]), pyver),
-            "spec": e["spec"], "spec_digest": sd,
-            "source": e["candidato"], "correto": False,
-            "tipo": e["tipo"], "erro_nomeado": e["erro_nomeado"],
-            "budget": e["budget"], "python": pyver,
-        })
+            bank.append(
+                {
+                    "item_id": h(DOM_ITEM, sd, e["baseline"], str(e["budget"]), pyver),
+                    "spec": e["spec"],
+                    "spec_digest": sd,
+                    "source": e["baseline"],
+                    "correto": True,
+                    "tipo": "baseline",
+                    "erro_nomeado": None,
+                    "budget": e["budget"],
+                    "python": pyver,
+                }
+            )
+        bank.append(
+            {
+                "item_id": h(DOM_ITEM, sd, e["candidato"], str(e["budget"]), pyver),
+                "spec": e["spec"],
+                "spec_digest": sd,
+                "source": e["candidato"],
+                "correto": False,
+                "tipo": e["tipo"],
+                "erro_nomeado": e["erro_nomeado"],
+                "budget": e["budget"],
+                "python": pyver,
+            }
+        )
     return bank, blob.get("fingerprint", "")
 
 
@@ -114,10 +135,10 @@ def build_bank(exercises_path):
 # ---------------------------------------------------------------------------
 
 DIFICULDADE = {
-    "baseline": 0.80,       # reconhecer codigo correto
+    "baseline": 0.80,  # reconhecer codigo correto
     "nunca_termina": 0.88,  # loop infinito e visivel
     "ache_o_bug": 0.74,
-    "spec_fraca": 0.42,     # passa nos testes: o mais dificil
+    "spec_fraca": 0.42,  # passa nos testes: o mais dificil
 }
 
 # Facilidade PERCEBIDA pelo aluno, que nao e a real. `spec_fraca` e o caso
@@ -128,7 +149,7 @@ PERCEPCAO = {
     "baseline": 0.80,
     "nunca_termina": 0.82,
     "ache_o_bug": 0.76,
-    "spec_fraca": 0.78,     # parece facil, acerta 42%
+    "spec_fraca": 0.78,  # parece facil, acerta 42%
 }
 
 
@@ -158,16 +179,35 @@ class StudentModel:
 # WormGraph de tentativas
 # ---------------------------------------------------------------------------
 
-def build_node(state_id, intent_id, verdict, transition_id, reject_reason,
-               parent_ids, timestamp, content):
-    parts = [state_id, "|", intent_id, "|", verdict, "|",
-             transition_id or "", "|", reject_reason or "", "|",
-             ",".join(parent_ids), "|", str(timestamp)]
+
+def build_node(
+    state_id, intent_id, verdict, transition_id, reject_reason, parent_ids, timestamp, content
+):
+    parts = [
+        state_id,
+        "|",
+        intent_id,
+        "|",
+        verdict,
+        "|",
+        transition_id or "",
+        "|",
+        reject_reason or "",
+        "|",
+        ",".join(parent_ids),
+        "|",
+        str(timestamp),
+    ]
     return {
         "node_id": h("".join(parts)),
-        "state_id": state_id, "intent_id": intent_id, "verdict": verdict,
-        "transition_id": transition_id, "reject_reason": reject_reason,
-        "parent_ids": parent_ids, "timestamp": timestamp, "content": content,
+        "state_id": state_id,
+        "intent_id": intent_id,
+        "verdict": verdict,
+        "transition_id": transition_id,
+        "reject_reason": reject_reason,
+        "parent_ids": parent_ids,
+        "timestamp": timestamp,
+        "content": content,
     }
 
 
@@ -188,49 +228,64 @@ def run_session(bank, bank_fp, n_attempts, seed=99):
     for k, item in enumerate(picks):
         julga_correto, conf = student.answer(item)
         nonce = h(DOM_ATTEMPT, str(seed), str(k))[:32]
-        commit = h(DOM_ATTEMPT, nonce, "correto" if julga_correto else "incorreto",
-                   f"{conf:.2f}")
+        commit = h(DOM_ATTEMPT, nonce, "correto" if julga_correto else "incorreto", f"{conf:.2f}")
 
         # oraculo: o veredito deterministico ja esta no banco
         certo = julga_correto == item["correto"]
         verdict = "Allow" if certo else "Reject"
-        reason = None if certo else (
-            "falso_aprovado" if julga_correto else "falso_rejeitado")
+        reason = None if certo else ("falso_aprovado" if julga_correto else "falso_rejeitado")
 
-        content = canon({
-            "item_id": item["item_id"], "spec": item["spec"],
-            "tipo": item["tipo"],
-            "resposta": "correto" if julga_correto else "incorreto",
-            "confianca": conf, "nonce": nonce,
-            "gabarito": "correto" if item["correto"] else "incorreto",
-        })
+        content = canon(
+            {
+                "item_id": item["item_id"],
+                "spec": item["spec"],
+                "tipo": item["tipo"],
+                "resposta": "correto" if julga_correto else "incorreto",
+                "confianca": conf,
+                "nonce": nonce,
+                "gabarito": "correto" if item["correto"] else "incorreto",
+            }
+        )
         state_id = h(content)
         intent_id = h(DOM_ATTEMPT, item["item_id"], commit)
         node = build_node(
-            state_id=state_id, intent_id=intent_id, verdict=verdict,
+            state_id=state_id,
+            intent_id=intent_id,
+            verdict=verdict,
             transition_id=h(intent_id, str(k)) if certo else None,
-            reject_reason=reason, parent_ids=([prev] if prev else []),
-            timestamp=k, content=content,
+            reject_reason=reason,
+            parent_ids=([prev] if prev else []),
+            timestamp=k,
+            content=content,
         )
         nodes.append(node)
         leaves.append(mmr.leaf_hash(node["node_id"]))
         prev = node["node_id"]
-        attempts.append({
-            "k": k, "item_id": item["item_id"], "spec": item["spec"],
-            "tipo": item["tipo"], "erro_nomeado": item["erro_nomeado"],
-            "answer_commit": commit, "nonce": nonce,
-            "resposta": "correto" if julga_correto else "incorreto",
-            "confianca": conf,
-            "gabarito": "correto" if item["correto"] else "incorreto",
-            "acertou": certo, "verdict": verdict, "reject_reason": reason,
-            "node_id": node["node_id"],
-        })
+        attempts.append(
+            {
+                "k": k,
+                "item_id": item["item_id"],
+                "spec": item["spec"],
+                "tipo": item["tipo"],
+                "erro_nomeado": item["erro_nomeado"],
+                "answer_commit": commit,
+                "nonce": nonce,
+                "resposta": "correto" if julga_correto else "incorreto",
+                "confianca": conf,
+                "gabarito": "correto" if item["correto"] else "incorreto",
+                "acertou": certo,
+                "verdict": verdict,
+                "reject_reason": reason,
+                "node_id": node["node_id"],
+            }
+        )
     return nodes, attempts, leaves
 
 
 # ---------------------------------------------------------------------------
 # Calibracao
 # ---------------------------------------------------------------------------
+
 
 def calibration(attempts):
     n = len(attempts)
@@ -248,8 +303,9 @@ def calibration(attempts):
         gap = abs(b - b_acc)
         ece += (len(grp) / n) * gap
         max_gap = max(max_gap, gap)
-        buckets.append({"confianca": b, "n": len(grp),
-                        "acuracia": round(b_acc, 4), "gap": round(gap, 4)})
+        buckets.append(
+            {"confianca": b, "n": len(grp), "acuracia": round(b_acc, 4), "gap": round(gap, 4)}
+        )
 
     return {
         "samples": n,
@@ -259,16 +315,15 @@ def calibration(attempts):
         "max_gap": round(max_gap, 4),
         "ece": round(ece, 4),
         "buckets": buckets,
-        "falsos_aprovados": sum(
-            1 for a in attempts if a["reject_reason"] == "falso_aprovado"),
-        "falsos_rejeitados": sum(
-            1 for a in attempts if a["reject_reason"] == "falso_rejeitado"),
+        "falsos_aprovados": sum(1 for a in attempts if a["reject_reason"] == "falso_aprovado"),
+        "falsos_rejeitados": sum(1 for a in attempts if a["reject_reason"] == "falso_rejeitado"),
     }
 
 
 # ---------------------------------------------------------------------------
 # OVB
 # ---------------------------------------------------------------------------
+
 
 def canonical_identity(nodes):
     return h(canon(nodes))
@@ -294,15 +349,22 @@ def verify(ovb):
     identity_ok = canonical_identity(nodes) == ovb["agent_identity"]
     content_bound = all(nd["state_id"] == h(nd["content"]) for nd in nodes)
     node_ids_ok = all(
-        nd["node_id"] == build_node(
-            nd["state_id"], nd["intent_id"], nd["verdict"], nd["transition_id"],
-            nd["reject_reason"], nd["parent_ids"], nd["timestamp"],
-            nd["content"])["node_id"]
+        nd["node_id"]
+        == build_node(
+            nd["state_id"],
+            nd["intent_id"],
+            nd["verdict"],
+            nd["transition_id"],
+            nd["reject_reason"],
+            nd["parent_ids"],
+            nd["timestamp"],
+            nd["content"],
+        )["node_id"]
         for nd in nodes
     )
     chain_ok = not nodes[0]["parent_ids"] and all(
-        nodes[i]["parent_ids"] == [nodes[i - 1]["node_id"]]
-        for i in range(1, len(nodes)))
+        nodes[i]["parent_ids"] == [nodes[i - 1]["node_id"]] for i in range(1, len(nodes))
+    )
     leaves = [mmr.leaf_hash(nd["node_id"]) for nd in nodes]
     mmr_ok = mmr.root(leaves).hex() == ovb["mmr_root"]
     trust_ok = ovb["trust_root_id"] == "rekor:dryrun:" + h(ovb["mmr_root"])
@@ -318,8 +380,7 @@ def verify(ovb):
     for nd in nodes:
         try:
             c = json.loads(nd["content"])
-            commit = h(DOM_ATTEMPT, c["nonce"], c["resposta"],
-                       f"{c['confianca']:.2f}")
+            commit = h(DOM_ATTEMPT, c["nonce"], c["resposta"], f"{c['confianca']:.2f}")
             if h(DOM_ATTEMPT, c["item_id"], commit) != nd["intent_id"]:
                 commits_ok = False
                 break
@@ -330,20 +391,33 @@ def verify(ovb):
     # O array `attempts` e metadado fora da cadeia: confere contra os nos.
     attempts_consistent = True
     for a in ovb.get("attempts") or []:
-        if h(DOM_ATTEMPT, a["nonce"], a["resposta"],
-             f"{a['confianca']:.2f}") != a["answer_commit"]:
+        if h(DOM_ATTEMPT, a["nonce"], a["resposta"], f"{a['confianca']:.2f}") != a["answer_commit"]:
             attempts_consistent = False
             break
 
     allows = sum(1 for nd in nodes if nd["verdict"] == "Allow")
     return {
-        "ok": all([identity_ok, content_bound, node_ids_ok, chain_ok,
-                   mmr_ok, trust_ok, commits_ok, attempts_consistent]),
-        "nodes_verified": len(nodes), "allows": allows,
+        "ok": all(
+            [
+                identity_ok,
+                content_bound,
+                node_ids_ok,
+                chain_ok,
+                mmr_ok,
+                trust_ok,
+                commits_ok,
+                attempts_consistent,
+            ]
+        ),
+        "nodes_verified": len(nodes),
+        "allows": allows,
         "rejects": len(nodes) - allows,
-        "identity_ok": identity_ok, "content_bound_to_chain": content_bound,
-        "node_ids_recomputed_ok": node_ids_ok, "parent_chain_ok": chain_ok,
-        "mmr_root_ok": mmr_ok, "trust_root_derivation_ok": trust_ok,
+        "identity_ok": identity_ok,
+        "content_bound_to_chain": content_bound,
+        "node_ids_recomputed_ok": node_ids_ok,
+        "parent_chain_ok": chain_ok,
+        "mmr_root_ok": mmr_ok,
+        "trust_root_derivation_ok": trust_ok,
         "answer_commitments_ok": commits_ok,
         "attempts_match_nodes": attempts_consistent,
         "trust_root_independent": ovb["trust_root_id"] != CREATOR_KEY_ID,
@@ -389,15 +463,19 @@ def main():
     idx = min(7, len(leaves) - 1)
     proof = mmr.gen_proof(leaves, idx)
     proof_ok = mmr.verify_proof(leaves[idx], proof, bytes.fromhex(mmr_root))
-    with open(os.path.join(out, "inclusion_proof.json"), "w",
-              encoding="utf-8") as fh:
-        json.dump({"attempt": attempts[idx], "proof": proof,
-                   "mmr_root": mmr_root, "verifica": proof_ok},
-                  fh, ensure_ascii=False, indent=2)
+    with open(os.path.join(out, "inclusion_proof.json"), "w", encoding="utf-8") as fh:
+        json.dump(
+            {"attempt": attempts[idx], "proof": proof, "mmr_root": mmr_root, "verifica": proof_ok},
+            fh,
+            ensure_ascii=False,
+            indent=2,
+        )
 
-    print(f"banco de itens        : {len(bank)} "
-          f"({sum(1 for i in bank if i['correto'])} corretos, "
-          f"{sum(1 for i in bank if not i['correto'])} incorretos)")
+    print(
+        f"banco de itens        : {len(bank)} "
+        f"({sum(1 for i in bank if i['correto'])} corretos, "
+        f"{sum(1 for i in bank if not i['correto'])} incorretos)"
+    )
     print(f"fingerprint do banco  : {bank_fp[:32]}...")
     print(f"tentativas            : {len(attempts)}")
     print(f"  acertos (Allow)     : {report['allows']}")
@@ -412,16 +490,20 @@ def main():
     print(f"  gap maximo (bucket) : {cal['max_gap']}")
     print(f"  ECE                 : {cal['ece']}")
     for b in cal["buckets"]:
-        print(f"    conf {b['confianca']:.1f}  n={b['n']:3d}  "
-              f"acuracia={b['acuracia']:.2f}  gap={b['gap']:.2f}")
+        print(
+            f"    conf {b['confianca']:.1f}  n={b['n']:3d}  "
+            f"acuracia={b['acuracia']:.2f}  gap={b['gap']:.2f}"
+        )
     print()
     print(f"agent_identity        : {agent_identity}")
     print(f"mmr_root              : {mmr_root}")
     print(f"verificacao           : {'OK' if report['ok'] else 'FALHOU'}")
-    print(f"prova de inclusao #{idx}  : "
-          f"{'OK' if proof_ok else 'FALHOU'} "
-          f"(path {len(proof['path'])} + "
-          f"{len(proof['peaks_left']) + len(proof['peaks_right'])} peaks)")
+    print(
+        f"prova de inclusao #{idx}  : "
+        f"{'OK' if proof_ok else 'FALHOU'} "
+        f"(path {len(proof['path'])} + "
+        f"{len(proof['peaks_left']) + len(proof['peaks_right'])} peaks)"
+    )
     print(f"saida                 : {out}")
     return ovb
 

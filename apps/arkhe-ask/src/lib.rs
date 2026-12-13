@@ -119,14 +119,15 @@ async fn ask(
             }
             if let Some(journal) = &state.journal {
                 match journal
-                    .record(&response.citation_proof)
+                    .record_with_receipt_and_custody(&response.citation_proof)
                     .instrument(tracing::info_span!("arkhe.ask.proof.enqueue"))
                     .await
                 {
-                    Ok(receipt_id) => {
+                    Ok((receipt_id, proof)) => {
                         if !receipt_id.is_empty() {
                             response.custody_receipt_id = Some(receipt_id);
                         }
+                        response.custody_proof = proof;
                     }
                     Err(err) => {
                         tracing::error!(error = %err, "verified outbox persistence failed");

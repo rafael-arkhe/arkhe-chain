@@ -1,7 +1,9 @@
 """Publish one signed export to S3 using conditional writes, manifest last."""
+
 import argparse
 from pathlib import Path
-from replicate import FileStore, S3Store, MAX_MANIFEST, load_manifest, sha
+
+from replicate import MAX_MANIFEST, FileStore, S3Store, load_manifest, sha
 
 
 def upload(source, target, manifest_key, public_key, tenant, stream):
@@ -26,6 +28,12 @@ if __name__ == "__main__":
     p.add_argument("--tenant", required=True)
     p.add_argument("--stream", required=True)
     a = p.parse_args()
-    upload(FileStore(a.directory), S3Store(a.bucket), a.manifest_key,
-           bytes.fromhex(a.public_key_hex), a.tenant, a.stream)
+    upload(
+        FileStore(a.directory),
+        S3Store(a.bucket),
+        a.manifest_key,
+        bytes.fromhex(a.public_key_hex),
+        a.tenant,
+        a.stream,
+    )
     print(a.manifest_key)

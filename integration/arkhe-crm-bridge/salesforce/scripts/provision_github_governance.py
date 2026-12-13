@@ -13,15 +13,17 @@ Explicitly diagnoses HTTP 422 (repository plan lacks environment protection rule
 private repos) and HTTP 403 (insufficient token/admin permissions) without ever
 weakening or bypassing protection rules.
 """
+
 from __future__ import annotations
 
 import argparse
 import json
 import os
 import sys
-from typing import Any, Callable
 import urllib.error
 import urllib.request
+from collections.abc import Callable
+from typing import Any
 
 ENVIRONMENTS = ("validation-qa", "integration-qa", "production")
 PROTECTED_ENVIRONMENTS = ("integration-qa", "production")
@@ -51,8 +53,12 @@ def diagnose_http_error(status: int, endpoint: str, body: str) -> str:
     return f"HTTP {status} on {endpoint}: {body[:300]}"
 
 
-def make_github_requester(token: str) -> Callable[[str, str, dict[str, Any] | None], tuple[int, dict[str, Any]]]:
-    def request(method: str, path: str, payload: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+def make_github_requester(
+    token: str,
+) -> Callable[[str, str, dict[str, Any] | None], tuple[int, dict[str, Any]]]:
+    def request(
+        method: str, path: str, payload: dict[str, Any] | None = None
+    ) -> tuple[int, dict[str, Any]]:
         url = f"https://api.github.com/{path.lstrip('/')}"
         headers = {
             "Authorization": f"Bearer {token}",
@@ -95,7 +101,11 @@ def provision_branch_protection(
         "restrictions": None,
     }
     if dry_run:
-        return {"action": "PUT", "path": f"repos/{repo}/branches/main/protection", "payload": payload}
+        return {
+            "action": "PUT",
+            "path": f"repos/{repo}/branches/main/protection",
+            "payload": payload,
+        }
     _, result = requester("PUT", f"repos/{repo}/branches/main/protection", payload)
     return result
 
@@ -108,7 +118,9 @@ def provision_environments(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     if not reviewer_user_ids:
-        raise GovernanceError("At least one GitHub reviewer user ID is required for integration-qa and production.")
+        raise GovernanceError(
+            "At least one GitHub reviewer user ID is required for integration-qa and production."
+        )
     results: dict[str, Any] = {}
     for env_name in ENVIRONMENTS:
         payload: dict[str, Any] = {}
@@ -140,7 +152,9 @@ def audit_governance(
     contexts = set(branch.get("required_status_checks", {}).get("contexts", []))
     missing_checks = set(REQUIRED_STATUS_CHECKS) - contexts
     if missing_checks:
-        findings.append(f"main branch protection missing status checks: {', '.join(sorted(missing_checks))}")
+        findings.append(
+            f"main branch protection missing status checks: {', '.join(sorted(missing_checks))}"
+        )
     if not branch.get("required_pull_request_reviews"):
         findings.append("main branch protection missing required pull request reviews")
 
@@ -149,7 +163,9 @@ def audit_governance(
     for env_name in ENVIRONMENTS:
         _, cfg = requester("GET", f"repos/{repo}/environments/{env_name}", None)
         rules = cfg.get("protection_rules", [])
-        has_reviewers = any(r.get("type") == "required_reviewers" and r.get("reviewers") for r in rules)
+        has_reviewers = any(
+            r.get("type") == "required_reviewers" and r.get("reviewers") for r in rules
+        )
         if env_name in PROTECTED_ENVIRONMENTS and not has_reviewers:
             findings.append(f"environment {env_name} lacks required_reviewers protection rule")
 
@@ -175,11 +191,23 @@ def audit_governance(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Provision or audit GitHub governance for salesforce-arkhe-integration.")
+    parser = argparse.ArgumentParser(
+        description="Provision or audit GitHub governance for salesforce-arkhe-integration."
+    )
     parser.add_argument("--repo", default="rafael-arkhe/salesforce-arkhe-integration")
-    parser.add_argument("--reviewer-id", action="append", type=int, default=[], help="GitHub User ID for required reviewers")
-    parser.add_argument("--verify-only", action="store_true", help="Audit governance without mutating")
-    parser.add_argument("--dry-run", action="store_true", help="Print planned API calls without executing")
+    parser.add_argument(
+        "--reviewer-id",
+        action="append",
+        type=int,
+        default=[],
+        help="GitHub User ID for required reviewers",
+    )
+    parser.add_argument(
+        "--verify-only", action="store_true", help="Audit governance without mutating"
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="Print planned API calls without executing"
+    )
     args = parser.parse_args()
 
     token = os.environ.get("GITHUB_TOKEN", "").strip()
@@ -196,7 +224,17 @@ def main() -> None:
             return
         bp = provision_branch_protection(args.repo, requester, dry_run=args.dry_run)
         envs = provision_environments(args.repo, args.reviewer_id, requester, dry_run=args.dry_run)
-        print(json.dumps({"repo": args.repo, "dry_run": args.dry_run, "branch_protection": bp, "environments": envs}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "repo": args.repo,
+                    "dry_run": args.dry_run,
+                    "branch_protection": bp,
+                    "environments": envs,
+                },
+                indent=2,
+            )
+        )
     except GovernanceError as err:
         print(f"ERROR: {err}", file=sys.stderr)
         sys.exit(1)

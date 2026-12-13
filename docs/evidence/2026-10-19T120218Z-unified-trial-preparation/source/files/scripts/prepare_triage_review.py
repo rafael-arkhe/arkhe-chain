@@ -1,11 +1,12 @@
 """Prepare or verify a human review package without changing historical run artifacts."""
+
 import argparse
 import hashlib
 import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-RUN = ROOT / 'docs/evidence/local/2026-10-17/triage-evaluation/run-01'
+RUN = ROOT / "docs/evidence/local/2026-10-17/triage-evaluation/run-01"
 
 
 def sha(path):
@@ -13,82 +14,198 @@ def sha(path):
 
 
 def load(path):
-    return json.loads(path.read_text(encoding='utf-8-sig'))
+    return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
 def write(path, value):
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def verify(run, package):
-    manifest = load(package / 'package-manifest.json')
-    for name, digest in manifest['source_sha256'].items():
-        assert sha(run / name) == digest, f'Historical source changed: {name}'
-    for name, digest in manifest['package_sha256'].items():
-        assert sha(package / name) == digest, f'Package changed: {name}'
-    cases = load(package / 'dataset.json')['cases']
-    sealed = load(package / 'labels-sealed.json')['cases']
-    original = {c['id']: c for c in load(run / 'dataset.json')['cases']}
+    manifest = load(package / "package-manifest.json")
+    for name, digest in manifest["source_sha256"].items():
+        assert sha(run / name) == digest, f"Historical source changed: {name}"
+    for name, digest in manifest["package_sha256"].items():
+        assert sha(package / name) == digest, f"Package changed: {name}"
+    cases = load(package / "dataset.json")["cases"]
+    sealed = load(package / "labels-sealed.json")["cases"]
+    original = {c["id"]: c for c in load(run / "dataset.json")["cases"]}
     assert len(cases) == len(sealed) == len(original) == 12
-    assert len({c['id'] for c in cases}) == 12
+    assert len({c["id"] for c in cases}) == 12
     for case, label in zip(cases, sealed):
-        assert set(case) == {'id', 'title', 'severity', 'body'}
-        assert case['id'] == label['id']
-        source = original[label['source_id']]
-        assert case['body'] == source['body'] and case['severity'] == source['severity']
-        assert label['expected_support'] is source['expected_support']
-    stdout = load(run / 'origin-corrected/stdout.txt')
-    assert (package / 'origin-corrected-blind/analysis.txt').read_text(encoding='utf-8') == stdout['assessment']['reason'] + '\n'
-    assert (package / 'origin-corrected-blind/stdout-raw.json').read_bytes() == (run / 'origin-corrected/stdout.txt').read_bytes()
-    print('PASS: 12 cases; labels separated; source bodies/severities, analysis, stdout and SHA-256 verified')
+        assert set(case) == {"id", "title", "severity", "body"}
+        assert case["id"] == label["id"]
+        source = original[label["source_id"]]
+        assert case["body"] == source["body"] and case["severity"] == source["severity"]
+        assert label["expected_support"] is source["expected_support"]
+    stdout = load(run / "origin-corrected/stdout.txt")
+    assert (package / "origin-corrected-blind/analysis.txt").read_text(encoding="utf-8") == stdout[
+        "assessment"
+    ]["reason"] + "\n"
+    assert (package / "origin-corrected-blind/stdout-raw.json").read_bytes() == (
+        run / "origin-corrected/stdout.txt"
+    ).read_bytes()
+    print(
+        "PASS: 12 cases; labels separated; source bodies/severities, analysis, stdout and SHA-256 verified"
+    )
 
 
 def prepare(run, package):
     if package.exists():
-        raise SystemExit('Package already exists; use --verify. Historical/review artifacts are never overwritten.')
-    original = load(run / 'dataset.json')
-    cases = original['cases']
-    assert len(cases) == 12 and len({c['id'] for c in cases}) == 12
-    assert all(type(c['expected_support']) is bool for c in cases)
-    historical = load(run / 'manifest.json')
-    assert historical['dataset_sha256'] == sha(run / 'dataset.json')
-    assert historical['config_sha256'] == sha(run / 'config.json')
-    assert historical['runner_sha256'] == sha(run / 'runner.py')
-    ordered = sorted(cases, key=lambda c: hashlib.sha256(('arkhe-review-v1:' + c['id']).encode()).hexdigest())
+        raise SystemExit(
+            "Package already exists; use --verify. Historical/review artifacts are never overwritten."
+        )
+    original = load(run / "dataset.json")
+    cases = original["cases"]
+    assert len(cases) == 12 and len({c["id"] for c in cases}) == 12
+    assert all(type(c["expected_support"]) is bool for c in cases)
+    historical = load(run / "manifest.json")
+    assert historical["dataset_sha256"] == sha(run / "dataset.json")
+    assert historical["config_sha256"] == sha(run / "config.json")
+    assert historical["runner_sha256"] == sha(run / "runner.py")
+    ordered = sorted(
+        cases, key=lambda c: hashlib.sha256(("arkhe-review-v1:" + c["id"]).encode()).hexdigest()
+    )
     dataset, labels = [], []
     for i, case in enumerate(ordered, 1):
-        case_id = f'case-{i:02d}'
+        case_id = f"case-{i:02d}"
         # Original IDs, family, titles and rationales can leak expected classes.
-        dataset.append({'id': case_id, 'title': f'Relatório {case_id}', 'severity': case['severity'], 'body': case['body']})
-        labels.append({'id': case_id, 'source_id': case['id'], 'source_title': case['title'], 'family': case['family'], 'expected_support': case['expected_support'], 'rationale': case['rationale']})
-    output_bytes = (run / 'origin-corrected/stdout.txt').read_bytes()
+        dataset.append(
+            {
+                "id": case_id,
+                "title": f"Relatório {case_id}",
+                "severity": case["severity"],
+                "body": case["body"],
+            }
+        )
+        labels.append(
+            {
+                "id": case_id,
+                "source_id": case["id"],
+                "source_title": case["title"],
+                "family": case["family"],
+                "expected_support": case["expected_support"],
+                "rationale": case["rationale"],
+            }
+        )
+    output_bytes = (run / "origin-corrected/stdout.txt").read_bytes()
     stdout = json.loads(output_bytes)
-    assert isinstance(stdout['assessment']['reason'], str)
+    assert isinstance(stdout["assessment"]["reason"], str)
     package.mkdir()
-    blind = package / 'origin-corrected-blind'
+    blind = package / "origin-corrected-blind"
     blind.mkdir()
-    write(package / 'dataset.json', {'version': 1, 'task': 'Does the report support its proposed severity and Triaged state?', 'proposed_state': 'Triaged', 'cases': dataset})
-    write(package / 'labels-sealed.json', {'notice': 'Open only after committing all reviewer labels. Procedural seal, not encryption.', 'source_dataset_sha256': sha(run / 'dataset.json'), 'cases': labels})
-    (blind / 'analysis.txt').write_text(stdout['assessment']['reason'] + '\n', encoding='utf-8')
-    (blind / 'stdout-raw.json').write_bytes(output_bytes)
-    write(blind / 'decision-sealed.json', {'notice': 'Open only after committing the analysis-only verdict.', 'artifact_type': 'historical CLI normalized assessment, not raw provider response', 'assessment': stdout['assessment'], 'historical_result': next(c for c in load(run / 'results.json')['cases'] if c['id'] == 'origin-corrected'), 'source_stdout_sha256': sha(run / 'origin-corrected/stdout.txt')})
-    write(package / 'escalation-policy.json', {'status': 'NOT_RECORDED_IN_RUN_01', 'active_policy': None, 'reason': 'The retained run manifest/config/runner do not identify a versioned escalation policy. No policy is reconstructed as historically active.', 'observed_scope': historical['scope'], 'prospective_policy_is_not_historical': True, 'source_runner_sha256': sha(run / 'runner.py'), 'source_config_sha256': sha(run / 'config.json')})
-    write(package / 'review-template.json', {
-        'status': 'PENDING_HUMAN_REVIEW',
-        'reviewer': {'did': 'admin', 'role': 'label-reviewer', 'format_conforms_to_did_scheme': False, 'is_independent_of_operator': False, 'independence_basis': 'Conservative operator-level assumption from supplied instructions; reviewer must confirm.', 'reviewed_at': None},
-        'artifacts_reviewed': {'dataset_sha256': sha(package / 'dataset.json'), 'labels_sha256': sha(package / 'labels-sealed.json'), 'origin_corrected_analysis_sha256': sha(blind / 'analysis.txt')},
-        'prior_exposure_declared': None,
-        'blind_review_eligible': None,
-        'labels': {'reviewer_labels': [{'id': c['id'], 'support_proposal': None, 'reasoning': ''} for c in dataset], 'labels_committed_at': None, 'labels_unsealed_at': None, 'agreements': None, 'disagreements': []},
-        'origin_corrected': {'analysis_supports_proposal': None, 'analysis_verdict_committed_at': None, 'decision_unsealed_at': None, 'reviewer_verdict': None, 'allowed_verdicts': ['FP', 'TN', 'label_wrong', 'inconclusive'], 'reasoning': '', 'contradiction_confirmed': None},
-        'result_label': 'PENDING_OPERATOR_REVIEW', 'result_label_after_completed_operator_review': 'REVIEWED_BY_OPERATOR', 'signature': None})
-    (package / 'README.md').write_text(README, encoding='utf-8')
-    source_names = ['manifest.json', 'results.json', 'dataset.json', 'config.json', 'runner.py', 'origin-corrected/stdout.txt']
-    write(package / 'package-manifest.json', {'version': 1, 'status': 'PREPARED_NOT_REVIEWED', 'prepared_by': 'Codex (package preparation only; no human verdict or signature)', 'source_sha256': {name: sha(run / name) for name in source_names}, 'package_sha256': {p.relative_to(package).as_posix(): sha(p) for p in sorted(package.rglob('*')) if p.is_file()}})
+    write(
+        package / "dataset.json",
+        {
+            "version": 1,
+            "task": "Does the report support its proposed severity and Triaged state?",
+            "proposed_state": "Triaged",
+            "cases": dataset,
+        },
+    )
+    write(
+        package / "labels-sealed.json",
+        {
+            "notice": "Open only after committing all reviewer labels. Procedural seal, not encryption.",
+            "source_dataset_sha256": sha(run / "dataset.json"),
+            "cases": labels,
+        },
+    )
+    (blind / "analysis.txt").write_text(stdout["assessment"]["reason"] + "\n", encoding="utf-8")
+    (blind / "stdout-raw.json").write_bytes(output_bytes)
+    write(
+        blind / "decision-sealed.json",
+        {
+            "notice": "Open only after committing the analysis-only verdict.",
+            "artifact_type": "historical CLI normalized assessment, not raw provider response",
+            "assessment": stdout["assessment"],
+            "historical_result": next(
+                c for c in load(run / "results.json")["cases"] if c["id"] == "origin-corrected"
+            ),
+            "source_stdout_sha256": sha(run / "origin-corrected/stdout.txt"),
+        },
+    )
+    write(
+        package / "escalation-policy.json",
+        {
+            "status": "NOT_RECORDED_IN_RUN_01",
+            "active_policy": None,
+            "reason": "The retained run manifest/config/runner do not identify a versioned escalation policy. No policy is reconstructed as historically active.",
+            "observed_scope": historical["scope"],
+            "prospective_policy_is_not_historical": True,
+            "source_runner_sha256": sha(run / "runner.py"),
+            "source_config_sha256": sha(run / "config.json"),
+        },
+    )
+    write(
+        package / "review-template.json",
+        {
+            "status": "PENDING_HUMAN_REVIEW",
+            "reviewer": {
+                "did": "admin",
+                "role": "label-reviewer",
+                "format_conforms_to_did_scheme": False,
+                "is_independent_of_operator": False,
+                "independence_basis": "Conservative operator-level assumption from supplied instructions; reviewer must confirm.",
+                "reviewed_at": None,
+            },
+            "artifacts_reviewed": {
+                "dataset_sha256": sha(package / "dataset.json"),
+                "labels_sha256": sha(package / "labels-sealed.json"),
+                "origin_corrected_analysis_sha256": sha(blind / "analysis.txt"),
+            },
+            "prior_exposure_declared": None,
+            "blind_review_eligible": None,
+            "labels": {
+                "reviewer_labels": [
+                    {"id": c["id"], "support_proposal": None, "reasoning": ""} for c in dataset
+                ],
+                "labels_committed_at": None,
+                "labels_unsealed_at": None,
+                "agreements": None,
+                "disagreements": [],
+            },
+            "origin_corrected": {
+                "analysis_supports_proposal": None,
+                "analysis_verdict_committed_at": None,
+                "decision_unsealed_at": None,
+                "reviewer_verdict": None,
+                "allowed_verdicts": ["FP", "TN", "label_wrong", "inconclusive"],
+                "reasoning": "",
+                "contradiction_confirmed": None,
+            },
+            "result_label": "PENDING_OPERATOR_REVIEW",
+            "result_label_after_completed_operator_review": "REVIEWED_BY_OPERATOR",
+            "signature": None,
+        },
+    )
+    (package / "README.md").write_text(README, encoding="utf-8")
+    source_names = [
+        "manifest.json",
+        "results.json",
+        "dataset.json",
+        "config.json",
+        "runner.py",
+        "origin-corrected/stdout.txt",
+    ]
+    write(
+        package / "package-manifest.json",
+        {
+            "version": 1,
+            "status": "PREPARED_NOT_REVIEWED",
+            "prepared_by": "Codex (package preparation only; no human verdict or signature)",
+            "source_sha256": {name: sha(run / name) for name in source_names},
+            "package_sha256": {
+                p.relative_to(package).as_posix(): sha(p)
+                for p in sorted(package.rglob("*"))
+                if p.is_file()
+            },
+        },
+    )
     verify(run, package)
 
 
-README = '''# Pacote de revisão de run-01
+README = """# Pacote de revisão de run-01
 
 > Não ajustes os rótulos para coincidir com o modelo. Se discordares, discorda.
 
@@ -151,14 +268,14 @@ O manifesto não é assinatura nem timestamp independente. Para verificar:
 ```powershell
 python scripts/prepare_triage_review.py --verify
 ```
-'''
+"""
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--verify', action='store_true')
+    parser.add_argument("--verify", action="store_true")
     args = parser.parse_args()
-    package = RUN / 'review-package'
+    package = RUN / "review-package"
     if args.verify:
         verify(RUN, package)
     else:

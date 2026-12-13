@@ -1,9 +1,8 @@
 import json
-from pathlib import Path
-import sqlite3
 import tempfile
 import threading
 import unittest
+from pathlib import Path
 
 from scripts.arkhe_rag_v3 import ACTIONS, Denied, Gateway, Scope, run_demo
 
@@ -24,8 +23,9 @@ class GatewayTests(unittest.TestCase):
                 self.permission(source, action)
 
     def permission(self, source, action="display", *, active=True, start=0, end=1000, gateway=None):
-        (gateway or self.gateway).set_permission(self.scope, source, action, active=active,
-                                               valid_from=start, valid_until=end)
+        (gateway or self.gateway).set_permission(
+            self.scope, source, action, active=active, valid_from=start, valid_until=end
+        )
 
     def prepared(self, context=None, generation="g1", candidates=None):
         context = ["A", "B"] if context is None else context
@@ -47,18 +47,23 @@ class GatewayTests(unittest.TestCase):
 
     def test_candidate_not_provided_is_rejected(self):
         self.prepared(["A"])
-        self.denied(lambda: self.gateway.complete("g1", self.scope, "answer", ["B"]),
-                    "citation_outside_context")
+        self.denied(
+            lambda: self.gateway.complete("g1", self.scope, "answer", ["B"]),
+            "citation_outside_context",
+        )
 
     def test_other_generation_context_is_rejected(self):
         self.prepared(["A"], "g1")
         self.prepared(["B"], "g2")
-        self.denied(lambda: self.gateway.complete("g2", self.scope, "answer", ["A"]),
-                    "citation_outside_context")
+        self.denied(
+            lambda: self.gateway.complete("g2", self.scope, "answer", ["A"]),
+            "citation_outside_context",
+        )
 
     def test_context_outside_candidates(self):
-        self.denied(lambda: self.prepared(["C"], candidates=["A"]),
-                    "context_outside_candidates_or_invalid")
+        self.denied(
+            lambda: self.prepared(["C"], candidates=["A"]), "context_outside_candidates_or_invalid"
+        )
 
     def test_empty_context_rejected(self):
         self.denied(lambda: self.prepared([]), "context_outside_candidates_or_invalid")
@@ -103,26 +108,36 @@ class GatewayTests(unittest.TestCase):
         self.completed()
         for action in ("display", "export", "cache"):
             with self.subTest(action=action):
-                self.assertEqual(self.gateway.release("g1", self.scope, action).body, "PRIVATE-ANSWER")
+                self.assertEqual(
+                    self.gateway.release("g1", self.scope, action).body, "PRIVATE-ANSWER"
+                )
                 self.permission("B", action, active=False)
-                self.denied(lambda: self.gateway.release("g1", self.scope, action), "permission_denied")
+                self.denied(
+                    lambda: self.gateway.release("g1", self.scope, action), "permission_denied"
+                )
 
     def test_scope_cannot_be_replayed(self):
         self.completed()
-        for scope in (Scope("other", "alice", "local-adapter", "pilot"),
-                      Scope("tenant", "bob", "local-adapter", "pilot"),
-                      Scope("tenant", "alice", "external", "pilot"),
-                      Scope("tenant", "alice", "local-adapter", "other")):
+        for scope in (
+            Scope("other", "alice", "local-adapter", "pilot"),
+            Scope("tenant", "bob", "local-adapter", "pilot"),
+            Scope("tenant", "alice", "external", "pilot"),
+            Scope("tenant", "alice", "local-adapter", "other"),
+        ):
             with self.subTest(scope=scope):
                 self.denied(lambda: self.gateway.release("g1", scope), "generation_unavailable")
 
     def test_invalid_scope_rejected(self):
-        self.denied(lambda: self.gateway.prepare("g", Scope("", "p", "d", "u"), ["A"], ["A"]),
-                    "invalid_scope")
+        self.denied(
+            lambda: self.gateway.prepare("g", Scope("", "p", "d", "u"), ["A"], ["A"]),
+            "invalid_scope",
+        )
 
     def test_cross_tenant_source_rejected(self):
         self.gateway.add_source("foreign", "other", "v1", b"secret")
-        self.denied(lambda: self.prepared(["foreign"], candidates=["foreign"]), "source_unavailable")
+        self.denied(
+            lambda: self.prepared(["foreign"], candidates=["foreign"]), "source_unavailable"
+        )
 
     def test_no_partial_release_or_sensitive_receipts(self):
         self.completed()
@@ -153,15 +168,19 @@ class GatewayTests(unittest.TestCase):
         self.denied(lambda: self.gateway.release("g1", self.scope), "citation_outside_context")
 
     def test_original_cannot_be_overwritten(self):
-        self.denied(lambda: self.gateway.add_source("A", "tenant", "v2", b"replacement"),
-                    "storage_unavailable")
+        self.denied(
+            lambda: self.gateway.add_source("A", "tenant", "v2", b"replacement"),
+            "storage_unavailable",
+        )
         self.assertEqual(self.prepared(["A"]), (b"PRIVATE-A",))
 
     def test_generation_cannot_be_rebound(self):
         self.completed()
         self.denied(lambda: self.prepared(["B"]), "storage_unavailable")
-        self.denied(lambda: self.gateway.complete("g1", self.scope, "new answer", ["A"]),
-                    "generation_already_completed")
+        self.denied(
+            lambda: self.gateway.complete("g1", self.scope, "new answer", ["A"]),
+            "generation_already_completed",
+        )
 
     def test_release_before_completion_denied(self):
         self.prepared()
@@ -169,7 +188,9 @@ class GatewayTests(unittest.TestCase):
 
     def test_invalid_action_denied(self):
         self.completed()
-        self.denied(lambda: self.gateway.release("g1", self.scope, "email"), "invalid_release_action")
+        self.denied(
+            lambda: self.gateway.release("g1", self.scope, "email"), "invalid_release_action"
+        )
 
     def test_clock_regression_denied(self):
         self.completed()
@@ -183,8 +204,10 @@ class GatewayTests(unittest.TestCase):
 
     def test_receipt_failure_rolls_back_release(self):
         self.completed()
-        self.gateway._db.execute("CREATE TRIGGER fail_receipt BEFORE INSERT ON receipts "
-                                 "BEGIN SELECT RAISE(ABORT,'fixture'); END")
+        self.gateway._db.execute(
+            "CREATE TRIGGER fail_receipt BEFORE INSERT ON receipts "
+            "BEGIN SELECT RAISE(ABORT,'fixture'); END"
+        )
         self.denied(lambda: self.gateway.release("g1", self.scope), "storage_unavailable")
         self.assertEqual(len(self.gateway.audit()["receipts"]), 1)
 
@@ -196,8 +219,10 @@ class GatewayTests(unittest.TestCase):
         self.permission("A")
         last = self.gateway.release("g1", self.scope)
         self.assertGreater(last.receipt["policy_revision"], first.receipt["policy_revision"])
-        self.assertEqual([r["verdict"] for r in self.gateway.audit()["receipts"]],
-                         ["allow", "allow", "deny", "allow"])
+        self.assertEqual(
+            [r["verdict"] for r in self.gateway.audit()["receipts"]],
+            ["allow", "allow", "deny", "allow"],
+        )
 
     def test_preliminary_allow_does_not_authorize_later_release(self):
         self.completed()
@@ -240,7 +265,9 @@ class GatewayTests(unittest.TestCase):
         try:
             self.assertTrue(entered.wait(5), "release did not reach decision boundary")
             # No sleep: the release transaction demonstrably holds the writer lock.
-            self.denied(lambda: self.permission("A", active=False, gateway=other), "storage_unavailable")
+            self.denied(
+                lambda: self.permission("A", active=False, gateway=other), "storage_unavailable"
+            )
         finally:
             continue_release.set()
             thread.join(5)

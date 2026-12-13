@@ -2,11 +2,12 @@
 
 All trust paths are outside the replica. No trust material is downloaded from it.
 """
+
 import argparse
 import json
-from pathlib import Path
 import subprocess
 import tempfile
+from pathlib import Path
 
 
 def verify(root, native_binary, checkpoint_trust, cosign, signer_key, trusted_root):
@@ -15,7 +16,10 @@ def verify(root, native_binary, checkpoint_trust, cosign, signer_key, trusted_ro
     objects = envelope["manifest"]["objects"]
     checkpoint = root / objects[0]["key"]
     snapshot = json.loads(checkpoint.read_bytes())
-    if envelope["manifest"].get("schema") != "arkhe-replica-v2" or snapshot.get("schema") != "arkhe-replica-bundle-v1":
+    if (
+        envelope["manifest"].get("schema") != "arkhe-replica-v2"
+        or snapshot.get("schema") != "arkhe-replica-bundle-v1"
+    ):
         raise ValueError("recoverable signed snapshot is required")
     if envelope["manifest"].get("writer_epoch") != snapshot.get("writer_epoch"):
         raise ValueError("manifest/snapshot epoch mismatch")
@@ -23,8 +27,9 @@ def verify(root, native_binary, checkpoint_trust, cosign, signer_key, trusted_ro
     # Require an inclusion proof with signed log checkpoint, never only a SET.
     data = json.loads(bundle.read_bytes())
     entries = data.get("verificationMaterial", {}).get("tlogEntries", [])
-    if not entries or any(not e.get("inclusionProof", {}).get("checkpoint", {}).get("envelope")
-                          for e in entries):
+    if not entries or any(
+        not e.get("inclusionProof", {}).get("checkpoint", {}).get("envelope") for e in entries
+    ):
         raise ValueError("Sigstore bundle requires inclusion proof and signed log checkpoint")
     with tempfile.TemporaryDirectory(prefix="arkhe-records-") as directory:
         records = Path(directory) / "records.bin"
@@ -35,13 +40,30 @@ def verify(root, native_binary, checkpoint_trust, cosign, signer_key, trusted_ro
                 if size > 32_000_000 or obj["size"] % 32:
                     raise ValueError("record prefix exceeds native verifier profile")
                 out.write((root / obj["key"]).read_bytes())
-        subprocess.run([str(native_binary), str(checkpoint_trust), str(checkpoint), str(records)],
-                       check=True, timeout=120, stdin=subprocess.DEVNULL)
-    subprocess.run([
-        str(cosign), "verify-blob", "--offline", "--new-bundle-format=true",
-        "--key", str(signer_key), "--trusted-root", str(trusted_root),
-        "--bundle", str(bundle), str(checkpoint),
-    ], check=True, timeout=120, stdin=subprocess.DEVNULL)
+        subprocess.run(
+            [str(native_binary), str(checkpoint_trust), str(checkpoint), str(records)],
+            check=True,
+            timeout=120,
+            stdin=subprocess.DEVNULL,
+        )
+    subprocess.run(
+        [
+            str(cosign),
+            "verify-blob",
+            "--offline",
+            "--new-bundle-format=true",
+            "--key",
+            str(signer_key),
+            "--trusted-root",
+            str(trusted_root),
+            "--bundle",
+            str(bundle),
+            str(checkpoint),
+        ],
+        check=True,
+        timeout=120,
+        stdin=subprocess.DEVNULL,
+    )
 
 
 if __name__ == "__main__":
