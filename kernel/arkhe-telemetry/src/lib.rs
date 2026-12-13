@@ -30,6 +30,34 @@ pub const OTLP_EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default bounded timeout for flushing spans during graceful shutdown.
 pub const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(6);
 
+/// Campos canônicos exigidos nos logs estruturados JSON da plataforma Arkhe.
+pub const JSON_LOG_FIELDS: &[&str] = &["timestamp", "level", "fields", "target"];
+
+/// Atributos HTTP canônicos de baixa cardinalidade registrados no span `http.server`.
+pub const HTTP_SPAN_ATTRIBUTES: &[&str] = &[
+    "otel.name",
+    "otel.kind",
+    "http.request.method",
+    "http.route",
+    "http.response.status_code",
+    "otel.status_code",
+];
+
+static RESOLVED_SERVICE_NAME: OnceLock<&'static str> = OnceLock::new();
+
+/// Returns the service name registered during [`init`], or `"arkhe-service"` if unset.
+pub fn resolved_service_name() -> &'static str {
+    RESOLVED_SERVICE_NAME
+        .get()
+        .copied()
+        .unwrap_or("arkhe-service")
+}
+
+/// Flushes pending OTLP spans and shuts down the tracer provider held by `guard`.
+pub async fn shutdown(guard: TelemetryGuard) {
+    guard.shutdown().await;
+}
+
 /// Guard returned by [`init`] that flushes pending OTLP spans on [`TelemetryGuard::shutdown`].
 pub struct TelemetryGuard {
     provider: Option<SdkTracerProvider>,
@@ -240,6 +268,8 @@ pub async fn init(service_name: &str, default_filter: &str) -> Result<TelemetryG
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| service_name.to_string());
+    let _ =
+        RESOLVED_SERVICE_NAME.get_or_init(|| Box::leak(resolved_service.clone().into_boxed_str()));
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
     let fmt_layer = JsonLogLayer::new(resolved_service.clone());
@@ -340,83 +370,61 @@ pub fn current_traceparent() -> Option<String> {
 }
 
 #[cfg(feature = "axum")]
-mod http_axum {
+pub mod http {
     use axum::{
         extract::{MatchedPath, Request},
         middleware::{self, Next},
         response::Response,
-        routing::get,
         Router,
     };
-    use axum_prometheus::{EndpointLabel, PrometheusMetricLayerBuilder};
-    use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+    use metrics_exporter_prometheus::PrometheusHandle;
     use opentelemetry::{global, propagation::Extractor};
-    use std::sync::OnceLock;
     use tracing::Instrument;
     use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-    /// Returns the process-wide Prometheus recorder handle, installing it on first use.
+    /// Returns the process-wide Prometheus recorder handle managed by `arkhe-observability`.
     pub fn metrics_handle() -> &'static PrometheusHandle {
-        static HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
-        HANDLE.get_or_init(|| {
-            PrometheusBuilder::new()
-                .set_buckets_for_metric(
-                    metrics_exporter_prometheus::Matcher::Full(
-                        "axum_http_requests_duration_seconds".into(),
-                    ),
-                    &[
-                        0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
-                    ],
-                )
-                .expect("valid metric buckets")
-                .install_recorder()
-                .expect("metrics recorder already installed")
-        })
+        arkhe_observability::prometheus_handle()
     }
 
     /// Runs Prometheus upkeep and returns the rendered Prometheus text exposition payload.
     pub fn render_metrics() -> String {
-        let handle = metrics_handle();
-        handle.run_upkeep();
-        handle.render()
+        arkhe_observability::render_metrics()
     }
 
-    /// Wraps an Axum [`Router`] with low-cardinality Prometheus metrics at `/metrics`,
-    /// `MatchedPath` HTTP metrics layer, and W3C `traceparent` server span middleware.
+    /// Wraps an Axum [`Router`] with low-cardinality Prometheus metrics at `/metrics`
+    /// (`http_requests_total` and `http_request_duration_seconds` via `arkhe-observability`)
+    /// and W3C `traceparent` server span middleware.
     pub fn instrument(app: Router) -> Router {
-        let handle = metrics_handle().clone();
-        let app = app.route(
-            "/metrics",
-            get(move || {
-                let handle = handle.clone();
-                async move {
-                    handle.run_upkeep();
-                    (
-                        [(
-                            axum::http::header::CONTENT_TYPE,
-                            "text/plain; version=0.0.4; charset=utf-8",
-                        )],
-                        handle.render(),
-                    )
-                }
-            }),
-        );
-        instrument_layers(app)
+        instrument_with_service(app, crate::resolved_service_name())
     }
 
-    /// Applies the low-cardinality Prometheus HTTP metrics layer and W3C `traceparent`
-    /// server span middleware without registering a `/metrics` route.
+    /// Wraps an Axum [`Router`] with an explicit `service` label for Prometheus metrics
+    /// at `/metrics` and W3C `traceparent` server span middleware.
+    pub fn instrument_with_service(app: Router, service: &'static str) -> Router {
+        arkhe_observability::instrument_router(app, service).layer(middleware::from_fn(http_span))
+    }
+
+    /// Applies the low-cardinality Prometheus HTTP metrics layer (`arkhe-observability`)
+    /// and W3C `traceparent` server span middleware without registering a `/metrics` route.
     ///
     /// Use this when a service already mounts `/metrics` and appends [`render_metrics`]
     /// alongside its domain-specific counters.
     pub fn instrument_layers(app: Router) -> Router {
-        let _ = metrics_handle();
-        let layer = PrometheusMetricLayerBuilder::new()
-            .with_endpoint_label_type(EndpointLabel::MatchedPathWithFallbackFn(|_| {
-                "unmatched".into()
-            }))
-            .build();
-        app.layer(layer).layer(middleware::from_fn(http_span))
+        instrument_layers_with_service(app, crate::resolved_service_name())
+    }
+
+    /// Applies the low-cardinality Prometheus HTTP metrics layer with an explicit `service`
+    /// label and W3C `traceparent` server span middleware without registering a `/metrics` route.
+    pub fn instrument_layers_with_service(app: Router, service: &'static str) -> Router {
+        arkhe_observability::apply_http_metrics_layer(app, service)
+            .layer(middleware::from_fn(http_span))
+    }
+
+    /// Applies only the W3C `traceparent` server span middleware (`http_span`) without
+    /// registering `/metrics` or adding a duplicate Prometheus metrics middleware layer.
+    pub fn trace_layer(app: Router) -> Router {
+        app.layer(middleware::from_fn(http_span))
     }
 
     struct Headers<'a>(&'a axum::http::HeaderMap);
@@ -459,24 +467,14 @@ mod http_axum {
         ))
     }
 
+    /// Axum middleware that creates the low-cardinality `http.server` span and extracts W3C `traceparent`.
     pub async fn http_span(request: Request, next: Next) -> Response {
         let route = request
             .extensions()
             .get::<MatchedPath>()
             .map(|m| m.as_str().to_owned())
             .unwrap_or_else(|| "unmatched".to_owned());
-        let method = match request.method().as_str() {
-            "GET" => "GET",
-            "HEAD" => "HEAD",
-            "POST" => "POST",
-            "PUT" => "PUT",
-            "DELETE" => "DELETE",
-            "CONNECT" => "CONNECT",
-            "OPTIONS" => "OPTIONS",
-            "TRACE" => "TRACE",
-            "PATCH" => "PATCH",
-            _ => "_OTHER",
-        };
+        let method = arkhe_observability::normalize_http_method(request.method().as_str());
         let span_method = if method == "_OTHER" { "HTTP" } else { method };
         let name = if route == "unmatched" {
             span_method.to_string()
@@ -520,12 +518,4 @@ mod http_axum {
 }
 
 #[cfg(feature = "axum")]
-pub use http_axum::{instrument, instrument_layers, metrics_handle, render_metrics};
-
-/// Camada HTTP Axum compatível com consumidores da feature `http`.
-#[cfg(feature = "axum")]
-pub mod http {
-    pub use crate::http_axum::{
-        http_span, instrument, instrument_layers, metrics_handle, render_metrics,
-    };
-}
+pub use http::{instrument, instrument_layers, metrics_handle, render_metrics};

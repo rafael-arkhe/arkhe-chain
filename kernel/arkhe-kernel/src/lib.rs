@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 pub mod constitutional;
+pub mod mcu_bridge;
 
 use crate::kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
@@ -25,6 +26,10 @@ pub use constitutional::{
 pub use constitutional_matrix::{
     ConstitutionalAuthorizationReceipt, ConstitutionalEnforcementMatrix, InvariantBinding,
     InvariantEvaluationRecord, MatrixCompletenessError, VerifierEngine,
+};
+pub use safety_client::{
+    PreDispatchActuatorCommand, PreDispatchClampResult, SafetyClientError, SafetyPlaneClient,
+    SafetyPlaneStatus, SignedSafetyReceipt, UnixSocketSafetyPlaneClient,
 };
 use std::{
     collections::BTreeMap,
@@ -63,6 +68,7 @@ pub trait CapabilityChecker: Send + Sync {
 pub struct UnixSocketCapabilityChecker {
     socket_path: Option<PathBuf>,
     timeout: Duration,
+    verifying_key: Option<ed25519_dalek::VerifyingKey>,
 }
 
 impl UnixSocketCapabilityChecker {
@@ -70,6 +76,7 @@ impl UnixSocketCapabilityChecker {
         Self {
             socket_path: Some(socket_path),
             timeout,
+            verifying_key: None,
         }
     }
 
@@ -78,6 +85,7 @@ impl UnixSocketCapabilityChecker {
         Self {
             socket_path: None,
             timeout: Duration::from_millis(DEFAULT_SAFETY_IPC_TIMEOUT_MS),
+            verifying_key: None,
         }
     }
 
@@ -95,10 +103,26 @@ impl UnixSocketCapabilityChecker {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
+        let verifying_key = std::env::var("ARKHE_SAFETY_RECEIPT_VERIFYING_KEY_HEX")
+            .ok()
+            .and_then(|v| hex::decode(v.trim()).ok())
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            .and_then(|arr| ed25519_dalek::VerifyingKey::from_bytes(&arr).ok());
         Self {
             socket_path,
             timeout: Duration::from_millis(timeout_ms),
+            verifying_key,
         }
+    }
+
+    /// Attaches the trusted Ed25519 verifying key for safety receipt validation (`CG-1`, `CG-5`).
+    pub fn with_verifying_key(mut self, verifying_key: ed25519_dalek::VerifyingKey) -> Self {
+        self.verifying_key = Some(verifying_key);
+        self
+    }
+
+    pub fn verifying_key(&self) -> Option<&ed25519_dalek::VerifyingKey> {
+        self.verifying_key.as_ref()
     }
 
     pub fn socket_path(&self) -> Option<&PathBuf> {
@@ -288,6 +312,7 @@ pub struct ContainmentGate<R: PolicyResolver> {
     capability_gate: CapabilityGate,
     enforce_capability_gate: bool,
     capability_checker: Option<Arc<dyn CapabilityChecker>>,
+    safety_plane_client: Option<Arc<dyn SafetyPlaneClient>>,
     safety_state: EStopState,
     emergency_stop: bool,
     wasm_verifier: Result<wasm_verifier::WasmInvariantVerifier, String>,
@@ -341,6 +366,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             },
             enforce_capability_gate: false,
             capability_checker: None,
+            safety_plane_client: None,
             safety_state: EStopState::Nominal,
             emergency_stop: !allows_actuation(EStopState::Nominal),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
@@ -383,6 +409,87 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         self
     }
 
+    /// Attach a live `SafetyPlaneClient` over `SO_PEERCRED` Unix IPC (`CG-1`, `CG-5`).
+    pub fn with_safety_plane_client(mut self, client: Arc<dyn SafetyPlaneClient>) -> Self {
+        self.safety_plane_client = Some(client);
+        self
+    }
+
+    /// Phase 1 (pre-dispatch) fail-closed actuation check against `arkhe-safety-daemon` (`CG-1`, `CG-5`).
+    ///
+    /// Rejects if the daemon is unconfigured, unreachable, timed out, in a non-nominal watchdog
+    /// stage, under hardware E-stop, or rejects/fails to sign the pre-dispatch clamp check.
+    pub async fn authorize_actuation_pre_dispatch(
+        &self,
+        cmd: &PreDispatchActuatorCommand,
+    ) -> Result<PreDispatchClampResult, AuthorizationDecision> {
+        let reject = |reason: String| AuthorizationDecision::Reject { reason };
+        if self.emergency_stop {
+            return Err(reject("emergency stop".into()));
+        }
+        let Some(client) = &self.safety_plane_client else {
+            return Err(reject("safety plane client unconfigured (fail-closed)".into()));
+        };
+        let status = client
+            .fetch_status()
+            .await
+            .map_err(|e| reject(format!("safety plane status unavailable: {e}")))?;
+        if !status.is_nominal_for_actuation() {
+            return Err(reject(format!(
+                "safety plane veto: state={:?} watchdog={} stage={:?} hw_estop={} sto={}",
+                status.safety_state,
+                status.watchdog_level,
+                status.watchdog_stage,
+                status.hardware_estop_active,
+                status.sto_latched
+            )));
+        }
+        let clamp_res = client
+            .check_pre_dispatch_clamp(cmd)
+            .await
+            .map_err(|e| reject(format!("safety plane pre-dispatch clamp failed: {e}")))?;
+        if !clamp_res.ok
+            || !clamp_res.pre_token_clamp_applied
+            || !clamp_res.released_to_wbc
+            || clamp_res.hardware_estop_active
+            || clamp_res.safety_state != EStopState::Nominal
+        {
+            return Err(reject(format!(
+                "safety plane rejected actuation: code={} state={:?} hw_estop={}",
+                clamp_res.code, clamp_res.safety_state, clamp_res.hardware_estop_active
+            )));
+        }
+        if let Some(receipt) = &clamp_res.receipt {
+            client
+                .verify_signed_receipt(receipt)
+                .map_err(|e| reject(format!("pre-dispatch receipt verification failed: {e}")))?;
+        } else {
+            return Err(reject("missing signed pre-dispatch safety receipt".into()));
+        }
+        Ok(clamp_res)
+    }
+
+    /// Phase 2 (post-execution) Ed25519 + BLAKE3 signed receipt verification (`CG-1`, `CG-5`).
+    pub fn verify_actuation_post_execution_receipt(
+        &self,
+        receipt: &SignedSafetyReceipt,
+    ) -> Result<(), AuthorizationDecision> {
+        let reject = |reason: String| AuthorizationDecision::Reject { reason };
+        let Some(client) = &self.safety_plane_client else {
+            return Err(reject("safety plane client unconfigured (fail-closed)".into()));
+        };
+        client
+            .verify_signed_receipt(receipt)
+            .map_err(|e| reject(format!("post-execution receipt verification failed: {e}")))?;
+        if receipt.hardware_estop_active || receipt.safety_state != EStopState::Nominal {
+            return Err(reject(format!(
+                "post-execution receipt recorded non-nominal safety state: {:?} hw_estop={}",
+                receipt.safety_state, receipt.hardware_estop_active
+            )));
+        }
+        Ok(())
+    }
+
     /// Constrói um `ContainmentGate` tipado com `AgiGateBinding` explícito e
     /// verificador externo de capacidade (`CapabilityChecker`).
     pub fn with_agi_gate_and_capability_checker(
@@ -410,11 +517,12 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             },
             enforce_capability_gate: false,
             capability_checker: None,
+            safety_plane_client: None,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
-            agi_gate: agi_gate::AgiGateBinding::from_env_strict(),
+            agi_gate: agi_gate::AgiGateBinding::embedded_wasm(),
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
@@ -436,11 +544,12 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             capability_gate,
             enforce_capability_gate: true,
             capability_checker: None,
+            safety_plane_client: None,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
-            agi_gate: agi_gate::AgiGateBinding::from_env_strict(),
+            agi_gate: agi_gate::AgiGateBinding::embedded_wasm(),
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
@@ -677,7 +786,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             };
         }
         if let Some(worker) = worker_record {
-            let derived = agi_gate::AgiAuthorizationMetrics::from_admitted_worker(worker);
+            let derived = match agi_gate::AgiAuthorizationMetrics::from_admitted_worker(worker) {
+                Ok(metrics) => metrics,
+                Err(err) => {
+                    return AuthorizationDecision::Reject {
+                        reason: format!("AGI formal gate rejected: {err}"),
+                    };
+                }
+            };
             if let Err(err) = self.agi_gate.check(&derived) {
                 return AuthorizationDecision::Reject {
                     reason: format!("AGI formal gate rejected: {err}"),
@@ -957,6 +1073,24 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         }
         if self.emergency_stop {
             return reject("emergency stop");
+        }
+        if let Some(client) = &self.safety_plane_client {
+            match client.fetch_status().await {
+                Ok(status) if status.is_nominal_for_actuation() => {}
+                Ok(status) => {
+                    return reject(&format!(
+                        "safety plane veto: state={:?} watchdog={} stage={:?} hw_estop={} sto={}",
+                        status.safety_state,
+                        status.watchdog_level,
+                        status.watchdog_stage,
+                        status.hardware_estop_active,
+                        status.sto_latched
+                    ));
+                }
+                Err(err) => {
+                    return reject(&format!("safety plane unreachable (fail-closed): {err}"));
+                }
+            }
         }
         if let Err(err) = self.agi_gate.check(metrics) {
             return reject(&format!("AGI formal gate rejected: {err}"));
@@ -1279,6 +1413,7 @@ pub mod constitutional_matrix;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_execution;
 pub mod kill_switch_model;
+pub mod safety_client;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_sqlite;
 pub mod wasm_verifier;
@@ -1375,7 +1510,7 @@ mod agi_gate_containment_tests {
                 },
             ],
         };
-        let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker);
+        let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker).unwrap();
 
         let d1 = gate
             .authorize_admitted(&intent, &worker, &policy, &EmptyEvidence)
@@ -1422,6 +1557,63 @@ mod agi_gate_containment_tests {
         assert!(
             matches!(d4, AuthorizationDecision::Reject { ref reason } if reason.contains("AGI formal gate rejected")),
             "expected AGI formal gate rejection on routed_with_metrics path, got {d4:?}"
+        );
+    }
+
+    #[test]
+    fn containment_gate_authorize_rejects_worker_with_missing_confidence() {
+        let policy = PolicyBinding {
+            policy_id: "test-pol".into(),
+            version: 1,
+            policy_digest: Digest32::blake3(b"test:pol", b"missing-confidence"),
+        };
+        let intent = WorkIntent {
+            intent_type: WorkIntentType::DraftDocument,
+            requested_by: "agent-1".into(),
+            request_identity: RequestIdentity::new(b"req-missing-confidence"),
+            target: Digest32::blake3(b"test:target", b"1"),
+            parameters_digest: Digest32::blake3(b"test:params", b"1"),
+            claimed_created_at: 100,
+            context_refs: vec![],
+            context: vec![],
+        };
+        let gate = ContainmentGate::with_capability_gate(
+            AlwaysAllowPolicy,
+            CapabilityGate {
+                capabilities: vec![capability_for_intent(&intent, &policy, u64::MAX)],
+            },
+            EStopState::Nominal,
+        )
+        .with_agi_gate_binding(AgiGateBinding::embedded_wasm());
+        let mut worker = WorkerExecutionRecord {
+            classification: None,
+            operation: Some(CognitiveOperation::Analyze),
+            module_id: "worker-mod".into(),
+            module_version: "1".into(),
+            input_digest: Digest32::blake3(b"test:source", b"1"),
+            output_digest: intent.parameters_digest,
+            evidence_refs: vec![],
+            confidence_bps: None,
+            uncertainty_note: None,
+            execution_id: "exec-missing-conf".into(),
+        };
+
+        let rejected = gate.authorize(&intent, Some(&worker), &policy);
+        assert!(
+            matches!(
+                rejected,
+                AuthorizationDecision::Reject { ref reason }
+                    if reason.contains("AGI formal gate rejected")
+                        && reason.contains("confidence_bps")
+            ),
+            "expected fail-closed rejection when confidence_bps is None, got {rejected:?}"
+        );
+
+        worker.confidence_bps = Some(9_500);
+        let allowed = gate.authorize(&intent, Some(&worker), &policy);
+        assert!(
+            matches!(allowed, AuthorizationDecision::Allow { .. }),
+            "expected Allow when confidence_bps is Some(9_500), got {allowed:?}"
         );
     }
 }

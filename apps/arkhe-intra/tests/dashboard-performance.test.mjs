@@ -190,6 +190,7 @@ test('GET /api/dashboard supports mode=status, bounded limit, and rejects invali
   assert.equal(fullRes.status, 200);
   const fullData = await fullRes.json();
   assert.ok(fullData.documents.length > 2);
+  assert.deepEqual(fullData.team, { activeAuthors: 1, activeReviewers: 1, pendingInvitations: 0, pendingRequests: 0 });
 
   const limitedRes = await getDashboard('?limit=2');
   assert.equal(limitedRes.status, 200);

@@ -76,6 +76,7 @@ jobs:
       - run: python scripts/record_gate.py readiness-tests -- python -m unittest discover -s scripts/tests -v
       - run: python scripts/record_gate.py ci-ignored-tests -- python scripts/check_ci_ignored_tests.py
       - run: python scripts/record_gate.py architecture -- python scripts/check_architecture.py
+      - run: python scripts/record_gate.py cargo-manifests -- python3 scripts/check_cargo_manifests.py
       - run: python scripts/record_gate.py telemetry-deps -- python scripts/check_telemetry_deps.py
       - run: python scripts/record_gate.py evm-artifacts -- python scripts/check_evm_artifacts.py
       - run: python scripts/record_gate.py feature-backlog -- python scripts/check_feature_backlog.py
@@ -197,8 +198,9 @@ jobs:
       - run: python scripts/record_gate.py intra-build -- pnpm build:intra
       - run: python scripts/record_gate.py govtech-build -- pnpm --filter @arkhe/govtech... build
       - name: Run Playwright E2E suite (${{ matrix.browser }})
+        env:
+          ARKHE_PIX_RECEIPTS: "1"
         run: python scripts/record_gate.py playwright-e2e-${{ matrix.browser }} -- pnpm --filter @arkhe/intra exec playwright test --project=${{ matrix.browser }}
-      - run: python scripts/record_gate.py govtech-build -- pnpm build:govtech
       - name: Run GovTech Playwright E2E suite (${{ matrix.browser }})
         run: python scripts/record_gate.py playwright-e2e-govtech-${{ matrix.browser }} -- pnpm --filter @arkhe/govtech exec playwright test --project=${{ matrix.browser }}
       - name: Upload Playwright report and traces
@@ -274,6 +276,7 @@ jobs:
           components: rustfmt, clippy
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
+      - run: python scripts/record_gate.py cargo-manifests -- python3 scripts/check_cargo_manifests.py
       - run: python scripts/record_gate.py pix-format -- cargo fmt --manifest-path integration/arkhe-pix/Cargo.toml --all --check
       - run: python scripts/record_gate.py pix-clippy -- cargo clippy --manifest-path integration/arkhe-pix/Cargo.toml --workspace --all-targets --locked -- -D warnings
       - run: python scripts/record_gate.py pix-clippy-native -- cargo clippy --manifest-path integration/arkhe-pix/Cargo.toml -p arkhe-pix-bcb-native --all-targets --all-features --locked -- -D warnings
@@ -602,17 +605,23 @@ jobs:
           python scripts/record_gate.py wormgraph-commit-functions-postgres -- cargo test --locked -p arkhe-wormgraph --test commit_functions_postgres -- --ignored --nocapture
           python scripts/record_gate.py wormgraph-custody-postgres -- cargo test --locked -p arkhe-wormgraph --test custody -- --ignored --nocapture
           python scripts/record_gate.py wormgraph-fencing-postgres -- cargo test --locked -p arkhe-wormgraph --test fencing_postgres -- --ignored --nocapture
+          python scripts/record_gate.py wormgraph-incremental-mmr-peaks -- cargo test --locked -p arkhe-wormgraph --test incremental_mmr_peaks -- --ignored --nocapture
           python scripts/record_gate.py wormgraph-memo-postgres -- cargo test --locked -p arkhe-wormgraph --test memo_postgres -- --ignored --nocapture
           python scripts/record_gate.py wormgraph-batch-and-conflict-postgres -- cargo test --locked -p arkhe-wormgraph --test postgres_batch_and_conflict -- --ignored --nocapture
           python scripts/record_gate.py wormgraph-regenerate-postgres -- cargo test --locked -p arkhe-wormgraph --test postgres_regenerate -- --ignored --nocapture
+          python scripts/record_gate.py wormgraph-incremental-mmr-peaks -- cargo test --locked -p arkhe-wormgraph --test incremental_mmr_peaks -- --ignored --nocapture
       - name: Run arkhe-state PostgreSQL integration tests
         run: |
           python scripts/record_gate.py state-postgres-resume -- cargo test --locked -p arkhe-state --test postgres_resume -- --ignored --nocapture
       - name: Run arkhe-runtime PostgreSQL integration tests
         run: |
           python scripts/record_gate.py runtime-absence-postgres -- cargo test --locked -p arkhe-runtime --test absence_postgres -- --ignored --nocapture
+          python scripts/record_gate.py runtime-incremental-portable-wer -- cargo test --locked -p arkhe-runtime --test incremental_portable_wer -- --ignored --nocapture
           python scripts/record_gate.py runtime-pg-broker-postgres -- cargo test --locked -p arkhe-runtime --test pg_broker_postgres -- --ignored --nocapture
+          python scripts/record_gate.py runtime-portable-wer -- cargo test --locked -p arkhe-runtime --test portable_wer -- --ignored --nocapture
           python scripts/record_gate.py runtime-preview-postgres -- cargo test --locked -p arkhe-runtime --test preview_postgres -- --ignored --nocapture
+          python scripts/record_gate.py runtime-incremental-portable-wer -- cargo test --locked -p arkhe-runtime --test incremental_portable_wer -- --ignored --nocapture
+          python scripts/record_gate.py runtime-portable-wer-postgres -- cargo test --locked -p arkhe-runtime --test portable_wer -- --ignored --nocapture
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -711,6 +720,69 @@ jobs:
           python scripts/record_gate.py ask-crash-recovery -- cargo test --locked -p arkhe-ask --test crash_recovery -- --ignored --nocapture
           python scripts/record_gate.py ask-providers-pgvector -- cargo test --locked -p arkhe-ask --test providers -- --ignored --skip azure_generate_returns_text --skip full_pipeline_real_llm_rejects_hallucination --nocapture
           python scripts/record_gate.py ask-rls-isolation -- cargo test --locked -p arkhe-ask --test rls_isolation -- --ignored --nocapture
+          python scripts/record_gate.py custody-build -- cargo build --locked -p arkhe-custody --all-targets
+          python scripts/record_gate.py custody-tests -- cargo test --locked -p arkhe-custody -- --nocapture
+          python scripts/record_gate.py ask-custody-e2e -- cargo test --locked -p arkhe-ask --test custody_e2e -- --nocapture
+          python scripts/record_gate.py ask-custody-snapshot-auth -- cargo test --locked -p arkhe-ask --test custody_and_snapshot_auth -- --nocapture
+          python scripts/record_gate.py ask-custody-receipts -- cargo test --locked -p arkhe-ask --test custody_receipts -- --nocapture
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: execution-${{ github.job }}-${{ github.run_attempt }}
+          path: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}/
+          if-no-files-found: warn
+          retention-days: 30
+
+  cloud-billing-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+    env:
+      ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
+      DATABASE_URL: postgresql://arkhe_billing_app:arkhe_billing_app_ci@127.0.0.1:5432/arkhe_cloud_ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Apply cloud billing migrations and provision restricted non-superuser role
+        run: |
+          set -euo pipefail
+          command -v psql >/dev/null 2>&1 || (sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql-client)
+          psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE arkhe_cloud_ci;"
+          LC_ALL=C
+          for migration in packaging/core/deploy/cloud/migrations/*.sql; do
+            echo "Applying $migration"
+            psql -X -v ON_ERROR_STOP=1 --single-transaction -h 127.0.0.1 -U postgres -d arkhe_cloud_ci -f "$migration"
+          done
+          psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d arkhe_cloud_ci <<'SQL'
+          CREATE ROLE arkhe_billing_app LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD 'arkhe_billing_app_ci';
+          GRANT USAGE ON SCHEMA public TO arkhe_billing_app;
+          GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO arkhe_billing_app;
+          GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO arkhe_billing_app;
+          GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO arkhe_billing_app;
+          SQL
+      - name: Run arkhe-provenance-mcp consolidated billing FORCE RLS integration test
+        run: |
+          python scripts/record_gate.py cloud-billing-postgres -- cargo test --manifest-path packaging/core/Cargo.toml --locked -p arkhe-provenance-mcp --test consolidated_billing -- --ignored --nocapture
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

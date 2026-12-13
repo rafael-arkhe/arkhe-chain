@@ -15,7 +15,8 @@ import { overview as developmentOverview, startRun, readRun, reviewChallenge, de
 import {previewStatus,previewChallenge,approvePreview} from './preview.mjs';
 import {nativeDraftStatus,registerNativeDraft,nativeDraftRecords} from './native-drafts.mjs';
 import { evaluationOverview, readEvaluation, createStudy, createCycle, replayBaseline, evaluationChallenge, decideEvaluation } from './evaluations.mjs';
-import { createInvitation, inspectInvitation, requestCredential, credentialOverview, approvalChallenge, approveCredential, rejectCredential, exportTrust, keyFingerprint } from './credentials.mjs';
+import { createInvitation, revokeInvitation as revokeCredentialInvitation, inspectInvitation, requestCredential, credentialOverview, approvalChallenge, approveCredential, rejectCredential, exportTrust, keyFingerprint } from './credentials.mjs';
+import { listTeamMembers, listTeamInvitations, createBatchInvitations, revokeInvitation, roleChangeChallenge, executeRoleChange } from './team.mjs';
 import { listApiKeys, createApiKey, rotateApiKey, revokeApiKey } from './api-keys.mjs';
 export const origin = () => process.env.ARKHE_INTRA_ORIGIN || 'http://127.0.0.1:3003';
 export const allowedOrigins = () => new Set([
@@ -140,9 +141,25 @@ async function dispatch(request, segments = []) {
       if (segments.length === 4 && segments[3] === 'rotate' && method === 'POST') return json(rotateApiKey(user, segments[2], request.headers.get('content-type')?.startsWith('application/json') ? await body(request) : {}));
       if (segments.length === 3 && method === 'DELETE') return json(revokeApiKey(user, segments[2]));
     }
+    if (path === 'team/members' && method === 'GET') return json(listTeamMembers(user, new URL(request.url).searchParams));
+    if (segments[0] === 'team' && segments[1] === 'members' && segments.length === 4 && method === 'POST') {
+      if (segments[3] === 'role-challenge') return json(roleChangeChallenge(user, segments[2], await body(request)));
+      if (segments[3] === 'role') return json(executeRoleChange(user, segments[2], await body(request)));
+    }
+    if (path === 'team/invitations' && method === 'GET') return json(listTeamInvitations(user, new URL(request.url).searchParams));
+    if (path === 'team/invitations/batch' && method === 'POST') return json(createBatchInvitations(user, await body(request)), 201);
+    if (segments[0] === 'team' && segments[1] === 'invitations' && /^[a-f0-9-]{36}$/.test(segments[2] || '') && segments.length === 3 && method === 'DELETE') {
+      return json(revokeInvitation(user, segments[2]));
+    }
     if (path === 'credentials' && method === 'GET') return json(credentialOverview(user));
     if (path === 'credentials/invitations' && method === 'POST') return json(createInvitation(user, await body(request)), 201);
-    if (path === 'credentials/trust' && method === 'GET') return json(exportTrust(user), 200, { 'Content-Disposition': 'attachment; filename="arkhe-trust.json"' });
+    if (segments[0] === 'credentials' && segments[1] === 'invitations' && /^[a-f0-9-]{36}$/.test(segments[2] || '') && segments.length === 3 && method === 'DELETE') {
+      return json(revokeCredentialInvitation(user, segments[2]));
+    }
+    if (path === 'credentials/trust' && method === 'GET') {
+      const version = new URL(request.url).searchParams.get('version') === 'v1' ? 'v1' : 'v2';
+      return json(exportTrust(user, version), 200, { 'Content-Disposition': `attachment; filename="arkhe-trust-${version}.json"` });
+    }
     if (segments[0] === 'credentials' && segments[1] === 'requests' && /^[a-f0-9-]{36}$/.test(segments[2] || '') && segments.length === 4) {
       if (segments[3] === 'challenge' && method === 'GET') return json(approvalChallenge(user, segments[2]));
       if (segments[3] === 'approve' && method === 'POST') return json(approveCredential(user, segments[2], await body(request)));
