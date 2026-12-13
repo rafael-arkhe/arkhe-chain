@@ -590,6 +590,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-health",
  "arkhe-kernel",
+ "arkhe-observability",
  "arkhe-sql",
  "arkhe-state",
  "arkhe-supervisor",
@@ -599,6 +600,7 @@ dependencies = [
  "clap",
  "ed25519-dalek 2.2.0",
  "hex",
+ "metrics",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -1343,7 +1345,6 @@ dependencies = [
  "arkhe-wormgraph",
  "async-trait",
  "axum 0.8.9",
- "axum-prometheus",
  "clap",
  "ed25519-dalek 2.2.0",
  "hex",
@@ -1377,12 +1378,14 @@ dependencies = [
  "arkhe-gate",
  "arkhe-health",
  "arkhe-kernel",
+ "arkhe-observability",
  "arkhe-telemetry",
  "blake3",
  "clap",
  "ed25519-dalek 2.2.0",
  "hex",
  "libc",
+ "metrics",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1502,10 +1505,9 @@ dependencies = [
 name = "arkhe-telemetry"
 version = "0.1.0"
 dependencies = [
+ "arkhe-observability",
  "axum 0.8.9",
- "axum-prometheus",
  "http-body-util",
- "metrics",
  "metrics-exporter-prometheus",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -2287,26 +2289,6 @@ dependencies = [
  "typed-builder",
  "url",
  "uuid",
-]
-
-[[package]]
-name = "axum-prometheus"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27e29a21d8a876465c009f1a69883fdfdf428a3ea42719a0c96021076c34cdf0"
-dependencies = [
- "axum 0.8.9",
- "bytes",
- "futures-core",
- "http",
- "http-body",
- "matchit 0.8.4",
- "metrics",
- "metrics-exporter-prometheus",
- "pin-project-lite",
- "tokio",
- "tower 0.5.3",
- "tower-http 0.7.1",
 ]
 
 [[package]]
@@ -4788,6 +4770,7 @@ dependencies = [
  "blake3",
  "ed25519-dalek 2.2.0",
  "hex",
+ "metrics",
  "rand 0.8.8",
  "serde",
  "serde_json",
@@ -8543,7 +8526,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tower 0.5.3",
- "tower-http 0.6.11",
+ "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -8584,7 +8567,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower 0.5.3",
- "tower-http 0.6.11",
+ "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -10944,21 +10927,6 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "url",
-]
-
-[[package]]
-name = "tower-http"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
-dependencies = [
- "bitflags 2.13.2",
- "bytes",
- "http",
- "percent-encoding",
- "pin-project-lite",
- "tower-layer",
- "tower-service",
 ]
 
 [[package]]

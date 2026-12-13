@@ -86,6 +86,19 @@ impl OmniNodeServer {
         (router.current_inference_root(), router.chain_len())
     }
 
+    fn record_omninode_metrics(op: &'static str, ok: bool, elapsed: std::time::Duration) {
+        let status = if ok { "ok" } else { "error" };
+        let _ = arkhe_observability::prometheus_handle();
+        metrics::histogram!(
+            "omninode_request_duration_seconds",
+            "service" => "omninode",
+            "op" => op,
+            "status" => status,
+        )
+        .record(elapsed.as_secs_f64());
+        arkhe_observability::record_rpc_request("omninode", op, status, elapsed);
+    }
+
     /// Verifica se o roteador de inferência semântica responde sem bloqueio indefinido.
     pub async fn is_router_healthy(&self) -> bool {
         match self.router.read() {
@@ -198,6 +211,7 @@ impl OmniNodeServer {
                 Err(_) => break,
             };
             if read_bytes > MAX_REQUEST_BYTES {
+                Self::record_omninode_metrics("oversize", false, std::time::Duration::ZERO);
                 let resp = OmniNodeResponse::Error {
                     message: "Requisição excede o tamanho máximo permitido".to_string(),
                 };
@@ -216,9 +230,12 @@ impl OmniNodeServer {
 
             let response = match serde_json::from_str::<OmniNodeRequest>(trimmed) {
                 Ok(req) => server.handle_request(req).await,
-                Err(err) => OmniNodeResponse::Error {
-                    message: format!("Requisição JSON inválida: {err}"),
-                },
+                Err(err) => {
+                    Self::record_omninode_metrics("invalid_json", false, std::time::Duration::ZERO);
+                    OmniNodeResponse::Error {
+                        message: format!("Requisição JSON inválida: {err}"),
+                    }
+                }
             };
 
             match serde_json::to_string(&response) {
