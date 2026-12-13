@@ -133,11 +133,8 @@ pub mod http {
         http::HeaderMap,
         middleware::{self, Next},
         response::Response,
-        routing::get,
         Router,
     };
-    use axum_prometheus::{EndpointLabel, PrometheusMetricLayerBuilder};
-    use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
     use opentelemetry::{
         global,
         propagation::{Extractor, TextMapPropagator},
@@ -146,65 +143,25 @@ pub mod http {
     };
     use opentelemetry_sdk::propagation::TraceContextPropagator;
     use rand::RngCore;
-    use std::{collections::HashMap, sync::OnceLock};
+    use std::collections::HashMap;
     use tracing::Instrument;
     use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-    fn metrics_handle() -> &'static PrometheusHandle {
-        static HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
-        HANDLE.get_or_init(|| {
-            PrometheusBuilder::new()
-                .set_buckets_for_metric(
-                    metrics_exporter_prometheus::Matcher::Full(
-                        "axum_http_requests_duration_seconds".into(),
-                    ),
-                    &[
-                        0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
-                    ],
-                )
-                .expect("valid metric buckets")
-                .install_recorder()
-                .expect("metrics recorder already installed")
-        })
-    }
-
-    /// Renderiza as métricas HTTP Prometheus registradas pelo middleware `axum-prometheus`.
+    /// Renderiza as métricas HTTP Prometheus registradas via `arkhe-observability`.
     pub fn render_http_metrics() -> String {
-        let handle = metrics_handle();
-        handle.run_upkeep();
-        handle.render()
+        arkhe_observability::render_metrics()
     }
 
-    /// Aplica as camadas `PrometheusMetricLayer` e `http_span` sem sobrescrever uma rota `/metrics` existente.
+    /// Aplica as camadas de métricas HTTP (`arkhe-observability`) e `http_span` sem sobrescrever uma rota `/metrics` existente.
     pub fn instrument_layers(app: Router) -> Router {
-        let _ = metrics_handle();
-        let layer = PrometheusMetricLayerBuilder::new()
-            .with_endpoint_label_type(EndpointLabel::MatchedPathWithFallbackFn(|_| {
-                "unmatched".into()
-            }))
-            .build();
-        app.layer(layer).layer(middleware::from_fn(http_span))
+        arkhe_observability::apply_http_metrics_layer(app, "arkhe-platform")
+            .layer(middleware::from_fn(http_span))
     }
 
     /// Instrumenta um `Router` Axum adicionando `GET /metrics`, métricas Prometheus e `http_span`.
     pub fn instrument(app: Router) -> Router {
-        let handle = metrics_handle().clone();
-        instrument_layers(app.route(
-            "/metrics",
-            get(move || {
-                let handle = handle.clone();
-                async move {
-                    handle.run_upkeep();
-                    (
-                        [(
-                            axum::http::header::CONTENT_TYPE,
-                            "text/plain; version=0.0.4; charset=utf-8",
-                        )],
-                        handle.render(),
-                    )
-                }
-            }),
-        ))
+        arkhe_observability::instrument_router(app, "arkhe-platform")
+            .layer(middleware::from_fn(http_span))
     }
 
     struct Headers<'a>(&'a HeaderMap);

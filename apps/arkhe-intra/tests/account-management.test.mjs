@@ -9,7 +9,7 @@ import {sign,generateKeyPairSync} from 'node:crypto';
 process.env.ARKHE_INTRA_DATA_DIR=mkdtempSync(join(tmpdir(),'arkhe-lifecycle-'));
 execFileSync(process.execPath,[fileURLToPath(new URL('../scripts/setup.mjs',import.meta.url))],{env:process.env,stdio:'pipe'});
 const {login,session,accounts}=await import('../lib/auth.mjs');
-const {accountChallenge,executeAccountAction,inspectRecovery,submitRecovery,recoveryPossession}=await import('../lib/account-management.mjs');
+const {accountOverview,accountChallenge,executeAccountAction,inspectRecovery,submitRecovery,recoveryPossession}=await import('../lib/account-management.mjs');
 const {exportTrust}=await import('../lib/credentials.mjs');
 const {createDocument,challenge,transition,exportDocument}=await import('../lib/documents.mjs');
 const {verifyBundle}=await import('../public/offline/verify.mjs');
@@ -53,4 +53,15 @@ test('stale grants and missing signatures do not alter a different account revis
  action('reviewer','revoke');assert.throws(()=>inspectRecovery({token:next.token}),error=>error.status===409);
  const c=accountChallenge(owner,'reviewer',{action:'issue-recovery'});
  assert.throws(()=>executeAccountAction(owner,'reviewer',{challengeId:c.id,signature:'AA=='}),error=>error.status===422);
+});
+test('accountOverview exposes BLAKE3 key fingerprints for all accounts and requires owner role',()=>{
+ const author=accounts().find(user=>user.id==='author');
+ assert.throws(()=>accountOverview(author),error=>error.status===403);
+ const overview=accountOverview(owner);
+ assert.ok(overview.accounts.length>=3);
+ for (const account of overview.accounts) {
+  assert.match(account.fingerprint,/^[0-9a-f]{64}$/);
+ }
+ assert.equal(overview.accounts.find(a=>a.id==='reviewer').status,'revoked');
+ assert.equal(overview.accounts.find(a=>a.id==='owner').status,'active');
 });

@@ -1,5 +1,7 @@
+use arkhe_core::Digest32;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use thiserror::Error;
 
 pub const MAX_REPUTATION_BPS: u32 = 10_000;
 /// Limiar mínimo padrão de reputação (em bps) para elegibilidade de voto BFT.
@@ -10,6 +12,35 @@ pub const REPUTATION_PRIOR_WEIGHT: u64 = 10;
 /// Número padrão de inferências iniciais atribuídas a validadores de gênese no bootstrap explícito.
 pub const GENESIS_VALIDATOR_INITIAL_INFERENCES: u64 = 100;
 const DISPUTE_WEIGHT: u128 = 5;
+
+pub const REPUTATION_STATE_ROOT_DOMAIN: &str = "ARKHE:OPENCLAW:REPUTATION_STATE_ROOT:v1";
+pub const JAILED_SET_ROOT_DOMAIN: &str = "ARKHE:OPENCLAW:JAILED_SET_ROOT:v1";
+
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+pub enum ReputationSnapshotError {
+    #[error("identificador de agente divergente no snapshot de reputação: chave '{key}', registro '{agent_id}'")]
+    AgentIdKeyMismatch { key: String, agent_id: String },
+    #[error(
+        "reputation_bps inconsistente para '{agent_id}': esperado {expected}, obtido {actual}"
+    )]
+    InconsistentReputationBps {
+        agent_id: String,
+        expected: u32,
+        actual: u32,
+    },
+    #[error("reputation_state_root divergente: esperado {expected}, obtido {actual}")]
+    ReputationStateRootMismatch {
+        expected: Digest32,
+        actual: Digest32,
+    },
+    #[error("jailed_set_root divergente: esperado {expected}, obtido {actual}")]
+    JailedSetRootMismatch {
+        expected: Digest32,
+        actual: Digest32,
+    },
+    #[error("erro de serialização CBOR canônica do snapshot de reputação: {0}")]
+    SerializationError(String),
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AgentReputation {
@@ -29,6 +60,21 @@ struct AgentReputationRaw {
     #[serde(default)]
     equivocation_slashes: u64,
     reputation_bps: u32,
+}
+
+/// Calcula deterministicamente a reputação em basis points (`[0, MAX_REPUTATION_BPS]`)
+/// a partir dos contadores canônicos de inferências e cortes por equivocação,
+/// aplicando o peso prévio bayesiano (`REPUTATION_PRIOR_WEIGHT`).
+pub fn compute_reputation_bps(
+    successful_inferences: u64,
+    disputed_inferences: u64,
+    equivocation_slashes: u64,
+) -> u32 {
+    AgentReputation::compute_reputation_bps(
+        successful_inferences,
+        disputed_inferences,
+        equivocation_slashes,
+    )
 }
 
 impl<'de> Deserialize<'de> for AgentReputation {
@@ -177,6 +223,10 @@ impl AgentReputationTracker {
         self.reputations.get(agent_id)
     }
 
+    pub fn reputations(&self) -> &HashMap<String, AgentReputation> {
+        &self.reputations
+    }
+
     /// Retorna a reputação atual em bps (`0` para agentes desconhecidos/não registrados,
     /// impedindo lavagem Sybil de identidade).
     pub fn reputation_bps_or_default(&self, agent_id: &str) -> u32 {
@@ -223,6 +273,173 @@ impl AgentReputationTracker {
 impl Default for AgentReputationTracker {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Instantâneo canônico e determinístico do estado de reputação e validadores bloqueados,
+/// comprometido por raízes BLAKE3 separadas por domínio sobre CBOR canônico.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReputationStateSnapshot {
+    reputations: BTreeMap<String, AgentReputation>,
+    jailed_validators: BTreeSet<String>,
+    reputation_state_root: Digest32,
+    jailed_set_root: Digest32,
+}
+
+impl ReputationStateSnapshot {
+    /// Constrói um `ReputationStateSnapshot` canônico a partir de um `AgentReputationTracker`
+    /// e do conjunto de validadores bloqueados (`jailed_validators`).
+    pub fn from_tracker(
+        tracker: &AgentReputationTracker,
+        jailed_validators: &HashSet<String>,
+    ) -> Result<Self, ReputationSnapshotError> {
+        let reputations: BTreeMap<String, AgentReputation> = tracker
+            .reputations()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let jailed: BTreeSet<String> = jailed_validators.iter().cloned().collect();
+        Self::from_parts(reputations, jailed)
+    }
+
+    /// Constrói um `ReputationStateSnapshot` canônico a partir de mapas/conjuntos ordenados.
+    pub fn from_parts(
+        reputations: BTreeMap<String, AgentReputation>,
+        jailed_validators: BTreeSet<String>,
+    ) -> Result<Self, ReputationSnapshotError> {
+        for (key, rep) in &reputations {
+            if key != rep.agent_id() {
+                return Err(ReputationSnapshotError::AgentIdKeyMismatch {
+                    key: key.clone(),
+                    agent_id: rep.agent_id().to_string(),
+                });
+            }
+            let expected_bps = AgentReputation::compute_reputation_bps(
+                rep.successful_inferences(),
+                rep.disputed_inferences(),
+                rep.equivocation_slashes(),
+            );
+            if rep.reputation_bps() != expected_bps {
+                return Err(ReputationSnapshotError::InconsistentReputationBps {
+                    agent_id: rep.agent_id().to_string(),
+                    expected: expected_bps,
+                    actual: rep.reputation_bps(),
+                });
+            }
+        }
+        let reputation_state_root = Self::compute_reputation_root(&reputations)?;
+        let jailed_set_root = Self::compute_jailed_root(&jailed_validators)?;
+        Ok(Self {
+            reputations,
+            jailed_validators,
+            reputation_state_root,
+            jailed_set_root,
+        })
+    }
+
+    /// Retorna um snapshot vazio canônico (nenhum histórico negativo nem validadores bloqueados).
+    pub fn empty() -> Result<Self, ReputationSnapshotError> {
+        Self::from_parts(BTreeMap::new(), BTreeSet::new())
+    }
+
+    fn compute_reputation_root(
+        reputations: &BTreeMap<String, AgentReputation>,
+    ) -> Result<Digest32, ReputationSnapshotError> {
+        let encoded = arkhe_core::to_canonical_cbor(reputations)
+            .map_err(|e| ReputationSnapshotError::SerializationError(e.to_string()))?;
+        Ok(arkhe_core::hash_domain(
+            REPUTATION_STATE_ROOT_DOMAIN,
+            &encoded,
+        ))
+    }
+
+    fn compute_jailed_root(
+        jailed_validators: &BTreeSet<String>,
+    ) -> Result<Digest32, ReputationSnapshotError> {
+        let encoded = arkhe_core::to_canonical_cbor(jailed_validators)
+            .map_err(|e| ReputationSnapshotError::SerializationError(e.to_string()))?;
+        Ok(arkhe_core::hash_domain(JAILED_SET_ROOT_DOMAIN, &encoded))
+    }
+
+    /// Revalida todas as entradas de reputação e ambas as raízes criptográficas do snapshot.
+    pub fn validate(&self) -> Result<(), ReputationSnapshotError> {
+        for (key, rep) in &self.reputations {
+            if key != rep.agent_id() {
+                return Err(ReputationSnapshotError::AgentIdKeyMismatch {
+                    key: key.clone(),
+                    agent_id: rep.agent_id().to_string(),
+                });
+            }
+            let expected_bps = AgentReputation::compute_reputation_bps(
+                rep.successful_inferences(),
+                rep.disputed_inferences(),
+                rep.equivocation_slashes(),
+            );
+            if rep.reputation_bps() != expected_bps {
+                return Err(ReputationSnapshotError::InconsistentReputationBps {
+                    agent_id: rep.agent_id().to_string(),
+                    expected: expected_bps,
+                    actual: rep.reputation_bps(),
+                });
+            }
+        }
+        let expected_rep_root = Self::compute_reputation_root(&self.reputations)?;
+        if self.reputation_state_root != expected_rep_root {
+            return Err(ReputationSnapshotError::ReputationStateRootMismatch {
+                expected: expected_rep_root,
+                actual: self.reputation_state_root,
+            });
+        }
+        let expected_jailed_root = Self::compute_jailed_root(&self.jailed_validators)?;
+        if self.jailed_set_root != expected_jailed_root {
+            return Err(ReputationSnapshotError::JailedSetRootMismatch {
+                expected: expected_jailed_root,
+                actual: self.jailed_set_root,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn reputation_state_root(&self) -> Digest32 {
+        self.reputation_state_root
+    }
+
+    pub fn jailed_set_root(&self) -> Digest32 {
+        self.jailed_set_root
+    }
+
+    pub fn reputations(&self) -> &BTreeMap<String, AgentReputation> {
+        &self.reputations
+    }
+
+    pub fn jailed_validators(&self) -> &BTreeSet<String> {
+        &self.jailed_validators
+    }
+
+    pub fn get(&self, agent_id: &str) -> Option<&AgentReputation> {
+        self.reputations.get(agent_id)
+    }
+
+    /// Retorna a reputação atual em bps (`0` para agentes desconhecidos/não registrados,
+    /// impedindo lavagem Sybil de identidade).
+    pub fn reputation_bps_or_default(&self, agent_id: &str) -> u32 {
+        self.reputations
+            .get(agent_id)
+            .map_or(0, AgentReputation::reputation_bps)
+    }
+
+    pub fn is_jailed(&self, agent_id: &str) -> bool {
+        self.jailed_validators.contains(agent_id)
+    }
+
+    pub fn equivocation_slashes(&self, agent_id: &str) -> u64 {
+        self.reputations
+            .get(agent_id)
+            .map_or(0, AgentReputation::equivocation_slashes)
+    }
+
+    pub fn is_slashed(&self, agent_id: &str) -> bool {
+        self.equivocation_slashes(agent_id) > 0
     }
 }
 
@@ -392,6 +609,51 @@ mod tests {
             "Corte de equivocação deve reduzir reputação em pelo menos 50% (antes={}, depois={})",
             before,
             rep.reputation_bps()
+        );
+    }
+
+    #[test]
+    fn test_reputation_deserialization_rejects_forged_reputation_bps() {
+        #[derive(Serialize)]
+        struct ForgedReputation {
+            agent_id: String,
+            successful_inferences: u64,
+            disputed_inferences: u64,
+            equivocation_slashes: u64,
+            reputation_bps: u32,
+        }
+
+        // Pontuação inflada apesar de disputas registradas
+        let forged_disputed = ForgedReputation {
+            agent_id: "agent-forged-disputed".into(),
+            successful_inferences: 1,
+            disputed_inferences: 10,
+            equivocation_slashes: 0,
+            reputation_bps: MAX_REPUTATION_BPS,
+        };
+        let encoded_cbor = arkhe_core::to_canonical_cbor(&forged_disputed).unwrap();
+        assert!(
+            arkhe_core::from_canonical_cbor::<AgentReputation>(&encoded_cbor).is_err(),
+            "Desserialização CBOR de reputation_bps forjado deve falhar"
+        );
+        let encoded_json = serde_json::to_string(&forged_disputed).unwrap();
+        assert!(
+            serde_json::from_str::<AgentReputation>(&encoded_json).is_err(),
+            "Desserialização JSON de reputation_bps forjado deve falhar"
+        );
+
+        // Pontuação inflada ignorando corte de equivocação
+        let forged_slashed = ForgedReputation {
+            agent_id: "agent-forged-slashed".into(),
+            successful_inferences: 100,
+            disputed_inferences: 1,
+            equivocation_slashes: 1,
+            reputation_bps: 9_523, // base_bps sem o deslocamento >> 1
+        };
+        let encoded_slashed = arkhe_core::to_canonical_cbor(&forged_slashed).unwrap();
+        assert!(
+            arkhe_core::from_canonical_cbor::<AgentReputation>(&encoded_slashed).is_err(),
+            "Desserialização deve rejeitar reputation_bps que ignora equivocation_slashes"
         );
     }
 }

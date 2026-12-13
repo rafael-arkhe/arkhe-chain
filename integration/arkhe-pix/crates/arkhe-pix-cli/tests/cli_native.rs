@@ -315,8 +315,7 @@ fn cli_executes_verify_x509_verify_settlement_and_create_cob_in_process() {
     client_roots
         .add(CertificateDer::from(ca_cert.to_der().unwrap()))
         .unwrap();
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let client_verifier =
         WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider.clone())
             .build()
