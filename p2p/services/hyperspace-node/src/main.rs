@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 
 #[tokio::main]
 async fn main() {
-    let _telemetry = arkhe_telemetry::init("hyperspace-node", "info,hyperspace_node_service=info")
+    let telemetry = arkhe_telemetry::init("hyperspace-node", "info,hyperspace_node_service=info")
         .await
         .expect("falha ao inicializar telemetria do Hyperspace Node");
     tracing::info!(
@@ -58,6 +58,7 @@ async fn main() {
                 error = %err,
                 "Erro ao iniciar servidor de saúde em loopback do Hyperspace Node"
             );
+            arkhe_telemetry::shutdown(telemetry).await;
             std::process::exit(1);
         }
     };
@@ -75,6 +76,7 @@ async fn main() {
                 error = %err,
                 "Erro ao vincular listener TCP do Hyperspace Node"
             );
+            arkhe_telemetry::shutdown(telemetry).await;
             std::process::exit(1);
         }
     };
@@ -96,9 +98,11 @@ async fn main() {
         );
         health.clear_listener_addr();
         health.mark_unhealthy();
+        arkhe_telemetry::shutdown(telemetry).await;
         std::process::exit(1);
     }
 
     health.clear_listener_addr();
     health.mark_unhealthy();
+    arkhe_telemetry::shutdown(telemetry).await;
 }

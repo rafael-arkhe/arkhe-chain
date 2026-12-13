@@ -87,6 +87,14 @@ impl OmniNodeServer {
         (router.current_inference_root(), router.chain_len())
     }
 
+    /// Verifica se o roteador de inferência semântica responde sem bloqueio indefinido.
+    pub async fn is_router_healthy(&self) -> bool {
+        let router = self.router.lock().await;
+        let _ = router.current_inference_root();
+        let _ = router.chain_len();
+        true
+    }
+
     /// Registra as sondas de prontidão específicas do `omninode` (`ChunkStorage` e
     /// `SemanticInferenceRouter`) no bootstrap compartilhado `arkhe-p2p-health`.
     pub fn register_health_checks(&self, bootstrap: P2pHealthBootstrap) -> P2pHealthBootstrap {

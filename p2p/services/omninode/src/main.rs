@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 
 #[tokio::main]
 async fn main() {
-    let _telemetry = arkhe_telemetry::init("omninode", "info,omninode_service=info")
+    let telemetry = arkhe_telemetry::init("omninode", "info,omninode_service=info")
         .await
         .expect("falha ao inicializar telemetria do OmniNode");
     tracing::info!(service = "omninode", "Iniciando serviço Arkhe OmniNode");
@@ -55,6 +55,7 @@ async fn main() {
                 error = %err,
                 "Erro ao iniciar servidor de saúde em loopback do OmniNode"
             );
+            arkhe_telemetry::shutdown(telemetry).await;
             std::process::exit(1);
         }
     };
@@ -69,6 +70,7 @@ async fn main() {
                 error = %err,
                 "Erro ao vincular listener TCP do OmniNode"
             );
+            arkhe_telemetry::shutdown(telemetry).await;
             std::process::exit(1);
         }
     };
@@ -82,6 +84,7 @@ async fn main() {
                 error = %err,
                 "Erro ao obter endereço local vinculado do OmniNode"
             );
+            arkhe_telemetry::shutdown(telemetry).await;
             std::process::exit(1);
         }
     };
@@ -105,8 +108,10 @@ async fn main() {
             error = %err,
             "Erro ao executar servidor OmniNode"
         );
+        arkhe_telemetry::shutdown(telemetry).await;
         std::process::exit(1);
     }
     health.clear_listener_addr();
     health.mark_unhealthy();
+    arkhe_telemetry::shutdown(telemetry).await;
 }

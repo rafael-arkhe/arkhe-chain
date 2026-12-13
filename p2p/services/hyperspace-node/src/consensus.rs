@@ -248,6 +248,27 @@ impl MysticetiConsensusEngine {
         self.worker_pool.max_concurrency()
     }
 
+    /// Verifica se o estado DAG Mysticeti está acessível (mutex não envenenado).
+    pub fn is_dag_healthy(&self) -> bool {
+        use arkhe_hyperspace_sdk::DagConsensusReader;
+        self.dag
+            .lock()
+            .map(|dag| {
+                let _ = dag.get_round();
+            })
+            .is_ok()
+    }
+
+    /// Verifica se a guarda de replay AFiR está acessível (mutex não envenenado).
+    pub fn is_replay_guard_healthy(&self) -> bool {
+        self.replay_guard
+            .lock()
+            .map(|guard| {
+                let _ = guard.len();
+            })
+            .is_ok()
+    }
+
     /// Registra as sondas de prontidão específicas do `hyperspace-node`
     /// (`MysticetiDagState`, `AfirReplayGuard` e estado de peers) no bootstrap `arkhe-p2p-health`.
     pub fn register_health_checks(&self, bootstrap: P2pHealthBootstrap) -> P2pHealthBootstrap {

@@ -29,7 +29,7 @@ impl ChunkStorage {
         map.get(cid).cloned()
     }
 
-    /// Verifica se o armazenamento interno de chunks está íntegro e acessível.
+    /// Verifica se o armazenamento local de chunks está íntegro e acessível (mutex não envenenado).
     pub fn is_healthy(&self) -> bool {
         self.chunks.lock().is_ok()
     }
