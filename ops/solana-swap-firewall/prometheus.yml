@@ -12,6 +12,7 @@ rule_files:
   - ../prometheus/rules/slo-burn-rate-alerts.yml
 
 scrape_configs:
+  # --- Serviço Tier-1 instrumentado (preserva autenticação Bearer) ---
   - job_name: arkhe-solana-swap-gateway
     metrics_path: /v1/solana/swap/metrics
     authorization:
@@ -22,6 +23,7 @@ scrape_configs:
           - solana-swap-gateway:8090
         labels:
           service: arkhe-solana-swap-gateway
+          tier: tier1
 
   - job_name: arkhe-solana-provenance-mcp
     metrics_path: /metrics

@@ -18,6 +18,7 @@ scrape_configs:
       - targets: ["mcp:8787"]
         labels:
           service: arkhe-verify
+          tier: tier1
 
   - job_name: arkhe-runtime
     metrics_path: /metrics
@@ -25,6 +26,7 @@ scrape_configs:
       - targets: ["arkhe-runtime:8080"]
         labels:
           service: arkhe-runtime
+          tier: tier1
 
   - job_name: arkhe-billing-api
     metrics_path: /metrics
@@ -32,6 +34,7 @@ scrape_configs:
       - targets: ["arkhe-billing-api:8085"]
         labels:
           service: arkhe-billing-api
+          tier: tier1
 
   - job_name: arkhe-ask
     metrics_path: /metrics
@@ -39,6 +42,7 @@ scrape_configs:
       - targets: ["arkhe-ask:3000"]
         labels:
           service: arkhe-ask
+          tier: tier1
 
   - job_name: l4-governance-gateway
     metrics_path: /metrics
@@ -46,6 +50,7 @@ scrape_configs:
       - targets: ["l4-governance-gateway:8091"]
         labels:
           service: l4-governance-gateway
+          tier: tier1
 
   - job_name: omninode
     metrics_path: /metrics

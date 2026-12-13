@@ -341,28 +341,37 @@ pub mod axum_metrics {
     }
 
     /// Registers `GET /metrics` and attaches low-cardinality HTTP metrics middleware.
-    pub fn instrument_router(router: Router, service: &'static str) -> Router {
+    pub fn instrument_router<S>(router: Router<S>, service: &'static str) -> Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+    {
         instrument_router_at(router, "/metrics", service, None)
     }
 
     /// Registers `GET /metrics` with optional Bearer token authentication and attaches
     /// low-cardinality HTTP metrics middleware.
-    pub fn instrument_router_with_bearer(
-        router: Router,
+    pub fn instrument_router_with_bearer<S>(
+        router: Router<S>,
         service: &'static str,
         bearer_token: Option<String>,
-    ) -> Router {
+    ) -> Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+    {
         instrument_router_at(router, "/metrics", service, bearer_token)
     }
 
     /// Registers a metrics endpoint at a custom path (e.g. `/v1/governed/metrics`)
     /// with optional Bearer token authentication and attaches HTTP metrics middleware.
-    pub fn instrument_router_at(
-        router: Router,
+    pub fn instrument_router_at<S>(
+        router: Router<S>,
         metrics_path: &str,
         service: &'static str,
         bearer_token: Option<String>,
-    ) -> Router {
+    ) -> Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+    {
         let _ = prometheus_handle();
         let token = bearer_token.map(Arc::new);
         let instrumented = router.route(

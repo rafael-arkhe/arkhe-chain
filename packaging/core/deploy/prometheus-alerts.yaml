@@ -103,6 +103,21 @@ groups:
           summary: "Arkhe Verify slow error-budget burn (3x over 6h/3d)"
           description: "HTTP 5xx error ratio on job=arkhe-verify exceeded 0.3% across both 6h and 3d windows."
 
+      - alert: ArkheVerifyHttpLatencyP99
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (le) (rate(http_request_duration_seconds_bucket{job="arkhe-verify"}[5m]))
+          ) > 0.25
+        for: 5m
+        labels:
+          severity: warning
+          profile: single-host-onprem
+          slo: latency
+        annotations:
+          summary: "Arkhe Verify HTTP p99 latency exceeds 250ms SLO"
+          description: "HTTP request p99 latency on arkhe-provenance-mcp remained above 250ms for 5 minutes."
+
       - alert: ArkhePostgresDown
         expr: pg_up{job="arkhe-postgres"} == 0
         for: 1m

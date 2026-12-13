@@ -17,6 +17,7 @@ scrape_configs:
       - targets: ["ask:3000"]
         labels:
           service: arkhe-ask
+          tier: tier1
     metrics_path: /metrics
 
   - job_name: arkhe-runtime
@@ -24,6 +25,31 @@ scrape_configs:
       - targets: ["arkhe-runtime:8080"]
         labels:
           service: arkhe-runtime
+          tier: tier1
+    metrics_path: /metrics
+
+  - job_name: arkhe-billing-api
+    static_configs:
+      - targets: ["arkhe-billing-api:8085"]
+        labels:
+          service: arkhe-billing-api
+          tier: tier1
+    metrics_path: /metrics
+
+  - job_name: arkhe-verify
+    static_configs:
+      - targets: ["verify:8080"]
+        labels:
+          service: arkhe-verify
+          tier: tier1
+    metrics_path: /metrics
+
+  - job_name: l4-governance-gateway
+    static_configs:
+      - targets: ["l4-governance-gateway:8091"]
+        labels:
+          service: l4-governance-gateway
+          tier: tier1
     metrics_path: /metrics
 
   - job_name: arkhe-postgres
