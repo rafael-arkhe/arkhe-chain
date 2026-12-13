@@ -1,0 +1,52 @@
+name: Setup Pinned Foundry
+description: Instala o binário Foundry na versão e resumo SHA-256 fixados em [toolchain.solidity] de architecture-registry.toml.
+
+inputs:
+  registry-path:
+    description: Caminho relativo para architecture-registry.toml
+    required: false
+    default: architecture-registry.toml
+
+runs:
+  using: composite
+  steps:
+    - name: Instalar Foundry verificado por SHA-256 a partir de architecture-registry.toml
+      shell: bash
+      env:
+        REGISTRY_PATH: ${{ inputs.registry-path }}
+      run: |
+        set -euo pipefail
+        eval "$(
+          python3 - "$REGISTRY_PATH" <<'PY'
+        import re
+        import shlex
+        import sys
+        import tomllib
+        from pathlib import Path
+
+        reg_path = Path(sys.argv[1])
+        if not reg_path.is_file():
+            raise SystemExit(f"architecture-registry.toml ausente: {reg_path}")
+        data = tomllib.loads(reg_path.read_text(encoding="utf-8"))
+        tc = data.get("toolchain", {}).get("solidity", {})
+        version = tc.get("foundry_version", "")
+        sha256 = tc.get("foundry_sha256", "")
+        if not re.match(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$", version):
+            raise SystemExit(f"foundry_version inválido em {reg_path}: {version!r}")
+        if not re.match(r"^[0-9a-f]{64}$", sha256):
+            raise SystemExit(f"foundry_sha256 inválido em {reg_path}: {sha256!r}")
+        print(f"FOUNDRY_VERSION={shlex.quote(version)}")
+        print(f"FOUNDRY_SHA256={shlex.quote(sha256)}")
+        PY
+        )"
+
+        TARBALL="/tmp/foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz"
+        mkdir -p "${HOME}/.local/bin"
+        curl --fail --location --silent --show-error --retry 3 \
+          "https://github.com/foundry-rs/foundry/releases/download/${FOUNDRY_VERSION}/foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz" \
+          -o "${TARBALL}"
+        echo "${FOUNDRY_SHA256}  ${TARBALL}" | sha256sum -c -
+        tar -xzf "${TARBALL}" -C "${HOME}/.local/bin"
+        rm -f "${TARBALL}"
+        echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+        "${HOME}/.local/bin/forge" --version

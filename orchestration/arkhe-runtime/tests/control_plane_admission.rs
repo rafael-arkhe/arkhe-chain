@@ -237,6 +237,8 @@ fn build_fixture(
         scope: "prod-api".into(),
         required_channels: vec!["Network".into()],
         payload: json!({"target": "prod-api", "artifact": "release-1"}),
+        closed_mandate: None,
+        authenticated_nonce: None,
     };
     (req, Arc::new(MemoryEvidence { records }))
 }

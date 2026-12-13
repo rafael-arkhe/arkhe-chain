@@ -1,0 +1,88 @@
+name: Telemetry Config Validation
+
+on:
+  pull_request:
+    paths:
+      - "ops/prometheus/**"
+      - "ops/otel/**"
+      - "ops/jobplan/telemetry/**"
+      - "docker-compose.yml"
+      - ".github/workflows/telemetry-validation.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "ops/prometheus/**"
+      - "ops/otel/**"
+      - "ops/jobplan/telemetry/**"
+      - "docker-compose.yml"
+      - ".github/workflows/telemetry-validation.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  validate-telemetry-configs:
+    name: Validate Prometheus & OTel Collector Configs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PROMETHEUS_VERSION: "2.55.1"
+      PROMETHEUS_SHA256: "19700bdd42ec31ee162e4079ebda4cd0a44432df4daa637141bdbea4b1cd8927"
+      OTELCOL_VERSION: "0.135.0"
+      OTELCOL_SHA256: "43132748eb0effb56b9d508ca789149684bf7ab6ade5d65cd0b22c4d265a30c0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned promtool and otelcol-contrib
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+
+          curl --fail --location --silent --show-error --retry 3 \
+            "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz" \
+            -o /tmp/prometheus.tar.gz
+          echo "${PROMETHEUS_SHA256}  /tmp/prometheus.tar.gz" | sha256sum --check -
+          tar -xzf /tmp/prometheus.tar.gz \
+            --strip-components=1 \
+            -C "$HOME/.local/bin" \
+            "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool"
+
+          curl --fail --location --silent --show-error --retry 3 \
+            "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v${OTELCOL_VERSION}/otelcol-contrib_${OTELCOL_VERSION}_linux_amd64.tar.gz" \
+            -o /tmp/otelcol-contrib.tar.gz
+          echo "${OTELCOL_SHA256}  /tmp/otelcol-contrib.tar.gz" | sha256sum --check -
+          tar -xzf /tmp/otelcol-contrib.tar.gz \
+            -C "$HOME/.local/bin" \
+            otelcol-contrib
+
+          rm -f /tmp/prometheus.tar.gz /tmp/otelcol-contrib.tar.gz
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Validate Prometheus configuration and SLO rules
+        shell: bash
+        run: |
+          set -euo pipefail
+          promtool check config ops/prometheus/prometheus.yml
+          promtool check config ops/jobplan/telemetry/prometheus.yml
+          promtool check rules ops/prometheus/slo-rules.yml
+          promtool test rules ops/prometheus/slo-rules.test.yml
+
+      - name: Validate OpenTelemetry Collector configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          otelcol-contrib validate --config=ops/prometheus/otel-collector.yaml
+
+      - name: Verify telemetry dependency boundaries
+        shell: bash
+        run: python3 scripts/check_telemetry_deps.py

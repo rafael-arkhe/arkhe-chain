@@ -1,5 +1,6 @@
 //! Broker daemon configuration and OS UID / credential boundary enforcement.
 
+use crate::ap2_payment::Ap2PaymentChannelConfig;
 use crate::kms::KmsSignerConfig;
 pub use crate::providers::ProviderAdapterConfig;
 use arkhe_barrier::{
@@ -101,6 +102,9 @@ pub struct BrokerDaemonConfig {
     /// Any action/scope not present in this list fails closed.
     #[serde(default)]
     pub providers: Vec<ProviderAdapterConfig>,
+    /// Optional AP2 payment channel configuration for isolated payment execution & status probing.
+    #[serde(default)]
+    pub payment_channels: Option<Ap2PaymentChannelConfig>,
     /// Required KMS/HSM receipt signer handle (non-exportable key custody).
     #[serde(default)]
     pub kms_signer: Option<KmsSignerConfig>,

@@ -21,9 +21,8 @@ arkhe-spice.workspace = true
 arkhe-inference-router.workspace = true
 arkhe-omninode-client.workspace = true
 arkhe-sp1-prover.workspace = true
-arkhe-observability = { path = "../../../probes/arkhe-observability", default-features = false, features = ["tokio-server"] }
 arkhe-zkvm-prover = { workspace = true, optional = true }
-metrics = "0.24"
+opentelemetry.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 rand.workspace = true

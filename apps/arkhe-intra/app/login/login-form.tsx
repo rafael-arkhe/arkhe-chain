@@ -4,7 +4,7 @@ import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useQueryClient } from '@tanstack/react-query';
 import { ShieldCheck, ArrowRight, Fingerprint, FileCheck2, Eye, EyeOff } from 'lucide-react';
-import { resolveSurfaceUrls, type SurfaceUrlOverrides } from '@arkhe/design-system';
+import { resolveSurfaceUrls, type SurfaceUrlOverrides } from '@arkhe/ui';
 import { api } from '@/lib/client';
 import { Notice } from '@/components/ui';
 

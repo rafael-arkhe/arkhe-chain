@@ -1,4 +1,4 @@
-import { ArkheNotFoundView, type ArkheRecoveryShortcut } from '@arkhe/design-system';
+import { ArkheNotFoundView, type ArkheRecoveryShortcut } from '@arkhe/ui';
 
 const GOVTECH_SHORTCUTS: readonly ArkheRecoveryShortcut[] = [
   {
