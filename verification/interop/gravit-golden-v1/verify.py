@@ -1,9 +1,9 @@
 """Check pinned bytes and static verdicts through the existing Arkhe runner."""
+
 import hashlib
 import json
-from pathlib import Path
 import subprocess
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 
@@ -19,9 +19,22 @@ def main():
     if len(ids) != 8 or len(set(ids)) != len(ids) or ids != [v["id"] for v in expected]:
         raise SystemExit("Expected eight uniquely identified cases in matching order")
     run = subprocess.run(
-        ["cargo", "run", "--locked", "-q", "-p", "arkhe-verify-core",
-         "--example", "gravit_interop", "--", str(ROOT / "arkhe-vectors.json")],
-        cwd=ROOT.parents[2], check=True, capture_output=True, text=True,
+        [
+            "cargo",
+            "run",
+            "--locked",
+            "-q",
+            "-p",
+            "arkhe-verify-core",
+            "--example",
+            "gravit_interop",
+            "--",
+            str(ROOT / "arkhe-vectors.json"),
+        ],
+        cwd=ROOT.parents[2],
+        check=True,
+        capture_output=True,
+        text=True,
     )
     actual = json.loads(run.stdout)
     verdicts = [{"id": v["id"], "accepted": v["accepted"]} for v in expected]

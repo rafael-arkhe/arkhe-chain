@@ -21,11 +21,11 @@ Regras fail-closed:
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import json
-from pathlib import Path
 import re
 import sys
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 COMPONENT_SCHEMA_VERSION = "humanoid-conformance-report/v1"
@@ -89,9 +89,7 @@ def _validate_component_report(
         )
 
     if raw.get("report_type") != "component_conformance_audit":
-        errors.append(
-            f"{file_path.name}: report_type deve ser 'component_conformance_audit'"
-        )
+        errors.append(f"{file_path.name}: report_type deve ser 'component_conformance_audit'")
 
     target = raw.get("target")
     if not isinstance(target, dict):
@@ -130,9 +128,7 @@ def _validate_component_report(
             errors.append(f"{file_path.name}: invariante duplicada '{inv_id}'")
             continue
         if status not in VALID_STATUSES:
-            errors.append(
-                f"{file_path.name}: status inválido para {inv_id}: {status!r}"
-            )
+            errors.append(f"{file_path.name}: status inválido para {inv_id}: {status!r}")
             continue
         if not isinstance(entry.get("title"), str) or not entry["title"].strip():
             errors.append(f"{file_path.name}: {inv_id} sem campo 'title'")
@@ -250,7 +246,9 @@ def consolidate_reports(
                 "component": expected_component,
                 "repository": repo,
                 "commit_sha": commit_sha,
-                "overall_status": "PASS" if pass_count == len(expected_ids) and not errors else "FAIL",
+                "overall_status": "PASS"
+                if pass_count == len(expected_ids) and not errors
+                else "FAIL",
                 "pass_count": pass_count,
                 "fail_count": fail_count,
                 "not_verified_count": nv_count,
@@ -276,9 +274,7 @@ def consolidate_reports(
         if invariants_by_id.get(blocker_id, {}).get("status") == "PASS"
     ]
     wave2_remaining = [
-        item["id"]
-        for item in invariant_matrix
-        if item["wave"] == 2 and item["status"] != "PASS"
+        item["id"] for item in invariant_matrix if item["wave"] == 2 and item["status"] != "PASS"
     ]
 
     # Strictly fail-closed verdict transition
@@ -457,10 +453,14 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 existing_json = json.loads(json_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as exc:
-                print(f"ERRO: consolidated_conformance_report.json inválido: {exc}", file=sys.stderr)
+                print(
+                    f"ERRO: consolidated_conformance_report.json inválido: {exc}", file=sys.stderr
+                )
                 exit_code = 1
             else:
-                if _strip_volatile_timestamp(existing_json) != _strip_volatile_timestamp(consolidated):
+                if _strip_volatile_timestamp(existing_json) != _strip_volatile_timestamp(
+                    consolidated
+                ):
                     print(
                         "ERRO: consolidated_conformance_report.json está desatualizado em relação aos relatórios de componente.",
                         file=sys.stderr,

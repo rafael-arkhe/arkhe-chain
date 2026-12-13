@@ -15,10 +15,8 @@ Cobre:
 
 from __future__ import annotations
 
-import copy
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -26,6 +24,7 @@ import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -33,13 +32,13 @@ sys.path.insert(0, str(REPO_ROOT / "cognition" / "arkhe-runtime"))
 
 import consolidate_humanoid_conformance as consolidator  # noqa: E402
 from arkhe_runtime.gate import (  # noqa: E402
-    MetacognitiveGate,
     REJECTED_AUTHORITY_VIOLATION,
+    MetacognitiveGate,
     SelfImprovementProposal,
 )
 from arkhe_runtime.perception import (  # noqa: E402
-    AsyncVisionTier,
     CONTROL_LOOP_BUDGET_US,
+    AsyncVisionTier,
     DecoupledPerceptionPipeline,
     ProprioceptiveEkfLoop,
     ProprioceptiveSample,
@@ -104,9 +103,7 @@ class HumanoidConformanceConsolidatorTests(unittest.TestCase):
             0,
         )
         self.assertEqual(
-            consolidator.main(
-                ["--audits-dir", str(audits_dir), "--require-ready-for-hardware"]
-            ),
+            consolidator.main(["--audits-dir", str(audits_dir), "--require-ready-for-hardware"]),
             1,
         )
 
@@ -167,9 +164,7 @@ class HumanoidConformanceConsolidatorTests(unittest.TestCase):
             self.assertEqual(result["verdict"], "BLOCKED")
             self.assertEqual(result["summary"]["passed_invariants"], 25)
             self.assertEqual(
-                consolidator.main(
-                    ["--audits-dir", str(tmp_dir), "--require-ready-for-hardware"]
-                ),
+                consolidator.main(["--audits-dir", str(tmp_dir), "--require-ready-for-hardware"]),
                 1,
             )
 
@@ -199,7 +194,9 @@ class HumanoidConformanceConsolidatorTests(unittest.TestCase):
 
 class Wave1ReleaseBlockersTests(unittest.TestCase):
     def test_mg6_metacognitive_gate_rejects_self_modification_and_freezes_thresholds(self) -> None:
-        gate = MetacognitiveGate(max_delta_norm=5.0, max_budget_ratio=0.8, max_forgetting_tolerance=0.15)
+        gate = MetacognitiveGate(
+            max_delta_norm=5.0, max_budget_ratio=0.8, max_forgetting_tolerance=0.15
+        )
 
         # Proposal targeting the gate itself via proposal_id
         allowed, status = gate.evaluate_proposal(
@@ -226,7 +223,9 @@ class Wave1ReleaseBlockersTests(unittest.TestCase):
             gate.max_delta_norm = 1e9  # type: ignore[misc]
         self.assertEqual(gate.max_delta_norm, 5.0)
 
-    def test_pc3_and_pc6_proprioceptive_ekf_isolated_from_vision_stall_and_offline_cameras(self) -> None:
+    def test_pc3_and_pc6_proprioceptive_ekf_isolated_from_vision_stall_and_offline_cameras(
+        self,
+    ) -> None:
         vision = AsyncVisionTier()
         pipeline = DecoupledPerceptionPipeline(ekf=ProprioceptiveEkfLoop(), vision=vision)
 
@@ -286,7 +285,9 @@ class Wave1ReleaseBlockersTests(unittest.TestCase):
             self.assertEqual(frame.cycle_index, idx + 1)
         self.assertEqual(len(pipeline.delivered_frames), 70)
 
-    def test_cg3_and_cg7_independent_safety_plane_process_enforces_clamps_and_watchdog(self) -> None:
+    def test_cg3_and_cg7_independent_safety_plane_process_enforces_clamps_and_watchdog(
+        self,
+    ) -> None:
         cargo = shutil.which("cargo")
         if cargo is None:
             self.skipTest("cargo indisponível no ambiente")
@@ -298,8 +299,7 @@ class Wave1ReleaseBlockersTests(unittest.TestCase):
                 [cargo, "build", "-p", "arkhe-gate", "--bin", "safety_plane_daemon"],
                 cwd=REPO_ROOT,
                 check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 text=True,
             )
 

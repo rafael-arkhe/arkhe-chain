@@ -1,7 +1,8 @@
+import unittest
 from collections import Counter
 from pathlib import Path
+
 import tomllib
-import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CARGO_LOCK = REPO_ROOT / "Cargo.lock"
@@ -18,9 +19,7 @@ def find_ambiguous_lockfile_dependencies(lockfile_data: dict) -> list[str]:
     """
     packages = lockfile_data.get("package", [])
     name_counts = Counter(pkg["name"] for pkg in packages)
-    name_version_counts = Counter(
-        (pkg["name"], pkg["version"]) for pkg in packages
-    )
+    name_version_counts = Counter((pkg["name"], pkg["version"]) for pkg in packages)
 
     errors: list[str] = []
     for pkg in packages:
@@ -41,10 +40,7 @@ def find_ambiguous_lockfile_dependencies(lockfile_data: dict) -> list[str]:
                     continue
 
                 dep_version = parts[1]
-                if (
-                    name_version_counts[(dep_name, dep_version)] > 1
-                    and len(parts) < 3
-                ):
+                if name_version_counts[(dep_name, dep_version)] > 1 and len(parts) < 3:
                     errors.append(
                         f"{pkg_label}: dependency {dep!r} is missing a source "
                         f"qualifier (appears {name_version_counts[(dep_name, dep_version)]} "
@@ -62,7 +58,7 @@ class CargoLockIntegrityTests(unittest.TestCase):
         self.assertEqual(
             errors,
             [],
-            f"Found ambiguous Cargo.lock dependency entries:\n" + "\n".join(errors),
+            "Found ambiguous Cargo.lock dependency entries:\n" + "\n".join(errors),
         )
 
     def test_accepts_qualified_multi_version_and_unqualified_single_version_entries(
@@ -200,9 +196,7 @@ class CargoLockIntegrityTests(unittest.TestCase):
             source = "registry+https://github.com/rust-lang/crates.io-index"
             """
         )
-        errors = find_ambiguous_lockfile_dependencies(
-            same_version_multi_source_missing_source
-        )
+        errors = find_ambiguous_lockfile_dependencies(same_version_multi_source_missing_source)
         self.assertEqual(len(errors), 1)
         self.assertIn("missing a source qualifier", errors[0])
 

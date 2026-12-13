@@ -6,15 +6,11 @@ import copy
 import json
 from pathlib import Path
 
+import arkhe_ann_py
 import pytest
 
-import arkhe_ann_py
-
 FIXTURE_PATH = (
-    Path(__file__).resolve().parents[4]
-    / "tests"
-    / "fixtures"
-    / "rsi_step_delta_v3_3_sharp.json"
+    Path(__file__).resolve().parents[4] / "tests" / "fixtures" / "rsi_step_delta_v3_3_sharp.json"
 )
 
 
@@ -142,4 +138,3 @@ def test_forged_loss_delta_inconsistent_rejected():
         arkhe_ann_py.ConvergenceViolationError, match=r"step=2: loss_delta_inconsistent"
     ):
         arkhe_ann_py.verify_rsi_evidence_bundle_json(json.dumps(tampered))
-

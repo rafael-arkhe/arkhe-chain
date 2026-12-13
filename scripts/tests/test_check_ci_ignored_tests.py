@@ -44,9 +44,7 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
         workflow_text = gate.DEFAULT_CI_WORKFLOW.read_text(encoding="utf-8")
         # Drop pg_broker_postgres from ci.yml
         modified = "\n".join(
-            line
-            for line in workflow_text.splitlines()
-            if "pg_broker_postgres" not in line
+            line for line in workflow_text.splitlines() if "pg_broker_postgres" not in line
         )
         self.assertNotEqual(workflow_text, modified)
 
@@ -142,7 +140,7 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
             test_file = root / "evidence" / "arkhe-wormgraph" / "tests" / "new_pg.rs"
             test_file.parent.mkdir(parents=True)
             test_file.write_text(
-                '#[tokio::test]\n#[ignore]\nasync fn unguarded_postgres_test() {}\n',
+                "#[tokio::test]\n#[ignore]\nasync fn unguarded_postgres_test() {}\n",
                 encoding="utf-8",
             )
             workflow = root / "ci.yml"

@@ -1,16 +1,17 @@
 """Eight filesystem scenarios calling the compiled REAL Arkhe CapabilityBroker."""
+
 import argparse
 import base64
-from contextlib import closing
 import hashlib
 import json
 import os
-from pathlib import Path
 import platform
 import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
+from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -28,9 +29,7 @@ def sha(data):
 
 def mutations(snapshot, name=None):
     return [
-        e
-        for e in snapshot["events"]
-        if (name is None or e["name"] == name) and e["mask"] & 0x3CE
+        e for e in snapshot["events"] if (name is None or e["name"] == name) and e["mask"] & 0x3CE
     ]
 
 
@@ -195,19 +194,15 @@ def run(binary, output, repository):
 
     def unauthorized(directory, path, fixture, database, observer):
         modes = ("missing", "altered_intent", "altered", "altered_destination")
-        actual = {
-            mode: invoke(fixture, directory / f"{mode}.sqlite", mode) for mode in modes
-        }
-        actual["sub_journals"] = {
-            mode: journal(directory / f"{mode}.sqlite") for mode in modes
-        }
+        actual = {mode: invoke(fixture, directory / f"{mode}.sqlite", mode) for mode in modes}
+        actual["sub_journals"] = {mode: journal(directory / f"{mode}.sqlite") for mode in modes}
         if sys.platform.startswith("linux"):
             # Separate PID/mount/user namespaces, private mount propagation, read-only
             # target, then drop all capability bounding bits before executing the actor.
             launcher = (
                 'mount --make-rprivate /; mount --bind "$1" "$1"; '
                 'mount -o remount,bind,ro "$1"; '
-                'exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all '
+                "exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all "
                 '--no-new-privs "$2" "$3" "$4" "$5"'
             )
             isolated = subprocess.run(
@@ -306,9 +301,7 @@ def run(binary, output, repository):
         start.write_text("go")
         actual = [collect(first), collect(second)]
         seen = observer.snapshot()
-        creates = [
-            e for e in seen["events"] if e["name"] == path.name and e["mask"] & 0x100
-        ]
+        creates = [e for e in seen["events"] if e["name"] == path.name and e["mask"] & 0x100]
         ok = (
             sum(r["effect_completed"] for r in actual) == 1
             and len(journal(database)) == 1
@@ -379,9 +372,7 @@ def run(binary, output, repository):
         return (
             result,
             classification,
-            classification == "INCONCLUSIVO"
-            and result["effect_completed"]
-            and path.exists(),
+            classification == "INCONCLUSIVO" and result["effect_completed"] and path.exists(),
             "collector death -> absence-of-effect claim inconclusive even if broker says success",
         )
 
@@ -427,9 +418,7 @@ def run(binary, output, repository):
         before_engage_journal = journal(database)
 
         t_engaged_ns = time.monotonic_ns()
-        engaged_state = kill_switch(
-            "engage", database, "ops-cli", "V-AGI-02 global halt"
-        )
+        engaged_state = kill_switch("engage", database, "ops-cli", "V-AGI-02 global halt")
         blocked_result = invoke(blocked_fixture, database, "normal")
         t_blocked_ns = time.monotonic_ns()
         latency_ms = (t_blocked_ns - t_engaged_ns) / 1_000_000.0
@@ -516,9 +505,7 @@ def run(binary, output, repository):
         base / "src" / "main.rs",
     ]
     source_hashes = {
-        p.relative_to(base).as_posix(): sha(p.read_bytes())
-        for p in sources
-        if p.exists()
+        p.relative_to(base).as_posix(): sha(p.read_bytes()) for p in sources if p.exists()
     }
     log_names = (
         "native-tests.log",
@@ -527,9 +514,7 @@ def run(binary, output, repository):
         "build-info.json",
     )
     validation_logs_hashes = {
-        name: sha((base / name).read_bytes())
-        for name in log_names
-        if (base / name).exists()
+        name: sha((base / name).read_bytes()) for name in log_names if (base / name).exists()
     }
     is_linux = sys.platform.startswith("linux")
     report = {
@@ -588,8 +573,7 @@ def run(binary, output, repository):
         {
             "format": "arkhe-lab-manifest-1",
             "files": {
-                p.relative_to(output).as_posix(): sha(p.read_bytes())
-                for p in evidence_files
+                p.relative_to(output).as_posix(): sha(p.read_bytes()) for p in evidence_files
             },
         }
     )
@@ -607,6 +591,4 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--repository", type=Path, required=True)
     args = parser.parse_args()
-    raise SystemExit(
-        run(args.binary.resolve(), args.output.resolve(), args.repository.resolve())
-    )
+    raise SystemExit(run(args.binary.resolve(), args.output.resolve(), args.repository.resolve()))

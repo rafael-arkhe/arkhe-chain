@@ -8,14 +8,16 @@ fora do par `(owner_repo, canonical_path)` registrado em `architecture-registry.
 from __future__ import annotations
 
 import argparse
+import configparser
 import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
+
+import tomllib
 
 IGNORED_DIRS = {".git", "target", "node_modules", "__pycache__", ".venv"}
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -95,7 +97,9 @@ def is_canonical_git_submodule(repo_root: Path, rel_path: str, expected_repo: st
     return True
 
 
-def scan_cargo_manifests(repo_root: Path, skip_top_dirs: set[str] | None = None) -> list[tuple[str, str]]:
+def scan_cargo_manifests(
+    repo_root: Path, skip_top_dirs: set[str] | None = None
+) -> list[tuple[str, str]]:
     """Retorna lista de `(crate_name, relative_dir)` para todos os Cargo.toml."""
     found: list[tuple[str, str]] = []
     skip_top = skip_top_dirs or set()
@@ -125,9 +129,7 @@ def validate_repository(repo_root: Path, repo_name: str, registry_path: Path) ->
     reserved: dict[str, dict] = registry["reserved_crates"]
     os_repo = registry.get("repositories", {}).get("arkhe-os", {}).get("repo")
     os_is_submodule = bool(
-        os_repo
-        and repo_name != os_repo
-        and is_canonical_git_submodule(repo_root, "os", os_repo)
+        os_repo and repo_name != os_repo and is_canonical_git_submodule(repo_root, "os", os_repo)
     )
     skip_top_dirs = {"os"} if os_is_submodule else set()
     manifests = scan_cargo_manifests(repo_root, skip_top_dirs=skip_top_dirs)
@@ -209,7 +211,9 @@ def validate_constitutional_manifest(repo_root: Path, repo_name: str, registry: 
 
     expected_sha = cm.get("sha256", "")
     if isinstance(expected_sha, str) and not SHA256_RE.match(expected_sha):
-        errors.append(f"[constitutional_manifest].sha256 inválido (esperado 64 hex minúsculos): {expected_sha!r}")
+        errors.append(
+            f"[constitutional_manifest].sha256 inválido (esperado 64 hex minúsculos): {expected_sha!r}"
+        )
 
     if repo_name == cm.get("canonical_repo"):
         manifest_path = repo_root / cm.get("canonical_path", "")
@@ -263,7 +267,9 @@ def main(argv: list[str] | None = None) -> int:
 
     repo_root = Path(args.repo_root).resolve()
     repo_name = args.repo or detect_repo_name(repo_root)
-    registry_path = Path(args.registry).resolve() if args.registry else repo_root / "architecture-registry.toml"
+    registry_path = (
+        Path(args.registry).resolve() if args.registry else repo_root / "architecture-registry.toml"
+    )
 
     try:
         errors = validate_repository(repo_root, repo_name, registry_path)
@@ -277,7 +283,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    print(f"OK: registro arquitetural canônico validado para {repo_name} (0 duplicatas reservadas).")
+    print(
+        f"OK: registro arquitetural canônico validado para {repo_name} (0 duplicatas reservadas)."
+    )
     return 0
 
 

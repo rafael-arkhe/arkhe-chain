@@ -14,14 +14,14 @@ extra dependencies.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
-from pathlib import Path
 import re
 import shlex
 import sys
-import tomllib
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
 
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
@@ -295,10 +295,7 @@ def is_test_covered_by_ci(
             continue
         if inv.targets and test.target not in inv.targets:
             continue
-        if any(
-            skip == test.function or skip in test.function
-            for skip in inv.skipped_tests
-        ):
+        if any(skip == test.function or skip in test.function for skip in inv.skipped_tests):
             continue
         return True
     return False
@@ -332,9 +329,7 @@ def evaluate_inventory(
         else:
             uncovered.append(test)
 
-    stale_allowlist = sorted(
-        key for key in active_allowlist if key not in discovered_keys
-    )
+    stale_allowlist = sorted(key for key in active_allowlist if key not in discovered_keys)
     return covered, allowlisted, uncovered, stale_allowlist
 
 
@@ -370,8 +365,7 @@ def main(argv: list[str] | None = None) -> int:
         print("FAIL: Uncovered #[ignore] integration tests detected:", file=sys.stderr)
         for test in uncovered:
             print(
-                f"  - {test.package}::{test.target}::{test.function} "
-                f"({test.rel_path}:{test.line})",
+                f"  - {test.package}::{test.target}::{test.function} ({test.rel_path}:{test.line})",
                 file=sys.stderr,
             )
 
