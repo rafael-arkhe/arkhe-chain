@@ -337,6 +337,11 @@ impl<C: EvidenceCommitter + Send + Sync + 'static> ExecAdapterCapabilityExecutor
         )
     }
 
+    /// Local evidence-only host executor alias for [`Self::default_with_store`].
+    pub fn local_evidence_only_with_store(store: Arc<C>) -> Self {
+        Self::default_with_store(store)
+    }
+
     /// Build the default host executor wired to external providers loaded from
     /// `ARKHE_EXEC_PROVIDERS_PATH` or `ARKHE_EXEC_PROVIDERS_JSON` (failing closed
     /// on dispatch if unconfigured).

@@ -3,6 +3,7 @@ use crate::gate::{
 };
 use crate::lease::{GateDecisionLease, HumanQuorumCertificate, LeaseError, SidecarVerifier};
 use crate::ledger::{AuditEventType, AuditLedger, LedgerError};
+use crate::receipt::{EvaluationReceipt, EvaluatorKeyRegistry, ReceiptError};
 use arkhe_ann_spec::{
     verify_rsi_evidence_bundle_with_policy, ConvergenceBounds, RsiEvidenceBundle,
     RsiVerificationPolicy,
@@ -302,17 +303,12 @@ impl GovernanceEngine {
             config.human_operators.clone(),
             config.human_quorum_threshold,
         )?;
-        let trusted_telemetry_pubkeys = if config.trusted_telemetry_pubkeys.is_empty() {
-            let mut keys: Vec<[u8; 32]> =
-                config.validators.values().map(|vk| vk.to_bytes()).collect();
-            let sidecar_pk = config.sidecar_signing_key.verifying_key().to_bytes();
-            if !keys.contains(&sidecar_pk) {
-                keys.push(sidecar_pk);
-            }
-            keys
-        } else {
-            config.trusted_telemetry_pubkeys
-        };
+        if config.trusted_telemetry_pubkeys.is_empty() {
+            return Err(GovernanceError::InvalidEvidence(
+                "Lista trusted_telemetry_pubkeys não pode ser vazia (fail-closed).".to_string(),
+            ));
+        }
+        let trusted_telemetry_pubkeys = config.trusted_telemetry_pubkeys;
         let convergence_bounds = ConvergenceBounds::default();
         let validator_set = ValidatorSet::new(
             SIDECAR_CHAIN_ID,
@@ -510,6 +506,29 @@ impl GovernanceEngine {
         Ok((sealed, permit))
     }
 
+    /// Configura o registro de chaves públicas confiáveis/revogadas do avaliador isolado.
+    pub fn with_evaluator_keys(mut self, evaluator_keys: EvaluatorKeyRegistry) -> Self {
+        *self.gate.evaluator_keys_mut() = evaluator_keys;
+        self
+    }
+
+    /// Rotaciona chaves públicas do avaliador em tempo de execução sem recompilação.
+    pub fn rotate_evaluator_keys(
+        &mut self,
+        new_trusted: Vec<[u8; 32]>,
+        revoke: Vec<[u8; 32]>,
+    ) -> Result<(), GovernanceError> {
+        self.gate
+            .evaluator_keys_mut()
+            .rotate_keys(new_trusted, revoke)?;
+        Ok(())
+    }
+
+    /// Revoga uma chave pública de avaliador imediatamente sem recompilação.
+    pub fn revoke_evaluator_key(&mut self, pubkey: [u8; 32]) {
+        self.gate.evaluator_keys_mut().revoke_key(pubkey);
+    }
+
     fn next_lease_id(&mut self, runtime_id: &str, now: u64) -> String {
         self.lease_counter += 1;
         format!("lease-{runtime_id}-{now}-{}", self.lease_counter)
@@ -550,6 +569,8 @@ impl GovernanceEngine {
             json!({
                 "checkpoint_digest": checkpoint_digest,
                 "evidence_hash": evidence_hash,
+                "evaluator_receipt_hash": decision.evaluator_receipt_hash,
+                "benchmark_suite_digest": decision.benchmark_suite_digest,
                 "allowed": decision.allowed,
                 "action": decision.action.as_str(),
                 "reason": decision.reason,
@@ -852,6 +873,8 @@ impl GovernanceEngine {
                             interrupt_signal: None,
                             verdict: None,
                             evidence_accumulator_hash: Some(evidence_hash.clone()),
+                            evaluator_receipt_hash: None,
+                            benchmark_suite_digest: None,
                             error: None,
                         },
                         now,
@@ -1100,6 +1123,8 @@ impl GovernanceEngine {
                         interrupt_signal: None,
                         verdict: None,
                         evidence_accumulator_hash: Some(record.evidence_hash.clone()),
+                        evaluator_receipt_hash: None,
+                        benchmark_suite_digest: None,
                         error: None,
                     },
                     now,
@@ -1296,6 +1321,8 @@ impl GovernanceEngine {
                         interrupt_signal: None,
                         verdict: None,
                         evidence_accumulator_hash: Some(record.evidence_hash.clone()),
+                        evaluator_receipt_hash: None,
+                        benchmark_suite_digest: None,
                         error: None,
                     },
                     now,
