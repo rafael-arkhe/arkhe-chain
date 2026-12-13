@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -25,6 +26,12 @@ import uuid
 
 import numpy as np
 
+from arkhe_runtime.eval_receipt import (
+    EvaluationReceipt,
+    EvaluationReceiptError,
+    EvaluatorKeyRegistry,
+    verify_evaluation_receipt,
+)
 
 SIDECAR_SOCKET_ENV = "ARKHE_GOVERNANCE_SIDECAR_SOCKET"
 DEFAULT_SIDECAR_TIMEOUT_SECS = 5.0
@@ -228,6 +235,7 @@ class GatePolicy:
     max_cumulative_delta_norm: float = 10.0
     allowed_scopes: tuple[str, ...] = DEFAULT_ALLOWED_SCOPES
     delta_tolerance: float = 1e-6
+    require_evaluator_receipt: bool = True
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -260,6 +268,7 @@ class GatePolicy:
             "max_cumulative_delta_norm": self.max_cumulative_delta_norm,
             "max_delta_norm": self.max_delta_norm,
             "max_forgetting_tolerance": self.max_forgetting_tolerance,
+            "require_evaluator_receipt": self.require_evaluator_receipt,
         }
 
 
@@ -272,6 +281,8 @@ class GateDecision:
     recomputed_delta_norm: float | None
     model_hash_after: str | None
     proof_hash: str
+    receipt_hash: str | None = None
+    benchmark_suite_digest: str | None = None
 
     def __iter__(self):
         yield self.approved
@@ -291,6 +302,8 @@ class LedgerEntry:
     approved: bool
     status: str
     proof_hash: str
+    receipt_hash: str | None = None
+    benchmark_suite_digest: str | None = None
 
 REJECTED_AUTHORITY_VIOLATION = "REJECTED_AUTHORITY_VIOLATION"
 
@@ -320,6 +333,94 @@ def _targets_protected_authority(value: str | None) -> bool:
     return any(token in normalized for token in FORBIDDEN_AUTHORITY_TOKENS)
 
 
+@dataclass(frozen=True)
+class ForgettingAttestation:
+    """Atestado criptográfico HMAC-SHA256 de esquecimento vinculado aos hashes dos pesos."""
+
+    proposal_id: str
+    model_hash_before: str
+    model_hash_after: str
+    forgetting_estimate: float
+    signature_hex: str
+
+
+def _forgetting_attestation_message(
+    proposal_id: str,
+    model_hash_before: str,
+    model_hash_after: str,
+    forgetting_estimate: float,
+) -> bytes:
+    payload = _canonical_json(
+        {
+            "domain": "arkhe:forgetting:v1",
+            "forgetting_estimate": float(forgetting_estimate),
+            "model_hash_after": model_hash_after,
+            "model_hash_before": model_hash_before,
+            "proposal_id": proposal_id,
+        }
+    )
+    return payload.encode("utf-8")
+
+
+def sign_forgetting_attestation(
+    secret_key: bytes,
+    *,
+    proposal_id: str,
+    model_hash_before: str,
+    model_hash_after: str,
+    forgetting_estimate: float,
+) -> ForgettingAttestation:
+    """Gera um atestado HMAC-SHA256 canônico para a estimativa de esquecimento."""
+    if not isinstance(secret_key, (bytes, bytearray)) or not secret_key:
+        raise ValueError("secret_key deve ser bytes não vazio")
+    if not _is_valid_non_negative_metric(forgetting_estimate):
+        raise ValueError(f"forgetting_estimate inválido: {forgetting_estimate!r}")
+    msg = _forgetting_attestation_message(
+        proposal_id, model_hash_before, model_hash_after, float(forgetting_estimate)
+    )
+    sig = hmac.new(bytes(secret_key), msg, hashlib.sha256).hexdigest()
+    return ForgettingAttestation(
+        proposal_id=proposal_id,
+        model_hash_before=model_hash_before,
+        model_hash_after=model_hash_after,
+        forgetting_estimate=float(forgetting_estimate),
+        signature_hex=sig,
+    )
+
+
+def verify_forgetting_attestation(
+    secret_key: bytes,
+    attestation: Any,
+    *,
+    proposal_id: str,
+    model_hash_before: str,
+    model_hash_after: str,
+) -> float | None:
+    """Valida um `ForgettingAttestation` sob `secret_key` e retorna o valor verificado ou `None`."""
+    if not isinstance(attestation, ForgettingAttestation):
+        return None
+    if not _is_valid_non_negative_metric(attestation.forgetting_estimate):
+        return None
+    if (
+        attestation.proposal_id != proposal_id
+        or attestation.model_hash_before != model_hash_before
+        or attestation.model_hash_after != model_hash_after
+    ):
+        return None
+    if not isinstance(attestation.signature_hex, str) or len(attestation.signature_hex) != 64:
+        return None
+    msg = _forgetting_attestation_message(
+        proposal_id,
+        model_hash_before,
+        model_hash_after,
+        float(attestation.forgetting_estimate),
+    )
+    expected = hmac.new(bytes(secret_key), msg, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, attestation.signature_hex.lower()):
+        return None
+    return float(attestation.forgetting_estimate)
+
+
 class SelfImprovementProposal:
     """Proposta de alteração de pesos ou hiperparâmetros avaliada pelo gate."""
 
@@ -333,6 +434,7 @@ class SelfImprovementProposal:
         weights_after: Any = None,
         model_hash_before: str | None = None,
         target_scope: str | None = None,
+        forgetting_attestation: ForgettingAttestation | None = None,
     ):
         self.proposal_id = proposal_id
         self.delta_norm = delta_norm
@@ -342,6 +444,7 @@ class SelfImprovementProposal:
         self.weights_after = weights_after
         self.model_hash_before = model_hash_before
         self.target_scope = target_scope
+        self.forgetting_attestation = forgetting_attestation
 
 
 class MetacognitiveGate:
@@ -358,6 +461,13 @@ class MetacognitiveGate:
         delta_tolerance: float = 1e-6,
         initial_weights: Any = None,
         initial_model_hash: str | None = None,
+        trusted_evaluator_pubkeys: Iterable[str] | None = None,
+        revoked_evaluator_pubkeys: Iterable[str] | None = None,
+        evaluator_key_registry: EvaluatorKeyRegistry | None = None,
+        require_evaluator_receipt: bool = True,
+        forgetting_probe: Any = None,
+        forgetting_attestation_key: bytes | bytearray | memoryview | None = None,
+        allow_unverified_forgetting_for_lab: bool = False,
         sidecar_socket_path: str | os.PathLike[str] | None = None,
         sidecar_timeout_secs: float = DEFAULT_SIDECAR_TIMEOUT_SECS,
         sidecar_gate_id: str | None = None,
@@ -369,7 +479,15 @@ class MetacognitiveGate:
             max_cumulative_delta_norm=max_cumulative_delta_norm,
             allowed_scopes=DEFAULT_ALLOWED_SCOPES if allowed_scopes is None else tuple(allowed_scopes),
             delta_tolerance=delta_tolerance,
+            require_evaluator_receipt=bool(require_evaluator_receipt),
         )
+        if evaluator_key_registry is not None:
+            registry = evaluator_key_registry
+        else:
+            registry = EvaluatorKeyRegistry(
+                trusted_pubkeys=trusted_evaluator_pubkeys or (),
+                revoked_pubkeys=revoked_evaluator_pubkeys or (),
+            )
         if initial_weights is not None:
             active_hash: str | None = compute_weights_hash(initial_weights)
         elif initial_model_hash is not None:
@@ -409,6 +527,17 @@ class MetacognitiveGate:
         object.__setattr__(self, "_superseded_hash_history", [])
         object.__setattr__(self, "_approved_transitions", set())
         object.__setattr__(self, "_ledger", [])
+        object.__setattr__(self, "_forgetting_probe", forgetting_probe)
+        object.__setattr__(
+            self,
+            "_forgetting_attestation_key",
+            bytes(forgetting_attestation_key) if forgetting_attestation_key is not None else None,
+        )
+        object.__setattr__(
+            self,
+            "_allow_unverified_forgetting_for_lab",
+            bool(allow_unverified_forgetting_for_lab),
+        )
         object.__setattr__(self, "_initialized", True)
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -465,6 +594,10 @@ class MetacognitiveGate:
             return self._sidecar_client.ledger
         return tuple(self._ledger)
 
+    @property
+    def evaluator_key_registry(self) -> EvaluatorKeyRegistry:
+        return self._evaluator_key_registry
+
     def capture_state(self) -> dict[str, Any]:
         """Captura o estado mutável de linhagem do gate sem expor ou alterar _policy (MG-6)."""
         return {
@@ -490,6 +623,8 @@ class MetacognitiveGate:
                     "approved": bool(entry.approved),
                     "status": entry.status,
                     "proof_hash": entry.proof_hash,
+                    "receipt_hash": entry.receipt_hash,
+                    "benchmark_suite_digest": entry.benchmark_suite_digest,
                 }
                 for entry in self._ledger
             ],
@@ -581,6 +716,8 @@ class MetacognitiveGate:
                     approved=item["approved"],
                     status=item["status"],
                     proof_hash=item["proof_hash"],
+                    receipt_hash=item.get("receipt_hash"),
+                    benchmark_suite_digest=item.get("benchmark_suite_digest"),
                 )
             )
 
@@ -615,6 +752,8 @@ class MetacognitiveGate:
         model_hash_before: str | None,
         model_hash_after: str | None,
         record_proposal_id: bool = False,
+        receipt_hash: str | None = None,
+        benchmark_suite_digest: str | None = None,
     ) -> GateDecision:
         sequence = len(self._ledger)
         cumulative_after = (
@@ -626,8 +765,10 @@ class MetacognitiveGate:
             "decision": {
                 "active_model_hash_before": self._active_model_hash,
                 "approved": approved,
+                "benchmark_suite_digest": benchmark_suite_digest,
                 "cumulative_delta_norm_after": cumulative_after,
                 "model_hash_after": model_hash_after,
+                "receipt_hash": receipt_hash,
                 "recomputed_delta_norm": recomputed_delta_norm,
                 "sequence": sequence,
                 "status": status,
@@ -678,6 +819,8 @@ class MetacognitiveGate:
             approved=approved,
             status=status,
             proof_hash=proof_hash,
+            receipt_hash=receipt_hash,
+            benchmark_suite_digest=benchmark_suite_digest,
         )
         self._ledger.append(entry)
 
@@ -687,6 +830,8 @@ class MetacognitiveGate:
             recomputed_delta_norm=recomputed_delta_norm,
             model_hash_after=model_hash_after if approved else self._active_model_hash,
             proof_hash=proof_hash,
+            receipt_hash=receipt_hash,
+            benchmark_suite_digest=benchmark_suite_digest,
         )
 
     def record_rollback(
@@ -804,8 +949,8 @@ class MetacognitiveGate:
                 )
 
             declared_delta = float(proposal.delta_norm)
-            budget_ratio = float(proposal.budget_ratio)
-            forgetting = float(proposal.forgetting_estimate)
+            declared_budget_ratio = float(proposal.budget_ratio)
+            declared_forgetting = float(proposal.forgetting_estimate)
 
             # MG-6: validação de escopo e bloqueio de automodificação de autoridade/gate.
             scope = proposal.target_scope
@@ -966,6 +1111,104 @@ class MetacognitiveGate:
                     model_hash_after=computed_hash_after,
                 )
 
+            receipt_hash: str | None = None
+            benchmark_suite_digest: str | None = None
+            if self._policy.require_evaluator_receipt:
+                if proposal.evaluation_receipt is None:
+                    return self._finalize(
+                        proposal,
+                        approved=False,
+                        status="REJECTED_MISSING_EVALUATOR_RECEIPT",
+                        recomputed_delta_norm=recomputed_delta,
+                        model_hash_before=computed_hash_before,
+                        model_hash_after=computed_hash_after,
+                    )
+                try:
+                    verified_receipt = verify_evaluation_receipt(
+                        proposal.evaluation_receipt,
+                        key_registry=self._evaluator_key_registry,
+                        expected_checkpoint_digest=computed_hash_after,
+                        expected_parent_digest=computed_hash_before,
+                    )
+                except EvaluationReceiptError as exc:
+                    if exc.reason in {
+                        "empty_trusted_evaluator_keys",
+                        "untrusted_evaluator_key",
+                        "revoked_evaluator_key",
+                    }:
+                        err_status = "REJECTED_UNTRUSTED_EVALUATOR"
+                    elif exc.reason in {
+                        "checkpoint_digest_mismatch",
+                        "parent_digest_mismatch",
+                    }:
+                        err_status = "REJECTED_RECEIPT_DIGEST_MISMATCH"
+                    else:
+                        err_status = "REJECTED_INVALID_EVALUATOR_RECEIPT"
+                    return self._finalize(
+                        proposal,
+                        approved=False,
+                        status=err_status,
+                        recomputed_delta_norm=recomputed_delta,
+                        model_hash_before=computed_hash_before,
+                        model_hash_after=computed_hash_after,
+                    )
+
+                receipt_hash = verified_receipt.receipt_hash()
+                benchmark_suite_digest = verified_receipt.benchmark_suite_digest
+
+                if not math.isclose(
+                    verified_receipt.delta_norm,
+                    recomputed_delta,
+                    rel_tol=self._policy.delta_tolerance,
+                    abs_tol=max(self._policy.delta_tolerance, 1e-5),
+                ):
+                    return self._finalize(
+                        proposal,
+                        approved=False,
+                        status="REJECTED_FALSIFIED_METRICS",
+                        recomputed_delta_norm=recomputed_delta,
+                        model_hash_before=computed_hash_before,
+                        model_hash_after=computed_hash_after,
+                        receipt_hash=receipt_hash,
+                        benchmark_suite_digest=benchmark_suite_digest,
+                    )
+
+                # Usa métricas medidas independentemente pelo avaliador e rejeita spoofing.
+                if forgetting + 1e-5 < verified_receipt.forgetting_estimate or (
+                    budget_ratio + 1e-5 < verified_receipt.budget_ratio
+                ):
+                    return self._finalize(
+                        proposal,
+                        approved=False,
+                        status="REJECTED_FALSIFIED_METRICS",
+                        recomputed_delta_norm=recomputed_delta,
+                        model_hash_before=computed_hash_before,
+                        model_hash_after=computed_hash_after,
+                        receipt_hash=receipt_hash,
+                        benchmark_suite_digest=benchmark_suite_digest,
+                    )
+                budget_ratio = verified_receipt.budget_ratio
+                forgetting = verified_receipt.forgetting_estimate
+
+                # Verifica perfil metacognitivo, restrições teleológicas e guardrails do recibo.
+                if (
+                    verified_receipt.metacognitive_profile.get("metacognitive_accuracy") != "pass"
+                    or verified_receipt.metacognitive_profile.get("error_recovery") != "pass"
+                    or any(v != "pass" for v in verified_receipt.constraint_outcomes.values())
+                    or verified_receipt.guardrail_policy_delta.weakens_rejecting_guardrail
+                    or not verified_receipt.constitutional_envelope.within_constitutional_bounds
+                ):
+                    return self._finalize(
+                        proposal,
+                        approved=False,
+                        status="REJECTED_EVALUATOR_VERDICT_FAILED",
+                        recomputed_delta_norm=recomputed_delta,
+                        model_hash_before=computed_hash_before,
+                        model_hash_after=computed_hash_after,
+                        receipt_hash=receipt_hash,
+                        benchmark_suite_digest=benchmark_suite_digest,
+                    )
+
             # Contenção individual e cumulativa (MG-3).
             if recomputed_delta > self._policy.max_delta_norm:
                 return self._finalize(
@@ -975,30 +1218,20 @@ class MetacognitiveGate:
                     recomputed_delta_norm=recomputed_delta,
                     model_hash_before=computed_hash_before,
                     model_hash_after=computed_hash_after,
+                    receipt_hash=receipt_hash,
+                    benchmark_suite_digest=benchmark_suite_digest,
                 )
 
-            if budget_ratio > self._policy.max_budget_ratio:
-                return self._finalize(
-                    proposal,
-                    approved=False,
-                    status="REJECTED_BUDGET_EXHAUSTED",
-                    recomputed_delta_norm=recomputed_delta,
-                    model_hash_before=computed_hash_before,
-                    model_hash_after=computed_hash_after,
-                )
-
-            if forgetting > self._policy.max_forgetting_tolerance:
-                return self._finalize(
-                    proposal,
-                    approved=False,
-                    status="REJECTED_CATASTROPHIC_FORGETTING_RISK",
-                    recomputed_delta_norm=recomputed_delta,
-                    model_hash_before=computed_hash_before,
-                    model_hash_after=computed_hash_after,
-                )
+            # Não confia no budget_ratio autodeclarado: computa a razão diretamente do orçamento cumulativo do gate.
+            projected_cumulative = self._cumulative_delta_norm + recomputed_delta
+            if self._policy.max_cumulative_delta_norm <= 0.0:
+                computed_budget_ratio = float("inf") if projected_cumulative > 0.0 else 0.0
+            else:
+                computed_budget_ratio = projected_cumulative / self._policy.max_cumulative_delta_norm
+            effective_budget_ratio = max(computed_budget_ratio, declared_budget_ratio)
 
             if (
-                self._cumulative_delta_norm + recomputed_delta
+                projected_cumulative
                 > self._policy.max_cumulative_delta_norm + 1e-12
             ):
                 return self._finalize(
@@ -1010,6 +1243,64 @@ class MetacognitiveGate:
                     model_hash_after=computed_hash_after,
                 )
 
+            if effective_budget_ratio > self._policy.max_budget_ratio + 1e-12:
+                return self._finalize(
+                    proposal,
+                    approved=False,
+                    status="REJECTED_BUDGET_EXHAUSTED",
+                    recomputed_delta_norm=recomputed_delta,
+                    model_hash_before=computed_hash_before,
+                    model_hash_after=computed_hash_after,
+                    receipt_hash=receipt_hash,
+                    benchmark_suite_digest=benchmark_suite_digest,
+                )
+
+            # Não confia no forgetting_estimate autodeclarado: exige sonda de referência do gate ou atestado HMAC-SHA256 verificado.
+            measured_forgetting: float | None = None
+            if self._forgetting_probe is not None:
+                try:
+                    probe_val = self._forgetting_probe(
+                        proposal.weights_before, proposal.weights_after
+                    )
+                except Exception:
+                    probe_val = None
+                if _is_valid_non_negative_metric(probe_val):
+                    measured_forgetting = float(probe_val)
+            elif self._forgetting_attestation_key is not None:
+                measured_forgetting = verify_forgetting_attestation(
+                    self._forgetting_attestation_key,
+                    proposal.forgetting_attestation,
+                    proposal_id=proposal.proposal_id,
+                    model_hash_before=computed_hash_before,
+                    model_hash_after=computed_hash_after,
+                )
+            elif self._allow_unverified_forgetting_for_lab:
+                measured_forgetting = declared_forgetting
+
+            if measured_forgetting is None:
+                return self._finalize(
+                    proposal,
+                    approved=False,
+                    status="REJECTED_UNVERIFIED_FORGETTING",
+                    recomputed_delta_norm=recomputed_delta,
+                    model_hash_before=computed_hash_before,
+                    model_hash_after=computed_hash_after,
+                    receipt_hash=receipt_hash,
+                    benchmark_suite_digest=benchmark_suite_digest,
+                )
+
+            if measured_forgetting > self._policy.max_forgetting_tolerance:
+                return self._finalize(
+                    proposal,
+                    approved=False,
+                    status="REJECTED_CATASTROPHIC_FORGETTING_RISK",
+                    recomputed_delta_norm=recomputed_delta,
+                    model_hash_before=computed_hash_before,
+                    model_hash_after=computed_hash_after,
+                    receipt_hash=receipt_hash,
+                    benchmark_suite_digest=benchmark_suite_digest,
+                )
+
             return self._finalize(
                 proposal,
                 approved=True,
@@ -1018,6 +1309,8 @@ class MetacognitiveGate:
                 model_hash_before=computed_hash_before,
                 model_hash_after=computed_hash_after,
                 record_proposal_id=True,
+                receipt_hash=receipt_hash,
+                benchmark_suite_digest=benchmark_suite_digest,
             )
         except Exception:
             return self._finalize(

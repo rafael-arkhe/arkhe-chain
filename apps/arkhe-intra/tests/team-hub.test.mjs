@@ -1,0 +1,313 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { sign } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+
+const cwd = fileURLToPath(new URL('..', import.meta.url));
+const dataDir = mkdtempSync(join(tmpdir(), 'arkhe-team-hub-test-'));
+process.env.ARKHE_INTRA_DATA_DIR = dataDir;
+execFileSync(process.execPath, ['scripts/setup.mjs'], { cwd, env: process.env, stdio: 'pipe' });
+
+const { handle } = await import('../lib/http.mjs');
+const { db, auditIntegrity } = await import('../lib/store.mjs');
+const { accounts } = await import('../lib/auth.mjs');
+const { createDocument, challenge, transition, exportDocument } = await import('../lib/documents.mjs');
+const { verifyBundle } = await import('../public/offline/verify.mjs');
+const { digest } = await import('../lib/crypto.mjs');
+
+const credentials = JSON.parse(readFileSync(join(dataDir, 'credentials.json'), 'utf8'));
+const ownerKey = readFileSync(join(dataDir, 'owner.private.pem'));
+const authorKey = readFileSync(join(dataDir, 'author.private.pem'));
+const reviewerKey = readFileSync(join(dataDir, 'reviewer.private.pem'));
+const origin = 'http://127.0.0.1:3003';
+const cookies = {};
+
+async function request(path, { method = 'GET', data, user, source = origin } = {}) {
+  const [rawPath] = path.split('?');
+  const response = await handle(
+    new Request(origin + '/api/' + path, {
+      method,
+      headers: {
+        Origin: source,
+        'Content-Type': 'application/json',
+        ...(user ? { Cookie: cookies[user] } : {}),
+      },
+      ...(method !== 'GET' && method !== 'DELETE' ? { body: JSON.stringify(data ?? {}) } : {}),
+    }),
+    rawPath.split('/'),
+  );
+  return { response, status: response.status, data: await response.json() };
+}
+
+async function login(role) {
+  const cred = credentials.find(row => row.email.startsWith(role + '@'));
+  const result = await request('login', { method: 'POST', data: cred });
+  assert.equal(result.status, 200);
+  cookies[role] = result.response.headers.get('set-cookie').split(';')[0];
+  return result.data;
+}
+
+test('idempotent SQLite migration upgrades legacy credential_invitations table on startup', () => {
+  const legacyDir = mkdtempSync(join(tmpdir(), 'arkhe-legacy-migration-'));
+  const sqlite = new DatabaseSync(join(legacyDir, 'intra.sqlite'));
+  sqlite.exec(`
+    CREATE TABLE credential_invitations(
+      id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, email TEXT NOT NULL,
+      role TEXT NOT NULL CHECK(role IN ('author','reviewer')), challenge TEXT NOT NULL,
+      created_by TEXT NOT NULL, created_at TEXT NOT NULL, expires_at INTEGER NOT NULL, consumed_at TEXT);
+    INSERT INTO credential_invitations VALUES('inv-consumed','h1','a@test.local','author','c1','owner','2026-01-01T00:00:00Z',9999999999999,'2026-01-02T00:00:00Z');
+    INSERT INTO credential_invitations VALUES('inv-revoked','h2','b@test.local','reviewer','c2','owner','2026-01-01T00:00:00Z',0,NULL);
+    INSERT INTO credential_invitations VALUES('inv-pending','h3','c@test.local','author','c3','owner','2026-01-01T00:00:00Z',9999999999999,NULL);
+  `);
+  sqlite.close();
+
+  const probe = execFileSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `import { db } from './lib/store.mjs';
+       const cols = db().prepare('PRAGMA table_info(credential_invitations)').all().map(c => c.name);
+       const rows = db().prepare('SELECT id, status FROM credential_invitations ORDER BY id').all();
+       console.log(JSON.stringify({ cols, rows }));`,
+    ],
+    { cwd, env: { ...process.env, ARKHE_INTRA_DATA_DIR: legacyDir }, encoding: 'utf8' },
+  );
+  const parsed = JSON.parse(probe.trim());
+  assert.ok(parsed.cols.includes('status'));
+  assert.ok(parsed.cols.includes('revoked_at'));
+  assert.ok(parsed.cols.includes('revoked_by'));
+  assert.deepEqual(parsed.rows, [
+    { id: 'inv-consumed', status: 'consumed' },
+    { id: 'inv-pending', status: 'pending' },
+    { id: 'inv-revoked', status: 'revoked' },
+  ]);
+});
+
+test('team hub API: authorization, pagination, batch invites, revocation, and signed role changes', async t => {
+  await login('owner');
+  await login('author');
+  await login('reviewer');
+
+  await t.test('enforces owner-only auth and origin checks on /api/team/*', async () => {
+    assert.equal((await request('team/members')).status, 401);
+    assert.equal((await request('team/members', { user: 'author' })).status, 403);
+    assert.equal((await request('team/invitations', { user: 'reviewer' })).status, 403);
+    assert.equal((await request('team/invitations/batch', { method: 'POST', user: 'author', data: { items: [{ email: 'x@test.local', role: 'author' }] } })).status, 403);
+    assert.equal((await request('team/invitations/batch', { method: 'POST', user: 'owner', source: 'http://evil.invalid', data: { items: [{ email: 'x@test.local', role: 'author' }] } })).status, 403);
+    assert.equal((await request('team/members/author/role-challenge', { method: 'POST', user: 'author', data: { role: 'reviewer' } })).status, 403);
+  });
+
+  await t.test('lists members with server-side search, role/status filters, and pagination', async () => {
+    const all = await request('team/members?page=1&pageSize=2', { user: 'owner' });
+    assert.equal(all.status, 200);
+    assert.equal(all.data.total, 3);
+    assert.equal(all.data.members.length, 2);
+    assert.equal(all.data.totalPages, 2);
+    assert.ok(all.data.members[0].fingerprint);
+    assert.ok(Array.isArray(all.data.members[0].roleHistory));
+
+    const onlyReviewers = await request('team/members?role=reviewer', { user: 'owner' });
+    assert.equal(onlyReviewers.status, 200);
+    assert.equal(onlyReviewers.data.total, 1);
+    assert.equal(onlyReviewers.data.members[0].role, 'reviewer');
+
+    const searchAuthor = await request('team/members?q=author@arkhe', { user: 'owner' });
+    assert.equal(searchAuthor.status, 200);
+    assert.equal(searchAuthor.data.total, 1);
+    assert.equal(searchAuthor.data.members[0].id, 'author');
+  });
+
+  let issuedBatch;
+  await t.test('issues batch invitations and rejects invalid/duplicate entries cleanly', async () => {
+    const res = await request('team/invitations/batch', {
+      method: 'POST',
+      user: 'owner',
+      data: {
+        items: [
+          { email: 'bruno@empresa.test', role: 'author' },
+          { email: 'carla@empresa.test', role: 'reviewer' },
+          { email: 'bruno@empresa.test', role: 'reviewer' },
+          { email: 'owner-attempt@empresa.test', role: 'owner' },
+        ],
+      },
+    });
+    assert.equal(res.status, 201);
+    assert.equal(res.data.issued.length, 2);
+    assert.equal(res.data.errors.length, 2);
+    issuedBatch = res.data.issued;
+
+    // Raw tokens must never be persisted in SQLite
+    const rawTable = JSON.stringify(db().prepare('SELECT * FROM credential_invitations').all());
+    for (const item of issuedBatch) {
+      assert.equal(rawTable.includes(item.token), false);
+    }
+
+    const invList = await request('team/invitations?status=pending', { user: 'owner' });
+    assert.equal(invList.status, 200);
+    assert.equal(invList.data.total, 2);
+    assert.equal(invList.data.invitations[0].status, 'pending');
+  });
+
+  await t.test('revokes an unused invitation with actor metadata and blocks registration', async () => {
+    const targetInvite = issuedBatch[0];
+    assert.equal((await request(`team/invitations/${targetInvite.id}`, { method: 'DELETE', user: 'author' })).status, 403);
+    assert.equal((await request(`team/invitations/${targetInvite.id}`, { method: 'DELETE', user: 'owner', source: 'http://evil.invalid' })).status, 403);
+
+    const revoked = await request(`team/invitations/${targetInvite.id}`, { method: 'DELETE', user: 'owner' });
+    assert.equal(revoked.status, 200);
+    assert.equal(revoked.data.status, 'revoked');
+    assert.equal(revoked.data.revokedBy, 'owner');
+    assert.ok(revoked.data.revokedAt);
+
+    // Double revocation returns 409
+    assert.equal((await request(`team/invitations/${targetInvite.id}`, { method: 'DELETE', user: 'owner' })).status, 409);
+
+    // Lookup of revoked token returns 410 Gone
+    assert.equal((await request('registration/invitation', { method: 'POST', data: { token: targetInvite.token } })).status, 410);
+
+    const revokedList = await request('team/invitations?status=revoked', { user: 'owner' });
+    assert.equal(revokedList.status, 200);
+    assert.equal(revokedList.data.invitations.some(row => row.id === targetInvite.id && row.revokedBy === 'owner'), true);
+  });
+
+  await t.test('signed role transition updates roleHistory, invalidates sessions, and verifies under trust/v1 and trust/v2', async () => {
+    // 1. Author creates & submits a document at T1 while holding role='author'
+    const authorUser = accounts().find(u => u.id === 'author');
+    const doc1 = createDocument(authorUser, {
+      title: 'Política antes da transição',
+      department: 'Compliance',
+      body: 'Documento assinado durante a janela de autoria.',
+    });
+    const submitChallenge = challenge(authorUser, doc1.id, 'submit');
+    transition(authorUser, doc1.id, {
+      action: 'submit',
+      digest: doc1.digest,
+      revision: doc1.revision,
+      signature: sign(null, Buffer.from(submitChallenge.statement), authorKey).toString('base64'),
+    });
+
+    // Capture legacy trust/v1 snapshot BEFORE role change
+    const trustV1Before = (await request('credentials/trust?version=v1', { user: 'owner' })).data;
+    assert.equal(trustV1Before.format, 'arkhe-intra/trust/v1');
+
+    // Wait 15ms so role change timestamp is strictly after T1
+    await new Promise(resolve => setTimeout(resolve, 15));
+
+    // 2. Owner signs role change: author -> reviewer
+    const roleChallengeRes = await request('team/members/author/role-challenge', {
+      method: 'POST',
+      user: 'owner',
+      data: { role: 'reviewer' },
+    });
+    assert.equal(roleChallengeRes.status, 200);
+    const sig = sign(null, Buffer.from(roleChallengeRes.data.statement), ownerKey).toString('base64');
+
+    // Wrong signature rejected
+    assert.equal(
+      (await request('team/members/author/role', {
+        method: 'POST',
+        user: 'owner',
+        data: { challengeId: roleChallengeRes.data.id, signature: sign(null, Buffer.from(roleChallengeRes.data.statement), authorKey).toString('base64') },
+      })).status,
+      422,
+    );
+
+    const roleExecRes = await request('team/members/author/role', {
+      method: 'POST',
+      user: 'owner',
+      data: { challengeId: roleChallengeRes.data.id, signature: sig },
+    });
+    assert.equal(roleExecRes.status, 200);
+    assert.equal(roleExecRes.data.role, 'reviewer');
+    assert.equal(roleExecRes.data.revision, 1);
+
+    // Old author session was invalidated
+    assert.equal((await request('me', { user: 'author' })).status, 401);
+
+    // Role history now has 2 windows: author [null, T2] and reviewer [T2, null]
+    const memberInfo = (await request('team/members?q=author@arkhe', { user: 'owner' })).data.members[0];
+    assert.equal(memberInfo.role, 'reviewer');
+    assert.equal(memberInfo.roleHistory.length, 2);
+    assert.equal(memberInfo.roleHistory[0].role, 'author');
+    assert.ok(memberInfo.roleHistory[0].validUntil);
+    assert.equal(memberInfo.roleHistory[1].role, 'reviewer');
+    assert.equal(memberInfo.roleHistory[1].validFrom, memberInfo.roleHistory[0].validUntil);
+    assert.equal(memberInfo.roleHistory[1].validUntil, null);
+
+    // 3. Export trust/v2 after role change
+    const trustV2After = (await request('credentials/trust', { user: 'owner' })).data;
+    assert.equal(trustV2After.format, 'arkhe-intra/trust/v2');
+
+    // Offline verification of doc1 (signed as author at T1) PASSES under BOTH legacy trust/v1 and new trust/v2!
+    const bundle1 = exportDocument(doc1.id);
+    const v1Verified = await verifyBundle(bundle1, trustV1Before, { blake3_hex: digest });
+    assert.equal(v1Verified.signatures, 'PASS');
+    assert.equal(v1Verified.details[0].trusted, true);
+
+    const v2Verified = await verifyBundle(bundle1, trustV2After, { blake3_hex: digest });
+    assert.equal(v2Verified.signatures, 'PASS');
+    assert.equal(v2Verified.details[0].trusted, true);
+
+    // Wait 15ms and test doc2: reviewer (reassigned to author) submits, original author (now reviewer) reviews!
+    await new Promise(resolve => setTimeout(resolve, 15));
+    const revToAuthorChallenge = await request('team/members/reviewer/role-challenge', {
+      method: 'POST',
+      user: 'owner',
+      data: { role: 'author' },
+    });
+    assert.equal(revToAuthorChallenge.status, 200);
+    const revToAuthorExec = await request('team/members/reviewer/role', {
+      method: 'POST',
+      user: 'owner',
+      data: {
+        challengeId: revToAuthorChallenge.data.id,
+        signature: sign(null, Buffer.from(revToAuthorChallenge.data.statement), ownerKey).toString('base64'),
+      },
+    });
+    assert.equal(revToAuthorExec.status, 200);
+
+    const nowAuthor = accounts().find(u => u.id === 'reviewer');
+    const nowReviewer = accounts().find(u => u.id === 'author');
+    const doc2 = createDocument(nowAuthor, {
+      title: 'Documento após transição de papéis',
+      department: 'Governança',
+      body: 'Criado pela antiga revisora e revisado pelo antigo autor.',
+    });
+    const c2Submit = challenge(nowAuthor, doc2.id, 'submit');
+    transition(nowAuthor, doc2.id, {
+      action: 'submit',
+      digest: doc2.digest,
+      revision: doc2.revision,
+      signature: sign(null, Buffer.from(c2Submit.statement), reviewerKey).toString('base64'),
+    });
+    const c2Review = challenge(nowReviewer, doc2.id, 'review');
+    transition(nowReviewer, doc2.id, {
+      action: 'review',
+      digest: doc2.digest,
+      revision: doc2.revision,
+      signature: sign(null, Buffer.from(c2Review.statement), authorKey).toString('base64'),
+    });
+
+    const trustV2Final = (await request('credentials/trust', { user: 'owner' })).data;
+    const bundle2 = exportDocument(doc2.id);
+    const v2Doc2 = await verifyBundle(bundle2, trustV2Final, { blake3_hex: digest });
+    assert.equal(v2Doc2.signatures, 'PASS');
+    assert.equal(v2Doc2.details[0].trusted, true);
+    assert.equal(v2Doc2.details[1].trusted, true);
+
+    // Out-of-window role claim: backdate doc2's author signature to before the role grant -> trusted must be false!
+    const forgedTimeBundle = structuredClone(bundle2);
+    forgedTimeBundle.document.signatures[0].at = '2020-01-01T00:00:00.000Z';
+    const outOfWindow = await verifyBundle(forgedTimeBundle, trustV2Final, { blake3_hex: digest });
+    assert.equal(outOfWindow.details[0].trusted, false);
+    assert.equal(outOfWindow.signatures, 'INCONCLUSIVE');
+
+    assert.equal(auditIntegrity(), true);
+  });
+});
