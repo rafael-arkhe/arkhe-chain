@@ -1,5 +1,6 @@
 import {
   ArkheLedger,
+  JumbfScanResult,
   PreflightVerificationReport,
   TrustPolicy,
   VerificationMode
@@ -17,6 +18,8 @@ export interface WorkerVerificationPayload {
   audioBSha256?: string;
   c2paAVerified?: C2PAVerifiedStatus;
   c2paBVerified?: C2PAVerifiedStatus;
+  c2paVerifyAvailable?: boolean;
+  c2paInstalledVersion?: string | null;
   online?: boolean;
   solanaRpcUrl?: string;
 }
@@ -50,6 +53,7 @@ export interface AudioRegisteredResponse {
   requestId: number;
   audioId: string;
   sha256: string;
+  jumbfScan: JumbfScanResult;
 }
 
 export interface VerificationResultResponse {
