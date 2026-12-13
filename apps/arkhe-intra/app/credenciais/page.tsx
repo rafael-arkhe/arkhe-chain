@@ -1,7 +1,7 @@
 'use client';
 import { AccountManagement } from '@/components/account-management';
 import { ApiKeysTab } from '@/components/api-keys-tab';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArkheTabList, ArkheTabPanel } from '@arkhe/design-system';
 import { CheckCircle2, Clock3, Copy, Download, Eye, EyeOff, Fingerprint, KeyRound, Mail, ShieldCheck, UserPlus, XCircle } from 'lucide-react';
@@ -14,13 +14,11 @@ type Overview = { requests: RequestRow[]; invitations: { id: string; email: stri
 type Invitation = { token: string; email: string; role: string; expiresAt: string };
 type CurrentCredential = User & { fingerprint: string; status: 'active' };
 type CredentialsTab = 'human' | 'api-keys';
-const CREDENTIAL_TABS = [
-  { id: 'human', label: 'Identidade humana' },
-  { id: 'api-keys', label: 'Chaves de API' },
-] as const;
+const CREDENTIALS_TABS: readonly CredentialsTab[] = ['human', 'api-keys'];
 export default function Credentials() {
   const client = useQueryClient();
   const [activeTab, setActiveTab] = useState<CredentialsTab>('human');
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const current = useQuery({ queryKey: ['credential-me'], queryFn: () => api<CurrentCredential>('credentials/me') });
   const owner = user.data?.role === 'owner';
@@ -35,17 +33,23 @@ export default function Credentials() {
     setBusy(true); setError(''); setSuccess('');
     try { await task(); await refresh(); } catch (error) { setError((error as Error).message); } finally { setBusy(false); }
   }
+  function handleTabKeyDown(event: React.KeyboardEvent<HTMLButtonElement>, currentIndex: number) {
+    let nextIndex: number | null = null;
+    if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % CREDENTIALS_TABS.length;
+    else if (event.key === 'ArrowLeft') nextIndex = (currentIndex - 1 + CREDENTIALS_TABS.length) % CREDENTIALS_TABS.length;
+    else if (event.key === 'Home') nextIndex = 0;
+    else if (event.key === 'End') nextIndex = CREDENTIALS_TABS.length - 1;
+    if (nextIndex === null) return;
+    event.preventDefault();
+    setActiveTab(CREDENTIALS_TABS[nextIndex]);
+    tabRefs.current[nextIndex]?.focus();
+  }
   return <><PageTitle eyebrow="IDENTIDADE / ACESSO / CONFIANÇA" title="Identidade & credenciais"><span className="tag"><KeyRound size={14} />Registro local</span>{owner ? <a className="button secondary" href="/api/credentials/trust"><Download size={16} />Exportar confiança</a> : null}</PageTitle>
-    <ArkheTabList
-      tabs={CREDENTIAL_TABS}
-      activeTab={activeTab}
-      onSelectTab={setActiveTab}
-      ariaLabel="Abas de credenciais"
-      className="credential-tabs-bar"
-      tabClassName="credential-tab"
-      activeTabClassName="active"
-    />
-    {activeTab === 'api-keys' ? <ArkheTabPanel id="api-keys"><ApiKeysTab /></ArkheTabPanel> : <ArkheTabPanel id="human">
+    <div className="credential-tabs-bar" role="tablist" aria-label="Abas de credenciais">
+      <button ref={el => { tabRefs.current[0] = el; }} type="button" role="tab" id="tab-human" aria-selected={activeTab === 'human'} aria-controls="panel-human" tabIndex={activeTab === 'human' ? 0 : -1} className={'credential-tab' + (activeTab === 'human' ? ' active' : '')} onClick={() => setActiveTab('human')} onKeyDown={event => handleTabKeyDown(event, 0)}>Identidade humana</button>
+      <button ref={el => { tabRefs.current[1] = el; }} type="button" role="tab" id="tab-api-keys" aria-selected={activeTab === 'api-keys'} aria-controls="panel-api-keys" tabIndex={activeTab === 'api-keys' ? 0 : -1} className={'credential-tab' + (activeTab === 'api-keys' ? ' active' : '')} onClick={() => setActiveTab('api-keys')} onKeyDown={event => handleTabKeyDown(event, 1)}>Chaves de API</button>
+    </div>
+    {activeTab === 'api-keys' ? <div role="tabpanel" id="panel-api-keys" aria-labelledby="tab-api-keys"><ApiKeysTab /></div> : <div role="tabpanel" id="panel-human" aria-labelledby="tab-human">
     <p className="page-description credential-intro">Consulte sua identidade de assinatura e acompanhe como o acesso é concedido neste ambiente.</p>
     {current.isPending ? <LoadingCards /> : current.error ? <Notice error>{current.error.message}</Notice> : current.data ? <section className="panel credential-profile"><span className="credential-avatar"><Fingerprint size={30} /></span><div><p className="eyebrow">SUA CREDENCIAL</p><h2>{current.data.name}</h2><p>{current.data.email}</p><span className="role-chip">{current.data.role === 'owner' ? 'Governança' : current.data.role === 'author' ? 'Autoria' : 'Revisão independente'}</span></div><div className="credential-profile-key"><span className="credential-status active"><CheckCircle2 size={13} />Acesso ativo</span><small>Fingerprint BLAKE3 · chave Ed25519 SPKI</small><Digest value={current.data.fingerprint} /></div></section> : null}
     {error ? <Notice error>{error}</Notice> : null}{success ? <Notice>{success}</Notice> : null}
