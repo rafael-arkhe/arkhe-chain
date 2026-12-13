@@ -19,6 +19,7 @@ BudgetExceeded herda de BaseException, e nao de Exception). O timeout de
 subprocesso continua existindo por fora, como rede de seguranca; se ele
 disparar, e erro de infraestrutura, nao veredito.
 """
+
 from __future__ import annotations
 
 import importlib.util
@@ -49,8 +50,7 @@ class StepCounter:
 
 
 def main():
-    mod_path, entry, cases_path, budget = (
-        sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]))
+    mod_path, entry, cases_path, budget = (sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]))
 
     with open(cases_path, encoding="utf-8") as fh:
         cases = json.load(fh)
@@ -80,8 +80,7 @@ def main():
             sys.settrace(None)
 
         if over:
-            results.append({"ok": False, "steps": counter.steps,
-                            "budget_exceeded": True})
+            results.append({"ok": False, "steps": counter.steps, "budget_exceeded": True})
         elif err is not None:
             results.append({"ok": False, "steps": counter.steps, "error": err})
         else:

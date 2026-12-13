@@ -158,9 +158,6 @@ impl VerifiedInference {
 
 struct RouterState {
     chain: InferenceChain,
-    tee_verifier: Arc<dyn TeeVerifierBackend>,
-    zkml_verifier: Arc<ZkmlVerifier>,
-    trusted_afir_keys: Arc<[MlDsa65PublicKey]>,
     replay_guard: Option<AfirReplayGuard>,
 }
 
@@ -170,47 +167,6 @@ pub struct SemanticInferenceRouter {
     trusted_afir_keys: Arc<[MlDsa65PublicKey]>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     state: RwLock<RouterState>,
-}
-
-fn verify_afir_stateless(
-    receipt: &AfirReceipt,
-    trusted_afir_keys: &[MlDsa65PublicKey],
-    session_id: &str,
-    input_digest: &Digest32,
-    output_digest: &Digest32,
-    candidate_root: &Digest32,
-) -> Result<(), RoutingError> {
-    AfirVerifier::verify_offline(receipt, trusted_afir_keys)?;
-
-    if receipt.session_id != session_id {
-        return Err(RoutingError::AfirBindingMismatch {
-            field: "session_id",
-            expected: session_id.to_string(),
-            actual: receipt.session_id.clone(),
-        });
-    }
-    if receipt.input_digest != *input_digest {
-        return Err(RoutingError::AfirBindingMismatch {
-            field: "input_digest",
-            expected: format!("{input_digest:?}"),
-            actual: format!("{:?}", receipt.input_digest),
-        });
-    }
-    if receipt.output_digest != *output_digest {
-        return Err(RoutingError::AfirBindingMismatch {
-            field: "output_digest",
-            expected: format!("{output_digest:?}"),
-            actual: format!("{:?}", receipt.output_digest),
-        });
-    }
-    if receipt.inference_root != *candidate_root {
-        return Err(RoutingError::AfirBindingMismatch {
-            field: "inference_root",
-            expected: format!("{candidate_root:?}"),
-            actual: format!("{:?}", receipt.inference_root),
-        });
-    }
-    Ok(())
 }
 
 fn system_unix_secs() -> u64 {
@@ -242,11 +198,9 @@ impl SemanticInferenceRouter {
 
     pub fn new() -> Self {
         Self {
-            chain: InferenceChain::new(),
             tee_verifier: Arc::new(TeeQuoteVerifier::strict_default()),
             zkml_verifier: Arc::new(ZkmlVerifier::new()),
             trusted_afir_keys: Arc::from([]),
-            replay_guard: None,
             clock: Arc::new(system_unix_secs),
             state: Self::new_state(),
         }
@@ -260,11 +214,9 @@ impl SemanticInferenceRouter {
         allowed_image_ids: Vec<Digest32>,
     ) -> Self {
         Self {
-            chain: InferenceChain::new(),
-            tee_verifier: Box::new(tee_verifier),
+            tee_verifier: Arc::new(tee_verifier),
             zkml_verifier: Arc::new(ZkmlVerifier::risc0_stark(allowed_image_ids)),
-            trusted_afir_keys: Vec::new(),
-            replay_guard: None,
+            trusted_afir_keys: Arc::from([]),
             clock: Arc::new(system_unix_secs),
             state: Self::new_state(),
         }
@@ -272,11 +224,9 @@ impl SemanticInferenceRouter {
 
     pub fn with_verifiers(tee_verifier: TeeQuoteVerifier, zkml_verifier: ZkmlVerifier) -> Self {
         Self {
-            chain: InferenceChain::new(),
             tee_verifier: Arc::new(tee_verifier),
             zkml_verifier: Arc::new(zkml_verifier),
             trusted_afir_keys: Arc::from([]),
-            replay_guard: None,
             clock: Arc::new(system_unix_secs),
             state: Self::new_state(),
         }
@@ -287,11 +237,9 @@ impl SemanticInferenceRouter {
         zkml_verifier: ZkmlVerifier,
     ) -> Self {
         Self {
-            chain: InferenceChain::new(),
             tee_verifier: Arc::new(tee_verifier),
             zkml_verifier: Arc::new(zkml_verifier),
             trusted_afir_keys: Arc::from([]),
-            replay_guard: None,
             clock: Arc::new(system_unix_secs),
             state: Self::new_state(),
         }
@@ -325,16 +273,6 @@ impl SemanticInferenceRouter {
         self
     }
 
-    /// Retorna um [`VerificationContext`] clonável contendo os verificadores e relógio configurados.
-    pub fn verification_context(&self) -> VerificationContext {
-        VerificationContext {
-            tee_verifier: Arc::clone(&self.tee_verifier),
-            zkml_verifier: Arc::clone(&self.zkml_verifier),
-            trusted_afir_keys: Arc::clone(&self.trusted_afir_keys),
-            clock: Arc::clone(&self.clock),
-        }
-    }
-
     /// Computes the candidate `inference_root` for the next step without mutating
     /// the underlying [`InferenceChain`].
     pub fn preview_next_root(&self, input_digest: Digest32, output_digest: Digest32) -> Digest32 {
@@ -364,9 +302,10 @@ impl SemanticInferenceRouter {
         input_digest: Digest32,
         output_digest: Digest32,
     ) -> PreparedVerification {
+        let state = self.read_state();
         PreparedVerification {
-            expected_chain_len: self.chain.len(),
-            candidate_root: self.chain.preview_append_root(input_digest, output_digest),
+            expected_chain_len: state.chain.len(),
+            candidate_root: state.chain.preview_append_root(input_digest, output_digest),
             tee_verifier: Arc::clone(&self.tee_verifier),
             zkml_verifier: Arc::clone(&self.zkml_verifier),
             trusted_afir_keys: Arc::clone(&self.trusted_afir_keys),
@@ -379,33 +318,30 @@ impl SemanticInferenceRouter {
     /// [`RoutingError::StaleChainHead`] se o comprimento da `InferenceChain` tiver mudado desde
     /// [`Self::prepare_verification`], sem mutar a cadeia nem o `replay_guard`.
     pub fn commit_verified(
-        &mut self,
+        &self,
         expected_chain_len: usize,
         input_digest: Digest32,
         output_digest: Digest32,
         verified: VerifiedInference,
     ) -> Result<RoutedInferenceEnvelope, RoutingError> {
-        let is_root_bound = matches!(
-            verified.proof,
-            VerifiedProofArtifact::Afir(_)
-                | VerifiedProofArtifact::Tee(_)
-                | VerifiedProofArtifact::DualTeeZkml { .. }
-        );
-        if is_root_bound && self.chain.len() != expected_chain_len {
+        let is_root_bound = verified.proof.is_root_bound();
+        let mut state = self.write_state();
+
+        if is_root_bound && state.chain.len() != expected_chain_len {
             return Err(RoutingError::StaleChainHead {
                 expected_chain_len,
-                actual_chain_len: self.chain.len(),
+                actual_chain_len: state.chain.len(),
             });
         }
 
         if let VerifiedProofArtifact::Afir(ref receipt) = verified.proof {
-            if let Some(ref mut guard) = self.replay_guard {
+            if let Some(ref mut guard) = state.replay_guard {
                 let now_secs = (self.clock)();
                 guard.check_and_record(receipt, now_secs)?;
             }
         }
 
-        let committed_root = self.chain.append_step(input_digest, output_digest);
+        let committed_root = state.chain.append_step(input_digest, output_digest);
 
         Ok(RoutedInferenceEnvelope {
             route: verified.route,
@@ -413,29 +349,6 @@ impl SemanticInferenceRouter {
             inference_root: committed_root,
             proof: verified.proof,
         })
-    }
-
-    fn verify_afir_bindings(
-        &mut self,
-        receipt: &AfirReceipt,
-        session_id: &str,
-        input_digest: &Digest32,
-        output_digest: &Digest32,
-        candidate_root: &Digest32,
-    ) -> Result<(), RoutingError> {
-        verify_afir_offline_bindings(
-            &self.trusted_afir_keys,
-            receipt,
-            session_id,
-            input_digest,
-            output_digest,
-            candidate_root,
-        )?;
-        if let Some(ref mut guard) = self.replay_guard {
-            let now_secs = (self.clock)();
-            guard.check_and_record(receipt, now_secs)?;
-        }
-        Ok(())
     }
 
     fn commit_verified_step(
@@ -451,8 +364,8 @@ impl SemanticInferenceRouter {
 
         if is_root_bound && state.chain.len() != expected_chain_len {
             return Err(RoutingError::StaleChainHead {
-                expected_len: expected_chain_len,
-                actual_len: state.chain.len(),
+                expected_chain_len,
+                actual_chain_len: state.chain.len(),
             });
         }
 
@@ -480,13 +393,14 @@ impl SemanticInferenceRouter {
         proof: AttestationProof,
     ) -> Result<RoutedInferenceEnvelope, RoutingError> {
         // Fase 1: captura instantânea sob trava curta de leitura
-        let (expected_chain_len, candidate_root) =
-            self.snapshot_candidate_root(input_digest, output_digest);
+        let (candidate_root, expected_chain_len) =
+            self.preview_next_root_with_len(input_digest, output_digest);
 
         // Fase 2: verificação sem manter nenhuma trava
         let (route, verified_artifact, is_root_bound) = match proof {
             AttestationProof::Afir(receipt) => {
-                self.verify_afir_stateless(
+                verify_afir_offline_bindings(
+                    &self.trusted_afir_keys,
                     &receipt,
                     session_id,
                     &input_digest,
@@ -569,9 +483,12 @@ impl SemanticInferenceRouter {
         let candidate_root = prepared.candidate_root();
         let verified =
             verify_prepared_async(prepared, session_id, input_digest, output_digest, proof).await?;
+        let is_root_bound = verified.proof().is_root_bound();
         let envelope =
             self.commit_verified(expected_chain_len, input_digest, output_digest, verified)?;
-        debug_assert_eq!(envelope.inference_root, candidate_root);
+        if is_root_bound {
+            debug_assert_eq!(envelope.inference_root, candidate_root);
+        }
         Ok(envelope)
     }
 

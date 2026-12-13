@@ -29,10 +29,7 @@ use arkhe_kernel::{
         CONSTITUTIONAL_ATTESTATION_VERSION,
     },
     capability_for_intent,
-    constitutional::{
-        default_constitutional_enforcer, AntiExpansionVerifier, ConfinementVerifier,
-        EpistemicEconomicVerifier, GovernanceGateVerifier, TcbEpistemicVerifier,
-    },
+    constitutional::default_constitutional_enforcer,
     kill_switch_model::EStopState,
     AuthorizationDecision, ContainmentGate,
 };
@@ -218,7 +215,7 @@ fn admitted_fixture(
     MapEvidence,
     ReviewDecision,
     HumanReviewEvidence,
-    AgiAuthorizationMetrics,
+    arkhe_kernel::SignedHostTelemetryBundle,
 ) {
     let pol = policy();
     let source = Digest32::blake3(b"TEST:CONST:SOURCE", b"src-1");
@@ -257,7 +254,7 @@ fn admitted_fixture(
 
     let base_intent = WorkIntent {
         requested_by: "alice".into(),
-        intent_type,
+        intent_type: intent_type.clone(),
         target,
         parameters_digest: params,
         context: context.clone(),
@@ -339,7 +336,7 @@ fn admitted_fixture(
             review: human_review,
             attestation: human_attestation,
         },
-        metrics,
+        attestation,
     )
 }
 
@@ -484,7 +481,7 @@ async fn every_single_one_of_18_invariants_blocks_containment_gate_when_violated
         WorkIntentType::ReleaseSoftware,
         WorkIntentType::AgentRegistration,
     ] {
-        let (intent, worker, pol, evidence, _, _, metrics) =
+        let (intent, worker, pol, evidence, _, _, attestation) =
             admitted_fixture(intent_type.clone(), 100, vec![], false);
         let gate = gate_for(&intent, &pol, false);
         let att = sign_attestation(&intent, &worker, &pol, &metrics, 100, 300);
@@ -528,7 +525,7 @@ async fn every_single_one_of_18_invariants_blocks_containment_gate_when_violated
 
     // INV-ARKHE-03 (Fail-Closed By Default): enforcer vazio bloqueia com INV-ARKHE-03.
     {
-        let (intent, worker, pol, evidence, _, _, metrics) =
+        let (intent, worker, pol, evidence, _, _, attestation) =
             admitted_fixture(WorkIntentType::Publish, 100, vec![], false);
         let gate = gate_for(&intent, &pol, false)
             .with_constitutional_enforcer(ConstitutionalEnforcer::new());
@@ -551,9 +548,10 @@ async fn every_single_one_of_18_invariants_blocks_containment_gate_when_violated
 
     // INV-ARKHE-04 (Explicit Capability Isolation): principal em branco falha INV-ARKHE-04.
     {
-        let (mut intent, worker, pol, evidence, _, _, metrics) =
+        let (mut intent, worker, pol, evidence, _, _, _) =
             admitted_fixture(WorkIntentType::Publish, 100, vec![], false);
         intent.requested_by = "   ".into();
+        let attestation = signed_telemetry_for(&intent, true, 100);
         let gate = gate_for(&intent, &pol, false);
         let att = sign_attestation(&intent, &worker, &pol, &metrics, 100, 300);
         match gate
@@ -570,6 +568,28 @@ async fn every_single_one_of_18_invariants_blocks_containment_gate_when_violated
                 panic!("INV-ARKHE-04: blank principal must be rejected");
             }
         }
+    }
+
+    // 6. StateMutation (Publish) and AutonomousExpansion (AgentRegistration) reject missing perturbation/RSI step-delta.
+    for intent_type in [WorkIntentType::Publish, WorkIntentType::AgentRegistration] {
+        let (intent, worker, pol, evidence, _, _, _) =
+            admitted_fixture(intent_type.clone(), 100, vec![], false);
+        let incomplete_att = signed_telemetry_for(&intent, false, 100);
+        let gate = gate_for(&intent, &pol, false);
+        assert!(
+            matches!(
+                gate.authorize_admitted_with_attestation(
+                    &intent,
+                    &worker,
+                    &pol,
+                    &evidence,
+                    &incomplete_att
+                )
+                .await,
+                AuthorizationDecision::Reject { .. }
+            ),
+            "{intent_type:?} without perturbation/rsi_step_delta must be rejected"
+        );
     }
 }
 
@@ -592,16 +612,19 @@ async fn unattested_protected_paths_and_inconclusive_verifiers_fail_closed() {
         request_identity: RequestIdentity::new(b"req-draft-1"),
         claimed_created_at: 100,
     };
+    let draft_att = signed_telemetry_for(&draft, false, 100);
     let gate_missing =
         gate_for(&draft, &pol, false).with_constitutional_enforcer(partial_enforcer.clone());
-    match gate_missing.authorize(&draft, None, &pol) {
+    match gate_missing.authorize_with_attestation(&draft, None, &pol, &draft_att) {
         AuthorizationDecision::Reject { reason } => {
             assert!(
                 reason.contains("INV-ARKHE-02"),
                 "expected missing INV-ARKHE-02 coverage, got: {reason}"
             );
         }
-        AuthorizationDecision::Allow { .. } => panic!("missing coverage must block authorize()"),
+        AuthorizationDecision::Allow { .. } => {
+            panic!("missing coverage must block authorize_with_attestation()")
+        }
     }
 
     // 2. Caminhos protegidos sem atestação (authorize_admitted, authorize_admitted_with_metrics,
@@ -676,6 +699,7 @@ async fn strict_confinement_verifier_blocks_replay_and_stale_epoch_in_routed_adm
 ) {
     let (intent, worker, pol, evidence, route, human, metrics) =
         admitted_fixture(WorkIntentType::Publish, 100, vec![], true);
+    let gate = gate_for(&intent, &pol, true);
 
     let mut strict_enforcer = ConstitutionalEnforcer::new();
     strict_enforcer.register(Arc::new(TcbEpistemicVerifier));
@@ -722,7 +746,7 @@ async fn strict_confinement_verifier_blocks_replay_and_stale_epoch_in_routed_adm
         AuthorizationDecision::Reject { reason } => {
             assert!(
                 reason.contains("INV-ARKHE-07"),
-                "replay must fail INV-ARKHE-07, got: {reason}"
+                "replay must fail INV-ARKHE-07 under default enforcer, got: {reason}"
             );
         }
         AuthorizationDecision::Allow { .. } => panic!("replay must be rejected"),

@@ -32,16 +32,32 @@ def _is_hex64(v):
 
 def audit_mmr(anchor, issues):
     """Audita o bloco anchor para conformidade com aegis-mmr-inclusion-v1."""
-    required = ["mmr_version", "mmr_algorithm", "leaf_index",
-                "leaf_count", "peak_index", "peaks", "path"]
+    required = [
+        "mmr_version",
+        "mmr_algorithm",
+        "leaf_index",
+        "leaf_count",
+        "peak_index",
+        "peaks",
+        "path",
+    ]
     for f in required:
         if f not in anchor:
             issues.append(f"anchor.{f} ausente")
 
     # Se algum campo base falta, não tentar validar os outros
-    if any(f not in anchor for f in ["mmr_version", "mmr_algorithm",
-                                      "leaf_index", "leaf_count",
-                                      "peak_index", "peaks", "path"]):
+    if any(
+        f not in anchor
+        for f in [
+            "mmr_version",
+            "mmr_algorithm",
+            "leaf_index",
+            "leaf_count",
+            "peak_index",
+            "peaks",
+            "path",
+        ]
+    ):
         return
 
     if anchor["mmr_version"] != MMR_VERSION:

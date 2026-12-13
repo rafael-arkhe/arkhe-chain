@@ -8,10 +8,10 @@ verificacao correspondente nao vale como evidencia.
 
 Uso: python -I -B mutantes.py
 """
+
 from __future__ import annotations
 
 import json
-import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -30,10 +30,12 @@ def preparar(tmp: Path) -> tuple[Path, Path, Path]:
 
 
 def carregar(dados: Path) -> tuple[dict, dict, dict, list]:
-    return (json.loads((dados / "lote.json").read_text(encoding="utf-8")),
-            json.loads((dados / "referencias.json").read_text(encoding="utf-8")),
-            json.loads((dados / "alteracoes.json").read_text(encoding="utf-8")),
-            json.loads((dados / "pendencias.json").read_text(encoding="utf-8")))
+    return (
+        json.loads((dados / "lote.json").read_text(encoding="utf-8")),
+        json.loads((dados / "referencias.json").read_text(encoding="utf-8")),
+        json.loads((dados / "alteracoes.json").read_text(encoding="utf-8")),
+        json.loads((dados / "pendencias.json").read_text(encoding="utf-8")),
+    )
 
 
 def gravar(caminho: Path, obj) -> None:
@@ -42,11 +44,15 @@ def gravar(caminho: Path, obj) -> None:
 
 # --- mutantes -----------------------------------------------------------------
 
+
 def m_linha_removida_do_mapa(fontes, dados, pacote):
     """Apagar a linha de A004 do mapa entregue."""
     arq = pacote / "referencias.md"
-    texto = [l for l in arq.read_text(encoding="utf-8").split("\n")
-             if not l.startswith("| A004 ")]
+    texto = [
+        line
+        for line in arq.read_text(encoding="utf-8").split("\n")
+        if not line.startswith("| A004 ")
+    ]
     arq.write_text("\n".join(texto), encoding="utf-8")
     lote, refs, _, pends = carregar(dados)
     return "I2", V.checar_i2(dados, fontes, lote, refs, pends, pacote)
@@ -94,8 +100,7 @@ def m_original_apagado(fontes, dados, pacote):
 
 def m_original_a_mais(fontes, dados, pacote):
     """Incluir em originais um arquivo que nao consta do indice."""
-    (pacote / "originais" / "intruso.txt").write_text("conteudo nao declarado\n",
-                                                      encoding="utf-8")
+    (pacote / "originais" / "intruso.txt").write_text("conteudo nao declarado\n", encoding="utf-8")
     lote, _, _, _ = carregar(dados)
     return "I1", V.checar_i1(fontes, lote, pacote)
 
@@ -117,18 +122,22 @@ def m_alteracao_sem_justificativa_nem_pendencia(fontes, dados, pacote):
 def m_endereco_externo_no_pacote(fontes, dados, pacote):
     """Pacote que depende de um endereco na rede para ser lido."""
     arq = pacote / "LEIA-ME.md"
-    arq.write_text(arq.read_text(encoding="utf-8")
-                   + "\nConsulte o painel em https://exemplo-invalido.test/pacote\n",
-                   encoding="utf-8")
+    arq.write_text(
+        arq.read_text(encoding="utf-8")
+        + "\nConsulte o painel em https://exemplo-invalido.test/pacote\n",
+        encoding="utf-8",
+    )
     return "I6", V.checar_i6(pacote)
 
 
 def m_endereco_na_prosa_das_ocorrencias(fontes, dados, pacote):
     """Endereço externo na prosa de ocorrencias.md, não como conteúdo citado em tabela."""
     arq = pacote / "ocorrencias.md"
-    arq.write_text(arq.read_text(encoding="utf-8")
-                   + "\nPara o relatório completo acesse https://exemplo-invalido.test/oc\n",
-                   encoding="utf-8")
+    arq.write_text(
+        arq.read_text(encoding="utf-8")
+        + "\nPara o relatório completo acesse https://exemplo-invalido.test/oc\n",
+        encoding="utf-8",
+    )
     return "I6", V.checar_i6(pacote)
 
 
@@ -141,9 +150,12 @@ def m_arquivo_citado_inexistente(fontes, dados, pacote):
 def m_revisao_concluida_sem_revisor(fontes, dados, pacote):
     """Relatorio sem a declaracao de revisao, com revisor vazio no lote."""
     arq = pacote / "relatorio.md"
-    arq.write_text(arq.read_text(encoding="utf-8").replace(
-        "revisão declarada pelo próprio operador", "revisão concluída por"),
-        encoding="utf-8")
+    arq.write_text(
+        arq.read_text(encoding="utf-8").replace(
+            "revisão declarada pelo próprio operador", "revisão concluída por"
+        ),
+        encoding="utf-8",
+    )
     lote, _, _, _ = carregar(dados)
     lote["revisor"] = ""
     lote["revisado_em"] = ""
@@ -153,8 +165,10 @@ def m_revisao_concluida_sem_revisor(fontes, dados, pacote):
 def m_autorrevisao_apresentada_como_independente(fontes, dados, pacote):
     """Esconder do relatorio que nao houve revisao independente."""
     arq = pacote / "relatorio.md"
-    arq.write_text(arq.read_text(encoding="utf-8").replace(
-        "; não houve revisão independente", ""), encoding="utf-8")
+    arq.write_text(
+        arq.read_text(encoding="utf-8").replace("; não houve revisão independente", ""),
+        encoding="utf-8",
+    )
     lote, _, _, _ = carregar(dados)
     return "I5", V.checar_i5(pacote, lote)
 
@@ -163,16 +177,20 @@ def m_destino_nao_registrado(fontes, dados, pacote):
     """Entregar sem registrar o ambiente de processamento."""
     lote, _, _, _ = carregar(dados)
     arq = pacote / "relatorio.md"
-    arq.write_text(arq.read_text(encoding="utf-8").replace(
-        lote["ambiente_processamento"], "não informado"), encoding="utf-8")
+    arq.write_text(
+        arq.read_text(encoding="utf-8").replace(lote["ambiente_processamento"], "não informado"),
+        encoding="utf-8",
+    )
     return "I7", V.checar_i7(pacote, lote)
 
 
 def m_exclusao_declarada_sem_confirmacao(fontes, dados, pacote):
     """Afirmar exclusao que ninguem confirmou."""
     arq = pacote / "relatorio.md"
-    arq.write_text(arq.read_text(encoding="utf-8")
-                   + "\nCópias de trabalho: excluído com sucesso.\n", encoding="utf-8")
+    arq.write_text(
+        arq.read_text(encoding="utf-8") + "\nCópias de trabalho: excluído com sucesso.\n",
+        encoding="utf-8",
+    )
     lote, _, _, _ = carregar(dados)
     return "I7", V.checar_i7(pacote, lote)
 
@@ -201,8 +219,8 @@ def m_codigo_executa_conteudo(fontes, dados, pacote):
     original = (RAIZ / "montar.py").read_text(encoding="utf-8")
     try:
         (RAIZ / "montar.py").write_text(
-            original.replace("import difflib", "import difflib, subprocess"),
-            encoding="utf-8")
+            original.replace("import difflib", "import difflib, subprocess"), encoding="utf-8"
+        )
         return "I3a", V.checar_i3_estatico()
     finally:
         (RAIZ / "montar.py").write_text(original, encoding="utf-8")
@@ -211,28 +229,31 @@ def m_codigo_executa_conteudo(fontes, dados, pacote):
 MUTANTES = [
     ("M01", "linha de afirmação apagada do mapa", m_linha_removida_do_mapa),
     ("M02", "trecho citado não existe na fonte", m_trecho_inexistente),
-    ("M03", "quitação declarada compatível citando a linha que a nega",
-     m_afirmacao_sem_suporte_declarada_compativel),
+    (
+        "M03",
+        "quitação declarada compatível citando a linha que a nega",
+        m_afirmacao_sem_suporte_declarada_compativel,
+    ),
     ("M04", "pendência encerrada sem o documento", m_pendencia_fechada_sem_prova),
     ("M05", "linha citada fora do arquivo", m_linha_fora_do_arquivo),
     ("M06", "original aceito ausente do pacote", m_original_apagado),
     ("M07", "original não declarado no índice", m_original_a_mais),
     ("M08", "termo declarado ausente que está presente", m_campo_ausente_que_existe),
-    ("M09", "alteração sem justificativa e sem pendência",
-     m_alteracao_sem_justificativa_nem_pendencia),
+    (
+        "M09",
+        "alteração sem justificativa e sem pendência",
+        m_alteracao_sem_justificativa_nem_pendencia,
+    ),
     ("M10", "pacote passa a depender de endereço externo", m_endereco_externo_no_pacote),
     ("M11", "arquivo citado no LEIA-ME não existe", m_arquivo_citado_inexistente),
-    ("M17", "endereço externo na prosa das ocorrências",
-     m_endereco_na_prosa_das_ocorrencias),
+    ("M17", "endereço externo na prosa das ocorrências", m_endereco_na_prosa_das_ocorrencias),
     ("M12", "revisão concluída sem revisor nem data", m_revisao_concluida_sem_revisor),
     ("M13", "autorrevisão apresentada como revisão", m_autorrevisao_apresentada_como_independente),
     ("M14", "ambiente de processamento não registrado", m_destino_nao_registrado),
     ("M15", "exclusão declarada sem confirmação", m_exclusao_declarada_sem_confirmacao),
     ("M16", "código passaria a poder executar conteúdo", m_codigo_executa_conteudo),
-    ("M18", "21 afirmações sem registro de escopo excedido",
-     m_escopo_excedido_em_silencio),
-    ("M19", "contagem declarada diferente do mapa",
-     m_contagem_de_afirmacoes_divergente),
+    ("M18", "21 afirmações sem registro de escopo excedido", m_escopo_excedido_em_silencio),
+    ("M19", "contagem declarada diferente do mapa", m_contagem_de_afirmacoes_divergente),
 ]
 
 
@@ -247,40 +268,83 @@ def main() -> int:
             morto = not ok  # a verificacao precisa FALHAR
             if not morto:
                 sobreviventes += 1
-            linhas.append({"id": mid, "defeito": descricao, "verificacao": alvo,
-                           "resultado": "detectado" if morto else "NAO DETECTADO",
-                           "evidencia": evidencia})
+            linhas.append(
+                {
+                    "id": mid,
+                    "defeito": descricao,
+                    "verificacao": alvo,
+                    "resultado": "detectado" if morto else "NAO DETECTADO",
+                    "evidencia": evidencia,
+                }
+            )
 
     saida = RAIZ / "resultados"
     saida.mkdir(exist_ok=True)
     (saida / "mutantes.json").write_text(
-        json.dumps({"data": "2026-11-14", "linhas": linhas,
-                    "sobreviventes": sobreviventes}, ensure_ascii=False, indent=2),
-        encoding="utf-8")
+        json.dumps(
+            {"data": "2026-11-14", "linhas": linhas, "sobreviventes": sobreviventes},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
-    md = ["# Teste do verificador por mutação", "",
-          "Cada linha aplica um defeito a uma cópia do exemplar. A verificação indicada",
-          "tem de falhar. Um mutante não detectado significa que aquela verificação não",
-          "serve como evidência.", "",
-          "| ID | Defeito introduzido | Verificação | Resultado | Evidência |",
-          "| --- | --- | --- | --- | --- |"]
-    for l in linhas:
-        md.append("| " + l["id"] + " | " + l["defeito"] + " | " + l["verificacao"]
-                  + " | " + l["resultado"] + " | " + l["evidencia"].replace("|", "\\|")[:300]
-                  + " |")
-    md += ["", str(len(linhas) - sobreviventes) + " de " + str(len(linhas))
-           + " defeitos detectados. Sobreviventes: " + str(sobreviventes) + ".", "",
-           "A mutação cobre os defeitos listados acima. Não cobre defeito que ninguém",
-           "pensou em escrever, e nenhuma destas verificações decide se uma fonte é",
-           "verdadeira: só se a afirmação está localizável no que foi recebido.", ""]
+    md = [
+        "# Teste do verificador por mutação",
+        "",
+        "Cada linha aplica um defeito a uma cópia do exemplar. A verificação indicada",
+        "tem de falhar. Um mutante não detectado significa que aquela verificação não",
+        "serve como evidência.",
+        "",
+        "| ID | Defeito introduzido | Verificação | Resultado | Evidência |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for item in linhas:
+        md.append(
+            "| "
+            + item["id"]
+            + " | "
+            + item["defeito"]
+            + " | "
+            + item["verificacao"]
+            + " | "
+            + item["resultado"]
+            + " | "
+            + item["evidencia"].replace("|", "\\|")[:300]
+            + " |"
+        )
+    md += [
+        "",
+        str(len(linhas) - sobreviventes)
+        + " de "
+        + str(len(linhas))
+        + " defeitos detectados. Sobreviventes: "
+        + str(sobreviventes)
+        + ".",
+        "",
+        "A mutação cobre os defeitos listados acima. Não cobre defeito que ninguém",
+        "pensou em escrever, e nenhuma destas verificações decide se uma fonte é",
+        "verdadeira: só se a afirmação está localizável no que foi recebido.",
+        "",
+    ]
     (saida / "mutantes.md").write_text("\n".join(md), encoding="utf-8")
 
-    for l in linhas:
-        print(l["resultado"].ljust(14), l["id"], l["verificacao"].ljust(5),
-              l["defeito"][:52].ljust(54), l["evidencia"][:70])
+    for item in linhas:
+        print(
+            item["resultado"].ljust(14),
+            item["id"],
+            item["verificacao"].ljust(5),
+            item["defeito"][:52].ljust(54),
+            item["evidencia"][:70],
+        )
     print("")
-    print(str(len(linhas) - sobreviventes) + "/" + str(len(linhas))
-          + " defeitos detectados; sobreviventes: " + str(sobreviventes))
+    print(
+        str(len(linhas) - sobreviventes)
+        + "/"
+        + str(len(linhas))
+        + " defeitos detectados; sobreviventes: "
+        + str(sobreviventes)
+    )
     return 1 if sobreviventes else 0
 
 

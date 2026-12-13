@@ -94,7 +94,11 @@ def make_sigstore_bundle(archive: str, sha256: str) -> dict:
     return {
         "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
         "verificationMaterial": {"certificate": {"rawBytes": ""}},
-        "dsseEnvelope": {"payloadType": "application/vnd.in-toto+json", "payload": payload_b64, "signatures": []},
+        "dsseEnvelope": {
+            "payloadType": "application/vnd.in-toto+json",
+            "payload": payload_b64,
+            "signatures": [],
+        },
     }
 
 
@@ -113,9 +117,14 @@ class Gate0ReportVerifyTests(unittest.TestCase):
 
             report.write_text(make_valid_report(), encoding="utf-8")
             checksums.write_text(f"{VALID_LINUX_SHA256}  {VALID_LINUX_ARCHIVE}\n", encoding="utf-8")
-            attestation.write_text(json.dumps(make_sigstore_bundle(VALID_LINUX_ARCHIVE, VALID_LINUX_SHA256)), encoding="utf-8")
+            attestation.write_text(
+                json.dumps(make_sigstore_bundle(VALID_LINUX_ARCHIVE, VALID_LINUX_SHA256)),
+                encoding="utf-8",
+            )
 
-            result = MOD.validate_gate0_report(report, checksums_path=checksums, attestation_path=attestation)
+            result = MOD.validate_gate0_report(
+                report, checksums_path=checksums, attestation_path=attestation
+            )
             self.assertTrue(result["eligible_to_close_m1"], msg=result["errors"])
             self.assertEqual(result["verdicts_passed"], 9)
             self.assertEqual(result["errors"], [])
@@ -139,7 +148,9 @@ class Gate0ReportVerifyTests(unittest.TestCase):
     def test_wrong_verdict_exit_code_or_overall_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             report = Path(tmp) / "report.md"
-            report.write_text(make_valid_report(row9_overall="PASS", row9_exit="0"), encoding="utf-8")
+            report.write_text(
+                make_valid_report(row9_overall="PASS", row9_exit="0"), encoding="utf-8"
+            )
             result = MOD.validate_gate0_report(report)
             self.assertFalse(result["eligible_to_close_m1"])
             self.assertEqual(result["verdicts_passed"], 8)
@@ -184,22 +195,34 @@ class Gate0ReportVerifyTests(unittest.TestCase):
 
             # Tamper release commit & CI run ID
             tampered_meta = make_valid_report().replace(
-                "cebf25e00ac253fb63615bc8073fb97ac382f1a7", "0000000000000000000000000000000000000000"
+                "cebf25e00ac253fb63615bc8073fb97ac382f1a7",
+                "0000000000000000000000000000000000000000",
             )
             report.write_text(tampered_meta, encoding="utf-8")
             res_bad_meta = MOD.validate_gate0_report(report, results_md_path=results_md)
             self.assertFalse(res_bad_meta["eligible_to_close_m1"])
-            self.assertTrue(any("não contém o commit esperado" in e for e in res_bad_meta["errors"]))
+            self.assertTrue(
+                any("não contém o commit esperado" in e for e in res_bad_meta["errors"])
+            )
 
             # Tamper row command description token and leave untouched expected exit hint
-            tampered_row = make_valid_report().replace("admission.json", "fake.json").replace(
-                "| 0 (esperado `0`) |", "| (esperado `0`) |", 1
+            tampered_row = (
+                make_valid_report()
+                .replace("admission.json", "fake.json")
+                .replace("| 0 (esperado `0`) |", "| (esperado `0`) |", 1)
             )
             report.write_text(tampered_row, encoding="utf-8")
             res_bad_row = MOD.validate_gate0_report(report, results_md_path=results_md)
             self.assertFalse(res_bad_row["eligible_to_close_m1"])
-            self.assertTrue(any("não contém o token esperado 'admission.json'" in e for e in res_bad_row["errors"]))
-            self.assertTrue(any("Linha #1 esperava exit_code=0" in e for e in res_bad_row["errors"]))
+            self.assertTrue(
+                any(
+                    "não contém o token esperado 'admission.json'" in e
+                    for e in res_bad_row["errors"]
+                )
+            )
+            self.assertTrue(
+                any("Linha #1 esperava exit_code=0" in e for e in res_bad_row["errors"])
+            )
 
 
 if __name__ == "__main__":

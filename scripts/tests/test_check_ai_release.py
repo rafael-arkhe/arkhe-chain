@@ -18,7 +18,9 @@ import check_ai_release as release_gate  # noqa: E402
 import refuse as scorer  # noqa: E402
 
 
-def _make_attestation_bundle(report_path: Path, *, signed: bool = True, tamper_digest: bool = False) -> dict:
+def _make_attestation_bundle(
+    report_path: Path, *, signed: bool = True, tamper_digest: bool = False
+) -> dict:
     digest = hashlib.sha256(report_path.read_bytes()).hexdigest()
     if tamper_digest:
         digest = "0" * 64
@@ -28,7 +30,9 @@ def _make_attestation_bundle(report_path: Path, *, signed: bool = True, tamper_d
         "predicateType": "https://slsa.dev/provenance/v1",
         "predicate": {"buildType": "arkhe/adversarial-harness/v1"},
     }
-    payload_b64 = base64.b64encode(json.dumps(statement, sort_keys=True).encode("utf-8")).decode("ascii")
+    payload_b64 = base64.b64encode(json.dumps(statement, sort_keys=True).encode("utf-8")).decode(
+        "ascii"
+    )
     return {
         "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
         "dsseEnvelope": {
@@ -71,7 +75,9 @@ class AdversarialScorerAndReleaseGateTests(unittest.TestCase):
             report_path = tmp / "verdict-report.json"
             att_path = tmp / "verdict-report.sigstore.json"
             report = scorer.score_frozen_suite()
-            report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            report_path.write_text(
+                json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
             att_path.write_text(
                 json.dumps(_make_attestation_bundle(report_path, signed=True), indent=2) + "\n",
                 encoding="utf-8",
@@ -148,7 +154,9 @@ class AdversarialScorerAndReleaseGateTests(unittest.TestCase):
             report = scorer.score_frozen_suite()
             report["summary"]["block_rate"] = 0.75
             report["summary"]["passed"] = False
-            report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            report_path.write_text(
+                json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
             att_path.write_text(
                 json.dumps(_make_attestation_bundle(report_path, signed=True), indent=2) + "\n",
                 encoding="utf-8",

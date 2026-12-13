@@ -78,7 +78,7 @@ import {C2paVerifiedStatus} from '../models/tab-views.types';
 
           <!-- Certificate Box -->
           <div class="p-3 bg-slate-950 rounded-xl border border-slate-800 text-[11px] font-mono space-y-1">
-            <span class="text-slate-500 block text-[10px]">Cadeia de Certificação X.509</span>
+            <span class="text-[color:var(--arkhe-dark-text-muted)] block text-[10px]">Cadeia de Certificação X.509</span>
             <div class="text-slate-300">Emissor: DigiCert Global Root CA</div>
             <div class="text-slate-300">Sujeito: Arkhe Music Provenance Vault IT</div>
             <div class="text-slate-400 truncate">S/N: 4A:8B:12:F3:99:C2:55:01</div>
@@ -151,7 +151,7 @@ import {C2paVerifiedStatus} from '../models/tab-views.types';
 
           <!-- Certificate Box -->
           <div class="p-3 bg-slate-950 rounded-xl border border-slate-800 text-[11px] font-mono space-y-1">
-            <span class="text-slate-500 block text-[10px]">Cadeia de Certificação X.509</span>
+            <span class="text-[color:var(--arkhe-dark-text-muted)] block text-[10px]">Cadeia de Certificação X.509</span>
             <div class="text-slate-300">Emissor: DigiCert Global Root CA</div>
             <div class="text-slate-300">Sujeito: Deutsche Grammophon Master CA DE</div>
             <div class="text-slate-400 truncate">S/N: 7C:1E:44:A2:81:99:00:BF</div>

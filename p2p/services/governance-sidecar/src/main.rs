@@ -1,3 +1,4 @@
+use arkhe_crypto::GatewayTrustPolicy;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use governance_sidecar::{
     verifying_key_from_hex, EvaluatorKeyRegistry, GovernanceConfig, GovernanceEngine, IpcRequest,
@@ -24,6 +25,8 @@ struct SidecarFileConfig {
     lease_ttl_secs: u64,
     #[serde(default)]
     trusted_telemetry_pubkeys: Vec<String>,
+    #[serde(default)]
+    gateway_policy: GatewayTrustPolicy,
     #[serde(default)]
     trusted_evaluator_pubkeys: Vec<String>,
     #[serde(default)]
@@ -337,7 +340,7 @@ async fn main() {
         let socket =
             socket_override.unwrap_or_else(|| PathBuf::from("/tmp/arkhe-governance-sidecar.sock"));
         let cfg = build_default_config(ledger_override, replay_journal_override);
-        (socket, cfg)
+        (socket, cfg, EvaluatorKeyRegistry::default())
     };
 
     let engine = match GovernanceEngine::new(gov_config) {
