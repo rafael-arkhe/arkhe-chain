@@ -15,6 +15,13 @@ use tokio::sync::Mutex;
 /// Maximum single IPC NDJSON frame size (4 MiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+/// Versão atual do protocolo IPC do governance-sidecar.
+pub const IPC_PROTOCOL_VERSION: u16 = 2;
+
+fn default_ipc_protocol_version() -> u16 {
+    IPC_PROTOCOL_VERSION
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -34,6 +41,8 @@ pub enum IpcRequest {
         reason: String,
     },
     SubmitProposal {
+        #[serde(default = "default_ipc_protocol_version")]
+        protocol_version: u16,
         runtime_id: String,
         proposal: SelfImprovementProposal,
         round: u64,
@@ -70,6 +79,9 @@ pub enum IpcResponse {
     },
     ProposalEvaluated {
         result: ProposalEvaluationResult,
+    },
+    EnvelopeVerified {
+        permit: GovernanceExecutionPermit,
     },
     AuditLedger {
         chain_valid: bool,
@@ -128,6 +140,7 @@ pub async fn dispatch_request(
             }
         }
         IpcRequest::SubmitProposal {
+            protocol_version,
             runtime_id,
             proposal,
             round,

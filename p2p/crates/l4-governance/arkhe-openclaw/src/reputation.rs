@@ -2,6 +2,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 
 pub const MAX_REPUTATION_BPS: u32 = 10_000;
+/// Limiar mínimo padrão de reputação (em bps) para elegibilidade de voto BFT.
+pub const DEFAULT_MIN_VALIDATOR_REPUTATION_BPS: u32 = 5_000;
 const DISPUTE_WEIGHT: u128 = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -135,6 +137,13 @@ impl AgentReputationTracker {
 
     pub fn get(&self, agent_id: &str) -> Option<&AgentReputation> {
         self.reputations.get(agent_id)
+    }
+
+    /// Retorna a reputação atual em bps (padrão `MAX_REPUTATION_BPS` para agentes sem histórico negativo).
+    pub fn reputation_bps_or_default(&self, agent_id: &str) -> u32 {
+        self.reputations
+            .get(agent_id)
+            .map_or(MAX_REPUTATION_BPS, AgentReputation::reputation_bps)
     }
 
     pub fn get_or_register(&mut self, agent_id: &str) -> &mut AgentReputation {
