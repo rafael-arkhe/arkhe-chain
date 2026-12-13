@@ -157,19 +157,21 @@ def load_registry(registry_path: Path) -> dict:
 
     sol_subtrees = data.get("reserved_solidity_subtrees", {})
     if not isinstance(sol_subtrees, dict):
-        raise ValueError("Seção [reserved_solidity_subtrees] inválida em architecture-registry.toml")
+        raise ValueError(
+            "Seção [reserved_solidity_subtrees] inválida em architecture-registry.toml"
+        )
     for sub_id, entry in sol_subtrees.items():
         if not isinstance(entry, dict):
             raise ValueError(f"Entrada inválida em [reserved_solidity_subtrees.{sub_id}]")
         for field in ("owner_repo", "canonical_path"):
             if not isinstance(entry.get(field), str) or not entry[field].strip():
-                raise ValueError(
-                    f"Subárvore Solidity {sub_id!r} sem campo obrigatório {field!r}"
-                )
+                raise ValueError(f"Subárvore Solidity {sub_id!r} sem campo obrigatório {field!r}")
 
     sol_contracts = data.get("reserved_solidity_contracts", {})
     if not isinstance(sol_contracts, dict):
-        raise ValueError("Seção [reserved_solidity_contracts] inválida em architecture-registry.toml")
+        raise ValueError(
+            "Seção [reserved_solidity_contracts] inválida em architecture-registry.toml"
+        )
     for sym_name, entry in sol_contracts.items():
         if not isinstance(entry, dict):
             raise ValueError(f"Entrada inválida em [reserved_solidity_contracts.{sym_name}]")
@@ -181,7 +183,9 @@ def load_registry(registry_path: Path) -> dict:
 
     dep_sol = data.get("deprecated_solidity_subtrees", {})
     if not isinstance(dep_sol, dict):
-        raise ValueError("Seção [deprecated_solidity_subtrees] inválida em architecture-registry.toml")
+        raise ValueError(
+            "Seção [deprecated_solidity_subtrees] inválida em architecture-registry.toml"
+        )
     for dep_id, entry in dep_sol.items():
         if not isinstance(entry, dict):
             raise ValueError(f"Entrada inválida em [deprecated_solidity_subtrees.{dep_id}]")
@@ -276,7 +280,9 @@ def scan_cargo_manifests_strict(
             )
             continue
         pkg = manifest.get("package")
-        crate_name = pkg["name"] if isinstance(pkg, dict) and isinstance(pkg.get("name"), str) else ""
+        crate_name = (
+            pkg["name"] if isinstance(pkg, dict) and isinstance(pkg.get("name"), str) else ""
+        )
         found.append((crate_name, rel_dir, manifest))
     return found, parse_errors
 
@@ -297,7 +303,11 @@ def scan_cargo_workspaces(repo_root: Path, skip_top_dirs: set[str] | None = None
         try:
             manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
         except Exception:
-            if re.search(r"^\s*\[workspace\]", manifest_path.read_text(encoding="utf-8", errors="replace"), re.MULTILINE):
+            if re.search(
+                r"^\s*\[workspace\]",
+                manifest_path.read_text(encoding="utf-8", errors="replace"),
+                re.MULTILINE,
+            ):
                 workspaces.append(rel_dir)
             continue
         if "workspace" in manifest:
@@ -315,9 +325,7 @@ def validate_workspaces(
     errors: list[str] = []
     ws_registry = registry.get("workspaces")
     if not isinstance(ws_registry, dict) or repo_name not in ws_registry:
-        return [
-            f"Seção [workspaces.\"{repo_name}\"] ausente em architecture-registry.toml"
-        ]
+        return [f'Seção [workspaces."{repo_name}"] ausente em architecture-registry.toml']
 
     spec = ws_registry[repo_name]
     expected_root = spec.get("root", ".")
@@ -329,7 +337,9 @@ def validate_workspaces(
         exc_path = exc.get("path", "").strip()
         exc_wf = exc.get("ci_workflow", "").strip()
         if not exc_path or not exc_wf:
-            errors.append(f"Exceção de workspace inválida em architecture-registry.toml para {repo_name}: {exc!r}")
+            errors.append(
+                f"Exceção de workspace inválida em architecture-registry.toml para {repo_name}: {exc!r}"
+            )
             continue
         allowed[exc_path] = {"ci_workflows": [exc_wf], "is_root": False}
 
@@ -337,7 +347,11 @@ def validate_workspaces(
 
     # Em fixtures sintéticos mínimos de testes unitários (sem .git, sem .github e sem
     # nenhum manifesto [workspace]), não exigir a árvore completa de workspaces/workflows.
-    if not discovered and not (repo_root / ".git").exists() and not (repo_root / ".github").is_dir():
+    if (
+        not discovered
+        and not (repo_root / ".git").exists()
+        and not (repo_root / ".github").is_dir()
+    ):
         return errors
 
     for ws_path in sorted(discovered):
@@ -355,14 +369,14 @@ def validate_workspaces(
             continue
         wfs = meta["ci_workflows"]
         if not wfs:
-            errors.append(f"Workspace {ws_path} sem workflow de CI declarado em architecture-registry.toml")
+            errors.append(
+                f"Workspace {ws_path} sem workflow de CI declarado em architecture-registry.toml"
+            )
             continue
         for wf_rel in wfs:
             wf_path = repo_root / wf_rel
             if not wf_path.is_file():
-                errors.append(
-                    f"Workflow de CI ausente para workspace {ws_path}: {wf_rel}"
-                )
+                errors.append(f"Workflow de CI ausente para workspace {ws_path}: {wf_rel}")
             elif not meta["is_root"]:
                 wf_text = wf_path.read_text(encoding="utf-8", errors="replace")
                 if ws_path not in wf_text:
@@ -385,7 +399,9 @@ def scan_cargo_manifests(
 
 
 def canonical_json_sha256(obj: object) -> str:
-    encoded = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    encoded = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -532,10 +548,14 @@ def validate_constitutional_manifest(
             start_idx = arch_text.find(ARCH_SECTION_START)
             end_idx = arch_text.find(ARCH_SECTION_END_MARKER, start_idx) if start_idx != -1 else -1
             if start_idx == -1 or end_idx == -1:
-                errors.append("Seção 4 de invariantes constitucionais não encontrada em docs/ARCHITECTURE.md")
+                errors.append(
+                    "Seção 4 de invariantes constitucionais não encontrada em docs/ARCHITECTURE.md"
+                )
             else:
                 section = arch_text[start_idx:end_idx]
-                missing_ids = [inv_id for inv_id in EXPECTED_INVARIANT_IDS if f"**{inv_id} (" not in section]
+                missing_ids = [
+                    inv_id for inv_id in EXPECTED_INVARIANT_IDS if f"**{inv_id} (" not in section
+                ]
                 if missing_ids:
                     errors.append(
                         f"docs/ARCHITECTURE.md sem cobertura de 100% dos 18 invariantes: ausentes {', '.join(missing_ids)}"
@@ -789,7 +809,9 @@ def _walk_solidity_ast(
 
     for child_key in ("nodes", "body", "statements"):
         if child_key in node:
-            _walk_solidity_ast(node[child_key], contracts, structs, enclosing_contract=next_enclosing)
+            _walk_solidity_ast(
+                node[child_key], contracts, structs, enclosing_contract=next_enclosing
+            )
 
 
 def extract_solidity_ast_symbols(
@@ -855,19 +877,25 @@ def extract_solidity_ast_symbols(
                         for e in std_out.get("errors", [])
                         if e.get("severity") == "error"
                     ]
-                    return [], [], [
-                        f"Falha de parsing AST do solc em {rel_file}: {'; '.join(errs) or 'AST ausente'}"
-                    ]
+                    return (
+                        [],
+                        [],
+                        [
+                            f"Falha de parsing AST do solc em {rel_file}: {'; '.join(errs) or 'AST ausente'}"
+                        ],
+                    )
             else:
-                return [], [], [
-                    f"Falha de parsing AST do solc (--standard-json) em {rel_file}: "
-                    f"{std_proc.stderr.strip() or std_proc.stdout.strip()}"
-                ]
+                return (
+                    [],
+                    [],
+                    [
+                        f"Falha de parsing AST do solc (--standard-json) em {rel_file}: "
+                        f"{std_proc.stderr.strip() or std_proc.stdout.strip()}"
+                    ],
+                )
         else:
             detail = (proc.stderr or proc.stdout).strip().splitlines()[:3]
-            return [], [], [
-                f"Falha de parsing AST do solc em {rel_file}: {' | '.join(detail)}"
-            ]
+            return [], [], [f"Falha de parsing AST do solc em {rel_file}: {' | '.join(detail)}"]
 
         contracts: list[tuple[str, str]] = []
         structs: list[tuple[str | None, str]] = []
@@ -876,9 +904,11 @@ def extract_solidity_ast_symbols(
         return contracts, structs, []
 
     if require_solc:
-        return [], [], [
-            f"Compilador solc obrigatório não encontrado para inspecionar AST de {rel_file}"
-        ]
+        return (
+            [],
+            [],
+            [f"Compilador solc obrigatório não encontrado para inspecionar AST de {rel_file}"],
+        )
 
     # Fallback somente quando --require-solc não foi solicitado e solc não está instalado localmente.
     try:
@@ -986,7 +1016,9 @@ def validate_solidity_boundaries(
 
         # 1. Bloquear qualquer arquivo .sol não registrado em repositórios irmãos.
         if repo_name != canonical_source and not in_reserved_subtree and not matching_deprecated:
-            declared_desc = ", ".join(f"{k} {n}" for k, n in contracts) or "sem declarações de contrato"
+            declared_desc = (
+                ", ".join(f"{k} {n}" for k, n in contracts) or "sem declarações de contrato"
+            )
             errors.append(
                 f"Arquivo Solidity não registrado proibido em {repo_name}:{rel_file} "
                 f"({declared_desc}); proprietário canônico de contratos Solidity: {canonical_source}"
@@ -1020,7 +1052,9 @@ def validate_solidity_boundaries(
         for enclosing_contract, struct_name in structs:
             if enclosing_contract in reserved_contracts:
                 spec = reserved_contracts[enclosing_contract]
-                if repo_name == spec["owner_repo"] and rel_file == spec["canonical_file"].strip("/"):
+                if repo_name == spec["owner_repo"] and rel_file == spec["canonical_file"].strip(
+                    "/"
+                ):
                     entry = seen_canonical_contracts.setdefault(enclosing_contract, (set(), set()))
                     entry[1].add(struct_name)
                     continue
@@ -1034,7 +1068,11 @@ def validate_solidity_boundaries(
                 entry[1].add(struct_name)
             elif owner_sym in allowed_legacy_contracts:
                 continue
-            elif enclosing_contract == owner_sym or enclosing_contract is None or not matching_deprecated:
+            elif (
+                enclosing_contract == owner_sym
+                or enclosing_contract is None
+                or not matching_deprecated
+            ):
                 errors.append(
                     f"Struct Solidity reservado proibido `struct {struct_name}` "
                     f"(pertencente a {owner_sym!r}) em {repo_name}:{rel_file}; "
@@ -1100,13 +1138,13 @@ def validate_repository(
 
     os_repo = registry.get("repositories", {}).get("arkhe-os", {}).get("repo")
     os_is_submodule = bool(
-        os_repo
-        and repo_name != os_repo
-        and is_canonical_git_submodule(repo_root, "os", os_repo)
+        os_repo and repo_name != os_repo and is_canonical_git_submodule(repo_root, "os", os_repo)
     )
     skip_top_dirs = {"os"} if os_is_submodule else set()
 
-    parsed_manifests, parse_errors = scan_cargo_manifests_strict(repo_root, skip_top_dirs=skip_top_dirs)
+    parsed_manifests, parse_errors = scan_cargo_manifests_strict(
+        repo_root, skip_top_dirs=skip_top_dirs
+    )
     errors.extend(parse_errors)
 
     manifests = [(crate_name, rel_dir) for crate_name, rel_dir, _ in parsed_manifests if crate_name]
@@ -1196,7 +1234,9 @@ def validate_repository(
             continue
         entry = deprecated.get(crate_name)
         allowed_legacy = _deprecated_legacy_set(deprecated, crate_name)
-        canonical_pair = (entry["owner_repo"], entry["canonical_path"]) if isinstance(entry, dict) else None
+        canonical_pair = (
+            (entry["owner_repo"], entry["canonical_path"]) if isinstance(entry, dict) else None
+        )
         unallowed_dirs = [
             d
             for d in dirs
@@ -1238,7 +1278,9 @@ def validate_repository(
 
     # 8. Validar ausência de declarações duplicadas de enums constitucionais canônicos.
     errors.extend(
-        validate_canonical_invariant_enums(repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs)
+        validate_canonical_invariant_enums(
+            repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs
+        )
     )
 
     # 9. Validar propriedade e pinos de subárvores Foundry (`foundry.toml`).
@@ -1290,9 +1332,7 @@ def validate_canonical_invariant_enums(
                 crate_dir = crate_dir.parent
             rel_crate_dir = crate_dir.relative_to(repo_root).as_posix()
 
-            is_canonical_crate = (
-                repo_name == canonical_repo and rel_crate_dir == canonical_path
-            )
+            is_canonical_crate = repo_name == canonical_repo and rel_crate_dir == canonical_path
             if is_canonical_crate:
                 continue
 
@@ -1362,7 +1402,9 @@ def validate_ecosystem(
             continue
         entry = deprecated.get(crate_name)
         allowed_legacy = _deprecated_legacy_set(deprecated, crate_name)
-        canonical_pair = (entry["owner_repo"], entry["canonical_path"]) if isinstance(entry, dict) else None
+        canonical_pair = (
+            (entry["owner_repo"], entry["canonical_path"]) if isinstance(entry, dict) else None
+        )
         unallowed = [
             loc for loc in locations if loc != canonical_pair and loc not in allowed_legacy
         ]
@@ -1440,8 +1482,12 @@ def main(argv: list[str] | None = None) -> int:
 
     repo_root = Path(args.repo_root).resolve()
     repo_name = args.repo or detect_repo_name(repo_root)
-    registry_path = Path(args.registry).resolve() if args.registry else repo_root / "architecture-registry.toml"
-    manifest_override = Path(args.constitutional_manifest).resolve() if args.constitutional_manifest else None
+    registry_path = (
+        Path(args.registry).resolve() if args.registry else repo_root / "architecture-registry.toml"
+    )
+    manifest_override = (
+        Path(args.constitutional_manifest).resolve() if args.constitutional_manifest else None
+    )
 
     try:
         if args.foundry_only:
@@ -1453,7 +1499,9 @@ def main(argv: list[str] | None = None) -> int:
                 target_subtree=args.foundry_subtree,
             )
             target_label = (
-                f"{repo_name}:{args.foundry_subtree}" if args.foundry_subtree else f"{repo_name} (foundry)"
+                f"{repo_name}:{args.foundry_subtree}"
+                if args.foundry_subtree
+                else f"{repo_name} (foundry)"
             )
         elif args.ecosystem_dir:
             eco_dir = Path(args.ecosystem_dir).resolve()

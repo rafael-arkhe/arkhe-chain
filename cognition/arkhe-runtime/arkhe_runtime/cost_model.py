@@ -1,12 +1,12 @@
 from dataclasses import dataclass
-from typing import Any, Dict
+
 
 @dataclass
 class Plan:
     name: str
     operations: int  # e.g. estimated FLOPs or token count
     energy_cost: float = 0.0  # TWh or Wh
-    expected_mfu: float = 0.0 # Model Flops Utilization (0.0 to 1.0)
+    expected_mfu: float = 0.0  # Model Flops Utilization (0.0 to 1.0)
 
 
 class CostModel:
@@ -15,6 +15,7 @@ class CostModel:
     for the scheduler. The scheduler rejects plans that violate
     the energy budget or fall below the MFU floor.
     """
+
     def __init__(self, energy_budget_twh: float, min_mfu: float):
         self.energy_budget_twh = energy_budget_twh
         self.min_mfu = min_mfu

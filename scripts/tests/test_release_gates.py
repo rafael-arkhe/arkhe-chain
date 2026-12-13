@@ -142,7 +142,9 @@ class ReleaseGatesTests(unittest.TestCase):
         self.assertTrue(tp["code_readiness"]["windows_workflows_sha_pinned"])
         self.assertTrue(tp["code_readiness"]["cosign_oidc_attestation_configured"])
         self.assertTrue(tp["code_readiness"]["windows_msi_marked_unsigned_preview"])
-        self.assertEqual(tp["external_evidence"]["blocking_gates"], ["M1", "windows_signed_release"])
+        self.assertEqual(
+            tp["external_evidence"]["blocking_gates"], ["M1", "windows_signed_release"]
+        )
         self.assertFalse(tp["eligible"])
         self.assertEqual(tp["status"], "OPEN")
 
@@ -155,11 +157,16 @@ class ReleaseGatesTests(unittest.TestCase):
         self.assertFalse(ga["eligible"])
         self.assertEqual(ga["status"], "OPEN")
 
-    def test_freshness_check_fails_when_release_workflow_changes_without_status_md_update(self) -> None:
+    def test_freshness_check_fails_when_release_workflow_changes_without_status_md_update(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _copy_minimal_repo(Path(td))
             wf_path = repo / rg.WINDOWS_RELEASE_WORKFLOW_REL
-            wf_path.write_text(wf_path.read_text(encoding="utf-8") + "\n# simulated workflow tweak\n", encoding="utf-8")
+            wf_path.write_text(
+                wf_path.read_text(encoding="utf-8") + "\n# simulated workflow tweak\n",
+                encoding="utf-8",
+            )
             _, errors = rg.run_all_checks(repo)
             self.assertTrue(any("freshness drift" in e for e in errors), msg=errors)
 
@@ -208,7 +215,7 @@ class ReleaseGatesTests(unittest.TestCase):
                 "# Status\n\n"
                 f"- Verificador: `{rg.CANONICAL_GATE0_VERIFIER_REL}`\n"
                 "- **Faturamento somente leitura preservado**: `packaging/core/crates/arkhe-platform/src/lib.rs` "
-                "permanece inalterado (`status: \"draft\"`, `collects_payment: false`).\n",
+                'permanece inalterado (`status: "draft"`, `collects_payment: false`).\n',
                 encoding="utf-8",
             )
             _, errors = rg.run_all_checks(repo)
@@ -251,7 +258,9 @@ class ReleaseGatesTests(unittest.TestCase):
             )
             partners_path.write_text(text, encoding="utf-8")
             manifest = rg.build_release_gate_manifest(repo)
-            self.assertEqual(manifest["gates"]["M4"]["external_evidence"]["paying_customers_count"], 0)
+            self.assertEqual(
+                manifest["gates"]["M4"]["external_evidence"]["paying_customers_count"], 0
+            )
             self.assertEqual(manifest["gates"]["M4"]["external_evidence"]["status"], "OPEN")
             self.assertEqual(manifest["gates"]["M4"]["overall_status"], "OPEN")
 
@@ -290,10 +299,14 @@ class ReleaseGatesTests(unittest.TestCase):
             manifest = rg.build_release_gate_manifest(repo)
             self.assertEqual(manifest["gates"]["M1"]["external_evidence"]["status"], "CLOSED")
             self.assertEqual(manifest["gates"]["M1"]["overall_status"], "CLOSED")
-            self.assertEqual(manifest["gates"]["M4"]["external_evidence"]["paying_customers_count"], 1)
+            self.assertEqual(
+                manifest["gates"]["M4"]["external_evidence"]["paying_customers_count"], 1
+            )
             self.assertEqual(manifest["gates"]["M4"]["external_evidence"]["status"], "CLOSED")
             self.assertEqual(manifest["gates"]["M4"]["overall_status"], "CLOSED")
-            self.assertEqual(manifest["gates"]["salesforce_crm_bridge"]["external_evidence"]["status"], "CLOSED")
+            self.assertEqual(
+                manifest["gates"]["salesforce_crm_bridge"]["external_evidence"]["status"], "CLOSED"
+            )
             self.assertEqual(manifest["gates"]["salesforce_crm_bridge"]["overall_status"], "CLOSED")
 
     def test_onprem_signoffs_reject_synthetic_and_close_when_all_six_verified(self) -> None:
@@ -310,8 +323,15 @@ class ReleaseGatesTests(unittest.TestCase):
             )
             profile_path.write_text(synthetic_text, encoding="utf-8")
             manifest = rg.build_release_gate_manifest(repo)
-            self.assertEqual(manifest["gates"]["onprem_operational_signoffs"]["external_evidence"]["completed_signoffs_count"], 0)
-            self.assertEqual(manifest["gates"]["onprem_operational_signoffs"]["overall_status"], "OPEN")
+            self.assertEqual(
+                manifest["gates"]["onprem_operational_signoffs"]["external_evidence"][
+                    "completed_signoffs_count"
+                ],
+                0,
+            )
+            self.assertEqual(
+                manifest["gates"]["onprem_operational_signoffs"]["overall_status"], "OPEN"
+            )
 
             # Completing all 6 sign-offs with valid UTC timestamps and real operators closes the gate
             completed_text = base_text
@@ -326,11 +346,23 @@ class ReleaseGatesTests(unittest.TestCase):
                 )
             profile_path.write_text(completed_text, encoding="utf-8")
             manifest2 = rg.build_release_gate_manifest(repo)
-            self.assertEqual(manifest2["gates"]["onprem_operational_signoffs"]["external_evidence"]["completed_signoffs_count"], 6)
-            self.assertEqual(manifest2["gates"]["onprem_operational_signoffs"]["external_evidence"]["status"], "CLOSED")
-            self.assertEqual(manifest2["gates"]["onprem_operational_signoffs"]["overall_status"], "CLOSED")
+            self.assertEqual(
+                manifest2["gates"]["onprem_operational_signoffs"]["external_evidence"][
+                    "completed_signoffs_count"
+                ],
+                6,
+            )
+            self.assertEqual(
+                manifest2["gates"]["onprem_operational_signoffs"]["external_evidence"]["status"],
+                "CLOSED",
+            )
+            self.assertEqual(
+                manifest2["gates"]["onprem_operational_signoffs"]["overall_status"], "CLOSED"
+            )
 
-    def test_windows_signed_release_rejects_synthetic_and_closes_with_valid_attestation(self) -> None:
+    def test_windows_signed_release_rejects_synthetic_and_closes_with_valid_attestation(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _copy_minimal_repo(Path(td))
             ev_path = repo / rg.WINDOWS_ATTESTATION_EVIDENCE_REL
@@ -364,9 +396,19 @@ class ReleaseGatesTests(unittest.TestCase):
                 encoding="utf-8",
             )
             manifest2 = rg.build_release_gate_manifest(repo)
-            self.assertEqual(manifest2["gates"]["windows_signed_release"]["code_readiness"]["all_actions_pinned"], True)
-            self.assertEqual(manifest2["gates"]["windows_signed_release"]["external_evidence"]["status"], "CLOSED")
-            self.assertEqual(manifest2["gates"]["windows_signed_release"]["overall_status"], "CLOSED")
+            self.assertEqual(
+                manifest2["gates"]["windows_signed_release"]["code_readiness"][
+                    "all_actions_pinned"
+                ],
+                True,
+            )
+            self.assertEqual(
+                manifest2["gates"]["windows_signed_release"]["external_evidence"]["status"],
+                "CLOSED",
+            )
+            self.assertEqual(
+                manifest2["gates"]["windows_signed_release"]["overall_status"], "CLOSED"
+            )
 
     def test_status_md_summary_block_drift_detected_and_synced(self) -> None:
         with tempfile.TemporaryDirectory() as td:

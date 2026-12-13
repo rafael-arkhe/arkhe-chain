@@ -18,12 +18,12 @@ Tres saidas:
 
 Deterministico: seed fixa, mesma amostra em toda execucao.
 """
+
 from __future__ import annotations
 
 import json
 import os
 import random
-import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SEED = 20261114
@@ -34,13 +34,13 @@ def seen_lines(out_dir):
     seen = set()
     p = os.path.join(out_dir, "persona", "exemplars.jsonl")
     if os.path.isfile(p):
-        for l in open(p, encoding="utf-8"):
-            seen.add(json.loads(l)["ln"])
+        for line in open(p, encoding="utf-8"):
+            seen.add(json.loads(line)["ln"])
     for name in ("atoms.jsonl", "atoms.restricted.jsonl"):
         p = os.path.join(out_dir, "memory", name)
         if os.path.isfile(p):
-            for l in open(p, encoding="utf-8"):
-                seen.update(json.loads(l)["support"])
+            for line in open(p, encoding="utf-8"):
+                seen.update(json.loads(line)["support"])
     p = os.path.join(out_dir, "reasoning", "profile.json")
     if os.path.isfile(p):
         prof = json.load(open(p, encoding="utf-8"))
@@ -57,8 +57,7 @@ def run(out_dir, eval_dir):
     skip = seen_lines(out_dir)
 
     pool_all, pool_band = [], []
-    with open(os.path.join(out_dir, "corpus", "normalized.jsonl"),
-              encoding="utf-8") as fh:
+    with open(os.path.join(out_dir, "corpus", "normalized.jsonl"), encoding="utf-8") as fh:
         for raw in fh:
             r = json.loads(raw)
             if r["ln"] in skip or r["sens"]:
@@ -84,8 +83,7 @@ def run(out_dir, eval_dir):
 
     print(f"[sample] excluidas por contaminacao: {len(skip)} linhas")
     print(f"[sample] pool total {len(pool_all)}, pool na faixa {len(pool_band)}")
-    print(f"[sample] real_full {len(full)} | real_band {len(band)} | "
-          f"real_blind {len(blind)}")
+    print(f"[sample] real_full {len(full)} | real_band {len(band)} | real_blind {len(blind)}")
     return {"full": len(full), "band": len(band), "blind": len(blind)}
 
 

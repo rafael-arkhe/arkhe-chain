@@ -30,7 +30,11 @@ def build_valid_report(
     zip_sha: str = LINUX_SHA,
     sigstore_pass: bool = True,
 ) -> str:
-    sigstore_box = "[x] PASS (exit 0)  [ ] Não executado / FAIL" if sigstore_pass else "[ ] PASS (exit 0)  [x] Não executado / FAIL"
+    sigstore_box = (
+        "[x] PASS (exit 0)  [ ] Não executado / FAIL"
+        if sigstore_pass
+        else "[ ] PASS (exit 0)  [x] Não executado / FAIL"
+    )
     return f"""# Arkhe Verify — Relatório de Auditoria Independente (Gate 0 / M1)
 
 ---
@@ -123,7 +127,9 @@ class CheckGate0ReportTests(unittest.TestCase):
         self.assertIn("GATE0_AUTHOR_SELF_AUDIT", result.error_codes)
         self.assertTrue(
             any(
-                d["code"] == "GATE0_AUTHOR_SELF_AUDIT" and d["section"] == 1 and d["field"] == "auditor"
+                d["code"] == "GATE0_AUTHOR_SELF_AUDIT"
+                and d["section"] == 1
+                and d["field"] == "auditor"
                 for d in result.error_details
             )
         )
@@ -157,13 +163,17 @@ class CheckGate0ReportTests(unittest.TestCase):
         self.assertIn("GATE0_VERDICT_EXIT_CODE_MISMATCH", result.error_codes)
         self.assertTrue(
             any(
-                d["code"] == "GATE0_VERDICT_OVERALL_MISMATCH" and d["row"] == 9 and d["expected"] == "FAIL"
+                d["code"] == "GATE0_VERDICT_OVERALL_MISMATCH"
+                and d["row"] == 9
+                and d["expected"] == "FAIL"
                 for d in result.error_details
             )
         )
         self.assertTrue(
             any(
-                d["code"] == "GATE0_VERDICT_EXIT_CODE_MISMATCH" and d["row"] == 9 and d["expected"] == 1
+                d["code"] == "GATE0_VERDICT_EXIT_CODE_MISMATCH"
+                and d["row"] == 9
+                and d["expected"] == 1
                 for d in result.error_details
             )
         )

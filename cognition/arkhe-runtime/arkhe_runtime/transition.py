@@ -56,7 +56,7 @@ class LatentTransitionModel:
         actual = np.asarray(actual, dtype=float)
         predicted = self.predict(previous, action_embedding=action_embedding)
         error = actual - predicted
-        mse = float(np.mean(error ** 2))
+        mse = float(np.mean(error**2))
         self.T += self.lr * np.outer(previous, error)
         if action_embedding is not None:
             embed = np.asarray(action_embedding, dtype=float)
@@ -93,7 +93,7 @@ class DisagreementCuriosity:
             action_embedding=embed,
         )
         error = np.asarray(actual, dtype=float) - predicted
-        return float(np.mean(error ** 2))
+        return float(np.mean(error**2))
 
     def bonus(self, latent: np.ndarray, action: str) -> float:
         embed = self.embeddings.get(action)

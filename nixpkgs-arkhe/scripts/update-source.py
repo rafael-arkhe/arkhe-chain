@@ -8,6 +8,7 @@ WORKSPACE (a missing file aborts: the snapshot never silently loses a file).
 EXTRA_PATH entries (files or directories, relative to WORKSPACE) are added.
 Build output and editor/VCS directories are never copied.
 """
+
 import hashlib
 import json
 import shutil

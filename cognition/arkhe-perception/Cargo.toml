@@ -4,9 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+real-vision = ["dep:tract-onnx"]
+
 [dependencies]
 arkhe-cognition-sdk = { path = "../arkhe-cognition-sdk" }
 
 serde.workspace = true
 serde_json.workspace = true
 llguidance = "1.2"
+tract-onnx = { version = "0.21", optional = true }

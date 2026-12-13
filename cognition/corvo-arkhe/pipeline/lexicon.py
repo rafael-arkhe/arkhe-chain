@@ -8,6 +8,7 @@ um LLM erra por default: ele capitaliza a primeira letra, fecha com ponto,
 escreve "nao" com til e "que" inteiro. Ele nao. As taxas abaixo sao o que
 separa imitacao de caricatura.
 """
+
 from __future__ import annotations
 
 import json
@@ -54,9 +55,7 @@ ACCENT_PAIRS = {
     "esta": (r"\bestá\b", r"\besta\b"),
 }
 
-EMOJI = re.compile(
-    "[" "\U0001F300-\U0001FAFF" "\U00002600-\U000027BF" "\U0001F000-\U0001F2FF" "]"
-)
+EMOJI = re.compile("[\U0001f300-\U0001faff\U00002600-\U000027bf\U0001f000-\U0001f2ff]")
 FIRST_ALPHA = re.compile(r"[A-Za-zÀ-ÿ]")
 STOP_FOR_NGRAM = {"https", "http", "www"}
 
@@ -117,8 +116,9 @@ def run(out_dir):
                 mm = re.match(r"^([a-z0-9_]{2,})[A-Z]", e)
                 emote_by_channel[mm.group(1) if mm else "_global"][e] += 1
 
-            toks = [t for t in re.findall(r"[0-9A-Za-zÀ-ÿ']+", s.lower())
-                    if t not in STOP_FOR_NGRAM]
+            toks = [
+                t for t in re.findall(r"[0-9A-Za-zÀ-ÿ']+", s.lower()) if t not in STOP_FOR_NGRAM
+            ]
             if toks:
                 openers[toks[0]] += 1
                 closers[toks[-1]] += 1
@@ -136,7 +136,10 @@ def run(out_dir):
         return round(1000.0 * c / max(n, 1), 2)
 
     voice_rates = {
-        cat: {name: {"lines": c, "per_1k": per_k(c)} for name, c in sorted(d.items(), key=lambda x: -x[1])}
+        cat: {
+            name: {"lines": c, "per_1k": per_k(c)}
+            for name, c in sorted(d.items(), key=lambda x: -x[1])
+        }
         for cat, d in stats["voice"].items()
     }
 
@@ -163,15 +166,21 @@ def run(out_dir):
             "diminutivo_linhas": stats["voice_diminutive_lines"],
         },
         "reducoes": {
-            k: {"reduzido": v[0], "padrao": v[1],
-                "preferencia_reduzido_pct": round(100.0 * v[0] / max(v[0] + v[1], 1), 1)}
+            k: {
+                "reduzido": v[0],
+                "padrao": v[1],
+                "preferencia_reduzido_pct": round(100.0 * v[0] / max(v[0] + v[1], 1), 1),
+            }
             for k, v in sorted(ortho.items(), key=lambda x: -(x[1][0] + x[1][1]))
             if k != "nao"
         },
         "negacao": dict(negation.most_common()),
         "acentuacao": {
-            k: {"com_acento": v[0], "sem_acento": v[1],
-                "mantem_acento_pct": round(100.0 * v[0] / max(v[0] + v[1], 1), 1)}
+            k: {
+                "com_acento": v[0],
+                "sem_acento": v[1],
+                "mantem_acento_pct": round(100.0 * v[0] / max(v[0] + v[1], 1), 1),
+            }
             for k, v in accents.items()
         },
         "marcadores_de_voz": voice_rates,
@@ -180,7 +189,9 @@ def run(out_dir):
             "total": stats["emote_total"],
             "por_canal": {
                 ch: dict(c.most_common(12))
-                for ch, c in sorted(emote_by_channel.items(), key=lambda x: -sum(x[1].values()))[:14]
+                for ch, c in sorted(emote_by_channel.items(), key=lambda x: -sum(x[1].values()))[
+                    :14
+                ]
             },
         },
         "construcoes": {
@@ -197,8 +208,10 @@ def run(out_dir):
 
     o = lex["ortografia"]
     print(f"[lexicon] {n} linhas de sinal; mediana {lex['comprimento']['mediana']} chars")
-    print(f"[lexicon] maiuscula inicial {o['comeca_com_maiuscula_pct']}% | "
-          f"pontuacao final {o['termina_com_pontuacao_pct']}% | virgula {o['usa_virgula_pct']}%")
+    print(
+        f"[lexicon] maiuscula inicial {o['comeca_com_maiuscula_pct']}% | "
+        f"pontuacao final {o['termina_com_pontuacao_pct']}% | virgula {o['usa_virgula_pct']}%"
+    )
     print(f"[lexicon] negacao: {dict(negation.most_common())}")
     return lex
 
