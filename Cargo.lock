@@ -9248,7 +9248,6 @@ dependencies = [
  "arkhe-sp1-prover",
  "arkhe-spice",
  "arkhe-tee",
- "arkhe-telemetry",
  "async-trait",
  "ed25519-dalek 2.2.0",
  "hex",
