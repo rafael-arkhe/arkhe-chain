@@ -24,7 +24,7 @@ pub use arkhe_spdx_eval::{
     sign_policy_registry, sign_sbom_digest, verify_policy_registry, verify_sbom_issuer_signature,
     CHECKER_ZK,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "zk-prover", not(target_arch = "wasm32")))]
 use arkhe_spdx_eval::{SpdxZkGuestInput, MAX_ARTIFACT_BYTES, MAX_SBOM_BYTES};
 use subtle::ConstantTimeEq;
 
@@ -34,11 +34,11 @@ pub const MAX_SEAL_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_JOURNAL_BYTES: usize = 16 * 1024;
 
 /// Reproducibly-compiled RISC Zero guest ELF binary for `arkhe/spdx23-obligations/v2-zk`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "zk-prover", not(target_arch = "wasm32")))]
 pub const SPDX_ZK_GUEST_ELF: &[u8] = include_bytes!("../../../spdx-zk-guest/elf/spdx-zk-guest.elf");
 
 /// Combined RISC Zero v2/v3 `ProgramBinary` (user ELF + `V1COMPAT_ELF` kernel).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "zk-prover", not(target_arch = "wasm32")))]
 fn guest_program_binary() -> &'static [u8] {
     static PROGRAM_BINARY: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     PROGRAM_BINARY.get_or_init(|| {
@@ -50,7 +50,7 @@ fn guest_program_binary() -> &'static [u8] {
 /// Deterministic guest image ID derived from the compiled RISC Zero guest ELF
 /// and pinned by operators in `ZkLicenseConfig`.
 pub fn guest_image_id() -> [u8; 32] {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "zk-prover", not(target_arch = "wasm32")))]
     {
         static IMAGE_ID: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
         *IMAGE_ID.get_or_init(|| {
@@ -61,7 +61,7 @@ pub fn guest_image_id() -> [u8; 32] {
             bytes
         })
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(all(feature = "zk-prover", not(target_arch = "wasm32"))))]
     {
         arkhe_core::formal_proof::PINNED_SPDX_ZK_IMAGE_ID
     }
@@ -84,7 +84,7 @@ pub struct SpdxZkGuestWitness {
 /// NOTE: Proving runs the RISC Zero STARK prover over the compiled RISC-V ELF
 /// and should be invoked asynchronously off the synchronous `arkhe-kernel`
 /// admission path.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "zk-prover", not(target_arch = "wasm32")))]
 pub fn prove_spdx_zk(
     witness: &SpdxZkGuestWitness,
     policy: &LicensePolicy,
@@ -157,7 +157,7 @@ pub fn prove_spdx_zk(
     })
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(feature = "zk-prover", target_arch = "wasm32"))]
 pub fn prove_spdx_zk(
     _witness: &SpdxZkGuestWitness,
     _policy: &LicensePolicy,
@@ -262,7 +262,7 @@ pub fn verify_spdx_zk_receipt(
     Ok(())
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, feature = "zk-prover", not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use arkhe_core::formal_proof::LicenseInput;
