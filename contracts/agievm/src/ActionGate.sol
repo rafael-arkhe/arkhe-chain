@@ -118,6 +118,7 @@ contract ActionGate {
     uint256 internal constant EIP1271_GAS_CAP = 100_000;
     uint256 internal constant P256_STYLUS_GAS_CAP = 250_000;
     address internal constant RIP7212_PRECOMPILE = address(0x0100);
+    uint64 public constant MAX_HEARTBEAT_FUTURE_SKEW_SECONDS = 30;
 
     // Parâmetros canônicos da curva NIST P-256 (secp256r1) para defesa em profundidade.
     uint256 internal constant P256_P =
@@ -141,6 +142,14 @@ contract ActionGate {
     mapping(bytes32 => address) public verifiers;
     address public p256StylusVerifier;
     bool public rip7212Enabled;
+
+    // Supervisão de vivacidade Juno x/clock v2 (ADR-020).
+    bool public heartbeatEnforced;
+    uint64 public heartbeatTtlSeconds;
+    uint64 public lastHeartbeatTimestamp;
+    uint64 public lastHeartbeatBlockHeight;
+    bytes32 public lastHeartbeatProofHash;
+    address public heartbeatRelayer;
 
     mapping(bytes32 => uint256) public lastNonce;
     mapping(bytes32 => TrustRecord) public signerTrustRecords;
@@ -345,6 +354,11 @@ contract ActionGate {
         bytes calldata pubkey,
         bytes32 signatureScheme
     ) external returns (GateResult memory result) {
+        // 0. Guarda fail-closed de vivacidade por heartbeat Juno x/clock v2 (antes do SafetyPlane)
+        if (!isHeartbeatFresh()) {
+            return _rejected(ReasonCodes.REJECTED_INDETERMINATE);
+        }
+
         bytes32 signerKey = keccak256(abi.encodePacked(signatureScheme, pubkey));
 
         // 1. Verificação única do plano de segurança (M1: antes de qualquer verificador ou chat())
@@ -558,6 +572,11 @@ contract ActionGate {
         external
         returns (TypedGateResult memory result)
     {
+        // 0. Guarda fail-closed de vivacidade por heartbeat Juno x/clock v2 (antes do SafetyPlane)
+        if (!isHeartbeatFresh()) {
+            return _rejectedTyped(ReasonCodes.REJECTED_INDETERMINATE);
+        }
+
         bytes32 signerKey = keccak256(abi.encodePacked(req.signatureScheme, req.pubkey));
 
         // 1. Verificação única do plano de segurança (M1: antes de qualquer verificador ou chat())
