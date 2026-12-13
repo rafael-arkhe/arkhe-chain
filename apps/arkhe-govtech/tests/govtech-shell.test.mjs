@@ -23,3 +23,16 @@ test('standalone GovTech shell uses shared design system topbar and preserves of
   assert.ok(existsSync(resolve(root, 'public/govtech/verify.mjs')), 'offline verifier script must exist');
   assert.match(nextConfig, /connect-src 'none'/);
 });
+
+test('Arkhe GovTech ships App Router error, not-found, and loading boundaries wired to @arkhe/design-system', () => {
+  const errorFile = readFileSync(resolve(root, 'app/error.tsx'), 'utf8');
+  const notFoundFile = readFileSync(resolve(root, 'app/not-found.tsx'), 'utf8');
+  const loadingFile = readFileSync(resolve(root, 'app/loading.tsx'), 'utf8');
+
+  assert.match(errorFile, /'use client'/);
+  assert.match(errorFile, /ArkheErrorView/);
+  assert.match(errorFile, /onRetry=\{reset\}/);
+  assert.match(notFoundFile, /ArkheNotFoundView/);
+  assert.match(notFoundFile, /homeHref="\/"/);
+  assert.match(loadingFile, /ArkheLoadingSkeleton/);
+});

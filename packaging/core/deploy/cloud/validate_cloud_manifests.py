@@ -11,14 +11,17 @@ REQUIRED_MANIFESTS = [
     "deployment.yaml",
     "service.yaml",
     "hpa-pdb.yaml",
-    "billing-deployment.yaml",
-    "billing-service.yaml",
-    "billing-hpa-pdb.yaml",
-    "billing-networkpolicy.yaml",
     "ingress-tls-waf.yaml",
     "networkpolicy.yaml",
     "postgres-ha.yaml",
     "monitoring.yaml",
+]
+
+RETIRED_MANIFESTS = [
+    "billing-deployment.yaml",
+    "billing-service.yaml",
+    "billing-hpa-pdb.yaml",
+    "billing-networkpolicy.yaml",
 ]
 
 
@@ -53,6 +56,11 @@ def main() -> int:
         if not path.is_file():
             errors.append(f"missing manifest: {name}")
 
+    for name in RETIRED_MANIFESTS:
+        path = CLOUD_DIR / name
+        if path.exists():
+            errors.append(f"retired manifest must be removed: {name}")
+
     deployment = (CLOUD_DIR / "deployment.yaml").read_text(encoding="utf-8")
     for token in [
         "runAsNonRoot: true",
@@ -64,48 +72,22 @@ def main() -> int:
         "ARKHE_OIDC_CONFIG",
         "ARKHE_KMS_KEYRING",
         "ARKHE_RATE_LIMIT_CAPACITY",
+        "ARKHE_STRIPE_SECRET_KEY",
+        "ARKHE_STRIPE_ACCOUNT_ID",
+        "ARKHE_STRIPE_WEBHOOK_SECRET",
+        "ARKHE_STRIPE_PRICE_STARTER",
+        "ARKHE_STRIPE_PRICE_PRO",
+        "ARKHE_STRIPE_PRICE_ENTERPRISE",
+        "ARKHE_BILLING_ALLOWED_REDIRECT_ORIGINS",
+        "ARKHE_BILLING_SYNC_INTERVAL_SECS",
     ]:
         if token not in deployment:
             errors.append(f"deployment.yaml missing required setting: {token}")
 
-    for forbidden in [
-        "ARKHE_STRIPE_SECRET_KEY",
-        "ARKHE_STRIPE_ACCOUNT_ID",
-        "ARKHE_STRIPE_WEBHOOK_SECRET",
-        "arkhe-stripe-billing",
-    ]:
-        if forbidden in deployment:
-            errors.append(
-                f"deployment.yaml (arkhe-verify-api) must not mount Stripe secret/env: {forbidden}"
-            )
-
     netpol = (CLOUD_DIR / "networkpolicy.yaml").read_text(encoding="utf-8")
-    if "port: 443" in netpol:
-        errors.append("networkpolicy.yaml (arkhe-verify-api) must not allow port 443 egress")
-
-    billing_deploy = (CLOUD_DIR / "billing-deployment.yaml").read_text(encoding="utf-8")
-    for token in [
-        "name: arkhe-billing-api",
-        "runAsNonRoot: true",
-        "readOnlyRootFilesystem: true",
-        "allowPrivilegeEscalation: false",
-        "path: /health",
-        "path: /readyz",
-        "prometheus.io/scrape: \"true\"",
-        "ARKHE_OIDC_CONFIG",
-        "ARKHE_KMS_KEYRING",
-        "ARKHE_STRIPE_SECRET_KEY",
-        "ARKHE_STRIPE_ACCOUNT_ID",
-        "ARKHE_STRIPE_WEBHOOK_SECRET",
-        "ARKHE_BILLING_ALLOWED_ORIGINS",
-    ]:
-        if token not in billing_deploy:
-            errors.append(f"billing-deployment.yaml missing required setting: {token}")
-
-    billing_netpol = (CLOUD_DIR / "billing-networkpolicy.yaml").read_text(encoding="utf-8")
-    for token in ["app: arkhe-billing-api", "port: 5432", "port: 443"]:
-        if token not in billing_netpol:
-            errors.append(f"billing-networkpolicy.yaml missing required setting: {token}")
+    for token in ["app: arkhe-verify-api", "port: 5432", "port: 443"]:
+        if token not in netpol:
+            errors.append(f"networkpolicy.yaml missing required setting: {token}")
 
     ingress = (CLOUD_DIR / "ingress-tls-waf.yaml").read_text(encoding="utf-8")
     for token in [
@@ -123,9 +105,9 @@ def main() -> int:
         errors.append(
             f"ingress-tls-waf.yaml must route /v1/verify (Exact) to arkhe-verify-api, got {routes.get('/v1/verify')}"
         )
-    if routes.get("/v1/billing") != ("Prefix", "arkhe-billing-api"):
+    if routes.get("/v1/billing") != ("Prefix", "arkhe-verify-api"):
         errors.append(
-            f"ingress-tls-waf.yaml must route /v1/billing (Prefix) to arkhe-billing-api, got {routes.get('/v1/billing')}"
+            f"ingress-tls-waf.yaml must route /v1/billing (Prefix) to arkhe-verify-api, got {routes.get('/v1/billing')}"
         )
 
     pg_ha = (CLOUD_DIR / "postgres-ha.yaml").read_text(encoding="utf-8")
@@ -139,10 +121,12 @@ def main() -> int:
         "PrometheusRule",
         "ArkheVerifyHighLatencyP99",
         "oncall-sre",
-        "name: arkhe-billing-api",
+        "name: arkhe-verify-api",
     ]:
         if token not in mon:
             errors.append(f"monitoring.yaml missing required setting: {token}")
+    if "arkhe-billing-api" in mon:
+        errors.append("monitoring.yaml must not reference retired arkhe-billing-api")
 
     sql = (CLOUD_DIR / "migrations" / "001_cloud_billing_rls.sql").read_text(encoding="utf-8")
     for token in [
@@ -172,6 +156,21 @@ def main() -> int:
         if token not in sql2:
             errors.append(
                 f"002_billing_meter_sync_trigger.sql missing required security invariant: {token}"
+            )
+
+    sql3 = (CLOUD_DIR / "migrations" / "003_meter_sync_discovery.sql").read_text(
+        encoding="utf-8"
+    )
+    for token in [
+        "arkhe_discover_unsent_meter_tenants",
+        "SECURITY DEFINER",
+        "billing_meter_events",
+        "tenant_billing_accounts",
+        "stripe_usage_record_id IS NULL",
+    ]:
+        if token not in sql3:
+            errors.append(
+                f"003_meter_sync_discovery.sql missing required discovery invariant: {token}"
             )
 
     if errors:

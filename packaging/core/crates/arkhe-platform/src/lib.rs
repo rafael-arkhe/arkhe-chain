@@ -41,6 +41,9 @@ pub use customer_sla::{
 pub const CALLER_TOKEN_SCHEMA: &str = "arkhe-caller-token/v1";
 pub const CALLER_AUTH_KEY_SCHEMA: &str = "arkhe-caller-auth-key/v1";
 pub const CALLER_TOKEN_DOMAIN: &[u8] = b"ARKHE-CALLER-TOKEN-V1\n";
+pub const DEFAULT_CALLER_TOKEN_TTL_SECONDS: i64 = 3_600;
+pub const MAX_CALLER_TOKEN_TTL_SECONDS: i64 = 86_400;
+pub const ALLOWED_CALLER_TOKEN_SCOPES: &[&str] = &["verify:read", "billing:read"];
 pub const RECONCILE_SCHEMA: &str = "arkhe-reconcile/v1";
 pub const PRICE_BOOK_SCHEMA: &str = "arkhe-price-book/v1";
 pub const PRICE_BOOK_STATUS_OPERATOR: &str = "operator-supplied";
@@ -69,21 +72,89 @@ pub struct CallerToken {
     pub issued_at: i64,
     pub expires_at: i64,
     pub nonce: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
     pub signature: String,
 }
 
 fn caller_token_preimage(token: &CallerToken) -> Vec<u8> {
-    let body = serde_json::json!({
-        "expires_at": token.expires_at,
-        "issued_at": token.issued_at,
-        "nonce": token.nonce,
-        "schema": token.schema,
-        "seat": token.seat,
-        "subject": token.subject,
-    });
+    let body = if token.scopes.is_empty() {
+        serde_json::json!({
+            "expires_at": token.expires_at,
+            "issued_at": token.issued_at,
+            "nonce": token.nonce,
+            "schema": token.schema,
+            "seat": token.seat,
+            "subject": token.subject,
+        })
+    } else {
+        serde_json::json!({
+            "expires_at": token.expires_at,
+            "issued_at": token.issued_at,
+            "nonce": token.nonce,
+            "schema": token.schema,
+            "scopes": token.scopes,
+            "seat": token.seat,
+            "subject": token.subject,
+        })
+    };
     let mut out = CALLER_TOKEN_DOMAIN.to_vec();
     out.extend_from_slice(serde_json::to_string(&body).expect("json").as_bytes());
     out
+}
+
+/// Validate a requested CallerToken TTL in seconds (`1..=86_400`, max 24 hours).
+pub fn validate_caller_token_ttl(ttl_seconds: i64) -> anyhow::Result<i64> {
+    if ttl_seconds <= 0 || ttl_seconds > MAX_CALLER_TOKEN_TTL_SECONDS {
+        anyhow::bail!(
+            "ttl_seconds must be between 1 and {MAX_CALLER_TOKEN_TTL_SECONDS} seconds (24 hours)"
+        );
+    }
+    Ok(ttl_seconds)
+}
+
+/// Validate and deduplicate explicit CallerToken scopes.
+pub fn validate_caller_token_scopes(scopes: &[String]) -> anyhow::Result<Vec<String>> {
+    if scopes.is_empty() {
+        anyhow::bail!("at least one scope is required");
+    }
+    let mut normalized = Vec::with_capacity(scopes.len());
+    for raw in scopes {
+        let scope = raw.trim();
+        if !ALLOWED_CALLER_TOKEN_SCOPES.contains(&scope) {
+            anyhow::bail!(
+                "unsupported scope '{scope}'; allowed scopes: {}",
+                ALLOWED_CALLER_TOKEN_SCOPES.join(", ")
+            );
+        }
+        if !normalized.iter().any(|existing: &String| existing == scope) {
+            normalized.push(scope.to_string());
+        }
+    }
+    Ok(normalized)
+}
+
+/// Generate a cryptographically random `nc_<hex>` nonce for a minted [`CallerToken`].
+pub fn generate_caller_token_nonce() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    format!("nc_{}", hex::encode(bytes))
+}
+
+/// Parse a 32-byte Ed25519 signing seed from a 64-character hex string.
+pub fn parse_signing_seed_hex(raw: &str) -> anyhow::Result<[u8; 32]> {
+    let trimmed = raw.trim();
+    let bytes = hex::decode(trimmed)
+        .map_err(|_| anyhow::anyhow!("signing seed must be valid 64-character hex"))?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("signing seed must decode to exactly 32 bytes"))
+}
+
+/// Encode a signed [`CallerToken`] as a hex string suitable for `Authorization: Bearer <token>`.
+pub fn encode_caller_token_bearer(token: &CallerToken) -> anyhow::Result<String> {
+    Ok(hex::encode(serde_json::to_vec(token)?))
 }
 
 /// Sign a [`CallerToken`] using the operator's Ed25519 signing seed.
@@ -93,6 +164,52 @@ pub fn sign_caller_token(
     issued_at: i64,
     expires_at: i64,
     nonce: &str,
+    seed: [u8; 32],
+) -> anyhow::Result<CallerToken> {
+    sign_caller_token_inner(
+        seat,
+        subject,
+        issued_at,
+        expires_at,
+        nonce,
+        Vec::new(),
+        seed,
+    )
+}
+
+/// Sign a short-lived [`CallerToken`] with explicit scope claims and bounded TTL (max 24h).
+pub fn sign_caller_token_with_scopes(
+    seat: &str,
+    subject: &str,
+    issued_at: i64,
+    expires_at: i64,
+    nonce: &str,
+    scopes: &[String],
+    seed: [u8; 32],
+) -> anyhow::Result<CallerToken> {
+    let ttl = expires_at
+        .checked_sub(issued_at)
+        .ok_or_else(|| anyhow::anyhow!("expires_at overflow"))?;
+    validate_caller_token_ttl(ttl)?;
+    let validated_scopes = validate_caller_token_scopes(scopes)?;
+    sign_caller_token_inner(
+        seat,
+        subject,
+        issued_at,
+        expires_at,
+        nonce,
+        validated_scopes,
+        seed,
+    )
+}
+
+fn sign_caller_token_inner(
+    seat: &str,
+    subject: &str,
+    issued_at: i64,
+    expires_at: i64,
+    nonce: &str,
+    scopes: Vec<String>,
     seed: [u8; 32],
 ) -> anyhow::Result<CallerToken> {
     if !valid_id(seat) {
@@ -111,6 +228,7 @@ pub fn sign_caller_token(
         issued_at,
         expires_at,
         nonce: nonce.to_string(),
+        scopes,
         signature: String::new(),
     };
     let key = SigningKey::from_bytes(&seed);
@@ -152,6 +270,9 @@ pub fn verify_caller_token(
         || !valid_key(&token.nonce)
     {
         anyhow::bail!("caller token fields out of range");
+    }
+    if !token.scopes.is_empty() {
+        validate_caller_token_scopes(&token.scopes)?;
     }
     if now_unix < token.issued_at || now_unix >= token.expires_at {
         anyhow::bail!("caller token is outside validity window");
@@ -1323,6 +1444,67 @@ mod tests {
             hex::encode(serde_json::to_vec(&token).unwrap())
         );
         let parsed = parse_bearer_caller_token(&header).unwrap();
+        assert_eq!(parsed, token);
+    }
+
+    #[test]
+    fn scoped_caller_token_enforces_ttl_bounds_and_binds_scopes_to_signature() {
+        let seed = [0x44u8; 32];
+        let pub_hex = hex::encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+        let auth_key = CallerAuthKey {
+            schema: CALLER_AUTH_KEY_SCHEMA.into(),
+            public_key_hex: pub_hex,
+        };
+        let nonce = generate_caller_token_nonce();
+        assert!(nonce.starts_with("nc_"));
+        assert!(valid_key(&nonce));
+
+        let scopes = vec!["verify:read".to_string(), "billing:read".to_string()];
+        let token = sign_caller_token_with_scopes(
+            "prod-core-01",
+            "agent-verifier-ci",
+            1_700_000_000,
+            1_700_003_600,
+            &nonce,
+            &scopes,
+            seed,
+        )
+        .unwrap();
+        assert_eq!(token.scopes, scopes);
+        verify_caller_token(&token, &auth_key, 1_700_000_100).unwrap();
+
+        // Scope tamper must fail signature verification.
+        let mut tampered = token.clone();
+        tampered.scopes = vec!["verify:read".to_string()];
+        assert!(verify_caller_token(&tampered, &auth_key, 1_700_000_100).is_err());
+
+        // TTL > 24h must be rejected.
+        assert!(sign_caller_token_with_scopes(
+            "prod-core-01",
+            "agent-verifier-ci",
+            1_700_000_000,
+            1_700_000_000 + MAX_CALLER_TOKEN_TTL_SECONDS + 1,
+            &nonce,
+            &scopes,
+            seed,
+        )
+        .is_err());
+
+        // Unknown scope must be rejected.
+        assert!(sign_caller_token_with_scopes(
+            "prod-core-01",
+            "agent-verifier-ci",
+            1_700_000_000,
+            1_700_003_600,
+            &nonce,
+            &["admin:all".to_string()],
+            seed,
+        )
+        .is_err());
+
+        // Bearer round-trip.
+        let bearer = encode_caller_token_bearer(&token).unwrap();
+        let parsed = parse_bearer_caller_token(&format!("Bearer {bearer}")).unwrap();
         assert_eq!(parsed, token);
     }
 

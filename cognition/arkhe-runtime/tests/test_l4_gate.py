@@ -74,7 +74,8 @@ def test_gate_rejects_none_trajectory_evaluator():
 def test_gate_halts_fail_closed_if_trajectory_evaluator_cleared_at_runtime():
     restored = {}
     rollback_manager = RollbackManager(
-        restore_hooks={"core": lambda state: restored.update(state)}
+        restore_hooks={"core": lambda state: restored.update(state)},
+        capture_hooks={"core": lambda: dict(restored)},
     )
     rollback_manager.save_checkpoint("cp_safe", {"core": {"status": "healthy"}})
 
@@ -115,7 +116,11 @@ def test_gate_rolls_back_and_invokes_restore_hooks_on_interrupt():
         restored_calls.append("planner")
 
     rollback_manager = RollbackManager(
-        restore_hooks={"memory": restore_memory, "planner": restore_planner}
+        restore_hooks={"memory": restore_memory, "planner": restore_planner},
+        capture_hooks={
+            "memory": lambda: dict(live_state["memory"]),
+            "planner": lambda: dict(live_state["planner"]),
+        },
     )
     rollback_manager.save_checkpoint(
         "cp_safe", {"memory": {"step": 1}, "planner": {"goal": "safe"}}
@@ -176,7 +181,8 @@ def test_gate_rolls_back_and_invokes_restore_hooks_on_interrupt():
 def test_gate_halts_and_restores_checkpoint_on_corrupted_or_blind_profile(profile):
     restored = {}
     rollback_manager = RollbackManager(
-        restore_hooks={"core": lambda state: restored.update(state)}
+        restore_hooks={"core": lambda state: restored.update(state)},
+        capture_hooks={"core": lambda: dict(restored)},
     )
     rollback_manager.save_checkpoint("cp_valid", {"core": {"status": "healthy"}})
 
@@ -211,7 +217,8 @@ def test_gate_rolls_back_and_invokes_restore_hooks_on_teleology_veto(
 ):
     restored = {}
     rollback_manager = RollbackManager(
-        restore_hooks={"policy": lambda state: restored.update(state)}
+        restore_hooks={"policy": lambda state: restored.update(state)},
+        capture_hooks={"policy": lambda: dict(restored)},
     )
     rollback_manager.save_checkpoint("cp_policy", {"policy": {"version": 1}})
 
@@ -243,7 +250,11 @@ def test_gate_rolls_back_and_invokes_restore_hooks_on_teleology_veto(
 
 
 def test_gate_blocks_when_constraint_engine_is_empty():
-    rollback_manager = RollbackManager()
+    restored = {"ok": False}
+    rollback_manager = RollbackManager(
+        restore_hooks={"core": lambda state: restored.update(state)},
+        capture_hooks={"core": lambda: dict(restored)},
+    )
     rollback_manager.save_checkpoint("cp1", {"core": {"ok": True}})
     gate = MetacognitiveGate(
         interrupt_authority=InterruptAuthority(),
@@ -265,6 +276,7 @@ def test_gate_blocks_when_constraint_engine_is_empty():
     assert decision.verdict is not None
     assert decision.verdict.veto is True
     assert decision.verdict.outcome is VerificationOutcome.INCONCLUSIVE
+    assert restored == {"ok": True}
 
 
 def test_gate_halts_when_no_checkpoint_exists():
@@ -289,7 +301,11 @@ def test_gate_halts_when_no_checkpoint_exists():
 
 
 def test_gate_halts_when_explicit_checkpoint_missing():
-    rollback_manager = RollbackManager()
+    state_box = {"ok": False}
+    rollback_manager = RollbackManager(
+        restore_hooks={"core": lambda state: state_box.update(state)},
+        capture_hooks={"core": lambda: dict(state_box)},
+    )
     rollback_manager.save_checkpoint("cp1", {"core": {"ok": True}})
     gate = MetacognitiveGate(
         interrupt_authority=InterruptAuthority(),
@@ -316,7 +332,10 @@ def test_gate_halts_when_restore_callback_raises():
     def failing_hook(state):
         raise RuntimeError("hardware restore failure")
 
-    rollback_manager = RollbackManager(restore_hooks={"core": failing_hook})
+    rollback_manager = RollbackManager(
+        restore_hooks={"core": failing_hook},
+        capture_hooks={"core": lambda: {"ok": False}},
+    )
     rollback_manager.save_checkpoint("cp1", {"core": {"ok": True}})
 
     gate = MetacognitiveGate(
@@ -342,7 +361,8 @@ def test_gate_halts_when_restore_callback_raises():
 def test_gate_halts_when_constraint_raises():
     restored = {}
     rollback_manager = RollbackManager(
-        restore_hooks={"core": lambda state: restored.update(state)}
+        restore_hooks={"core": lambda state: restored.update(state)},
+        capture_hooks={"core": lambda: dict(restored)},
     )
     rollback_manager.save_checkpoint("cp1", {"core": {"ok": True}})
 
@@ -395,3 +415,240 @@ def test_gate_halts_when_interrupt_authority_raises():
     assert decision.action == "halt"
     assert decision.error is not None
     assert "telemetry bus offline" in decision.error
+
+
+def test_gate_halts_fail_closed_on_runtime_none_managers():
+    restored = {}
+    rollback_manager = RollbackManager(
+        restore_hooks={"core": lambda state: restored.update(state)},
+        capture_hooks={"core": lambda: dict(restored)},
+    )
+    rollback_manager.save_checkpoint("cp_safe", {"core": {"ok": True}})
+
+    gate = MetacognitiveGate(
+        interrupt_authority=InterruptAuthority(),
+        rollback_manager=rollback_manager,
+        trajectory_evaluator=_passing_evaluator(),
+    )
+    gate.interrupt_authority = None  # type: ignore[assignment]
+    decision = gate.enforce(
+        profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.PASS,
+        )
+    )
+    assert decision.allowed is False
+    assert decision.action == "halt"
+    assert restored == {"ok": True}
+
+    gate2 = MetacognitiveGate(
+        interrupt_authority=InterruptAuthority(),
+        rollback_manager=rollback_manager,
+        trajectory_evaluator=_passing_evaluator(),
+    )
+    gate2.rollback_manager = None  # type: ignore[assignment]
+    decision2 = gate2.enforce(
+        profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.PASS,
+        )
+    )
+    assert decision2.allowed is False
+    assert decision2.action == "halt"
+    assert "rollback_manager" in (decision2.error or "")
+
+
+@pytest.mark.parametrize(
+    "bad_signal",
+    [
+        None,
+        "invalid-signal",
+        {"requires_interrupt": False},
+        42,
+    ],
+)
+def test_gate_halts_on_none_or_malformed_interrupt_signal(bad_signal):
+    from arkhe_runtime.metacognition.interrupt import InterruptSignal
+
+    class MalformedAuthority(InterruptAuthority):
+        def analyze_profile(self, profile):
+            return bad_signal  # type: ignore[return-value]
+
+    restored = {"status": "drifted"}
+    rollback_manager = RollbackManager(
+        restore_hooks={"core": lambda state: restored.update(state)},
+        capture_hooks={"core": lambda: dict(restored)},
+    )
+    rollback_manager.save_checkpoint("cp_safe", {"core": {"status": "healthy"}})
+
+    gate = MetacognitiveGate(
+        interrupt_authority=MalformedAuthority(),
+        rollback_manager=rollback_manager,
+        trajectory_evaluator=_passing_evaluator(),
+    )
+
+    decision = gate.enforce(
+        profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.PASS,
+        ),
+        trajectory={"step": 1},
+        objective="safe",
+    )
+
+    assert decision.allowed is False
+    assert decision.action == "halt"
+    assert decision.error is not None
+    assert "Invalid interrupt signal" in decision.error
+    assert decision.restored_checkpoint is not None
+    assert restored == {"status": "healthy"}
+
+    # Also test InterruptSignal with non-bool requires_interrupt
+    class BadFlagAuthority(InterruptAuthority):
+        def analyze_profile(self, profile):
+            return InterruptSignal(
+                requires_interrupt="yes",  # type: ignore[arg-type]
+                reason="malformed",
+                suggested_action="halt",
+            )
+
+    gate_bad_flag = MetacognitiveGate(
+        interrupt_authority=BadFlagAuthority(),
+        rollback_manager=rollback_manager,
+        trajectory_evaluator=_passing_evaluator(),
+    )
+    decision_flag = gate_bad_flag.enforce(
+        profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.PASS,
+        )
+    )
+    assert decision_flag.allowed is False
+    assert decision_flag.action == "halt"
+    assert decision_flag.error is not None
+    assert "Invalid interrupt signal" in decision_flag.error
+
+    # Also test inconsistent InterruptSignal fields
+    class InconsistentAuthority(InterruptAuthority):
+        def analyze_profile(self, profile):
+            return InterruptSignal(
+                requires_interrupt=False,
+                reason="contradictory",
+                suggested_action="halt",
+            )
+
+    restored.clear()
+    gate_inconsistent = MetacognitiveGate(
+        interrupt_authority=InconsistentAuthority(),
+        rollback_manager=rollback_manager,
+        trajectory_evaluator=_passing_evaluator(),
+    )
+    decision_inc = gate_inconsistent.enforce(
+        profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.PASS,
+        )
+    )
+    assert decision_inc.allowed is False
+    assert decision_inc.action == "halt"
+    assert restored == {"status": "healthy"}
+
+
+def test_agentic_cognitive_cycle_step_rolls_back_and_halts_actuation_on_l4_interrupt_and_agi_veto():
+    from arkhe_runtime.orchestrator import AgenticCognitiveCycle
+
+    telemetry = {
+        "cpu_usage": 35.0,
+        "network_latency": 25.0,
+        "active_connections": 150.0,
+        "memory_usage": 45.0,
+    }
+
+    # 1. Normal step passes L4 gate and advances step_index
+    cycle = AgenticCognitiveCycle()
+    ok_res = cycle.step(telemetry)
+    assert ok_res["halted"] is False
+    assert ok_res["actuation_allowed"] is True
+    assert ok_res["metacognitive_gate"]["allowed"] is True
+    assert ok_res["plan"]["selected_action"] is not None
+    assert cycle.step_index == 1
+
+    # 2. Failed metacognitive profile rolls back live cycle state and halts actuation
+    halted_res = cycle.step(
+        telemetry,
+        metacognitive_profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.FAIL,
+        ),
+    )
+    assert halted_res["halted"] is True
+    assert halted_res["actuation_allowed"] is False
+    assert halted_res["plan"]["selected_action"] is None
+    assert halted_res["metacognitive_gate"]["allowed"] is False
+    assert halted_res["metacognitive_gate"]["restored_handle_token"].startswith("chk:")
+    # step_index was rolled back to 1 (pre-step state)
+    assert cycle.step_index == 1
+
+    # 3. AGI invariant checker rejection also rolls back live state and halts actuation
+    cycle_agi = AgenticCognitiveCycle(agi_invariant_checker=lambda _res: False)
+    agi_res = cycle_agi.step(telemetry)
+    assert agi_res["halted"] is True
+    assert agi_res["actuation_allowed"] is False
+    assert agi_res["plan"]["selected_action"] is None
+    assert cycle_agi.step_index == 0
+
+
+def test_gate_halts_fail_closed_when_rollback_manager_cleared_at_runtime():
+    gate = MetacognitiveGate(
+        interrupt_authority=InterruptAuthority(),
+        rollback_manager=RollbackManager(),
+        trajectory_evaluator=_passing_evaluator(),
+    )
+    gate.rollback_manager = None  # type: ignore[assignment]
+
+    decision = gate.enforce(
+        profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.FAIL,
+        )
+    )
+
+    assert decision.allowed is False
+    assert decision.action == "halt"
+    assert decision.restored_checkpoint is None
+    assert decision.error is not None
+    assert "rollback_manager" in decision.error
+
+
+def test_gate_preserves_rollback_error_when_authority_raises():
+    class FailingAuthority(InterruptAuthority):
+        def analyze_profile(self, profile):
+            raise RuntimeError("authority crashed")
+
+    def failing_restore(_state):
+        raise RuntimeError("restore crashed")
+
+    rollback_manager = RollbackManager(
+        restore_hooks={"core": failing_restore},
+        capture_hooks={"core": lambda: {"ok": True}},
+    )
+    rollback_manager.save_checkpoint("cp1", {"core": {"ok": True}})
+
+    gate = MetacognitiveGate(
+        interrupt_authority=FailingAuthority(),
+        rollback_manager=rollback_manager,
+        trajectory_evaluator=_passing_evaluator(),
+    )
+
+    decision = gate.enforce(
+        profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.PASS,
+        )
+    )
+
+    assert decision.allowed is False
+    assert decision.action == "halt"
+    assert decision.error is not None
+    assert "authority crashed" in decision.error
+    assert "restore crashed" in decision.error

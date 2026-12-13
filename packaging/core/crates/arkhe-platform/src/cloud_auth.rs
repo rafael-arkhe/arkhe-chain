@@ -91,6 +91,21 @@ impl KmsKeyRing {
         Ok(())
     }
 
+    /// Return the single active key version used to sign new tokens.
+    pub fn active_key(&self) -> anyhow::Result<&KmsKeyVersion> {
+        let mut active = self
+            .keys
+            .iter()
+            .filter(|k| k.status == KmsKeyStatus::Active);
+        let key = active
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("kms keyring has no active key version"))?;
+        if active.next().is_some() {
+            anyhow::bail!("kms keyring has multiple active key versions");
+        }
+        Ok(key)
+    }
+
     /// Return all key versions currently valid for verification at `now_unix`.
     pub fn verification_keys(&self, now_unix: i64) -> Vec<&KmsKeyVersion> {
         self.keys
