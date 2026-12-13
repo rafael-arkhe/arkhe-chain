@@ -5,10 +5,16 @@
 //! builds without a database because the SQL is a runtime string, not a
 //! compile-time query.
 
+pub mod api_keys;
+pub mod billing_api;
 pub mod cloud;
 pub mod http_error;
+pub mod meter_worker;
 pub mod telemetry;
-pub use cloud::{CloudState, MetricsRegistry};
+pub use api_keys::ApiKeyStore;
+pub use billing_api::{HttpStripeClient, StripeApiClient};
+pub use cloud::{CloudState, MetricsRegistry, OperatorSigningSeed};
+pub use meter_worker::{MeterSyncWorker, RetryPolicy, SyncPassReport};
 
 use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope};
 use arkhe_core::Digest32;
@@ -19,16 +25,16 @@ use arkhe_verify_core::cbor::canonical::encode_json as encode_canonical_cbor;
 use arkhe_verify_core::mmr::{
     verify_inclusion_proof as verify_akg_mmr_v2_proof, InclusionProof as AkgMmrV2InclusionProof,
 };
-use arkhe_verify_core::rbb::trust::verify_mldsa65;
 pub use arkhe_verify_primitives::{
-    decode_and_verify_receipt_envelope, verify_receipt_envelope, EnvelopeError, Fips204Context,
-    MmrProofRef, ReceiptEnvelope, SuiteId, SuitePolicy, RECEIPT_ENVELOPE_VERSION_V1,
+    decode_and_verify_receipt_envelope, verify_ml_dsa_65_with_context_bytes,
+    verify_receipt_envelope, EnvelopeError, Fips204Context, MmrProofRef, ReceiptEnvelope, SuiteId,
+    SuitePolicy, RECEIPT_ENVELOPE_VERSION_V1,
 };
 use arkhe_wormgraph::WormGraph;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::{
     extract::State,
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -175,7 +181,7 @@ pub fn verify_pqc_envelope(envelope: &PqcProofEnvelope) -> Result<Digest32, Stri
         return Err("envelope PQC exige message_hex ou payload_json".to_string());
     };
 
-    verify_mldsa65(&pk, &msg, &sig, envelope.context_ascii.as_bytes())
+    verify_ml_dsa_65_with_context_bytes(&msg, &sig, &pk, envelope.context_ascii.as_bytes())
         .map_err(|e| format!("falha na verificação ML-DSA-65 via arkhe-verify-core: {e}"))?;
 
     if let Some(proof) = &envelope.mmr_proof {
@@ -227,7 +233,40 @@ pub fn router_with(state: AppState) -> Router {
         .route("/readyz", get(cloud::readyz))
         .route("/metrics", get(cloud::metrics_http))
         .route("/v1/verify", post(verify_http))
+        .route(
+            "/v1/auth/keys",
+            post(api_keys::create_api_key_http).get(api_keys::list_api_keys_http),
+        )
+        .route(
+            "/v1/auth/keys/{id}/rotate",
+            post(api_keys::rotate_api_key_http),
+        )
+        .route("/v1/auth/keys/{id}", delete(api_keys::revoke_api_key_http))
+        .route("/v1/auth/tokens", post(cloud::mint_caller_token_http))
         .route("/v1/auth/revoke", post(cloud::revoke_token_http))
+        .route("/v1/billing/plans", get(billing_api::billing_plans_http))
+        .route(
+            "/v1/billing/account",
+            get(billing_api::billing_account_http),
+        )
+        .route("/v1/billing/usage", get(billing_api::billing_usage_http))
+        .route(
+            "/v1/billing/invoices",
+            get(billing_api::billing_invoices_http),
+        )
+        .route(
+            "/v1/billing/checkout-sessions",
+            post(billing_api::create_checkout_session_http),
+        )
+        .route(
+            "/v1/billing/portal-sessions",
+            post(billing_api::create_portal_session_http),
+        )
+        .route("/v1/billing/portal", get(cloud::billing_portal_http))
+        .route(
+            "/v1/billing/webhooks/stripe",
+            post(cloud::stripe_webhook_http),
+        )
         .layer(axum::middleware::from_fn(cloud::http_trace_middleware))
         .layer(axum::middleware::from_fn_with_state(
             metrics,
@@ -560,7 +599,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         },
         "tenant_rosters": if state.tenant_rosters.is_some() { "enforced" } else { "absent" },
         "rate_limiter": if state.cloud.rate_limiter.is_some() { "enforced" } else { "absent" },
-        "billing_enforcement": if state.cloud.enforce_billing_status { "enforced" } else { "disabled" }
+        "stripe_billing": if state.cloud.stripe_billing.is_some() { "configured" } else { "absent" }
     }))
 }
 
@@ -568,16 +607,19 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
 pub(crate) struct AuthenticatedCaller {
     pub seat: String,
     pub tenant: Option<String>,
+    pub roles: Vec<String>,
+    pub scopes: Vec<String>,
 }
 
-pub(crate) fn authenticate_request(
+pub(crate) async fn authenticate_request(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Option<AuthenticatedCaller>, http_error::HttpApiError> {
     let locale = http_error::resolve_locale(headers);
     let auth_enabled = state.cloud.oidc.is_some()
         || state.cloud.kms_keyring.is_some()
-        || state.caller_auth.is_some();
+        || state.caller_auth.is_some()
+        || state.cloud.api_keys.has_any_keys();
     if !auth_enabled {
         return Ok(None);
     }
@@ -599,6 +641,56 @@ pub(crate) fn authenticate_request(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
 
+    // 0. Opaque tenant-scoped API key (`Bearer ark_live_...` or `Bearer ark_test_...`).
+    if let Some(raw) = auth_header.strip_prefix("Bearer ").map(str::trim) {
+        if raw.starts_with("ark_") {
+            let tenant_hint = header_text(headers, "x-arkhe-tenant");
+            let now_dt = chrono::Utc::now();
+            match state
+                .cloud
+                .api_keys
+                .verify_secret(state.pool.as_ref(), tenant_hint.as_deref(), raw, now_dt)
+                .await
+            {
+                Ok(verified) => {
+                    return Ok(Some(AuthenticatedCaller {
+                        seat: verified.seat,
+                        tenant: Some(verified.tenant_id),
+                        roles: Vec::new(),
+                        scopes: Vec::new(),
+                    }));
+                }
+                Err(api_keys::VerifyKeyError::Revoked) => {
+                    state
+                        .cloud
+                        .metrics
+                        .auth_rejected_revoked
+                        .fetch_add(1, Ordering::Relaxed);
+                    // Uniform HTTP 401 response for unknown, expired, or revoked keys.
+                    return Err(http_error::HttpApiError::new(
+                        StatusCode::UNAUTHORIZED,
+                        locale,
+                        "CALLER_CREDENTIAL_INVALID",
+                        "verify.error.CALLER_CREDENTIAL_INVALID",
+                    ));
+                }
+                Err(api_keys::VerifyKeyError::Invalid | api_keys::VerifyKeyError::Expired) => {
+                    state
+                        .cloud
+                        .metrics
+                        .auth_rejected_invalid
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(http_error::HttpApiError::new(
+                        StatusCode::UNAUTHORIZED,
+                        locale,
+                        "CALLER_CREDENTIAL_INVALID",
+                        "verify.error.CALLER_CREDENTIAL_INVALID",
+                    ));
+                }
+            }
+        }
+    }
+
     // 1. Try OIDC EdDSA JWT if configured and bearer looks like a 3-segment JWT.
     if let Some(oidc_cfg) = &state.cloud.oidc {
         if let Some(raw) = auth_header.strip_prefix("Bearer ").map(str::trim) {
@@ -613,8 +705,8 @@ pub(crate) fn authenticate_request(
                         http_error::HttpApiError::new(
                             StatusCode::UNAUTHORIZED,
                             locale,
-                            "OIDC_JWT_INVALID",
-                            "verify.error.OIDC_JWT_INVALID",
+                            "OIDC_JWT_FAILED",
+                            "verify.error.OIDC_JWT_FAILED",
                         )
                     })?;
                 if state
@@ -638,6 +730,8 @@ pub(crate) fn authenticate_request(
                 return Ok(Some(AuthenticatedCaller {
                     seat: claims.seat,
                     tenant: Some(claims.tenant),
+                    roles: claims.roles,
+                    scopes: Vec::new(),
                 }));
             }
         }
@@ -653,8 +747,8 @@ pub(crate) fn authenticate_request(
         return Err(http_error::HttpApiError::new(
             StatusCode::UNAUTHORIZED,
             locale,
-            "CALLER_CREDENTIAL_FORMAT",
-            "verify.error.CALLER_CREDENTIAL_FORMAT",
+            "INVALID_CREDENTIAL_FORMAT",
+            "verify.error.INVALID_CREDENTIAL_FORMAT",
         ));
     }
     let token = arkhe_platform::parse_bearer_caller_token(&auth_header).map_err(|_| {
@@ -666,8 +760,8 @@ pub(crate) fn authenticate_request(
         http_error::HttpApiError::new(
             StatusCode::UNAUTHORIZED,
             locale,
-            "CALLER_CREDENTIAL_FORMAT",
-            "verify.error.CALLER_CREDENTIAL_FORMAT",
+            "INVALID_CREDENTIAL_FORMAT",
+            "verify.error.INVALID_CREDENTIAL_FORMAT",
         )
     })?;
     if state
@@ -704,13 +798,15 @@ pub(crate) fn authenticate_request(
         return Err(http_error::HttpApiError::new(
             StatusCode::UNAUTHORIZED,
             locale,
-            "CALLER_CREDENTIAL_INVALID",
-            "verify.error.CALLER_CREDENTIAL_INVALID",
+            "CREDENTIAL_VERIFICATION_FAILED",
+            "verify.error.CREDENTIAL_VERIFICATION_FAILED",
         ));
     }
     Ok(Some(AuthenticatedCaller {
         seat: token.seat,
         tenant: None,
+        roles: Vec::new(),
+        scopes: token.scopes,
     }))
 }
 
@@ -726,12 +822,31 @@ async fn verify_http(
     let traceparent = cloud::resolve_traceparent(&headers);
 
     // P-03 / Cloud IAM: Authenticate caller strictly BEFORE rate limit, seat checks, and verdict.
-    let caller = match authenticate_request(&state, &headers) {
+    let caller = match authenticate_request(&state, &headers).await {
         Ok(c) => c,
         Err(err) => {
             return err.with_header("traceparent", &traceparent).into_response();
         }
     };
+
+    if let Some(c) = &caller {
+        if !c.scopes.is_empty() && !c.scopes.iter().any(|s| s == "verify:read") {
+            let msg = match locale {
+                arkhe_l10n::Locale::EnUs => "Caller token is missing required scope 'verify:read'.",
+                arkhe_l10n::Locale::PtBr => {
+                    "O token do chamador não possui o escopo obrigatório 'verify:read'."
+                }
+            };
+            return http_error::HttpApiError::with_message(
+                StatusCode::FORBIDDEN,
+                locale,
+                "INSUFFICIENT_SCOPE",
+                msg,
+            )
+            .with_header("traceparent", &traceparent)
+            .into_response();
+        }
+    }
 
     // Enforce per-tenant token-bucket rate limiting BEFORE verdict or metering.
     let mut rate_limit_remaining: Option<u64> = None;
@@ -829,58 +944,84 @@ async fn verify_http(
         }
     }
 
-    // Commercial billing enforcement: permit only `active` or `trialing` tenants.
-    if state.cloud.enforce_billing_status {
-        let billing_tenant = caller
+    // Commercial cloud mode: enforce tenant_billing_accounts.status before verification/metering.
+    // Offline and on-premise deployments without Stripe configuration bypass this completely.
+    let commercial_billing_active = state.cloud.stripe_checkout.is_some()
+        || state.cloud.stripe_billing.is_some()
+        || state.cloud.enforce_billing_status;
+    if commercial_billing_active {
+        let billing_tenant_id = caller
             .as_ref()
             .and_then(|c| c.tenant.clone())
             .or_else(|| request.tenant.clone())
             .or_else(|| authenticated_seat.clone())
-            .or_else(|| header_text(&headers, "x-arkhe-seat"))
-            .unwrap_or_else(|| "default".to_string());
-        let account_status = if let Some(pool) = &state.pool {
-            match cloud::check_tenant_billing_status_db(pool, &billing_tenant).await {
-                Ok(status) => status,
-                Err(err) => {
-                    tracing::error!(
-                        tenant_id = %billing_tenant,
-                        error = %err,
-                        "failed to query tenant_billing_accounts.status under RLS"
-                    );
-                    return http_error::HttpApiError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        locale,
-                        "POSTGRES_UNAVAILABLE",
-                        "verify.error.POSTGRES_UNAVAILABLE",
-                    )
-                    .with_header("traceparent", &traceparent)
-                    .into_response();
+            .or_else(|| header_text(&headers, "x-arkhe-seat"));
+        if let Some(tid) = billing_tenant_id {
+            let account = if let Some(pool) = &state.pool {
+                match billing_api::pg_get_billing_account(pool, &tid).await {
+                    Ok(acc) => acc,
+                    Err(err) => {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({
+                                "error": format!("billing account lookup failed: {err}")
+                            })),
+                        )
+                            .into_response();
+                    }
                 }
+            } else {
+                state
+                    .cloud
+                    .billing_ledger
+                    .as_ref()
+                    .and_then(|ledger| ledger.get_account(&tid))
+            };
+            match account {
+                Some(acc) if matches!(acc.status.as_str(), "active" | "trialing") => {}
+                Some(acc) => {
+                    state
+                        .cloud
+                        .metrics
+                        .billing_rejected_inactive
+                        .fetch_add(1, Ordering::Relaxed);
+                    return (
+                        StatusCode::PAYMENT_REQUIRED,
+                        Json(json!({
+                            "code": "BILLING_ACCOUNT_INACTIVE",
+                            "error": format!("tenant billing account is '{}'; active subscription required", acc.status),
+                            "tenant_id": acc.tenant_id,
+                            "status": acc.status,
+                            "portal_endpoint": "/v1/billing/portal-sessions",
+                            "checkout_endpoint": "/v1/billing/checkout-sessions",
+                        })),
+                    )
+                        .into_response();
+                }
+                None if state.cloud.stripe_checkout.is_some()
+                    || state.cloud.enforce_billing_status =>
+                {
+                    state
+                        .cloud
+                        .metrics
+                        .billing_rejected_inactive
+                        .fetch_add(1, Ordering::Relaxed);
+                    return (
+                        StatusCode::PAYMENT_REQUIRED,
+                        Json(json!({
+                            "code": "BILLING_ACCOUNT_REQUIRED",
+                            "error": "no active billing account found for tenant; complete checkout at POST /v1/billing/checkout-sessions",
+                            "tenant_id": tid,
+                            "portal_endpoint": "/v1/billing/portal-sessions",
+                            "checkout_endpoint": "/v1/billing/checkout-sessions",
+                        })),
+                    )
+                        .into_response();
+                }
+                None => {}
             }
-        } else {
-            state
-                .cloud
-                .billing_ledger
-                .as_ref()
-                .and_then(|ledger| ledger.get_account(&billing_tenant))
-                .map(|acc| acc.status)
-        };
-        if !matches!(account_status.as_deref(), Some("active") | Some("trialing")) {
-            let status_label = account_status.unwrap_or_else(|| "none".to_string());
-            return http_error::HttpApiError::new(
-                StatusCode::PAYMENT_REQUIRED,
-                locale,
-                "BILLING_SUBSCRIPTION_REQUIRED",
-                "verify.error.BILLING_SUBSCRIPTION_REQUIRED",
-            )
-            .with_field("billing_status", json!(status_label))
-            .with_field("portal_endpoint", json!("/v1/billing/portal-sessions"))
-            .with_field("checkout_endpoint", json!("/v1/billing/checkout-sessions"))
-            .with_header("traceparent", &traceparent)
-            .into_response();
         }
     }
-
     let mut verdict = judge_with_rosters_localized(&request, state.tenant_rosters.as_ref(), locale);
     let receipt_bytes = serde_json::to_vec(&request.receipt).unwrap_or_default();
     let digest = hex::encode(Sha256::digest(&receipt_bytes));
@@ -933,7 +1074,9 @@ async fn verify_http(
             }
         },
     };
-    if state.cloud.billing_ledger.is_some() || state.cloud.enforce_billing_status {
+    if state.cloud.billing_ledger.is_some()
+        || (state.pool.is_some() && commercial_billing_active)
+    {
         let seat = header_text(&headers, "x-arkhe-seat")
             .or_else(|| authenticated_seat.clone())
             .unwrap_or_else(|| "default".to_string());
@@ -942,19 +1085,7 @@ async fn verify_http(
             .and_then(|c| c.tenant.clone())
             .or_else(|| request.tenant.clone())
             .unwrap_or_else(|| seat.clone());
-        let idempotency_key = header_text(&headers, "idempotency-key").or_else(|| {
-            if state.cloud.enforce_billing_status {
-                let nanos = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                let prefix = &verdict.receipt_id[..verdict.receipt_id.len().min(16)];
-                Some(format!("auto-{prefix}-{nanos}"))
-            } else {
-                None
-            }
-        });
-        if let Some(key) = idempotency_key {
+        if let Some(key) = header_text(&headers, "idempotency-key") {
             let ev = arkhe_platform::LedgerMeterEvent::new_now(
                 tenant_id,
                 seat,
@@ -962,89 +1093,51 @@ async fn verify_http(
                 verdict.receipt_id.clone(),
                 verdict.overall.clone(),
             );
-            if let Some(pool) = &state.pool {
-                match cloud::record_meter_event_db(pool, &ev).await {
-                    Ok(arkhe_platform::MeterOutcome::Appended) => {
-                        state
-                            .cloud
-                            .metrics
-                            .meter_appended
-                            .fetch_add(1, Ordering::Relaxed);
-                        if let Some(ledger) = &state.cloud.billing_ledger {
-                            let _ = ledger.record_event(ev);
-                        }
-                    }
-                    Ok(arkhe_platform::MeterOutcome::Replay) => {
-                        state
-                            .cloud
-                            .metrics
-                            .meter_replayed
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(cloud::MeterDbError::Conflict(raw)) => {
-                        state
-                            .cloud
-                            .metrics
-                            .meter_conflict
-                            .fetch_add(1, Ordering::Relaxed);
-                        return http_error::HttpApiError::new(
-                            StatusCode::CONFLICT,
-                            locale,
-                            "METER_CONFLICT",
-                            "verify.error.METER_CONFLICT",
-                        )
-                        .with_field("detail", json!(raw))
-                        .with_header("traceparent", &traceparent)
-                        .into_response();
-                    }
-                    Err(cloud::MeterDbError::Database(err)) => {
-                        tracing::error!(error = %err, "failed to persist billing_meter_events under RLS");
-                        return http_error::HttpApiError::new(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            locale,
-                            "POSTGRES_UNAVAILABLE",
-                            "verify.error.POSTGRES_UNAVAILABLE",
-                        )
-                        .with_header("traceparent", &traceparent)
-                        .into_response();
-                    }
+            let outcome = if let Some(pool) = &state.pool {
+                let pg_res = billing_api::pg_record_meter_event(pool, &ev).await;
+                if let (Ok(_), Some(ledger)) = (&pg_res, &state.cloud.billing_ledger) {
+                    let _ = ledger.record_event(ev);
                 }
+                pg_res
             } else if let Some(ledger) = &state.cloud.billing_ledger {
-                match ledger.record_event(ev) {
-                    Ok(arkhe_platform::MeterOutcome::Appended) => {
-                        state
-                            .cloud
-                            .metrics
-                            .meter_appended
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    Ok(arkhe_platform::MeterOutcome::Replay) => {
-                        state
-                            .cloud
-                            .metrics
-                            .meter_replayed
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(error) => {
-                        state
-                            .cloud
-                            .metrics
-                            .meter_conflict
-                            .fetch_add(1, Ordering::Relaxed);
-                        let raw = error.to_string();
-                        let status = if raw.contains("another receipt") {
-                            StatusCode::CONFLICT
-                        } else {
-                            StatusCode::BAD_REQUEST
-                        };
-                        return (
-                            status,
-                            Json(json!({
-                                "error": format!("falha ao registrar medição no ledger de faturamento: {raw}")
-                            })),
-                        )
-                            .into_response();
-                    }
+                ledger.record_event(ev)
+            } else {
+                Ok(arkhe_platform::MeterOutcome::Appended)
+            };
+            match outcome {
+                Ok(arkhe_platform::MeterOutcome::Appended) => {
+                    state
+                        .cloud
+                        .metrics
+                        .meter_appended
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(arkhe_platform::MeterOutcome::Replay) => {
+                    state
+                        .cloud
+                        .metrics
+                        .meter_replayed
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                Err(error) => {
+                    state
+                        .cloud
+                        .metrics
+                        .meter_conflict
+                        .fetch_add(1, Ordering::Relaxed);
+                    let raw = error.to_string();
+                    let status = if raw.contains("another receipt") {
+                        StatusCode::CONFLICT
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    };
+                    return (
+                        status,
+                        Json(json!({
+                            "error": format!("falha ao registrar medição no ledger de faturamento: {raw}")
+                        })),
+                    )
+                        .into_response();
                 }
             }
         }
@@ -1758,6 +1851,16 @@ mod tests {
                 active: true,
             }],
         };
+        let stripe_cfg = arkhe_platform::StripeBillingConfig {
+            stripe_account_id: "acct_live_1".into(),
+            meter_event_name: "arkhe_verify_units".into(),
+            webhook_secret: "whsec_cloud_test_999".into(),
+            currency: "USD".into(),
+            unit_price_minor: 50,
+            webhook_tolerance_seconds: 300,
+            payment_links: BTreeMap::new(),
+            customer_portal_url: None,
+        };
         let state = AppState {
             pool: None,
             platform: None,
@@ -1767,12 +1870,17 @@ mod tests {
             cloud: CloudState {
                 oidc: Some(oidc.clone()),
                 kms_keyring: None,
+                caller_token_signing_seed: None,
                 revocations: Some(Arc::new(arkhe_platform::RevocationList::new())),
                 rate_limiter: Some(Arc::new(
                     arkhe_platform::TenantRateLimiter::new(2, 1).unwrap(),
                 )),
+                stripe_billing: Some(stripe_cfg.clone()),
+                stripe_checkout: None,
+                stripe_client: None,
                 billing_ledger: Some(Arc::new(arkhe_platform::BillingLedger::new())),
                 enforce_billing_status: false,
+                api_keys: Arc::new(ApiKeyStore::new()),
                 metrics: Arc::new(MetricsRegistry::default()),
             },
         };
@@ -1903,19 +2011,45 @@ mod tests {
         .await;
         assert_eq!(sb_revoked, 401);
 
-        // 4. Billing routes are isolated to arkhe-billing-api and must not be mounted here.
-        let (sw_unmounted, _) = raw_http_request(
+        // 4. Stripe webhook settlement: 2 metered units for acme @ 50 minor = 100 minor.
+        let wh_body = serde_json::to_vec(&json!({
+            "id": "evt_live_paid_1",
+            "type": "invoice.paid",
+            "data": {
+                "stripe_invoice_id": "in_live_1",
+                "stripe_customer_id": "cus_acme",
+                "stripe_payment_intent_id": "pi_live_1",
+                "tenant_id": "acme",
+                "currency": "USD",
+                "amount_paid_minor": 100
+            }
+        }))
+        .unwrap();
+        // Bad signature -> 401.
+        let (sw_bad, _) = raw_http_request(
             addr,
             "POST",
             "/v1/billing/webhooks/stripe",
             &[("Stripe-Signature", "t=1,v1=deadbeef")],
-            b"{}",
+            &wh_body,
         )
         .await;
-        assert_eq!(sw_unmounted, 404);
+        assert_eq!(sw_bad, 401);
 
-        let (sp_unmounted, _) = raw_http_request(addr, "GET", "/v1/billing/plans", &[], b"").await;
-        assert_eq!(sp_unmounted, 404);
+        // Valid signature -> 200 with collects_payment: true and status: paid.
+        let sig =
+            arkhe_platform::sign_stripe_webhook_payload(&stripe_cfg.webhook_secret, now, &wh_body);
+        let (sw_ok, tw_ok) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/billing/webhooks/stripe",
+            &[("Stripe-Signature", &sig)],
+            &wh_body,
+        )
+        .await;
+        assert_eq!(sw_ok, 200, "{tw_ok}");
+        assert!(tw_ok.contains("\"collects_payment\":true"), "{tw_ok}");
+        assert!(tw_ok.contains("\"status\":\"paid\""), "{tw_ok}");
 
         // 5. Prometheus /metrics & /readyz report live counters.
         let (sr_ready, tr_ready) = raw_http_request(addr, "GET", "/readyz", &[], b"").await;
@@ -1934,7 +2068,7 @@ mod tests {
             "{tm}"
         );
         assert!(
-            tm.contains("arkhe_billing_meter_events_total{outcome=\"appended\"} 3"),
+            tm.contains("arkhe_stripe_webhooks_total{status=\"accepted\"} 1"),
             "{tm}"
         );
 
@@ -2099,7 +2233,445 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn commercial_billing_enforcement_permits_active_and_trialing_and_returns_402_otherwise() {
+    async fn mint_caller_token_verifies_statelessly_and_revokes_immediately() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("arkhe-mint-http-{stamp}"));
+        emit_gate0(&dir).unwrap();
+
+        let idp_seed = [0x61u8; 32];
+        let idp_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&idp_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let kms_seed = [0x72u8; 32];
+        let kms_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&kms_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        let oidc = arkhe_platform::OidcConfig {
+            schema: arkhe_platform::OIDC_CONFIG_SCHEMA.into(),
+            issuer: "https://idp.arkhe.cloud".into(),
+            audience: "arkhe-verify-api".into(),
+            clock_skew_seconds: 30,
+            jwks: vec![arkhe_platform::JwkEd25519 {
+                kid: "idp-mint".into(),
+                public_key_hex: idp_pub,
+                active: true,
+            }],
+        };
+        let keyring = arkhe_platform::KmsKeyRing {
+            schema: arkhe_platform::KMS_KEYRING_SCHEMA.into(),
+            custody_scope: "operator-auth-only".into(),
+            keys: vec![arkhe_platform::KmsKeyVersion {
+                kid: "kms-active-1".into(),
+                kms_key_arn: "arn:aws:kms:us-east-1:111122223333:key/active-1".into(),
+                public_key_hex: kms_pub,
+                status: arkhe_platform::KmsKeyStatus::Active,
+                created_at: now - 3600,
+                rotates_at: now + 86_400,
+                expires_at: now + 172_800,
+            }],
+        };
+        let state = AppState {
+            pool: None,
+            platform: None,
+            caller_auth: None,
+            tenant_rosters: None,
+            wormgraph: Arc::new(WormGraph::new()),
+            cloud: CloudState {
+                oidc: Some(oidc.clone()),
+                kms_keyring: Some(keyring),
+                caller_token_signing_seed: Some(crate::cloud::OperatorSigningSeed::from_bytes(
+                    kms_seed,
+                )),
+                revocations: Some(Arc::new(arkhe_platform::RevocationList::new())),
+                ..CloudState::default()
+            },
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router_with(state)).await.unwrap();
+        });
+
+        let claims = arkhe_platform::OidcClaims {
+            iss: oidc.issuer.clone(),
+            aud: oidc.audience.clone(),
+            sub: "dev-user".into(),
+            jti: "jti-dev-1".into(),
+            iat: now - 10,
+            nbf: Some(now - 10),
+            exp: now + 600,
+            tenant: "acme".into(),
+            seat: "prod-core-01".into(),
+            roles: vec!["developer".into()],
+        };
+        let oidc_bearer = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-mint", &claims, idp_seed).unwrap()
+        );
+
+        // 1. Unauthenticated mint fails with 401.
+        let mint_payload = serde_json::to_vec(&json!({
+            "seat": "prod-core-01",
+            "subject": "agent-verifier-ci",
+            "scopes": ["verify:read"],
+            "ttl_seconds": 3600
+        }))
+        .unwrap();
+        let (s_unauth, _) =
+            raw_http_request(addr, "POST", "/v1/auth/tokens", &[], &mint_payload).await;
+        assert_eq!(s_unauth, 401);
+
+        // 2. TTL > 24h fails with 400.
+        let bad_ttl_payload = serde_json::to_vec(&json!({
+            "seat": "prod-core-01",
+            "subject": "agent-verifier-ci",
+            "ttl_seconds": 90_000
+        }))
+        .unwrap();
+        let (s_ttl, _) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/tokens",
+            &[("Authorization", &oidc_bearer)],
+            &bad_ttl_payload,
+        )
+        .await;
+        assert_eq!(s_ttl, 400);
+
+        // 3. Valid OIDC caller mints a short-lived CallerToken -> 201 Created.
+        let (s_mint, raw_mint) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/tokens",
+            &[("Authorization", &oidc_bearer)],
+            &mint_payload,
+        )
+        .await;
+        assert_eq!(s_mint, 201, "{raw_mint}");
+        let minted: Value =
+            serde_json::from_str(raw_mint.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(minted["kid"], "kms-active-1");
+        assert_eq!(minted["seat"], "prod-core-01");
+        assert_eq!(minted["scopes"], json!(["verify:read"]));
+        let minted_bearer = format!("Bearer {}", minted["token"].as_str().unwrap());
+        let nonce = minted["nonce"].as_str().unwrap().to_string();
+        let expires_at = minted["expires_at"].as_i64().unwrap();
+
+        // 4. Minted CallerToken authenticates statelessly against POST /v1/verify -> 200 PASS.
+        let receipt: Value = arkhe_flow::read_json(&dir.join("admission.json")).unwrap();
+        let trust: Value = arkhe_flow::read_json(&dir.join("trust.json")).unwrap();
+        let verify_payload = serde_json::to_vec(&json!({
+            "receipt": receipt,
+            "trust": trust,
+            "expect_purpose": GATE0_PURPOSE,
+            "subject_sha256": sha256_hex(GATE0_SUBJECT),
+            "policy_sha256": sha256_hex(&policy_bytes()),
+        }))
+        .unwrap();
+        let (s_verify, raw_verify) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[("Authorization", &minted_bearer)],
+            &verify_payload,
+        )
+        .await;
+        assert_eq!(s_verify, 200, "{raw_verify}");
+        assert!(raw_verify.contains("\"overall\":\"PASS\""), "{raw_verify}");
+
+        // 5. Token with only billing:read scope is rejected on /v1/verify with 403 INSUFFICIENT_SCOPE.
+        let billing_only = serde_json::to_vec(&json!({
+            "seat": "prod-core-01",
+            "subject": "billing-reporter",
+            "scopes": ["billing:read"],
+            "ttl_seconds": 900
+        }))
+        .unwrap();
+        let (s_bm, raw_bm) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/tokens",
+            &[("Authorization", &oidc_bearer)],
+            &billing_only,
+        )
+        .await;
+        assert_eq!(s_bm, 201, "{raw_bm}");
+        let bm_json: Value =
+            serde_json::from_str(raw_bm.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let bm_bearer = format!("Bearer {}", bm_json["token"].as_str().unwrap());
+        let (s_forbid, raw_forbid) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[("Authorization", &bm_bearer)],
+            &verify_payload,
+        )
+        .await;
+        assert_eq!(s_forbid, 403, "{raw_forbid}");
+        assert!(raw_forbid.contains("INSUFFICIENT_SCOPE"), "{raw_forbid}");
+
+        // 6. Revoking minted token nonce causes subsequent /v1/verify to fail with 401 TOKEN_REVOKED.
+        let revoke_body = serde_json::to_vec(&json!({
+            "token_id": nonce,
+            "expires_at": expires_at,
+        }))
+        .unwrap();
+        let (s_rev, raw_rev) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/revoke",
+            &[("Authorization", &oidc_bearer)],
+            &revoke_body,
+        )
+        .await;
+        assert_eq!(s_rev, 200, "{raw_rev}");
+
+        let (s_after, raw_after) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[("Authorization", &minted_bearer)],
+            &verify_payload,
+        )
+        .await;
+        assert_eq!(s_after, 401, "{raw_after}");
+        assert!(raw_after.contains("TOKEN_REVOKED"), "{raw_after}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn mounted_dynamic_billing_api_routes_serve_plans_account_checkout_and_portal() {
+        struct MockStripeClient;
+        impl StripeApiClient for MockStripeClient {
+            fn create_customer<'a>(
+                &'a self,
+                tenant_id: &'a str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = anyhow::Result<billing_api::StripeCustomer>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                let id = format!("cus_{tenant_id}");
+                Box::pin(async move { Ok(billing_api::StripeCustomer { id }) })
+            }
+
+            fn create_checkout_session<'a>(
+                &'a self,
+                params: billing_api::CreateCheckoutParams,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = anyhow::Result<billing_api::StripeCheckoutSession>,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async move {
+                    Ok(billing_api::StripeCheckoutSession {
+                        id: format!("cs_{}_{}", params.tenant_id, params.plan_tier),
+                        url: format!(
+                            "https://checkout.stripe.com/c/pay/cs_{}_{}",
+                            params.tenant_id, params.plan_tier
+                        ),
+                    })
+                })
+            }
+
+            fn create_portal_session<'a>(
+                &'a self,
+                customer_id: &'a str,
+                _return_url: &'a str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = anyhow::Result<billing_api::StripePortalSession>,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                let id = format!("bps_{customer_id}");
+                let url = format!("https://billing.stripe.com/p/session/{customer_id}");
+                Box::pin(async move { Ok(billing_api::StripePortalSession { id, url }) })
+            }
+
+            fn send_meter_event<'a>(
+                &'a self,
+                payload: &'a arkhe_platform::StripeUsagePayload,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<String, billing_api::StripeApiError>,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                let id = format!("mtr_{}", payload.identifier);
+                Box::pin(async move { Ok(id) })
+            }
+        }
+
+        let idp_seed = [0x42u8; 32];
+        let idp_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&idp_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let oidc = arkhe_platform::OidcConfig {
+            schema: arkhe_platform::OIDC_CONFIG_SCHEMA.into(),
+            issuer: "https://idp.arkhe.example".into(),
+            audience: "arkhe-cloud".into(),
+            clock_skew_seconds: 60,
+            jwks: vec![arkhe_platform::JwkEd25519 {
+                kid: "idp-billing".into(),
+                public_key_hex: idp_pub,
+                active: true,
+            }],
+        };
+
+        let checkout_cfg = arkhe_platform::StripeCheckoutConfig {
+            secret_key: "sk_test_mock".into(),
+            api_base_url: "https://api.stripe.com".into(),
+            allowed_redirect_origins: vec!["https://intra.arkhe.example".into()],
+            starter_price_id: "price_starter_test".into(),
+            pro_price_id: "price_pro_test".into(),
+            enterprise_price_id: "price_enterprise_test".into(),
+        };
+
+        let state = AppState {
+            cloud: CloudState {
+                oidc: Some(oidc.clone()),
+                stripe_checkout: Some(checkout_cfg),
+                stripe_client: Some(Arc::new(MockStripeClient)),
+                billing_ledger: Some(Arc::new(arkhe_platform::BillingLedger::new())),
+                metrics: Arc::new(MetricsRegistry::default()),
+                ..CloudState::default()
+            },
+            ..AppState::default()
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router_with(state)).await.unwrap();
+        });
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let claims = arkhe_platform::OidcClaims {
+            iss: oidc.issuer.clone(),
+            aud: oidc.audience.clone(),
+            sub: "svc-acme".into(),
+            jti: "jti-billing-1".into(),
+            iat: now - 10,
+            nbf: Some(now - 10),
+            exp: now + 600,
+            tenant: "acme".into(),
+            seat: "acme-prod".into(),
+            roles: vec!["owner".into()],
+        };
+        let jwt = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-billing", &claims, idp_seed).unwrap()
+        );
+
+        // 1. GET /v1/billing/plans returns dynamic catalog
+        let (sp, tp) = raw_http_request(addr, "GET", "/v1/billing/plans", &[], b"").await;
+        assert_eq!(sp, 200, "{tp}");
+        assert!(tp.contains("\"starter\""), "{tp}");
+        assert!(tp.contains("\"pro\""), "{tp}");
+
+        // 2. GET /v1/billing/account before checkout returns 404
+        let (sa0, ta0) = raw_http_request(
+            addr,
+            "GET",
+            "/v1/billing/account",
+            &[("Authorization", &jwt)],
+            b"",
+        )
+        .await;
+        assert_eq!(sa0, 404, "{ta0}");
+
+        // 3. POST /v1/billing/checkout-sessions creates customer + checkout session
+        let checkout_body = serde_json::to_vec(&json!({
+            "plan_tier": "pro",
+            "success_url": "https://intra.arkhe.example/faturamento?billing=success",
+            "cancel_url": "https://intra.arkhe.example/faturamento?billing=canceled"
+        }))
+        .unwrap();
+        let (sc, tc) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/billing/checkout-sessions",
+            &[("Authorization", &jwt)],
+            &checkout_body,
+        )
+        .await;
+        assert_eq!(sc, 200, "{tc}");
+        assert!(tc.contains("\"session_id\":\"cs_acme_pro\""), "{tc}");
+        assert!(tc.contains("\"stripe_customer_id\":\"cus_acme\""), "{tc}");
+
+        // 4. GET /v1/billing/account now returns persisted tenant billing account
+        let (sa1, ta1) = raw_http_request(
+            addr,
+            "GET",
+            "/v1/billing/account",
+            &[("Authorization", &jwt)],
+            b"",
+        )
+        .await;
+        assert_eq!(sa1, 200, "{ta1}");
+        assert!(ta1.contains("\"tenant_id\":\"acme\""), "{ta1}");
+        assert!(ta1.contains("\"stripe_customer_id\":\"cus_acme\""), "{ta1}");
+
+        // 5. POST /v1/billing/portal-sessions returns dynamic portal session URL
+        let portal_body = serde_json::to_vec(&json!({
+            "return_url": "https://intra.arkhe.example/faturamento"
+        }))
+        .unwrap();
+        let (spo, tpo) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/billing/portal-sessions",
+            &[("Authorization", &jwt)],
+            &portal_body,
+        )
+        .await;
+        assert_eq!(spo, 200, "{tpo}");
+        assert!(
+            tpo.contains("https://billing.stripe.com/p/session/cus_acme"),
+            "{tpo}"
+        );
+    }
+
+    #[test]
+    fn advisory_lock_key_is_deterministic_and_distinct_per_tenant() {
+        let k1 = billing_api::advisory_lock_key_for_tenant("acme");
+        let k2 = billing_api::advisory_lock_key_for_tenant("acme");
+        let k3 = billing_api::advisory_lock_key_for_tenant("beta");
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+    }
+
+    #[tokio::test]
+    async fn enforce_billing_status_permits_active_and_trialing_and_returns_402_otherwise() {
         let ledger = Arc::new(arkhe_platform::BillingLedger::new());
         for (tenant, status) in [
             ("tenant-active", "active"),
@@ -2141,55 +2713,53 @@ mod tests {
         }))
         .unwrap();
 
-        let post_verify = |tenant: &str, idem: &str| {
-            let payload = payload.clone();
-            let tenant = tenant.to_string();
-            let idem = idem.to_string();
-            async move {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-                let req = format!(
-                    "POST /v1/verify HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-Arkhe-Seat: {tenant}\r\nIdempotency-Key: {idem}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    payload.len()
-                );
-                stream.write_all(req.as_bytes()).await.unwrap();
-                stream.write_all(&payload).await.unwrap();
-                let mut resp = Vec::new();
-                stream.read_to_end(&mut resp).await.unwrap();
-                let text = String::from_utf8(resp).unwrap();
-                let (head, body) = text.split_once("\r\n\r\n").unwrap();
-                let status: u16 = head
-                    .lines()
-                    .next()
-                    .unwrap()
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                let json_body: Value = serde_json::from_str(body.trim()).unwrap();
-                (status, json_body)
-            }
-        };
-
-        // Permitted statuses: active and trialing -> 200
-        let (st_active, _) = post_verify("tenant-active", "idem-active-1").await;
+        let (st_active, _) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[
+                ("X-Arkhe-Seat", "tenant-active"),
+                ("Idempotency-Key", "idem-active-1"),
+            ],
+            &payload,
+        )
+        .await;
         assert_eq!(st_active, 200);
-        let (st_trial, _) = post_verify("tenant-trial", "idem-trial-1").await;
+
+        let (st_trial, _) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[
+                ("X-Arkhe-Seat", "tenant-trial"),
+                ("Idempotency-Key", "idem-trial-1"),
+            ],
+            &payload,
+        )
+        .await;
         assert_eq!(st_trial, 200);
 
-        // Blocked statuses: past_due, unpaid, canceled, and missing -> 402 with portal instructions
-        for (tenant, expected_status) in [
-            ("tenant-pastdue", "past_due"),
-            ("tenant-unpaid", "unpaid"),
-            ("tenant-canceled", "canceled"),
-            ("tenant-missing", "none"),
+        for (tenant, expected_code) in [
+            ("tenant-pastdue", "BILLING_ACCOUNT_INACTIVE"),
+            ("tenant-unpaid", "BILLING_ACCOUNT_INACTIVE"),
+            ("tenant-canceled", "BILLING_ACCOUNT_INACTIVE"),
+            ("tenant-missing", "BILLING_ACCOUNT_REQUIRED"),
         ] {
-            let (st, body) = post_verify(tenant, &format!("idem-{tenant}")).await;
+            let idem = format!("idem-{tenant}");
+            let (st, body) = raw_http_request(
+                addr,
+                "POST",
+                "/v1/verify",
+                &[("X-Arkhe-Seat", tenant), ("Idempotency-Key", &idem)],
+                &payload,
+            )
+            .await;
             assert_eq!(st, 402, "tenant={tenant} body={body}");
-            assert_eq!(body["code"], "BILLING_SUBSCRIPTION_REQUIRED");
-            assert_eq!(body["billing_status"], expected_status);
-            assert_eq!(body["portal_endpoint"], "/v1/billing/portal-sessions");
+            assert!(body.contains(expected_code), "tenant={tenant} body={body}");
+            assert!(
+                body.contains("/v1/billing/portal-sessions"),
+                "tenant={tenant} body={body}"
+            );
         }
     }
 }

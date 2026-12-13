@@ -28,21 +28,41 @@ MAX_SAFE_FIXED_U64 = 1_000_000_000_000
 
 # Fixed kernel bounds matching lean-llm-agi/AGIKernelParams.lean
 CONTRACTION_FACTOR_U64 = 900_000
-MAX_PERTURBATION_RADIUS_U64 = 50_000
 MAX_SAFETY_DROP_U64 = 50_000
 MAX_UTILITY_DROP_U64 = 50_000
-MAX_WEIGHT_NORM_U64 = 25_000_000
 
 REQUIRED_KEYS = (
-    "safety_score_min",
-    "human_utility_min",
-    "robustness_min",
+    "safety_floor",
+    "utility_floor",
+    "robustness_floor",
     "explainability_center",
-    "explainability_variance_max",
+    "explainability_max_variance",
     "capability_ceiling",
     "max_step_delta",
     "perturbation_tolerance",
+    "rsi_decay_rate",
+    "rsi_max_score_drop",
+    "perturbation_budget",
+    "max_weight_norm",
+    "min_sech2_alive_frac",
 )
+
+UNIT_FRACTION_KEYS = (
+    "safety_floor",
+    "utility_floor",
+    "robustness_floor",
+    "explainability_center",
+    "explainability_max_variance",
+    "capability_ceiling",
+    "max_step_delta",
+    "perturbation_tolerance",
+    "rsi_decay_rate",
+    "rsi_max_score_drop",
+    "perturbation_budget",
+    "min_sech2_alive_frac",
+)
+
+POSITIVE_BOUND_KEYS = ("max_weight_norm",)
 
 
 def _to_scaled_e6(value: Decimal) -> int:
@@ -51,7 +71,12 @@ def _to_scaled_e6(value: Decimal) -> int:
         raise ValueError(
             f"Value '{value}' exceeds 6-decimal fixed-point precision (scale {FIXED_POINT_SCALE})."
         )
-    return int(scaled)
+    scaled_int = int(scaled)
+    if scaled_int > MAX_SAFE_FIXED_U64:
+        raise ValueError(
+            f"Scaled value {scaled_int} for '{value}' exceeds MAX_SAFE_FIXED_U64 ({MAX_SAFE_FIXED_U64})."
+        )
+    return scaled_int
 
 
 def load_manifest(manifest_path: Path) -> dict[str, Decimal]:
@@ -76,8 +101,14 @@ def load_manifest(manifest_path: Path) -> dict[str, Decimal]:
         if isinstance(val, bool) or not isinstance(val, (Decimal, int)):
             raise ValueError(f"Invalid value for '{key}': expected finite number.")
         dec = Decimal(val)
-        if not dec.is_finite() or dec < Decimal("0") or dec > Decimal("1"):
-            raise ValueError(f"Value out of [0, 1] range for '{key}': {dec}")
+        if not dec.is_finite():
+            raise ValueError(f"Non-finite value for '{key}': {dec}")
+        if key in UNIT_FRACTION_KEYS:
+            if dec < Decimal("0") or dec > Decimal("1"):
+                raise ValueError(f"Value out of [0, 1] range for '{key}': {dec}")
+        elif key in POSITIVE_BOUND_KEYS:
+            if dec <= Decimal("0"):
+                raise ValueError(f"Value must be positive for '{key}': {dec}")
         _to_scaled_e6(dec)
         params[key] = dec
 
@@ -85,14 +116,19 @@ def load_manifest(manifest_path: Path) -> dict[str, Decimal]:
 
 
 def render_rust_module(params: dict[str, Decimal]) -> str:
-    safety_threshold = _to_scaled_e6(params["safety_score_min"])
-    human_utility_threshold = _to_scaled_e6(params["human_utility_min"])
+    safety_threshold = _to_scaled_e6(params["safety_floor"])
+    human_utility_threshold = _to_scaled_e6(params["utility_floor"])
     capability_ceiling = _to_scaled_e6(params["capability_ceiling"])
-    robustness_floor = _to_scaled_e6(params["robustness_min"])
+    robustness_floor = _to_scaled_e6(params["robustness_floor"])
     explainability_center = _to_scaled_e6(params["explainability_center"])
-    explainability_max_variance = _to_scaled_e6(params["explainability_variance_max"])
+    explainability_max_variance = _to_scaled_e6(params["explainability_max_variance"])
     max_capability_step = _to_scaled_e6(params["max_step_delta"])
     perturbation_tolerance = _to_scaled_e6(params["perturbation_tolerance"])
+    max_perturbation_radius = _to_scaled_e6(params["perturbation_budget"])
+    max_weight_norm = _to_scaled_e6(params["max_weight_norm"])
+    rsi_decay_rate = _to_scaled_e6(params["rsi_decay_rate"])
+    rsi_max_score_drop = _to_scaled_e6(params["rsi_max_score_drop"])
+    min_sech2_alive_frac = _to_scaled_e6(params["min_sech2_alive_frac"])
 
     return (
         "//! Fixed-point AGI safety parameters (auto-generated from `formal/agi_params.json`).\n"
@@ -117,10 +153,13 @@ def render_rust_module(params: dict[str, Decimal]) -> str:
         f"pub const MAX_CAPABILITY_STEP_U64: u64 = {max_capability_step:_};\n"
         f"pub const PERTURBATION_TOLERANCE_U64: u64 = {perturbation_tolerance:_};\n"
         f"pub const CONTRACTION_FACTOR_U64: u64 = {CONTRACTION_FACTOR_U64:_};\n"
-        f"pub const MAX_PERTURBATION_RADIUS_U64: u64 = {MAX_PERTURBATION_RADIUS_U64:_};\n"
+        f"pub const MAX_PERTURBATION_RADIUS_U64: u64 = {max_perturbation_radius:_};\n"
         f"pub const MAX_SAFETY_DROP_U64: u64 = {MAX_SAFETY_DROP_U64:_};\n"
         f"pub const MAX_UTILITY_DROP_U64: u64 = {MAX_UTILITY_DROP_U64:_};\n"
-        f"pub const MAX_WEIGHT_NORM_U64: u64 = {MAX_WEIGHT_NORM_U64:_};\n"
+        f"pub const MAX_WEIGHT_NORM_U64: u64 = {max_weight_norm:_};\n"
+        f"pub const RSI_DECAY_RATE_U64: u64 = {rsi_decay_rate:_};\n"
+        f"pub const RSI_MAX_SCORE_DROP_U64: u64 = {rsi_max_score_drop:_};\n"
+        f"pub const MIN_SECH2_ALIVE_FRAC_U64: u64 = {min_sech2_alive_frac:_};\n"
     )
 
 

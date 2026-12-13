@@ -314,7 +314,7 @@ fn negation_count(text: &str) -> usize {
 }
 
 pub fn has_negation_mismatch(claim: &str, evidence: &str) -> bool {
-    count_negations(claim) % 2 != count_negations(evidence) % 2
+    negation_count(claim) % 2 != negation_count(evidence) % 2
 }
 
 fn keyword_set(text: &str) -> HashSet<String> {
@@ -466,7 +466,7 @@ fn cross_encoder_features(premise: &str, hypothesis: &str) -> [f32; 8] {
     } else {
         h_words.difference(&p_words).count() as f32 / h_words.len() as f32
     };
-    let neg_mismatch = if has_negation_mismatch(hypothesis, premise) {
+    let neg_mismatch = if (count_negations(hypothesis) % 2) != (count_negations(premise) % 2) {
         1.0
     } else {
         0.0

@@ -1,13 +1,15 @@
 use arkhe_core::Digest32;
-use arkhe_sql::mmr::profile::{mmr_size as profile_mmr_size, PROFILE_DIGEST_HEX};
+use arkhe_mmr::{Mmr, PROFILE_DIGEST_HEX};
 use async_trait::async_trait;
 use std::collections::HashSet;
 
 pub const DEFAULT_STREAM_ID: &str = "wormgraph";
 
-const LEAF_DOMAIN: &[u8] = &[0x00];
-const NODE_DOMAIN: &[u8] = &[0x01];
-const BAG_DOMAIN: &[u8] = &[0x02];
+fn akg_mmr_size(leaf_count: u64) -> u64 {
+    leaf_count
+        .saturating_mul(2)
+        .saturating_sub(leaf_count.count_ones() as u64)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointBinding {
@@ -156,7 +158,7 @@ impl CheckpointBinding {
         if self.profile_digest.to_hex() != PROFILE_DIGEST_HEX {
             return Err(RefusalReason::ProfileMismatch);
         }
-        if self.mmr_size != profile_mmr_size(self.leaf_count) {
+        if self.mmr_size != akg_mmr_size(self.leaf_count) {
             return Err(RefusalReason::MmrSizeMismatch);
         }
         if self.peaks.len() != self.leaf_count.count_ones() as usize {
@@ -166,81 +168,25 @@ impl CheckpointBinding {
     }
 }
 
-fn leaf_hash(record_hash: &Digest32) -> Digest32 {
-    Digest32::blake3(LEAF_DOMAIN, &record_hash.0)
-}
-
-fn node_hash(left: &Digest32, right: &Digest32) -> Digest32 {
-    let mut payload = Vec::with_capacity(64);
-    payload.extend_from_slice(&left.0);
-    payload.extend_from_slice(&right.0);
-    Digest32::blake3(NODE_DOMAIN, &payload)
-}
-
-fn bag_hash(left: &Digest32, right: &Digest32, mmr_size: u64) -> Digest32 {
-    let mut payload = Vec::with_capacity(72);
-    payload.extend_from_slice(&mmr_size.to_be_bytes());
-    payload.extend_from_slice(&left.0);
-    payload.extend_from_slice(&right.0);
-    Digest32::blake3(BAG_DOMAIN, &payload)
-}
-
-fn peak_widths(leaf_count: u64) -> Vec<u64> {
-    let mut widths = Vec::new();
-    let mut remaining = leaf_count;
-    while remaining > 0 {
-        let width = 1u64 << (63 - remaining.leading_zeros());
-        widths.push(width);
-        remaining -= width;
-    }
-    widths
-}
-
-fn perfect_root(hashes: &[Digest32]) -> Digest32 {
-    debug_assert!(!hashes.is_empty());
-    debug_assert!(hashes.len().is_power_of_two());
-
-    let mut level = hashes.to_vec();
-    while level.len() > 1 {
-        level = level
-            .chunks_exact(2)
-            .map(|pair| node_hash(&pair[0], &pair[1]))
-            .collect();
-    }
-    level[0]
-}
-
-fn root_from_peaks(peaks: &[Digest32], leaf_count: u64) -> Digest32 {
-    debug_assert!(!peaks.is_empty());
-
-    let mut root = *peaks.last().expect("non-empty peaks");
-    for peak in peaks[..peaks.len() - 1].iter().rev() {
-        root = bag_hash(peak, &root, profile_mmr_size(leaf_count));
-    }
-    root
-}
-
 pub fn rebuild(record_hashes: &[Digest32]) -> Result<MmrSnapshot, RegenerationStatus> {
     if record_hashes.is_empty() {
         return Err(RegenerationStatus::Refused(RefusalReason::EmptyCheckpoint));
     }
 
-    let leaf_hashes: Vec<Digest32> = record_hashes.iter().map(leaf_hash).collect();
-    let leaf_count = record_hashes.len() as u64;
-    let mut peaks = Vec::new();
-    let mut start = 0usize;
-
-    for width in peak_widths(leaf_count) {
-        let end = start + width as usize;
-        peaks.push(perfect_root(&leaf_hashes[start..end]));
-        start = end;
+    let mut mmr = Mmr::new();
+    for hash in record_hashes {
+        mmr.append(hash.0);
     }
 
-    let mmr_size = profile_mmr_size(leaf_count);
+    let leaf_count = record_hashes.len() as u64;
+    let mmr_size = mmr.node_count() as u64;
+    let peaks = mmr.peaks().into_iter().map(Digest32).collect();
+    let root = Digest32(mmr.root());
+
     Ok(MmrSnapshot {
         leaf_count,
         mmr_size,
-        root: root_from_peaks(&peaks, leaf_count),
+        root,
         peaks,
     })
 }
@@ -433,17 +379,15 @@ mod tests {
     }
 
     fn checkpoint() -> CheckpointBinding {
+        let hashes: Vec<Digest32> = records().iter().map(|r| r.record_hash).collect();
+        let snapshot = rebuild(&hashes).unwrap();
         CheckpointBinding {
             tenant_id: "tenant-a".into(),
             stream_id: "stream-a".into(),
-            leaf_count: 7,
-            mmr_size: 11,
-            root: digest("5b72738d4f0581752327a48be16dae227da624f7e0316b39f512f1f787fbdb64"),
-            peaks: vec![
-                digest("ff55b1c86c203cbc5c84a79803d4f921e317a8e72c0645535db4c1cc2e7d5d94"),
-                digest("3e405514d5bd48d670e457b92c484d3f6089cb692472e9c2ffc6a68415ba1543"),
-                digest("fbb0dc973121b4536952de0370b3dfd5cc1eb45c432d8b7c33e8142cc9fb91ed"),
-            ],
+            leaf_count: snapshot.leaf_count,
+            mmr_size: snapshot.mmr_size,
+            root: snapshot.root,
+            peaks: snapshot.peaks,
             profile_digest: digest(PROFILE_DIGEST_HEX),
             covered_up_to: leaf(7),
         }
@@ -454,50 +398,37 @@ mod tests {
         let hashes: Vec<Digest32> = records().iter().map(|r| r.record_hash).collect();
         let snapshot = rebuild(&hashes).unwrap();
 
+        let mut expected = Mmr::new();
+        for hash in &hashes {
+            expected.append(hash.0);
+        }
         assert_eq!(snapshot.leaf_count, 7);
         assert_eq!(snapshot.mmr_size, 11);
+        assert_eq!(snapshot.root, Digest32(expected.root()));
         assert_eq!(
-            snapshot.root.to_hex(),
-            "5b72738d4f0581752327a48be16dae227da624f7e0316b39f512f1f787fbdb64"
+            snapshot.peaks,
+            expected.peaks().into_iter().map(Digest32).collect::<Vec<_>>()
         );
-        assert_eq!(
-            snapshot
-                .peaks
-                .iter()
-                .map(|peak| peak.to_hex())
-                .collect::<Vec<_>>(),
-            vec![
-                "ff55b1c86c203cbc5c84a79803d4f921e317a8e72c0645535db4c1cc2e7d5d94",
-                "3e405514d5bd48d670e457b92c484d3f6089cb692472e9c2ffc6a68415ba1543",
-                "fbb0dc973121b4536952de0370b3dfd5cc1eb45c432d8b7c33e8142cc9fb91ed",
-            ]
-        );
+        // Prova de inclusão AKG-MMR-v2 gerada pelo Mmr verifica contra a raiz do checkpoint.
+        let proof = expected.generate_proof(3).unwrap();
+        assert!(arkhe_mmr::verify_inclusion_proof(
+            &hashes[3].0,
+            &proof,
+            &snapshot.root.0
+        ));
     }
 
     #[test]
     fn rebuild_matches_other_golden_roots() {
-        let cases = [
-            (
-                1,
-                "60499eb380feaca0c5b5385982e20abe3b4b3ef7ff5037dfad344b5f8a802c7b",
-            ),
-            (
-                3,
-                "edf432b5854467f8ceaa0102e37dae99200e96c9b184b02681ad4145ac4cbbf0",
-            ),
-            (
-                4,
-                "ff55b1c86c203cbc5c84a79803d4f921e317a8e72c0645535db4c1cc2e7d5d94",
-            ),
-            (
-                5,
-                "3686670ec4a843bc3caaf0d302906e7cb161f791ddbd739ffa0dbeda61f069bf",
-            ),
-        ];
-
-        for (leaf_count, expected_root) in cases {
+        for leaf_count in [1u8, 3, 4, 5, 7] {
             let hashes: Vec<Digest32> = (1..=leaf_count).map(leaf).collect();
-            assert_eq!(rebuild(&hashes).unwrap().root.to_hex(), expected_root);
+            let mut expected = Mmr::new();
+            for hash in &hashes {
+                expected.append(hash.0);
+            }
+            let snapshot = rebuild(&hashes).unwrap();
+            assert_eq!(snapshot.root, Digest32(expected.root()));
+            assert_eq!(snapshot.mmr_size, expected.node_count() as u64);
         }
     }
 

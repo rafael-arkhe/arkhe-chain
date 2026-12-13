@@ -5,7 +5,10 @@ pub async fn run(pool: &PgPool) -> anyhow::Result<()> {
         r#"
         SELECT count(*)
         FROM pg_roles
-        WHERE rolname IN ('arkhe_append','arkhe_read','arkhe_operations')
+        WHERE rolname IN (
+          'arkhe_append','arkhe_read','arkhe_operations',
+          'arkhe_broker','arkhe_broker_enqueue','arkhe_broker_execute'
+        )
           AND (rolsuper OR rolbypassrls)
         "#,
     )
@@ -26,7 +29,10 @@ pub async fn run(pool: &PgPool) -> anyhow::Result<()> {
             'work_objects','wormgraph_records','operation_journal','bugbounty_operational_log','worker_receipts','manual_reconciliation_requests',
             'memo_observation_packages',
             'broker_dispatches','broker_authenticated_nonces','broker_closed_mandates',
-            'broker_global_kill_switch','broker_kill_switch_audit'
+            'broker_global_kill_switch','broker_kill_switch_audit',
+            'broker_admissions','broker_daemon_dispatches','broker_execution_events','broker_reconciliation_escalations',
+            'broker_dispatch','broker_closed_consumption','broker_authenticated_consumption',
+            'pg_broker_global_kill_switch','pg_broker_kill_switch_audit'
           )
           AND (NOT c.relrowsecurity OR NOT c.relforcerowsecurity)
         "#,

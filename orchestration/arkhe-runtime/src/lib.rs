@@ -37,6 +37,7 @@ pub mod governed_gateway;
 pub mod http_error;
 pub mod http_routes;
 pub mod http_telemetry;
+pub mod key_custody;
 pub mod lean_bridge;
 pub mod pg_broker;
 pub mod policy;
@@ -405,7 +406,7 @@ impl<R: PolicyResolver> Runtime<R> {
 
         // Layer 3: Containment (`Gate::decide` + `ContainmentGate`).
         let authorization_ref = match self
-            .authorize_protected_work_with_formal(
+            .authorize_protected_work(
                 store,
                 intent,
                 admitted_analysis,

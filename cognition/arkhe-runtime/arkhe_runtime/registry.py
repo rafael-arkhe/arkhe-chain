@@ -10,7 +10,7 @@ class RestorableLayer(Protocol):
     """Protocol for registered layer plugins that support state capture and restoration."""
 
     def capture_state(self) -> Any:
-        """Captures and returns the layer's current live state."""
+        """Captures the current live state of the layer for checkpointing and verification."""
         ...
 
     def restore_state(self, state: Any) -> None:
@@ -75,13 +75,29 @@ class Registry:
             raise KeyError(f"Plugin '{name}' not found in registry.")
         return self._plugins[name]
 
-    def capture_layers(self, layer_names: Iterable[str]) -> Dict[str, Any]:
+    def has_layer(self, name: str) -> bool:
+        """Returns True if a plugin with the given name is registered."""
+        return name in self._plugins
+
+    def layer_names(self) -> tuple[str, ...]:
+        """Returns sorted names of all registered plugins."""
+        return tuple(sorted(self._plugins.keys()))
+
+    def capture_layers(
+        self, layer_names: Iterable[str] | None = None
+    ) -> Dict[str, Any]:
         """
         Validates all target plugins implement RestorableLayer and returns a
-        deep-copied snapshot of their current live states.
+        deep-copied snapshot of their current live states. Defaults to all
+        registered plugins when layer_names is None.
         """
+        names = (
+            list(layer_names)
+            if layer_names is not None
+            else list(self.layer_names())
+        )
         targets: list[tuple[str, RestorableLayer]] = []
-        for layer_name in layer_names:
+        for layer_name in names:
             plugin = self.resolve(layer_name)
             if not isinstance(plugin, RestorableLayer):
                 raise TypeError(
