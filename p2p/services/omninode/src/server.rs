@@ -16,6 +16,43 @@ use crate::storage::ChunkStorage;
 /// Limite máximo de bytes por requisição JSON-line recebida via TCP.
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
+/// Capacidade padrão do canal limitado `mpsc` do ator de commit.
+const DEFAULT_COMMIT_CHANNEL_CAPACITY: usize = 256;
+
+fn default_max_concurrent_verifications() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().saturating_mul(2))
+        .unwrap_or(8)
+        .clamp(4, 64)
+}
+
+/// Configuração de concorrência e limites de canal do `OmniNodeServer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OmniNodeConfig {
+    /// Número máximo de verificações TEE/ZKML/AFiR simultâneas permitidas pelo semáforo.
+    pub max_concurrent_verifications: usize,
+    /// Capacidade máxima do canal limitado `mpsc` enviado ao ator de commit.
+    pub commit_channel_capacity: usize,
+}
+
+impl Default for OmniNodeConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_verifications: default_max_concurrent_verifications(),
+            commit_channel_capacity: DEFAULT_COMMIT_CHANNEL_CAPACITY,
+        }
+    }
+}
+
+impl OmniNodeConfig {
+    fn normalized(self) -> Self {
+        Self {
+            max_concurrent_verifications: self.max_concurrent_verifications.max(1),
+            commit_channel_capacity: self.commit_channel_capacity.max(1),
+        }
+    }
+}
+
 /// Requisições suportadas pelo servidor TCP assíncrono do `omninode`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -58,6 +95,101 @@ pub enum OmniNodeResponse {
     },
 }
 
+enum CommitActorCommand {
+    PreviewNextRoot {
+        input_digest: Digest32,
+        output_digest: Digest32,
+        reply: oneshot::Sender<(Digest32, usize)>,
+    },
+    Commit {
+        session_id: String,
+        input_digest: Digest32,
+        output_digest: Digest32,
+        expected_chain_len: usize,
+        artifact: Box<VerifiedProofArtifact>,
+        reply: oneshot::Sender<Result<RoutedInferenceEnvelope, RoutingError>>,
+    },
+}
+
+struct CommitActorHandle {
+    cmd_tx: mpsc::Sender<CommitActorCommand>,
+    shutdown_tx: watch::Sender<bool>,
+    task_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl CommitActorHandle {
+    async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        let handle = self.task_handle.lock().await.take();
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for CommitActorHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+async fn run_commit_actor(
+    mut router: SemanticInferenceRouter,
+    mut cmd_rx: mpsc::Receiver<CommitActorCommand>,
+    snapshot_tx: watch::Sender<(Digest32, usize)>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let _ = snapshot_tx.send((router.current_inference_root(), router.chain_len()));
+
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(CommitActorCommand::PreviewNextRoot {
+                        input_digest,
+                        output_digest,
+                        reply,
+                    }) => {
+                        let root = router.preview_next_root(input_digest, output_digest);
+                        let len = router.chain_len();
+                        let _ = reply.send((root, len));
+                    }
+                    Some(CommitActorCommand::Commit {
+                        session_id,
+                        input_digest,
+                        output_digest,
+                        expected_chain_len,
+                        artifact,
+                        reply,
+                    }) => {
+                        let result = router.commit_verified_artifact(
+                            &session_id,
+                            input_digest,
+                            output_digest,
+                            expected_chain_len,
+                            *artifact,
+                        );
+                        if result.is_ok() {
+                            let _ = snapshot_tx.send((
+                                router.current_inference_root(),
+                                router.chain_len(),
+                            ));
+                        }
+                        let _ = reply.send(result);
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct OmniNodeServer {
     pub node_id: String,
@@ -73,12 +205,47 @@ impl OmniNodeServer {
     }
 
     pub fn with_router(storage: ChunkStorage, port: u16, router: SemanticInferenceRouter) -> Self {
+        Self::with_router_and_config(storage, port, router, OmniNodeConfig::default())
+    }
+
+    /// Inicializa o servidor com limites configuráveis de semáforo de verificação e canal de commit.
+    pub fn with_router_and_config(
+        storage: ChunkStorage,
+        port: u16,
+        router: SemanticInferenceRouter,
+        config: OmniNodeConfig,
+    ) -> Self {
+        let config = config.normalized();
+        let verification_ctx = router.verification_context();
+        let initial_snapshot = (router.current_inference_root(), router.chain_len());
+        let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
+        let (cmd_tx, cmd_rx) = mpsc::channel(config.commit_channel_capacity);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let task_handle = tokio::spawn(run_commit_actor(router, cmd_rx, snapshot_tx, shutdown_rx));
+
+        let actor = Arc::new(CommitActorHandle {
+            cmd_tx,
+            shutdown_tx,
+            task_handle: Mutex::new(Some(task_handle)),
+        });
+
         Self {
             node_id: format!("omninode-{port}"),
             storage,
             port,
             router: Arc::new(RwLock::new(router)),
         }
+    }
+
+    /// Retorna a configuração efetiva de concorrência do servidor.
+    pub fn config(&self) -> OmniNodeConfig {
+        self.config
+    }
+
+    /// Retorna o número atual de permissões disponíveis no semáforo de verificação.
+    pub fn available_verification_permits(&self) -> usize {
+        self.verification_semaphore.available_permits()
     }
 
     pub async fn router_snapshot(&self) -> (Digest32, usize) {
@@ -113,6 +280,13 @@ impl OmniNodeServer {
 
     pub async fn handle_request(&self, request: OmniNodeRequest) -> OmniNodeResponse {
         match request {
+            OmniNodeRequest::ChainStatus => {
+                let (inference_root, chain_len) = *self.snapshot_rx.borrow();
+                OmniNodeResponse::ChainStatus {
+                    inference_root,
+                    chain_len,
+                }
+            }
             OmniNodeRequest::PreviewNextRoot {
                 input_digest,
                 output_digest,
@@ -271,6 +445,7 @@ impl OmniNodeServer {
                 }
             }
         }
+        self.actor.shutdown().await;
         Ok(())
     }
 
@@ -306,6 +481,7 @@ impl OmniNodeServer {
                 }
             }
         }
+        self.actor.shutdown().await;
         Ok(())
     }
 
