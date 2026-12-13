@@ -7,6 +7,7 @@ import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {SafetyPlaneStub} from "../src/SafetyPlaneStub.sol";
+import {WormGraphReceiptAnchor} from "../src/WormGraphReceiptAnchor.sol";
 
 /// @title DeployLocal
 /// @notice Script Foundry determinístico para deploy do AGIEVM Stage 0 no Anvil local.
@@ -27,7 +28,8 @@ contract DeployLocal is Script {
             ECDSAVerifier verifier,
             ModelRegistry registry,
             MockChatModel mockModel,
-            ActionGate gate
+            ActionGate gate,
+            WormGraphReceiptAnchor receiptAnchor
         )
     {
         vm.startBroadcast(ANVIL_DEFAULT_PK);
@@ -48,6 +50,8 @@ contract DeployLocal is Script {
             DEFAULT_GATE_VERSION,
             DEFAULT_POLICY_ID
         );
+        receiptAnchor = new WormGraphReceiptAnchor(address(gate));
+        gate.setReceiptAnchor(receiptAnchor);
 
         vm.stopBroadcast();
     }

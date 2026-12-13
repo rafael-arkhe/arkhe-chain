@@ -2,34 +2,95 @@
 pragma solidity 0.8.28;
 
 /// @title ModelRegistry
-/// @notice Registro imutável (sem proxy) de modelId para endereço de contrato IChatModel no Stage 0.
-/// @dev Controle de acesso restrito ao deployer no Stage 0.
+/// @notice Registro append-only e imutável (sem proxy) de modelId para endereço de contrato IChatModel.
+/// @dev Preserva todos os mapeamentos históricos modelId -> address para que replay(bytes,bytes32)
+///      permaneça verificável após rotações de activeModelId. Após vincular o MetacognitiveGateAdapter
+///      via setGateAdapter(), somente o adaptador autorizado pode registrar novas versões.
 contract ModelRegistry {
     error Unauthorized();
     error InvalidModelId();
     error ZeroModelAddress();
+    error ZeroGateAdapter();
+    error GateAdapterAlreadySet();
+    error ModelAlreadyRegistered(bytes32 modelId);
 
+    event StylusGateBound(address indexed stylusGate);
     event ModelRegistered(bytes32 indexed modelId, address indexed model);
+    event ActiveModelUpdated(
+        bytes32 indexed previousModelId,
+        bytes32 indexed newModelId,
+        address indexed model
+    );
+    event GateAdapterBound(address indexed gateAdapter);
 
     address public immutable deployer;
+    address public gateAdapter;
+    bytes32 public activeModelId;
+
     mapping(bytes32 => address) private _models;
+    bytes32[] private _modelHistory;
 
     constructor() {
         deployer = msg.sender;
     }
 
-    /// @notice Resolve o endereço do contrato IChatModel associado a modelId.
+    /// @notice Resolve o endereço imutável do contrato IChatModel associado a modelId (inclusive históricos).
     function resolve(bytes32 modelId) external view returns (address model) {
         return _models[modelId];
     }
 
-    /// @notice Associa modelId a um contrato de modelo; restrito ao deployer no Stage 0.
-    function setModel(bytes32 modelId, address model) external {
+    /// @notice Retorna o modelId ativo e seu contrato IChatModel correspondente.
+    function resolveActive() external view returns (bytes32 modelId, address model) {
+        modelId = activeModelId;
+        model = _models[modelId];
+    }
+
+    /// @notice Retorna a quantidade total de versões históricas registradas no modo append-only.
+    function modelCount() external view returns (uint256) {
+        return _modelHistory.length;
+    }
+
+    /// @notice Retorna o modelId histórico registrado na posição informada.
+    function modelIdAt(uint256 index) external view returns (bytes32) {
+        return _modelHistory[index];
+    }
+
+    /// @notice Vincula permanentemente o MetacognitiveGateAdapter autorizado (operação única).
+    /// @dev Após a vinculação, setModel() é desabilitado e somente registerModel() pelo adaptador é aceito.
+    function setGateAdapter(address adapter) external {
         if (msg.sender != deployer) revert Unauthorized();
+        if (adapter == address(0)) revert ZeroGateAdapter();
+        if (gateAdapter != address(0)) revert GateAdapterAlreadySet();
+
+        gateAdapter = adapter;
+        emit GateAdapterBound(adapter);
+    }
+
+    /// @notice Registra um modelo inicial no bootstrap (Stage 0), antes da vinculação do gateAdapter.
+    /// @dev Nunca sobrescreve um modelId já existente; rejeita chamadas após setGateAdapter().
+    function setModel(bytes32 modelId, address model) external {
+        if (msg.sender != deployer || gateAdapter != address(0)) revert Unauthorized();
+        _registerAppendOnly(modelId, model);
+    }
+
+    /// @notice Registra uma nova versão de modelo de forma append-only e avança activeModelId.
+    /// @dev Restrito exclusivamente ao MetacognitiveGateAdapter vinculado.
+    function registerModel(bytes32 modelId, address model) external {
+        if (gateAdapter == address(0) || msg.sender != gateAdapter) revert Unauthorized();
+        _registerAppendOnly(modelId, model);
+    }
+
+    function _registerAppendOnly(bytes32 modelId, address model) private {
         if (modelId == bytes32(0)) revert InvalidModelId();
         if (model == address(0)) revert ZeroModelAddress();
+        if (_models[modelId] != address(0)) revert ModelAlreadyRegistered(modelId);
 
+        bytes32 previous = activeModelId;
         _models[modelId] = model;
+        _modelHistory.push(modelId);
+        activeModelId = modelId;
+
         emit ModelRegistered(modelId, model);
+        emit ActiveModelUpdated(previous, modelId, model);
     }
 }

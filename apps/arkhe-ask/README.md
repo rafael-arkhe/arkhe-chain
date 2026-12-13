@@ -1,637 +1,627 @@
-# arkhe-ask: verified evidence support and Keycloak identity
+# arkhe-ask: suporte verificado a evidências e identidade Keycloak
 
-Optional invariant retrieval: [BM25 + pgvector + RRF + overlap reranking](../../docs/HYBRID-INVARIANT-RETRIEVAL.md), with tenant-scoped snapshot inclusion evidence. Select with `ARKHE_RETRIEVER=hybrid-invariants` and `ARKHE_INVARIANT_CORPUS`; database and embedder configuration are required.
+Recuperação opcional de invariantes: [BM25 + pgvector + RRF + reordenação por sobreposição](../../docs/HYBRID-INVARIANT-RETRIEVAL.md), com evidência de inclusão de snapshot com escopo por tenant. Selecione com `ARKHE_RETRIEVER=hybrid-invariants` e `ARKHE_INVARIANT_CORPUS`; configuração de banco de dados e embedder é obrigatória.
 
-The request flow is authenticate -> retrieve -> generate -> verify claims.
-The citation verifier checks support against cited chunks, not factual truth
-or complete coverage of arbitrary answer text. The development corpus contains
-synthetic false facts to make that limitation visible.
+O fluxo de requisição é autenticar -> recuperar -> gerar -> verificar reivindicações.
+O verificador de citações verifica suporte contra chunks citados, não verdade factual
+ou cobertura completa de texto arbitrário de resposta. O corpus de desenvolvimento contém
+fatos falsos sintéticos para tornar essa limitação visível.
 
-## Authentication (Week 3)
+## Autenticação (Semana 3)
 
-The binary defaults to ARKHE_AUTH_MODE=keycloak and requires KEYCLOAK_URL,
-KEYCLOAK_REALM and KEYCLOAK_AUDIENCE. Discovery must become operational within
-15 seconds or startup fails. Invalid or unavailable auth configuration never
-falls back to header authentication. The explicit local-only alternative is
-ARKHE_AUTH_MODE=dev-header.
+O binário adota por padrão `ARKHE_AUTH_MODE=keycloak` e exige `KEYCLOAK_URL`,
+`KEYCLOAK_REALM` e `KEYCLOAK_AUDIENCE`. A descoberta deve tornar-se operacional em até
+15 segundos ou a inicialização falha. Configuração de autenticação inválida ou indisponível nunca
+faz fallback para autenticação por cabeçalho. A alternativa explícita somente local é
+`ARKHE_AUTH_MODE=dev-header`.
 
-The protected /v1/ask route accepts a bearer access token, validates its
-signature using discovered JWKS, audience and expiry with axum-keycloak-auth
-0.8.1, and additionally checks exact issuer, nbf, nonempty subject, token type
-Bearer, and a nonempty string tenant_id. Version 0.8.1 does not itself enforce
-issuer or nbf, so these checks are implemented in auth.rs. Failed authentication
-returns generic 401 with WWW-Authenticate: Bearer and no answer. /healthz is
-public after successful startup. X-Tenant-Id is ignored in JWT mode.
+A rota protegida `/v1/ask` aceita um token de acesso bearer, valida sua
+assinatura usando JWKS descoberto, audiência e expiração com `axum-keycloak-auth`
+0.8.1 e adicionalmente verifica emissor exato, `nbf`, sujeito não vazio, tipo de token
+`Bearer` e um `tenant_id` string não vazio. A versão 0.8.1 não impõe por si só
+emissor nem `nbf`, logo essas verificações são implementadas em `auth.rs`. Falha de autenticação
+retorna `401` genérico com `WWW-Authenticate: Bearer` e sem resposta. `/healthz` é
+público após inicialização bem-sucedida. `X-Tenant-Id` é ignorado em modo JWT.
 
-Tenant identity is propagated into ChunkStore::retrieve(tenant_id, query, k)
-and PgVectorStore::insert(tenant_id, id, text). InMemoryStore filters by tenant
-as well; the default development corpus belongs only to tenant-a. Empty tenants
-are rejected. PostgreSQL retrieval binds WHERE tenant_id = $1 before ordering
-and LIMIT. Upserts conflict on (tenant_id, id), allowing equal IDs across tenants.
-The pipeline also refuses any returned chunk whose tenant differs from the
-authenticated scope. Direct Rust store callers must supply an authorized tenant;
-there is no ingestion HTTP endpoint.
+A identidade do tenant é propagada em `ChunkStore::retrieve(tenant_id, query, k)`
+e `PgVectorStore::insert(tenant_id, id, text)`. `InMemoryStore` também filtra por tenant;
+o corpus padrão de desenvolvimento pertence apenas a `tenant-a`. Tenants vazios
+são rejeitados. A recuperação no PostgreSQL vincula `WHERE tenant_id = $1` antes de ordenação
+e `LIMIT`. Upserts conflitam em `(tenant_id, id)`, permitindo IDs iguais entre tenants.
+O pipeline também recusa qualquer chunk retornado cujo tenant difira do
+escopo autenticado. Chamadores Rust diretos da store devem fornecer um tenant autorizado;
+não existe endpoint HTTP de ingestão.
 
-This is application-enforced data scoping, not PostgreSQL RLS or database/user
-partitioning. Database credentials can read all tenants directly. RBAC and
-per-document authorization remain future work. The public router() helper is
-explicit development identity; the binary uses router_with_auth() by default.
+Este é escopo de dados imposto pela aplicação, não RLS do PostgreSQL ou particionamento de
+banco/usuário. Credenciais de banco podem ler todos os tenants diretamente. RBAC e
+autorização por documento permanecem trabalho futuro. O auxiliar público `router()` é
+identidade explícita de desenvolvimento; o binário usa `router_with_auth()` por padrão.
 
-CitationProof now includes tenant_id and hashes it under AKG:ASK:PROOF:v2.
-The digest differs across tenants even for identical chunk IDs and claims.
-Older v1 digests remain historical; new outputs are not byte-compatible.
+`CitationProof` agora inclui `tenant_id` e faz seu hash sob `AKG:ASK:PROOF:v2`.
+O digest difere entre tenants mesmo para IDs de chunks e reivindicações idênticos.
+Digests v1 mais antigos permanecem históricos; novas saídas não são compatíveis em bytes.
 
-The compose imports ops/jobplan/keycloak/arkhe-realm.json with local-only
-client_credentials clients:
-- ask-smoke: audience arkhe-ask, tenant-a
-- ask-no-tenant: audience arkhe-ask, no tenant
-- ask-wrong-audience: audience other-service, tenant-a
-- ask-smoke-b: audience arkhe-ask, tenant-b (no development corpus)
+O compose importa `ops/jobplan/keycloak/arkhe-realm.json` com clientes `client_credentials`
+somente locais:
+- `ask-smoke`: audiência `arkhe-ask`, `tenant-a`
+- `ask-no-tenant`: audiência `arkhe-ask`, sem tenant
+- `ask-wrong-audience`: audiência `other-service`, `tenant-a`
+- `ask-smoke-b`: audiência `arkhe-ask`, `tenant-b` (sem corpus de desenvolvimento)
 
-The fixed client secret local-smoke-only is a disposable development fixture.
-Tenant claims are assigned by Keycloak mappers, not client request headers.
-The realm and HTTP Keycloak start-dev configuration are for local verification.
-KC_HOSTNAME is http://keycloak:8080, making the issuer/JWKS reachable to Ask on
-the compose network. Token requests from the host use the published Keycloak
-port; standalone deployments need a stable issuer reachable by the service.
+O segredo fixo de cliente `local-smoke-only` é uma fixture descartável de desenvolvimento.
+Reivindicações de tenant são atribuídas por mappers do Keycloak, não por cabeçalhos de requisição do cliente.
+O realm e a configuração HTTP `start-dev` do Keycloak servem para verificação local.
+`KC_HOSTNAME` é `http://keycloak:8080`, tornando o emissor/JWKS acessível ao Ask na
+rede compose. Requisições de token a partir do host usam a porta publicada do Keycloak;
+implantações autônomas precisam de um emissor estável acessível pelo serviço.
 
-## Azure and pgvector (Week 2)
+## Azure e pgvector (Semana 2)
 
-Azure uses reqwest, a 30-second timeout, api-key authentication and a JSON
-answer containing claims. Set AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_DEPLOYMENT,
-AZURE_OPENAI_EMBEDDING_DEPLOYMENT, AZURE_OPENAI_API_KEY and optionally
-AZURE_OPENAI_API_VERSION (default 2024-10-21). Empty required variables count
-as absent. Chat and embeddings need separate deployments.
+O Azure usa `reqwest`, timeout de 30 segundos, autenticação por `api-key` e uma resposta JSON
+contendo reivindicações. Defina `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`,
+`AZURE_OPENAI_EMBEDDING_DEPLOYMENT`, `AZURE_OPENAI_API_KEY` e opcionalmente
+`AZURE_OPENAI_API_VERSION` (padrão `2024-10-21`). Variáveis obrigatórias vazias contam
+como ausentes. Chat e embeddings precisam de implantações separadas.
 
-Embedding requests explicitly request 1536 dimensions. Use a compatible
-text-embedding-3 or later model; do not assume older models ignore dimensions.
-Returned vectors must contain 1536 finite values. This guarantees shape, not
-model identity: deployment names are user-chosen aliases. Matching model spaces
-remain a deployment configuration responsibility; metadata is not inspected.
-Reference: https://learn.microsoft.com/en-us/rest/api/aifoundry/azureopenai/embeddings
+Requisições de embedding solicitam explicitamente 1536 dimensões. Use um modelo compatível
+`text-embedding-3` ou posterior; não presuma que modelos mais antigos ignorem dimensões.
+Vetores retornados devem conter 1536 valores finitos. Isso garante formato, não
+identidade de modelo: nomes de implantação são apelidos escolhidos pelo usuário. Correspondência
+entre espaços de modelo permanece responsabilidade da configuração de implantação; metadados não são inspecionados.
+Referência: https://learn.microsoft.com/en-us/rest/api/aifoundry/azureopenai/embeddings
 
-PgVectorStore uses cosine distance (<=>), matching the HNSW vector_cosine_ops
-index. Runtime migrations use SQLx tracking for 001_chunks.sql then
-002_tenant_chunks.sql. Existing dimensions require a separate migration. Inserts upsert
-text and vector together with a single SQL statement.
+`PgVectorStore` usa distância do cosseno (`<=>`), correspondendo ao índice HNSW `vector_cosine_ops`.
+Migrações em runtime usam rastreamento SQLx para `001_chunks.sql` e depois
+`002_tenant_chunks.sql`. Dimensões existentes exigem uma migração separada. Inserções fazem upsert
+de texto e vetor juntos em uma única instrução SQL.
 
-Single-connection tests use temporary tables that shadow public.chunks.
-Concurrency tests use a unique schema, production migration, HNSW and a shared
-pool with two PostgreSQL sessions. They cover concurrent reads and same-ID
-upserts; the winning writer is unspecified, and its text/vector must match.
-The upsert test has a 10-second deadline. These are not load or latency tests.
+Testes de conexão única usam tabelas temporárias que sombreiam `public.chunks`.
+Testes de concorrência usam um esquema único, migração de produção, HNSW e um pool
+compartilhado com duas sessões PostgreSQL. Cobrem leituras concorrentes e upserts de mesmo ID;
+o escritor vencedor não é especificado, e seu texto/vetor devem coincidir.
+O teste de upsert tem prazo de 10 segundos. Não são testes de carga nem de latência.
 
-The ef_search test uses set_config(..., true), equivalent to SET LOCAL, checks
-restoration after commit and rollback on the same reacquired session, and checks
-the untouched second connection. Production retrieve sets hnsw.iterative_scan transaction-locally; it never
-changes the session default.
-Reference: https://github.com/pgvector/pgvector#querying
+O teste de `ef_search` usa `set_config(..., true)`, equivalente a `SET LOCAL`, verifica
+restauração após commit e rollback na mesma sessão readquirida e verifica
+a segunda conexão intocada. O `retrieve` de produção define `hnsw.iterative_scan` localmente à transação;
+nunca altera o padrão da sessão.
+Referência: https://github.com/pgvector/pgvector#querying
 
-## Verification and reproduction
+## Verificação e reprodução
 
     cargo test -p arkhe-ask
     cargo test -p arkhe-ask --test providers pgvector_ -- --ignored
 
-The latter needs DATABASE_URL pointing to a live pgvector database. Tests
-serialize extension creation in their process and remove their test schemas.
+O último exige `DATABASE_URL` apontando para um banco pgvector ativo. Os testes
+serializam a criação de extensão no processo e removem seus esquemas de teste.
 
-With real Azure credentials:
+Com credenciais reais do Azure:
 
     cargo test -p arkhe-ask --test providers azure_generate_returns_text -- --ignored
     cargo test -p arkhe-ask --test providers full_pipeline_real_llm_rejects_hallucination -- --ignored
 
-The adversarial test first observes a real Azure claim containing Sydney, then
-replays that unchanged output through the router, pgvector retrieval and the
-verifier. It requires 422/unsupported_claim/Sydney and no answer or claims.
-It does not generate a second live answer inside the HTTP request. If Azure
-does not produce Sydney, PRECONDITION_NOT_EXERCISED marks an inconclusive
-experiment (a logical skip). Rust reports a failed assertion; the test never
-counts unexercised rejection as a pass. Temperature zero is not determinism.
+O teste adversarial primeiro observa uma reivindicação real do Azure contendo `Sydney` e depois
+faz replay dessa saída inalterada pelo roteador, recuperação pgvector e o
+verificador. Exige `422/unsupported_claim/Sydney` e nenhuma resposta ou reivindicação.
+Não gera uma segunda resposta ao vivo dentro da requisição HTTP. Se o Azure
+não produzir `Sydney`, `PRECONDITION_NOT_EXERCISED` marca um experimento inconclusivo
+(um skip lógico). O Rust reporta uma asserção falha; o teste nunca
+conta rejeição não exercitada como aprovação. Temperatura zero não é determinismo.
 
 Compose:
 
     podman --connection arkhe-runtime compose -f ops/jobplan/docker-compose.yml up -d --build
 
-Optional host ports: ARKHE_JOBPLAN_POSTGRES_PORT (55433),
-ARKHE_JOBPLAN_KEYCLOAK_PORT (8180), ARKHE_JOBPLAN_ASK_PORT (3000).
-The validation used ports 56590, 8180 and 56591. To verify real JWTs:
+Portas opcionais no host: `ARKHE_JOBPLAN_POSTGRES_PORT` (55433),
+`ARKHE_JOBPLAN_KEYCLOAK_PORT` (8180), `ARKHE_JOBPLAN_ASK_PORT` (3000).
+A validação usou as portas 56590, 8180 e 56591. Para verificar JWTs reais:
 
     ./ops/jobplan/verify-auth.ps1 -AskPort 56591 -KeycloakPort 8180
 
-The script obtains Keycloak tokens in memory and saves only statuses, never
-tokens or secrets. Tests/auth.rs uses an ephemeral mock OIDC/JWKS endpoint and
-a test-only RSA fixture to check issuer, signature, audience, expiry, future
-nbf, token type, missing/empty/wrong-type tenant, empty subject, header
-spoofing and public health.
+O script obtém tokens Keycloak em memória e salva apenas status, nunca
+tokens ou segredos. `tests/auth.rs` usa um endpoint mock efêmero OIDC/JWKS e
+uma fixture RSA exclusiva de teste para verificar emissor, assinatura, audiência, expiração, `nbf`
+futuro, tipo de token, tenant ausente/vazio/tipo incorreto, sujeito vazio, falsificação de
+cabeçalho e saúde pública.
 
-Current results (see logs for exact runs):
-- Local suite: 15 passed, 15 ignored. See verification-local.txt.
-- Explicit real pgvector run: 8 passed, on the compose Postgres.
-  See verification-pgvector.txt.
-- Real Keycloak compose smoke: seven cases passed. Valid token returns 200
-  with proof tenant-a; header-only, malformed, tampered, missing tenant and
-  wrong audience return 401. Tenant-b returns 502/no evidence and no answer.
-  See verification-keycloak.json. The prior missing-config exit-101 check is
-  preserved in verification-keycloak-before-tenant.json.
-- Azure generation and adversarial replay: pending, credentials absent.
-- Atomic claim decomposition, PostgreSQL RLS and role policies: future work.
+Resultados atuais (veja os logs para execuções exatas):
+- Suíte local: 15 aprovados, 15 ignorados. Veja `verification-local.txt`.
+- Execução real explícita de pgvector: 8 aprovados, no Postgres do compose.
+  Veja `verification-pgvector.txt`.
+- Smoke real de compose com Keycloak: sete casos passaram. Token válido retorna 200
+  com prova `tenant-a`; apenas cabeçalho, malformado, adulterado, tenant ausente e
+  audiência incorreta retornam 401. `tenant-b` retorna `502/no evidence` e sem resposta.
+  Veja `verification-keycloak.json`. A verificação anterior de saída 101 por configuração ausente está
+  preservada em `verification-keycloak-before-tenant.json`.
+- Geração Azure e replay adversarial: pendentes, credenciais ausentes.
+- Decomposição atômica de reivindicações, RLS do PostgreSQL e políticas de role: trabalho futuro.
 
-Historical pre-JWT compose evidence is preserved in verification-compose.json.
-Pre-tenant JWT evidence is in verification-keycloak-before-tenant.json. Current
-verification-keycloak.json uses real Keycloak and the rebuilt tenant-scoped
-InMemoryStore with EchoProvider; Azure generation is still unverified.
+Evidência histórica de compose pré-JWT está preservada em `verification-compose.json`.
+Evidência JWT pré-tenant está em `verification-keycloak-before-tenant.json`. O arquivo atual
+`verification-keycloak.json` usa Keycloak real e o `InMemoryStore` reconstruído com escopo por tenant
+com `EchoProvider`; a geração Azure ainda não está verificada.
 
-On this host the default Docker credential helper referenced an absent Docker
-Desktop binary. Verification used DOCKER_CONFIG=tmp/jobplan-docker-config with
-an empty config.json, preserving global settings. Root-context transfer stalled,
-so the image was built from a reduced copy of workspace sources, manifests and
-Cargo.lock in tmp/jobplan-build-context with the same Dockerfile. Compose then
-started that image with --no-build. Both image stages use Bookworm; runtime
-includes CA certificates and runs as UID 65534. The compose database volume and
-built image are preserved. The current observability stack remains running for
-inspection; the earlier pre-messaging stacks were stopped after their checks.
+Neste host o auxiliar padrão de credenciais Docker referenciava um binário ausente do Docker
+Desktop. A verificação usou `DOCKER_CONFIG=tmp/jobplan-docker-config` com
+um `config.json` vazio, preservando configurações globais. A transferência do contexto raiz travou,
+logo a imagem foi construída a partir de uma cópia reduzida das fontes do workspace, manifestos e
+`Cargo.lock` em `tmp/jobplan-build-context` com o mesmo Dockerfile. O Compose então
+iniciou essa imagem com `--no-build`. Ambos os estágios da imagem usam Bookworm; o runtime
+inclui certificados CA e executa como UID 65534. O volume do banco compose e a
+imagem construída são preservados. A stack atual de observabilidade permanece em execução para
+inspeção; as stacks anteriores pré-mensageria foram paradas após suas verificações.
 
-## Tenant migration and validation
+## Migração de tenant e validação
 
-Migration 002 adds tenant_id without guessing ownership of existing chunks.
-Legacy rows retain NULL tenant_id and are invisible to every scoped retrieval.
-A NOT VALID check constraint enforces non-null/nonblank tenants on all new or
-updated rows while preserving those legacy rows. The old global ID primary key
-is replaced by the unique B-tree index (tenant_id, id). Its leading tenant column
-also supports filtering. HNSW stays a separate vector_cosine_ops index; a combined
-tenant-plus-vector HNSW is not supported. Approximate filtered retrieval can return
-fewer than k matches; this is a recall limitation, not permission to use other
-tenants' chunks. Reference: https://github.com/pgvector/pgvector#filtering
+A migração 002 adiciona `tenant_id` sem adivinhar a propriedade de chunks existentes.
+Linhas legadas retêm `tenant_id` `NULL` e são invisíveis a toda recuperação com escopo.
+Uma restrição de verificação `NOT VALID` impõe tenants não nulos/não em branco em todas as linhas novas ou
+atualizadas enquanto preserva essas linhas legadas. A antiga chave primária global `ID`
+é substituída pelo índice B-tree único `(tenant_id, id)`. Sua coluna inicial `tenant`
+também auxilia a filtragem. HNSW permanece um índice `vector_cosine_ops` separado; um HNSW
+combinado de tenant mais vetor não é suportado. Recuperação aproximada filtrada pode retornar
+menos que `k` correspondências; trata-se de limitação de revocação, não permissão para usar chunks
+de outros tenants. Referência: https://github.com/pgvector/pgvector#filtering
 
-Administrators must backfill legacy tenant ownership explicitly, resolving any
-(tenant_id,id) conflicts, then validate chunks_tenant_required. No default tenant,
-row deletion or automatic ownership assignment is performed. Updates of legacy
-rows must assign the tenant in the same statement. Existing external foreign keys
-to the old primary key require a separately planned migration; a dependency error
-rolls back the migration rather than cascading deletion.
+Administradores devem preencher explicitamente a propriedade legada de tenant, resolvendo quaisquer
+conflitos `(tenant_id, id)` e então validar `chunks_tenant_required`. Nenhum tenant padrão,
+exclusão de linha ou atribuição automática de propriedade é realizada. Atualizações de linhas
+legadas devem atribuir o tenant na mesma instrução. Chaves estrangeiras externas existentes
+para a antiga chave primária exigem uma migração planejada separadamente; um erro de dependência
+desfaz a migração em vez de excluir em cascata.
 
-The 7 real pgvector tests include same-ID tenant separation and legacy migration
-preservation/backfill. One additional ignored auth test passed with real Postgres
-and signed JWTs from a loopback OIDC/JWKS fixture; see verification-tenant-http.txt.
-It routes two tenants through HTTP and verifies distinct evidence plus the proof's
-tenant_id despite a spoofed header. This run does not use a real Keycloak issuer.
-The local suite additionally rejects a deliberately leaking store and checks
-distinct proof digests for identical tenant-local evidence.
+Os 7 testes reais de pgvector incluem separação de tenant para mesmo ID e preservação/backfill
+de migração legada. Um teste adicional ignorado de autenticação passou com Postgres real
+e JWTs assinados de uma fixture OIDC/JWKS em loopback; veja `verification-tenant-http.txt`.
+Ele roteia dois tenants via HTTP e verifica evidências distintas mais o `tenant_id` da prova
+apesar de um cabeçalho falsificado. Esta execução não usa um emissor Keycloak real.
+A suíte local adicionalmente rejeita uma store deliberadamente com vazamento e verifica
+digests distintos de prova para evidência local idêntica por tenant.
 
-The Keycloak smoke script now also checks proof.tenant_id and that a valid
-tenant-b token cannot access tenant-a's default corpus (502/no evidence, no answer).
+O script de smoke do Keycloak agora também verifica `proof.tenant_id` e que um token válido
+de `tenant-b` não consegue acessar o corpus padrão de `tenant-a` (`502/no evidence`, sem resposta).
 
-## Filtered HNSW retrieval
+## Recuperação HNSW filtrada
 
-PgVectorStore now requires pgvector 0.8+ for iterative HNSW scans (the verified
-compose extension is 0.8.7). Every retrieve starts a transaction and applies
-SET LOCAL hnsw.iterative_scan = relaxed_order on the same connection used by
-the SELECT. A materialized CTE limits tenant-filtered candidates; the outer
-ORDER BY distance + 0 restores increasing distance order among those candidates.
-Commit or rollback restores the previous session setting.
-Reference: https://github.com/pgvector/pgvector#iterative-index-scans
+`PgVectorStore` agora exige pgvector 0.8+ para varreduras HNSW iterativas (a extensão verificada
+do compose é 0.8.7). Todo `retrieve` inicia uma transação e aplica
+`SET LOCAL hnsw.iterative_scan = relaxed_order` na mesma conexão usada pelo
+`SELECT`. Uma CTE materializada limita candidatos filtrados por tenant; o `ORDER BY distance + 0`
+externo restaura a ordem crescente de distância entre esses candidatos.
+Commit ou rollback restaura a configuração anterior da sessão.
+Referência: https://github.com/pgvector/pgvector#iterative-index-scans
 
-This improves filtered recall, but does not guarantee k results for all data.
-Scan limits, scan memory, approximate search and the number of eligible indexed
-vectors still matter. max_scan_tuples and scan_mem_multiplier remain defaults.
-Zero vectors are not in a cosine HNSW index. No fallback to another tenant is
-allowed. The numerical selectivity estimates in the review are not measured
-service-wide recall guarantees.
+Isso melhora a revocação filtrada, mas não garante `k` resultados para todos os dados.
+Limites de varredura, memória de varredura, busca aproximada e o número de vetores indexados
+elegíveis ainda importam. `max_scan_tuples` e `scan_mem_multiplier` permanecem padrão.
+Vetores zero não entram em um índice HNSW de cosseno. Nenhum fallback para outro tenant é
+permitido. As estimativas numéricas de seletividade na revisão não são garantias medidas
+de revocação em todo o serviço.
 
-The discriminating test uses 1000 closer vectors for a large tenant and 10
-farther vectors for a small tenant. Only in its disposable schema, it removes
-the B-tree alternative and disables sequential scans; EXPLAIN must select
-chunks_embedding_idx. Without iteration it returned 0; production retrieve
-returned all 10 in distance order. The test reacquires the same backend and
-checks iterative_scan is off after success and an input-conversion error inside
-the transaction. Other pool connections and public.chunks are untouched.
-See verification-hnsw-recall.txt. This is a controlled fixture, not a production
-recall or latency benchmark.
+O teste discriminante usa 1000 vetores mais próximos para um tenant grande e 10
+vetores mais distantes para um tenant pequeno. Apenas em seu esquema descartável, remove
+a alternativa B-tree e desabilita varreduras sequenciais; `EXPLAIN` deve selecionar
+`chunks_embedding_idx`. Sem iteração retornou 0; o `retrieve` de produção
+retornou todos os 10 em ordem de distância. O teste readquire o mesmo backend e
+verifica que `iterative_scan` está desligado após sucesso e após um erro de conversão de entrada dentro
+da transação. Outras conexões do pool e `public.chunks` ficam intocadas.
+Veja `verification-hnsw-recall.txt`. Esta é uma fixture controlada, não um benchmark de
+revocação ou latência de produção.
 
-While chunks_tenant_required is NOT VALID it is not a trusted global invariant
-for existing rows. After explicit ownership backfill, VALIDATE CONSTRAINT makes
-that invariant available for planner reasoning where applicable. This does not
-promise a particular query plan; the tenant equality predicate can still use
-the B-tree independently of constraint validation.
+Enquanto `chunks_tenant_required` está `NOT VALID`, não é um invariante global confiável
+para linhas existentes. Após backfill explícito de propriedade, `VALIDATE CONSTRAINT` torna
+esse invariante disponível para raciocínio do planejador quando aplicável. Isso não
+promete um plano de consulta específico; o predicado de igualdade de tenant ainda pode usar
+a B-tree independentemente da validação da restrição.
 
-## Legacy ownership backfill status
+## Status do backfill de propriedade legada
 
-The local jobplan database was inspected after the recall changes. It has no
-public.chunks table and no real legacy rows to assign. The only remaining chunks
-table was an empty disposable schema from an interrupted test. No real tenant
-ownership was inferred, assigned or changed.
+O banco local `jobplan` foi inspecionado após as alterações de revocação. Ele não possui
+tabela `public.chunks` nem linhas legadas reais para atribuir. A única tabela `chunks`
+restante era um esquema descartável vazio de um teste interrompido. Nenhuma propriedade real
+de tenant foi inferida, atribuída ou alterada.
 
-The existing legacy test already exercised explicit ownership assignment. It now
-also proves that VALIDATE CONSTRAINT fails while the preserved row is unassigned,
-keeps convalidated=false after that failure, and succeeds with convalidated=true
-after the explicit assignment. See verification-legacy-backfill.txt. This is
-procedure validation on a test fixture, not a completed production data backfill.
+O teste legado existente já exercitava atribuição explícita de propriedade. Agora também
+prova que `VALIDATE CONSTRAINT` falha enquanto a linha preservada está sem atribuição,
+mantém `convalidated=false` após essa falha e obtém sucesso com `convalidated=true`
+após a atribuição explícita. Veja `verification-legacy-backfill.txt`. Trata-se de
+validação de procedimento em fixture de teste, não de um backfill concluído de dados de produção.
 
-For a real database, first inventory NULL/blank tenant rows and obtain an
-authoritative row-ID-to-tenant mapping from the data owner. Check duplicate
-(tenant_id,id) conflicts against already scoped rows. Apply approved assignments
-atomically, updating only unassigned rows, and require every intended assignment
-to match exactly one row. Unknown ownership must remain unassigned. Once no
-violating rows remain, run:
+Para um banco real, primeiro inventarie linhas com tenant `NULL`/em branco e obtenha um
+mapeamento autoritativo de ID de linha para tenant junto ao proprietário dos dados. Verifique
+conflitos duplicados `(tenant_id, id)` contra linhas já com escopo. Aplique atribuições aprovadas
+atomicamente, atualizando apenas linhas não atribuídas, e exija que cada atribuição pretendida
+corresponda exatamente a uma linha. Propriedade desconhecida deve permanecer sem atribuição. Assim que não
+restarem linhas violadoras, execute:
 
     ALTER TABLE chunks VALIDATE CONSTRAINT chunks_tenant_required;
 
-Verify pg_constraint.convalidated for that table. This validates the check
-constraint; it does not create RLS, roles, or a column-level NOT NULL attribute.
-No blanket UPDATE assigning all legacy rows to a default tenant is appropriate.
+Verifique `pg_constraint.convalidated` para essa tabela. Isso valida a restrição de verificação;
+não cria RLS, roles ou um atributo `NOT NULL` em nível de coluna.
+Nenhum `UPDATE` genérico atribuindo todas as linhas legadas a um tenant padrão é apropriado.
 
+## Semana 4: outbox de provas verificadas e Kafka
 
-## Week 4: verified-proof outbox and Kafka
+Com `KAFKA_BROKERS` configurado, sucesso HTTP exige uma escrita durável na outbox PostgreSQL
+após verificação de citações. Uma falha no journal retorna `503` sem resposta.
+Requisições rejeitadas/não autenticadas não criam eventos de prova. `KAFKA_TOPIC` adota por padrão
+`arkhe.ask.verified.v1`. Se `KAFKA_BROKERS` estiver ausente, o journaling é explicitamente
+desabilitado e registrado em log; os auxiliares existentes de roteador de teste/desenvolvimento também o omitem.
 
-With KAFKA_BROKERS configured, HTTP success requires a durable PostgreSQL outbox
-write after citation verification. A journal failure returns 503 with no answer.
-Rejected/unauthenticated requests do not create proof events. KAFKA_TOPIC defaults
-to arkhe.ask.verified.v1. If KAFKA_BROKERS is absent, journaling is explicitly
-disabled and logged; the existing test/development router helpers also omit it.
+Os eventos carregam um UUID, versão do esquema e `CitationProof` vinculado ao tenant. Nenhuma consulta,
+resposta ou texto de reivindicação é transportado. Cada execução HTTP aceita recebe um novo
+UUID de evento: isso não é idempotência de requisição HTTP. Reenfileirar um par idêntico
+de UUID/payload de evento é idempotente; alterar seu payload é erro.
 
-Events carry a UUID, schema version and tenant-bound CitationProof. No query,
-answer or claim text is transported. Each accepted HTTP execution gets a new
-event UUID: this is not HTTP request idempotency. Re-enqueuing an identical
-event UUID/payload is idempotent; changing its payload is an error.
+A migração 003 cria `ask_verified_outbox`, `ask_proof_anchors` e
+`ask_kafka_cursors`. O relay bloqueia uma linha pendente com `SKIP LOCKED`, publica
+e marca `published_at` somente após ACK. Operações no broker são delimitadas por timeouts.
+Se o Kafka aceitou uma mensagem mas a transação de banco não fez commit, a entrega
+pode repetir. O consumidor deduplica a projeção durável por ID imutável de evento.
+Trata-se de transporte ao menos uma vez (at-least-once), não transações exactly-once do Kafka.
 
-Migration 003 creates ask_verified_outbox, ask_proof_anchors and
-ask_kafka_cursors. The relay locks one pending row with SKIP LOCKED, publishes,
-and marks published_at only after ACK. Broker operations are bounded by timeouts.
-If Kafka accepted a message but the database transaction did not commit, delivery
-can repeat. The consumer deduplicates the durable projection by immutable event
-ID. This is at-least-once transport, not Kafka exactly-once transactions.
+O comportamento do produtor foi verificado no código-fonte fixado do `rskafka 0.6.0`
+(`src/client/partition.rs`, `build_produce_request`): `acks=-1` (todo ISR atual),
+`is_transactional=false`, `producer_id=-1`, `producer_epoch=-1` e `base_sequence=-1`.
+Este produtor não habilita idempotência ou transações de produtor Kafka.
+`enable.idempotence` não é uma chave de configuração exposta por este cliente Rust;
+adicionar a propriedade do produtor Java ao compose não a habilitaria aqui.
+A garantia é entrega at-least-once mais consumidor idempotente/projeção durável.
+Deduplicação no lado do produtor não está implementada, em vez de ser um recurso
+habilitado não verificado. Com um único broker/réplica, `acks=all` ainda significa
+uma réplica; isso não é evidência de durabilidade replicada em failover.
+Fonte: https://docs.rs/rskafka/0.6.0/src/rskafka/client/partition.rs.html
 
-Producer behavior was checked in the pinned rskafka 0.6.0 source
-(src/client/partition.rs, build_produce_request): acks=-1 (all current ISR),
-is_transactional=false, producer_id=-1, producer_epoch=-1 and base_sequence=-1.
-This producer does not enable Kafka producer idempotence or transactions.
-enable.idempotence is not a configuration switch exposed by this Rust client;
-adding the Java producer property to compose would not enable it here.
-The guarantee is at-least-once delivery plus an idempotent consumer/durable
-projection. Producer-side deduplication is not implemented, rather than an
-unverified enabled feature. With a single broker/replica, acks=all still means
-one replica; this is not evidence of replicated failover durability.
-Source: https://docs.rs/rskafka/0.6.0/src/rskafka/client/partition.rs.html
+Mesmo um produtor idempotente do Kafka não deduplicaria por si só uma nova publicação
+da aplicação após o ACK do broker mas antes do commit da transação de outbox, especialmente
+após reinício de processo. O ID estável de evento e a deduplicação no destino
+são necessários nessa fronteira banco/Kafka. Nenhuma alteração à semântica de transporte
+é feita ou reivindicada por esta atualização de documentação.
 
-Even a Kafka idempotent producer would not by itself deduplicate a new application
-publish after the broker ACK but before the outbox transaction commits, especially
-after a process restart. The stable event ID and destination-side deduplication
-are necessary across that database/Kafka boundary. No change to transport
-semantics is made or claimed by this documentation update.
+O Kafka documenta processamento exactly-once em fronteiras transacionais definidas de Kafka/Streams;
+é impreciso chamar toda semântica exactly-once de impossível.
+Este serviço não usa transações Kafka nem transação de banco externo coordenada pelo Kafka,
+logo sua garantia documentada permanece a mais restrita.
+Referência: https://kafka.apache.org/41/design/design/
 
-Kafka documents exactly-once processing in defined transactional Kafka/Streams
-boundaries; it is inaccurate to call all exactly-once semantics impossible.
-This service uses neither Kafka transactions nor a Kafka-coordinated external
-database transaction, so its documented guarantee remains the narrower one.
-Reference: https://kafka.apache.org/41/design/design/
+O consumidor verifica o payload exato do Kafka contra a outbox confiável antes de
+admiti-lo. Ele efetua commit do envelope de prova e do cursor de partição em uma única transação
+SQL. Uma mensagem não admitida/inválida ou lacuna de retenção bloqueia a partição
+em vez de pular silenciosamente. Implantação/operadores devem reconciliar esses casos.
+Linhas publicadas da outbox são retidas para viabilizar reconciliação; nenhuma política automatizada
+de retenção ou dead-letter está implementada.
 
+A implementação de referência existente do WormGraph recebe `EvidenceEnvelopes` com
+o `record_digest` da citação como sujeito e um compromisso de evento vinculado ao tenant como
+`record_hash`/`payload_digest`. Envelopes duráveis são armazenados em `ask_proof_anchors` e
+reidratados em um novo WormGraph de referência na inicialização. Trata-se de uma projeção durável
+específica do Ask, NÃO de integração com o `PgWormGraph` privilegiado existente,
+stream global MMR ou âncora externa. Nem um ACK do Kafka nem essa projeção
+provam verdade factual da resposta. A reidratação atualmente carrega todos os envelopes
+em memória, logo capacidade/retenção de produção ainda precisa de projeto.
 
-The consumer checks the exact Kafka payload against the trusted outbox before
-admitting it. It commits the proof envelope and partition cursor in one SQL
-transaction. An unadmitted/invalid message or retention gap blocks the partition
-rather than silently skipping. Deployment/operators must reconcile those cases.
-Published outbox rows are retained so reconciliation is possible; no automated
-retention or dead-letter policy is implemented.
+O worker roda no processo Ask e retenta enquanto o Kafka estiver indisponível.
+Requisições verificadas ainda podem enfileirar enquanto um worker ativo não alcança o Kafka;
+disponibilidade do banco de dados é obrigatória. A inicialização do compose aguarda dependências saudáveis.
+O compose já define explicitamente `KAFKA_PROCESS_ROLES=broker,controller`,
+`KAFKA_CONTROLLER_QUORUM_VOTERS` e um listener `CONTROLLER`. Não possui serviço ZooKeeper
+nem configuração `zookeeper.connect`; nenhuma conversão de ZooKeeper para KRaft é necessária.
+O serviço local Apache Kafka 3.9.1 usa KRaft, volume persistido, uma partição
+e listeners `PLAINTEXT`: `kafka:9092` internamente, `localhost:59092` a partir do host.
+`ARKHE_JOBPLAN_KAFKA_PORT` sobrescreve a porta publicada. O healthcheck provisiona
+o tópico padrão de partição única. Este consumidor mínimo `rskafka` usa um cursor durável
+em Postgres, não grupos de consumidores Kafka nem rebalanceamento automático. Apenas um
+cluster/partição 0 de tópico é suportado; não reaponte o mesmo cursor para um novo
+cluster sem um plano explícito de replay.
 
-The existing WormGraph reference implementation receives EvidenceEnvelopes with
-the citation record_digest as subject and a tenant-bound event commitment as
-record_hash/payload_digest. Durable envelopes are stored in ask_proof_anchors and
-rehydrated into a new reference WormGraph on startup. This is an Ask-specific
-durable projection, NOT integration with the existing privileged PgWormGraph,
-global MMR stream or an external anchor. Neither a Kafka ACK nor this projection
-proves factual truth of the answer. Rehydration currently loads all envelopes
-into memory, so production capacity/retention still needs design.
+Não existe `apps/arkhe-fintech` neste workspace. Tipos existentes de `OperationJournal`
+foram inspecionados, mas descrevem outras operações de domínio. Esta implementação
+reutiliza seu padrão de admissão-antes-do-efeito/idempotência, não seus tipos de domínio.
 
-The worker runs in the Ask process and retries while Kafka is unavailable.
-Verified requests can still enqueue while a running worker cannot reach Kafka;
-database availability is required. Compose startup waits for healthy dependencies.
-The compose already explicitly sets KAFKA_PROCESS_ROLES=broker,controller,
-KAFKA_CONTROLLER_QUORUM_VOTERS and a CONTROLLER listener. It has no ZooKeeper
-service or zookeeper.connect setting; no ZooKeeper-to-KRaft conversion is needed.
-The local Apache Kafka 3.9.1 service uses KRaft, a persisted volume, one partition
-and PLAINTEXT listeners: kafka:9092 internally, localhost:59092 from host.
-ARKHE_JOBPLAN_KAFKA_PORT overrides the published port. The healthcheck provisions
-the default single-partition topic. This minimal rskafka consumer uses a durable
-Postgres cursor, not Kafka consumer groups or automatic rebalancing. Only one
-cluster/topic partition 0 is supported; do not repoint the same cursor at a new
-cluster without an explicit replay plan.
-
-No apps/arkhe-fintech exists in this workspace. Existing OperationJournal types
-were inspected, but they describe other domain operations. This implementation
-reuses their admission-before-effect/idempotency pattern, not their domain types.
-
-Reproduce the real broker tests after starting postgres and kafka:
+Reproduza os testes reais de broker após iniciar postgres e kafka:
 
     ./ops/jobplan/verify-events.ps1
 
-Set DATABASE_URL privately first. The script provisions a unique one-partition
-test topic, runs the ignored events tests, saves verification-kafka.txt, and
-deletes its topic on success. The test uses an isolated PostgreSQL schema and
-exercises HTTP -> durable outbox -> real Kafka -> durable anchor -> WormGraph.
-It deliberately simulates lost ACK/database rollback, requires 2 deliveries
-but 1 anchor, rehydrates a new graph, and rejects a forged event without advancing
-the cursor. No real Azure model participates. RLS/RBAC and the two
-credential-dependent Azure tests remain pending. Week 5 is documented below.
+Defina `DATABASE_URL` privadamente primeiro. O script provisiona um tópico de teste único de uma
+partição, executa os testes ignorados de eventos, salva `verification-kafka.txt` e
+exclui seu tópico em caso de sucesso. O teste usa um esquema PostgreSQL isolado e
+exercita HTTP -> outbox durável -> Kafka real -> âncora durável -> WormGraph.
+Ele simula deliberadamente perda de ACK/rollback de banco, exige 2 entregas
+mas 1 âncora, reidrata um novo grafo e rejeita um evento forjado sem avançar
+o cursor. Nenhum modelo real Azure participa. RLS/RBAC e os dois testes
+Azure dependentes de credenciais permanecem pendentes. A Semana 5 é documentada abaixo.
 
-Week-4 execution results:
-- 14 local tests passed (13 external tests ignored by default).
-- Real Postgres/Kafka events tests: 2 passed; see verification-kafka.txt.
-- Regression runs: 8 real pgvector tests and 1 HTTP/JWT/Postgres test passed.
-- Compose with real Keycloak JWT: a verified request committed one outbox row,
-  which was published and projected to one durable anchor; cursor advanced to 1.
-  See verification-kafka-compose.json. Generation/store remained Echo/InMemory.
-- Lost-ACK replay and graph restart reconstruction are tested against the real
-  broker, but an actual broker-stop outage test was NOT executed: automatic
-  approval review rejected its command with only "blocked by policy".
-  The rejection did not identify the underlying policy or offending sub-operation.
-  It is not evidence that all broker stop/restart commands are categorically
-  forbidden by a sandbox. Actual broker outage/recovery resilience is PENDING;
-  a simulated publication error or lost ACK does not establish that property.
-- The test stack was left running after that rejection. No outage/recovery result
-  is claimed. Earlier retained failed-test topics/schemas are disposable fixtures.
+Resultados de execução da Semana 4:
+- 14 testes locais passaram (13 testes externos ignorados por padrão).
+- Testes reais de eventos Postgres/Kafka: 2 passaram; veja `verification-kafka.txt`.
+- Execuções de regressão: 8 testes reais de pgvector e 1 teste HTTP/JWT/Postgres passaram.
+- Compose com JWT real do Keycloak: uma requisição verificada confirmou uma linha na outbox,
+  que foi publicada e projetada para uma âncora durável; cursor avançou para 1.
+  Veja `verification-kafka-compose.json`. Geração/store permaneceram Echo/InMemory.
+- Replay de ACK perdido e reconstrução do grafo no reinício são testados contra o broker
+  real, mas um teste real de indisponibilidade com parada de broker NÃO foi executado: revisão
+  automática de aprovação rejeitou seu comando apenas com "blocked by policy".
+  A rejeição não identificou a política subjacente nem a suboperação ofensora.
+  Não é evidência de que todos os comandos de parada/reinício de broker sejam categoricamente
+  proibidos por uma sandbox. Resiliência real a queda/recuperação de broker está PENDENTE;
+  um erro simulado de publicação ou ACK perdido não estabelece essa propriedade.
+- A stack de teste foi deixada em execução após essa rejeição. Nenhum resultado de queda/recuperação
+  é reivindicado. Tópicos/esquemas anteriores retidos de testes falhos são fixtures descartáveis.
 
-The earlier legacy-status inspection is historical: Week 4's normal runtime
-migration now creates public.chunks alongside its outbox tables if absent.
-No legacy row ownership is assigned by these messaging migrations.
-The in-process worker/projection is validated as a single-instance deployment;
-multi-replica graph-cache coherence is not implemented. PostgreSQL anchors are
-the authoritative durable projection. After a commit the local WormGraph mirror
-is updated; restart rebuilds it from durable envelopes.
+A inspeção anterior de status legado é histórica: a migração normal de runtime da Semana 4
+agora cria `public.chunks` junto com suas tabelas de outbox se ausente.
+Nenhuma propriedade de linha legada é atribuída por essas migrações de mensageria.
+O worker/projeção em processo é validado como implantação de instância única;
+coerência de cache de grafo multi-réplica não está implementada. Âncoras PostgreSQL são
+a projeção durável autoritativa. Após um commit o espelho local do WormGraph
+é atualizado; reinício o reconstrói a partir dos envelopes duráveis.
 
+Auditoria de documentação: o modo compose e a configuração wire do produtor foram
+verificados diretamente no repositório/configuração e no código-fonte da dependência fixada.
+Nenhum comportamento de runtime mudou; testes não foram reexecutados para essa edição de documentação.
+A Semana 5 era trabalho futuro naquela auditoria de documentação; sua implementação segue abaixo.
 
-Documentation audit: the compose mode and producer wire configuration were
-checked directly in repository/configuration and pinned dependency source.
-No runtime behavior changed; tests were not rerun for this documentation edit.
-Week 5 was future work at that documentation audit; its implementation follows.
+## Configuração de replicação em produção
 
+O tópico local Kafka usa `replication.factor=1`. Uma linha de base comum de produção
+para tolerar falha de um broker é `replication.factor>=3`,
+`min.insync.replicas>=2` e `acks=all`, com réplicas posicionadas em domínios independentes
+de falha. Esta é uma recomendação de design, não uma garantia universal de durabilidade:
+falhas correlacionadas, armazenamento, mudanças de ISR e procedimentos de recuperação
+ainda importam. Os testes locais de nó único não validam essa topologia.
 
-## Production replication configuration
+## Semana 5: métricas Prometheus e traces OpenTelemetry
 
-The local Kafka topic uses replication.factor=1. A common production baseline
-for tolerating one broker failure is replication.factor>=3,
-min.insync.replicas>=2 and acks=all, with replicas placed across independent
-failure domains. This is a design recommendation, not a universal durability
-guarantee: correlated failures, storage, ISR changes and recovery procedures
-still matter. The local single-node tests do not validate this topology.
+Todo roteador de serviço agora expõe `GET /metrics` público com `axum-prometheus`:
+contadores de requisições HTTP, status de resposta, requisições pendentes e histograma de duração.
+Rótulos de URI usam templates de rota correspondidos; caminhos não correspondidos são agrupados como `unmatched`
+em vez de incluir fragmentos de caminho controlados por atacante. Query strings, corpos,
+tokens, IDs de tenant e IDs de chunks não são rótulos de métricas nem atributos de span.
+O gravador Prometheus de escopo de processo é instalado uma única vez entre instâncias do roteador.
+Este serviço autônomo detém esse gravador; embuti-lo em outro host que
+já possua um gravador exige integração de gravador compartilhado.
 
+Spans de servidor HTTP aceitam contexto de trace W3C. As fases da aplicação agora usam o
+namespace `arkhe.ask.*` e são filhas diretas do span HTTP de método/rota.
+O contexto de trace da outbox é persistido e propagado pelo Kafka até os spans de processamento
+e ancoragem, conforme descrito na seção de rastreamento durável abaixo.
+A instrumentação registra método, rota e status de resposta, excluindo corpos de requisição
+e cabeçalhos de autorização.
+O filtro padrão de log é `arkhe_ask=info` com saída JSON de tracing. Habilitar log de
+depuração amplo de terceiros está fora dos testes de marcadores sensíveis.
 
-## Week 5: Prometheus metrics and OpenTelemetry traces
+Defina `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` como uma URL OTLP HTTP/protobuf incluindo
+`/v1/traces` para habilitar exportação de traces. `OTEL_SERVICE_NAME` adota por padrão `arkhe-ask`.
+Sem o endpoint, métricas e logging JSON permanecem disponíveis, mas a exportação OTLP
+fica desabilitada. `tracing-opentelemetry` faz ponte dos spans para o SDK OpenTelemetry.
+O processador em lote do SDK exporta em sua própria thread em segundo plano com o cliente
+HTTP bloqueante `reqwest` recomendado; construção do exportador e encerramento do provedor
+executam em tarefas bloqueantes, fora do trabalho do reator assíncrono. `Ctrl+C`/`SIGTERM` disparam encerramento
+gracioso de HTTP e encerramento/flush do SDK. Filas de exportação e retentativas são delimitadas:
+exportação de traces é melhor esforço e não constitui log durável de auditoria. A corretude
+da requisição não depende de exportação bem-sucedida após a inicialização.
 
-Every service router now exposes public GET /metrics with axum-prometheus
-HTTP request counters, response status, pending requests and duration histogram.
-URI labels use matched route templates; unmatched paths are grouped as unmatched
-instead of including attacker-controlled path fragments. Query strings, bodies,
-tokens, tenant IDs and chunk IDs are not metric labels or span attributes.
-The process-wide Prometheus recorder is installed once across router instances.
-This standalone service owns that recorder; embedding it in another host that
-already owns a recorder needs a shared-recorder integration.
+O Compose adiciona OpenTelemetry Collector 0.135.0 e Prometheus 3.5.0, ambos fixados.
+O coletor aceita OTLP/HTTP internamente e envia spans ao seu exportador debug detalhado.
+Isso verifica recebimento nos logs; não é um backend durável de traces nem uma
+UI de traces Jaeger/Grafana. A UI do Prometheus fornece um explorador local de métricas.
+Arquivos de configuração ficam em `ops/jobplan/telemetry/`.
 
-HTTP server spans accept W3C trace context. The application phases now use the
-arkhe.ask.* namespace and are direct children of the method/route HTTP span.
-Outbox trace context is persisted and propagated through Kafka to the processing
-and anchoring spans, as described in the durable tracing section below.
-Instrumentation records method, route and response status, excluding request
-bodies and authorization headers.
-The default log filter is arkhe_ask=info with JSON tracing output. Enabling broader
-third-party debug logging is outside the sensitive-marker tests.
+Endpoints locais padrão:
+- Ask `/metrics`: `http://127.0.0.1:3000/metrics`
+- Explorador Prometheus: `http://127.0.0.1:59095/`
+- Coletor OTLP HTTP: `http://127.0.0.1:54318/v1/traces`
 
-Set OTEL_EXPORTER_OTLP_TRACES_ENDPOINT to an OTLP HTTP/protobuf URL including
-/v1/traces to enable trace export. OTEL_SERVICE_NAME defaults to arkhe-ask.
-Without the endpoint, metrics and JSON logging remain available, but OTLP export
-is disabled. tracing-opentelemetry bridges spans to the OpenTelemetry SDK.
-The SDK batch processor exports on its own background thread with the recommended
-reqwest blocking HTTP client; exporter construction and provider shutdown are
-run on blocking tasks, outside async reactor work. Ctrl+C/SIGTERM trigger graceful
-HTTP shutdown and SDK shutdown/flush. Export queues and retries are bounded:
-trace export is best-effort and is not a durable audit log. Request correctness
-does not depend on successful export after initialization.
+A execução de validação usou a porta 56591 do Ask. `ARKHE_JOBPLAN_PROMETHEUS_PORT` e
+`ARKHE_JOBPLAN_OTLP_PORT` sobrescrevem as portas de monitoramento. `/metrics` é público para
+coleta; implantações de produção devem expô-lo apenas à rede de monitoramento.
+O Prometheus coleta `ask:3000/metrics` a cada cinco segundos na rede compose.
 
-Compose adds OpenTelemetry Collector 0.135.0 and Prometheus 3.5.0, both pinned.
-The collector accepts OTLP/HTTP internally and sends spans to its detailed debug
-exporter. This verifies receipt in logs; it is not a durable trace backend or a
-Jaeger/Grafana trace UI. The Prometheus UI supplies a local metrics explorer.
-Configuration files are under ops/jobplan/telemetry/.
-
-Default local endpoints:
-- Ask /metrics: http://127.0.0.1:3000/metrics
-- Prometheus explorer: http://127.0.0.1:59095/
-- Collector OTLP HTTP: http://127.0.0.1:54318/v1/traces
-
-The validation run used Ask port 56591. ARKHE_JOBPLAN_PROMETHEUS_PORT and
-ARKHE_JOBPLAN_OTLP_PORT override the monitoring ports. /metrics is public for
-scraping; production deployments should expose it only to the monitoring network.
-Prometheus scrapes ask:3000/metrics every five seconds on the compose network.
-
-Useful PromQL:
+PromQL útil:
     sum by (status) (rate(axum_http_requests_total{endpoint="/v1/ask"}[5m]))
     histogram_quantile(0.95, sum by (le) (rate(axum_http_requests_duration_seconds_bucket{endpoint="/v1/ask"}[5m])))
 
-Reproduce real scrape/export validation:
+Reproduzir validação real de coleta/exportação:
     ./ops/jobplan/verify-telemetry.ps1 -AskPort 56591 -KeycloakPort 8180
 
-The script gets a local Keycloak token in memory, sends a known sampled trace ID,
-checks HTTP 200 and 401 plus unauthenticated /metrics, waits for Prometheus up=1,
-and finds all five request/pipeline span names and exact parent IDs for that trace in collector
-logs. It writes no tokens and saves verification-telemetry-compose.json.
-The unit test uses an in-memory SDK exporter to assert parent trace/span IDs and
-absence of sensitive test markers in metric labels and span attributes.
+O script obtém um token Keycloak local em memória, envia um trace ID amostrado conhecido,
+verifica HTTP 200 e 401 além de `/metrics` não autenticado, aguarda Prometheus `up=1`
+e encontra todos os cinco nomes de spans de requisição/pipeline e IDs exatos de pai para esse trace nos logs
+do coletor. Não grava tokens e salva `verification-telemetry-compose.json`.
+O teste unitário usa um exportador SDK em memória para verificar IDs pai de trace/span e
+ausência de marcadores sensíveis de teste em rótulos de métricas e atributos de span.
 
-Latest validation:
-- Local suite: 15 passed; 14 credential/infrastructure tests ignored by default.
-- Real broker events: 2 passed; pgvector: 8 passed; HTTP/JWT/Postgres: 1 passed.
-- Collector: received http.request, rag.retrieve, rag.generate, rag.verify and
-  proof.enqueue for the supplied trace ID; Prometheus target up=1.
-- Built image: 6016edda89300fc7e921b1b4c3153ad9cdd9d6ba18ee5236a86d67441a8cc11e.
-- Compose generation remains EchoProvider/InMemoryStore. Azure tests, global
-  PgWormGraph/MMR integration, RLS/RBAC and real broker-stop recovery remain
-  pending. No broker interruption was attempted again during this work.
-- The stack remains running so the local Prometheus explorer can be inspected.
+Última validação:
+- Suíte local: 15 aprovados; 14 testes de credenciais/infraestrutura ignorados por padrão.
+- Eventos reais de broker: 2 aprovados; pgvector: 8 aprovados; HTTP/JWT/Postgres: 1 aprovado.
+- Coletor: recebeu `http.request`, `rag.retrieve`, `rag.generate`, `rag.verify` e
+  `proof.enqueue` para o trace ID fornecido; alvo Prometheus `up=1`.
+- Imagem construída: `6016edda89300fc7e921b1b4c3153ad9cdd9d6ba18ee5236a86d67441a8cc11e`.
+- A geração no compose permanece `EchoProvider`/`InMemoryStore`. Testes Azure, integração global
+  PgWormGraph/MMR, RLS/RBAC e recuperação real de parada de broker permanecem
+  pendentes. Nenhuma interrupção de broker foi tentada novamente durante este trabalho.
+- A stack permanece em execução para que o explorador local do Prometheus possa ser inspecionado.
 
-References:
+Referências:
 https://opentelemetry.io/docs/collector/
 https://docs.rs/opentelemetry-otlp/0.33.1/opentelemetry_otlp/
 https://docs.rs/axum-prometheus/0.10.1/axum_prometheus/
 
+## Rastreamento durável e dashboard Grafana provisionado
 
-## Durable tracing and provisioned Grafana dashboard
+Os nomes de spans HTTP agora seguem a convenção de nomenclatura de baixa cardinalidade método/rota
+(ex.: `POST /v1/ask`); spans customizados de aplicação usam `arkhe.ask.*`. Trata-se de alinhamento de
+nomenclatura e tipo de span, não reivindicação de que todo atributo opcional de convenção semântica
+seja coletado. Caminhos brutos de URL e conteúdo de query/corpo permanecem excluídos.
+Referência: https://opentelemetry.io/docs/specs/semconv/http/http-spans/
 
-HTTP span names now follow the low-cardinality method/route naming convention
-(e.g. POST /v1/ask); custom application spans use arkhe.ask.*. This is a naming
-and span-kind alignment, not a claim that every optional semantic-convention
-attribute is collected. Raw URL paths and query/body content remain excluded.
-Reference: https://opentelemetry.io/docs/specs/semconv/http/http-spans/
+O array JSON anterior de cinco nomes era ordenado pelo script de verificação; não era
+ordem de execução nem evidência de ordem de chegada. Recuperação, geração,
+verificação e enfileiramento executam sequencialmente, mas são spans irmãos diretamente
+sob o span HTTP. Topologia pai/filho e sequência de execução são distintas.
 
-The earlier five-name JSON array was sorted by the verification script; it was
-neither execution order nor evidence of arrival order. Retrieval, generation,
-verification and enqueue execute sequentially but are sibling spans directly
-under the HTTP span. Parent/child topology and execution sequence are distinct.
+A migração 004 persiste metadados W3C `traceparent`/`tracestate` permitidos em uma
+coluna da outbox separada do evento imutável de prova. Reenfileirar o mesmo
+evento não substitui seu contexto original nem altera compromissos de prova.
+O relay restaura esse contexto e inicia `arkhe.ask.proof.publish`, injetando
+seu contexto nos cabeçalhos do registro Kafka. Um span de processamento do consumidor extrai
+esses cabeçalhos, e `arkhe.ask.proof.anchor` é seu filho. Os spans de consumidor e âncora
+permanecem abertos durante o commit da projeção durável/cursor e atualização do espelho
+no caminho normal bem-sucedido. O tracing registra tentativas de execução, não prova de que
+uma transação foi confirmada; a projeção PostgreSQL permanece autoritativa.
+Eventos legados sem trace possuem contexto vazio e iniciam um novo trace.
 
-Migration 004 persists whitelisted W3C traceparent/tracestate metadata in an
-outbox column separate from the immutable proof event. Re-enqueuing the same
-event does not replace its original context or change proof commitments.
-The relay restores that context and starts arkhe.ask.proof.publish, injecting
-its context into Kafka Record headers. A consumer processing span extracts
-those headers, and arkhe.ask.proof.anchor is its child. The consumer and anchor
-spans remain open through the durable projection/cursor commit and mirror update
-on the normal successful path. Tracing records execution attempts, not proof that
-a transaction committed; the PostgreSQL projection remains authoritative.
-Legacy untraced events have an empty context and start a new trace.
+Topologia esperada:
+- `POST /v1/ask` -> `arkhe.ask.rag.retrieve` / `generate` / `verify` / `proof.enqueue`
+  (quatro irmãos diretos)
+- `proof.enqueue` -> `arkhe.ask.proof.publish` -> `arkhe.ask.proof.consume`
+  -> `arkhe.ask.proof.anchor`
 
-Expected topology:
-- POST /v1/ask -> arkhe.ask.rag.retrieve / generate / verify / proof.enqueue
-  (four direct siblings)
-- proof.enqueue -> arkhe.ask.proof.publish -> arkhe.ask.proof.consume
-  -> arkhe.ask.proof.anchor
+Nenhum campo de baggage, token, tenant ou corpo é propagado como metadado de trace.
+Contexto W3C é metadado de observabilidade, não autorização nem declaração autenticada
+do Kafka. A admissão de eventos continua comparando o payload imutável de prova
+contra a outbox confiável. Cabeçalhos de trace inválidos/ausentes não podem autorizar eventos.
 
-No baggage, token, tenant or body fields are propagated as trace metadata.
-W3C context is observability metadata, not authorization or an authenticated
-statement from Kafka. Event admission still compares the immutable proof payload
-against the trusted outbox. Invalid/missing trace headers cannot authorize events.
+O teste ignorado `durable_trace_context_survives_journal_restart_and_kafka` agora
+verifica persistência, journal reconstruído, cabeçalhos reais do Kafka e IDs exatos
+de span/pai com um exportador SDK. `verify-events.ps1` provisiona dois tópicos de teste
+únicos para os casos de transporte e tracing. O script de smoke do coletor
+registra a árvore real de spans e valida a mesma cadeia de pais, em vez de
+presumir relações causais a partir de uma lista de nomes.
 
-The ignored durable_trace_context_survives_journal_restart_and_kafka test now
-checks persistence, a reconstructed journal, actual Kafka headers, and exact
-span IDs/parent IDs with an SDK exporter. verify-events.ps1 provisions two unique
-test topics for the transport and tracing cases. The collector smoke script
-records the real span tree and validates the same parent chain, rather than
-assuming causal relationships from a list of names.
-
-Grafana 11.6.0 is provisioned at:
+Grafana 11.6.0 está provisionado em:
     http://127.0.0.1:59096/d/arkhe-ask-ops
 
-It uses the provisioned arkhe-prometheus datasource and eight panels:
-request rate, HTTP 5xx rate, HTTP p95, support-gate decisions, Postgres connection
-usage, waiting locks, deadlocks, and scrape health. arkhe_gate_decisions_total
-counts accepted/refused citation-support decisions; an accepted gate decision
-does not mean factual truth or successful subsequent outbox persistence.
-Postgres panels are measured USE proxies, not CPU utilization or every SQL error.
-postgres-exporter 0.17.1 exposes database statistics plus a custom waiting-lock
-gauge. Production should use a dedicated monitoring role; this local fixture
-reuses the disposable jobplan database account.
+Ele usa o datasource provisionado `arkhe-prometheus` e oito painéis:
+taxa de requisições, taxa HTTP 5xx, HTTP p95, decisões do gate de suporte, uso de conexões
+Postgres, locks em espera, deadlocks e saúde da coleta. `arkhe_gate_decisions_total`
+conta decisões aceitas/recusadas de suporte a citações; uma decisão aceita de gate
+não significa verdade factual nem sucesso subsequente da persistência na outbox.
+Os painéis Postgres são proxies USE medidos, não utilização de CPU nem todo erro SQL.
+`postgres-exporter 0.17.1` expõe estatísticas do banco mais um medidor customizado de locks em espera.
+Produção deve usar uma role dedicada de monitoramento; esta fixture local
+reutiliza a conta descartável do banco `jobplan`.
 
-Grafana is an anonymous read-only Viewer on a loopback-published port, with
-provisioned datasource/dashboard files under ops/jobplan/telemetry/grafana/.
-This is local demo access, not an internet-facing authentication configuration.
-No Jaeger/Tempo trace UI has been added; the real collector tree is verified
-directly from exported IDs and persisted as JSON.
+O Grafana é um visualizador anônimo somente leitura em porta publicada em loopback, com
+arquivos de datasource/dashboard provisionados em `ops/jobplan/telemetry/grafana/`.
+Trata-se de acesso local de demonstração, não de configuração de autenticação voltada à internet.
+Nenhuma UI de traces Jaeger/Tempo foi adicionada; a árvore real do coletor é verificada
+diretamente pelos IDs exportados e persistida em JSON.
 
     ./ops/jobplan/verify-telemetry.ps1 -AskPort 56591
     ./ops/jobplan/verify-dashboard.ps1
 
-The latter verifies dashboard provisioning and executes every panel expression
-against Prometheus. Zero-traffic histogram quantiles can legitimately be NaN;
-a dashboard query is not a latency/load benchmark.
+O último verifica o provisionamento do dashboard e executa cada expressão de painel
+contra o Prometheus. Quantis de histograma com tráfego zero podem legitimamente ser `NaN`;
+uma consulta de dashboard não é benchmark de latência/carga.
 
+Validação em 2026-10-26:
+- 15 testes locais passaram (14 ignorados por padrão).
+- Testes reais de eventos Kafka/Postgres: 3 passaram, incluindo continuidade durável de trace
+  após reconstrução do journal; veja `verification-kafka.txt`.
+- Regressão real de pgvector: 8 passaram; HTTP/JWT/Postgres: 1 passou.
+- Smoke real de Keycloak: todos os 7 casos passaram.
+- Coletor recebeu 8 spans no trace amostrado da requisição. IDs pai provam quatro
+  filhos HTTP mais `enqueue -> publish -> consume -> anchor`. Evidência:
+  `verification-telemetry-compose.json`.
+- Grafana carregou todos os 8 painéis provisionados; cada PromQL retornou séries medidas,
+  incluindo taxa HTTP/p95, contador do gate e medições do exportador de banco.
+  Ambos os alvos de coleta Ask e Postgres estavam `up=1`. Evidência: `verification-grafana.json`.
+- Imagem atual: `ca0dd88cc6cb78177eb5e9d71ad849af140ddb4f47154da2c8702006c33eb290`.
+- Serviços atuais permanecem em execução para inspeção do dashboard. Nenhum teste de parada de broker
+  foi repetido. Credenciais Azure, PgWormGraph/MMR global e RBAC/RLS de produção
+  permanecem fora dessas validações.
 
-Validation on 2026-10-26:
-- 15 local tests passed (14 ignored by default).
-- Real Kafka/Postgres events tests: 3 passed, including durable trace continuity
-  after reconstructing the journal; see verification-kafka.txt.
-- Real pgvector regression: 8 passed; HTTP/JWT/Postgres: 1 passed.
-- Real Keycloak smoke: all 7 cases passed.
-- Collector received 8 spans on the sampled request trace. Parent IDs prove four
-  HTTP children plus enqueue -> publish -> consume -> anchor. Evidence:
-  verification-telemetry-compose.json.
-- Grafana loaded all 8 provisioned panels; every PromQL returned measured series,
-  including HTTP rate/p95, the gate counter and database exporter measurements.
-  Both Ask and Postgres scrape targets were up=1. Evidence: verification-grafana.json.
-- Current image: ca0dd88cc6cb78177eb5e9d71ad849af140ddb4f47154da2c8702006c33eb290.
-- Current services remain running for dashboard inspection. No broker-stop test
-  was retried. Azure credentials, global PgWormGraph/MMR and production RBAC/RLS
-  remain outside these validations.
+## Evidência autocontida de portfólio e encerramento abrupto de processo
 
-
-## Self-contained portfolio evidence and abrupt process termination
-
-verification-portfolio.json embeds the full dashboard JSON exported from Grafana,
-every panel query and its observed series, the collector span tree with IDs, and
-the separate process-termination result. It can be inspected without reaching
-localhost. This is a runtime snapshot and test evidence, not a signed attestation.
+`verification-portfolio.json` embute o JSON completo do dashboard exportado do Grafana,
+cada consulta de painel e suas séries observadas, a árvore de spans do coletor com IDs e
+o resultado separado de encerramento de processo. Pode ser inspecionado sem acessar
+localhost. Trata-se de snapshot de runtime e evidência de teste, não de atestação assinada.
 
     ./ops/jobplan/export-evidence.ps1
     python ops/jobplan/verify-evidence.py apps/arkhe-ask/verification-portfolio.json
 
-The offline verifier cross-checks the embedded dashboard definitions against
-panel measurements, HTTP siblings and Kafka parent IDs, plus the crash-recovery
-traceparent against its persisted parent span ID. It checks consistency, not
-authenticity of an arbitrary edited JSON document.
+O verificador offline cruza as definições embutidas do dashboard contra
+medições de painéis, irmãos HTTP e IDs pai Kafka, além do `traceparent` de recuperação de queda
+contra seu span ID pai persistido. Ele verifica consistência, não
+autenticidade de um documento JSON arbitrariamente editado.
 
-The new crash_recovery integration test starts its own helper subprocess.
-That helper runs the real HTTP handler with test providers and a real PostgreSQL
-outbox, awaits a successful commit, and exits with std::process::exit(73) before
-any relay is started. Rust destructors, the Tokio runtime and SDK shutdown are
-bypassed. The parent verifies the terminated process left one pending row and
-that Kafka still has zero records. It reconstructs the journal, publishes to a
-fresh real Kafka topic, consumes and persists one anchor, and checks:
-- the recovered producer retains the original trace ID and persisted enqueue
-  span ID as parent;
-- the Kafka header identifies that producer span;
-- consume is a child of publish and anchor is a child of consume.
+O novo teste de integração `crash_recovery` inicia seu próprio subprocesso auxiliar.
+Esse auxiliar executa o handler HTTP real com provedores de teste e uma outbox PostgreSQL
+real, aguarda um commit bem-sucedido e sai com `std::process::exit(73)` antes de
+qualquer relay iniciar. Destrutores Rust, runtime Tokio e encerramento do SDK são
+ignorados. O processo pai verifica que o processo encerrado deixou uma linha pendente e
+que o Kafka ainda tem zero registros. Ele reconstrói o journal, publica em um
+tópico real novo do Kafka, consome e persiste uma âncora e verifica:
+- o produtor recuperado retém o trace ID original e o span ID `enqueue` persistido
+  como pai;
+- o cabeçalho Kafka identifica esse span produtor;
+- `consume` é filho de `publish` e `anchor` é filho de `consume`.
 
-This extends the earlier journal-object reconstruction test, which did not end
-an OS process. It still does not test a database crash, broker interruption,
-power failure or guaranteed export of the spans generated before process exit.
-Only the trace context is durable in the outbox; trace export remains best-effort.
+Isso estende o teste anterior de reconstrução do objeto journal, que não encerrava
+um processo do SO. Ainda não testa queda de banco de dados, interrupção de broker,
+falha de energia ou exportação garantida dos spans gerados antes da saída do processo.
+Apenas o contexto de trace é durável na outbox; exportação de traces continua melhor esforço.
 
-verify-events.ps1 now provisions three temporary topics and runs both the
-three events tests and this subprocess test, writing verification-kafka.txt and
-verification-process-crash.json. It deletes the topics after success. The helper
-terminates only itself; it never stops the running Ask, PostgreSQL or Kafka.
+`verify-events.ps1` agora provisiona três tópicos temporários e executa tanto os
+três testes de eventos quanto este teste de subprocesso, gravando `verification-kafka.txt` e
+`verification-process-crash.json`. Ele exclui os tópicos após sucesso. O auxiliar
+encerra apenas a si mesmo; nunca para o Ask, PostgreSQL ou Kafka em execução.
 
-Latest run: 15 local tests passed (15 ignored by default), all three real-broker
-events tests passed, and the separate abrupt-process test passed. Dashboard API
-export and all eight panel queries were revalidated for the evidence bundle.
-Runtime application behavior and the deployed image were unchanged in this step.
+Última execução: 15 testes locais passaram (15 ignorados por padrão), todos os três testes
+de eventos em broker real passaram e o teste separado de encerramento abrupto de processo passou.
+A exportação da API do dashboard e todas as oito consultas de painel foram revalidadas para o pacote de evidências.
+O comportamento de runtime da aplicação e a imagem implantada permaneceram inalterados nesta etapa.
 
-Naming clarification: POST /v1/ask is the recommended method/route HTTP span name,
-rather than an exception to the naming convention. http.server.request.duration
-is a metric name. Custom phases use arkhe.ask.*. The stages are sequential
-siblings, not a parent-child chain of retrieval -> generation -> verification.
-Reference: https://opentelemetry.io/docs/specs/semconv/http/http-spans/
+Esclarecimento de nomenclatura: `POST /v1/ask` é o nome recomendado de span HTTP método/rota,
+e não uma exceção à convenção de nomenclatura. `http.server.request.duration`
+é um nome de métrica. Fases customizadas usam `arkhe.ask.*`. Os estágios são irmãos
+sequenciais, não uma cadeia pai-filho de `retrieval -> generation -> verification`.
+Referência: https://opentelemetry.io/docs/specs/semconv/http/http-spans/
 
+## Dashboard exercitado com carga local delimitada
 
-## Dashboard exercised with a bounded local workload
-
-verify-workload.ps1 runs only after checking the local Ask container has no
-Azure deployment/key configuration. It performs one warmup, establishes a scraped
-counter baseline, then sends 40 authenticated requests and 8 expected unauthorized
-requests with concurrency 4. It records client outcomes, direct HTTP/gate counter
-deltas, a positive Prometheus request rate and finite histogram p95. A group trace
-ID isolates its 40 accepted outbox events; all 40 must be published and anchored
-before the script reports success. Tokens and response bodies are not exported.
+`verify-workload.ps1` executa somente após verificar que o contêiner local Ask não possui
+configuração de implantação/chave Azure. Realiza um aquecimento, estabelece uma linha de base
+coletada de contadores e envia 40 requisições autenticadas e 8 requisições não autorizadas
+esperadas com concorrência 4. Registra desfechos do cliente, deltas diretos de contadores HTTP/gate,
+taxa positiva de requisições no Prometheus e p95 finito do histograma. Um trace ID de grupo
+isola seus 40 eventos aceitos na outbox; todos os 40 precisam ser publicados e ancorados
+antes de o script reportar sucesso. Tokens e corpos de resposta não são exportados.
 
     ./ops/jobplan/verify-workload.ps1
     ./ops/jobplan/export-evidence.ps1
     python ops/jobplan/verify-evidence.py apps/arkhe-ask/verification-portfolio.json
 
-The recorded successful run returned 40 HTTP 200s and 8 HTTP 401s, with zero
-unexpected statuses. HTTP success, unauthorized and citation accepted counters
-increased by 40, 8 and 40 respectively. The group outbox/published/anchor counts
-were 40/40/40. Prometheus reported positive rate and a finite positive p95.
-verification-workload.json and the embedded bounded_workload_validation contain
-the actual measurements and per-request client timings.
+A execução bem-sucedida registrada retornou 40 HTTP 200 e 8 HTTP 401, com zero
+status inesperados. Contadores de sucesso HTTP, não autorizado e citação aceita
+aumentaram em 40, 8 e 40 respectivamente. As contagens de outbox/publicados/âncoras do grupo
+foram 40/40/40. O Prometheus reportou taxa positiva e p95 positivo finito.
+`verification-workload.json` e `bounded_workload_validation` embutido contêm
+as medições reais e tempos por requisição do cliente.
 
-This exercises real local HTTP, JWT authentication, PostgreSQL outbox and Kafka
-workers with EchoProvider and InMemoryStore. It is not production traffic,
-capacity testing, saturation testing or SLO evidence. Client timings include the
-generator and network; Prometheus uses a 5-minute window that can include other
-traffic and all HTTP outcomes. A previous idle 0/NaN snapshot describes its
-window, not proof that the service had never received traffic. The script's
-counter reader accepts both LF and CRLF exposition; published results are from
-the execution that passed all checks.
+Isso exercita HTTP local real, autenticação JWT, outbox PostgreSQL e workers Kafka
+com `EchoProvider` e `InMemoryStore`. Não é tráfego de produção,
+teste de capacidade, teste de saturação ou evidência de SLO. Tempos do cliente incluem o
+gerador e a rede; o Prometheus usa janela de 5 minutos que pode incluir outro
+tráfego e todos os desfechos HTTP. Um snapshot ocioso anterior `0/NaN` descreve sua
+janela, não prova de que o serviço nunca havia recebido tráfego. O leitor de contadores do script
+aceita exposição LF e CRLF; os resultados publicados vêm da execução que passou em todas as verificações.
 
-The p95 PromQL is unchanged. Grafana maps NaN/null/missing values to Sem tráfego
-using field presentation settings; it does not manufacture a zero-latency value.
-The exporter includes a read-only PromQL demonstration: both
-(vector(0)/vector(0)) or vector(0) and clamp_min(vector(0)/vector(0),0) return NaN.
-The former unions series by label identity, so an existing NaN series wins; the
-latter does not replace NaN with a finite minimum. Those synthetic expressions
-do not insert samples or alter the dashboard's latency query.
+A PromQL do p95 permanece inalterada. O Grafana mapeia valores `NaN`/nulo/ausente para `Sem tráfego`
+usando configurações de apresentação de campo; ele não fabrica um valor de latência zero.
+O exportador inclui uma demonstração PromQL somente leitura: tanto
+`(vector(0)/vector(0)) or vector(0)` quanto `clamp_min(vector(0)/vector(0),0)` retornam `NaN`.
+O primeiro une séries por identidade de rótulo, de modo que uma série `NaN` existente prevalece; o
+último não substitui `NaN` por um mínimo finito. Essas expressões sintéticas
+não inserem amostras nem alteram a consulta de latência do dashboard.
 
-The evidence bundle now includes the observed workload, the provisioned p95
-presentation mapping and the NaN demonstrations, alongside the full dashboard,
-span tree and process-crash test. The offline verifier checks their consistency.
-No Rust runtime behavior changed in this dashboard/workload step.
+O pacote de evidências agora inclui a carga observada, o mapeamento provisionado de apresentação do p95
+e as demonstrações de `NaN`, ao lado do dashboard completo,
+árvore de spans e teste de queda de processo. O verificador offline verifica sua consistência.
+Nenhum comportamento de runtime Rust mudou nesta etapa de dashboard/carga.
 
-References:
+Referências:
 https://grafana.com/docs/grafana/latest/visualizations/panels-visualizations/configure-value-mappings/
 https://prometheus.io/docs/prometheus/latest/querying/operators/

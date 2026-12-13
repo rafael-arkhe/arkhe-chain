@@ -12,7 +12,7 @@ O novo contêiner agrupa recibo e status; contexto e policy ficam separados.
 Entrada atual: [workspace, política, CLI e limites de implementação](IMPLEMENTATION-REVIEW.md).
 A crate `arkhe-kya-status` já existe e `cargo test -p arkhe-kya-status --locked`
 funciona dentro deste diretório. A CLI `verify` e a policy usam verificações
-recalculadas, não declarações do ficheiro recebido.
+recalculadas, não declarações do arquivo recebido.
 
 Implementado: `AgentIntegrityRecord`, mandato de teste, assinaturas Ed25519,
 canonicalização JCS, vínculo entre ambos e inclusão MMR indexada. Verificação
@@ -36,7 +36,7 @@ O algoritmo MMR é reutilizado; isto **não é um novo recibo ou selo E02**.
 
 ## Afirmação que o resultado permite
 
-As chaves indicadas assinaram o mandato e o registo; estes são compatíveis com
+As chaves indicadas assinaram o mandato e o registro; estes são compatíveis com
 o principal, audiência, ação, desafio, tempo e root fornecidos pelo chamador.
 O hash do modelo é uma **declaração assinada**, opcionalmente comparada com um
 digest esperado pelo chamador. O verificador não recebe os pesos nem observa
@@ -61,22 +61,22 @@ Os tipos Rust e `agent-integrity-record.schema.json` descrevem o envelope:
   uma root que se autoautorize: a root e o número esperado vêm do contexto externo.
 
 JCS é aplicado por `serde_jcs = 0.2.0`, não por um serializador JSON presumido
-canónico. Os bytes assinados são prefixo ASCII, NUL e JCS do objeto:
+canônico. Os bytes assinados são prefixo ASCII, NUL e JCS do objeto:
 
 | Objeto | Prefixo |
 |---|---|
 | Mandato | `ARKHE:KYA:MANDATE:v1\0` |
-| Registo | `ARKHE:KYA:RECORD:v1\0` |
+| Registro | `ARKHE:KYA:RECORD:v1\0` |
 | Folha MMR do conjunto assinado | `ARKHE:KYA:LEAF:v1\0` |
 
 `mandate_digest` é BLAKE3 dos bytes do mandato com domínio. A folha MMR inclui
-mandato, registo e ambas as assinaturas, sem incluir a própria prova. Os dois
+mandato, registro e ambas as assinaturas, sem incluir a própria prova. Os dois
 signers não são intercambiáveis. `did:key:z` aceita apenas multicodec Ed25519
 `ed 01`, 32 bytes, base58btc e chave não fraca; a verificação usa `verify_strict`.
 
 O parser tipado recusa campos desconhecidos e duplicados. Limites: envelope
 32 KiB, contexto 4 KiB, 16 ações, 32 passos, 1 milhão de folhas; mandato de até
-24 horas; registo com idade máxima de 300 s. Tempos são inteiros seguros para JS.
+24 horas; registro com idade máxima de 300 s. Tempos são inteiros seguros para JS.
 O schema JSON descreve a forma; a lógica Rust aplica também as relações,
 assinaturas, política e limites em bytes. Schema não valida uma assinatura.
 
@@ -136,7 +136,7 @@ nativo/WASM em Node; build WASM release; Clippy e rustfmt aprovados. Schema
 (ferramenta de validação local, não dependência do runtime). `cargo audit`:
 69 dependências, zero vulnerabilidades e zero avisos na base de 1351 advisories,
 commit `84d943a6deeb8cc6c6f632531aaf4f1c62275239`. Isto não é auditoria externa.
-Manifest E02: os 101 ficheiros continuam iguais.
+Manifest E02: os 101 arquivos continuam iguais.
 
 Pendentes: ligação a principal real e cadeia de confiança, política de revogação,
 VC com mecanismo de segurança e interoperabilidade definidos, medição/atestado

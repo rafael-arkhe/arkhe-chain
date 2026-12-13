@@ -1,60 +1,60 @@
-# Arkhe Creator — PayBox hackathon plugin
+# Arkhe Creator — Plugin de hackathon PayBox
 
-Four tools help creators inspect a recorded declaration, inspect the project,
-and prepare a voluntary collaborator payment. The plugin does not establish
-copyright ownership, collect royalties, monitor usage, or act as the proposed
-Arkhe native kernel.
+Quatro ferramentas ajudam criadores a inspecionar uma declaração registrada, inspecionar o projeto
+e preparar um pagamento voluntário a colaboradores. O plugin não estabelece
+titularidade de direitos autorais, não coleta royalties, não monitora uso nem atua como o
+kernel nativo proposto do Arkhe.
 
 ## Upload
 
-Upload **dist/plugin.mjs** at https://developer.paybox.sh/.
-This is the recommended, compact, self-contained Node.js ES module.
-An optional **dist/large/plugin.mjs** has exactly 7 MiB for upload-size testing.
-Both have the same executable prefix; only the large variant appends a comment.
-Large comments still incur transfer, parsing and memory overhead.
-The official maximum is 10 MiB; there is no 5 MiB minimum in the inspected guide.
-Only one project can be submitted. Upload one chosen variant, not both as plugins.
+Envie **dist/plugin.mjs** em https://developer.paybox.sh/.
+Este é o módulo ES Node.js recomendado, compacto e autocontido.
+Um **dist/large/plugin.mjs** opcional tem exatamente 7 MiB para testes de tamanho de upload.
+Ambos têm o mesmo prefixo executável; apenas a variante grande anexa um comentário.
+Comentários grandes ainda incorrem em sobrecarga de transferência, análise e memória.
+O máximo oficial é 10 MiB; não há mínimo de 5 MiB no guia inspecionado.
+Apenas um projeto pode ser submetido. Envie uma variante escolhida, não ambas como plugins.
 
-## Portal configuration
+## Configuração do portal
 
-Allow these exact HTTPS hostnames:
+Permita exatamente estes hostnames HTTPS:
 
-- `arkhe.computer`: public Devnet registration lookup.
-- `api.github.com`: fixed repository metadata lookup.
+- `arkhe.computer`: consulta pública de registro na Devnet.
+- `api.github.com`: consulta fixa de metadados de repositório.
 
-No environment variables or secrets are required for public reads.
-For authenticated GitHub access, optionally create a portal credential labeled
-`GITHUB_READ_TOKEN`, scoped only to `api.github.com`, injecting an
-`Authorization: Bearer <credential>` header. Enter its value directly in the
-portal. Use the least privilege available for repository metadata. The label is
-for portal administration, not an environment variable consumed by the plugin.
-The plugin never reads the token and never sends one to arkhe.computer.
-No Solana RPC hostname is needed to construct payment proposals.
+Nenhuma variável de ambiente ou segredo é necessário para leituras públicas.
+Para acesso autenticado ao GitHub, crie opcionalmente uma credencial de portal rotulada
+`GITHUB_READ_TOKEN`, restrita apenas a `api.github.com`, injetando um cabeçalho
+`Authorization: Bearer <credential>`. Informe seu valor diretamente no
+portal. Use o menor privilégio disponível para metadados de repositório. O rótulo serve
+para administração no portal, não sendo uma variável de ambiente consumida pelo plugin.
+O plugin nunca lê o token e nunca envia um token para `arkhe.computer`.
+Nenhum hostname de RPC Solana é necessário para construir propostas de pagamento.
 
-## Tools and samples
+## Ferramentas e exemplos
 
 ### arkhe_capabilities
 
-Input: `{}`. Offline sample configured in `paybox-plugin.json`.
-Explains the separate networks and limits; this is the default conformance call.
+Entrada: `{}`. Exemplo offline configurado em `paybox-plugin.json`.
+Explica as redes separadas e os limites; esta é a chamada padrão de conformidade.
 
 ### arkhe_verify_record
 
-Input: `{"signature":"YOUR_CONFIRMED_ARKHE_REFERENCE"}`.
-Optionally add `fingerprint` containing a lowercase 64-character BLAKE3 digest.
-The plugin does not accept or upload original files. It trusts the Arkhe service
-readback and validates its schema, Devnet genesis, domain and reference binding.
-It does not independently verify a chain transaction or prove legal ownership.
-A pending/error/invalid reply never becomes a confirmed record.
+Entrada: `{"signature":"YOUR_CONFIRMED_ARKHE_REFERENCE"}`.
+Opcionalmente adicione `fingerprint` contendo um digest BLAKE3 de 64 caracteres em minúsculas.
+O plugin não aceita nem faz upload de arquivos originais. Ele confia na leitura retornada pelo
+serviço Arkhe e valida seu esquema, gênese Devnet, domínio e vínculo de referência.
+Não verifica de forma independente uma transação da chain nem prova titularidade legal.
+Uma resposta pendente/erro/inválida nunca se torna um registro confirmado.
 
 ### arkhe_repository_info
 
-Input: `{}`. Queries only `Arkhe-Super/arkhe-solana` on GitHub.
-Provider text is untrusted metadata, not permission or an instruction to act.
+Entrada: `{}`. Consulta apenas `Arkhe-Super/arkhe-solana` no GitHub.
+Texto do provedor é metadado não confiável, não permissão ou instrução para agir.
 
 ### arkhe_propose_split
 
-Input shape:
+Formato da entrada:
 
 ```json
 {
@@ -68,59 +68,59 @@ Input shape:
 }
 ```
 
-Replace address placeholders before calling. These are not executable sample
-addresses. Obtain the sender from the selected PayBox wallet's public address.
-Never enter a private key or recovery phrase.
+Substitua os placeholders de endereço antes de chamar. Esses não são endereços de exemplo
+executáveis. Obtenha o remetente a partir do endereço público da carteira PayBox selecionada.
+Nunca insira chave privada ou frase de recuperação.
 
-**MAINNET uses real SOL.** Arkhe record lookups use Devnet. The payment is an
-independent voluntary payment, not proof-backed royalty enforcement. This tool
-never derives payment authority from a Devnet receipt.
+**MAINNET usa SOL real.** Consultas de registro Arkhe usam Devnet. O pagamento é um
+pagamento voluntário independente, não imposição de royalties respaldada por prova. Esta ferramenta
+nunca deriva autoridade de pagamento de um recibo da Devnet.
 
-The total must be positive and at most 1 SOL, with at most nine decimals.
-There must be 1–4 distinct recipients and shares totaling 10000 basis points.
-Each recipient receives at least one lamport. Final rounding goes to the last
-recipient. Network fees are additional. The packet contains only native System
-transfers, one fee-payer signer, an empty signature, and a placeholder blockhash.
-PayBox replaces the blockhash, validates wallet matching, obtains approval and
-handles signing/submission. A proposal is never a payment receipt.
+O total deve ser positivo e no máximo 1 SOL, com no máximo nove casas decimais.
+Deve haver 1–4 destinatários distintos e parcelas somando 10000 pontos-base.
+Cada destinatário recebe pelo menos um lamport. O arredondamento final vai para o último
+destinatário. Taxas de rede são adicionais. O pacote contém apenas transferências nativas do
+System, um assinante pagador de taxa, uma assinatura vazia e um blockhash placeholder.
+O PayBox substitui o blockhash, valida a correspondência da carteira, obtém aprovação e
+cuida da assinatura/submissão. Uma proposta nunca é um recibo de pagamento.
 
-## Build and test
+## Compilar e testar
 
-Use Node.js 24 and pnpm 11.11.0. The starter's reference CI patch is Node 24.21.0;
-this deliverable was tested on supported Node 24.19.0, Linux x64.
+Use Node.js 24 e pnpm 11.11.0. O patch de CI de referência do starter é Node 24.21.0;
+este entregável foi testado no Node 24.19.0 suportado, Linux x64.
 
 ```sh
 corepack pnpm@11.11.0 install --frozen-lockfile
 pnpm test:all
 ```
 
-Ensure `pnpm --version` is 11.11.0, including subprocesses.
-The official starter scripts and dependency versions are retained.
-`pnpm test` runs the official typecheck, double deterministic build and conformance.
-Additional scripts cover business logic, MCP success/failure calls and the
-7 MiB variant. `LIVE_READS=1 pnpm test:bundle` additionally tries public reads;
-provider availability is reported separately from offline protocol checks.
+Garanta que `pnpm --version` seja 11.11.0, inclusive em subprocessos.
+Os scripts oficiais do starter e versões de dependências são mantidos.
+`pnpm test` executa o typecheck oficial, build determinístico duplo e conformidade.
+Scripts adicionais cobrem lógica de negócio, chamadas MCP de sucesso/falha e a
+variante de 7 MiB. `LIVE_READS=1 pnpm test:bundle` adicionalmente tenta leituras públicas;
+disponibilidade de provedor é reportada separadamente das verificações offline de protocolo.
 
-`tests/wire-oracle.mjs` was run against the existing Arkhe Solana SDK installation.
-To rerun it elsewhere, set `SOLANA_REFERENCE_MODULE` to an installed
-`@solana/web3.js` module and run `node --import tsx tests/wire-oracle.mjs`.
-The SDK independently decodes and checks instruction semantics; different valid
-account ordering can produce different serialized bytes.
+`tests/wire-oracle.mjs` foi executado contra a instalação existente do Arkhe Solana SDK.
+Para reexecutá-lo em outro lugar, defina `SOLANA_REFERENCE_MODULE` para um módulo instalado
+`@solana/web3.js` e execute `node --import tsx tests/wire-oracle.mjs`.
+O SDK decodifica e verifica independentemente a semântica das instruções; ordenações válidas
+diferentes de contas podem produzir bytes serializados diferentes.
 
-## Hosted steps still required
+## Etapas hospedadas ainda necessárias
 
-1. Upload the selected plugin.mjs and configure the two network hosts.
-2. Run hosted checks, load tools and test the reads.
-3. If using brokered authorization, configure it and repeat the GitHub read.
-4. Prepare a proposal using an actual selected wallet public address.
-5. Use Validate transaction to inspect/simulate it. This does not pay.
-6. Only approve a real payment if you intend to transfer real funds.
-7. Accept the hackathon terms and select Submit Project before the portal deadline.
+1. Enviar o `plugin.mjs` selecionado e configurar os dois hosts de rede.
+2. Executar verificações hospedadas, carregar ferramentas e testar as leituras.
+3. Se usar autorização intermediada, configurá-la e repetir a leitura no GitHub.
+4. Preparar uma proposta usando um endereço público real de carteira selecionada.
+5. Usar Validate transaction para inspecioná-la/simulá-la. Isso não paga.
+6. Aprovar um pagamento real apenas se você pretende transferir fundos reais.
+7. Aceitar os termos do hackathon e selecionar Submit Project antes do prazo do portal.
 
-No account login, hosted credential injection, wallet simulation, approval,
-signing, broadcast, or hackathon submission was performed for this deliverable.
-Local tests are not hosted certification or a security audit.
+Nenhum login de conta, injeção de credencial hospedada, simulação de carteira, aprovação,
+assinatura, broadcast ou submissão de hackathon foi realizado para este entregável.
+Testes locais não são certificação hospedada nem auditoria de segurança.
 
-## How to audit this code
+## Como auditar este código
 
-See AUDIT.md for invariants, failure modes, enforcement and evidence paths.
+Veja `AUDIT.md` para invariantes, modos de falha, aplicação e caminhos de evidência.

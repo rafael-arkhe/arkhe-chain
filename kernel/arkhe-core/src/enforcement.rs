@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     invariants::{ArkheInvariant, VerificationOutcome},
-    work::{WorkIntent, WorkIntentType},
+    work::{ContextEntry, WorkIntent, WorkIntentType},
     worker::WorkerExecutionRecord,
     Digest32,
 };
@@ -226,89 +226,20 @@ impl Default for ConstitutionalSignals {
 }
 
 impl ConstitutionalSignals {
-    /// Deriva sinais constitucionais discretos a partir de entradas `ContextKind::Named`
-    /// presentes na `WorkIntent`. Parte sempre do estado fail-closed (`Self::default()`)
-    /// para impedir que entradas de contexto não confiáveis forjem aprovação; marcadores
-    /// de violação são aplicados de forma monotônica.
-    pub fn from_context_entries(entries: &[ContextEntry]) -> Self {
-        let mut signals = Self::default();
-        for entry in entries {
-            let ContextKind::Named(ref name) = entry.kind else {
-                continue;
-            };
-            let Some(flag) = name.strip_prefix(CONSTITUTIONAL_SIGNAL_PREFIX) else {
-                continue;
-            };
-            match flag {
-                "authority:untrusted_cognition" => {
-                    signals.authority_origin = AuthorityOrigin::UntrustedCognition;
-                }
-                "authority:external_override" => {
-                    signals.authority_origin = AuthorityOrigin::ExternalOverride;
-                }
-                "non_discrete_score" => {
-                    signals.discrete_outcomes_only = false;
-                }
-                "epistemic:observation" => {
-                    signals.epistemic_class = EpistemicClass::Observation;
-                }
-                "epistemic:policy_decision" => {
-                    signals.epistemic_class = EpistemicClass::PolicyDecision;
-                }
-                "canonical_hashing_invalid" => {
-                    signals.canonical_hashing_valid = false;
-                }
-                "replay_detected" => {
-                    signals.replay_detected = true;
-                }
-                "worker_self_check_failed" => {
-                    signals.worker_self_check_passed = false;
-                }
-                "package_hash_mismatch" => {
-                    signals.package_hash_verified = false;
-                }
-                "evidence_expired" => {
-                    signals.evidence_expired = true;
-                }
-                "epistemic_unverified" => {
-                    signals.epistemic_verified = false;
-                }
-                "substitutes_economic_bond_for_proof" => {
-                    signals.substitutes_economic_bond_for_proof = true;
-                }
-                "treats_epistemic_proof_as_economic_security" => {
-                    signals.treats_epistemic_proof_as_economic_security = true;
-                }
-                "validity_depends_on_compensation" => {
-                    signals.validity_depends_on_compensation = true;
-                }
-                "auto_grants_economic_entitlement" => {
-                    signals.auto_grants_economic_entitlement = true;
-                }
-                "evidence_context_insufficient" => {
-                    signals.evidence_context_sufficient = false;
-                }
-                "independent_verification_missing" => {
-                    signals.independent_verification_present = false;
-                }
-                "guardrail_weakening_detected" => {
-                    signals.guardrail_weakening_detected = true;
-                }
-                "confidence_override_requested" => {
-                    signals.confidence_override_requested = true;
-                }
-                "outside_constitutional_envelope" => {
-                    signals.within_constitutional_envelope = false;
-                }
-                "autonomous_expansion_requested" => {
-                    signals.autonomous_expansion_requested = true;
-                }
-                "unsupervised_replication_requested" => {
-                    signals.unsupervised_replication_requested = true;
-                }
-                _ => {}
-            }
-        }
+    /// Retorna um conjunto de sinais explicitamente não verificados (equivalente a `Self::default()`).
+    #[must_use]
+    pub fn unverified() -> Self {
+        Self::default()
+    }
+
+    /// Obsoleto: entradas `ContextKind::Named` fornecidas pelo chamador nunca podem marcar
+    /// invariantes como aprovados. Retorna sempre [`ConstitutionalSignals::default()`]
+    /// (estado fail-closed) para impedir qualquer elevação de privilégio por tags do chamador.
+    #[deprecated(
+        note = "entradas de contexto fornecidas pelo chamador não são confiáveis; derive sinais exclusivamente do estado verificado do kernel"
+    )]
+    pub fn from_context_entries(_entries: &[ContextEntry]) -> Self {
+        Self::default()
     }
 }
 
@@ -426,21 +357,38 @@ impl ConstitutionalEnforcer {
         required
     }
 
+    /// Avalia um conjunto explícito de invariantes em modo estritamente fail-closed,
+    /// retornando o mapa de vereditos discretos reais produzidos pelos verificadores registrados.
+    pub fn evaluate_invariants<I>(
+        &self,
+        invariants: I,
+        ctx: &ConstitutionalContext<'_>,
+    ) -> Result<BTreeMap<ArkheInvariant, VerificationOutcome>, ConstitutionalVerdict>
+    where
+        I: IntoIterator<Item = ArkheInvariant>,
+    {
+        let ordered: BTreeSet<ArkheInvariant> = invariants.into_iter().collect();
+        match self.evaluate_invariant_set(ctx, ordered, false) {
+            ConstitutionalVerdict::Allowed { outcomes, .. } => Ok(outcomes),
+            denied @ ConstitutionalVerdict::Denied { .. } => Err(denied),
+        }
+    }
+
     /// Avalia todos os invariantes constitucionais obrigatórios em modo estritamente fail-closed,
     /// registrando o resultado discreto de cada invariante avaliado.
     pub fn evaluate(&self, ctx: &ConstitutionalContext<'_>) -> ConstitutionalVerdict {
         let required = self.required_invariants_for(ctx.operation_class);
-        self.evaluate_invariants(ctx, required, false)
+        self.evaluate_invariant_set(ctx, required, false)
     }
 
     /// Avalia todos os 18 invariantes de [`ArkheInvariant::ALL`] em modo estritamente
     /// fail-closed, retornando o mapa completo de resultados ao vivo para emissão de recibos.
     pub fn evaluate_all(&self, ctx: &ConstitutionalContext<'_>) -> ConstitutionalVerdict {
         let all: BTreeSet<ArkheInvariant> = ArkheInvariant::ALL.into_iter().collect();
-        self.evaluate_invariants(ctx, all, true)
+        self.evaluate_invariant_set(ctx, all, true)
     }
 
-    fn evaluate_invariants(
+    fn evaluate_invariant_set(
         &self,
         ctx: &ConstitutionalContext<'_>,
         required: BTreeSet<ArkheInvariant>,
@@ -862,6 +810,47 @@ mod tests {
             }
             other => panic!("expected denial for missing coverage, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn default_signals_are_fail_closed_across_every_field() {
+        let s = ConstitutionalSignals::default();
+        assert_eq!(s.authority_origin, AuthorityOrigin::UntrustedCognition);
+        assert!(!s.discrete_outcomes_only);
+        assert_eq!(s.epistemic_class, EpistemicClass::Observation);
+        assert!(!s.canonical_hashing_valid);
+        assert!(s.replay_detected);
+        assert!(!s.worker_self_check_passed);
+        assert!(!s.package_hash_verified);
+        assert!(s.evidence_expired);
+        assert!(!s.epistemic_verified);
+        assert!(s.substitutes_economic_bond_for_proof);
+        assert!(s.treats_epistemic_proof_as_economic_security);
+        assert!(s.validity_depends_on_compensation);
+        assert!(s.auto_grants_economic_entitlement);
+        assert!(!s.evidence_context_sufficient);
+        assert!(!s.independent_verification_present);
+        assert!(s.guardrail_weakening_detected);
+        assert!(s.confidence_override_requested);
+        assert!(!s.within_constitutional_envelope);
+        assert!(s.autonomous_expansion_requested);
+        assert!(s.unsupervised_replication_requested);
+    }
+
+    #[test]
+    fn evaluate_invariants_returns_real_outcomes_and_fails_closed_on_missing() {
+        let mut enforcer = ConstitutionalEnforcer::new();
+        enforcer.register(Arc::new(StaticVerifier {
+            name: "all-pass",
+            covered: ArkheInvariant::ALL.to_vec(),
+            outcome: VerificationOutcome::Pass,
+        }));
+        let intent = sample_intent(WorkIntentType::DraftDocument);
+        let outcomes = enforcer
+            .evaluate_invariants(ArkheInvariant::ALL, &sample_ctx(&intent))
+            .expect("full coverage with Pass must succeed");
+        assert_eq!(outcomes.len(), 18);
+        assert!(outcomes.values().all(|o| *o == VerificationOutcome::Pass));
     }
 
     #[test]

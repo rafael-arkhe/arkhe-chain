@@ -1,14 +1,14 @@
 ## Proposer com JSON Schema
 
-134 testes passaram.3 respostas completas válidas/tipadas chegaram ao replay;3 falharam por retornar identidade.1erro operacional CUDA. Veja [LOCAL-PROPOSER-SCHEMA-v1.md](LOCAL-PROPOSER-SCHEMA-v1.md).
+134 testes passaram. 3 respostas completas válidas/tipadas chegaram ao replay; 3 falharam por retornar identidade. 1 erro operacional CUDA. Veja [LOCAL-PROPOSER-SCHEMA-v1.md](LOCAL-PROPOSER-SCHEMA-v1.md).
 
 ## Proposer local: exemplos genéricos
 
-129 testes passaram. Nova condição de prompt:4 respostas reais,4 rejeições estruturais,0 replay. Veja [LOCAL-PROPOSER-EXAMPLES-v1.md](LOCAL-PROPOSER-EXAMPLES-v1.md).
+129 testes passaram. Nova condição de prompt: 4 respostas reais, 4 rejeições estruturais, 0 replay. Veja [LOCAL-PROPOSER-EXAMPLES-v1.md](LOCAL-PROPOSER-EXAMPLES-v1.md).
 
 ## Proposer real local
 
-Ollama conectado ao ciclo DSL:4 chamadas,3 respostas rejeitadas no parser e1 erro operacional; nenhum replayPASS.127 testes passaram. Veja [LOCAL-PROPOSER-v1.md](LOCAL-PROPOSER-v1.md).
+Ollama conectado ao ciclo DSL: 4 chamadas, 3 respostas rejeitadas no parser e 1 erro operacional; nenhum replay PASS. 127 testes passaram. Veja [LOCAL-PROPOSER-v1.md](LOCAL-PROPOSER-v1.md).
 
 ## Interface de propostas DSL
 
@@ -16,7 +16,7 @@ Parser e ciclo de reparo pelo treino implementados; 125 testes passaram. Control
 
 ## Busca tipada do DSL
 
-117 testes passaram. Dois controles de síntese executados: busca incompleta na geração, até tamanho5 concluído; nenhum programa recuperado. Veja [FINITE-DSL-SEARCH-v1.md](FINITE-DSL-SEARCH-v1.md).
+117 testes passaram. Dois controles de síntese executados: busca incompleta na geração, até tamanho 5 concluído; nenhum programa recuperado. Veja [FINITE-DSL-SEARCH-v1.md](FINITE-DSL-SEARCH-v1.md).
 
 ## Interpretador do DSL: controles dinâmicos
 
@@ -30,233 +30,233 @@ Variante offline e controles de movimento/bloqueio e modo oculto. Veja [CONTEXT-
 
 Resumo exploratório com alvos fixos, perda seletiva e quatro controles sintéticos. 57 testes passaram. Veja [MASK-DIAGNOSTIC-v3.md](MASK-DIAGNOSTIC-v3.md). Nenhuma máscara promovida à política ativa.
 
-# ARC-AGI-3: local baseline preparation
+# ARC-AGI-3: preparação da linha de base local
 
-## Grouped OOF mask diagnostic v2
+## Diagnóstico agrupado OOF de máscaras v2
 
-[MASK-DIAGNOSTIC-v2.md](MASK-DIAGNOSTIC-v2.md) adds grouped folds, paired conditional
-bootstrap, fixed full/core targets and positive/negative controls. The negative
-control shows a learned common intersection hiding a genuine prediction error,
-so that target is auxiliary and never pooled. Five-fold existing-archive results
-show vc33 fixed-core gains but full-frame losses for border-2; ls20 is unchanged.
-No mask or new policy was promoted. Fifty-two Python tests pass.
+[MASK-DIAGNOSTIC-v2.md](MASK-DIAGNOSTIC-v2.md) adiciona dobras agrupadas, bootstrap condicional
+pareado, alvos fixos completo/núcleo e controles positivo/negativo. O controle negativo
+mostra uma interseção comum aprendida ocultando um erro genuíno de predição,
+portanto esse alvo é auxiliar e nunca agregado. Resultados em cinco dobras no arquivo existente
+mostram ganhos de núcleo fixo em `vc33`, mas perdas de quadro completo para `border-2`; `ls20` permanece inalterado.
+Nenhuma máscara ou nova política foi promovida. Cinquenta e dois testes Python passam.
 
-## Grouped user-script mask diagnostic
+## Diagnóstico agrupado de máscaras por script do usuário
 
-[MASK-DIAGNOSTIC-v1.md](MASK-DIAGNOSTIC-v1.md) documents the corrected adaptation
-of the supplied JSONL script: consecutive transitions, coordinate-safe actions,
-episode/level holdouts, boundary-leakage prevention, training-only variance masks,
-action-specific conflict attribution and full/retained target separation.
-Synthetic assertions pass and the existing five-seed archive was analyzed without
-new environment actions. The live policy remains unchanged; 47 tests pass.
+[MASK-DIAGNOSTIC-v1.md](MASK-DIAGNOSTIC-v1.md) documenta a adaptação corrigida
+do script JSONL fornecido: transições consecutivas, ações seguras por coordenadas,
+holdouts de episódio/nível, prevenção de vazamento de fronteira, máscaras de variância apenas no treino,
+atribuição de conflito específica por ação e separação de alvos completo/retido.
+Asserções sintéticas passam e o arquivo existente de cinco seeds foi analisado sem
+novas ações no ambiente. A política ao vivo permanece inalterada; 47 testes passam.
 
-## Translation positive control and extraction inspection
+## Controle positivo de translação e inspeção de extração
 
-See [TRANSLATION-DIAGNOSIS-v1.md](TRANSLATION-DIAGNOSIS-v1.md). The measured 10x10
-control predicts 8/8 training and 16/16 unseen-position transitions. Adding a
-blocked movement produces abstention even with stable extraction. Original ls20
-models abstain on every training and test query; selected archived frame pairs
-show the same candidate region moving +5 or staying still for action 4. This
-supports testing conditional dynamics without claiming global extractor accuracy.
-The successful run is `output/arc3-translation-diagnosis-20261027-r2`; 39 tests
-pass. The live agent, original frozen models and Kaggle state are unchanged.
+Veja [TRANSLATION-DIAGNOSIS-v1.md](TRANSLATION-DIAGNOSIS-v1.md). O controle medido 10x10
+prediz 8/8 transições de treino e 16/16 em posições não vistas. Adicionar um
+movimento bloqueado produz abstenção mesmo com extração estável. Modelos originais `ls20`
+abstêm-se em toda consulta de treino e teste; pares selecionados de quadros arquivados
+mostram a mesma região candidata movendo +5 ou permanecendo parada para a ação 4. Isso
+sustenta testar dinâmica condicional sem reivindicar precisão global do extrator.
+A execução bem-sucedida é `output/arc3-translation-diagnosis-20261027-r2`; 39 testes
+passam. O agente ao vivo, os modelos congelados originais e o estado no Kaggle permanecem inalterados.
 
-## Offline border-mask ablation
+## Ablação offline de máscara de borda
 
-See [BORDER-MASK-PROBE-v1.md](BORDER-MASK-PROBE-v1.md) for the primary-source
-checks, 24 large-trace and 120 short-trace configuration results, and same-query
-persistence control. A two-row border mask barely compresses ls20 and strongly
-compresses vc33; retained-target prediction improvements do not establish
-full-state equivalence or policy gains. Logical fragmentation stays undefined.
-No live policy, gate or Kaggle notebook was changed. Thirty Python tests pass.
+Veja [BORDER-MASK-PROBE-v1.md](BORDER-MASK-PROBE-v1.md) para as verificações de fonte
+primária, 24 resultados de configuração em traços longos e 120 em traços curtos e controle
+de persistência na mesma consulta. Uma máscara de borda de duas linhas mal comprime `ls20` e comprime
+fortemente `vc33`; melhorias de predição em alvo retido não estabelecem
+equivalência de estado completo nem ganhos de política. Fragmentação lógica permanece indefinida.
+Nenhuma política ao vivo, gate ou notebook Kaggle foi alterado. Trinta testes Python passam.
 
-## Offline region-model probe
+## Sonda offline de modelo de regiões
 
-See [OBJECT-PROBE-v1.md](OBJECT-PROBE-v1.md) for the executed, frozen-prefix
-candidate model of palette-region translations. It issued no predictions on
-9864 suffix queries: ls20 had no sufficiently supported consistent nonzero
-translation rules, and vc33 click actions were unsupported. This is a negative
-candidate-model result, not a live policy change, semantic-object validation,
-fragmentation measurement or private benchmark. Outputs are in
-`output/arc3-object-probe-v1-20261027`; 26 Python tests pass.
+Veja [OBJECT-PROBE-v1.md](OBJECT-PROBE-v1.md) para o modelo candidato executado de prefixo
+congelado de translações de regiões de paleta. Ele não emitiu predições em
+9864 consultas de sufixo: `ls20` não tinha regras consistentes e suficientemente suportadas de
+translação não nula, e ações de clique em `vc33` não eram suportadas. Este é um resultado
+negativo de modelo candidato, não uma mudança de política ao vivo, validação semântica de objetos,
+medição de fragmentação ou benchmark privado. As saídas estão em
+`output/arc3-object-probe-v1-20261027`; 26 testes Python passam.
 
-## Current recorder profile
+## Perfil atual do gravador
 
-The live agent is now `arc-observation-explorer-v2-recorder`. See
-[RECORDER-v2.md](RECORDER-v2.md) for the implemented policy/model/recorder separation,
-pre-dispatch prediction journal, recoverable hashed pixel snapshots, explicit
-metric denominators, native binding probe and completed 80/200/1000/5000 budget
-matrix. This newer profile is prepared locally, not uploaded or submitted to
-Kaggle. Historical private Kaggle version 1 remains the earlier profile.
+O agente ao vivo agora é `arc-observation-explorer-v2-recorder`. Veja
+[RECORDER-v2.md](RECORDER-v2.md) para a separação implementada política/modelo/gravador,
+journal de predição pré-despacho, snapshots recuperáveis de pixels com hash, denominadores
+explícitos de métricas, sonda nativa de vínculo e matriz concluída de orçamentos 80/200/1000/5000.
+Este perfil mais recente é preparado localmente, não enviado nem submetido ao
+Kaggle. A versão 1 privada histórica no Kaggle permanece o perfil anterior.
 
-## Experimental Arkhe integration (2026-10-27)
+## Integração experimental Arkhe (2026-10-27)
 
-The first observation-only explorer is `arkhe_agent.py`, independent of the
-historical official baseline below. It builds a graph of observed pixel-state
-transitions, chooses untried legal actions, and searches learned edges toward
-unexplored actions. Click candidates come from visible palette components plus
-a coarse grid. It contains no game-ID strategy, solved routes, engine introspection
-or LLM. This does not yet implement learned goal discovery, causal abstraction,
-or the existing Arkhe cognition crates' world model/learning modules.
+O primeiro explorador apenas por observação é `arkhe_agent.py`, independente da
+linha de base oficial histórica abaixo. Ele constrói um grafo de transições observadas de
+estado de pixel, escolhe ações legais não tentadas e busca arestas aprendidas em direção a
+ações inexploradas. Candidatos de clique vêm de componentes visíveis de paleta mais
+uma grade grossa. Não contém estratégia por ID de jogo, rotas resolvidas, introspecção de motor
+ou LLM. Ainda não implementa descoberta aprendida de objetivos, abstração causal
+nem os módulos de modelo de mundo/aprendizado das crates cognitivas existentes do Arkhe.
 
-`arc_action_gate.rs` is a real native adapter to ContainmentGate with
-DevPolicyResolver, canonical WorkIntent and unsigned WorkerExecutionRecord,
-followed by in-memory WormGraph readback. Preflight is required before dispatch;
-record binds the host-reported outcome. Bridge failure is fatal, with no silent
-fallback. This is an unprotected simulation policy, not a production sandbox,
-signed trajectory, durable admission, external checkpoint or execution attestation.
-The Python JSONL hash chain is host-generated and unsigned.
+`arc_action_gate.rs` é um adaptador nativo real para `ContainmentGate` com
+`DevPolicyResolver`, `WorkIntent` canônico e `WorkerExecutionRecord` não assinado,
+seguido de releitura em `WormGraph` em memória. Preflight é obrigatório antes do despacho;
+`record` vincula o desfecho reportado pelo host. Falha na ponte é fatal, sem fallback
+silencioso. Trata-se de política de simulação não protegida, não sandbox de produção,
+trajetória assinada, admissão durável, checkpoint externo ou atestação de execução.
+A cadeia de hash JSONL em Python é gerada pelo host e não assinada.
 
-`evaluate_arkhe.py` compares a seeded random control using the same advertised
-candidate actions with the frontier policy, and the frontier policy with the
-native observer. Each agent/game gets fresh memory and an exact dispatch budget.
-The seed controls the policy, not an independently verified engine seed.
-The random control is not the historical official random starter.
+`evaluate_arkhe.py` compara um controle aleatório com seed usando as mesmas ações candidatas
+anunciadas com a política de fronteira, e a política de fronteira com o
+observador nativo. Cada agente/jogo recebe memória limpa e um orçamento exato de despacho.
+A seed controla a política, não uma seed do motor verificada de forma independente.
+O controle aleatório não é o starter aleatório oficial histórico.
 
-Actual public smoke: `output/arc3-arkhe-paired-20261027-r2/report.json`.
-Six runs completed, each with exactly 80 actions. Random: ls20=0 levels, vc33=1;
-frontier: both 0; frontier+native: both 0. The two frontier trajectories match
-exactly across observer on/off. This single-seed, two-game development result
-shows no policy advantage. Pixel-state identity is too fine-grained for many
-revisits (80 observed states in ls20), limiting the graph's utility.
-The first run is retained separately as FAILED because numeric GameAction
-construction was incompatible with the SDK; the fixed version resolves by name.
+Smoke público real: `output/arc3-arkhe-paired-20261027-r2/report.json`.
+Seis execuções concluídas, cada uma com exatamente 80 ações. Aleatório: `ls20=0` níveis, `vc33=1`;
+fronteira: ambos 0; fronteira+nativo: ambos 0. As duas trajetórias de fronteira coincidem
+exatamente com observador ligado/desligado. Este resultado de desenvolvimento com uma única seed e dois jogos
+não mostra vantagem de política. A identidade por estado de pixel é excessivamente granular para muitas
+revisitas (80 estados observados em `ls20`), limitando a utilidade do grafo.
+A primeira execução está retida separadamente como `FAILED` porque a construção numérica de `GameAction`
+era incompatível com o SDK; a versão corrigida resolve por nome.
 
-Seven Python tests and two native example tests passed. Trace verification checks
-host hash continuity, step budgets and intent/worker input consistency; it does
-not independently attest the environment, verify signatures or grade semantics.
+Sete testes Python e dois testes de exemplo nativo passaram. A verificação de traços verifica
+continuidade de hash do host, orçamentos de passos e consistência de entrada intent/worker; não
+atesta o ambiente de forma independente, não verifica assinaturas nem avalia semântica.
 
-Linux bridge built in WSL Ubuntu with Rust 1.96.0, `cargo build --locked`, separate
-target directory `/home/arkhen/.cache/arkhe-arc3-target`, then stripped. It depends
-on glibc/libm/libgcc, so Kaggle execution is necessary for compatibility validation.
-`build_arkhe_notebook.py` embeds the binary compressed with XZ (the initial gzip
-notebook exceeded Kaggle's 1 MB source limit). The private CPU/offline notebook
-executes native allow/record/emergency-stop self-tests even in commit mode; actual
-gameplay remains the competition gateway's rerun path. No production signatures
-or local Ollama are embedded. The historical baseline submission is 57682958,
-COMPLETE with public score 0.00; it did not contain this native integration.
+Ponte Linux compilada em WSL Ubuntu com Rust 1.96.0, `cargo build --locked`, diretório
+target separado `/home/arkhen/.cache/arkhe-arc3-target` e depois stripped. Depende
+de `glibc`/`libm`/`libgcc`, logo execução no Kaggle é necessária para validação de compatibilidade.
+`build_arkhe_notebook.py` embute o binário comprimido com XZ (o notebook inicial com gzip
+excedeu o limite de 1 MB de código-fonte do Kaggle). O notebook privado CPU/offline
+executa autotestes nativos de allow/record/emergency-stop mesmo em modo commit; o jogo real
+permanece no caminho de reexecução do gateway da competição. Nenhuma assinatura de produção
+ou Ollama local está embutido. A submissão histórica da linha de base é `57682958`,
+`COMPLETE` com pontuação pública `0.00`; ela não continha esta integração nativa.
 
-The private notebook `henark/arkhe-arc3-native-explorer`, version 1, completed
-successfully on Kaggle. Downloaded native-selftest.json reports PASS and the
-expected binary hash. Fixed-fixture intent/worker digests match Windows, Linux
-and Kaggle. Evidence is in `output/arc3-native-kaggle-v1/integration-receipt.json`.
-This confirms native runtime compatibility and bootstrap checks, not hidden-game
-play. No competition submission of this new profile was sent: local policy
-advantage has not been demonstrated. The new agent is not the full Arkhe cognitive
-architecture, and the gate's observer role does not improve its policy by itself.
+O notebook privado `henark/arkhe-arc3-native-explorer`, versão 1, concluiu
+com sucesso no Kaggle. O `native-selftest.json` baixado reporta `PASS` e o
+hash esperado do binário. Digests de intent/worker em fixture fixa coincidem no Windows, Linux
+e Kaggle. A evidência está em `output/arc3-native-kaggle-v1/integration-receipt.json`.
+Isso confirma compatibilidade do runtime nativo e verificações de bootstrap, não jogo
+oculto. Nenhuma submissão de competição deste novo perfil foi enviada: vantagem local de política
+não foi demonstrada. O novo agente não é a arquitetura cognitiva completa do Arkhe,
+e o papel de observador do gate não melhora sua política por si só.
 
-### Post-hoc exploration audit
+### Auditoria pós-hoc de exploração
 
-`analyze_exploration.py` analyzes existing traces without changing the policy or
-dispatching more actions. Two diagnostic tests passed. Results are in
+`analyze_exploration.py` analisa traços existentes sem alterar a política nem
+despachar mais ações. Dois testes diagnósticos passaram. Os resultados estão em
 `output/arc3-arkhe-paired-20261027-r2/exploration-diagnostics.json`.
-Repeat ratio (repeated exact source-state/action pairs divided by non-reset
-actions) is 0 in all six traces, including the random control. Coordinates are
-part of click identity. ls20 has 80 distinct source hashes in 80 actions for both
-policies. vc33 has 77 source hashes in 79 non-reset frontier actions, and 78 for
-the random control. Random vc33 first completes a level at dispatch 60.
+A taxa de repetição (pares exatos repetidos estado-origem/ação divididos por ações não-reset)
+é 0 em todos os seis traços, incluindo o controle aleatório. Coordenadas fazem
+parte da identidade do clique. `ls20` tem 80 hashes distintos de origem em 80 ações para ambas as
+políticas. `vc33` tem 77 hashes de origem em 79 ações não-reset na fronteira e 78 para
+o controle aleatório. O `vc33` aleatório completa um nível pela primeira vez no despacho 60.
 
-Thus exact-state repetition collapse is not observed, and zero repetition is
-not sufficient evidence of useful exploration. Semantic repetition can remain
-hidden by over-fine pixel state identity; no causal attribution to HUD/animation
-has been established because these traces retain hashes, not complete frames.
-The current explorer already has an observed transition graph and frontier BFS.
-Missing capabilities include validated state abstraction, object dynamics,
-goal inference and prediction on unseen transitions. One public seed does not
-establish statistical superiority or inferiority of either policy. Native timing
-overhead is measured (roughly 27/29 s versus 0.8/1.4 s), so working integration
-does not establish that it cannot become a wall-clock bottleneck.
+Logo colapso por repetição exata de estado não é observado, e repetição zero não
+é evidência suficiente de exploração útil. Repetição semântica pode permanecer
+oculta pela identidade excessivamente fina de estado de pixel; nenhuma atribuição causal a HUD/animação
+foi estabelecida porque esses traços retêm hashes, não quadros completos.
+O explorador atual já possui um grafo de transições observadas e BFS de fronteira.
+Capacidades ausentes incluem abstração validada de estado, dinâmica de objetos,
+inferência de objetivos e predição em transições não vistas. Uma seed pública não
+estabelece superioridade ou inferioridade estatística de nenhuma política. A sobrecarga nativa de tempo
+está medida (aproximadamente 27/29 s contra 0,8/1,4 s), de modo que integração funcional
+não estabelece que ela não possa virar gargalo de tempo de parede.
 
-Future model validation must distinguish fitting/replaying observed transitions
-from predicting held-out transitions. Requiring accurate prediction for every
-exploratory action would prevent probing unknown dynamics; bounded exploration
-must have an explicit policy rather than treating confidence as proof.
+Validação futura de modelos deve distinguir ajustar/reproduzir transições observadas
+de predizer transições held-out. Exigir predição precisa para cada
+ação exploratória impediria sondar dinâmicas desconhecidas; exploração delimitada
+deve ter uma política explícita em vez de tratar confiança como prova.
 
-The expanded analyzer now writes `exploration-diagnostics-v2.json`, retaining
-the first report. Six diagnostic tests pass. It separates repeated source/action
-pairs, repeated exact transition triples, new outcomes for previously seen pairs,
-source-state coverage, pair novelty and levels normalized per 100 total dispatches.
-Repeating a known triple is not classified as being stuck: it can be navigation
-or confirmation. Under these definitions, same-outcome repeats are a subset of
-pair repeats, and pair novelty equals one minus pair repeat ratio. These metrics
-cannot be treated as independent evidence of learning.
+O analisador expandido agora grava `exploration-diagnostics-v2.json`, retendo
+o primeiro relatório. Seis testes diagnósticos passam. Ele separa pares repetidos origem/ação,
+triplas exatas repetidas de transição, novos desfechos para pares já vistos,
+cobertura de estado-origem, novidade de pares e níveis normalizados por 100 despachos totais.
+Repetir uma tripla conhecida não é classificado como estar travado: pode ser navegação
+ou confirmação. Sob essas definições, repetições de mesmo desfecho são um subconjunto de
+repetições de par, e novidade de pares iguala um menos a taxa de repetição de pares. Essas métricas
+não podem ser tratadas como evidência independente de aprendizado.
 
-A diagnostic-only empirical TransitionModel predicts before incorporating each
-current outcome, abstaining on unknown pairs or tied modes. All six real traces
-have pair novelty 1.0 and prediction coverage 0.0, so prediction error is null
-(not zero). It is an exact-lookup diagnostic with no unseen-pair generalization,
-not a new live policy, held-out state abstraction, or verified semantic model.
-Normalized levels/100 actions are 1.25 for random vc33 and zero for the other runs;
-this is arithmetic normalization of 80-action runs, not a 100-action measurement.
-No policy, native binary or Kaggle notebook was changed for this analysis.
+Um `TransitionModel` empírico apenas diagnóstico prediz antes de incorporar cada
+desfecho atual, abstendo-se em pares desconhecidos ou modas empatadas. Todos os seis traços reais
+têm novidade de pares 1,0 e cobertura de predição 0,0, logo o erro de predição é nulo
+(não zero). Trata-se de diagnóstico por consulta exata sem generalização para pares não vistos,
+não de uma nova política ao vivo, abstração de estado held-out ou modelo semântico verificado.
+Níveis normalizados/100 ações são 1,25 para `vc33` aleatório e zero para as demais execuções;
+isto é normalização aritmética de execuções de 80 ações, não medição de 100 ações.
+Nenhuma política, binário nativo ou notebook Kaggle foi alterado para esta análise.
 
-Architectural boundaries remain explicit: the Python graph learns from observed
-frame results in-process; native WER binds digests of host-reported inputs/outcomes.
-The native WormGraph is recreated per bridge request and does not accumulate a
-durable cross-step transition dataset. The gate enforces its development policy;
-it neither learns dynamics nor records exploration by itself.
+Fronteiras arquiteturais permanecem explícitas: o grafo Python aprende a partir dos resultados
+observados de quadros em processo; o WER nativo vincula digests de entradas/desfechos reportados pelo host.
+O `WormGraph` nativo é recriado a cada requisição da ponte e não acumula um
+conjunto durável de transições entre passos. O gate impõe sua política de desenvolvimento;
+ele não aprende dinâmica nem registra exploração por si só.
 
-Prepared on 2026-10-26 after the user confirmed competition registration.
-This workspace is independent of the active Arkhe Rust workspace. It currently
-captures the OFFICIAL random starter, not an Arkhe cognitive solver.
+Preparado em 2026-10-26 após o usuário confirmar inscrição na competição.
+Este workspace é independente do workspace Rust ativo do Arkhe. Ele atualmente
+captura o starter aleatório OFICIAL, não um solucionador cognitivo Arkhe.
 
-## Actual baseline
+## Linha de base real
 
-The official starter ran through the real SDK on public ls20 and vc33 games with
-arc-agi 0.9.9, arcengine 0.9.3, Python 3.12.13 and an isolated local virtualenv.
-Both completed the process with zero completed levels and reported score 0.0.
-This is a local public smoke, not Kaggle evaluation or AGI evidence. The starter
-uses time/hash-based random seeding; trajectories are not reproducibly seeded.
+O starter oficial executou pelo SDK real nos jogos públicos `ls20` e `vc33` com
+`arc-agi 0.9.9`, `arcengine 0.9.3`, Python 3.12.13 e um virtualenv local isolado.
+Ambos concluíram o processo com zero níveis concluídos e pontuação reportada `0.0`.
+Trata-se de smoke público local, não avaliação no Kaggle nem evidência de AGI. O starter
+usa semeadura aleatória baseada em tempo/hash; trajetórias não são semeadas de forma reproduzível.
 
-The official loop uses `action_counter <= MAX_ACTIONS`: the requested 50-step
-smoke produced 51 actions per game. It was left unchanged as an upstream baseline.
-Any future Arkhe action budget must count actual dispatched actions and terminate
-before dispatch, rather than inheriting that boundary unchecked.
+O loop oficial usa `action_counter <= MAX_ACTIONS`: o smoke solicitado de 50 passos
+produziu 51 ações por jogo. Foi mantido inalterado como linha de base upstream.
+Qualquer orçamento futuro de ações do Arkhe deve contar ações efetivamente despachadas e encerrar
+antes do despacho, em vez de herdar essa fronteira sem verificação.
 
-Run again into a new directory:
+Execute novamente em um novo diretório:
 
 ```powershell
 .\.venv\Scripts\python.exe verify_local.py --output-dir D:\arkhe\output\arc-official-baseline-new
 ```
 
-Source pins live in source-pins.json; package versions in requirements.lock and
-each run's requirements.freeze.txt. These are version pins, not a cryptographic
-build attestation or a platform-independent wheel lock. The reference repos are
-cloned locally, not published or absorbed into Arkhe. The framework's init is
-modified only by the official starter's slim_framework.py; its hash is recorded.
+Pins de código-fonte vivem em `source-pins.json`; versões de pacotes em `requirements.lock` e
+no `requirements.freeze.txt` de cada execução. São pins de versão, não atestação criptográfica
+de build nem lock de wheels independente de plataforma. Os repositórios de referência são
+clonados localmente, não publicados nem absorvidos no Arkhe. O init do framework é
+modificado apenas pelo `slim_framework.py` do starter oficial; seu hash está registrado.
 
-`verify_local.py` captures logs, source hashes, actual levels/actions and process
-status. It also generates a CPU notebook using the official builder and checks
-the agent cell AST and internet-disabled metadata. It DOES NOT execute the
-notebook/gateway, qualify the output parquet or consume a Kaggle submission.
-The official agent remains random and unmodified. Its native Arkhe integration,
-WorkIntent/ContainmentGate action path, WER trajectory and signed checkpoints are
-NOT IMPLEMENTED in this competition profile.
+`verify_local.py` captura logs, hashes de código-fonte, níveis/ações reais e status do
+processo. Também gera um notebook CPU usando o construtor oficial e verifica
+a AST da célula do agente e metadados com internet desabilitada. Ele NÃO executa o
+notebook/gateway, não qualifica o parquet de saída nem consome uma submissão do Kaggle.
+O agente oficial permanece aleatório e sem modificação. Sua integração nativa Arkhe,
+caminho de ação `WorkIntent`/`ContainmentGate`, trajetória WER e checkpoints assinados
+NÃO ESTÃO IMPLEMENTADOS neste perfil de competição.
 
-## Verified contract and roadmap
+## Contrato verificado e roteiro
 
-The official framework subclasses agents.agent.Agent and expects
-is_done(frames, latest_frame) and choose_action(frames, latest_frame) returning
-GameAction. The attached design's observation/history signature is not this API.
-No language model is required: the reference starter is non-ML and supports CPU.
-Kaggle evaluation disables external internet; the desktop Ollama service cannot
-be treated as an available competition provider. Any chosen model must be
-packaged for the permitted offline runtime and evaluated under its limits.
+O framework oficial herda de `agents.agent.Agent` e espera
+`is_done(frames, latest_frame)` e `choose_action(frames, latest_frame)` retornando
+`GameAction`. A assinatura de observação/histórico do desenho anexado não é essa API.
+Nenhum modelo de linguagem é necessário: o starter de referência não usa ML e suporta CPU.
+A avaliação do Kaggle desabilita internet externa; o serviço desktop Ollama não pode
+ser tratado como provedor disponível de competição. Qualquer modelo escolhido deve ser
+empacotado para o runtime offline permitido e avaliado sob seus limites.
 
-Prioritize a solver with observation-only exploration, transition prediction,
-goal discovery and planning. First compare a reproducibly seeded agent without
-the Arkhe observer against the same agent with it, under the same actions/time
-and permitted observation interface. Measure completed levels and official RHAE,
-not the number of signed records. Never inspect hidden environment internals for
-a strategy. Keep public-game development and private evaluation distinct.
+Priorize um solucionador com exploração apenas por observação, predição de transição,
+descoberta de objetivos e planejamento. Primeiro compare um agente com seed reproduzível sem
+o observador Arkhe contra o mesmo agente com ele, sob as mesmas ações/tempo
+e interface permitida de observação. Meça níveis concluídos e RHAE oficial,
+não o número de registros assinados. Nunca inspecione internos ocultos do ambiente para
+uma estratégia. Mantenha desenvolvimento em jogos públicos e avaliação privada distintos.
 
-The .ark language remains a separate design proposal. A compiler frontend is
-not needed to validate a game agent, and cannot create trusted signatures or
-external checkpoints by compilation alone. No grammar/compiler was implemented
-here. Existing typed artifacts and runtime contracts must be checked individually
-before claiming a new DSL emits compatible objects.
+A linguagem `.ark` permanece uma proposta separada de design. Um frontend de compilador
+não é necessário para validar um agente de jogo e não pode criar assinaturas confiáveis nem
+checkpoints externos apenas por compilação. Nenhuma gramática/compilador foi implementada
+aqui. Artefatos tipados existentes e contratos de runtime devem ser verificados individualmente
+antes de alegar que uma nova DSL emite objetos compatíveis.
 
-## Primary sources consulted
+## Fontes primárias consultadas
 
 - https://www.kaggle.com/competitions/arc-prize-2026-arc-agi-3
 - https://www.kaggle.com/competitions/arc-prize-2026-arc-agi-3/overview/evaluation
@@ -264,10 +264,10 @@ before claiming a new DSL emits compatible objects.
 - https://github.com/arcprize/ARC-AGI-3-Kaggle-Starter
 - https://github.com/arcprize/ARC-AGI-3-Agents
 
-The indexed Kaggle page lists final submission on November 2, 2026, 23:59 UTC
-(20:59 Sao Paulo), and nine-hour CPU/GPU notebook limits. Competition rules and
-mounted SDK assets must be rechecked before an actual submission. Official
-prize eligibility requires open source; the general rules specify CC0/MIT-0 for
-submitter-authored code and publicly shareable licenses for third-party code.
-The framework includes its upstream MIT license. The current reference workspace
-is private local preparation, not a published or prize-qualified solution.
+A página indexada do Kaggle lista submissão final em 2 de novembro de 2026, 23:59 UTC
+(20:59 São Paulo), e limites de nove horas para notebooks CPU/GPU. Regras da competição e
+ativos montados do SDK devem ser reverificados antes de uma submissão real. Elegibilidade oficial
+a prêmios exige código aberto; as regras gerais especificam CC0/MIT-0 para
+código de autoria do participante e licenças compartilháveis publicamente para código de terceiros.
+O framework inclui sua licença MIT upstream. O workspace de referência atual
+é preparação local privada, não uma solução publicada ou qualificada a prêmios.

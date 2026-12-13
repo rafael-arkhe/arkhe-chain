@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Validate managed cloud Kubernetes manifests and PostgreSQL RLS/append-only migration."""
 
+import hashlib
+import json
 import sys
 from pathlib import Path
 
