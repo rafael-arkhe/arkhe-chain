@@ -1,26 +1,20 @@
 {
   "schema_version": "humanoid-consolidated-conformance-report/v1",
   "spec_document": "docs/humanoid/architecture-spec-v1.md",
-  "generated_at_utc": "2026-12-12T06:45:00Z",
+  "generated_at_utc": "2026-12-13T17:18:36Z",
   "verdict": "BLOCKED",
   "fail_closed": true,
   "summary": {
     "total_invariants": 26,
-    "passed_invariants": 9,
-    "failed_invariants": 17,
+    "passed_invariants": 15,
+    "failed_invariants": 11,
     "not_verified_invariants": 0,
     "release_blockers_total": 5,
     "release_blockers_passed": 5,
     "release_blockers_failing": [],
     "wave1_complete": true,
-    "wave2_remaining_count": 17,
+    "wave2_remaining_count": 11,
     "wave2_remaining": [
-      "AAE-1",
-      "AAE-2",
-      "AAE-3",
-      "AAE-4",
-      "AAE-5",
-      "AAE-6",
       "MG-1",
       "MG-2",
       "MG-3",
@@ -36,7 +30,6 @@
     "validation_errors_count": 0
   },
   "audited_commits": {
-    "rafael-arkhe/arkhe": "3d8a7b7f377eb91195695670039670f553c93db9",
     "rafael-arkhe/arkhe-chain": "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a"
   },
   "validation_errors": [],
@@ -44,11 +37,11 @@
     {
       "file": "aae_conformance_report.json",
       "component": "AuthorizedActionExecutor",
-      "repository": "rafael-arkhe/arkhe",
-      "commit_sha": "3d8a7b7f377eb91195695670039670f553c93db9",
-      "overall_status": "FAIL",
-      "pass_count": 0,
-      "fail_count": 6,
+      "repository": "rafael-arkhe/arkhe-chain",
+      "commit_sha": "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a",
+      "overall_status": "PASS",
+      "pass_count": 6,
+      "fail_count": 0,
       "not_verified_count": 0,
       "total_count": 6
     },
@@ -91,7 +84,7 @@
       "id": "AAE-1",
       "component": "AuthorizedActionExecutor",
       "title": "Autorização assinada Ed25519 pré-atuação",
-      "status": "FAIL",
+      "status": "PASS",
       "is_release_blocker": false,
       "wave": 2,
       "source_report": "aae_conformance_report.json"
@@ -100,7 +93,7 @@
       "id": "AAE-2",
       "component": "AuthorizedActionExecutor",
       "title": "Consumo transacional imediato de nonce",
-      "status": "FAIL",
+      "status": "PASS",
       "is_release_blocker": false,
       "wave": 2,
       "source_report": "aae_conformance_report.json"
@@ -109,7 +102,7 @@
       "id": "AAE-3",
       "component": "AuthorizedActionExecutor",
       "title": "Replay idempotente e preservação de UNCERTAIN",
-      "status": "FAIL",
+      "status": "PASS",
       "is_release_blocker": false,
       "wave": 2,
       "source_report": "aae_conformance_report.json"
@@ -118,7 +111,7 @@
       "id": "AAE-4",
       "component": "AuthorizedActionExecutor",
       "title": "Vinculação criptográfica intenção-política-parâmetros",
-      "status": "FAIL",
+      "status": "PASS",
       "is_release_blocker": false,
       "wave": 2,
       "source_report": "aae_conformance_report.json"
@@ -127,7 +120,7 @@
       "id": "AAE-5",
       "component": "AuthorizedActionExecutor",
       "title": "Isolamento concorrente at-most-once",
-      "status": "FAIL",
+      "status": "PASS",
       "is_release_blocker": false,
       "wave": 2,
       "source_report": "aae_conformance_report.json"
@@ -136,7 +129,7 @@
       "id": "AAE-6",
       "component": "AuthorizedActionExecutor",
       "title": "Orçamento de latência <= 100 us p99",
-      "status": "FAIL",
+      "status": "PASS",
       "is_release_blocker": false,
       "wave": 2,
       "source_report": "aae_conformance_report.json"

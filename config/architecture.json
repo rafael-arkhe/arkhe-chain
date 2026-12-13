@@ -36,6 +36,7 @@
     "orchestration/arkhe-supervisor",
     "orchestration/arkhe-broker-daemon",
     "orchestration/arkhe-safety-daemon",
+    "orchestration/arkhe-actuation-bridge",
     "storage/sql/crates/arkhe-sql",
     "storage/sql/crates/arkhe-sql-migrate",
     "verification/crates/arkhe-spdx-eval",

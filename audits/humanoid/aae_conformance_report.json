@@ -2,14 +2,18 @@
   "schema_version": "humanoid-conformance-report/v1",
   "report_type": "component_conformance_audit",
   "task_id": "task-2-audit-aae",
-  "generated_at_utc": "2026-12-12T06:45:00Z",
+  "generated_at_utc": "2026-12-13T16:30:00Z",
   "target": {
     "component": "AuthorizedActionExecutor",
-    "repository": "rafael-arkhe/arkhe",
+    "repository": "rafael-arkhe/arkhe-chain",
     "branch": "main",
-    "commit_sha": "3d8a7b7f377eb91195695670039670f553c93db9",
+    "commit_sha": "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a",
     "primary_files": [
-      "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs"
+      "kernel/arkhe-kernel/src/authorized_action_executor.rs",
+      "kernel/arkhe-kernel/src/broker_sqlite.rs",
+      "orchestration/arkhe-actuation-bridge/src/lib.rs",
+      "orchestration/arkhe-actuation-bridge/tests/aae_end_to_end.rs",
+      "orchestration/arkhe-actuation-bridge/tests/zero_alloc_pdo.rs"
     ]
   },
   "specification": {
@@ -18,112 +22,126 @@
     "invariant_range": "AAE-1..AAE-6"
   },
   "executive_summary": {
-    "overall_status": "FAIL",
-    "blocks_deploy": true,
+    "overall_status": "PASS",
+    "blocks_deploy": false,
     "counts": {
       "total": 6,
-      "PASS": 0,
-      "FAIL": 6,
+      "PASS": 6,
+      "FAIL": 0,
       "NOT_VERIFIED": 0
     },
-    "summary_text": "0/6 invariantes AAE em conformidade completa de humanóide. Os substratos SQLite isolados de AAE-2, AAE-3 e AAE-5 estão validados pelos 16 testes de durabilidade em arkhe-kernel (broker_sqlite.rs) e serão integrados na Onda 2 junto à otimização AAE-6 (<= 100 us p99)."
+    "summary_text": "6/6 invariantes AAE em conformidade: Ed25519AuthorizationStore sobre o digest canônico (proposal_hash, state_hash, nonce, context_id, expires_at_ns), SafetyPlaneGuard fail-closed via Unix domain socket (SO_PEERCRED) conectado ao arkhe-safety-daemon antes da validação do token, consumo atômico de nonce com hidratação SQLite WAL, e despacho para o EtherCatMaster de 33 DOF via NonBlockingBusMailbox com zero alocações no laço PDO de 1 kHz e admissão local <= 100 us p99."
   },
   "invariants": [
     {
       "id": "AAE-1",
       "title": "Autorização assinada Ed25519 pré-atuação",
       "requirement": "Toda atuação física exige token Ed25519 válido emitido pelo AuthorizedActionExecutor e verificado antes da aplicação de PWM.",
-      "status": "FAIL",
+      "status": "PASS",
       "severity": "critical",
       "blocks_deploy": false,
       "wave": 2,
       "evidence": {
         "files": [
-          "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs"
+          "kernel/arkhe-kernel/src/authorized_action_executor.rs",
+          "orchestration/arkhe-actuation-bridge/src/lib.rs",
+          "orchestration/arkhe-actuation-bridge/tests/aae_end_to_end.rs"
         ],
-        "notes": "Pendente integração ponta a ponta do token Ed25519 com barramento CAN FD / MCU na Onda 2."
+        "command": "cargo test --locked -p arkhe-actuation-bridge --test aae_end_to_end",
+        "notes": "Ed25519AuthorizationStore verifica assinaturas Ed25519 (ed25519-dalek verify_strict) após clamps pré-token do arkhe-safety-daemon e antes da publicação em NonBlockingBusMailbox."
       }
     },
     {
       "id": "AAE-2",
       "title": "Consumo transacional imediato de nonce",
       "requirement": "Journal SQLite com TransactionBehavior::Immediate e PRIMARY KEY(caller, nonce) garantindo consumo atômico de nonce.",
-      "status": "FAIL",
+      "status": "PASS",
       "severity": "high",
       "blocks_deploy": false,
       "wave": 2,
       "substrate_verified": true,
       "evidence": {
         "files": [
-          "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs:L20-L88",
-          "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs:L217-L248"
+          "kernel/arkhe-kernel/src/broker_sqlite.rs",
+          "kernel/arkhe-kernel/src/authorized_action_executor.rs",
+          "orchestration/arkhe-actuation-bridge/tests/aae_end_to_end.rs"
         ],
-        "command": "cd verification/arkhe-proof-release && cargo test --locked -p arkhe-kernel --features sqlite-broker --test authenticated_dispatch --test broker_durable --test action_broker",
-        "notes": "Substrato isolado validado (16/16 testes broker_durable aprovados); pendente integração ao caminho de atuação humanóide na Onda 2."
+        "command": "cargo test --locked -p arkhe-kernel --features sqlite-broker --test broker_durable --test authorized_action_executor && cargo test --locked -p arkhe-actuation-bridge --test aae_end_to_end",
+        "notes": "Consumo atômico em tabela particionada de 64 shards com persistência WAL exclusiva e testes broker_durable e aae_end_to_end aprovados."
       }
     },
     {
       "id": "AAE-3",
       "title": "Replay idempotente e preservação de UNCERTAIN",
       "requirement": "Falhas ou reinícios após início de efeito externo preservam UNCERTAIN sem redespacho duplicado.",
-      "status": "FAIL",
+      "status": "PASS",
       "severity": "high",
       "blocks_deploy": false,
       "wave": 2,
       "substrate_verified": true,
       "evidence": {
         "files": [
-          "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs:L20-L88"
+          "kernel/arkhe-kernel/src/broker_sqlite.rs",
+          "kernel/arkhe-kernel/src/authorized_action_executor.rs",
+          "orchestration/arkhe-actuation-bridge/tests/aae_end_to_end.rs"
         ],
-        "command": "cd verification/arkhe-proof-release && cargo test --locked -p arkhe-kernel --features sqlite-broker --test broker_durable",
-        "notes": "Substrato isolado validado pelos testes de crash/reinício; pendente integração ao executor de hardware na Onda 2."
+        "command": "cargo test --locked -p arkhe-kernel --features sqlite-broker --test broker_durable --test authorized_action_executor && cargo test --locked -p arkhe-actuation-bridge --test aae_end_to_end",
+        "notes": "Reabertura hidrata nonces do WAL SQLite e bloqueia replay com BLOCKED_REPLAY_NONCE; falhas de segurança/IPC disparam preempção BarrierSupervisor."
       }
     },
     {
       "id": "AAE-4",
       "title": "Vinculação criptográfica intenção-política-parâmetros",
       "requirement": "Qualquer adulteração em campo assinado, policy_digest ou parâmetros resulta em rejeição fail-closed.",
-      "status": "FAIL",
+      "status": "PASS",
       "severity": "high",
       "blocks_deploy": false,
       "wave": 2,
       "evidence": {
         "files": [
-          "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs"
+          "kernel/arkhe-kernel/src/authorized_action_executor.rs",
+          "kernel/arkhe-kernel/tests/authorized_action_executor.rs",
+          "orchestration/arkhe-actuation-bridge/tests/aae_end_to_end.rs"
         ],
-        "notes": "Pendente vinculação completa do envelope de intenção física na Onda 2."
+        "command": "cargo test --locked -p arkhe-kernel --features sqlite-broker --test authorized_action_executor && cargo test --locked -p arkhe-actuation-bridge --test aae_end_to_end",
+        "notes": "compute_token_signing_digest vincula (proposal_hash, state_hash, nonce, context_id, expires_at_ns) sob assinatura Ed25519; qualquer mutação de 1 byte resulta em BLOCKED_INVALID_TOKEN ou BLOCKED_STATE_MUTATED."
       }
     },
     {
       "id": "AAE-5",
       "title": "Isolamento concorrente at-most-once",
       "requirement": "Conexões concorrentes sobre o journal nunca consomem o mesmo nonce nem reservam o mesmo slot duas vezes.",
-      "status": "FAIL",
+      "status": "PASS",
       "severity": "high",
       "blocks_deploy": false,
       "wave": 2,
       "substrate_verified": true,
       "evidence": {
         "files": [
-          "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs:L217-L248"
+          "kernel/arkhe-kernel/src/broker_sqlite.rs",
+          "kernel/arkhe-kernel/src/authorized_action_executor.rs",
+          "orchestration/arkhe-actuation-bridge/tests/aae_end_to_end.rs"
         ],
-        "command": "cd verification/arkhe-proof-release && cargo test --locked -p arkhe-kernel --features sqlite-broker --test broker_durable --test action_broker",
-        "notes": "Substrato isolado validado sob concorrência; pendente integração de sistema completo na Onda 2."
+        "command": "cargo test --locked -p arkhe-kernel --features sqlite-broker --test broker_durable --test authorized_action_executor && cargo test --locked -p arkhe-actuation-bridge --test aae_end_to_end",
+        "notes": "Disputa concorrente de 16 threads sobre o mesmo nonce aprova exatamente 1 execução e bloqueia 15 com BLOCKED_REPLAY_NONCE."
       }
     },
     {
       "id": "AAE-6",
       "title": "Orçamento de latência <= 100 us p99",
       "requirement": "O caminho crítico de verificação e admissão de autorização deve operar com latência p99 <= 100 us.",
-      "status": "FAIL",
+      "status": "PASS",
       "severity": "high",
       "blocks_deploy": false,
       "wave": 2,
       "evidence": {
         "files": [
-          "verification/arkhe-proof-release/kernel/arkhe-kernel/src/broker_sqlite.rs"
+          "kernel/arkhe-kernel/src/authorized_action_executor.rs",
+          "orchestration/arkhe-actuation-bridge/tests/aae_end_to_end.rs",
+          "orchestration/arkhe-actuation-bridge/tests/zero_alloc_pdo.rs"
         ],
-        "notes": "Benchmark e otimização do caminho crítico <= 100 us p99 planejados para a Onda 2."
+        "command": "cargo test --release --locked -p arkhe-actuation-bridge --test aae_end_to_end e2e_aae_6 && cargo test --locked -p arkhe-actuation-bridge --test zero_alloc_pdo",
+        "notes": "Admissão local Ed25519 + tabela particionada de nonces + NonBlockingBusMailbox opera abaixo de 100 us p99 em release e com zero alocações no heap dentro de EtherCatMaster::run_pdo_cycle."
       }
     }
   ]

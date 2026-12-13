@@ -1,0 +1,24 @@
+[package]
+name = "arkhe-actuation-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ponte desacoplada entre o AuthorizedActionExecutor (arkhe-kernel) e o barramento EtherCAT de 33 DOF (arkhe-ethercat-bus) via NonBlockingBusMailbox e preempção BarrierSupervisor."
+
+[dependencies]
+arkhe-core = { path = "../../kernel/arkhe-core" }
+arkhe-kernel = { path = "../../kernel/arkhe-kernel", features = ["sqlite-broker"] }
+arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus" }
+blake3.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+arkhe-barrier = { path = "../../barrier/arkhe-barrier" }
+arkhe-safety-daemon = { path = "../arkhe-safety-daemon" }
+tempfile.workspace = true
+tokio.workspace = true
+uuid.workspace = true

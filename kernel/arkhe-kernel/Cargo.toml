@@ -27,7 +27,7 @@ tokio = { workspace = true, features = ["net", "io-util", "time"] }
 default = ["std", "baremetal"]
 std = []
 baremetal = ["dep:sha3"]
-sqlite-broker = ["std", "dep:rusqlite", "dep:uuid"]
+sqlite-broker = ["std", "dep:rusqlite", "dep:uuid", "dep:ed25519-dalek"]
 sqlite-activation = ["std", "dep:rusqlite", "dep:ed25519-dalek", "dep:hex"]
 test-unbound-agi = []
 

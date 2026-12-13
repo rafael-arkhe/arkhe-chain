@@ -22,8 +22,12 @@
 pub use crate::broker_sqlite::{
     AuthenticatedOperator, GlobalKillSwitchState, InitialKillSwitchMode,
 };
-use crate::kill_switch_model::{evaluate_kill_switch, ObservedKillSwitch};
+use crate::kill_switch_model::{evaluate_kill_switch, EStopState, ObservedKillSwitch};
+use crate::{
+    DEFAULT_SAFETY_IPC_TIMEOUT_MS, SAFETY_DAEMON_SOCKET_ENV, SAFETY_DAEMON_TIMEOUT_MS_ENV,
+};
 use arkhe_core::Digest32;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -37,8 +41,12 @@ use std::time::Duration;
 /// Separação de domínio BLAKE3 para o vínculo canônico `(proposal_hash, state_hash, nonce, context_id)`.
 pub const AAE_BINDING_DOMAIN: &[u8] = b"AKG:AAE:BINDING:v1\0";
 
-/// Separação de domínio BLAKE3 para o MAC criptográfico do token de autorização.
+/// Separação de domínio BLAKE3 para o MAC criptográfico simétrico legado do token de autorização.
 pub const AAE_TOKEN_MAC_DOMAIN: &[u8] = b"AKG:AAE:TOKEN-MAC:v1\0";
+
+/// Separação de domínio BLAKE3 para o digest canônico assinado via Ed25519
+/// sobre `(proposal_hash, state_hash, nonce, context_id, expires_at_ns)`.
+pub const AAE_TOKEN_SIGNING_DOMAIN: &[u8] = b"AKG:AAE:TOKEN-ED25519:v1\0";
 
 /// Limite rígido padrão de torque imposto pela `SafetyLayer` pré-token (50%).
 pub const DEFAULT_MAX_TORQUE_RATIO: f64 = 0.50;
@@ -95,10 +103,18 @@ pub struct ActionProposal {
     pub context_id: Digest32,
     /// Razão de torque solicitada no intervalo `[0.0, 1.0]` (1.0 = 100%).
     pub requested_torque_ratio: f64,
+    /// Torque físico solicitado em Nm.
+    pub requested_torque_nm: f64,
+    /// Velocidade angular solicitada em rad/s.
+    pub requested_velocity_rad_s: f64,
+    /// Posição alvo solicitada em rad.
+    pub requested_position_rad: f64,
+    /// Assinatura Ed25519 hexadecimal opcional para validação secundária no `arkhe-safety-daemon`.
+    pub safety_token_hex: Option<String>,
     pub payload: Vec<u8>,
 }
 
-/// Comando validado e limitado pela `SafetyLayer` pré-token.
+/// Comando validado e limitado pela guarda de segurança pré-token.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SafeActuatorCommand {
     pub actuator_id: String,
@@ -108,10 +124,41 @@ pub struct SafeActuatorCommand {
     pub requested_torque_ratio: f64,
     pub applied_torque_ratio: f64,
     pub torque_clamped: bool,
+    pub applied_torque_nm: f64,
+    pub applied_velocity_rad_s: f64,
+    pub applied_position_rad: f64,
+    pub velocity_clamped: bool,
+    pub position_clamped: bool,
     pub payload: Vec<u8>,
 }
 
-/// Camada de segurança física executada obrigatoriamente antes da validação de token (AAE-4).
+/// Motivo de preempção sinalizado pela guarda de segurança fora do processo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SafetyPreemptionReason {
+    /// Falha de transporte, timeout, desconexão ou resposta malformada do `arkhe-safety-daemon`.
+    IpcUnavailable(String),
+    /// O `arkhe-safety-daemon` reportou estado de E-stop ou parada ativa/desenergização.
+    SafetyDaemonEStop { state: EStopState, detail: String },
+    /// Telemetria não finita (`NaN`/`Inf`) ou junta desconhecida com falha fechada.
+    TelemetryCorrupted(String),
+    /// Escalonamento do watchdog hierárquico fora do estado `Healthy`.
+    WatchdogEscalation { level: String, detail: String },
+}
+
+/// Callback opcional acionado para preemptar atuadores via `BarrierSupervisor` em falhas de segurança.
+pub type SafetyPreemptionHook = Arc<dyn Fn(SafetyPreemptionReason) + Send + Sync>;
+
+/// Guarda de segurança física executada obrigatoriamente antes da validação criptográfica de token
+/// (`safety -> token -> nonce -> dispatch`).
+pub trait SafetyPlaneGuard: Send + Sync {
+    /// Avalia e aplica clamps determinísticos de torque, velocidade e posição antes do token.
+    fn evaluate(
+        &self,
+        proposal: &ActionProposal,
+    ) -> Result<SafeActuatorCommand, (BlockedCode, String)>;
+}
+
+/// Camada de segurança física em processo executada antes da validação de token (AAE-4).
 #[derive(Debug, Clone, Copy)]
 pub struct SafetyLayer {
     max_torque_ratio: f64,
@@ -153,10 +200,15 @@ impl SafetyLayer {
                 "identificador de atuador vazio".into(),
             ));
         }
-        if !proposal.requested_torque_ratio.is_finite() || proposal.requested_torque_ratio < 0.0 {
+        if !proposal.requested_torque_ratio.is_finite()
+            || proposal.requested_torque_ratio < 0.0
+            || !proposal.requested_torque_nm.is_finite()
+            || !proposal.requested_velocity_rad_s.is_finite()
+            || !proposal.requested_position_rad.is_finite()
+        {
             return Err((
                 BlockedCode::BlockedSafetyViolation,
-                "razão de torque inválida ou negativa".into(),
+                "razão de torque ou cinemática inválida/não finita".into(),
             ));
         }
         let torque_clamped = proposal.requested_torque_ratio > self.max_torque_ratio;
@@ -164,6 +216,11 @@ impl SafetyLayer {
             self.max_torque_ratio
         } else {
             proposal.requested_torque_ratio
+        };
+        let scale = if proposal.requested_torque_ratio > f64::EPSILON {
+            applied_torque_ratio / proposal.requested_torque_ratio
+        } else {
+            1.0
         };
         Ok(SafeActuatorCommand {
             actuator_id: proposal.actuator_id.clone(),
@@ -173,12 +230,431 @@ impl SafetyLayer {
             requested_torque_ratio: proposal.requested_torque_ratio,
             applied_torque_ratio,
             torque_clamped,
+            applied_torque_nm: proposal.requested_torque_nm * scale,
+            applied_velocity_rad_s: proposal.requested_velocity_rad_s,
+            applied_position_rad: proposal.requested_position_rad,
+            velocity_clamped: false,
+            position_clamped: false,
             payload: proposal.payload.clone(),
         })
     }
 }
 
-/// Token criptográfico vinculado à tupla `(proposal_hash, state_hash, nonce, context_id)`.
+impl SafetyPlaneGuard for SafetyLayer {
+    fn evaluate(
+        &self,
+        proposal: &ActionProposal,
+    ) -> Result<SafeActuatorCommand, (BlockedCode, String)> {
+        self.enforce(proposal)
+    }
+}
+
+/// Cliente IPC fail-closed sobre Unix domain socket (`SO_PEERCRED`) para delegar a guarda
+/// pré-token ao processo independente `arkhe-safety-daemon` (`CG-2`, `CG-3`, `CG-5`, `CG-7`).
+///
+/// Qualquer timeout, desconexão, erro de socket ou resposta malformada falha fechado com
+/// `BlockedCode::BlockedDependencyUnavailable` e dispara o hook de preempção, se configurado.
+#[derive(Clone)]
+pub struct UnixSocketSafetyPlaneGuard {
+    socket_path: Option<PathBuf>,
+    timeout: Duration,
+    preemption_hook: Option<SafetyPreemptionHook>,
+}
+
+impl fmt::Debug for UnixSocketSafetyPlaneGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnixSocketSafetyPlaneGuard")
+            .field("socket_path", &self.socket_path)
+            .field("timeout", &self.timeout)
+            .field("has_preemption_hook", &self.preemption_hook.is_some())
+            .finish()
+    }
+}
+
+impl UnixSocketSafetyPlaneGuard {
+    /// Cria um cliente IPC apontando para o Unix domain socket do `arkhe-safety-daemon`.
+    pub fn new(socket_path: PathBuf, timeout: Duration) -> Self {
+        Self {
+            socket_path: Some(socket_path),
+            timeout,
+            preemption_hook: None,
+        }
+    }
+
+    /// Constrói um cliente sem socket configurado que sempre falha fechado (`BlockedDependencyUnavailable`).
+    pub fn unconfigured() -> Self {
+        Self {
+            socket_path: None,
+            timeout: Duration::from_millis(DEFAULT_SAFETY_IPC_TIMEOUT_MS),
+            preemption_hook: None,
+        }
+    }
+
+    /// Constrói o cliente a partir de `ARKHE_SAFETY_DAEMON_SOCKET` e
+    /// `ARKHE_SAFETY_DAEMON_TIMEOUT_MS`. Quando a variável de socket não está
+    /// configurada ou está vazia, retorna um cliente fail-closed.
+    pub fn from_env() -> Self {
+        let timeout_ms = std::env::var(SAFETY_DAEMON_TIMEOUT_MS_ENV)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .unwrap_or(DEFAULT_SAFETY_IPC_TIMEOUT_MS);
+        let socket_path = std::env::var(SAFETY_DAEMON_SOCKET_ENV)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self {
+            socket_path,
+            timeout: Duration::from_millis(timeout_ms),
+            preemption_hook: None,
+        }
+    }
+
+    /// Anexa um hook de preempção chamado em falhas de IPC, E-stop, corrupção de telemetria ou watchdog.
+    pub fn with_preemption_hook(mut self, hook: SafetyPreemptionHook) -> Self {
+        self.preemption_hook = Some(hook);
+        self
+    }
+
+    pub fn socket_path(&self) -> Option<&PathBuf> {
+        self.socket_path.as_ref()
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    fn notify_preemption(&self, reason: SafetyPreemptionReason) {
+        if let Some(hook) = &self.preemption_hook {
+            hook(reason);
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct IpcActuatorCommandRequest<'a> {
+    command: &'static str,
+    payload: IpcActuatorPayload<'a>,
+}
+
+#[derive(Serialize)]
+struct IpcActuatorPayload<'a> {
+    joint_id: &'a str,
+    torque_nm: f64,
+    velocity_rad_s: f64,
+    position_rad: f64,
+    payload_nonce: u64,
+    auth_token_hex: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct IpcActuatorCommandResponse {
+    ok: bool,
+    #[serde(default)]
+    code: String,
+    safety_state: EStopState,
+    watchdog_level: String,
+    #[serde(default)]
+    clamps_active: bool,
+    #[serde(default)]
+    command_evaluation: Option<IpcCommandEvaluation>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct IpcCommandEvaluation {
+    clamped: IpcClampedCommand,
+    pre_token_clamp_applied: bool,
+    token_verdict: String,
+    released_to_wbc: bool,
+    #[allow(dead_code)]
+    applied_torque_nm: f64,
+    safety_state: EStopState,
+    fail_closed_triggered: bool,
+}
+
+#[derive(Deserialize)]
+struct IpcClampedCommand {
+    #[allow(dead_code)]
+    joint_id: String,
+    torque_nm: f64,
+    velocity_rad_s: f64,
+    position_rad: f64,
+    torque_clamped: bool,
+    velocity_clamped: bool,
+    position_clamped: bool,
+    telemetry_corrupted: bool,
+}
+
+impl SafetyPlaneGuard for UnixSocketSafetyPlaneGuard {
+    fn evaluate(
+        &self,
+        proposal: &ActionProposal,
+    ) -> Result<SafeActuatorCommand, (BlockedCode, String)> {
+        if proposal.actuator_id.trim().is_empty() {
+            return Err((
+                BlockedCode::BlockedSafetyViolation,
+                "identificador de atuador vazio".into(),
+            ));
+        }
+        if !proposal.requested_torque_ratio.is_finite()
+            || proposal.requested_torque_ratio < 0.0
+            || !proposal.requested_torque_nm.is_finite()
+            || !proposal.requested_velocity_rad_s.is_finite()
+            || !proposal.requested_position_rad.is_finite()
+        {
+            let detail = "comando ou telemetria articular não finita (NaN/Inf)".to_string();
+            self.notify_preemption(SafetyPreemptionReason::TelemetryCorrupted(detail.clone()));
+            return Err((BlockedCode::BlockedSafetyViolation, detail));
+        }
+
+        #[cfg(not(unix))]
+        {
+            let detail = "Unix domain socket indisponível nesta plataforma".to_string();
+            self.notify_preemption(SafetyPreemptionReason::IpcUnavailable(detail.clone()));
+            return Err((BlockedCode::BlockedDependencyUnavailable, detail));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::io::{BufRead, BufReader, Write};
+            use std::os::unix::net::UnixStream;
+
+            let Some(socket_path) = &self.socket_path else {
+                let detail = "socket IPC do arkhe-safety-daemon não configurado".to_string();
+                self.notify_preemption(SafetyPreemptionReason::IpcUnavailable(detail.clone()));
+                return Err((BlockedCode::BlockedDependencyUnavailable, detail));
+            };
+
+            let mut nonce_bytes = [0u8; 8];
+            nonce_bytes.copy_from_slice(&proposal.nonce.0[..8]);
+            let payload_nonce = u64::from_le_bytes(nonce_bytes);
+
+            let req = IpcActuatorCommandRequest {
+                command: "actuator_command",
+                payload: IpcActuatorPayload {
+                    joint_id: &proposal.actuator_id,
+                    torque_nm: proposal.requested_torque_nm,
+                    velocity_rad_s: proposal.requested_velocity_rad_s,
+                    position_rad: proposal.requested_position_rad,
+                    payload_nonce,
+                    auth_token_hex: proposal.safety_token_hex.as_deref(),
+                },
+            };
+            let mut wire = serde_json::to_vec(&req).map_err(|e| {
+                let detail = format!("falha ao serializar requisição IPC de segurança: {e}");
+                self.notify_preemption(SafetyPreemptionReason::IpcUnavailable(detail.clone()));
+                (BlockedCode::BlockedDependencyUnavailable, detail)
+            })?;
+            wire.push(b'\n');
+
+            let mut stream = UnixStream::connect(socket_path).map_err(|e| {
+                let detail = format!(
+                    "falha ao conectar ao arkhe-safety-daemon em {}: {e}",
+                    socket_path.display()
+                );
+                self.notify_preemption(SafetyPreemptionReason::IpcUnavailable(detail.clone()));
+                (BlockedCode::BlockedDependencyUnavailable, detail)
+            })?;
+            stream.set_write_timeout(Some(self.timeout)).map_err(|e| {
+                let detail = format!("falha ao configurar timeout de escrita IPC: {e}");
+                self.notify_preemption(SafetyPreemptionReason::IpcUnavailable(detail.clone()));
+                (BlockedCode::BlockedDependencyUnavailable, detail)
+            })?;
+            stream.set_read_timeout(Some(self.timeout)).map_err(|e| {
+                let detail = format!("falha ao configurar timeout de leitura IPC: {e}");
+                self.notify_preemption(SafetyPreemptionReason::IpcUnavailable(detail.clone()));
+                (BlockedCode::BlockedDependencyUnavailable, detail)
+            })?;
+
+            stream.write_all(&wire).map_err(|e| {
+                let detail = format!("falha ao enviar comando ao arkhe-safety-daemon: {e}");
+                self.notify_preemption(SafetyPreemptionReason::IpcUnavailable(detail.clone()));
+                (BlockedCode::BlockedDependencyUnavailable, detail)
+            })?;
+            stream.flush().map_err(|e| {
+                let detail = format!("falha ao drenar socket do arkhe-safety-daemon: {e}");
+                self.notify_preemption(SafetyPreemptionReason::IpcUnavailable(detail.clone()));
+                (BlockedCode::BlockedDependencyUnavailable, detail)
+            })?;
+
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let read = reader.read_line(&mut line).map_err(|e| {
+                let detail = format!("timeout ou falha de leitura do arkhe-safety-daemon: {e}");
+                self.notify_preemption(SafetyPreemptionReason::IpcUnavailable(detail.clone()));
+                (BlockedCode::BlockedDependencyUnavailable, detail)
+            })?;
+            if read == 0 {
+                let detail = "arkhe-safety-daemon encerrou conexão sem resposta".to_string();
+                self.notify_preemption(SafetyPreemptionReason::IpcUnavailable(detail.clone()));
+                return Err((BlockedCode::BlockedDependencyUnavailable, detail));
+            }
+
+            let resp: IpcActuatorCommandResponse =
+                serde_json::from_str(line.trim()).map_err(|e| {
+                    let detail = format!("resposta malformada do arkhe-safety-daemon: {e}");
+                    self.notify_preemption(SafetyPreemptionReason::IpcUnavailable(detail.clone()));
+                    (BlockedCode::BlockedDependencyUnavailable, detail)
+                })?;
+
+            if !resp.clamps_active {
+                let detail =
+                    "arkhe-safety-daemon reportou clamps inativos; falhando fechado".to_string();
+                self.notify_preemption(SafetyPreemptionReason::IpcUnavailable(detail.clone()));
+                return Err((BlockedCode::BlockedDependencyUnavailable, detail));
+            }
+
+            let Some(eval) = resp.command_evaluation else {
+                let detail = format!(
+                    "resposta do arkhe-safety-daemon sem command_evaluation (code={})",
+                    resp.code
+                );
+                self.notify_preemption(SafetyPreemptionReason::IpcUnavailable(detail.clone()));
+                return Err((BlockedCode::BlockedDependencyUnavailable, detail));
+            };
+
+            if !eval.pre_token_clamp_applied {
+                let detail =
+                    "arkhe-safety-daemon não confirmou pre_token_clamp_applied".to_string();
+                self.notify_preemption(SafetyPreemptionReason::IpcUnavailable(detail.clone()));
+                return Err((BlockedCode::BlockedDependencyUnavailable, detail));
+            }
+
+            if eval.fail_closed_triggered || eval.clamped.telemetry_corrupted {
+                let detail = format!(
+                    "arkhe-safety-daemon acionou fail-closed por telemetria corrompida (code={})",
+                    resp.code
+                );
+                self.notify_preemption(SafetyPreemptionReason::TelemetryCorrupted(detail.clone()));
+                return Err((BlockedCode::BlockedSafetyViolation, detail));
+            }
+
+            if resp.watchdog_level != "HEALTHY" {
+                let detail = format!(
+                    "watchdog do arkhe-safety-daemon escalonado: {}",
+                    resp.watchdog_level
+                );
+                self.notify_preemption(SafetyPreemptionReason::WatchdogEscalation {
+                    level: resp.watchdog_level.clone(),
+                    detail: detail.clone(),
+                });
+                return Err((BlockedCode::BlockedSafetyViolation, detail));
+            }
+
+            if resp.safety_state != EStopState::Nominal || eval.safety_state != EStopState::Nominal
+            {
+                let state = if resp.safety_state != EStopState::Nominal {
+                    resp.safety_state
+                } else {
+                    eval.safety_state
+                };
+                let detail = format!(
+                    "arkhe-safety-daemon vetou atuação em estado {:?} (code={})",
+                    state, resp.code
+                );
+                self.notify_preemption(SafetyPreemptionReason::SafetyDaemonEStop {
+                    state,
+                    detail: detail.clone(),
+                });
+                return Err((BlockedCode::BlockedSafetyViolation, detail));
+            }
+
+            if !resp.ok || !eval.released_to_wbc {
+                let err_detail = resp.error.unwrap_or_else(|| {
+                    format!("comando vetado pelo safety daemon ({})", resp.code)
+                });
+                return match eval.token_verdict.as_str() {
+                    "MISSING" | "INVALID_FORMAT" | "INVALID_SIGNATURE" => {
+                        Err((BlockedCode::BlockedInvalidToken, err_detail))
+                    }
+                    "VERIFIER_UNAVAILABLE" => {
+                        self.notify_preemption(SafetyPreemptionReason::IpcUnavailable(
+                            err_detail.clone(),
+                        ));
+                        Err((BlockedCode::BlockedDependencyUnavailable, err_detail))
+                    }
+                    _ => Err((BlockedCode::BlockedSafetyViolation, err_detail)),
+                };
+            }
+
+            if !eval.clamped.torque_nm.is_finite()
+                || !eval.clamped.velocity_rad_s.is_finite()
+                || !eval.clamped.position_rad.is_finite()
+            {
+                let detail =
+                    "valores limitados retornados pelo arkhe-safety-daemon não são finitos"
+                        .to_string();
+                self.notify_preemption(SafetyPreemptionReason::TelemetryCorrupted(detail.clone()));
+                return Err((BlockedCode::BlockedSafetyViolation, detail));
+            }
+
+            let applied_torque_ratio = if proposal.requested_torque_nm.abs() > f64::EPSILON {
+                let ratio_scale =
+                    (eval.clamped.torque_nm.abs() / proposal.requested_torque_nm.abs()).min(1.0);
+                (proposal.requested_torque_ratio * ratio_scale).clamp(0.0, 1.0)
+            } else {
+                proposal.requested_torque_ratio.clamp(0.0, 1.0)
+            };
+
+            Ok(SafeActuatorCommand {
+                actuator_id: proposal.actuator_id.clone(),
+                proposal_hash: proposal.proposal_hash,
+                nonce: proposal.nonce,
+                context_id: proposal.context_id,
+                requested_torque_ratio: proposal.requested_torque_ratio,
+                applied_torque_ratio,
+                torque_clamped: eval.clamped.torque_clamped,
+                applied_torque_nm: eval.clamped.torque_nm,
+                applied_velocity_rad_s: eval.clamped.velocity_rad_s,
+                applied_position_rad: eval.clamped.position_rad,
+                velocity_clamped: eval.clamped.velocity_clamped,
+                position_clamped: eval.clamped.position_clamped,
+                payload: proposal.payload.clone(),
+            })
+        }
+    }
+}
+
+mod serde_sig64 {
+    use serde::{de, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 64], D::Error> {
+        struct Sig64Visitor;
+
+        impl<'de> de::Visitor<'de> for Sig64Visitor {
+            type Value = [u8; 64];
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("exatamente 64 bytes de assinatura Ed25519")
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                v.try_into().map_err(|_| E::invalid_length(v.len(), &self))
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = [0u8; 64];
+                for (idx, slot) in out.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(idx, &self))?;
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_bytes(Sig64Visitor)
+    }
+}
+
+/// Token criptográfico vinculado à tupla `(proposal_hash, state_hash, nonce, context_id, expires_at_ns)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorizationToken {
     pub proposal_hash: Digest32,
@@ -186,6 +662,10 @@ pub struct AuthorizationToken {
     pub nonce: Digest32,
     pub context_id: Digest32,
     pub expires_at_ns: i64,
+    /// Assinatura Ed25519 (64 bytes) sobre `compute_token_signing_digest(...)` (`AAE-1`, `AAE-4`).
+    #[serde(with = "serde_sig64")]
+    pub signature: [u8; 64],
+    /// MAC simétrico legado mantido para compatibilidade com `InMemoryAuthorizationStore`.
     pub mac: Digest32,
 }
 
@@ -204,7 +684,23 @@ pub fn compute_action_binding(
     Digest32::blake3(AAE_BINDING_DOMAIN, &buf)
 }
 
-/// Calcula o MAC BLAKE3 autenticado para um token de autorização.
+/// Calcula o digest canônico assinado via Ed25519 sobre
+/// `(proposal_hash, state_hash, nonce, context_id, expires_at_ns)`.
+pub fn compute_token_signing_digest(
+    proposal_hash: Digest32,
+    state_hash: Digest32,
+    nonce: Digest32,
+    context_id: Digest32,
+    expires_at_ns: i64,
+) -> Digest32 {
+    let binding = compute_action_binding(proposal_hash, state_hash, nonce, context_id);
+    let mut buf = [0u8; 40];
+    buf[0..32].copy_from_slice(&binding.0);
+    buf[32..40].copy_from_slice(&expires_at_ns.to_le_bytes());
+    Digest32::blake3(AAE_TOKEN_SIGNING_DOMAIN, &buf)
+}
+
+/// Calcula o MAC BLAKE3 autenticado legado para um token de autorização.
 pub fn compute_token_mac(secret_key: &[u8; 32], binding: Digest32, expires_at_ns: i64) -> Digest32 {
     let mut buf = [0u8; 72];
     buf[0..32].copy_from_slice(secret_key);
@@ -235,11 +731,97 @@ pub trait AuthorizationStore: Send + Sync {
     fn health_check(&self) -> Result<(), String>;
 
     /// Valida a autenticidade criptográfica do token sobre suas declarações internas.
-    fn verify_token_mac(&self, token: &AuthorizationToken) -> Result<(), AuthorizationStoreError>;
+    fn verify_token(&self, token: &AuthorizationToken) -> Result<(), AuthorizationStoreError>;
+}
+
+/// Repositório canônico de verificação Ed25519 (`ed25519-dalek`) sobre o digest de vínculo
+/// `(proposal_hash, state_hash, nonce, context_id, expires_at_ns)` (`AAE-1`, `AAE-4`).
+pub struct Ed25519AuthorizationStore {
+    verifying_key: VerifyingKey,
+    healthy: AtomicBool,
+}
+
+impl Ed25519AuthorizationStore {
+    pub fn new(verifying_key: VerifyingKey) -> Self {
+        Self {
+            verifying_key,
+            healthy: AtomicBool::new(true),
+        }
+    }
+
+    pub fn verifying_key(&self) -> VerifyingKey {
+        self.verifying_key
+    }
+
+    /// Emite um token assinado com Ed25519 sobre o digest canônico de vínculo.
+    pub fn sign_token(
+        signing_key: &SigningKey,
+        proposal_hash: Digest32,
+        state_hash: Digest32,
+        nonce: Digest32,
+        context_id: Digest32,
+        expires_at_ns: i64,
+    ) -> AuthorizationToken {
+        let digest = compute_token_signing_digest(
+            proposal_hash,
+            state_hash,
+            nonce,
+            context_id,
+            expires_at_ns,
+        );
+        let signature = signing_key.sign(&digest.0).to_bytes();
+        AuthorizationToken {
+            proposal_hash,
+            state_hash,
+            nonce,
+            context_id,
+            expires_at_ns,
+            signature,
+            mac: Digest32([0u8; 32]),
+        }
+    }
+
+    /// Marca o store como saudável ou indisponível/corrompido (watchdog AAE-5).
+    pub fn set_healthy(&self, healthy: bool) {
+        self.healthy.store(healthy, Ordering::Release);
+    }
+}
+
+impl AuthorizationStore for Ed25519AuthorizationStore {
+    fn health_check(&self) -> Result<(), String> {
+        if self.healthy.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err("ed25519_authorization_store indisponível ou corrompido".into())
+        }
+    }
+
+    fn verify_token(&self, token: &AuthorizationToken) -> Result<(), AuthorizationStoreError> {
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err(AuthorizationStoreError::Unavailable(
+                "ed25519_authorization_store indisponível ou corrompido".into(),
+            ));
+        }
+        let digest = compute_token_signing_digest(
+            token.proposal_hash,
+            token.state_hash,
+            token.nonce,
+            token.context_id,
+            token.expires_at_ns,
+        );
+        let signature = Signature::from_bytes(&token.signature);
+        self.verifying_key
+            .verify_strict(&digest.0, &signature)
+            .map_err(|_| {
+                AuthorizationStoreError::InvalidToken(
+                    "assinatura Ed25519 do token de autorização inválida".into(),
+                )
+            })
+    }
 }
 
 /// Implementação concorrente em memória de `AuthorizationStore` com chave simétrica BLAKE3
-/// e controle explícito de saúde para testes de falha fail-closed (AAE-5).
+/// mantida para compatibilidade de testes legados (prefira [`Ed25519AuthorizationStore`]).
 pub struct InMemoryAuthorizationStore {
     secret_key: [u8; 32],
     healthy: AtomicBool,
@@ -270,6 +852,7 @@ impl InMemoryAuthorizationStore {
             nonce,
             context_id,
             expires_at_ns,
+            signature: [0u8; 64],
             mac,
         }
     }
@@ -289,7 +872,7 @@ impl AuthorizationStore for InMemoryAuthorizationStore {
         }
     }
 
-    fn verify_token_mac(&self, token: &AuthorizationToken) -> Result<(), AuthorizationStoreError> {
+    fn verify_token(&self, token: &AuthorizationToken) -> Result<(), AuthorizationStoreError> {
         if !self.healthy.load(Ordering::Acquire) {
             return Err(AuthorizationStoreError::Unavailable(
                 "authorization_store indisponível ou corrompido".into(),
@@ -324,6 +907,11 @@ pub struct ExecutionReceipt {
     pub requested_torque_ratio: f64,
     pub applied_torque_ratio: f64,
     pub torque_clamped: bool,
+    pub applied_torque_nm: f64,
+    pub applied_velocity_rad_s: f64,
+    pub applied_position_rad: f64,
+    pub velocity_clamped: bool,
+    pub position_clamped: bool,
     pub safety_evaluated_before_token: bool,
     pub actuator_response: Vec<u8>,
 }
@@ -841,8 +1429,12 @@ fn handle_control_command(
 ///
 /// Projetado para acesso concorrente sem contenção global (`&self` em `execute`)
 /// por meio de `Arc<AuthorizedActionExecutor>`.
-pub struct AuthorizedActionExecutor<A: AuthorizationStore, D: ActuatorDispatcher> {
-    safety_layer: SafetyLayer,
+pub struct AuthorizedActionExecutor<
+    A: AuthorizationStore,
+    D: ActuatorDispatcher,
+    S: SafetyPlaneGuard = SafetyLayer,
+> {
+    safety_guard: S,
     authorization_store: A,
     dispatcher: D,
     nonce_shards: [Mutex<HashSet<Digest32>>; NONCE_SHARDS],
@@ -853,17 +1445,25 @@ pub struct AuthorizedActionExecutor<A: AuthorizationStore, D: ActuatorDispatcher
     nonce_db_path: PathBuf,
 }
 
-impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D> {
+impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D, SafetyLayer> {
+    pub fn safety_layer(&self) -> SafetyLayer {
+        self.safety_guard
+    }
+}
+
+impl<A: AuthorizationStore, D: ActuatorDispatcher, S: SafetyPlaneGuard>
+    AuthorizedActionExecutor<A, D, S>
+{
     /// Construtor conservador fail-closed (`InitialKillSwitchMode::Halted`).
     pub fn open_halted(
         nonce_db_path: impl Into<PathBuf>,
-        safety_layer: SafetyLayer,
+        safety_guard: S,
         authorization_store: A,
         dispatcher: D,
     ) -> Result<Self, String> {
         Self::open(
             HybridNonceWalConfig::halted(nonce_db_path),
-            safety_layer,
+            safety_guard,
             authorization_store,
             dispatcher,
         )
@@ -872,7 +1472,7 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
     /// Abre o executor hidratando a tabela concorrente em memória a partir de `nonce_db_path`.
     pub fn open(
         config: HybridNonceWalConfig,
-        safety_layer: SafetyLayer,
+        safety_guard: S,
         authorization_store: A,
         dispatcher: D,
     ) -> Result<Self, String> {
@@ -908,7 +1508,7 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
             .map_err(|e| format!("falha ao iniciar thread WAL: {e}"))?;
 
         Ok(Self {
-            safety_layer,
+            safety_guard,
             authorization_store,
             dispatcher,
             nonce_shards,
@@ -924,8 +1524,8 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
         &self.nonce_db_path
     }
 
-    pub fn safety_layer(&self) -> SafetyLayer {
-        self.safety_layer
+    pub fn safety_guard(&self) -> &S {
+        &self.safety_guard
     }
 
     pub fn authorization_store(&self) -> &A {
@@ -1123,8 +1723,8 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
             };
         }
 
-        // Etapa 1: SafetyLayer executada OBRIGATORIAMENTE antes da validação de token (AAE-4).
-        let safe_command = match self.safety_layer.enforce(proposal) {
+        // Etapa 1: SafetyPlaneGuard executada OBRIGATORIAMENTE antes da validação de token (AAE-4, CG-2).
+        let safe_command = match self.safety_guard.evaluate(proposal) {
             Ok(cmd) => cmd,
             Err((code, reason)) => {
                 return ExecutionDecision::Blocked { code, reason };
@@ -1149,7 +1749,7 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
             };
         }
 
-        if let Err(err) = self.authorization_store.verify_token_mac(token) {
+        if let Err(err) = self.authorization_store.verify_token(token) {
             return match err {
                 AuthorizationStoreError::Unavailable(reason) => ExecutionDecision::Blocked {
                     code: BlockedCode::BlockedDependencyUnavailable,
@@ -1216,13 +1816,18 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
             };
         }
 
-        // Etapa 4: Despacho do comando já limitado pela SafetyLayer.
+        // Etapa 4: Despacho do comando já limitado pela SafetyPlaneGuard.
         match self.dispatcher.dispatch(&safe_command) {
             Ok(actuator_response) => ExecutionDecision::Approved(ExecutionReceipt {
                 binding,
                 requested_torque_ratio: safe_command.requested_torque_ratio,
                 applied_torque_ratio: safe_command.applied_torque_ratio,
                 torque_clamped: safe_command.torque_clamped,
+                applied_torque_nm: safe_command.applied_torque_nm,
+                applied_velocity_rad_s: safe_command.applied_velocity_rad_s,
+                applied_position_rad: safe_command.applied_position_rad,
+                velocity_clamped: safe_command.velocity_clamped,
+                position_clamped: safe_command.position_clamped,
                 safety_evaluated_before_token: true,
                 actuator_response,
             }),
@@ -1234,7 +1839,9 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
     }
 }
 
-impl<A: AuthorizationStore, D: ActuatorDispatcher> Drop for AuthorizedActionExecutor<A, D> {
+impl<A: AuthorizationStore, D: ActuatorDispatcher, S: SafetyPlaneGuard> Drop
+    for AuthorizedActionExecutor<A, D, S>
+{
     fn drop(&mut self) {
         let _ = self.shutdown();
     }

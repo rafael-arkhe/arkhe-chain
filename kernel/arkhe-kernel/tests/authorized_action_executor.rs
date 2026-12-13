@@ -3,9 +3,11 @@
 use arkhe_core::Digest32;
 use arkhe_kernel::authorized_action_executor::{
     ActionProposal, ActuatorDispatcher, AuthenticatedOperator, AuthorizedActionExecutor,
-    BlockedCode, ExecutionDecision, HybridNonceWalConfig, InMemoryAuthorizationStore,
-    InitialKillSwitchMode, SafeActuatorCommand, SafetyLayer, DEFAULT_MAX_TORQUE_RATIO,
+    BlockedCode, Ed25519AuthorizationStore, ExecutionDecision, HybridNonceWalConfig,
+    InMemoryAuthorizationStore, InitialKillSwitchMode, SafeActuatorCommand, SafetyLayer,
+    UnixSocketSafetyPlaneGuard, DEFAULT_MAX_TORQUE_RATIO,
 };
+use ed25519_dalek::SigningKey;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
@@ -96,6 +98,10 @@ fn make_proposal(nonce: Digest32, torque: f64) -> ActionProposal {
         nonce,
         context_id: digest(2),
         requested_torque_ratio: torque,
+        requested_torque_nm: torque * 50.0,
+        requested_velocity_rad_s: 1.0,
+        requested_position_rad: 0.2,
+        safety_token_hex: None,
         payload: vec![1, 2, 3, 4],
     }
 }
@@ -552,6 +558,129 @@ fn aae_6_release_latency_p99_under_100_us_with_16_threads() {
     );
 
     executor.shutdown().unwrap();
+    drop(executor);
+    cleanup_db(&db_path);
+}
+
+#[test]
+fn aae_1_and_4_ed25519_rejects_one_byte_mutation_and_expired_tokens() {
+    let db_path = temp_db_path("aae-ed25519");
+    let signing_key = SigningKey::from_bytes(&[0x33; 32]);
+    let store = Ed25519AuthorizationStore::new(signing_key.verifying_key());
+    let state_hash = digest(70);
+    let nonce = digest(71);
+    let proposal = make_proposal(nonce, 0.35);
+    let valid_token = Ed25519AuthorizationStore::sign_token(
+        &signing_key,
+        proposal.proposal_hash,
+        state_hash,
+        proposal.nonce,
+        proposal.context_id,
+        10_000,
+    );
+
+    let executor = AuthorizedActionExecutor::open_halted(
+        &db_path,
+        SafetyLayer::default(),
+        store,
+        RecordingDispatcher::new(),
+    )
+    .unwrap();
+    executor
+        .disengage_kill_switch(&operator(), "habilitando teste Ed25519", 1_000)
+        .unwrap();
+
+    // Mutação de 1 byte na assinatura Ed25519 -> BlockedInvalidToken.
+    let mut bad_sig = valid_token.clone();
+    bad_sig.signature[12] ^= 0x01;
+    assert_eq!(
+        executor
+            .execute(&proposal, &bad_sig, state_hash, 2_000)
+            .blocked_code(),
+        Some(BlockedCode::BlockedInvalidToken)
+    );
+
+    // Mutação de 1 byte em expires_at_ns -> BlockedInvalidToken.
+    let mut bad_exp = valid_token.clone();
+    bad_exp.expires_at_ns += 1;
+    assert_eq!(
+        executor
+            .execute(&proposal, &bad_exp, state_hash, 2_000)
+            .blocked_code(),
+        Some(BlockedCode::BlockedInvalidToken)
+    );
+
+    // Mutação de 1 byte em state_hash observado -> BlockedStateMutated.
+    let mut bad_state = state_hash;
+    bad_state.0[5] ^= 0x01;
+    assert_eq!(
+        executor
+            .execute(&proposal, &valid_token, bad_state, 2_000)
+            .blocked_code(),
+        Some(BlockedCode::BlockedStateMutated)
+    );
+
+    // Token expirado -> BlockedInvalidToken.
+    assert_eq!(
+        executor
+            .execute(&proposal, &valid_token, state_hash, 10_001)
+            .blocked_code(),
+        Some(BlockedCode::BlockedInvalidToken)
+    );
+
+    // Nenhum despacho deve ter ocorrido e o nonce deve permanecer livre.
+    assert_eq!(executor.dispatcher().count(), 0);
+
+    // Token Ed25519 válido aprova e consome o nonce uma única vez.
+    assert!(executor
+        .execute(&proposal, &valid_token, state_hash, 2_500)
+        .is_approved());
+    assert_eq!(executor.dispatcher().count(), 1);
+    assert_eq!(
+        executor
+            .execute(&proposal, &valid_token, state_hash, 2_600)
+            .blocked_code(),
+        Some(BlockedCode::BlockedReplayNonce)
+    );
+
+    drop(executor);
+    cleanup_db(&db_path);
+}
+
+#[test]
+fn unix_socket_safety_guard_unconfigured_fails_closed() {
+    let db_path = temp_db_path("aae-unconfigured-ipc");
+    let signing_key = SigningKey::from_bytes(&[0x44; 32]);
+    let store = Ed25519AuthorizationStore::new(signing_key.verifying_key());
+    let state_hash = digest(80);
+    let proposal = make_proposal(digest(81), 0.30);
+    let token = Ed25519AuthorizationStore::sign_token(
+        &signing_key,
+        proposal.proposal_hash,
+        state_hash,
+        proposal.nonce,
+        proposal.context_id,
+        10_000,
+    );
+
+    let executor = AuthorizedActionExecutor::open_halted(
+        &db_path,
+        UnixSocketSafetyPlaneGuard::unconfigured(),
+        store,
+        RecordingDispatcher::new(),
+    )
+    .unwrap();
+    executor
+        .disengage_kill_switch(&operator(), "habilitando teste IPC fail-closed", 1_000)
+        .unwrap();
+
+    let decision = executor.execute(&proposal, &token, state_hash, 2_000);
+    assert_eq!(
+        decision.blocked_code(),
+        Some(BlockedCode::BlockedDependencyUnavailable)
+    );
+    assert_eq!(executor.dispatcher().count(), 0);
+
     drop(executor);
     cleanup_db(&db_path);
 }
