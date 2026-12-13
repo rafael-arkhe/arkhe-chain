@@ -55,6 +55,7 @@ test('indexed SQLite document summaries, counts and tasks match canReadDocument 
   seedDoc({ id: 'd-draft-a', authorId: authorA.id, state: 'draft', body: longBody });
   seedDoc({ id: 'd-draft-b', authorId: authorB.id, state: 'draft', body: longBody });
   seedDoc({ id: 'd-draft-rev', authorId: reviewer.id, state: 'draft', body: longBody });
+  seedDoc({ id: 'd-changes-a', authorId: authorA.id, state: 'changes_requested', body: longBody, signatures: [sigOther] });
   seedDoc({ id: 'd-review-a', authorId: authorA.id, state: 'review', body: longBody, signatures: [sigOther] });
   seedDoc({ id: 'd-review-rev', authorId: reviewer.id, state: 'review', body: longBody });
   seedDoc({ id: 'd-reviewed-open', authorId: authorA.id, state: 'reviewed', body: longBody, signatures: [sigOther] });
@@ -67,7 +68,10 @@ test('indexed SQLite document summaries, counts and tasks match canReadDocument 
   for (const actor of [authorA, authorB, reviewer, owner]) {
     const expectedDocs = allDocs.filter(doc => canReadDocument(actor, doc));
     const expectedTasks = expectedDocs.filter(
-      doc => ['submit', 'review', 'approve'].some(action => allowed(actor, doc, action)) || (actor.role === 'owner' && ['approved', 'anchoring'].includes(doc.state)),
+      doc =>
+        ['submit', 'review', 'approve'].some(action => allowed(actor, doc, action)) ||
+        (actor.role === 'author' && doc.authorId === actor.id && doc.state === 'changes_requested') ||
+        (actor.role === 'owner' && ['approved', 'anchoring'].includes(doc.state)),
     );
     const expectedPublished = expectedDocs.filter(doc => doc.state === 'published').length;
 

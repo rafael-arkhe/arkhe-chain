@@ -1,5 +1,4 @@
 use arkhe_ann_spec::{
-    verify_rsi_evidence_bundle_with_bounds as rust_verify_rsi_evidence_bundle_with_bounds,
     verify_rsi_evidence_bundle_with_policy as rust_verify_rsi_evidence_bundle_with_policy,
     AnnSpecError, ConvergenceBounds as RustConvergenceBounds, RsiEvidenceBundle, RsiEvidenceError,
     StepMetrics as RustStepMetrics, WindingAccumulatorState as RustWindingAccumulatorState,
@@ -371,7 +370,8 @@ impl PyWindingAccumulatorState {
     }
 }
 
-/// Verify a canonical `arkhe.rsi.step_delta.v2` JSON bundle using Rust `arkhe-ann-spec`.
+/// Verify a canonical `arkhe.rsi.step_delta.v2` JSON bundle using Rust `arkhe-ann-spec`
+/// against a mandatory non-empty `trusted_pubkeys` BIP-340 Nostr publisher allowlist.
 ///
 /// Returns the verified `final_accumulator_hash` hex string on success, or raises
 /// `AnnVerificationError` / `ConvergenceViolationError` with structured `[Variant] step=N: reason`
@@ -379,25 +379,17 @@ impl PyWindingAccumulatorState {
 #[pyfunction]
 #[pyo3(signature = (
     bundle_json,
+    trusted_pubkeys,
     *,
     policy_ceiling = None,
     max_grad_norm_fp = DEFAULT_MAX_GRAD_NORM_FP,
-    trusted_pubkeys = None,
 ))]
 fn verify_rsi_evidence_bundle_json(
     bundle_json: &str,
+    trusted_pubkeys: Vec<String>,
     policy_ceiling: Option<PyConvergenceBounds>,
     max_grad_norm_fp: u64,
-    trusted_pubkeys: Option<Vec<String>>,
 ) -> PyResult<String> {
-    let trusted = match trusted_pubkeys {
-        Some(keys) if !keys.is_empty() => keys,
-        _ => {
-            return Err(AnnVerificationError::new_err(
-                "[UnsignedOrUnboundTelemetry] missing_trusted_pubkeys: trusted_pubkeys é obrigatório e não pode ser vazio",
-            ));
-        }
-    };
     let bundle: RsiEvidenceBundle = serde_json::from_str(bundle_json)
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
     let ceiling = policy_ceiling.map(|b| b.inner).unwrap_or_default();
@@ -405,7 +397,7 @@ fn verify_rsi_evidence_bundle_json(
         &bundle,
         ceiling,
         max_grad_norm_fp,
-        Some(trusted.as_slice()),
+        &trusted_pubkeys,
     )
     .map_err(rsi_evidence_error_to_py)?;
     Ok(acc.accumulator_hash().to_hex())
@@ -534,22 +526,30 @@ fn verify_gate_decision_lease(
 }
 
 #[pyfunction]
-#[pyo3(signature = (bundle_json, bounds = None))]
-fn verify_rsi_evidence_bundle_with_bounds(
+#[pyo3(signature = (
+    bundle_json,
+    trusted_pubkeys,
+    *,
+    policy_ceiling = None,
+    max_grad_norm_fp = DEFAULT_MAX_GRAD_NORM_FP,
+))]
+fn verify_rsi_evidence_bundle_with_policy(
     bundle_json: &str,
-    bounds: Option<&PyConvergenceBounds>,
+    trusted_pubkeys: Vec<String>,
+    policy_ceiling: Option<PyConvergenceBounds>,
+    max_grad_norm_fp: u64,
 ) -> PyResult<PyWindingAccumulatorState> {
     let bundle: RsiEvidenceBundle = serde_json::from_str(bundle_json)
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
-    let rust_bounds = bounds.map(|b| b.inner).unwrap_or_default();
-    let state = rust_verify_rsi_evidence_bundle_with_bounds(&bundle, &rust_bounds)
-        .map_err(rsi_evidence_error_to_py)?;
+    let ceiling = policy_ceiling.map(|b| b.inner).unwrap_or_default();
+    let state = rust_verify_rsi_evidence_bundle_with_policy(
+        &bundle,
+        ceiling,
+        max_grad_norm_fp,
+        &trusted_pubkeys,
+    )
+    .map_err(rsi_evidence_error_to_py)?;
     Ok(PyWindingAccumulatorState { inner: state })
-}
-
-#[pyfunction]
-fn verify_rsi_evidence_bundle(bundle_json: &str) -> PyResult<PyWindingAccumulatorState> {
-    verify_rsi_evidence_bundle_with_bounds(bundle_json, None)
 }
 
 #[pymodule]
@@ -574,7 +574,6 @@ fn arkhe_ann_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyWindingAccumulatorState>()?;
     m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle_json, m)?)?;
     m.add_function(wrap_pyfunction!(verify_gate_decision_lease, m)?)?;
-    m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle_with_bounds, m)?)?;
-    m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle_with_policy, m)?)?;
     Ok(())
 }

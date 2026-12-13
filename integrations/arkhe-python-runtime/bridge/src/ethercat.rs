@@ -607,18 +607,6 @@ mod tests {
         assert!(!snap.hardware_connected);
     }
 
-        AuthorizeRequest {
-            effect_id: "arkhe-python-ethercat-bridge-test".into(),
-            channel: Channel::LocalIpc,
-            binding: Some(binding),
-            qualification: Some(qual),
-            qualification_key: pubkey,
-            observed_engine: engine,
-            observed_binary: binary,
-            now: 5_000,
-        }
-    }
-
     #[cfg(feature = "simulation")]
     #[test]
     fn bridge_session_executes_33dof_cycle_cable_fault_and_preemption_via_json_auth() {

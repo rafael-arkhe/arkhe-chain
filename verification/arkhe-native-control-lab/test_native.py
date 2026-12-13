@@ -1,16 +1,17 @@
 """Native persistence/replay checks and offline verification of collected evidence."""
+
 import argparse
 import base64
-from contextlib import closing
 import hashlib
 import json
-from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
+from pathlib import Path
 
 
 class NativeTests(unittest.TestCase):
@@ -23,9 +24,7 @@ class NativeTests(unittest.TestCase):
         self.fixture = self.root / "fixture.json"
         self.database = self.root / "journal.sqlite"
         self.fixture.write_bytes(
-            subprocess.check_output(
-                [str(self.binary), "prepare", str(self.target)], timeout=10
-            )
+            subprocess.check_output([str(self.binary), "prepare", str(self.target)], timeout=10)
         )
 
     def tearDown(self):
@@ -83,9 +82,7 @@ class NativeTests(unittest.TestCase):
             self.assertFalse(self.target.exists())
             with closing(sqlite3.connect(self.database)) as connection:
                 self.assertEqual(
-                    connection.execute(
-                        "SELECT status FROM broker_dispatch"
-                    ).fetchone()[0],
+                    connection.execute("SELECT status FROM broker_dispatch").fetchone()[0],
                     "UNCERTAIN",
                 )
         finally:

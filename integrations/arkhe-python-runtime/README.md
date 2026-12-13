@@ -48,6 +48,7 @@ from arkhe_verify import LocalDevGate
 
 gate = LocalDevGate("/absolute/path/to/arkhe-python-gate")
 
+
 # With LangChain, put @tool above @guarded_tool, then use tool.ainvoke(...).
 @guarded_tool(gate, intent_type="Simulate")
 async def simulate(value: int):

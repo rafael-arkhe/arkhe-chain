@@ -113,10 +113,14 @@ class AdmissionPolicyTests(unittest.TestCase):
         self.assertIn("vars.ARKHE_STAGING_UNSIGNED_PROBE_IMAGE", staging_wf)
         self.assertIn("vars.ARKHE_STAGING_UNAUTHORIZED_PROBE_IMAGE", staging_wf)
 
-        verify_wf = (ROOT / ".github/workflows/arkhe-verify-release.yml").read_text(encoding="utf-8")
+        verify_wf = (ROOT / ".github/workflows/arkhe-verify-release.yml").read_text(
+            encoding="utf-8"
+        )
         self.assertIn("promote-staging:", verify_wf)
         self.assertIn("uses: ./.github/workflows/staging-promotion.yml", verify_wf)
-        self.assertIn("image_repository: ${{ needs.docker-image.outputs.oci_image_name }}", verify_wf)
+        self.assertIn(
+            "image_repository: ${{ needs.docker-image.outputs.oci_image_name }}", verify_wf
+        )
         self.assertIn("image_digest: ${{ needs.docker-image.outputs.oci_image_digest }}", verify_wf)
 
     def test_staging_admission_probe_requires_three_distinct_digests(self):

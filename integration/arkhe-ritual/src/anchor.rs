@@ -10,15 +10,15 @@ use arkhe_core::Digest32;
 use arkhe_verify_core::anchor_attestation::{
     AnchorTimestampProof, AnchorWitnessSignature as AttestationWitness,
 };
-use arkhe_verify_core::mmr::profile::PROFILE_DIGEST_HEX;
 use arkhe_verify_core::mmr::{build_root_and_proof, verify_proof_at, ProofStep};
 use arkhe_verify_core::release_keyset::{admit_with_domain, DelegateSignature};
 use arkhe_verify_core::rfc3161::verify_rfc3161_cms_token;
 use arkhe_wormgraph::{
     anchor::{
-        CheckpointTrust, SignedCheckpoint, TimestampProof, WitnessCosignature, WITNESS_SIG_DOMAIN,
+        CheckpointTrust, SignedCheckpoint, TimestampProof, WitnessCosignature, WitnessQuorumTrust,
+        WITNESS_SIG_DOMAIN,
     },
-    regenerate::{rebuild, CheckpointBinding},
+    regenerate::{rebuild, CheckpointBinding, PROFILE_DIGEST_HEX},
 };
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};

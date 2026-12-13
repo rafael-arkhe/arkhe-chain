@@ -254,7 +254,7 @@ mod probe_tests {
     use crate::keystore::IsolatedGatewayKeystore;
     use arkhe_ann_spec::RsiVerificationPolicy;
     use arkhe_core::Digest32;
-    use arkhe_crypto::{CryptoError, RsiAdmissionCertificate};
+    use arkhe_crypto::{CryptoError, ProposalScope, RsiAdmissionCertificate};
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -283,6 +283,8 @@ mod probe_tests {
             final_accumulator_hash: Digest32,
             delta_bundle_digest: Digest32,
             nostr_event_id: Digest32,
+            certified_scope: ProposalScope,
+            manifest_digest: Digest32,
             issued_at: u64,
         ) -> Result<RsiAdmissionCertificate, CryptoError> {
             self.inner.issue_certificate(
@@ -290,6 +292,8 @@ mod probe_tests {
                 final_accumulator_hash,
                 delta_bundle_digest,
                 nostr_event_id,
+                certified_scope,
+                manifest_digest,
                 issued_at,
             )
         }
@@ -335,7 +339,9 @@ mod probe_tests {
         let service = Arc::new(
             L4GatewayService::new(
                 keystore,
-                RsiVerificationPolicy::with_training_defaults(Vec::new()),
+                RsiVerificationPolicy::with_training_defaults(vec![
+                    "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa".to_string(),
+                ]),
                 &store_path,
             )
             .unwrap(),

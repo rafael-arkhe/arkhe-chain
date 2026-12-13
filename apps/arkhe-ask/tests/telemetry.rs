@@ -12,6 +12,7 @@ use axum::{
 use http_body_util::BodyExt;
 use opentelemetry::{global, trace::TracerProvider};
 use opentelemetry_sdk::{
+    metrics::{InMemoryMetricExporter, SdkMeterProvider},
     propagation::TraceContextPropagator,
     trace::{InMemorySpanExporter, SdkTracerProvider},
 };
@@ -23,14 +24,19 @@ use tracing_subscriber::layer::SubscriberExt;
 struct Journal;
 #[async_trait]
 impl ProofJournal for Journal {
-    async fn record(&self, proof: &CitationProof) -> Result<String, String> {
-        Ok(arkhe_ask::events::VerifiedEvent::deterministic(proof.clone()).event_id)
+    async fn record(&self, _proof: &CitationProof) -> Result<String, String> {
+        Ok("test-receipt-id".into())
     }
 }
 
 #[tokio::test]
 async fn metrics_and_spans_include_failures_and_pipeline_without_sensitive_labels() {
     global::set_text_map_propagator(TraceContextPropagator::new());
+    let metric_exporter = InMemoryMetricExporter::default();
+    let meter_provider = SdkMeterProvider::builder()
+        .with_periodic_exporter(metric_exporter.clone())
+        .build();
+    global::set_meter_provider(meter_provider.clone());
     let exporter = InMemorySpanExporter::default();
     let provider = SdkTracerProvider::builder()
         .with_simple_exporter(exporter.clone())
@@ -98,13 +104,7 @@ async fn metrics_and_spans_include_failures_and_pipeline_without_sensitive_label
             .starts_with("text/plain"));
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let metrics = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(metrics.contains("http_requests_total"));
         assert!(metrics.contains("arkhe_gate_decisions_total"));
-        assert!(metrics.contains("service=\"arkhe-ask\""));
-        assert!(metrics.contains("status=\"401\""));
-        assert!(metrics.contains("http_request_duration_seconds_bucket"));
-        assert!(metrics.contains("le=\"0.25\""));
-        assert!(metrics.contains("unmatched"));
         for secret in [
             "tenant-sensitive",
             "token-sensitive",
@@ -117,6 +117,38 @@ async fn metrics_and_spans_include_failures_and_pipeline_without_sensitive_label
     }
     .with_subscriber(subscriber)
     .await;
+    meter_provider.force_flush().unwrap();
+    let exported_metrics = metric_exporter.get_finished_metrics().unwrap();
+    let metrics_debug = format!("{exported_metrics:?}");
+    assert!(
+        metrics_debug.contains("http.server.request.duration"),
+        "missing OTLP http.server.request.duration histogram: {metrics_debug}"
+    );
+    assert!(
+        metrics_debug.contains("http.response.status_code"),
+        "missing http.response.status_code attribute"
+    );
+    assert!(
+        metrics_debug.contains("401"),
+        "missing 401 status code in OTLP HTTP metrics"
+    );
+    assert!(
+        metrics_debug.contains("unmatched"),
+        "missing unmatched route in OTLP HTTP metrics"
+    );
+    for secret in [
+        "tenant-sensitive",
+        "token-sensitive",
+        "secret_query_marker",
+        "body-sensitive",
+        "path-sensitive",
+    ] {
+        assert!(
+            !metrics_debug.contains(secret),
+            "OTLP metric leaked {secret}"
+        );
+    }
+    meter_provider.shutdown().unwrap();
     provider.force_flush().unwrap();
     let spans = exporter.get_finished_spans().unwrap();
     for expected in [

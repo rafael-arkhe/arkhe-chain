@@ -21,40 +21,59 @@ class PortableWerQualifyTests(unittest.TestCase):
         self.native.write_text(json.dumps({"gate": "ALLOW", "phase": "record"}), encoding="utf-8")
         self.trust = self.root / "trust.json"
         self.trust.write_text(
-            json.dumps({
-                "worker_public_key": [0] * 32,
-                "worker_keys": [{"key_id": "w-1", "public_key": [1] * 32, "valid_from": 1, "valid_until": 9999999999}],
-                "checkpoint": {
-                    "log_id": [2] * 32,
-                    "public_key": [0] * 32,
-                    "tenant_id": "prod",
-                    "stream_id": "wer",
-                    "minimum_leaf_count": 1,
-                    "maximum_leaf_count": 1000,
-                    "earliest_issued_at": 1,
-                    "latest_issued_at": 9999999999,
-                },
-            }),
+            json.dumps(
+                {
+                    "worker_public_key": [0] * 32,
+                    "worker_keys": [
+                        {
+                            "key_id": "w-1",
+                            "public_key": [1] * 32,
+                            "valid_from": 1,
+                            "valid_until": 9999999999,
+                        }
+                    ],
+                    "checkpoint": {
+                        "log_id": [2] * 32,
+                        "public_key": [0] * 32,
+                        "tenant_id": "prod",
+                        "stream_id": "wer",
+                        "minimum_leaf_count": 1,
+                        "maximum_leaf_count": 1000,
+                        "earliest_issued_at": 1,
+                        "latest_issued_at": 9999999999,
+                    },
+                }
+            ),
             encoding="utf-8",
         )
 
     def test_rejects_insecure_kms_url_or_missing_custody_backend(self):
         with self.assertRaises(ValueError):
             harness.qualify(
-                self.exe, self.native, self.trust, self.root / "out1",
+                self.exe,
+                self.native,
+                self.trust,
+                self.root / "out1",
                 worker_kms_url="http://remote-insecure.example/sign",
-                worker_key_id="w-1", worker_public_key_hex="11" * 32,
+                worker_key_id="w-1",
+                worker_public_key_hex="11" * 32,
                 log_kms_url="https://kms.example/sign",
-                log_key_id="l-1", log_public_key_hex="22" * 32,
+                log_key_id="l-1",
+                log_public_key_hex="22" * 32,
                 journal=self.root / "journal.jsonl",
             )
         with self.assertRaises(ValueError):
             harness.qualify(
-                self.exe, self.native, self.trust, self.root / "out2",
+                self.exe,
+                self.native,
+                self.trust,
+                self.root / "out2",
                 worker_kms_url="https://kms.example/sign",
-                worker_key_id="w-1", worker_public_key_hex="11" * 32,
+                worker_key_id="w-1",
+                worker_public_key_hex="11" * 32,
                 log_kms_url="https://kms.example/sign",
-                log_key_id="l-1", log_public_key_hex="22" * 32,
+                log_key_id="l-1",
+                log_public_key_hex="22" * 32,
             )
 
     def test_qualify_runs_kms_seal_verify_and_negative_checks_without_raw_seeds(self):
@@ -74,7 +93,8 @@ class PortableWerQualifyTests(unittest.TestCase):
                     encoding="utf-8",
                 )
                 return subprocess.CompletedProcess(
-                    cmd, 0,
+                    cmd,
+                    0,
                     json.dumps({"trusted_timestamp": "VERIFIED_EXTERNAL_TIMESTAMP"}).encode(),
                     b"",
                 )
@@ -83,19 +103,29 @@ class PortableWerQualifyTests(unittest.TestCase):
             if bundle_arg.name == "tampered-wer.json" or trust_arg.name == "wrong-trust.json":
                 return subprocess.CompletedProcess(cmd, 1, b"", b"rejected")
             return subprocess.CompletedProcess(
-                cmd, 0,
-                json.dumps({"status": "VERIFIED_SIGNED_WER_AND_MMR_INCLUSION",
-                            "trusted_timestamp": "VERIFIED_EXTERNAL_TIMESTAMP"}).encode(),
+                cmd,
+                0,
+                json.dumps(
+                    {
+                        "status": "VERIFIED_SIGNED_WER_AND_MMR_INCLUSION",
+                        "trusted_timestamp": "VERIFIED_EXTERNAL_TIMESTAMP",
+                    }
+                ).encode(),
                 b"",
             )
 
         with patch.object(harness.subprocess, "run", side_effect=fake_run):
             result = harness.qualify(
-                self.exe, self.native, self.trust, out_dir,
+                self.exe,
+                self.native,
+                self.trust,
+                out_dir,
                 worker_kms_url="https://kms.example/sign",
-                worker_key_id="w-1", worker_public_key_hex="11" * 32,
+                worker_key_id="w-1",
+                worker_public_key_hex="11" * 32,
                 log_kms_url="https://kms.example/sign",
-                log_key_id="l-1", log_public_key_hex="22" * 32,
+                log_key_id="l-1",
+                log_public_key_hex="22" * 32,
                 tsa_url="https://tsa.example/rfc3161",
                 database_url="postgres://arkhe@127.0.0.1:5432/arkhe",
             )

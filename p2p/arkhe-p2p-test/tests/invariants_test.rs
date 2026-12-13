@@ -722,11 +722,15 @@ fn test_committed_policy_files_enforced() {
 fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum() {
     use arkhe_ann_spec::{RsiEvidenceBundle, RsiVerificationPolicy};
     use arkhe_core::Digest32;
+    use arkhe_crypto::{
+        GatewayTrustPolicy, GatewayTrustRoot, MlDsa65KeyPair, RsiAdmissionCertificate,
+    };
     use arkhe_openclaw::{
         AgentReputation, AgentReputationTracker, BftConsensusSimulator, BftError, BftRoundState,
-        BftVote, GovernanceExecutionGate, GovernanceGateError, HumanQuorumAttestation,
-        HumanQuorumRegistry, ProposalScope, SignedGovernanceEnvelope,
-        DEFAULT_MAX_ATTESTATION_AGE_SECS, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS, MAX_REPUTATION_BPS,
+        BftVote, GovernanceExecutionGate, GovernanceGateError, GovernanceVerificationContext,
+        HumanQuorumAttestation, HumanQuorumRegistry, InMemoryReplayStore, ProposalScope,
+        SignedGovernanceEnvelope, DEFAULT_MAX_ATTESTATION_AGE_SECS, DEFAULT_MIN_VALIDATOR_BOND,
+        DEFAULT_MIN_VALIDATOR_REPUTATION_BPS, MAX_REPUTATION_BPS,
     };
     use ed25519_dalek::{SigningKey, VerifyingKey};
     use std::collections::{HashMap, HashSet};
@@ -735,12 +739,10 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
         include_str!("../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
     const TRUSTED_PUBKEY_HEX: &str =
         "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa";
-
-    let evidence_bundle: RsiEvidenceBundle =
-        serde_json::from_str(REAL_RSI_FIXTURE).expect("valid RSI fixture");
-    let rsi_policy =
-        RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
-    let acc_hash = Digest32::from_hex(&evidence_bundle.final_accumulator_hash).unwrap();
+    let rsi_bundle: RsiEvidenceBundle =
+        serde_json::from_str(REAL_RSI_FIXTURE).expect("valid Python RsiEvidenceBundle JSON");
+    let acc_hash = Digest32::from_hex(&rsi_bundle.final_accumulator_hash)
+        .expect("valid final_accumulator_hash hex");
 
     let mut validators: HashMap<String, VerifyingKey> = HashMap::new();
     let mut val_keys = Vec::new();
@@ -754,7 +756,19 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
     }
     let validator_set = arkhe_openclaw::ValidatorSet::new("arkhe-invariants", 1, validators, 1)
         .expect("valid 4-node validator set");
-    let mut bft = BftConsensusSimulator::new(validator_set.clone()).expect("valid 4-node BFT");
+    let mut tracker = AgentReputationTracker::new();
+    for (_, pubkey) in validator_set.validators() {
+        tracker
+            .enroll_validator(*pubkey, DEFAULT_MIN_VALIDATOR_BOND, 0)
+            .expect("enroll bonded validator");
+        tracker.get_mut(pubkey).unwrap().record_success();
+    }
+    let mut bft = BftConsensusSimulator::with_reputation_tracker(
+        validator_set.clone(),
+        tracker,
+        DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+    )
+    .expect("valid 4-node BFT");
 
     let mut humans: HashMap<String, VerifyingKey> = HashMap::new();
     let mut human_keys = Vec::new();
@@ -766,10 +780,21 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
         humans.insert(id.clone(), sk.verifying_key());
         human_keys.push((id, sk));
     }
+    let gw_pqc = MlDsa65KeyPair::generate();
+    let gw_ed = SigningKey::from_bytes(&[0x55u8; 32]);
+    let gw_policy = GatewayTrustPolicy::single(GatewayTrustRoot {
+        gateway_id: "gw-invariants".to_string(),
+        pqc_pubkey: gw_pqc.public.clone(),
+        ed25519_pubkey: gw_ed.verifying_key().to_bytes(),
+    });
     let human_registry = HumanQuorumRegistry::new("arkhe-invariants", 1, humans.clone(), 2)
         .expect("valid 2-of-3 human quorum registry");
-    let mut gate =
-        GovernanceExecutionGate::new(humans, 2).expect("valid 2-of-3 governance execution gate");
+    let mut gate = GovernanceExecutionGate::new(humans, 2)
+        .expect("valid 2-of-3 governance execution gate")
+        .with_gateway_policy(gw_policy.clone());
+
+    let rsi_policy =
+        RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
 
     let now = 1_770_000_100;
     let proposal = SelfImprovementProposal::new_with_scope(
@@ -780,6 +805,19 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
         1770000000,
         ProposalScope::ConstitutionalAmendment,
     );
+    let cert = RsiAdmissionCertificate::issue(
+        proposal.proposal_id,
+        proposal.eval_verdict_hash,
+        arkhe_core::hash_blake3(b"delta-bundle"),
+        arkhe_core::hash_blake3(b"nostr-event"),
+        ProposalScope::ConstitutionalAmendment,
+        arkhe_core::hash_blake3(b"weight-manifest"),
+        1770000010,
+        "gw-invariants".to_string(),
+        &gw_pqc,
+        &gw_ed,
+    )
+    .expect("valid gateway admission certificate");
 
     // 3 of 4 validators commit in BFT and seal a QuorumCertificate
     for (vid, sk) in &val_keys[0..3] {
@@ -800,9 +838,15 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
         .quorum_certificate(&proposal.proposal_id, 1)
         .expect("QuorumCertificate must be sealed")
         .clone();
-    let snapshot = bft
-        .reputation_state_snapshot()
-        .expect("valid reputation snapshot");
+
+    let ctx = GovernanceVerificationContext {
+        reputation: bft.reputation_tracker(),
+        jailed_validators: bft.jailed_validators(),
+        min_reputation_bps: bft.min_reputation_bps(),
+        evidence_bundle: &rsi_bundle,
+        rsi_policy: &rsi_policy,
+        gateway_policy: &gw_policy,
+    };
 
     // Verdict for constitutional amendment must be RequiresHumanQuorum, never ApprovedByBft
     assert_eq!(
@@ -818,13 +862,11 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
     assert!(matches!(
         gate.authorize_execution(
             &downgraded,
+            std::slice::from_ref(&cert),
             &quorum_cert,
             &validator_set,
-            bft.reputation_tracker(),
-            bft.jailed_validators(),
-            bft.min_reputation_bps(),
-            None,
             &[],
+            &ctx,
             now_unix
         ),
         Err(GovernanceGateError::InvalidProposalId { .. })
@@ -834,13 +876,11 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
     assert_eq!(
         gate.authorize_execution(
             &proposal,
+            std::slice::from_ref(&cert),
             &quorum_cert,
             &validator_set,
-            bft.reputation_tracker(),
-            bft.jailed_validators(),
-            bft.min_reputation_bps(),
-            None,
             &[],
+            &ctx,
             now_unix
         )
         .unwrap_err(),
@@ -877,6 +917,7 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
         &validator_set,
         &human_registry,
         proposal.clone(),
+        vec![cert.clone()],
         quorum_cert.clone(),
         vec![att0.clone(), att1.clone()],
         &ctx,
@@ -899,13 +940,11 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
     let permit = gate
         .authorize_execution(
             &proposal,
+            std::slice::from_ref(&cert),
             &quorum_cert,
             &validator_set,
-            bft.reputation_tracker(),
-            bft.jailed_validators(),
-            bft.min_reputation_bps(),
-            None,
             &[att0.clone(), att1.clone()],
+            &ctx,
             now_unix,
         )
         .expect("2-of-3 valid Ed25519 human attestations must authorize execution");
@@ -922,49 +961,31 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
     assert_eq!(
         gate.authorize_execution(
             &proposal,
+            std::slice::from_ref(&cert),
             &quorum_cert,
             &validator_set,
-            bft.reputation_tracker(),
-            bft.jailed_validators(),
-            bft.min_reputation_bps(),
-            None,
-            &[att0.clone(), att1.clone()],
+            &[att0, att1],
+            &ctx,
             now_unix,
         )
         .unwrap_err(),
-        GovernanceGateError::ProposalAlreadyConsumed(proposal.proposal_id)
+        GovernanceGateError::ProposalAlreadyConsumed {
+            chain_id: validator_set.chain_id().to_string(),
+            proposal_id: proposal.proposal_id,
+        }
     );
 
-    // Sealed envelope verifies and blocks replay on verify_and_consume_envelope
-    let env = SignedGovernanceEnvelope::seal(
-        &validator_set,
-        &human_registry,
-        proposal.clone(),
-        quorum_cert.clone(),
-        vec![att0, att1],
-        bft.reputation_tracker(),
-        bft.jailed_validators(),
-        bft.min_reputation_bps(),
-        None,
-        now,
-        DEFAULT_MAX_ATTESTATION_AGE_SECS,
-    )
-    .expect("sealed governance envelope must pass verification");
-    assert_eq!(
-        gate.verify_and_consume_envelope(
-            &env,
+    // Sealed envelope replay on consume_envelope must also fail closed
+    assert!(matches!(
+        gate.consume_envelope(
+            &envelope,
             &validator_set,
             &human_registry,
-            bft.reputation_tracker(),
-            bft.jailed_validators(),
-            bft.min_reputation_bps(),
-            None,
-            now,
-            DEFAULT_MAX_ATTESTATION_AGE_SECS,
-        )
-        .unwrap_err(),
-        GovernanceGateError::ProposalAlreadyConsumed(proposal.proposal_id)
-    );
+            &ctx,
+            now_unix,
+        ),
+        Err(GovernanceGateError::ProposalAlreadyConsumed { .. })
+    ));
 
     // Jailed or slashed validator must fail QuorumCertificate::verify_with_reputation
     let mut jailed = HashSet::new();
@@ -979,8 +1000,9 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
         Err(BftError::ValidatorJailed { .. } | BftError::InsufficientActiveValidators { .. })
     ));
 
-    let mut slashed_rep = AgentReputationTracker::new();
-    slashed_rep.get_or_register("val_1").slash_equivocation();
+    let mut slashed_rep = bft.reputation_tracker().clone();
+    let val1_pk = validator_set.validators().get("val_1").unwrap();
+    slashed_rep.get_mut(val1_pk).unwrap().slash_equivocation();
     assert!(matches!(
         quorum_cert.verify_with_reputation(
             &validator_set,
@@ -993,7 +1015,8 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
 
     // Forged AgentReputation JSON with inconsistent reputation_bps must fail deserialization
     let forged_json = format!(
-        r#"{{"agent_id":"forged","successful_inferences":1,"disputed_inferences":10,"equivocation_slashes":1,"reputation_bps":{MAX_REPUTATION_BPS}}}"#
+        r#"{{"agent_pubkey":"{}","bonded_stake":1000,"enrolled_epoch":0,"successful_inferences":1,"disputed_inferences":10,"equivocation_slashes":1,"reputation_bps":{MAX_REPUTATION_BPS}}}"#,
+        hex::encode(val1_pk)
     );
     assert!(serde_json::from_str::<AgentReputation>(&forged_json).is_err());
 }
@@ -1003,10 +1026,10 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
 /// `arkhe_ann_spec::verify_rsi_evidence_bundle_with_policy` and binds its digest to a governance proposal.
 #[test]
 fn test_python_rsi_evidence_bundle_verified_and_bound_to_governance_proposal() {
-    use arkhe_ann_spec::rsi_evidence::verify_rsi_evidence_bundle_with_policy;
-    use arkhe_ann_spec::{
-        verify_rsi_evidence_bundle, RsiEvidenceBundle, RsiEvidenceError, RsiVerificationPolicy,
+    use arkhe_ann_spec::rsi_evidence::{
+        verify_rsi_evidence_bundle_against_policy, verify_rsi_evidence_bundle_with_policy,
     };
+    use arkhe_ann_spec::{RsiEvidenceBundle, RsiEvidenceError, RsiVerificationPolicy};
 
     const REAL_RSI_FIXTURE: &str =
         include_str!("../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
@@ -1016,22 +1039,23 @@ fn test_python_rsi_evidence_bundle_verified_and_bound_to_governance_proposal() {
     let bundle: RsiEvidenceBundle =
         serde_json::from_str(REAL_RSI_FIXTURE).expect("valid Python RsiEvidenceBundle JSON");
 
-    // Unsigned/tampered telemetry must fail closed on the canonical entrypoint.
+    let policy =
+        RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
+
+    // Unsigned/tampered telemetry must fail closed on the canonical policy-mandatory entrypoint.
     let mut unsigned_bundle = bundle.clone();
     unsigned_bundle.nostr_event.sig = "00".repeat(64);
     assert!(matches!(
-        verify_rsi_evidence_bundle(&unsigned_bundle),
+        verify_rsi_evidence_bundle_against_policy(&unsigned_bundle, &policy),
         Err(RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
             | Err(RsiEvidenceError::StateTransitionVerificationFailed { .. })
     ));
 
-    let policy =
-        RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
     let acc = verify_rsi_evidence_bundle_with_policy(
         &bundle,
         policy.policy_ceiling,
         policy.max_grad_norm_fp,
-        Some(&policy.trusted_pubkeys),
+        &policy.trusted_pubkeys,
     )
     .expect("Python-generated RsiEvidenceBundle must pass signed policy verification");
 

@@ -32,7 +32,6 @@ for _candidate in (_SCRIPT_DIR, _SCRIPT_DIR.parent / "sdk"):
         if _candidate_str not in sys.path:
             sys.path.insert(0, _candidate_str)
         break
-from arkhe_l10n import t
 
 
 def sha256_file(path: Path) -> str:
@@ -62,7 +61,9 @@ def verify_checksums(kit: Path) -> int:
             raise RuntimeError(f"Arquivo ausente ou fora do diretório em SHA256SUMS: {rel}")
         actual_hex = sha256_file(target)
         if actual_hex != expected_hex:
-            raise RuntimeError(f"Divergência de checksum em {rel}: esperado {expected_hex}, obtido {actual_hex}")
+            raise RuntimeError(
+                f"Divergência de checksum em {rel}: esperado {expected_hex}, obtido {actual_hex}"
+            )
         checked += 1
     if checked == 0:
         raise RuntimeError("SHA256SUMS está vazio")
@@ -77,7 +78,9 @@ def verify_no_secrets(kit: Path) -> None:
             raise RuntimeError(f"Nome de arquivo com segredo privado encontrado no kit: {path}")
         if path.suffix.lower() == ".json":
             data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and (data.get("schema") == "arkhe-secret/v1" or "seed_hex" in data):
+            if isinstance(data, dict) and (
+                data.get("schema") == "arkhe-secret/v1" or "seed_hex" in data
+            ):
                 raise RuntimeError(f"JSON com segredo privado encontrado no kit: {path}")
         elif path.name not in {"AUDIT-1-PAGE.md", "verify_release.py"}:
             text = path.read_text(encoding="utf-8", errors="ignore")
@@ -88,7 +91,11 @@ def verify_no_secrets(kit: Path) -> None:
 def verify_ed25519_signature(signed_file: Path, sig_file: Path, pub_file: Path) -> None:
     if not shutil.which("openssl"):
         raise RuntimeError("openssl é obrigatório para verificar assinaturas Ed25519 de release")
-    for p, label in ((signed_file, "arquivo assinado"), (sig_file, "assinatura"), (pub_file, "chave pública")):
+    for p, label in (
+        (signed_file, "arquivo assinado"),
+        (sig_file, "assinatura"),
+        (pub_file, "chave pública"),
+    ):
         if not p.is_file():
             raise RuntimeError(f"Falta {label} para verificação Ed25519: {p}")
     proc = subprocess.run(
@@ -174,11 +181,22 @@ def run_gate0_checks(kit: Path) -> list[dict[str, Any]]:
             "`admission.json` (`--subject` + `--policy`)",
             "`subject` / `policy`",
             [
-                "verify", "--receipt", str(fx / "admission.json"), "--trust", trust,
-                "--expect-purpose", "gate0-lab",
-                "--subject", str(fx / "subject.bin"), "--policy", str(fx / "policy.json"),
+                "verify",
+                "--receipt",
+                str(fx / "admission.json"),
+                "--trust",
+                trust,
+                "--expect-purpose",
+                "gate0-lab",
+                "--subject",
+                str(fx / "subject.bin"),
+                "--policy",
+                str(fx / "policy.json"),
             ],
-            0, "PASS", {"subject": "PASS", "policy": "PASS"}, [],
+            0,
+            "PASS",
+            {"subject": "PASS", "policy": "PASS"},
+            [],
         ),
         (
             2,
@@ -186,10 +204,20 @@ def run_gate0_checks(kit: Path) -> list[dict[str, Any]]:
             "`commit.json` (`--admission`)",
             "`recompute` / `binding`",
             [
-                "verify", "--receipt", str(fx / "commit.json"), "--trust", trust,
-                "--expect-purpose", "gate0-lab", "--admission", str(fx / "admission.json"),
+                "verify",
+                "--receipt",
+                str(fx / "commit.json"),
+                "--trust",
+                trust,
+                "--expect-purpose",
+                "gate0-lab",
+                "--admission",
+                str(fx / "admission.json"),
             ],
-            0, "PASS", {"recompute": "PASS", "binding": "PASS"}, [],
+            0,
+            "PASS",
+            {"recompute": "PASS", "binding": "PASS"},
+            [],
         ),
         (
             3,
@@ -197,10 +225,20 @@ def run_gate0_checks(kit: Path) -> list[dict[str, Any]]:
             "`anchor.json` (`--commit`)",
             "`anchor` / `binding`",
             [
-                "verify", "--receipt", str(fx / "anchor.json"), "--trust", trust,
-                "--expect-purpose", "gate0-lab", "--commit", str(fx / "commit.json"),
+                "verify",
+                "--receipt",
+                str(fx / "anchor.json"),
+                "--trust",
+                trust,
+                "--expect-purpose",
+                "gate0-lab",
+                "--commit",
+                str(fx / "commit.json"),
             ],
-            2, "INCONCLUSIVE", {"anchor": "INCONCLUSIVE", "binding": "PASS"}, [],
+            2,
+            "INCONCLUSIVE",
+            {"anchor": "INCONCLUSIVE", "binding": "PASS"},
+            [],
         ),
         (
             4,
@@ -208,12 +246,32 @@ def run_gate0_checks(kit: Path) -> list[dict[str, Any]]:
             "`artifact.json` (4 arquivos + Merkle)",
             "`merkle` + 4 vínculos",
             [
-                "verify", "--receipt", str(fx / "artifact.json"), "--trust", trust,
-                "--expect-purpose", "gate0-lab",
-                "--artifact", str(fx / "artifact.bin"), "--model", str(fx / "model.json"),
-                "--data", str(fx / "data.json"), "--pipeline", str(fx / "pipeline.json"),
+                "verify",
+                "--receipt",
+                str(fx / "artifact.json"),
+                "--trust",
+                trust,
+                "--expect-purpose",
+                "gate0-lab",
+                "--artifact",
+                str(fx / "artifact.bin"),
+                "--model",
+                str(fx / "model.json"),
+                "--data",
+                str(fx / "data.json"),
+                "--pipeline",
+                str(fx / "pipeline.json"),
             ],
-            0, "PASS", {"merkle": "PASS", "artifact": "PASS", "model": "PASS", "data": "PASS", "pipeline": "PASS"}, [],
+            0,
+            "PASS",
+            {
+                "merkle": "PASS",
+                "artifact": "PASS",
+                "model": "PASS",
+                "data": "PASS",
+                "pipeline": "PASS",
+            },
+            [],
         ),
         (
             5,
@@ -221,12 +279,26 @@ def run_gate0_checks(kit: Path) -> list[dict[str, Any]]:
             "`action.json` **sem** `--invariant`",
             "`llm_output`",
             [
-                "verify", "--receipt", str(fx / "action.json"), "--trust", trust,
-                "--expect-purpose", "gate0-lab",
-                "--plan", str(fx / "plan.json"), "--output", str(fx / "artifact.bin"),
-                "--model", str(fx / "model.json"), "--artifact", str(fx / "artifact.bin"),
+                "verify",
+                "--receipt",
+                str(fx / "action.json"),
+                "--trust",
+                trust,
+                "--expect-purpose",
+                "gate0-lab",
+                "--plan",
+                str(fx / "plan.json"),
+                "--output",
+                str(fx / "artifact.bin"),
+                "--model",
+                str(fx / "model.json"),
+                "--artifact",
+                str(fx / "artifact.bin"),
             ],
-            2, "INCONCLUSIVE", {"llm_output": "INCONCLUSIVE", "produced": "PASS"}, [],
+            2,
+            "INCONCLUSIVE",
+            {"llm_output": "INCONCLUSIVE", "produced": "PASS"},
+            [],
         ),
         (
             6,
@@ -234,13 +306,30 @@ def run_gate0_checks(kit: Path) -> list[dict[str, Any]]:
             "`action.json` **com** `--invariant` + `--expect-invariant invariant.valor-present`",
             "`llm_output` / `produced`",
             [
-                "verify", "--receipt", str(fx / "action.json"), "--trust", trust,
-                "--expect-purpose", "gate0-lab",
-                "--plan", str(fx / "plan.json"), "--output", str(fx / "artifact.bin"),
-                "--model", str(fx / "model.json"), "--artifact", str(fx / "artifact.bin"),
-                "--invariant", str(fx / "verdict.json"), "--expect-invariant", "invariant.valor-present",
+                "verify",
+                "--receipt",
+                str(fx / "action.json"),
+                "--trust",
+                trust,
+                "--expect-purpose",
+                "gate0-lab",
+                "--plan",
+                str(fx / "plan.json"),
+                "--output",
+                str(fx / "artifact.bin"),
+                "--model",
+                str(fx / "model.json"),
+                "--artifact",
+                str(fx / "artifact.bin"),
+                "--invariant",
+                str(fx / "verdict.json"),
+                "--expect-invariant",
+                "invariant.valor-present",
             ],
-            0, "PASS", {"llm_output": "PASS", "produced": "PASS"}, [],
+            0,
+            "PASS",
+            {"llm_output": "PASS", "produced": "PASS"},
+            [],
         ),
         (
             7,
@@ -248,11 +337,22 @@ def run_gate0_checks(kit: Path) -> list[dict[str, Any]]:
             "`verdict.json` (`--output` + `--action`)",
             "`held` / `binding` / `output`",
             [
-                "verify", "--receipt", str(fx / "verdict.json"), "--trust", trust,
-                "--expect-purpose", "gate0-lab",
-                "--output", str(fx / "artifact.bin"), "--action", str(fx / "action.json"),
+                "verify",
+                "--receipt",
+                str(fx / "verdict.json"),
+                "--trust",
+                trust,
+                "--expect-purpose",
+                "gate0-lab",
+                "--output",
+                str(fx / "artifact.bin"),
+                "--action",
+                str(fx / "action.json"),
             ],
-            0, "PASS", {"held": "PASS", "binding": "PASS", "output": "PASS"}, [],
+            0,
+            "PASS",
+            {"held": "PASS", "binding": "PASS", "output": "PASS"},
+            [],
         ),
         (
             8,
@@ -260,14 +360,32 @@ def run_gate0_checks(kit: Path) -> list[dict[str, Any]]:
             "**R-02 match:** `action.json` + `--expect-invariant invariant.valor-present --expect-invariant-version 1.0.0`",
             "`llm_output`",
             [
-                "verify", "--receipt", str(fx / "action.json"), "--trust", trust,
-                "--expect-purpose", "gate0-lab",
-                "--plan", str(fx / "plan.json"), "--output", str(fx / "artifact.bin"),
-                "--model", str(fx / "model.json"), "--artifact", str(fx / "artifact.bin"),
-                "--invariant", str(fx / "verdict.json"), "--expect-invariant", "invariant.valor-present",
-                "--expect-invariant-version", "1.0.0",
+                "verify",
+                "--receipt",
+                str(fx / "action.json"),
+                "--trust",
+                trust,
+                "--expect-purpose",
+                "gate0-lab",
+                "--plan",
+                str(fx / "plan.json"),
+                "--output",
+                str(fx / "artifact.bin"),
+                "--model",
+                str(fx / "model.json"),
+                "--artifact",
+                str(fx / "artifact.bin"),
+                "--invariant",
+                str(fx / "verdict.json"),
+                "--expect-invariant",
+                "invariant.valor-present",
+                "--expect-invariant-version",
+                "1.0.0",
             ],
-            0, "PASS", {"llm_output": "PASS", "produced": "PASS"}, [],
+            0,
+            "PASS",
+            {"llm_output": "PASS", "produced": "PASS"},
+            [],
         ),
         (
             9,
@@ -275,14 +393,32 @@ def run_gate0_checks(kit: Path) -> list[dict[str, Any]]:
             "**R-02 mismatch:** `action.json` + `--expect-invariant invariant.valor-present --expect-invariant-version 9.9.9`",
             "`llm_output` + `notes` (`1.0.0` vs `9.9.9`)",
             [
-                "verify", "--receipt", str(fx / "action.json"), "--trust", trust,
-                "--expect-purpose", "gate0-lab",
-                "--plan", str(fx / "plan.json"), "--output", str(fx / "artifact.bin"),
-                "--model", str(fx / "model.json"), "--artifact", str(fx / "artifact.bin"),
-                "--invariant", str(fx / "verdict.json"), "--expect-invariant", "invariant.valor-present",
-                "--expect-invariant-version", "9.9.9",
+                "verify",
+                "--receipt",
+                str(fx / "action.json"),
+                "--trust",
+                trust,
+                "--expect-purpose",
+                "gate0-lab",
+                "--plan",
+                str(fx / "plan.json"),
+                "--output",
+                str(fx / "artifact.bin"),
+                "--model",
+                str(fx / "model.json"),
+                "--artifact",
+                str(fx / "artifact.bin"),
+                "--invariant",
+                str(fx / "verdict.json"),
+                "--expect-invariant",
+                "invariant.valor-present",
+                "--expect-invariant-version",
+                "9.9.9",
             ],
-            1, "FAIL", {"llm_output": "FAIL", "produced": "PASS"}, ["1.0.0", "9.9.9"],
+            1,
+            "FAIL",
+            {"llm_output": "FAIL", "produced": "PASS"},
+            ["1.0.0", "9.9.9"],
         ),
     ]
 
@@ -305,7 +441,9 @@ def run_gate0_checks(kit: Path) -> list[dict[str, Any]]:
             )
         verdict = json.loads(proc.stdout)
         if verdict.get("overall") != expected_overall:
-            raise RuntimeError(f"Caso {name}: esperado overall={expected_overall}, obtido {verdict.get('overall')}")
+            raise RuntimeError(
+                f"Caso {name}: esperado overall={expected_overall}, obtido {verdict.get('overall')}"
+            )
         for comp, want in expected_components.items():
             got = verdict.get("components", {}).get(comp)
             if got != want:
@@ -313,7 +451,9 @@ def run_gate0_checks(kit: Path) -> list[dict[str, Any]]:
         notes_blob = "\n".join(verdict.get("notes", []))
         for substr in required_note_substrings:
             if substr not in notes_blob:
-                raise RuntimeError(f"Caso {name}: esperado {substr!r} em notes, obtido {verdict.get('notes')}")
+                raise RuntimeError(
+                    f"Caso {name}: esperado {substr!r} em notes, obtido {verdict.get('notes')}"
+                )
         results.append(
             {
                 "row": row_num,
@@ -371,7 +511,9 @@ def export_gate0_report_and_m1_draft(
         )
     clean_auditor = _validate_independent_auditor(auditor)
     if len(verdicts) != 9 or not all(v.get("confirmed") is True for v in verdicts):
-        raise RuntimeError(f"Exportação Gate 0 exige 9/9 vereditos confirmados (obtido {len(verdicts)})")
+        raise RuntimeError(
+            f"Exportação Gate 0 exige 9/9 vereditos confirmados (obtido {len(verdicts)})"
+        )
     if not re.fullmatch(r"arkhe-verify-gate0-.+\.zip", archive_name):
         raise RuntimeError(f"Nome de arquivo .zip inválido para Gate 0: {archive_name!r}")
     norm_sha = archive_sha256.strip().lower()
@@ -379,7 +521,9 @@ def export_gate0_report_and_m1_draft(
         raise RuntimeError(f"SHA-256 do arquivo .zip inválido: {archive_sha256!r}")
 
     timestamp = executed_at_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    detected_os_arch = (os_arch or f"{platform.system()} {platform.release()} {platform.machine()}").strip()
+    detected_os_arch = (
+        os_arch or f"{platform.system()} {platform.release()} {platform.machine()}"
+    ).strip()
     slug = _slugify_auditor(clean_auditor)
 
     export_dir.mkdir(parents=True, exist_ok=True)
@@ -476,9 +620,13 @@ def export_gate0_report_and_m1_draft(
         "clean_environment_confirmed": True,
         "no_private_secrets_confirmed": True,
     }
-    canonical_bytes = json.dumps(m1_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    canonical_bytes = json.dumps(
+        m1_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
     payload_sha256 = hashlib.sha256(canonical_bytes).hexdigest()
-    draft_path.write_text(json.dumps(m1_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    draft_path.write_text(
+        json.dumps(m1_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
 
     return {
         "report_path": str(report_path),
@@ -491,7 +639,9 @@ def export_gate0_report_and_m1_draft(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Verifica a integridade do kit de comprador Arkhe Verify antes de executar.")
+    parser = argparse.ArgumentParser(
+        description="Verifica a integridade do kit de comprador Arkhe Verify antes de executar."
+    )
     parser.add_argument("--kit", type=Path, required=True)
     parser.add_argument("--run-gate0", action="store_true")
     parser.add_argument("--ed25519-sig", type=Path)
@@ -507,15 +657,44 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="Diretório de saída para gravar GATE0-REPORT-<auditor>.md e o rascunho arkhe-evidence-m1-audit/v1 JSON.",
     )
-    parser.add_argument("--auditor", type=str, default="", help="Nome/organização do auditor independente (obrigatório com --export-report-dir).")
+    parser.add_argument(
+        "--auditor",
+        type=str,
+        default="",
+        help="Nome/organização do auditor independente (obrigatório com --export-report-dir).",
+    )
     parser.add_argument("--release-tag", type=str, default=DEFAULT_RELEASE_TAG)
     parser.add_argument("--commit-sha", type=str, default=DEFAULT_COMMIT_SHA)
     parser.add_argument("--ci-run-id", type=str, default=DEFAULT_CI_RUN_ID)
-    parser.add_argument("--archive-name", type=str, default="", help="Nome do arquivo .zip baixado (inferido de --artifact quando informado).")
-    parser.add_argument("--archive-sha256", type=str, default="", help="SHA-256 do .zip baixado (calculado de --artifact quando informado).")
-    parser.add_argument("--os-arch", type=str, default="", help="Sistema operacional e arquitetura (detectado automaticamente se omitido).")
-    parser.add_argument("--sigstore-verified", action="store_true", help="Marca verificação Sigstore como PASS quando validada externamente.")
-    parser.add_argument("--report-rel-path", type=str, default="", help="Caminho relativo do relatório para registrar no payload M1.")
+    parser.add_argument(
+        "--archive-name",
+        type=str,
+        default="",
+        help="Nome do arquivo .zip baixado (inferido de --artifact quando informado).",
+    )
+    parser.add_argument(
+        "--archive-sha256",
+        type=str,
+        default="",
+        help="SHA-256 do .zip baixado (calculado de --artifact quando informado).",
+    )
+    parser.add_argument(
+        "--os-arch",
+        type=str,
+        default="",
+        help="Sistema operacional e arquitetura (detectado automaticamente se omitido).",
+    )
+    parser.add_argument(
+        "--sigstore-verified",
+        action="store_true",
+        help="Marca verificação Sigstore como PASS quando validada externamente.",
+    )
+    parser.add_argument(
+        "--report-rel-path",
+        type=str,
+        default="",
+        help="Caminho relativo do relatório para registrar no payload M1.",
+    )
     args = parser.parse_args(argv)
 
     kit = args.kit.resolve()
@@ -523,12 +702,16 @@ def main(argv: list[str] | None = None) -> int:
         if not (args.ed25519_sig and args.ed25519_pub):
             raise RuntimeError("--ed25519-sig e --ed25519-pub devem ser informados juntos")
         target_file = args.signed_file.resolve() if args.signed_file else (kit / "SHA256SUMS")
-        verify_ed25519_signature(target_file, args.ed25519_sig.resolve(), args.ed25519_pub.resolve())
+        verify_ed25519_signature(
+            target_file, args.ed25519_sig.resolve(), args.ed25519_pub.resolve()
+        )
 
     sigstore_verified = bool(args.sigstore_verified)
     if args.sigstore_bundle or args.artifact:
         if args.sigstore_bundle and args.artifact:
-            verify_sigstore_attestation(args.artifact.resolve(), args.sigstore_bundle.resolve(), args.repo)
+            verify_sigstore_attestation(
+                args.artifact.resolve(), args.sigstore_bundle.resolve(), args.repo
+            )
             sigstore_verified = True
         elif args.sigstore_bundle and not args.artifact:
             raise RuntimeError("--sigstore-bundle e --artifact devem ser informados juntos")
@@ -546,7 +729,9 @@ def main(argv: list[str] | None = None) -> int:
         if not args.auditor:
             raise RuntimeError("--auditor é obrigatório ao usar --export-report-dir")
         archive_name = args.archive_name or (args.artifact.name if args.artifact else "")
-        archive_sha256 = args.archive_sha256 or (sha256_file(args.artifact.resolve()) if args.artifact else "")
+        archive_sha256 = args.archive_sha256 or (
+            sha256_file(args.artifact.resolve()) if args.artifact else ""
+        )
         if not archive_name or not archive_sha256:
             raise RuntimeError(
                 "Informe --artifact <arquivo.zip> ou --archive-name e --archive-sha256 ao exportar o relatório Gate 0"

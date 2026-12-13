@@ -36,11 +36,33 @@ fn store(dense: Result<Vec<StoredChunk>, String>) -> InvariantRetriever<Dense> {
 
 #[tokio::test]
 async fn question_through_http_hybrid_reranking_citations_and_inclusion() {
+    use arkhe_ask::providers::invariant::{SignedSnapshotCheckpoint, SnapshotCheckpointTrust};
+    use ed25519_dalek::SigningKey;
+    use std::collections::BTreeMap;
+
     // Dense deliberately ranks the irrelevant invariant first.
     let snapshot = corpus();
-    let retriever = store(Ok(vec![snapshot[1].clone(), snapshot[0].clone()]));
-    let root = retriever.snapshot_root("a").unwrap();
-    let trust = retriever.snapshot_trust("a").unwrap();
+    let base = store(Ok(vec![snapshot[1].clone(), snapshot[0].clone()]));
+    let root = base.snapshot_root("a").unwrap();
+    let sk = SigningKey::from_bytes(&[0x51u8; 32]);
+    let trust = SnapshotCheckpointTrust::single_key("corpus-k1", sk.verifying_key().to_bytes());
+    let mut checkpoints = BTreeMap::new();
+    for tenant in ["a", "b"] {
+        let tenant_root = base.snapshot_root(tenant).unwrap();
+        let tenant_leaves = base.snapshot_leaf_count(tenant).unwrap();
+        let cp = SignedSnapshotCheckpoint::sign(
+            tenant,
+            format!("snap-{tenant}-v1"),
+            tenant_root,
+            tenant_leaves,
+            1_760_000_000,
+            "corpus-k1",
+            &sk,
+        )
+        .unwrap();
+        checkpoints.insert(tenant.to_string(), cp);
+    }
+    let retriever = base.with_signed_checkpoints(checkpoints, &trust).unwrap();
     let app = arkhe_ask::router(Box::new(retriever), Box::new(EchoProvider));
     let response = app
         .oneshot(
@@ -62,16 +84,17 @@ async fn question_through_http_hybrid_reranking_citations_and_inclusion() {
     assert_eq!(answer.chunk_evidence.len(), 1);
     let proof = &answer.chunk_evidence[0];
     assert!(proof.verify("a", &root));
-    assert!(proof.verify_authenticated("a", &trust));
+    assert!(proof.verify_with_checkpoint("a", &trust).is_ok());
     assert!(!proof.verify("b", &root));
-    assert!(!proof.verify_authenticated("b", &trust));
+    assert!(proof.verify_with_checkpoint("b", &trust).is_err());
     assert!(!proof.verify("a", &[0; 32]));
-    let mut forged_trust = trust.clone();
-    forged_trust.public_key[0] ^= 1;
-    assert!(!proof.verify_authenticated("a", &forged_trust));
+    let mut forged_key = sk.verifying_key().to_bytes();
+    forged_key[0] ^= 1;
+    let forged_trust = SnapshotCheckpointTrust::single_key("corpus-k1", forged_key);
+    assert!(proof.verify_with_checkpoint("a", &forged_trust).is_err());
     let mut unsigned = proof.clone();
     unsigned.snapshot_checkpoint = None;
-    assert!(!unsigned.verify_authenticated("a", &trust));
+    assert!(unsigned.verify_with_checkpoint("a", &trust).is_err());
     let mut tampered = proof.clone();
     tampered.text.push('!');
     assert!(!tampered.verify("a", &root));

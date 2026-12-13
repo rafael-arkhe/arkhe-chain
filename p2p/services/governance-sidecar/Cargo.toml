@@ -14,9 +14,11 @@ zkvm-bonsai = ["zkvm-prover", "arkhe-zkvm-prover/bonsai"]
 arkhe-agi-lean-bridge = { path = "../../../kernel/arkhe-agi-lean-bridge" }
 arkhe-ann-spec.workspace = true
 arkhe-core = { package = "arkhe-p2p-core", path = "../../crates/common/arkhe-p2p-core" }
+arkhe-crypto.workspace = true
 arkhe-governance-journal.workspace = true
 arkhe-health = { workspace = true, features = ["ipc", "heartbeat"] }
 arkhe-metacognition = { path = "../../../cognition/arkhe-metacognition" }
+arkhe-observability = { workspace = true, features = ["tokio-server"] }
 arkhe-openclaw.workspace = true
 arkhe-sp1-prover.workspace = true
 arkhe-telemetry.workspace = true
@@ -24,7 +26,7 @@ arkhe-zkvm-prover = { workspace = true, optional = true }
 blake3.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
-metrics.workspace = true
+opentelemetry.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }

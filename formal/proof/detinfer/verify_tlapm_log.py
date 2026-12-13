@@ -49,7 +49,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Strict fail-closed verifier for TLAPS (tlapm) proof exit status and output log."
     )
-    parser.add_argument("--exit-code", type=int, required=True, help="Exit status returned by tlapm.")
+    parser.add_argument(
+        "--exit-code", type=int, required=True, help="Exit status returned by tlapm."
+    )
     parser.add_argument("--log", type=Path, required=True, help="Path to tlapm output log file.")
     args = parser.parse_args(argv)
 
