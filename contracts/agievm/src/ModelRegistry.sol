@@ -42,10 +42,9 @@ contract ModelRegistry {
         return _models[modelId];
     }
 
-    /// @notice Retorna o modelId ativo e seu contrato IChatModel correspondente.
-    function resolveActive() external view returns (bytes32 modelId, address model) {
-        modelId = activeModelId;
-        model = _models[modelId];
+    /// @notice Retorna o contrato IChatModel correspondente ao modelId ativo.
+    function resolveActive() external view returns (address model) {
+        return _models[activeModelId];
     }
 
     /// @notice Retorna a quantidade total de versões históricas registradas no modo append-only.
