@@ -17,7 +17,6 @@ tokio.workspace = true
 [features]
 default = []
 pccs = ["arkhe-spice/pccs"]
-zkml-halo2 = ["arkhe-spice/zkml-halo2"]
 zkml-risc0 = ["arkhe-spice/zkml-risc0"]
 
 [dev-dependencies]
