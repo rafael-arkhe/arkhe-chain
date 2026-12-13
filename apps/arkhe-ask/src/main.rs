@@ -7,31 +7,17 @@
 //!   available; otherwise falls back to the in-memory corpus (logged).
 //! - Identity defaults to Keycloak JWT; dev-header mode requires explicit opt-in.
 
+use arkhe_ask::custody::{
+    run_batch_sealer_worker, BatchSealer, BatchSealerConfig, HttpOtsCalendarClient,
+    OtsCalendarClient,
+};
+use arkhe_ask::events::{run_outbox_worker, AskCustodyConfig, PgKafkaOutboxDriver, PgProofJournal};
 use arkhe_ask::pipeline::{ChunkStore, Embedder, LlmProvider, StoredChunk};
 use arkhe_ask::providers::azure::AzureOpenAiProvider;
 use arkhe_ask::providers::pgvector::PgVectorStore;
 use arkhe_ask::providers::{EchoProvider, InMemoryStore};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
-
-fn touch_heartbeat(path: Option<&Path>) {
-    let Some(path) = path else {
-        return;
-    };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let payload = format!("{now}\n");
-    let tmp = path.with_extension("heartbeat.tmp");
-    if std::fs::write(&tmp, &payload).is_ok() && std::fs::rename(&tmp, path).is_ok() {
-        return;
-    }
-    let _ = std::fs::write(path, payload);
-}
+use arkhe_supervisor::{BackoffPolicy, WorkerSupervisor};
+use std::{sync::Arc, time::Duration};
 
 fn dev_corpus() -> Vec<StoredChunk> {
     vec![StoredChunk {
@@ -273,9 +259,14 @@ async fn main() {
         .with_graceful_shutdown(arkhe_ask::telemetry::shutdown_signal())
         .await
         .expect("server error");
-    let _ = shutdown_tx.send(true);
-    if let Some(handle) = outbox_worker {
-        arkhe_ask::events::drain_outbox_worker(handle, worker_config.drain_timeout).await;
+    let report = supervisor.drain().await;
+    if !report.is_clean() {
+        tracing::warn!(
+            service = "arkhe-ask",
+            panicked = ?report.panicked,
+            timed_out = ?report.timed_out,
+            "supervised workers did not drain cleanly"
+        );
     }
     if let Some(guard) = telemetry {
         let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;

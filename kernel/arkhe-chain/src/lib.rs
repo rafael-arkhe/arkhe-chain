@@ -47,10 +47,10 @@ pub use anchor::{
     AnchorPublisher, BitcoinAnchorTransport, HttpAnchorGatewayClient, HttpBitcoinRpc,
     BTC_OP_RETURN_LEN, MAX_BITCOIN_TX_BYTES, MAX_HEADER_CHAIN_DEPTH, MAX_MERKLE_BRANCH_DEPTH,
 };
+pub use arkhe_p2p_guard::P2pGuardPolicy;
 pub use arkhe_verify_core::anchor_attestation::{
     AnchorAttestation, AnchorChain, AnchorTimestampProof, AnchorTrustPolicy, AnchorWitnessSignature,
 };
-pub use arkhe_p2p_guard::P2pGuardPolicy;
 pub use attest::{
     build_rotation_proof, check_rotation, sign_attestation, AttestOp, AttestPolicy, AttestRegistry,
     AttestStatus, Attestation, Claim, Grant, Receipt, Role, RotationOutcome, ATTEST_AUDIENCE,
@@ -1348,7 +1348,12 @@ impl ArkheNode {
             .get(&arkhe_block_hash)
             .ok_or(ChainError::UnknownBlock)?;
         let header = decode_block(bytes)?.header;
-        let mut link = ethereum_link(&header, arkhe_block_hash, execution);
+        let mut link = ethereum_link_with_proof(
+            &header,
+            arkhe_block_hash,
+            execution.execution,
+            execution.proof_digest,
+        );
 
         let att_block_hash = attestation
             .finalized_block_hash

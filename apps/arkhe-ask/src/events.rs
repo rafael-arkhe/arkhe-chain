@@ -47,6 +47,24 @@ impl VerifiedEvent {
             proof,
         }
     }
+
+    /// Build a verified event with a deterministic RFC 4122 UUID derived from
+    /// the canonical `CitationProof` bytes so identical verified proofs map to
+    /// the same `custody_receipt_id`.
+    pub fn deterministic(proof: CitationProof) -> Self {
+        let bytes = serde_json::to_vec(&proof).unwrap_or_default();
+        let digest = Digest32::blake3(b"AKG:ASK:RECEIPT-ID:v1\0", &bytes);
+        let mut uuid_bytes = [0u8; 16];
+        uuid_bytes.copy_from_slice(&digest.0[..16]);
+        uuid_bytes[6] = (uuid_bytes[6] & 0x0f) | 0x50;
+        uuid_bytes[8] = (uuid_bytes[8] & 0x3f) | 0x80;
+        let event_id = uuid::Uuid::from_bytes(uuid_bytes).to_string();
+        Self {
+            version: 1,
+            event_id,
+            proof,
+        }
+    }
     pub fn envelope(&self) -> Result<EvidenceEnvelope, String> {
         self.envelope_with_policy(None)
     }
@@ -431,10 +449,7 @@ impl PgProofJournal {
         pool: PgPool,
         custody: Option<Arc<AskCustodyConfig>>,
     ) -> Result<Self, String> {
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
+        crate::providers::pgvector::run_migrations_if_privileged(&pool).await?;
         let graph = Arc::new(WormGraph::new());
         let rows: Vec<(serde_json::Value, Option<String>, Option<serde_json::Value>)> =
             sqlx::query_as(
@@ -584,7 +599,18 @@ impl PgProofJournal {
 
     pub async fn enqueue(&self, event: &VerifiedEvent) -> Result<(), String> {
         event.envelope()?;
+        if event.proof.tenant_id.trim().is_empty() {
+            return Err("tenant_id is required".into());
+        }
         let payload = serde_json::to_value(event).map_err(|e| e.to_string())?;
+        let trace_context =
+            serde_json::to_value(crate::telemetry::capture_context()).map_err(|e| e.to_string())?;
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(&event.proof.tenant_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         let result = sqlx::query(
             "INSERT INTO ask_verified_outbox(event_id,tenant_id,payload,trace_context)
             VALUES($1,$2,$3,$4) ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id
@@ -594,13 +620,65 @@ impl PgProofJournal {
         .bind(&event.event_id)
         .bind(&event.proof.tenant_id)
         .bind(payload)
-        .bind(serde_json::to_value(crate::telemetry::capture_context()).map_err(|e| e.to_string())?)
-        .execute(&self.pool)
+        .bind(trace_context)
+        .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
         if result.rows_affected() != 1 {
             return Err("event id bound to different payload".into());
         }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Atomically enqueue a verified event in `ask_verified_outbox` and persist
+    /// its initial `pending` custody receipt row in `ask_custody_receipts`.
+    pub async fn enqueue_with_receipt(&self, event: &VerifiedEvent) -> Result<(), String> {
+        let policy_digest = self.custody.as_ref().map(|c| c.policy_digest);
+        let envelope = event.envelope_with_policy(policy_digest)?;
+        let payload = serde_json::to_value(event).map_err(|e| e.to_string())?;
+        let envelope_json = serde_json::to_value(&envelope).map_err(|e| e.to_string())?;
+        let trace_ctx =
+            serde_json::to_value(crate::telemetry::capture_context()).map_err(|e| e.to_string())?;
+
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let outbox_res = sqlx::query(
+            "INSERT INTO ask_verified_outbox(event_id,tenant_id,payload,trace_context)
+             VALUES($1,$2,$3,$4) ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id
+             WHERE ask_verified_outbox.payload=EXCLUDED.payload
+               AND ask_verified_outbox.tenant_id=EXCLUDED.tenant_id",
+        )
+        .bind(&event.event_id)
+        .bind(&event.proof.tenant_id)
+        .bind(&payload)
+        .bind(trace_ctx)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if outbox_res.rows_affected() != 1 {
+            return Err("event id bound to different payload".into());
+        }
+
+        let receipt_res = sqlx::query(
+            "INSERT INTO ask_custody_receipts(receipt_id,tenant_id,status,record_digest_hex,payload,envelope)
+             VALUES($1,$2,'pending',$3,$4,$5)
+             ON CONFLICT(receipt_id) DO UPDATE SET receipt_id=EXCLUDED.receipt_id
+             WHERE ask_custody_receipts.payload=EXCLUDED.payload
+               AND ask_custody_receipts.tenant_id=EXCLUDED.tenant_id",
+        )
+        .bind(&event.event_id)
+        .bind(&event.proof.tenant_id)
+        .bind(event.proof.record_digest.to_hex())
+        .bind(&payload)
+        .bind(&envelope_json)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if receipt_res.rows_affected() != 1 {
+            return Err("custody receipt id bound to different payload".into());
+        }
+
+        tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -608,6 +686,10 @@ impl PgProofJournal {
     #[tracing::instrument(skip_all, name = "arkhe.ask.proof.relay")]
     pub async fn relay_once(&self, publisher: &dyn EventPublisher) -> Result<bool, String> {
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         let row: Option<(String, serde_json::Value,serde_json::Value)> = sqlx::query_as(
             "SELECT event_id,payload,trace_context FROM ask_verified_outbox WHERE published_at IS NULL
              ORDER BY created_at,event_id FOR UPDATE SKIP LOCKED LIMIT 1",
@@ -648,6 +730,11 @@ impl PgProofJournal {
         tx: &mut Transaction<'_, Postgres>,
         event: &VerifiedEvent,
     ) -> Result<EvidenceEnvelope, String> {
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(&event.proof.tenant_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
         let expected: Option<(String, serde_json::Value)> =
             sqlx::query_as("SELECT tenant_id,payload FROM ask_verified_outbox WHERE event_id=$1")
                 .bind(&event.event_id)
@@ -966,8 +1053,285 @@ pub async fn run_outbox_worker<D: OutboxWorkerDriver>(
 }
 #[async_trait]
 impl ProofJournal for PgProofJournal {
-    async fn record(&self, proof: &CitationProof) -> Result<(), String> {
-        self.enqueue(&VerifiedEvent::new(proof.clone())).await
+    async fn record(&self, proof: &CitationProof) -> Result<String, String> {
+        let event = VerifiedEvent::deterministic(proof.clone());
+        self.enqueue_with_receipt(&event).await?;
+        Ok(event.event_id)
+    }
+}
+
+#[async_trait]
+impl crate::custody::CustodyReceiptStore for PgProofJournal {
+    async fn get_receipt(
+        &self,
+        tenant_id: &str,
+        receipt_id: &str,
+    ) -> Result<Option<crate::custody::CustodyReceiptResponse>, String> {
+        type Row = (
+            String,
+            String,
+            String,
+            String,
+            serde_json::Value,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+            Option<serde_json::Value>,
+            Option<String>,
+            Option<serde_json::Value>,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+        );
+        let row: Option<Row> = sqlx::query_as(
+            "SELECT r.receipt_id, r.tenant_id, r.status, r.record_digest_hex, r.envelope, \
+                    r.batch_id, r.leaf_index, r.leaf_count, r.mmr_inclusion_steps, \
+                    b.policy_digest, b.checkpoint, b.ots_proof_hex, \
+                    b.ots_bitcoin_block_height, b.ots_bitcoin_merkle_root_hex \
+             FROM ask_custody_receipts r \
+             LEFT JOIN ask_custody_batches b ON b.batch_id = r.batch_id \
+             WHERE r.tenant_id = $1 AND r.receipt_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(receipt_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let Some((
+            receipt_id,
+            tenant_id,
+            status_str,
+            record_digest_hex,
+            envelope_val,
+            batch_id,
+            leaf_index,
+            leaf_count,
+            steps_val,
+            policy_digest,
+            checkpoint_val,
+            ots_proof_hex,
+            ots_bitcoin_block_height,
+            ots_bitcoin_merkle_root_hex,
+        )) = row
+        else {
+            return Ok(None);
+        };
+
+        let status = crate::custody::ReceiptStatus::parse(&status_str)?;
+        let record_digest = Digest32(parse_hex32("record_digest_hex", &record_digest_hex)?);
+        let envelope: EvidenceEnvelope =
+            serde_json::from_value(envelope_val).map_err(|e| e.to_string())?;
+
+        let bundle = match (
+            batch_id,
+            leaf_index,
+            leaf_count,
+            steps_val,
+            policy_digest,
+            checkpoint_val,
+        ) {
+            (
+                Some(batch_id),
+                Some(leaf_index),
+                Some(leaf_count),
+                Some(steps_val),
+                Some(policy_digest_hex),
+                Some(checkpoint_val),
+            ) => {
+                let mmr_inclusion_steps =
+                    serde_json::from_value(steps_val).map_err(|e| e.to_string())?;
+                let checkpoint: SignedCheckpoint =
+                    serde_json::from_value(checkpoint_val).map_err(|e| e.to_string())?;
+                Some(crate::custody::CustodyBundle {
+                    batch_id,
+                    policy_digest_hex,
+                    leaf_index: usize::try_from(leaf_index)
+                        .map_err(|_| "negative leaf_index in custody receipt".to_string())?,
+                    leaf_count: usize::try_from(leaf_count)
+                        .map_err(|_| "negative leaf_count in custody receipt".to_string())?,
+                    mmr_inclusion_steps,
+                    checkpoint,
+                    ots_proof_hex,
+                    ots_bitcoin_block_height: ots_bitcoin_block_height
+                        .map(|h| u64::try_from(h).map_err(|_| "negative bitcoin block height"))
+                        .transpose()?,
+                    ots_bitcoin_merkle_root_hex,
+                })
+            }
+            _ => None,
+        };
+
+        Ok(Some(crate::custody::CustodyReceiptResponse {
+            receipt_id,
+            tenant_id,
+            status,
+            record_digest,
+            envelope,
+            bundle,
+        }))
+    }
+
+    async fn list_pending_receipts(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::custody::PendingCustodyReceipt>, String> {
+        let rows: Vec<(String, String, serde_json::Value)> = sqlx::query_as(
+            "SELECT receipt_id, tenant_id, payload \
+             FROM ask_custody_receipts \
+             WHERE status = 'pending' \
+             ORDER BY created_at ASC, receipt_id ASC \
+             LIMIT $1",
+        )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (receipt_id, tenant_id, payload) in rows {
+            let event: VerifiedEvent =
+                serde_json::from_value(payload).map_err(|e| e.to_string())?;
+            out.push(crate::custody::PendingCustodyReceipt {
+                receipt_id,
+                tenant_id,
+                event,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn commit_sealed_batch(
+        &self,
+        batch: &crate::custody::CustodyBatchRecord,
+        updates: &[crate::custody::SealedReceiptUpdate],
+    ) -> Result<(), String> {
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let checkpoint_json = serde_json::to_value(&batch.checkpoint).map_err(|e| e.to_string())?;
+        sqlx::query(
+            "INSERT INTO ask_custody_batches( \
+                batch_id, status, policy_digest, leaf_count, checkpoint, \
+                ots_proof_hex, ots_pending_commitment_hex, ots_calendar_url, \
+                ots_bitcoin_block_height, ots_bitcoin_merkle_root_hex, anchored_at \
+             ) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
+                CASE WHEN $2 = 'anchored' THEN now() ELSE NULL END)",
+        )
+        .bind(&batch.batch_id)
+        .bind(batch.status.as_str())
+        .bind(&batch.policy_digest_hex)
+        .bind(batch.leaf_count as i64)
+        .bind(checkpoint_json)
+        .bind(&batch.ots_proof_hex)
+        .bind(&batch.ots_pending_commitment_hex)
+        .bind(&batch.ots_calendar_url)
+        .bind(batch.ots_bitcoin_block_height.map(|h| h as i64))
+        .bind(&batch.ots_bitcoin_merkle_root_hex)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        for update in updates {
+            let env_json = serde_json::to_value(&update.envelope).map_err(|e| e.to_string())?;
+            let steps_json =
+                serde_json::to_value(&update.mmr_inclusion_steps).map_err(|e| e.to_string())?;
+            sqlx::query(
+                "UPDATE ask_custody_receipts \
+                 SET status = $2, envelope = $3, batch_id = $4, \
+                     leaf_index = $5, leaf_count = $6, mmr_inclusion_steps = $7, \
+                     sealed_at = now() \
+                 WHERE receipt_id = $1 AND status = 'pending'",
+            )
+            .bind(&update.receipt_id)
+            .bind(batch.status.as_str())
+            .bind(env_json)
+            .bind(&batch.batch_id)
+            .bind(update.leaf_index as i64)
+            .bind(update.leaf_count as i64)
+            .bind(steps_json)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    async fn list_pending_ots_batches(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::custody::PendingOtsBatch>, String> {
+        let rows: Vec<(String, serde_json::Value, String, String, String)> = sqlx::query_as(
+            "SELECT batch_id, checkpoint, ots_proof_hex, ots_pending_commitment_hex, ots_calendar_url \
+             FROM ask_custody_batches \
+             WHERE status = 'sealed' \
+               AND ots_proof_hex IS NOT NULL \
+               AND ots_pending_commitment_hex IS NOT NULL \
+               AND ots_calendar_url IS NOT NULL \
+             ORDER BY created_at ASC \
+             LIMIT $1",
+        )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (
+            batch_id,
+            checkpoint_val,
+            ots_proof_hex,
+            ots_pending_commitment_hex,
+            ots_calendar_url,
+        ) in rows
+        {
+            let checkpoint: SignedCheckpoint =
+                serde_json::from_value(checkpoint_val).map_err(|e| e.to_string())?;
+            out.push(crate::custody::PendingOtsBatch {
+                batch_id,
+                checkpoint_imprint: checkpoint.timestamp_imprint(),
+                ots_proof_hex,
+                ots_pending_commitment_hex,
+                ots_calendar_url,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn mark_batch_anchored(
+        &self,
+        batch_id: &str,
+        ots_proof_hex: &str,
+        block_height: u64,
+        merkle_root_hex: &str,
+    ) -> Result<(), String> {
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query(
+            "UPDATE ask_custody_batches \
+             SET status = 'anchored', \
+                 ots_proof_hex = $2, \
+                 ots_pending_commitment_hex = NULL, \
+                 ots_bitcoin_block_height = $3, \
+                 ots_bitcoin_merkle_root_hex = $4, \
+                 anchored_at = now() \
+             WHERE batch_id = $1",
+        )
+        .bind(batch_id)
+        .bind(ots_proof_hex)
+        .bind(block_height as i64)
+        .bind(merkle_root_hex)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        sqlx::query("UPDATE ask_custody_receipts SET status = 'anchored' WHERE batch_id = $1")
+            .bind(batch_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     async fn record_with_custody(

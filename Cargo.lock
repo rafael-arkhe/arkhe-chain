@@ -493,6 +493,7 @@ dependencies = [
  "arkhe-chain",
  "arkhe-cognition-sdk",
  "arkhe-core",
+ "arkhe-custody",
  "arkhe-rag",
  "arkhe-runtime",
  "arkhe-supervisor",
@@ -502,6 +503,8 @@ dependencies = [
  "axum 0.8.9",
  "axum-keycloak-auth",
  "axum-prometheus",
+ "base64 0.22.1",
+ "blake3",
  "ed25519-dalek 2.2.0",
  "hex",
  "http-body-util",
@@ -512,6 +515,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "pgvector",
+ "rand 0.8.8",
  "reqwest 0.12.28",
  "rskafka",
  "serde",
@@ -715,6 +719,35 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "arkhe-custody"
+version = "0.1.0"
+dependencies = [
+ "arkhe-chain",
+ "arkhe-verify-core",
+ "async-trait",
+ "axum 0.8.9",
+ "base64 0.22.1",
+ "blake3",
+ "chrono",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "http-body-util",
+ "p256 0.14.0",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower 0.5.3",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -1224,6 +1257,7 @@ dependencies = [
  "arkhe-metacognition",
  "arkhe-perception",
  "arkhe-rag",
+ "arkhe-safety-daemon",
  "arkhe-sql",
  "arkhe-verify-core",
  "arkhe-world-model",
@@ -1482,6 +1516,7 @@ dependencies = [
  "sha3",
  "spdx",
  "spki 0.7.3",
+ "subtle",
  "thiserror 2.0.21",
  "x509-cert 0.2.5",
 ]
@@ -3356,7 +3391,7 @@ dependencies = [
  "const-oid 0.9.6",
  "der_derive 0.7.3",
  "flagset",
- "pem-rfc7468",
+ "pem-rfc7468 0.7.0",
  "zeroize",
 ]
 
@@ -3369,6 +3404,7 @@ dependencies = [
  "const-oid 0.10.3",
  "der_derive 0.8.0",
  "flagset",
+ "pem-rfc7468 1.0.0",
  "zeroize",
 ]
 
@@ -3757,6 +3793,7 @@ dependencies = [
  "ff",
  "group",
  "hybrid-array",
+ "pem-rfc7468 1.0.0",
  "pkcs8 0.11.0",
  "rand_core 0.10.1",
  "sec1",
@@ -7192,6 +7229,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pem-rfc7468"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6305423e0e7738146434843d1694d621cce767262b2a86910beab705e4493d9"
+dependencies = [
+ "base64ct",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8027,6 +8073,7 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "http",

@@ -44,6 +44,22 @@ pub(crate) fn verify_witness_log_signatures(
     witness: &RekorInclusionWitness,
 ) -> Result<(), ChainError> {
     let root = pinned_trusted_root()?;
+    verify_witness_log_signatures_with_trusted_root(witness, root)
+}
+
+pub(crate) fn verify_witness_log_signatures_with_root(
+    witness: &RekorInclusionWitness,
+    trusted_root_json: &str,
+) -> Result<(), ChainError> {
+    let root = TrustedRoot::from_json(trusted_root_json)
+        .map_err(|_| ChainError::ExternalAnchorRekor("trust-root"))?;
+    verify_witness_log_signatures_with_trusted_root(witness, &root)
+}
+
+fn verify_witness_log_signatures_with_trusted_root(
+    witness: &RekorInclusionWitness,
+    root: &TrustedRoot,
+) -> Result<(), ChainError> {
     if checkpoint_envelope_has_signature(&witness.checkpoint_envelope) {
         let inclusion_proof = inclusion_proof_for_witness(witness)?;
         verify_checkpoint_signature(&witness.checkpoint_envelope, &inclusion_proof, root)?;
