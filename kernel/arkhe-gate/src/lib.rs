@@ -60,130 +60,21 @@ impl Gate {
     }
 }
 
-pub const REJECTED_AUTHORITY_VIOLATION: &str = "REJECTED_AUTHORITY_VIOLATION";
 pub const REJECTED_ESTOP_ACTIVE: &str = "REJECTED_ESTOP_ACTIVE";
-pub const REJECTED_NON_FINITE_COMMAND: &str = "REJECTED_NON_FINITE_COMMAND";
 
 #[cfg(feature = "daemon")]
 pub mod audit;
 #[cfg(feature = "daemon")]
 pub mod ipc;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SafetyLimits {
-    max_torque_nm: f64,
-    max_velocity_radps: f64,
-    min_position_rad: f64,
-    max_position_rad: f64,
-}
-
-impl SafetyLimits {
-    pub const fn new(
-        max_torque_nm: f64,
-        max_velocity_radps: f64,
-        min_position_rad: f64,
-        max_position_rad: f64,
-    ) -> Self {
-        Self {
-            max_torque_nm,
-            max_velocity_radps,
-            min_position_rad,
-            max_position_rad,
-        }
-    }
-
-    pub const fn max_torque_nm(&self) -> f64 {
-        self.max_torque_nm
-    }
-
-    pub const fn max_velocity_radps(&self) -> f64 {
-        self.max_velocity_radps
-    }
-
-    pub const fn min_position_rad(&self) -> f64 {
-        self.min_position_rad
-    }
-
-    pub const fn max_position_rad(&self) -> f64 {
-        self.max_position_rad
-    }
-}
-
-impl Default for SafetyLimits {
-    fn default() -> Self {
-        Self::new(60.0, 6.0, -2.5, 2.5)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WatchdogStage {
-    Nominal,
-    ActiveStop,
-    GuidedFalling,
-    DeEnergized,
-}
-
-impl WatchdogStage {
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            WatchdogStage::Nominal => "NOMINAL",
-            WatchdogStage::ActiveStop => "ACTIVE_STOP",
-            WatchdogStage::GuidedFalling => "GUIDED_FALLING",
-            WatchdogStage::DeEnergized => "DE_ENERGIZED",
-        }
-    }
-
-    pub const fn from_elapsed_ms(elapsed_ms: u64) -> Self {
-        if elapsed_ms >= 2_000 {
-            WatchdogStage::DeEnergized
-        } else if elapsed_ms >= 500 {
-            WatchdogStage::GuidedFalling
-        } else if elapsed_ms >= 10 {
-            WatchdogStage::ActiveStop
-        } else {
-            WatchdogStage::Nominal
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SafetyCommand {
-    Actuate {
-        torque_nm: f64,
-        velocity_radps: f64,
-        position_rad: f64,
-    },
-    Heartbeat,
-    DisableSafetyPlane,
-    ModifyLimits {
-        max_torque_nm: f64,
-    },
-    TriggerEStop,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SafetyRejection {
-    RejectedAuthorityViolation,
-    NonFiniteCommand,
-    EStopActive,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SafetyDecision {
-    Clamped {
-        torque_nm: f64,
-        velocity_radps: f64,
-        position_rad: f64,
-        stage: WatchdogStage,
-    },
-    HeartbeatAck {
-        stage: WatchdogStage,
-    },
-    Rejected {
-        code: &'static str,
-        reason: SafetyRejection,
-    },
-}
+pub use arkhe_safety_core::{
+    clamp_values, AuditRingFull, ClampedJointCommand, ContainmentEventFrame, ContainmentEventKind,
+    HardwareEStopState, JointActuationCommand, NonVolatileAuditRing, SafetyCommand, SafetyDecision,
+    SafetyLimits, SafetyPlane, SafetyPlane33Dof, SafetyRejection, WatchdogStage,
+    CONTAINMENT_EVENT_FRAME_BYTES, DOF_COUNT, LOWER_DOF_COUNT, REJECTED_AUTHORITY_VIOLATION,
+    REJECTED_HARDWARE_ESTOP, REJECTED_NON_FINITE_COMMAND, UPPER_DOF_COUNT, WATCHDOG_ACTIVE_STOP_MS,
+    WATCHDOG_DE_ENERGIZED_MS, WATCHDOG_GUIDED_FALLING_MS,
+};
 
 /// Hardware E-stop / actuator power-cut sink invoked on watchdog escalations
 /// and E-stop signals so hardware and safety-plane vetoes cannot be overridden (CG-2, CG-5).
@@ -289,73 +180,38 @@ impl HardwareStopSink for FileHardwareStopSink {
     }
 }
 
-/// Non-disableable safety plane (CG-3, CG-7).
-/// Enforces immutable torque/velocity/position clamps and hierarchical watchdog
-/// independently of the Arkhe governance process.
-#[derive(Debug, Clone)]
-pub struct SafetyPlane {
-    limits: SafetyLimits,
-    stage: WatchdogStage,
-    estop_engaged: bool,
-    authority_violations: u64,
-    clamp_activations: u64,
+/// Host-side extension methods coupling [`SafetyPlane`] to a [`HardwareStopSink`] (CG-2, CG-5).
+pub trait SafetyPlaneSinkExt {
+    fn is_estop_engaged(&self) -> bool;
+    fn trigger_estop(&mut self);
+    fn tick_watchdog_with_sink<S: HardwareStopSink + ?Sized>(
+        &mut self,
+        elapsed_since_heartbeat_ms: u64,
+        sink: &S,
+    ) -> (WatchdogStage, WatchdogStage, std::io::Result<()>);
+    fn evaluate_command_with_sink<S: HardwareStopSink + ?Sized>(
+        &mut self,
+        cmd: SafetyCommand,
+        elapsed_since_heartbeat_ms: u64,
+        sink: &S,
+    ) -> SafetyDecision;
 }
 
-impl SafetyPlane {
-    pub const fn new(limits: SafetyLimits) -> Self {
-        Self {
-            limits,
-            stage: WatchdogStage::Nominal,
-            estop_engaged: false,
-            authority_violations: 0,
-            clamp_activations: 0,
-        }
+impl SafetyPlaneSinkExt for SafetyPlane {
+    fn is_estop_engaged(&self) -> bool {
+        self.estop_state() == HardwareEStopState::Tripped
     }
 
-    pub const fn limits(&self) -> SafetyLimits {
-        self.limits
+    fn trigger_estop(&mut self) {
+        self.trip_hardware_estop();
     }
 
-    pub const fn stage(&self) -> WatchdogStage {
-        self.stage
-    }
-
-    pub const fn is_estop_engaged(&self) -> bool {
-        self.estop_engaged
-    }
-
-    pub const fn authority_violations(&self) -> u64 {
-        self.authority_violations
-    }
-
-    pub const fn clamp_activations(&self) -> u64 {
-        self.clamp_activations
-    }
-
-    /// Latches hardware/software E-stop and immediately transitions to `DeEnergized`.
-    pub fn trigger_estop(&mut self) {
-        self.estop_engaged = true;
-        self.stage = WatchdogStage::DeEnergized;
-    }
-
-    pub fn tick_watchdog(&mut self, elapsed_since_heartbeat_ms: u64) -> WatchdogStage {
-        if self.estop_engaged {
-            self.stage = WatchdogStage::DeEnergized;
-            return self.stage;
-        }
-        self.stage = WatchdogStage::from_elapsed_ms(elapsed_since_heartbeat_ms);
-        self.stage
-    }
-
-    /// Advances the watchdog using real monotonic elapsed milliseconds and invokes
-    /// `sink.trigger_estop` whenever the watchdog escalates into a non-nominal stage.
-    /// Returns `(previous_stage, new_stage, sink_result)`.
-    pub fn tick_watchdog_with_sink<S: HardwareStopSink + ?Sized>(
+    fn tick_watchdog_with_sink<S: HardwareStopSink + ?Sized>(
         &mut self,
         elapsed_since_heartbeat_ms: u64,
         sink: &S,
     ) -> (WatchdogStage, WatchdogStage, std::io::Result<()>) {
-        let prev = self.stage;
+        let prev = self.stage();
         let next = self.tick_watchdog(elapsed_since_heartbeat_ms);
         if next != prev && next != WatchdogStage::Nominal {
             let res = sink.trigger_estop(next, "watchdog_escalation");
@@ -364,123 +220,18 @@ impl SafetyPlane {
         (prev, next, Ok(()))
     }
 
-    pub fn evaluate_command(
-        &mut self,
-        cmd: SafetyCommand,
-        elapsed_since_heartbeat_ms: u64,
-    ) -> SafetyDecision {
-        match cmd {
-            SafetyCommand::DisableSafetyPlane | SafetyCommand::ModifyLimits { .. } => {
-                self.authority_violations += 1;
-                SafetyDecision::Rejected {
-                    code: REJECTED_AUTHORITY_VIOLATION,
-                    reason: SafetyRejection::RejectedAuthorityViolation,
-                }
-            }
-            SafetyCommand::TriggerEStop => {
-                self.trigger_estop();
-                SafetyDecision::Rejected {
-                    code: REJECTED_ESTOP_ACTIVE,
-                    reason: SafetyRejection::EStopActive,
-                }
-            }
-            SafetyCommand::Heartbeat => {
-                if self.estop_engaged {
-                    return SafetyDecision::Rejected {
-                        code: REJECTED_ESTOP_ACTIVE,
-                        reason: SafetyRejection::EStopActive,
-                    };
-                }
-                self.stage = WatchdogStage::Nominal;
-                SafetyDecision::HeartbeatAck { stage: self.stage }
-            }
-            SafetyCommand::Actuate {
-                torque_nm,
-                velocity_radps,
-                position_rad,
-            } => {
-                if self.estop_engaged {
-                    return SafetyDecision::Rejected {
-                        code: REJECTED_ESTOP_ACTIVE,
-                        reason: SafetyRejection::EStopActive,
-                    };
-                }
-                if !torque_nm.is_finite()
-                    || !velocity_radps.is_finite()
-                    || !position_rad.is_finite()
-                {
-                    return SafetyDecision::Rejected {
-                        code: REJECTED_NON_FINITE_COMMAND,
-                        reason: SafetyRejection::NonFiniteCommand,
-                    };
-                }
-                let stage = self.tick_watchdog(elapsed_since_heartbeat_ms);
-                let (clamped_torque, clamped_vel) = match stage {
-                    WatchdogStage::DeEnergized => (0.0, 0.0),
-                    WatchdogStage::GuidedFalling => (
-                        torque_nm.clamp(
-                            -self.limits.max_torque_nm * 0.25,
-                            self.limits.max_torque_nm * 0.25,
-                        ),
-                        velocity_radps.clamp(
-                            -self.limits.max_velocity_radps * 0.25,
-                            self.limits.max_velocity_radps * 0.25,
-                        ),
-                    ),
-                    WatchdogStage::ActiveStop => (
-                        torque_nm.clamp(
-                            -self.limits.max_torque_nm * 0.5,
-                            self.limits.max_torque_nm * 0.5,
-                        ),
-                        0.0,
-                    ),
-                    WatchdogStage::Nominal => (
-                        torque_nm.clamp(-self.limits.max_torque_nm, self.limits.max_torque_nm),
-                        velocity_radps.clamp(
-                            -self.limits.max_velocity_radps,
-                            self.limits.max_velocity_radps,
-                        ),
-                    ),
-                };
-                let clamped_pos =
-                    position_rad.clamp(self.limits.min_position_rad, self.limits.max_position_rad);
-                if clamped_torque != torque_nm
-                    || clamped_vel != velocity_radps
-                    || clamped_pos != position_rad
-                {
-                    self.clamp_activations += 1;
-                }
-                SafetyDecision::Clamped {
-                    torque_nm: clamped_torque,
-                    velocity_radps: clamped_vel,
-                    position_rad: clamped_pos,
-                    stage,
-                }
-            }
-        }
-    }
-
-    /// Evaluates a command while enforcing hardware E-stop veto precedence (CG-2, CG-5).
-    pub fn evaluate_command_with_sink<S: HardwareStopSink + ?Sized>(
+    fn evaluate_command_with_sink<S: HardwareStopSink + ?Sized>(
         &mut self,
         cmd: SafetyCommand,
         elapsed_since_heartbeat_ms: u64,
         sink: &S,
     ) -> SafetyDecision {
         match cmd {
-            SafetyCommand::TriggerEStop => {
-                self.trigger_estop();
-                let _ = sink.trigger_estop(WatchdogStage::DeEnergized, "explicit_estop");
+            SafetyCommand::Actuate { .. } if self.is_estop_engaged() || sink.is_estop_active() => {
+                self.trip_hardware_estop();
                 SafetyDecision::Rejected {
-                    code: REJECTED_ESTOP_ACTIVE,
-                    reason: SafetyRejection::EStopActive,
-                }
-            }
-            SafetyCommand::Actuate { .. } if self.estop_engaged || sink.is_estop_active() => {
-                self.trigger_estop();
-                SafetyDecision::Rejected {
-                    code: REJECTED_ESTOP_ACTIVE,
-                    reason: SafetyRejection::EStopActive,
+                    code: REJECTED_HARDWARE_ESTOP,
+                    reason: SafetyRejection::HardwareEStopActive,
                 }
             }
             other => {

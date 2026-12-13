@@ -11,6 +11,7 @@ use arkhe_safety_daemon::{
 use clap::Parser;
 use std::{
     collections::HashMap,
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -139,17 +140,6 @@ fn default_joints() -> Vec<JointMotionState> {
 }
 
 fn main() -> Result<(), String> {
-    tracing_subscriber::fmt()
-        .json()
-        .flatten_event(true)
-        .with_current_span(true)
-        .with_span_list(false)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,arkhe_safety_daemon=info".into()),
-        )
-        .init();
-
     let args = Args::parse();
 
     if args.check_health {
@@ -206,6 +196,42 @@ fn main() -> Result<(), String> {
     rt.block_on(async move {
         let telemetry =
             arkhe_telemetry::init("arkhe-safety-daemon", "info,arkhe_safety_daemon=info").await?;
+        let _ = arkhe_observability::prometheus_handle();
+        metrics::describe_counter!(
+            "arkhe_safety_watchdog_ticks_total",
+            "Total de ciclos de supervisão do watchdog monotônico do arkhe-safety-daemon."
+        );
+        metrics::describe_counter!(
+            "arkhe_safety_ipc_requests_total",
+            "Total de comandos IPC processados pelo arkhe-safety-daemon."
+        );
+        let metrics_addr: SocketAddr = std::env::var("ARKHE_SAFETY_METRICS_ADDR")
+            .unwrap_or_else(|_| "127.0.0.1:9106".into())
+            .parse()
+            .map_err(|e| format!("ARKHE_SAFETY_METRICS_ADDR inválido: {e}"))?;
+        let _metrics_task = match arkhe_observability::spawn_metrics_http_server(
+            metrics_addr,
+            "arkhe-safety-daemon",
+        )
+        .await
+        {
+            Ok((addr, handle)) => {
+                tracing::info!(
+                    service = "arkhe-safety-daemon",
+                    metrics_addr = %addr,
+                    "Endpoint /metrics do arkhe-safety-daemon ativo"
+                );
+                Some(handle)
+            }
+            Err(err) => {
+                tracing::error!(
+                    service = "arkhe-safety-daemon",
+                    error = %err,
+                    "Erro ao iniciar endpoint /metrics do arkhe-safety-daemon"
+                );
+                None
+            }
+        };
         let clock = Arc::new(SystemMonotonicClock::new());
         let engine = Arc::new(SafetyPlaneEngine::new(
             SafetyPlaneConfig {

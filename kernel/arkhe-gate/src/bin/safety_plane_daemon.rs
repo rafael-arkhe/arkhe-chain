@@ -210,8 +210,8 @@ mod daemon_mode {
         },
         ipc::{AuditReceipt, ClampedActuation, SafetyPlaneRequest, SafetyPlaneResponse},
         FileHardwareStopSink, HardwareStopSink, InMemoryHardwareStopSink, SafetyCommand,
-        SafetyDecision, SafetyLimits, SafetyPlane, WatchdogStage, REJECTED_AUTHORITY_VIOLATION,
-        REJECTED_ESTOP_ACTIVE,
+        SafetyDecision, SafetyLimits, SafetyPlane, SafetyPlaneSinkExt, WatchdogStage,
+        REJECTED_AUTHORITY_VIOLATION, REJECTED_ESTOP_ACTIVE,
     };
     use std::env;
     use std::fs;
@@ -537,7 +537,6 @@ mod daemon_mode {
                     return resp;
                 }
                 let prev = guard.plane.stage();
-                guard.last_heartbeat = Instant::now();
                 match guard.plane.evaluate_command(SafetyCommand::Heartbeat, 0) {
                     SafetyDecision::HeartbeatAck { stage } => {
                         if prev != stage {
@@ -553,6 +552,7 @@ mod daemon_mode {
                                 return resp;
                             }
                         }
+                        guard.last_heartbeat = Instant::now();
                         guard.base_response(true, true)
                     }
                     SafetyDecision::Rejected { code, .. } => {
