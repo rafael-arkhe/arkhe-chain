@@ -234,4 +234,39 @@ mod tests {
             LicensePolicyLoadError::Bundle(PolicyBundleError::InvalidSignature)
         );
     }
+
+    #[test]
+    fn committed_governance_license_policy_bundle_verifies_under_required_policy() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("governance dir");
+        let bundle_raw = std::fs::read(root.join("license-policy/spdx23-obligations.bundle.json"))
+            .expect("committed spdx23-obligations.bundle.json must exist");
+        let trust_raw = std::fs::read(root.join("license-policy/trust-store.json"))
+            .expect("committed trust-store.json must exist");
+
+        let bundle: SignedPolicyBundle =
+            serde_json::from_slice(&bundle_raw).expect("valid SignedPolicyBundle JSON");
+        let trust_json: serde_json::Value =
+            serde_json::from_slice(&trust_raw).expect("valid trust-store.json");
+        let mut trust = TrustStore::new();
+        for anchor in trust_json["anchors"].as_array().expect("anchors array") {
+            let key_id = anchor["key_id"].as_str().expect("key_id");
+            let pk_bytes: [u8; 32] =
+                hex::decode(anchor["public_key_hex"].as_str().expect("public_key_hex"))
+                    .expect("valid hex")
+                    .try_into()
+                    .expect("32-byte key");
+            trust.insert(key_id, pk_bytes).unwrap();
+        }
+
+        let (binding, policy) =
+            load_verified_license_policy(&bundle, &trust, 1, 1_790_000_000).unwrap();
+        assert_eq!(binding.policy_id, LICENSE_OBLIGATION_POLICY_ID);
+        assert_eq!(binding.version, 1);
+        assert_eq!(policy.version, 1);
+        assert!(!policy.require_zk);
+        assert!(policy.obligations.contains_key("MIT"));
+        assert!(policy.obligations.contains_key("Apache-2.0"));
+    }
 }

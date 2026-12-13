@@ -1,0 +1,63 @@
+# Workspace-wide dependency, license, ban, and source policy for `rafael-arkhe/arkhe-chain`.
+# Validated with cargo-deny 0.20.2 (`cargo deny --locked check`).
+
+[graph]
+all-features = false
+
+[advisories]
+db-urls = ["https://github.com/RustSec/advisory-db"]
+unmaintained = "workspace"
+yanked = "warn"
+ignore = [
+    # Pre-existing transitive security advisories tracked for upstream upgrades:
+    { id = "RUSTSEC-2023-0071", reason = "rsa Marvin Attack timing side-channel via transitive dependency; not used for secret key operations in arkhe-verify-core" },
+    { id = "RUSTSEC-2025-0020", reason = "pyo3 0.23.5 in arkhe-ann-py pending pyo3 0.24 upgrade" },
+    { id = "RUSTSEC-2025-0055", reason = "tracing-subscriber 0.2.25 via transitive dep" },
+    { id = "RUSTSEC-2026-0177", reason = "ruzstd 0.7.3 via transitive risc0-zkvm prover dep; untrusted zstd streams are never decoded" },
+    { id = "RUSTSEC-2026-0344", reason = "pyo3 0.23.5 in arkhe-ann-py pending pyo3 0.24 upgrade" },
+    { id = "RUSTSEC-2026-0387", reason = "curve25519-dalek 4.1.3 AVX-512 backend advisory; pinned pending upstream release" },
+    { id = "RUSTSEC-2026-0543", reason = "crypto-bigint 0.5.5 timing variability via transitive dep; not used for secret keygen" },
+    { id = "RUSTSEC-2026-0620", reason = "chrono unmaintained notice via workspace dep" },
+]
+
+[licenses]
+confidence-threshold = 0.93
+# GPL/AGPL-only expressions are disallowed. Dual-licensed packages may satisfy
+# the policy through an allowed permissive alternative.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+exceptions = [
+    # Scoped to off-gate RISC Zero STARK prover internals (risc0-circuit-rv32im);
+    # absent from verifier-only and arkhe-verify-wasm targets.
+    { allow = ["LGPL-3.0-only"], crate = "malachite" },
+    { allow = ["LGPL-3.0-only"], crate = "malachite-base" },
+    { allow = ["LGPL-3.0-only"], crate = "malachite-float" },
+    { allow = ["LGPL-3.0-only"], crate = "malachite-nz" },
+    { allow = ["LGPL-3.0-only"], crate = "malachite-q" },
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "warn"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+    "https://github.com/rafael-arkhe/arkhe",
+]

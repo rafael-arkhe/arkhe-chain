@@ -76,6 +76,26 @@ jobs:
         run: |
           python -B scripts/package_buyer_kit.py --profile release --out dist/arkhe-verify-gate0-${{ matrix.target }}
           python -B scripts/verify_release.py --kit dist/arkhe-verify-gate0-${{ matrix.target }} --run-gate0
+      - name: Generate and verify release SPDX-2.3 SBOM against governance SignedPolicyBundle
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./os/scripts/generate-sbom.sh packaging/core/dist/sbom "packaging/core/dist/arkhe-verify-gate0-${{ matrix.target }}.zip"
+          cargo run --locked -p arkhe-verify-cli -- verify-spdx \
+            --sbom packaging/core/dist/sbom/arkhe-os.spdx.json \
+            --artifact "packaging/core/dist/arkhe-verify-gate0-${{ matrix.target }}.zip" \
+            --policy-bundle governance/license-policy/spdx23-obligations.bundle.json \
+            --trust-store governance/license-policy/trust-store.json \
+            --allow-unsigned-sbom
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: runner.os == 'Linux'
+        with:
+          name: arkhe-verify-sbom-${{ matrix.target }}
+          path: |
+            packaging/core/dist/sbom/arkhe-os.spdx.json
+            packaging/core/dist/sbom/arkhe-os.cdx.json
+          retention-days: 30
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arkhe-verify-${{ matrix.target }}
