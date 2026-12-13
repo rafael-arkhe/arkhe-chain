@@ -25,7 +25,7 @@ pub const EMBEDDED_WASM_BYTES: &[u8] =
 
 /// Pinned SHA-256 digest of `verification/artifacts/arkhe_verify_invariants.wasm`.
 pub const PINNED_WASM_SHA256: &str =
-    "3b66afa0a4e34f7f24687417c17a10535f0b8d29760c2e483ba68d0707f178a8";
+    "0ffbd1796707086da9f9a9424c5bf890d2a0f33a78853b22676aebf75ff50b99";
 
 /// Default per-invocation instruction fuel budget (prevents DoS on admission path).
 pub const DEFAULT_WASM_FUEL: u64 = 100_000;
