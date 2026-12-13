@@ -420,3 +420,18 @@ pub fn default_constitutional_enforcer() -> ConstitutionalEnforcer {
     enforcer.register(Arc::new(AntiExpansionVerifier));
     enforcer
 }
+
+/// Constrói o [`ConstitutionalEnforcer`] em modo estrito com os cinco verificadores de domínio
+/// e [`ConfinementVerifier::with_strict_journal_and_window`] para proteção contra replay
+/// (`INV-ARKHE-07`) e frescor temporal delimitado (`INV-ARKHE-10`).
+pub fn strict_constitutional_enforcer(max_epoch_window: i64) -> ConstitutionalEnforcer {
+    let mut enforcer = ConstitutionalEnforcer::new();
+    enforcer.register(Arc::new(TcbEpistemicVerifier));
+    enforcer.register(Arc::new(
+        ConfinementVerifier::with_strict_journal_and_window(max_epoch_window),
+    ));
+    enforcer.register(Arc::new(EpistemicEconomicVerifier));
+    enforcer.register(Arc::new(GovernanceGateVerifier));
+    enforcer.register(Arc::new(AntiExpansionVerifier));
+    enforcer
+}

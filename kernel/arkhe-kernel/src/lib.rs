@@ -1,7 +1,5 @@
 #![deny(unsafe_code)]
 
-pub mod constitutional;
-
 use crate::kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
     SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
@@ -19,12 +17,15 @@ use arkhe_core::{
 pub use arkhe_gate::{Capability, Decision as GateDecision, DenyReason, Gate as CapabilityGate};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
 pub use constitutional::{
-    default_constitutional_enforcer, AntiExpansionVerifier, ConfinementVerifier,
-    EpistemicEconomicVerifier, GovernanceGateVerifier, TcbEpistemicVerifier,
+    default_constitutional_enforcer, strict_constitutional_enforcer, AntiExpansionVerifier,
+    ConfinementVerifier, EpistemicEconomicVerifier, GovernanceGateVerifier, TcbEpistemicVerifier,
 };
 pub use constitutional_matrix::{
     ConstitutionalAuthorizationReceipt, ConstitutionalEnforcementMatrix, InvariantBinding,
     InvariantEvaluationRecord, MatrixCompletenessError, VerifierEngine,
+};
+pub use strict_gate::{
+    StrictConstitutionalGate, StrictKernelProofs, DEFAULT_STRICT_EPOCH_WINDOW_SECS,
 };
 use std::{
     collections::BTreeMap,
@@ -295,7 +296,6 @@ pub struct ContainmentGate<R: PolicyResolver> {
     constitutional_enforcer: ConstitutionalEnforcer,
     constitutional_matrix: ConstitutionalEnforcementMatrix,
     matrix_completeness: Result<(), MatrixCompletenessError>,
-    constitutional_enforcer: ConstitutionalEnforcer,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
@@ -350,7 +350,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
-            constitutional_enforcer: ConstitutionalEnforcer::default(),
         }
     }
 
@@ -420,7 +419,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
-            constitutional_enforcer: ConstitutionalEnforcer::default(),
         }
     }
 
@@ -447,7 +445,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
-            constitutional_enforcer: ConstitutionalEnforcer::default(),
         }
     }
 
@@ -708,6 +705,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     ///
     /// Falha fechado se a cobertura for inferior a 100% ou qualquer invariante retornar
     /// veredito discreto diferente de `VerificationOutcome::Pass`.
+    #[deprecated(
+        note = "fabrica VerificationOutcome::Pass para todos os 18 invariantes sem executar os verificadores reais; migre para StrictConstitutionalGate::authorize_and_attest"
+    )]
     pub fn authorize_with_receipt(
         &self,
         intent: &WorkIntent,
@@ -716,10 +716,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         override_outcomes: &[(arkhe_core::ArkheInvariant, arkhe_core::VerificationOutcome)],
     ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
         let decision = self.authorize(intent, worker_record, policy);
+        #[allow(deprecated)]
         self.receipt_from_decision(decision, override_outcomes)
     }
 
     /// Constrói um recibo constitucional auditável a partir de uma decisão de autorização.
+    #[deprecated(
+        note = "fabrica VerificationOutcome::Pass para todos os 18 invariantes sem executar os verificadores reais; migre para StrictConstitutionalGate::authorize_and_attest"
+    )]
     pub fn receipt_from_decision(
         &self,
         decision: AuthorizationDecision,
@@ -762,6 +766,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             emergency_stop_active: self.emergency_stop,
             capability_granted: false,
             now_epoch: None,
+            #[allow(deprecated)]
             signals: ConstitutionalSignals::from_context_entries(&intent.context),
         };
         if let ConstitutionalVerdict::Denied { reason, .. } =
@@ -794,7 +799,33 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 reason: "policy requires review routing".into(),
             };
         }
-        self.authorize_admitted_inner(intent, worker, policy, evidence, metrics, None)
+        self.authorize_admitted_inner(intent, worker, policy, evidence, metrics, None, false)
+            .await
+    }
+
+    /// Caminho interno usado por [`StrictConstitutionalGate::authorize_and_attest`] que executa
+    /// todas as verificações de contenção (E-stop, AGI gate, `CapabilityChecker`, evidência
+    /// admitida, provas e política) sem invocar o caminho legado `from_context_entries`.
+    pub(crate) async fn authorize_admitted_strict_base<E: arkhe_core::evidence::EvidenceReader>(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        metrics: &agi_gate::AgiAuthorizationMetrics,
+        now: Option<i64>,
+    ) -> AuthorizationDecision {
+        if let Err(err) = &self.matrix_completeness {
+            return AuthorizationDecision::Reject {
+                reason: format!("FAIL_CLOSED: {err}"),
+            };
+        }
+        if self.resolver.review_routing_required(intent, policy) {
+            return AuthorizationDecision::Reject {
+                reason: "policy requires review routing".into(),
+            };
+        }
+        self.authorize_admitted_inner(intent, worker, policy, evidence, metrics, now, true)
             .await
     }
 
@@ -921,7 +952,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 _ => return reject("human review attestation not admitted"),
             }
         }
-        self.authorize_admitted_inner(intent, worker, policy, evidence, metrics, Some(now))
+        self.authorize_admitted_inner(intent, worker, policy, evidence, metrics, Some(now), false)
             .await
     }
 
@@ -944,6 +975,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn authorize_admitted_inner<E: arkhe_core::evidence::EvidenceReader>(
         &self,
         intent: &WorkIntent,
@@ -952,6 +984,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         evidence: &E,
         metrics: &agi_gate::AgiAuthorizationMetrics,
         now: Option<i64>,
+        skip_legacy_constitutional: bool,
     ) -> AuthorizationDecision {
         let reject = |reason: &str| AuthorizationDecision::Reject {
             reason: reason.into(),
@@ -965,6 +998,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         if let Err(err) = self.agi_gate.check(metrics) {
             return reject(&format!("AGI formal gate rejected: {err}"));
         }
+        let mut capability_checker_allowed = false;
         if let Some(checker) = &self.capability_checker {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -975,7 +1009,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 .check_capability(&intent.requested_by, &action, &policy.policy_id, now)
                 .await
             {
-                GateDecision::Allow { .. } => {}
+                GateDecision::Allow { .. } => {
+                    capability_checker_allowed = true;
+                }
                 GateDecision::Deny { reason } => {
                     return reject(&format!("capability gate denied: {reason:?}"));
                 }
@@ -1143,6 +1179,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             formal_digest,
             now,
             true,
+            capability_checker_allowed,
+            skip_legacy_constitutional,
         )
     }
 
@@ -1152,7 +1190,17 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         worker_record: Option<&WorkerExecutionRecord>,
         policy: &PolicyBinding,
     ) -> AuthorizationDecision {
-        self.authorize_checked_with_proof(intent, worker_record, policy, None, None, None, false)
+        self.authorize_checked_with_proof(
+            intent,
+            worker_record,
+            policy,
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1165,6 +1213,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         checked_formal: Option<(Digest32, Digest32)>,
         now: Option<i64>,
         evidence_admitted: bool,
+        capability_checker_allowed: bool,
+        skip_legacy_constitutional: bool,
     ) -> AuthorizationDecision {
         if let Err(err) = &self.matrix_completeness {
             return AuthorizationDecision::Reject {
@@ -1213,31 +1263,36 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                         };
                     }
                 };
-                match self.check_work_capability_for_policy(intent, policy, now_u64) {
-                    GateDecision::Allow { .. } => {}
-                    GateDecision::Deny { reason } => {
-                        return AuthorizationDecision::Reject {
-                            reason: format!("capability gate denied: {reason:?}"),
-                        };
+                if self.enforce_capability_gate || !capability_checker_allowed {
+                    match self.check_work_capability_for_policy(intent, policy, now_u64) {
+                        GateDecision::Allow { .. } => {}
+                        GateDecision::Deny { reason } => {
+                            return AuthorizationDecision::Reject {
+                                reason: format!("capability gate denied: {reason:?}"),
+                            };
+                        }
                     }
                 }
-                let constitutional_ctx = ConstitutionalContext {
-                    operation_class: OperationClass::from_intent_type(&intent.intent_type),
-                    intent,
-                    worker_record,
-                    policy_id: policy.policy_id.as_str(),
-                    policy_digest: policy.policy_digest,
-                    evidence_admitted,
-                    policy_allowed: true,
-                    emergency_stop_active: self.emergency_stop,
-                    capability_granted: true,
-                    now_epoch: now,
-                    signals: ConstitutionalSignals::from_context_entries(&intent.context),
-                };
-                if let ConstitutionalVerdict::Denied { reason, .. } =
-                    self.constitutional_enforcer.evaluate(&constitutional_ctx)
-                {
-                    return AuthorizationDecision::Reject { reason };
+                if !skip_legacy_constitutional {
+                    let constitutional_ctx = ConstitutionalContext {
+                        operation_class: OperationClass::from_intent_type(&intent.intent_type),
+                        intent,
+                        worker_record,
+                        policy_id: policy.policy_id.as_str(),
+                        policy_digest: policy.policy_digest,
+                        evidence_admitted,
+                        policy_allowed: true,
+                        emergency_stop_active: self.emergency_stop,
+                        capability_granted: true,
+                        now_epoch: now,
+                        #[allow(deprecated)]
+                        signals: ConstitutionalSignals::from_context_entries(&intent.context),
+                    };
+                    if let ConstitutionalVerdict::Denied { reason, .. } =
+                        self.constitutional_enforcer.evaluate(&constitutional_ctx)
+                    {
+                        return AuthorizationDecision::Reject { reason };
+                    }
                 }
                 let mut bytes = intent.digest().0.to_vec();
                 bytes.extend_from_slice(&policy.policy_digest.0);
@@ -1286,6 +1341,7 @@ pub mod governed_execution;
 pub mod kill_switch_model;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_sqlite;
+pub mod strict_gate;
 pub mod wasm_verifier;
 
 #[cfg(test)]

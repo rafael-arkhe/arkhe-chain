@@ -6,7 +6,7 @@
 //! discretos [`VerificationOutcome::Pass`], [`VerificationOutcome::Fail`] e
 //! [`VerificationOutcome::Inconclusive`] são admitidos.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -222,11 +222,52 @@ impl Default for ConstitutionalSignals {
 }
 
 impl ConstitutionalSignals {
+    /// Constrói sinais constitucionais em modo estritamente fail-closed (`unverified`),
+    /// exigindo comprovação explícita de estado verificado do kernel para cada invariante.
+    #[must_use]
+    pub const fn unverified() -> Self {
+        Self {
+            authority_origin: AuthorityOrigin::UntrustedCognition,
+            discrete_outcomes_only: false,
+            epistemic_class: EpistemicClass::Observation,
+            canonical_hashing_valid: false,
+            replay_detected: true,
+            worker_self_check_passed: false,
+            package_hash_verified: false,
+            evidence_expired: true,
+            epistemic_verified: false,
+            substitutes_economic_bond_for_proof: true,
+            treats_epistemic_proof_as_economic_security: true,
+            validity_depends_on_compensation: true,
+            auto_grants_economic_entitlement: true,
+            evidence_context_sufficient: false,
+            independent_verification_present: false,
+            guardrail_weakening_detected: true,
+            confidence_override_requested: true,
+            within_constitutional_envelope: false,
+            autonomous_expansion_requested: true,
+            unsupervised_replication_requested: true,
+        }
+    }
+
+    /// Construtor legado fail-open mantido temporariamente para migração incremental de fixtures.
+    #[deprecated(
+        note = "fail-open: inicializa todos os sinais constitucionais como aprovados; use ConstitutionalSignals::unverified() com provas verificadas do kernel"
+    )]
+    #[allow(clippy::should_implement_trait)]
+    #[must_use]
+    pub fn default() -> Self {
+        <Self as Default>::default()
+    }
+
     /// Deriva sinais constitucionais discretos a partir de entradas `ContextKind::Named`
     /// presentes na `WorkIntent`. Entradas desconhecidas são ignoradas; marcadores de
     /// violação são sempre aplicados de forma monotônica (fail-closed).
+    #[deprecated(
+        note = "fail-open: lê tags arkhe:constitutional:* fornecidas pelo chamador em WorkIntent.context; use StrictConstitutionalGate com ConstitutionalSignals::unverified() e provas verificadas do kernel"
+    )]
     pub fn from_context_entries(entries: &[ContextEntry]) -> Self {
-        let mut signals = Self::default();
+        let mut signals = <Self as Default>::default();
         for entry in entries {
             let ContextKind::Named(ref name) = entry.kind else {
                 continue;
@@ -495,6 +536,59 @@ impl ConstitutionalEnforcer {
             checked_invariants: checked,
         }
     }
+
+    /// Executa os verificadores registrados para todos os 18 invariantes constitucionais
+    /// (`INV-ARKHE-01`..`INV-ARKHE-18`), retornando o mapa discreto completo de resultados.
+    ///
+    /// Qualquer invariante sem verificador registrado retorna [`VerificationOutcome::Inconclusive`].
+    /// Quando múltiplos verificadores cobrem o mesmo invariante, aplica-se composição fail-closed
+    /// (`Fail` prevalece sobre `Inconclusive`, que prevalece sobre `Pass`).
+    pub fn evaluate_all_invariants(
+        &self,
+        ctx: &ConstitutionalContext<'_>,
+    ) -> BTreeMap<ArkheInvariant, VerificationOutcome> {
+        let mut outcomes = BTreeMap::new();
+        if self.verifiers.is_empty()
+            || self
+                .verifiers
+                .iter()
+                .any(|v| v.covered_invariants().is_empty())
+        {
+            for inv in ArkheInvariant::ALL {
+                outcomes.insert(inv, VerificationOutcome::Inconclusive);
+            }
+            return outcomes;
+        }
+
+        for invariant in ArkheInvariant::ALL {
+            let mut covered_by_any = false;
+            let mut combined = VerificationOutcome::Pass;
+            for verifier in &self.verifiers {
+                if !verifier.covered_invariants().contains(&invariant) {
+                    continue;
+                }
+                covered_by_any = true;
+                match verifier.verify_invariant(invariant, ctx) {
+                    VerificationOutcome::Pass => {}
+                    VerificationOutcome::Inconclusive => {
+                        if combined != VerificationOutcome::Fail {
+                            combined = VerificationOutcome::Inconclusive;
+                        }
+                    }
+                    VerificationOutcome::Fail => {
+                        combined = VerificationOutcome::Fail;
+                    }
+                }
+            }
+            let outcome = if covered_by_any {
+                combined
+            } else {
+                VerificationOutcome::Inconclusive
+            };
+            outcomes.insert(invariant, outcome);
+        }
+        outcomes
+    }
 }
 
 #[cfg(test)]
@@ -515,6 +609,7 @@ mod tests {
         }
     }
 
+    #[allow(deprecated)]
     fn sample_ctx(intent: &WorkIntent) -> ConstitutionalContext<'_> {
         ConstitutionalContext {
             operation_class: OperationClass::from_intent_type(&intent.intent_type),
@@ -634,5 +729,63 @@ mod tests {
                 ConstitutionalVerdict::Denied { outcome, .. } if outcome == expected_outcome
             ));
         }
+    }
+
+    #[test]
+    fn unverified_signals_initialize_all_fields_fail_closed() {
+        let signals = ConstitutionalSignals::unverified();
+        assert_eq!(
+            signals.authority_origin,
+            AuthorityOrigin::UntrustedCognition
+        );
+        assert!(!signals.discrete_outcomes_only);
+        assert_eq!(signals.epistemic_class, EpistemicClass::Observation);
+        assert!(!signals.canonical_hashing_valid);
+        assert!(signals.replay_detected);
+        assert!(!signals.worker_self_check_passed);
+        assert!(!signals.package_hash_verified);
+        assert!(signals.evidence_expired);
+        assert!(!signals.epistemic_verified);
+        assert!(signals.substitutes_economic_bond_for_proof);
+        assert!(signals.treats_epistemic_proof_as_economic_security);
+        assert!(signals.validity_depends_on_compensation);
+        assert!(signals.auto_grants_economic_entitlement);
+        assert!(!signals.evidence_context_sufficient);
+        assert!(!signals.independent_verification_present);
+        assert!(signals.guardrail_weakening_detected);
+        assert!(signals.confidence_override_requested);
+        assert!(!signals.within_constitutional_envelope);
+        assert!(signals.autonomous_expansion_requested);
+        assert!(signals.unsupervised_replication_requested);
+    }
+
+    #[test]
+    fn evaluate_all_invariants_marks_uncovered_as_inconclusive_and_aggregates_fail_closed() {
+        let mut enforcer = ConstitutionalEnforcer::new();
+        enforcer.register(Arc::new(StaticVerifier {
+            name: "pass-1",
+            covered: vec![ArkheInvariant::InvArkhe01, ArkheInvariant::InvArkhe02],
+            outcome: VerificationOutcome::Pass,
+        }));
+        enforcer.register(Arc::new(StaticVerifier {
+            name: "fail-2",
+            covered: vec![ArkheInvariant::InvArkhe02],
+            outcome: VerificationOutcome::Fail,
+        }));
+        let intent = sample_intent(WorkIntentType::DraftDocument);
+        let outcomes = enforcer.evaluate_all_invariants(&sample_ctx(&intent));
+        assert_eq!(outcomes.len(), 18);
+        assert_eq!(
+            outcomes[&ArkheInvariant::InvArkhe01],
+            VerificationOutcome::Pass
+        );
+        assert_eq!(
+            outcomes[&ArkheInvariant::InvArkhe02],
+            VerificationOutcome::Fail
+        );
+        assert_eq!(
+            outcomes[&ArkheInvariant::InvArkhe03],
+            VerificationOutcome::Inconclusive
+        );
     }
 }

@@ -39,7 +39,8 @@ use arkhe_kernel::{
     agi_gate::{AgiAuthorizationMetrics, AgiGateBinding, AgiGateError},
     kill_switch_model::EStopState,
     wasm_verifier::{AgiInvariantCheck, WasmInvariantVerifier},
-    AuthorizationDecision, ContainmentGate,
+    CapabilityChecker, ContainmentGate, StrictConstitutionalGate, StrictKernelProofs,
+    UnixSocketCapabilityChecker, DEFAULT_STRICT_EPOCH_WINDOW_SECS,
 };
 use axum::{
     extract::State,
@@ -117,13 +118,14 @@ impl Invariant for WasmAgiInvariant {
 
 struct TaskRouteState<S> {
     endpoint: Arc<TaskEndpoint<S>>,
-    safety_state: EStopState,
     agi_gate: AgiGateBinding,
+    strict_gate: StrictConstitutionalGate<InvariantProfile>,
 }
 
 /// Same bearer token as the other runtime routes.
 /// Strictly requires `ARKHE_AGI_KERNEL_LIB` and `ARKHE_AGI_KERNEL_SHA256` from the environment,
-/// entering `FailedClosed` if missing or invalid.
+/// entering `FailedClosed` if missing or invalid, and enforces an external `CapabilityChecker`
+/// (`UnixSocketCapabilityChecker::from_env()`) via [`StrictConstitutionalGate`].
 pub fn router<S>(endpoint: Arc<TaskEndpoint<S>>) -> Router
 where
     S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
@@ -131,8 +133,9 @@ where
     router_with_safety_state(endpoint, EStopState::Nominal)
 }
 
-/// Router observing an explicit immutable external safety plane `EStopState`
-/// and a strict environment-loaded Lean 4 `AgiGateBinding`.
+/// Router observing an explicit immutable external safety plane `EStopState`,
+/// a strict environment-loaded Lean 4 `AgiGateBinding`, and an external
+/// `UnixSocketCapabilityChecker::from_env()` bound to [`StrictConstitutionalGate`].
 pub fn router_with_safety_state<S>(
     endpoint: Arc<TaskEndpoint<S>>,
     safety_state: EStopState,
@@ -140,26 +143,70 @@ pub fn router_with_safety_state<S>(
 where
     S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
 {
-    Router::new()
-        .route("/v1/tasks", post(propose))
-        .with_state(Arc::new(TaskRouteState {
-            endpoint,
-            safety_state,
-            agi_gate: AgiGateBinding::from_env_strict(),
-        }))
+    router_with_strict_config(
+        endpoint,
+        safety_state,
+        AgiGateBinding::from_env_strict(),
+        Arc::new(UnixSocketCapabilityChecker::from_env()),
+        DEFAULT_STRICT_EPOCH_WINDOW_SECS,
+    )
 }
 
-/// Mounts `POST /v1/tasks` with an explicit fail-closed Lean 4 `AgiGateBinding`.
+/// Mounts `POST /v1/tasks` with an explicit fail-closed Lean 4 `AgiGateBinding`
+/// and external `UnixSocketCapabilityChecker::from_env()`.
 pub fn router_with_agi_gate<S>(endpoint: Arc<TaskEndpoint<S>>, agi_gate: AgiGateBinding) -> Router
 where
     S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
 {
+    router_with_capability_checker(
+        endpoint,
+        agi_gate,
+        Arc::new(UnixSocketCapabilityChecker::from_env()),
+    )
+}
+
+/// Monta `POST /v1/tasks` com um [`AgiGateBinding`] explícito e um [`CapabilityChecker`]
+/// externo configurado fora do caminho de requisição, usando [`StrictConstitutionalGate`].
+pub fn router_with_capability_checker<S>(
+    endpoint: Arc<TaskEndpoint<S>>,
+    agi_gate: AgiGateBinding,
+    capability_checker: Arc<dyn CapabilityChecker>,
+) -> Router
+where
+    S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
+{
+    router_with_strict_config(
+        endpoint,
+        EStopState::Nominal,
+        agi_gate,
+        capability_checker,
+        DEFAULT_STRICT_EPOCH_WINDOW_SECS,
+    )
+}
+
+/// Monta `POST /v1/tasks` com controle completo de estado de segurança externo,
+/// [`AgiGateBinding`], [`CapabilityChecker`] externo e janela de época (`INV-ARKHE-10`).
+pub fn router_with_strict_config<S>(
+    endpoint: Arc<TaskEndpoint<S>>,
+    safety_state: EStopState,
+    agi_gate: AgiGateBinding,
+    capability_checker: Arc<dyn CapabilityChecker>,
+    max_epoch_window: i64,
+) -> Router
+where
+    S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
+{
+    let containment_gate =
+        ContainmentGate::with_external_safety_state(endpoint.profile.clone(), safety_state)
+            .with_agi_gate_binding(agi_gate.clone())
+            .with_capability_checker(capability_checker);
+    let strict_gate = StrictConstitutionalGate::new(containment_gate, max_epoch_window);
     Router::new()
         .route("/v1/tasks", post(propose))
         .with_state(Arc::new(TaskRouteState {
             endpoint,
-            safety_state: EStopState::Nominal,
             agi_gate,
+            strict_gate,
         }))
 }
 
@@ -395,42 +442,45 @@ where
     };
 
     let binding = e.profile.binding();
-    let cap_expires = u64::try_from(admission.intent.claimed_created_at)
-        .unwrap_or(0)
-        .saturating_add(1);
-    let gate = ContainmentGate::with_capability_gate(
-        e.profile.clone(),
-        arkhe_kernel::CapabilityGate {
-            capabilities: vec![arkhe_kernel::capability_for_intent(
-                &admission.intent,
-                &binding,
-                cap_expires,
-            )],
-        },
-        state.safety_state,
-    )
-    .with_agi_gate_binding(state.agi_gate.clone());
-    match gate
-        .authorize_admitted_with_metrics(
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .ok_or_else(|| {
+            HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                "AUTHORIZATION_REJECTED",
+                "http.error.AUTHORIZATION_REJECTED",
+            )
+        })?;
+    let proofs =
+        StrictKernelProofs::from_verified_admission(&admission.intent, &admission.analysis);
+    match state
+        .strict_gate
+        .authorize_and_attest(
             &admission.intent,
             &admission.analysis,
             &binding,
             e.store.as_ref(),
             &agi_metrics,
+            now_epoch,
+            &proofs,
         )
         .await
     {
-        AuthorizationDecision::Allow { authorization_ref } => Ok(Json(json!({
+        Ok(receipt) => Ok(Json(json!({
             "decision": "ADMITTED",
-            "authorization_ref": authorization_ref.to_hex(),
+            "authorization_ref": receipt.authorization_ref.to_hex(),
             "analysis": admission.analysis_hash().to_hex(),
             "source": admission.source.to_hex(),
             "output": admission.output.to_hex(),
             "invariant_id": admission.analysis.module_id,
             "invariant_version": admission.analysis.module_version,
             "operation_id": admission.intent.operation_id().to_hex(),
+            "constitutional_receipt": receipt,
         }))),
-        AuthorizationDecision::Reject { .. } => Err(HttpApiError::new(
+        Err(_) => Err(HttpApiError::new(
             StatusCode::FORBIDDEN,
             locale,
             "AUTHORIZATION_REJECTED",
