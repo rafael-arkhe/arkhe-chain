@@ -217,6 +217,7 @@ pub fn router(pool: Option<PgPool>) -> Router {
 }
 
 pub fn router_with(state: AppState) -> Router {
+    let metrics = Arc::clone(&state.cloud.metrics);
     arkhe_platform::telemetry::http::instrument_layers(
         Router::new()
             .route("/health", get(health))
@@ -230,6 +231,10 @@ pub fn router_with(state: AppState) -> Router {
                 "/v1/billing/webhooks/stripe",
                 post(cloud::stripe_webhook_http),
             )
+            .layer(axum::middleware::from_fn_with_state(
+                metrics,
+                cloud::http_metrics_middleware,
+            ))
             .with_state(state),
     )
 }

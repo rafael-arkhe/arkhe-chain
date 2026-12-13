@@ -96,7 +96,7 @@ async fn main() {
                 ledger_override = args.next().map(PathBuf::from);
             }
             _ => {
-                tracing::error!(arg = %arg, "Argumento desconhecido");
+                tracing::error!(service = "governance-sidecar", arg = %arg, "Argumento desconhecido");
                 arkhe_telemetry::shutdown(telemetry).await;
                 std::process::exit(2);
             }
@@ -107,7 +107,12 @@ async fn main() {
         let raw = match std::fs::read_to_string(&cfg_path) {
             Ok(raw) => raw,
             Err(e) => {
-                tracing::error!(path = %cfg_path.display(), error = %e, "Falha ao ler configuração");
+                tracing::error!(
+                    service = "governance-sidecar",
+                    path = %cfg_path.display(),
+                    error = %e,
+                    "Falha ao ler configuração"
+                );
                 arkhe_telemetry::shutdown(telemetry).await;
                 std::process::exit(1);
             }
@@ -134,7 +139,7 @@ async fn main() {
         let validators = match parse_key_map(&file_cfg.validators) {
             Ok(map) => map,
             Err(e) => {
-                tracing::error!(error = %e, "Falha ao carregar chaves dos validadores");
+                tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves dos validadores");
                 arkhe_telemetry::shutdown(telemetry).await;
                 std::process::exit(1);
             }
@@ -142,7 +147,7 @@ async fn main() {
         let human_operators = match parse_key_map(&file_cfg.human_operators) {
             Ok(map) => map,
             Err(e) => {
-                tracing::error!(error = %e, "Falha ao carregar chaves dos operadores humanos");
+                tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves dos operadores humanos");
                 arkhe_telemetry::shutdown(telemetry).await;
                 std::process::exit(1);
             }
@@ -159,7 +164,7 @@ async fn main() {
         {
             Ok(keys) => keys,
             Err(e) => {
-                tracing::error!(error = %e, "Falha ao carregar chaves de telemetria");
+                tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves de telemetria");
                 arkhe_telemetry::shutdown(telemetry).await;
                 std::process::exit(1);
             }
@@ -191,7 +196,7 @@ async fn main() {
     let engine = match GovernanceEngine::new(gov_config) {
         Ok(engine) => engine,
         Err(e) => {
-            tracing::error!(error = %e, "Falha ao inicializar GovernanceEngine");
+            tracing::error!(service = "governance-sidecar", error = %e, "Falha ao inicializar GovernanceEngine");
             arkhe_telemetry::shutdown(telemetry).await;
             std::process::exit(1);
         }
@@ -201,6 +206,7 @@ async fn main() {
         Ok(server) => server,
         Err(e) => {
             tracing::error!(
+                service = "governance-sidecar",
                 socket_path = %socket_path.display(),
                 error = %e,
                 "Falha ao abrir socket IPC"
@@ -210,6 +216,7 @@ async fn main() {
         }
     };
 
+    // Emite banner JSON de prontidão em stdout para orquestradores e testes de integração.
     tracing::info!(
         status = "ready",
         socket_path = %socket_path.to_string_lossy(),
@@ -220,7 +227,7 @@ async fn main() {
     let exit_code = match server.serve().await {
         Ok(()) => 0,
         Err(err) => {
-            tracing::error!(error = %err, "Erro no loop IPC do sidecar");
+            tracing::error!(service = "governance-sidecar", error = %err, "Erro no loop IPC do sidecar");
             1
         }
     };

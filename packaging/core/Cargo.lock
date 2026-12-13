@@ -255,6 +255,8 @@ name = "arkhe-verify-core"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-mmr",
+ "arkhe-verify-primitives",
  "blake3",
  "const-oid 0.9.6",
  "der 0.7.10",

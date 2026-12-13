@@ -249,6 +249,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-rag",
  "arkhe-runtime",
+ "arkhe-supervisor",
  "arkhe-verify-core",
  "arkhe-wormgraph",
  "async-trait",
@@ -313,6 +314,7 @@ dependencies = [
  "arkhe-kernel",
  "arkhe-sql",
  "arkhe-state",
+ "arkhe-supervisor",
  "arkhe-telemetry",
  "async-trait",
  "blake3",
@@ -325,6 +327,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -531,8 +534,11 @@ dependencies = [
  "arkhe-crypto",
  "arkhe-p2p-core",
  "chrono",
+ "hex",
+ "k256 0.13.4",
  "serde",
  "serde_json",
+ "sha3",
  "thiserror 2.0.21",
 ]
 
@@ -573,6 +579,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sha3",
+ "thiserror 2.0.21",
  "tokio",
  "uuid",
  "wasmi",
@@ -609,6 +616,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -845,9 +853,12 @@ dependencies = [
  "arkhe-wormgraph",
  "async-trait",
  "axum 0.8.9",
+ "axum-prometheus",
  "clap",
  "ed25519-dalek 2.2.0",
  "hex",
+ "metrics",
+ "metrics-exporter-prometheus",
  "rcgen 0.14.12",
  "reqwest 0.12.28",
  "rustls",
@@ -861,6 +872,7 @@ dependencies = [
  "tonic",
  "tower 0.5.3",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -881,6 +893,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -948,6 +961,15 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tokio",
+]
+
+[[package]]
+name = "arkhe-supervisor"
+version = "0.1.0"
+dependencies = [
+ "metrics",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1032,6 +1054,8 @@ name = "arkhe-verify-core"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-mmr",
+ "arkhe-verify-primitives",
  "blake3",
  "const-oid 0.9.6",
  "der 0.7.10",
@@ -3997,6 +4021,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -4503,6 +4528,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -5117,9 +5143,12 @@ dependencies = [
  "arkhe-p2p-core",
  "arkhe-telemetry",
  "axum 0.8.9",
+ "axum-prometheus",
  "ed25519-dalek 2.2.0",
  "hex",
  "k256 0.13.4",
+ "metrics",
+ "metrics-exporter-prometheus",
  "rand 0.8.8",
  "serde",
  "serde_json",
@@ -5127,6 +5156,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -6231,6 +6261,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

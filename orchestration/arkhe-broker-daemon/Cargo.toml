@@ -14,6 +14,7 @@ arkhe-kernel = { path = "../../kernel/arkhe-kernel", features = ["sqlite-broker"
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-sql = { path = "../../storage/sql/crates/arkhe-sql" }
 arkhe-telemetry.workspace = true
+arkhe-supervisor = { path = "../arkhe-supervisor" }
 async-trait.workspace = true
 blake3.workspace = true
 clap.workspace = true
@@ -25,4 +26,5 @@ sqlx.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "process", "io-util", "signal", "macros", "rt-multi-thread", "sync", "time", "fs"] }
 tracing.workspace = true
+tracing-subscriber.workspace = true
 uuid.workspace = true

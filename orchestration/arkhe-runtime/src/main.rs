@@ -12,6 +12,7 @@ use arkhe_runtime::{
     pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
     policy::load_runtime_policy_from_env,
     server::{build_router, LiveDispatchPipeline, LiveState},
+    telemetry::{http_trace_middleware, init_json_logging},
     Runtime,
 };
 use arkhe_verify_core::absence::ExpectationSpec;
@@ -68,7 +69,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         PgWormGraph::migrate(&env::var("DATABASE_URL")?)
             .await
             .map_err(std::io::Error::other)?;
-        tracing::info!("arkhe-sql migrations applied and checksums verified");
+        tracing::info!(
+            service = "arkhe-runtime",
+            "arkhe-sql migrations applied and checksums verified"
+        );
         arkhe_telemetry::shutdown(telemetry).await;
         return Ok(());
     }
@@ -236,7 +240,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8788".into()),
     )
     .await?;
-    tracing::info!(addr = %listener.local_addr()?, "Arkhe runtime listening");
+    tracing::info!(
+        listen = %listener.local_addr()?,
+        service = "arkhe-runtime",
+        "Arkhe runtime listening"
+    );
     axum::serve(listener, app)
         .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
         .await?;
