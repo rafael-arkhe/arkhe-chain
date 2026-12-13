@@ -1,6 +1,7 @@
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use governance_sidecar::{
-    verifying_key_from_hex, GovernanceConfig, GovernanceEngine, SidecarServer,
+    verifying_key_from_hex, GovernanceConfig, GovernanceEngine, IpcRequest, IpcResponse,
+    SidecarIpcClient, SidecarServer,
 };
 use rand::rngs::OsRng;
 use serde::Deserialize;
@@ -83,6 +84,7 @@ async fn main() {
     let mut config_path: Option<PathBuf> = None;
     let mut socket_override: Option<PathBuf> = None;
     let mut ledger_override: Option<PathBuf> = None;
+    let mut check_health = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -95,10 +97,102 @@ async fn main() {
             "--ledger" => {
                 ledger_override = args.next().map(PathBuf::from);
             }
+            "--check-health" => {
+                check_health = true;
+            }
             _ => {
                 tracing::error!(service = "governance-sidecar", arg = %arg, "Argumento desconhecido");
                 arkhe_telemetry::shutdown(telemetry).await;
                 std::process::exit(2);
+            }
+        }
+    }
+
+    if check_health {
+        let socket_path = if let Some(sock) = socket_override {
+            sock
+        } else if let Some(cfg_path) = config_path {
+            let raw = std::fs::read_to_string(&cfg_path).unwrap_or_else(|e| {
+                eprintln!("Falha ao ler configuração '{}': {e}", cfg_path.display());
+                std::process::exit(1);
+            });
+            let file_cfg: SidecarFileConfig = serde_json::from_str(&raw).unwrap_or_else(|e| {
+                eprintln!("Configuração JSON inválida: {e}");
+                std::process::exit(1);
+            });
+            file_cfg
+                .socket_path
+                .unwrap_or_else(|| PathBuf::from("/tmp/arkhe-governance-sidecar.sock"))
+        } else {
+            PathBuf::from("/tmp/arkhe-governance-sidecar.sock")
+        };
+
+        let client = SidecarIpcClient::new(&socket_path);
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.send(&IpcRequest::Health),
+        )
+        .await
+        {
+            Ok(Ok(IpcResponse::Health {
+                validator_count,
+                ledger_len,
+                ..
+            })) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": true,
+                        "service": "governance-sidecar",
+                        "validator_count": validator_count,
+                        "ledger_len": ledger_len,
+                    })
+                );
+                return;
+            }
+            Ok(Ok(IpcResponse::Error { message })) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": false,
+                        "service": "governance-sidecar",
+                        "error": message,
+                    })
+                );
+                std::process::exit(1);
+            }
+            Ok(Ok(_)) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": false,
+                        "service": "governance-sidecar",
+                        "error": "unexpected_ipc_response",
+                    })
+                );
+                std::process::exit(1);
+            }
+            Ok(Err(err)) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": false,
+                        "service": "governance-sidecar",
+                        "error": err.to_string(),
+                    })
+                );
+                std::process::exit(1);
+            }
+            Err(_) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "ready": false,
+                        "service": "governance-sidecar",
+                        "error": "health_check_timeout",
+                    })
+                );
+                std::process::exit(1);
             }
         }
     }

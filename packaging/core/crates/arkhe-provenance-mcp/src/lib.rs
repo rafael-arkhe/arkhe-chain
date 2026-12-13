@@ -228,48 +228,42 @@ pub fn router(pool: Option<PgPool>) -> Router {
 }
 
 pub fn router_with(state: AppState) -> Router {
-    let metrics = Arc::clone(&state.cloud.metrics);
-    arkhe_platform::telemetry::http::instrument_layers(
-        Router::new()
-            .route("/health", get(health))
-            .route("/readyz", get(cloud::readyz))
-            .route("/metrics", get(cloud::metrics_http))
-            .route("/v1/verify", post(verify_http))
-            .route(
-                "/v1/auth/keys",
-                post(api_keys::create_api_key_http).get(api_keys::list_api_keys_http),
-            )
-            .route(
-                "/v1/auth/keys/{id}/rotate",
-                post(api_keys::rotate_api_key_http),
-            )
-            .route("/v1/auth/keys/{id}", delete(api_keys::revoke_api_key_http))
-            .route("/v1/auth/revoke", post(cloud::revoke_token_http))
-            .route("/v1/billing/plans", get(billing_api::billing_plans_http))
-            .route(
-                "/v1/billing/account",
-                get(billing_api::billing_account_http),
-            )
-            .route(
-                "/v1/billing/checkout-sessions",
-                post(billing_api::create_checkout_session_http),
-            )
-            .route(
-                "/v1/billing/portal-sessions",
-                post(billing_api::create_portal_session_http),
-            )
-            .route("/v1/billing/portal", get(cloud::billing_portal_http))
-            .route(
-                "/v1/billing/webhooks/stripe",
-                post(cloud::stripe_webhook_http),
-            )
-            .layer(axum::middleware::from_fn(cloud::http_trace_middleware))
-            .layer(axum::middleware::from_fn_with_state(
-                metrics,
-                cloud::http_metrics_middleware,
-            ))
-            .with_state(state),
-    )
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/readyz", get(cloud::readyz))
+        .route("/metrics", get(cloud::metrics_http))
+        .route("/v1/verify", post(verify_http))
+        .route(
+            "/v1/auth/keys",
+            post(api_keys::create_api_key_http).get(api_keys::list_api_keys_http),
+        )
+        .route(
+            "/v1/auth/keys/{id}/rotate",
+            post(api_keys::rotate_api_key_http),
+        )
+        .route("/v1/auth/keys/{id}", delete(api_keys::revoke_api_key_http))
+        .route("/v1/auth/revoke", post(cloud::revoke_token_http))
+        .route("/v1/billing/plans", get(billing_api::billing_plans_http))
+        .route(
+            "/v1/billing/account",
+            get(billing_api::billing_account_http),
+        )
+        .route(
+            "/v1/billing/checkout-sessions",
+            post(billing_api::create_checkout_session_http),
+        )
+        .route(
+            "/v1/billing/portal-sessions",
+            post(billing_api::create_portal_session_http),
+        )
+        .route("/v1/billing/portal", get(cloud::billing_portal_http))
+        .route(
+            "/v1/billing/webhooks/stripe",
+            post(cloud::stripe_webhook_http),
+        )
+        .layer(axum::middleware::from_fn(cloud::http_trace_middleware))
+        .with_state(state);
+    arkhe_observability::apply_http_metrics_layer(app, "arkhe-verify")
 }
 
 #[derive(Debug, Deserialize)]
@@ -2058,6 +2052,9 @@ mod tests {
             tm.contains("arkhe_stripe_webhooks_total{status=\"accepted\"} 1"),
             "{tm}"
         );
+        assert!(tm.contains("http_requests_total"), "{tm}");
+        assert!(tm.contains("http_request_duration_seconds_bucket"), "{tm}");
+        assert!(tm.contains("service=\"arkhe-verify\""), "{tm}");
 
         let _ = std::fs::remove_dir_all(dir);
     }

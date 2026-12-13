@@ -14,6 +14,7 @@ members = [
   "barrier/arkhe-barrier",
   "state/arkhe-state",
   "probes/arkhe-probes",
+  "probes/arkhe-observability",
 
   # Evidence & Provenance (AKG-MMR-v2 + WormGraph + Memory)
   "evidence/arkhe-wormgraph",
@@ -112,7 +113,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 # Internal canonical & layer crates
-arkhe-telemetry = { path = "orchestration/arkhe-telemetry" }
+arkhe-observability = { path = "probes/arkhe-observability" }
 arkhe-p2p-guard = { path = "kernel/arkhe-p2p-guard" }
 arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }

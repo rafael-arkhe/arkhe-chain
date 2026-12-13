@@ -35,6 +35,7 @@ pub enum KillSwitchCommand {
     Engage { reason: String },
     Disengage { reason: String },
     Status,
+    Health,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -384,7 +385,7 @@ async fn handle_peer(
                 },
             }
         }
-        Ok(KillSwitchCommand::Status) => match controller.state() {
+        Ok(KillSwitchCommand::Status) | Ok(KillSwitchCommand::Health) => match controller.state() {
             Ok(state) => KillSwitchResponse {
                 ok: true,
                 engaged: state.engaged,

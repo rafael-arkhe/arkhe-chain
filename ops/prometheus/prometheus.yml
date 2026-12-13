@@ -2,15 +2,15 @@ global:
   scrape_interval: 15s
   evaluation_interval: 15s
 
-rule_files:
-  - /etc/prometheus/slo-rules.yml
-  - rules/slo-recording.yml
-  - rules/slo-alerts.yml
-
 alerting:
   alertmanagers:
     - static_configs:
         - targets: ["alertmanager:9093"]
+
+rule_files:
+  - slo-rules.yml
+  - rules/slo-recording-rules.yml
+  - rules/slo-burn-rate-alerts.yml
 
 scrape_configs:
   - job_name: otel-collector
@@ -23,75 +23,105 @@ scrape_configs:
       - targets: ["otel-collector:8889"]
 
   # --- Serviços Tier-1 instrumentados (legacy direct scrape kept during migration) ---
-  - job_name: arkhe
+  - job_name: arkhe-verify
     metrics_path: /metrics
     static_configs:
       - targets: ["mcp:8787"]
         labels:
+          service: arkhe-verify
           tier: tier1
 
   - job_name: arkhe-runtime
     metrics_path: /metrics
     static_configs:
-      - targets: ["runtime:8080"]
+      - targets: ["arkhe-runtime:8080"]
         labels:
+          service: arkhe-runtime
           tier: tier1
 
   - job_name: arkhe-billing-api
     metrics_path: /metrics
     static_configs:
-      - targets: ["billing-api:8081"]
+      - targets: ["arkhe-billing-api:8085"]
         labels:
-          tier: tier1
-
-  - job_name: arkhe-verify
-    metrics_path: /metrics
-    static_configs:
-      - targets: ["verify:8080"]
-        labels:
+          service: arkhe-billing-api
           tier: tier1
 
   - job_name: arkhe-ask
     metrics_path: /metrics
     static_configs:
-      - targets: ["ask:3000"]
+      - targets: ["arkhe-ask:3000"]
         labels:
+          service: arkhe-ask
           tier: tier1
 
   - job_name: l4-governance-gateway
     metrics_path: /metrics
     static_configs:
-      - targets: ["l4-governance-gateway:8082"]
+      - targets: ["l4-governance-gateway:8091"]
         labels:
+          service: l4-governance-gateway
           tier: tier1
 
-  # --- Serviços HTTP adicionais e coletor OTel ---
+  - job_name: omninode
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["omninode:9101"]
+        labels:
+          service: omninode
+
+  - job_name: hyperspace-node
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["hyperspace-node:9102"]
+        labels:
+          service: hyperspace-node
+
   - job_name: arkhe-license-issuer
     metrics_path: /metrics
     static_configs:
       - targets: ["arkhe-license-issuer:8790"]
+        labels:
+          service: arkhe-license-issuer
 
-  - job_name: solana-arkhe-provenance-mcp
+  - job_name: arkhe-solana-provenance-mcp
     metrics_path: /metrics
     static_configs:
-      - targets: ["solana-arkhe-provenance-mcp:8080"]
+      - targets: ["arkhe-solana-provenance-mcp:8080"]
+        labels:
+          service: arkhe-solana-provenance-mcp
 
-  - job_name: arkhe-provenance-mcp
+  - job_name: arkhe-preflight
     metrics_path: /metrics
     static_configs:
-      - targets: ["arkhe-provenance-mcp:8080"]
+      - targets: ["arkhe-preflight:4000"]
+        labels:
+          service: arkhe-preflight
+
+  - job_name: arkhe-melodic-lab
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["arkhe-melodic-lab:4001"]
+        labels:
+          service: arkhe-melodic-lab
 
   - job_name: arkhe-os-core
     metrics_path: /metrics
     static_configs:
       - targets: ["arkhe-os-core:8080"]
+        labels:
+          service: arkhe-os-core
 
   - job_name: arkhe-ai-mcp
     metrics_path: /metrics
     static_configs:
       - targets: ["arkhe-ai-mcp:8081"]
+        labels:
+          service: arkhe-ai-mcp
 
-  - job_name: otel-collector
+  - job_name: arkhe-evidence-service
     metrics_path: /metrics
     static_configs:
-      - targets: ["otel-collector:8888", "otel-collector:8889"]
+      - targets: ["arkhe-evidence-service:9103"]
+        labels:
+          service: arkhe-evidence-service
