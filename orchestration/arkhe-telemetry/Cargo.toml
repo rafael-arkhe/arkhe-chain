@@ -1,5 +1,5 @@
 [package]
-name = "arkhe-orchestration-telemetry"
+name = "arkhe-telemetry"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,6 +7,7 @@ description = "Módulo local de telemetria (OpenTelemetry OTLP, logs JSON e mét
 
 [features]
 default = []
+axum = ["http"]
 http = [
     "dep:axum",
     "dep:axum-prometheus",
