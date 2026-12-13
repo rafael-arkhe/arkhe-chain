@@ -358,7 +358,12 @@ async fn run() -> Result<(), String> {
                 supervisor.trigger_shutdown();
                 break;
             }
-            res = daemon.process_one(unix_now()) => {
+            res = async {
+                let start = Instant::now();
+                let out = daemon.process_one(unix_now()).await;
+                (out, start.elapsed())
+            } => {
+                let (res, elapsed) = res;
                 match res {
                     Ok(ProcessOutcome::Idle) => {
                         dispatch_lease.beat();
@@ -368,16 +373,17 @@ async fn run() -> Result<(), String> {
                     Ok(outcome) => {
                         dispatch_lease.beat();
                         touch_heartbeat(heartbeat_file.as_deref());
-                        arkhe_telemetry::record_rpc_duration(
-                            "process_job",
-                            arkhe_telemetry::rpc_status(true),
-                            dispatch_start.elapsed(),
-                        );
+                        let status = arkhe_telemetry::rpc_status(!matches!(
+                            outcome,
+                            ProcessOutcome::Uncertain { .. }
+                        ));
+                        arkhe_telemetry::record_rpc_duration("process_job", status, elapsed);
                         arkhe_telemetry::meter("arkhe-broker-daemon")
                             .u64_counter("broker.jobs.processed")
                             .with_description("Total broker jobs processed by status")
                             .build()
-                            .add(1, &[KeyValue::new("rpc.status", "ok")]);
+                            .add(1, &[KeyValue::new("rpc.status", status)]);
+                        let _ = dispatch_start;
                         tracing::info!(
                             event = "job_processed",
                             outcome = ?outcome,
@@ -389,7 +395,7 @@ async fn run() -> Result<(), String> {
                         arkhe_telemetry::record_rpc_duration(
                             "process_job",
                             arkhe_telemetry::rpc_status(false),
-                            dispatch_start.elapsed(),
+                            elapsed,
                         );
                         arkhe_telemetry::meter("arkhe-broker-daemon")
                             .u64_counter("broker.jobs.processed")

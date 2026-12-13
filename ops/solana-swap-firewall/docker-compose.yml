@@ -62,7 +62,7 @@ services:
     command: ["--config=/etc/otelcol/config.yaml"]
     mem_limit: 320m
     volumes:
-      - ./otel-collector.yaml:/etc/otelcol/config.yaml:ro
+      - ../prometheus/otel-collector.yaml:/etc/otelcol/config.yaml:ro
     networks:
       - arkhe-firewall
 

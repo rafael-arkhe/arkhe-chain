@@ -120,7 +120,7 @@ services:
     command: ["--config=/etc/otelcol/config.yaml"]
     mem_limit: 320m
     volumes:
-      - ./telemetry/collector.yaml:/etc/otelcol/config.yaml:ro
+      - ../prometheus/otel-collector.yaml:/etc/otelcol/config.yaml:ro
     ports:
       - "127.0.0.1:${ARKHE_JOBPLAN_OTLP_PORT:-54318}:4318"
 

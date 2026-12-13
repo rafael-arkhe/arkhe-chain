@@ -12,6 +12,7 @@ arkhe-crypto.workspace = true
 arkhe-afir.workspace = true
 arkhe-hyperspace-sdk.workspace = true
 arkhe-p2p-guard.workspace = true
+arkhe-sp1-prover.workspace = true
 ed25519-dalek.workspace = true
 opentelemetry.workspace = true
 hex.workspace = true
@@ -23,5 +24,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 ed25519-dalek.workspace = true
 rand.workspace = true

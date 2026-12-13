@@ -82,3 +82,7 @@ jobs:
         run: |
           set -euo pipefail
           otelcol-contrib validate --config=ops/prometheus/otel-collector.yaml
+
+      - name: Verify telemetry dependency boundaries
+        shell: bash
+        run: python3 scripts/check_telemetry_deps.py

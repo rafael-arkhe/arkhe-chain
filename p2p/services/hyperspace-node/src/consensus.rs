@@ -525,6 +525,12 @@ impl MysticetiConsensusEngine {
         Ok(proposal_id)
     }
 
+    /// Starts the authenticated TCP listener for the Hyperspace node at `bind_addr`.
+    pub async fn start(&self, bind_addr: SocketAddr) -> Result<(), P2pError> {
+        let health = HyperspaceHealthMonitor::new(self);
+        self.start_with_health(bind_addr, &health).await
+    }
+
     /// Inicia o listener TCP autenticado do Hyperspace Node atualizando o [`HyperspaceHealthMonitor`].
     pub async fn start_with_health(
         &self,

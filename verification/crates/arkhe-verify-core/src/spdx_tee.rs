@@ -7,12 +7,12 @@
 //! strictness via `arkhe_tee::TdxVerifier` and `enforce_strict_collateral`,
 //! and DCAP quote authenticity without disclosing raw SBOM or artifact bytes.
 
+#[cfg(feature = "tee-tdx")]
+use arkhe_core::formal_proof::{TeeCollateralPolicy, TeeMeasurementPin};
 use arkhe_core::{
     formal_proof::{LicensePolicy, TeeLicenseConfig, TeeSpdxReceipt, CHECKER_SPDX_V2_TEE},
     Digest32,
 };
-#[cfg(feature = "tee-tdx")]
-use arkhe_core::formal_proof::{TeeCollateralPolicy, TeeMeasurementPin};
 
 #[cfg(feature = "tee-tdx")]
 use arkhe_tee::{
@@ -318,11 +318,7 @@ mod tests {
     use arkhe_core::formal_proof::{TeeSpdxCollateral, TeeSpdxPublicInputs};
     use std::collections::{BTreeMap, BTreeSet};
 
-    fn build_tdx_v4_quote(
-        mr_td: [u8; 48],
-        rtmrs: [[u8; 48]; 4],
-        report_data: [u8; 64],
-    ) -> Vec<u8> {
+    fn build_tdx_v4_quote(mr_td: [u8; 48], rtmrs: [[u8; 48]; 4], report_data: [u8; 64]) -> Vec<u8> {
         let mut out = Vec::with_capacity(1100);
         out.extend_from_slice(&4u16.to_le_bytes());
         out.extend_from_slice(&2u16.to_le_bytes());
@@ -413,6 +409,7 @@ mod tests {
             }),
             trusted_sbom_issuers: BTreeMap::new(),
             sbom_issuer_threshold: 1,
+            sigstore_oidc_policy: None,
         };
         let pub_in = TeeSpdxPublicInputs {
             checker: CHECKER_TEE.into(),
@@ -490,32 +487,40 @@ mod tests {
         let wrong_mrtd = [0xbbu8; 48];
         let rd = tee_report_data_for_journal(receipt.journal_digest);
         bad_mrtd_receipt.tdx_quote_hex = hex::encode(build_tdx_v4_quote(wrong_mrtd, rtmrs, rd));
-        assert!(verify_spdx_tee_receipt_with(&bad_mrtd_receipt, &policy, mock_ok_dcap)
-            .unwrap_err()
-            .contains("MRTD/RTMR"));
+        assert!(
+            verify_spdx_tee_receipt_with(&bad_mrtd_receipt, &policy, mock_ok_dcap)
+                .unwrap_err()
+                .contains("MRTD/RTMR")
+        );
 
         // 4. Unpinned RTMR2 is rejected.
         let mut bad_rtmr_receipt = receipt.clone();
         let mut wrong_rtmrs = rtmrs;
         wrong_rtmrs[2][0] ^= 0xff;
         bad_rtmr_receipt.tdx_quote_hex = hex::encode(build_tdx_v4_quote(mr_td, wrong_rtmrs, rd));
-        assert!(verify_spdx_tee_receipt_with(&bad_rtmr_receipt, &policy, mock_ok_dcap)
-            .unwrap_err()
-            .contains("MRTD/RTMR"));
+        assert!(
+            verify_spdx_tee_receipt_with(&bad_rtmr_receipt, &policy, mock_ok_dcap)
+                .unwrap_err()
+                .contains("MRTD/RTMR")
+        );
 
         // 5. Expired/stale collateral (age > 3600s TTL) is rejected.
         let mut stale_receipt = receipt.clone();
         stale_receipt.verified_at_unix_secs = 1_797_156_900 + 7200;
-        assert!(verify_spdx_tee_receipt_with(&stale_receipt, &policy, mock_ok_dcap)
-            .unwrap_err()
-            .contains("TTL"));
+        assert!(
+            verify_spdx_tee_receipt_with(&stale_receipt, &policy, mock_ok_dcap)
+                .unwrap_err()
+                .contains("TTL")
+        );
 
         // 6. Degraded local-cache collateral (pccs_url: None) is rejected under StrictLivePccs.
         let mut degraded_receipt = receipt.clone();
         degraded_receipt.collateral.as_mut().unwrap().pccs_url = None;
-        assert!(verify_spdx_tee_receipt_with(&degraded_receipt, &policy, mock_ok_dcap)
-            .unwrap_err()
-            .contains("degraded"));
+        assert!(
+            verify_spdx_tee_receipt_with(&degraded_receipt, &policy, mock_ok_dcap)
+                .unwrap_err()
+                .contains("degraded")
+        );
 
         // 7. Disallowed TCB status (Revoked) is rejected.
         let err = verify_spdx_tee_receipt_with(&receipt, &policy, |v, q, c, n, p| {

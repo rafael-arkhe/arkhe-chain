@@ -19,19 +19,52 @@ fn describe_ask_metrics() {
             "arkhe_outbox_pending_rows",
             "Number of unrelayed rows currently pending in ask_verified_outbox"
         );
+        metrics::describe_gauge!(
+            "arkhe_ask_outbox_pending_rows",
+            "Number of unrelayed rows currently pending in ask_verified_outbox"
+        );
         metrics::describe_counter!(
             "arkhe_outbox_worker_retries_total",
             "Total Kafka outbox worker retry attempts by stage"
         );
+        metrics::describe_counter!(
+            "arkhe_ask_worker_retries_total",
+            "Total Kafka outbox worker retry attempts by phase"
+        );
         metrics::describe_gauge!(
             "arkhe_kafka_consumer_offset_lag",
-            "Kafka consumer offset lag between partition high watermark and durable cursor"
+            "Aggregate Kafka consumer offset lag across all partitions"
+        );
+        metrics::describe_gauge!(
+            "arkhe_ask_kafka_offset_lag",
+            "Aggregate Kafka consumer offset lag across all partitions"
+        );
+        metrics::describe_gauge!(
+            "arkhe_kafka_consumer_partition_offset_lag",
+            "Per-partition Kafka consumer offset lag between high watermark and durable cursor"
+        );
+        metrics::describe_counter!(
+            "arkhe_kafka_dlq_published_total",
+            "Total poison-pill Kafka records published to the dead-letter topic by reason"
+        );
+        metrics::describe_gauge!(
+            "arkhe_db_pool_connections",
+            "Current PostgreSQL connection pool size by pool role and state"
+        );
+        metrics::describe_counter!(
+            "arkhe_kafka_poison_pills_total",
+            "Total Kafka poison-pill records quarantined by permanent error reason"
+        );
+        metrics::describe_gauge!(
+            "arkhe_kafka_quarantine_rows",
+            "Current number of quarantined Kafka records in ask_kafka_quarantine"
         );
     });
 }
 
 pub fn record_outbox_pending_rows(pending: u64) {
     metrics::gauge!("arkhe_outbox_pending_rows").set(pending as f64);
+    metrics::gauge!("arkhe_ask_outbox_pending_rows").set(pending as f64);
     arkhe_telemetry::meter("arkhe-ask")
         .u64_gauge("arkhe.outbox.pending_rows")
         .with_description("Number of unrelayed rows currently pending in ask_verified_outbox")
@@ -41,6 +74,7 @@ pub fn record_outbox_pending_rows(pending: u64) {
 
 pub fn record_outbox_worker_retry(stage: &'static str) {
     metrics::counter!("arkhe_outbox_worker_retries_total", "stage" => stage).increment(1);
+    metrics::counter!("arkhe_ask_worker_retries_total", "phase" => stage).increment(1);
     arkhe_telemetry::meter("arkhe-ask")
         .u64_counter("arkhe.outbox.worker_retries")
         .with_description("Total Kafka outbox worker retry attempts by stage")
@@ -50,6 +84,7 @@ pub fn record_outbox_worker_retry(stage: &'static str) {
 
 pub fn record_kafka_consumer_offset_lag(lag: u64) {
     metrics::gauge!("arkhe_kafka_consumer_offset_lag").set(lag as f64);
+    metrics::gauge!("arkhe_ask_kafka_offset_lag").set(lag as f64);
     arkhe_telemetry::meter("arkhe-ask")
         .u64_gauge("arkhe.kafka.consumer_offset_lag")
         .with_description(

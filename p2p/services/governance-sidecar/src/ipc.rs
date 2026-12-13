@@ -11,6 +11,7 @@ use arkhe_metacognition::{
 };
 use arkhe_openclaw::{
     BftVote, GovernanceExecutionPermit, HumanQuorumAttestation, SelfImprovementProposal,
+    SignedGovernanceEnvelope,
 };
 use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,8 @@ pub enum IpcRequest {
         constraint_outcomes: BTreeMap<String, VerificationOutcome>,
         #[serde(default)]
         evidence_bundle: Option<RsiEvidenceBundle>,
+        #[serde(default)]
+        evaluation_receipt: Option<Box<EvaluationReceipt>>,
     },
     RecordRollback {
         runtime_id: String,
@@ -192,18 +195,31 @@ pub async fn dispatch_request(
             profile,
             constraint_outcomes,
             evidence_bundle,
-        } => match guard.evaluate_gate(
-            &runtime_id,
-            &checkpoint_digest,
-            &profile,
-            &constraint_outcomes,
-            evidence_bundle.as_ref(),
-        ) {
-            Ok(lease) => IpcResponse::GateLease { lease },
-            Err(err) => IpcResponse::Error {
-                message: err.to_string(),
-            },
-        },
+            evaluation_receipt,
+        } => {
+            let result = if let Some(receipt) = evaluation_receipt.as_deref() {
+                guard.evaluate_gate_attested(
+                    &runtime_id,
+                    &checkpoint_digest,
+                    receipt,
+                    evidence_bundle.as_ref(),
+                )
+            } else {
+                guard.evaluate_gate(
+                    &runtime_id,
+                    &checkpoint_digest,
+                    &profile,
+                    &constraint_outcomes,
+                    evidence_bundle.as_ref(),
+                )
+            };
+            match result {
+                Ok(lease) => IpcResponse::GateLease { lease },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
         IpcRequest::RecordRollback {
             runtime_id,
             checkpoint_id,

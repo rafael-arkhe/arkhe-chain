@@ -58,6 +58,16 @@ pub const OTLP_METRIC_EXPORT_INTERVAL: Duration = Duration::from_secs(15);
 /// Default bounded timeout for flushing traces and metrics during graceful shutdown.
 pub const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(6);
 
+static RESOLVED_SERVICE_NAME: OnceLock<&'static str> = OnceLock::new();
+
+/// Returns the service name registered during [`init`], or `"arkhe-service"` if unset.
+pub fn resolved_service_name() -> &'static str {
+    RESOLVED_SERVICE_NAME
+        .get()
+        .copied()
+        .unwrap_or("arkhe-service")
+}
+
 /// Guard returned by [`init`] that flushes pending OTLP traces and metrics on
 /// [`TelemetryGuard::shutdown`].
 pub struct TelemetryGuard {
@@ -440,6 +450,8 @@ pub async fn init(service_name: &str, default_filter: &str) -> Result<TelemetryG
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| service_name.to_string());
+    let _ =
+        RESOLVED_SERVICE_NAME.get_or_init(|| Box::leak(resolved_service.clone().into_boxed_str()));
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
     let fmt_layer = JsonLogLayer::new(resolved_service.clone());
@@ -577,6 +589,12 @@ pub mod http {
     /// middleware to an Axum [`Router`].
     pub fn instrument_layers(app: Router) -> Router {
         app.layer(middleware::from_fn(http_span))
+    }
+
+    /// Applies the W3C `traceparent` server span and OTLP HTTP duration middleware without
+    /// registering a `/metrics` route.
+    pub fn trace_layer(app: Router) -> Router {
+        instrument_layers(app)
     }
 
     struct Headers<'a>(&'a axum::http::HeaderMap);
