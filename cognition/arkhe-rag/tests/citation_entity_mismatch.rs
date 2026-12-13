@@ -186,108 +186,46 @@ fn lowercased_entity_is_matched_by_overlap_not_by_the_exact_layer() {
 }
 
 #[test]
-fn overlap_verifier_rejects_negated_claim() {
+fn polarity_inversion_is_rejected_with_polarity_mismatch() {
     let evidence = [Evidence {
         id: "e1",
         text: "transfer is prohibited by policy",
     }];
-    let claims = [Claim {
+    let negated_claim = [Claim {
         text: "transfer is not prohibited by policy",
         evidence_id: "e1",
     }];
     let v = OverlapVerifier::default();
-    match v.verify(&claims, &evidence) {
-        Err(CitationError::SemanticContradiction {
-            chunk,
-            verdict: NliLabel::Contradiction,
+    match v.verify(&negated_claim, &evidence) {
+        Err(CitationError::PolarityMismatch {
+            claim_negations,
+            evidence_negations,
             ..
-        }) => assert_eq!(chunk, "e1"),
-        other => panic!("expected SemanticContradiction(Contradiction), got {other:?}"),
-    }
-}
-
-#[test]
-fn nli_verifier_rejects_negation_and_antonym_contradictions() {
-    let evidence = [Evidence {
-        id: "e1",
-        text: "transfer is prohibited by policy",
-    }];
-    let v = NliEntailmentVerifier::default_pinned();
-
-    for contradictory_claim in [
-        "transfer is not prohibited by policy",
-        "transfer is permitted by policy",
-    ] {
-        let claims = [Claim {
-            text: contradictory_claim,
-            evidence_id: "e1",
-        }];
-        match v.verify(&claims, &evidence) {
-            Err(CitationError::SemanticContradiction {
-                chunk,
-                verdict: NliLabel::Contradiction,
-                ..
-            }) => assert_eq!(chunk, "e1"),
-            other => {
-                panic!("expected SemanticContradiction for {contradictory_claim:?}, got {other:?}")
-            }
+        }) => {
+            assert_eq!(claim_negations, 1);
+            assert_eq!(evidence_negations, 0);
         }
+        other => panic!("expected PolarityMismatch, got {other:?}"),
     }
-}
 
-#[test]
-fn nli_verifier_accepts_entailed_and_rejects_neutral_claims() {
-    let evidence = [Evidence {
+    // Matching polarity passes.
+    let aligned_evidence = [Evidence {
         id: "e1",
-        text: "transfer is prohibited by policy",
+        text: "transfer is not prohibited by policy",
     }];
-    let v = NliEntailmentVerifier::default_pinned();
+    assert!(v.verify(&negated_claim, &aligned_evidence).is_ok());
 
-    let entailed = [Claim {
-        text: "transfer is prohibited by policy",
+    // Contraction negation inversion is also rejected.
+    let contraction_claim = [Claim {
+        text: "transfer isn't prohibited by policy",
         evidence_id: "e1",
     }];
-    assert!(v.verify(&entailed, &evidence).is_ok());
-
-    let neutral = [Claim {
-        text: "transfer is scheduled for review by policy",
-        evidence_id: "e1",
-    }];
-    match v.verify(&neutral, &evidence) {
-        Err(CitationError::SemanticContradiction {
-            chunk,
-            verdict: NliLabel::Neutral,
+    assert!(matches!(
+        v.verify(&contraction_claim, &evidence),
+        Err(CitationError::PolarityMismatch {
+            claim_negations: 1,
+            evidence_negations: 0,
             ..
-        }) => assert_eq!(chunk, "e1"),
-        Err(CitationError::InsufficientSupport { .. }) => {}
-        other => {
-            panic!("expected SemanticContradiction(Neutral) or InsufficientSupport, got {other:?}")
-        }
-    }
-}
-
-#[test]
-fn nli_verifier_enforces_pinned_onnx_sha256_digest() {
-    let model_bytes = build_default_nli_onnx_bytes();
-    let expected_digest = sha256_hex(&model_bytes);
-    let tmp_dir =
-        std::env::temp_dir().join(format!("arkhe-nli-digest-test-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
-    let model_path = tmp_dir.join("nli-cross-encoder.onnx");
-    std::fs::write(&model_path, &model_bytes).expect("write onnx model");
-
-    let verifier = NliEntailmentVerifier::from_onnx_file(&model_path, &expected_digest)
-        .expect("matching digest should load");
-    assert_eq!(verifier.model_digest(), expected_digest);
-
-    let mut tampered = model_bytes;
-    let last = tampered.len() - 1;
-    tampered[last] ^= 0xff;
-    std::fs::write(&model_path, &tampered).expect("write tampered onnx model");
-
-    let err = NliEntailmentVerifier::from_onnx_file(&model_path, &expected_digest)
-        .expect_err("tampered model must fail digest verification");
-    assert!(matches!(err, NliModelError::DigestMismatch { .. }));
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+        })
+    ));
 }

@@ -4,4 +4,6 @@ pub mod fetcher;
 
 pub use chunker::{ModelWeightChunk, TransformerBlockChunker};
 pub use cid::{CidV1, MultihashBlake3};
-pub use fetcher::{ContentAddressedFetcher, MockLibp2pFetcher};
+#[cfg(any(test, feature = "mock-fetcher"))]
+pub use fetcher::MockLibp2pFetcher;
+pub use fetcher::{BlossomHttpFetcher, ContentAddressedFetcher, FetchError};

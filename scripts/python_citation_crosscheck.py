@@ -12,10 +12,31 @@ from pathlib import Path
 
 from blake3_reference import b3
 
-CAPITAL_STOPS=set("The This That These Those However Therefore In On At For But And Or A An It We They He She I You If When While Although Because Since After Before During As By Of To With From Not No Yes".split())
-WORD_STOPS=set("the a an is are was were be been being of to in on at for with by from as and or but not no if then than that this it its we they he she i you his her their our your my me us them him".split())
+CAPITAL_STOPS=set("The This That These Those However Therefore In On At For But And Or A An It We They He She I You If When While Although Because Since After Before During As By Of To With From Yes".split())
+WORD_STOPS=set("the a an is are was were be been being of to in on at for with by from as and or but if then than that this it its we they he she i you his her their our your my me us them him".split())
+NEGATION_TOKENS=set("not no never neither nor none nothing nowhere without cannot".split())
+CONTRACTION_NEGATION_STEMS=set("isn aren wasn weren don doesn didn hasn haven hadn won wouldn couldn shouldn mustn can".split())
 TOKEN=re.compile(r"-?[0-9]+(?:[.,][0-9]+)*|[A-Za-z_][A-Za-z0-9_]*")
+POLARITY_TOKEN=re.compile(r"-?[0-9]+(?:[.,][0-9]+)*|[A-Za-z_][A-Za-z0-9_]*|.")
 ID=re.compile(r"[A-Za-z0-9_.:-]+\Z")
+
+
+def count_negations(text):
+    tokens=POLARITY_TOKEN.findall(text)
+    count=0
+    i=0
+    while i<len(tokens):
+        tok=tokens[i]
+        if tok and (tok[0].isalpha() or tok[0]=="_"):
+            lower=tok.lower()
+            if lower in NEGATION_TOKENS:
+                count+=1
+            elif (i+2<len(tokens) and lower in CONTRACTION_NEGATION_STEMS
+                  and tokens[i+1]=="'" and tokens[i+2].lower()=="t"):
+                count+=1
+                i+=2
+        i+=1
+    return count
 
 
 class UnsupportedProfile(ValueError): pass
@@ -45,6 +66,12 @@ def lexical(claim, evidence):
         if entity and token not in source:
             return {"status":"FAIL_LEXICAL","error_kind":"EntityNotInEvidence",
                     "evidence_id":ref,"entity":token}
+    claim_negations=count_negations(text)
+    evidence_negations=count_negations(source)
+    if claim_negations!=evidence_negations:
+        return {"status":"FAIL_LEXICAL","error_kind":"PolarityMismatch",
+                "evidence_id":ref,"claim_negations":claim_negations,
+                "evidence_negations":evidence_negations}
     def words(value):
         return {t.lower() for t in TOKEN.findall(value) if (t[0].isalpha() or t[0]=="_") and t.lower() not in WORD_STOPS}
     left,right=words(text),words(source)
@@ -68,6 +95,10 @@ def matches_native(expected, observed, claim):
     if kind=="EntityNotInEvidence":
         return reason==("EntityNotInEvidence { entity: "+json.dumps(expected["entity"])+
                         ", chunk: "+json.dumps(expected["evidence_id"])+" }")
+    if kind=="PolarityMismatch":
+        return reason==("PolarityMismatch { claim: "+json.dumps(claim["text"])+
+                        ", claim_negations: "+str(expected["claim_negations"])+
+                        ", evidence_negations: "+str(expected["evidence_negations"])+" }")
     if kind=="InsufficientSupport":
         match=re.fullmatch(r'InsufficientSupport \{ claim: ("(?:[^"\\]|\\.)*"), score: ([0-9.eE+-]+) \}',reason)
         return bool(match and json.loads(match[1])==claim["text"] and float(match[2])==expected["jaccard_score"])

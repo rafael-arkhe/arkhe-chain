@@ -48,6 +48,7 @@ pub mod solana_swap_gateway;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_upstream;
 pub mod task_admission;
+pub mod telemetry;
 
 pub struct Runtime<R: PolicyResolver> {
     pub gate: ContainmentGate<R>,

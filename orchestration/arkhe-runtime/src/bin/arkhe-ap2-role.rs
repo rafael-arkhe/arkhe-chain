@@ -117,7 +117,11 @@ async fn run(cli: Cli) -> Result<(), String> {
         .unwrap_or_else(|| "arkhe-ap2-role-1".to_string());
     let config_path = cli
         .config
-        .or_else(|| std::env::var("ARKHE_AP2_ROLE_CONFIG").ok().map(PathBuf::from))
+        .or_else(|| {
+            std::env::var("ARKHE_AP2_ROLE_CONFIG")
+                .ok()
+                .map(PathBuf::from)
+        })
         .ok_or_else(|| "--config or ARKHE_AP2_ROLE_CONFIG is required".to_string())?;
     let keys_dir = cli.keys_dir.or_else(|| {
         std::env::var("ARKHE_AP2_ROLE_KEYS_DIR")
@@ -136,10 +140,14 @@ async fn run(cli: Cli) -> Result<(), String> {
         },
     };
 
-    let raw_cfg = fs::read_to_string(&config_path)
-        .map_err(|e| format!("failed reading AP2 role config {}: {e}", config_path.display()))?;
-    let cfg_file: Ap2RoleConfigFile = serde_json::from_str(&raw_cfg)
-        .map_err(|e| format!("invalid AP2 role config JSON: {e}"))?;
+    let raw_cfg = fs::read_to_string(&config_path).map_err(|e| {
+        format!(
+            "failed reading AP2 role config {}: {e}",
+            config_path.display()
+        )
+    })?;
+    let cfg_file: Ap2RoleConfigFile =
+        serde_json::from_str(&raw_cfg).map_err(|e| format!("invalid AP2 role config JSON: {e}"))?;
 
     let trusted_issuer_keys = decode_key_map(cfg_file.trusted_issuer_keys, "trusted_issuer_keys")?;
     let trusted_checkout_keys =
@@ -156,9 +164,10 @@ async fn run(cli: Cli) -> Result<(), String> {
         .with_challenge_ttl(challenge_ttl_secs)?,
     );
 
+    let telemetry = arkhe_runtime::telemetry::init("arkhe-ap2-role").await?;
     let role_id = verifier.role_id().to_owned();
     let role_vk_hex = hex::encode(verifier.role_public_key());
-    let app = ap2_role_service_router(verifier);
+    let app = arkhe_runtime::telemetry::instrument_http(ap2_role_service_router(verifier));
 
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
@@ -179,9 +188,13 @@ async fn run(cli: Cli) -> Result<(), String> {
         .unwrap()
     );
 
-    axum::serve(listener, app)
+    let res = axum::serve(listener, app)
         .await
-        .map_err(|e| format!("arkhe-ap2-role server error: {e}"))
+        .map_err(|e| format!("arkhe-ap2-role server error: {e}"));
+    if let Some(guard) = telemetry {
+        let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
+    }
+    res
 }
 
 #[tokio::main]

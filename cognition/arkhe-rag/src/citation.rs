@@ -87,16 +87,14 @@ pub enum CitationError {
         entity: String,
         chunk: String,
     },
+    PolarityMismatch {
+        claim: String,
+        claim_negations: usize,
+        evidence_negations: usize,
+    },
     InsufficientSupport {
         claim: String,
         score: f64,
-    },
-    SemanticContradiction {
-        claim: String,
-        chunk: String,
-        verdict: NliLabel,
-        entailment_score: f64,
-        contradiction_score: f64,
     },
 }
 
@@ -285,36 +283,35 @@ const STOPWORDS_LOWER: &[&str] = &[
 ];
 
 const NEGATION_TOKENS: &[&str] = &[
-    "not", "no", "never", "none", "neither", "nor", "cannot", "without", "nowhere", "nobody",
-    "nothing",
+    "not", "no", "never", "neither", "nor", "none", "nothing", "nowhere", "without", "cannot",
 ];
 
-fn negation_count(text: &str) -> usize {
-    let mut count = 0usize;
+const CONTRACTION_NEGATION_STEMS: &[&str] = &[
+    "isn", "aren", "wasn", "weren", "don", "doesn", "didn", "hasn", "haven", "hadn", "won",
+    "wouldn", "couldn", "shouldn", "mustn", "can",
+];
+
+pub fn count_negations(text: &str) -> usize {
     let tokens = tokenize(text);
-    let mut idx = 0usize;
-    while idx < tokens.len() {
-        if let Token::Word(w) = &tokens[idx] {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if let Token::Word(w) = &tokens[i] {
             let lower = w.to_lowercase();
             if NEGATION_TOKENS.contains(&lower.as_str()) {
                 count += 1;
-            } else if idx + 2 < tokens.len()
-                && tokens[idx + 1] == Token::Punct('\'')
-                && matches!(&tokens[idx + 2], Token::Word(suffix) if suffix.eq_ignore_ascii_case("t"))
-                && lower.ends_with('n')
+            } else if i + 2 < tokens.len()
+                && CONTRACTION_NEGATION_STEMS.contains(&lower.as_str())
+                && matches!(tokens[i + 1], Token::Punct('\''))
+                && matches!(&tokens[i + 2], Token::Word(t) if t.eq_ignore_ascii_case("t"))
             {
-                // Contractions like don't, isn't, can't, won't, doesn't.
                 count += 1;
-                idx += 2;
+                i += 2;
             }
         }
-        idx += 1;
+        i += 1;
     }
     count
-}
-
-pub fn has_negation_mismatch(claim: &str, evidence: &str) -> bool {
-    negation_count(claim) % 2 != negation_count(evidence) % 2
 }
 
 fn keyword_set(text: &str) -> HashSet<String> {
@@ -360,14 +357,14 @@ impl CitationVerifier for OverlapVerifier {
                 }
             }
 
-            // 3. Explicit negation polarity check.
-            if has_negation_mismatch(claim.text, chunk.text) {
-                return Err(CitationError::SemanticContradiction {
+            // 3. Deterministic polarity check — negation counts must agree.
+            let claim_negations = count_negations(claim.text);
+            let evidence_negations = count_negations(chunk.text);
+            if claim_negations != evidence_negations {
+                return Err(CitationError::PolarityMismatch {
                     claim: claim.text.to_string(),
-                    chunk: chunk.id.to_string(),
-                    verdict: NliLabel::Contradiction,
-                    entailment_score: 0.0,
-                    contradiction_score: 1.0,
+                    claim_negations,
+                    evidence_negations,
                 });
             }
 

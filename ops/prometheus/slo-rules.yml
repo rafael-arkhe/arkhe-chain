@@ -1,0 +1,217 @@
+groups:
+  - name: arkhe_slo_recording_rules
+    interval: 30s
+    rules:
+      # HTTP availability error ratios across multi-window burn-rate windows
+      - record: arkhe:http_request_error_ratio:rate5m
+        expr: |
+          (
+            sum by (service_name) (rate(http_server_request_duration_seconds_count{http_response_status_code=~"5.."}[5m]))
+            or
+            sum by (service_name) (rate(http_server_request_duration_seconds_count[5m])) * 0
+          )
+          /
+          clamp_min(sum by (service_name) (rate(http_server_request_duration_seconds_count[5m])), 1e-9)
+
+      - record: arkhe:http_request_error_ratio:rate30m
+        expr: |
+          (
+            sum by (service_name) (rate(http_server_request_duration_seconds_count{http_response_status_code=~"5.."}[30m]))
+            or
+            sum by (service_name) (rate(http_server_request_duration_seconds_count[30m])) * 0
+          )
+          /
+          clamp_min(sum by (service_name) (rate(http_server_request_duration_seconds_count[30m])), 1e-9)
+
+      - record: arkhe:http_request_error_ratio:rate1h
+        expr: |
+          (
+            sum by (service_name) (rate(http_server_request_duration_seconds_count{http_response_status_code=~"5.."}[1h]))
+            or
+            sum by (service_name) (rate(http_server_request_duration_seconds_count[1h])) * 0
+          )
+          /
+          clamp_min(sum by (service_name) (rate(http_server_request_duration_seconds_count[1h])), 1e-9)
+
+      - record: arkhe:http_request_error_ratio:rate2h
+        expr: |
+          (
+            sum by (service_name) (rate(http_server_request_duration_seconds_count{http_response_status_code=~"5.."}[2h]))
+            or
+            sum by (service_name) (rate(http_server_request_duration_seconds_count[2h])) * 0
+          )
+          /
+          clamp_min(sum by (service_name) (rate(http_server_request_duration_seconds_count[2h])), 1e-9)
+
+      - record: arkhe:http_request_error_ratio:rate6h
+        expr: |
+          (
+            sum by (service_name) (rate(http_server_request_duration_seconds_count{http_response_status_code=~"5.."}[6h]))
+            or
+            sum by (service_name) (rate(http_server_request_duration_seconds_count[6h])) * 0
+          )
+          /
+          clamp_min(sum by (service_name) (rate(http_server_request_duration_seconds_count[6h])), 1e-9)
+
+      - record: arkhe:http_request_error_ratio:rate1d
+        expr: |
+          (
+            sum by (service_name) (rate(http_server_request_duration_seconds_count{http_response_status_code=~"5.."}[1d]))
+            or
+            sum by (service_name) (rate(http_server_request_duration_seconds_count[1d])) * 0
+          )
+          /
+          clamp_min(sum by (service_name) (rate(http_server_request_duration_seconds_count[1d])), 1e-9)
+
+      # HTTP latency SLO (250ms threshold) slow-request ratios
+      - record: arkhe:http_request_slow_ratio_250ms:rate5m
+        expr: |
+          1 - (
+            sum by (service_name) (rate(http_server_request_duration_seconds_bucket{le="0.25"}[5m]))
+            /
+            clamp_min(sum by (service_name) (rate(http_server_request_duration_seconds_count[5m])), 1e-9)
+          )
+
+      - record: arkhe:http_request_slow_ratio_250ms:rate30m
+        expr: |
+          1 - (
+            sum by (service_name) (rate(http_server_request_duration_seconds_bucket{le="0.25"}[30m]))
+            /
+            clamp_min(sum by (service_name) (rate(http_server_request_duration_seconds_count[30m])), 1e-9)
+          )
+
+      - record: arkhe:http_request_slow_ratio_250ms:rate1h
+        expr: |
+          1 - (
+            sum by (service_name) (rate(http_server_request_duration_seconds_bucket{le="0.25"}[1h]))
+            /
+            clamp_min(sum by (service_name) (rate(http_server_request_duration_seconds_count[1h])), 1e-9)
+          )
+
+      - record: arkhe:http_request_slow_ratio_250ms:rate6h
+        expr: |
+          1 - (
+            sum by (service_name) (rate(http_server_request_duration_seconds_bucket{le="0.25"}[6h]))
+            /
+            clamp_min(sum by (service_name) (rate(http_server_request_duration_seconds_count[6h])), 1e-9)
+          )
+
+      # TCP / mTLS / Unix-socket RPC error ratios
+      - record: arkhe:rpc_request_error_ratio:rate5m
+        expr: |
+          (
+            sum by (service_name) (rate(rpc_server_duration_seconds_count{rpc_status="error"}[5m]))
+            or
+            sum by (service_name) (rate(rpc_server_duration_seconds_count[5m])) * 0
+          )
+          /
+          clamp_min(sum by (service_name) (rate(rpc_server_duration_seconds_count[5m])), 1e-9)
+
+      - record: arkhe:rpc_request_error_ratio:rate1h
+        expr: |
+          (
+            sum by (service_name) (rate(rpc_server_duration_seconds_count{rpc_status="error"}[1h]))
+            or
+            sum by (service_name) (rate(rpc_server_duration_seconds_count[1h])) * 0
+          )
+          /
+          clamp_min(sum by (service_name) (rate(rpc_server_duration_seconds_count[1h])), 1e-9)
+
+  - name: arkhe_slo_burn_rate_alerts
+    interval: 30s
+    rules:
+      # 99.9% availability SLO (error budget = 0.001): 14.4x burn rate (2% budget in 1h)
+      - alert: ArkheServiceAvailabilityFastBurn
+        expr: |
+          arkhe:http_request_error_ratio:rate5m > (14.4 * 0.001)
+          and
+          arkhe:http_request_error_ratio:rate1h > (14.4 * 0.001)
+        for: 2m
+        labels:
+          severity: critical
+          slo: availability
+          burn_rate: "14.4x"
+          pager: oncall-sre
+        annotations:
+          summary: "High availability SLO burn rate (14.4x) on {{ $labels.service_name }}"
+          description: "Service {{ $labels.service_name }} is burning 99.9% availability error budget at >14.4x across 5m and 1h windows. Inspect histogram trace exemplars on http_server_request_duration_seconds_bucket."
+
+      # 99.9% availability SLO: 6x burn rate (5% budget in 6h)
+      - alert: ArkheServiceAvailabilityMediumBurn
+        expr: |
+          arkhe:http_request_error_ratio:rate30m > (6 * 0.001)
+          and
+          arkhe:http_request_error_ratio:rate6h > (6 * 0.001)
+        for: 5m
+        labels:
+          severity: critical
+          slo: availability
+          burn_rate: "6x"
+          pager: oncall-sre
+        annotations:
+          summary: "Sustained availability SLO burn rate (6x) on {{ $labels.service_name }}"
+          description: "Service {{ $labels.service_name }} is burning 99.9% availability error budget at >6x across 30m and 6h windows."
+
+      # 99.9% availability SLO: 3x burn rate (10% budget in 24h)
+      - alert: ArkheServiceAvailabilitySlowBurn
+        expr: |
+          arkhe:http_request_error_ratio:rate2h > (3 * 0.001)
+          and
+          arkhe:http_request_error_ratio:rate1d > (3 * 0.001)
+        for: 15m
+        labels:
+          severity: warning
+          slo: availability
+          burn_rate: "3x"
+          pager: oncall-sre
+        annotations:
+          summary: "Slow availability SLO burn rate (3x) on {{ $labels.service_name }}"
+          description: "Service {{ $labels.service_name }} is burning 99.9% availability error budget at >3x across 2h and 1d windows."
+
+      # 99% p99 <= 250ms latency SLO (budget = 0.01): 14.4x burn rate
+      - alert: ArkheServiceLatencyFastBurn
+        expr: |
+          arkhe:http_request_slow_ratio_250ms:rate5m > (14.4 * 0.01)
+          and
+          arkhe:http_request_slow_ratio_250ms:rate1h > (14.4 * 0.01)
+        for: 2m
+        labels:
+          severity: critical
+          slo: latency
+          burn_rate: "14.4x"
+          pager: oncall-sre
+        annotations:
+          summary: "High p99 latency SLO burn rate (14.4x) on {{ $labels.service_name }}"
+          description: "Service {{ $labels.service_name }} exceeds 250ms latency budget at >14.4x across 5m and 1h windows. Follow OpenMetrics exemplars to slow OTLP traces."
+
+      # 99% p99 <= 250ms latency SLO: 6x burn rate
+      - alert: ArkheServiceLatencyMediumBurn
+        expr: |
+          arkhe:http_request_slow_ratio_250ms:rate30m > (6 * 0.01)
+          and
+          arkhe:http_request_slow_ratio_250ms:rate6h > (6 * 0.01)
+        for: 5m
+        labels:
+          severity: warning
+          slo: latency
+          burn_rate: "6x"
+          pager: oncall-sre
+        annotations:
+          summary: "Sustained p99 latency SLO burn rate (6x) on {{ $labels.service_name }}"
+          description: "Service {{ $labels.service_name }} exceeds 250ms latency budget at >6x across 30m and 6h windows."
+
+      # TCP / mTLS / Unix-socket RPC 99.9% availability SLO: 14.4x burn rate
+      - alert: ArkheTcpRpcAvailabilityFastBurn
+        expr: |
+          arkhe:rpc_request_error_ratio:rate5m > (14.4 * 0.001)
+          and
+          arkhe:rpc_request_error_ratio:rate1h > (14.4 * 0.001)
+        for: 2m
+        labels:
+          severity: critical
+          slo: rpc-availability
+          burn_rate: "14.4x"
+          pager: oncall-sre
+        annotations:
+          summary: "High TCP/RPC availability SLO burn rate (14.4x) on {{ $labels.service_name }}"
+          description: "RPC service {{ $labels.service_name }} is burning 99.9% availability error budget at >14.4x across 5m and 1h windows."

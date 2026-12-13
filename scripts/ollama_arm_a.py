@@ -73,7 +73,7 @@ def gpu_state():
 
 
 def provider_worker(config, prompt, output_cap, timeout, device_placement="provider-default",
-                    response_format=None, messages=None):
+                    response_format=None, system=None):
     base = local_endpoint(config["base_url"])
     pinned_model(request_json(base, "/api/tags", None, timeout), config)
     options = {"num_predict": output_cap, "temperature": SAMPLING_TEMPERATURE,
@@ -84,18 +84,10 @@ def provider_worker(config, prompt, output_cap, timeout, device_placement="provi
         options["num_gpu"] = 0
     elif device_placement != "provider-default":
         raise ValueError("device_placement must be provider-default or cpu")
-    if messages is not None:
-        if (not isinstance(messages, list) or not messages
-                or any(not isinstance(m, dict) or m.get("role") not in ("system", "user", "assistant")
-                       or not isinstance(m.get("content"), str) for m in messages)):
-            raise ValueError("messages must be a nonempty list of structured chat messages")
-        payload = {"model": config["model"], "messages": messages, "stream": False,
-                   "options": options}
-        route = "/api/chat"
-    else:
-        payload = {"model": config["model"], "prompt": prompt, "stream": False,
-                   "raw": False, "options": options}
-        route = "/api/generate"
+    payload = {"model": config["model"], "prompt": prompt, "stream": False,
+               "raw": False, "options": options}
+    if system is not None:
+        payload["system"] = system
     if response_format is not None:
         payload["format"] = response_format
     result = request_json(base, route, payload, timeout)
@@ -103,11 +95,11 @@ def provider_worker(config, prompt, output_cap, timeout, device_placement="provi
     # attestation that these weights actually performed this request.
     pinned_model(request_json(base, "/api/tags", None, timeout), config)
     return {"provider_response": result, "request_sha256": digest(payload),
-            "sampling": options, "raw_prompt": False, "channel_mode": "chat" if messages is not None else "generate"}
+            "sampling": options, "raw_prompt": False}
 
 
 def generate(config, prompt, broker, *, output_cap=64, require_hard_total_cap=True,
-             device_placement="provider-default", response_format=None, messages=None):
+             device_placement="provider-default", response_format=None, system=None):
     if require_hard_total_cap:
         raise UnsupportedBudget("Ollama adapter cannot pre-enforce prompt+output tokens; strict mode refused")
     local_endpoint(config["base_url"])
@@ -125,8 +117,7 @@ def generate(config, prompt, broker, *, output_cap=64, require_hard_total_cap=Tr
     grant = broker.reserve_tokens(available)
     timeout = broker.remaining_seconds()
     payload = {"config": config, "prompt": prompt, "output_cap": output_cap, "timeout": timeout,
-               "device_placement": device_placement, "response_format": response_format,
-               "messages": messages}
+               "device_placement": device_placement, "response_format": response_format, "system": system}
     try:
         process = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--worker"],
             input=json.dumps(payload, allow_nan=False).encode(), capture_output=True,
