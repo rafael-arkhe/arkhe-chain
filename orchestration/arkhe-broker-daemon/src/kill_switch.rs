@@ -35,6 +35,7 @@ pub enum KillSwitchCommand {
     Engage { reason: String },
     Disengage { reason: String },
     Status,
+    Health,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,13 +174,37 @@ fn unix_now_ns() -> i64 {
         .unwrap_or(0)
 }
 
-/// Bind and serve the restricted Unix domain socket for kill-switch commands.
+/// Bind and serve the restricted Unix domain socket for kill-switch and health commands.
 /// Authenticates every peer exclusively via Linux `SO_PEERCRED` (`peer_cred()`).
 pub async fn serve_unix_socket(
     socket_path: &Path,
     allowed_operator_uids: Vec<u32>,
     controller: Arc<KillSwitchController>,
     driver: Arc<dyn PreemptionDriver>,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    let ctrl_check = Arc::clone(&controller);
+    let registry = Arc::new(
+        arkhe_health::HealthRegistry::new("arkhe-broker-daemon").with_check(
+            arkhe_health::SyncHealthCheck::new("kill_switch", move || ctrl_check.state().is_ok()),
+        ),
+    );
+    serve_unix_socket_with_health(
+        socket_path,
+        allowed_operator_uids,
+        controller,
+        driver,
+        registry,
+    )
+    .await
+}
+
+/// Bind and serve the restricted Unix domain socket with a custom [`arkhe_health::HealthRegistry`].
+pub async fn serve_unix_socket_with_health(
+    socket_path: &Path,
+    allowed_operator_uids: Vec<u32>,
+    controller: Arc<KillSwitchController>,
+    driver: Arc<dyn PreemptionDriver>,
+    health_registry: Arc<arkhe_health::HealthRegistry>,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     if let Some(parent) = socket_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -211,8 +236,9 @@ pub async fn serve_unix_socket(
             let allowed = allowed_operator_uids.clone();
             let ctrl = controller.clone();
             let drv = driver.clone();
+            let health = health_registry.clone();
             tokio::spawn(async move {
-                let _ = handle_peer(stream, &allowed, &ctrl, &*drv).await;
+                let _ = handle_peer(stream, &allowed, &ctrl, &*drv, &health).await;
             });
         }
     });
@@ -224,6 +250,7 @@ async fn handle_peer(
     allowed_operator_uids: &[u32],
     controller: &KillSwitchController,
     driver: &dyn PreemptionDriver,
+    health_registry: &arkhe_health::HealthRegistry,
 ) -> Result<(), String> {
     let cred = stream
         .peer_cred()
@@ -261,7 +288,20 @@ async fn handle_peer(
     }
 
     let operator = AuthenticatedOperator::from_os_peer(uid, pid);
-    let response = match serde_json::from_str::<KillSwitchCommand>(line.trim()) {
+    let parsed = serde_json::from_str::<KillSwitchCommand>(line.trim());
+    if matches!(parsed, Ok(KillSwitchCommand::Health)) {
+        let report = health_registry.readiness().await;
+        let health_resp = arkhe_health::ipc::HealthIpcResponse::from_report(report);
+        let mut out = serde_json::to_vec(&health_resp).map_err(|e| e.to_string())?;
+        out.push(b'\n');
+        writer_half
+            .write_all(&out)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    let response = match parsed {
+        Ok(KillSwitchCommand::Health) => unreachable!(),
         Ok(KillSwitchCommand::Engage { reason }) => {
             match controller.engage_as(&operator, &reason, driver) {
                 Ok((state, preempted)) => KillSwitchResponse {
@@ -364,4 +404,105 @@ pub async fn send_unix_command(
         .await
         .map_err(|e| e.to_string())?;
     serde_json::from_str(line.trim()).map_err(|e| format!("invalid response: {e}"))
+}
+
+/// Consulta estruturada de saúde (`{"command":"health"}`) sobre o socket Unix autenticado.
+pub async fn send_health_probe(
+    socket_path: &Path,
+) -> Result<arkhe_health::ipc::HealthIpcResponse, String> {
+    let mut stream = UnixStream::connect(socket_path)
+        .await
+        .map_err(|e| format!("failed to connect to kill-switch socket: {e}"))?;
+    let mut payload =
+        serde_json::to_vec(&KillSwitchCommand::Health).map_err(|e| e.to_string())?;
+    payload.push(b'\n');
+    stream
+        .write_all(&payload)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .await
+        .map_err(|e| e.to_string())?;
+    serde_json::from_str(line.trim()).map_err(|e| format!("invalid health response: {e}"))
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+    use crate::config::current_effective_uid;
+    use arkhe_barrier::preempt::{PreemptionDriver, PreemptionTarget, TerminationResult};
+    use arkhe_health::heartbeat::{HeartbeatCheck, HeartbeatLease};
+    use std::time::Duration;
+
+    struct DummyPreemptionDriver;
+
+    impl PreemptionDriver for DummyPreemptionDriver {
+        fn terminate(&self, _target: &PreemptionTarget) -> TerminationResult {
+            TerminationResult::Terminated
+        }
+    }
+
+    #[tokio::test]
+    async fn unix_socket_health_probe_reports_ready_and_degraded_on_heartbeat_expiry() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-broker-health-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket_path = dir.join("broker.sock");
+        let db_path = dir.join("kill_switch.db");
+
+        let controller = Arc::new(
+            KillSwitchController::open(&db_path, InitialKillSwitchMode::Open).unwrap(),
+        );
+        let lease = HeartbeatLease::new(Duration::from_millis(60));
+        let ctrl_check = Arc::clone(&controller);
+        let registry = Arc::new(
+            arkhe_health::HealthRegistry::new("arkhe-broker-daemon")
+                .with_check(arkhe_health::SyncHealthCheck::new("kill_switch", move || {
+                    ctrl_check.state().is_ok()
+                }))
+                .with_check(HeartbeatCheck::new("dispatch_loop", lease.clone())),
+        );
+
+        let uid = current_effective_uid().unwrap();
+        let handle = serve_unix_socket_with_health(
+            &socket_path,
+            vec![uid],
+            controller,
+            Arc::new(DummyPreemptionDriver),
+            registry,
+        )
+        .await
+        .unwrap();
+
+        let healthy = send_health_probe(&socket_path).await.unwrap();
+        assert!(healthy.alive);
+        assert!(healthy.ready);
+        assert_eq!(healthy.service, "arkhe-broker-daemon");
+        assert_eq!(
+            healthy.components.get("kill_switch"),
+            Some(&arkhe_health::ComponentStatus::Ready)
+        );
+        assert_eq!(
+            healthy.components.get("dispatch_loop"),
+            Some(&arkhe_health::ComponentStatus::Ready)
+        );
+
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        let degraded = send_health_probe(&socket_path).await.unwrap();
+        assert!(degraded.alive);
+        assert!(!degraded.ready);
+        assert_eq!(
+            degraded.components.get("dispatch_loop"),
+            Some(&arkhe_health::ComponentStatus::Unavailable)
+        );
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

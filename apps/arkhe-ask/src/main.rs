@@ -125,6 +125,9 @@ async fn main() {
         mode => panic!("unknown ARKHE_AUTH_MODE: {mode}"),
     };
     let brokers = std::env::var("KAFKA_BROKERS").unwrap_or_default();
+    let database_url = std::env::var("DATABASE_URL").unwrap_or_default();
+    let mut health = arkhe_health::HealthRegistry::new("arkhe-ask");
+
     let app = if !brokers.trim().is_empty() {
         use arkhe_ask::events::{AskCustodyConfig, KafkaBus, PgProofJournal};
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -132,6 +135,15 @@ async fn main() {
             .connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL required by outbox"))
             .await
             .expect("outbox database connection");
+        let probe_pool = pool.clone();
+        health.register(arkhe_health::AsyncHealthCheck::new("postgres", move || {
+            let pool = probe_pool.clone();
+            async move {
+                arkhe_health::ComponentStatus::from_ready(
+                    sqlx::query("SELECT 1").execute(&pool).await.is_ok(),
+                )
+            }
+        }));
         let custody = AskCustodyConfig::from_env()
             .unwrap_or_else(|e| panic!("arkhe-ask custody configuration: {e}"))
             .map(Arc::new);
@@ -140,7 +152,19 @@ async fn main() {
                 .await
                 .expect("outbox migrations and anchor replay verification"),
         );
+        let kafka_max_age_ms: u64 = std::env::var("ARKHE_KAFKA_HEARTBEAT_MAX_AGE_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(15_000);
+        let kafka_lease = arkhe_health::heartbeat::HeartbeatLease::new(
+            std::time::Duration::from_millis(kafka_max_age_ms),
+        );
+        health.register(arkhe_health::heartbeat::HeartbeatCheck::new(
+            "kafka_relay",
+            Arc::clone(&kafka_lease),
+        ));
         let worker = Arc::clone(&journal);
+        let worker_lease = Arc::clone(&kafka_lease);
         let topic = std::env::var("KAFKA_TOPIC").unwrap_or_else(|_| "arkhe.ask.verified.v1".into());
         tokio::spawn(async move {
             loop {
@@ -158,24 +182,41 @@ async fn main() {
                         }
                         .await;
                         if let Err(err) = result {
+                            worker_lease.mark_unhealthy();
                             eprintln!("proof worker retry: {err}");
                             break;
                         }
+                        worker_lease.beat();
                         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                     },
-                    Err(err) => eprintln!("Kafka connect retry: {err}"),
+                    Err(err) => {
+                        worker_lease.mark_unhealthy();
+                        eprintln!("Kafka connect retry: {err}");
+                    }
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         });
         eprintln!("proof journal: PostgreSQL outbox + Kafka");
-        arkhe_ask::router_with_journal(store, llm, auth, journal)
+        arkhe_ask::router_with_health(store, llm, auth, Some(journal), Arc::new(health))
     } else {
-        eprintln!("proof journal: disabled (KAFKA_BROKERS absent)");
-        match auth {
-            Some(auth) => arkhe_ask::router_with_auth(store, llm, auth),
-            None => arkhe_ask::router(store, llm),
+        if !database_url.trim().is_empty() {
+            if let Ok(probe_pool) = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .connect_lazy(&database_url)
+            {
+                health.register(arkhe_health::AsyncHealthCheck::new("postgres", move || {
+                    let pool = probe_pool.clone();
+                    async move {
+                        arkhe_health::ComponentStatus::from_ready(
+                            sqlx::query("SELECT 1").execute(&pool).await.is_ok(),
+                        )
+                    }
+                }));
+            }
         }
+        eprintln!("proof journal: disabled (KAFKA_BROKERS absent)");
+        arkhe_ask::router_with_health(store, llm, auth, None, Arc::new(health))
     };
     let listener = tokio::net::TcpListener::bind(&listen)
         .await

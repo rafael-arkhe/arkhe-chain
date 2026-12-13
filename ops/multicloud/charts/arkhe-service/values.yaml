@@ -6,6 +6,8 @@ image:
 configSecret: ""
 port: 3000
 healthPath: /healthz
+livenessPath: /healthz
+readinessPath: /readyz
 serviceAccount:
   annotations: {}
 podLabels: {}

@@ -38,11 +38,24 @@ pub struct ErrorResponse {
 
 /// Builds the authenticated Axum router for the L4 Governance Gateway.
 pub fn build_router<K: GatewayKeyProvider + 'static>(state: HttpGatewayState<K>) -> Router {
+    let replay_svc = Arc::clone(&state.service);
+    let keystore_svc = Arc::clone(&state.service);
+    let health_registry = Arc::new(
+        arkhe_health::HealthRegistry::new("l4-governance-gateway")
+            .with_check(arkhe_health::SyncHealthCheck::new(
+                "replay_store",
+                move || replay_svc.is_replay_store_healthy(),
+            ))
+            .with_check(arkhe_health::SyncHealthCheck::new("keystore", move || {
+                keystore_svc.is_keystore_ready()
+            })),
+    );
     Router::new()
         .route("/health", get(health_handler::<K>))
         .route("/v1/trust-root", get(trust_root_handler::<K>))
         .route("/v2/rsi/ingest", post(ingest_handler::<K>))
         .with_state(state)
+        .merge(arkhe_health::axum::router(health_registry))
 }
 
 async fn health_handler<K: GatewayKeyProvider>(

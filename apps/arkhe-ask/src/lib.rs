@@ -12,11 +12,12 @@ pub mod pipeline;
 pub mod providers;
 pub mod telemetry;
 
+use arkhe_health::HealthRegistry;
 use auth::{KeycloakAuth, Tenant};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::post;
 use axum::{middleware, Extension};
 use axum::{Json, Router};
 use pipeline::{AskError, AskPipeline, ChunkStore, LlmProvider};
@@ -102,10 +103,12 @@ impl IntoResponse for AskError {
 
 /// Explicit development/test router using the X-Tenant-Id placeholder.
 pub fn router(store: Box<dyn ChunkStore>, llm: Box<dyn LlmProvider>) -> Router {
-    telemetry::instrument(
-        routes(store, llm, None)
-            .route_layer(middleware::from_fn(auth::dev_identity))
-            .merge(public_routes()),
+    router_with_health(
+        store,
+        llm,
+        None,
+        None,
+        Arc::new(HealthRegistry::new("arkhe-ask")),
     )
 }
 
@@ -115,15 +118,17 @@ pub fn router_with_auth(
     llm: Box<dyn LlmProvider>,
     auth: KeycloakAuth,
 ) -> Router {
-    telemetry::instrument(
-        routes(store, llm, None)
-            .route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
-            .merge(public_routes()),
+    router_with_health(
+        store,
+        llm,
+        Some(auth),
+        None,
+        Arc::new(HealthRegistry::new("arkhe-ask")),
     )
 }
 
-fn public_routes() -> Router {
-    Router::new().route("/healthz", get(|| async { "ok" }))
+fn public_routes(health: Arc<HealthRegistry>) -> Router {
+    arkhe_health::axum::router(health)
 }
 
 pub fn router_with_journal(
@@ -132,13 +137,30 @@ pub fn router_with_journal(
     auth: Option<KeycloakAuth>,
     journal: Arc<dyn events::ProofJournal>,
 ) -> Router {
-    let app = routes(store, llm, Some(journal));
+    router_with_health(
+        store,
+        llm,
+        auth,
+        Some(journal),
+        Arc::new(HealthRegistry::new("arkhe-ask")),
+    )
+}
+
+/// Monta o router completo do `arkhe-ask` com registro customizado de sondas `/healthz` e `/readyz`.
+pub fn router_with_health(
+    store: Box<dyn ChunkStore>,
+    llm: Box<dyn LlmProvider>,
+    auth: Option<KeycloakAuth>,
+    journal: Option<Arc<dyn events::ProofJournal>>,
+    health: Arc<HealthRegistry>,
+) -> Router {
+    let app = routes(store, llm, journal);
     let app = if let Some(auth) = auth {
         app.route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
     } else {
         app.route_layer(middleware::from_fn(auth::dev_identity))
     };
-    telemetry::instrument(app.merge(public_routes()))
+    telemetry::instrument(app.merge(public_routes(health)))
 }
 
 fn routes(
@@ -152,4 +174,65 @@ fn routes(
             journal,
             pipeline: Arc::new(AskPipeline::new(store, llm)),
         })
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+    use crate::providers::{EchoProvider, InMemoryStore};
+    use arkhe_health::heartbeat::{HeartbeatCheck, HeartbeatLease};
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn readyz_returns_503_when_kafka_relay_heartbeat_expires() {
+        let lease = HeartbeatLease::new(Duration::from_millis(40));
+        let registry = Arc::new(
+            HealthRegistry::new("arkhe-ask")
+                .with_check(HeartbeatCheck::new("kafka_relay", Arc::clone(&lease))),
+        );
+        let app = router_with_health(
+            Box::new(InMemoryStore { chunks: vec![] }),
+            Box::new(EchoProvider),
+            None,
+            None,
+            registry,
+        );
+
+        let healthz = app
+            .clone()
+            .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(healthz.status(), StatusCode::OK);
+
+        let ready_ok = app
+            .clone()
+            .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ready_ok.status(), StatusCode::OK);
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let healthz_still_ok = app
+            .clone()
+            .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(healthz_still_ok.status(), StatusCode::OK);
+
+        let ready_fail = app
+            .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ready_fail.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = ready_fail.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["ready"], false);
+        assert_eq!(body["components"]["kafka_relay"], "unavailable");
+    }
 }

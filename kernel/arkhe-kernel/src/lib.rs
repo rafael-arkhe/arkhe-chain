@@ -261,9 +261,11 @@ pub enum AuthorizationDecision {
 pub struct ContainmentGate<R: PolicyResolver> {
     resolver: R,
     capability_gate: CapabilityGate,
+    capability_checker: Option<Arc<dyn CapabilityChecker>>,
     enforce_capability_gate: bool,
     safety_state: EStopState,
     emergency_stop: bool,
+    agi_gate: agi_gate::AgiGateBinding,
     wasm_verifier: Result<wasm_verifier::WasmInvariantVerifier, String>,
 }
 
@@ -279,9 +281,13 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             capability_gate: CapabilityGate {
                 capabilities: Vec::new(),
             },
+            capability_checker: None,
+            enforce_capability_gate: false,
             safety_state: EStopState::Nominal,
             emergency_stop: !allows_actuation(EStopState::Nominal),
             agi_gate,
+            wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
+                .map_err(|e| e.to_string()),
         }
     }
 
@@ -298,9 +304,11 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             capability_gate: CapabilityGate {
                 capabilities: Vec::new(),
             },
+            capability_checker: None,
             enforce_capability_gate: false,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
+            agi_gate: agi_gate::AgiGateBinding::from_env_if_configured(),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
         }
@@ -317,9 +325,11 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         Self {
             resolver,
             capability_gate,
+            capability_checker: None,
             enforce_capability_gate: true,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
+            agi_gate: agi_gate::AgiGateBinding::from_env_if_configured(),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
         }
@@ -546,8 +556,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 reason: "policy requires review routing".into(),
             };
         }
-        self.authorize_admitted_inner(intent, worker, policy, evidence, metrics)
-            .await
+        self.authorize_admitted_inner(
+            intent,
+            worker,
+            policy,
+            evidence,
+            &agi_gate::AgiAuthorizationMetrics::default(),
+        )
+        .await
     }
 
     /// Authorize an admitted proposal after evaluating an AGI constitutional/RSI invariant
@@ -684,7 +700,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         worker: &WorkerExecutionRecord,
         policy: &PolicyBinding,
         evidence: &E,
-        metrics: &agi_gate::AgiAuthorizationMetrics,
+        _metrics: &agi_gate::AgiAuthorizationMetrics,
     ) -> AuthorizationDecision {
         let reject = |reason: &str| AuthorizationDecision::Reject {
             reason: reason.into(),
@@ -862,6 +878,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             } else {
                 None
             };
+        let now = Some(intent.claimed_created_at);
         self.authorize_checked_with_proof(
             intent,
             Some(worker),
@@ -975,9 +992,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         }
     }
 }
-}
-#[cfg(feature = "std")]
-pub use hosted::*;
 #[cfg(feature = "sqlite-activation")]
 pub mod activation_sqlite;
 #[cfg(feature = "std")]

@@ -9,7 +9,7 @@ use arkhe_barrier::{container::OsPreemptionDriver, MediatedGrant};
 use arkhe_broker_daemon::{
     config::BrokerDaemonConfig,
     daemon::{BrokerDaemon, BrokerEffectExecutor, ProcessOutcome},
-    kill_switch::{serve_unix_socket, KillSwitchController},
+    kill_switch::KillSwitchController,
     queue::{LeasedBrokerJob, PgBrokerDispatchStore},
     reconciler::{ProviderIdempotencyClient, ProviderQueryOutcome, ReconcilerWorker},
 };
@@ -140,11 +140,25 @@ async fn run() -> Result<(), String> {
         InitialKillSwitchMode::Halted,
     )?);
     let driver = Arc::new(OsPreemptionDriver);
-    let _ks_task = serve_unix_socket(
+    let dispatch_lease =
+        arkhe_health::heartbeat::HeartbeatLease::new(Duration::from_secs(30));
+    let ks_health = kill_switch.clone();
+    let health_registry = Arc::new(
+        arkhe_health::HealthRegistry::new("arkhe-broker-daemon")
+            .with_check(arkhe_health::SyncHealthCheck::new("kill_switch", move || {
+                ks_health.state().is_ok()
+            }))
+            .with_check(arkhe_health::heartbeat::HeartbeatCheck::new(
+                "dispatch_loop",
+                Arc::clone(&dispatch_lease),
+            )),
+    );
+    let _ks_task = arkhe_broker_daemon::kill_switch::serve_unix_socket_with_health(
         &config.kill_switch_socket,
         config.allowed_operator_uids.clone(),
         kill_switch.clone(),
         driver.clone(),
+        health_registry,
     )
     .await?;
 
@@ -194,12 +208,15 @@ async fn run() -> Result<(), String> {
             res = daemon.process_one(unix_now()) => {
                 match res {
                     Ok(ProcessOutcome::Idle) => {
+                        dispatch_lease.beat();
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                     Ok(outcome) => {
+                        dispatch_lease.beat();
                         println!("{{\"event\":\"job_processed\",\"outcome\":\"{outcome:?}\"}}");
                     }
                     Err(err) => {
+                        dispatch_lease.mark_unhealthy();
                         eprintln!("arkhe-broker-daemon dispatch error: {err}");
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }

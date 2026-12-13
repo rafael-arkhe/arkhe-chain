@@ -12,6 +12,7 @@ arkhe-barrier = { path = "../../barrier/arkhe-barrier" }
 arkhe-state = { path = "../../state/arkhe-state" }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel", features = ["sqlite-broker"] }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
+arkhe-health = { workspace = true, features = ["ipc", "heartbeat"] }
 arkhe-sql = { path = "../../storage/sql/crates/arkhe-sql" }
 async-trait.workspace = true
 blake3.workspace = true

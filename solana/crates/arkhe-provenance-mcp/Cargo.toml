@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+arkhe-health = { path = "../../../orchestration/arkhe-health", features = ["axum"] }
 async-trait = "0.1"
 axum = "0.8.9"
 chrono = { version = "0.4", features = ["serde"] }

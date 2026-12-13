@@ -84,6 +84,22 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
             .unwrap_or(0)
     }
 
+    /// Verifica se o lock do `PersistentReplayStore` não está envenenado e aceita aquisição.
+    pub fn is_replay_store_healthy(&self) -> bool {
+        !self.replay_store.is_poisoned() && self.replay_store.lock().is_ok()
+    }
+
+    /// Verifica se o keystore do gateway está disponível com identificador e chave pública válidos.
+    pub fn is_keystore_ready(&self) -> bool {
+        !self.keystore.gateway_id().trim().is_empty()
+            && self
+                .keystore
+                .trust_root()
+                .ed25519_pubkey
+                .iter()
+                .any(|&b| b != 0)
+    }
+
     /// Verifies a signed v2 RSI evidence bundle, persists replay watermarks, and issues a
     /// hybrid-signed `SelfImprovementProposal` admission certificate.
     pub fn ingest_and_certify(

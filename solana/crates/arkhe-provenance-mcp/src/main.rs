@@ -39,6 +39,20 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("usage_events missing; run database migrations first")?;
 
+    let probe_pool = pool.clone();
+    let health_registry = std::sync::Arc::new(
+        arkhe_health::HealthRegistry::new("arkhe-provenance-mcp").with_check(
+            arkhe_health::AsyncHealthCheck::new("postgres", move || {
+                let pool = probe_pool.clone();
+                async move {
+                    arkhe_health::ComponentStatus::from_ready(
+                        sqlx::query("SELECT 1").execute(&pool).await.is_ok(),
+                    )
+                }
+            }),
+        ),
+    );
+
     let shared = ArkheMcp::new(
         pool,
         preflight_url,
@@ -60,6 +74,7 @@ async fn main() -> anyhow::Result<()> {
 
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
+        .merge(arkhe_health::axum::router(health_registry))
         .nest_service("/mcp", service);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));

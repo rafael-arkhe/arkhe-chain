@@ -775,6 +775,13 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
             )],
         },
     }));
+    let health_store = state.store.clone();
+    let health_registry = Arc::new(arkhe_health::HealthRegistry::new("arkhe-runtime").with_check(
+        arkhe_health::AsyncHealthCheck::new("evidence_store", move || {
+            let store = Arc::clone(&health_store);
+            async move { arkhe_health::ComponentStatus::from_ready(store.health().await.is_ok()) }
+        }),
+    ));
     let router = http_routes::versioned_routes(
         get(health),
         post(commit),
@@ -784,7 +791,9 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
     )
     .route("/v1/federated/work", post(federated_work))
     .with_state(state)
+    .merge(arkhe_health::axum::router(health_registry))
     .merge(runs)
     .merge(tasks)
-    .layer(DefaultBodyLimit::max(262144))
+    .layer(DefaultBodyLimit::max(262144));
+    router
 }
