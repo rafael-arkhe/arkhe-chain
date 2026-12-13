@@ -1,0 +1,31 @@
+[workspace]
+
+[package]
+name = "proof-scheme-router"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Roteador CosmWasm multi-esquema (BN254 Groth16, BLS12-381 arkworks, PQ STARK) com política de sunset e co-atestação TEE WAVS/SGX na Juno v30/v31"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+library = []
+
+[dependencies]
+ark-bls12-381 = { version = "0.5", default-features = false, features = ["curve"] }
+ark-bn254 = { version = "0.5", default-features = false, features = ["curve"] }
+ark-ec = { version = "0.5", default-features = false }
+ark-ff = { version = "0.5", default-features = false }
+ark-serialize = { version = "0.5", default-features = false }
+blake3 = { version = "1.5", default-features = false }
+cosmwasm-schema = "2.2"
+cosmwasm-std = "2.2"
+cw-storage-plus = "2.0"
+cw2 = "2.0"
+sha2 = { version = "0.10", default-features = false }
+thiserror = "2.0"
+
+[dev-dependencies]
+k256 = { version = "0.13", features = ["ecdsa"] }

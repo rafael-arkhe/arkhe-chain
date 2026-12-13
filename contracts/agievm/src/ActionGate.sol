@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {IChatModel} from "./IChatModel.sol";
 import {IERC1271} from "./IERC1271.sol";
 import {IP256StylusVerifier} from "./IP256StylusVerifier.sol";
+import {IProofSchemeVerifier, ITeeAttestationVerifier} from "./IProofSchemeVerifier.sol";
 import {ISafetyPlane} from "./ISafetyPlane.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
 import {ModelRegistry} from "./ModelRegistry.sol";
@@ -59,9 +60,33 @@ contract ActionGate {
         bytes32 skillHash;
     }
 
+    struct HighValueActionRequest {
+        bytes32 proposalHash;
+        bytes32 modelId;
+        uint256 nonce;
+        bytes prompt;
+        bytes signature;
+        bytes pubkey;
+        bytes32 signatureScheme;
+        bytes32 proofSchemeId;
+        bytes proofEnvelope;
+        bytes32[] proofPublicInputs;
+        bytes teeAttestation;
+    }
+
     event ReceiptAnchorBound(address indexed receiptAnchor);
     event PinnedSkillRegistryUpdated(
         address indexed previousRegistry, address indexed newRegistry
+    );
+    event ProofSchemeRouterUpdated(address indexed previousRouter, address indexed newRouter);
+    event TeeAttestationVerifierUpdated(
+        address indexed previousVerifier, address indexed newVerifier
+    );
+    event HighValueActionVerified(
+        bytes32 indexed receiptHash,
+        bytes32 indexed modelId,
+        bytes32 indexed proofSchemeId,
+        bytes32 proofDigest
     );
 
     event ReceiptAnchored(
@@ -114,6 +139,8 @@ contract ActionGate {
     bytes32 public immutable policyId;
     WormGraphReceiptAnchor public receiptAnchor;
     PinnedSkillRegistry public pinnedSkillRegistry;
+    IProofSchemeVerifier public proofSchemeRouter;
+    ITeeAttestationVerifier public teeAttestationVerifier;
 
     mapping(bytes32 => address) public verifiers;
     address public p256StylusVerifier;
@@ -190,6 +217,22 @@ contract ActionGate {
         address previous = address(pinnedSkillRegistry);
         pinnedSkillRegistry = pinnedSkillRegistry_;
         emit PinnedSkillRegistryUpdated(previous, address(pinnedSkillRegistry_));
+    }
+
+    /// @notice Configura o roteador plugável `IProofSchemeVerifier` para ações de alto valor.
+    function setProofSchemeRouter(IProofSchemeVerifier router_) external onlyDeployer {
+        if (address(router_) == address(0)) revert ZeroAddress();
+        address previous = address(proofSchemeRouter);
+        proofSchemeRouter = router_;
+        emit ProofSchemeRouterUpdated(previous, address(router_));
+    }
+
+    /// @notice Configura o verificador de co-atestação TEE WAVS/SGX (`ITeeAttestationVerifier`).
+    function setTeeAttestationVerifier(ITeeAttestationVerifier teeVerifier_) external onlyDeployer {
+        if (address(teeVerifier_) == address(0)) revert ZeroAddress();
+        address previous = address(teeAttestationVerifier);
+        teeAttestationVerifier = teeVerifier_;
+        emit TeeAttestationVerifierUpdated(previous, address(teeVerifier_));
     }
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura de ação tipada (inclui `actionType`, `dappName` e `skillHash`).
@@ -277,10 +320,20 @@ contract ActionGate {
             return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
         }
 
-        // 4. Resolução do modelo via ModelRegistry
+        // 4. Resolução do modelo via ModelRegistry e verificação de sunset/depreciação do esquema vinculado
         address modelAddr = modelRegistry.resolve(modelId);
         if (modelAddr == address(0)) {
             return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
+        }
+        {
+            bytes32 boundScheme = modelRegistry.modelProofScheme(modelId);
+            if (boundScheme != bytes32(0)) {
+                (bool schemeActive, bytes32 schemeReason,) =
+                    modelRegistry.evaluateProofScheme(boundScheme);
+                if (!schemeActive) {
+                    return _rejected(schemeReason);
+                }
+            }
         }
 
         // 5. Registro do nonce monotônico e invocação de IChatModel.chat(bytes)
@@ -382,10 +435,20 @@ contract ActionGate {
             }
         }
 
-        // 5. Resolução do modelo via ModelRegistry
+        // 5. Resolução do modelo via ModelRegistry e verificação de sunset/depreciação do esquema vinculado
         address modelAddr = modelRegistry.resolve(req.modelId);
         if (modelAddr == address(0)) {
             return _rejectedTyped(ReasonCodes.REJECTED_UNKNOWN_MODEL);
+        }
+        {
+            bytes32 boundScheme = modelRegistry.modelProofScheme(req.modelId);
+            if (boundScheme != bytes32(0)) {
+                (bool schemeActive, bytes32 schemeReason,) =
+                    modelRegistry.evaluateProofScheme(boundScheme);
+                if (!schemeActive) {
+                    return _rejectedTyped(schemeReason);
+                }
+            }
         }
 
         // 6. Registro do nonce monotônico e invocação de IChatModel.chat(bytes)
@@ -456,6 +519,148 @@ contract ActionGate {
             replyHash: replyHash,
             reply: answer.reply,
             skillHash: req.skillHash
+        });
+    }
+
+    /// @notice Executa uma ação de alto valor exigindo simultaneamente prova ZK/PQ válida via
+    ///         `IProofSchemeVerifier` e co-atestação TEE WAVS/SGX via `ITeeAttestationVerifier`.
+    /// @dev Falha fechado se o esquema estiver depreciado, revogado, expirado (`block.timestamp >= sunsetTimestamp`),
+    ///      desconhecido, ou se faltar/falhar a prova ZK ou a co-atestação TEE.
+    function executeHighValueAction(HighValueActionRequest calldata req)
+        external
+        returns (GateResult memory result)
+    {
+        bytes32 signerKey = keccak256(abi.encodePacked(req.signatureScheme, req.pubkey));
+
+        // 1. Verificação única do plano de segurança
+        {
+            (bool allowed, bytes32 safetyReason) =
+                safetyPlane.evaluateAction(req.proposalHash, req.modelId, signerKey);
+            if (!allowed) {
+                return _rejected(safetyReason);
+            }
+        }
+
+        // 2. Verificação de assinatura sobre digest canônico
+        bytes32 messageHash = computeMessageHash(req.proposalHash, req.modelId, req.nonce, req.prompt);
+        {
+            (bool validSig, bytes32 verifyReason) =
+                _verifySignature(messageHash, req.signature, req.pubkey, req.signatureScheme);
+            if (!validSig) {
+                return _rejected(verifyReason);
+            }
+        }
+
+        // 3. Verificação monotônica de nonce
+        if (req.nonce <= lastNonce[signerKey]) {
+            return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
+        }
+
+        // 4. Resolução do modelo e validação de política/sunset do esquema de prova
+        address modelAddr = modelRegistry.resolve(req.modelId);
+        if (modelAddr == address(0)) {
+            return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
+        }
+
+        {
+            bytes32 boundScheme = modelRegistry.modelProofScheme(req.modelId);
+            if (boundScheme != bytes32(0) && boundScheme != req.proofSchemeId) {
+                return _rejected(ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+            }
+            (bool schemeActive, bytes32 schemeReason,) =
+                modelRegistry.evaluateProofScheme(req.proofSchemeId);
+            if (!schemeActive) {
+                return _rejected(schemeReason);
+            }
+        }
+
+        // 5. Verificação simultânea obrigatória: prova ZK/PQ + co-atestação TEE WAVS/SGX
+        if (address(proofSchemeRouter) == address(0)) {
+            return _rejected(ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+        }
+        if (req.teeAttestation.length == 0) {
+            return _rejected(ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+        }
+        if (address(teeAttestationVerifier) == address(0)) {
+            return _rejected(ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+        }
+
+        {
+            (bool proofOk, bytes32 proofReason) = proofSchemeRouter.verifyProofEnvelope(
+                req.proofSchemeId, req.proofEnvelope, req.proofPublicInputs
+            );
+            if (!proofOk) {
+                return _rejected(
+                    proofReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_PROOF : proofReason
+                );
+            }
+        }
+
+        bytes32 proofDigest = keccak256(req.proofEnvelope);
+        {
+            (bool teeOk, bytes32 teeReason) = teeAttestationVerifier.verifyTeeAttestation(
+                req.proofSchemeId, messageHash, proofDigest, req.teeAttestation
+            );
+            if (!teeOk) {
+                return _rejected(
+                    teeReason == bytes32(0)
+                        ? ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION
+                        : teeReason
+                );
+            }
+        }
+
+        // 6. Atualização monotônica de nonce e execução do modelo
+        lastNonce[signerKey] = req.nonce;
+        IChatModel.Answer memory answer = IChatModel(modelAddr).chat(req.prompt);
+
+        bytes32 replyHash = keccak256(answer.reply);
+        bytes32 receiptHash = keccak256(
+            abi.encode(
+                req.proposalHash,
+                req.modelId,
+                req.nonce,
+                answer.seed,
+                replyHash,
+                gateVersion,
+                policyId,
+                req.signatureScheme,
+                req.proofSchemeId,
+                proofDigest
+            )
+        );
+
+        // forge-lint: disable-next-line(reentrancy-events)
+        emit ReceiptAnchored(
+            receiptHash,
+            req.proposalHash,
+            req.modelId,
+            answer.seed,
+            replyHash,
+            gateVersion,
+            policyId,
+            req.signatureScheme
+        );
+
+        // forge-lint: disable-next-line(reentrancy-events)
+        emit HighValueActionVerified(receiptHash, req.modelId, req.proofSchemeId, proofDigest);
+
+        if (address(receiptAnchor) != address(0)) {
+            (uint64 anchoredSeq, bytes32 parentHash, bytes32 newMmrRoot) =
+                receiptAnchor.anchorReceipt(receiptHash, req.modelId, answer.seed);
+            assert(
+                anchoredSeq > 0 && newMmrRoot != bytes32(0)
+                    && (anchoredSeq == 1 || parentHash != bytes32(0))
+            );
+        }
+
+        return GateResult({
+            approved: true,
+            reasonCode: ReasonCodes.APPROVED,
+            receiptHash: receiptHash,
+            chatSeed: answer.seed,
+            replyHash: replyHash,
+            reply: answer.reply
         });
     }
 

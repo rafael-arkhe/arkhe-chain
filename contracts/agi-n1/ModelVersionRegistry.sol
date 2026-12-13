@@ -2,11 +2,12 @@
 pragma solidity 0.8.28;
 
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
+import {ReasonCodes} from "@agievm/ReasonCodes.sol";
 import {IModelVersionRegistry} from "@agi-n1/AgiN1Types.sol";
 
 /// @title ModelVersionRegistry
 /// @notice Adaptador de versionamento exato (`model_name` + `model_version`) que reutiliza
-///         o `ModelRegistry` canônico da AGIEVM sem duplicá-lo.
+///         o `ModelRegistry` canônico da AGIEVM sem duplicá-lo e gerencia políticas de esquema de prova.
 /// @dev Rejeita aliases mutáveis (como "latest", "prod", "stable", "default") e garante
 ///      resolução determinística exclusivamente por versão exata registrada.
 contract ModelVersionRegistry is IModelVersionRegistry {
@@ -16,6 +17,21 @@ contract ModelVersionRegistry is IModelVersionRegistry {
     error InvalidModelVersion(string version);
     error ModelVersionNotRegistered(string modelName, string modelVersion);
     error ModelVersionNotPinned(string modelName, string modelVersion);
+    error InvalidProofScheme();
+    error Bn254RequiresTeeCoAttestation();
+
+    enum ProofSchemeStatus {
+        UNSET,
+        ACTIVE,
+        DEPRECATED,
+        REVOKED
+    }
+
+    struct ProofSchemePolicy {
+        ProofSchemeStatus status;
+        uint64 sunsetTimestamp;
+        bool requiresTeeCoAttestation;
+    }
 
     event ModelVersionRegistered(
         bytes32 indexed modelId,
@@ -36,12 +52,13 @@ contract ModelVersionRegistry is IModelVersionRegistry {
         string modelVersion,
         address indexed modelAddress
     );
-    event ModelVersionPinned(
-        bytes32 indexed modelId,
-        string modelName,
-        string modelVersion,
-        address indexed modelAddress
+    event ProofSchemePolicyUpdated(
+        bytes32 indexed proofSchemeId,
+        ProofSchemeStatus status,
+        uint64 sunsetTimestamp,
+        bool requiresTeeCoAttestation
     );
+    event ModelVersionProofSchemeBound(bytes32 indexed modelId, bytes32 indexed proofSchemeId);
 
     struct VersionRecord {
         string modelName;
@@ -49,7 +66,7 @@ contract ModelVersionRegistry is IModelVersionRegistry {
         bool registered;
         bool pinned;
         bool promoted;
-        bool pinned;
+        bytes32 proofSchemeId;
     }
 
     address public immutable admin;
@@ -59,6 +76,8 @@ contract ModelVersionRegistry is IModelVersionRegistry {
     mapping(bytes32 => VersionRecord) private _records;
     mapping(bytes32 => string) private _activeVersionByNameHash;
     mapping(bytes32 => string) private _pinnedVersionByNameHash;
+    mapping(bytes32 => string[]) private _versionHistoryByNameHash;
+    mapping(bytes32 => ProofSchemePolicy) private _proofSchemePolicies;
 
     constructor(ModelRegistry registry_) {
         if (address(registry_) == address(0)) revert ZeroAddress();
@@ -69,6 +88,132 @@ contract ModelVersionRegistry is IModelVersionRegistry {
     modifier onlyAdmin() {
         if (msg.sender != admin) revert Unauthorized();
         _;
+    }
+
+    /// @notice Configura a política de um esquema de prova no registro de versões N1.
+    function setProofSchemePolicy(
+        bytes32 proofSchemeId,
+        ProofSchemeStatus status,
+        uint64 sunsetTimestamp,
+        bool requiresTeeCoAttestation
+    ) external onlyAdmin {
+        if (proofSchemeId == bytes32(0) || status == ProofSchemeStatus.UNSET) {
+            revert InvalidProofScheme();
+        }
+        if (
+            proofSchemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16 && !requiresTeeCoAttestation
+        ) {
+            revert Bn254RequiresTeeCoAttestation();
+        }
+        _proofSchemePolicies[proofSchemeId] = ProofSchemePolicy({
+            status: status,
+            sunsetTimestamp: sunsetTimestamp,
+            requiresTeeCoAttestation: requiresTeeCoAttestation
+        });
+        emit ProofSchemePolicyUpdated(
+            proofSchemeId, status, sunsetTimestamp, requiresTeeCoAttestation
+        );
+    }
+
+    /// @notice Deprecia imediatamente um esquema de prova no registro de versões N1.
+    function deprecateProofScheme(bytes32 proofSchemeId) external onlyAdmin {
+        ProofSchemePolicy storage policy = _proofSchemePolicies[proofSchemeId];
+        if (proofSchemeId == bytes32(0) || policy.status == ProofSchemeStatus.UNSET) {
+            revert InvalidProofScheme();
+        }
+        policy.status = ProofSchemeStatus.DEPRECATED;
+        emit ProofSchemePolicyUpdated(
+            proofSchemeId,
+            policy.status,
+            policy.sunsetTimestamp,
+            policy.requiresTeeCoAttestation
+        );
+    }
+
+    /// @notice Revoga emergencialmente um esquema de prova no registro de versões N1.
+    function revokeProofScheme(bytes32 proofSchemeId) external onlyAdmin {
+        ProofSchemePolicy storage policy = _proofSchemePolicies[proofSchemeId];
+        if (proofSchemeId == bytes32(0) || policy.status == ProofSchemeStatus.UNSET) {
+            revert InvalidProofScheme();
+        }
+        policy.status = ProofSchemeStatus.REVOKED;
+        emit ProofSchemePolicyUpdated(
+            proofSchemeId,
+            policy.status,
+            policy.sunsetTimestamp,
+            policy.requiresTeeCoAttestation
+        );
+    }
+
+    /// @notice Retorna a política vigente de um esquema de prova.
+    function getProofSchemePolicy(bytes32 proofSchemeId)
+        external
+        view
+        returns (ProofSchemePolicy memory)
+    {
+        return _proofSchemePolicies[proofSchemeId];
+    }
+
+    /// @notice Avalia em modo fail-closed se o esquema de prova está ativo e dentro da janela de sunset.
+    function evaluateProofScheme(bytes32 proofSchemeId)
+        public
+        view
+        returns (bool active, bytes32 reasonCode, bool requiresTee)
+    {
+        ProofSchemePolicy memory policy = _proofSchemePolicies[proofSchemeId];
+        if (policy.status == ProofSchemeStatus.UNSET) {
+            return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME, true);
+        }
+        if (
+            policy.status == ProofSchemeStatus.DEPRECATED
+                || policy.status == ProofSchemeStatus.REVOKED
+        ) {
+            return (
+                false,
+                ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME,
+                policy.requiresTeeCoAttestation
+            );
+        }
+        if (policy.sunsetTimestamp != 0 && block.timestamp >= policy.sunsetTimestamp) {
+            return (
+                false,
+                ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME,
+                policy.requiresTeeCoAttestation
+            );
+        }
+        return (true, ReasonCodes.APPROVED, policy.requiresTeeCoAttestation);
+    }
+
+    /// @notice Retorna o `proofSchemeId` vinculado a `(modelName, modelVersion)`.
+    function proofSchemeOf(string calldata modelName, string calldata modelVersion)
+        external
+        view
+        returns (bytes32)
+    {
+        if (bytes(modelName).length == 0 || isAlias(modelVersion)) {
+            return bytes32(0);
+        }
+        return _records[computeModelId(modelName, modelVersion)].proofSchemeId;
+    }
+
+    /// @notice Vincula uma versão já registrada a um `proofSchemeId` ativo.
+    function bindModelProofScheme(
+        string calldata modelName,
+        string calldata modelVersion,
+        bytes32 proofSchemeId
+    ) external onlyAdmin {
+        if (bytes(modelName).length == 0) revert EmptyModelName();
+        if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
+        (bool active,,) = evaluateProofScheme(proofSchemeId);
+        if (!active) revert InvalidProofScheme();
+
+        bytes32 modelId = computeModelId(modelName, modelVersion);
+        VersionRecord storage record = _records[modelId];
+        if (!record.registered) {
+            revert ModelVersionNotRegistered(modelName, modelVersion);
+        }
+        record.proofSchemeId = proofSchemeId;
+        emit ModelVersionProofSchemeBound(modelId, proofSchemeId);
     }
 
     /// @notice Calcula o `modelId` canônico a partir de `modelName` e `modelVersion` exatos.
@@ -100,6 +245,28 @@ contract ModelVersionRegistry is IModelVersionRegistry {
         string calldata modelVersion,
         address modelAddress
     ) external onlyAdmin returns (bytes32 modelId) {
+        modelId = _registerModelInternal(modelName, modelVersion, modelAddress, bytes32(0));
+    }
+
+    /// @notice Registra uma versão exata imutável de modelo já vinculada a um `proofSchemeId` ativo.
+    function registerModelWithScheme(
+        string calldata modelName,
+        string calldata modelVersion,
+        address modelAddress,
+        bytes32 proofSchemeId
+    ) external onlyAdmin returns (bytes32 modelId) {
+        (bool active,,) = evaluateProofScheme(proofSchemeId);
+        if (!active) revert InvalidProofScheme();
+        modelId = _registerModelInternal(modelName, modelVersion, modelAddress, proofSchemeId);
+        emit ModelVersionProofSchemeBound(modelId, proofSchemeId);
+    }
+
+    function _registerModelInternal(
+        string calldata modelName,
+        string calldata modelVersion,
+        address modelAddress,
+        bytes32 proofSchemeId
+    ) private returns (bytes32 modelId) {
         if (bytes(modelName).length == 0) revert EmptyModelName();
         if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
         if (modelAddress == address(0)) revert ZeroAddress();
@@ -110,7 +277,8 @@ contract ModelVersionRegistry is IModelVersionRegistry {
             modelVersion: modelVersion,
             registered: true,
             pinned: false,
-            promoted: false
+            promoted: false,
+            proofSchemeId: proofSchemeId
         });
         _versionHistoryByNameHash[keccak256(bytes(modelName))].push(modelVersion);
         registry.registerModel(modelId, modelAddress);

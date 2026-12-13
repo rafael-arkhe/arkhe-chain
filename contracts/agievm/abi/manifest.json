@@ -1,14 +1,9 @@
 {
   "contracts": {
     "ActionGate": {
-      "abi_sha256": "aa69a6d0009e98276267e43d664f1c7241dba96d83ef459a08f1159163a54f3f",
+      "abi_sha256": "66f805facc7bb1df98d15d937fd6a9ef3df9e149784a97d0ceed41569f4f3c6b",
       "file": "ActionGate.json",
-      "file_sha256": "9077438bb6715a1dc813332fe1351dd687788a6baa676568dd6dc3138516148d"
-    },
-    "AgiN1GateFacade": {
-      "abi_sha256": "0b385526d40a183592c6af6238f7f24d93303e94b9c1bad4ffaa6bfa9dfedd2f",
-      "file": "AgiN1GateFacade.json",
-      "file_sha256": "b7eb581085272e973e2e051c0b6a18635fef834a43d92a48c8ad684ac9369c52"
+      "file_sha256": "dc29750c0c38fa225cef307a69789992a70b4b500bf55bcc5462f98dc7a49e6b"
     },
     "AgiN1GateFacade": {
       "abi_sha256": "0b385526d40a183592c6af6238f7f24d93303e94b9c1bad4ffaa6bfa9dfedd2f",
