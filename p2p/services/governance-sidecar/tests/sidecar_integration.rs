@@ -5,9 +5,8 @@ use arkhe_metacognition::{
     GateProposal as WeightGateProposal, WeightPayload as WeightGatePayload,
 };
 use arkhe_openclaw::{
-    AgentReputationTracker, BftVote, GovernanceExecutionGate, GovernanceGateError,
-    GovernanceVerificationContext, HumanQuorumAttestation, InMemoryReplayStore, ProposalScope,
-    ProposalVerdict, SelfImprovementProposal, DEFAULT_MAX_ATTESTATION_AGE_SECS,
+    BftVote, GovernanceGateError, HumanQuorumAttestation, ProposalScope, ProposalVerdict,
+    SelfImprovementProposal,
 };
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use governance_sidecar::{
@@ -40,9 +39,40 @@ fn make_valid_evidence_bundle() -> RsiEvidenceBundle {
 
 type KeyList = Vec<(String, SigningKey)>;
 
+fn make_test_gateway() -> (MlDsa65KeyPair, SigningKey, GatewayTrustPolicy) {
+    let gw_pqc = MlDsa65KeyPair::generate();
+    let gw_ed = deterministic_key(900);
+    let policy = GatewayTrustPolicy::single(GatewayTrustRoot {
+        gateway_id: "gw-sidecar-test".to_string(),
+        pqc_pubkey: gw_pqc.public.clone(),
+        ed25519_pubkey: gw_ed.verifying_key().to_bytes(),
+    });
+    (gw_pqc, gw_ed, policy)
+}
+
+fn issue_test_cert(
+    proposal: &SelfImprovementProposal,
+    gw_pqc: &MlDsa65KeyPair,
+    gw_ed: &SigningKey,
+) -> RsiAdmissionCertificate {
+    RsiAdmissionCertificate::issue(
+        proposal.proposal_id,
+        proposal.eval_verdict_hash,
+        arkhe_core::hash_blake3(b"sidecar-delta-bundle"),
+        arkhe_core::hash_blake3(b"sidecar-nostr-event"),
+        proposal.scope,
+        arkhe_core::hash_blake3(b"sidecar-weight-manifest"),
+        current_unix_timestamp(),
+        "gw-sidecar-test".to_string(),
+        gw_pqc,
+        gw_ed,
+    )
+    .expect("valid gateway admission certificate")
+}
+
 fn build_test_engine_with_journal(
     replay_journal_path: Option<PathBuf>,
-) -> (GovernanceEngine, KeyList, KeyList) {
+) -> (GovernanceEngine, KeyList, KeyList, MlDsa65KeyPair, SigningKey) {
     let sidecar_key = deterministic_key(1000);
     let mut validators = HashMap::new();
     let mut val_keys = Vec::new();
@@ -62,6 +92,8 @@ fn build_test_engine_with_journal(
         op_keys.push((id, sk));
     }
 
+    let (gw_pqc, gw_ed, gateway_policy) = make_test_gateway();
+
     let engine = GovernanceEngine::new(GovernanceConfig {
         sidecar_signing_key: sidecar_key,
         validators,
@@ -76,10 +108,10 @@ fn build_test_engine_with_journal(
     })
     .unwrap();
 
-    (engine, val_keys, op_keys)
+    (engine, val_keys, op_keys, gw_pqc, gw_ed)
 }
 
-fn build_test_engine() -> (GovernanceEngine, KeyList, KeyList) {
+fn build_test_engine() -> (GovernanceEngine, KeyList, KeyList, MlDsa65KeyPair, SigningKey) {
     build_test_engine_with_journal(None)
 }
 
@@ -96,6 +128,8 @@ fn test_governance_engine_rejects_duplicate_human_verifying_key() {
     let mut human_ops = HashMap::new();
     human_ops.insert("op_a".to_string(), dup_key);
     human_ops.insert("op_b".to_string(), dup_key);
+
+    let (_, _, gateway_policy) = make_test_gateway();
 
     let err = match GovernanceEngine::new(GovernanceConfig {
         sidecar_signing_key: sidecar_key,
@@ -141,7 +175,9 @@ fn test_governance_engine_rejects_empty_trusted_telemetry_pubkeys() {
         human_quorum_threshold: 2,
         lease_ttl_secs: 120,
         ledger_path: None,
+        replay_journal_path: None,
         trusted_telemetry_pubkeys: Vec::new(),
+        gateway_policy: GatewayTrustPolicy::default(),
     }) {
         Ok(_) => panic!("Lista trusted_telemetry_pubkeys vazia deve ser rejeitada"),
         Err(err) => err,
@@ -152,7 +188,7 @@ fn test_governance_engine_rejects_empty_trusted_telemetry_pubkeys() {
 
 #[test]
 fn test_evaluate_gate_rejects_missing_evidence_bundle() {
-    let (mut engine, _, _) = build_test_engine();
+    let (mut engine, _, _, _, _) = build_test_engine();
     let mut constraints = BTreeMap::new();
     constraints.insert("non_harm".to_string(), VerificationOutcome::Pass);
     let lease = engine
@@ -178,10 +214,10 @@ fn test_evaluate_gate_rejects_missing_evidence_bundle() {
 
 #[tokio::test]
 async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
-    let (engine, val_keys, op_keys) = build_test_engine();
+    let (engine, val_keys, op_keys, gw_pqc, gw_ed) = build_test_engine();
     let verifier = engine.verifier();
     let validator_set = engine.validator_set().clone();
-    let human_registry = engine.human_registry().clone();
+    let _human_registry = engine.human_registry().clone();
     let sock_path = std::env::temp_dir().join(format!(
         "arkhe_sidecar_integ_{}_{}.sock",
         std::process::id(),
@@ -225,6 +261,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
             },
             constraint_outcomes: constraints.clone(),
             evidence_bundle: Some(valid_bundle.clone()),
+            evaluation_receipt: None,
         })
         .await
         .unwrap();
@@ -254,6 +291,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
             },
             constraint_outcomes: constraints.clone(),
             evidence_bundle: Some(tampered_bundle),
+            evaluation_receipt: None,
         })
         .await
         .unwrap();
@@ -295,6 +333,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
         })
         .collect();
 
+    let prop_cert = issue_test_cert(&proposal, &gw_pqc, &gw_ed);
     let mut downgraded = proposal.clone();
     downgraded.scope = ProposalScope::Standard;
     let rejected_downgrade = client
@@ -302,6 +341,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
             protocol_version: 2,
             runtime_id: "quadratic-agi".to_string(),
             proposal: downgraded,
+            admission_certificates: vec![prop_cert.clone()],
             round: 1,
             evidence_bundle: Some(valid_bundle.clone()),
             bft_votes: bft_votes.clone(),
@@ -319,11 +359,13 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
         current_unix_timestamp(),
         ProposalScope::ProtectedWeights,
     );
+    let no_qc_cert = issue_test_cert(&no_qc_proposal, &gw_pqc, &gw_ed);
     let no_qc_resp = client
         .send(&IpcRequest::SubmitProposal {
             protocol_version: 2,
             runtime_id: "quadratic-agi".to_string(),
             proposal: no_qc_proposal.clone(),
+            admission_certificates: vec![no_qc_cert],
             round: 1,
             evidence_bundle: Some(valid_bundle.clone()),
             bft_votes: Vec::new(),
@@ -387,6 +429,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
             protocol_version: 2,
             runtime_id: "quadratic-agi".to_string(),
             proposal: proposal.clone(),
+            admission_certificates: vec![prop_cert],
             round: 1,
             evidence_bundle: Some(valid_bundle.clone()),
             bft_votes,
@@ -470,7 +513,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
             assert_ne!(permit.envelope_hash, Digest32::ZERO);
             let cert = result.human_quorum_certificate.expect("certificate issued");
             let lease = result.lease.expect("commit lease issued");
-            let env = result
+            let _env = result
                 .governance_envelope
                 .expect("SignedGovernanceEnvelope issued");
             verifier
@@ -991,7 +1034,7 @@ async fn test_consolidated_rust_authority_promotion_chunking_and_constitutional(
 
 #[tokio::test]
 async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
-    let (engine, _val_keys, _op_keys) = build_test_engine();
+    let (engine, _val_keys, _op_keys, _gw_pqc, _gw_ed) = build_test_engine();
     let sock_path = std::env::temp_dir().join(format!(
         "arkhe_sidecar_weight_gate_{}_{}.sock",
         std::process::id(),
@@ -1046,7 +1089,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
     let h1 = compute_weight_gate_hash(&w1).unwrap();
     let valid_prop = WeightGateProposal {
         proposal_id: "w-prop-1".to_string(),
-        target_scope: "lifelong_projector.encoder".to_string(),
+        target_scope: Some("lifelong_projector.encoder".to_string()),
         delta_norm: 0.5,
         budget_ratio: 0.2,
         forgetting_estimate: 0.01,
@@ -1094,7 +1137,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
     let w2 = WeightGatePayload::from_vec(vec![2.5, 0.0, 0.0, 0.0]);
     let falsified_prop = WeightGateProposal {
         proposal_id: "w-prop-2".to_string(),
-        target_scope: "lifelong_projector.encoder".to_string(),
+        target_scope: Some("lifelong_projector.encoder".to_string()),
         delta_norm: 0.01,
         budget_ratio: 0.2,
         forgetting_estimate: 0.01,
@@ -1123,7 +1166,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
         WeightGatePayload::from_vec(vec![0.123456789; MAX_WEIGHT_PAYLOAD_BYTES / 8]);
     let oversized_prop = WeightGateProposal {
         proposal_id: "w-prop-oversized".to_string(),
-        target_scope: "lifelong_projector.encoder".to_string(),
+        target_scope: Some("lifelong_projector.encoder".to_string()),
         delta_norm: 0.0,
         budget_ratio: 0.1,
         forgetting_estimate: 0.0,
@@ -1154,6 +1197,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
             },
             constraint_outcomes: constraints,
             evidence_bundle: None,
+            evaluation_receipt: None,
         })
         .await
         .unwrap();
@@ -1203,6 +1247,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
 
 fn build_persistent_test_engine(
     ledger_path: std::path::PathBuf,
+    gateway_policy: GatewayTrustPolicy,
 ) -> (GovernanceEngine, KeyList, KeyList) {
     let sidecar_key = deterministic_key(1000);
     let mut validators = HashMap::new();
@@ -1254,8 +1299,11 @@ fn test_audit_ledger_replay_store_blocks_replay_in_process_and_across_restart() 
         .expect("valid final_accumulator_hash hex");
     let now = current_unix_timestamp();
 
+    let (gw_pqc, gw_ed, gateway_policy) = make_test_gateway();
+
     // 1. Proposta Standard autorizada e bloqueada em replay no mesmo processo
-    let (mut engine, val_keys, op_keys) = build_persistent_test_engine(ledger_path.clone());
+    let (mut engine, val_keys, op_keys) =
+        build_persistent_test_engine(ledger_path.clone(), gateway_policy.clone());
     let validator_set = engine.validator_set().clone();
 
     let std_proposal = SelfImprovementProposal::new(
@@ -1266,6 +1314,7 @@ fn test_audit_ledger_replay_store_blocks_replay_in_process_and_across_restart() 
         now,
         ProposalScope::Standard,
     );
+    let std_cert = issue_test_cert(&std_proposal, &gw_pqc, &gw_ed);
     let std_votes: Vec<BftVote> = val_keys[0..3]
         .iter()
         .map(|(vid, sk)| {
@@ -1285,6 +1334,7 @@ fn test_audit_ledger_replay_store_blocks_replay_in_process_and_across_restart() 
         .submit_proposal(
             "quadratic-agi",
             std_proposal.clone(),
+            vec![std_cert.clone()],
             1,
             Some(&valid_bundle),
             std_votes.clone(),
@@ -1299,6 +1349,7 @@ fn test_audit_ledger_replay_store_blocks_replay_in_process_and_across_restart() 
     let in_proc_replay = engine.submit_proposal(
         "quadratic-agi",
         std_proposal.clone(),
+        vec![std_cert.clone()],
         1,
         Some(&valid_bundle),
         std_votes.clone(),
@@ -1322,6 +1373,7 @@ fn test_audit_ledger_replay_store_blocks_replay_in_process_and_across_restart() 
         now,
         ProposalScope::ProtectedWeights,
     );
+    let prot_cert = issue_test_cert(&prot_proposal, &gw_pqc, &gw_ed);
     let prot_votes: Vec<BftVote> = val_keys[0..3]
         .iter()
         .map(|(vid, sk)| {
@@ -1341,6 +1393,7 @@ fn test_audit_ledger_replay_store_blocks_replay_in_process_and_across_restart() 
         .submit_proposal(
             "quadratic-agi",
             prot_proposal.clone(),
+            vec![prot_cert.clone()],
             1,
             Some(&valid_bundle),
             prot_votes.clone(),
@@ -1381,11 +1434,13 @@ fn test_audit_ledger_replay_store_blocks_replay_in_process_and_across_restart() 
 
     // 3. Simula reinicialização do GovernanceEngine a partir do AuditLedger persistido
     drop(engine);
-    let (mut restarted_engine, _, _) = build_persistent_test_engine(ledger_path.clone());
+    let (mut restarted_engine, _, _) =
+        build_persistent_test_engine(ledger_path.clone(), gateway_policy);
 
     let restart_std_replay = restarted_engine.submit_proposal(
         "quadratic-agi",
         std_proposal,
+        vec![std_cert],
         1,
         Some(&valid_bundle),
         std_votes,
@@ -1404,6 +1459,7 @@ fn test_audit_ledger_replay_store_blocks_replay_in_process_and_across_restart() 
         .submit_proposal(
             "quadratic-agi",
             prot_proposal,
+            vec![prot_cert],
             1,
             Some(&valid_bundle),
             prot_votes,
