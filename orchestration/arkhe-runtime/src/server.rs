@@ -14,7 +14,7 @@ use crate::{
     policy::RuntimePolicyResolver,
     run_report::{self, RunEndpoint},
     task_admission::{self, TaskEndpoint},
-    GovernedPipelineError, Runtime, WorkCommitError,
+    GovernedPipelineError, ProtectedWorkStore, Runtime, WorkCommitError,
 };
 use arkhe_cognition_bridge::{BridgeConfig, PythonCognitionBridge, TelemetryInput};
 use arkhe_core::{
@@ -34,9 +34,7 @@ use arkhe_kernel::{
     classify, AuthorizationDecision, Classification,
 };
 use arkhe_l10n::Locale;
-use arkhe_verify_core::pipeline_receipt::{
-    KIND_COGNITIVE_PROPOSAL, KIND_FORMAL_VERDICT, KIND_WORK_AUTHORIZATION,
-};
+use arkhe_verify_core::pipeline_receipt::KIND_COGNITIVE_PROPOSAL;
 use arkhe_wormgraph::{postgres::PgWormGraph, retention::RetentionPolicy};
 use axum::{
     extract::{DefaultBodyLimit, Path, State},
@@ -441,52 +439,33 @@ pub struct ProposedWork {
     pub human_review: Option<HumanReviewEvidence>,
 }
 
-struct ArcCapabilityExecutor(Arc<dyn AsyncCapabilityExecutor>);
-
-#[async_trait::async_trait]
-impl AsyncCapabilityExecutor for ArcCapabilityExecutor {
-    async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
-        self.0.execute(intent).await
-    }
-}
-
-struct NoopDispatchJournal;
-
-#[async_trait::async_trait]
-impl AsyncDispatchJournal for NoopDispatchJournal {
-    async fn check_global_kill_switch(&self) -> Result<(), String> {
-        Ok(())
-    }
-
-    async fn reserve(
-        &self,
-        _caller: &str,
-        _operation: Digest32,
-        _binding: Digest32,
-    ) -> Result<Reservation, String> {
-        Ok(Reservation::Acquired)
-    }
-
-    async fn complete(
-        &self,
-        _caller: &str,
-        _operation: Digest32,
-        _binding: Digest32,
-        _receipt: &[u8],
-    ) -> Result<(), String> {
-        Ok(())
-    }
-}
-
 fn map_pipeline_error(err: GovernedPipelineError, locale: Locale) -> ApiError {
     match err {
-        GovernedPipelineError::FormalVerifierUnavailable(reason) => HttpApiError::new(
+        GovernedPipelineError::MissingWorkerOrTelemetry => HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            locale,
+            "MISSING_WORKER_OR_TELEMETRY",
+            "http.error.MISSING_WORKER_OR_TELEMETRY",
+        ),
+        GovernedPipelineError::CognitionBridgeUnavailable => HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "COGNITION_BRIDGE_UNAVAILABLE",
+            "http.error.COGNITION_BRIDGE_UNAVAILABLE",
+        ),
+        GovernedPipelineError::TelemetryAttestationRejected(reason) => HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "FORMAL_VERIFICATION_REJECTED",
+            "http.error.FORMAL_VERIFICATION_REJECTED",
+        )
+        .with_field("reason", Value::String(reason)),
+        GovernedPipelineError::FormalVerifierUnavailable(_) => HttpApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             locale,
             "FORMAL_VERIFIER_UNAVAILABLE",
             "http.error.FORMAL_VERIFIER_UNAVAILABLE",
-        )
-        .with_field("reason", Value::String(reason)),
+        ),
         GovernedPipelineError::FormalRejected {
             verdict,
             verdict_envelope_hash,
@@ -501,19 +480,11 @@ fn map_pipeline_error(err: GovernedPipelineError, locale: Locale) -> ApiError {
             "formal_verdict_hash",
             Value::String(verdict_envelope_hash.to_hex()),
         ),
-        GovernedPipelineError::ContainmentRejected {
-            reason,
-            denial_envelope_hash,
-        } => HttpApiError::new(
+        GovernedPipelineError::ContainmentRejected { .. } => HttpApiError::new(
             StatusCode::FORBIDDEN,
             locale,
             "AUTHORIZATION_REJECTED",
             "http.error.AUTHORIZATION_REJECTED",
-        )
-        .with_field("reason", Value::String(reason))
-        .with_field(
-            "denial_envelope_hash",
-            Value::String(denial_envelope_hash.to_hex()),
         ),
         GovernedPipelineError::Storage(_) => HttpApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -521,50 +492,122 @@ fn map_pipeline_error(err: GovernedPipelineError, locale: Locale) -> ApiError {
             "EVIDENCE_COMMIT_FAILED",
             "http.error.EVIDENCE_COMMIT_FAILED",
         ),
-        GovernedPipelineError::Dispatch(msg) => {
-            let lower = msg.to_ascii_lowercase();
-            if lower.contains("kill_switch") || lower.contains("kill switch") {
-                HttpApiError::new(
-                    StatusCode::FORBIDDEN,
-                    locale,
-                    "DISPATCH_KILL_SWITCH_ENGAGED",
-                    "http.error.DISPATCH_KILL_SWITCH_ENGAGED",
-                )
-            } else if lower.contains("uncertain") {
-                HttpApiError::new(
-                    StatusCode::CONFLICT,
-                    locale,
-                    "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
-                    "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
-                )
-            } else {
-                HttpApiError::new(
-                    StatusCode::BAD_GATEWAY,
-                    locale,
-                    "DISPATCH_EXTERNAL_UNCERTAIN",
-                    "http.error.DISPATCH_EXTERNAL_UNCERTAIN",
-                )
-                .with_field("reason", Value::String(msg))
-            }
+        GovernedPipelineError::DispatchKillSwitch(_) => HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "DISPATCH_KILL_SWITCH_ENGAGED",
+            "http.error.DISPATCH_KILL_SWITCH_ENGAGED",
+        ),
+        GovernedPipelineError::DispatchReservationRejected(_) => HttpApiError::new(
+            StatusCode::CONFLICT,
+            locale,
+            "DISPATCH_RESERVATION_REJECTED",
+            "http.error.DISPATCH_RESERVATION_REJECTED",
+        ),
+        GovernedPipelineError::DispatchUncertain => HttpApiError::new(
+            StatusCode::CONFLICT,
+            locale,
+            "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+            "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+        ),
+        GovernedPipelineError::DispatchExternalUncertain(_) => HttpApiError::new(
+            StatusCode::BAD_GATEWAY,
+            locale,
+            "DISPATCH_EXTERNAL_UNCERTAIN",
+            "http.error.DISPATCH_EXTERNAL_UNCERTAIN",
+        ),
+        GovernedPipelineError::DispatchReceiptCommitFailed(_) => HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "DISPATCH_RECEIPT_COMMIT_FAILED",
+            "http.error.DISPATCH_RECEIPT_COMMIT_FAILED",
+        ),
+    }
+}
+
+/// Executes a protected `ProposedWork` through the canonical `Runtime::execute_governed_agi_pipeline`,
+/// updates `latest_formal_state`, and formats the `/v1/work` JSON response.
+#[allow(clippy::too_many_arguments)]
+pub async fn commit_protected_via_canonical_pipeline<R, S, J, X>(
+    runtime: &Runtime<R>,
+    store: &S,
+    dispatch: Option<(&J, &X)>,
+    cognition_bridge: Option<PythonCognitionBridge>,
+    formal_verifier: Option<&dyn FormalKernelVerifier>,
+    telemetry_verifying_key: Option<&ed25519_dalek::VerifyingKey>,
+    latest_formal_state: &std::sync::Mutex<Option<CommittedFormalState>>,
+    policy: &PolicyBinding,
+    work: ProposedWork,
+    now: i64,
+    locale: Locale,
+) -> Result<Value, ApiError>
+where
+    R: arkhe_governance::PolicyResolver,
+    S: ProtectedWorkStore,
+    J: AsyncDispatchJournal + ?Sized,
+    X: AsyncCapabilityExecutor + ?Sized,
+{
+    let outcome = runtime
+        .execute_governed_agi_pipeline(
+            store,
+            dispatch,
+            cognition_bridge,
+            formal_verifier,
+            &work.intent,
+            work.worker_record.as_ref(),
+            work.telemetry,
+            work.telemetry_attestation.as_ref(),
+            telemetry_verifying_key,
+            policy,
+            work.review_decision.as_ref(),
+            work.human_review.as_ref(),
+            now,
+        )
+        .await
+        .map_err(|err| map_pipeline_error(err, locale))?;
+
+    if let Ok(mut guard) = latest_formal_state.lock() {
+        *guard = Some(outcome.committed_formal_state);
+    }
+
+    let mut response = json!({
+        "record_hash": outcome.work_authorization_hash.to_hex(),
+        "intent_digest": work.intent.digest().to_hex(),
+        "worker_digest": outcome.worker_record_digest.to_hex(),
+        "formal_verdict_hash": outcome.formal_verdict_hash.to_hex(),
+        "formal_verdict": outcome.formal_verdict.to_string(),
+    });
+    if let Some(obj) = response.as_object_mut() {
+        if let Some(c_hash) = outcome.cognitive_proposal_hash {
+            obj.insert(
+                "cognitive_proposal_hash".into(),
+                Value::String(c_hash.to_hex()),
+            );
+        }
+        if let Some(exec_hash) = outcome.execution_receipt_hash {
+            obj.insert(
+                "execution_receipt_digest".into(),
+                Value::String(exec_hash.to_hex()),
+            );
+        }
+        if let Some(exec_bytes) = outcome.execution_receipt_bytes {
+            obj.insert(
+                "execution_receipt_hex".into(),
+                Value::String(hex::encode(&exec_bytes)),
+            );
         }
     }
+
+    Ok(response)
 }
 
-fn default_telemetry_input() -> TelemetryInput {
-    TelemetryInput {
-        cpu_usage: 0.0,
-        network_latency: 0.0,
-        active_connections: 0.0,
-        memory_usage: 0.0,
-        external_goal: None,
-    }
-}
-
-async fn commit_proposed_work_inner(
-    s: &Arc<LiveState>,
-    locale: Locale,
-    work: ProposedWork,
-) -> Result<Value, ApiError> {
+async fn commit(
+    State(s): State<Arc<LiveState>>,
+    headers: HeaderMap,
+    Json(work): Json<ProposedWork>,
+) -> Result<Json<Value>, ApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &s, locale)?;
     if work.intent.requested_by != s.actor {
         return Err(HttpApiError::new(
             StatusCode::FORBIDDEN,
@@ -574,173 +617,30 @@ async fn commit_proposed_work_inner(
         ));
     }
 
-    if work.worker_record.is_none() && work.telemetry.is_none() {
-        return Err(HttpApiError::new(
-            StatusCode::BAD_REQUEST,
-            locale,
-            "MISSING_WORKER_OR_TELEMETRY",
-            "http.error.MISSING_WORKER_OR_TELEMETRY",
-        ));
-    }
-
     if classify(&work.intent.intent_type) == Classification::Protected {
         let now = current_unix_secs(locale)?;
-
-        if work.telemetry.is_some() && s.cognition_bridge.is_none() {
-            return Err(HttpApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "COGNITION_BRIDGE_UNAVAILABLE",
-                "http.error.COGNITION_BRIDGE_UNAVAILABLE",
-            ));
-        }
-
-        let Some(attestation) = work.telemetry_attestation.as_ref() else {
-            return Err(HttpApiError::new(
-                StatusCode::FORBIDDEN,
-                locale,
-                "FORMAL_VERIFICATION_REJECTED",
-                "http.error.FORMAL_VERIFICATION_REJECTED",
-            )
-            .with_field(
-                "reason",
-                Value::String("missing host-signed telemetry and prior-state attestation".into()),
-            ));
-        };
-        let Some(verifying_key) = s.telemetry_verifying_key.as_ref() else {
-            return Err(HttpApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "FORMAL_VERIFIER_UNAVAILABLE",
-                "http.error.FORMAL_VERIFIER_UNAVAILABLE",
-            ));
-        };
-
-        // Valida assinatura Ed25519 da telemetria antes do pipeline para retornar 403 em atestação inválida.
-        let verified_metrics = attestation
-            .verify_and_extract(verifying_key, work.intent.digest())
-            .map_err(|err| {
-                HttpApiError::new(
-                    StatusCode::FORBIDDEN,
-                    locale,
-                    "FORMAL_VERIFICATION_REJECTED",
-                    "http.error.FORMAL_VERIFICATION_REJECTED",
-                )
-                .with_field("reason", Value::String(err.to_string()))
-            })?;
-
-        let bridge = s
-            .cognition_bridge
-            .clone()
-            .unwrap_or_else(|| PythonCognitionBridge::new(BridgeConfig::default()));
-        let telemetry = work.telemetry.unwrap_or_else(default_telemetry_input);
-
-        let worker_record = match work.worker_record {
-            Some(record) => record,
-            None => {
-                let eval = s
-                    .runtime
-                    .evaluate_cognitive_proposal_async(
-                        bridge.clone(),
-                        work.intent.clone(),
-                        telemetry.clone(),
-                        s.policy.clone(),
-                    )
-                    .await;
-                eval.record
-            }
-        };
-
-        let formal_verifier = s.formal_verifier.as_deref();
-
-        // Delegação exclusiva ao pipeline canônico de 5 camadas (`Runtime::execute_governed_agi_pipeline`).
-        let outcome = match &s.dispatch {
-            Some(dispatch) => {
-                let executor = ArcCapabilityExecutor(Arc::clone(&dispatch.executor));
-                s.runtime
-                    .execute_governed_agi_pipeline(
-                        s.store.as_ref(),
-                        dispatch.journal.as_ref(),
-                        &executor,
-                        bridge,
-                        formal_verifier,
-                        &work.intent,
-                        &worker_record,
-                        telemetry,
-                        attestation,
-                        verifying_key,
-                        &s.policy,
-                        work.review_decision.as_ref(),
-                        work.human_review.as_ref(),
-                        now,
-                    )
-                    .await
-            }
-            None => {
-                let noop_journal = NoopDispatchJournal;
-                let noop_executor = NoopCapabilityExecutor;
-                s.runtime
-                    .execute_governed_agi_pipeline(
-                        s.store.as_ref(),
-                        &noop_journal,
-                        &noop_executor,
-                        bridge,
-                        formal_verifier,
-                        &work.intent,
-                        &worker_record,
-                        telemetry,
-                        attestation,
-                        verifying_key,
-                        &s.policy,
-                        work.review_decision.as_ref(),
-                        work.human_review.as_ref(),
-                        now,
-                    )
-                    .await
-            }
-        }
-        .map_err(|err| map_pipeline_error(err, locale))?;
-
-        let committed_state: AgiStateMetrics = verified_metrics.transition.next.into();
-        if let Ok(mut guard) = s.latest_formal_state.lock() {
-            *guard = Some(CommittedFormalState {
-                state: committed_state,
-                violations: verified_metrics.transition.next_violations,
-            });
-        }
-
-        let mut response = json!({
-            "record_hash": outcome.receipt_bundle.work_authorization.record_hash.to_hex(),
-            "intent_digest": work.intent.digest().to_hex(),
-            "worker_digest": worker_record.digest().to_hex(),
-            "cognitive_proposal_hash": outcome.receipt_bundle.cognitive_proposal.record_hash.to_hex(),
-            "formal_verdict_hash": outcome.receipt_bundle.formal_verdict.record_hash.to_hex(),
-            "formal_verdict": outcome.formal_verdict.to_string(),
-        });
-
-        if s.dispatch.is_some() {
-            if let Some(obj) = response.as_object_mut() {
-                obj.insert(
-                    "execution_receipt_digest".into(),
-                    Value::String(
-                        outcome
-                            .receipt_bundle
-                            .execution_receipt
-                            .record_hash
-                            .to_hex(),
-                    ),
-                );
-                obj.insert(
-                    "execution_receipt_hex".into(),
-                    Value::String(hex::encode(&outcome.execution_receipt_bytes)),
-                );
-            }
-        }
-
-        return Ok(response);
+        let dispatch = s
+            .dispatch
+            .as_ref()
+            .map(|d| (d.journal.as_ref(), d.executor.as_ref()));
+        let response = commit_protected_via_canonical_pipeline(
+            &s.runtime,
+            s.store.as_ref(),
+            dispatch,
+            s.cognition_bridge.clone(),
+            s.formal_verifier.as_deref(),
+            s.telemetry_verifying_key.as_ref(),
+            s.latest_formal_state.as_ref(),
+            &s.policy,
+            work,
+            now,
+            locale,
+        )
+        .await?;
+        return Ok(Json(response));
     }
 
-    // Caminho não protegido (ex.: DraftDocument, QueryKnowledgeBase, Simulate).
+    // Non-protected intents: optional cognitive proposal followed by standard work commit.
     let worker_record = if let Some(telemetry) = work.telemetry {
         let Some(bridge) = s.cognition_bridge.clone() else {
             return Err(HttpApiError::new(
