@@ -1,9 +1,9 @@
 'use client';
 import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, Copy, Info, Search, ShieldAlert, X } from 'lucide-react';
+import { Info, Search, ShieldAlert, X } from 'lucide-react';
 import { api, signLocally } from '@/lib/client';
-import { Empty, Notice } from './ui';
+import { ArkheDrawer, CopyButton, Empty, Notice } from './ui';
 
 type Account = {
   id: string;
@@ -57,12 +57,14 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
   const [action, setAction] = useState<'revoke' | 'issue-recovery' | 'approve-recovery'>('revoke');
   const [requestId, setRequestId] = useState('');
   const [roleGuide, setRoleGuide] = useState<RoleChangePrefill | null>(null);
-  const [copiedId, setCopiedId] = useState('');
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [token, setToken] = useState('');
   const [busy, setBusy] = useState(false);
-  const actionSectionRef = useRef<HTMLDivElement | null>(null);
+  const actionSectionRef = useRef<HTMLElement | null>(null);
+  const actionCloseBtnRef = useRef<HTMLButtonElement | null>(null);
+  const lastActionTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const [actionFocusNonce, setActionFocusNonce] = useState(0);
 
   const allAccounts = overview.data?.accounts ?? [];
   const normalizedQuery = search.trim().toLocaleLowerCase('pt-BR');
@@ -94,8 +96,12 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
     account: Account,
     nextAction: 'revoke' | 'issue-recovery' | 'approve-recovery',
     guide: RoleChangePrefill | null = null,
+    triggerEl?: HTMLButtonElement | null,
   ) {
     if (account.role === 'owner') return;
+    if (triggerEl) {
+      lastActionTriggerRef.current = triggerEl;
+    }
     setSelected(account.id);
     setAction(nextAction);
     setRequestId('');
@@ -103,12 +109,23 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
     setError('');
     setSuccess('');
     setRoleGuide(guide);
+    setActionFocusNonce(n => n + 1);
     requestAnimationFrame(() => {
       actionSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     });
   }
 
-  function handleGuidedRoleChange(account: Account) {
+  function closeActionDrawer() {
+    setSelected('');
+    setRoleGuide(null);
+    setRequestId('');
+    setToken('');
+  }
+
+  function handleGuidedRoleChange(
+    account: Account,
+    triggerEl?: HTMLButtonElement | null,
+  ) {
     if (account.role !== 'author' && account.role !== 'reviewer') return;
     const targetRole: 'author' | 'reviewer' = account.role === 'author' ? 'reviewer' : 'author';
     const prefill: RoleChangePrefill = {
@@ -117,18 +134,8 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
       currentRole: account.role,
       targetRole,
     };
-    selectAccountAction(account, 'revoke', prefill);
+    selectAccountAction(account, 'revoke', prefill, triggerEl);
     onReinviteRoleChange?.(prefill);
-  }
-
-  async function copyFingerprint(account: Account) {
-    try {
-      await navigator.clipboard.writeText(account.fingerprint);
-      setCopiedId(account.id);
-      setTimeout(() => setCopiedId(current => (current === account.id ? '' : current)), 1500);
-    } catch {
-      setError('Não foi possível copiar o fingerprint. Confira a permissão do navegador.');
-    }
   }
 
   return (
@@ -205,15 +212,19 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                         <code className="mono" title={account.fingerprint}>
                           {shortFingerprint(account.fingerprint)}
                         </code>
-                        <button
-                          type="button"
+                        <CopyButton
+                          value={account.fingerprint}
                           className="directory-copy-btn"
-                          aria-label={`Copiar fingerprint BLAKE3 de ${account.name}`}
+                          ariaLabel={`Copiar fingerprint BLAKE3 de ${account.name}`}
                           title="Copiar fingerprint completo"
-                          onClick={() => void copyFingerprint(account)}
-                        >
-                          {copiedId === account.id ? <Check size={14} /> : <Copy size={14} />}
-                        </button>
+                          copiedAnnouncement={`Fingerprint BLAKE3 de ${account.name} copiado.`}
+                          failedAnnouncement="Não foi possível copiar o fingerprint."
+                          onCopyError={() =>
+                            setError(
+                              'Não foi possível copiar o fingerprint. Confira a permissão do navegador.',
+                            )
+                          }
+                        />
                       </div>
                     </td>
                     <td className="directory-actions-cell">
@@ -226,10 +237,12 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                           <button
                             type="button"
                             className="directory-action-btn primary"
-                            onClick={() =>
+                            onClick={event =>
                               selectAccountAction(
                                 account,
                                 accountRecoveryRequests.length ? 'approve-recovery' : 'issue-recovery',
+                                null,
+                                event.currentTarget,
                               )
                             }
                           >
@@ -241,14 +254,18 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                           <button
                             type="button"
                             className="directory-action-btn danger"
-                            onClick={() => selectAccountAction(account, 'revoke')}
+                            onClick={event =>
+                              selectAccountAction(account, 'revoke', null, event.currentTarget)
+                            }
                           >
                             Revogar
                           </button>
                           <button
                             type="button"
                             className="directory-action-btn secondary"
-                            onClick={() => handleGuidedRoleChange(account)}
+                            onClick={event =>
+                              handleGuidedRoleChange(account, event.currentTarget)
+                            }
                           >
                             Trocar papel (revogar e reconvidar)
                           </button>
@@ -282,8 +299,20 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
         </div>
       )}
 
-      {target ? (
-        <div ref={actionSectionRef} className="directory-action-drawer">
+      <ArkheDrawer
+        open={Boolean(target)}
+        onClose={closeActionDrawer}
+        mode="non-modal"
+        as="div"
+        className="directory-action-drawer"
+        aria-label="Decisão assinada de ciclo de vida"
+        containerRef={actionSectionRef}
+        initialFocusRef={actionCloseBtnRef}
+        returnFocusRef={lastActionTriggerRef}
+        focusKey={target ? `${target.id}:${action}:${actionFocusNonce}` : undefined}
+      >
+        {target ? (
+          <>
           <div className="directory-action-drawer-header">
             <div>
               <p className="eyebrow">DECISÃO ASSINADA DE CICLO DE VIDA</p>
@@ -292,17 +321,13 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
               </h3>
             </div>
             <button
+              ref={actionCloseBtnRef}
               type="button"
               className="directory-close-btn"
               aria-label="Fechar painel de ação"
-              onClick={() => {
-                setSelected('');
-                setRoleGuide(null);
-                setRequestId('');
-                setToken('');
-              }}
+              onClick={closeActionDrawer}
             >
-              <X size={16} />
+              <X size={16} aria-hidden="true" />
             </button>
           </div>
 
@@ -429,10 +454,7 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                   type="button"
                   className="button secondary"
                   disabled={busy}
-                  onClick={() => {
-                    setSelected('');
-                    setRoleGuide(null);
-                  }}
+                  onClick={closeActionDrawer}
                 >
                   Cancelar
                 </button>
@@ -446,25 +468,24 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                 Código de uso único
                 <input readOnly type="password" value={token} autoComplete="off" />
               </label>
-              <button
-                type="button"
+              <CopyButton
+                value={token}
+                label="Copiar código"
+                copiedLabel="Copiado"
+                copiedAnnouncement="Código copiado. Oriente a pessoa a abrir /recuperar."
+                failedAnnouncement="Não foi possível copiar o código."
                 className="button secondary"
-                onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText(token);
-                    setSuccess('Código copiado. Oriente a pessoa a abrir /recuperar.');
-                  } catch {
-                    setError('Não foi possível copiar o código.');
-                  }
-                }}
-              >
-                Copiar código
-              </button>
+                onCopySuccess={() =>
+                  setSuccess('Código copiado. Oriente a pessoa a abrir /recuperar.')
+                }
+                onCopyError={() => setError('Não foi possível copiar o código.')}
+              />
               <p>A recuperação ainda exige sua aprovação assinada após a prova de posse.</p>
             </div>
           ) : null}
-        </div>
-      ) : null}
+          </>
+        ) : null}
+      </ArkheDrawer>
 
       <div className="directory-footer-note">
         <Info size={16} aria-hidden="true" />

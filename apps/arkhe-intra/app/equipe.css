@@ -235,6 +235,21 @@
   vertical-align: middle;
   color: #131b2e;
 }
+.equipe-member-trigger {
+  display: inline-flex;
+  align-items: center;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 4px;
+}
+.equipe-member-trigger:hover .equipe-member-name {
+  text-decoration: underline;
+}
 .equipe-member-name {
   font-weight: 600;
   color: #131b2e;
@@ -536,14 +551,31 @@
 }
 .equipe-batch-row {
   display: grid;
-  grid-template-columns: minmax(0, 1.8fr) minmax(150px, 0.9fr) auto;
+  grid-template-columns: minmax(0, 1.8fr) minmax(140px, 0.9fr) auto;
   gap: 10px;
-  align-items: center;
+  align-items: end;
+}
+.equipe-batch-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.equipe-batch-field label {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: #434655;
+}
+.equipe-batch-remove {
+  min-height: 38px;
+  min-width: 38px;
 }
 .equipe-batch-row input,
 .equipe-batch-row select {
   margin: 0;
   min-height: 38px;
+  min-width: 0;
 }
 .equipe-batch-footer {
   display: flex;
