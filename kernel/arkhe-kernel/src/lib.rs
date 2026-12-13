@@ -786,7 +786,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             };
         }
         if let Some(worker) = worker_record {
-            let derived = agi_gate::AgiAuthorizationMetrics::from_admitted_worker(worker);
+            let derived = match agi_gate::AgiAuthorizationMetrics::from_admitted_worker(worker) {
+                Ok(metrics) => metrics,
+                Err(err) => {
+                    return AuthorizationDecision::Reject {
+                        reason: format!("AGI formal gate rejected: {err}"),
+                    };
+                }
+            };
             if let Err(err) = self.agi_gate.check(&derived) {
                 return AuthorizationDecision::Reject {
                     reason: format!("AGI formal gate rejected: {err}"),
@@ -1503,7 +1510,7 @@ mod agi_gate_containment_tests {
                 },
             ],
         };
-        let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker);
+        let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker).unwrap();
 
         let d1 = gate
             .authorize_admitted(&intent, &worker, &policy, &EmptyEvidence)
@@ -1550,6 +1557,63 @@ mod agi_gate_containment_tests {
         assert!(
             matches!(d4, AuthorizationDecision::Reject { ref reason } if reason.contains("AGI formal gate rejected")),
             "expected AGI formal gate rejection on routed_with_metrics path, got {d4:?}"
+        );
+    }
+
+    #[test]
+    fn containment_gate_authorize_rejects_worker_with_missing_confidence() {
+        let policy = PolicyBinding {
+            policy_id: "test-pol".into(),
+            version: 1,
+            policy_digest: Digest32::blake3(b"test:pol", b"missing-confidence"),
+        };
+        let intent = WorkIntent {
+            intent_type: WorkIntentType::DraftDocument,
+            requested_by: "agent-1".into(),
+            request_identity: RequestIdentity::new(b"req-missing-confidence"),
+            target: Digest32::blake3(b"test:target", b"1"),
+            parameters_digest: Digest32::blake3(b"test:params", b"1"),
+            claimed_created_at: 100,
+            context_refs: vec![],
+            context: vec![],
+        };
+        let gate = ContainmentGate::with_capability_gate(
+            AlwaysAllowPolicy,
+            CapabilityGate {
+                capabilities: vec![capability_for_intent(&intent, &policy, u64::MAX)],
+            },
+            EStopState::Nominal,
+        )
+        .with_agi_gate_binding(AgiGateBinding::embedded_wasm());
+        let mut worker = WorkerExecutionRecord {
+            classification: None,
+            operation: Some(CognitiveOperation::Analyze),
+            module_id: "worker-mod".into(),
+            module_version: "1".into(),
+            input_digest: Digest32::blake3(b"test:source", b"1"),
+            output_digest: intent.parameters_digest,
+            evidence_refs: vec![],
+            confidence_bps: None,
+            uncertainty_note: None,
+            execution_id: "exec-missing-conf".into(),
+        };
+
+        let rejected = gate.authorize(&intent, Some(&worker), &policy);
+        assert!(
+            matches!(
+                rejected,
+                AuthorizationDecision::Reject { ref reason }
+                    if reason.contains("AGI formal gate rejected")
+                        && reason.contains("confidence_bps")
+            ),
+            "expected fail-closed rejection when confidence_bps is None, got {rejected:?}"
+        );
+
+        worker.confidence_bps = Some(9_500);
+        let allowed = gate.authorize(&intent, Some(&worker), &policy);
+        assert!(
+            matches!(allowed, AuthorizationDecision::Allow { .. }),
+            "expected Allow when confidence_bps is Some(9_500), got {allowed:?}"
         );
     }
 }
