@@ -54,6 +54,22 @@ pub enum BftError {
     UnregisteredVoter(String),
     #[error("Validador bloqueado por equivocação na época atual: {voter_id}")]
     ValidatorJailed { voter_id: String },
+    #[error(
+        "Reputação insuficiente para o validador '{voter_id}': {reputation_bps} bps < mínimo exigido {min_required_bps} bps"
+    )]
+    InsufficientReputation {
+        voter_id: String,
+        reputation_bps: u32,
+        min_required_bps: u32,
+    },
+    #[error(
+        "Segurança bizantina comprometida: validadores ativos elegíveis ({active_validators}) abaixo do mínimo seguro 3f+1 ({required_minimum}, f={byzantine_nodes})"
+    )]
+    InsufficientActiveValidators {
+        active_validators: usize,
+        required_minimum: usize,
+        byzantine_nodes: usize,
+    },
     #[error("O voto não está assinado (assinatura vazia)")]
     UnsignedVote,
     #[error("Assinatura Ed25519 malformada: esperado {expected} bytes, obtido {actual}")]
@@ -323,6 +339,41 @@ impl ValidatorSet {
     pub fn validators(&self) -> &BTreeMap<String, [u8; 32]> {
         &self.validators
     }
+
+    /// Conta quantos validadores deste conjunto não estão bloqueados e atingem `min_reputation_bps`.
+    pub fn eligible_validator_count(
+        &self,
+        reputation: &AgentReputationTracker,
+        jailed_validators: &HashSet<String>,
+        min_reputation_bps: u32,
+    ) -> usize {
+        self.validators
+            .keys()
+            .filter(|voter_id| {
+                !jailed_validators.contains(*voter_id)
+                    && reputation.reputation_bps_or_default(voter_id) >= min_reputation_bps
+            })
+            .count()
+    }
+
+    /// Garante que o número de validadores ativos elegíveis preserva o limite bizantino `3f + 1`
+    /// e ainda permite formar o quórum do conjunto.
+    pub fn check_active_byzantine_safety(&self, active_validators: usize) -> Result<(), BftError> {
+        let min_byzantine = self
+            .byzantine_nodes
+            .checked_mul(3)
+            .and_then(|b3| b3.checked_add(1))
+            .unwrap_or(usize::MAX);
+        let required_minimum = min_byzantine.max(self.quorum());
+        if active_validators < required_minimum {
+            return Err(BftError::InsufficientActiveValidators {
+                active_validators,
+                required_minimum,
+                byzantine_nodes: self.byzantine_nodes,
+            });
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize)]
@@ -392,6 +443,8 @@ impl BftVote {
 
     /// Verifies domain binding, validator membership, and strict Ed25519 signature.
     pub fn verify(&self, validator_set: &ValidatorSet) -> Result<(), BftError> {
+        validator_set.validate()?;
+
         if self.chain_id != validator_set.chain_id() {
             return Err(BftError::ChainIdMismatch {
                 expected: validator_set.chain_id().to_string(),
@@ -660,6 +713,35 @@ impl QuorumCertificate {
 
         Ok(())
     }
+
+    /// Independently verifies this `QuorumCertificate` offline against `validator_set`
+    /// and enforces per-validator reputation eligibility and the `3f + 1` active safety bound.
+    pub fn verify_with_reputation(
+        &self,
+        validator_set: &ValidatorSet,
+        reputation: &AgentReputationTracker,
+        min_reputation_bps: u32,
+    ) -> Result<(), BftError> {
+        self.verify(validator_set)?;
+
+        let empty_jailed = HashSet::new();
+        let active_validators =
+            validator_set.eligible_validator_count(reputation, &empty_jailed, min_reputation_bps);
+        validator_set.check_active_byzantine_safety(active_validators)?;
+
+        for vote in &self.votes {
+            let reputation_bps = reputation.reputation_bps_or_default(&vote.voter_id);
+            if reputation_bps < min_reputation_bps {
+                return Err(BftError::InsufficientReputation {
+                    voter_id: vote.voter_id.clone(),
+                    reputation_bps,
+                    min_required_bps: min_reputation_bps,
+                });
+            }
+        }
+
+        Ok(())
+    }
 }
 
 #[derive(Serialize)]
@@ -845,8 +927,17 @@ pub struct BftConsensusSimulator {
 }
 
 impl BftConsensusSimulator {
-    /// Initializes a fail-closed BFT consensus simulator with a validated `ValidatorSet`.
+    /// Initializes a fail-closed BFT consensus simulator with a validated `ValidatorSet`
+    /// and the default minimum reputation eligibility threshold.
     pub fn new(validator_set: ValidatorSet) -> Result<Self, BftError> {
+        Self::with_min_reputation(validator_set, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS)
+    }
+
+    /// Initializes a fail-closed BFT consensus simulator with a custom minimum `reputation_bps`.
+    pub fn with_min_reputation(
+        validator_set: ValidatorSet,
+        min_reputation_bps: u32,
+    ) -> Result<Self, BftError> {
         validator_set.validate()?;
         Ok(Self {
             validator_set,
@@ -962,6 +1053,27 @@ impl BftConsensusSimulator {
         })
     }
 
+    pub fn validator_set(&self) -> &ValidatorSet {
+        &self.validator_set
+    }
+
+    pub fn min_reputation_bps(&self) -> u32 {
+        self.min_reputation_bps
+    }
+
+    pub fn eligible_validator_count(&self) -> usize {
+        self.validator_set.eligible_validator_count(
+            &self.reputation,
+            &self.jailed_validators,
+            self.min_reputation_bps,
+        )
+    }
+
+    fn is_voter_eligible(&self, voter_id: &str) -> bool {
+        !self.jailed_validators.contains(voter_id)
+            && self.reputation.reputation_bps_or_default(voter_id) >= self.min_reputation_bps
+    }
+
     pub fn total_nodes(&self) -> usize {
         self.validator_set.total_nodes()
     }
@@ -1002,13 +1114,19 @@ impl BftConsensusSimulator {
         self.jailed_validators.contains(voter_id)
     }
 
-    /// Produces a rotated `ValidatorSet` for `epoch + 1`, excluding all jailed validators.
+    /// Produces a rotated `ValidatorSet` for `epoch + 1`, excluding all jailed
+    /// and below-threshold reputation validators.
     pub fn next_epoch_validator_set(
         &self,
         byzantine_nodes: usize,
     ) -> Result<ValidatorSet, BftError> {
-        self.validator_set
-            .next_epoch(&self.jailed_validators, byzantine_nodes)
+        let mut excluded = self.jailed_validators.clone();
+        for voter_id in self.validator_set.validators().keys() {
+            if self.reputation.reputation_bps_or_default(voter_id) < self.min_reputation_bps {
+                excluded.insert(voter_id.clone());
+            }
+        }
+        self.validator_set.next_epoch(&excluded, byzantine_nodes)
     }
 
     /// Verifies and applies external slashing evidence, permanently jailing the offending
@@ -1025,7 +1143,9 @@ impl BftConsensusSimulator {
         let voter_id = proof.voter_id.clone();
         if self.jailed_validators.insert(voter_id.clone()) {
             self.votes.retain(|(_, _, vid), _| vid != &voter_id);
-            self.reputation.get_or_register(&voter_id).record_dispute();
+            self.reputation
+                .get_or_register(&voter_id)
+                .slash_equivocation();
             self.equivocation_proofs.insert(voter_id, proof);
         }
     }
@@ -1044,6 +1164,15 @@ impl BftConsensusSimulator {
         if self.jailed_validators.contains(&vote.voter_id) {
             return Err(BftError::ValidatorJailed {
                 voter_id: vote.voter_id,
+            });
+        }
+
+        let reputation_bps = self.reputation.reputation_bps_or_default(&vote.voter_id);
+        if reputation_bps < self.min_reputation_bps {
+            return Err(BftError::InsufficientReputation {
+                voter_id: vote.voter_id,
+                reputation_bps,
+                min_required_bps: self.min_reputation_bps,
             });
         }
 
@@ -1076,24 +1205,39 @@ impl BftConsensusSimulator {
 
         let round_key = (proposal_id, round);
         if !self.certificates.contains_key(&round_key) {
-            let matching_votes: Vec<BftVote> = self
-                .votes
-                .iter()
-                .filter(|((pid, r, _), v)| {
-                    *pid == proposal_id && *r == round && v.approve == approve
-                })
-                .map(|(_, v)| v.clone())
-                .collect();
+            let active_validators = self.eligible_validator_count();
+            if self
+                .validator_set
+                .check_active_byzantine_safety(active_validators)
+                .is_ok()
+            {
+                let matching_votes: Vec<BftVote> = self
+                    .votes
+                    .iter()
+                    .filter(|((pid, r, vid), v)| {
+                        *pid == proposal_id
+                            && *r == round
+                            && v.approve == approve
+                            && self.is_voter_eligible(vid)
+                    })
+                    .map(|(_, v)| v.clone())
+                    .collect();
 
-            if matching_votes.len() >= self.validator_set.quorum() {
-                let cert = QuorumCertificate::seal(
-                    &self.validator_set,
-                    proposal_id,
-                    round,
-                    approve,
-                    matching_votes,
-                )?;
-                self.certificates.insert(round_key, cert);
+                if matching_votes.len() >= self.validator_set.quorum() {
+                    let cert = QuorumCertificate::seal(
+                        &self.validator_set,
+                        proposal_id,
+                        round,
+                        approve,
+                        matching_votes,
+                    )?;
+                    cert.verify_with_reputation(
+                        &self.validator_set,
+                        &self.reputation,
+                        self.min_reputation_bps,
+                    )?;
+                    self.certificates.insert(round_key, cert);
+                }
             }
         }
 
@@ -1103,18 +1247,27 @@ impl BftConsensusSimulator {
     /// Evaluates BFT 2/3+ quorum for a specific `(proposal_id, round)`.
     ///
     /// Once a `QuorumCertificate` is sealed for `(proposal_id, round)`, its verdict is immutable.
-    /// Otherwise, if remaining non-jailed, non-voted validators are insufficient to reach `quorum`
-    /// for either outcome, returns `BftRoundState::Timeout`.
+    /// Otherwise, if active eligible validators fall below the `3f + 1` Byzantine safety bound
+    /// or remaining eligible validators are insufficient to reach `quorum`, returns `BftRoundState::Timeout`.
     pub fn evaluate_proposal(&self, proposal_id: &Digest32, round: u64) -> BftRoundState {
         if let Some(cert) = self.certificates.get(&(*proposal_id, round)) {
             return cert.verdict();
         }
 
+        let eligible_count = self.eligible_validator_count();
+        if self
+            .validator_set
+            .check_active_byzantine_safety(eligible_count)
+            .is_err()
+        {
+            return BftRoundState::Timeout;
+        }
+
         let mut approves = 0usize;
         let mut rejects = 0usize;
 
-        for ((pid, r, _), vote) in &self.votes {
-            if pid == proposal_id && *r == round {
+        for ((pid, r, vid), vote) in &self.votes {
+            if pid == proposal_id && *r == round && self.is_voter_eligible(vid) {
                 if vote.approve {
                     approves += 1;
                 } else {
@@ -1131,11 +1284,7 @@ impl BftConsensusSimulator {
             return BftRoundState::FinalizedReject;
         }
 
-        let jailed = self.jailed_validators.len();
-        let remaining = self
-            .validator_set
-            .total_nodes()
-            .saturating_sub(approves + rejects + jailed);
+        let remaining = eligible_count.saturating_sub(approves + rejects);
 
         if approves + remaining < quorum && rejects + remaining < quorum {
             BftRoundState::Timeout

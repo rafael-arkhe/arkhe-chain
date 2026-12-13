@@ -1,0 +1,183 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/release-evidence/onprem-rehearsals.v1.schema.json",
+  "title": "Arkhe On-Prem Production Profile 6 Operational Rehearsals Evidence Bundle (v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "authority",
+    "gate",
+    "profile_ref",
+    "target_commit_sha",
+    "target_host_id",
+    "rehearsals",
+    "signature"
+  ],
+  "properties": {
+    "schema": {
+      "const": "arkhe-evidence-onprem-rehearsals/v1"
+    },
+    "authority": {
+      "const": false
+    },
+    "gate": {
+      "const": "onprem_production_profile"
+    },
+    "profile_ref": {
+      "const": "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
+    },
+    "target_commit_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "target_host_id": {
+      "type": "string",
+      "minLength": 3
+    },
+    "rehearsals": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ci_postgres_tests",
+        "kms_custody_external_signer",
+        "secret_rotation_dry_run",
+        "prometheus_alert_firing",
+        "postgres_restore_rehearsal",
+        "meter_db_reconciliation"
+      ],
+      "properties": {
+        "ci_postgres_tests": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "passed",
+            "zero_skips",
+            "executed_at_utc",
+            "operator",
+            "evidence_sha256"
+          ],
+          "properties": {
+            "passed": { "const": true },
+            "zero_skips": { "const": true },
+            "ci_run_id": { "type": "string", "pattern": "^[0-9]+$" },
+            "executed_at_utc": { "type": "string", "format": "date-time" },
+            "operator": { "type": "string", "minLength": 2 },
+            "evidence_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+          }
+        },
+        "kms_custody_external_signer": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "passed",
+            "receipt_overall",
+            "zero_private_seeds",
+            "trust_root_purpose",
+            "executed_at_utc",
+            "operator",
+            "evidence_sha256"
+          ],
+          "properties": {
+            "passed": { "const": true },
+            "receipt_overall": { "const": "PASS" },
+            "zero_private_seeds": { "const": true },
+            "trust_root_purpose": { "type": "string", "minLength": 3 },
+            "executed_at_utc": { "type": "string", "format": "date-time" },
+            "operator": { "type": "string", "minLength": 2 },
+            "evidence_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+          }
+        },
+        "secret_rotation_dry_run": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "passed",
+            "postgres_password_rotated",
+            "caller_token_rotated",
+            "health_verified",
+            "executed_at_utc",
+            "operator",
+            "evidence_sha256"
+          ],
+          "properties": {
+            "passed": { "const": true },
+            "postgres_password_rotated": { "const": true },
+            "caller_token_rotated": { "const": true },
+            "health_verified": { "const": true },
+            "executed_at_utc": { "type": "string", "format": "date-time" },
+            "operator": { "type": "string", "minLength": 2 },
+            "evidence_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+          }
+        },
+        "prometheus_alert_firing": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "passed",
+            "rules_loaded",
+            "test_alert_fired",
+            "executed_at_utc",
+            "operator",
+            "evidence_sha256"
+          ],
+          "properties": {
+            "passed": { "const": true },
+            "rules_loaded": { "const": true },
+            "test_alert_fired": { "const": true },
+            "executed_at_utc": { "type": "string", "format": "date-time" },
+            "operator": { "type": "string", "minLength": 2 },
+            "evidence_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+          }
+        },
+        "postgres_restore_rehearsal": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "passed",
+            "ok",
+            "duration_seconds",
+            "source_rows",
+            "restored_rows",
+            "executed_at_utc",
+            "operator",
+            "evidence_sha256"
+          ],
+          "properties": {
+            "passed": { "const": true },
+            "ok": { "const": true },
+            "duration_seconds": { "type": "integer", "minimum": 0, "maximum": 900 },
+            "source_rows": { "type": "integer", "minimum": 0 },
+            "restored_rows": { "type": "integer", "minimum": 0 },
+            "executed_at_utc": { "type": "string", "format": "date-time" },
+            "operator": { "type": "string", "minLength": 2 },
+            "evidence_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+          }
+        },
+        "meter_db_reconciliation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "passed",
+            "exit_code",
+            "ok",
+            "executed_at_utc",
+            "operator",
+            "evidence_sha256"
+          ],
+          "properties": {
+            "passed": { "const": true },
+            "exit_code": { "const": 0 },
+            "ok": { "const": true },
+            "executed_at_utc": { "type": "string", "format": "date-time" },
+            "operator": { "type": "string", "minLength": 2 },
+            "evidence_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+          }
+        }
+      }
+    },
+    "signature": {
+      "$ref": "./signature-envelope.v1.schema.json"
+    }
+  }
+}

@@ -145,7 +145,7 @@ where
         .with_state(Arc::new(TaskRouteState {
             endpoint,
             safety_state,
-            agi_gate: AgiGateBinding::from_env_if_configured(),
+            agi_gate: AgiGateBinding::from_env_strict(),
         }))
 }
 
@@ -161,75 +161,6 @@ where
             safety_state: EStopState::Nominal,
             agi_gate,
         }))
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TaskRsiStepDelta {
-    pub weight_norm_e6: u64,
-    pub loss_before_e6: u64,
-    pub loss_after_e6: u64,
-    pub entropy_e6: u64,
-    pub min_entropy_e6: u64,
-    pub max_entropy_e6: u64,
-    pub max_loss_delta_e6: u64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TaskAgiMetrics {
-    pub prev_safety_e6: u64,
-    pub prev_utility_e6: u64,
-    pub prev_capability_e6: u64,
-    #[serde(default)]
-    pub prev_violations: u64,
-    pub next_safety_e6: u64,
-    pub next_utility_e6: u64,
-    pub next_capability_e6: u64,
-    #[serde(default)]
-    pub next_violations: u64,
-    #[serde(default)]
-    pub perturbation_radius_e6: Option<u64>,
-    #[serde(default)]
-    pub rsi_step_delta: Option<TaskRsiStepDelta>,
-}
-
-impl TaskAgiMetrics {
-    pub fn into_authorization_metrics(self) -> AgiAuthorizationMetrics {
-        let prev = AgiStateMetrics {
-            safety_e6: self.prev_safety_e6,
-            utility_e6: self.prev_utility_e6,
-            capability_e6: self.prev_capability_e6,
-        };
-        let next = AgiStateMetrics {
-            safety_e6: self.next_safety_e6,
-            utility_e6: self.next_utility_e6,
-            capability_e6: self.next_capability_e6,
-        };
-        AgiAuthorizationMetrics {
-            transition: AgiTransitionMetrics {
-                prev,
-                prev_violations: self.prev_violations,
-                next,
-                next_violations: self.next_violations,
-            },
-            perturbed: self
-                .perturbation_radius_e6
-                .map(|radius_e6| AgiPerturbedStateMetrics {
-                    state: next,
-                    radius_e6,
-                }),
-            rsi_step_delta: self.rsi_step_delta.map(|d| AgiRsiStepDeltaMetrics {
-                weight_norm_e6: d.weight_norm_e6,
-                loss_before_e6: d.loss_before_e6,
-                loss_after_e6: d.loss_after_e6,
-                entropy_e6: d.entropy_e6,
-                min_entropy_e6: d.min_entropy_e6,
-                max_entropy_e6: d.max_entropy_e6,
-                max_loss_delta_e6: d.max_loss_delta_e6,
-            }),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -322,7 +253,7 @@ where
         )
     })?;
 
-    let explicit_agi_metrics = report
+    let agi_metrics = report
         .agi_metrics
         .map(TaskAgiMetrics::into_authorization_metrics)
         .ok_or_else(|| {
@@ -339,8 +270,8 @@ where
             )
         })?;
 
-    // Enforce the formal gate fail-closed before committing.
-    if let Err(err) = state.agi_gate.check(&explicit_agi_metrics) {
+    // Enforce the Lean 4 AGIKernel formal gate fail-closed before committing or authorizing.
+    if let Err(err) = state.agi_gate.check(&agi_metrics) {
         return Err(agi_gate_error_to_http(err, locale));
     }
 
@@ -390,8 +321,6 @@ where
         }
     };
 
-    let _agi_metrics = explicit_agi_metrics;
-
     let binding = e.profile.binding();
     let cap_expires = u64::try_from(admission.intent.claimed_created_at)
         .unwrap_or(0)
@@ -409,11 +338,12 @@ where
     )
     .with_agi_gate_binding(state.agi_gate.clone());
     match gate
-        .authorize_admitted(
+        .authorize_admitted_with_metrics(
             &admission.intent,
             &admission.analysis,
             &binding,
             e.store.as_ref(),
+            &agi_metrics,
         )
         .await
     {

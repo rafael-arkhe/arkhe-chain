@@ -30,6 +30,13 @@ on:
         required: false
         default: true
         type: boolean
+  workflow_call:
+    inputs:
+      release_train:
+        description: "Enforce fail-closed live Salesforce sandbox validation with signed evidence/validation.json"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -90,8 +97,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 80
     environment: validation-qa
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     outputs:
       sandbox_executed: ${{ steps.creds.outputs.configured }}
+      live_org_status: ${{ steps.creds.outputs.live_org_status }}
     concurrency:
       group: salesforce-qa-org
       cancel-in-progress: false
@@ -152,23 +164,25 @@ jobs:
                   sys.exit(1)
 
               msg = (
-                  "SKIPPED_GATE: Salesforce validation-qa org secrets/vars are unprovisioned "
-                  f"(missing: {', '.join(missing)}). Offline checks passed; live org validation remains OPEN. "
+                  "BLOCKED_GATE: Salesforce validation-qa org secrets/vars are unprovisioned "
+                  f"(missing: {', '.join(missing)}). Live org validation remains OPEN. "
                   "Configure validation-qa secrets/vars and verify with "
                   "`python integration/arkhe-crm-bridge/salesforce/scripts/provision_github_governance.py --verify-only`."
               )
               print(f"::notice::{msg}")
               if step_summary:
                   with open(step_summary, "a", encoding="utf-8") as fh:
-                      fh.write("### Salesforce Live Sandbox Gate: SKIPPED (Unprovisioned Secrets)\n\n")
-                      fh.write(f"- Missing `validation-qa` configuration: `{', '.join(missing)}`\n")
-                      fh.write("- Live org compilation and Apex coverage remain **OPEN**.\n")
+                      fh.write("### Salesforce Live Sandbox Gate: UNVERIFIED (Unprovisioned `validation-qa` Secrets)\n\n")
+                      fh.write(f"- Missing `validation-qa` configuration: `{missing_str}`\n")
+                      fh.write("- Live org compilation and Apex coverage are **UNVERIFIED / OPEN** (offline checks only).\n")
+                      fh.write("- Release tags, scheduled audits, and manual runs fail closed until secrets are provisioned.\n")
                       fh.write("- Required reviewer protections on `integration-qa` and `production` remain untouched.\n")
               sys.exit(0)
 
           if github_output:
               with open(github_output, "a", encoding="utf-8") as fh:
                   fh.write("configured=true\n")
+                  fh.write("live_org_status=CONFIGURED\n")
           PY
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: steps.creds.outputs.configured == 'true'
@@ -190,6 +204,27 @@ jobs:
         if: steps.creds.outputs.configured == 'true'
         working-directory: integration/arkhe-crm-bridge/salesforce
         run: python scripts/validate-sandbox.py --org validate-sandbox --evidence evidence/validation.json
+      - name: Install Cosign for signing Salesforce sandbox validation evidence
+        if: steps.creds.outputs.configured == 'true'
+        uses: sigstore/cosign-installer@dc72c7d5c4d10cd6bcb8cf6e3fd625a9e5e537da # v3.7.0
+        with:
+          cosign-release: "v2.4.1"
+      - name: Sign evidence/validation.json via keyless Cosign OIDC
+        if: steps.creds.outputs.configured == 'true'
+        working-directory: integration/arkhe-crm-bridge/salesforce
+        run: |
+          set -euo pipefail
+          test -s evidence/validation.json
+          cosign initialize
+          cosign sign-blob --yes --new-bundle-format \
+            --bundle evidence/validation.json.sigstore.json \
+            evidence/validation.json
+      - name: Attest Salesforce sandbox validation evidence via Sigstore OIDC
+        if: steps.creds.outputs.configured == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: integration/arkhe-crm-bridge/salesforce/evidence/validation.json
+          create-storage-record: ${{ startsWith(github.ref, 'refs/tags/') }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && steps.creds.outputs.configured == 'true'
         with:
