@@ -1,11 +1,25 @@
 {
   "schema_version": 1,
   "repository": "rafael-arkhe/arkhe-chain",
-  "updated_at": "2026-12-12T14:51:37.677723+00:00",
+  "updated_at": "2026-12-13T16:45:30.366659+00:00",
   "entries": [
-    ".github/workflows/arkhe-verify-release.yml|actionlint:expression|property \"attest_image\" is not defined in object type {attest: {conclusion: string; outcome: string; outputs: {string => string}}; release_image: {conclusion: string; outcome: string; outputs: {string => string}}}",
     ".github/workflows/arkhe-verify-release.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2035:info:5:11: Use ./*glob* or -- *glob* so names with dashes won't become options",
+    ".github/workflows/arkhe-verify-release.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2035:info:5:17: Use ./*glob* or -- *glob* so names with dashes won't become options",
+    ".github/workflows/arkhe-verify-release.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2035:info:5:29: Use ./*glob* or -- *glob* so names with dashes won't become options",
+    ".github/workflows/arkhe-verify-release.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2129:style:18:1: Consider using { cmd1; cmd2; } >> file instead of individual redirects",
+    ".github/workflows/arkhe-verify-release.yml|missing-cargo-path-dependency|Trigger 'push.paths' omits local Cargo dependency 'evidence/arkhe-wormgraph/**' (required by packaging/core/crates/arkhe-provenance-mcp).",
+    ".github/workflows/arkhe-verify-release.yml|missing-cargo-path-dependency|Trigger 'push.paths' omits local Cargo dependency 'kernel/arkhe-core/**' (required by packaging/core/crates/arkhe-provenance-mcp).",
+    ".github/workflows/arkhe-verify-release.yml|missing-cargo-path-dependency|Trigger 'push.paths' omits local Cargo dependency 'kernel/arkhe-l10n/**' (required by packaging/core/crates/arkhe-provenance-mcp).",
+    ".github/workflows/arkhe-verify-release.yml|missing-cargo-path-dependency|Trigger 'push.paths' omits local Cargo dependency 'kernel/arkhe-telemetry/**' (required by packaging/core/crates/arkhe-provenance-mcp).",
+    ".github/workflows/arkhe-verify-release.yml|missing-cargo-path-dependency|Trigger 'push.paths' omits local Cargo dependency 'p2p/crates/common/arkhe-tee/**' (required by packaging/core/crates/arkhe-provenance-mcp).",
+    ".github/workflows/arkhe-verify-release.yml|missing-cargo-path-dependency|Trigger 'push.paths' omits local Cargo dependency 'probes/arkhe-observability/**' (required by packaging/core/crates/arkhe-provenance-mcp).",
+    ".github/workflows/arkhe-verify-release.yml|missing-cargo-path-dependency|Trigger 'push.paths' omits local Cargo dependency 'storage/sql/crates/arkhe-sql/**' (required by packaging/core/crates/arkhe-provenance-mcp).",
+    ".github/workflows/arkhe-verify-release.yml|missing-cargo-path-dependency|Trigger 'push.paths' omits local Cargo dependency 'verification/crates/arkhe-spdx-eval/**' (required by packaging/core/crates/arkhe-provenance-mcp).",
+    ".github/workflows/arkhe-verify-release.yml|missing-cargo-path-dependency|Trigger 'push.paths' omits local Cargo dependency 'verification/crates/arkhe-verify-core/**' (required by packaging/core/crates/arkhe-provenance-mcp).",
     ".github/workflows/audit-gate.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2086:info:8:51: Double quote to prevent globbing and word splitting",
-    ".github/workflows/ci.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2129:style:1:1: Consider using { cmd1; cmd2; } >> file instead of individual redirects"
+    ".github/workflows/ci.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2129:style:1:1: Consider using { cmd1; cmd2; } >> file instead of individual redirects",
+    ".github/workflows/ci.yml|missing-working-directory|Step in job 'adversarial-attest' working-directory does not exist: 'adversarial-evidence'.",
+    ".github/workflows/monorepo-ci.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2129:style:20:1: Consider using { cmd1; cmd2; } >> file instead of individual redirects",
+    ".github/workflows/monorepo-ci.yml|actionlint:shellcheck|shellcheck reported issue in this script: SC2129:style:2:3: Consider using { cmd1; cmd2; } >> file instead of individual redirects"
   ]
 }

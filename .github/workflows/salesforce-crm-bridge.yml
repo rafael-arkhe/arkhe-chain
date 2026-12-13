@@ -7,6 +7,10 @@ on:
       - "integration/arkhe-crm-bridge/Cargo.toml"
       - "integration/arkhe-crm-bridge/src/**"
       - "integration/arkhe-crm-bridge/tests/**"
+      - "kernel/arkhe-core/**"
+      - "p2p/crates/common/arkhe-tee/**"
+      - "verification/crates/arkhe-spdx-eval/**"
+      - "verification/crates/arkhe-verify-core/**"
       - ".github/workflows/salesforce-crm-bridge.yml"
   push:
     branches:
@@ -20,6 +24,10 @@ on:
       - "integration/arkhe-crm-bridge/Cargo.toml"
       - "integration/arkhe-crm-bridge/src/**"
       - "integration/arkhe-crm-bridge/tests/**"
+      - "kernel/arkhe-core/**"
+      - "p2p/crates/common/arkhe-tee/**"
+      - "verification/crates/arkhe-spdx-eval/**"
+      - "verification/crates/arkhe-verify-core/**"
       - ".github/workflows/salesforce-crm-bridge.yml"
   schedule:
     - cron: "0 6 * * 1"

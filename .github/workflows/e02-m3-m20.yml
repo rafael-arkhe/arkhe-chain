@@ -4,8 +4,12 @@ on:
     branches: [main, ci/e02-m3-m20]
     paths:
       - apps/arkhe-intra/**
+      - kernel/arkhe-core/**
       - verification/crates/arkhe-verify-core/**
       - verification/crates/arkhe-verify-wasm/**
+      - verification/crates/arkhe-spdx-eval/**
+      - p2p/crates/common/arkhe-tee/**
+      - integration/auth-md/**
       - verification/vectors/mmr/**
       - scripts/build_verifier.py
       - scripts/verify_e02_delivery.py
@@ -15,8 +19,12 @@ on:
   pull_request:
     paths:
       - apps/arkhe-intra/**
+      - kernel/arkhe-core/**
       - verification/crates/arkhe-verify-core/**
       - verification/crates/arkhe-verify-wasm/**
+      - verification/crates/arkhe-spdx-eval/**
+      - p2p/crates/common/arkhe-tee/**
+      - integration/auth-md/**
       - verification/vectors/mmr/**
       - scripts/build_verifier.py
       - scripts/verify_e02_delivery.py

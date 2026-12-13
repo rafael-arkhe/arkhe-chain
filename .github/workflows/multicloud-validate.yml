@@ -6,7 +6,12 @@ on:
       - 'ops/verification/kubernetes/admission-policy/**'
       - 'evidence/arkhe-wormgraph/**'
       - 'governance/arkhe-governance/**'
+      - 'kernel/arkhe-core/**'
+      - 'p2p/crates/common/arkhe-tee/**'
+      - 'storage/sql/crates/arkhe-sql/**'
       - 'storage/sql/migrations/**'
+      - 'verification/crates/arkhe-spdx-eval/**'
+      - 'verification/crates/arkhe-verify-core/**'
       - '.github/workflows/multicloud-validate.yml'
   workflow_dispatch:
     inputs:
