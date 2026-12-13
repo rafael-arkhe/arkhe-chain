@@ -1,4 +1,11 @@
 #!/usr/bin/env bash
+# Reproducible build & verification script for the Arkhe P2P RISC Zero guest ELF.
+#
+# Uses the pinned `risc0` Rust toolchain (`r0.1.97.0`, target `riscv32im-risc0-zkvm-elf`)
+# with deterministic path remapping to verify:
+#   1. Bit-for-bit reproducibility across two clean builds.
+#   2. Bit-for-bit equality with the committed `elf/arkhe-zkvm-guest.elf`.
+#   3. Pinned RISC Zero `image_id` conformance via `arkhe-zkvm-prover`.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

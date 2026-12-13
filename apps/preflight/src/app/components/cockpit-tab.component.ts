@@ -441,4 +441,7 @@ export class CockpitTabComponent {
   readonly playAudio = output<'A' | 'B'>();
   readonly tamperAudio = output<'A' | 'B'>();
   readonly restoreAudio = output<'A' | 'B'>();
+  readonly landingFilesDropped = output<File[]>();
+  readonly dismissDropzoneError = output<void>();
+  readonly selectInspectorTarget = output<'A' | 'B'>();
 }
