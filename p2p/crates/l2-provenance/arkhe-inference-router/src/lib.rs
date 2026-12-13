@@ -50,6 +50,26 @@ pub enum VerifiedProofArtifact {
     },
 }
 
+impl VerifiedProofArtifact {
+    /// Retorna a rota de proveniência correspondente ao artefato verificado.
+    pub fn route(&self) -> ProvenanceRoute {
+        match self {
+            Self::Afir(_) => ProvenanceRoute::AfirDefault,
+            Self::Tee(_) => ProvenanceRoute::TeeAccelerated,
+            Self::Zkml(_) => ProvenanceRoute::ZkmlCertified,
+            Self::DualTeeZkml { .. } => ProvenanceRoute::DualTeeZkml,
+        }
+    }
+
+    /// Indica se o artefato está vinculado à raiz candidata `inference_root` da `InferenceChain`.
+    pub fn is_root_bound(&self) -> bool {
+        matches!(
+            self,
+            Self::Afir(_) | Self::Tee(_) | Self::DualTeeZkml { .. }
+        )
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RoutedInferenceEnvelope {
     pub route: ProvenanceRoute,
@@ -79,15 +99,174 @@ pub enum RoutingError {
 
     #[error("Inferências críticas exigem a rota composta DualTeeZkml (TEE + ZKML); prova de camada única rejeitada")]
     CriticalRouteRequiresDualProof,
+
+    #[error("Conflito otimista na InferenceChain: comprimento esperado {expected_chain_len}, comprimento atual {actual_chain_len}")]
+    StaleChainLength {
+        expected_chain_len: usize,
+        actual_chain_len: usize,
+    },
+}
+
+/// Contexto clonável e livre de bloqueios para verificação concorrente de provas TEE, ZKML e AFiR.
+#[derive(Clone)]
+pub struct VerificationContext {
+    tee_verifier: Arc<dyn TeeVerifierBackend>,
+    zkml_verifier: Arc<ZkmlVerifier>,
+    trusted_afir_keys: Arc<[MlDsa65PublicKey]>,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+impl VerificationContext {
+    /// Retorna o instante atual em segundos Unix segundo o relógio configurado.
+    pub fn now_secs(&self) -> u64 {
+        (self.clock)()
+    }
+
+    /// Verifica assinatura offline e vínculos de campos de um recibo AFiR sem mutar o `AfirReplayGuard`.
+    pub fn verify_afir_offline_and_bindings(
+        &self,
+        receipt: &AfirReceipt,
+        session_id: &str,
+        input_digest: &Digest32,
+        output_digest: &Digest32,
+        candidate_root: &Digest32,
+    ) -> Result<(), RoutingError> {
+        verify_afir_stateless(
+            receipt,
+            &self.trusted_afir_keys,
+            session_id,
+            input_digest,
+            output_digest,
+            candidate_root,
+        )
+    }
+
+    /// Executa a verificação assíncrona livre de bloqueios para qualquer [`AttestationProof`].
+    /// Para [`AttestationProof::DualTeeZkml`], executa TEE e ZKML (`spawn_blocking`) concorrentemente.
+    pub async fn verify_proof_async(
+        &self,
+        session_id: &str,
+        input_digest: Digest32,
+        output_digest: Digest32,
+        candidate_root: Digest32,
+        proof: AttestationProof,
+    ) -> Result<VerifiedProofArtifact, RoutingError> {
+        match proof {
+            AttestationProof::Afir(receipt) => {
+                self.verify_afir_offline_and_bindings(
+                    &receipt,
+                    session_id,
+                    &input_digest,
+                    &output_digest,
+                    &candidate_root,
+                )?;
+                Ok(VerifiedProofArtifact::Afir(receipt))
+            }
+            AttestationProof::Tee(quote) => {
+                let verified = self
+                    .tee_verifier
+                    .verify_quote_async(&quote, &candidate_root)
+                    .await?;
+                Ok(VerifiedProofArtifact::Tee(Box::new(verified)))
+            }
+            AttestationProof::Zkml(zkml_proof) => {
+                let verifier = Arc::clone(&self.zkml_verifier);
+                let proof_clone = zkml_proof.clone();
+                tokio::task::spawn_blocking(move || {
+                    verifier.verify(&proof_clone, &input_digest, &output_digest)
+                })
+                .await
+                .map_err(|e| {
+                    RoutingError::ZkmlVerification(ZkmlError::VerificationFailed {
+                        reason: format!("tarefa ZKML cancelada: {e}"),
+                    })
+                })??;
+                Ok(VerifiedProofArtifact::Zkml(zkml_proof))
+            }
+            AttestationProof::DualTeeZkml {
+                tee_quote,
+                zkml_proof,
+            } => {
+                let tee_fut = async {
+                    self.tee_verifier
+                        .verify_quote_async(&tee_quote, &candidate_root)
+                        .await
+                        .map_err(RoutingError::from)
+                };
+
+                let verifier = Arc::clone(&self.zkml_verifier);
+                let proof_clone = zkml_proof.clone();
+                let zkml_fut = async move {
+                    tokio::task::spawn_blocking(move || {
+                        verifier.verify(&proof_clone, &input_digest, &output_digest)
+                    })
+                    .await
+                    .map_err(|e| {
+                        RoutingError::ZkmlVerification(ZkmlError::VerificationFailed {
+                            reason: format!("tarefa ZKML cancelada: {e}"),
+                        })
+                    })?
+                    .map_err(RoutingError::from)
+                };
+
+                let (verified_tee, ()) = tokio::try_join!(tee_fut, zkml_fut)?;
+                Ok(VerifiedProofArtifact::DualTeeZkml {
+                    tee: Box::new(verified_tee),
+                    zkml: zkml_proof,
+                })
+            }
+        }
+    }
 }
 
 pub struct SemanticInferenceRouter {
     chain: InferenceChain,
-    tee_verifier: Box<dyn TeeVerifierBackend>,
+    tee_verifier: Arc<dyn TeeVerifierBackend>,
     zkml_verifier: Arc<ZkmlVerifier>,
-    trusted_afir_keys: Vec<MlDsa65PublicKey>,
+    trusted_afir_keys: Arc<[MlDsa65PublicKey]>,
     replay_guard: Option<AfirReplayGuard>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+fn verify_afir_stateless(
+    receipt: &AfirReceipt,
+    trusted_afir_keys: &[MlDsa65PublicKey],
+    session_id: &str,
+    input_digest: &Digest32,
+    output_digest: &Digest32,
+    candidate_root: &Digest32,
+) -> Result<(), RoutingError> {
+    AfirVerifier::verify_offline(receipt, trusted_afir_keys)?;
+
+    if receipt.session_id != session_id {
+        return Err(RoutingError::AfirBindingMismatch {
+            field: "session_id",
+            expected: session_id.to_string(),
+            actual: receipt.session_id.clone(),
+        });
+    }
+    if receipt.input_digest != *input_digest {
+        return Err(RoutingError::AfirBindingMismatch {
+            field: "input_digest",
+            expected: format!("{input_digest:?}"),
+            actual: format!("{:?}", receipt.input_digest),
+        });
+    }
+    if receipt.output_digest != *output_digest {
+        return Err(RoutingError::AfirBindingMismatch {
+            field: "output_digest",
+            expected: format!("{output_digest:?}"),
+            actual: format!("{:?}", receipt.output_digest),
+        });
+    }
+    if receipt.inference_root != *candidate_root {
+        return Err(RoutingError::AfirBindingMismatch {
+            field: "inference_root",
+            expected: format!("{candidate_root:?}"),
+            actual: format!("{:?}", receipt.inference_root),
+        });
+    }
+    Ok(())
 }
 
 fn system_unix_secs() -> u64 {
@@ -101,9 +280,9 @@ impl SemanticInferenceRouter {
     pub fn new() -> Self {
         Self {
             chain: InferenceChain::new(),
-            tee_verifier: Box::new(TeeQuoteVerifier::strict_default()),
+            tee_verifier: Arc::new(TeeQuoteVerifier::strict_default()),
             zkml_verifier: Arc::new(ZkmlVerifier::new()),
-            trusted_afir_keys: Vec::new(),
+            trusted_afir_keys: Arc::from(Vec::new()),
             replay_guard: None,
             clock: Arc::new(system_unix_secs),
         }
@@ -118,9 +297,9 @@ impl SemanticInferenceRouter {
     ) -> Self {
         Self {
             chain: InferenceChain::new(),
-            tee_verifier: Box::new(tee_verifier),
+            tee_verifier: Arc::new(tee_verifier),
             zkml_verifier: Arc::new(ZkmlVerifier::halo2_kzg(allowed_vk_digests)),
-            trusted_afir_keys: Vec::new(),
+            trusted_afir_keys: Arc::from(Vec::new()),
             replay_guard: None,
             clock: Arc::new(system_unix_secs),
         }
@@ -128,9 +307,9 @@ impl SemanticInferenceRouter {
     pub fn with_verifiers(tee_verifier: TeeQuoteVerifier, zkml_verifier: ZkmlVerifier) -> Self {
         Self {
             chain: InferenceChain::new(),
-            tee_verifier: Box::new(tee_verifier),
+            tee_verifier: Arc::new(tee_verifier),
             zkml_verifier: Arc::new(zkml_verifier),
-            trusted_afir_keys: Vec::new(),
+            trusted_afir_keys: Arc::from(Vec::new()),
             replay_guard: None,
             clock: Arc::new(system_unix_secs),
         }
@@ -142,16 +321,16 @@ impl SemanticInferenceRouter {
     ) -> Self {
         Self {
             chain: InferenceChain::new(),
-            tee_verifier: Box::new(tee_verifier),
+            tee_verifier: Arc::new(tee_verifier),
             zkml_verifier: Arc::new(zkml_verifier),
-            trusted_afir_keys: Vec::new(),
+            trusted_afir_keys: Arc::from(Vec::new()),
             replay_guard: None,
             clock: Arc::new(system_unix_secs),
         }
     }
 
     pub fn with_trusted_afir_keys(mut self, trusted_afir_keys: Vec<MlDsa65PublicKey>) -> Self {
-        self.trusted_afir_keys = trusted_afir_keys;
+        self.trusted_afir_keys = Arc::from(trusted_afir_keys);
         self
     }
 
@@ -172,10 +351,59 @@ impl SemanticInferenceRouter {
         self
     }
 
+    /// Retorna um [`VerificationContext`] clonável contendo os verificadores e relógio configurados.
+    pub fn verification_context(&self) -> VerificationContext {
+        VerificationContext {
+            tee_verifier: Arc::clone(&self.tee_verifier),
+            zkml_verifier: Arc::clone(&self.zkml_verifier),
+            trusted_afir_keys: Arc::clone(&self.trusted_afir_keys),
+            clock: Arc::clone(&self.clock),
+        }
+    }
+
     /// Computes the candidate `inference_root` for the next step without mutating
     /// the underlying [`InferenceChain`].
     pub fn preview_next_root(&self, input_digest: Digest32, output_digest: Digest32) -> Digest32 {
         self.chain.preview_append_root(input_digest, output_digest)
+    }
+
+    /// Confirma um artefato já verificado na `InferenceChain`, validando otimisticamente o
+    /// comprimento esperado da cadeia para provas vinculadas à raiz (`Afir`, `Tee`, `DualTeeZkml`)
+    /// e aplicando a guarda contra replay de recibos AFiR antes da mutação.
+    pub fn commit_verified_artifact(
+        &mut self,
+        session_id: &str,
+        input_digest: Digest32,
+        output_digest: Digest32,
+        expected_chain_len: usize,
+        artifact: VerifiedProofArtifact,
+    ) -> Result<RoutedInferenceEnvelope, RoutingError> {
+        if artifact.is_root_bound() {
+            let actual_chain_len = self.chain.len();
+            if actual_chain_len != expected_chain_len {
+                return Err(RoutingError::StaleChainLength {
+                    expected_chain_len,
+                    actual_chain_len,
+                });
+            }
+        }
+
+        if let VerifiedProofArtifact::Afir(ref receipt) = artifact {
+            if let Some(ref mut guard) = self.replay_guard {
+                let now_secs = (self.clock)();
+                guard.check_and_record(receipt, now_secs)?;
+            }
+        }
+
+        let route = artifact.route();
+        let committed_root = self.chain.append_step(input_digest, output_digest);
+
+        Ok(RoutedInferenceEnvelope {
+            route,
+            session_id: session_id.to_string(),
+            inference_root: committed_root,
+            proof: artifact,
+        })
     }
 
     fn verify_afir_bindings(
@@ -186,36 +414,14 @@ impl SemanticInferenceRouter {
         output_digest: &Digest32,
         candidate_root: &Digest32,
     ) -> Result<(), RoutingError> {
-        AfirVerifier::verify_offline(receipt, &self.trusted_afir_keys)?;
-
-        if receipt.session_id != session_id {
-            return Err(RoutingError::AfirBindingMismatch {
-                field: "session_id",
-                expected: session_id.to_string(),
-                actual: receipt.session_id.clone(),
-            });
-        }
-        if receipt.input_digest != *input_digest {
-            return Err(RoutingError::AfirBindingMismatch {
-                field: "input_digest",
-                expected: format!("{input_digest:?}"),
-                actual: format!("{:?}", receipt.input_digest),
-            });
-        }
-        if receipt.output_digest != *output_digest {
-            return Err(RoutingError::AfirBindingMismatch {
-                field: "output_digest",
-                expected: format!("{output_digest:?}"),
-                actual: format!("{:?}", receipt.output_digest),
-            });
-        }
-        if receipt.inference_root != *candidate_root {
-            return Err(RoutingError::AfirBindingMismatch {
-                field: "inference_root",
-                expected: format!("{candidate_root:?}"),
-                actual: format!("{:?}", receipt.inference_root),
-            });
-        }
+        verify_afir_stateless(
+            receipt,
+            &self.trusted_afir_keys,
+            session_id,
+            input_digest,
+            output_digest,
+            candidate_root,
+        )?;
         if let Some(ref mut guard) = self.replay_guard {
             let now_secs = (self.clock)();
             guard.check_and_record(receipt, now_secs)?;
@@ -303,89 +509,27 @@ impl SemanticInferenceRouter {
         output_digest: Digest32,
         proof: AttestationProof,
     ) -> Result<RoutedInferenceEnvelope, RoutingError> {
+        let expected_chain_len = self.chain.len();
         let candidate_root = self.chain.preview_append_root(input_digest, output_digest);
+        let ctx = self.verification_context();
 
-        let (route, verified_artifact) = match proof {
-            AttestationProof::Afir(receipt) => {
-                self.verify_afir_bindings(
-                    &receipt,
-                    session_id,
-                    &input_digest,
-                    &output_digest,
-                    &candidate_root,
-                )?;
-                (
-                    ProvenanceRoute::AfirDefault,
-                    VerifiedProofArtifact::Afir(receipt),
-                )
-            }
-            AttestationProof::Tee(quote) => {
-                let verified = self
-                    .tee_verifier
-                    .verify_quote_async(&quote, &candidate_root)
-                    .await?;
-                (
-                    ProvenanceRoute::TeeAccelerated,
-                    VerifiedProofArtifact::Tee(Box::new(verified)),
-                )
-            }
-            AttestationProof::Zkml(zkml_proof) => {
-                let verifier = Arc::clone(&self.zkml_verifier);
-                let proof_clone = zkml_proof.clone();
-                tokio::task::spawn_blocking(move || {
-                    verifier.verify(&proof_clone, &input_digest, &output_digest)
-                })
-                .await
-                .map_err(|e| {
-                    RoutingError::ZkmlVerification(ZkmlError::VerificationFailed {
-                        reason: format!("tarefa ZKML cancelada: {e}"),
-                    })
-                })??;
-                (
-                    ProvenanceRoute::ZkmlCertified,
-                    VerifiedProofArtifact::Zkml(zkml_proof),
-                )
-            }
-            AttestationProof::DualTeeZkml {
-                tee_quote,
-                zkml_proof,
-            } => {
-                let verified_tee = self
-                    .tee_verifier
-                    .verify_quote_async(&tee_quote, &candidate_root)
-                    .await?;
+        let verified_artifact = ctx
+            .verify_proof_async(
+                session_id,
+                input_digest,
+                output_digest,
+                candidate_root,
+                proof,
+            )
+            .await?;
 
-                let verifier = Arc::clone(&self.zkml_verifier);
-                let proof_clone = zkml_proof.clone();
-                tokio::task::spawn_blocking(move || {
-                    verifier.verify(&proof_clone, &input_digest, &output_digest)
-                })
-                .await
-                .map_err(|e| {
-                    RoutingError::ZkmlVerification(ZkmlError::VerificationFailed {
-                        reason: format!("tarefa ZKML cancelada: {e}"),
-                    })
-                })??;
-
-                (
-                    ProvenanceRoute::DualTeeZkml,
-                    VerifiedProofArtifact::DualTeeZkml {
-                        tee: Box::new(verified_tee),
-                        zkml: zkml_proof,
-                    },
-                )
-            }
-        };
-
-        let committed_root = self.chain.append_step(input_digest, output_digest);
-        debug_assert_eq!(committed_root, candidate_root);
-
-        Ok(RoutedInferenceEnvelope {
-            route,
-            session_id: session_id.to_string(),
-            inference_root: committed_root,
-            proof: verified_artifact,
-        })
+        self.commit_verified_artifact(
+            session_id,
+            input_digest,
+            output_digest,
+            expected_chain_len,
+            verified_artifact,
+        )
     }
 
     /// Mandatory critical-inference entrypoint: rejects any single-layer proof and requires
@@ -681,10 +825,8 @@ mod tests {
         assert_eq!(router.chain_len(), 1);
     }
 
-    #[cfg(any(feature = "zkml-halo2", feature = "zkml-risc0"))]
     struct TestVerifiedTdxBackend;
 
-    #[cfg(any(feature = "zkml-halo2", feature = "zkml-risc0"))]
     #[async_trait::async_trait]
     impl TeeVerifierBackend for TestVerifiedTdxBackend {
         fn verify_quote(
@@ -1138,5 +1280,200 @@ mod tests {
         assert_eq!(env.route, ProvenanceRoute::DualTeeZkml);
         assert_eq!(env.inference_root, candidate_root);
         assert_eq!(router.chain_len(), 1);
+    }
+
+    #[tokio::test]
+    async fn verification_context_and_optimistic_commit_rejects_stale_root_bound_artifacts() {
+        let signer = AfirSigner::new(MlDsa65KeyPair::generate());
+        let mut router = SemanticInferenceRouter::with_backends(
+            TestVerifiedTdxBackend,
+            ZkmlVerifier::with_backend(TestVerifiedZkmlBackend),
+        )
+        .with_trusted_afir_keys(vec![signer.public_key().clone()])
+        .with_replay_policy_and_clock(ReplayPolicy::new(16, 16, 60, 10), || TEST_TS);
+
+        let ctx = router.verification_context();
+        assert_eq!(ctx.now_secs(), TEST_TS);
+
+        let in_a = arkhe_core::hash_blake3(b"prompt-a");
+        let out_a = arkhe_core::hash_blake3(b"out-a");
+        let in_b = arkhe_core::hash_blake3(b"prompt-b");
+        let out_b = arkhe_core::hash_blake3(b"out-b");
+
+        let root_a = router.preview_next_root(in_a, out_a);
+        let root_b = router.preview_next_root(in_b, out_b);
+
+        let receipt_a = signer
+            .issue_receipt(
+                "sess-a",
+                1,
+                TEST_TS,
+                [0xA1; 16],
+                "bafk2-model",
+                in_a,
+                out_a,
+                root_a,
+            )
+            .expect("receipt a");
+        let tee_b = TeeQuote {
+            vendor: INTEL_TDX_VENDOR.into(),
+            enclave_measurement: arkhe_core::hash_blake3(b"mrtd"),
+            report_data: root_b,
+            raw_quote: b"VALID_TEST_TDX_QUOTE".to_vec(),
+        };
+
+        // Both verify concurrently against chain_len == 0
+        let (art_a, art_b) = tokio::try_join!(
+            ctx.verify_proof_async(
+                "sess-a",
+                in_a,
+                out_a,
+                root_a,
+                AttestationProof::Afir(receipt_a)
+            ),
+            ctx.verify_proof_async("sess-b", in_b, out_b, root_b, AttestationProof::Tee(tee_b)),
+        )
+        .expect("both proofs should verify lock-free");
+
+        // First commit succeeds at chain_len == 0
+        let env_a = router
+            .commit_verified_artifact("sess-a", in_a, out_a, 0, art_a)
+            .expect("first commit must succeed");
+        assert_eq!(env_a.inference_root, root_a);
+        assert_eq!(router.chain_len(), 1);
+
+        // Second root-bound commit with stale expected_chain_len == 0 MUST fail closed
+        let err = router
+            .commit_verified_artifact("sess-b", in_b, out_b, 0, art_b)
+            .expect_err("stale root-bound commit must fail");
+        assert!(matches!(
+            err,
+            RoutingError::StaleChainLength {
+                expected_chain_len: 0,
+                actual_chain_len: 1,
+            }
+        ));
+        assert_eq!(router.chain_len(), 1);
+        assert_eq!(router.current_inference_root(), root_a);
+
+        // Non-root-bound ZKML artifact verified earlier STILL commits cleanly after chain advance
+        let model_commit = arkhe_core::hash_blake3(b"model-zk");
+        let zkml_proof = TestVerifiedZkmlBackend::make_test_proof(&model_commit, &in_b, &out_b);
+        let art_zk = ctx
+            .verify_proof_async(
+                "sess-zk",
+                in_b,
+                out_b,
+                Digest32::ZERO,
+                AttestationProof::Zkml(zkml_proof),
+            )
+            .await
+            .expect("zkml verify");
+        let env_zk = router
+            .commit_verified_artifact("sess-zk", in_b, out_b, 0, art_zk)
+            .expect("non-root-bound zkml should commit cleanly");
+        assert_eq!(env_zk.route, ProvenanceRoute::ZkmlCertified);
+        assert_eq!(router.chain_len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verification_context_runs_dual_tee_zkml_concurrently() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        struct OverlappingTeeBackend {
+            in_flight: Arc<AtomicUsize>,
+            max_in_flight: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl TeeVerifierBackend for OverlappingTeeBackend {
+            fn verify_quote(
+                &self,
+                quote: &TeeQuote,
+                expected_inference_root: &Digest32,
+            ) -> Result<VerifiedTeeAttestation, TeeVerificationError> {
+                TestVerifiedTdxBackend.verify_quote(quote, expected_inference_root)
+            }
+
+            async fn verify_quote_async(
+                &self,
+                quote: &TeeQuote,
+                expected_inference_root: &Digest32,
+            ) -> Result<VerifiedTeeAttestation, TeeVerificationError> {
+                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                TestVerifiedTdxBackend.verify_quote(quote, expected_inference_root)
+            }
+        }
+
+        struct OverlappingZkmlBackend {
+            in_flight: Arc<AtomicUsize>,
+            max_in_flight: Arc<AtomicUsize>,
+        }
+
+        impl ZkmlBackend for OverlappingZkmlBackend {
+            fn verify(
+                &self,
+                proof: &ZkmlProof,
+                input_digest: &Digest32,
+                output_digest: &Digest32,
+            ) -> Result<(), ZkmlError> {
+                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(40));
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                TestVerifiedZkmlBackend.verify(proof, input_digest, output_digest)
+            }
+        }
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let router = SemanticInferenceRouter::with_backends(
+            OverlappingTeeBackend {
+                in_flight: Arc::clone(&in_flight),
+                max_in_flight: Arc::clone(&max_in_flight),
+            },
+            ZkmlVerifier::with_backend(OverlappingZkmlBackend {
+                in_flight: Arc::clone(&in_flight),
+                max_in_flight: Arc::clone(&max_in_flight),
+            }),
+        );
+        let ctx = router.verification_context();
+        let in_d = arkhe_core::hash_blake3(b"dual-in");
+        let out_d = arkhe_core::hash_blake3(b"dual-out");
+        let model_commit = arkhe_core::hash_blake3(b"dual-model");
+        let candidate_root = router.preview_next_root(in_d, out_d);
+
+        let tee_quote = TeeQuote {
+            vendor: INTEL_TDX_VENDOR.into(),
+            enclave_measurement: arkhe_core::hash_blake3(b"mrtd"),
+            report_data: candidate_root,
+            raw_quote: b"VALID_TEST_TDX_QUOTE".to_vec(),
+        };
+        let zkml_proof = TestVerifiedZkmlBackend::make_test_proof(&model_commit, &in_d, &out_d);
+
+        let artifact = ctx
+            .verify_proof_async(
+                "sess-dual-overlap",
+                in_d,
+                out_d,
+                candidate_root,
+                AttestationProof::DualTeeZkml {
+                    tee_quote,
+                    zkml_proof,
+                },
+            )
+            .await
+            .expect("concurrent DualTeeZkml must succeed");
+
+        assert_eq!(artifact.route(), ProvenanceRoute::DualTeeZkml);
+        assert_eq!(
+            max_in_flight.load(Ordering::SeqCst),
+            2,
+            "TEE and ZKML verifications must overlap concurrently"
+        );
     }
 }
