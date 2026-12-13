@@ -26,7 +26,7 @@ export function db() {
     CREATE TABLE IF NOT EXISTS credential_invitations(
       id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, email TEXT NOT NULL,
       role TEXT NOT NULL CHECK(role IN ('author','reviewer')), challenge TEXT NOT NULL,
-      created_by TEXT NOT NULL, created_at TEXT NOT NULL, expires_at INTEGER NOT NULL, consumed_at TEXT);
+      created_by TEXT NOT NULL, created_at TEXT NOT NULL, expires_at INTEGER NOT NULL, consumed_at TEXT, revoked_at TEXT);
     CREATE TABLE IF NOT EXISTS credential_requests(
       id TEXT PRIMARY KEY, invitation_id TEXT NOT NULL UNIQUE REFERENCES credential_invitations(id),
       email TEXT NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('author','reviewer')),
@@ -60,6 +60,10 @@ export function db() {
       status TEXT NOT NULL CHECK(status IN ('active','rotating','revoked')),
       created_at TEXT NOT NULL, expires_at TEXT, grace_expires_at TEXT, revoked_at TEXT, last_used_at TEXT, rotated_to_key_id TEXT);
     CREATE INDEX IF NOT EXISTS api_keys_tenant_created ON api_keys(tenant_id, created_at DESC);`);
+  const invitationColumns = instance.prepare('PRAGMA table_info(credential_invitations)').all();
+  if (!invitationColumns.some(col => col.name === 'revoked_at')) {
+    instance.exec('ALTER TABLE credential_invitations ADD COLUMN revoked_at TEXT');
+  }
   return instance;
 }
 const sleeper = new Int32Array(new SharedArrayBuffer(4));

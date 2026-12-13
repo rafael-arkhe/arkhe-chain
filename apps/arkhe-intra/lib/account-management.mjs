@@ -1,6 +1,7 @@
 import {randomBytes,randomUUID,createPublicKey,scryptSync} from 'node:crypto';
 import {accounts,publicUser} from './auth.mjs';
 import {stateHash} from './account-state.mjs';
+import {keyFingerprint} from './credentials.mjs';
 import {db,transaction,appendEvent} from './store.mjs';
 import {verifySignature} from './crypto.mjs';
 const check=(condition,status,message)=>{if(!condition)throw Object.assign(new Error(message),{status});};
@@ -12,7 +13,10 @@ function normalizeKey(value) {
 }
 export function accountOverview(user) {
  owner(user);
- return {accounts:accounts().map(account=>({...publicUser(account),revision:account.revision,status:account.revoked?'revoked':'active'})),recoveryRequests:db().prepare("SELECT id,target_id AS targetId,revision,public_key AS publicKey,status FROM account_recovery_requests WHERE status='pending'").all()};
+ return {
+  accounts:accounts().map(account=>({...publicUser(account),fingerprint:keyFingerprint(account.publicKey),revision:account.revision,status:account.revoked?'revoked':'active'})),
+  recoveryRequests:db().prepare("SELECT id,target_id AS targetId,revision,public_key AS publicKey,status FROM account_recovery_requests WHERE status='pending'").all(),
+ };
 }
 function grant(token) {
  check(typeof token==='string'&&/^[A-Za-z0-9_-]{43}$/.test(token),400,'Recuperação inválida ou expirada.');
@@ -52,9 +56,15 @@ function pending(id,account) {
  check(g&&g.consumed&&g.expires>Date.now()&&g.target_id===account.id&&g.revision===account.revision&&verifySignature(recoveryPossession(g,row.public_key),row.proof,row.public_key),422,'Evidência de recuperação inválida ou expirada.');return row;
 }
 export function accountChallenge(user,id,input) {
- owner(user);const account=target(id);check(['revoke','issue-recovery','approve-recovery'].includes(input.action),400,'Ação inválida.');
+ owner(user);const account=target(id);check(['revoke','issue-recovery','approve-recovery','change-role'].includes(input.action),400,'Ação inválida.');
  let value={action:input.action};
  if(input.action==='revoke')check(!account.revoked,409,'Conta já revogada.');
+ if(input.action==='change-role') {
+  check(!account.revoked,409,'Não é possível alterar o papel de uma conta revogada.');
+  check(['author','reviewer'].includes(input.role),400,'O papel deve ser autoria ou revisão.');
+  check(input.role!==account.role,409,'A conta já possui este papel.');
+  value={action:'change-role',role:input.role};
+ }
  if(input.action==='approve-recovery') {
   const request=pending(input.requestId,account);
   value={action:'recover',publicKey:request.public_key,salt:request.salt,passwordHash:request.password_hash};
@@ -84,10 +94,18 @@ export function executeAccountAction(user,id,input) {
    check(stateHash(action.payload)===stateHash(JSON.stringify({action:'recover',publicKey:request.public_key,salt:request.salt,passwordHash:request.password_hash})),409,'A solicitação mudou.');
    db().prepare("UPDATE account_recovery_requests SET status='approved',salt='',password_hash='' WHERE id=?").run(request.id);
   }
+  let nextRole=account.role;
+  if(action.action==='change-role') {
+   const payload=JSON.parse(action.payload);
+   check(!account.revoked,409,'Não é possível alterar o papel de uma conta revogada.');
+   check(['author','reviewer'].includes(payload.role)&&payload.role!==account.role,409,'Alteração de papel inválida.');
+   nextRole=payload.role;
+  }
   db().prepare('INSERT INTO account_lifecycle(account_id,revision,payload,statement,signature) VALUES(?,?,?,?,?)').run(id,account.revision+1,action.payload,action.statement,input.signature);
   db().prepare('UPDATE account_actions SET consumed=1 WHERE id=?').run(action.id);
   db().prepare('DELETE FROM sessions WHERE user_id=?').run(id);
-  appendEvent(user.id,action.action==='revoke'?'account-revoked':'account-recovered','account:'+id,{revision:account.revision+1,statement:action.statement,signature:input.signature});
-  return {status:action.action==='revoke'?'revoked':'active',revision:account.revision+1};
+  const eventName=action.action==='revoke'?'account-revoked':action.action==='change-role'?'account-role-changed':'account-recovered';
+  appendEvent(user.id,eventName,'account:'+id,{revision:account.revision+1,...(action.action==='change-role'?{previousRole:account.role,role:nextRole}:{}),statement:action.statement,signature:input.signature});
+  return {status:action.action==='revoke'?'revoked':'active',...(action.action==='change-role'?{role:nextRole}:{}),revision:account.revision+1};
  });
 }

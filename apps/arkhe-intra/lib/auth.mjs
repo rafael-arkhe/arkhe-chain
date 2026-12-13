@@ -76,7 +76,7 @@ function loadAccountSnapshot() {
       return account;
     });
     const base = [...bootstrap, ...enrolled];
-    const initial = new Map(base.map(user => [user.id, { ...user, revision: 0, revoked: false, keyHistory: [] }]));
+    const initial = new Map(base.map(user => [user.id, { ...user, revision: 0, revoked: false, keyHistory: [], roleHistory: [] }]));
     const rows = connection.prepare('SELECT * FROM account_lifecycle ORDER BY seq').all();
     const replayed = replayAccountLifecycle(initial, owners, rows);
     const snapshot = {

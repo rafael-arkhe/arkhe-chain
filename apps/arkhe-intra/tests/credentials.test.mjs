@@ -133,6 +133,29 @@ test('credential registration: invitation, proof of possession and signed activa
     assert.equal(auditIntegrity(), true);
     assert.equal(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'accounts.json'), 'utf8').includes(invitation.email), false);
   });
+  await t.test('owner can revoke pending invitation via DELETE and revoked token is rejected', async () => {
+    const revocable = await invite('revoke-me@example.test', 'reviewer');
+    const preSubmission = await submission(revocable, generateKeyPairSync('ed25519'), 'Pessoa Revogada');
+    assert.equal((await request(`credentials/invitations/${revocable.id}`, { method: 'DELETE', user: 'author' })).status, 403);
+    assert.equal((await request('credentials/invitations/00000000-0000-0000-0000-000000000000', { method: 'DELETE', user: 'owner' })).status, 404);
+    const revoked = await request(`credentials/invitations/${revocable.id}`, { method: 'DELETE', user: 'owner' });
+    assert.equal(revoked.status, 200);
+    assert.equal(revoked.data.status, 'revoked');
+    assert.ok(revoked.data.revokedAt);
+    assert.equal((await request(`credentials/invitations/${revocable.id}`, { method: 'DELETE', user: 'owner' })).status, 409);
+    const overview = await request('credentials', { user: 'owner' });
+    const row = overview.data.invitations.find(item => item.id === revocable.id);
+    assert.equal(row?.status, 'revoked');
+    assert.ok(row?.revokedAt);
+    assert.equal((await request('registration/invitation', { method: 'POST', data: { token: revocable.token } })).status, 410);
+    assert.equal((await request('registration', { method: 'POST', data: preSubmission })).status, 410);
+    const consumedInvite = overview.data.invitations.find(item => item.status === 'consumed');
+    assert.ok(consumedInvite);
+    assert.equal((await request(`credentials/invitations/${consumedInvite.id}`, { method: 'DELETE', user: 'owner' })).status, 409);
+    const auditEvents = db().prepare('SELECT value FROM events').all().map(r => JSON.parse(r.value));
+    assert.equal(auditEvents.some(evt => evt.action === 'credential-invitation-revoked' && evt.documentId === 'credential:' + revocable.id), true);
+    assert.equal(auditIntegrity(), true);
+  });
   await t.test('public invitation lookup is rate limited', async () => {
     let limited = false;
     for (let index = 0; index < 65; index++) {

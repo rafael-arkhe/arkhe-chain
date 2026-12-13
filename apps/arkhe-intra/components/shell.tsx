@@ -118,7 +118,6 @@ export function Shell({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    restoreDrawerFocusRef.current = false;
     setMenuOpen(false);
   }, [pathname]);
 
@@ -145,7 +144,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [menuOpen, isMobileDrawerOpen]);
+  }, [menuOpen]);
 
   useEffect(() => {
     if (!menuOpen || !isMobileDrawerViewport()) return;
@@ -222,7 +221,6 @@ export function Shell({ children }: { children: React.ReactNode }) {
             if (menuOpen) {
               closeMobileDrawer(true);
             } else {
-              restoreDrawerFocusRef.current = true;
               setMenuOpen(true);
             }
           }}
