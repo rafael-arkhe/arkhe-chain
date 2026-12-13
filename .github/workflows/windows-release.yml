@@ -43,6 +43,7 @@ jobs:
     permissions:
       contents: write
       id-token: write
+      attestations: write
     env:
       ARKHE_RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
       ARKHE_RELEASE_CHANNEL: ${{ inputs.channel || 'stable' }}
@@ -207,6 +208,16 @@ jobs:
             dist/velopack/**
           if-no-files-found: error
           retention-days: 30
+
+      - name: Attest Windows release artifacts (SLSA build provenance)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/Arkhe-${{ steps.ver.outputs.version }}-windows-x64.msi
+            dist/Arkhe-${{ steps.ver.outputs.version }}-windows-x64.zip
+            dist/SHA256SUMS.json
+            dist/update-manifest.json
+            dist/velopack/*
 
       - name: Publish GitHub Release with signed installer and auto-update feed
         if: startsWith(github.ref, 'refs/tags/') || inputs.publish_release == true

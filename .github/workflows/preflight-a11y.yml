@@ -60,6 +60,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -77,8 +79,51 @@ jobs:
       - name: Build @arkhe/preflight-a11y
         run: pnpm --filter @arkhe/preflight-a11y build
 
+      - name: Pack @arkhe/preflight-a11y tarball and generate SHA256SUMS
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="${GITHUB_WORKSPACE}/package-release"
+          rm -rf "${OUT_DIR}"
+          mkdir -p "${OUT_DIR}"
+          TARBALL_NAME="$(cd packages/preflight-a11y/dist && npm pack --silent --pack-destination "${OUT_DIR}" | tail -n 1)"
+          if [[ -z "${TARBALL_NAME}" || ! -f "${OUT_DIR}/${TARBALL_NAME}" ]]; then
+            echo "::error::Failed to produce @arkhe/preflight-a11y tarball."
+            exit 1
+          fi
+          (
+            cd "${OUT_DIR}"
+            sha256sum "${TARBALL_NAME}" > SHA256SUMS
+            sha256sum --check --strict SHA256SUMS
+          )
+          {
+            echo "tarball=${OUT_DIR}/${TARBALL_NAME}"
+            echo "tarball_name=${TARBALL_NAME}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Attest @arkhe/preflight-a11y tarball and SHA256SUMS (SLSA build provenance)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            package-release/${{ steps.pack.outputs.tarball_name }}
+            package-release/SHA256SUMS
+
+      - name: Upload checksummed @arkhe/preflight-a11y tarball artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: preflight-a11y-package-${{ github.sha }}
+          path: |
+            package-release/${{ steps.pack.outputs.tarball_name }}
+            package-release/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Publish @arkhe/preflight-a11y
-        working-directory: packages/preflight-a11y/dist
+        shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npm publish
+          TARBALL_PATH: ${{ steps.pack.outputs.tarball }}
+        run: |
+          set -euo pipefail
+          npm publish "${TARBALL_PATH}" --registry=https://npm.pkg.github.com
