@@ -9,6 +9,7 @@ use arkhe_core::{
     worker::WorkerExecutionRecord,
     Digest32,
 };
+pub use agi_gate::{AgiAuthorizationMetrics, AgiGateBinding, AgiGateError, AgiInvariantGate};
 pub use arkhe_gate::{Capability, Decision as GateDecision, DenyReason, Gate as CapabilityGate};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
 use std::{
@@ -274,7 +275,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         Self::with_external_safety_state(resolver, EStopState::Nominal)
     }
 
-    /// Construct a `ContainmentGate` with an explicit fail-closed Lean 4 `AgiGateBinding`.
+    /// Construct a `ContainmentGate` with an explicit fail-closed `AgiGateBinding`.
     pub fn with_agi_gate(resolver: R, agi_gate: agi_gate::AgiGateBinding) -> Self {
         Self {
             resolver,
@@ -402,6 +403,30 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             } => self
                 .capability_gate
                 .decide(&intent.requested_by, &action, "*", now),
+            other => other,
+        }
+    }
+
+    /// Evaluates a `WorkIntent` against the wired `arkhe-gate` fail-closed capability gate,
+    /// checking `policy.policy_id` scope first before falling back on `NoCapability` to
+    /// `intent.target` / `"*"` via [`Self::check_work_capability`]. An expired capability
+    /// in any checked scope always fails closed as `Expired`.
+    pub fn check_work_capability_for_policy(
+        &self,
+        intent: &WorkIntent,
+        policy: &PolicyBinding,
+        now: u64,
+    ) -> GateDecision {
+        let action = intent_action_name(&intent.intent_type);
+        match self.capability_gate.decide(
+            intent.requested_by.as_str(),
+            action,
+            policy.policy_id.as_str(),
+            now,
+        ) {
+            GateDecision::Deny {
+                reason: DenyReason::NoCapability,
+            } => self.check_work_capability(intent, now),
             other => other,
         }
     }
@@ -649,7 +674,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             .await
     }
 
-    /// Routing never overrides the existing admission and governance checks.
+    /// Routing never overrides the existing admission, formal invariant, and governance checks.
     #[allow(clippy::too_many_arguments)]
     pub async fn authorize_routed_admitted<E: arkhe_core::evidence::EvidenceReader>(
         &self,

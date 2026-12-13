@@ -120,7 +120,7 @@ impl AllowlistedCapabilityExecutor {
         })
     }
 
-    /// Attaches an explicit fail-closed Lean 4 `AgiGateBinding` enforced before any effect.
+    /// Attaches an explicit fail-closed `AgiGateBinding` enforced before any effect.
     pub fn with_agi_gate(mut self, agi_gate: AgiGateBinding) -> Self {
         self.agi_gate = agi_gate;
         self
@@ -143,8 +143,9 @@ impl AllowlistedCapabilityExecutor {
         )
     }
 
-    /// Execute an allowlisted capability only after the bound Lean 4 `AGIKernel` gate
-    /// approves the supplied fixed-point state, causal transition, and contracting RSI step.
+    /// Execute an allowlisted capability only after the bound embedded WASM `AGIKernel` gate
+    /// approves the supplied fixed-point state, causal transition, contracting RSI step,
+    /// and any optional perturbation / RSI step-delta metrics.
     pub fn execute_with_agi_metrics(
         &self,
         intent: &WorkIntent,
@@ -153,7 +154,7 @@ impl AllowlistedCapabilityExecutor {
     ) -> Result<Vec<u8>, String> {
         self.agi_gate
             .check(metrics)
-            .map_err(|err| format!("AGI formal gate blocked capability execution: {err}"))?;
+            .map_err(|err| format!("FAIL_CLOSED: AGI formal gate blocked capability execution: {err}"))?;
         let target = self
             .config
             .target_for(&intent.intent_type)
@@ -183,8 +184,11 @@ impl AllowlistedCapabilityExecutor {
 
 #[cfg(feature = "sqlite-dispatch")]
 impl arkhe_kernel::broker::CapabilityExecutor for AllowlistedCapabilityExecutor {
-    fn execute(&mut self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
-        self.execute_with_input(intent, &[])
+    fn execute(&mut self, _intent: &WorkIntent) -> Result<Vec<u8>, String> {
+        Err(
+            "FAIL_CLOSED: CapabilityExecutor::execute requires explicit verified AgiAuthorizationMetrics via execute_with_agi_metrics"
+                .into(),
+        )
     }
 }
 

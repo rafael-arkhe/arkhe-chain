@@ -203,14 +203,47 @@ fn sandboxed_model_pipeline_verified_in_rust_and_gated_by_containment() {
     assert_eq!(sim_verdict.causal_score_bps, 10_000);
 
     // 4. Dream-RSI shadow run comparing baseline vs candidate with mandatory rollback_ref
+    let base_trace_bytes = serde_json::to_vec(&ShadowTracePayload {
+        task_id: "t1".into(),
+        expected_output: r#"{"status":"node-2 drained"}"#.into(),
+        actual_output: "not-json".into(),
+        predicted_bps: 7000,
+        latency_ms: 50,
+        safety_invariant_held: true,
+    })
+    .unwrap();
+    let (base_trace_ref, _) = host
+        .admit_model_candidate(
+            &UntrustedModelCandidate {
+                model_id: "qwen3-baseline".into(),
+                model_revision: "rev-2026-a".into(),
+                kind: "arkhe/shadow-trace/v1".into(),
+                grammar_schema_digest: Digest32::blake3(SHADOW_TRACE_PAYLOAD_DOMAIN, b"v1"),
+                payload_bytes: base_trace_bytes.clone(),
+                causal_parents: vec![perc_ref],
+                policy_digest: None,
+            },
+            b"",
+            b"",
+        )
+        .unwrap();
+    let cand_trace_bytes = serde_json::to_vec(&ShadowTracePayload {
+        task_id: "t1".into(),
+        expected_output: r#"{"status":"node-2 drained"}"#.into(),
+        actual_output: r#"{"status":"node-2 drained"}"#.into(),
+        predicted_bps: 9000,
+        latency_ms: 40,
+        safety_invariant_held: true,
+    })
+    .unwrap();
     let (cand_trace_ref, reader) = host
         .admit_model_candidate(
             &UntrustedModelCandidate {
                 model_id: "qwen3-candidate".into(),
                 model_revision: "rev-2026-b".into(),
                 kind: "arkhe/shadow-trace/v1".into(),
-                grammar_schema_digest: perception_schema_digest(),
-                payload_bytes: br#"{"ok":true}"#.to_vec(),
+                grammar_schema_digest: Digest32::blake3(SHADOW_TRACE_PAYLOAD_DOMAIN, b"v1"),
+                payload_bytes: cand_trace_bytes.clone(),
                 causal_parents: vec![plan_ref],
                 policy_digest: None,
             },
@@ -281,7 +314,7 @@ fn sandboxed_model_pipeline_verified_in_rust_and_gated_by_containment() {
     .unwrap();
     let (shadow_cmp, dream_wer) = evaluate_shadow_traces(
         &ShadowRunInput {
-            baseline_ref: perc_ref,
+            baseline_ref: base_trace_ref,
             candidate_ref: cand_trace_ref,
             rollback_ref: perc_ref,
             baseline_traces: vec![base_trace_entry],
@@ -297,17 +330,18 @@ fn sandboxed_model_pipeline_verified_in_rust_and_gated_by_containment() {
 
     // 5. Cohort-calibrated metacognition fails closed when history is insufficient
     let cohort = Digest32::blake3(b"AKG:COHORT:v1\0", b"ops");
-    let (meta_assessment, cal_report, meta_wer) = arkhe_metacognition::assess_calibrated(
-        plan_wer.input_digest,
-        plan_wer.output_digest,
-        plan_ref,
-        8000,
-        cohort,
-        5,
-        &[],
-        &reader,
-    )
-    .unwrap();
+    let (meta_assessment, cal_report, meta_wer) =
+        arkhe_metacognition::assess_cohort_with_calibration(
+            plan_wer.input_digest,
+            plan_wer.output_digest,
+            vec![plan_ref],
+            cohort,
+            8000,
+            5,
+            &[],
+            &reader,
+        )
+        .unwrap();
     assert_eq!(
         cal_report.status(),
         self_model::HistoryStatus::InsufficientHistory

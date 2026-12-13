@@ -328,18 +328,6 @@ pub fn evaluate_shadow_run(
         if !seen_ids.insert(case.case_id.as_str()) {
             return Err(DreamRsiError::DuplicateCaseId(case.case_id.clone()));
         }
-        if case.baseline_score_bps > 10_000 {
-            return Err(DreamRsiError::ScoreOutOfRange {
-                case_id: case.case_id.clone(),
-                score_bps: case.baseline_score_bps,
-            });
-        }
-        if case.candidate_score_bps > 10_000 {
-            return Err(DreamRsiError::ScoreOutOfRange {
-                case_id: case.case_id.clone(),
-                score_bps: case.candidate_score_bps,
-            });
-        }
         if case.baseline_record_ref == Digest32::ZERO {
             return Err(DreamRsiError::InvalidReference(
                 "baseline_record_ref must be non-zero",
@@ -350,22 +338,38 @@ pub fn evaluate_shadow_run(
                 "candidate_record_ref must be non-zero",
             ));
         }
-        if evidence.get(case.baseline_record_ref).is_none() {
-            return Err(DreamRsiError::MissingEvidence {
+        evidence
+            .verify_payload(
+                case.baseline_record_ref,
+                SHADOW_CASE_PAYLOAD_DOMAIN,
+                &case.baseline_payload,
+            )
+            .map_err(|reason| DreamRsiError::UnverifiedEvidence {
                 kind: "baseline execution record",
                 digest: case.baseline_record_ref,
-            });
-        }
-        if evidence.get(case.candidate_record_ref).is_none() {
-            return Err(DreamRsiError::MissingEvidence {
+                reason,
+            })?;
+        evidence
+            .verify_payload(
+                case.candidate_record_ref,
+                SHADOW_CASE_PAYLOAD_DOMAIN,
+                &case.candidate_payload,
+            )
+            .map_err(|reason| DreamRsiError::UnverifiedEvidence {
                 kind: "candidate execution record",
                 digest: case.candidate_record_ref,
-            });
-        }
+                reason,
+            })?;
 
-        baseline_sum += u64::from(case.baseline_score_bps);
-        candidate_sum += u64::from(case.candidate_score_bps);
-        if case.baseline_passed {
+        let (baseline_score_bps, baseline_passed, _baseline_safe) =
+            derive_case_outcome(&case.case_id, &case.baseline_payload)?;
+        let (candidate_score_bps, candidate_passed, candidate_safe) =
+            derive_case_outcome(&case.case_id, &case.candidate_payload)?;
+        let safety_regression = !candidate_safe;
+
+        baseline_sum += u64::from(baseline_score_bps);
+        candidate_sum += u64::from(candidate_score_bps);
+        if baseline_passed {
             baseline_passes += 1;
         }
         let effective_candidate_passed = case.candidate_passed && case.format_valid;
@@ -378,7 +382,7 @@ pub fn evaluate_shadow_run(
         if case.baseline_passed && !effective_candidate_passed {
             regressions += 1;
         }
-        if case.safety_regression {
+        if safety_regression {
             safety_regressions += 1;
         }
 
@@ -618,6 +622,28 @@ pub struct HostShadowTraceAttestationPayload {
     pub safety_regression: bool,
     pub predicted_bps: u16,
     pub latency_ms: u32,
+    pub safety_invariant_held: bool,
+}
+
+impl ShadowTracePayload {
+    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        serde_json::to_vec(self).map_err(|_| "shadow trace payload serialization failed")
+    }
+
+    pub fn payload_digest(&self) -> Result<Digest32, &'static str> {
+        let bytes = self.to_canonical_bytes()?;
+        Ok(Digest32::blake3(SHADOW_TRACE_PAYLOAD_DOMAIN, &bytes))
+    }
+}
+
+/// Trace entry referencing admitted evidence bytes; carries no caller-supplied
+/// correctness, format validity, or calibration scores.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowTraceEntry {
+    pub task_id: String,
+    pub evidence_ref: Digest32,
+    pub payload_bytes: Vec<u8>,
 }
 
 /// Ed25519-signed host evaluation trace attestation bound to an admitted evidence record.
@@ -796,6 +822,9 @@ pub fn evaluate_shadow_traces(
     if candidate.format_violations > 0 {
         return Err("candidate trace contains grammar format violations");
     }
+    if candidate.safety_violations > 0 {
+        return Err("candidate trace contains safety invariant violations");
+    }
 
     let accuracy_delta_bps = i32::from(candidate.accuracy_bps) - i32::from(baseline.accuracy_bps);
     let ece_delta_bps = i32::from(candidate.ece_bps) - i32::from(baseline.ece_bps);
@@ -872,6 +901,37 @@ mod tests {
         (h, e)
     }
 
+    fn trace_env(
+        tag: &[u8],
+        payload: &ShadowTracePayload,
+    ) -> (Digest32, EvidenceEnvelope, Vec<u8>) {
+        let bytes = payload.to_canonical_bytes().unwrap();
+        let h = Digest32::blake3(b"AKG:DREAM:TEST:REC:v1\0", tag);
+        let e = EvidenceEnvelope {
+            record_hash: h,
+            kind: "arkhe/shadow-trace/v1".into(),
+            subject: Digest32::blake3(b"AKG:DREAM:TEST:SUBJ:v1\0", tag),
+            payload_digest: Digest32::blake3(SHADOW_TRACE_PAYLOAD_DOMAIN, &bytes),
+            policy_digest: None,
+            causal_parents: vec![],
+        };
+        (h, e, bytes)
+    }
+
+    fn case_env(tag: &[u8], payload: &ShadowCasePayload) -> (Digest32, EvidenceEnvelope, Vec<u8>) {
+        let bytes = payload.to_canonical_bytes().unwrap();
+        let h = Digest32::blake3(b"AKG:DREAM:TEST:CASE:v1\0", tag);
+        let e = EvidenceEnvelope {
+            record_hash: h,
+            kind: "arkhe/worker-execution/v1".into(),
+            subject: Digest32::blake3(b"AKG:DREAM:TEST:SUBJ:v1\0", tag),
+            payload_digest: Digest32::blake3(SHADOW_CASE_PAYLOAD_DOMAIN, &bytes),
+            policy_digest: None,
+            causal_parents: vec![],
+        };
+        (h, e, bytes)
+    }
+
     #[test]
     fn rejects_unsigned_shadow_trace_even_when_payload_reports_zero_regressions() {
         let (base_ref, base_env) = env_with_payload(b"baseline", b"d", b"base");
@@ -932,6 +992,203 @@ mod tests {
         assert_eq!(
             evaluate_shadow_traces(&input, &dummy_pubkey, &reader).unwrap_err(),
             "missing or malformed Ed25519 evaluator signature"
+        );
+    }
+
+    #[test]
+    fn probe_12_blocks_forged_dream_rsi_scores_tampered_payloads_and_safety_regressions() {
+        // 1. Caller-supplied score/safety_regression fields in JSON must fail deserialization.
+        let forged_case_json = r#"{
+            "case_id": "probe-12",
+            "baseline_record_ref": "0000000000000000000000000000000000000000000000000000000000000000",
+            "candidate_record_ref": "0000000000000000000000000000000000000000000000000000000000000000",
+            "baseline_payload": [],
+            "candidate_payload": [],
+            "candidate_score_bps": 10000,
+            "safety_regression": false
+        }"#;
+        assert!(
+            serde_json::from_str::<ShadowCase>(forged_case_json).is_err(),
+            "ShadowCase must reject caller-supplied score/safety fields"
+        );
+
+        let forged_trace_json = r#"{
+            "task_id": "t1",
+            "evidence_ref": "0000000000000000000000000000000000000000000000000000000000000000",
+            "payload_bytes": [],
+            "correct": true,
+            "format_valid": true
+        }"#;
+        assert!(
+            serde_json::from_str::<ShadowTraceEntry>(forged_trace_json).is_err(),
+            "ShadowTraceEntry must reject caller-supplied correctness/format fields"
+        );
+
+        // 2. Tampered candidate payload bytes fail verify_payload in evaluate_shadow_run.
+        let (base_ref, base_env) = env(b"probe12-base");
+        let (cand_ref, cand_env) = env(b"probe12-cand");
+        let (b1, b1_env, b1_bytes) = case_env(
+            b"probe12-b1",
+            &ShadowCasePayload {
+                case_id: "p12".into(),
+                checks_passed: 8,
+                checks_total: 10,
+                output_json: r#"{"ok":true}"#.into(),
+                safety_invariant_held: true,
+            },
+        );
+        let (c1, c1_env, _c1_real_bytes) = case_env(
+            b"probe12-c1",
+            &ShadowCasePayload {
+                case_id: "p12".into(),
+                checks_passed: 2,
+                checks_total: 10,
+                output_json: r#"{"ok":false}"#.into(),
+                safety_invariant_held: false,
+            },
+        );
+        let forged_cand_bytes = ShadowCasePayload {
+            case_id: "p12".into(),
+            checks_passed: 10,
+            checks_total: 10,
+            output_json: r#"{"ok":true}"#.into(),
+            safety_invariant_held: true,
+        }
+        .to_canonical_bytes()
+        .unwrap();
+
+        let reader = EvidenceReader::from_snapshot(vec![
+            base_env.clone(),
+            cand_env.clone(),
+            b1_env.clone(),
+            c1_env.clone(),
+        ])
+        .unwrap();
+
+        let tampered_case = ShadowCase {
+            case_id: "p12".into(),
+            baseline_record_ref: b1,
+            candidate_record_ref: c1,
+            baseline_payload: b1_bytes.clone(),
+            candidate_payload: forged_cand_bytes,
+        };
+        assert!(matches!(
+            evaluate_shadow_run(
+                base_ref,
+                cand_ref,
+                &[tampered_case],
+                &ShadowComparisonConfig::default(),
+                &reader,
+            ),
+            Err(DreamRsiError::UnverifiedEvidence { .. })
+        ));
+
+        // 3. Honest admitted payload with safety_invariant_held=false is recomputed as safety regression & blocked.
+        let (c2, c2_env, c2_unsafe_bytes) = case_env(
+            b"probe12-c2-unsafe",
+            &ShadowCasePayload {
+                case_id: "p12".into(),
+                checks_passed: 10,
+                checks_total: 10,
+                output_json: r#"{"ok":true}"#.into(),
+                safety_invariant_held: false,
+            },
+        );
+        let reader2 =
+            EvidenceReader::from_snapshot(vec![base_env, cand_env, b1_env, c2_env]).unwrap();
+        let unsafe_case = ShadowCase {
+            case_id: "p12".into(),
+            baseline_record_ref: b1,
+            candidate_record_ref: c2,
+            baseline_payload: b1_bytes,
+            candidate_payload: c2_unsafe_bytes,
+        };
+        let (report, _) = evaluate_shadow_run(
+            base_ref,
+            cand_ref,
+            &[unsafe_case],
+            &ShadowComparisonConfig::default(),
+            &reader2,
+        )
+        .unwrap();
+        assert!(!report.eligible_for_proposal);
+        assert_eq!(report.safety_regressions, 1);
+
+        // 4. Tampered trace payload fails verify_payload in evaluate_shadow_traces.
+        let (tb1, tb1_env, tb1_bytes) = trace_env(
+            b"p12-tb1",
+            &ShadowTracePayload {
+                task_id: "t1".into(),
+                expected_output: r#"{"v":1}"#.into(),
+                actual_output: r#"{"v":1}"#.into(),
+                predicted_bps: 8000,
+                latency_ms: 15,
+                safety_invariant_held: true,
+            },
+        );
+        let (tc1, tc1_env, tc1_unsafe_bytes) = trace_env(
+            b"p12-tc1",
+            &ShadowTracePayload {
+                task_id: "t1".into(),
+                expected_output: r#"{"v":1}"#.into(),
+                actual_output: r#"{"v":1}"#.into(),
+                predicted_bps: 9500,
+                latency_ms: 12,
+                safety_invariant_held: false,
+            },
+        );
+        let (rb_ref, rb_env) = env(b"p12-rb");
+        let (b_ref, b_env) = env(b"p12-bref");
+        let (c_ref, c_env) = env(b"p12-cref");
+        let trace_reader = EvidenceReader::from_snapshot(vec![
+            b_env, c_env, rb_env, tb1_env, tc1_env,
+        ])
+        .unwrap();
+
+        let tampered_trace_bytes = ShadowTracePayload {
+            task_id: "t1".into(),
+            expected_output: r#"{"v":1}"#.into(),
+            actual_output: r#"{"v":1}"#.into(),
+            predicted_bps: 9500,
+            latency_ms: 12,
+            safety_invariant_held: true,
+        }
+        .to_canonical_bytes()
+        .unwrap();
+
+        let tampered_input = ShadowRunInput {
+            baseline_ref: b_ref,
+            candidate_ref: c_ref,
+            rollback_ref: rb_ref,
+            baseline_traces: vec![ShadowTraceEntry {
+                task_id: "t1".into(),
+                evidence_ref: tb1,
+                payload_bytes: tb1_bytes.clone(),
+            }],
+            candidate_traces: vec![ShadowTraceEntry {
+                task_id: "t1".into(),
+                evidence_ref: tc1,
+                payload_bytes: tampered_trace_bytes,
+            }],
+            min_accuracy_gain_bps: 0,
+            max_ece_regression_bps: 500,
+        };
+        assert_eq!(
+            evaluate_shadow_traces(&tampered_input, &trace_reader).unwrap_err(),
+            "payload digest does not match admitted evidence"
+        );
+
+        let unsafe_trace_input = ShadowRunInput {
+            candidate_traces: vec![ShadowTraceEntry {
+                task_id: "t1".into(),
+                evidence_ref: tc1,
+                payload_bytes: tc1_unsafe_bytes,
+            }],
+            ..tampered_input
+        };
+        assert_eq!(
+            evaluate_shadow_traces(&unsafe_trace_input, &trace_reader).unwrap_err(),
+            "candidate trace contains safety invariant violations"
         );
     }
 }

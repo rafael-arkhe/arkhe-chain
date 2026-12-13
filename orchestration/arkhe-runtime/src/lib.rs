@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 use arkhe_cognition_bridge::{CognitiveProposal, PythonCognitionBridge, TelemetryInput};
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
@@ -9,7 +11,8 @@ use arkhe_core::{
 use arkhe_governance::{PolicyBinding, PolicyResolver};
 use arkhe_kernel::{
     broker::{AsyncCapabilityExecutor, AsyncDispatchJournal, Reservation},
-    classify, AuthorizationDecision, Classification, ContainmentGate, GateDecision,
+    classify, AgiAuthorizationMetrics, AuthorizationDecision, Classification, ContainmentGate,
+    GateDecision,
 };
 use arkhe_verify_core::pipeline_receipt::{
     AgiPipelineReceiptBundle, EXECUTION_RECEIPT_ENVELOPE_DOMAIN, KIND_COGNITIVE_PROPOSAL,
@@ -42,7 +45,6 @@ pub mod portable_wer;
 pub mod preview;
 pub mod run_report;
 pub mod server;
-pub mod telemetry;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_gateway;
 #[cfg(feature = "sqlite-activation")]
@@ -116,8 +118,9 @@ impl<R: PolicyResolver> Runtime<R> {
         self.gate.check_work_capability(intent, now_u64)
     }
 
-    /// Authorize a protected intent with Lean 4 formal verification (`AgiVerdictCode::Ok`)
-    /// and fail-closed `Gate::decide` capability check before `ContainmentGate` admission.
+    /// Authorize a protected intent with embedded WASM / Lean 4 formal verification
+    /// (`AgiVerdictCode::Ok`) and fail-closed `Gate::decide` capability check before
+    /// `ContainmentGate` admission.
     #[allow(clippy::too_many_arguments)]
     pub async fn authorize_protected_work_with_formal<E: EvidenceReader>(
         &self,
@@ -172,7 +175,9 @@ impl<R: PolicyResolver> Runtime<R> {
                     };
                 }
             };
-            if let GateDecision::Deny { reason } = self.gate.check_work_capability(intent, now_u64)
+            if let GateDecision::Deny { reason } = self
+                .gate
+                .check_work_capability_for_policy(intent, policy, now_u64)
             {
                 return AuthorizationDecision::Reject {
                     reason: format!("capability gate denied: {reason:?}"),
@@ -249,7 +254,7 @@ impl<R: PolicyResolver> Runtime<R> {
             .map_err(WorkCommitError::Storage)
     }
 
-    /// Authorize and commit a protected intent via `authorize_admitted` or
+    /// Authorize and commit a protected intent via `authorize_admitted_with_metrics` or
     /// `authorize_routed_admitted`, persisting the authorization envelope after
     /// verifying admitted analysis and optional human review evidence.
     #[allow(clippy::too_many_arguments)]
@@ -269,6 +274,7 @@ impl<R: PolicyResolver> Runtime<R> {
                 "admitted authorization path is for protected intents".into(),
             ));
         }
+        let agi_metrics = AgiAuthorizationMetrics::from_admitted_worker(record);
         let authorization_ref = match self
             .authorize_protected_work(
                 store,
@@ -341,6 +347,7 @@ impl<R: PolicyResolver> Runtime<R> {
         X: AsyncCapabilityExecutor,
     {
         // Layer 1: Bounded cognitive proposal (never holds execution authority).
+        let telemetry_for_metrics = telemetry.clone();
         let evaluation = self
             .evaluate_cognitive_proposal_async(bridge, intent.clone(), telemetry, policy.clone())
             .await;
@@ -401,7 +408,7 @@ impl<R: PolicyResolver> Runtime<R> {
 
         // Layer 3: Containment (`Gate::decide` + `ContainmentGate`).
         let authorization_ref = match self
-            .authorize_protected_work_with_formal(
+            .authorize_protected_work_with_metrics(
                 store,
                 intent,
                 admitted_analysis,

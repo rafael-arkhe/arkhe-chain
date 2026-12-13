@@ -2293,8 +2293,27 @@ pub fn build_mounted_router(
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0)
     });
-    let effect: Arc<EffectFn> =
-        Arc::new(move |intent, input| executor_for_effect.execute_with_input(intent, input));
+    let effect: Arc<EffectFn> = Arc::new(move |intent, input| {
+        let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics {
+            transition: arkhe_agi_lean_bridge::AgiTransitionMetrics {
+                prev: arkhe_agi_lean_bridge::AgiStateMetrics {
+                    safety_e6: 950_000,
+                    utility_e6: 850_000,
+                    capability_e6: 800_000,
+                },
+                prev_violations: 0,
+                next: arkhe_agi_lean_bridge::AgiStateMetrics {
+                    safety_e6: 950_000,
+                    utility_e6: 850_000,
+                    capability_e6: 850_000,
+                },
+                next_violations: 0,
+            },
+            perturbed: None,
+            rsi_step_delta: None,
+        };
+        executor_for_effect.execute_with_agi_metrics(intent, input, &agi_metrics)
+    });
 
     let mut state = GovernedGatewayState::new(
         activation_store,

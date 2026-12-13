@@ -300,11 +300,14 @@ fn dream_rsi_shadow_comparison_is_order_invariant_and_gates_proposals() {
     let c2 = Digest32::blake3(b"test:wer", b"c2");
     let rollback_ref = Digest32::blake3(b"test:rollback", b"rollback-v1");
 
-    let env_for = |h: Digest32, kind: &str| EvidenceEnvelope {
+    let env_for = |h: Digest32, kind: &str, payload: Option<&[u8]>| EvidenceEnvelope {
         record_hash: h,
         kind: kind.into(),
         subject: baseline_ref,
-        payload_digest: h,
+        payload_digest: match payload {
+            Some(bytes) => Digest32::blake3(SHADOW_CASE_PAYLOAD_DOMAIN, bytes),
+            None => h,
+        },
         policy_digest: None,
         causal_parents: vec![],
     };
@@ -546,11 +549,14 @@ fn dream_rsi_blocks_safety_and_pass_regressions() {
     let c1 = Digest32::blake3(b"test:wer", b"reg-c1");
     let rollback_ref = Digest32::blake3(b"test:rollback", b"reg-rb");
 
-    let env = |h: Digest32, kind: &str| EvidenceEnvelope {
+    let env = |h: Digest32, kind: &str, payload: Option<&[u8]>| EvidenceEnvelope {
         record_hash: h,
         kind: kind.into(),
         subject: baseline_ref,
-        payload_digest: h,
+        payload_digest: match payload {
+            Some(bytes) => Digest32::blake3(SHADOW_CASE_PAYLOAD_DOMAIN, bytes),
+            None => h,
+        },
         policy_digest: None,
         causal_parents: vec![],
     };
