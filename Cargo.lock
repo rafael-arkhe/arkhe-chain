@@ -1141,6 +1141,9 @@ version = "0.1.0"
 dependencies = [
  "arkhe-ann-spec",
  "arkhe-p2p-core",
+ "blake3",
+ "ed25519-dalek 2.2.0",
+ "hex",
  "pyo3",
  "serde_json",
 ]
@@ -6400,6 +6403,7 @@ dependencies = [
 name = "governance-sidecar"
 version = "0.1.0"
 dependencies = [
+ "arkhe-agi-lean-bridge",
  "arkhe-ann-spec",
  "arkhe-governance-journal",
  "arkhe-health",

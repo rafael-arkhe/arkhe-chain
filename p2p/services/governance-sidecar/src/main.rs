@@ -67,7 +67,8 @@ fn build_default_config(
     let default_operator = SigningKey::generate(&mut rng);
 
     let mut validators = HashMap::new();
-    validators.insert("validator_0".to_string(), default_validator.verifying_key());
+    let default_validator_pk = default_validator.verifying_key();
+    validators.insert("validator_0".to_string(), default_validator_pk);
     let mut human_operators = HashMap::new();
     human_operators.insert("operator_0".to_string(), default_operator.verifying_key());
 
@@ -80,7 +81,8 @@ fn build_default_config(
         lease_ttl_secs: 60,
         ledger_path,
         replay_journal_path,
-        trusted_telemetry_pubkeys: Vec::new(),
+        trusted_telemetry_pubkeys: vec![default_validator_pk.to_bytes()],
+        policy_manifest: None,
     }
 }
 
@@ -264,9 +266,15 @@ async fn main() {
             .trusted_telemetry_pubkeys
             .iter()
             .map(|hex_pk| {
-                verifying_key_from_hex(hex_pk)
-                    .map(|vk| vk.to_bytes())
-                    .map_err(|e| format!("chave pública de telemetria inválida: {e}"))
+                let raw = hex::decode(hex_pk.trim())
+                    .map_err(|e| format!("chave pública de telemetria inválida (hex): {e}"))?;
+                let bytes: [u8; 32] = raw.try_into().map_err(|v: Vec<u8>| {
+                    format!(
+                        "chave pública de telemetria inválida: esperado 32 bytes, obtido {}",
+                        v.len()
+                    )
+                })?;
+                Ok::<[u8; 32], String>(bytes)
             })
             .collect::<Result<Vec<_>, _>>()
         {
@@ -321,6 +329,7 @@ async fn main() {
                 ledger_path: ledger,
                 replay_journal_path: replay_journal,
                 trusted_telemetry_pubkeys,
+                policy_manifest: file_cfg.policy_manifest,
             },
             evaluator_registry,
         )
