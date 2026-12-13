@@ -406,6 +406,7 @@ class MetacognitiveGate:
         object.__setattr__(self, "_cumulative_delta_norm", 0.0)
         object.__setattr__(self, "_consumed_proposal_ids", set())
         object.__setattr__(self, "_superseded_hashes", set())
+        object.__setattr__(self, "_superseded_hash_history", [])
         object.__setattr__(self, "_approved_transitions", set())
         object.__setattr__(self, "_ledger", [])
         object.__setattr__(self, "_initialized", True)
@@ -657,6 +658,8 @@ class MetacognitiveGate:
                 and model_hash_after is not None
                 and model_hash_before != model_hash_after
             ):
+                if model_hash_before not in self._superseded_hashes:
+                    self._superseded_hash_history.append(model_hash_before)
                 self._superseded_hashes.add(model_hash_before)
                 self._approved_transitions.add((model_hash_before, model_hash_after))
             if model_hash_after is not None:
@@ -685,6 +688,80 @@ class MetacognitiveGate:
             model_hash_after=model_hash_after if approved else self._active_model_hash,
             proof_hash=proof_hash,
         )
+
+    def record_rollback(
+        self,
+        target_model_hash: str | None,
+        target_cumulative_delta_norm: float,
+        checkpoint_id: str,
+    ) -> LedgerEntry:
+        """Registra época de rollback append-only no ledger (MG-5/MG-6/MG-7).
+
+        Mantém todo o histórico anterior imutável no ledger, sincroniza
+        `_active_model_hash` e `_cumulative_delta_norm` com o checkpoint
+        restaurado e remove de `_superseded_hashes` apenas os hashes
+        substituídos a partir da época restaurada.
+        """
+        if target_model_hash is not None and (
+            not isinstance(target_model_hash, str) or not target_model_hash.strip()
+        ):
+            raise ValueError("target_model_hash deve ser None ou string não vazia")
+        if not _is_valid_non_negative_metric(target_cumulative_delta_norm):
+            raise ValueError(
+                f"target_cumulative_delta_norm inválido: {target_cumulative_delta_norm!r}"
+            )
+        target_cum = float(target_cumulative_delta_norm)
+        if target_cum > self._policy.max_cumulative_delta_norm + 1e-12:
+            raise ValueError(
+                "target_cumulative_delta_norm excede max_cumulative_delta_norm da política"
+            )
+        if not isinstance(checkpoint_id, str) or not checkpoint_id.strip():
+            raise ValueError("checkpoint_id deve ser uma string não vazia")
+
+        sequence = len(self._ledger)
+        previous_hash = self._active_model_hash
+        proof_payload = {
+            "decision": {
+                "active_model_hash_before": previous_hash,
+                "approved": True,
+                "cumulative_delta_norm_after": target_cum,
+                "model_hash_after": target_model_hash,
+                "recomputed_delta_norm": 0.0,
+                "sequence": sequence,
+                "status": "ROLLBACK",
+            },
+            "policy": self._policy.to_canonical_dict(),
+            "rollback": {
+                "checkpoint_id": checkpoint_id,
+                "target_cumulative_delta_norm": target_cum,
+                "target_model_hash": target_model_hash,
+            },
+        }
+        proof_hash = hashlib.sha256(_canonical_json(proof_payload).encode("utf-8")).hexdigest()
+
+        if target_model_hash is not None and target_model_hash in self._superseded_hash_history:
+            idx = self._superseded_hash_history.index(target_model_hash)
+            removed = self._superseded_hash_history[idx:]
+            del self._superseded_hash_history[idx:]
+            for h in removed:
+                self._superseded_hashes.discard(h)
+
+        object.__setattr__(self, "_active_model_hash", target_model_hash)
+        object.__setattr__(self, "_cumulative_delta_norm", target_cum)
+
+        entry = LedgerEntry(
+            sequence=sequence,
+            proposal_id=f"rollback:{checkpoint_id}",
+            target_scope="rollback",
+            model_hash_before=previous_hash,
+            model_hash_after=target_model_hash,
+            recomputed_delta_norm=0.0,
+            approved=True,
+            status="ROLLBACK",
+            proof_hash=proof_hash,
+        )
+        self._ledger.append(entry)
+        return entry
 
     def evaluate_proposal(self, proposal: SelfImprovementProposal) -> GateDecision:
         """Avalia proposta em modo fail-closed aplicando MG-1 a MG-7."""

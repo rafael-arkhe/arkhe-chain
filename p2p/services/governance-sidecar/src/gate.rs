@@ -149,13 +149,23 @@ pub fn evaluate_teleological_constraints(
     }
 }
 
-/// Portão L4 isolado (`L4GovernanceGate`) executado dentro do governance-sidecar.
+/// Isolated L4 governance gate executing inside the governance sidecar.
+///
+/// Enforces discrete `MetacognitiveProfile` interrupts, teleological constraints,
+/// and `RsiEvidenceBundle` verification (distinct from weight-proposal gating in
+/// `arkhe-metacognition::MetacognitiveGate`).
 #[derive(Clone, Debug, Default)]
 pub struct L4GovernanceGate {
     authority: InterruptAuthority,
     convergence_bounds: ConvergenceBounds,
     trusted_telemetry_pubkeys: Vec<[u8; 32]>,
 }
+
+/// Deprecated alias retained during migration from `MetacognitiveGate` to `L4GovernanceGate`.
+#[deprecated(
+    note = "Renamed to L4GovernanceGate to separate L4 governance from arkhe-metacognition::MetacognitiveGate"
+)]
+pub type MetacognitiveGate = L4GovernanceGate;
 
 impl L4GovernanceGate {
     pub fn new() -> Self {

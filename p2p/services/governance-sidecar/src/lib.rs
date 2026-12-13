@@ -4,12 +4,8 @@ pub mod lease;
 pub mod ledger;
 pub mod quorum;
 
-pub use arkhe_metacognition::{
-    compute_weights_hash, GateDecision as WeightGateDecision,
-    GateLedgerEntry as WeightGateLedgerEntry, GatePolicy as WeightGatePolicy,
-    GateProposal as WeightGateProposal, MetacognitiveGate as WeightMetacognitiveGate,
-    WeightPayload, WeightTensor,
-};
+#[allow(deprecated)]
+pub use gate::MetacognitiveGate;
 pub use gate::{
     evaluate_teleological_constraints, GateAction, GateDecision, InterruptAuthority,
     InterruptSignal, L4GovernanceGate, MetacognitiveProfile, TeleologicalVerdict,
