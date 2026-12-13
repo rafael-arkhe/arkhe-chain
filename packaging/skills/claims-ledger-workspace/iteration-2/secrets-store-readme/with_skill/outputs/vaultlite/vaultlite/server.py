@@ -1,6 +1,7 @@
 """HTTP handlers. The server holds the master key and serves secrets to clients."""
-from .crypto import open_sealed, seal
+
 from .audit import log
+from .crypto import open_sealed, seal
 
 MASTER_KEY = None  # loaded from VAULTLITE_KEY at startup
 STORE = {}

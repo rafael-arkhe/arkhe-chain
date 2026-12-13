@@ -20,9 +20,7 @@ use arkhe_exec_adapter::{
     admit, invariants::NoDirectIdentifier, InvariantProfile, Registry, RunReport, TaskSpec,
 };
 use arkhe_governance::PolicyBinding;
-use arkhe_kernel::{
-    broker::AsyncCapabilityExecutor, classify, Classification,
-};
+use arkhe_kernel::{broker::AsyncCapabilityExecutor, classify, Classification};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

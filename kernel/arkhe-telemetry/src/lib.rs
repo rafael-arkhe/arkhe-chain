@@ -53,11 +53,6 @@ pub fn resolved_service_name() -> &'static str {
         .unwrap_or("arkhe-service")
 }
 
-/// Flushes pending OTLP spans and shuts down the tracer provider held by `guard`.
-pub async fn shutdown(guard: TelemetryGuard) {
-    guard.shutdown().await;
-}
-
 /// Guard returned by [`init`] that flushes pending OTLP spans on [`TelemetryGuard::shutdown`].
 pub struct TelemetryGuard {
     provider: Option<SdkTracerProvider>,
@@ -329,6 +324,12 @@ pub async fn init(service_name: &str, default_filter: &str) -> Result<TelemetryG
     })
 }
 
+/// Convenience wrapper around [`TelemetryGuard::shutdown`] for services calling
+/// `arkhe_telemetry::shutdown(guard).await`.
+pub async fn shutdown(guard: TelemetryGuard) {
+    guard.shutdown().await;
+}
+
 /// Shared graceful shutdown signal future listening for `SIGINT` and (on Unix) `SIGTERM`.
 pub async fn shutdown_signal() {
     #[cfg(unix)]
@@ -528,4 +529,6 @@ pub mod http {
 }
 
 #[cfg(feature = "axum")]
-pub use http::{instrument, instrument_layers, metrics_handle, render_metrics};
+pub use http::{
+    instrument, instrument_layers, instrument_with_service, metrics_handle, render_metrics,
+};

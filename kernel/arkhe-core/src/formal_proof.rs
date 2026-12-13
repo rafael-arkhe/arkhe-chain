@@ -157,7 +157,6 @@ pub struct TeeSpdxReceipt {
 }
 
 /// Pinned ZK verifier configuration inside an operator's `LicensePolicy`.
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ZkLicenseConfig {

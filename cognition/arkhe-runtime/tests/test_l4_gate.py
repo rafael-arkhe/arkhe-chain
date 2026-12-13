@@ -1,5 +1,4 @@
 import pytest
-
 from arkhe_runtime.metacognition import (
     GateDecision,
     InterruptAuthority,
@@ -366,9 +365,7 @@ def test_gate_halts_when_constraint_raises():
     )
     rollback_manager.save_checkpoint("cp1", {"core": {"ok": True}})
 
-    engine = ConstraintEngine(
-        [RaisingConstraint("safety", RuntimeError("constraint crashed"))]
-    )
+    engine = ConstraintEngine([RaisingConstraint("safety", RuntimeError("constraint crashed"))])
     evaluator = TrajectoryEvaluator(engine)
     gate = MetacognitiveGate(
         interrupt_authority=InterruptAuthority(),
@@ -709,7 +706,9 @@ def test_gate_evaluate_readonly_checks_kill_switch_halt_latch_and_signal_without
         rollback_manager=rollback_manager,
         trajectory_evaluator=_passing_evaluator(),
     )
-    bad_sig = bad_sig_gate.evaluate_readonly(healthy_profile, trajectory={"step": 1}, objective="ok")
+    bad_sig = bad_sig_gate.evaluate_readonly(
+        healthy_profile, trajectory={"step": 1}, objective="ok"
+    )
     assert bad_sig.allowed is False
     assert bad_sig.action == "halt"
     assert rollback_calls == 0

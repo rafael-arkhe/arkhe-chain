@@ -108,25 +108,21 @@ enum Command {
         #[arg(long, default_value_t = false)]
         allow_unsigned_sbom: bool,
     },
-    /// Sign an SPDX-2.3 SBOM and artifact binding (`LicenseInput::sbom_origin_message()`)
-    /// using an Ed25519 issuer key supplied via environment variable or key file.
+    /// Sign an SPDX-2.3 SBOM and artifact binding with an Ed25519 SBOM issuer key.
     SignSbom {
-        /// Path to the SPDX-2.3 JSON SBOM file.
         #[arg(long)]
         spdx: String,
-        /// Path to the artifact whose SHA-256 is bound by the SPDX root package.
         #[arg(long)]
         artifact: String,
-        /// SBOM issuer key ID matching `trusted_sbom_issuers` in the governance policy bundle.
         #[arg(long)]
         key_id: String,
-        /// Environment variable containing the 32-byte (64-char hex) Ed25519 signing seed.
+        /// Environment variable containing the 32-byte hex-encoded Ed25519 signing seed.
         #[arg(long)]
         signing_key_env: Option<String>,
-        /// Path to a file containing the 32-byte (64-char hex) Ed25519 signing seed.
+        /// File path containing the 32-byte hex-encoded Ed25519 signing seed.
         #[arg(long)]
         signing_key_file: Option<String>,
-        /// Output path for the JSON array of `SbomIssuerSignature` entries (stdout if omitted).
+        /// Output path for the SbomIssuerSignature JSON array (writes to stdout if omitted).
         #[arg(long)]
         out: Option<String>,
     },

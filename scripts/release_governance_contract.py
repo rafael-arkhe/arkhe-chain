@@ -32,10 +32,14 @@ PLATFORM_BILLING_REL = "packaging/core/crates/arkhe-platform/src/billing.rs"
 DESIGN_PARTNERS_REL = "docs/mercado/design-partners.md"
 
 SALESFORCE_ROOT_WORKFLOW_REL = ".github/workflows/salesforce-crm-bridge.yml"
-SALESFORCE_NESTED_WORKFLOW_REL = "integration/arkhe-crm-bridge/salesforce/.github/workflows/salesforce-ci.yml"
+SALESFORCE_NESTED_WORKFLOW_REL = (
+    "integration/arkhe-crm-bridge/salesforce/.github/workflows/salesforce-ci.yml"
+)
 SALESFORCE_OPERATIONS_REL = "integration/arkhe-crm-bridge/salesforce/docs/OPERATIONS.md"
 SALESFORCE_IMPLEMENTATION_REL = "docs/SALESFORCE-IMPLEMENTATION-2026-10-25.md"
-SALESFORCE_VALIDATION_EVIDENCE_REL = "integration/arkhe-crm-bridge/salesforce/evidence/validation.json"
+SALESFORCE_VALIDATION_EVIDENCE_REL = (
+    "integration/arkhe-crm-bridge/salesforce/evidence/validation.json"
+)
 
 ONPREM_PROFILE_REL = "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
 ONPREM_REHEARSAL_SCRIPT_REL = "packaging/core/deploy/pg-backup-restore-rehearsal.sh"
@@ -180,7 +184,9 @@ def _validate_value_against_schema(value: Any, schema: dict[str, Any], path: str
 
         for key, prop_schema in properties.items():
             if key in value and isinstance(prop_schema, dict):
-                errors.extend(_validate_value_against_schema(value[key], prop_schema, f"{path}.{key}"))
+                errors.extend(
+                    _validate_value_against_schema(value[key], prop_schema, f"{path}.{key}")
+                )
 
     return errors
 

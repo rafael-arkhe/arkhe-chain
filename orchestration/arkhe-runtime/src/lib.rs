@@ -24,6 +24,7 @@ pub mod attestation_client;
 pub mod authenticated_dispatch;
 #[cfg(feature = "cognition-full")]
 pub mod calibration;
+pub mod canonical_submission;
 #[cfg(feature = "sqlite-dispatch")]
 pub mod capability_broker_daemon;
 pub mod cognition_bridge;
@@ -460,9 +461,9 @@ impl<R: PolicyResolver> Runtime<R> {
             });
         }
 
-        // Layer 3: Containment (`Gate::decide` + `ContainmentGate`).
+        // Layer 3: Containment (`Gate::decide` + `ContainmentGate` with Ed25519 attestation).
         let authorization_ref = match self
-            .authorize_protected_work(
+            .authorize_protected_work_with_attestation(
                 store,
                 intent,
                 &effective_record,
@@ -470,7 +471,7 @@ impl<R: PolicyResolver> Runtime<R> {
                 review_decision,
                 human_review,
                 now,
-                &verified_metrics,
+                telemetry_attestation,
             )
             .await
         {

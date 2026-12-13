@@ -5,6 +5,7 @@ prova da irreversibilidade e a FALHA da verificacao apos cada violacao.
 
     python -I tests/test_integrity.py
 """
+
 from __future__ import annotations
 
 import copy
@@ -84,8 +85,7 @@ def main():
     t["trust_root_id"] = attest.CREATOR_KEY_ID
     r = attest.verify(t)
     check("verificacao FALHA (INV-CONSCIOUSNESS-04)", not r["ok"])
-    check("  erro nomeia o invariante",
-          any("CONSCIOUSNESS-04" in e for e in r.get("errors", [])))
+    check("  erro nomeia o invariante", any("CONSCIOUSNESS-04" in e for e in r.get("errors", [])))
 
     print("\nviolacao 6: recalcular a identidade apos alterar (ataque esperto)")
     t = copy.deepcopy(base)
@@ -93,9 +93,11 @@ def main():
     t["agent_identity"] = attest.canonical_identity(t["wormgraph_nodes"])
     r = attest.verify(t)
     check("identity_ok volta a passar (esperado)", r["identity_ok"])
-    check("mas o conteudo deixa de estar amarrado a cadeia",
-          not r["content_bound_to_chain"],
-          "state_id != blake3(content)")
+    check(
+        "mas o conteudo deixa de estar amarrado a cadeia",
+        not r["content_bound_to_chain"],
+        "state_id != blake3(content)",
+    )
     check("verificacao total FALHA", not r["ok"])
 
     print("\nviolacao 7: alterar content E state_id, sem mexer no node_id")
@@ -118,8 +120,14 @@ def main():
     for nd in n:
         nd["parent_ids"] = [prev] if prev else []
         rebuilt = attest.build_node(
-            nd["state_id"], nd["intent_id"], nd["verdict"], nd["transition_id"],
-            nd["reject_reason"], nd["parent_ids"], nd["timestamp"], nd["content"],
+            nd["state_id"],
+            nd["intent_id"],
+            nd["verdict"],
+            nd["transition_id"],
+            nd["reject_reason"],
+            nd["parent_ids"],
+            nd["timestamp"],
+            nd["content"],
         )
         nd["node_id"] = rebuilt["node_id"]
         prev = nd["node_id"]
@@ -128,11 +136,16 @@ def main():
     t["trust_root_id"] = "rekor:dryrun:" + attest.h(t["mmr_root"])
     t["signatures"] = [attest.h(f"selfsig|{t['agent_identity']}")]
     r = attest.verify(t)
-    check("a forja completa PASSA na verificacao offline", r["ok"],
-          "esperado: DryRun nao tem ancora externa")
-    check("mas a identidade mudou, e e isso que denuncia",
-          t["agent_identity"] != base["agent_identity"],
-          f"{base['agent_identity'][:16]}... -> {t['agent_identity'][:16]}...")
+    check(
+        "a forja completa PASSA na verificacao offline",
+        r["ok"],
+        "esperado: DryRun nao tem ancora externa",
+    )
+    check(
+        "mas a identidade mudou, e e isso que denuncia",
+        t["agent_identity"] != base["agent_identity"],
+        f"{base['agent_identity'][:16]}... -> {t['agent_identity'][:16]}...",
+    )
     print("  -> Conclusao: a verificacao offline prova CONSISTENCIA INTERNA.")
     print("     Autenticidade exige que o agent_identity tenha sido publicado")
     print("     antes, por alguem que nao o criador (Rekor real). Em DryRun o")
@@ -140,29 +153,32 @@ def main():
     print("     Ver honesty-note, item 10.")
 
     print("\nconsistencia da camada restrita")
-    leaked = [
-        nd for nd in base["wormgraph_nodes"]
-        if nd["content"].startswith("restricted:")
-    ]
-    check("tier restrito aparece como compromisso, nao texto",
-          len(leaked) > 0, f"{len(leaked)} nos")
-    check("nenhum no restrito expoe o claim",
-          all(len(nd["content"]) == len("restricted:") + 64 for nd in leaked))
+    leaked = [nd for nd in base["wormgraph_nodes"] if nd["content"].startswith("restricted:")]
+    check(
+        "tier restrito aparece como compromisso, nao texto", len(leaked) > 0, f"{len(leaked)} nos"
+    )
+    check(
+        "nenhum no restrito expoe o claim",
+        all(len(nd["content"]) == len("restricted:") + 64 for nd in leaked),
+    )
 
     print("\npersona e memoria carregam")
     from corvo_memory import CorvoMemory
+
     m = CorvoMemory(OUT)
-    check("recall devolve resultado com proveniencia",
-          bool(m.recall("transparencia contrato publico", k=3)))
+    check(
+        "recall devolve resultado com proveniencia",
+        bool(m.recall("transparencia contrato publico", k=3)),
+    )
     hits = m.recall("transparencia contrato publico", k=3)
-    check("todo hit tem linha de suporte",
-          all(hhit["support"] for hhit in hits))
-    check("recall default NAO traz tier restrito",
-          all(hhit["tier"] == "public" for hhit in m.recall("saude medico", k=10)))
+    check("todo hit tem linha de suporte", all(hhit["support"] for hhit in hits))
+    check(
+        "recall default NAO traz tier restrito",
+        all(hhit["tier"] == "public" for hhit in m.recall("saude medico", k=10)),
+    )
     check("modo espelho carrega", "modo espelho" in m.persona("mirror"))
     check("modo assessor carrega", "modo assessor" in m.persona("advisor"))
-    check("loader usa o tokenizador canonico",
-          __import__("corvo_memory")._TOKENIZER == "canonico")
+    check("loader usa o tokenizador canonico", __import__("corvo_memory")._TOKENIZER == "canonico")
 
     print()
     print(f"{len(_passed)} passaram, {len(_failed)} falharam")

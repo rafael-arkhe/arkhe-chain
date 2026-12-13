@@ -3,8 +3,8 @@ import sqlite3
 import threading
 from dataclasses import FrozenInstanceError
 from types import MappingProxyType
+
 import pytest
-from arkhe_runtime.registry import Registry, RestorableLayer
 from arkhe_runtime.metacognition import (
     CheckpointHandle,
     InterruptAuthority,
@@ -14,6 +14,7 @@ from arkhe_runtime.metacognition import (
     VerificationOutcome,
 )
 from arkhe_runtime.metacognition.rollback import Checkpoint, RollbackManager
+from arkhe_runtime.registry import Registry
 
 
 def test_interrupt_authority():
@@ -90,6 +91,7 @@ def _make_in_memory_manager(*layer_names: str) -> tuple[RollbackManager, dict[st
     store: dict[str, dict] = {name: {} for name in layer_names}
     manager = RollbackManager()
     for name in layer_names:
+
         def _capture(_name: str = name):
             return dict(store[_name])
 
@@ -726,4 +728,3 @@ def test_rollback_manager_serializes_concurrent_rollbacks():
 
     assert errors == []
     assert store["layer1"] in ({"x": 1}, {"x": 2})
-
