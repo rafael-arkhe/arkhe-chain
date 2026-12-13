@@ -102,6 +102,7 @@ def validate_repository(repo_root: Path, repo_name: str, registry_path: Path) ->
             )
 
     domain_crates: dict[str, dict] = registry.get("domain_crates", {})
+    os_repo = registry.get("repositories", {}).get("arkhe-os", {}).get("repo")
     for crate_name, rel_dir in manifests:
         if crate_name == "arkhe-solana-billing" and crate_name in domain_crates:
             owner_repo = domain_crates[crate_name]["owner_repo"]
@@ -109,6 +110,14 @@ def validate_repository(repo_root: Path, repo_name: str, registry_path: Path) ->
             if repo_name != owner_repo:
                 errors.append(
                     f"Crate Solana canônico {crate_name!r} proibido em {repo_name} "
+                    f"({rel_dir}/Cargo.toml); proprietário canônico: {owner_repo}:{canonical_path}"
+                )
+        if crate_name in domain_crates and domain_crates[crate_name].get("owner_repo") == os_repo:
+            owner_repo = domain_crates[crate_name]["owner_repo"]
+            canonical_path = domain_crates[crate_name]["canonical_path"]
+            if repo_name != owner_repo:
+                errors.append(
+                    f"Crate OS canônico (AGPL-3.0-only) {crate_name!r} proibido em {repo_name} "
                     f"({rel_dir}/Cargo.toml); proprietário canônico: {owner_repo}:{canonical_path}"
                 )
 
@@ -119,10 +128,9 @@ def validate_repository(repo_root: Path, repo_name: str, registry_path: Path) ->
             f"repositório Solana canônico único: {solana_repo}"
         )
 
-    os_repo = registry.get("repositories", {}).get("arkhe-os", {}).get("repo")
     if os_repo and repo_name != os_repo and (repo_root / "os").exists():
         errors.append(
-            f"Espelho OS proibido em {repo_name} (diretório 'os/' encontrado); "
+            f"Espelho OS (AGPL-3.0-only) proibido em {repo_name} (diretório 'os/' encontrado); "
             f"repositório OS canônico único: {os_repo}"
         )
 
