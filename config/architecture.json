@@ -4,6 +4,7 @@
   "rust_members": [
     "kernel/arkhe-core",
     "kernel/arkhe-l10n",
+    "kernel/arkhe-telemetry",
     "kernel/arkhe-agi-lean-bridge",
     "kernel/arkhe-gate",
     "kernel/arkhe-kernel",
@@ -13,6 +14,7 @@
     "barrier/arkhe-barrier",
     "state/arkhe-state",
     "probes/arkhe-probes",
+    "probes/arkhe-observability",
     "evidence/arkhe-mmr",
     "evidence/arkhe-wormgraph",
     "evidence/arkhe-memory",
@@ -29,6 +31,7 @@
     "cognition/arkhe-world-model",
     "cognition/arkhe-learning",
     "cognition/arkhe-agent",
+    "orchestration/arkhe-health",
     "orchestration/arkhe-runtime",
     "orchestration/arkhe-supervisor",
     "orchestration/arkhe-broker-daemon",
@@ -57,6 +60,9 @@
     "apps/arkhe-custody",
     "formal/arkhe-tla-trace",
     "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
+    "p2p/services/l4-governance-gateway",
+    "p2p/services/governance-sidecar",
+    "p2p/services/omninode",
     "p2p/services/hyperspace-node"
   ],
   "skeleton_members": [

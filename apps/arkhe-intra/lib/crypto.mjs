@@ -15,10 +15,36 @@ export function contentBytes(document) {
 export function statement(document, action, actorId) {
   return JSON.stringify({ domain: 'arkhe-intra/transition/v1', documentId: document.id, revision: document.revision, digest: document.digest, previousState: document.state, action, actorId });
 }
+const MAX_PUBLIC_KEY_CACHE_SIZE = 512;
+const publicKeyCache = new Map();
+let signatureVerifications = 0;
+
+function parseEd25519PublicKey(publicKey) {
+  if (typeof publicKey === 'string') {
+    const cached = publicKeyCache.get(publicKey);
+    if (cached) return cached;
+    const key = createPublicKey(publicKey);
+    if (key.asymmetricKeyType !== 'ed25519') return null;
+    if (publicKeyCache.size >= MAX_PUBLIC_KEY_CACHE_SIZE) {
+      publicKeyCache.delete(publicKeyCache.keys().next().value);
+    }
+    publicKeyCache.set(publicKey, key);
+    return key;
+  }
+  const key = createPublicKey(publicKey);
+  return key.asymmetricKeyType === 'ed25519' ? key : null;
+}
+
+export function verifySignatureCount() {
+  return signatureVerifications;
+}
+
 export function verifySignature(bytes, signature, publicKey) {
   try {
     if (typeof signature !== 'string' || !/^[A-Za-z0-9+/]{86}==$/.test(signature)) return false;
-    const key = createPublicKey(publicKey);
-    return key.asymmetricKeyType === 'ed25519' && verify(null, Buffer.from(bytes), key, Buffer.from(signature, 'base64'));
+    const key = parseEd25519PublicKey(publicKey);
+    if (!key) return false;
+    signatureVerifications += 1;
+    return verify(null, Buffer.from(bytes), key, Buffer.from(signature, 'base64'));
   } catch { return false; }
 }

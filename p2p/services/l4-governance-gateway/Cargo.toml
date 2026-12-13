@@ -8,13 +8,12 @@ license.workspace = true
 arkhe-ann-spec.workspace = true
 arkhe-core = { package = "arkhe-p2p-core", path = "../../crates/common/arkhe-p2p-core" }
 arkhe-crypto.workspace = true
+arkhe-observability.workspace = true
 arkhe-openclaw.workspace = true
+arkhe-telemetry = { workspace = true, features = ["http"] }
 axum.workspace = true
-axum-prometheus = "0.10.1"
 ed25519-dalek.workspace = true
 hex.workspace = true
-metrics = "0.24"
-metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -22,11 +21,6 @@ subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
-tracing-opentelemetry.workspace = true
-opentelemetry.workspace = true
-opentelemetry_sdk.workspace = true
-opentelemetry-otlp.workspace = true
 
 [dev-dependencies]
 k256.workspace = true
