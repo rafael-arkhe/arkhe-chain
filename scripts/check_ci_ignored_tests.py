@@ -55,12 +55,12 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
         "arkhe-kernel",
         "formal_predicates",
         "tdx_hardware_e2e_confidential_spdx_admitted_by_kernel",
-    ): "Requires Intel TDX hardware DCAP quote and PCCS collateral",
+    ): "Requires Intel TDX hardware DCAP quote and PCCS collateral unavailable in GitHub-hosted CI",
     (
         "arkhe-runtime",
         "sqlite_actor_benchmark",
         "bench_16_writers_16_readers_solana_swap_gateway",
-    ): "Manual multi-threaded SQLite actor benchmark excluded from CI",
+    ): "Manual multi-threaded SQLite throughput benchmark, not a PostgreSQL integration test",
 }
 
 IGNORE_ATTR_RE = re.compile(r"^\s*#\[ignore(?:\s*=\s*\"[^\"]*\")?\s*\]\s*$")
@@ -86,26 +86,36 @@ def _read_package_name(cargo_toml: Path) -> str | None:
         return match.group(1) if match else None
 
 
-def discover_workspace_crates(repo_root: Path = ROOT) -> list[tuple[str, Path]]:
-    """Parse [workspace].members from Cargo.toml and resolve (package_name, rel_path)."""
-    root_manifest = repo_root / "Cargo.toml"
-    data = tomllib.loads(root_manifest.read_text(encoding="utf-8"))
-    members = data.get("workspace", {}).get("members", [])
+WORKSPACE_MANIFESTS: tuple[Path, ...] = (
+    Path("Cargo.toml"),
+    Path("packaging/core/Cargo.toml"),
+)
 
+
+def discover_workspace_crates(repo_root: Path = ROOT) -> list[tuple[str, Path]]:
+    """Parse [workspace].members from root and independent workspace Cargo.toml files."""
     crates: list[tuple[str, Path]] = []
     seen_paths: set[Path] = set()
-    for member in members:
-        rel_path = Path(member)
-        if rel_path in seen_paths:
+    for rel_manifest in WORKSPACE_MANIFESTS:
+        workspace_manifest = repo_root / rel_manifest
+        if not workspace_manifest.is_file():
             continue
-        seen_paths.add(rel_path)
-        manifest = repo_root / rel_path / "Cargo.toml"
-        if not manifest.is_file():
-            continue
-        package_name = _read_package_name(manifest)
-        if package_name is None:
-            continue
-        crates.append((package_name, rel_path))
+        workspace_dir = rel_manifest.parent
+        data = tomllib.loads(workspace_manifest.read_text(encoding="utf-8"))
+        members = data.get("workspace", {}).get("members", [])
+
+        for member in members:
+            rel_path = (workspace_dir / Path(member)) if workspace_dir != Path(".") else Path(member)
+            if rel_path in seen_paths:
+                continue
+            seen_paths.add(rel_path)
+            manifest = repo_root / rel_path / "Cargo.toml"
+            if not manifest.is_file():
+                continue
+            package_name = _read_package_name(manifest)
+            if package_name is None:
+                continue
+            crates.append((package_name, rel_path))
 
     return sorted(crates, key=lambda item: (item[0], item[1].as_posix()))
 

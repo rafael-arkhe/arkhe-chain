@@ -14,23 +14,23 @@ repos:
         entry: python3 tools/scripts/guardrail_preflight.py
         language: system
         pass_filenames: false
-      - id: architecture-guard
-        name: Verificador de arquitetura de crates
+      - id: check-architecture
+        name: Verificador de camadas e dependências de arquitetura
         entry: python3 scripts/check_architecture.py
         language: system
         pass_filenames: false
-      - id: telemetry-deps
-        name: Verificador de dependências arkhe-telemetry
+      - id: check-telemetry-deps
+        name: Verificador de contrato de dependência arkhe-telemetry
         entry: python3 scripts/check_telemetry_deps.py
         language: system
         pass_filenames: false
-      - id: ci-ignored-tests
-        name: Inventário de testes #[ignore] no CI
+      - id: check-ci-ignored-tests
+        name: Inventário de testes #[ignore] cobertos no CI
         entry: python3 scripts/check_ci_ignored_tests.py
         language: system
         pass_filenames: false
       - id: repo-hygiene
-        name: Verificador de higiene de repositório
+        name: Verificador de higiene do repositório
         entry: python3 tools/scripts/check_repo_hygiene.py
         language: system
         pass_filenames: false
@@ -43,6 +43,17 @@ repos:
         name: Verificador de paridade i18n da documentação
         entry: python3 scripts/check_docs_i18n_parity.py --mode warn
         language: system
+        pass_filenames: false
+      - id: formal-lockfile
+        name: Verificador de hash-pinning do lockfile de provas formais
+        entry: python3 scripts/check_formal_lockfile.py
+        language: system
+        pass_filenames: false
+      - id: python-undefined-names
+        name: Verificador estático de nomes indefinidos em scripts Python
+        entry: python3 scripts/check_python_undefined_names.py
+        language: system
+        stages: [manual]
         pass_filenames: false
       - id: architecture-registry
         name: Verificador do registro arquitetural canônico

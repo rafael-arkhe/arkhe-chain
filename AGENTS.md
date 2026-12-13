@@ -52,7 +52,7 @@ cargo test --manifest-path integration/arkhe-p2p/Cargo.toml --locked
 
 ### Python
 
-Workflows de CI: jobs `kernel-and-contracts` e `repo-hygiene` em `.github/workflows/ci.yml`, job `python-ruff` em `.github/workflows/python-ruff.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-python-ruff.yml`, com configuração canônica em `ruff.toml`), além de `.github/workflows/architecture-registry-guard.yml`, `.github/workflows/docs-i18n-parity.yml` e `.github/workflows/release-train-gate.yml`. Os hooks `ruff-check` e `ruff-format` em `.pre-commit-config.yaml` validam todos os arquivos `.py` em stage.
+Workflows de CI: jobs `kernel-and-contracts` e `repo-hygiene` em `.github/workflows/ci.yml`, job `python-ruff` em `.github/workflows/python-ruff.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-python-ruff.yml`, com configuração canônica em `ruff.toml`), além de `.github/workflows/architecture-registry-guard.yml`, `.github/workflows/docs-i18n-parity.yml`, `.github/workflows/governance-meta-gate.yml` e `.github/workflows/release-train-gate.yml`. Os hooks `ruff-check` e `ruff-format` em `.pre-commit-config.yaml` validam todos os arquivos `.py` em stage.
 
 ```bash
 pip install ruff==0.17.6
@@ -72,6 +72,8 @@ python3 scripts/check_feature_backlog.py
 python3 scripts/check_pt_br_locale.py
 python3 scripts/check_domains.py
 python3 scripts/check_docs_i18n_parity.py --mode warn
+python3 scripts/check_formal_lockfile.py
+python3 scripts/check_python_undefined_names.py
 python3 scripts/check_architecture_registry.py --repo rafael-arkhe/arkhe-chain
 python3 scripts/check_release_gates.py --check
 ```
@@ -138,7 +140,7 @@ Os workflows de release, assinatura Windows, atestação MSI e promoção para s
 - **Assinatura e atestação Windows reutilizável (`.github/workflows/reusable-windows-build-and-sign.yml`, job `build-and-sign-windows`):** executa em `windows-latest` dentro do GitHub Environment `windows-release`, rejeita execução em `pull_request`, solicita apenas `contents: read`, `id-token: write` e `attestations: write`, normaliza tags com o prefixo `^(arkhe-verify-|intra-)?v` e exporta `version` e `artifact_name` (`arkhe-windows-x64-<version>`).
 - **Publicação de release Windows (`.github/workflows/windows-release.yml`, jobs `build-and-sign-windows` e `publish-release`):** delega build e assinatura para `reusable-windows-build-and-sign.yml` e só executa `publish-release` (via `reusable-release-publish.yml`) quando `(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || inputs.publish_release == true`.
 - **Portão agregador do release-train (`.github/workflows/release-train-gate.yml`, job `windows-release`):** chama `reusable-windows-build-and-sign.yml` diretamente com `contents: read`, `id-token: write` e `attestations: write` (sem `contents: write`) para validar assinatura Authenticode e atestação Cosign OIDC sem publicar releases.
-- **Preview MSI não assinado em `main` (`.github/workflows/windows-msi.yml`, jobs `windows-msi` e `attest-windows-msi`):** publica o artefato `arkhe-windows-msi-unsigned-preview-${{ github.run_attempt }}` e solicita atestação SLSA em `reusable-artifact-attest.yml` com o mesmo padrão (`artifact_pattern: arkhe-windows-msi-unsigned-preview-${{ github.run_attempt }}` e `output_artifact_name: arkhe-windows-msi-unsigned-preview-attested-${{ github.run_attempt }}`).
+- **Preview MSI não assinado em `main` (`.github/workflows/windows-msi.yml`, job `windows-msi`):** publica o artefato `arkhe-windows-msi-unsigned-preview-${{ github.run_attempt }}`.
 - **Promoção automatizada para staging por digest imutável (`.github/workflows/arkhe-verify-release.yml`, job `promote-staging`, e `.github/workflows/staging-promotion.yml`, job `promote-and-probe-staging`):** após `verify-published-release` em tags `arkhe-verify-v*`, `arkhe-verify-release.yml` chama `staging-promotion.yml` via `workflow_call` passando `needs.docker-image.outputs.oci_image_name` e `needs.docker-image.outputs.oci_image_digest`. As sondas negativas (`staging_admission_probe.py`) exigem três referências distintas fixadas por digest e leem `vars.ARKHE_STAGING_UNSIGNED_PROBE_IMAGE` e `vars.ARKHE_STAGING_UNAUTHORIZED_PROBE_IMAGE` (com falha fechada se ausentes, aceitando sobrescritas opcionais via inputs).
 
 ### Validação Local dos Workflows de Release e Guardrails

@@ -12,7 +12,7 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
         covered, allowlisted, uncovered, stale = gate.evaluate_inventory()
         self.assertEqual(uncovered, [], f"Unexpected uncovered tests: {uncovered}")
         self.assertEqual(stale, [], f"Unexpected stale allowlist entries: {stale}")
-        self.assertEqual(len(covered), 38)
+        self.assertEqual(len(covered), 40)
         self.assertIn(
             (
                 "arkhe-state",
@@ -26,6 +26,14 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
                 "arkhe-wormgraph",
                 "postgres_batch_and_conflict",
                 "postgres_batches_parent_checks_and_refetches_only_on_conflict",
+            ),
+            {t.key for t in covered},
+        )
+        self.assertIn(
+            (
+                "arkhe-provenance-mcp",
+                "consolidated_billing",
+                "meter_sync_worker_postgres_batches_updates_per_tenant_under_rls",
             ),
             {t.key for t in covered},
         )
@@ -61,7 +69,7 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
             )
             self.assertEqual(stale, [])
             self.assertEqual(len(allowlisted), 5)
-            self.assertEqual(len(covered), 37)
+            self.assertEqual(len(covered), 39)
             self.assertEqual(
                 [(t.package, t.target, t.function) for t in uncovered],
                 [
@@ -73,6 +81,39 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
                 ],
             )
             self.assertEqual(gate.main(["--workflow", str(tmp_workflow)]), 1)
+
+    def test_discovers_ignored_tests_in_packaging_core_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text('[workspace]\nmembers = []\n', encoding="utf-8")
+            pkg_root = root / "packaging" / "core"
+            crate_dir = pkg_root / "crates" / "arkhe-cloud-test"
+            (crate_dir / "tests").mkdir(parents=True)
+            (pkg_root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["crates/arkhe-cloud-test"]\n',
+                encoding="utf-8",
+            )
+            (crate_dir / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-cloud-test"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            (crate_dir / "tests" / "rls.rs").write_text(
+                '#[tokio::test]\n#[ignore = "needs postgres"]\nasync fn cloud_rls_test() {}\n',
+                encoding="utf-8",
+            )
+            workflow = root / "ci.yml"
+            workflow.write_text("jobs:\n  test:\n    steps: []\n", encoding="utf-8")
+
+            _, _, uncovered, _ = gate.evaluate_inventory(
+                repo_root=root,
+                workflow_path=workflow,
+                crates=None,
+                allowlist={},
+            )
+            self.assertEqual(
+                [(t.package, t.target, t.function) for t in uncovered],
+                [("arkhe-cloud-test", "rls", "cloud_rls_test")],
+            )
 
     def test_dynamically_discovers_unmapped_ignored_test_from_workspace_cargo_toml(self):
         with tempfile.TemporaryDirectory() as tmp:
