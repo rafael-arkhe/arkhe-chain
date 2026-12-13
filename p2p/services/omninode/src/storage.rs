@@ -29,9 +29,9 @@ impl ChunkStorage {
         map.get(cid).cloned()
     }
 
-    /// Non-blocking availability check for readiness probes.
-    /// Returns `false` if the underlying mutex is poisoned or cannot be acquired without blocking.
-    pub fn is_available(&self) -> bool {
+    /// Verifica de forma não-bloqueante se o armazenamento local de chunks está acessível
+    /// (mutex livre e não envenenado).
+    pub fn is_healthy(&self) -> bool {
         self.chunks.try_lock().is_ok()
     }
 }
@@ -41,17 +41,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chunk_storage_reports_unavailable_when_mutex_is_poisoned() {
+    fn chunk_storage_is_healthy_detects_locked_and_poisoned_mutex() {
         let storage = ChunkStorage::new();
-        assert!(storage.is_available());
+        assert!(storage.is_healthy());
 
-        let poison_clone = storage.clone();
+        {
+            let _guard = storage.chunks.lock().unwrap();
+            assert!(!storage.is_healthy());
+        }
+        assert!(storage.is_healthy());
+
+        let poisoned = storage.clone();
         let _ = std::thread::spawn(move || {
-            let _guard = poison_clone.chunks.lock().unwrap();
-            panic!("simulate panic while holding ChunkStorage mutex");
+            let _guard = poisoned.chunks.lock().unwrap();
+            panic!("intentional poison");
         })
         .join();
-
-        assert!(!storage.is_available());
+        assert!(!storage.is_healthy());
     }
 }

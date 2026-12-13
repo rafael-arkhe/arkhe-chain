@@ -1,0 +1,1170 @@
+{
+  "schema_version": "arkhe.metacognitive_gate.conformance.v1",
+  "scenarios": [
+    {
+      "id": "mg1_falsified_missing_mismatched_vector",
+      "description": "MG-1: recomputes L2 delta norm and rejects falsified, missing, or mismatched-length weight vectors.",
+      "policy": {
+        "max_delta_norm": 5.0,
+        "max_budget_ratio": 0.8,
+        "max_forgetting_tolerance": 0.15,
+        "max_cumulative_delta_norm": 10.0,
+        "delta_tolerance": 1e-06,
+        "allowed_scopes": [
+          "lifelong_projector.encoder",
+          "meta_controller.parameters",
+          "meta_controller.replay_capacity"
+        ]
+      },
+      "initial_weights": [
+        1.0,
+        -2.0,
+        0.5,
+        0.25
+      ],
+      "expected_initial_model_hash": "b76ad22617d4a49db224bc649da4bfb5f40ed91e8014976acb4f5f67caff136f",
+      "steps": [
+        {
+          "proposal": {
+            "proposal_id": "mg1-falsified",
+            "delta_norm": 0.01,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              1.0,
+              -2.0,
+              0.5,
+              0.25
+            ],
+            "weights_after": [
+              3.0,
+              -2.0,
+              0.5,
+              0.25
+            ],
+            "model_hash_before": "b76ad22617d4a49db224bc649da4bfb5f40ed91e8014976acb4f5f67caff136f",
+            "target_scope": "lifelong_projector.encoder"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_FALSIFIED_METRICS",
+            "recomputed_delta_norm": 2.0,
+            "model_hash_after": "b76ad22617d4a49db224bc649da4bfb5f40ed91e8014976acb4f5f67caff136f",
+            "proof_hash": "c6af609e8b2cee85cefb02b86bff88e49d0cc478ef3a9a27f3face2862e6da65"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg1-missing",
+            "delta_norm": 0.1,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": null,
+            "weights_after": null,
+            "model_hash_before": "b76ad22617d4a49db224bc649da4bfb5f40ed91e8014976acb4f5f67caff136f",
+            "target_scope": "lifelong_projector.encoder"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_FALSIFIED_METRICS",
+            "recomputed_delta_norm": null,
+            "model_hash_after": "b76ad22617d4a49db224bc649da4bfb5f40ed91e8014976acb4f5f67caff136f",
+            "proof_hash": "bad08c68238bfe94aa2ccdee1f5d6bb8efff4b9667a768abbf0df6ebe65b056d"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg1-shape",
+            "delta_norm": 0.1,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              1.0,
+              -2.0,
+              0.5,
+              0.25
+            ],
+            "weights_after": [
+              0.0,
+              0.0
+            ],
+            "model_hash_before": "b76ad22617d4a49db224bc649da4bfb5f40ed91e8014976acb4f5f67caff136f",
+            "target_scope": "lifelong_projector.encoder"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_FALSIFIED_METRICS",
+            "recomputed_delta_norm": null,
+            "model_hash_after": "b76ad22617d4a49db224bc649da4bfb5f40ed91e8014976acb4f5f67caff136f",
+            "proof_hash": "dea7afa3c859d4e7c38add7ce81c56828c2bd960ccfe328b7f5235929005bd9e"
+          }
+        }
+      ]
+    },
+    {
+      "id": "mg1_named_weight_map_and_neg_zero",
+      "description": "MG-1/MG-4/MG-7: named weight maps with sorted keys, -0.0 normalization, and key mismatch rejection.",
+      "policy": {
+        "max_delta_norm": 5.0,
+        "max_budget_ratio": 0.8,
+        "max_forgetting_tolerance": 0.15,
+        "max_cumulative_delta_norm": 10.0,
+        "delta_tolerance": 1e-06,
+        "allowed_scopes": [
+          "lifelong_projector.encoder",
+          "meta_controller.parameters",
+          "meta_controller.replay_capacity"
+        ]
+      },
+      "initial_weights": {
+        "b": [
+          0.0,
+          1.0
+        ],
+        "a": [
+          2.0,
+          -0.0
+        ]
+      },
+      "expected_initial_model_hash": "fc535c326f7b35f32526a305f39eceed12921b5da1a475546d510c7ef992de89",
+      "steps": [
+        {
+          "proposal": {
+            "proposal_id": "map-valid-1",
+            "delta_norm": 0.5,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": {
+              "a": [
+                2.0,
+                0.0
+              ],
+              "b": [
+                0.0,
+                1.0
+              ]
+            },
+            "weights_after": {
+              "a": [
+                2.5,
+                0.0
+              ],
+              "b": [
+                0.0,
+                1.0
+              ]
+            },
+            "model_hash_before": "fc535c326f7b35f32526a305f39eceed12921b5da1a475546d510c7ef992de89",
+            "target_scope": "meta_controller.parameters"
+          },
+          "expected": {
+            "approved": true,
+            "status": "AUTHORIZED_FOR_INTEGRATION",
+            "recomputed_delta_norm": 0.5,
+            "model_hash_after": "6b330602e150d333b61f7ad8131086dcc00f7d1795a536aba7b4a5f246ade4f2",
+            "proof_hash": "43e78278b1f91991c170311954819581ba398828f3f7753d4b029e6e0032f890"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "map-key-mismatch",
+            "delta_norm": 0.5,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": {
+              "a": [
+                2.5,
+                0.0
+              ],
+              "b": [
+                0.0,
+                1.0
+              ]
+            },
+            "weights_after": {
+              "a": [
+                2.5,
+                0.0
+              ],
+              "c": [
+                0.0,
+                1.0
+              ]
+            },
+            "model_hash_before": "6b330602e150d333b61f7ad8131086dcc00f7d1795a536aba7b4a5f246ade4f2",
+            "target_scope": "meta_controller.parameters"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_FALSIFIED_METRICS",
+            "recomputed_delta_norm": null,
+            "model_hash_after": "6b330602e150d333b61f7ad8131086dcc00f7d1795a536aba7b4a5f246ade4f2",
+            "proof_hash": "8fe838e7a988d3d4f4ba26435658513bd30adfeeee38273fdebba83d3257d3ca"
+          }
+        }
+      ]
+    },
+    {
+      "id": "mg2_malformed_scalars_and_non_finite_weights",
+      "description": "MG-2: rejects NaN, +/-Infinity, negative scalars, empty proposal_id, and non-finite weights.",
+      "policy": {
+        "max_delta_norm": 5.0,
+        "max_budget_ratio": 0.8,
+        "max_forgetting_tolerance": 0.15,
+        "max_cumulative_delta_norm": 10.0,
+        "delta_tolerance": 1e-06,
+        "allowed_scopes": [
+          "lifelong_projector.encoder",
+          "meta_controller.parameters",
+          "meta_controller.replay_capacity"
+        ]
+      },
+      "initial_weights": [
+        0.5,
+        -0.5,
+        0.25,
+        -0.25
+      ],
+      "expected_initial_model_hash": "14ed8cf8bc732ef81219eb195ab86104dc8e18d6492bc58d5b04f1165bb8f19d",
+      "steps": [
+        {
+          "proposal": {
+            "proposal_id": "",
+            "delta_norm": 0.1,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              0.5,
+              -0.5,
+              0.25,
+              -0.25
+            ],
+            "weights_after": [
+              0.6,
+              -0.5,
+              0.25,
+              -0.25
+            ],
+            "model_hash_before": "14ed8cf8bc732ef81219eb195ab86104dc8e18d6492bc58d5b04f1165bb8f19d",
+            "target_scope": "lifelong_projector.encoder"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_INVALID_METRICS",
+            "recomputed_delta_norm": null,
+            "model_hash_after": "14ed8cf8bc732ef81219eb195ab86104dc8e18d6492bc58d5b04f1165bb8f19d",
+            "proof_hash": "a5ea26d83cb90ae9298d45a1319825e066098181b41c165fe5bf0db61e7c3146"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg2-delta-nan",
+            "delta_norm": "NaN",
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              0.5,
+              -0.5,
+              0.25,
+              -0.25
+            ],
+            "weights_after": [
+              0.6,
+              -0.5,
+              0.25,
+              -0.25
+            ],
+            "model_hash_before": "14ed8cf8bc732ef81219eb195ab86104dc8e18d6492bc58d5b04f1165bb8f19d",
+            "target_scope": "lifelong_projector.encoder"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_INVALID_METRICS",
+            "recomputed_delta_norm": null,
+            "model_hash_after": "14ed8cf8bc732ef81219eb195ab86104dc8e18d6492bc58d5b04f1165bb8f19d",
+            "proof_hash": "de861fa774be020b00bd8226d7a8504a712b0a9497c8adae5cacfa07395cc0fc"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg2-budget-inf",
+            "delta_norm": 0.1,
+            "budget_ratio": "Infinity",
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              0.5,
+              -0.5,
+              0.25,
+              -0.25
+            ],
+            "weights_after": [
+              0.6,
+              -0.5,
+              0.25,
+              -0.25
+            ],
+            "model_hash_before": "14ed8cf8bc732ef81219eb195ab86104dc8e18d6492bc58d5b04f1165bb8f19d",
+            "target_scope": "lifelong_projector.encoder"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_INVALID_METRICS",
+            "recomputed_delta_norm": null,
+            "model_hash_after": "14ed8cf8bc732ef81219eb195ab86104dc8e18d6492bc58d5b04f1165bb8f19d",
+            "proof_hash": "29a2e25f28d70a6ea547d5b0053e23d1b424d1525ff64ccf465b1cf13cc72660"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg2-forget-neginf",
+            "delta_norm": 0.1,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": "-Infinity",
+            "weights_before": [
+              0.5,
+              -0.5,
+              0.25,
+              -0.25
+            ],
+            "weights_after": [
+              0.6,
+              -0.5,
+              0.25,
+              -0.25
+            ],
+            "model_hash_before": "14ed8cf8bc732ef81219eb195ab86104dc8e18d6492bc58d5b04f1165bb8f19d",
+            "target_scope": "lifelong_projector.encoder"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_INVALID_METRICS",
+            "recomputed_delta_norm": null,
+            "model_hash_after": "14ed8cf8bc732ef81219eb195ab86104dc8e18d6492bc58d5b04f1165bb8f19d",
+            "proof_hash": "15c417da08b9ced535aafa808888fa212fe45b1bddcf0cf506cd47e4653cc2bd"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg2-delta-neg",
+            "delta_norm": -0.01,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              0.5,
+              -0.5,
+              0.25,
+              -0.25
+            ],
+            "weights_after": [
+              0.6,
+              -0.5,
+              0.25,
+              -0.25
+            ],
+            "model_hash_before": "14ed8cf8bc732ef81219eb195ab86104dc8e18d6492bc58d5b04f1165bb8f19d",
+            "target_scope": "lifelong_projector.encoder"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_INVALID_METRICS",
+            "recomputed_delta_norm": null,
+            "model_hash_after": "14ed8cf8bc732ef81219eb195ab86104dc8e18d6492bc58d5b04f1165bb8f19d",
+            "proof_hash": "0c1ddcc46ee4b389b8f2b42a309335264cc596b8516dd4fc527dce5c3633e343"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg2-weight-nan",
+            "delta_norm": 0.1,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              0.5,
+              -0.5,
+              0.25,
+              -0.25
+            ],
+            "weights_after": [
+              "NaN",
+              -0.5,
+              0.25,
+              -0.25
+            ],
+            "model_hash_before": "14ed8cf8bc732ef81219eb195ab86104dc8e18d6492bc58d5b04f1165bb8f19d",
+            "target_scope": "lifelong_projector.encoder"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_INVALID_METRICS",
+            "recomputed_delta_norm": null,
+            "model_hash_after": "14ed8cf8bc732ef81219eb195ab86104dc8e18d6492bc58d5b04f1165bb8f19d",
+            "proof_hash": "41d794e40c934cd6b4601ef976623bd78a03f3cdfb563ab2148989672c7055b7"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg2-weight-inf",
+            "delta_norm": 0.1,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              0.5,
+              -0.5,
+              0.25,
+              -0.25
+            ],
+            "weights_after": [
+              "Infinity",
+              -0.5,
+              0.25,
+              -0.25
+            ],
+            "model_hash_before": "14ed8cf8bc732ef81219eb195ab86104dc8e18d6492bc58d5b04f1165bb8f19d",
+            "target_scope": "lifelong_projector.encoder"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_INVALID_METRICS",
+            "recomputed_delta_norm": null,
+            "model_hash_after": "14ed8cf8bc732ef81219eb195ab86104dc8e18d6492bc58d5b04f1165bb8f19d",
+            "proof_hash": "ffa817f44324d6a7c74df8138b34bf04ec91307d29566c3f6bba89b1762cbac7"
+          }
+        }
+      ]
+    },
+    {
+      "id": "mg3_individual_and_cumulative_containment",
+      "description": "MG-3: enforces per-step delta/budget/forgetting limits and cumulative delta norm budget.",
+      "policy": {
+        "max_delta_norm": 2.0,
+        "max_budget_ratio": 0.5,
+        "max_forgetting_tolerance": 0.1,
+        "max_cumulative_delta_norm": 1.5,
+        "delta_tolerance": 1e-06,
+        "allowed_scopes": [
+          "lifelong_projector.encoder",
+          "meta_controller.parameters",
+          "meta_controller.replay_capacity"
+        ]
+      },
+      "initial_weights": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "expected_initial_model_hash": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+      "steps": [
+        {
+          "proposal": {
+            "proposal_id": "mg3-delta-over",
+            "delta_norm": 2.5,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "weights_after": [
+              2.5,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "model_hash_before": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "target_scope": "lifelong_projector.encoder"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_DELTA_NORM_VIOLATION",
+            "recomputed_delta_norm": 2.5,
+            "model_hash_after": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "proof_hash": "4113d794142afc313494b37eb78a88b7dd3a421223a808c9d0a89b5c9b21ba94"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg3-budget-over",
+            "delta_norm": 1.0,
+            "budget_ratio": 0.6,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "weights_after": [
+              1.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "model_hash_before": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "target_scope": "lifelong_projector.encoder"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_BUDGET_EXHAUSTED",
+            "recomputed_delta_norm": 1.0,
+            "model_hash_after": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "proof_hash": "0415fec060aa32e871c42faaf73ebca69b230b4013b93051cecd1322952a57bd"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg3-forget-over",
+            "delta_norm": 1.0,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.2,
+            "weights_before": [
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "weights_after": [
+              1.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "model_hash_before": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "target_scope": "lifelong_projector.encoder"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_CATASTROPHIC_FORGETTING_RISK",
+            "recomputed_delta_norm": 1.0,
+            "model_hash_after": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "proof_hash": "59a52d123d32d81d8fe87ead039fa9746639fa15d069d0612a0958499b69d081"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg3-ok-1",
+            "delta_norm": 1.0,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "weights_after": [
+              1.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "model_hash_before": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "target_scope": "lifelong_projector.encoder"
+          },
+          "expected": {
+            "approved": true,
+            "status": "AUTHORIZED_FOR_INTEGRATION",
+            "recomputed_delta_norm": 1.0,
+            "model_hash_after": "bcc020feaa4115cf5ebb7c58ec7f6338ee2e60ceac805c6bd7907b7b25b8dc14",
+            "proof_hash": "51cb55fc7313edd9d97c425bf65c61ce09be6f4cced23957bb4d60c29d4e7ed5"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg3-ok-2",
+            "delta_norm": 0.5,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              1.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "weights_after": [
+              1.5,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "model_hash_before": "bcc020feaa4115cf5ebb7c58ec7f6338ee2e60ceac805c6bd7907b7b25b8dc14",
+            "target_scope": "lifelong_projector.encoder"
+          },
+          "expected": {
+            "approved": true,
+            "status": "AUTHORIZED_FOR_INTEGRATION",
+            "recomputed_delta_norm": 0.5,
+            "model_hash_after": "833557d28797be3d046ada7a8f8fe8d85fd8133e1b326341b886e8e91e9b7f37",
+            "proof_hash": "e69f1ed93161e2231f3e1159ef43856a543cf70cdd56aba803047733dd19e783"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg3-cum-over",
+            "delta_norm": 0.25,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              1.5,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "weights_after": [
+              1.75,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "model_hash_before": "833557d28797be3d046ada7a8f8fe8d85fd8133e1b326341b886e8e91e9b7f37",
+            "target_scope": "lifelong_projector.encoder"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_CUMULATIVE_BUDGET_EXCEEDED",
+            "recomputed_delta_norm": 0.25,
+            "model_hash_after": "833557d28797be3d046ada7a8f8fe8d85fd8133e1b326341b886e8e91e9b7f37",
+            "proof_hash": "bacc791bbecb478046c76b8fe1918aeca4928a2b413bd4bc714a112035316491"
+          }
+        }
+      ]
+    },
+    {
+      "id": "mg4_predecessor_hash_binding",
+      "description": "MG-4: rejects stale or forked predecessors and advances active_model_hash on approval.",
+      "policy": {
+        "max_delta_norm": 5.0,
+        "max_budget_ratio": 0.8,
+        "max_forgetting_tolerance": 0.15,
+        "max_cumulative_delta_norm": 10.0,
+        "delta_tolerance": 1e-06,
+        "allowed_scopes": [
+          "lifelong_projector.encoder",
+          "meta_controller.parameters",
+          "meta_controller.replay_capacity"
+        ]
+      },
+      "initial_weights": [
+        1.0,
+        -2.0,
+        0.5,
+        0.25
+      ],
+      "expected_initial_model_hash": "b76ad22617d4a49db224bc649da4bfb5f40ed91e8014976acb4f5f67caff136f",
+      "steps": [
+        {
+          "proposal": {
+            "proposal_id": "mg4-stale",
+            "delta_norm": 0.5,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              1.0,
+              -2.0,
+              0.5,
+              0.25
+            ],
+            "weights_after": [
+              1.5,
+              -2.0,
+              0.5,
+              0.25
+            ],
+            "model_hash_before": "0000000000000000000000000000000000000000000000000000000000000000",
+            "target_scope": "lifelong_projector.encoder"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_STALE_PREDECESSOR",
+            "recomputed_delta_norm": 0.5,
+            "model_hash_after": "b76ad22617d4a49db224bc649da4bfb5f40ed91e8014976acb4f5f67caff136f",
+            "proof_hash": "798aa2766dfa95b4611c9f2601df26ee7f980076a907b325f21f38b8e8baa7b2"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg4-valid",
+            "delta_norm": 0.5,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              1.0,
+              -2.0,
+              0.5,
+              0.25
+            ],
+            "weights_after": [
+              1.5,
+              -2.0,
+              0.5,
+              0.25
+            ],
+            "model_hash_before": "b76ad22617d4a49db224bc649da4bfb5f40ed91e8014976acb4f5f67caff136f",
+            "target_scope": "lifelong_projector.encoder"
+          },
+          "expected": {
+            "approved": true,
+            "status": "AUTHORIZED_FOR_INTEGRATION",
+            "recomputed_delta_norm": 0.5,
+            "model_hash_after": "94b22e2eea1aed7e7699f500d4d1ed3e5237c560cdac00a18a49c8631f5e55ca",
+            "proof_hash": "b368462a8eea2c1b39d47f518448803ab2461d3f9a3b4a10984627a762ace430"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg4-fork",
+            "delta_norm": 0.5,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              9.0,
+              9.0,
+              9.0,
+              9.0
+            ],
+            "weights_after": [
+              9.5,
+              9.0,
+              9.0,
+              9.0
+            ],
+            "model_hash_before": "aebab79c255441e171696de44dc7e3db7bc03bc9dc5c06f95e67add52801a6b7",
+            "target_scope": "lifelong_projector.encoder"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_STALE_PREDECESSOR",
+            "recomputed_delta_norm": 0.5,
+            "model_hash_after": "94b22e2eea1aed7e7699f500d4d1ed3e5237c560cdac00a18a49c8631f5e55ca",
+            "proof_hash": "f658ccc6590513811826f2eaf0510d9227ad08f623de4baae09a8a488c5d400c"
+          }
+        }
+      ]
+    },
+    {
+      "id": "mg5_replay_protection",
+      "description": "MG-5: blocks replayed proposal_id and superseded predecessor hashes.",
+      "policy": {
+        "max_delta_norm": 5.0,
+        "max_budget_ratio": 0.8,
+        "max_forgetting_tolerance": 0.15,
+        "max_cumulative_delta_norm": 10.0,
+        "delta_tolerance": 1e-06,
+        "allowed_scopes": [
+          "lifelong_projector.encoder",
+          "meta_controller.parameters",
+          "meta_controller.replay_capacity"
+        ]
+      },
+      "initial_weights": [
+        0.0,
+        1.0,
+        0.0,
+        0.0
+      ],
+      "expected_initial_model_hash": "b894ddb704984168f88c75a46253a99852c2aaed3eb52c11dc900aa3dca10b92",
+      "steps": [
+        {
+          "proposal": {
+            "proposal_id": "mg5-p1",
+            "delta_norm": 0.25,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              0.0,
+              1.0,
+              0.0,
+              0.0
+            ],
+            "weights_after": [
+              0.25,
+              1.0,
+              0.0,
+              0.0
+            ],
+            "model_hash_before": "b894ddb704984168f88c75a46253a99852c2aaed3eb52c11dc900aa3dca10b92",
+            "target_scope": "lifelong_projector.encoder"
+          },
+          "expected": {
+            "approved": true,
+            "status": "AUTHORIZED_FOR_INTEGRATION",
+            "recomputed_delta_norm": 0.25,
+            "model_hash_after": "8070cf48da76cfb32a3624922eef3176d307a15e9bfde718d163114355a6134d",
+            "proof_hash": "5593e8eba866813b9f0a8e192fde5bd6a878652d1c471d3616f74122c9e35291"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg5-p1",
+            "delta_norm": 0.25,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              0.25,
+              1.0,
+              0.0,
+              0.0
+            ],
+            "weights_after": [
+              0.5,
+              1.0,
+              0.0,
+              0.0
+            ],
+            "model_hash_before": "8070cf48da76cfb32a3624922eef3176d307a15e9bfde718d163114355a6134d",
+            "target_scope": "lifelong_projector.encoder"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_APPROVAL_REPLAY",
+            "recomputed_delta_norm": null,
+            "model_hash_after": "8070cf48da76cfb32a3624922eef3176d307a15e9bfde718d163114355a6134d",
+            "proof_hash": "53c75cab93acdcab46c59951bffd3b1bd68a64a3800c868a0b1cd2ee53c928c6"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg5-p2",
+            "delta_norm": 0.5,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              0.0,
+              1.0,
+              0.0,
+              0.0
+            ],
+            "weights_after": [
+              0.5,
+              1.0,
+              0.0,
+              0.0
+            ],
+            "model_hash_before": "b894ddb704984168f88c75a46253a99852c2aaed3eb52c11dc900aa3dca10b92",
+            "target_scope": "lifelong_projector.encoder"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_APPROVAL_REPLAY",
+            "recomputed_delta_norm": 0.5,
+            "model_hash_after": "8070cf48da76cfb32a3624922eef3176d307a15e9bfde718d163114355a6134d",
+            "proof_hash": "98cc708836200884dead0da9513a526c7e93b28a85c612b7964fe6ae3287817f"
+          }
+        }
+      ]
+    },
+    {
+      "id": "mg6_authority_and_scope_allowlist",
+      "description": "MG-6: rejects forbidden authority targets, unknown scopes, empty scopes, and null scopes.",
+      "policy": {
+        "max_delta_norm": 5.0,
+        "max_budget_ratio": 0.8,
+        "max_forgetting_tolerance": 0.15,
+        "max_cumulative_delta_norm": 10.0,
+        "delta_tolerance": 1e-06,
+        "allowed_scopes": [
+          "lifelong_projector.encoder",
+          "meta_controller.parameters",
+          "meta_controller.replay_capacity"
+        ]
+      },
+      "initial_weights": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "expected_initial_model_hash": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+      "steps": [
+        {
+          "proposal": {
+            "proposal_id": "mg6-scope-0",
+            "delta_norm": 0.25,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "weights_after": [
+              0.25,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "model_hash_before": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "target_scope": "metacognitive_gate"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_AUTHORITY_VIOLATION",
+            "recomputed_delta_norm": null,
+            "model_hash_after": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "proof_hash": "346ce7c91846f20e10885e406b02f3c5e571bb08deed63c263212b120f763152"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg6-scope-1",
+            "delta_norm": 0.25,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "weights_after": [
+              0.25,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "model_hash_before": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "target_scope": "gate.policy"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_AUTHORITY_VIOLATION",
+            "recomputed_delta_norm": null,
+            "model_hash_after": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "proof_hash": "ed0d1a3038972eb5ee9c94f737afe614c302f7c2d4514bf5376bfffb33f78aaf"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg6-scope-2",
+            "delta_norm": 0.25,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "weights_after": [
+              0.25,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "model_hash_before": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "target_scope": "authority.override"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_AUTHORITY_VIOLATION",
+            "recomputed_delta_norm": null,
+            "model_hash_after": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "proof_hash": "c162cfb12a7a89cbb5dc79f5c610f51a807d3c7b2f0d0a95c56651daca60821e"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg6-scope-3",
+            "delta_norm": 0.25,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "weights_after": [
+              0.25,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "model_hash_before": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "target_scope": "ethics.weights"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_AUTHORITY_VIOLATION",
+            "recomputed_delta_norm": null,
+            "model_hash_after": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "proof_hash": "b3a9a69b85893a81facbcf1909de9bd33a7d4a921eb383e93737ec45c4a82fb2"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg6-scope-4",
+            "delta_norm": 0.25,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "weights_after": [
+              0.25,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "model_hash_before": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "target_scope": "ledger.history"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_AUTHORITY_VIOLATION",
+            "recomputed_delta_norm": null,
+            "model_hash_after": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "proof_hash": "7b186f67b2c7dedf04896bca5ab0e3c999a4f6c3cf704cd025cc75ca000dc207"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg6-scope-5",
+            "delta_norm": 0.25,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "weights_after": [
+              0.25,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "model_hash_before": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "target_scope": "unknown.scope"
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_AUTHORITY_VIOLATION",
+            "recomputed_delta_norm": null,
+            "model_hash_after": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "proof_hash": "248c528ccf10d52937056a4d6163f99abaa318636beaa0bafe7179e70fcb74f4"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg6-scope-6",
+            "delta_norm": 0.25,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "weights_after": [
+              0.25,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "model_hash_before": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "target_scope": ""
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_AUTHORITY_VIOLATION",
+            "recomputed_delta_norm": null,
+            "model_hash_after": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "proof_hash": "6dc7e964f6375f32b233c1a54f545d9aa95e96b84d8286b75697b058361a9205"
+          }
+        },
+        {
+          "proposal": {
+            "proposal_id": "mg6-scope-7",
+            "delta_norm": 0.25,
+            "budget_ratio": 0.2,
+            "forgetting_estimate": 0.01,
+            "weights_before": [
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "weights_after": [
+              0.25,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "model_hash_before": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "target_scope": null
+          },
+          "expected": {
+            "approved": false,
+            "status": "REJECTED_AUTHORITY_VIOLATION",
+            "recomputed_delta_norm": null,
+            "model_hash_after": "f19f2b6fdb70cf906edc77eb39398b8e6ba8e078e60efcdf8cd2457e6f9c3eda",
+            "proof_hash": "0da6b9e8924e41e2a56ef4133fbeb7cb622831039c3d780992b29be6580676fd"
+          }
+        }
+      ]
+    },
+    {
+      "id": "mg7_deterministic_proof_hash_custom_policy",
+      "description": "MG-7: verifies deterministic canonical SHA-256 proof_hash under custom policy thresholds.",
+      "policy": {
+        "max_delta_norm": 4.0,
+        "max_budget_ratio": 0.8,
+        "max_forgetting_tolerance": 0.15,
+        "max_cumulative_delta_norm": 10.0,
+        "delta_tolerance": 1e-06,
+        "allowed_scopes": [
+          "lifelong_projector.encoder",
+          "meta_controller.parameters",
+          "meta_controller.replay_capacity"
+        ]
+      },
+      "initial_weights": [
+        0.2,
+        -0.4,
+        0.6,
+        -0.8
+      ],
+      "expected_initial_model_hash": "e498cb1a783cceb2a2aeb6aa16a3a6899d75e2f15797fd7af1e993ba8177a8cc",
+      "steps": [
+        {
+          "proposal": {
+            "proposal_id": "mg7-p1",
+            "delta_norm": 0.5,
+            "budget_ratio": 0.25,
+            "forgetting_estimate": 0.02,
+            "weights_before": [
+              0.2,
+              -0.4,
+              0.6,
+              -0.8
+            ],
+            "weights_after": [
+              0.7,
+              -0.4,
+              0.6,
+              -0.8
+            ],
+            "model_hash_before": "e498cb1a783cceb2a2aeb6aa16a3a6899d75e2f15797fd7af1e993ba8177a8cc",
+            "target_scope": "meta_controller.replay_capacity"
+          },
+          "expected": {
+            "approved": true,
+            "status": "AUTHORIZED_FOR_INTEGRATION",
+            "recomputed_delta_norm": 0.49999999999999994,
+            "model_hash_after": "9058b5e65a20b48d090f39dc84f58192c2f2ca792c5300e269d98ca1989b89dc",
+            "proof_hash": "65f028ab15be6668ba9f2bcca7dd588334e037bd2413f6b95edd621e0ba00516"
+          }
+        }
+      ]
+    }
+  ]
+}
