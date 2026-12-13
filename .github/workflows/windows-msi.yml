@@ -22,9 +22,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
+      - name: Setup Rust CI (1.96.0 + wasm32 + wasm-pack@0.14.0 + rust-cache + sccache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
+          toolchain: "1.96.0"
           targets: wasm32-unknown-unknown
+          tools: wasm-pack@0.14.0
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 11.25.0
@@ -110,3 +113,16 @@ jobs:
             dist/UNSIGNED-PREVIEW.txt
           if-no-files-found: error
           retention-days: 30
+
+  attest-windows-msi:
+    name: Checksum & Attest Windows MSI Artifacts
+    needs: windows-msi
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-artifact-attest.yml@bbd41831c9f3aa183146f5fcfcfd2dbbb0067d7c
+    with:
+      artifact_pattern: arkhe-windows-msi-${{ github.run_attempt }}
+      output_artifact_name: arkhe-windows-msi-attested-${{ github.run_attempt }}
