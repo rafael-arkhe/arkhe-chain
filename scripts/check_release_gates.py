@@ -20,9 +20,11 @@ fixtures, draft invoices, blank templates, or author self-audits.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -48,6 +50,24 @@ SALESFORCE_VALIDATION_EVIDENCE_REL = "integration/arkhe-crm-bridge/salesforce/ev
 STATUS_MD_REL = "docs/STATUS.md"
 CLOSEOUT_MD_REL = "docs/RELEASE-GATE-CLOSEOUT.md"
 MANIFEST_REL = "config/release-gates.json"
+ONPREM_PROFILE_REL = "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
+
+ARKHE_VERIFY_RELEASE_WORKFLOW_REL = ".github/workflows/arkhe-verify-release.yml"
+WINDOWS_RELEASE_WORKFLOW_REL = ".github/workflows/windows-release.yml"
+WINDOWS_MSI_WORKFLOW_REL = ".github/workflows/windows-msi.yml"
+
+RELEASE_WORKFLOW_RELS = (
+    ARKHE_VERIFY_RELEASE_WORKFLOW_REL,
+    GATE0_WORKFLOW_REL,
+    SALESFORCE_ROOT_WORKFLOW_REL,
+    WINDOWS_MSI_WORKFLOW_REL,
+    WINDOWS_RELEASE_WORKFLOW_REL,
+)
+
+FRESHNESS_WATCHED_PATHS = (MANIFEST_REL,) + RELEASE_WORKFLOW_RELS
+STATUS_FINGERPRINT_RE = re.compile(r"release-status-fingerprint:\s*`?([0-9a-f]{16,64})`?")
+ACTION_USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)", re.MULTILINE)
+PINNED_SHA_RE = re.compile(r"@[0-9a-f]{40}$")
 
 FORBIDDEN_EXTERNAL_TOKENS = (
     "rafael-arkhe",
@@ -244,6 +264,90 @@ def inspect_salesforce_bridge(root: Path) -> dict[str, Any]:
     }
 
 
+def inspect_onprem_signoffs(root: Path) -> dict[str, Any]:
+    profile_path = root / ONPREM_PROFILE_REL
+    if not profile_path.is_file():
+        return {
+            "source": f"{ONPREM_PROFILE_REL}#6-pre-onboarding-operational-sign-off-ledger",
+            "required_count": 6,
+            "completed_count": 0,
+            "status": "OPEN",
+        }
+    text = profile_path.read_text(encoding="utf-8")
+    sec6_rows = _parse_markdown_table_rows(_extract_markdown_section(text, "## 6."))
+    required_count = len(sec6_rows) if sec6_rows else 6
+    completed_count = 0
+    for cells in sec6_rows:
+        # Columns: Gate | Required Evidence | Status | Executed At (UTC) | Operator / Reviewer
+        if len(cells) >= 5:
+            status_cell = cells[2].strip().lower()
+            executed_at = cells[3]
+            operator = cells[4]
+            if (
+                _is_non_empty_cell(status_cell)
+                and not status_cell.startswith("pending")
+                and not status_cell.startswith("pendente")
+                and _is_non_empty_cell(executed_at)
+                and _is_non_empty_cell(operator)
+                and not _has_forbidden_external_token(cells[2:5])
+            ):
+                completed_count += 1
+    return {
+        "source": f"{ONPREM_PROFILE_REL}#6-pre-onboarding-operational-sign-off-ledger",
+        "required_count": required_count,
+        "completed_count": completed_count,
+        "status": "CLOSED" if (required_count > 0 and completed_count >= required_count) else "OPEN",
+    }
+
+
+def _workflow_actions_all_pinned(workflow_path: Path) -> bool:
+    if not workflow_path.is_file():
+        return False
+    text = workflow_path.read_text(encoding="utf-8")
+    uses = [u.strip().strip("'\"") for u in ACTION_USES_RE.findall(text)]
+    external_uses = [u for u in uses if not u.startswith("./") and not u.startswith("docker://")]
+    if not external_uses:
+        return False
+    return all(bool(PINNED_SHA_RE.search(u)) for u in external_uses)
+
+
+def inspect_windows_release_workflows(root: Path) -> dict[str, bool]:
+    win_rel_path = root / WINDOWS_RELEASE_WORKFLOW_REL
+    win_msi_path = root / WINDOWS_MSI_WORKFLOW_REL
+    win_rel_text = win_rel_path.read_text(encoding="utf-8") if win_rel_path.is_file() else ""
+    win_msi_text = win_msi_path.read_text(encoding="utf-8") if win_msi_path.is_file() else ""
+
+    cosign_configured = (
+        "sigstore/cosign-installer@" in win_rel_text
+        and "cosign sign-blob" in win_rel_text
+        and "SHA256SUMS.json" in win_rel_text
+        and ("actions/attest@" in win_rel_text or "actions/attest-build-provenance@" in win_rel_text)
+    )
+    msi_marked_unsigned = "unsigned preview" in win_msi_text.lower() or "unsigned-preview" in win_msi_text.lower()
+    windows_pinned = _workflow_actions_all_pinned(win_rel_path) and _workflow_actions_all_pinned(win_msi_path)
+    return {
+        "windows_workflows_sha_pinned": windows_pinned,
+        "cosign_oidc_attestation_configured": cosign_configured,
+        "windows_msi_marked_unsigned_preview": msi_marked_unsigned,
+    }
+
+
+def compute_release_surface_fingerprint(root: Path, manifest: dict[str, Any] | None = None) -> str:
+    hasher = hashlib.sha256()
+    for rel in FRESHNESS_WATCHED_PATHS:
+        hasher.update(rel.encode("utf-8"))
+        hasher.update(b"\n")
+        if rel == MANIFEST_REL and manifest is not None:
+            content = format_manifest_json(manifest)
+        else:
+            path = root / rel
+            content = path.read_text(encoding="utf-8") if path.is_file() else ""
+        normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+        hasher.update(normalized.encode("utf-8"))
+        hasher.update(b"\0")
+    return hasher.hexdigest()[:16]
+
+
 def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     m1_code_ready = all(
         (root / rel).is_file()
@@ -270,11 +374,94 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     sf_code_ready = sf["code_ready"]
     sf_ext_closed = sf["org_compilation_verified"]
 
+    onprem = inspect_onprem_signoffs(root)
+    win_wf = inspect_windows_release_workflows(root)
+    tp_code_ready = (
+        m1_code_ready
+        and win_wf["windows_workflows_sha_pinned"]
+        and win_wf["cosign_oidc_attestation_configured"]
+        and win_wf["windows_msi_marked_unsigned_preview"]
+        and (root / ARKHE_VERIFY_RELEASE_WORKFLOW_REL).is_file()
+    )
+    tp_blocking = []
+    if not tp_code_ready:
+        tp_blocking.append("ci_and_signing_hardening")
+    if not m1_ext_closed:
+        tp_blocking.append("M1")
+    tp_eligible = tp_code_ready and m1_ext_closed
+
+    ga_blocking = []
+    if not tp_eligible:
+        ga_blocking.append("technical_preview")
+    if not (m4_code_ready and m4_ext_closed):
+        ga_blocking.append("M4")
+    if not (sf_code_ready and sf_ext_closed):
+        ga_blocking.append("salesforce_crm_bridge")
+    if onprem["status"] != "CLOSED":
+        ga_blocking.append("onprem_production_signoffs")
+    ga_eligible = len(ga_blocking) == 0
+
     return {
         "schema": SCHEMA,
         "authority": False,
         "canonical_gate0_verifier": CANONICAL_GATE0_VERIFIER_REL,
         "closeout_checklist": CLOSEOUT_MD_REL,
+        "release_tier": {
+            "technical_preview": {
+                "name": "Technical Preview (Alpha)",
+                "description": (
+                    "Hardened signed and attested technical evaluation builds for external auditors "
+                    "and design partners; never claims Commercial GA, M4 closure, or Salesforce org validation."
+                ),
+                "claims_production_readiness": False,
+                "required_gates": [
+                    "ci_gates_green",
+                    "signed_and_attested_builds",
+                    "M1",
+                ],
+                "code_readiness": {
+                    "status": "READY" if tp_code_ready else "NOT_READY",
+                    "gate0_workflow": GATE0_WORKFLOW_REL,
+                    "release_workflows": [
+                        ARKHE_VERIFY_RELEASE_WORKFLOW_REL,
+                        WINDOWS_RELEASE_WORKFLOW_REL,
+                    ],
+                    "unsigned_preview_workflows": [
+                        WINDOWS_MSI_WORKFLOW_REL,
+                    ],
+                    "windows_workflows_sha_pinned": win_wf["windows_workflows_sha_pinned"],
+                    "cosign_oidc_attestation_configured": win_wf["cosign_oidc_attestation_configured"],
+                    "windows_msi_marked_unsigned_preview": win_wf["windows_msi_marked_unsigned_preview"],
+                },
+                "external_evidence": {
+                    "status": "CLOSED" if m1_ext_closed else "OPEN",
+                    "blocking_gates": tp_blocking,
+                },
+                "eligible": tp_eligible,
+                "status": "READY" if tp_eligible else "OPEN",
+            },
+            "commercial_ga": {
+                "name": "Commercial GA (Production)",
+                "description": (
+                    "Commercial production release requiring Technical Preview closure plus "
+                    "M4 external paying customer, live Salesforce org validation, and all 6 on-prem operational sign-offs."
+                ),
+                "claims_production_readiness": True,
+                "required_gates": [
+                    "technical_preview",
+                    "M4",
+                    "salesforce_crm_bridge",
+                    "onprem_production_signoffs",
+                ],
+                "onprem_signoffs": onprem,
+                "external_evidence": {
+                    "status": "CLOSED" if ga_eligible else "OPEN",
+                    "blocking_gates": ga_blocking,
+                },
+                "eligible": ga_eligible,
+                "status": "READY" if ga_eligible else "OPEN",
+            },
+        },
         "gates": {
             "M1": {
                 "name": "Gate 0 — Independent Third-Party Verification",
@@ -420,7 +607,53 @@ def check_status_md_drift(root: Path, manifest: dict[str, Any]) -> list[str]:
                 f"{STATUS_MD_REL} claims Salesforce org validation passed while org_compilation_verified is false"
             )
 
+    # 4. Tier separation: Technical Preview vs Commercial GA
+    if "Technical Preview" not in text or "Commercial GA" not in text:
+        errors.append(
+            f"{STATUS_MD_REL} must explicitly distinguish `Technical Preview` from `Commercial GA` release tiers"
+        )
+
+    ga_tier = manifest.get("release_tier", {}).get("commercial_ga", {})
+    if ga_tier.get("status") != "READY":
+        if re.search(r"\bCommercial\s+GA\b[^.\n]{0,40}\b(?:pront[oa]|fechad[oa]|closed|ready)\b", text, re.IGNORECASE):
+            errors.append(
+                f"{STATUS_MD_REL} claims Commercial GA is ready/closed while commercial_ga blocking gates remain open"
+            )
+
+    # 5. Freshness fingerprint: fail when release workflows or config/release-gates.json change without updating docs/STATUS.md
+    expected_fp = compute_release_surface_fingerprint(root, manifest)
+    fp_match = STATUS_FINGERPRINT_RE.search(text)
+    if fp_match is None:
+        errors.append(
+            f"{STATUS_MD_REL} is missing `release-status-fingerprint: {expected_fp}` for release workflows and `{MANIFEST_REL}`"
+        )
+    elif fp_match.group(1) != expected_fp:
+        errors.append(
+            f"{STATUS_MD_REL} freshness drift: recorded `release-status-fingerprint: {fp_match.group(1)}` "
+            f"does not match current release workflows / `{MANIFEST_REL}` fingerprint `{expected_fp}`. "
+            f"Update {STATUS_MD_REL} to reflect release gate or workflow changes."
+        )
+
     return errors
+
+
+def check_git_status_freshness(root: Path, base_ref: str) -> list[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(root), "diff", "--name-only", f"{base_ref}...HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return [f"Unable to compute git diff against {base_ref!r}: {proc.stderr.strip()}"]
+    changed = {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+    watched_changed = sorted(changed.intersection(FRESHNESS_WATCHED_PATHS))
+    if watched_changed and STATUS_MD_REL not in changed:
+        return [
+            f"{STATUS_MD_REL} was not updated after modifying release gate/workflow file(s): "
+            f"{', '.join(watched_changed)}"
+        ]
+    return []
 
 
 def check_manifest_file_drift(root: Path, computed_manifest: dict[str, Any]) -> list[str]:
@@ -443,11 +676,13 @@ def format_manifest_json(manifest: dict[str, Any]) -> str:
     return json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
 
 
-def run_all_checks(root: Path = DEFAULT_ROOT) -> tuple[dict[str, Any], list[str]]:
+def run_all_checks(root: Path = DEFAULT_ROOT, *, base_ref: str | None = None) -> tuple[dict[str, Any], list[str]]:
     manifest = build_release_gate_manifest(root)
     errors: list[str] = []
     errors.extend(check_manifest_file_drift(root, manifest))
     errors.extend(check_status_md_drift(root, manifest))
+    if base_ref:
+        errors.extend(check_git_status_freshness(root, base_ref))
     return manifest, errors
 
 
@@ -461,6 +696,16 @@ def main(argv: list[str] | None = None) -> int:
         "--write-manifest",
         action="store_true",
         help="Write computed deterministic manifest JSON to config/release-gates.json.",
+    )
+    parser.add_argument(
+        "--print-status-fingerprint",
+        action="store_true",
+        help="Print the expected release-status-fingerprint for docs/STATUS.md.",
+    )
+    parser.add_argument(
+        "--base-ref",
+        default=None,
+        help="Optional git base ref to verify docs/STATUS.md changed alongside release workflows or config/release-gates.json.",
     )
     parser.add_argument(
         "--check",
@@ -477,22 +722,30 @@ def main(argv: list[str] | None = None) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(format_manifest_json(manifest), encoding="utf-8")
 
+    if args.print_status_fingerprint:
+        print(compute_release_surface_fingerprint(root, manifest))
+        if not args.check and not args.emit_manifest:
+            return 0
+
     if args.emit_manifest:
         sys.stdout.write(format_manifest_json(manifest))
         if not args.check:
             return 0
 
-    if args.check or (not args.emit_manifest and not args.write_manifest):
-        _, errors = run_all_checks(root)
+    if args.check or (not args.emit_manifest and not args.write_manifest and not args.print_status_fingerprint):
+        _, errors = run_all_checks(root, base_ref=args.base_ref)
         if errors:
             print(f"FAIL: Release gate drift detected ({len(errors)} error(s)):", file=sys.stderr)
             for err in errors:
                 print(f"  - {err}", file=sys.stderr)
             return 1
         gates = manifest["gates"]
+        tiers = manifest["release_tier"]
         print(
             "PASS: Release gate manifest and docs/STATUS.md are aligned "
-            f"(M1={gates['M1']['overall_status']}, "
+            f"(technical_preview={tiers['technical_preview']['status']}, "
+            f"commercial_ga={tiers['commercial_ga']['status']}, "
+            f"M1={gates['M1']['overall_status']}, "
             f"M4={gates['M4']['overall_status']}, "
             f"salesforce_crm_bridge={gates['salesforce_crm_bridge']['overall_status']})"
         )

@@ -16,22 +16,21 @@ test('Arkhe GovTech defines tailored error, not-found, and loading recovery boun
   const loadingSrc = readFileSync(join(root, 'app/loading.tsx'), 'utf8');
 
   assert.match(errorSrc, /^'use client';/);
-  assert.match(errorSrc, /onClick=\{reset\}/);
+  assert.match(errorSrc, /ArkheErrorView/);
+  assert.match(errorSrc, /onRetry=\{reset\}/);
   assert.doesNotMatch(errorSrc, /error\.(message|stack|digest)/);
+
+  assert.match(notFoundSrc, /ArkheNotFoundView/);
+  assert.match(loadingSrc, /ArkheLoadingSkeleton/);
 
   for (const [label, src] of [
     ['error.tsx', errorSrc],
     ['not-found.tsx', notFoundSrc],
   ]) {
-    assert.ok(src.includes('href="/"'), `${label} must link to /`);
+    assert.ok(src.includes('homeHref="/"'), `${label} must link to /`);
     assert.ok(
-      src.includes('href="/govtech/offline.html"'),
+      src.includes('/govtech/offline.html'),
       `${label} must link to /govtech/offline.html`,
     );
   }
-
-  assert.match(loadingSrc, /role="status"/);
-  assert.match(loadingSrc, /aria-live="polite"/);
-  assert.match(loadingSrc, /aria-busy="true"/);
-  assert.match(loadingSrc, /className="spinner"/);
 });
