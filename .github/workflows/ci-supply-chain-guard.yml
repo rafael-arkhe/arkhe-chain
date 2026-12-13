@@ -7,6 +7,7 @@ on:
       - main
     paths:
       - ".github/workflows/**"
+      - ".github/actions/**"
   workflow_dispatch:
 
 concurrency:
@@ -19,6 +20,6 @@ permissions:
 jobs:
   supply-chain-guard:
     name: CI Supply Chain Audit
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-ci-supply-chain-guard.yml@7128bd67a85e844e8cd36fea0856cec52ad9043e # supply-chain-guard-v1.0.0
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-ci-supply-chain-guard.yml@6557b598a55d364db3ca9598356ed0f0039bf3db # main
     with:
       artifact_name: ci-supply-chain-report-arkhe-chain
