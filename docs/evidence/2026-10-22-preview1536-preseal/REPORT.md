@@ -5,7 +5,7 @@ Estado: SEAL_BLOCKED. sealed=false; runtime_verified=false.
 Nenhum probe, container ou efeito foi iniciado. Snapshot não é atestação.
 O adapter nativo existente continua restrito a 128 MiB.
 
-- BINDINGS_PROFILE_MISMATCH: 128 MiB or unspecified bindings cannot qualify this profile
+- `BINDINGS_PROFILE_MISMATCH`: vínculos de 128 MiB ou não especificados não podem qualificar este perfil
 - UNBOUND_ARTIFACT: image
 - UNBOUND_ARTIFACT: worker_binary
 - UNBOUND_ARTIFACT: executor_source
@@ -19,5 +19,10 @@ O adapter nativo existente continua restrito a 128 MiB.
 - UNBOUND_ARTIFACT: expanded_rule_manifest
 - UNBOUND_ARTIFACT: effective_loaded_filter_evidence
 - UNBOUND_ARTIFACT: source_snapshot
-- EXTERNAL_AUTHORITY_NOT_ADMITTED: require a concrete external identity and authenticated key-attestation chain
-- PENDING_IMPLEMENTATION: ['bind exact source/binaries, mount manifest and effective seccomp chain', 'implement and qualify native runner and resource oracles for the 1536 MiB tuple; current native adapter only accepts 128 MiB', 'validate dedicated-host headroom and stress budgets', 'execute all 22 vectors and required subchecks under the same sealed tuple', 'obtain external authority identity, key attestation and signed qualification admission']
+- `EXTERNAL_AUTHORITY_NOT_ADMITTED`: exige identidade externa concreta e cadeia autenticada de atestação de chave
+- `PENDING_IMPLEMENTATION`:
+  - vincular exatamente código-fonte/binários, manifesto de montagem e cadeia efetiva de seccomp;
+  - implementar e qualificar executor nativo e oráculos de recursos para a tupla de 1536 MiB (o adaptador nativo atual aceita apenas 128 MiB);
+  - validar margem de host dedicado e orçamentos de estresse;
+  - executar todos os 22 vetores e subverificações obrigatórias sob a mesma tupla selada;
+  - obter identidade de autoridade externa, atestação de chave e admissão de qualificação assinada.
