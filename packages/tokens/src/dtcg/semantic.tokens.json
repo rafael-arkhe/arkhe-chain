@@ -35,12 +35,8 @@
       "status-error-bg": { "$type": "color", "$value": "{palette.tint.rose-dark}" },
       "status-error-fg": { "$type": "color", "$value": "{palette.rose.400}" },
       "status-error-border": { "$type": "color", "$value": "{palette.tint.rose-dark}" },
-      "chart-tick-text": { "$type": "color", "$value": "{palette.slate.400}" },
-      "chart-axis-stroke": { "$type": "color", "$value": "{palette.neutral.500}" },
-      "badge-accent-bg": { "$type": "color", "$value": "{palette.violet.700}" },
-      "badge-accent-fg": { "$type": "color", "$value": "{palette.neutral.0}" },
-      "note-target-b-bg": { "$type": "color", "$value": "{palette.rose.400}" },
-      "note-target-b-fg": { "$type": "color", "$value": "{palette.neutral.950}" }
+      "accent-tint-bg": { "$type": "color", "$value": "{palette.tint.blue-dark}" },
+      "accent-tint-border": { "$type": "color", "$value": "{palette.tint.blue-border-dark}" }
     },
     "light": {
       "surface": { "$type": "color", "$value": "{palette.neutral.50}" },
@@ -76,12 +72,8 @@
       "status-error-bg": { "$type": "color", "$value": "{palette.tint.rose-light}" },
       "status-error-fg": { "$type": "color", "$value": "{palette.rose.700}" },
       "status-error-border": { "$type": "color", "$value": "{palette.tint.rose-light}" },
-      "chart-tick-text": { "$type": "color", "$value": "{palette.neutral.600}" },
-      "chart-axis-stroke": { "$type": "color", "$value": "{palette.neutral.500}" },
-      "badge-accent-bg": { "$type": "color", "$value": "{palette.violet.700}" },
-      "badge-accent-fg": { "$type": "color", "$value": "{palette.neutral.0}" },
-      "note-target-b-bg": { "$type": "color", "$value": "{palette.rose.700}" },
-      "note-target-b-fg": { "$type": "color", "$value": "{palette.neutral.0}" }
+      "accent-tint-bg": { "$type": "color", "$value": "{palette.tint.blue-light}" },
+      "accent-tint-border": { "$type": "color", "$value": "{palette.tint.blue-border-light}" }
     }
   },
   "arkheAliases": {
@@ -97,6 +89,8 @@
     "arkhe-primary-hover": "var(--brand-strong)",
     "arkhe-primary-fixed": "var(--status-pending-bg)",
     "arkhe-primary-fixed-dim": "var(--border-control)",
+    "arkhe-accent-tint": "var(--accent-tint-bg)",
+    "arkhe-accent-tint-border": "var(--accent-tint-border)",
     "arkhe-on-primary": "var(--on-brand)",
     "arkhe-on-primary-fixed": "var(--text-primary)",
     "arkhe-secondary": "var(--text-secondary)",

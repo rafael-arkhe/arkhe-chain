@@ -200,6 +200,18 @@ export class AudioPlayerBar {
   private wasPlaying = false;
   private readonly pendingFocusTarget = signal<'stop' | 'play' | null>(null);
 
+  readonly playAButton = viewChild<ElementRef<HTMLButtonElement>>('playABtn');
+  readonly playBButton = viewChild<ElementRef<HTMLButtonElement>>('playBBtn');
+  readonly playBothButton = viewChild<ElementRef<HTMLButtonElement>>('playBothBtn');
+  readonly playTransposedButton = viewChild<ElementRef<HTMLButtonElement>>('playTransposedBtn');
+  readonly stopButton = viewChild<ElementRef<HTMLButtonElement>>('stopBtn');
+
+  private readonly playRequestCount = signal(0);
+  private lastPlayTrigger: 'A' | 'B' | 'both' | 'transposed' | null = null;
+  private shouldFocusStop = false;
+  private shouldRestorePlayFocus = false;
+  private wasPlaying = false;
+
   constructor() {
     effect(() => {
       const a = this.pipeline.activeTargetA();
@@ -261,6 +273,7 @@ export class AudioPlayerBar {
   playA(): void {
     this.lastPlayTrigger = 'A';
     const notes = this.targetA().notes;
+    this.requestFocusStop('A');
     this.audio.playMelody(notes, 'A', this.playbackBpm(), 0, 'warm');
     this.pendingFocusTarget.set('stop');
     this.announcer.announce(`Reproduzindo Alvo A: ${this.targetA().title}.`, 'polite');
@@ -269,6 +282,7 @@ export class AudioPlayerBar {
   playB(): void {
     this.lastPlayTrigger = 'B';
     const notes = this.targetB().notes;
+    this.requestFocusStop('B');
     this.audio.playMelody(notes, 'B', this.playbackBpm(), 0, 'synth');
     this.pendingFocusTarget.set('stop');
     this.announcer.announce(`Reproduzindo Alvo B: ${this.targetB().title}.`, 'polite');
@@ -278,6 +292,7 @@ export class AudioPlayerBar {
     this.lastPlayTrigger = 'both';
     const notesA = this.targetA().notes;
     const notesB = this.targetB().notes;
+    this.requestFocusStop('both');
     this.audio.playBothSimultaneously(notesA, notesB, this.playbackBpm());
     this.pendingFocusTarget.set('stop');
     this.announcer.announce('Reproduzindo ambos os alvos em estéreo duplo.', 'polite');
@@ -296,12 +311,15 @@ export class AudioPlayerBar {
       pitch: n.pitch + diff,
       pitchName: this.audio.pitchToName(n.pitch + diff),
     }));
+    this.requestFocusStop('transposed');
     this.audio.playBothSimultaneously(transposedA, notesB, this.playbackBpm());
     this.pendingFocusTarget.set('stop');
     this.announcer.announce('Reproduzindo ambos os alvos na mesma tonalidade.', 'polite');
   }
 
   stop(): void {
+    this.shouldFocusStop = false;
+    this.shouldRestorePlayFocus = true;
     this.audio.stop();
     this.pendingFocusTarget.set('play');
     this.announcer.announce('Reprodução interrompida.', 'polite');
