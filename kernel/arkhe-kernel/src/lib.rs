@@ -262,11 +262,11 @@ pub struct ContainmentGate<R: PolicyResolver> {
     resolver: R,
     capability_gate: CapabilityGate,
     enforce_capability_gate: bool,
+    capability_checker: Option<Arc<dyn CapabilityChecker>>,
     safety_state: EStopState,
     emergency_stop: bool,
-    wasm_verifier: Result<wasm_verifier::WasmInvariantVerifier, String>,
     agi_gate: agi_gate::AgiGateBinding,
-    capability_checker: Option<Arc<dyn CapabilityChecker>>,
+    wasm_verifier: Result<wasm_verifier::WasmInvariantVerifier, String>,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
@@ -282,12 +282,12 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 capabilities: Vec::new(),
             },
             enforce_capability_gate: false,
+            capability_checker: None,
             safety_state: EStopState::Nominal,
             emergency_stop: !allows_actuation(EStopState::Nominal),
+            agi_gate,
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
-            agi_gate,
-            capability_checker: None,
         }
     }
 
@@ -305,12 +305,12 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 capabilities: Vec::new(),
             },
             enforce_capability_gate: false,
+            capability_checker: None,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
+            agi_gate: agi_gate::AgiGateBinding::from_env_if_configured(),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
-            agi_gate: agi_gate::AgiGateBinding::from_env_if_configured(),
-            capability_checker: None,
         }
     }
 
@@ -326,12 +326,12 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             resolver,
             capability_gate,
             enforce_capability_gate: true,
+            capability_checker: None,
             safety_state,
             emergency_stop: !allows_actuation(safety_state),
+            agi_gate: agi_gate::AgiGateBinding::from_env_if_configured(),
             wasm_verifier: wasm_verifier::WasmInvariantVerifier::embedded()
                 .map_err(|e| e.to_string()),
-            agi_gate: agi_gate::AgiGateBinding::from_env_if_configured(),
-            capability_checker: None,
         }
     }
 
@@ -556,9 +556,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 reason: "policy requires review routing".into(),
             };
         }
-        let metrics = agi_gate::AgiAuthorizationMetrics::default();
-        self.authorize_admitted_inner(intent, worker, policy, evidence, &metrics)
-            .await
+        self.authorize_admitted_inner(
+            intent,
+            worker,
+            policy,
+            evidence,
+            &agi_gate::AgiAuthorizationMetrics::default(),
+        )
+        .await
     }
 
     /// Authorize an admitted proposal after evaluating an AGI constitutional/RSI invariant

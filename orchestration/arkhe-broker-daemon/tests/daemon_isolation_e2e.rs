@@ -325,11 +325,13 @@ async fn unix_socket_peercred_kill_switch_preempts_in_flight_to_uncertain() {
 
     // First verify unauthorized UID is rejected over SO_PEERCRED
     let unauth_sock = dir.join("unauth.sock");
+    let (unauth_tx, unauth_rx) = tokio::sync::watch::channel(false);
     let unauth_handle = serve_unix_socket(
         &unauth_sock,
         vec![uid.saturating_add(999)],
         ks.clone(),
         driver.clone(),
+        unauth_rx,
     )
     .await
     .unwrap();
@@ -348,14 +350,17 @@ async fn unix_socket_peercred_kill_switch_preempts_in_flight_to_uncertain() {
         .unwrap_or("")
         .contains("unauthorized_os_peer_uid"));
     assert!(!ks.is_engaged());
-    unauth_handle.abort();
+    let _ = unauth_tx.send(true);
+    unauth_handle.await.unwrap();
 
     // Now start authorized Unix socket
+    let (ks_tx, ks_rx) = tokio::sync::watch::channel(false);
     let ks_handle = serve_unix_socket(
         &cfg.kill_switch_socket,
         vec![uid],
         ks.clone(),
         driver.clone(),
+        ks_rx,
     )
     .await
     .unwrap();
@@ -445,7 +450,8 @@ async fn unix_socket_peercred_kill_switch_preempts_in_flight_to_uncertain() {
     assert!(matches!(blocked, ProcessOutcome::BlockedByKillSwitch(_)));
     assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
 
-    ks_handle.abort();
+    let _ = ks_tx.send(true);
+    ks_handle.await.unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -576,4 +582,162 @@ async fn crash_recovery_resumes_state_and_reconciles_without_duplicate_dispatch(
 
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+#[tokio::test]
+async fn kill_switch_socket_exits_cleanly_on_shutdown_and_drains_active_peer() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let dir = temp_dir("ks-graceful-drain");
+    let uid = current_effective_uid().unwrap();
+    let ks = Arc::new(
+        KillSwitchController::open(&dir.join("ks.db"), InitialKillSwitchMode::Open).unwrap(),
+    );
+    let driver = Arc::new(RecordingPreemptionDriver {
+        terminated: Mutex::new(Vec::new()),
+    });
+    let sock = dir.join("ks.sock");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let ks_task = serve_unix_socket(&sock, vec![uid], ks.clone(), driver, shutdown_rx)
+        .await
+        .unwrap();
+
+    // Connect a peer before shutdown and keep the request in-flight across the shutdown signal.
+    let mut active_peer = UnixStream::connect(&sock).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Trigger shutdown while the peer is still connected.
+    let _ = shutdown_tx.send(true);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Listener must stop accepting new connections once shutdown is signaled.
+    assert!(
+        UnixStream::connect(&sock).await.is_err(),
+        "accept loop should not accept new connections after shutdown"
+    );
+
+    // Finish the in-flight peer command; ks_task should serve it and then exit cleanly.
+    let mut payload = serde_json::to_vec(&KillSwitchCommand::Status).unwrap();
+    payload.push(b'\n');
+    active_peer.write_all(&payload).await.unwrap();
+    let mut reader = BufReader::new(active_peer);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    let resp: arkhe_broker_daemon::kill_switch::KillSwitchResponse =
+        serde_json::from_str(line.trim()).unwrap();
+    assert!(resp.ok);
+
+    tokio::time::timeout(Duration::from_secs(2), ks_task)
+        .await
+        .expect("ks_task should exit once active peer finishes")
+        .unwrap();
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_triggers_shutdown_and_drains_reconcile_and_kill_switch_tasks() {
+    let dir = temp_dir("sigterm-drain");
+    let uid = current_effective_uid().unwrap();
+    let store = Arc::new(InMemoryBrokerDispatchStore::default());
+    let ks = Arc::new(
+        KillSwitchController::open(&dir.join("ks.db"), InitialKillSwitchMode::Open).unwrap(),
+    );
+    let driver = Arc::new(RecordingPreemptionDriver {
+        terminated: Mutex::new(Vec::new()),
+    });
+    let sock = dir.join("ks.sock");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let ks_task = serve_unix_socket(&sock, vec![uid], ks, driver, shutdown_rx.clone())
+        .await
+        .unwrap();
+    let provider = Arc::new(MockProviderClient {
+        outcome: Mutex::new(ProviderQueryOutcome::StillPending),
+    });
+    let reconciler = Arc::new(ReconcilerWorker::new(
+        store,
+        provider,
+        StateKind::Journal,
+        dir.join("state"),
+        2,
+    ));
+    let reconcile_task = reconciler.spawn_loop(Duration::from_secs(30), shutdown_rx);
+
+    // Register SIGTERM listener before sending SIGTERM to self.
+    let sig_fut = arkhe_broker_daemon::shutdown_signal();
+    tokio::pin!(sig_fut);
+
+    let signal_sender = tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let status = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .expect("send SIGTERM");
+        assert!(status.success());
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), &mut sig_fut)
+        .await
+        .expect("shutdown_signal should resolve on SIGTERM");
+    signal_sender.await.unwrap();
+
+    let _ = shutdown_tx.send(true);
+    let drained = arkhe_broker_daemon::drain_background_tasks(
+        reconcile_task,
+        ks_task,
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(drained, "reconcile_task and ks_task must drain cleanly");
+
+    // No hanging accept loop should remain.
+    assert!(
+        tokio::net::UnixStream::connect(&sock).await.is_err(),
+        "kill-switch socket should be closed after drain"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn drain_background_tasks_bounds_wedged_peer_with_timeout() {
+    let dir = temp_dir("bounded-drain-timeout");
+    let uid = current_effective_uid().unwrap();
+    let ks = Arc::new(
+        KillSwitchController::open(&dir.join("ks.db"), InitialKillSwitchMode::Open).unwrap(),
+    );
+    let driver = Arc::new(RecordingPreemptionDriver {
+        terminated: Mutex::new(Vec::new()),
+    });
+    let sock = dir.join("ks.sock");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let ks_task = serve_unix_socket(&sock, vec![uid], ks, driver, shutdown_rx)
+        .await
+        .unwrap();
+    let reconcile_task = tokio::spawn(async {});
+
+    // Keep an idle peer open so handle_peer blocks waiting for a newline.
+    let _wedged_peer = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let _ = shutdown_tx.send(true);
+    let start = std::time::Instant::now();
+    let drained = arkhe_broker_daemon::drain_background_tasks(
+        reconcile_task,
+        ks_task,
+        Duration::from_millis(80),
+    )
+    .await;
+    assert!(!drained, "wedged peer must trigger bounded timeout");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "drain did not respect timeout: {:?}",
+        start.elapsed()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

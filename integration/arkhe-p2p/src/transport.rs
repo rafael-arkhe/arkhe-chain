@@ -66,25 +66,44 @@ impl BlossomTransport {
     /// checked later by `hashtree::HashtreeVerifier`, never per block.
     pub async fn fetch_block(&self, hash: [u8; 32], limits: Limits) -> Result<Vec<u8>, Error> {
         let limits = limits.validate()?;
-        let url = self.origins[0]
-            .join(&hex::encode(hash))
-            .map_err(|_| Error::InvalidInput)?;
+        let hex_hash = hex::encode(hash);
+        let per_origin =
+            (limits.deadline / self.origins.len() as u32).max(std::time::Duration::from_millis(1));
+
         tokio::time::timeout(limits.deadline, async {
-            let mut response = self.client.get(url).send().await?;
-            if response.status() != reqwest::StatusCode::OK {
-                return Err(Error::HttpStatus(response.status().as_u16()));
-            }
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await? {
-                if chunk.len() > limits.max_bytes.saturating_sub(bytes.len()) {
-                    return Err(Error::TooLarge);
+            let mut last_error = Error::InvalidInput;
+            for origin in &self.origins {
+                let Ok(url) = origin.join(&hex_hash) else {
+                    last_error = Error::InvalidInput;
+                    continue;
+                };
+                let attempt = tokio::time::timeout(per_origin, async {
+                    let mut response = self.client.get(url).send().await?;
+                    if response.status() != reqwest::StatusCode::OK {
+                        return Err(Error::HttpStatus(response.status().as_u16()));
+                    }
+                    let mut bytes = Vec::new();
+                    while let Some(chunk) = response.chunk().await? {
+                        if chunk.len() > limits.max_bytes.saturating_sub(bytes.len()) {
+                            return Err(Error::TooLarge);
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    if <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(&bytes)) != hash {
+                        return Err(Error::Sha256Mismatch);
+                    }
+                    Ok(bytes)
+                })
+                .await
+                .map_err(|_| Error::Timeout)
+                .and_then(|res| res);
+
+                match attempt {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(err) => last_error = err,
                 }
-                bytes.extend_from_slice(&chunk);
             }
-            if <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(&bytes)) != hash {
-                return Err(Error::Sha256Mismatch);
-            }
-            Ok(bytes)
+            Err(last_error)
         })
         .await
         .map_err(|_| Error::Timeout)?

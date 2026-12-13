@@ -858,19 +858,6 @@ pub fn verify_rsi_evidence_bundle_with_policy(
     Ok(acc)
 }
 
-/// Replay a canonical v2 RSI step-delta evidence bundle through `WindingAccumulatorState`,
-/// enforcing exact `StepMetrics` and `policy_ceiling`, and failing closed because no trusted
-/// Ed25519 keys are supplied.
-///
-/// Callers with pinned governance trust roots must use [`verify_rsi_evidence_bundle_with_bounds`]
-/// or [`verify_rsi_evidence_bundle_with_policy`].
-pub fn verify_rsi_evidence_bundle(
-    bundle: &RsiEvidenceBundle,
-    policy_ceiling: &ConvergenceBounds,
-) -> Result<WindingAccumulatorState, RsiEvidenceError> {
-    verify_rsi_evidence_bundle_with_policy(bundle, policy_ceiling, &[])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
