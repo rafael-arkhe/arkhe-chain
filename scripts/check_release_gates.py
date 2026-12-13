@@ -97,6 +97,9 @@ CLOSED_SIGNOFF_STATUSES = {
     "VERIFIED",
 }
 
+STATUS_GEN_START = "<!-- BEGIN GENERATED:release-gates -->"
+STATUS_GEN_END = "<!-- END GENERATED:release-gates -->"
+
 FORBIDDEN_EXTERNAL_TOKENS = (
     "rafael-arkhe",
     "rafael_arkhe",
@@ -119,6 +122,16 @@ def _load_canonical_gate0_verifier(root: Path) -> Any:
     spec = importlib.util.spec_from_file_location("_arkhe_release_gates_verify_gate0", verifier_path)
     if spec is None or spec.loader is None:
         raise ImportError(f"Unable to load canonical Gate 0 verifier: {verifier_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_evidence_verifier() -> Any:
+    verifier_path = Path(__file__).resolve().parent / "verify_release_evidence.py"
+    spec = importlib.util.spec_from_file_location("_arkhe_release_gates_verify_evidence", verifier_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load release evidence verifier: {verifier_path}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -377,6 +390,10 @@ def compute_release_surface_fingerprint(root: Path, manifest: dict[str, Any] | N
 
 
 def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
+    ev_mod = _load_evidence_verifier()
+    ledger_scan = ev_mod.scan_evidence_ledger(root / EVIDENCE_LEDGER_REL, root=root)
+    valid_by_gate = ledger_scan["valid_by_gate"]
+
     m1_code_ready = all(
         (root / rel).is_file()
         for rel in (
@@ -387,7 +404,8 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
         )
     )
     valid_gate0_reports = inspect_gate0_reports(root) if m1_code_ready else []
-    m1_ext_closed = len(valid_gate0_reports) > 0
+    m1_signed_bundles = [item["relative_path"] for item in valid_by_gate["M1"]]
+    m1_ext_closed = len(valid_gate0_reports) > 0 or len(m1_signed_bundles) > 0
 
     billing = inspect_billing_code(root)
     m4_code_ready = (
@@ -396,11 +414,24 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
         and billing["stripe_billing_ledger_present"]
     )
     partners = inspect_design_partners(root)
-    m4_ext_closed = partners["paying_customers_count"] > 0
+    m4_signed_bundles = [item["relative_path"] for item in valid_by_gate["M4"]]
+    m4_ext_closed = partners["paying_customers_count"] > 0 or len(m4_signed_bundles) > 0
 
     sf = inspect_salesforce_bridge(root)
     sf_code_ready = sf["code_ready"]
-    sf_ext_closed = sf["org_compilation_verified"]
+    sf_signed_bundles = [item["relative_path"] for item in valid_by_gate["salesforce_crm_bridge"]]
+    sf_ext_closed = sf["org_compilation_verified"] or len(sf_signed_bundles) > 0
+
+    onprem_code_ready = all(
+        (root / rel).is_file()
+        for rel in (
+            ONPREM_PROFILE_REL,
+            ONPREM_REHEARSAL_SCRIPT_REL,
+            ONPREM_ALERTS_REL,
+        )
+    )
+    onprem_signed_bundles = [item["relative_path"] for item in valid_by_gate["onprem_production_profile"]]
+    onprem_ext_closed = len(onprem_signed_bundles) > 0
 
     onprem = inspect_onprem_signoffs(root)
     win_wf = inspect_windows_release_workflows(root)
@@ -433,6 +464,9 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
         "schema": SCHEMA,
         "authority": False,
         "canonical_gate0_verifier": CANONICAL_GATE0_VERIFIER_REL,
+        "evidence_verifier": EVIDENCE_VERIFIER_REL,
+        "evidence_ledger_dir": EVIDENCE_LEDGER_REL,
+        "release_train_workflow": RELEASE_TRAIN_WORKFLOW_REL,
         "closeout_checklist": CLOSEOUT_MD_REL,
         "release_tier": {
             "technical_preview": {
@@ -503,6 +537,8 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
                     "status": "CLOSED" if m1_ext_closed else "OPEN",
                     "valid_third_party_reports": valid_gate0_reports,
                     "valid_third_party_report_count": len(valid_gate0_reports),
+                    "signed_evidence_bundles": m1_signed_bundles,
+                    "evidence_schema": "schemas/release-evidence/m1-third-party-audit.v1.schema.json",
                     "checklist": f"{CLOSEOUT_MD_REL}#m1--gate-0-auditoria-independente-por-terceiro",
                 },
                 "overall_status": "CLOSED" if (m1_code_ready and m1_ext_closed) else "OPEN",
@@ -521,6 +557,8 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
                     "discovery_interviews_count": partners["discovery_interviews_count"],
                     "partner_integrations_count": partners["partner_integrations_count"],
                     "paying_customers_count": partners["paying_customers_count"],
+                    "signed_evidence_bundles": m4_signed_bundles,
+                    "evidence_schema": "schemas/release-evidence/m4-commercial-payment.v1.schema.json",
                     "evidence_source": DESIGN_PARTNERS_REL,
                     "checklist": f"{CLOSEOUT_MD_REL}#m4--gate-1-primeiro-cliente-pagante-externo",
                 },
@@ -536,8 +574,10 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
                 },
                 "external_evidence": {
                     "status": "CLOSED" if sf_ext_closed else "OPEN",
-                    "org_compilation_verified": sf["org_compilation_verified"],
+                    "org_compilation_verified": sf_ext_closed,
                     "sandbox_validation_evidence": sf["sandbox_validation_evidence"],
+                    "signed_evidence_bundles": sf_signed_bundles,
+                    "evidence_schema": "schemas/release-evidence/salesforce-sandbox-run.v1.schema.json",
                     "governance_blockers_ref": SALESFORCE_IMPLEMENTATION_REL,
                     "checklist": f"{CLOSEOUT_MD_REL}#salesforce-crm-bridge--validação-em-sandbox-e-governança",
                 },
@@ -664,6 +704,25 @@ def check_status_md_drift(root: Path, manifest: dict[str, Any]) -> list[str]:
     if not status_path.is_file():
         return [f"Missing status file: {STATUS_MD_REL}"]
     text = status_path.read_text(encoding="utf-8")
+    normalized_text = text.replace("\r\n", "\n")
+
+    # 0. Auto-generated release gate block integrity (rejects manual edits)
+    expected_block = render_status_gate_block(manifest)
+    gen_match = re.search(
+        rf"{re.escape(STATUS_GEN_START)}.*?{re.escape(STATUS_GEN_END)}",
+        normalized_text,
+        re.DOTALL,
+    )
+    if gen_match is None:
+        errors.append(
+            f"{STATUS_MD_REL} is missing auto-generated release gates block ({STATUS_GEN_START} ... {STATUS_GEN_END}). "
+            "Regenerate with `python scripts/check_release_gates.py --sync`."
+        )
+    elif gen_match.group(0) != expected_block:
+        errors.append(
+            f"Manual edit or drift detected in auto-generated gate block of {STATUS_MD_REL}. "
+            "Regenerate with `python scripts/check_release_gates.py --sync`."
+        )
 
     # 1. Canonical Gate 0 verifier citation
     if CANONICAL_GATE0_VERIFIER_REL not in text:
@@ -856,7 +915,7 @@ def main(argv: list[str] | None = None) -> int:
     root = args.root.resolve()
     manifest = build_release_gate_manifest(root)
 
-    if args.write_manifest:
+    if args.write_manifest or args.sync:
         out_path = root / MANIFEST_REL
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(format_manifest_json(manifest), encoding="utf-8")

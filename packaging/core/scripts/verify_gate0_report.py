@@ -26,7 +26,7 @@ if _SDK_DIR not in sys.path:
     sys.path.insert(0, _SDK_DIR)
 from arkhe_l10n import t
 
-SCHEMA = "arkhe-gate0-report-check/v1"
+SCHEMA = "arkhe-gate0-report-check/v2"
 DEFAULT_EXPECTED_TAG = "arkhe-verify-v0.1.0-alpha.1"
 DEFAULT_EXPECTED_COMMIT = "cebf25e00ac253fb63615bc8073fb97ac382f1a7"
 DEFAULT_EXPECTED_RUN_ID = "45625806852"
@@ -221,20 +221,86 @@ def _parse_verdict_table(text: str) -> dict[int, dict[str, Any]]:
     return rows
 
 
+def _record_error(
+    errors: list[str],
+    error_details: list[dict[str, Any]],
+    code: str,
+    message: str,
+    *,
+    section: int | None = None,
+    row: int | None = None,
+    field: str | None = None,
+    expected: Any = None,
+    actual: Any = None,
+) -> None:
+    errors.append(message)
+    detail: dict[str, Any] = {
+        "code": code,
+        "section": section,
+        "row": row,
+        "field": field,
+        "message": message,
+    }
+    if expected is not None:
+        detail["expected"] = expected
+        detail["actual"] = actual
+    elif actual is not None:
+        detail["actual"] = actual
+    error_details.append(detail)
+
+
 def verify_attestation_bundle(attestation_path: Path, archive_name: str, expected_sha256: str) -> list[str]:
+    errors, _ = verify_attestation_bundle_detailed(attestation_path, archive_name, expected_sha256)
+    return errors
+
+
+def verify_attestation_bundle_detailed(
+    attestation_path: Path, archive_name: str, expected_sha256: str
+) -> tuple[list[str], list[dict[str, Any]]]:
     errors: list[str] = []
+    details: list[dict[str, Any]] = []
     try:
         bundle = json.loads(attestation_path.read_text(encoding="utf-8"))
     except Exception as exc:
-        return [f"Falha ao interpretar JSON de atestação Sigstore ({attestation_path}): {exc}"]
+        _record_error(
+            errors,
+            details,
+            "GATE0_ATTESTATION_PARSE_ERROR",
+            f"Falha ao interpretar JSON de atestação Sigstore ({attestation_path}): {exc}",
+            section=2,
+            field="attestation",
+        )
+        return errors, details
 
     if not isinstance(bundle, dict):
-        return ["Pacote de atestação Sigstore deve ser um objeto JSON"]
+        _record_error(
+            errors,
+            details,
+            "GATE0_ATTESTATION_INVALID_TYPE",
+            "Pacote de atestação Sigstore deve ser um objeto JSON",
+            section=2,
+            field="attestation",
+        )
+        return errors, details
 
     if "mediaType" not in bundle or "sigstore" not in str(bundle.get("mediaType", "")):
-        errors.append("Pacote de atestação Sigstore sem mediaType Sigstore")
+        _record_error(
+            errors,
+            details,
+            "GATE0_ATTESTATION_MEDIA_TYPE_MISSING",
+            "Pacote de atestação Sigstore sem mediaType Sigstore",
+            section=2,
+            field="attestation.mediaType",
+        )
     if "verificationMaterial" not in bundle:
-        errors.append("Pacote de atestação Sigstore sem verificationMaterial")
+        _record_error(
+            errors,
+            details,
+            "GATE0_ATTESTATION_VERIFICATION_MATERIAL_MISSING",
+            "Pacote de atestação Sigstore sem verificationMaterial",
+            section=2,
+            field="attestation.verificationMaterial",
+        )
 
     envelope = bundle.get("dsseEnvelope")
     if isinstance(envelope, dict) and isinstance(envelope.get("payload"), str):
@@ -242,12 +308,26 @@ def verify_attestation_bundle(attestation_path: Path, archive_name: str, expecte
             payload_bytes = base64.b64decode(envelope["payload"])
             statement = json.loads(payload_bytes.decode("utf-8"))
         except Exception as exc:
-            errors.append(f"Falha ao decodificar payload DSSE no pacote de atestação: {exc}")
-            return errors
+            _record_error(
+                errors,
+                details,
+                "GATE0_ATTESTATION_DSSE_DECODE_ERROR",
+                f"Falha ao decodificar payload DSSE no pacote de atestação: {exc}",
+                section=2,
+                field="attestation.dsseEnvelope.payload",
+            )
+            return errors, details
         subjects = statement.get("subject", [])
         if not isinstance(subjects, list) or not subjects:
-            errors.append("Declaração DSSE Sigstore sem subjects")
-            return errors
+            _record_error(
+                errors,
+                details,
+                "GATE0_ATTESTATION_SUBJECTS_MISSING",
+                "Declaração DSSE Sigstore sem subjects",
+                section=2,
+                field="attestation.dsseEnvelope.subject",
+            )
+            return errors, details
         matched = False
         for subj in subjects:
             if not isinstance(subj, dict):
@@ -259,12 +339,25 @@ def verify_attestation_bundle(attestation_path: Path, archive_name: str, expecte
                 matched = True
                 break
         if not matched:
-            errors.append(
-                f"Subjects da atestação Sigstore não contêm {archive_name} com sha256={expected_sha256}"
+            _record_error(
+                errors,
+                details,
+                "GATE0_ATTESTATION_SUBJECT_MISMATCH",
+                f"Subjects da atestação Sigstore não contêm {archive_name} com sha256={expected_sha256}",
+                section=2,
+                field="attestation.dsseEnvelope.subject",
+                expected={"name": archive_name, "sha256": expected_sha256},
             )
     elif "messageSignature" not in bundle:
-        errors.append("Pacote de atestação Sigstore sem dsseEnvelope ou messageSignature")
-    return errors
+        _record_error(
+            errors,
+            details,
+            "GATE0_ATTESTATION_SIGNATURE_MISSING",
+            "Pacote de atestação Sigstore sem dsseEnvelope ou messageSignature",
+            section=2,
+            field="attestation.dsseEnvelope",
+        )
+    return errors, details
 
 
 def validate_gate0_report(
