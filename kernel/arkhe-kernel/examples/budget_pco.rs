@@ -82,7 +82,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         input_digest: input.digest(),
         output_digest: output.digest(),
         evidence_refs: vec![],
-        confidence_bps: None,
+        confidence_bps: Some(9_500),
         uncertainty_note: Some(
             "finite arithmetic only; no factual cost or payment guarantee".into(),
         ),
@@ -157,7 +157,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gate = ContainmentGate::new(BudgetPolicy(spec))
         .with_telemetry_verifying_key(signing_key.verifying_key());
     let authorization = match gate
-        .authorize_admitted_with_attestation(&intent, &worker, &binding, &store, &attestation)
+        .authorize_admitted_with_host_telemetry(&intent, &worker, &binding, &store, &attestation)
         .await
     {
         AuthorizationDecision::Allow { authorization_ref } => authorization_ref,

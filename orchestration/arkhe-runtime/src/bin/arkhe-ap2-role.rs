@@ -46,10 +46,10 @@ struct Cli {
     /// KMS/HSM key identifier for role attestation signing (or ARKHE_AP2_ROLE_KMS_KEY_ID).
     #[arg(long)]
     kms_key_id: Option<String>,
-    /// Pinned Ed25519 public key (64 hex chars) of the KMS/HSM role key (or ARKHE_AP2_ROLE_KMS_PUBLIC_KEY_HEX).
+    /// Pinned 32-byte hex Ed25519 public key for the KMS role signing key (or ARKHE_AP2_ROLE_KMS_PUBLIC_KEY_HEX).
     #[arg(long)]
     kms_public_key_hex: Option<String>,
-    /// Optional environment variable holding the bearer token for KMS authentication (or ARKHE_AP2_ROLE_KMS_TOKEN_ENV).
+    /// Optional environment variable name holding the bearer token for the KMS endpoint (or ARKHE_AP2_ROLE_KMS_TOKEN_ENV).
     #[arg(long)]
     kms_token_env: Option<String>,
     /// Challenge nonce TTL in seconds (1..=3600; or ARKHE_AP2_CHALLENGE_TTL_SECS).
@@ -143,7 +143,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         .ok_or_else(|| "--config or ARKHE_AP2_ROLE_CONFIG is required".to_string())?;
     let database_url = cli
         .database_url
-        .or_else(|| std::env::var("ARKHE_AP2_ROLE_DATABASE_URL").ok())
+        .or_else(|| std::env::var("ARKHE_AP2_DATABASE_URL").ok())
         .or_else(|| std::env::var("DATABASE_URL").ok())
         .filter(|v| !v.trim().is_empty())
         .ok_or_else(|| {

@@ -26,6 +26,26 @@ RETIRED_MANIFESTS = [
 ]
 
 
+def check_migration_prefixes(migrations_dir: Path) -> list[str]:
+    """Fail closed if any SQL migration lacks a numeric prefix before '_' or shares a version."""
+    errors: list[str] = []
+    seen: dict[int, str] = {}
+    for path in sorted(migrations_dir.glob("*.sql")):
+        name = path.name
+        prefix, sep, _ = name.partition("_")
+        if not sep or not prefix or not (prefix.isascii() and prefix.isdigit()):
+            errors.append(f'migration missing numeric prefix before "_": {name}')
+            continue
+        version = int(prefix)
+        if version in seen:
+            errors.append(
+                f"duplicate migration numeric prefix {version}: {seen[version]} and {name}"
+            )
+        else:
+            seen[version] = name
+    return errors
+
+
 def parse_ingress_routes(ingress_text: str) -> dict[str, tuple[str, str]]:
     """Extract (path -> (pathType, service_name)) pairs from ingress-tls-waf.yaml."""
     routes: dict[str, tuple[str, str]] = {}
@@ -137,7 +157,9 @@ def main() -> int:
     if "arkhe-billing-api" in mon:
         errors.append("monitoring.yaml must not reference retired arkhe-billing-api")
 
-    sql = (CLOUD_DIR / "migrations" / "001_cloud_billing_rls.sql").read_text(encoding="utf-8")
+    sql = (CLOUD_DIR / "migrations" / "20261201000001_cloud_billing_rls.sql").read_text(
+        encoding="utf-8"
+    )
     for token in [
         "arkhe_assert_tenant()",
         "arkhe_reject_mutation()",
@@ -152,9 +174,11 @@ def main() -> int:
         "revoked_tokens",
     ]:
         if token not in sql:
-            errors.append(f"001_cloud_billing_rls.sql missing required security invariant: {token}")
+            errors.append(
+                f"20261201000001_cloud_billing_rls.sql missing required security invariant: {token}"
+            )
 
-    sql2 = (CLOUD_DIR / "migrations" / "002_billing_meter_sync_trigger.sql").read_text(
+    sql2 = (CLOUD_DIR / "migrations" / "20261201000002_billing_meter_sync_trigger.sql").read_text(
         encoding="utf-8"
     )
     for token in [
@@ -164,10 +188,10 @@ def main() -> int:
     ]:
         if token not in sql2:
             errors.append(
-                f"002_billing_meter_sync_trigger.sql missing required security invariant: {token}"
+                f"20261201000002_billing_meter_sync_trigger.sql missing required security invariant: {token}"
             )
 
-    sql3 = (CLOUD_DIR / "migrations" / "003_meter_sync_discovery.sql").read_text(
+    sql3 = (CLOUD_DIR / "migrations" / "20261201000004_meter_sync_discovery.sql").read_text(
         encoding="utf-8"
     )
     for token in [
@@ -182,10 +206,12 @@ def main() -> int:
     ]:
         if token not in sql3:
             errors.append(
-                f"003_meter_sync_discovery.sql missing required discovery invariant: {token}"
+                f"20261201000004_meter_sync_discovery.sql missing required discovery invariant: {token}"
             )
     if "GRANT BYPASSRLS" in sql3.upper() or "ALTER ROLE" in sql3.upper():
-        errors.append("003_meter_sync_discovery.sql must not grant BYPASSRLS to any role")
+        errors.append("20261201000004_meter_sync_discovery.sql must not grant BYPASSRLS to any role")
+
+    errors.extend(check_migration_prefixes(CLOUD_DIR / "migrations"))
 
     if errors:
         for err in errors:

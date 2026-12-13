@@ -464,7 +464,7 @@ async fn authorize_admitted_enforces_capability_gate_fail_closed() {
     .with_telemetry_verifying_key(sk.verifying_key());
     assert!(matches!(
         no_cap_gate
-            .authorize_admitted_with_attestation(&intent, &worker, &pol, &evidence, &att)
+            .authorize_admitted_with_host_telemetry(&intent, &worker, &pol, &evidence, &att)
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("NoCapability")
     ));
@@ -482,7 +482,7 @@ async fn authorize_admitted_enforces_capability_gate_fail_closed() {
     .with_telemetry_verifying_key(sk.verifying_key());
     assert!(matches!(
         expired_gate
-            .authorize_admitted_with_attestation(&intent, &worker, &pol, &evidence, &att)
+            .authorize_admitted_with_host_telemetry(&intent, &worker, &pol, &evidence, &att)
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("Expired")
     ));
@@ -500,7 +500,7 @@ async fn authorize_admitted_enforces_capability_gate_fail_closed() {
     .with_telemetry_verifying_key(sk.verifying_key());
     assert!(matches!(
         valid_gate
-            .authorize_admitted_with_attestation(&intent, &worker, &pol, &evidence, &att)
+            .authorize_admitted_with_host_telemetry(&intent, &worker, &pol, &evidence, &att)
             .await,
         AuthorizationDecision::Allow { .. }
     ));
@@ -545,7 +545,7 @@ async fn authorize_routed_admitted_enforces_capability_gate_with_explicit_now() 
     .with_telemetry_verifying_key(sk.verifying_key());
     assert!(matches!(
         no_cap_gate
-            .authorize_routed_admitted_with_attestation(
+            .authorize_routed_admitted_with_host_telemetry(
                 &intent,
                 &worker,
                 &pol,
@@ -573,7 +573,7 @@ async fn authorize_routed_admitted_enforces_capability_gate_with_explicit_now() 
     .with_telemetry_verifying_key(sk.verifying_key());
     assert!(matches!(
         expiring_gate
-            .authorize_routed_admitted_with_attestation(
+            .authorize_routed_admitted_with_host_telemetry(
                 &intent,
                 &worker,
                 &pol,
@@ -590,7 +590,7 @@ async fn authorize_routed_admitted_enforces_capability_gate_with_explicit_now() 
     // Same capability at now=149 succeeds because expires_at (150) > now (149).
     assert!(matches!(
         expiring_gate
-            .authorize_routed_admitted_with_attestation(
+            .authorize_routed_admitted_with_host_telemetry(
                 &intent,
                 &worker,
                 &pol,

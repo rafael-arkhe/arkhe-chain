@@ -17,13 +17,13 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_exec_adapter::{
-    InvariantProfile, Registry, RunReport, TaskSpec, admit, invariants::NoDirectIdentifier,
+    admit, invariants::NoDirectIdentifier, InvariantProfile, Registry, RunReport, TaskSpec,
 };
 use arkhe_governance::PolicyBinding;
 use arkhe_kernel::{broker::AsyncCapabilityExecutor, classify, Classification};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{collections::BTreeMap, env, fs, sync::Arc, time::Duration};
 
 /// Returns `true` for work intents that trigger governed external effects and
@@ -337,6 +337,11 @@ impl<C: EvidenceCommitter + Send + Sync + 'static> ExecAdapterCapabilityExecutor
         )
     }
 
+    /// Local evidence-only host executor alias for [`Self::default_with_store`].
+    pub fn local_evidence_only_with_store(store: Arc<C>) -> Self {
+        Self::default_with_store(store)
+    }
+
     /// Build the default host executor wired to external providers loaded from
     /// `ARKHE_EXEC_PROVIDERS_PATH` or `ARKHE_EXEC_PROVIDERS_JSON` (failing closed
     /// on dispatch if unconfigured).
@@ -388,7 +393,7 @@ impl<C: EvidenceCommitter + Send + Sync + 'static> AsyncCapabilityExecutor
             intent_type: intent.intent_type.clone(),
             target: intent.target,
             invariant_id: self.invariant_id.clone(),
-            request_key: intent.request_identity.0.0.to_vec(),
+            request_key: intent.request_identity.0 .0.to_vec(),
             claimed_created_at: intent.claimed_created_at,
         };
         let run = RunReport {

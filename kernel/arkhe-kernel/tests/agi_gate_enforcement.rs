@@ -236,6 +236,12 @@ fn synchronous_authorize_rejects_failed_closed_agi_gate_and_low_confidence_worke
 
     // Unattested authorize() must fail closed even for ReadOnly intents.
     let enforced_gate = gate_with_capability(&intent, &policy);
+    worker.confidence_bps = None;
+    assert!(matches!(
+        enforced_gate.authorize(&intent, Some(&worker), &policy),
+        AuthorizationDecision::Reject { .. }
+    ));
+
     worker.confidence_bps = Some(5000);
     assert!(matches!(
         enforced_gate.authorize(&intent, Some(&worker), &policy),
@@ -279,7 +285,7 @@ async fn authorize_admitted_inner_rejects_failed_closed_constitutional_and_rsi_v
     // 1. Valid signed telemetry + embedded WASM gate -> Allow.
     assert!(matches!(
         enforced
-            .authorize_admitted_with_attestation(&intent, &worker, &policy, &store, &ok_attestation)
+            .authorize_admitted_with_host_telemetry(&intent, &worker, &policy, &store, &ok_attestation)
             .await,
         AuthorizationDecision::Allow { .. }
     ));
@@ -289,7 +295,7 @@ async fn authorize_admitted_inner_rejects_failed_closed_constitutional_and_rsi_v
         .with_agi_gate_binding(AgiGateBinding::FailedClosed("tampered".into()));
     assert!(matches!(
         failed_closed
-            .authorize_admitted_with_attestation(&intent, &worker, &policy, &store, &ok_attestation)
+            .authorize_admitted_with_host_telemetry(&intent, &worker, &policy, &store, &ok_attestation)
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("AGI formal gate rejected")
     ));
@@ -301,7 +307,7 @@ async fn authorize_admitted_inner_rejects_failed_closed_constitutional_and_rsi_v
     let fresh_gate_3 = gate_with_capability(&intent, &policy);
     assert!(matches!(
         fresh_gate_3
-            .authorize_admitted_with_attestation(&intent, &worker, &policy, &store, &low_safety_att)
+            .authorize_admitted_with_host_telemetry(&intent, &worker, &policy, &store, &low_safety_att)
             .await,
         AuthorizationDecision::Reject { reason } if reason.contains("AGI formal gate rejected")
     ));
@@ -314,7 +320,7 @@ async fn authorize_admitted_inner_rejects_failed_closed_constitutional_and_rsi_v
     let fresh_gate_4 = gate_with_capability(&intent, &policy);
     assert!(matches!(
         fresh_gate_4
-            .authorize_admitted_with_attestation(
+            .authorize_admitted_with_host_telemetry(
                 &intent,
                 &worker,
                 &policy,
@@ -404,7 +410,7 @@ async fn typed_constructor_wires_agi_gate_and_capability_checker() {
     .with_telemetry_verifying_key(sk.verifying_key());
     assert!(matches!(
         deny_gate
-            .authorize_admitted_with_attestation(
+            .authorize_admitted_with_host_telemetry(
                 &intent,
                 &worker,
                 &policy,

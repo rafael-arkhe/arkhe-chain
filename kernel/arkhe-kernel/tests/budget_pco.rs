@@ -370,7 +370,7 @@ async fn valid_human_review_and_budget_proof_are_both_required() {
     .with_agi_gate_binding(test_agi_gate_binding())
     .with_telemetry_verifying_key(signing_key.verifying_key());
     assert!(matches!(
-        gate.authorize_routed_admitted_with_attestation(
+        gate.authorize_routed_admitted_with_host_telemetry(
             &i,
             &w,
             &p.binding,
@@ -384,7 +384,7 @@ async fn valid_human_review_and_budget_proof_are_both_required() {
         AuthorizationDecision::Allow { .. }
     ));
     rejected(
-        gate.authorize_routed_admitted_with_attestation(
+        gate.authorize_routed_admitted_with_host_telemetry(
             &i,
             &w,
             &p.binding,
@@ -397,7 +397,7 @@ async fn valid_human_review_and_budget_proof_are_both_required() {
         .await,
     );
     rejected(
-        gate.authorize_routed_admitted_with_attestation(
+        gate.authorize_routed_admitted_with_host_telemetry(
             &i,
             &w,
             &p.binding,
@@ -411,7 +411,7 @@ async fn valid_human_review_and_budget_proof_are_both_required() {
     );
     s.proof = None;
     rejected(
-        gate.authorize_routed_admitted_with_attestation(
+        gate.authorize_routed_admitted_with_host_telemetry(
             &i,
             &w,
             &p.binding,
@@ -497,7 +497,7 @@ async fn generated_certificate_roundtrips_and_authorizes_only_after_admission() 
     .with_agi_gate_binding(test_agi_gate_binding())
     .with_telemetry_verifying_key(signing_key.verifying_key());
     let first = gate
-        .authorize_admitted_with_attestation(&intent, &worker, &policy.binding, &store, &attestation)
+        .authorize_admitted_with_host_telemetry(&intent, &worker, &policy.binding, &store, &attestation)
         .await;
     let AuthorizationDecision::Allow { authorization_ref } = first else {
         panic!("{first:?}");
@@ -513,7 +513,7 @@ async fn generated_certificate_roundtrips_and_authorizes_only_after_admission() 
     );
     store.proof_envelope = None;
     rejected(
-        gate.authorize_admitted_with_attestation(&intent, &worker, &policy.binding, &store, &attestation)
+        gate.authorize_admitted_with_host_telemetry(&intent, &worker, &policy.binding, &store, &attestation)
             .await,
     );
 }

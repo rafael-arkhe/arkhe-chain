@@ -19,6 +19,7 @@ use arkhe_verify_core::pipeline_receipt::{
 };
 
 pub mod ap2_role_connector;
+pub mod attestation_client;
 #[cfg(feature = "sqlite-dispatch")]
 pub mod authenticated_dispatch;
 #[cfg(feature = "cognition-full")]
@@ -48,6 +49,8 @@ pub mod server;
 pub mod solana_swap_gateway;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_upstream;
+#[cfg(feature = "sqlite-activation")]
+pub(crate) mod sqlite_actor;
 pub mod task_admission;
 pub mod telemetry;
 
@@ -242,7 +245,7 @@ impl<R: PolicyResolver> Runtime<R> {
         match review_decision {
             Some(decision) => {
                 self.gate
-                    .authorize_routed_admitted_with_attestation(
+                    .authorize_routed_admitted_with_host_telemetry(
                         intent,
                         record,
                         policy,
@@ -256,7 +259,7 @@ impl<R: PolicyResolver> Runtime<R> {
             }
             None => {
                 self.gate
-                    .authorize_admitted_with_attestation(
+                    .authorize_admitted_with_host_telemetry(
                         intent,
                         record,
                         policy,
@@ -266,6 +269,34 @@ impl<R: PolicyResolver> Runtime<R> {
                     .await
             }
         }
+    }
+
+    /// Autoriza uma intenção protegida requisitando uma atestação Ed25519 fresca ao
+    /// serviço verificador isolado (`arkhe-attestation-daemon`) e validando-a no
+    /// [`ContainmentGate`]. Em caso de indisponibilidade do serviço verificador,
+    /// retorna `AuthorizationDecision::Reject` em modo estritamente fail-closed.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn authorize_protected_work_attested<E: EvidenceReader>(
+        &self,
+        client: &attestation_client::AttestationClient,
+        evidence: &E,
+        request: arkhe_attestation_daemon::AttestationRequest,
+        now: i64,
+    ) -> AuthorizationDecision {
+        let intent = request.intent.clone();
+        let worker = request.worker.clone();
+        let policy = request.policy.clone();
+        let attestation = match client.request_attestation(request).await {
+            Ok(att) => att,
+            Err(err) => {
+                return AuthorizationDecision::Reject {
+                    reason: err.to_string(),
+                };
+            }
+        };
+        self.gate
+            .authorize_admitted_with_attestation(&intent, &worker, &policy, evidence, &attestation, now)
+            .await
     }
 }
 
@@ -374,11 +405,11 @@ impl<R: PolicyResolver> Runtime<R> {
     }
 
     /// Executes the canonical 5-layer AGI pipeline end-to-end:
-    /// 1. Cognition (`PythonCognitionBridge` via `evaluate_cognitive_proposal_async`)
-    /// 2. Formal Verification (Lean 4 `AgiVerdictCode::Ok` contract)
+    /// 1. Cognition (`PythonCognitionBridge` via `evaluate_cognitive_proposal_async`, optional when a pre-admitted worker record is supplied)
+    /// 2. Formal Verification (signature-verified host telemetry + Lean 4 `AgiVerdictCode::Ok` contract)
     /// 3. Containment (`Gate::decide` + `ContainmentGate`)
-    /// 4. Provenance (causally linked `EvidenceEnvelope`s persisted in the evidence store)
-    /// 5. Execution (`AsyncDispatchJournal` + `AsyncCapabilityExecutor` / `arkhe-exec-adapter`)
+    /// 4. Provenance (causally linked `EvidenceEnvelope`s atomically persisted via `ProtectedWorkStore`)
+    /// 5. Execution (optional `AsyncDispatchJournal` + `AsyncCapabilityExecutor` / `arkhe-exec-adapter`)
     ///
     /// Always operates fail-closed: any formal rejection, verifier unavailability, or
     /// containment/capability denial records a denial envelope in the evidence store and
@@ -387,47 +418,71 @@ impl<R: PolicyResolver> Runtime<R> {
     pub async fn execute_governed_agi_pipeline<S, J, X>(
         &self,
         store: &S,
-        journal: &J,
-        executor: &X,
-        bridge: PythonCognitionBridge,
+        dispatch: Option<(&J, &X)>,
+        bridge: Option<PythonCognitionBridge>,
         formal_verifier: Option<&dyn lean_bridge::FormalKernelVerifier>,
         intent: &WorkIntent,
-        admitted_analysis: &WorkerExecutionRecord,
-        telemetry: TelemetryInput,
-        telemetry_attestation: &lean_bridge::SignedHostTelemetryBundle,
-        telemetry_verifying_key: &ed25519_dalek::VerifyingKey,
+        admitted_analysis: Option<&WorkerExecutionRecord>,
+        telemetry: Option<TelemetryInput>,
+        telemetry_attestation: Option<&lean_bridge::SignedHostTelemetryBundle>,
+        telemetry_verifying_key: Option<&ed25519_dalek::VerifyingKey>,
         policy: &PolicyBinding,
         review_decision: Option<&ReviewDecision>,
         human_review: Option<&HumanReviewEvidence>,
         now: i64,
     ) -> Result<GovernedPipelineOutcome, GovernedPipelineError>
     where
-        S: EvidenceReader + EvidenceCommitter,
-        J: AsyncDispatchJournal,
-        X: AsyncCapabilityExecutor,
+        S: ProtectedWorkStore,
+        J: AsyncDispatchJournal + ?Sized,
+        X: AsyncCapabilityExecutor + ?Sized,
     {
-        // Layer 1: Bounded cognitive proposal (never holds execution authority).
-        let evaluation = self
-            .evaluate_cognitive_proposal_async(bridge, intent.clone(), telemetry, policy.clone())
-            .await;
+        // Layer 1: Optional bounded cognitive proposal (never holds execution authority).
+        let (proposal, cognitive_envelope, effective_record) = if let Some(telemetry) = telemetry {
+            let Some(bridge) = bridge else {
+                return Err(GovernedPipelineError::CognitionBridgeUnavailable);
+            };
+            let evaluation = self
+                .evaluate_cognitive_proposal_async(bridge, intent.clone(), telemetry, policy.clone())
+                .await;
 
-        let cognitive_envelope = EvidenceEnvelope {
-            record_hash: evaluation.proposal.proposal_digest,
-            kind: KIND_COGNITIVE_PROPOSAL.into(),
-            subject: intent.digest(),
-            payload_digest: evaluation.record.digest(),
-            policy_digest: Some(policy.policy_digest),
-            causal_parents: evaluation.record.evidence_refs.clone(),
+            let cognitive_envelope = EvidenceEnvelope {
+                record_hash: evaluation.proposal.proposal_digest,
+                kind: KIND_COGNITIVE_PROPOSAL.into(),
+                subject: intent.digest(),
+                payload_digest: evaluation.record.digest(),
+                policy_digest: Some(policy.policy_digest),
+                causal_parents: evaluation.record.evidence_refs.clone(),
+            };
+            store
+                .append_verified(cognitive_envelope.clone())
+                .await
+                .map_err(GovernedPipelineError::Storage)?;
+
+            let effective = admitted_analysis.cloned().unwrap_or(evaluation.record);
+            (Some(evaluation.proposal), Some(cognitive_envelope), effective)
+        } else {
+            let effective = admitted_analysis
+                .cloned()
+                .ok_or(GovernedPipelineError::MissingWorkerOrTelemetry)?;
+            (None, None, effective)
         };
-        store
-            .append_verified(cognitive_envelope.clone())
-            .await
-            .map_err(GovernedPipelineError::Storage)?;
+
+        let cognitive_proposal_hash = cognitive_envelope.as_ref().map(|e| e.record_hash);
 
         // Layer 2: Signature-verified host telemetry + Lean 4 FFI formal verification.
-        let verified_metrics = telemetry_attestation
-            .verify_and_extract(telemetry_verifying_key, intent.digest())
-            .map_err(|e| GovernedPipelineError::FormalVerifierUnavailable(e.to_string()))?;
+        let Some(attestation) = telemetry_attestation else {
+            return Err(GovernedPipelineError::TelemetryAttestationRejected(
+                "missing host-signed telemetry and prior-state attestation".into(),
+            ));
+        };
+        let Some(verifying_key) = telemetry_verifying_key else {
+            return Err(GovernedPipelineError::FormalVerifierUnavailable(
+                "telemetry verifying key not configured".into(),
+            ));
+        };
+        let verified_metrics = attestation
+            .verify_and_extract(verifying_key, intent.digest())
+            .map_err(|e| GovernedPipelineError::TelemetryAttestationRejected(e.to_string()))?;
         let state: lean_bridge::AgiStateMetrics = verified_metrics.transition.next.into();
         let Some(verifier) = formal_verifier else {
             return Err(GovernedPipelineError::FormalVerifierUnavailable(
@@ -438,20 +493,22 @@ impl<R: PolicyResolver> Runtime<R> {
             .verify_authorization(&verified_metrics)
             .map_err(|e| GovernedPipelineError::FormalVerifierUnavailable(e.to_string()))?;
 
+        let proposal_ref = cognitive_proposal_hash.unwrap_or_else(|| effective_record.digest());
         let formal_record = lean_bridge::FormalVerdictRecord {
             intent_digest: intent.digest(),
-            proposal_digest: evaluation.proposal.proposal_digest,
+            proposal_digest: proposal_ref,
             state,
             verdict,
         };
         let formal_hash = formal_record.digest();
+        let formal_parents: Vec<Digest32> = cognitive_proposal_hash.into_iter().collect();
         let formal_envelope = EvidenceEnvelope {
             record_hash: formal_hash,
             kind: KIND_FORMAL_VERDICT.into(),
             subject: intent.digest(),
             payload_digest: formal_hash,
             policy_digest: Some(policy.policy_digest),
-            causal_parents: vec![cognitive_envelope.record_hash],
+            causal_parents: formal_parents,
         };
         store
             .append_verified(formal_envelope.clone())
@@ -470,12 +527,12 @@ impl<R: PolicyResolver> Runtime<R> {
             .authorize_protected_work_with_attestation(
                 store,
                 intent,
-                admitted_analysis,
+                &effective_record,
                 policy,
                 review_decision,
                 human_review,
                 now,
-                telemetry_attestation,
+                attestation,
             )
             .await
         {
@@ -496,7 +553,7 @@ impl<R: PolicyResolver> Runtime<R> {
                         record_hash: denial_hash,
                         kind: "containment-denial".into(),
                         subject: intent.digest(),
-                        payload_digest: admitted_analysis.digest(),
+                        payload_digest: effective_record.digest(),
                         policy_digest: Some(policy.policy_digest),
                         causal_parents: vec![formal_hash],
                     })
@@ -508,8 +565,8 @@ impl<R: PolicyResolver> Runtime<R> {
             }
         };
 
-        // Layer 4: Provenance commit for work-authorization causally linked to formal-verdict.
-        let mut authz_parents = vec![formal_hash, admitted_analysis.digest()];
+        // Layer 4: Atomic provenance commit for work-authorization causally linked to formal-verdict.
+        let mut authz_parents = vec![formal_hash, effective_record.digest()];
         if let Some(human) = human_review {
             let h = human.attestation.digest();
             if !authz_parents.contains(&h) {
@@ -520,98 +577,160 @@ impl<R: PolicyResolver> Runtime<R> {
             record_hash: authorization_ref,
             kind: KIND_WORK_AUTHORIZATION.into(),
             subject: intent.digest(),
-            payload_digest: admitted_analysis.digest(),
+            payload_digest: effective_record.digest(),
             policy_digest: Some(policy.policy_digest),
             causal_parents: authz_parents,
         };
-        store
-            .append_verified(authz_envelope.clone())
+        let work_authorization_hash = store
+            .commit_protected_authorization(intent, authz_envelope.clone())
             .await
             .map_err(GovernedPipelineError::Storage)?;
 
-        // Layer 5: Host-side dispatch via AsyncDispatchJournal + AsyncCapabilityExecutor.
-        journal
-            .check_global_kill_switch()
-            .await
-            .map_err(GovernedPipelineError::Dispatch)?;
+        let committed_formal_state = lean_bridge::CommittedFormalState {
+            state,
+            violations: verified_metrics.transition.next_violations,
+        };
 
-        let mut binding_bytes = intent.parameters_digest.0.to_vec();
-        binding_bytes.extend_from_slice(&authorization_ref.0);
-        binding_bytes.extend_from_slice(&policy.policy_digest.0);
-        let binding = Digest32::blake3(b"AKG:RUNTIME:DISPATCH:v1\0", &binding_bytes);
-        let op_id = intent.operation_id();
-
-        let reservation = journal
-            .reserve(&intent.requested_by, op_id, binding)
-            .await
-            .map_err(GovernedPipelineError::Dispatch)?;
-
-        let exec_receipt_bytes = match reservation {
-            Reservation::Replay(existing) => existing,
-            Reservation::Uncertain => {
-                return Err(GovernedPipelineError::Dispatch(
-                    "dispatch reservation is UNCERTAIN; manual reconciliation required".into(),
-                ));
-            }
-            Reservation::Acquired => {
-                let out = executor
-                    .execute(intent)
-                    .await
-                    .map_err(GovernedPipelineError::Dispatch)?;
+        // Layer 5: Optional host-side dispatch via AsyncDispatchJournal + AsyncCapabilityExecutor.
+        let (execution_receipt_hash, execution_receipt_bytes, exec_envelope) =
+            if let Some((journal, executor)) = dispatch {
                 journal
-                    .complete(&intent.requested_by, op_id, binding, &out)
+                    .check_global_kill_switch()
                     .await
-                    .map_err(GovernedPipelineError::Dispatch)?;
-                out
-            }
-        };
+                    .map_err(GovernedPipelineError::DispatchKillSwitch)?;
 
-        let exec_receipt_hash =
-            Digest32::blake3(EXECUTION_RECEIPT_ENVELOPE_DOMAIN, &exec_receipt_bytes);
-        let exec_envelope = EvidenceEnvelope {
-            record_hash: exec_receipt_hash,
-            kind: KIND_EXECUTION_RECEIPT.into(),
-            subject: intent.digest(),
-            payload_digest: exec_receipt_hash,
-            policy_digest: Some(policy.policy_digest),
-            causal_parents: vec![authorization_ref],
-        };
-        store
-            .append_verified(exec_envelope.clone())
-            .await
-            .map_err(GovernedPipelineError::Storage)?;
+                let mut binding_bytes = intent.parameters_digest.0.to_vec();
+                binding_bytes.extend_from_slice(&authorization_ref.0);
+                binding_bytes.extend_from_slice(&policy.policy_digest.0);
+                let binding = Digest32::blake3(b"AKG:RUNTIME:DISPATCH:v1\0", &binding_bytes);
+                let op_id = intent.operation_id();
 
-        let receipt_bundle = AgiPipelineReceiptBundle {
-            intent_digest: intent.digest(),
-            policy_digest: policy.policy_digest,
-            formal_verdict_code: verdict.to_string(),
-            cognitive_proposal: cognitive_envelope,
-            formal_verdict: formal_envelope,
-            work_authorization: authz_envelope,
-            execution_receipt: exec_envelope,
+                let reservation = journal
+                    .reserve(&intent.requested_by, op_id, binding)
+                    .await
+                    .map_err(GovernedPipelineError::DispatchReservationRejected)?;
+
+                let exec_receipt_bytes = match reservation {
+                    Reservation::Replay(existing) => existing,
+                    Reservation::Uncertain => {
+                        return Err(GovernedPipelineError::DispatchUncertain);
+                    }
+                    Reservation::Acquired => {
+                        let out = executor
+                            .execute(intent)
+                            .await
+                            .map_err(GovernedPipelineError::DispatchExternalUncertain)?;
+                        journal
+                            .complete(&intent.requested_by, op_id, binding, &out)
+                            .await
+                            .map_err(GovernedPipelineError::DispatchReceiptCommitFailed)?;
+                        out
+                    }
+                };
+
+                let exec_receipt_hash =
+                    Digest32::blake3(EXECUTION_RECEIPT_ENVELOPE_DOMAIN, &exec_receipt_bytes);
+                let exec_envelope = EvidenceEnvelope {
+                    record_hash: exec_receipt_hash,
+                    kind: KIND_EXECUTION_RECEIPT.into(),
+                    subject: intent.digest(),
+                    payload_digest: exec_receipt_hash,
+                    policy_digest: Some(policy.policy_digest),
+                    causal_parents: vec![authorization_ref],
+                };
+                store
+                    .append_verified(exec_envelope.clone())
+                    .await
+                    .map_err(GovernedPipelineError::Storage)?;
+
+                (
+                    Some(exec_receipt_hash),
+                    Some(exec_receipt_bytes),
+                    Some(exec_envelope),
+                )
+            } else {
+                (None, None, None)
+            };
+
+        let receipt_bundle = match (cognitive_envelope, exec_envelope) {
+            (Some(cognitive_proposal), Some(execution_receipt)) => Some(AgiPipelineReceiptBundle {
+                intent_digest: intent.digest(),
+                policy_digest: policy.policy_digest,
+                formal_verdict_code: verdict.to_string(),
+                cognitive_proposal,
+                formal_verdict: formal_envelope,
+                work_authorization: authz_envelope,
+                execution_receipt,
+            }),
+            _ => None,
         };
 
         Ok(GovernedPipelineOutcome {
-            proposal: evaluation.proposal,
+            proposal,
+            cognitive_proposal_hash,
             formal_verdict: verdict,
-            execution_receipt_bytes: exec_receipt_bytes,
+            formal_verdict_hash: formal_hash,
+            committed_formal_state,
+            work_authorization_hash,
+            worker_record_digest: effective_record.digest(),
+            execution_receipt_hash,
+            execution_receipt_bytes,
             receipt_bundle,
         })
+    }
+}
+
+/// Evidence store capable of atomically persisting protected work authorizations.
+#[async_trait::async_trait]
+pub trait ProtectedWorkStore: EvidenceReader + EvidenceCommitter {
+    async fn commit_protected_authorization(
+        &self,
+        intent: &WorkIntent,
+        envelope: EvidenceEnvelope,
+    ) -> Result<Digest32, String> {
+        let _ = intent;
+        self.append_verified(envelope).await
+    }
+}
+
+#[async_trait::async_trait]
+impl ProtectedWorkStore for arkhe_wormgraph::WormGraph {}
+
+#[async_trait::async_trait]
+impl ProtectedWorkStore for arkhe_wormgraph::postgres::PgWormGraph {
+    async fn commit_protected_authorization(
+        &self,
+        intent: &WorkIntent,
+        envelope: EvidenceEnvelope,
+    ) -> Result<Digest32, String> {
+        self.commit_protected_work(intent, envelope).await
     }
 }
 
 /// Complete outcome of a governed 5-layer AGI pipeline execution.
 #[derive(Debug, Clone)]
 pub struct GovernedPipelineOutcome {
-    pub proposal: CognitiveProposal,
+    pub proposal: Option<CognitiveProposal>,
+    pub cognitive_proposal_hash: Option<Digest32>,
     pub formal_verdict: lean_bridge::AgiVerdictCode,
-    pub execution_receipt_bytes: Vec<u8>,
-    pub receipt_bundle: AgiPipelineReceiptBundle,
+    pub formal_verdict_hash: Digest32,
+    pub committed_formal_state: lean_bridge::CommittedFormalState,
+    pub work_authorization_hash: Digest32,
+    pub worker_record_digest: Digest32,
+    pub execution_receipt_hash: Option<Digest32>,
+    pub execution_receipt_bytes: Option<Vec<u8>>,
+    pub receipt_bundle: Option<AgiPipelineReceiptBundle>,
 }
 
 /// Fail-closed error taxonomy for the 5-layer AGI pipeline.
 #[derive(Debug, thiserror::Error)]
 pub enum GovernedPipelineError {
+    #[error("missing worker_record or telemetry input")]
+    MissingWorkerOrTelemetry,
+    #[error("cognition bridge unavailable")]
+    CognitionBridgeUnavailable,
+    #[error("host telemetry attestation rejected: {0}")]
+    TelemetryAttestationRejected(String),
     #[error("Lean 4 formal verifier unavailable: {0}")]
     FormalVerifierUnavailable(String),
     #[error("Lean 4 formal verification rejected proposal with verdict {verdict}")]
@@ -626,6 +745,14 @@ pub enum GovernedPipelineError {
     },
     #[error("evidence storage error: {0}")]
     Storage(String),
-    #[error("dispatch error: {0}")]
-    Dispatch(String),
+    #[error("dispatch kill switch engaged: {0}")]
+    DispatchKillSwitch(String),
+    #[error("dispatch reservation rejected: {0}")]
+    DispatchReservationRejected(String),
+    #[error("dispatch reservation is UNCERTAIN; manual reconciliation required")]
+    DispatchUncertain,
+    #[error("dispatch external execution uncertain: {0}")]
+    DispatchExternalUncertain(String),
+    #[error("dispatch receipt commit failed: {0}")]
+    DispatchReceiptCommitFailed(String),
 }

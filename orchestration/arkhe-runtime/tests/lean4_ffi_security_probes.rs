@@ -86,7 +86,11 @@ fn live_lean_gate() -> AgiGateBinding {
             let dir = std::env::temp_dir().join(format!("arkhe-probe11-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let c_path = dir.join("kernel.c");
-            let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+            let ext = if cfg!(target_os = "macos") {
+                "dylib"
+            } else {
+                "so"
+            };
             let so_path = dir.join(format!("libllm__agi_AGIKernel.{ext}"));
             std::fs::write(&c_path, PROBE11_LEAN_ABI_C).unwrap();
             let status = Command::new("cc")
@@ -438,7 +442,7 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
     .with_telemetry_verifying_key(verifying_key);
     assert!(matches!(
         failed_closed_gate
-            .authorize_routed_admitted_with_attestation(
+            .authorize_routed_admitted_with_host_telemetry(
                 &intent,
                 &worker,
                 &pol,
@@ -481,7 +485,7 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
 
     assert!(matches!(
         live_gate
-            .authorize_routed_admitted_with_attestation(
+            .authorize_routed_admitted_with_host_telemetry(
                 &intent,
                 &worker,
                 &pol,
@@ -501,7 +505,7 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
     let bad_state_bundle = sign_metrics(&bad_state);
     assert!(matches!(
         live_gate
-            .authorize_routed_admitted_with_attestation(
+            .authorize_routed_admitted_with_host_telemetry(
                 &intent,
                 &worker,
                 &pol,
@@ -521,7 +525,7 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
     let bad_transition_bundle = sign_metrics(&bad_transition);
     assert!(matches!(
         live_gate
-            .authorize_routed_admitted_with_attestation(
+            .authorize_routed_admitted_with_host_telemetry(
                 &intent,
                 &worker,
                 &pol,
@@ -542,7 +546,7 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
     let bad_contraction_bundle = sign_metrics(&bad_contraction);
     assert!(matches!(
         live_gate
-            .authorize_routed_admitted_with_attestation(
+            .authorize_routed_admitted_with_host_telemetry(
                 &intent,
                 &worker,
                 &pol,
@@ -565,7 +569,7 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
     let bad_perturbation_bundle = sign_metrics(&bad_perturbation);
     assert!(matches!(
         live_gate
-            .authorize_routed_admitted_with_attestation(
+            .authorize_routed_admitted_with_host_telemetry(
                 &intent,
                 &worker,
                 &pol,
@@ -593,7 +597,7 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
     let bad_rsi_bundle = sign_metrics(&bad_rsi);
     assert!(matches!(
         live_gate
-            .authorize_routed_admitted_with_attestation(
+            .authorize_routed_admitted_with_host_telemetry(
                 &intent,
                 &worker,
                 &pol,

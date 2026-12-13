@@ -130,14 +130,14 @@ async fn capability_gate_attached_to_containment_gate_enforces_principal_action_
     let source_hash = Digest32([0x10; 32]);
     let worker = sample_worker(source_hash, Digest32([0x20; 32]));
     let metrics = AgiAuthorizationMetrics {
-        transition: arkhe_kernel::AgiTransitionMetrics {
-            prev: arkhe_kernel::AgiStateMetrics {
+        transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
+            prev: arkhe_kernel::agi_gate::AgiStateMetrics {
                 safety_e6: 920_000,
                 utility_e6: 880_000,
                 capability_e6: 750_000,
             },
             prev_violations: 0,
-            next: arkhe_kernel::AgiStateMetrics {
+            next: arkhe_kernel::agi_gate::AgiStateMetrics {
                 safety_e6: 950_000,
                 utility_e6: 900_000,
                 capability_e6: 800_000,
@@ -390,11 +390,11 @@ async fn ap2_pg_nonce_store_survives_restart_rejects_replay_and_cleans_ttl() {
         .with_challenge_ttl(60)
         .expect("ttl");
     let challenge = verifier_a
-        .issue_challenge(now)
+        .issue_challenge_async(now)
         .await
         .expect("issue challenge on instance A");
     let expired_challenge = verifier_a
-        .issue_challenge(now - 120)
+        .issue_challenge_async(now - 120)
         .await
         .expect("issue already-expired challenge");
     drop(verifier_a);
@@ -458,14 +458,14 @@ async fn ap2_pg_nonce_store_survives_restart_rejects_replay_and_cleans_ttl() {
     let verifier_b =
         Ap2RoleVerifier::with_pg_nonce_store(mk_config(), store_b).expect("verifier B");
     let attested = verifier_b
-        .attest(&req)
+        .attest_async(&req)
         .await
         .expect("first attest after restart must succeed");
     assert_eq!(attested.role.role_id, role_id);
 
     // Replay of the exact same attestation request must be rejected.
     let replay_err = verifier_b
-        .attest(&req)
+        .attest_async(&req)
         .await
         .expect_err("replayed nonce must be rejected");
     assert!(
@@ -492,7 +492,7 @@ async fn ap2_pg_nonce_store_survives_restart_rejects_replay_and_cleans_ttl() {
         ..req
     };
     assert!(
-        verifier_b.attest(&expired_req).await.is_err(),
+        verifier_b.attest_async(&expired_req).await.is_err(),
         "expired nonce must be rejected"
     );
 }

@@ -325,7 +325,7 @@ async fn every_single_one_of_18_invariants_blocks_containment_gate_when_violated
         let gate = gate_for(&intent, &pol, false);
         assert!(
             matches!(
-                gate.authorize_admitted_with_attestation(
+                gate.authorize_admitted_with_host_telemetry(
                     &intent,
                     &worker,
                     &pol,
@@ -413,7 +413,7 @@ async fn every_single_one_of_18_invariants_blocks_containment_gate_when_violated
         let gate = gate_for(&intent, &pol, false)
             .with_constitutional_enforcer(ConstitutionalEnforcer::new());
         match gate
-            .authorize_admitted_with_attestation(&intent, &worker, &pol, &evidence, &attestation)
+            .authorize_admitted_with_host_telemetry(&intent, &worker, &pol, &evidence, &attestation)
             .await
         {
             AuthorizationDecision::Reject { reason } => {
@@ -436,7 +436,7 @@ async fn every_single_one_of_18_invariants_blocks_containment_gate_when_violated
         let attestation = signed_telemetry_for(&intent, true, 100);
         let gate = gate_for(&intent, &pol, false);
         match gate
-            .authorize_admitted_with_attestation(&intent, &worker, &pol, &evidence, &attestation)
+            .authorize_admitted_with_host_telemetry(&intent, &worker, &pol, &evidence, &attestation)
             .await
         {
             AuthorizationDecision::Reject { reason } => {
@@ -459,7 +459,7 @@ async fn every_single_one_of_18_invariants_blocks_containment_gate_when_violated
         let gate = gate_for(&intent, &pol, false);
         assert!(
             matches!(
-                gate.authorize_admitted_with_attestation(
+                gate.authorize_admitted_with_host_telemetry(
                     &intent,
                     &worker,
                     &pol,
@@ -508,27 +508,27 @@ async fn missing_coverage_and_inconclusive_verifiers_fail_closed_across_all_gate
         }
     }
 
-    // 2. authorize_admitted_with_attestation() evaluates constitutional coverage fail-closed.
+    // 2. authorize_admitted_with_host_telemetry() evaluates constitutional coverage fail-closed.
     let (intent, worker, pol, evidence, route, human, attestation) =
         admitted_fixture(WorkIntentType::Publish, 100, vec![], true);
     let gate_admitted_missing =
         gate_for(&intent, &pol, false).with_constitutional_enforcer(partial_enforcer);
     match gate_admitted_missing
-        .authorize_admitted_with_attestation(&intent, &worker, &pol, &evidence, &attestation)
+        .authorize_admitted_with_host_telemetry(&intent, &worker, &pol, &evidence, &attestation)
         .await
     {
         AuthorizationDecision::Reject { reason } => {
             assert!(
                 reason.contains("INV-ARKHE-02"),
-                "expected missing INV-ARKHE-02 coverage in authorize_admitted_with_attestation, got: {reason}"
+                "expected missing INV-ARKHE-02 coverage in authorize_admitted_with_host_telemetry, got: {reason}"
             );
         }
         AuthorizationDecision::Allow { .. } => {
-            panic!("missing coverage must block authorize_admitted_with_attestation()")
+            panic!("missing coverage must block authorize_admitted_with_host_telemetry()")
         }
     }
 
-    // 3. authorize_routed_admitted_with_attestation() fails closed on Inconclusive verdict.
+    // 3. authorize_routed_admitted_with_host_telemetry() fails closed on Inconclusive verdict.
     let mut inconclusive_enforcer = ConstitutionalEnforcer::new();
     inconclusive_enforcer.register(Arc::new(SingleOutcomeVerifier {
         covered: ArkheInvariant::ALL.to_vec(),
@@ -537,7 +537,7 @@ async fn missing_coverage_and_inconclusive_verifiers_fail_closed_across_all_gate
     let gate_inconclusive =
         gate_for(&intent, &pol, true).with_constitutional_enforcer(inconclusive_enforcer);
     match gate_inconclusive
-        .authorize_routed_admitted_with_attestation(
+        .authorize_routed_admitted_with_host_telemetry(
             &intent,
             &worker,
             &pol,
@@ -556,7 +556,7 @@ async fn missing_coverage_and_inconclusive_verifiers_fail_closed_across_all_gate
             );
         }
         AuthorizationDecision::Allow { .. } => {
-            panic!("Inconclusive verifier must block authorize_routed_admitted_with_attestation()")
+            panic!("Inconclusive verifier must block authorize_routed_admitted_with_host_telemetry()")
         }
     }
 }
@@ -571,7 +571,7 @@ async fn default_enforcer_blocks_replay_and_stale_epoch_in_routed_admitted() {
 
     // First call at now=150 (within default 300s window of claimed_created_at=100) succeeds.
     assert!(matches!(
-        gate.authorize_routed_admitted_with_attestation(
+        gate.authorize_routed_admitted_with_host_telemetry(
             &intent,
             &worker,
             &pol,
@@ -587,7 +587,7 @@ async fn default_enforcer_blocks_replay_and_stale_epoch_in_routed_admitted() {
 
     // Exact replay under default_constitutional_enforcer fails INV-ARKHE-07.
     match gate
-        .authorize_routed_admitted_with_attestation(
+        .authorize_routed_admitted_with_host_telemetry(
             &intent,
             &worker,
             &pol,
@@ -614,7 +614,7 @@ async fn default_enforcer_blocks_replay_and_stale_epoch_in_routed_admitted() {
         admitted_fixture(WorkIntentType::Publish, 100, vec![], true);
     let gate_stale = gate_for(&stale_intent, &pol2, true);
     match gate_stale
-        .authorize_routed_admitted_with_attestation(
+        .authorize_routed_admitted_with_host_telemetry(
             &stale_intent,
             &worker2,
             &pol2,
@@ -737,7 +737,7 @@ async fn tampered_signed_host_telemetry_fails_ed25519_before_agi_gate() {
     // Tamper with metric field after signing.
     attestation.payload.next_safety_e6 = 999_999;
     match gate
-        .authorize_admitted_with_attestation(&intent, &worker, &pol, &evidence, &attestation)
+        .authorize_admitted_with_host_telemetry(&intent, &worker, &pol, &evidence, &attestation)
         .await
     {
         AuthorizationDecision::Reject { reason } => {
@@ -756,7 +756,7 @@ async fn tampered_signed_host_telemetry_fails_ed25519_before_agi_gate() {
     wrong_intent.request_identity = RequestIdentity::new(b"req-const-other");
     let wrong_att = signed_telemetry_for(&wrong_intent, false, 100);
     match gate
-        .authorize_admitted_with_attestation(&intent, &worker, &pol, &evidence, &wrong_att)
+        .authorize_admitted_with_host_telemetry(&intent, &worker, &pol, &evidence, &wrong_att)
         .await
     {
         AuthorizationDecision::Reject { reason } => {

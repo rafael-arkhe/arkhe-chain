@@ -134,7 +134,7 @@ pub fn build_authority_intent(
         input_digest: a.evidence_digest,
         output_digest: parameters,
         evidence_refs: vec![a.evidence_digest],
-        confidence_bps: None,
+        confidence_bps: Some(10_000),
         uncertainty_note: None,
         execution_id: parameters.to_hex(),
     };
@@ -201,7 +201,7 @@ pub async fn admit(
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     )
     .with_telemetry_verifying_key(verifying_key)
-    .authorize_admitted_with_attestation(&intent, &worker, &binding, &reader, attestation)
+    .authorize_admitted_with_host_telemetry(&intent, &worker, &binding, &reader, attestation)
     .await
     {
         AuthorizationDecision::Allow { authorization_ref } => Ok(authorization_ref),

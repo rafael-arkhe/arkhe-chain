@@ -325,6 +325,8 @@ fn sample_telemetry() -> TelemetryInput {
         active_connections: 12.0,
         memory_usage: 45.0,
         external_goal: Some("publish_verified_artifact".into()),
+        scenario_id: None,
+        scenario_metadata: None,
     }
 }
 
@@ -368,15 +370,14 @@ async fn end_to_end_five_layer_pipeline_produces_verify_core_validated_receipt()
     let outcome = runtime
         .execute_governed_agi_pipeline(
             store.as_ref(),
-            &journal,
-            &executor,
-            bridge,
+            Some((&journal, &executor)),
+            Some(bridge),
             Some(&verifier),
             &intent,
-            &analysis,
-            sample_telemetry(),
-            &telemetry_bundle,
-            &vk,
+            Some(&analysis),
+            Some(sample_telemetry()),
+            Some(&telemetry_bundle),
+            Some(&vk),
             &policy,
             None,
             None,
@@ -389,7 +390,11 @@ async fn end_to_end_five_layer_pipeline_produces_verify_core_validated_receipt()
     assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
 
     // Offline independent audit via arkhe-verify-core.
-    let verified = verify_agi_pipeline_receipt(&outcome.receipt_bundle)
+    let bundle = outcome
+        .receipt_bundle
+        .as_ref()
+        .expect("five-layer pipeline with dispatch must produce a receipt bundle");
+    let verified = verify_agi_pipeline_receipt(bundle)
         .expect("arkhe-verify-core must validate the 5-layer receipt bundle");
     assert_eq!(verified.intent_digest, intent.digest());
     assert_eq!(verified.policy_digest, policy.policy_digest);
@@ -458,15 +463,14 @@ async fn negative_lean4_non_ok_verdict_blocks_execution_and_records_denial() {
         let err = runtime
             .execute_governed_agi_pipeline(
                 store.as_ref(),
-                &journal,
-                &executor,
-                PythonCognitionBridge::new(BridgeConfig::default()),
+                Some((&journal, &executor)),
+                Some(PythonCognitionBridge::new(BridgeConfig::default())),
                 Some(&verifier),
                 &intent,
-                &analysis,
-                sample_telemetry(),
-                &bad_bundle,
-                &vk,
+                Some(&analysis),
+                Some(sample_telemetry()),
+                Some(&bad_bundle),
+                Some(&vk),
                 &policy,
                 None,
                 None,
@@ -532,15 +536,14 @@ async fn negative_unavailable_lean4_verifier_fails_closed() {
     let err = runtime
         .execute_governed_agi_pipeline(
             store.as_ref(),
-            &journal,
-            &executor,
-            PythonCognitionBridge::new(BridgeConfig::default()),
+            Some((&journal, &executor)),
+            Some(PythonCognitionBridge::new(BridgeConfig::default())),
             Some(&offline),
             &intent,
-            &analysis,
-            sample_telemetry(),
-            &ok_bundle,
-            &vk,
+            Some(&analysis),
+            Some(sample_telemetry()),
+            Some(&ok_bundle),
+            Some(&vk),
             &policy,
             None,
             None,
@@ -587,15 +590,14 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
     let err_no_cap = runtime_no_cap
         .execute_governed_agi_pipeline(
             store.as_ref(),
-            &journal,
-            &executor,
-            PythonCognitionBridge::new(BridgeConfig::default()),
+            Some((&journal, &executor)),
+            Some(PythonCognitionBridge::new(BridgeConfig::default())),
             Some(&verifier),
             &intent,
-            &analysis,
-            sample_telemetry(),
-            &ok_bundle,
-            &vk,
+            Some(&analysis),
+            Some(sample_telemetry()),
+            Some(&ok_bundle),
+            Some(&vk),
             &policy,
             None,
             None,
@@ -636,15 +638,14 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
     let err_expired = runtime_expired
         .execute_governed_agi_pipeline(
             store.as_ref(),
-            &journal,
-            &executor,
-            PythonCognitionBridge::new(BridgeConfig::default()),
+            Some((&journal, &executor)),
+            Some(PythonCognitionBridge::new(BridgeConfig::default())),
             Some(&verifier),
             &intent,
-            &analysis,
-            sample_telemetry(),
-            &ok_bundle,
-            &vk,
+            Some(&analysis),
+            Some(sample_telemetry()),
+            Some(&ok_bundle),
+            Some(&vk),
             &policy,
             None,
             None,
@@ -668,4 +669,143 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
         0,
         "executor must never be invoked when Gate::decide denies"
     );
+}
+
+#[tokio::test]
+async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_formal_state() {
+    use arkhe_runtime::lean_bridge::CommittedFormalState;
+    use arkhe_runtime::server::{ProposedWork, commit_protected_via_canonical_pipeline};
+    use axum::{Json, Router, body::{Body, to_bytes}, http::{Request, StatusCode}, routing::post};
+    use tower::ServiceExt;
+
+    let now = 1_700_000_000i64;
+    let store = Arc::new(WormGraph::new());
+    let (intent, analysis, policy) = setup_admitted_work(&store, now).await;
+
+    let capability_gate = CapabilityGate {
+        capabilities: vec![Capability {
+            principal: "operator-agi".into(),
+            action: "Publish".into(),
+            scope: intent.target.to_hex(),
+            expires_at: (now as u64) + 3600,
+        }],
+    };
+    let binding = test_agi_gate_binding();
+    let runtime = Arc::new(Runtime {
+        gate: ContainmentGate::with_capability_gate(
+            AllowAnalysisResolver,
+            capability_gate,
+            EStopState::Nominal,
+        )
+        .with_agi_gate_binding(binding.clone()),
+    });
+    let journal = Arc::new(InMemoryDispatchJournal::default());
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = Arc::new(CountingExecAdapterExecutor {
+        inner: ExecAdapterCapabilityExecutor::default_with_store(store.clone())
+            .with_provider(Arc::new(StubExternalProvider)),
+        calls: exec_calls.clone(),
+    });
+    let verifier: Arc<dyn arkhe_runtime::lean_bridge::FormalKernelVerifier> =
+        Arc::new(ConstitutionalLeanVerifier::from_binding(binding));
+    let (sk, vk) = telemetry_keys();
+    let telemetry_bundle = sign_host_telemetry(&sk, intent.digest(), 950_000, 880_000, 720_000);
+    let latest_formal_state: Arc<Mutex<Option<CommittedFormalState>>> = Arc::new(Mutex::new(None));
+
+    let st_store = store.clone();
+    let st_runtime = runtime.clone();
+    let st_journal = journal.clone();
+    let st_executor = executor.clone();
+    let st_verifier = verifier.clone();
+    let st_latest = latest_formal_state.clone();
+    let st_policy = policy.clone();
+
+    let app = Router::new().route(
+        "/v1/work",
+        post(move |Json(work): Json<ProposedWork>| {
+            let store = st_store.clone();
+            let runtime = st_runtime.clone();
+            let journal = st_journal.clone();
+            let executor = st_executor.clone();
+            let verifier = st_verifier.clone();
+            let latest = st_latest.clone();
+            let policy = st_policy.clone();
+            async move {
+                let res = commit_protected_via_canonical_pipeline(
+                    &runtime,
+                    store.as_ref(),
+                    Some((journal.as_ref(), executor.as_ref())),
+                    Some(PythonCognitionBridge::new(BridgeConfig::default())),
+                    Some(verifier.as_ref()),
+                    Some(&vk),
+                    latest.as_ref(),
+                    &policy,
+                    work,
+                    now,
+                    arkhe_l10n::Locale::EnUs,
+                )
+                .await;
+                match res {
+                    Ok(val) => (StatusCode::OK, Json(val)),
+                    Err(err) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": format!("{err:?}") })),
+                    ),
+                }
+            }
+        }),
+    );
+
+    let payload = serde_json::json!({
+        "intent": intent,
+        "worker_record": analysis,
+        "telemetry": sample_telemetry(),
+        "telemetry_attestation": telemetry_bundle,
+    });
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/work")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
+    assert_eq!(body["formal_verdict"], "OK");
+    assert!(body["record_hash"].as_str().is_some());
+    assert!(body["formal_verdict_hash"].as_str().is_some());
+    assert!(body["cognitive_proposal_hash"].as_str().is_some());
+    assert!(body["execution_receipt_digest"].as_str().is_some());
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+
+    // Verify latest_formal_state was updated from GovernedPipelineOutcome.
+    let updated = latest_formal_state
+        .lock()
+        .unwrap()
+        .expect("latest_formal_state must be updated after canonical commit");
+    assert_eq!(updated.state.safety_e6, 950_000);
+    assert_eq!(updated.state.utility_e6, 880_000);
+    assert_eq!(updated.state.capability_e6, 720_000);
+
+    // Verify all 4 causal envelopes exist in WormGraph.
+    for key in [
+        "cognitive_proposal_hash",
+        "formal_verdict_hash",
+        "record_hash",
+        "execution_receipt_digest",
+    ] {
+        let hex_hash = body[key].as_str().unwrap();
+        let digest = Digest32::from_hex(hex_hash).unwrap();
+        assert!(
+            store.get(digest).await.unwrap().is_some(),
+            "missing envelope for {key}"
+        );
+    }
 }

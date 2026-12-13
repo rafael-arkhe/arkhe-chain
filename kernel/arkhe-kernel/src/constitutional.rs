@@ -143,14 +143,11 @@ impl ConfinementVerifier {
         ArkheInvariant::InvArkhe10,
     ];
 
-    /// Constrói o verificador padrão de confinamento (validação de idempotência, WER admitido,
-    /// vínculo pacote-hash e frescor temporal sem falsos positivos em fixtures sem janela fixa).
+    /// Constrói o verificador padrão de confinamento com rastreamento estrito de replay
+    /// (`INV-ARKHE-07`) e janela temporal delimitada (`DEFAULT_MAX_EPOCH_WINDOW_SECS`)
+    /// habilitados por padrão (fail-closed).
     pub fn new() -> Self {
-        Self {
-            max_epoch_window: None,
-            track_replays: false,
-            consumed_operations: Mutex::new(BTreeSet::new()),
-        }
+        Self::with_strict_journal_and_window(DEFAULT_MAX_EPOCH_WINDOW_SECS)
     }
 
     /// Constrói o verificador com rastreamento de replay em memória e janela máxima de época.
@@ -242,7 +239,9 @@ impl ConstitutionalVerifier for ConfinementVerifier {
                             return VerificationOutcome::Fail;
                         }
                         if let Some(window) = self.max_epoch_window {
-                            if now.saturating_sub(ctx.intent.claimed_created_at) > window {
+                            if window < 0
+                                || now.saturating_sub(ctx.intent.claimed_created_at) > window
+                            {
                                 return VerificationOutcome::Fail;
                             }
                         }

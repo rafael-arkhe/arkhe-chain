@@ -303,6 +303,15 @@ impl SqliteSolanaSwapStore {
         })
     }
 
+    /// Execute `PRAGMA wal_checkpoint(TRUNCATE)` on the writer connection so
+    /// committed WAL frames are merged into the main database file and the
+    /// `-wal` file is truncated to zero bytes once all readers have closed.
+    pub fn checkpoint_wal_truncate(&mut self) -> Result<(), String> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| format!("sqlite wal_checkpoint(TRUNCATE) failed: {e}"))
+    }
+
     /// Open a read-only SQLite WAL connection (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`)
     /// with `PRAGMA query_only = ON` and 5,000 ms `busy_timeout`.
     ///

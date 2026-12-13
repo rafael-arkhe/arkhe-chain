@@ -675,6 +675,26 @@ impl Ap2RoleVerifier {
         })
     }
 
+    pub fn with_pg_nonce_store(
+        config: Ap2RoleVerifierConfig,
+        nonce_store: PgAp2NonceStore,
+    ) -> Result<Self, String> {
+        Self::with_nonce_store(config, Arc::new(nonce_store))
+    }
+
+    pub fn with_nonce_store(
+        config: Ap2RoleVerifierConfig,
+        nonce_store: Arc<dyn Ap2NonceStore>,
+    ) -> Result<Self, String> {
+        Self::new_with_signer_and_store(
+            config.role_id,
+            Arc::new(InMemoryEd25519Signer::new(config.role_signing_key)),
+            config.trusted_issuer_keys,
+            config.trusted_checkout_keys,
+            nonce_store,
+        )
+    }
+
     /// Compatibility constructor for local/unit tests using an in-memory Ed25519 key
     /// and an in-memory nonce store.
     pub fn new(config: Ap2RoleVerifierConfig) -> Result<Self, String> {
@@ -1284,6 +1304,21 @@ pub fn ap2_role_unconfigured_router(api_token: String) -> Router {
         .route("/v1/ap2/challenge", post(runtime_ap2_unconfigured_handler))
         .route("/v1/ap2/attest", post(runtime_ap2_unconfigured_handler))
         .with_state(token)
+}
+
+/// Build the runtime's `/v1/ap2/*` router from `ARKHE_AP2_ROLE_URL`, failing
+/// closed when `required` is `true` and `ARKHE_AP2_ROLE_URL` is absent or empty.
+pub fn build_ap2_role_router_from_env_strict(
+    api_token: &str,
+    required: bool,
+) -> Result<Option<(String, Router)>, String> {
+    let url = std::env::var("ARKHE_AP2_ROLE_URL").ok();
+    let policy = if required {
+        Ap2MountPolicy::Required
+    } else {
+        Ap2MountPolicy::Disabled
+    };
+    build_ap2_role_router_with_policy(url.as_deref(), policy, api_token)
 }
 
 /// Build the runtime's `/v1/ap2/*` router according to an explicit [`Ap2MountPolicy`].

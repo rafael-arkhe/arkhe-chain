@@ -440,7 +440,7 @@ where
         gate = gate.with_telemetry_verifying_key(vk);
     }
     let decision = if let Some(attestation) = report.telemetry_attestation.as_ref() {
-        gate.authorize_admitted_with_attestation(
+        gate.authorize_admitted_with_host_telemetry(
             &admission.intent,
             &admission.analysis,
             &binding,

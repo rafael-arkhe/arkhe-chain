@@ -96,7 +96,7 @@ fn fixture(
         evidence_refs: vec![source],
         operation: Some(CognitiveOperation::Analyze),
         classification: None,
-        confidence_bps: None,
+        confidence_bps: Some(9_500),
         uncertainty_note: None,
         execution_id: "exec-safety-ipc-1".into(),
     };

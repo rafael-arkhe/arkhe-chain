@@ -3,41 +3,41 @@
 //! AP2 route mounting in `arkhe-runtime`.
 
 use arkhe_core::{
-    Digest32,
     evidence::{EvidenceEnvelope, EvidenceReader},
     formal_proof::Ap2Flow,
     work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType},
     worker::{CognitiveOperation, WorkerExecutionRecord},
+    Digest32,
 };
 use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
-    AuthorizationDecision, ContainmentGate,
     broker::{AsyncCapabilityExecutor, AsyncDispatchJournal, Reservation},
     kill_switch_model::EStopState,
+    AuthorizationDecision, ContainmentGate,
 };
 use arkhe_runtime::{
-    Runtime,
     ap2_role_connector::{
-        Ap2AttestRequest, Ap2NonceStore, Ap2RoleVerifier, Ap2RoleVerifierConfig,
         build_required_ap2_role_router, build_signed_sd_jwt, make_sd_disclosure, sign_eddsa_jws,
+        Ap2AttestRequest, Ap2NonceStore, Ap2RoleVerifier, Ap2RoleVerifierConfig,
     },
     exec_dispatch::{
         ExecAdapterCapabilityExecutor, HttpExternalProviderClient, HttpExternalProviderConfig,
         HttpProviderEndpointConfig,
     },
     policy::{load_strict_signing_key_file, parse_capability_gate_json},
+    Runtime,
 };
 use arkhe_verify_core::hash::sha256;
 use arkhe_wormgraph::WormGraph;
 use async_trait::async_trait;
 use axum::{
-    Json, Router,
     extract::State,
     http::{HeaderMap, StatusCode},
     routing::post,
+    Json, Router,
 };
 use ed25519_dalek::SigningKey;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
@@ -180,18 +180,18 @@ async fn containment_gate_with_capability_gate_enforces_capabilities() {
         input_digest: unauthorized.digest(),
         output_digest: unauthorized.parameters_digest,
         evidence_refs: vec![],
-        confidence_bps: None,
+        confidence_bps: Some(9_500),
         uncertainty_note: None,
     };
     let metrics = arkhe_kernel::AgiAuthorizationMetrics {
-        transition: arkhe_kernel::AgiTransitionMetrics {
-            prev: arkhe_kernel::AgiStateMetrics {
+        transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
+            prev: arkhe_kernel::agi_gate::AgiStateMetrics {
                 safety_e6: 920_000,
                 utility_e6: 880_000,
                 capability_e6: 750_000,
             },
             prev_violations: 0,
-            next: arkhe_kernel::AgiStateMetrics {
+            next: arkhe_kernel::agi_gate::AgiStateMetrics {
                 safety_e6: 950_000,
                 utility_e6: 900_000,
                 capability_e6: 800_000,
@@ -299,8 +299,8 @@ async fn mock_provider_handler(
 }
 
 #[tokio::test]
-async fn exec_adapter_dispatches_provider_with_operation_id_idempotency_and_marks_failures_uncertain()
- {
+async fn exec_adapter_dispatches_provider_with_operation_id_idempotency_and_marks_failures_uncertain(
+) {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let mode = Arc::new(Mutex::new(MockProviderMode::Accept));
     let token = "host-provider-secret-token-123456";
@@ -438,11 +438,10 @@ struct SharedPersistentNonceStore {
 
 #[async_trait]
 impl Ap2NonceStore for SharedPersistentNonceStore {
-    async fn store_nonce(
+    async fn insert_nonce(
         &self,
         role_id: &str,
         nonce: &str,
-        _issued_at: i64,
         expires_at: i64,
         now: i64,
     ) -> Result<(), String> {
@@ -503,7 +502,7 @@ async fn ap2_role_verifier_persists_nonces_and_rejects_replays_across_restart() 
 
     let now = 1_700_000_000i64;
     let challenge = verifier_before_restart
-        .issue_challenge(now)
+        .issue_challenge_async(now)
         .await
         .expect("challenge issuance must succeed");
 
@@ -570,13 +569,13 @@ async fn ap2_role_verifier_persists_nonces_and_rejects_replays_across_restart() 
 
     // Pending challenge issued before restart must succeed after restart.
     verifier_after_restart
-        .attest(&req)
+        .attest_async(&req)
         .await
         .expect("challenge issued before restart must be valid after restart");
 
     // Replaying the same nonce after consumption must be rejected.
     let replay_err = verifier_after_restart
-        .attest(&req)
+        .attest_async(&req)
         .await
         .expect_err("replayed nonce must be rejected");
     assert!(

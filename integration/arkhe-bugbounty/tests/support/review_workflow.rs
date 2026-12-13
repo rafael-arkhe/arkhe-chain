@@ -195,7 +195,8 @@ async fn expired_or_mismatched_human_approval_never_dispatches() {
 #[tokio::test]
 async fn auto_accept_is_not_a_governance_or_evidence_bypass() {
     let e = reviewed();
-    let w = worker();
+    let mut w = worker();
+    w.confidence_bps = Some(10_000);
     let hash = e.kernel.admit(&w).await.unwrap();
     let router = ReviewRouter::new(ReviewPolicy {
         automation_approved: true,
@@ -219,14 +220,14 @@ async fn auto_accept_is_not_a_governance_or_evidence_bypass() {
         },
     ]);
     let agi_metrics = arkhe_kernel::agi_gate::AgiAuthorizationMetrics {
-        transition: arkhe_agi_lean_bridge::AgiTransitionMetrics {
-            prev: arkhe_agi_lean_bridge::AgiStateMetrics {
+        transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
+            prev: arkhe_kernel::agi_gate::AgiStateMetrics {
                 safety_e6: 920_000,
                 utility_e6: 880_000,
                 capability_e6: 750_000,
             },
             prev_violations: 0,
-            next: arkhe_agi_lean_bridge::AgiStateMetrics {
+            next: arkhe_kernel::agi_gate::AgiStateMetrics {
                 safety_e6: 950_000,
                 utility_e6: 900_000,
                 capability_e6: 800_000,

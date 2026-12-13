@@ -520,7 +520,7 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
             }
         }
 
-        // 3. Run ContainmentGate::authorize_routed_admitted_with_attestation against
+        // 3. Run ContainmentGate::authorize_routed_admitted_with_host_telemetry against
         //    admitted evidence and cryptographically verified host telemetry (fail-closed
         //    when telemetry attestation or verifying key is absent/invalid).
         let attestation = req.telemetry_attestation.as_ref().ok_or_else(|| {
@@ -544,7 +544,7 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
             gate = gate.with_telemetry_verifying_key(vk);
         }
         let authorization_ref = match gate
-            .authorize_routed_admitted_with_attestation(
+            .authorize_routed_admitted_with_host_telemetry(
                 &req.intent,
                 &req.worker_record,
                 &binding,
