@@ -44,7 +44,7 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_INDETERMINATE = keccak256("REJECTED_INDETERMINATE");
     bytes32 internal constant SAFETY_VETO = keccak256("SAFETY_VETO");
 
-    // Códigos canônicos da integração Arkhe–Juno (PinnedSkillRegistry).
+    // Códigos canônicos da integração Arkhe–Juno (PinnedSkillRegistry e ReceiptAnchor CosmWasm).
     bytes32 internal constant REJECTED_UNPINNED_SKILL = keccak256("REJECTED_UNPINNED_SKILL");
     bytes32 internal constant REJECTED_REVOKED_SKILL = keccak256("REJECTED_REVOKED_SKILL");
     bytes32 internal constant REJECTED_SKILL_HASH_MISMATCH =

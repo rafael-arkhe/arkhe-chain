@@ -1,12 +1,12 @@
 use cosmwasm_schema::{cw_serde, QueryResponses};
 use cosmwasm_std::{Addr, Binary};
 
-use crate::state::AnchoredReceipt;
+use crate::state::{AnchoredReceipt, IssuerRateLimit};
 
 /// Mensagem de instanciação do contrato `ReceiptAnchor` (esquema v1.3).
 #[cw_serde]
 pub struct InstantiateMsg {
-    /// Endereço administrativo do contrato.
+    /// Endereço administrativo do contrato (governança).
     pub admin: String,
     /// Allowlist de endereços de relayers autorizados para execução via `x/feepay`.
     pub allowed_relayers: Vec<String>,
@@ -57,10 +57,26 @@ pub enum QueryMsg {
     GetConfig {},
 }
 
-/// Resposta da consulta `GetReceipt`.
+/// Resposta da consulta `GetReceipt` e `GetReceiptBySequence`.
 #[cw_serde]
 pub struct ReceiptResponse {
     pub receipt: Option<AnchoredReceipt>,
+}
+
+/// Resposta da consulta `GetAnchorState`.
+#[cw_serde]
+pub struct AnchorStateResponse {
+    pub sequence: u64,
+    pub latest_receipt_hash: String,
+    pub mmr_root: String,
+    pub max_peak_height: u8,
+}
+
+/// Resposta da consulta `GetIssuerRateLimit`.
+#[cw_serde]
+pub struct IssuerRateLimitResponse {
+    pub emitter_address: String,
+    pub state: Option<IssuerRateLimit>,
 }
 
 /// Resposta da consulta `GetConfig`.
