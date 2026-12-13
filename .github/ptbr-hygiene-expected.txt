@@ -5,30 +5,6 @@
 # Não adicione novas entradas sem justificativa. Ao corrigir um arquivo listado,
 # remova a linha correspondente deste baseline para manter o CI verde.
 
-doc-lang:docs/ARC-MEMO-MUTATION-AUDIT.md
-doc-lang:docs/ARC-MEMO-PERSISTENCE.md
-doc-lang:docs/ARC-MEMO-RECONCILIATION.md
-doc-lang:docs/ARC-MEMO-REKOR.md
-doc-lang:docs/ARC-RECONCILIATION-PROTOTYPE.md
-doc-lang:docs/EXECUTION-ADAPTER.md
-doc-lang:docs/EXECUTION.md
-doc-lang:docs/GENERALITY-PILOT.md
-doc-lang:docs/LIVE-RUNTIME.md
-doc-lang:docs/PROOF-CARRYING-BUDGET.md
-doc-lang:docs/REMOTE-CI.md
-doc-lang:docs/SECURITY-MODEL.md
-doc-lang:docs/SOURCE-TRACEABILITY.md
-doc-lang:docs/WORK-CANONICAL-v1.md
-doc-lang:docs/architecture/README.md
-doc-lang:docs/audit-remediation.md
-doc-lang:docs/audits/2026-10-22-specification-audit.md
-doc-lang:docs/audits/README.md
-doc-lang:docs/audits/cognition-f24e619/README.md
-doc-lang:docs/audits/delegated-52d508d/README.md
-doc-lang:docs/audits/recovery-ebbecaa/README.md
-doc-lang:docs/cognitive-pilot.md
-doc-lang:docs/delegated-audit-demo.md
-doc-lang:docs/development/embedded-assets.md
 doc-lang:docs/ebook/17-research-audit.en.md
 doc-lang:docs/ebook/full/appendices.en.md
 doc-lang:docs/ebook/full/development.en.md
@@ -69,7 +45,6 @@ pt-pt-term:docs/E02-PROOF-COMMITMENT.md
 pt-pt-term:docs/PREVIEW-ADMISSION.md
 pt-pt-term:docs/PRODUTO-ARKHE-VERIFY.md
 pt-pt-term:docs/UNIFIED-RUNNER.md
-pt-pt-term:docs/backlog/BACKLOG.md
 pt-pt-term:docs/backlog/agent-os-interface-additions.md
 pt-pt-term:docs/backlog/source.md
 pt-pt-term:docs/design/COCKPIT-AVALIACAO.md

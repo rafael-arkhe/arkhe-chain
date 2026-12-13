@@ -1,4 +1,4 @@
-import { DialogRef } from '@angular/cdk/dialog';
+import { NativeDialogRef } from '../shared/accessible-dialog';
 import { Component, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
@@ -68,11 +68,11 @@ describe('AccessibleModalShell and modals', () => {
     expect(document.activeElement).toBe(opener);
   });
 
-  it('exposes accessible heading id and closes CustomBenchmarkModal via DialogRef', () => {
+  it('exposes accessible heading id and closes CustomBenchmarkModal via NativeDialogRef', () => {
     const closeSpy = vi.fn();
     TestBed.configureTestingModule({
       imports: [CustomBenchmarkModal],
-      providers: [{ provide: DialogRef, useValue: { close: closeSpy } }],
+      providers: [{ provide: NativeDialogRef, useValue: { close: closeSpy } }],
     });
     const fixture = TestBed.createComponent(CustomBenchmarkModal);
     fixture.detectChanges();
@@ -86,11 +86,11 @@ describe('AccessibleModalShell and modals', () => {
     expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('exposes accessible heading id and closes ScriptViewerModal via DialogRef', () => {
+  it('exposes accessible heading id and closes ScriptViewerModal via NativeDialogRef', () => {
     const closeSpy = vi.fn();
     TestBed.configureTestingModule({
       imports: [ScriptViewerModal],
-      providers: [{ provide: DialogRef, useValue: { close: closeSpy } }],
+      providers: [{ provide: NativeDialogRef, useValue: { close: closeSpy } }],
     });
     const fixture = TestBed.createComponent(ScriptViewerModal);
     fixture.detectChanges();

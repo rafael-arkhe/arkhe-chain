@@ -16,6 +16,7 @@ concurrency:
 
 jobs:
   windows-msi:
+    name: windows-msi-unsigned-ci-verify
     runs-on: windows-latest
     timeout-minutes: 60
     steps:

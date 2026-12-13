@@ -43,6 +43,22 @@ impl HttpApiError {
         }
     }
 
+    pub fn with_message(
+        status: StatusCode,
+        locale: Locale,
+        code: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            status,
+            locale,
+            code,
+            message: message.into(),
+            extra: Map::new(),
+            extra_headers: Vec::new(),
+        }
+    }
+
     pub fn with_field(mut self, key: impl Into<String>, value: Value) -> Self {
         self.extra.insert(key.into(), value);
         self

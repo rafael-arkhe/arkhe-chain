@@ -9,6 +9,7 @@
 
 mod ffi;
 
+use arkhe_core::{ArkheInvariant, VerificationOutcome};
 use ffi::{shared_lib_ext, LoadedAgiKernel};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -85,6 +86,54 @@ impl AgiVerdictCode {
     #[must_use]
     pub const fn is_ok(self) -> bool {
         matches!(self, Self::Ok)
+    }
+
+    /// Converte o código de veredito formal do kernel Lean 4 em um [`VerificationOutcome`] discreto.
+    ///
+    /// Códigos desconhecidos resultam em `Inconclusive` (semântica fail-closed).
+    #[must_use]
+    pub const fn to_verification_outcome(self) -> VerificationOutcome {
+        match self {
+            Self::Ok => VerificationOutcome::Pass,
+            Self::Unknown(_) => VerificationOutcome::Inconclusive,
+            Self::Overflow
+            | Self::SafetyLow
+            | Self::UtilityLow
+            | Self::CapabilityHigh
+            | Self::StepDeltaExceeded
+            | Self::SafetyDropExceeded
+            | Self::UtilityDropExceeded
+            | Self::ViolationsDecreased
+            | Self::PerturbationMargin
+            | Self::WeightNormExceeded
+            | Self::ContractionViolated
+            | Self::EntropyOutOfBounds
+            | Self::LossDeltaExceeded => VerificationOutcome::Fail,
+        }
+    }
+
+    /// Retorna os invariantes constitucionais [`ArkheInvariant`] vinculados a este código de veredito.
+    #[must_use]
+    pub const fn mapped_invariants(self) -> &'static [ArkheInvariant] {
+        match self {
+            Self::Ok => &[],
+            Self::Overflow => &[ArkheInvariant::InvArkhe01, ArkheInvariant::InvArkhe03],
+            Self::SafetyLow | Self::UtilityLow => {
+                &[ArkheInvariant::InvArkhe16, ArkheInvariant::InvArkhe17]
+            }
+            Self::CapabilityHigh | Self::StepDeltaExceeded | Self::ContractionViolated => {
+                &[ArkheInvariant::InvArkhe17, ArkheInvariant::InvArkhe18]
+            }
+            Self::SafetyDropExceeded | Self::UtilityDropExceeded => {
+                &[ArkheInvariant::InvArkhe15, ArkheInvariant::InvArkhe17]
+            }
+            Self::ViolationsDecreased => &[ArkheInvariant::InvArkhe07, ArkheInvariant::InvArkhe13],
+            Self::PerturbationMargin
+            | Self::WeightNormExceeded
+            | Self::EntropyOutOfBounds
+            | Self::LossDeltaExceeded => &[ArkheInvariant::InvArkhe14, ArkheInvariant::InvArkhe17],
+            Self::Unknown(_) => &[ArkheInvariant::InvArkhe02, ArkheInvariant::InvArkhe03],
+        }
     }
 }
 
@@ -477,5 +526,31 @@ mod tests {
         let err = AgiKernelValidator::load_from_path_with_sha256(&tmp, "not-a-sha256");
         let _ = fs::remove_file(&tmp);
         assert!(matches!(err, Err(AgiBridgeError::InvalidChecksumFormat(_))));
+    }
+
+    #[test]
+    fn verdict_codes_map_to_discrete_outcomes_and_constitutional_invariants() {
+        assert_eq!(
+            AgiVerdictCode::Ok.to_verification_outcome(),
+            VerificationOutcome::Pass
+        );
+        assert!(AgiVerdictCode::Ok.mapped_invariants().is_empty());
+
+        assert_eq!(
+            AgiVerdictCode::Unknown(99).to_verification_outcome(),
+            VerificationOutcome::Inconclusive
+        );
+        assert!(AgiVerdictCode::Unknown(99)
+            .mapped_invariants()
+            .contains(&ArkheInvariant::InvArkhe03));
+
+        for raw in 1u8..=13 {
+            let code = AgiVerdictCode::from_raw(raw);
+            assert_eq!(code.to_verification_outcome(), VerificationOutcome::Fail);
+            assert!(
+                !code.mapped_invariants().is_empty(),
+                "verdict code {code} must map to at least one ArkheInvariant"
+            );
+        }
     }
 }

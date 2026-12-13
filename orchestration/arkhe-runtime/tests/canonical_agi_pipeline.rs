@@ -7,25 +7,28 @@
 
 use arkhe_cognition_bridge::{BridgeConfig, PythonCognitionBridge, TelemetryInput};
 use arkhe_core::{
+    Digest32,
     evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
     work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType},
     worker::{CognitiveOperation, WorkerExecutionRecord},
-    Digest32,
 };
 use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
+    Capability, CapabilityGate, ContainmentGate,
     agi_gate::{AgiGateBinding, AgiInvariantGate},
     broker::{AsyncCapabilityExecutor, AsyncDispatchJournal, Reservation},
     kill_switch_model::EStopState,
-    Capability, CapabilityGate, ContainmentGate,
 };
 use arkhe_runtime::{
-    exec_dispatch::ExecAdapterCapabilityExecutor,
+    GovernedPipelineError, Runtime,
+    exec_dispatch::{
+        ExecAdapterCapabilityExecutor, ExternalProviderClient, ExternalProviderReceipt,
+        ExternalProviderRequest,
+    },
     lean_bridge::{
         AgiVerdictCode, ConstitutionalLeanVerifier, FailClosedUnavailableVerifier,
-        HostTelemetryPayload, SignedHostTelemetryBundle, MAX_SAFE_FIXED,
+        HostTelemetryPayload, MAX_SAFE_FIXED, SignedHostTelemetryBundle,
     },
-    GovernedPipelineError, Runtime,
 };
 use arkhe_verify_core::pipeline_receipt::verify_agi_pipeline_receipt;
 use arkhe_wormgraph::WormGraph;
@@ -35,8 +38,8 @@ use std::{
     collections::HashMap,
     process::Command,
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
@@ -87,10 +90,15 @@ fn test_agi_gate_binding() -> AgiGateBinding {
     static GATE: OnceLock<AgiInvariantGate> = OnceLock::new();
     let gate = GATE
         .get_or_init(|| {
-            let dir = std::env::temp_dir().join(format!("arkhe-pipeline-test-{}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("arkhe-pipeline-test-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let c_path = dir.join("kernel.c");
-            let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+            let ext = if cfg!(target_os = "macos") {
+                "dylib"
+            } else {
+                "so"
+            };
             let so_path = dir.join(format!("libllm__agi_AGIKernel.{ext}"));
             std::fs::write(&c_path, TEST_LEAN_ABI_C).unwrap();
             let status = Command::new("cc")
@@ -214,6 +222,23 @@ impl AsyncDispatchJournal for InMemoryDispatchJournal {
     }
 }
 
+struct StubExternalProvider;
+
+#[async_trait]
+impl ExternalProviderClient for StubExternalProvider {
+    async fn dispatch(
+        &self,
+        request: &ExternalProviderRequest,
+    ) -> Result<ExternalProviderReceipt, String> {
+        Ok(ExternalProviderReceipt {
+            provider_id: "stub-canonical-provider".into(),
+            receipt_id: format!("rcpt-{}", request.idempotency_key),
+            status: Some("accepted".into()),
+            raw: serde_json::json!({ "ok": true }),
+        })
+    }
+}
+
 struct CountingExecAdapterExecutor {
     inner: ExecAdapterCapabilityExecutor<WormGraph>,
     calls: Arc<AtomicUsize>,
@@ -322,7 +347,8 @@ async fn end_to_end_five_layer_pipeline_produces_verify_core_validated_receipt()
     let journal = InMemoryDispatchJournal::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
     let executor = CountingExecAdapterExecutor {
-        inner: ExecAdapterCapabilityExecutor::default_with_store(store.clone()),
+        inner: ExecAdapterCapabilityExecutor::default_with_store(store.clone())
+            .with_provider(Arc::new(StubExternalProvider)),
         calls: exec_calls.clone(),
     };
     let bridge = PythonCognitionBridge::new(BridgeConfig::default());
@@ -573,7 +599,10 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
             reason,
             denial_envelope_hash,
         } => {
-            assert!(reason.contains("NoCapability"), "unexpected reason: {reason}");
+            assert!(
+                reason.contains("NoCapability"),
+                "unexpected reason: {reason}"
+            );
             assert!(store.get(denial_envelope_hash).await.unwrap().is_some());
         }
         other => panic!("expected ContainmentRejected, got {other:?}"),

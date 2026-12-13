@@ -28,4 +28,6 @@ zkml-risc0 = ["dep:risc0-zkvm"]
 
 [dev-dependencies]
 scale = { package = "parity-scale-codec", version = "3.7.5", features = ["std"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio.workspace = true
