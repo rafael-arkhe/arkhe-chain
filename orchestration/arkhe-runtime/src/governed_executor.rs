@@ -109,14 +109,18 @@ impl AllowlistedCapabilitiesConfig {
 pub struct AllowlistedCapabilityExecutor {
     config: AllowlistedCapabilitiesConfig,
     agi_gate: AgiGateBinding,
+    http_client: reqwest::Client,
 }
 
 impl AllowlistedCapabilityExecutor {
     pub fn new(config: AllowlistedCapabilitiesConfig) -> Result<Self, String> {
         config.validate()?;
+        let http_client = reqwest::Client::builder()
+            .build()
+            .map_err(|e| format!("failed to build webhook http client: {e}"))?;
         Ok(Self {
             config,
-            agi_gate: AgiGateBinding::from_env_strict(),
+            agi_gate: AgiGateBinding::embedded_wasm(),
         })
     }
 
@@ -131,22 +135,25 @@ impl AllowlistedCapabilityExecutor {
     }
 
     /// Rejects fail-closed when called without verified Lean 4 `AgiAuthorizationMetrics`.
-    /// Callers must pass verified metrics via `execute_with_agi_metrics`.
+    /// Callers must pass verified metrics via `execute_with_agi_metrics` or
+    /// `execute_with_agi_metrics_async`.
     pub fn execute_with_input(
         &self,
         _intent: &WorkIntent,
         _action_input: &[u8],
     ) -> Result<Vec<u8>, String> {
         Err(
-            "AGI formal gate blocked capability execution: missing verified AgiAuthorizationMetrics (use execute_with_agi_metrics)"
+            "FAIL_CLOSED: AGI formal gate blocked capability execution: missing verified AgiAuthorizationMetrics (use execute_with_agi_metrics)"
                 .into(),
         )
     }
 
-    /// Execute an allowlisted capability only after the bound embedded WASM `AGIKernel` gate
-    /// approves the supplied fixed-point state, causal transition, contracting RSI step,
-    /// and any optional perturbation / RSI step-delta metrics.
-    pub fn execute_with_agi_metrics(
+    /// Execute an allowlisted capability asynchronously after the bound embedded WASM
+    /// `AGIKernel` gate approves the supplied metrics.
+    ///
+    /// Reuses the shared `reqwest::Client` connection pool and awaits outbound HTTP webhook
+    /// I/O directly on the Tokio runtime without spawning OS threads or blocking worker threads.
+    pub async fn execute_with_agi_metrics_async(
         &self,
         intent: &WorkIntent,
         action_input: &[u8],
@@ -155,6 +162,48 @@ impl AllowlistedCapabilityExecutor {
         self.agi_gate
             .check(metrics)
             .map_err(|err| format!("FAIL_CLOSED: AGI formal gate blocked capability execution: {err}"))?;
+        let target = self
+            .config
+            .target_for(&intent.intent_type)
+            .ok_or_else(|| format!("capability not in host allowlist: {:?}", intent.intent_type))?;
+        let operation_id_hex = intent.operation_id().to_hex();
+        match target {
+            CapabilityTarget::LocalEcho => Ok(format!(
+                "arkhe-local:{operation_id_hex}:{}",
+                hex::encode(action_input)
+            )
+            .into_bytes()),
+            CapabilityTarget::HttpWebhook {
+                url,
+                timeout_ms,
+                authorization_header,
+            } => {
+                dispatch_http_webhook_async(
+                    &self.http_client,
+                    url,
+                    *timeout_ms,
+                    authorization_header.as_deref(),
+                    intent,
+                    &operation_id_hex,
+                    action_input,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Execute an allowlisted capability synchronously after the bound embedded WASM
+    /// `AGIKernel` gate approves the supplied fixed-point state, causal transition,
+    /// contracting RSI step, and any optional perturbation / RSI step-delta metrics.
+    pub fn execute_with_agi_metrics(
+        &self,
+        intent: &WorkIntent,
+        action_input: &[u8],
+        metrics: &AgiAuthorizationMetrics,
+    ) -> Result<Vec<u8>, String> {
+        self.agi_gate.check(metrics).map_err(|err| {
+            format!("FAIL_CLOSED: AGI formal gate blocked capability execution: {err}")
+        })?;
         let target = self
             .config
             .target_for(&intent.intent_type)
@@ -192,6 +241,97 @@ impl arkhe_kernel::broker::CapabilityExecutor for AllowlistedCapabilityExecutor 
     }
 }
 
+async fn dispatch_http_webhook_async(
+    client: &reqwest::Client,
+    url: &str,
+    timeout_ms: u64,
+    authorization_header: Option<&str>,
+    intent: &WorkIntent,
+    operation_id_hex: &str,
+    action_input: &[u8],
+) -> Result<Vec<u8>, String> {
+    let payload = json!({
+        "operation_id": operation_id_hex,
+        "intent_digest": intent.digest().to_hex(),
+        "intent_type": intent.intent_type,
+        "requested_by": intent.requested_by,
+        "target_hex": intent.target.to_hex(),
+        "action_input_hex": hex::encode(action_input),
+    });
+
+    let mut req = client
+        .post(url)
+        .timeout(Duration::from_millis(timeout_ms))
+        .header("Idempotency-Key", operation_id_hex)
+        .header("X-Arkhe-Operation-Id", operation_id_hex)
+        .json(&payload);
+    if let Some(auth_val) = authorization_header {
+        req = req.header("Authorization", auth_val);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("upstream capability dispatch failed: {e}"))?;
+    let status = resp.status();
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("upstream capability response read failed: {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "upstream capability returned HTTP {}: {}",
+            status.as_u16(),
+            String::from_utf8_lossy(&body)
+        ));
+    }
+    Ok(body.to_vec())
+}
+
+fn dispatch_http_webhook(
+    url: &str,
+    timeout_ms: u64,
+    authorization_header: Option<&str>,
+    intent: &WorkIntent,
+    operation_id_hex: &str,
+    action_input: &[u8],
+) -> Result<Vec<u8>, String> {
+    let payload = json!({
+        "operation_id": operation_id_hex,
+        "intent_digest": intent.digest().to_hex(),
+        "intent_type": intent.intent_type,
+        "requested_by": intent.requested_by,
+        "target_hex": intent.target.to_hex(),
+        "action_input_hex": hex::encode(action_input),
+    });
+
+    let mut req = client
+        .post(url)
+        .timeout(Duration::from_millis(timeout_ms))
+        .header("Idempotency-Key", operation_id_hex)
+        .header("X-Arkhe-Operation-Id", operation_id_hex)
+        .json(&payload);
+    if let Some(auth_val) = authorization_header {
+        req = req.header("Authorization", auth_val);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("upstream capability dispatch failed: {e}"))?;
+    let status = resp.status();
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("upstream capability response read failed: {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "upstream capability returned HTTP {}: {}",
+            status.as_u16(),
+            String::from_utf8_lossy(&body)
+        ));
+    }
+    Ok(body.to_vec())
+}
+
 fn dispatch_http_webhook(
     url: &str,
     timeout_ms: u64,
@@ -203,18 +343,10 @@ fn dispatch_http_webhook(
     let url = url.to_string();
     let auth = authorization_header.map(str::to_string);
     let op_id = operation_id_hex.to_string();
-    let payload = json!({
-        "operation_id": operation_id_hex,
-        "intent_digest": intent.digest().to_hex(),
-        "intent_type": intent.intent_type,
-        "requested_by": intent.requested_by,
-        "target_hex": intent.target.to_hex(),
-        "action_input_hex": hex::encode(action_input),
-    });
+    let intent = intent.clone();
+    let action_input = action_input.to_vec();
 
-    // Execute the async reqwest call on an isolated current-thread runtime inside a
-    // dedicated OS thread so this works safely from both single-threaded tokio tests
-    // and multi-threaded tokio servers without blocking executor worker threads.
+    // Sync fallback for non-async callers: runs on an isolated thread/runtime.
     let handle = std::thread::spawn(move || -> Result<Vec<u8>, String> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -222,34 +354,18 @@ fn dispatch_http_webhook(
             .map_err(|e| format!("failed to build webhook runtime: {e}"))?;
         rt.block_on(async move {
             let client = reqwest::Client::builder()
-                .timeout(Duration::from_millis(timeout_ms))
                 .build()
                 .map_err(|e| format!("failed to build webhook http client: {e}"))?;
-            let mut req = client
-                .post(&url)
-                .header("Idempotency-Key", &op_id)
-                .header("X-Arkhe-Operation-Id", &op_id)
-                .json(&payload);
-            if let Some(auth_val) = auth {
-                req = req.header("Authorization", auth_val);
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| format!("upstream capability dispatch failed: {e}"))?;
-            let status = resp.status();
-            let body = resp
-                .bytes()
-                .await
-                .map_err(|e| format!("upstream capability response read failed: {e}"))?;
-            if !status.is_success() {
-                return Err(format!(
-                    "upstream capability returned HTTP {}: {}",
-                    status.as_u16(),
-                    String::from_utf8_lossy(&body)
-                ));
-            }
-            Ok(body.to_vec())
+            dispatch_http_webhook_async(
+                &client,
+                &url,
+                timeout_ms,
+                auth.as_deref(),
+                &intent,
+                &op_id,
+                &action_input,
+            )
+            .await
         })
     });
 

@@ -1,13 +1,9 @@
 name: staging-promotion
-# Gated release promotion workflow: runs ONLY on protected release branches/tags
-# or manual dispatch with GitHub Environment approval. Untrusted pull requests
-# must never trigger this workflow or access cloud OIDC cluster credentials.
+# Gated release promotion workflow: runs ONLY via manual dispatch or reusable
+# workflow_call with explicit digest-pinned inputs and GitHub Environment
+# approval. Untrusted pull requests and branch/tag pushes must never trigger
+# this workflow or access cloud OIDC cluster credentials.
 on:
-  push:
-    branches:
-      - "release/*"
-    tags:
-      - "arkhe-verify-v*"
   workflow_dispatch:
     inputs:
       cloud:
@@ -22,6 +18,30 @@ on:
         description: "OCI image repository (without tag or digest)"
         type: string
         required: true
+        default: ghcr.io/rafael-arkhe/arkhe-provenance-mcp
+      image_digest:
+        description: "Immutable sha256 digest of the Cosign-signed release image"
+        type: string
+        required: true
+      unsigned_probe_image:
+        description: "Digest-pinned unsigned image used for negative admission probe"
+        type: string
+        required: true
+      unauthorized_probe_image:
+        description: "Digest-pinned image signed by an unauthorized identity for negative admission probe"
+        type: string
+        required: true
+  workflow_call:
+    inputs:
+      cloud:
+        description: "Target managed staging cluster cloud provider (aws or azure)"
+        type: string
+        required: false
+        default: aws
+      image_repository:
+        description: "OCI image repository (without tag or digest)"
+        type: string
+        required: false
         default: ghcr.io/rafael-arkhe/arkhe-provenance-mcp
       image_digest:
         description: "Immutable sha256 digest of the Cosign-signed release image"
@@ -76,6 +96,10 @@ jobs:
           IMAGE_DIGEST: ${{ inputs.image_digest }}
         run: |
           set -euo pipefail
+          if [[ "$CLOUD" != "aws" && "$CLOUD" != "azure" ]]; then
+            echo "cloud must be aws or azure" >&2
+            exit 1
+          fi
           if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
             echo "image_digest must match ^sha256:[a-f0-9]{64}$" >&2
             exit 1
@@ -84,8 +108,11 @@ jobs:
             echo "image_repository must not contain wildcards" >&2
             exit 1
           fi
-          echo "cloud=${CLOUD}" >> "$GITHUB_OUTPUT"
-          echo "image_ref=${IMAGE_REPO}@${IMAGE_DIGEST}" >> "$GITHUB_OUTPUT"
+          {
+            echo "cloud=${CLOUD}"
+            echo "image_digest=${IMAGE_DIGEST}"
+            echo "image_ref=${IMAGE_REPO}@${IMAGE_DIGEST}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Authenticate to AWS EKS via OIDC
         if: ${{ steps.candidate.outputs.cloud == 'aws' }}
@@ -127,7 +154,7 @@ jobs:
         env:
           CLOUD: ${{ steps.candidate.outputs.cloud }}
           IMAGE_REPO: ${{ inputs.image_repository || 'ghcr.io/rafael-arkhe/arkhe-provenance-mcp' }}
-          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          IMAGE_DIGEST: ${{ steps.candidate.outputs.image_digest }}
         run: |
           set -euo pipefail
           chart=ops/multicloud/charts/arkhe-service

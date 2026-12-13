@@ -2,9 +2,9 @@
 //! Not legal advice, full SPDX conformance validation, SBOM completeness or proof of fulfillment.
 use crate::{hash::sha256, spdx_tee, spdx_zk};
 use arkhe_core::{formal_proof::*, work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
+pub use arkhe_spdx_eval::{evaluate_spdx_document, MAX_ARTIFACT_BYTES, MAX_SBOM_BYTES};
 use ed25519_dalek::{Signature, VerifyingKey};
-use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::HashSet;
 
 pub const CHECKER: &str = CHECKER_SPDX_V1;
 pub const CHECKER_ZK: &str = spdx_zk::CHECKER_ZK;
@@ -142,126 +142,6 @@ fn verify_sbom_origin(input: &LicenseInput, policy: &LicensePolicy) -> Result<()
     Ok(())
 }
 
-fn expression_allowed(
-    text: &str,
-    obligations: &BTreeMap<String, BTreeSet<String>>,
-    permitted_obligations: &BTreeSet<String>,
-) -> Result<bool, &'static str> {
-    if text.len() > 4096 {
-        return Err("license expression too long");
-    }
-    let expr = spdx::Expression::parse(text).map_err(|_| "unsupported SPDX expression")?;
-    Ok(expr.evaluate(|req| {
-        obligations
-            .get(&req.to_string())
-            .is_some_and(|required| required.is_subset(permitted_obligations))
-    }))
-}
-
-/// Core bounded SPDX-2.3 parser and obligation evaluator shared by transparent
-/// mode (`v1`) and the zkVM guest circuit (`v2-zk`).
-pub fn evaluate_spdx_document(
-    input: &LicenseInput,
-    obligations: &BTreeMap<String, BTreeSet<String>>,
-    permitted_obligations: &BTreeSet<String>,
-) -> Result<LicenseOutput, &'static str> {
-    if input.spdx_json.len() > MAX_SBOM_BYTES
-        || input.artifact.len() > MAX_ARTIFACT_BYTES
-        || input.artifact.is_empty()
-        || obligations.is_empty()
-        || obligations.len() > 256
-    {
-        return Err("license input or policy outside bounds");
-    }
-    // Struct deserialization rejects duplicate recognized fields. This parser
-    // intentionally supports a strict subset, not arbitrary SPDX documents.
-    let doc: Document =
-        serde_json::from_str(&input.spdx_json).map_err(|_| "invalid SPDX document")?;
-    if doc.spdx_version != "SPDX-2.3"
-        || doc.data_license != "CC0-1.0"
-        || doc.id != "SPDXRef-DOCUMENT"
-        || doc.name.trim().is_empty()
-        || !doc.document_namespace.starts_with("https://")
-        || doc.creation_info.creators.is_empty()
-        || doc.creation_info.created.trim().is_empty()
-        || doc.document_describes.len() != 1
-        || doc.packages.is_empty()
-        || doc.packages.len() > 256
-        || doc.files.len() > 4096
-        || !doc.snippets.is_empty()
-        || !doc.external_document_refs.is_empty()
-    {
-        return Err("SPDX document outside licensing subset");
-    }
-    let mut ids = HashSet::from([doc.id.as_str()]);
-    let mut root_found = false;
-    for p in &doc.packages {
-        if !p.id.starts_with("SPDXRef-")
-            || !ids.insert(&p.id)
-            || p.name.trim().is_empty()
-            || p.download_location.trim().is_empty()
-            || p.copyright_text.trim().is_empty()
-            || p.license_declared.trim().is_empty()
-            || !expression_allowed(&p.license_concluded, obligations, permitted_obligations)?
-        {
-            return Err("package license obligations rejected");
-        }
-        if p.files_analyzed {
-            let Some(pvc) = &p.package_verification_code else {
-                return Err("filesAnalyzed=true package missing packageVerificationCode");
-            };
-            if !is_valid_sha1_hex(&pvc.package_verification_code_value)
-                || pvc.package_verification_code_excluded_files.len() > 256
-                || pvc
-                    .package_verification_code_excluded_files
-                    .iter()
-                    .any(|f| f.trim().is_empty())
-            {
-                return Err("invalid packageVerificationCode");
-            }
-        } else if p.package_verification_code.is_some() {
-            return Err("packageVerificationCode forbidden when filesAnalyzed is false");
-        }
-        if p.id == doc.document_describes[0] {
-            let sums: Vec<_> = p
-                .checksums
-                .iter()
-                .filter(|c| c.algorithm == "SHA256")
-                .collect();
-            if sums.len() != 1 || sums[0].checksum_value != hex::encode(sha256(&input.artifact)) {
-                return Err("SPDX root package does not bind artifact SHA256");
-            }
-            root_found = true;
-        }
-    }
-    for f in &doc.files {
-        if !f.id.starts_with("SPDXRef-")
-            || !ids.insert(&f.id)
-            || f.file_name.trim().is_empty()
-            || f.copyright_text.trim().is_empty()
-            || f.checksums.is_empty()
-            || f.license_info_in_files.is_empty()
-            || !expression_allowed(&f.license_concluded, obligations, permitted_obligations)?
-        {
-            return Err("file license obligations rejected");
-        }
-        // Do not discard separately discovered licensing information.
-        for expr in &f.license_info_in_files {
-            if !expression_allowed(expr, obligations, permitted_obligations)? {
-                return Err("file discovered license rejected");
-            }
-        }
-    }
-    if !root_found {
-        return Err("missing described root package");
-    }
-    Ok(LicenseOutput {
-        compatible: true,
-        sbom_digest: input.sbom_digest(),
-        artifact_digest: input.artifact_digest(),
-    })
-}
-
 pub fn evaluate(
     input: &LicenseInput,
     policy: &LicensePolicy,
@@ -390,11 +270,11 @@ pub fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "dev-simulated-zk")]
+    use crate::hash::sha256;
     use arkhe_core::work::{ContextEntry, ContextKind, RequestIdentity, WorkIntentType};
-    #[cfg(feature = "dev-simulated-zk")]
     use arkhe_core::worker::CognitiveOperation;
     use ed25519_dalek::{Signer, SigningKey};
+    use std::collections::{BTreeMap, BTreeSet};
 
     fn sample_spdx_opts(
         artifact: &[u8],
@@ -670,7 +550,6 @@ mod tests {
     fn zk_spdx_proving_and_verification_succeeds_without_disclosing_sbom() {
         let gov_key = SigningKey::from_bytes(&[41u8; 32]);
         let issuer_key = SigningKey::from_bytes(&[42u8; 32]);
-        let prover_key = SigningKey::from_bytes(&[43u8; 32]);
         let registry = governance_registry(&gov_key);
 
         let policy = LicensePolicy {
@@ -680,7 +559,6 @@ mod tests {
             require_zk: true,
             zk_config: Some(ZkLicenseConfig {
                 pinned_image_id: spdx_zk::guest_image_id(),
-                prover_public_key: prover_key.verifying_key().to_bytes(),
                 sbom_issuer_public_key: issuer_key.verifying_key().to_bytes(),
                 governance_public_key: gov_key.verifying_key().to_bytes(),
                 policy_registry_digest: registry.digest(),
@@ -705,7 +583,7 @@ mod tests {
             blinding_salt: [0x5Au8; 32],
         };
 
-        let receipt = spdx_zk::prove_spdx_zk(&witness, &policy, &prover_key).unwrap();
+        let receipt = spdx_zk::prove_spdx_zk(&witness, &policy).unwrap();
         let output = LicenseOutput {
             compatible: true,
             sbom_digest: input.sbom_digest(),
@@ -755,12 +633,13 @@ mod tests {
             tee_receipt: None,
         };
 
-        // Ensure serialized proof does NOT leak raw SBOM contents.
+        // Ensure serialized proof does NOT leak raw SBOM or artifact contents.
         let serialized = serde_json::to_string(&proof).unwrap();
         assert!(!serialized.contains("confidential-supply-chain-sbom"));
         assert!(!serialized.contains("proprietary-artifact"));
+        assert!(!serialized.contains("confidential-release-binary-v2"));
 
-        // Valid ZK receipt verifies.
+        // Valid real RISC Zero STARK receipt verifies.
         verify(&proof, &policy, policy_digest, &intent, &worker).unwrap();
 
         // Reject if raw input is attached in ZK mode.
@@ -783,14 +662,22 @@ mod tests {
             .sbom_digest
             .0[0] ^= 1;
         assert!(verify(&tampered_pub, &policy, policy_digest, &intent, &worker).is_err());
+
+        // Reject tampered journal bytes.
+        let mut tampered_journal = proof.clone();
+        tampered_journal.zk_receipt.as_mut().unwrap().journal_bytes[0] ^= 0xFF;
+        assert!(verify(&tampered_journal, &policy, policy_digest, &intent, &worker).is_err());
+
+        // Reject tampered STARK seal bytes.
+        let mut tampered_seal = proof.clone();
+        tampered_seal.zk_receipt.as_mut().unwrap().seal_bytes[0] ^= 0xFF;
+        assert!(verify(&tampered_seal, &policy, policy_digest, &intent, &worker).is_err());
     }
 
-    #[cfg(feature = "dev-simulated-zk")]
     #[test]
     fn zk_prover_enforces_size_caps_and_rejects_disallowed_licenses() {
         let gov_key = SigningKey::from_bytes(&[41u8; 32]);
         let issuer_key = SigningKey::from_bytes(&[42u8; 32]);
-        let prover_key = SigningKey::from_bytes(&[43u8; 32]);
         let registry = governance_registry(&gov_key);
         let policy = LicensePolicy {
             version: 1,
@@ -799,7 +686,6 @@ mod tests {
             require_zk: true,
             zk_config: Some(ZkLicenseConfig {
                 pinned_image_id: spdx_zk::guest_image_id(),
-                prover_public_key: prover_key.verifying_key().to_bytes(),
                 sbom_issuer_public_key: issuer_key.verifying_key().to_bytes(),
                 governance_public_key: gov_key.verifying_key().to_bytes(),
                 policy_registry_digest: registry.digest(),
@@ -825,7 +711,7 @@ mod tests {
             policy_registry: registry.clone(),
             blinding_salt: [1u8; 32],
         };
-        assert!(spdx_zk::prove_spdx_zk(&witness, &policy, &prover_key).is_err());
+        assert!(spdx_zk::prove_spdx_zk(&witness, &policy).is_err());
 
         // Disallowed license (GPL-3.0-only requires "source" which is not permitted) rejected.
         let artifact = b"gpl-artifact".to_vec();
@@ -843,7 +729,7 @@ mod tests {
             policy_registry: registry,
             blinding_salt: [2u8; 32],
         };
-        assert!(spdx_zk::prove_spdx_zk(&witness, &policy, &prover_key).is_err());
+        assert!(spdx_zk::prove_spdx_zk(&witness, &policy).is_err());
     }
 
     #[test]

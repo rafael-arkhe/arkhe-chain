@@ -498,11 +498,17 @@ impl PgProofJournal {
 
     /// Count unpublished rows currently pending in `ask_verified_outbox`.
     pub async fn pending_outbox_count(&self) -> Result<u64, String> {
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("SET LOCAL ROLE arkhe_ask_relay")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         let (count,): (i64,) =
             sqlx::query_as("SELECT COUNT(*) FROM ask_verified_outbox WHERE published_at IS NULL")
-                .fetch_one(&self.pool)
+                .fetch_one(&mut *tx)
                 .await
                 .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
         Ok(count.max(0) as u64)
     }
 
@@ -515,11 +521,19 @@ impl PgProofJournal {
     ) -> Result<Option<AskAnchorCustodyProof>, String> {
         let event = VerifiedEvent::new(proof.clone());
         event.envelope()?;
+        if event.proof.tenant_id.trim().is_empty() {
+            return Err("tenant_id is required".into());
+        }
         let payload = serde_json::to_value(&event).map_err(|e| e.to_string())?;
         let trace_ctx =
             serde_json::to_value(crate::telemetry::capture_context()).map_err(|e| e.to_string())?;
 
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(&event.proof.tenant_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         let outbox_res = sqlx::query(
             "INSERT INTO ask_verified_outbox(event_id,tenant_id,payload,trace_context)
             VALUES($1,$2,$3,$4) ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id
@@ -636,12 +650,20 @@ impl PgProofJournal {
     pub async fn enqueue_with_receipt(&self, event: &VerifiedEvent) -> Result<(), String> {
         let policy_digest = self.custody.as_ref().map(|c| c.policy_digest);
         let envelope = event.envelope_with_policy(policy_digest)?;
+        if event.proof.tenant_id.trim().is_empty() {
+            return Err("tenant_id is required".into());
+        }
         let payload = serde_json::to_value(event).map_err(|e| e.to_string())?;
         let envelope_json = serde_json::to_value(&envelope).map_err(|e| e.to_string())?;
         let trace_ctx =
             serde_json::to_value(crate::telemetry::capture_context()).map_err(|e| e.to_string())?;
 
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(&event.proof.tenant_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         let outbox_res = sqlx::query(
             "INSERT INTO ask_verified_outbox(event_id,tenant_id,payload,trace_context)
              VALUES($1,$2,$3,$4) ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id
@@ -1057,10 +1079,17 @@ pub async fn run_outbox_worker<D: OutboxWorkerDriver>(
 }
 #[async_trait]
 impl ProofJournal for PgProofJournal {
-    async fn record(&self, proof: &CitationProof) -> Result<String, String> {
+    async fn record(&self, proof: &CitationProof) -> Result<(), String> {
         let event = VerifiedEvent::deterministic(proof.clone());
         self.enqueue_with_receipt(&event).await?;
-        Ok(event.event_id)
+        Ok(())
+    }
+
+    async fn record_with_custody(
+        &self,
+        proof: &CitationProof,
+    ) -> Result<Option<AskAnchorCustodyProof>, String> {
+        self.record_and_seal(proof).await
     }
 }
 
@@ -1087,6 +1116,15 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
             Option<i64>,
             Option<String>,
         );
+        if tenant_id.trim().is_empty() {
+            return Err("tenant_id is required".into());
+        }
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         let row: Option<Row> = sqlx::query_as(
             "SELECT r.receipt_id, r.tenant_id, r.status, r.record_digest_hex, r.envelope, \
                     r.batch_id, r.leaf_index, r.leaf_count, r.mmr_inclusion_steps, \
@@ -1098,9 +1136,10 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         )
         .bind(tenant_id)
         .bind(receipt_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
 
         let Some((
             receipt_id,
@@ -1336,13 +1375,6 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
 
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
-    }
-
-    async fn record_with_custody(
-        &self,
-        proof: &CitationProof,
-    ) -> Result<Option<AskAnchorCustodyProof>, String> {
-        self.record_and_seal(proof).await
     }
 }
 

@@ -96,9 +96,10 @@ pub use proof_verification::{
     check_shape, Groth16Verifier, RejectingVerifier, UndeployedVerifier, PHASE0_SELECTOR, SEAL_LEN,
 };
 pub use rekor_witness::{
-    build_hashedrekord_submission, hashedrekord_sha256_digest, synthetic_witness_for_digest,
-    verify_live_witness_rekor_log, verify_recorded_witness, verify_recorded_witness_rekor_log,
-    witness_from_rekor_entry_json, FileRekorWitnessStore, HttpRekorSubmitter,
+    build_hashedrekord_request, build_hashedrekord_submission, hashedrekord_sha256_digest,
+    synthetic_witness_for_digest, verify_live_witness_rekor_log, verify_recorded_witness,
+    verify_recorded_witness_rekor_log, verify_recorded_witness_with_root,
+    witness_from_rekor_entry_json, FileRekorWitnessStore, HttpRekorSubmitter, RekorEntrySigner,
     RekorInclusionWitness, RekorSubmitter, RekorWitnessStore, DEFAULT_REKOR_BASE_URL,
     DEFAULT_REKOR_ORIGIN,
 };

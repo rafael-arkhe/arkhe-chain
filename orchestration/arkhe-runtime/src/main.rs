@@ -1,18 +1,15 @@
 use arkhe_cognition_bridge::{BridgeConfig, PythonCognitionBridge};
 use arkhe_core::CanonicalEncode;
 use arkhe_kernel::{
-    AgiGateBinding, ContainmentGate, UnixSocketCapabilityChecker, kill_switch_model::EStopState,
+    kill_switch_model::EStopState, AgiGateBinding, ContainmentGate, UnixSocketCapabilityChecker,
 };
 use arkhe_runtime::{
-    Runtime,
     ap2_role_connector::{build_required_ap2_role_router_from_env, is_ap2_required_from_env},
     control_plane::{
         self, ControlPlaneAdmission, ControlPlaneEndpoint, PgBrokerDispatchEnqueue,
         load_trust_store_from_json,
     },
-    exec_dispatch::{
-        ExecAdapterCapabilityExecutor, FencedBrokerDispatchExecutor, RoutedCapabilityExecutor,
-    },
+    exec_dispatch::ExecAdapterCapabilityExecutor,
     lean_bridge::ConstitutionalLeanVerifier,
     pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
     policy::{load_capability_gate_from_env, load_runtime_policy_from_env},
@@ -23,7 +20,7 @@ use arkhe_verify_core::absence::ExpectationSpec;
 use arkhe_wormgraph::{
     absence::audit_and_record, postgres::PgWormGraph, retention::RetentionPolicy,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{env, sync::Arc};
 
 /// `audit-expectation <spec.json> [from_window]`: one audit pass. Prints the
@@ -62,18 +59,6 @@ async fn audit_expectation(path: &str, from_window: u64) -> Result<(), Box<dyn s
         })
     );
     Ok(())
-}
-
-fn env_flag_true(name: &str) -> bool {
-    env::var(name)
-        .ok()
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
 }
 
 #[tokio::main]
@@ -243,6 +228,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     #[cfg(feature = "sqlite-activation")]
+    let mut mounted_swap_state: Option<
+        Arc<arkhe_runtime::solana_swap_gateway::SolanaSwapGatewayState>,
+    > = None;
+    #[cfg(feature = "sqlite-activation")]
     let app = match arkhe_runtime::solana_swap_gateway::build_router_from_env(&api_token_for_mount)
         .map_err(std::io::Error::other)?
     {
@@ -251,11 +240,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 policy_digest = %swap_state.policy_digest_hex(),
                 "mounted /v1/solana/swap/* gateway"
             );
+            mounted_swap_state = Some(swap_state);
             app.merge(swap_router)
         }
         None => app,
     };
 
+    #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
+    let mut mounted_gov_state: Option<
+        Arc<arkhe_runtime::governed_gateway::GovernedGatewayState>,
+    > = None;
+    #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
+    let mut mirror_worker: Option<tokio::task::JoinHandle<()>> = None;
     #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
     let app = match arkhe_runtime::governed_gateway::build_router_from_env(
         &api_token_for_mount,
@@ -269,8 +265,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 kill_switch_engaged = gov_state.is_kill_switch_engaged().unwrap_or(true),
                 "Mounted /v1/governed/* single-node SQLite gateway (OS process isolation remains a deployment obligation)"
             );
-            let _mirror_worker =
-                arkhe_runtime::governed_gateway::spawn_mirror_replay_worker(Arc::clone(&gov_state));
+            mirror_worker = Some(arkhe_runtime::governed_gateway::spawn_mirror_replay_worker(
+                Arc::clone(&gov_state),
+            ));
+            mounted_gov_state = Some(gov_state);
             app.merge(gov_router)
         }
         None => app,

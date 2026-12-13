@@ -175,6 +175,79 @@ pub fn verify_live_witness_rekor_log(
     Ok(())
 }
 
+/// Verify a [`RekorInclusionWitness`] against a custom Sigstore `trusted_root.json`
+/// (useful for private Rekor shards or deterministic integration tests).
+pub fn verify_recorded_witness_with_root(
+    bundle_digest: &[u8; 32],
+    witness: &RekorInclusionWitness,
+    trusted_root_json: &str,
+) -> Result<(), ChainError> {
+    if &witness.anchored_digest != bundle_digest {
+        return Err(ChainError::ExternalAnchorRekor("digest"));
+    }
+    if witness.tree_size == 0 || witness.log_index >= witness.tree_size {
+        return Err(ChainError::ExternalAnchorRekor("index"));
+    }
+    verify_checkpoint_envelope(
+        &witness.checkpoint_envelope,
+        &witness.log_origin,
+        witness.tree_size,
+        &witness.root_hash,
+    )?;
+    if witness.root_hash != decode_checkpoint_root(&witness.checkpoint_envelope)? {
+        return Err(ChainError::ExternalAnchorRekor("checkpoint"));
+    }
+    let leaf_hash = hash_leaf(&witness.leaf_body);
+    if !verify_inclusion_proof(
+        &leaf_hash,
+        witness.log_index,
+        witness.tree_size,
+        &witness.sibling_hashes,
+        &witness.root_hash,
+    ) {
+        return Err(ChainError::ExternalAnchorRekor("inclusion"));
+    }
+    crate::rekor_trust::verify_witness_log_signatures_with_root(witness, trusted_root_json)?;
+    Ok(())
+}
+
+/// Signer boundary for producing Rekor `hashedrekord` entry signatures over a
+/// 32-byte SHA-256 artifact digest. Never receives raw queries, answers, or chunks.
+pub trait RekorEntrySigner: Send + Sync {
+    /// Sign `artifact_sha256` and return `(signature_der_b64, public_key_pem_b64)`.
+    fn sign_hashedrekord_digest(
+        &self,
+        artifact_sha256: &[u8; 32],
+    ) -> Result<(String, String), ChainError>;
+}
+
+/// Build the canonical Rekor `hashedrekord` v0.0.1 JSON submission payload.
+/// Only the 32-byte SHA-256 digest (never raw application content) is included.
+pub fn build_hashedrekord_request(
+    artifact_sha256: &[u8; 32],
+    signature_b64: &str,
+    public_key_pem_b64: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "apiVersion": "0.0.1",
+        "kind": "hashedrekord",
+        "spec": {
+            "data": {
+                "hash": {
+                    "algorithm": "sha256",
+                    "value": hex::encode(artifact_sha256)
+                }
+            },
+            "signature": {
+                "content": signature_b64,
+                "publicKey": {
+                    "content": public_key_pem_b64
+                }
+            }
+        }
+    })
+}
+
 /// Build a Rekor `hashedrekord` v0.0.1 submission body containing ONLY the
 /// 32-byte SHA-256 checkpoint digest, its DER ECDSA P-256 prehash signature,
 /// and the PEM-encoded SPKI public key. Never transmits raw user data.
@@ -287,16 +360,38 @@ pub trait RekorSubmitter: Send + Sync {
 /// handles `409 Conflict` idempotent lookups via `Location`, verifies the
 /// returned inclusion proof and checkpoint/SET signatures offline against the
 /// pinned Sigstore `TrustedRoot`, and optionally persists the verified witness.
+#[derive(Clone)]
 pub struct HttpRekorSubmitter {
-    base_url: String,
-    log_origin: String,
-    signing_key: SigningKey,
+    pub base_url: String,
+    pub log_origin: String,
+    pub auth: Option<crate::ethereum::RpcAuth>,
+    pub custom_root_ca_pem: Option<Vec<u8>>,
+    pub custom_trusted_root_json: Option<String>,
+    signing_key: Option<SigningKey>,
     client: reqwest::Client,
     store: Option<Arc<dyn RekorWitnessStore>>,
 }
 
 impl HttpRekorSubmitter {
-    pub fn new(
+    pub fn new(base_url: impl Into<String>, log_origin: impl Into<String>) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            log_origin: log_origin.into(),
+            auth: None,
+            custom_root_ca_pem: None,
+            custom_trusted_root_json: None,
+            signing_key: None,
+            client,
+            store: None,
+        }
+    }
+
+    /// Construct a submitter with an in-memory P-256 signing key.
+    pub fn with_signing_key(
         base_url: impl Into<String>,
         log_origin: impl Into<String>,
         signing_key: SigningKey,
@@ -308,7 +403,10 @@ impl HttpRekorSubmitter {
         Ok(Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             log_origin: log_origin.into(),
-            signing_key,
+            auth: None,
+            custom_root_ca_pem: None,
+            custom_trusted_root_json: None,
+            signing_key: Some(signing_key),
             client,
             store: None,
         })
@@ -322,7 +420,12 @@ impl HttpRekorSubmitter {
     ) -> Result<Self, ChainError> {
         let signing_key = SigningKey::from_slice(secret_bytes)
             .map_err(|_| ChainError::ExternalAnchorRekor("signing-key"))?;
-        Self::new(base_url, log_origin, signing_key)
+        Self::with_signing_key(base_url, log_origin, signing_key)
+    }
+
+    pub fn with_trusted_root_json(mut self, trusted_root_json: impl Into<String>) -> Self {
+        self.custom_trusted_root_json = Some(trusted_root_json.into());
+        self
     }
 
     pub fn with_store(mut self, store: Arc<dyn RekorWitnessStore>) -> Self {
@@ -335,11 +438,52 @@ impl HttpRekorSubmitter {
         self
     }
 
+    /// Submit a `hashedrekord` entry committing `bundle_digest` (hashed with SHA-256 as the
+    /// Rekor artifact hash), parse the returned [`RekorInclusionWitness`], and verify its
+    /// Merkle inclusion proof, checkpoint signature, SET signature, and `hashedrekord` binding.
+    pub fn submit_hashedrekord(
+        &self,
+        bundle_digest: &[u8; 32],
+        signer: &dyn RekorEntrySigner,
+    ) -> Result<RekorInclusionWitness, ChainError> {
+        use sha2::{Digest, Sha256};
+        let artifact_sha256: [u8; 32] = Sha256::digest(bundle_digest).into();
+        let (sig_b64, pub_pem_b64) = signer.sign_hashedrekord_digest(&artifact_sha256)?;
+        let req_body = build_hashedrekord_request(&artifact_sha256, &sig_b64, &pub_pem_b64);
+        let endpoint = format!("{}/api/v1/log/entries", self.base_url);
+        let raw_resp = crate::ethereum::post_json_with_config(
+            &endpoint,
+            &req_body.to_string(),
+            self.auth.as_ref(),
+            self.custom_root_ca_pem.as_deref(),
+        )?;
+        let witness = witness_from_rekor_entry_json(
+            bundle_digest,
+            &self.base_url,
+            &self.log_origin,
+            raw_resp.as_bytes(),
+        )?;
+        let embedded_sha256 = hashedrekord_sha256_digest(&witness.leaf_body)?;
+        if embedded_sha256 != artifact_sha256 {
+            return Err(ChainError::ExternalAnchorRekor("body"));
+        }
+        if let Some(ref custom_root) = self.custom_trusted_root_json {
+            verify_recorded_witness_with_root(bundle_digest, &witness, custom_root)?;
+        } else {
+            verify_recorded_witness(bundle_digest, &witness)?;
+        }
+        Ok(witness)
+    }
+
     pub async fn submit_checkpoint_digest(
         &self,
         digest: &[u8; 32],
     ) -> Result<RekorInclusionWitness, ChainError> {
-        let payload = build_hashedrekord_submission(digest, &self.signing_key)?;
+        let signing_key = self
+            .signing_key
+            .as_ref()
+            .ok_or(ChainError::ExternalAnchorRekor("signing-key"))?;
+        let payload = build_hashedrekord_submission(digest, signing_key)?;
         let entries_url = format!("{}/api/v1/log/entries", self.base_url);
         let resp = self
             .client

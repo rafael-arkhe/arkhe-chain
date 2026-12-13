@@ -52,6 +52,7 @@ members = [
   "storage/sql/crates/arkhe-sql",
   "storage/sql/crates/arkhe-sql-migrate",
   # Verification
+  "verification/crates/arkhe-spdx-eval",
   "verification/crates/arkhe-verify-core",
   "verification/crates/arkhe-verify-cli",
   "verification/crates/arkhe-verify-wasm",
@@ -151,3 +152,17 @@ wasmi = "=0.40.0"
 # this. Optimizing only this dependency keeps debug assertions everywhere else.
 [profile.dev.package.curve25519-dalek]
 opt-level = 3
+[profile.dev.package.risc0-core]
+opt-level = 3
+[profile.dev.package.risc0-zkp]
+opt-level = 3
+[profile.dev.package.risc0-circuit-rv32im]
+opt-level = 2
+[profile.dev.package.risc0-circuit-rv32im-sys]
+opt-level = 2
+[profile.dev.package.risc0-circuit-recursion]
+opt-level = 2
+[profile.dev.package.risc0-circuit-recursion-sys]
+opt-level = 2
+[profile.dev.package.risc0-zkvm]
+opt-level = 2

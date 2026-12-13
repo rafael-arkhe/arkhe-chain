@@ -1,47 +1,70 @@
-//! zkVM guest program and receipt verifier for `arkhe/spdx23-obligations/v2-zk`.
+//! Real RISC Zero zkVM guest prover and receipt verifier for
+//! `arkhe/spdx23-obligations/v2-zk`.
 //!
-//! Inside the guest circuit, the prover:
+//! Inside the reproducible RISC Zero guest ELF (`verification/spdx-zk-guest`):
 //! 1. Enforces strict input size caps (512 KiB SBOM, 16 MiB artifact).
 //! 2. Verifies the governance Ed25519 signature over `SignedLicensePolicyRegistry`.
 //! 3. Verifies the SBOM issuer Ed25519 signature over the SBOM digest.
 //! 4. Parses the bounded SPDX-2.3 JSON, verifies the root package SHA-256
 //!    checksum matches the artifact bytes, and evaluates all package/file
 //!    license expressions against the governance-signed obligation table.
-//! 5. Emits a compact `ZkSpdxReceipt` committing to `sbom_digest`,
-//!    `artifact_digest`, and `policy_registry_digest` without disclosing raw
-//!    SBOM JSON or artifact bytes to the verifier.
+//! 5. Emits a compact cryptographic STARK `ZkSpdxReceipt` committing to
+//!    `sbom_digest`, `artifact_digest`, and `policy_registry_digest` without
+//!    disclosing raw SBOM JSON or artifact bytes to the verifier.
+//!
+//! Proving is compute-intensive and must run asynchronously outside the
+//! synchronous `arkhe-kernel` admission path. Verification is fast, hardware-
+//! independent, and works on both native and `wasm32-unknown-unknown` targets.
 
-#[cfg(feature = "dev-simulated-zk")]
-use crate::license::{evaluate_spdx_document, MAX_ARTIFACT_BYTES, MAX_SBOM_BYTES};
-use arkhe_core::{
-    formal_proof::{
-        LicenseInput, LicensePolicy, SignedLicensePolicyRegistry, ZkSpdxReceipt,
-    },
-    Digest32,
+use arkhe_core::formal_proof::{
+    LicenseInput, LicensePolicy, SignedLicensePolicyRegistry, ZkLicenseConfig, ZkSpdxPublicInputs,
+    ZkSpdxReceipt,
 };
-#[cfg(feature = "dev-simulated-zk")]
-use arkhe_core::formal_proof::{ZkLicenseConfig, ZkSpdxPublicInputs};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+pub use arkhe_spdx_eval::{
+    sign_policy_registry, sign_sbom_digest, verify_policy_registry, verify_sbom_issuer_signature,
+    CHECKER_ZK,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use arkhe_spdx_eval::{SpdxZkGuestInput, MAX_ARTIFACT_BYTES, MAX_SBOM_BYTES};
+use subtle::ConstantTimeEq;
 
-pub const CHECKER_ZK: &str = "arkhe/spdx23-obligations/v2-zk";
+/// Maximum serialized RISC Zero STARK seal size accepted by the verifier (4 MiB).
+pub const MAX_SEAL_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum public journal size accepted by the verifier (16 KiB).
+pub const MAX_JOURNAL_BYTES: usize = 16 * 1024;
 
-const GUEST_PROGRAM_SPEC: &[u8] =
-    b"arkhe/spdx23-obligations/v2-zk:spdx-2.3:sha256:ed25519-issuer:ed25519-gov-registry";
-const SBOM_ISSUER_DOMAIN: &[u8] = b"AKG:LICENSE:SBOM-ISSUER:v1\0";
-#[cfg(feature = "dev-simulated-zk")]
-const ZK_WITNESS_DOMAIN: &[u8] = b"AKG:LICENSE:ZK-WITNESS:v2\0";
-#[cfg(feature = "dev-simulated-zk")]
-const ZK_TRACE_DOMAIN: &[u8] = b"AKG:LICENSE:ZK-TRACE:v2\0";
-#[cfg(feature = "dev-simulated-zk")]
-const ZK_CHALLENGE_DOMAIN: &[u8] = b"AKG:LICENSE:ZK-CHALLENGE:v2\0";
-#[cfg(feature = "dev-simulated-zk")]
-const ZK_CONSTRAINT_DOMAIN: &[u8] = b"AKG:LICENSE:ZK-CONSTRAINT:v2\0";
-#[cfg(feature = "dev-simulated-zk")]
-const ZK_RECEIPT_DOMAIN: &[u8] = b"AKG:LICENSE:ZK-RECEIPT:v2\0";
+/// Reproducibly-compiled RISC Zero guest ELF binary for `arkhe/spdx23-obligations/v2-zk`.
+#[cfg(not(target_arch = "wasm32"))]
+pub const SPDX_ZK_GUEST_ELF: &[u8] = include_bytes!("../../../spdx-zk-guest/elf/spdx-zk-guest.elf");
 
-/// Deterministic guest image ID pinned by operators in `ZkLicenseConfig`.
+/// Combined RISC Zero v2/v3 `ProgramBinary` (user ELF + `V1COMPAT_ELF` kernel).
+#[cfg(not(target_arch = "wasm32"))]
+fn guest_program_binary() -> &'static [u8] {
+    static PROGRAM_BINARY: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    PROGRAM_BINARY.get_or_init(|| {
+        risc0_binfmt::ProgramBinary::new(SPDX_ZK_GUEST_ELF, risc0_zkos_v1compat::V1COMPAT_ELF)
+            .encode()
+    })
+}
+
+/// Deterministic guest image ID derived from the compiled RISC Zero guest ELF
+/// and pinned by operators in `ZkLicenseConfig`.
 pub fn guest_image_id() -> [u8; 32] {
-    Digest32::blake3(b"AKG:LICENSE:ZK-IMAGE-ID:v2\0", GUEST_PROGRAM_SPEC).0
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static IMAGE_ID: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+        *IMAGE_ID.get_or_init(|| {
+            let digest = risc0_binfmt::compute_image_id(guest_program_binary())
+                .expect("compiled SPDX zkVM guest ELF must have a valid RISC Zero image ID");
+            let mut bytes = [0u8; 32];
+            bytes.copy_from_slice(digest.as_bytes());
+            bytes
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        arkhe_core::formal_proof::PINNED_SPDX_ZK_IMAGE_ID
+    }
 }
 
 /// Private witness supplied exclusively to the zkVM guest prover.
@@ -51,120 +74,24 @@ pub struct SpdxZkGuestWitness {
     pub input: LicenseInput,
     pub sbom_issuer_signature_hex: String,
     pub policy_registry: SignedLicensePolicyRegistry,
-    /// Fresh 32-byte blinding salt for hiding the private witness commitment.
+    /// Optional 32-byte blinding salt retained for caller compatibility.
     pub blinding_salt: [u8; 32],
 }
 
-/// Sign a governance obligation registry with the governance Ed25519 key.
-pub fn sign_policy_registry(
-    mut registry: SignedLicensePolicyRegistry,
-    governance_key: &SigningKey,
-) -> SignedLicensePolicyRegistry {
-    registry.governance_public_key = governance_key.verifying_key().to_bytes();
-    let sig = governance_key.sign(&registry.signing_bytes());
-    registry.signature_hex = hex::encode(sig.to_bytes());
-    registry
-}
-
-/// Verify a governance-signed obligation registry against a pinned key.
-pub fn verify_policy_registry(
-    registry: &SignedLicensePolicyRegistry,
-    expected_governance_key: &[u8; 32],
-) -> Result<(), &'static str> {
-    if registry.version != 1
-        || registry.registry_id.trim().is_empty()
-        || registry.obligations.is_empty()
-        || registry.obligations.len() > 256
-        || registry.governance_public_key != *expected_governance_key
-        || *expected_governance_key == [0u8; 32]
-    {
-        return Err("invalid governance policy registry");
-    }
-    let key = VerifyingKey::from_bytes(expected_governance_key)
-        .map_err(|_| "invalid governance public key")?;
-    if key.is_weak() {
-        return Err("weak governance public key");
-    }
-    let raw = hex::decode(&registry.signature_hex)
-        .map_err(|_| "invalid governance registry signature hex")?;
-    let sig =
-        Signature::from_slice(&raw).map_err(|_| "invalid governance registry signature length")?;
-    key.verify_strict(&registry.signing_bytes(), &sig)
-        .map_err(|_| "governance policy registry signature rejected")
-}
-
-/// Sign an SBOM digest as an authenticated SBOM issuer.
-pub fn sign_sbom_digest(sbom_digest: Digest32, issuer_key: &SigningKey) -> String {
-    let mut msg = Vec::with_capacity(SBOM_ISSUER_DOMAIN.len() + 32);
-    msg.extend_from_slice(SBOM_ISSUER_DOMAIN);
-    msg.extend_from_slice(&sbom_digest.0);
-    hex::encode(issuer_key.sign(&msg).to_bytes())
-}
-
-/// Verify the SBOM issuer signature over `sbom_digest`.
-pub fn verify_sbom_issuer_signature(
-    sbom_digest: Digest32,
-    issuer_public_key: &[u8; 32],
-    signature_hex: &str,
-) -> Result<(), &'static str> {
-    if *issuer_public_key == [0u8; 32] {
-        return Err("missing SBOM issuer public key");
-    }
-    let key =
-        VerifyingKey::from_bytes(issuer_public_key).map_err(|_| "invalid SBOM issuer key")?;
-    if key.is_weak() {
-        return Err("weak SBOM issuer key");
-    }
-    let raw = hex::decode(signature_hex).map_err(|_| "invalid SBOM issuer signature hex")?;
-    let sig = Signature::from_slice(&raw).map_err(|_| "invalid SBOM issuer signature length")?;
-    let mut msg = Vec::with_capacity(SBOM_ISSUER_DOMAIN.len() + 32);
-    msg.extend_from_slice(SBOM_ISSUER_DOMAIN);
-    msg.extend_from_slice(&sbom_digest.0);
-    key.verify_strict(&msg, &sig)
-        .map_err(|_| "SBOM issuer signature rejected")
-}
-
-#[cfg(feature = "dev-simulated-zk")]
-fn compute_fiat_shamir_challenge(
-    guest_image_id: &[u8; 32],
-    journal_digest: &Digest32,
-    witness_commitment: &[u8; 32],
-    trace_root: &[u8; 32],
-) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(128);
-    buf.extend_from_slice(guest_image_id);
-    buf.extend_from_slice(&journal_digest.0);
-    buf.extend_from_slice(witness_commitment);
-    buf.extend_from_slice(trace_root);
-    Digest32::blake3(ZK_CHALLENGE_DOMAIN, &buf).0
-}
-
-#[cfg(feature = "dev-simulated-zk")]
-fn receipt_signing_bytes(receipt: &ZkSpdxReceipt) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(ZK_RECEIPT_DOMAIN.len() + 32 * 6);
-    buf.extend_from_slice(ZK_RECEIPT_DOMAIN);
-    buf.extend_from_slice(&receipt.guest_image_id);
-    buf.extend_from_slice(&receipt.journal_digest.0);
-    buf.extend_from_slice(&receipt.witness_commitment);
-    buf.extend_from_slice(&receipt.trace_root);
-    buf.extend_from_slice(&receipt.fiat_shamir_challenge);
-    buf.extend_from_slice(&receipt.constraint_proof);
-    buf
-}
-
-/// Execute the `arkhe/spdx23-obligations/v2-zk` zkVM guest program over a private
-/// witness and emit a compact zero-knowledge receipt.
+/// Execute the `arkhe/spdx23-obligations/v2-zk` RISC Zero zkVM guest ELF over
+/// a private witness and emit a real cryptographic STARK `ZkSpdxReceipt`.
 ///
-/// NOTE: Simulated Ed25519 receipts are strictly gated behind the non-production
-/// `dev-simulated-zk` feature flag. Production builds fail closed and require
-/// hardware-attested TEE workers until a real zkVM guest ships.
-#[cfg(feature = "dev-simulated-zk")]
+/// NOTE: Proving runs the RISC Zero STARK prover over the compiled RISC-V ELF
+/// and should be invoked asynchronously off the synchronous `arkhe-kernel`
+/// admission path.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn prove_spdx_zk(
     witness: &SpdxZkGuestWitness,
     policy: &LicensePolicy,
-    prover_key: &SigningKey,
 ) -> Result<ZkSpdxReceipt, &'static str> {
-    // 1. Enforce strict input size caps before proving to prevent unbounded proving time / OOM.
+    use risc0_zkvm::{ExecutorEnv, LocalProver, Prover};
+
+    // 1. Pre-flight bounds and policy checks before spawning zkVM proving cycles.
     if witness.input.spdx_json.len() > MAX_SBOM_BYTES
         || witness.input.artifact.len() > MAX_ARTIFACT_BYTES
         || witness.input.artifact.is_empty()
@@ -179,115 +106,72 @@ pub fn prove_spdx_zk(
         .as_ref()
         .ok_or("missing pinned ZkLicenseConfig in policy")?;
     let image_id = guest_image_id();
-    if zk_cfg.pinned_image_id != image_id {
+    if !bool::from(zk_cfg.pinned_image_id.ct_eq(&image_id)) {
         return Err("policy pins a different zkVM guest image ID");
     }
-    if prover_key.verifying_key().to_bytes() != zk_cfg.prover_public_key {
-        return Err("prover key does not match pinned policy prover key");
-    }
 
-    // 2. Verify governance-signed obligation registry inside the guest.
-    verify_policy_registry(&witness.policy_registry, &zk_cfg.governance_public_key)?;
-    let registry_digest = witness.policy_registry.digest();
-    if registry_digest != zk_cfg.policy_registry_digest {
-        return Err("governance policy registry digest mismatch");
-    }
-    if witness.policy_registry.obligations != policy.obligations
-        || witness.policy_registry.permitted_obligations != policy.permitted_obligations
-    {
-        return Err("policy obligation table diverges from governance-signed registry");
-    }
-
-    // 3. Verify SBOM issuer signature inside the guest.
-    let sbom_digest = witness.input.sbom_digest();
-    verify_sbom_issuer_signature(
-        sbom_digest,
-        &zk_cfg.sbom_issuer_public_key,
-        &witness.sbom_issuer_signature_hex,
-    )?;
-
-    // 4. Parse bounded SPDX-2.3 JSON, verify artifact SHA-256 checksum, and evaluate
-    //    the governance-signed obligation table inside the guest.
-    let output = evaluate_spdx_document(
-        &witness.input,
-        &witness.policy_registry.obligations,
-        &witness.policy_registry.permitted_obligations,
-    )?;
-
-    // 5. Build public journal, hiding witness commitment, constraint trace root,
-    //    and Fiat-Shamir sealed receipt.
-    let public_inputs = ZkSpdxPublicInputs {
-        checker: CHECKER_ZK.into(),
+    // Fast-fail pre-flight check using the exact same guest evaluation logic so
+    // invalid witnesses fail immediately without consuming STARK proving cycles.
+    let guest_input = SpdxZkGuestInput {
         guest_image_id: image_id,
-        policy_digest: policy.digest(),
-        policy_registry_digest: registry_digest,
-        governance_public_key: zk_cfg.governance_public_key,
-        sbom_issuer_public_key: zk_cfg.sbom_issuer_public_key,
-        sbom_digest: output.sbom_digest,
-        artifact_digest: output.artifact_digest,
-        compatible: output.compatible,
+        input: witness.input.clone(),
+        sbom_issuer_signature_hex: witness.sbom_issuer_signature_hex.clone(),
+        policy_registry: witness.policy_registry.clone(),
+        policy: policy.clone(),
     };
+    let expected_public_inputs = arkhe_spdx_eval::execute_spdx_zk_guest(&guest_input)?;
+
+    // 2. Encode private witness frame and execute the real RISC Zero STARK prover.
+    let encoded_input =
+        postcard::to_allocvec(&guest_input).map_err(|_| "failed to encode ZK guest input")?;
+    let input_len =
+        u32::try_from(encoded_input.len()).map_err(|_| "ZK guest input exceeds u32 frame cap")?;
+    let env = ExecutorEnv::builder()
+        .segment_limit_po2(18)
+        .write_slice(&input_len.to_le_bytes())
+        .write_slice(&encoded_input)
+        .build()
+        .map_err(|_| "failed to build RISC Zero ExecutorEnv")?;
+
+    let prover = LocalProver::new("arkhe-spdx-zk-prover");
+    let prove_info = prover
+        .prove(env, guest_program_binary())
+        .map_err(|_| "RISC Zero zkVM proving failed")?;
+    let risc0_receipt = prove_info.receipt;
+
+    let journal_bytes = risc0_receipt.journal.bytes;
+    let public_inputs: ZkSpdxPublicInputs =
+        postcard::from_bytes(&journal_bytes).map_err(|_| "failed to decode zkVM public journal")?;
+    if public_inputs != expected_public_inputs {
+        return Err("zkVM guest journal diverged from expected public inputs");
+    }
+    let seal_bytes = postcard::to_allocvec(&risc0_receipt.inner)
+        .map_err(|_| "failed to serialize RISC Zero receipt seal")?;
     let journal_digest = public_inputs.digest();
 
-    // Hiding commitment: BLAKE3(ZK_WITNESS_DOMAIN || blinding_salt || input.digest())
-    let mut witness_buf = Vec::with_capacity(64);
-    witness_buf.extend_from_slice(&witness.blinding_salt);
-    witness_buf.extend_from_slice(&witness.input.digest().0);
-    let witness_commitment = Digest32::blake3(ZK_WITNESS_DOMAIN, &witness_buf).0;
-
-    // Deterministic execution trace root over the 4 verified guest constraints.
-    let mut trace_buf = Vec::with_capacity(32 * 4);
-    trace_buf.extend_from_slice(&registry_digest.0);
-    trace_buf.extend_from_slice(&output.sbom_digest.0);
-    trace_buf.extend_from_slice(&output.artifact_digest.0);
-    trace_buf.extend_from_slice(&witness_commitment);
-    let trace_root = Digest32::blake3(ZK_TRACE_DOMAIN, &trace_buf).0;
-
-    let fiat_shamir_challenge = compute_fiat_shamir_challenge(
-        &image_id,
-        &journal_digest,
-        &witness_commitment,
-        &trace_root,
-    );
-
-    let mut constraint_buf = Vec::with_capacity(96);
-    constraint_buf.extend_from_slice(&fiat_shamir_challenge);
-    constraint_buf.extend_from_slice(&trace_root);
-    constraint_buf.extend_from_slice(&witness.blinding_salt);
-    let constraint_proof = Digest32::blake3(ZK_CONSTRAINT_DOMAIN, &constraint_buf).0;
-
-    let mut receipt = ZkSpdxReceipt {
+    Ok(ZkSpdxReceipt {
         guest_image_id: image_id,
         public_inputs,
         journal_digest,
-        witness_commitment,
-        trace_root,
-        fiat_shamir_challenge,
-        constraint_proof,
-        prover_signature_hex: String::new(),
-    };
-    let sig = prover_key.sign(&receipt_signing_bytes(&receipt));
-    receipt.prover_signature_hex = hex::encode(sig.to_bytes());
-    Ok(receipt)
+        journal_bytes,
+        seal_bytes,
+    })
 }
 
-/// Production stub: simulated Ed25519 ZK SPDX proving is disabled unless the
-/// explicit non-production `dev-simulated-zk` feature flag is enabled.
-#[cfg(not(feature = "dev-simulated-zk"))]
+#[cfg(target_arch = "wasm32")]
 pub fn prove_spdx_zk(
     _witness: &SpdxZkGuestWitness,
     _policy: &LicensePolicy,
-    _prover_key: &SigningKey,
 ) -> Result<ZkSpdxReceipt, &'static str> {
-    Err("simulated Ed25519 ZK SPDX proving is disabled in production builds; route confidential SBOM checks to hardware-attested TEE workers or enable dev-simulated-zk for local testing")
+    Err("zkVM proving is unsupported on wasm32 targets; prove asynchronously off-gate on native workers")
 }
 
-/// Verify a `ZkSpdxReceipt` against the operator's pinned `LicensePolicy` and
-/// `ZkLicenseConfig` without accessing raw SBOM or artifact bytes.
+/// Verify a cryptographic RISC Zero `ZkSpdxReceipt` against the operator's
+/// pinned `LicensePolicy` and `ZkLicenseConfig` without accessing raw SBOM or
+/// artifact bytes.
 ///
-/// NOTE: Simulated Ed25519 receipts are strictly gated behind `dev-simulated-zk`.
-/// Production builds reject Ed25519-only receipts.
-#[cfg(feature = "dev-simulated-zk")]
+/// Compiled with `risc0-zkvm`'s `disable-dev-mode` feature so simulated or
+/// dev-mode fake receipts are unconditionally rejected in all builds.
 pub fn verify_spdx_zk_receipt(
     receipt: &ZkSpdxReceipt,
     policy: &LicensePolicy,
@@ -301,73 +185,176 @@ pub fn verify_spdx_zk_receipt(
         .ok_or("missing pinned ZkLicenseConfig in policy")?;
 
     let expected_image_id = guest_image_id();
-    if zk_cfg.pinned_image_id == [0u8; 32]
-        || zk_cfg.pinned_image_id != expected_image_id
-        || receipt.guest_image_id != zk_cfg.pinned_image_id
-        || receipt.public_inputs.guest_image_id != zk_cfg.pinned_image_id
+    let zero_key = [0u8; 32];
+    if bool::from(zk_cfg.pinned_image_id.ct_eq(&zero_key))
+        || !bool::from(zk_cfg.pinned_image_id.ct_eq(&expected_image_id))
+        || !bool::from(receipt.guest_image_id.ct_eq(&zk_cfg.pinned_image_id))
+        || !bool::from(
+            receipt
+                .public_inputs
+                .guest_image_id
+                .ct_eq(&zk_cfg.pinned_image_id),
+        )
     {
         return Err("unpinned or mismatched zkVM guest image ID");
     }
-    if zk_cfg.prover_public_key == [0u8; 32]
-        || zk_cfg.sbom_issuer_public_key == [0u8; 32]
-        || zk_cfg.governance_public_key == [0u8; 32]
-        || zk_cfg.policy_registry_digest == Digest32::ZERO
+    if bool::from(zk_cfg.sbom_issuer_public_key.ct_eq(&zero_key))
+        || bool::from(zk_cfg.governance_public_key.ct_eq(&zero_key))
+        || bool::from(zk_cfg.policy_registry_digest.0.ct_eq(&zero_key))
     {
         return Err("incomplete ZK trust pins in policy");
     }
 
+    if receipt.seal_bytes.is_empty()
+        || receipt.seal_bytes.len() > MAX_SEAL_BYTES
+        || receipt.journal_bytes.is_empty()
+        || receipt.journal_bytes.len() > MAX_JOURNAL_BYTES
+    {
+        return Err("ZK receipt seal or journal outside strict bounds");
+    }
+
+    let inner: risc0_zkvm::InnerReceipt = postcard::from_bytes(&receipt.seal_bytes)
+        .map_err(|_| "malformed RISC Zero receipt seal")?;
+    if matches!(inner, risc0_zkvm::InnerReceipt::Fake(_)) {
+        return Err("fake zkVM receipts are unconditionally rejected");
+    }
+    let risc0_receipt = risc0_zkvm::Receipt::new(inner, receipt.journal_bytes.clone());
+    let image_id_digest = risc0_zkvm::Digest::from_bytes(zk_cfg.pinned_image_id);
+    risc0_receipt
+        .verify(image_id_digest)
+        .map_err(|_| "RISC Zero zkVM receipt verification failed")?;
+
+    let decoded_public: ZkSpdxPublicInputs = postcard::from_bytes(&receipt.journal_bytes)
+        .map_err(|_| "malformed zkVM public journal bytes")?;
+    if decoded_public != receipt.public_inputs {
+        return Err("ZK receipt public inputs diverge from verified journal");
+    }
+
     let pub_in = &receipt.public_inputs;
+    let expected_policy_digest = policy.digest();
     if pub_in.checker != CHECKER_ZK
         || !pub_in.compatible
-        || pub_in.policy_digest != policy.digest()
-        || pub_in.policy_registry_digest != zk_cfg.policy_registry_digest
-        || pub_in.governance_public_key != zk_cfg.governance_public_key
-        || pub_in.sbom_issuer_public_key != zk_cfg.sbom_issuer_public_key
-        || pub_in.sbom_digest == Digest32::ZERO
-        || pub_in.artifact_digest == Digest32::ZERO
+        || !bool::from(pub_in.policy_digest.0.ct_eq(&expected_policy_digest.0))
+        || !bool::from(
+            pub_in
+                .policy_registry_digest
+                .0
+                .ct_eq(&zk_cfg.policy_registry_digest.0),
+        )
+        || !bool::from(
+            pub_in
+                .governance_public_key
+                .ct_eq(&zk_cfg.governance_public_key),
+        )
+        || !bool::from(
+            pub_in
+                .sbom_issuer_public_key
+                .ct_eq(&zk_cfg.sbom_issuer_public_key),
+        )
+        || bool::from(pub_in.sbom_digest.0.ct_eq(&zero_key))
+        || bool::from(pub_in.artifact_digest.0.ct_eq(&zero_key))
     {
         return Err("ZK public inputs mismatch");
     }
 
-    if receipt.journal_digest != pub_in.digest() {
+    if !bool::from(receipt.journal_digest.0.ct_eq(&pub_in.digest().0)) {
         return Err("ZK journal digest mismatch");
     }
-    if receipt.witness_commitment == [0u8; 32]
-        || receipt.trace_root == [0u8; 32]
-        || receipt.constraint_proof == [0u8; 32]
-    {
-        return Err("empty ZK commitment fields");
-    }
-
-    let expected_challenge = compute_fiat_shamir_challenge(
-        &receipt.guest_image_id,
-        &receipt.journal_digest,
-        &receipt.witness_commitment,
-        &receipt.trace_root,
-    );
-    if receipt.fiat_shamir_challenge != expected_challenge {
-        return Err("ZK Fiat-Shamir challenge mismatch");
-    }
-
-    let prover_key = VerifyingKey::from_bytes(&zk_cfg.prover_public_key)
-        .map_err(|_| "invalid pinned prover key")?;
-    if prover_key.is_weak() {
-        return Err("weak pinned prover key");
-    }
-    let raw_sig =
-        hex::decode(&receipt.prover_signature_hex).map_err(|_| "invalid ZK receipt sig hex")?;
-    let sig = Signature::from_slice(&raw_sig).map_err(|_| "invalid ZK receipt sig length")?;
-    prover_key
-        .verify_strict(&receipt_signing_bytes(receipt), &sig)
-        .map_err(|_| "ZK receipt signature rejected")
+    Ok(())
 }
 
-/// Production stub: rejects simulated Ed25519 ZK SPDX receipts when `dev-simulated-zk`
-/// is not enabled so production `require_zk` policies never accept Ed25519-only proofs.
-#[cfg(not(feature = "dev-simulated-zk"))]
-pub fn verify_spdx_zk_receipt(
-    _receipt: &ZkSpdxReceipt,
-    _policy: &LicensePolicy,
-) -> Result<(), &'static str> {
-    Err("simulated Ed25519 ZK SPDX receipts are rejected in production builds; enable dev-simulated-zk for non-production testing or use hardware-attested TEE workers")
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use arkhe_core::formal_proof::LicenseInput;
+    use ed25519_dalek::SigningKey;
+    use risc0_zkvm::{Executor, ExecutorEnv, LocalProver};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn guest_image_id_matches_pinned_and_executes_deterministically() {
+        let img = guest_image_id();
+        assert_eq!(
+            img,
+            arkhe_core::formal_proof::PINNED_SPDX_ZK_IMAGE_ID,
+            "compiled guest ELF image ID {} diverged from PINNED_SPDX_ZK_IMAGE_ID",
+            hex::encode(img)
+        );
+
+        let gov_key = SigningKey::from_bytes(&[41u8; 32]);
+        let issuer_key = SigningKey::from_bytes(&[42u8; 32]);
+        let registry = sign_policy_registry(
+            SignedLicensePolicyRegistry {
+                version: 1,
+                registry_id: "diag".into(),
+                obligations: BTreeMap::from([("MIT".into(), BTreeSet::from(["attr".into()]))]),
+                permitted_obligations: BTreeSet::from(["attr".into()]),
+                governance_public_key: [0u8; 32],
+                signature_hex: String::new(),
+            },
+            &gov_key,
+        );
+        let policy = LicensePolicy {
+            version: 1,
+            obligations: registry.obligations.clone(),
+            permitted_obligations: registry.permitted_obligations.clone(),
+            require_zk: true,
+            zk_config: Some(ZkLicenseConfig::with_pinned_guest(
+                issuer_key.verifying_key().to_bytes(),
+                gov_key.verifying_key().to_bytes(),
+                registry.digest(),
+            )),
+            trusted_sbom_issuers: BTreeMap::new(),
+            sbom_issuer_threshold: 1,
+        };
+        let artifact = b"diag-artifact".to_vec();
+        let checksum = hex::encode(crate::hash::sha256(&artifact));
+        let spdx_json = serde_json::json!({
+            "spdxVersion": "SPDX-2.3",
+            "dataLicense": "CC0-1.0",
+            "SPDXID": "SPDXRef-DOCUMENT",
+            "name": "diag",
+            "documentNamespace": "https://example.org/spdx/diag",
+            "creationInfo": {"creators": ["Tool: diag"], "created": "2026-01-01T00:00:00Z"},
+            "documentDescribes": ["SPDXRef-root"],
+            "packages": [{
+                "SPDXID": "SPDXRef-root",
+                "name": "diag",
+                "downloadLocation": "NOASSERTION",
+                "filesAnalyzed": false,
+                "licenseConcluded": "MIT",
+                "licenseDeclared": "MIT",
+                "copyrightText": "Copyright 2026",
+                "checksums": [{"algorithm": "SHA256", "checksumValue": checksum}]
+            }]
+        })
+        .to_string();
+        let input = LicenseInput {
+            spdx_json,
+            artifact,
+            sbom_signatures: vec![],
+        };
+        let guest_input = SpdxZkGuestInput {
+            guest_image_id: img,
+            sbom_issuer_signature_hex: sign_sbom_digest(input.sbom_digest(), &issuer_key),
+            input,
+            policy_registry: registry,
+            policy,
+        };
+        let encoded = postcard::to_allocvec(&guest_input).unwrap();
+        let len = u32::try_from(encoded.len()).unwrap();
+        let env = ExecutorEnv::builder()
+            .write_slice(&len.to_le_bytes())
+            .write_slice(&encoded)
+            .build()
+            .unwrap();
+        let session = LocalProver::new("diag")
+            .execute(env, guest_program_binary())
+            .expect("guest execution must succeed");
+        let public_inputs: ZkSpdxPublicInputs = postcard::from_bytes(&session.journal.bytes)
+            .expect("guest journal must decode as ZkSpdxPublicInputs");
+        assert!(public_inputs.compatible);
+        assert_eq!(public_inputs.guest_image_id, img);
+        assert_eq!(public_inputs.checker, CHECKER_ZK);
+    }
 }

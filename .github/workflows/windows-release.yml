@@ -65,6 +65,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      attestations: write
     outputs:
       version: ${{ steps.ver.outputs.version }}
     env:
@@ -84,10 +85,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Rust CI (1.96.0 + wasm32 + wasm-pack + rust-cache, sccache disabled)
+      - name: Setup Rust CI (1.100.1 + wasm32 + wasm-pack + rust-cache, sccache disabled)
         uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
-          toolchain: "1.96.0"
+          toolchain: "1.100.1"
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
@@ -112,7 +113,7 @@ jobs:
         id: ver
         shell: pwsh
         run: |
-          $raw = "$env:ARKHE_RELEASE_VERSION" -replace '^(intra-)?v', ''
+          $raw = "$env:ARKHE_RELEASE_VERSION" -replace '^(arkhe-verify-|intra-)?v', ''
           if ($raw -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
             Write-Error "Invalid release version: $raw"
             exit 1
@@ -284,7 +285,7 @@ jobs:
   publish-release:
     name: publish-windows-github-release
     needs: build-and-sign-windows
-    if: startsWith(github.ref, 'refs/tags/') || inputs.publish_release == true
+    if: (github.event_name == 'push' && github.workflow == 'windows-release' && startsWith(github.ref, 'refs/tags/')) || inputs.publish_release == true
     permissions:
       contents: write
       id-token: write

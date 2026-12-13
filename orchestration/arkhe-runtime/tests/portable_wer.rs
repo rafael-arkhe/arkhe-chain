@@ -4,10 +4,11 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_runtime::portable_wer::{
-    append, append_worm, append_worm_production, validate_seal_tee_production_env,
-    InMemoryEd25519Signer, InMemoryPortableWerIndex, PortableWerIndex, ReplicatedWormObjectStore,
-    Rfc3161TsaProvider, TeeEnclaveSigner, WerSigner, WerTrust, WormObjectStore,
-    WormProductionSealContext, WormSealContext,
+    append, append_with_signer, append_worm, append_worm_production,
+    validate_seal_tee_production_env, InMemoryEd25519Signer, InMemoryPortableWerIndex,
+    PortableWerIndex, ReplicatedWormObjectStore, Rfc3161TsaProvider, TeeEnclaveSigner,
+    TimestampProvider, WerSigner, WerTrust, WormObjectStore, WormProductionSealContext,
+    WormSealContext,
 };
 use arkhe_verify_core::{
     rfc3161::{
@@ -25,10 +26,38 @@ use arkhe_wormgraph::anchor::{
 use ed25519_dalek::SigningKey;
 use std::{fs, path::PathBuf};
 
+struct FixtureTsaProvider {
+    leaf_seed: [u8; 32],
+    leaf_cert_der: Vec<u8>,
+}
+
+impl TimestampProvider for FixtureTsaProvider {
+    fn timestamp_checkpoint(
+        &self,
+        checkpoint: &arkhe_wormgraph::anchor::SignedCheckpoint,
+    ) -> Result<TimestampProof, String> {
+        let imprint = checkpoint.timestamp_imprint();
+        let token_der = build_rfc3161_cms_token_from_seed(
+            &imprint,
+            checkpoint.leaf_count,
+            checkpoint.issued_at,
+            &self.leaf_seed,
+            std::slice::from_ref(&self.leaf_cert_der),
+        )?;
+        Ok(TimestampProof::Rfc3161CmsToken {
+            tsa_id: "fixture-tsa".into(),
+            token_der_hex: hex::encode(&token_der),
+            gen_time: checkpoint.issued_at,
+            message_imprint_hex: hex::encode(imprint),
+        })
+    }
+}
+
 struct Fixture {
     dir: PathBuf,
     worker_key: SigningKey,
     log_key: SigningKey,
+    tsa: FixtureTsaProvider,
     trust: WerTrust,
 }
 impl Fixture {
@@ -37,6 +66,10 @@ impl Fixture {
         fs::create_dir(&dir).unwrap();
         let worker_key = SigningKey::from_bytes(&[17; 32]);
         let log_key = SigningKey::from_bytes(&[18; 32]);
+        let root_seed = [29u8; 32];
+        let leaf_seed = [30u8; 32];
+        let (root_cert_der, leaf_cert_der) =
+            build_p256_tsa_chain_from_seeds(&root_seed, &leaf_seed, 1000, 3000).unwrap();
         let trust = WerTrust {
             worker_public_key: worker_key.verifying_key().to_bytes(),
             worker_keys: vec![],
@@ -52,7 +85,13 @@ impl Fixture {
                 rotated_keys: vec![],
                 witness_quorum: None,
                 timestamp_trust: None,
-                timestamp_authority: None,
+                timestamp_authority: Some(TimestampAuthorityTrust {
+                    trusted_authorities: std::collections::BTreeMap::new(),
+                    pinned_tsa_root_certs_der_hex: vec![hex::encode(&root_cert_der)],
+                    max_skew_secs: 60,
+                    required: true,
+                    require_rfc3161_cms: true,
+                }),
             },
             tee_policy: None,
             require_production_custody: None,
@@ -61,6 +100,10 @@ impl Fixture {
             dir,
             worker_key,
             log_key,
+            tsa: FixtureTsaProvider {
+                leaf_seed,
+                leaf_cert_der,
+            },
             trust,
         }
     }
@@ -91,14 +134,17 @@ impl Fixture {
     }
     fn add(&self, id: &str) -> arkhe_runtime::portable_wer::PortableWer {
         let (i, w) = self.objects(id);
-        append(
+        let ws = InMemoryEd25519Signer::new(self.worker_key.clone());
+        let ls = InMemoryEd25519Signer::new(self.log_key.clone());
+        append_with_signer(
             &self.dir.join("journal.jsonl"),
             i,
             w,
-            &self.worker_key,
-            &self.log_key,
+            &ws,
+            &ls,
             &self.trust,
             1500,
+            Some(&self.tsa),
         )
         .unwrap()
     }
@@ -433,8 +479,8 @@ async fn production_custody_rfc3161_cms_http_tsa_and_hardware_tee_quote_verify_o
             cert_chain_der_hex: vec![hex::encode(&vcek_der), hex::encode(&vendor_root_der)],
         }),
     };
-    let enclave = TeeEnclaveSigner::provision_with_hardware_quote(enclave_worker_key, attestation)
-        .unwrap();
+    let enclave =
+        TeeEnclaveSigner::provision_with_hardware_quote(enclave_worker_key, attestation).unwrap();
 
     // 3. Configure production WerTrust requiring hardware TEE quotes + RFC 3161 CMS tokens.
     let w1 = SigningKey::from_bytes(&[82u8; 32]);
@@ -490,12 +536,8 @@ async fn production_custody_rfc3161_cms_http_tsa_and_hardware_tee_quote_verify_o
     let ws1 = InMemoryEd25519Signer::new(w1);
     let ws2 = InMemoryEd25519Signer::new(w2);
     let witness_signers: [&dyn WerSigner; 2] = [&ws1, &ws2];
-    let tsa_provider = Rfc3161TsaProvider::new(
-        "arkhe-cms-tsa@1",
-        format!("http://{addr}/tsa"),
-        None,
-    )
-    .unwrap();
+    let tsa_provider =
+        Rfc3161TsaProvider::new("arkhe-cms-tsa@1", format!("http://{addr}/tsa"), None).unwrap();
 
     let (intent, worker) = f.objects("prod-run-1");
     let ctx = WormProductionSealContext {
@@ -557,11 +599,210 @@ fn seal_tee_production_refuses_raw_key_hex_env_vars() {
         assert!(err.contains(var), "expected {var} in error: {err}");
         // Non-production dev mode allows raw seeds.
         assert!(validate_seal_tee_production_env(
-            |name| if name == var { Some("11".repeat(32)) } else { None },
+            |name| if name == var {
+                Some("11".repeat(32))
+            } else {
+                None
+            },
             false
         )
         .is_ok());
     }
     // Clean environment passes in production mode.
     assert!(validate_seal_tee_production_env(|_| None, true).is_ok());
+}
+
+#[tokio::test]
+#[ignore = "requires ARKHE_TEST_RUNTIME_DATABASE_URL and ARKHE_TEST_ADMIN_DATABASE_URL"]
+async fn pg_portable_wer_store_incremental_append_is_o1_and_uses_indexes() {
+    use arkhe_runtime::portable_wer::PgPortableWerStore;
+    use sqlx::PgPool;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let runtime_url = std::env::var("ARKHE_TEST_RUNTIME_DATABASE_URL").unwrap();
+    let admin_url = std::env::var("ARKHE_TEST_ADMIN_DATABASE_URL").unwrap();
+    let runtime_pool = PgPool::connect(&runtime_url).await.unwrap();
+    let admin_pool = PgPool::connect(&admin_url).await.unwrap();
+    let store = PgPortableWerStore::new(runtime_pool.clone()).with_append_role(true);
+
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let mut f = Fixture::new();
+    f.trust.checkpoint.tenant_id = format!("wer-inc-reg-{unique}");
+    f.trust.checkpoint.stream_id = "pg-wer-o1".into();
+    f.trust.checkpoint.maximum_leaf_count = 1_000;
+
+    let ws = InMemoryEd25519Signer::new(f.worker_key.clone());
+    let ls = InMemoryEd25519Signer::new(f.log_key.clone());
+
+    const SEED_COUNT: usize = 200;
+    for i in 0..SEED_COUNT {
+        let (intent, worker) = f.objects(&format!("exec-{i}"));
+        let bundle = store
+            .append(
+                intent,
+                worker,
+                &ws,
+                &ls,
+                &f.trust,
+                1500 + (i as u64 / 50),
+                Some(&f.tsa),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bundle.leaf_index, i);
+        assert_eq!(bundle.checkpoint.leaf_count, i as u64 + 1);
+    }
+
+    // Verify full stream sequence matches incremental checkpoints.
+    let loaded = store.load_stream(&f.trust).await.unwrap();
+    assert_eq!(loaded.len(), SEED_COUNT);
+
+    // Verify duplicate execution_id, issued_at regression, and minimum_leaf_count floor fail closed.
+    let (dup_i, dup_w) = f.objects("exec-42");
+    assert!(store
+        .append(dup_i, dup_w, &ws, &ls, &f.trust, 1600, Some(&f.tsa))
+        .await
+        .is_err());
+    let (reg_i, reg_w) = f.objects("exec-time-regression");
+    assert!(store
+        .append(reg_i, reg_w, &ws, &ls, &f.trust, 1499, Some(&f.tsa))
+        .await
+        .is_err());
+    let mut high_floor_trust = f.trust.clone();
+    high_floor_trust.checkpoint.minimum_leaf_count = (SEED_COUNT as u64) + 5;
+    let (fl_i, fl_w) = f.objects("exec-below-floor");
+    assert!(store
+        .append(fl_i, fl_w, &ws, &ls, &high_floor_trust, 1600, Some(&f.tsa))
+        .await
+        .is_err());
+
+    // Refresh planner stats and verify EXPLAIN (ANALYZE, BUFFERS) uses primary/unique indexes.
+    sqlx::query("ANALYZE portable_wer_records")
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    sqlx::query("ANALYZE portable_wer_checkpoints")
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+
+    let cp_plan: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, BUFFERS) \
+         SELECT leaf_count, issued_at, covered_up_to, checkpoint \
+         FROM portable_wer_checkpoints \
+         WHERE tenant_id = $1 AND stream_id = $2 \
+         ORDER BY leaf_count DESC LIMIT 1",
+    )
+    .bind(&f.trust.checkpoint.tenant_id)
+    .bind(&f.trust.checkpoint.stream_id)
+    .fetch_all(&admin_pool)
+    .await
+    .unwrap();
+    let cp_plan_str = cp_plan.join("\n");
+    println!("EXPLAIN portable_wer_checkpoints latest:\n{cp_plan_str}");
+    assert!(
+        cp_plan_str.contains("portable_wer_checkpoints_pkey"),
+        "expected portable_wer_checkpoints_pkey, got:\n{cp_plan_str}"
+    );
+
+    let rec_plan: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, BUFFERS) \
+         SELECT leaf_index, record_hash, issued_at \
+         FROM portable_wer_records \
+         WHERE tenant_id = $1 AND stream_id = $2 \
+         ORDER BY leaf_index DESC LIMIT 1",
+    )
+    .bind(&f.trust.checkpoint.tenant_id)
+    .bind(&f.trust.checkpoint.stream_id)
+    .fetch_all(&admin_pool)
+    .await
+    .unwrap();
+    let rec_plan_str = rec_plan.join("\n");
+    println!("EXPLAIN portable_wer_records latest:\n{rec_plan_str}");
+    assert!(
+        rec_plan_str.contains("portable_wer_records_pkey"),
+        "expected portable_wer_records_pkey, got:\n{rec_plan_str}"
+    );
+
+    let dup_plan: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, BUFFERS) \
+         SELECT EXISTS( \
+             SELECT 1 FROM portable_wer_records \
+             WHERE tenant_id = $1 AND stream_id = $2 AND execution_id = $3 \
+         )",
+    )
+    .bind(&f.trust.checkpoint.tenant_id)
+    .bind(&f.trust.checkpoint.stream_id)
+    .bind("exec-201")
+    .fetch_all(&admin_pool)
+    .await
+    .unwrap();
+    let dup_plan_str = dup_plan.join("\n");
+    println!("EXPLAIN portable_wer_records execution_id check:\n{dup_plan_str}");
+    assert!(
+        dup_plan_str.contains("portable_wer_records_tenant_id_stream_id_execution_id_key"),
+        "expected unique index scan on execution_id, got:\n{dup_plan_str}"
+    );
+
+    // Measure pg_stat_user_tables tuple fetches for 5 consecutive appends at N=200.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    sqlx::query("SELECT pg_stat_clear_snapshot()")
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    let (rec_seq_before, rec_idx_before): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(seq_tup_read, 0), COALESCE(idx_tup_fetch, 0) \
+         FROM pg_stat_user_tables WHERE relname = 'portable_wer_records'",
+    )
+    .fetch_one(&admin_pool)
+    .await
+    .unwrap();
+
+    for i in SEED_COUNT..(SEED_COUNT + 5) {
+        let (intent, worker) = f.objects(&format!("exec-{i}"));
+        let bundle = store
+            .append(intent, worker, &ws, &ls, &f.trust, 1600, Some(&f.tsa))
+            .await
+            .unwrap();
+        assert_eq!(bundle.leaf_index, i);
+        bundle.verify(&f.trust).unwrap();
+    }
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    sqlx::query("SELECT pg_stat_clear_snapshot()")
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    let (rec_seq_after, rec_idx_after): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(seq_tup_read, 0), COALESCE(idx_tup_fetch, 0) \
+         FROM pg_stat_user_tables WHERE relname = 'portable_wer_records'",
+    )
+    .fetch_one(&admin_pool)
+    .await
+    .unwrap();
+
+    let seq_delta = rec_seq_after - rec_seq_before;
+    let idx_delta = rec_idx_after - rec_idx_before;
+    println!(
+        "PASS 5 consecutive PgPortableWerStore::append calls at N={SEED_COUNT}: seq_tup_read_delta={seq_delta}, idx_tup_fetch_delta={idx_delta}"
+    );
+    assert_eq!(
+        seq_delta, 0,
+        "PgPortableWerStore::append performed sequential scan on portable_wer_records"
+    );
+    assert!(
+        idx_delta < 50,
+        "PgPortableWerStore::append fetched {idx_delta} tuples across 5 appends (expected O(1), not O(N) >= {})",
+        SEED_COUNT * 5
+    );
+
+    // Final full-stream cryptographic verification.
+    let final_loaded = store.load_stream(&f.trust).await.unwrap();
+    assert_eq!(final_loaded.len(), SEED_COUNT + 5);
+
+    runtime_pool.close().await;
+    admin_pool.close().await;
 }

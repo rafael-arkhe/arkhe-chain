@@ -77,6 +77,13 @@ const OID_SUBJECT_KEY_IDENTIFIER: ObjectIdentifier = ObjectIdentifier::new_unwra
 const OID_BASIC_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
 /// OID 2.5.29.15 (id-ce-keyUsage)
 const OID_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
+/// OID 2.5.29.31 (id-ce-cRLDistributionPoints)
+const OID_CRL_DISTRIBUTION_POINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.31");
+/// OID 1.3.6.1.5.5.7.1.1 (id-pe-authorityInfoAccess)
+const OID_AUTHORITY_INFO_ACCESS: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.1.1");
+/// OID 1.3.6.1.5.5.7.48.1 (id-ad-ocsp)
+const OID_AD_OCSP: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1");
 /// OID 2.5.29.37 (id-ce-extKeyUsage)
 const OID_EXT_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37");
 /// OID 2.5.29.31 (id-ce-cRLDistributionPoints)
