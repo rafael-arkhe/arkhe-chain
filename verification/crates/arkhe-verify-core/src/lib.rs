@@ -9,6 +9,8 @@ pub mod aid;
 #[cfg(feature = "full")]
 pub mod anchor_attestation;
 #[cfg(feature = "full")]
+pub mod attestation;
+#[cfg(feature = "full")]
 pub mod c2pa;
 #[cfg(feature = "full")]
 pub mod cbor;
@@ -20,7 +22,6 @@ pub mod entitlement;
 pub mod error;
 #[cfg(feature = "full")]
 pub mod eth_sig_pilot;
-pub mod federation;
 #[cfg(feature = "full")]
 pub mod gguf;
 #[cfg(feature = "full")]
