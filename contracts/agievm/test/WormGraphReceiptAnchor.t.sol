@@ -24,6 +24,7 @@ interface Vm {
         external;
     function expectRevert(bytes4 selector) external;
     function prank(address msgSender) external;
+    function warp(uint256 newTimestamp) external;
     function recordLogs() external;
     function getRecordedLogs() external returns (Log[] memory entries);
 }
@@ -60,6 +61,19 @@ contract WormGraphReceiptAnchorTest {
         bytes32 chatSeed,
         uint64 sequence,
         bytes32 mmrRoot
+    );
+
+    event CheckpointAnchored(
+        bytes32 indexed tenantIdHash,
+        bytes32 indexed streamIdHash,
+        uint64 indexed leafCount,
+        uint64 mmrSize,
+        bytes32 mmrRoot,
+        bytes32 profileDigest,
+        bytes32 coveredUpTo,
+        bytes32 actionGateReceiptHash,
+        uint64 anchoredAt,
+        address submitter
     );
 
     function setUp() public {
@@ -273,5 +287,164 @@ contract WormGraphReceiptAnchorTest {
         assert(anchor.sequence() == 0);
         assert(anchor.latestReceiptHash() == bytes32(0));
         assert(vm.getRecordedLogs().length == 0);
+    }
+
+    /// 6. Vinculação de `checkpointSubmitter` é restrita ao deployer, não-nula e única.
+    function test_checkpoint_submitter_binding_is_deployer_only_and_one_time() public {
+        address submitter = address(0x50B1);
+
+        vm.prank(address(0xCAFE));
+        vm.expectRevert(WormGraphReceiptAnchor.Unauthorized.selector);
+        anchor.setCheckpointSubmitter(submitter);
+
+        vm.expectRevert(WormGraphReceiptAnchor.ZeroAddress.selector);
+        anchor.setCheckpointSubmitter(address(0));
+
+        anchor.setCheckpointSubmitter(submitter);
+        assert(anchor.checkpointSubmitter() == submitter);
+
+        vm.expectRevert(WormGraphReceiptAnchor.CheckpointSubmitterAlreadySet.selector);
+        anchor.setCheckpointSubmitter(address(0x50B2));
+    }
+
+    /// 7. Apenas `checkpointSubmitter` pode chamar `anchorCheckpoint`, isolado de `actionGate` e do storage de recibos.
+    function test_anchor_checkpoint_enforces_role_and_storage_isolation() public {
+        address submitter = address(0x50B1);
+        bytes32 tenantHash = keccak256(bytes("tenant-local"));
+        bytes32 streamHash = keccak256(bytes("stream-a"));
+        bytes32 root = keccak256("mmr-root-3");
+        bytes32 profileDigest = keccak256("profile-digest");
+        bytes32 coveredUpTo = keccak256("covered-up-to-3");
+        bytes32 receiptHash = keccak256("action-gate-receipt-3");
+
+        // Sem checkpointSubmitter vinculado, ninguém pode ancorar checkpoint.
+        vm.expectRevert(WormGraphReceiptAnchor.Unauthorized.selector);
+        anchor.anchorCheckpoint(tenantHash, streamHash, 3, 4, root, profileDigest, coveredUpTo, receiptHash);
+
+        anchor.setCheckpointSubmitter(submitter);
+
+        // ActionGate não pode chamar anchorCheckpoint; checkpointSubmitter não pode chamar anchorReceipt.
+        vm.prank(address(gate));
+        vm.expectRevert(WormGraphReceiptAnchor.Unauthorized.selector);
+        anchor.anchorCheckpoint(tenantHash, streamHash, 3, 4, root, profileDigest, coveredUpTo, receiptHash);
+
+        vm.prank(submitter);
+        vm.expectRevert(WormGraphReceiptAnchor.Unauthorized.selector);
+        anchor.anchorReceipt(receiptHash, MODEL_ID, keccak256("seed"));
+
+        // Ancoragem de checkpoint não altera sequência nem MMR dos recibos de ActionGate.
+        vm.warp(1_700_000_042);
+        vm.prank(submitter);
+        anchor.anchorCheckpoint(tenantHash, streamHash, 3, 4, root, profileDigest, coveredUpTo, receiptHash);
+
+        assert(anchor.sequence() == 0);
+        assert(anchor.latestReceiptHash() == bytes32(0));
+        assert(anchor.mmrRoot() == bytes32(0));
+    }
+
+    /// 8. `anchorCheckpoint` e `getCheckpoint` atendem ao layout ABI estático de 256 bytes esperado por `evm_anchor.rs`.
+    function test_anchor_and_get_checkpoint_abi_layout_idempotency_and_conflicts() public {
+        address submitter = address(0x4242424242424242424242424242424242424242);
+        anchor.setCheckpointSubmitter(submitter);
+
+        bytes32 tenantHash = keccak256(bytes("tenant-local"));
+        bytes32 streamHash = keccak256(bytes("stream-a"));
+        uint64 leafCount = 3;
+        uint64 mmrSize = 4;
+        bytes32 root = keccak256("mmr-root-3");
+        bytes32 profileDigest = keccak256("profile-digest");
+        bytes32 coveredUpTo = keccak256("covered-up-to-3");
+        bytes32 receiptHash = keccak256("action-gate-receipt-3");
+
+        // Checkpoint ausente retorna tupla zerada de 256 bytes (leafCount == 0).
+        WormGraphReceiptAnchor.CheckpointRecord memory absent =
+            anchor.getCheckpoint(tenantHash, streamHash, leafCount);
+        assert(absent.leafCount == 0);
+
+        // Validações de entrada inválida.
+        vm.prank(submitter);
+        vm.expectRevert(WormGraphReceiptAnchor.InvalidCheckpoint.selector);
+        anchor.anchorCheckpoint(tenantHash, streamHash, 0, 0, root, profileDigest, coveredUpTo, receiptHash);
+
+        vm.prank(submitter);
+        vm.expectRevert(WormGraphReceiptAnchor.InvalidCheckpoint.selector);
+        anchor.anchorCheckpoint(tenantHash, streamHash, 3, 2, root, profileDigest, coveredUpTo, receiptHash);
+
+        vm.prank(submitter);
+        vm.expectRevert(WormGraphReceiptAnchor.InvalidCheckpoint.selector);
+        anchor.anchorCheckpoint(
+            tenantHash, streamHash, 3, 4, bytes32(0), profileDigest, coveredUpTo, receiptHash
+        );
+
+        // Ancoragem bem-sucedida emite CheckpointAnchored com timestamp e submitter.
+        vm.warp(1_700_000_042);
+        vm.expectEmit(true, true, true, true, address(anchor));
+        emit CheckpointAnchored(
+            tenantHash,
+            streamHash,
+            leafCount,
+            mmrSize,
+            root,
+            profileDigest,
+            coveredUpTo,
+            receiptHash,
+            1_700_000_042,
+            submitter
+        );
+        vm.prank(submitter);
+        anchor.anchorCheckpoint(
+            tenantHash, streamHash, leafCount, mmrSize, root, profileDigest, coveredUpTo, receiptHash
+        );
+
+        // Verifica que getCheckpoint(bytes32,bytes32,uint64) retorna exatamente 256 bytes (8 palavras ABI).
+        (bool ok, bytes memory raw) = address(anchor).staticcall(
+            abi.encodeWithSignature(
+                "getCheckpoint(bytes32,bytes32,uint64)", tenantHash, streamHash, leafCount
+            )
+        );
+        assert(ok);
+        assert(raw.length == 256);
+
+        (
+            uint64 decLeafCount,
+            uint64 decMmrSize,
+            bytes32 decRoot,
+            bytes32 decProfileDigest,
+            bytes32 decCoveredUpTo,
+            bytes32 decReceiptHash,
+            uint64 decAnchoredAt,
+            address decSubmitter
+        ) = abi.decode(raw, (uint64, uint64, bytes32, bytes32, bytes32, bytes32, uint64, address));
+
+        assert(decLeafCount == leafCount);
+        assert(decMmrSize == mmrSize);
+        assert(decRoot == root);
+        assert(decProfileDigest == profileDigest);
+        assert(decCoveredUpTo == coveredUpTo);
+        assert(decReceiptHash == receiptHash);
+        assert(decAnchoredAt == 1_700_000_042);
+        assert(decSubmitter == submitter);
+
+        // Reenvio idêntico é idempotente e não emite logs (newly_anchored = false no Rust).
+        vm.recordLogs();
+        vm.prank(submitter);
+        anchor.anchorCheckpoint(
+            tenantHash, streamHash, leafCount, mmrSize, root, profileDigest, coveredUpTo, receiptHash
+        );
+        assert(vm.getRecordedLogs().length == 0);
+
+        // Conflito para a mesma chave (tenantIdHash, streamIdHash, leafCount) reverte.
+        vm.prank(submitter);
+        vm.expectRevert(WormGraphReceiptAnchor.ConflictingCheckpoint.selector);
+        anchor.anchorCheckpoint(
+            tenantHash,
+            streamHash,
+            leafCount,
+            mmrSize,
+            keccak256("tampered-root"),
+            profileDigest,
+            coveredUpTo,
+            receiptHash
+        );
     }
 }

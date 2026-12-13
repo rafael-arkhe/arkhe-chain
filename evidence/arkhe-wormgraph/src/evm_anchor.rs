@@ -1,4 +1,4 @@
-//! Ancoragem on-chain EVM para `CheckpointAnchor` em `WormGraphReceiptAnchor.sol`.
+//! Ancoragem on-chain EVM para `CheckpointAnchor` em `WormGraphCheckpointAnchor.sol`.
 //!
 //! Compilado apenas quando a feature opcional `evm-anchor` está habilitada,
 //! mantendo o build padrão do workspace Rust independente do cliente EVM.
@@ -12,7 +12,7 @@ use sha3::{Digest, Keccak256};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Configuração do cliente JSON-RPC para `WormGraphReceiptAnchor.sol`.
+/// Configuração do cliente JSON-RPC para `WormGraphCheckpointAnchor.sol`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvmAnchorConfig {
     pub rpc_url: String,
@@ -50,7 +50,7 @@ impl EvmAnchorConfig {
     }
 }
 
-/// Espelho Rust do `CheckpointRecord` armazenado em `WormGraphReceiptAnchor.sol`.
+/// Espelho Rust do `CheckpointRecord` armazenado em `WormGraphCheckpointAnchor.sol`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnChainCheckpointRecord {
     pub leaf_count: u64,
@@ -63,7 +63,7 @@ pub struct OnChainCheckpointRecord {
     pub submitter: [u8; 20],
 }
 
-/// Resultado de uma submissão on-chain bem-sucedida em `WormGraphReceiptAnchor.sol`.
+/// Resultado de uma submissão on-chain bem-sucedida em `WormGraphCheckpointAnchor.sol`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvmAnchorSubmission {
     pub tx_hash: String,
@@ -71,7 +71,7 @@ pub struct EvmAnchorSubmission {
     pub newly_anchored: bool,
 }
 
-/// Transporte abstrato para leitura e escrita no contrato `WormGraphReceiptAnchor.sol`.
+/// Transporte abstrato para leitura e escrita no contrato `WormGraphCheckpointAnchor.sol`.
 #[async_trait]
 pub trait EvmAnchorTransport: Send + Sync {
     async fn fetch_checkpoint(
@@ -259,7 +259,7 @@ impl EvmCheckpointAnchor {
         Self { transport }
     }
 
-    /// Valida e submete um `CheckpointBinding` para `WormGraphReceiptAnchor.sol`.
+    /// Valida e submete um `CheckpointBinding` para `WormGraphCheckpointAnchor.sol`.
     pub async fn submit(
         &self,
         checkpoint: &CheckpointBinding,

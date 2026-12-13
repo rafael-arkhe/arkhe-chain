@@ -1,28 +1,25 @@
 # Ledger Assinado de Conformidade Humanóide (`audits/humanoid/`)
 
-Este diretório **não aceita mais relatórios JSON estáticos não assinados** versionados no Git.
+Este diretório **não aceita relatórios JSON estáticos não assinados** nem chaves estáticas Ed25519 versionadas no Git.
 
-## Contrato de Atestação (`humanoid-conformance-attestation/v1`)
+## Contrato de Atestação Keyless OIDC Sigstore (DSSE)
 
-Toda evidência de conformidade humanóide é gerada dinamicamente em CI no commit `HEAD` de cada repositório e encapsulada em um envelope JSON assinado com **Ed25519** (`*.attestation.json`):
+Toda evidência de conformidade humanóide é gerada dinamicamente em CI no commit `HEAD` de cada repositório, assinada via **GitHub Actions OIDC + Sigstore (Fulcio/Rekor)** (`actions/attest`) com `predicateType = https://arkhe.io/attestations/humanoid-conformance/v1` e publicada na API GitHub Attestations:
 
-1. `rafael-arkhe/arkhe-chain` → `aae_conformance_report.attestation.json` (`AAE-1..AAE-6`)
-2. `rafael-arkhe/arkhe-chain` → `mgate_conformance_report.attestation.json` (`MG-1..MG-7`)
-3. `rafael-arkhe/arkhe-chain` (bancada **Jetson Orin HIL**) → `perception_conformance_report.attestation.json` (`PC-1..PC-6`)
-4. `rafael-arkhe/arkhe-chain` → `containment_conformance_report.attestation.json` (`CG-1..CG-7`)
-5. `rafael-arkhe/quadratic-agi` → `containment_secondary_conformance_report.attestation.json` (verificação secundária de `ContainmentGate`: `CG-3` e `CG-7`)
+1. `rafael-arkhe/arkhe-chain` → `aae_conformance_report.sigstore.json` (`AuthorizedActionExecutor`, `AAE-1..AAE-6`)
+2. `rafael-arkhe/arkhe-chain` → `mgate_conformance_report.sigstore.json` (`MetacognitiveGate`, `MG-1..MG-7`)
+3. `rafael-arkhe/arkhe-chain` (bancada **Jetson Orin HIL**, `self-hosted`) → `perception_conformance_report.sigstore.json` (`PerceptionCore`, `PC-1..PC-6`)
+4. `rafael-arkhe/arkhe-chain` → `containment_conformance_report.sigstore.json` (`ContainmentGate`, `CG-1..CG-7`)
+5. `rafael-arkhe/arkhe` → `proof_release_conformance_report.sigstore.json` (`ProofReleaseVerifier`, `PRV-1..PRV-3`)
+6. `rafael-arkhe/quadratic-agi` → `containment_secondary_conformance_report.sigstore.json` (`ContainmentGateSecondary`, `CG-3`, `CG-7`)
 
-Cada envelope inclui:
-- `schema_version`: `humanoid-conformance-attestation/v1`
-- `repository` e `repository_url`
-- `commit_sha`: SHA-1 exato de 40 caracteres do `HEAD` auditado
-- `generated_at_utc`: timestamp UTC dinâmico da execução
-- `runner_environment`: metadados do runner (`hardware_profile`, `hil_verified`, `vision_backend`, `runner_arch`, `run_id`)
-- `payload`: relatório `humanoid-conformance-report/v1`
-- `signature`: assinatura Ed25519 em Base64 sobre a serialização canônica com separação de domínio `ARKHE:HUMANOID:CONFORMANCE:ATTESTATION:v1\0`
+Cada bundle Sigstore DSSE verificado comprova criptograficamente:
+- Certificado efêmero X.509 emitido pelo Fulcio com extensões OIDC do GitHub Actions (`issuer`, `SAN URI` do workflow, `source_repository_uri`, `source_repository_digest`, `source_repository_ref`, `runner_environment`).
+- Assinatura DSSE PAE válida sobre o Statement in-toto v1 contendo o predicado `humanoid-conformance-report/v1`.
+- Registro no log de transparência Rekor (`tlogEntries`) com `integratedTime` dentro da janela de validade do certificado efêmero e dentro do TTL configurado.
 
 ## Segurança e Modo Fail-Closed
 
-- Chaves privadas Ed25519 **nunca** são armazenadas neste repositório; permanecem exclusivamente em segredos OIDC/KMS isolados de CI (`HUMANOID_CONFORMANCE_SIGNING_KEY_PEM`), com pares independentes para `ci-arkhe-chain-ed25519-v1` (`rafael-arkhe/arkhe-chain`) e `ci-quadratic-agi-ed25519-v1` (`rafael-arkhe/quadratic-agi`).
-- Apenas chaves públicas confiáveis com `status: "active"` são aceitas em `trusted_keys.json`.
-- `scripts/consolidate_humanoid_conformance.py` falha fechado (`BLOCKED`, código de saída `1`) se qualquer relatório estiver sem assinatura, adulterado, expirado (TTL excedido), fora do `HEAD` do manifesto de release dos 2 repositórios (`rafael-arkhe/arkhe-chain` e `rafael-arkhe/quadratic-agi`) ou sem comprovação de execução na bancada Jetson Orin HIL quando `--require-hil-runner` estiver ativo.
+- **Zero chaves privadas estáticas**: nenhuma chave privada Ed25519 existe em segredos de CI ou em `trusted_keys.json` (aposentado).
+- As identidades OIDC permitidas (repositório, URI de workflow, branch/tag e perfil de runner) são fixadas em `audits/humanoid/oidc_policy.json`.
+- `scripts/consolidate_humanoid_conformance.py` falha fechado (`BLOCKED`, código de saída `1`) se qualquer atestação estiver ausente, sem assinatura Sigstore, em formato legado Ed25519, adulterada, fora da política OIDC (branch/fork/workflow não autorizado), sem entrada Rekor válida, expirada (TTL excedido), divergente do `release_manifest.json` ou sem comprovação de execução na bancada Jetson Orin HIL quando `--require-hil-runner` estiver ativo.
