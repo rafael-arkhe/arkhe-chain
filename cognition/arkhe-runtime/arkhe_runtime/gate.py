@@ -230,6 +230,20 @@ class MetacognitiveGate:
     def ledger(self) -> tuple[LedgerEntry, ...]:
         return self._inner.ledger
 
+    def capture_state(self) -> dict[str, Any]:
+        """Captura o estado mutável de linhagem do gate sem expor ou alterar _policy (MG-6)."""
+        return self._inner.capture_state()
+
+    def restore_state(self, state: Mapping[str, Any]) -> None:
+        """Restaura o estado mutável de linhagem do gate preservando _policy imutável (MG-6)."""
+        if not isinstance(state, Mapping):
+            raise TypeError("state deve ser um mapeamento")
+        if "policy" in state or "_policy" in state:
+            raise AttributeError(
+                "Política de MetacognitiveGate é imutável após inicialização (MG-6)"
+            )
+        self._inner.restore_state(state)
+
     def _record_invalid(self, proposal: Any) -> GateDecision:
         if isinstance(proposal, SelfImprovementProposal):
             snapshot = {

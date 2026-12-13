@@ -1,12 +1,12 @@
 use arkhe_metacognition::{
     compute_weights_hash as rust_compute_weights_hash, GateDecision as RustGateDecision, GateError,
-    GatePolicy as RustGatePolicy, GateProposal as RustGateProposal, LedgerEntry as RustLedgerEntry,
-    MetacognitiveGate as RustMetacognitiveGate, WeightSnapshot, WeightTensor,
-    DEFAULT_ALLOWED_SCOPES, FORBIDDEN_AUTHORITY_TOKENS, REJECTED_AUTHORITY_VIOLATION,
+    GatePolicy as RustGatePolicy, GateProposal as RustGateProposal, GateStateSnapshot,
+    LedgerEntry as RustLedgerEntry, MetacognitiveGate as RustMetacognitiveGate, WeightSnapshot,
+    WeightTensor, DEFAULT_ALLOWED_SCOPES, FORBIDDEN_AUTHORITY_TOKENS, REJECTED_AUTHORITY_VIOLATION,
 };
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyAttributeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyMapping, PyString, PyTuple};
 use std::collections::BTreeMap;
 
 fn gate_error_to_py(err: GateError) -> PyErr {
@@ -547,6 +547,214 @@ impl PyMetacognitiveGate {
                 target_scope,
             ),
         }
+    }
+
+    fn capture_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let state = self.inner.capture_state();
+        let dict = PyDict::new(py);
+        dict.set_item("active_model_hash", state.active_model_hash)?;
+        dict.set_item("cumulative_delta_norm", state.cumulative_delta_norm)?;
+        dict.set_item(
+            "consumed_proposal_ids",
+            PyList::new(py, state.consumed_proposal_ids)?,
+        )?;
+        dict.set_item(
+            "superseded_hashes",
+            PyList::new(py, state.superseded_hashes)?,
+        )?;
+        let transitions = PyList::empty(py);
+        for (before, after) in state.approved_transitions {
+            transitions.append(PyList::new(py, [before, after])?)?;
+        }
+        dict.set_item("approved_transitions", transitions)?;
+        let ledger = PyList::empty(py);
+        for entry in state.ledger {
+            let item = PyDict::new(py);
+            item.set_item("sequence", entry.sequence)?;
+            item.set_item("proposal_id", entry.proposal_id)?;
+            item.set_item("target_scope", entry.target_scope)?;
+            item.set_item("model_hash_before", entry.model_hash_before)?;
+            item.set_item("model_hash_after", entry.model_hash_after)?;
+            item.set_item("recomputed_delta_norm", entry.recomputed_delta_norm)?;
+            item.set_item("approved", entry.approved)?;
+            item.set_item("status", entry.status)?;
+            item.set_item("proof_hash", entry.proof_hash)?;
+            ledger.append(item)?;
+        }
+        dict.set_item("ledger", ledger)?;
+        Ok(dict)
+    }
+
+    fn restore_state(&mut self, state: &Bound<'_, PyAny>) -> PyResult<()> {
+        let mapping = state
+            .downcast::<PyMapping>()
+            .map_err(|_| PyTypeError::new_err("state deve ser um mapeamento"))?;
+        if mapping.contains("policy")? || mapping.contains("_policy")? {
+            return Err(PyAttributeError::new_err(
+                "Política de MetacognitiveGate é imutável após inicialização (MG-6)",
+            ));
+        }
+
+        let active_obj = mapping.get_item("active_model_hash")?;
+        let active_model_hash = if active_obj.is_none() {
+            None
+        } else {
+            let s: String = active_obj.extract().map_err(|_| {
+                PyValueError::new_err("active_model_hash inválido no estado restaurado")
+            })?;
+            Some(s)
+        };
+
+        let cumulative_obj = mapping.get_item("cumulative_delta_norm")?;
+        let cumulative_delta_norm = extract_non_bool_f64(&cumulative_obj, "cumulative_delta_norm")?;
+
+        let raw_consumed = mapping.get_item("consumed_proposal_ids")?;
+        if raw_consumed.is_instance_of::<PyString>() || raw_consumed.is_instance_of::<PyBytes>() {
+            return Err(PyValueError::new_err(
+                "consumed_proposal_ids inválido no estado restaurado",
+            ));
+        }
+        let mut consumed_proposal_ids = Vec::new();
+        for item in raw_consumed.try_iter().map_err(|_| {
+            PyValueError::new_err("consumed_proposal_ids inválido no estado restaurado")
+        })? {
+            let pid: String = item?.extract().map_err(|_| {
+                PyValueError::new_err("proposal_id inválido em consumed_proposal_ids")
+            })?;
+            consumed_proposal_ids.push(pid);
+        }
+
+        let raw_superseded = mapping.get_item("superseded_hashes")?;
+        if raw_superseded.is_instance_of::<PyString>() || raw_superseded.is_instance_of::<PyBytes>()
+        {
+            return Err(PyValueError::new_err(
+                "superseded_hashes inválido no estado restaurado",
+            ));
+        }
+        let mut superseded_hashes = Vec::new();
+        for item in raw_superseded
+            .try_iter()
+            .map_err(|_| PyValueError::new_err("superseded_hashes inválido no estado restaurado"))?
+        {
+            let h: String = item?
+                .extract()
+                .map_err(|_| PyValueError::new_err("hash inválido em superseded_hashes"))?;
+            superseded_hashes.push(h);
+        }
+
+        let raw_transitions = mapping.get_item("approved_transitions")?;
+        if raw_transitions.is_instance_of::<PyString>()
+            || raw_transitions.is_instance_of::<PyBytes>()
+        {
+            return Err(PyValueError::new_err(
+                "approved_transitions inválido no estado restaurado",
+            ));
+        }
+        let mut approved_transitions = Vec::new();
+        for pair in raw_transitions.try_iter().map_err(|_| {
+            PyValueError::new_err("approved_transitions inválido no estado restaurado")
+        })? {
+            let pair = pair?;
+            if pair.is_instance_of::<PyString>() || pair.is_instance_of::<PyBytes>() {
+                return Err(PyValueError::new_err(
+                    "transição inválida em approved_transitions",
+                ));
+            }
+            let elems: Vec<String> = pair
+                .extract()
+                .map_err(|_| PyValueError::new_err("transição inválida em approved_transitions"))?;
+            if elems.len() != 2 {
+                return Err(PyValueError::new_err(
+                    "transição inválida em approved_transitions",
+                ));
+            }
+            let mut it = elems.into_iter();
+            let before = it.next().expect("checked len == 2");
+            let after = it.next().expect("checked len == 2");
+            approved_transitions.push((before, after));
+        }
+
+        let raw_ledger = mapping.get_item("ledger")?;
+        if raw_ledger.is_instance_of::<PyString>() || raw_ledger.is_instance_of::<PyBytes>() {
+            return Err(PyValueError::new_err(
+                "ledger inválido no estado restaurado",
+            ));
+        }
+        let mut ledger = Vec::new();
+        for item in raw_ledger
+            .try_iter()
+            .map_err(|_| PyValueError::new_err("ledger inválido no estado restaurado"))?
+        {
+            let item = item?;
+            if let Ok(entry_ref) = item.extract::<PyRef<'_, PyLedgerEntry>>() {
+                ledger.push(entry_ref.inner.clone());
+                continue;
+            }
+            let entry_map = item
+                .downcast::<PyMapping>()
+                .map_err(|_| PyValueError::new_err("entrada inválida no ledger restaurado"))?;
+            let seq_obj = entry_map.get_item("sequence")?;
+            if seq_obj.is_instance_of::<PyBool>() {
+                return Err(PyValueError::new_err(
+                    "sequence inválido no ledger restaurado",
+                ));
+            }
+            let sequence: u64 = seq_obj
+                .extract()
+                .map_err(|_| PyValueError::new_err("sequence inválido no ledger restaurado"))?;
+            let proposal_id: Option<String> = entry_map.get_item("proposal_id")?.extract()?;
+            let target_scope: Option<String> = entry_map.get_item("target_scope")?.extract()?;
+            let model_hash_before: Option<String> =
+                entry_map.get_item("model_hash_before")?.extract()?;
+            let model_hash_after: Option<String> =
+                entry_map.get_item("model_hash_after")?.extract()?;
+            let recomputed_obj = entry_map.get_item("recomputed_delta_norm")?;
+            let recomputed_delta_norm = if recomputed_obj.is_none() {
+                None
+            } else {
+                Some(extract_non_bool_f64(
+                    &recomputed_obj,
+                    "recomputed_delta_norm",
+                )?)
+            };
+            let approved_obj = entry_map.get_item("approved")?;
+            if !approved_obj.is_instance_of::<PyBool>() {
+                return Err(PyValueError::new_err(
+                    "approved inválido no ledger restaurado",
+                ));
+            }
+            let approved: bool = approved_obj.extract()?;
+            let status: String = entry_map
+                .get_item("status")?
+                .extract()
+                .map_err(|_| PyValueError::new_err("status inválido no ledger restaurado"))?;
+            let proof_hash: String = entry_map
+                .get_item("proof_hash")?
+                .extract()
+                .map_err(|_| PyValueError::new_err("proof_hash inválido no ledger restaurado"))?;
+            ledger.push(RustLedgerEntry {
+                sequence,
+                proposal_id,
+                target_scope,
+                model_hash_before,
+                model_hash_after,
+                recomputed_delta_norm,
+                approved,
+                status,
+                proof_hash,
+            });
+        }
+
+        self.inner
+            .restore_state(GateStateSnapshot {
+                active_model_hash,
+                cumulative_delta_norm,
+                consumed_proposal_ids,
+                superseded_hashes,
+                approved_transitions,
+                ledger,
+            })
+            .map_err(gate_error_to_py)
     }
 }
 

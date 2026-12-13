@@ -336,3 +336,47 @@ fn mg7_proof_hash_is_deterministic_and_mapping_weights_work() {
     assert_ne!(d1.proof_hash, d3.proof_hash);
     assert_ne!(d1.proof_hash, d4.proof_hash);
 }
+
+#[test]
+fn capture_and_restore_state_preserves_lineage_and_policy_immutability() {
+    let w0 = vec![1.0, 0.5, -0.5, 0.25];
+    let step1 = vec![0.1, 0.0, 0.0, 0.0];
+    let step2 = vec![0.0, 0.1, 0.0, 0.0];
+    let wb0 = WeightSnapshot::from_vec(w0.clone());
+    let policy = GatePolicy::new(
+        2.5,
+        0.8,
+        0.15,
+        5.0,
+        vec!["lifelong_projector.encoder".into()],
+        1e-6,
+    )
+    .unwrap();
+    let mut gate = MetacognitiveGate::with_policy(policy, Some(&wb0), None).unwrap();
+
+    let d1 = gate.evaluate_proposal(&make_proposal("snap-1", &w0, &step1));
+    assert!(d1.approved);
+    let snapshot = gate.capture_state();
+    assert_eq!(snapshot.ledger.len(), 1);
+
+    let w1: Vec<f64> = w0.iter().zip(&step1).map(|(a, b)| a + b).collect();
+    let d2 = gate.evaluate_proposal(&make_proposal("snap-2", &w1, &step2));
+    assert!(d2.approved);
+    assert_eq!(gate.ledger().len(), 2);
+    assert_ne!(
+        gate.active_model_hash(),
+        snapshot.active_model_hash.as_deref()
+    );
+
+    gate.restore_state(snapshot.clone()).unwrap();
+    assert_eq!(gate.active_model_hash(), d1.model_hash_after.as_deref());
+    assert!((gate.cumulative_delta_norm() - snapshot.cumulative_delta_norm).abs() < 1e-12);
+    assert_eq!(gate.ledger().len(), 1);
+    assert_eq!(gate.policy().max_delta_norm(), 2.5);
+    assert_eq!(gate.policy().max_cumulative_delta_norm(), 5.0);
+
+    // Previously rolled-back proposal_id can be re-evaluated cleanly.
+    let d2_again = gate.evaluate_proposal(&make_proposal("snap-2", &w1, &step2));
+    assert!(d2_again.approved);
+    assert_eq!(d2_again.model_hash_after, d2.model_hash_after);
+}

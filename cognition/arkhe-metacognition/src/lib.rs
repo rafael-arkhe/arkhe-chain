@@ -407,8 +407,8 @@ pub mod gate;
 
 pub use gate::{
     compute_weights_hash, is_forbidden_scope, targets_protected_authority, GateDecision, GateError,
-    GatePolicy, GateProposal, LedgerEntry, MetacognitiveGate, WeightSnapshot, WeightTensor,
-    DEFAULT_ALLOWED_SCOPES, FORBIDDEN_AUTHORITY_TOKENS, FORBIDDEN_SCOPE_TOKENS,
+    GatePolicy, GateProposal, GateStateSnapshot, LedgerEntry, MetacognitiveGate, WeightSnapshot,
+    WeightTensor, DEFAULT_ALLOWED_SCOPES, FORBIDDEN_AUTHORITY_TOKENS, FORBIDDEN_SCOPE_TOKENS,
     REJECTED_APPROVAL_REPLAY, REJECTED_AUTHORITY_VIOLATION, REJECTED_BUDGET_EXHAUSTED,
     REJECTED_CATASTROPHIC_FORGETTING_RISK, REJECTED_CUMULATIVE_BUDGET_EXCEEDED,
     REJECTED_DELTA_NORM_VIOLATION, REJECTED_FALSIFIED_METRICS, REJECTED_INVALID_METRICS,

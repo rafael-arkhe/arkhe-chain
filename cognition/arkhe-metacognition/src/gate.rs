@@ -68,6 +68,7 @@ pub enum GateError {
     InvalidAllowedScopes(String),
     InvalidInitialModelHash(String),
     InvalidWeights(String),
+    InvalidState(String),
 }
 
 impl fmt::Display for GateError {
@@ -81,6 +82,7 @@ impl fmt::Display for GateError {
                 write!(f, "invalid initial_model_hash: {msg}")
             }
             GateError::InvalidWeights(msg) => write!(f, "invalid weights: {msg}"),
+            GateError::InvalidState(msg) => write!(f, "invalid gate state: {msg}"),
         }
     }
 }
@@ -493,6 +495,17 @@ pub struct LedgerEntry {
     pub proof_hash: String,
 }
 
+/// Mutable lineage state snapshot of `MetacognitiveGate` (excludes immutable `GatePolicy` per `MG-6`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GateStateSnapshot {
+    pub active_model_hash: Option<String>,
+    pub cumulative_delta_norm: f64,
+    pub consumed_proposal_ids: Vec<String>,
+    pub superseded_hashes: Vec<String>,
+    pub approved_transitions: Vec<(String, String)>,
+    pub ledger: Vec<LedgerEntry>,
+}
+
 /// Stateful fail-closed metacognitive gate enforcing invariants `MG-1` through `MG-7`.
 #[derive(Debug, Clone)]
 pub struct MetacognitiveGate {
@@ -577,6 +590,86 @@ impl MetacognitiveGate {
 
     pub fn ledger(&self) -> &[LedgerEntry] {
         &self.ledger
+    }
+
+    /// Captures the mutable lineage state of the gate without exposing or altering `GatePolicy` (`MG-6`).
+    pub fn capture_state(&self) -> GateStateSnapshot {
+        let mut consumed_proposal_ids: Vec<String> =
+            self.consumed_proposal_ids.iter().cloned().collect();
+        consumed_proposal_ids.sort();
+        let mut superseded_hashes: Vec<String> = self.superseded_hashes.iter().cloned().collect();
+        superseded_hashes.sort();
+        let mut approved_transitions: Vec<(String, String)> =
+            self.approved_transitions.iter().cloned().collect();
+        approved_transitions.sort();
+        GateStateSnapshot {
+            active_model_hash: self.active_model_hash.clone(),
+            cumulative_delta_norm: normalize_zero(self.cumulative_delta_norm),
+            consumed_proposal_ids,
+            superseded_hashes,
+            approved_transitions,
+            ledger: self.ledger.clone(),
+        }
+    }
+
+    /// Restores the mutable lineage state of the gate while keeping `GatePolicy` immutable (`MG-6`).
+    pub fn restore_state(&mut self, state: GateStateSnapshot) -> Result<(), GateError> {
+        if let Some(ref active_hash) = state.active_model_hash {
+            if active_hash.trim().is_empty() {
+                return Err(GateError::InvalidState(
+                    "active_model_hash must be a non-empty string".into(),
+                ));
+            }
+        }
+        if !is_valid_non_negative_metric(state.cumulative_delta_norm) {
+            return Err(GateError::InvalidState(
+                "cumulative_delta_norm must be finite and non-negative".into(),
+            ));
+        }
+
+        let mut consumed_proposal_ids = HashSet::with_capacity(state.consumed_proposal_ids.len());
+        for pid in state.consumed_proposal_ids {
+            if pid.is_empty() {
+                return Err(GateError::InvalidState(
+                    "consumed_proposal_ids cannot contain empty strings".into(),
+                ));
+            }
+            consumed_proposal_ids.insert(pid);
+        }
+
+        let mut superseded_hashes = HashSet::with_capacity(state.superseded_hashes.len());
+        for hash in state.superseded_hashes {
+            if hash.is_empty() {
+                return Err(GateError::InvalidState(
+                    "superseded_hashes cannot contain empty strings".into(),
+                ));
+            }
+            superseded_hashes.insert(hash);
+        }
+
+        let approved_transitions: HashSet<(String, String)> =
+            state.approved_transitions.into_iter().collect();
+
+        let mut restored_ledger = Vec::with_capacity(state.ledger.len());
+        for mut entry in state.ledger {
+            if let Some(recomputed) = entry.recomputed_delta_norm {
+                if !is_valid_non_negative_metric(recomputed) {
+                    return Err(GateError::InvalidState(
+                        "ledger entry recomputed_delta_norm must be finite and non-negative".into(),
+                    ));
+                }
+                entry.recomputed_delta_norm = Some(normalize_zero(recomputed));
+            }
+            restored_ledger.push(entry);
+        }
+
+        self.active_model_hash = state.active_model_hash;
+        self.cumulative_delta_norm = normalize_zero(state.cumulative_delta_norm);
+        self.consumed_proposal_ids = consumed_proposal_ids;
+        self.superseded_hashes = superseded_hashes;
+        self.approved_transitions = approved_transitions;
+        self.ledger = restored_ledger;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
