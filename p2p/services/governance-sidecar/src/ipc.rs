@@ -2,6 +2,7 @@ use crate::gate::{MetacognitiveProfile, VerificationOutcome};
 use crate::lease::GateDecisionLease;
 use crate::ledger::AuditLedgerEntry;
 use crate::quorum::{GovernanceEngine, ProposalEvaluationResult};
+use crate::receipt::EvaluationReceipt;
 use arkhe_ann_spec::RsiEvidenceBundle;
 use arkhe_openclaw::{
     BftVote, GovernanceExecutionPermit, HumanQuorumAttestation, SelfImprovementProposal,
@@ -35,6 +36,8 @@ pub enum IpcRequest {
         constraint_outcomes: BTreeMap<String, VerificationOutcome>,
         #[serde(default)]
         evidence_bundle: Option<RsiEvidenceBundle>,
+        #[serde(default)]
+        evaluation_receipt: Option<EvaluationReceipt>,
     },
     RecordRollback {
         runtime_id: String,
@@ -119,6 +122,8 @@ pub async fn dispatch_request(
                 human_quorum_threshold: guard.human_quorum_threshold(),
                 ledger_len: guard.ledger().len(),
                 ledger_head_hash: guard.ledger().head_hash().to_hex(),
+                ready: true,
+                components: BTreeMap::new(),
             }
         }
         IpcRequest::EvaluateGate {
@@ -127,18 +132,31 @@ pub async fn dispatch_request(
             profile,
             constraint_outcomes,
             evidence_bundle,
-        } => match guard.evaluate_gate(
-            &runtime_id,
-            &checkpoint_digest,
-            &profile,
-            &constraint_outcomes,
-            evidence_bundle.as_ref(),
-        ) {
-            Ok(lease) => IpcResponse::GateLease { lease },
-            Err(err) => IpcResponse::Error {
-                message: err.to_string(),
-            },
-        },
+            evaluation_receipt,
+        } => {
+            let result = if let Some(receipt) = evaluation_receipt.as_ref() {
+                guard.evaluate_gate_attested(
+                    &runtime_id,
+                    &checkpoint_digest,
+                    receipt,
+                    evidence_bundle.as_ref(),
+                )
+            } else {
+                guard.evaluate_gate(
+                    &runtime_id,
+                    &checkpoint_digest,
+                    &profile,
+                    &constraint_outcomes,
+                    evidence_bundle.as_ref(),
+                )
+            };
+            match result {
+                Ok(lease) => IpcResponse::GateLease { lease },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
         IpcRequest::RecordRollback {
             runtime_id,
             checkpoint_id,

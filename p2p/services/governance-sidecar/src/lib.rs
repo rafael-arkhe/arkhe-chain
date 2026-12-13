@@ -3,6 +3,7 @@ pub mod ipc;
 pub mod lease;
 pub mod ledger;
 pub mod quorum;
+pub mod receipt;
 
 pub use gate::{
     evaluate_teleological_constraints, GateAction, GateDecision, InterruptAuthority,
@@ -19,4 +20,8 @@ pub use ledger::{AuditEventType, AuditLedger, AuditLedgerEntry, LedgerError};
 pub use quorum::{
     current_unix_timestamp, GovernanceConfig, GovernanceEngine, GovernanceError,
     ProposalEvaluationResult, ProposalRecord,
+};
+pub use receipt::{
+    ConstitutionalEnvelopeSummary, EvaluationReceipt, EvaluatorKeyRegistry,
+    GuardrailPolicyDeltaSummary, ReceiptError, StepMetricsSummary, RECEIPT_SCHEMA_VERSION,
 };

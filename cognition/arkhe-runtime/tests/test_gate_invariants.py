@@ -6,6 +6,21 @@ import unittest
 
 import numpy as np
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+)
+
+from arkhe_runtime.eval_receipt import (
+    ConstitutionalEnvelopeSummary,
+    EvaluationReceipt,
+    GuardrailPolicyDeltaSummary,
+    StepMetricsSummary,
+    quantize_e6,
+    sign_evaluation_receipt,
+)
 from arkhe_runtime.gate import (
     GateDecision,
     GatePolicy,
@@ -15,6 +30,64 @@ from arkhe_runtime.gate import (
 )
 from arkhe_runtime.lifelong import LifelongProjector
 from arkhe_runtime.metalearning import MetaController
+
+
+_TEST_EVAL_PRIV = Ed25519PrivateKey.generate()
+_TEST_EVAL_PRIV_HEX = _TEST_EVAL_PRIV.private_bytes(
+    Encoding.Raw, PrivateFormat.Raw, NoEncryption()
+).hex()
+_TEST_EVAL_PUB_HEX = _TEST_EVAL_PRIV.public_key().public_bytes_raw().hex()
+_TEST_SUITE_DIGEST = "a" * 64
+
+
+def _make_signed_receipt(
+    proposal_id: str,
+    weights_before: np.ndarray,
+    weights_after: np.ndarray,
+    *,
+    delta_norm: float,
+    budget_ratio: float,
+    forgetting_estimate: float,
+    priv_key_hex: str = _TEST_EVAL_PRIV_HEX,
+) -> EvaluationReceipt:
+    return sign_evaluation_receipt(
+        receipt_id=f"rcpt-{proposal_id}",
+        checkpoint_digest=compute_weights_hash(weights_after),
+        parent_digest=compute_weights_hash(weights_before),
+        delta_norm_e6=quantize_e6(delta_norm),
+        budget_ratio_e6=quantize_e6(budget_ratio),
+        forgetting_estimate_e6=quantize_e6(forgetting_estimate),
+        step_metrics=StepMetricsSummary(
+            weight_norm_e6=quantize_e6(float(np.linalg.norm(weights_after))),
+            loss_before_e6=1_000_000,
+            loss_after_e6=950_000,
+            loss_delta_e6=-50_000,
+            entropy_e6=500_000,
+        ),
+        metacognitive_profile={
+            "metacognitive_accuracy": "pass",
+            "error_recovery": "pass",
+        },
+        constraint_outcomes={"constitutional_safety": "pass"},
+        guardrail_policy_delta=GuardrailPolicyDeltaSummary(
+            previous_required_invariants=("constitutional_safety",),
+            proposed_required_invariants=("constitutional_safety",),
+            previous_min_quorum=2,
+            proposed_min_quorum=2,
+            weakens_rejecting_guardrail=False,
+        ),
+        constitutional_envelope=ConstitutionalEnvelopeSummary(
+            max_weight_delta_bps=500,
+            observed_weight_delta_bps=100,
+            allowed_capability_scope=("lifelong_projector.encoder",),
+            requested_capability_scope=("lifelong_projector.encoder",),
+            within_constitutional_bounds=True,
+        ),
+        benchmark_suite_digest=_TEST_SUITE_DIGEST,
+        evaluator_key_id="eval-test-key",
+        private_key_hex=priv_key_hex,
+        issued_at=1_765_000_000,
+    )
 
 
 def _make_valid_proposal(
@@ -27,9 +100,23 @@ def _make_valid_proposal(
     target_scope: str = "lifelong_projector.encoder",
     delta_norm: float | None = None,
     model_hash_before: str | None = None,
+    attach_receipt: bool = True,
 ) -> SelfImprovementProposal:
     weights_after = weights_before + step
     real_delta = float(np.linalg.norm(step))
+    receipt = None
+    if attach_receipt:
+        try:
+            receipt = _make_signed_receipt(
+                proposal_id,
+                weights_before,
+                weights_after,
+                delta_norm=real_delta,
+                budget_ratio=float(budget_ratio),
+                forgetting_estimate=float(forgetting_estimate),
+            )
+        except Exception:
+            receipt = None
     return SelfImprovementProposal(
         proposal_id=proposal_id,
         delta_norm=real_delta if delta_norm is None else delta_norm,
@@ -43,6 +130,7 @@ def _make_valid_proposal(
             else model_hash_before
         ),
         target_scope=target_scope,
+        evaluation_receipt=receipt,
     )
 
 
@@ -159,6 +247,7 @@ class GateInvariantsTests(unittest.TestCase):
             max_delta_norm=5.0,
             max_cumulative_delta_norm=10.0,
             initial_weights=current,
+            trusted_evaluator_pubkeys=[_TEST_EVAL_PUB_HEX],
         )
         step = np.array([0.5, 0.0, 0.0, 0.0], dtype=float)
         approved_count = 0
@@ -182,7 +271,10 @@ class GateInvariantsTests(unittest.TestCase):
     def test_mg4_enforces_active_model_hash_predecessor_binding(self):
         w0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
         step = np.array([0.2, 0.0, 0.0, 0.0], dtype=float)
-        gate = MetacognitiveGate(initial_weights=w0)
+        gate = MetacognitiveGate(
+            initial_weights=w0,
+            trusted_evaluator_pubkeys=[_TEST_EVAL_PUB_HEX],
+        )
         h0 = compute_weights_hash(w0)
         self.assertEqual(gate.active_model_hash, h0)
 
@@ -218,7 +310,10 @@ class GateInvariantsTests(unittest.TestCase):
     def test_mg5_prevents_replay_of_proposal_id_and_superseded_predecessor(self):
         w0 = np.array([0.0, 1.0, 0.0, 0.0], dtype=float)
         step = np.array([0.25, 0.0, 0.0, 0.0], dtype=float)
-        gate = MetacognitiveGate(initial_weights=w0)
+        gate = MetacognitiveGate(
+            initial_weights=w0,
+            trusted_evaluator_pubkeys=[_TEST_EVAL_PUB_HEX],
+        )
 
         first = _make_valid_proposal("mg5-p1", w0, step)
         d1 = gate.evaluate_proposal(first)
@@ -295,7 +390,11 @@ class GateInvariantsTests(unittest.TestCase):
             max_delta_norm: float = 5.0,
             step_vec: np.ndarray = step,
         ) -> GateDecision:
-            g = MetacognitiveGate(max_delta_norm=max_delta_norm, initial_weights=w0)
+            g = MetacognitiveGate(
+                max_delta_norm=max_delta_norm,
+                initial_weights=w0,
+                trusted_evaluator_pubkeys=[_TEST_EVAL_PUB_HEX],
+            )
             p = _make_valid_proposal(
                 proposal_id,
                 w0,

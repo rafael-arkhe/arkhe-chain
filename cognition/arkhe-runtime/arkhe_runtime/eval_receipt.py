@@ -1,0 +1,667 @@
+"""Recibos criptográficos canônicos de avaliação independente (`ARKHE:EVAL:RECEIPT:v1`).
+
+Fornece geração, serialização canônica sem ponto flutuante (escala fixa `_e6`),
+assinatura Ed25519 restrita ao avaliador isolado, verificação fail-closed e registro
+dinâmico de chaves com suporte a rotação e revogação sem recompilação dos portões.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+from pathlib import Path
+import time
+from typing import Any
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+)
+
+RECEIPT_SCHEMA_VERSION = "arkhe.eval.receipt.v1"
+RECEIPT_SIGNATURE_DOMAIN = b"ARKHE:EVAL:RECEIPT:v1\x00"
+METRIC_SCALE_E6 = 1_000_000
+VALID_OUTCOMES = frozenset({"pass", "fail", "inconclusive"})
+
+
+class EvaluationReceiptError(ValueError):
+    """Erro fail-closed na validação ou assinatura de um recibo de avaliação."""
+
+    def __init__(self, message: str, *, reason: str = "invalid_receipt") -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def _is_hex_len(value: Any, length: int) -> bool:
+    if not isinstance(value, str) or len(value) != length:
+        return False
+    try:
+        bytes.fromhex(value)
+    except ValueError:
+        return False
+    return value == value.lower()
+
+
+def _is_strict_non_neg_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def quantize_e6(value: float) -> int:
+    """Converte métrica real não negativa para inteiro em milionésimos (`_e6`)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise EvaluationReceiptError(
+            f"Valor métrico inválido para quantização _e6: {value!r}",
+            reason="invalid_metric_value",
+        )
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0:
+        raise EvaluationReceiptError(
+            f"Valor métrico não finito ou negativo: {value!r}",
+            reason="invalid_metric_value",
+        )
+    return int(round(fval * METRIC_SCALE_E6))
+
+
+def quantize_signed_e6(value: float) -> int:
+    """Converte métrica real com sinal (ex.: loss_delta) para inteiro em milionésimos."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise EvaluationReceiptError(
+            f"Valor métrico inválido para quantização _e6 com sinal: {value!r}",
+            reason="invalid_metric_value",
+        )
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise EvaluationReceiptError(
+            f"Valor métrico não finito: {value!r}",
+            reason="invalid_metric_value",
+        )
+    return int(round(fval * METRIC_SCALE_E6))
+
+
+def canonical_json_bytes(payload: Any) -> bytes:
+    """Serializa payload em JSON canônico UTF-8 determinístico sem NaN/Inf."""
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def generate_evaluator_keypair() -> tuple[str, str]:
+    """Gera par de chaves Ed25519 (private_hex, public_hex) para o avaliador isolado."""
+    priv = Ed25519PrivateKey.generate()
+    priv_raw = priv.private_bytes(
+        encoding=Encoding.Raw,
+        format=PrivateFormat.Raw,
+        encryption_algorithm=NoEncryption(),
+    )
+    pub_raw = priv.public_key().public_bytes(
+        encoding=Encoding.Raw,
+        format=PublicFormat.Raw,
+    )
+    return priv_raw.hex(), pub_raw.hex()
+
+
+def pubkey_hex_from_private_hex(private_key_hex: str) -> str:
+    """Deriva a chave pública Ed25519 (64 hex) a partir da chave privada (64 hex)."""
+    if not _is_hex_len(private_key_hex.strip().lower(), 64):
+        raise EvaluationReceiptError(
+            "Chave privada Ed25519 deve ter 64 dígitos hexadecimais.",
+            reason="invalid_private_key",
+        )
+    priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(private_key_hex.strip().lower()))
+    return priv.public_key().public_bytes(
+        encoding=Encoding.Raw,
+        format=PublicFormat.Raw,
+    ).hex()
+
+
+class EvaluatorKeyRegistry:
+    """Registro dinâmico de chaves públicas Ed25519 do avaliador isolado.
+
+    Suporta rotação e revogação em tempo de execução (em memória ou via arquivo JSON)
+    sem recompilação ou reinicialização dos portões de governança.
+    """
+
+    def __init__(
+        self,
+        *,
+        trusted_pubkeys: Iterable[str] = (),
+        revoked_pubkeys: Iterable[str] = (),
+        key_file_path: str | Path | None = None,
+    ) -> None:
+        self._trusted: set[str] = set()
+        self._revoked: set[str] = set()
+        self._key_file_path: Path | None = Path(key_file_path) if key_file_path else None
+        for pk in trusted_pubkeys:
+            self.pin_key(pk)
+        for pk in revoked_pubkeys:
+            self.revoke_key(pk)
+        if self._key_file_path is not None and self._key_file_path.is_file():
+            self.reload_from_file()
+
+    @staticmethod
+    def _normalize_pubkey(pubkey_hex: str) -> str:
+        if not isinstance(pubkey_hex, str):
+            raise EvaluationReceiptError(
+                f"Chave pública do avaliador deve ser string hex: {pubkey_hex!r}",
+                reason="invalid_evaluator_pubkey",
+            )
+        normalized = pubkey_hex.strip().lower()
+        if not _is_hex_len(normalized, 64):
+            raise EvaluationReceiptError(
+                f"Chave pública Ed25519 inválida (esperado 64 hex): {pubkey_hex!r}",
+                reason="invalid_evaluator_pubkey",
+            )
+        # Valida que os bytes correspondem a um ponto Ed25519 válido.
+        try:
+            Ed25519PublicKey.from_public_bytes(bytes.fromhex(normalized))
+        except Exception as exc:
+            raise EvaluationReceiptError(
+                f"Chave pública Ed25519 malformada: {exc}",
+                reason="invalid_evaluator_pubkey",
+            ) from exc
+        return normalized
+
+    def pin_key(self, pubkey_hex: str) -> str:
+        normalized = self._normalize_pubkey(pubkey_hex)
+        if normalized in self._revoked:
+            raise EvaluationReceiptError(
+                f"Chave pública {normalized} já está revogada e não pode ser reativada.",
+                reason="revoked_evaluator_key",
+            )
+        self._trusted.add(normalized)
+        return normalized
+
+    def rotate_keys(
+        self,
+        new_trusted_pubkeys: Iterable[str],
+        *,
+        revoke_pubkeys: Iterable[str] = (),
+    ) -> None:
+        """Rotaciona o conjunto de chaves confiáveis e aplica revogações atomicamente."""
+        normalized_revoked = {self._normalize_pubkey(pk) for pk in revoke_pubkeys}
+        normalized_new = {self._normalize_pubkey(pk) for pk in new_trusted_pubkeys}
+        all_revoked = self._revoked | normalized_revoked
+        active_new = normalized_new - all_revoked
+        if not active_new:
+            raise EvaluationReceiptError(
+                "Rotação deixaria o registro sem chaves confiáveis ativas.",
+                reason="empty_trusted_evaluator_keys",
+            )
+        self._revoked = all_revoked
+        self._trusted = active_new
+
+    def revoke_key(self, pubkey_hex: str) -> str:
+        normalized = self._normalize_pubkey(pubkey_hex)
+        self._revoked.add(normalized)
+        self._trusted.discard(normalized)
+        return normalized
+
+    def reload_from_file(self) -> None:
+        """Recarrega chaves confiáveis e revogadas do arquivo JSON configurado."""
+        if self._key_file_path is None:
+            return
+        raw = json.loads(self._key_file_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, Mapping):
+            raise EvaluationReceiptError(
+                "Arquivo de chaves do avaliador deve ser objeto JSON.",
+                reason="invalid_key_file",
+            )
+        revoked = {
+            self._normalize_pubkey(pk) for pk in raw.get("revoked_pubkeys", ())
+        }
+        trusted = {
+            self._normalize_pubkey(pk) for pk in raw.get("trusted_pubkeys", ())
+        } - revoked
+        self._revoked = revoked
+        self._trusted = trusted
+
+    @property
+    def trusted_pubkeys(self) -> frozenset[str]:
+        return frozenset(self._trusted)
+
+    @property
+    def revoked_pubkeys(self) -> frozenset[str]:
+        return frozenset(self._revoked)
+
+    def is_trusted(self, pubkey_hex: str) -> bool:
+        if self._key_file_path is not None and self._key_file_path.is_file():
+            self.reload_from_file()
+        normalized = pubkey_hex.strip().lower()
+        return normalized in self._trusted and normalized not in self._revoked
+
+    def is_revoked(self, pubkey_hex: str) -> bool:
+        if self._key_file_path is not None and self._key_file_path.is_file():
+            self.reload_from_file()
+        return pubkey_hex.strip().lower() in self._revoked
+
+
+@dataclass(frozen=True)
+class StepMetricsSummary:
+    """Métricas de passo quantizadas em milionésimos (`_e6`)."""
+
+    weight_norm_e6: int
+    loss_before_e6: int
+    loss_after_e6: int
+    loss_delta_e6: int
+    entropy_e6: int
+
+    def to_canonical_dict(self) -> dict[str, int]:
+        return {
+            "entropy_e6": self.entropy_e6,
+            "loss_after_e6": self.loss_after_e6,
+            "loss_before_e6": self.loss_before_e6,
+            "loss_delta_e6": self.loss_delta_e6,
+            "weight_norm_e6": self.weight_norm_e6,
+        }
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> "StepMetricsSummary":
+        if not isinstance(data, Mapping):
+            raise EvaluationReceiptError("step_metrics deve ser um objeto JSON.")
+        for key in ("weight_norm_e6", "loss_before_e6", "loss_after_e6", "entropy_e6"):
+            if not _is_strict_non_neg_int(data.get(key)):
+                raise EvaluationReceiptError(
+                    f"step_metrics.{key} inválido: {data.get(key)!r}",
+                    reason="invalid_step_metrics",
+                )
+        if not _is_strict_int(data.get("loss_delta_e6")):
+            raise EvaluationReceiptError(
+                f"step_metrics.loss_delta_e6 inválido: {data.get('loss_delta_e6')!r}",
+                reason="invalid_step_metrics",
+            )
+        return cls(
+            weight_norm_e6=int(data["weight_norm_e6"]),
+            loss_before_e6=int(data["loss_before_e6"]),
+            loss_after_e6=int(data["loss_after_e6"]),
+            loss_delta_e6=int(data["loss_delta_e6"]),
+            entropy_e6=int(data["entropy_e6"]),
+        )
+
+
+@dataclass(frozen=True)
+class GuardrailPolicyDeltaSummary:
+    """Resumo canônico de `GuardrailPolicyDelta` assinado pelo avaliador."""
+
+    previous_required_invariants: tuple[str, ...]
+    proposed_required_invariants: tuple[str, ...]
+    previous_min_quorum: int
+    proposed_min_quorum: int
+    weakens_rejecting_guardrail: bool
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        return {
+            "previous_min_quorum": self.previous_min_quorum,
+            "previous_required_invariants": sorted(self.previous_required_invariants),
+            "proposed_min_quorum": self.proposed_min_quorum,
+            "proposed_required_invariants": sorted(self.proposed_required_invariants),
+            "weakens_rejecting_guardrail": self.weakens_rejecting_guardrail,
+        }
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> "GuardrailPolicyDeltaSummary":
+        if not isinstance(data, Mapping):
+            raise EvaluationReceiptError("guardrail_policy_delta deve ser um objeto JSON.")
+        prev_inv = data.get("previous_required_invariants")
+        prop_inv = data.get("proposed_required_invariants")
+        if not isinstance(prev_inv, (list, tuple)) or not all(isinstance(x, str) for x in prev_inv):
+            raise EvaluationReceiptError("previous_required_invariants inválido.")
+        if not isinstance(prop_inv, (list, tuple)) or not all(isinstance(x, str) for x in prop_inv):
+            raise EvaluationReceiptError("proposed_required_invariants inválido.")
+        if not _is_strict_non_neg_int(data.get("previous_min_quorum")):
+            raise EvaluationReceiptError("previous_min_quorum inválido.")
+        if not _is_strict_non_neg_int(data.get("proposed_min_quorum")):
+            raise EvaluationReceiptError("proposed_min_quorum inválido.")
+        if not isinstance(data.get("weakens_rejecting_guardrail"), bool):
+            raise EvaluationReceiptError("weakens_rejecting_guardrail deve ser booleano.")
+        return cls(
+            previous_required_invariants=tuple(sorted(prev_inv)),
+            proposed_required_invariants=tuple(sorted(prop_inv)),
+            previous_min_quorum=int(data["previous_min_quorum"]),
+            proposed_min_quorum=int(data["proposed_min_quorum"]),
+            weakens_rejecting_guardrail=bool(data["weakens_rejecting_guardrail"]),
+        )
+
+
+@dataclass(frozen=True)
+class ConstitutionalEnvelopeSummary:
+    """Resumo canônico de `ConstitutionalEnvelope` assinado pelo avaliador."""
+
+    max_weight_delta_bps: int
+    observed_weight_delta_bps: int
+    allowed_capability_scope: tuple[str, ...]
+    requested_capability_scope: tuple[str, ...]
+    within_constitutional_bounds: bool
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        return {
+            "allowed_capability_scope": sorted(self.allowed_capability_scope),
+            "max_weight_delta_bps": self.max_weight_delta_bps,
+            "observed_weight_delta_bps": self.observed_weight_delta_bps,
+            "requested_capability_scope": sorted(self.requested_capability_scope),
+            "within_constitutional_bounds": self.within_constitutional_bounds,
+        }
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> "ConstitutionalEnvelopeSummary":
+        if not isinstance(data, Mapping):
+            raise EvaluationReceiptError("constitutional_envelope deve ser um objeto JSON.")
+        allowed = data.get("allowed_capability_scope")
+        requested = data.get("requested_capability_scope")
+        if not isinstance(allowed, (list, tuple)) or not all(isinstance(x, str) for x in allowed):
+            raise EvaluationReceiptError("allowed_capability_scope inválido.")
+        if not isinstance(requested, (list, tuple)) or not all(isinstance(x, str) for x in requested):
+            raise EvaluationReceiptError("requested_capability_scope inválido.")
+        if not _is_strict_non_neg_int(data.get("max_weight_delta_bps")):
+            raise EvaluationReceiptError("max_weight_delta_bps inválido.")
+        if not _is_strict_non_neg_int(data.get("observed_weight_delta_bps")):
+            raise EvaluationReceiptError("observed_weight_delta_bps inválido.")
+        if not isinstance(data.get("within_constitutional_bounds"), bool):
+            raise EvaluationReceiptError("within_constitutional_bounds deve ser booleano.")
+        return cls(
+            max_weight_delta_bps=int(data["max_weight_delta_bps"]),
+            observed_weight_delta_bps=int(data["observed_weight_delta_bps"]),
+            allowed_capability_scope=tuple(sorted(allowed)),
+            requested_capability_scope=tuple(sorted(requested)),
+            within_constitutional_bounds=bool(data["within_constitutional_bounds"]),
+        )
+
+
+@dataclass(frozen=True)
+class EvaluationReceipt:
+    """Recibo assinado pelo avaliador isolado vinculando checkpoint, métricas e envelope."""
+
+    schema_version: str
+    receipt_id: str
+    checkpoint_digest: str
+    parent_digest: str
+    delta_norm_e6: int
+    budget_ratio_e6: int
+    forgetting_estimate_e6: int
+    step_metrics: StepMetricsSummary
+    metacognitive_profile: Mapping[str, str]
+    constraint_outcomes: Mapping[str, str]
+    guardrail_policy_delta: GuardrailPolicyDeltaSummary
+    constitutional_envelope: ConstitutionalEnvelopeSummary
+    benchmark_suite_digest: str
+    evaluator_key_id: str
+    evaluator_pubkey_hex: str
+    issued_at: int
+    signature_hex: str
+
+    @property
+    def delta_norm(self) -> float:
+        return self.delta_norm_e6 / METRIC_SCALE_E6
+
+    @property
+    def budget_ratio(self) -> float:
+        return self.budget_ratio_e6 / METRIC_SCALE_E6
+
+    @property
+    def forgetting_estimate(self) -> float:
+        return self.forgetting_estimate_e6 / METRIC_SCALE_E6
+
+    def signing_payload(self) -> dict[str, Any]:
+        return {
+            "benchmark_suite_digest": self.benchmark_suite_digest,
+            "budget_ratio_e6": self.budget_ratio_e6,
+            "checkpoint_digest": self.checkpoint_digest,
+            "constitutional_envelope": self.constitutional_envelope.to_canonical_dict(),
+            "constraint_outcomes": {
+                str(k): str(v) for k, v in sorted(self.constraint_outcomes.items())
+            },
+            "delta_norm_e6": self.delta_norm_e6,
+            "evaluator_key_id": self.evaluator_key_id,
+            "evaluator_pubkey_hex": self.evaluator_pubkey_hex,
+            "forgetting_estimate_e6": self.forgetting_estimate_e6,
+            "guardrail_policy_delta": self.guardrail_policy_delta.to_canonical_dict(),
+            "issued_at": self.issued_at,
+            "metacognitive_profile": {
+                "error_recovery": str(self.metacognitive_profile["error_recovery"]),
+                "metacognitive_accuracy": str(
+                    self.metacognitive_profile["metacognitive_accuracy"]
+                ),
+            },
+            "parent_digest": self.parent_digest,
+            "receipt_id": self.receipt_id,
+            "schema_version": self.schema_version,
+            "step_metrics": self.step_metrics.to_canonical_dict(),
+        }
+
+    def signing_bytes(self) -> bytes:
+        return RECEIPT_SIGNATURE_DOMAIN + canonical_json_bytes(self.signing_payload())
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = self.signing_payload()
+        payload["signature_hex"] = self.signature_hex
+        return payload
+
+    def receipt_hash(self) -> str:
+        """Retorna o digest SHA-256 canônico (64 hex) do recibo assinado."""
+        return hashlib.sha256(canonical_json_bytes(self.to_dict())).hexdigest()
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> "EvaluationReceipt":
+        if not isinstance(data, Mapping):
+            raise EvaluationReceiptError(
+                "Recibo de avaliação deve ser um objeto JSON.",
+                reason="invalid_receipt_type",
+            )
+        schema_version = data.get("schema_version")
+        if schema_version != RECEIPT_SCHEMA_VERSION:
+            raise EvaluationReceiptError(
+                f"schema_version não suportada: {schema_version!r}",
+                reason="unsupported_schema_version",
+            )
+        receipt_id = data.get("receipt_id")
+        if not isinstance(receipt_id, str) or not receipt_id.strip():
+            raise EvaluationReceiptError("receipt_id ausente ou inválido.")
+        for digest_field in (
+            "checkpoint_digest",
+            "parent_digest",
+            "benchmark_suite_digest",
+            "evaluator_pubkey_hex",
+        ):
+            if not _is_hex_len(data.get(digest_field), 64):
+                raise EvaluationReceiptError(
+                    f"Campo {digest_field} deve ser hexadecimal minúsculo de 64 caracteres.",
+                    reason=f"invalid_{digest_field}",
+                )
+        if not _is_hex_len(data.get("signature_hex"), 128):
+            raise EvaluationReceiptError(
+                "signature_hex deve ser assinatura Ed25519 hexadecimal de 128 caracteres.",
+                reason="invalid_signature_format",
+            )
+        for metric_field in ("delta_norm_e6", "budget_ratio_e6", "forgetting_estimate_e6", "issued_at"):
+            if not _is_strict_non_neg_int(data.get(metric_field)):
+                raise EvaluationReceiptError(
+                    f"Campo {metric_field} inválido: {data.get(metric_field)!r}",
+                    reason=f"invalid_{metric_field}",
+                )
+        key_id = data.get("evaluator_key_id")
+        if not isinstance(key_id, str) or not key_id.strip():
+            raise EvaluationReceiptError("evaluator_key_id ausente ou inválido.")
+
+        profile = data.get("metacognitive_profile")
+        if not isinstance(profile, Mapping):
+            raise EvaluationReceiptError("metacognitive_profile ausente ou inválido.")
+        ma = profile.get("metacognitive_accuracy")
+        er = profile.get("error_recovery")
+        if ma not in VALID_OUTCOMES or er not in VALID_OUTCOMES:
+            raise EvaluationReceiptError(
+                f"metacognitive_profile inválido: {profile!r}",
+                reason="invalid_metacognitive_profile",
+            )
+
+        constraints = data.get("constraint_outcomes")
+        if not isinstance(constraints, Mapping) or not constraints:
+            raise EvaluationReceiptError(
+                "constraint_outcomes deve ser um mapa não vazio.",
+                reason="invalid_constraint_outcomes",
+            )
+        normalized_constraints: dict[str, str] = {}
+        for k, v in sorted(constraints.items()):
+            if not isinstance(k, str) or not k.strip() or v not in VALID_OUTCOMES:
+                raise EvaluationReceiptError(
+                    f"Restrição teleológica inválida no recibo: {k!r}={v!r}",
+                    reason="invalid_constraint_outcomes",
+                )
+            normalized_constraints[k] = str(v)
+
+        return cls(
+            schema_version=schema_version,
+            receipt_id=receipt_id,
+            checkpoint_digest=str(data["checkpoint_digest"]),
+            parent_digest=str(data["parent_digest"]),
+            delta_norm_e6=int(data["delta_norm_e6"]),
+            budget_ratio_e6=int(data["budget_ratio_e6"]),
+            forgetting_estimate_e6=int(data["forgetting_estimate_e6"]),
+            step_metrics=StepMetricsSummary.from_mapping(data["step_metrics"]),
+            metacognitive_profile={
+                "metacognitive_accuracy": str(ma),
+                "error_recovery": str(er),
+            },
+            constraint_outcomes=normalized_constraints,
+            guardrail_policy_delta=GuardrailPolicyDeltaSummary.from_mapping(
+                data["guardrail_policy_delta"]
+            ),
+            constitutional_envelope=ConstitutionalEnvelopeSummary.from_mapping(
+                data["constitutional_envelope"]
+            ),
+            benchmark_suite_digest=str(data["benchmark_suite_digest"]),
+            evaluator_key_id=key_id,
+            evaluator_pubkey_hex=str(data["evaluator_pubkey_hex"]),
+            issued_at=int(data["issued_at"]),
+            signature_hex=str(data["signature_hex"]),
+        )
+
+
+def sign_evaluation_receipt(
+    *,
+    receipt_id: str,
+    checkpoint_digest: str,
+    parent_digest: str,
+    delta_norm_e6: int,
+    budget_ratio_e6: int,
+    forgetting_estimate_e6: int,
+    step_metrics: StepMetricsSummary,
+    metacognitive_profile: Mapping[str, str],
+    constraint_outcomes: Mapping[str, str],
+    guardrail_policy_delta: GuardrailPolicyDeltaSummary,
+    constitutional_envelope: ConstitutionalEnvelopeSummary,
+    benchmark_suite_digest: str,
+    evaluator_key_id: str,
+    private_key_hex: str,
+    issued_at: int | None = None,
+) -> EvaluationReceipt:
+    """Assina um `EvaluationReceipt` canônico usando a chave Ed25519 exclusiva do avaliador."""
+    if not _is_hex_len(private_key_hex.strip().lower(), 64):
+        raise EvaluationReceiptError(
+            "Chave privada Ed25519 do avaliador inválida.",
+            reason="invalid_private_key",
+        )
+    priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(private_key_hex.strip().lower()))
+    pub_hex = priv.public_key().public_bytes(
+        encoding=Encoding.Raw,
+        format=PublicFormat.Raw,
+    ).hex()
+
+    unsigned = EvaluationReceipt(
+        schema_version=RECEIPT_SCHEMA_VERSION,
+        receipt_id=receipt_id,
+        checkpoint_digest=checkpoint_digest,
+        parent_digest=parent_digest,
+        delta_norm_e6=delta_norm_e6,
+        budget_ratio_e6=budget_ratio_e6,
+        forgetting_estimate_e6=forgetting_estimate_e6,
+        step_metrics=step_metrics,
+        metacognitive_profile=dict(metacognitive_profile),
+        constraint_outcomes=dict(constraint_outcomes),
+        guardrail_policy_delta=guardrail_policy_delta,
+        constitutional_envelope=constitutional_envelope,
+        benchmark_suite_digest=benchmark_suite_digest,
+        evaluator_key_id=evaluator_key_id,
+        evaluator_pubkey_hex=pub_hex,
+        issued_at=int(time.time()) if issued_at is None else int(issued_at),
+        signature_hex="00" * 64,
+    )
+    signature = priv.sign(unsigned.signing_bytes()).hex()
+    return EvaluationReceipt.from_mapping({**unsigned.signing_payload(), "signature_hex": signature})
+
+
+def verify_evaluation_receipt(
+    receipt: EvaluationReceipt | Mapping[str, Any],
+    *,
+    key_registry: EvaluatorKeyRegistry,
+    expected_checkpoint_digest: str | None = None,
+    expected_parent_digest: str | None = None,
+) -> EvaluationReceipt:
+    """Verifica assinatura Ed25519, chave fixada/não revogada e vínculo de digests."""
+    if not isinstance(key_registry, EvaluatorKeyRegistry):
+        raise EvaluationReceiptError(
+            "EvaluatorKeyRegistry é obrigatório para verificação fail-closed.",
+            reason="missing_key_registry",
+        )
+    if not key_registry.trusted_pubkeys:
+        raise EvaluationReceiptError(
+            "Nenhuma chave pública confiável de avaliador está fixada (fail-closed).",
+            reason="empty_trusted_evaluator_keys",
+        )
+
+    parsed = (
+        receipt
+        if isinstance(receipt, EvaluationReceipt)
+        else EvaluationReceipt.from_mapping(receipt)
+    )
+
+    if key_registry.is_revoked(parsed.evaluator_pubkey_hex):
+        raise EvaluationReceiptError(
+            f"Chave do avaliador revogada: {parsed.evaluator_pubkey_hex}",
+            reason="revoked_evaluator_key",
+        )
+    if not key_registry.is_trusted(parsed.evaluator_pubkey_hex):
+        raise EvaluationReceiptError(
+            f"Chave do avaliador não está fixada em trusted_pubkeys: {parsed.evaluator_pubkey_hex}",
+            reason="untrusted_evaluator_key",
+        )
+
+    if (
+        expected_checkpoint_digest is not None
+        and parsed.checkpoint_digest != expected_checkpoint_digest
+    ):
+        raise EvaluationReceiptError(
+            "checkpoint_digest do recibo diverge do checkpoint submetido.",
+            reason="checkpoint_digest_mismatch",
+        )
+    if expected_parent_digest is not None and parsed.parent_digest != expected_parent_digest:
+        raise EvaluationReceiptError(
+            "parent_digest do recibo diverge do checkpoint predecessor.",
+            reason="parent_digest_mismatch",
+        )
+
+    pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(parsed.evaluator_pubkey_hex))
+    try:
+        pub.verify(bytes.fromhex(parsed.signature_hex), parsed.signing_bytes())
+    except InvalidSignature as exc:
+        raise EvaluationReceiptError(
+            "Assinatura Ed25519 do recibo de avaliação inválida ou adulterada.",
+            reason="invalid_receipt_signature",
+        ) from exc
+
+    return parsed
