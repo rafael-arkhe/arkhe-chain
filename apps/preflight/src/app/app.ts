@@ -374,6 +374,7 @@ export class App {
     });
     this.audioARegistration = this.registerAudioBuffer('A', this.audioABytes());
     this.audioBRegistration = this.registerAudioBuffer('B', this.audioBBytes());
+    void this.loadHealthMetadata();
     void this.executeVerification();
   }
 

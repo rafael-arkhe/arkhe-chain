@@ -1,6 +1,6 @@
 import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
-import {App} from './app';
+import {App, NavTab} from './app';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
 import {sha256Sync} from './services/crypto-utils';
 import {PreflightCheck, PreflightVerificationReport} from './models/arkhe.types';
@@ -450,5 +450,119 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(labelledBy).toBe('mmr-tree-svg-title');
     const title = svg!.querySelector(`title#${labelledBy}`);
     expect(title?.textContent?.trim().length).toBeGreaterThan(0);
+  });
+
+  it('renders expected panel content for all nine NavTab values', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+    fixture.detectChanges();
+
+    const main = fixture.nativeElement.querySelector('#preflight-main') as HTMLElement;
+    expect(main).toBeTruthy();
+
+    const expectedPanelContent: Record<NavTab, string> = {
+      cockpit: 'Cenários de Teste Interativos (1-Clique)',
+      audio: 'Laboratório de Formas de Onda e Verificação Criptográfica de Áudio',
+      matrix: 'Nome da Verificação',
+      mmr: 'Explorador Visual e Simulador de Merkle Mountain Range (MMR)',
+      c2pa: 'Separação Declarado vs Verificado',
+      solana: 'Estúdio Web3 · Ancoragem On-Chain Solana',
+      calibration: 'Simulador Estatístico de Limite Superior Clopper-Pearson',
+      selftest: 'Suíte de 7 Vetores Dourados Oficiais (Golden Vectors)',
+      editor: 'Editor do Ledger JSON v1.1 (RFC 8785 Determinístico)'
+    };
+
+    for (const [tab, expectedText] of Object.entries(expectedPanelContent) as [NavTab, string][]) {
+      app.setTab(tab);
+      fixture.detectChanges();
+      expect(main.textContent).toContain(expectedText);
+    }
+  });
+
+  it('configures #preflight-main for vertical scrolling on desktop viewports', () => {
+    const fixture = TestBed.createComponent(App);
+    fixture.detectChanges();
+
+    const main = fixture.nativeElement.querySelector('#preflight-main') as HTMLElement | null;
+    expect(main).toBeTruthy();
+    expect(main!.classList.contains('flex-1')).toBe(true);
+    expect(main!.classList.contains('min-h-0')).toBe(true);
+    expect(main!.classList.contains('overflow-y-auto')).toBe(true);
+  });
+
+  it('synchronizes header badge, script download button, check modal, and CLI output from /api/health on startup', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({version: 'v24', releaseDate: '2026-12-01'})
+    } as Response);
+
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+
+    await vi.waitFor(() => {
+      expect(app.appVersion()).toBe('24');
+      expect(app.releaseDate()).toBe('1 dez 2026');
+      expect(app.isVerifying()).toBe(false);
+    });
+    fixture.detectChanges();
+
+    expect(fetchSpy).toHaveBeenCalledWith('/api/health');
+
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.querySelector('[data-testid="header-version-badge"]')?.textContent?.trim()).toBe('v24 · 1 dez 2026');
+
+    const downloadBtn = el.querySelector('[data-testid="download-script-btn"]') as HTMLButtonElement | null;
+    expect(downloadBtn?.textContent).toContain('Script Python v24');
+    expect(downloadBtn?.getAttribute('title')).toBe('Baixar arkhe_preflight_v24.py');
+
+    expect(app.generateCliOutput()).toContain('ARKHE PREFLIGHT v24 — MODO');
+    expect(app.generateCliOutput()).toContain('(1 dez 2026)');
+
+    app.setTab('matrix');
+    const mockCheck: PreflightCheck = {
+      id: 'I1a',
+      name: 'Integridade Áudio A',
+      result: 'PASS',
+      detail: 'SHA-256 validado.',
+      severity: 'hard',
+      category: 'audio'
+    };
+    app.selectedCheck.set(mockCheck);
+    fixture.detectChanges();
+
+    const dialog = el.querySelector('[role="dialog"]') as HTMLElement | null;
+    expect(dialog?.textContent).toContain('Especificação Arkhe Preflight v24');
+    expect(dialog?.textContent).toContain('arkhe_preflight_v24.py');
+  });
+
+  it('falls back cleanly to PREFLIGHT_VERSION when /api/health is unreachable', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('Network offline'));
+
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+
+    await vi.waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith('/api/health');
+      expect(app.isVerifying()).toBe(false);
+    });
+    await flushMicrotasks();
+    fixture.detectChanges();
+
+    expect(app.appVersion()).toBe(PREFLIGHT_VERSION.version);
+    expect(app.releaseDate()).toBe(PREFLIGHT_VERSION.releaseDateDisplay);
+
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.querySelector('[data-testid="header-version-badge"]')?.textContent?.trim()).toBe(
+      `${PREFLIGHT_VERSION.versionTag} · ${PREFLIGHT_VERSION.releaseDateDisplay}`
+    );
+    expect(el.querySelector('[data-testid="download-script-btn"]')?.textContent).toContain(
+      `Script Python ${PREFLIGHT_VERSION.versionTag}`
+    );
   });
 });
