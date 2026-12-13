@@ -69,6 +69,43 @@
       "type": "function"
     },
     {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "emergencyRevokeDeadline",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "dappName",
+          "type": "string"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "reasonHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "emergencyRevokeSkill",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
       "inputs": [],
       "name": "governance",
       "outputs": [
@@ -138,6 +175,11 @@
           "internalType": "uint256",
           "name": "revokedAt",
           "type": "uint256"
+        },
+        {
+          "internalType": "bool",
+          "name": "emergency",
+          "type": "bool"
         }
       ],
       "stateMutability": "view",
@@ -243,6 +285,12 @@
           "internalType": "uint256",
           "name": "revokedAt",
           "type": "uint256"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "emergency",
+          "type": "bool"
         }
       ],
       "name": "SkillRevoked",
@@ -260,6 +308,11 @@
     },
     {
       "inputs": [],
+      "name": "UnauthorizedRelayer",
+      "type": "error"
+    },
+    {
+      "inputs": [],
       "name": "ZeroAddress",
       "type": "error"
     },
@@ -269,7 +322,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "10f3eb8434801382773c2c2972d5ddcc26c1a66f38365f945aeced6d77117f21",
+  "abi_sha256": "d723284ef8f4ea53eabc7cc1c7082e1f0c7145b15ff9d9ae6ed4dce62409d430",
   "contract": "PinnedSkillRegistry",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

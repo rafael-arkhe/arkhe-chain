@@ -26,7 +26,7 @@ contract PermissiveMockSkillRegistry {
 }
 
 /// @title PinnedSkillRegistryTest
-/// @notice Testes unitários e de integração do `PinnedSkillRegistry` (v1.2) e verificação `_verifySkillPin` no `ActionGate`.
+/// @notice Testes unitários e de integração do `PinnedSkillRegistry` (v1.3) e verificação `_verifySkillPin` no `ActionGate`.
 contract PinnedSkillRegistryTest is Test {
     uint256 private constant SIGNER_PK = 0xA11CE;
 
@@ -56,7 +56,9 @@ contract PinnedSkillRegistryTest is Test {
     ActionGate private gate;
 
     event SkillPinned(bytes32 indexed dappKey, bytes32 skillHash, uint256 version);
-    event SkillRevoked(bytes32 indexed dappKey, bytes32 reasonHash, uint256 revokedAt);
+    event SkillRevoked(
+        bytes32 indexed dappKey, bytes32 reasonHash, uint256 revokedAt, bool emergency
+    );
     event ActionReceiptAnchored(
         bytes32 indexed receiptHash,
         bytes32 indexed proposalHash,
@@ -182,13 +184,16 @@ contract PinnedSkillRegistryTest is Test {
             uint256 storedVersion,
             PinnedSkillRegistry.SkillState storedState,
             bytes32 storedReason,
-            uint256 storedRevokedAt
+            uint256 storedRevokedAt,
+            bool storedEmergency
         ) = skillRegistry.records(dappKey);
         assertEq(storedHash, skillHashV1);
         assertEq(storedVersion, 1);
         assertEq(uint8(storedState), uint8(PinnedSkillRegistry.SkillState.PINNED));
         assertEq(storedReason, bytes32(0));
         assertEq(storedRevokedAt, 0);
+        assertFalse(storedEmergency);
+        assertEq(skillRegistry.emergencyRevokeDeadline(dappKey), 0);
 
         // Pin duplicado enquanto já está PINNED deve reverter com "ALREADY_PINNED".
         vm.expectRevert("ALREADY_PINNED");
@@ -218,7 +223,7 @@ contract PinnedSkillRegistryTest is Test {
 
         vm.warp(revokeTimestamp);
         vm.expectEmit(true, false, false, true, address(skillRegistry));
-        emit SkillRevoked(dappKey, reasonHash, revokeTimestamp);
+        emit SkillRevoked(dappKey, reasonHash, revokeTimestamp, false);
         skillRegistry.revokeSkill(DAPP_NAME, reasonHash);
 
         (
@@ -226,13 +231,16 @@ contract PinnedSkillRegistryTest is Test {
             uint256 storedVersion,
             PinnedSkillRegistry.SkillState storedState,
             bytes32 storedReason,
-            uint256 storedRevokedAt
+            uint256 storedRevokedAt,
+            bool storedEmergency
         ) = skillRegistry.records(dappKey);
         assertEq(storedHash, skillHashV1);
         assertEq(storedVersion, 1);
         assertEq(uint8(storedState), uint8(PinnedSkillRegistry.SkillState.REVOKED));
         assertEq(storedReason, reasonHash);
         assertEq(storedRevokedAt, revokeTimestamp);
+        assertFalse(storedEmergency);
+        assertEq(skillRegistry.emergencyRevokeDeadline(dappKey), 0);
 
         // Revogar novamente enquanto já está REVOKED deve reverter com "NOT_PINNED".
         vm.expectRevert("NOT_PINNED");
@@ -243,13 +251,15 @@ contract PinnedSkillRegistryTest is Test {
         emit SkillPinned(dappKey, skillHashV2, 2);
         skillRegistry.pinSkill(DAPP_NAME, skillHashV2, 2);
 
-        (storedHash, storedVersion, storedState, storedReason, storedRevokedAt) =
+        (storedHash, storedVersion, storedState, storedReason, storedRevokedAt, storedEmergency) =
             skillRegistry.records(dappKey);
         assertEq(storedHash, skillHashV2);
         assertEq(storedVersion, 2);
         assertEq(uint8(storedState), uint8(PinnedSkillRegistry.SkillState.PINNED));
         assertEq(storedReason, bytes32(0));
         assertEq(storedRevokedAt, 0);
+        assertFalse(storedEmergency);
+        assertEq(skillRegistry.emergencyRevokeDeadline(dappKey), 0);
 
         vm.stopPrank();
     }
@@ -494,5 +504,127 @@ contract PinnedSkillRegistryTest is Test {
 
         assertTrue(legacyRes.approved);
         assertEq(legacyRes.reasonCode, ReasonCodes.APPROVED);
+    }
+
+    /// 11. `emergencyRevokeSkill` é restrito a `onlyRelayer` (rejeitando governança e atacantes) e valida `NOT_PINNED` / `EmptyDappName`.
+    function test_emergency_revoke_restricted_to_only_relayer_and_guards() public {
+        bytes32 reasonHash = keccak256("EMERGENCY_EXPLOIT_ACTIVE");
+
+        vm.prank(governance);
+        skillRegistry.pinSkill(DAPP_NAME, skillHashV1, 1);
+
+        // `governance` NÃO pode chamar `emergencyRevokeSkill`.
+        vm.prank(governance);
+        vm.expectRevert(PinnedSkillRegistry.UnauthorizedRelayer.selector);
+        skillRegistry.emergencyRevokeSkill(DAPP_NAME, reasonHash);
+
+        // `attacker` NÃO pode chamar `emergencyRevokeSkill`.
+        vm.prank(attacker);
+        vm.expectRevert(PinnedSkillRegistry.UnauthorizedRelayer.selector);
+        skillRegistry.emergencyRevokeSkill(DAPP_NAME, reasonHash);
+
+        // `relayer` com `dappName` vazio reverte com `EmptyDappName`.
+        vm.prank(relayer);
+        vm.expectRevert(PinnedSkillRegistry.EmptyDappName.selector);
+        skillRegistry.emergencyRevokeSkill("", reasonHash);
+
+        // `relayer` em dApp não pinado reverte com `"NOT_PINNED"`.
+        vm.prank(relayer);
+        vm.expectRevert("NOT_PINNED");
+        skillRegistry.emergencyRevokeSkill("juno.unpinned.v1", reasonHash);
+
+        // Estado do dApp pinado permanece inalterado.
+        assertEq(skillRegistry.verifySkill(DAPP_NAME, skillHashV1), bytes32("APPROVED"));
+    }
+
+    /// 12. `emergencyRevokeSkill` define estado `REVOKED` com `emergency == true`, prazo de 48h, emite `SkillRevoked(..., true)`, bloqueia `ActionGate` com `REJECTED_REVOKED_SKILL` e permite restauração pela governança via `pinSkill`.
+    function test_emergency_revoke_blocks_action_gate_and_governance_restores_via_pin_skill()
+        public
+    {
+        bytes32 dappKey = keccak256(bytes(DAPP_NAME));
+        bytes32 reasonHash = keccak256("EMERGENCY_COMPROMISED_SKILL_001");
+        uint256 emergencyTimestamp = 1_700_100_000;
+        bytes32 signerKey =
+            keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer)));
+
+        // Governança pina v1 inicialmente.
+        vm.prank(governance);
+        skillRegistry.pinSkill(DAPP_NAME, skillHashV1, 1);
+
+        // Relayer aciona revogação emergencial.
+        vm.warp(emergencyTimestamp);
+        vm.prank(relayer);
+        vm.expectEmit(true, false, false, true, address(skillRegistry));
+        emit SkillRevoked(dappKey, reasonHash, emergencyTimestamp, true);
+        skillRegistry.emergencyRevokeSkill(DAPP_NAME, reasonHash);
+
+        (
+            bytes32 storedHash,
+            uint256 storedVersion,
+            PinnedSkillRegistry.SkillState storedState,
+            bytes32 storedReason,
+            uint256 storedRevokedAt,
+            bool storedEmergency
+        ) = skillRegistry.records(dappKey);
+        assertEq(storedHash, skillHashV1);
+        assertEq(storedVersion, 1);
+        assertEq(uint8(storedState), uint8(PinnedSkillRegistry.SkillState.REVOKED));
+        assertEq(storedReason, reasonHash);
+        assertEq(storedRevokedAt, emergencyTimestamp);
+        assertTrue(storedEmergency);
+        assertEq(skillRegistry.emergencyRevokeDeadline(dappKey), emergencyTimestamp + 48 hours);
+
+        // Chamada repetida de `emergencyRevokeSkill` enquanto já está REVOKED reverte com `"NOT_PINNED"`.
+        vm.prank(relayer);
+        vm.expectRevert("NOT_PINNED");
+        skillRegistry.emergencyRevokeSkill(DAPP_NAME, reasonHash);
+
+        // `ActionGate` rejeita `TOOL_CALL` com `REJECTED_REVOKED_SKILL` sem invocar `chat()` nem consumir nonce.
+        // Ao longo de todo o teste, `chat(PROMPT)` deve ser invocado exatamente 1 vez (apenas após restauração).
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
+
+        ActionGate.TypedActionRequest memory reqBlocked = _buildSignedTypedRequest(
+            gate, 1, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, skillHashV1
+        );
+        vm.recordLogs();
+        ActionGate.TypedGateResult memory resBlocked = gate.executeTypedAction(reqBlocked);
+
+        assertFalse(resBlocked.approved);
+        assertEq(resBlocked.reasonCode, bytes32("REJECTED_REVOKED_SKILL"));
+        assertEq(resBlocked.receiptHash, bytes32(0));
+        assertEq(resBlocked.chatSeed, bytes32(0));
+        assertEq(resBlocked.reply.length, 0);
+        assertEq(resBlocked.skillHash, bytes32(0));
+        assertEq(vm.getRecordedLogs().length, 0);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // Governança restaura o dApp via `pinSkill`, limpando estado emergencial e prazo.
+        vm.prank(governance);
+        vm.expectEmit(true, false, false, true, address(skillRegistry));
+        emit SkillPinned(dappKey, skillHashV2, 2);
+        skillRegistry.pinSkill(DAPP_NAME, skillHashV2, 2);
+
+        (storedHash, storedVersion, storedState, storedReason, storedRevokedAt, storedEmergency) =
+            skillRegistry.records(dappKey);
+        assertEq(storedHash, skillHashV2);
+        assertEq(storedVersion, 2);
+        assertEq(uint8(storedState), uint8(PinnedSkillRegistry.SkillState.PINNED));
+        assertEq(storedReason, bytes32(0));
+        assertEq(storedRevokedAt, 0);
+        assertFalse(storedEmergency);
+        assertEq(skillRegistry.emergencyRevokeDeadline(dappKey), 0);
+        assertEq(skillRegistry.verifySkill(DAPP_NAME, skillHashV2), bytes32("APPROVED"));
+
+        // `ActionGate` volta a aprovar `TOOL_CALL` com o novo skill pinado.
+        ActionGate.TypedActionRequest memory reqRestored = _buildSignedTypedRequest(
+            gate, 1, ActionGate.ActionType.TOOL_CALL, DAPP_NAME, skillHashV2
+        );
+        ActionGate.TypedGateResult memory resRestored = gate.executeTypedAction(reqRestored);
+
+        assertTrue(resRestored.approved);
+        assertEq(resRestored.reasonCode, ReasonCodes.APPROVED);
+        assertEq(resRestored.skillHash, skillHashV2);
+        assertTrue(resRestored.receiptHash != bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 1);
     }
 }

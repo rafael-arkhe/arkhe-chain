@@ -2,14 +2,16 @@
 pragma solidity 0.8.28;
 
 /// @title PinnedSkillRegistry
-/// @notice Registro on-chain fail-closed de hashes SHA-256 de skills pinados e revogados (Integração Arkhe–Juno 9, especificação v1.2).
+/// @notice Registro on-chain fail-closed de hashes SHA-256 de skills pinados e revogados (Integração Arkhe–Juno 9, especificação v1.3).
 /// @dev O `skill-registry` do Juno é permissionless e segue o modelo first-publisher owns the name;
 ///      por isso este contrato NÃO consulta o `skill-registry` do Juno em tempo de execução e armazena
 ///      exclusivamente pins e revogações aprovados por governança (`onlyGovernance`, DAO/multisig),
-///      nunca por descoberta automática do `relayer`.
+///      além de um fallback emergencial fail-closed de revogação (`emergencyRevokeSkill`, `onlyRelayer`)
+///      caso a governança esteja indisponível, com restauração posterior via `pinSkill` por governança.
 contract PinnedSkillRegistry {
     error ZeroAddress();
     error UnauthorizedGovernance();
+    error UnauthorizedRelayer();
     error EmptyDappName();
     error ZeroSkillHash();
 
@@ -25,6 +27,7 @@ contract PinnedSkillRegistry {
         SkillState state;
         bytes32 reasonHash;
         uint256 revokedAt;
+        bool emergency;
     }
 
     // Conversões seguras para bytes32: todos os literais ASCII têm comprimento <= 32 bytes.
@@ -44,13 +47,16 @@ contract PinnedSkillRegistry {
     /// @param version Versão monotônica ou semântica associada ao skill aprovado.
     event SkillPinned(bytes32 indexed dappKey, bytes32 skillHash, uint256 version);
 
-    /// @notice Emitido quando governança revoga o skill atualmente pinado de um dApp.
+    /// @notice Emitido quando o skill atualmente pinado de um dApp é revogado (por governança ou em emergência pelo relayer).
     /// @param dappKey Identificador canônico `keccak256(bytes(dappName))`.
     /// @param reasonHash Hash do motivo/política que fundamentou a revogação.
     /// @param revokedAt Carimbo de tempo (`block.timestamp`) em que a revogação foi registrada.
-    event SkillRevoked(bytes32 indexed dappKey, bytes32 reasonHash, uint256 revokedAt);
+    /// @param emergency `true` se a revogação foi acionada via `emergencyRevokeSkill` (`onlyRelayer`); `false` para `revokeSkill` (`onlyGovernance`).
+    event SkillRevoked(
+        bytes32 indexed dappKey, bytes32 reasonHash, uint256 revokedAt, bool emergency
+    );
 
-    /// @notice Endereço do relayer off-chain (referência imutável; NÃO tem permissão de pin/revogação).
+    /// @notice Endereço do relayer off-chain autorizado exclusivamente ao fallback `emergencyRevokeSkill` (NÃO pode executar `pinSkill` nem `revokeSkill`).
     address public immutable relayer;
 
     /// @notice Endereço de governança (DAO/multisig) autorizado a executar `pinSkill` e `revokeSkill`.
@@ -58,6 +64,9 @@ contract PinnedSkillRegistry {
 
     /// @notice Mapeamento `keccak256(bytes(dappName)) => SkillRecord` com estado e metadados de pin/revogação.
     mapping(bytes32 => SkillRecord) public records;
+
+    /// @notice Prazo de revisão de governança (`block.timestamp + 48 hours`) definido em `emergencyRevokeSkill`, indexado por `dappKey`.
+    mapping(bytes32 => uint256) public emergencyRevokeDeadline;
 
     constructor(address _relayer, address _governance) {
         if (_relayer == address(0) || _governance == address(0)) {
@@ -72,9 +81,15 @@ contract PinnedSkillRegistry {
         _;
     }
 
+    modifier onlyRelayer() {
+        if (msg.sender != relayer) revert UnauthorizedRelayer();
+        _;
+    }
+
     /// @notice Pina um hash SHA-256 de skill para um dApp específico; restrito a `onlyGovernance`.
     /// @dev Reverte com `"ALREADY_PINNED"` se o dApp já estiver no estado `SkillState.PINNED`.
-    ///      Ao pinar a partir de `UNPINNED` ou `REVOKED`, limpa eventuais metadados anteriores de revogação.
+    ///      Ao pinar a partir de `UNPINNED` ou `REVOKED` (inclusive após revogação emergencial),
+    ///      limpa metadados anteriores de revogação e zera `emergencyRevokeDeadline[dappKey]`.
     /// @param dappName Nome não vazio do dApp.
     /// @param skillHash Resumo SHA-256 não nulo do skill auditado.
     /// @param version Número de versão associado ao skill.
@@ -94,6 +109,8 @@ contract PinnedSkillRegistry {
         record.state = SkillState.PINNED;
         record.reasonHash = bytes32(0);
         record.revokedAt = 0;
+        record.emergency = false;
+        emergencyRevokeDeadline[dappKey] = 0;
 
         emit SkillPinned(dappKey, skillHash, version);
     }
@@ -113,8 +130,36 @@ contract PinnedSkillRegistry {
         record.state = SkillState.REVOKED;
         record.reasonHash = reasonHash;
         record.revokedAt = revokedAt;
+        record.emergency = false;
+        emergencyRevokeDeadline[dappKey] = 0;
 
-        emit SkillRevoked(dappKey, reasonHash, revokedAt);
+        emit SkillRevoked(dappKey, reasonHash, revokedAt, false);
+    }
+
+    /// @notice Fallback emergencial fail-closed para revogar imediatamente um skill pinado caso a governança esteja indisponível; restrito a `onlyRelayer`.
+    /// @dev Reverte com `"NOT_PINNED"` se o dApp não estiver atualmente no estado `SkillState.PINNED`.
+    ///      Define `record.emergency = true` e `emergencyRevokeDeadline[dappKey] = block.timestamp + 48 hours`.
+    ///      A governança pode restaurar o dApp posteriormente via `pinSkill`.
+    /// @param dappName Nome não vazio do dApp.
+    /// @param reasonHash Hash do motivo/incidente que fundamentou a revogação emergencial.
+    function emergencyRevokeSkill(string calldata dappName, bytes32 reasonHash)
+        external
+        onlyRelayer
+    {
+        if (bytes(dappName).length == 0) revert EmptyDappName();
+
+        bytes32 dappKey = keccak256(bytes(dappName));
+        SkillRecord storage record = records[dappKey];
+        require(record.state == SkillState.PINNED, "NOT_PINNED");
+
+        uint256 revokedAt = block.timestamp;
+        record.state = SkillState.REVOKED;
+        record.reasonHash = reasonHash;
+        record.revokedAt = revokedAt;
+        record.emergency = true;
+        emergencyRevokeDeadline[dappKey] = revokedAt + 48 hours;
+
+        emit SkillRevoked(dappKey, reasonHash, revokedAt, true);
     }
 
     /// @notice Verifica em modo fail-closed o estado do skill de `dappName` e a correspondência de `skillHash`.
