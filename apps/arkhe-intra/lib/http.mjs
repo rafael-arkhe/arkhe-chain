@@ -63,7 +63,11 @@ async function dispatch(request, segments = []) {
     const user = session(cookie(request)); demand(user, 401, 'Entre com sua conta para continuar.');
     if (path === 'billing' && method === 'GET') {
       demand(user.role === 'owner', 403, 'Faturamento exige governança.');
-      return json(billingState());
+      return json(await billingState());
+    }
+    if (path === 'billing/plans' && method === 'GET') {
+      demand(user.role === 'owner', 403, 'Faturamento exige governança.');
+      return json(await billingPlans());
     }
     if (path === 'billing/usage' && method === 'GET') {
       demand(user.role === 'owner', 403, 'Faturamento exige governança.');

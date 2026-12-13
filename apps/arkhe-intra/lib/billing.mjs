@@ -40,116 +40,167 @@ export function billingStore() {
   if (!cols.has('period_end')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN period_end INTEGER');
   return sql;
 }
-export function billingState() {
-  const sql = billingStore(), id = tenant();
-  const row = sql.prepare('SELECT * FROM tenant_billing WHERE tenant_id=?').get(id);
-  const now = Math.floor(Date.now() / 1000);
-  const debt = sql.prepare("SELECT id FROM billing_invoices WHERE tenant_id=? AND (status='uncollectible' OR (status='open' AND (due_date IS NULL OR due_date<=?))) LIMIT 1").get(id, now);
-  const entitled = row && (row.subscription_status === 'active' || row.enterprise_until > now);
-  return { tenantId: id, customerId: row?.customer_id ?? null, plan: row?.plan_tier ?? null,
-    status: debt ? 'past_due' : entitled ? 'active' : row?.subscription_status ?? 'unconfigured',
-    anchoringAllowed: Boolean(entitled && !debt) };
-}
-export function requireBillingAccess() {
-  if (process.env.ARKHE_BILLING_ENFORCE !== 'true') return;
-  check(billingState().anchoringAllowed, 402, 'Ancoragem suspensa: faturamento sem cobertura ativa ou com pendências.');
-}
-export async function stripeRequest(path, params, key) {
-  const secret = process.env.STRIPE_SECRET_KEY;
-  check(secret && /^sk_test_/.test(secret), 503, 'Configure STRIPE_SECRET_KEY de teste na memória do processo.');
-  const response = await fetch(`https://api.stripe.com/v1/${path}`, {
-    method: params ? 'POST' : 'GET', signal: AbortSignal.timeout(20000),
-    headers: { Authorization: `Bearer ${secret}`, 'Stripe-Version': '2025-06-30.basil',
-      ...(key ? { 'Idempotency-Key': key } : {}) },
-    ...(params ? { body: new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)])) } : {})
-  });
-  check(response.ok, 502, 'Stripe recusou a operação. Verifique a configuração no Dashboard de teste.');
-  return response.json();
-}
-function operationId(input) {
-  check(typeof input.operationId === 'string' && /^[a-zA-Z0-9_-]{8,80}$/.test(input.operationId), 400, 'operationId deve ser estável entre tentativas (8–80 caracteres).');
-  return input.operationId;
-}
-let operations = Promise.resolve();
-function operation(name, input, run) {
-  const work = operations.then(() => executeOperation(name, input, run));
-  operations = work.catch(() => {}); return work;
-}
-async function executeOperation(name, input, run) {
-  const sql = billingStore(), id = `${tenant()}:${name}:${operationId(input)}`;
-  const digest = createHash('sha256').update(JSON.stringify(input)).digest('hex');
-  const saved = sql.prepare('SELECT * FROM billing_operations WHERE id=?').get(id);
-  if (saved) {
-    check(saved.digest === digest, 409, 'operationId já utilizado com parâmetros diferentes.');
-    if (saved.result) return JSON.parse(saved.result);
-    check(Date.now() - saved.created_at < 23 * 3600000, 409, 'Operação pendente antiga: reconcilie no Stripe antes de repetir.');
-  } else sql.prepare('INSERT INTO billing_operations VALUES(?,?,NULL,?)').run(id, digest, Date.now());
-  const result = await run(id);
-  sql.prepare('UPDATE billing_operations SET result=? WHERE id=?').run(JSON.stringify(result), id);
-  return result;
-}
-function customer() {
-  const row = billingStore().prepare('SELECT * FROM tenant_billing WHERE tenant_id=?').get(tenant());
-  check(row, 409, 'Cadastre primeiro o cliente de faturamento.'); return row;
-}
-const objectId = value => typeof value === 'string' ? value : value?.id;
 
-export async function billingAction(action, input, user, baseUrl) {
-  check(user?.role === 'owner', 403, 'Faturamento exige o responsável pela governança.');
-  if (action === 'customer') {
-    check(typeof input.email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.email) && input.email.length <= 254, 400, 'E-mail inválido.');
-    return operation('customer', input, async key => {
-      const existing = billingState().customerId;
-      if (existing) return { customerId: existing };
-      const result = await stripeRequest('customers', { email: input.email, 'metadata[tenant_id]': tenant() }, key);
-      billingStore().prepare('INSERT INTO tenant_billing(tenant_id,customer_id) VALUES(?,?)').run(tenant(), result.id);
-      return { customerId: result.id };
-    });
+export function isBillingEnforced() {
+  return process.env.ARKHE_BILLING_ENFORCE === 'true';
+}
+
+function rawGatewayUrl() {
+  return (
+    process.env.ARKHE_BILLING_GATEWAY_URL ||
+    process.env.ARKHE_PROVENANCE_MCP_URL ||
+    ''
+  ).trim();
+}
+
+function rawBearerToken() {
+  return (
+    process.env.ARKHE_BILLING_BEARER_TOKEN ||
+    process.env.ARKHE_PROVENANCE_MCP_TOKEN ||
+    ''
+  ).trim();
+}
+
+function gatewayConfig({ requireAuth = true } = {}) {
+  const baseUrl = rawGatewayUrl().replace(/\/+$/, '');
+  check(
+    /^https?:\/\/[^\s/]+(?:\/.*)?$/.test(baseUrl),
+    503,
+    'Gateway cloud de faturamento não configurado. Defina ARKHE_BILLING_GATEWAY_URL no servidor.',
+  );
+  const token = rawBearerToken();
+  if (requireAuth) {
+    check(
+      token.length > 0,
+      503,
+      'Credencial do gateway de faturamento ausente. Defina ARKHE_BILLING_BEARER_TOKEN no servidor.',
+    );
   }
-  const row = customer();
-  if (action === 'checkout') {
-    check(['starter', 'pro'].includes(input.plan), 400, 'Plano inválido.');
-    const price = process.env[`STRIPE_PRICE_${input.plan.toUpperCase()}`];
-    check(price && /^price_/.test(price), 503, 'Configure o preço recorrente do plano.');
-    return operation('checkout', input, async key => {
-      const current = customer();
-      if (current.checkout_session_id) {
-        const pending = await stripeRequest(`checkout/sessions/${current.checkout_session_id}`);
-        if (pending.metadata?.arkhe_operation === key) return { id: pending.id, url: pending.url };
-        check(pending.status === 'expired', 409, 'Checkout existente: conclua ou aguarde expiração antes de criar outro.');
-      }
-      check(!['active', 'trialing', 'past_due', 'unpaid', 'incomplete', 'paused'].includes(current.subscription_status) || !current.subscription_id, 409, 'Assinatura existente: utilize o portal.');
-      const result = await stripeRequest('checkout/sessions', { mode: 'subscription', customer: row.customer_id,
-        'line_items[0][price]': price, 'line_items[0][quantity]': 1,
-        ...(process.env.STRIPE_PRICE_ANCHORING ? { 'line_items[1][price]': process.env.STRIPE_PRICE_ANCHORING } : {}),
-        'subscription_data[metadata][tenant_id]': tenant(), 'subscription_data[metadata][plan_tier]': input.plan,
-        'metadata[arkhe_operation]': key,
-        client_reference_id: tenant(), success_url: `${baseUrl}/?billing=success`, cancel_url: `${baseUrl}/?billing=canceled` }, key);
-      billingStore().prepare('UPDATE tenant_billing SET checkout_session_id=? WHERE tenant_id=?').run(result.id, tenant());
-      return { id: result.id, url: result.url };
-    });
+  return { baseUrl, token };
+}
+
+async function parseJsonSafe(response) {
+  const text = await response.text();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
   }
-  if (action === 'portal') return operation('portal', input, async key => {
-    const result = await stripeRequest('billing_portal/sessions', { customer: row.customer_id, return_url: baseUrl }, key);
-    return { url: result.url };
+}
+
+async function gatewayFetch(path, { method = 'GET', body, requireAuth = true } = {}) {
+  const { baseUrl, token } = gatewayConfig({ requireAuth });
+  const headers = { Accept: 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+
+  let response;
+  try {
+    response = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers,
+      signal: AbortSignal.timeout(15000),
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+  } catch {
+    check(
+      false,
+      503,
+      'Gateway cloud de faturamento indisponível. Verifique a conectividade com arkhe-provenance-mcp.',
+    );
+  }
+
+  const data = await parseJsonSafe(response);
+  return { status: response.status, ok: response.ok, data };
+}
+
+function mapGatewayError(status, data, fallbackMessage) {
+  if (status === 401 || status === 403) {
+    check(
+      false,
+      503,
+      'Credencial de faturamento rejeitada pelo gateway cloud. Verifique ARKHE_BILLING_BEARER_TOKEN.',
+    );
+  }
+  if (status === 400) {
+    check(false, 400, data?.error || fallbackMessage);
+  }
+  if (status === 404) {
+    check(false, 404, data?.error || fallbackMessage);
+  }
+  if (status === 501) {
+    check(
+      false,
+      501,
+      'Stripe Checkout ou Portal do Cliente não está configurado no gateway cloud.',
+    );
+  }
+  if (status === 502) {
+    check(false, 502, 'Gateway cloud não conseguiu concluir a operação com o Stripe.');
+  }
+  check(
+    false,
+    503,
+    'Gateway cloud de faturamento indisponível. Tente novamente em instantes.',
+  );
+}
+
+export async function billingPlans() {
+  if (!rawGatewayUrl() && !isBillingEnforced()) {
+    return {
+      schema: 'arkhe-billing-plans/v1',
+      mode: 'offline-bypass',
+      plans: [],
+    };
+  }
+  const { status, ok, data } = await gatewayFetch('/v1/billing/plans', {
+    method: 'GET',
+    requireAuth: false,
   });
-  if (action === 'invoice') {
-    check(Number.isSafeInteger(input.amountInCents) && input.amountInCents > 0 && input.amountInCents <= 100000000, 400, 'Valor inválido em centavos.');
-    check(['usd', 'brl'].includes(input.currency), 400, 'Moeda inválida.');
-    check(typeof input.description === 'string' && input.description.length > 0 && input.description.length <= 500, 400, 'Descrição inválida.');
-    check(Number.isSafeInteger(input.coverageUntil) && input.coverageUntil > Date.now() / 1000 && input.coverageUntil < Date.now() / 1000 + 366 * 86400, 400, 'coverageUntil deve ser um timestamp futuro, até 366 dias.');
-    return operation('invoice', input, async key => {
-      // Bind each item to its own invoice; never consume unrelated pending items.
-      const invoice = await stripeRequest('invoices', { customer: row.customer_id, collection_method: 'send_invoice',
-        days_until_due: 30, auto_advance: false, pending_invoice_items_behavior: 'exclude',
-        'metadata[tenant_id]': tenant(), 'metadata[coverage_until]': input.coverageUntil,
-        'metadata[plan_tier]': 'enterprise' }, `${key}:draft`);
-      await stripeRequest('invoiceitems', { customer: row.customer_id, invoice: invoice.id,
-        amount: input.amountInCents, currency: input.currency, description: input.description }, `${key}:item`);
-      await stripeRequest(`invoices/${invoice.id}/finalize`, { auto_advance: false }, `${key}:finalize`);
-      const sent = await stripeRequest(`invoices/${invoice.id}/send`, {}, `${key}:send`);
-      return { id: sent.id, url: sent.hosted_invoice_url, pdf: sent.invoice_pdf };
-    });
+  if (!ok || !data || !Array.isArray(data.plans)) {
+    mapGatewayError(status, data, 'Não foi possível consultar o catálogo comercial.');
+  }
+  return {
+    schema: data.schema || 'arkhe-billing-plans/v1',
+    mode: 'cloud-gateway',
+    plans: data.plans,
+  };
+}
+
+export async function billingState() {
+  const enforced = isBillingEnforced();
+  if (!rawGatewayUrl() && !enforced) {
+    return {
+      mode: 'offline-bypass',
+      enforced: false,
+      tenantId: null,
+      customerId: null,
+      subscriptionId: null,
+      plan: null,
+      status: 'offline_bypass',
+      anchoringAllowed: true,
+      updatedAt: null,
+    };
+  }
+
+  const { status, ok, data } = await gatewayFetch('/v1/billing/account', {
+    method: 'GET',
+    requireAuth: true,
+  });
+
+  if (status === 404) {
+    return {
+      mode: 'cloud-gateway',
+      enforced,
+      tenantId: null,
+      customerId: null,
+      subscriptionId: null,
+      plan: null,
+      status: 'unconfigured',
+      anchoringAllowed: false,
+      updatedAt: null,
+    };
   }
   if (action === 'usage') {
     requireBillingAccess();
@@ -166,20 +217,34 @@ export async function billingAction(action, input, user, baseUrl) {
       return { identifier, batchQuantity: input.batchQuantity };
     });
   }
-  check(false, 404, 'Operação de faturamento não encontrada.');
+
+  const accountStatus = typeof data.status === 'string' ? data.status : 'unconfigured';
+  const anchoringAllowed =
+    typeof data.anchoring_allowed === 'boolean'
+      ? data.anchoring_allowed
+      : accountStatus === 'active' || accountStatus === 'trialing';
+
+  return {
+    mode: 'cloud-gateway',
+    enforced,
+    tenantId: data.tenant_id ?? null,
+    customerId: data.stripe_customer_id ?? null,
+    subscriptionId: data.stripe_subscription_id ?? null,
+    plan: data.plan_tier ?? null,
+    status: accountStatus,
+    anchoringAllowed: Boolean(anchoringAllowed),
+    updatedAt: data.updated_at ?? null,
+  };
 }
 
-export function verifyStripeEvent(raw, signature, now = Date.now()) {
-  const secret = process.env.STRIPE_WEBHOOK_SECRET;
-  check(secret, 503, 'Configure STRIPE_WEBHOOK_SECRET.');
-  const parts = (signature || '').split(',').map(part => part.split('='));
-  const stamp = parts.find(([name]) => name === 't')?.[1];
-  check(/^\d+$/.test(stamp || '') && Math.abs(now / 1000 - Number(stamp)) <= 300, 400, 'Assinatura Stripe inválida ou expirada.');
-  const expected = createHmac('sha256', secret).update(`${stamp}.`).update(raw).digest();
-  check(parts.some(([name, value]) => name === 'v1' && /^[a-f0-9]{64}$/.test(value || '') && timingSafeEqual(expected, Buffer.from(value, 'hex'))), 400, 'Assinatura Stripe inválida.');
-  let event; try { event = JSON.parse(raw.toString('utf8')); } catch { check(false, 400, 'Evento inválido.'); }
-  check(event && /^evt_/.test(event.id) && event.data?.object && event.livemode === false, 400, 'Evento de teste inválido.');
-  return event;
+export async function requireBillingAccess() {
+  if (!isBillingEnforced()) return;
+  const state = await billingState();
+  check(
+    state.anchoringAllowed,
+    402,
+    'Ancoragem suspensa: assinatura ativa ou em avaliação (trial) necessária para publicar documentos.',
+  );
 }
 
 // Reconcile current Stripe state rather than trusting an old delivery snapshot.
@@ -233,20 +298,61 @@ export function processStripeEvent(event, api = stripeRequest) {
         .run(active?.id ?? null, active?.status ?? 'canceled', until > Date.now() / 1000 ? 'enterprise' : active?.metadata?.plan_tier ?? null, until, row.tenant_id);
       sql.prepare('INSERT INTO billing_events VALUES(?,?)').run(event.id, Date.now());
     });
-    return { received: true };
-  });
-  queue = work.catch(() => {}); return work;
+    if (!ok || !data?.url) {
+      mapGatewayError(status, data, 'Não foi possível criar a sessão de Checkout.');
+    }
+    return {
+      id: data.session_id,
+      sessionId: data.session_id,
+      url: data.url,
+      stripeCustomerId: data.stripe_customer_id ?? null,
+      planTier: data.plan_tier ?? planTier,
+      tenantId: data.tenant_id ?? null,
+    };
+  }
+
+  if (action === 'portal') {
+    check(/^https?:\/\/[^\s/]+$/.test(originUrl), 400, 'URL de retorno inválida.');
+    const { status, ok, data } = await gatewayFetch('/v1/billing/portal-sessions', {
+      method: 'POST',
+      requireAuth: true,
+      body: {
+        return_url: `${originUrl}/faturamento`,
+      },
+    });
+    if (!ok || !data?.url) {
+      mapGatewayError(
+        status,
+        data,
+        'Nenhuma conta de faturamento encontrada para abrir o Portal do Cliente.',
+      );
+    }
+    return {
+      id: data.session_id,
+      sessionId: data.session_id,
+      url: data.url,
+      stripeCustomerId: data.stripe_customer_id ?? null,
+      tenantId: data.tenant_id ?? null,
+    };
+  }
+
+  if (action === 'usage' || action === 'invoice') {
+    check(
+      false,
+      501,
+      'Consumo medido e faturamento Enterprise Net 30 são gerenciados exclusivamente pelo endpoint administrativo corporativo.',
+    );
+  }
+
+  check(false, 404, 'Operação de faturamento não encontrada.');
 }
 
-export async function stripeWebhook(request) {
-  const reader = request.body?.getReader(); check(reader, 400, 'Corpo ausente.');
-  let size = 0; const chunks = [];
-  for (;;) {
-    const { done, value } = await reader.read(); if (done) break;
-    size += value.length; if (size > 262144) { await reader.cancel(); check(false, 413, 'Evento excede 256 KiB.'); }
-    chunks.push(value);
-  }
-  return processStripeEvent(verifyStripeEvent(Buffer.concat(chunks), request.headers.get('stripe-signature')));
+export async function stripeWebhook() {
+  check(
+    false,
+    410,
+    'Webhooks do Stripe são processados pelo gateway cloud (arkhe-provenance-mcp em POST /v1/billing/webhooks/stripe).',
+  );
 }
 
 function defaultMonthBounds(now = new Date()) {
