@@ -8,6 +8,7 @@ fora do par `(owner_repo, canonical_path)` registrado em `architecture-registry.
 from __future__ import annotations
 
 import argparse
+import configparser
 import hashlib
 import json
 import os
@@ -108,13 +109,27 @@ def scan_cargo_manifests(repo_root: Path, skip_top_dirs: set[str] | None = None)
             continue
         manifest_path = Path(dirpath) / "Cargo.toml"
         rel_dir = Path(dirpath).relative_to(repo_root).as_posix()
+        raw_text = manifest_path.read_text(encoding="utf-8", errors="replace")
+        pkg_name: str | None = None
         try:
-            manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
+            manifest = tomllib.loads(raw_text)
+            pkg = manifest.get("package")
+            if isinstance(pkg, dict) and isinstance(pkg.get("name"), str):
+                pkg_name = pkg["name"]
         except Exception:
-            continue
-        pkg = manifest.get("package")
-        if isinstance(pkg, dict) and isinstance(pkg.get("name"), str):
-            found.append((pkg["name"], rel_dir))
+            in_package = False
+            for raw_line in raw_text.splitlines():
+                stripped = raw_line.strip()
+                if stripped.startswith("["):
+                    in_package = stripped == "[package]"
+                    continue
+                if in_package:
+                    match = re.match(r'^name\s*=\s*"([^"]+)"', stripped)
+                    if match:
+                        pkg_name = match.group(1)
+                        break
+        if pkg_name:
+            found.append((pkg_name, rel_dir))
     return found
 
 

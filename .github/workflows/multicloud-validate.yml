@@ -10,10 +10,11 @@ on:
       - '.github/workflows/multicloud-validate.yml'
   workflow_dispatch:
     inputs:
+      # BEGIN GENERATED:release-policy-inputs
       signed_image_ref:
         description: 'Optional pinned signed OCI image ref (repo@sha256:...) to test in kind'
         required: false
-        default: 'ghcr.io/sigstore/cosign/cosign@sha256:a6c6d2c1c2f7a0b6c7b4a0f5d4d5e3a5b0c0d0e0f0a0b0c0d0e0f0a0b0c0d0e0'
+        default: 'ghcr.io/rafael-arkhe/arkhe-provenance-mcp@sha256:fc55e21615680ad014734b09b77f7f8acf242dbf6c4e896c76de005aae7fcb48'
       expected_oidc_issuer:
         description: 'Exact Fulcio OIDC issuer for signed_image_ref'
         required: false
@@ -21,7 +22,8 @@ on:
       expected_oidc_subject:
         description: 'Exact Fulcio OIDC subject for signed_image_ref'
         required: false
-        default: ''
+        default: 'https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/arkhe-verify-release.yml@refs/tags/arkhe-verify-v0.1.0-alpha.1'
+      # END GENERATED:release-policy-inputs
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -152,11 +154,11 @@ jobs:
             ISSUER="$INPUT_ISSUER"
             SUBJECT="$INPUT_SUBJECT"
           else
-            SIGNED_REF="ghcr.io/sigstore/policy-controller/policy-controller:v0.10.3"
-            SIGNED_DIGEST=$(docker buildx imagetools inspect "$SIGNED_REF" --format '{{json .Manifest.Digest}}' | tr -d '"')
-            SIGNED_REF="ghcr.io/sigstore/policy-controller/policy-controller@${SIGNED_DIGEST}"
-            ISSUER="https://accounts.google.com"
-            SUBJECT="keyless@projectsigstore.iam.gserviceaccount.com"
+            # BEGIN GENERATED:release-policy-kind-defaults
+            SIGNED_REF="ghcr.io/rafael-arkhe/arkhe-provenance-mcp@sha256:fc55e21615680ad014734b09b77f7f8acf242dbf6c4e896c76de005aae7fcb48"
+            ISSUER="https://token.actions.githubusercontent.com"
+            SUBJECT="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/arkhe-verify-release.yml@refs/tags/arkhe-verify-v0.1.0-alpha.1"
+            # END GENERATED:release-policy-kind-defaults
           fi
           WRONG_ID_DIGEST=$(docker buildx imagetools inspect "ghcr.io/sigstore/cosign/cosign:v2.4.1" --format '{{json .Manifest.Digest}}' | tr -d '"')
           WRONG_ID_REF="ghcr.io/sigstore/cosign/cosign@${WRONG_ID_DIGEST}"
@@ -172,7 +174,7 @@ jobs:
           # Render ClusterImagePolicy from the Helm chart with exact issuer and subject (no regex wildcards).
           helm template arkhe-admission "$chart" \
             --show-only templates/cluster-image-policy.yaml \
-            --set image.repository="ghcr.io/sigstore/policy-controller/policy-controller" \
+            --set image.repository="ghcr.io/rafael-arkhe/arkhe-provenance-mcp" \
             --set image.digest="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
             --set configSecret="arkhe-runtime" \
             --set "admissionPolicy.name=arkhe-ci-admission-gate" \
