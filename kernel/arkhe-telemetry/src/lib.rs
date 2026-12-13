@@ -91,6 +91,11 @@ impl TelemetryGuard {
     }
 }
 
+/// Encerra o provedor OTLP drenando spans pendentes com timeout limitado.
+pub async fn shutdown(guard: TelemetryGuard) {
+    guard.shutdown().await;
+}
+
 struct JsonFieldVisitor {
     fields: Map<String, Value>,
 }
