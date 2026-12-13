@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { requireBillingAccess } from './billing.mjs';
-import { documents, getDocument, saveDocument, transaction, appendEvent, events, eventCount, auditIntegrity, documentCounts, documentSummaries, pendingTaskSummaries } from './store.mjs';
+import { db, documents, getDocument, saveDocument, transaction, appendEvent, events, eventCount, auditIntegrity, documentCounts, documentSummaries, pendingTaskSummaries } from './store.mjs';
 import { digest, contentBytes, statement, verifySignature } from './crypto.mjs';
 import { anchor, checkReceipt, rekorConfig } from './rekor.mjs';
 import { trustAccountsV2 } from './account-state.mjs';
@@ -96,6 +96,27 @@ export function exportDocument(id) {
   const doc = requireDocument(id);
   return { format: 'arkhe-intra/evidence/v1', exportedAt: new Date().toISOString(), document: doc, audit: events().filter(row => row.event.documentId === id), scope: 'Application evidence; not a WormGraph admission receipt or witnessed Rekor checkpoint.' };
 }
+function teamReadiness() {
+  let activeAuthors = 0;
+  let activeReviewers = 0;
+  try {
+    for (const account of accounts()) {
+      if (account.revoked) continue;
+      if (account.role === 'author') activeAuthors += 1;
+      else if (account.role === 'reviewer') activeReviewers += 1;
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  const connection = db();
+  const pendingInvitations = connection.prepare(
+    "SELECT COUNT(*) AS count FROM credential_invitations WHERE status='pending' AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?"
+  ).get(Date.now()).count;
+  const pendingRequests = connection.prepare(
+    "SELECT COUNT(*) AS count FROM credential_requests WHERE status='pending'"
+  ).get().count;
+  return { activeAuthors, activeReviewers, pendingInvitations, pendingRequests };
+}
 export function summary(user, options = {}) {
   const mode = options?.mode ?? 'full';
   const limit = options?.limit ?? null;
@@ -107,16 +128,19 @@ export function summary(user, options = {}) {
       documents: [],
       tasks: [],
       counts: { documents: null, published: null, pending: null, events: eventsTotal },
+      team: null,
       auditIntegrity: integrity,
       rekorConfigured,
     };
   }
+  const team = user?.role === 'owner' ? teamReadiness() : null;
   if (limit != null) {
     const counts = documentCounts(user);
     return {
       documents: documentSummaries(user, { limit }),
       tasks: pendingTaskSummaries(user, { limit }),
       counts: { ...counts, events: eventsTotal },
+      team,
       auditIntegrity: integrity,
       rekorConfigured,
     };
@@ -132,6 +156,7 @@ export function summary(user, options = {}) {
       pending: tasks.length,
       events: eventsTotal,
     },
+    team,
     auditIntegrity: integrity,
     rekorConfigured,
   };
