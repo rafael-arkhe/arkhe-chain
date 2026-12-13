@@ -74,7 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             service = "arkhe-runtime",
             "arkhe-sql migrations applied and checksums verified"
         );
-        arkhe_telemetry::shutdown(telemetry).await;
+        telemetry.shutdown().await;
         return Ok(());
     }
     if env::args().nth(1).as_deref() == Some("audit-expectation") {
@@ -291,6 +291,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(listener, app)
         .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
         .await?;
-    arkhe_telemetry::shutdown(telemetry).await;
+    telemetry.shutdown().await;
     Ok(())
 }

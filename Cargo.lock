@@ -2135,6 +2135,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "dcap-qvl",
+ "getrandom 0.2.17",
  "hex",
  "parity-scale-codec",
  "risc0-zkvm",
