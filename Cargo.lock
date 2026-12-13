@@ -1312,6 +1312,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "blake3",
+ "blst",
  "ed25519-dalek 2.2.0",
  "fips204",
  "futures",
@@ -3720,6 +3721,18 @@ dependencies = [
  "pairing",
  "rand_core 0.6.4",
  "subtle",
+]
+
+[[package]]
+name = "blst"
+version = "0.3.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c20659f9bbee16cbbd2f7393e40ab6309f5a98f76a2eb57a995ec508b72387fe"
+dependencies = [
+ "cc",
+ "glob",
+ "threadpool",
+ "zeroize",
 ]
 
 [[package]]
