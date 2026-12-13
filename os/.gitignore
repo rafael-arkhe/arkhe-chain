@@ -1,9 +1,0 @@
-/target/
-/limine/
-*.so
-*.dylib
-*.dll
-__pycache__/
-*.pyc
-.DS_Store
-dist/

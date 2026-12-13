@@ -344,11 +344,14 @@ pub async fn pg_record_webhook_and_account(
 
 /// Require an authenticated caller via `crate::authenticate_request` and derive `tenant_id`
 /// exclusively from the verified credential. Never trusts caller-supplied `tenant_id`.
-fn require_authenticated_tenant(
+async fn require_authenticated_tenant(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<String, (StatusCode, &'static str)> {
-    match crate::authenticate_request(state, headers).map_err(|err| (err.status, err.code))? {
+    match crate::authenticate_request(state, headers)
+        .await
+        .map_err(|err| (err.status, err.code))?
+    {
         Some(caller) => Ok(caller.tenant.unwrap_or(caller.seat)),
         None => {
             state
@@ -368,7 +371,12 @@ async fn load_tenant_account(
     if let Some(pool) = &state.pool {
         return pg_get_billing_account(pool, tenant_id)
             .await
-            .map_err(|err| (StatusCode::SERVICE_UNAVAILABLE, format!("billing store error: {err}")));
+            .map_err(|err| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("billing store error: {err}"),
+                )
+            });
     }
     Ok(state
         .cloud
@@ -389,7 +397,12 @@ async fn persist_tenant_account(
     if let Some(pool) = &state.pool {
         return pg_upsert_billing_account(pool, account)
             .await
-            .map_err(|err| (StatusCode::SERVICE_UNAVAILABLE, format!("billing store error: {err}")));
+            .map_err(|err| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("billing store error: {err}"),
+                )
+            });
     }
     Ok(account.clone())
 }
@@ -401,30 +414,42 @@ pub async fn billing_plans_http(State(state): State<AppState>) -> axum::response
     (StatusCode::OK, Json(catalog)).into_response()
 }
 
+/// Return whether a Stripe subscription status entitles the tenant to anchor documents.
+/// Both `active` and `trialing` subscriptions unlock document anchoring consistently
+/// across local and cloud services.
+pub fn is_anchoring_allowed_status(status: &str) -> bool {
+    matches!(status, "active" | "trialing")
+}
+
 /// `GET /v1/billing/account`: return the authenticated caller's current `plan_tier`,
-/// `status`, and subscription metadata from `tenant_billing_accounts`.
+/// `status`, computed `anchoring_allowed` entitlement, and subscription metadata
+/// from `tenant_billing_accounts`.
 pub async fn billing_account_http(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> axum::response::Response {
-    let tenant_id = match require_authenticated_tenant(&state, &headers) {
+    let tenant_id = match require_authenticated_tenant(&state, &headers).await {
         Ok(tid) => tid,
         Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
     };
     match load_tenant_account(&state, &tenant_id).await {
-        Ok(Some(account)) => (
-            StatusCode::OK,
-            Json(json!({
-                "schema": BILLING_ACCOUNT_SCHEMA,
-                "tenant_id": account.tenant_id,
-                "stripe_customer_id": account.stripe_customer_id,
-                "stripe_subscription_id": account.stripe_subscription_id,
-                "plan_tier": account.plan_tier,
-                "status": account.status,
-                "updated_at": account.updated_at,
-            })),
-        )
-            .into_response(),
+        Ok(Some(account)) => {
+            let anchoring_allowed = is_anchoring_allowed_status(&account.status);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "schema": BILLING_ACCOUNT_SCHEMA,
+                    "tenant_id": account.tenant_id,
+                    "stripe_customer_id": account.stripe_customer_id,
+                    "stripe_subscription_id": account.stripe_subscription_id,
+                    "plan_tier": account.plan_tier,
+                    "status": account.status,
+                    "anchoring_allowed": anchoring_allowed,
+                    "updated_at": account.updated_at,
+                })),
+            )
+                .into_response()
+        }
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "billing account not found for tenant"})),
@@ -452,7 +477,7 @@ pub async fn create_checkout_session_http(
     headers: HeaderMap,
     Json(req): Json<CreateCheckoutSessionRequest>,
 ) -> axum::response::Response {
-    let tenant_id = match require_authenticated_tenant(&state, &headers) {
+    let tenant_id = match require_authenticated_tenant(&state, &headers).await {
         Ok(tid) => tid,
         Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
     };
@@ -475,7 +500,9 @@ pub async fn create_checkout_session_http(
     let Some(price_id) = checkout_cfg.price_id_for_tier(&req.plan_tier) else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": format!("plan_tier '{}' has no configured price", req.plan_tier)})),
+            Json(
+                json!({"error": format!("plan_tier '{}' has no configured price", req.plan_tier)}),
+            ),
         )
             .into_response();
     };
@@ -591,7 +618,7 @@ pub async fn create_portal_session_http(
     headers: HeaderMap,
     Json(req): Json<CreatePortalSessionRequest>,
 ) -> axum::response::Response {
-    let tenant_id = match require_authenticated_tenant(&state, &headers) {
+    let tenant_id = match require_authenticated_tenant(&state, &headers).await {
         Ok(tid) => tid,
         Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
     };

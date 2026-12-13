@@ -670,3 +670,42 @@
     border-top: 1px solid var(--arkhe-border, #e2e8f0);
   }
 }
+
+.billing-paywall {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 20px;
+  margin: 16px 0;
+  border: 1px solid var(--arkhe-error);
+  background: #fff7f7;
+}
+
+.billing-paywall-copy {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  color: var(--arkhe-on-error-container);
+  max-width: 680px;
+}
+
+.billing-paywall-copy svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--arkhe-error);
+}
+
+.billing-paywall-copy strong {
+  display: block;
+  font-size: 14px;
+  margin-bottom: 4px;
+}
+
+.billing-paywall-copy p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--arkhe-on-surface);
+}
