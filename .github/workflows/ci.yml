@@ -154,6 +154,9 @@ jobs:
       - run: python scripts/record_gate.py govtech-build -- pnpm --filter @arkhe/govtech... build
       - name: Run Playwright E2E suite (${{ matrix.browser }})
         run: python scripts/record_gate.py playwright-e2e-${{ matrix.browser }} -- pnpm --filter @arkhe/intra exec playwright test --project=${{ matrix.browser }}
+      - run: python scripts/record_gate.py govtech-build -- pnpm build:govtech
+      - name: Run GovTech Playwright E2E suite (${{ matrix.browser }})
+        run: python scripts/record_gate.py playwright-e2e-govtech-${{ matrix.browser }} -- pnpm --filter @arkhe/govtech exec playwright test --project=${{ matrix.browser }}
       - name: Upload Playwright report and traces
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -162,6 +165,8 @@ jobs:
           path: |
             apps/arkhe-intra/playwright-report/
             apps/arkhe-intra/test-results/
+            apps/arkhe-govtech/playwright-report/
+            apps/arkhe-govtech/test-results/
           if-no-files-found: warn
           retention-days: 14
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

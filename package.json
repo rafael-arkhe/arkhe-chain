@@ -55,6 +55,7 @@
     "dev:govtech": "pnpm --filter @arkhe/govtech dev",
     "start:govtech": "pnpm --filter @arkhe/govtech start",
     "build:govtech": "pnpm --filter @arkhe/design-system build && pnpm --filter @arkhe/govtech build",
-    "test:govtech": "pnpm --filter @arkhe/govtech test && pnpm --filter @arkhe/intra exec node --test tests/govtech.test.mjs"
+    "test:govtech": "pnpm --filter @arkhe/govtech test && pnpm --filter @arkhe/intra exec node --test tests/govtech.test.mjs",
+    "test:e2e:govtech": "pnpm --filter @arkhe/govtech test:e2e"
   }
 }

@@ -275,3 +275,135 @@ h1{font-weight:700;letter-spacing:-.04em}h2,h3{letter-spacing:-.025em}button,a,i
     gap: 14px;
   }
 }
+
+/* === Shared Recovery Views (ArkheNotFoundView, ArkheErrorView, ArkheLoadingSkeleton) === */
+.panel.status-page.arkhe-status-card {
+  max-width: 520px;
+  width: 100%;
+  margin: 48px auto;
+  padding: 40px 36px;
+  background: var(--arkhe-surface-lowest);
+  border: 1px solid var(--arkhe-outline-variant);
+  border-radius: var(--arkhe-radius-lg);
+  box-shadow: var(--arkhe-shadow-sm);
+  text-align: center;
+}
+.arkhe-status-icon {
+  width: 56px;
+  height: 56px;
+  margin: 0 auto 24px;
+  border-radius: var(--arkhe-radius-lg);
+  background: var(--arkhe-primary-fixed);
+  color: var(--arkhe-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.arkhe-status-icon.error {
+  background: var(--arkhe-error-container);
+  color: var(--arkhe-on-error-container);
+}
+.arkhe-status-card .arkhe-status-eyebrow {
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--arkhe-on-surface-variant);
+  margin: 0 0 8px;
+}
+.arkhe-status-card h1,
+.arkhe-status-card h2 {
+  display: block;
+  font-family: var(--arkhe-font-display);
+  font-size: 24px;
+  line-height: 32px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--arkhe-on-surface);
+  margin: 0 0 12px;
+}
+.arkhe-status-description {
+  font-size: 14px;
+  line-height: 22px;
+  color: var(--arkhe-on-surface-variant);
+  max-width: 420px;
+  margin: 0 auto 28px;
+}
+.arkhe-status-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.arkhe-status-card .arkhe-status-btn {
+  margin-top: 0;
+  background: var(--arkhe-primary-container);
+  border-color: var(--arkhe-primary-container);
+  color: var(--arkhe-on-primary);
+  border-radius: var(--arkhe-radius-md);
+  padding: 10px 24px;
+  min-height: 44px;
+  font-size: 14px;
+  font-weight: 500;
+  box-shadow: none;
+}
+.arkhe-status-card .arkhe-status-btn:hover {
+  background: var(--arkhe-primary);
+  border-color: var(--arkhe-primary);
+  transform: none;
+}
+.arkhe-status-card .arkhe-status-btn-secondary {
+  margin-top: 0;
+  background: var(--arkhe-surface-lowest);
+  border-color: var(--arkhe-outline-variant);
+  color: var(--arkhe-on-surface);
+  border-radius: var(--arkhe-radius-md);
+  padding: 10px 20px;
+  min-height: 44px;
+  font-size: 14px;
+  font-weight: 500;
+  box-shadow: none;
+}
+.arkhe-status-card .arkhe-status-btn-secondary:hover {
+  background: var(--arkhe-surface-low);
+  transform: none;
+}
+.arkhe-status-card .arkhe-status-btn:focus-visible,
+.arkhe-status-card .arkhe-status-btn-secondary:focus-visible,
+.arkhe-launcher-btn:focus-visible,
+.arkhe-launcher-item:focus-visible {
+  outline: 3px solid var(--arkhe-focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--arkhe-focus-halo);
+}
+.arkhe-loading-card {
+  max-width: 640px;
+}
+.arkhe-loading-spinner {
+  display: inline-block;
+  width: 28px;
+  height: 28px;
+  margin-bottom: 18px;
+}
+.arkhe-loading-grid {
+  margin-top: 8px;
+}
+.arkhe-loading-tile {
+  height: 112px;
+  border-radius: var(--arkhe-radius-md);
+  border-color: var(--arkhe-border);
+}
+@media (prefers-reduced-motion: reduce) {
+  .arkhe-loading-spinner,
+  .arkhe-loading-tile {
+    animation: none;
+  }
+}
+@media (max-width: 700px) {
+  .panel.status-page.arkhe-status-card {
+    margin: 24px auto;
+    padding: 28px 20px;
+  }
+}

@@ -1,5 +1,4 @@
-import { ChangeDetectionStrategy, Component, EnvironmentInjector, inject, signal } from '@angular/core';
-import type { DialogRef } from '@angular/cdk/dialog';
+import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { Header } from './components/header';
 import { CaseHero } from './components/case-hero';
@@ -14,6 +13,7 @@ import { ReportExportView } from './components/report-export-view';
 import { YoutubeMusicExplorer } from './components/youtube-music-explorer';
 import { PipelineService } from './services/pipeline.service';
 import { I18nService } from './services/i18n.service';
+import { NativeDialogRef, NativeDialogService } from './shared/accessible-dialog';
 
 @Component({
   selector: 'app-root',
@@ -38,30 +38,34 @@ import { I18nService } from './services/i18n.service';
 export class App {
   readonly pipeline = inject(PipelineService);
   readonly i18n = inject(I18nService);
-  private readonly environmentInjector = inject(EnvironmentInjector);
+  private readonly dialog = inject(NativeDialogService);
 
   readonly activeTab = signal<'workbench' | 'calibration' | 'report' | 'cases' | 'youtube'>('workbench');
 
-  async openScriptModal(): Promise<DialogRef<void, unknown>> {
-    const [{ openLazyDialog }, { ScriptViewerModal, SCRIPT_VIEWER_DIALOG_TITLE_ID }] = await Promise.all([
-      import('./shared/lazy-dialog-launcher'),
-      import('./components/script-viewer-modal'),
-    ]);
-    return openLazyDialog(this.environmentInjector, ScriptViewerModal, {
-      ariaLabelledBy: SCRIPT_VIEWER_DIALOG_TITLE_ID,
-      maxWidth: '66rem',
-    });
+  async openScriptModal(): Promise<NativeDialogRef<void>> {
+    const { ScriptViewerModal, SCRIPT_VIEWER_DIALOG_TITLE_ID } = await import(
+      './components/script-viewer-modal'
+    );
+    return this.dialog.open<typeof ScriptViewerModal.prototype, unknown, void>(
+      ScriptViewerModal,
+      {
+        ariaLabelledBy: SCRIPT_VIEWER_DIALOG_TITLE_ID,
+        maxWidth: '66rem',
+      },
+    );
   }
 
-  async openCustomModal(): Promise<DialogRef<void, unknown>> {
-    const [{ openLazyDialog }, { CustomBenchmarkModal, CUSTOM_BENCHMARK_DIALOG_TITLE_ID }] = await Promise.all([
-      import('./shared/lazy-dialog-launcher'),
-      import('./components/custom-benchmark-modal'),
-    ]);
-    return openLazyDialog(this.environmentInjector, CustomBenchmarkModal, {
-      ariaLabelledBy: CUSTOM_BENCHMARK_DIALOG_TITLE_ID,
-      maxWidth: '44rem',
-    });
+  async openCustomModal(): Promise<NativeDialogRef<void>> {
+    const { CustomBenchmarkModal, CUSTOM_BENCHMARK_DIALOG_TITLE_ID } = await import(
+      './components/custom-benchmark-modal'
+    );
+    return this.dialog.open<typeof CustomBenchmarkModal.prototype, unknown, void>(
+      CustomBenchmarkModal,
+      {
+        ariaLabelledBy: CUSTOM_BENCHMARK_DIALOG_TITLE_ID,
+        maxWidth: '44rem',
+      },
+    );
   }
 
   activePreset() {
