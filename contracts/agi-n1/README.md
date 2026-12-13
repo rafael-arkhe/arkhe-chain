@@ -29,37 +29,34 @@ Esta subárvore reutiliza integralmente os contratos canônicos da AGIEVM (`@agi
 - `test/agi-n1/AgiN1Stage0.t.sol` (13 testes do Stage 0 — M0 + M1)
 - `test/agi-n1/AgiN1GovernanceCompliance.t.sol` (7 testes de governança N1 `pin`/`promote`/`resolve`, guarda de PII *fail-closed*, `consent_scope`, conformidade M6 e ancoragem WormGraph N1 + `HumanDecision`)
 
-Inclui os 7 testes obrigatórios do M1 (além de testes complementares de cobertura de borda):
+- **`test/agi-n1/AgiN1Stage0.t.sol`**: 13 testes de baseline do Estágio 0 (M1).
+- **`test/agi-n1/AgiN1Stage1To3.t.sol`**: testes Foundry cobrindo ancoragem MMR + `HumanDecision` (Estágio 1), guarda de PII e `consent_scope` (Estágio 3) e ciclo `pin`/`promote`/`resolve` com integridade de replay histórico (Estágio 3).
 
-1. `test_g1_invalid_signature_rejects`
-2. `test_g2_safety_veto_blocks_approval`
-3. `test_g3_policy_violation_rejects`
-4. `test_g4_empty_evidence_rejects`
-5. `test_indeterminate_on_unavailable_dependency`
-6. `test_receipt_contains_model_version`
-7. `test_safety_veto_hash_in_receipt`
+## ABIs Publicados (`contracts/agi-n1/abi/`)
 
-## Como Executar Localmente
+Os arquivos `contracts/agi-n1/abi/*.abi.json`, `contracts/agi-n1/abi/stages-manifest.json` e `contracts/agi-n1/abi/manifest.json` (validado por `scripts/export_abis.py --check`) publicam as interfaces canônicas (`solc 0.8.28`, `evm_version = "cancun"`, `via_ir = true`) consumidas pelo repositório `rafael-arkhe/quadratic-agi` sem duplicação de código Solidity:
 
 ```bash
 # 1. Inicializar os submódulos Foundry fixados (compartilhados com contracts/agievm)
 git submodule update --init --recursive contracts/agievm/lib/openzeppelin-contracts contracts/agievm/lib/forge-std
 
-# 2. Compilar e executar toda a suíte AGI-N1 Stage 0
+# 2. Compilar e executar toda a suíte AGI-N1 (Estágios 0 a 3)
 cd contracts/agi-n1
 forge build --force
-forge test -vv
+forge test -vv --no-match-path "**/fork/*"
 ```
 
-## Hashes Canônicos de ABI (`keccak256` e `SHA-256`)
+## Hashes Canônicos de ABI (`SHA-256`)
 
-Calculados sobre o JSON canônico minificado do campo `abi` (`json.dumps(abi, separators=(",", ":"), sort_keys=True)` em UTF-8, `solc 0.8.28`, `evm_version = "cancun"`, `via_ir = true`). Os consumidores (incluindo o copiloto Python e o verificador independente em `rafael-arkhe/quadratic-agi`) devem referenciar os artefatos `AgiN1ActionGate.json` e `AgiN1SafetyPlane.json`, evitando qualquer ambiguidade com `ActionGate.json` de `contracts/agievm`.
+Calculados sobre o JSON canônico minificado do campo `abi` (`json.dumps(abi, separators=(",", ":"), sort_keys=True)` em UTF-8, `solc 0.8.28`, `evm_version = "cancun"`, `via_ir = true`). Os consumidores (incluindo o copiloto Python e o verificador independente em `rafael-arkhe/quadratic-agi`) devem referenciar os artefatos abaixo evitando ambiguidade com `ActionGate.json` de `contracts/agievm`.
 
-| Contrato | Artefato ABI | `keccak256` | `SHA-256` |
-| --- | --- | --- | --- |
-| `AgiN1ActionGate` (`AgiN1ActionGate.sol`) | `out/AgiN1ActionGate.sol/AgiN1ActionGate.json` | `0xf95449087998275fe6daab5f2ff4126a83ca48b6bfcb180239b5487b2d838b24` | `4208c700c287223381cb786b7e7ea6d815c548fabbf3d02263d1c122716d9b6a` |
-| `AgiN1SafetyPlane` (`AgiN1SafetyPlane.sol`) | `out/AgiN1SafetyPlane.sol/AgiN1SafetyPlane.json` | `0x60326ee07ebe7e61384825fe19e2e435cb73a36f52f7e889adf954837fa0edc8` | `d3d6590190f74a8eebd473bbd0d9fad3fcfe64bccfb38a18c819d2dc738e3b7e` |
-| `ModelVersionRegistry` (`ModelVersionRegistry.sol`) | `out/ModelVersionRegistry.sol/ModelVersionRegistry.json` | `0x69e58de8eb9bbdcdf783e944c1799263e5a79b0732a431af866558785deef2a0` | `a8570b0ee94df85d7e360ce066b967639f581ec16266dc2c50122b316457b513` |
+| Contrato | Arquivo ABI | `SHA-256` (JSON canônico minificado) |
+| --- | --- | --- |
+| `AgiN1ActionGate` (`AgiN1ActionGate.sol`) | `abi/AgiN1ActionGate.abi.json` | `4208c700c287223381cb786b7e7ea6d815c548fabbf3d02263d1c122716d9b6a` |
+| `AgiN1SafetyPlane` (`AgiN1SafetyPlane.sol`) | `abi/AgiN1SafetyPlane.abi.json` | `936129e791b68e8072e0e15fc78fae2e2c855c88932f304ae51008af9e35690c` |
+| `AgiN1Stage3SafetyPlane` (`AgiN1SafetyPlane.sol`) | `abi/AgiN1Stage3SafetyPlane.abi.json` | `936129e791b68e8072e0e15fc78fae2e2c855c88932f304ae51008af9e35690c` |
+| `ModelVersionRegistry` (`ModelVersionRegistry.sol`) | `abi/ModelVersionRegistry.abi.json` | `fcc690285bc4b61b69791cf3403f2bac6d62eed218ce39169f8abfeb4897f83f` |
+| `N1EpisodeAnchor` (`N1EpisodeAnchor.sol`) | `abi/N1EpisodeAnchor.abi.json` | `e2c1249a2d00f5e9defd71f21dee9967330757a9bf6830ce552af356dfea5a81` |
 
 ## Fora de Escopo deste PR
 

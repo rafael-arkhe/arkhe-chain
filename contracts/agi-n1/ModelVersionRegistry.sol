@@ -36,6 +36,12 @@ contract ModelVersionRegistry is IModelVersionRegistry {
         string modelVersion,
         address indexed modelAddress
     );
+    event ModelVersionPinned(
+        bytes32 indexed modelId,
+        string modelName,
+        string modelVersion,
+        address indexed modelAddress
+    );
 
     struct VersionRecord {
         string modelName;
@@ -43,6 +49,7 @@ contract ModelVersionRegistry is IModelVersionRegistry {
         bool registered;
         bool pinned;
         bool promoted;
+        bool pinned;
     }
 
     address public immutable admin;
@@ -105,6 +112,7 @@ contract ModelVersionRegistry is IModelVersionRegistry {
             pinned: false,
             promoted: false
         });
+        _versionHistoryByNameHash[keccak256(bytes(modelName))].push(modelVersion);
         registry.registerModel(modelId, modelAddress);
 
         // ModelRegistry é imutável e sem callbacks externos; evento emitido após confirmação append-only.

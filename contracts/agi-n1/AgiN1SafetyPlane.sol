@@ -47,6 +47,11 @@ contract AgiN1SafetyPlane is IAgiN1SafetyPlaneCompliance {
 
     event SafetyActionAllowlistUpdated(bytes32 indexed actionType, bool allowed);
     event SafetyRiskThresholdUpdated(uint16 previousThreshold, uint16 newThreshold);
+    event StrictPrivacyGuardUpdated(bool enabled);
+    event ConsentScopeRegistered(
+        bytes32 indexed consentScope, bool allowsPii, uint64 expiresAt, bytes32 legalBasisHash
+    );
+    event ConsentScopeRevoked(bytes32 indexed consentScope);
     event SafetyVetoSignatureRegistered(bytes32 indexed vetoHash, address indexed signer);
     event ConsentScopeGranted(bytes32 indexed scope, uint64 expiresAt);
     event ConsentScopeRevoked(bytes32 indexed scope);
@@ -294,5 +299,42 @@ contract AgiN1SafetyPlane is IAgiN1SafetyPlaneCompliance {
             signature: "",
             safety_signer: safetySigner
         });
+    }
+
+    function _evaluateStrictPrivacy(Proposal calldata proposal) private view returns (bytes32) {
+        if (containsRawPiiPattern(proposal.payload)) {
+            return VETO_REASON_RAW_PII_IN_PAYLOAD;
+        }
+        if (proposal.consent_scope == bytes32(0)) {
+            return VETO_REASON_CONSENT_SCOPE_MISSING;
+        }
+
+        ConsentScopePolicy storage policy = consentPolicies[proposal.consent_scope];
+        if (!policy.active) {
+            return VETO_REASON_CONSENT_SCOPE_INVALID;
+        }
+        if (policy.expiresAt != 0 && block.timestamp > policy.expiresAt) {
+            return VETO_REASON_CONSENT_SCOPE_EXPIRED;
+        }
+        if (!consentScopeAllowedActions[proposal.consent_scope][proposal.action_type]) {
+            return VETO_REASON_CONSENT_SCOPE_INCOMPATIBLE;
+        }
+        if (proposal.pii_exposed && !policy.allowsPii) {
+            return VETO_REASON_PII_WITHOUT_CONSENT;
+        }
+        return bytes32(0);
+    }
+}
+
+/// @title AgiN1Stage3SafetyPlane
+/// @notice Especialização Estágio 3 do `AgiN1SafetyPlane` com guarda estrita de PII e `consent_scope` ativa desde o deploy.
+contract AgiN1Stage3SafetyPlane is AgiN1SafetyPlane {
+    constructor(
+        ISignatureVerifier signatureVerifier_,
+        address safetySigner_,
+        uint16 maxRiskScore_
+    ) AgiN1SafetyPlane(signatureVerifier_, safetySigner_, maxRiskScore_) {
+        strictPrivacyGuard = true;
+        emit StrictPrivacyGuardUpdated(true);
     }
 }

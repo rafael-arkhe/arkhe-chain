@@ -16,6 +16,10 @@ from urllib.request import urlopen
 
 from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, AnchoredReceipt, keccak256_hex
 
+VALID_HUMAN_DECISION_TYPES: frozenset[str] = frozenset(
+    {"APPROVE", "EDIT_AND_APPROVE", "ESCALATE", "REJECT"}
+)
+
 
 def _normalize_bytes32(value: str | None) -> str:
     """Normaliza um hash hexadecimal para `0x` + 64 chars (ou deriva Keccak-256 canônico)."""
@@ -31,6 +35,43 @@ def _normalize_bytes32(value: str | None) -> str:
         except ValueError:
             pass
     return keccak256_hex(str(value).encode("utf-8"))
+
+
+@dataclass(frozen=True)
+class HumanDecision:
+    """Decisão humana auditável vinculada a uma proposta N1 (Estágio 1).
+
+    Armazena exclusivamente hashes e metadados de conformidade (nunca PII bruto).
+    """
+
+    proposal_hash: str
+    decision_type: str
+    operator_id_hash: str
+    rationale_hash: str
+    decided_at: int
+    signature_verified: bool = False
+
+    @property
+    def is_valid(self) -> bool:
+        return bool(
+            self.proposal_hash
+            and self.decision_type in VALID_HUMAN_DECISION_TYPES
+            and self.operator_id_hash
+            and self.rationale_hash
+            and self.decided_at > 0
+            and self.signature_verified
+        )
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> HumanDecision:
+        return cls(
+            proposal_hash=str(payload["proposal_hash"]),
+            decision_type=str(payload["decision_type"]).upper(),
+            operator_id_hash=str(payload["operator_id_hash"]),
+            rationale_hash=str(payload.get("rationale_hash", "")),
+            decided_at=int(payload.get("decided_at", 0)),
+            signature_verified=bool(payload.get("signature_verified", False)),
+        )
 
 
 @dataclass(frozen=True)
@@ -87,6 +128,10 @@ class AnchoredEpisode:
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> AnchoredEpisode:
         parents = payload.get("causal_parents") or ()
+        raw_decision = payload.get("human_decision")
+        human_decision = (
+            HumanDecision.from_dict(raw_decision) if isinstance(raw_decision, dict) else None
+        )
         return cls(
             record_hash=str(payload["record_hash"]),
             kind=str(payload.get("kind", "ActionGateReceipt")),
