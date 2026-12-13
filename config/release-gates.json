@@ -14,7 +14,8 @@
       "required_gates": [
         "ci_gates_green",
         "signed_and_attested_builds",
-        "M1"
+        "M1",
+        "windows_signed_release"
       ],
       "code_readiness": {
         "status": "READY",
@@ -33,7 +34,8 @@
       "external_evidence": {
         "status": "OPEN",
         "blocking_gates": [
-          "M1"
+          "M1",
+          "windows_signed_release"
         ]
       },
       "eligible": false,

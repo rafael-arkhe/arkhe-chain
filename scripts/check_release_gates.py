@@ -330,6 +330,7 @@ def inspect_onprem_signoffs(root: Path) -> dict[str, Any]:
     code_ready = files_present and len(signoffs) == required_count
     status = "CLOSED" if (required_count > 0 and completed_count >= required_count) else "OPEN"
     return {
+        "code_ready": code_ready,
         "source": f"{ONPREM_PROFILE_REL}#6-pre-onboarding-operational-sign-off-ledger",
         "code_ready": code_ready,
         "required_count": required_count,
@@ -340,6 +341,65 @@ def inspect_onprem_signoffs(root: Path) -> dict[str, Any]:
         "completed_signoffs_count": completed_count,
         "pending_signoffs": pending_signoffs,
         "signoffs": signoffs,
+        "status": status,
+    }
+
+
+def _workflow_actions_all_pinned(workflow_path: Path) -> bool:
+    if not workflow_path.is_file():
+        return False
+    text = workflow_path.read_text(encoding="utf-8")
+    uses = [u.strip().strip("'\"") for u in ACTION_USES_RE.findall(text)]
+    external_uses = [u for u in uses if not u.startswith("./") and not u.startswith("docker://")]
+    if not external_uses:
+        return False
+    return all(bool(PINNED_SHA_RE.search(u)) for u in external_uses)
+
+
+def _read_windows_release_surface(root: Path) -> tuple[str, list[Path]]:
+    """Return combined text and workflow paths for windows-release (including delegated reusable workflow)."""
+    win_rel_path = root / WINDOWS_RELEASE_WORKFLOW_REL
+    win_reusable_path = root / WINDOWS_REUSABLE_WORKFLOW_REL
+    paths: list[Path] = []
+    texts: list[str] = []
+    if win_rel_path.is_file():
+        paths.append(win_rel_path)
+        rel_text = win_rel_path.read_text(encoding="utf-8")
+        texts.append(rel_text)
+        if (
+            "reusable-windows-build-and-sign.yml" in rel_text
+            and win_reusable_path.is_file()
+        ):
+            paths.append(win_reusable_path)
+            texts.append(win_reusable_path.read_text(encoding="utf-8"))
+    return "\n".join(texts), paths
+
+
+def inspect_windows_release_workflows(root: Path) -> dict[str, bool]:
+    win_rel_text, win_rel_paths = _read_windows_release_surface(root)
+    win_msi_path = root / WINDOWS_MSI_WORKFLOW_REL
+    win_msi_text = win_msi_path.read_text(encoding="utf-8") if win_msi_path.is_file() else ""
+
+    cosign_configured = (
+        "sigstore/cosign-installer@" in win_rel_text
+        and "cosign sign-blob" in win_rel_text
+        and "SHA256SUMS.json" in win_rel_text
+        and ("actions/attest@" in win_rel_text or "actions/attest-build-provenance@" in win_rel_text)
+    )
+    msi_marked_unsigned = (
+        "unsigned preview" in win_msi_text.lower()
+        or "unsigned-preview" in win_msi_text.lower()
+        or "unsigned ci verification" in win_msi_text.lower()
+    )
+    windows_pinned = (
+        bool(win_rel_paths)
+        and all(_workflow_actions_all_pinned(p) for p in win_rel_paths)
+        and _workflow_actions_all_pinned(win_msi_path)
+    )
+    return {
+        "windows_workflows_sha_pinned": windows_pinned,
+        "cosign_oidc_attestation_configured": cosign_configured,
+        "windows_msi_marked_unsigned_preview": msi_marked_unsigned,
     }
 
 
@@ -441,19 +501,14 @@ def inspect_windows_signed_release(root: Path) -> dict[str, Any]:
         and "--require-signing" in release_text
     )
     msi_ci_labeled_unsigned = (
-        (
-            "unsigned preview" in msi_text.lower()
-            or "unsigned-preview" in msi_text.lower()
-            or "unsigned ci verification" in msi_text.lower()
-        )
+        win_wf["windows_msi_marked_unsigned_preview"]
         and "action-gh-release" not in msi_text
     )
-
     code_ready = (
         release_wf.is_file()
         and msi_wf.is_file()
-        and all_actions_pinned
-        and cosign_job_present
+        and win_wf["windows_workflows_sha_pinned"]
+        and win_wf["cosign_oidc_attestation_configured"]
         and authenticode_present
         and msi_ci_labeled_unsigned
     )
@@ -479,8 +534,9 @@ def inspect_windows_signed_release(root: Path) -> dict[str, Any]:
         if (
             payload.get("authenticode_verified") is True
             and payload.get("cosign_attestation_verified") is True
-            and bool(release_tag)
             and payload.get("synthetic") is not True
+            and bool(release_tag)
+            and bool(signer)
             and not _has_forbidden_external_token([release_tag, signer])
         ):
             rel = ev_path.relative_to(root).as_posix()
@@ -489,9 +545,8 @@ def inspect_windows_signed_release(root: Path) -> dict[str, Any]:
 
     return {
         "code_ready": code_ready,
-        "all_actions_pinned": all_actions_pinned,
-        "unpinned_actions": unpinned_actions,
-        "cosign_attestation_job_present": cosign_job_present,
+        "all_actions_pinned": win_wf["windows_workflows_sha_pinned"],
+        "cosign_attestation_job_present": win_wf["cosign_oidc_attestation_configured"],
         "authenticode_verification_present": authenticode_present,
         "msi_ci_labeled_unsigned": msi_ci_labeled_unsigned,
         "verified_release_attestations": valid_attestations,
@@ -575,7 +630,9 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
         tp_blocking.append("ci_and_signing_hardening")
     if not m1_ext_closed:
         tp_blocking.append("M1")
-    tp_eligible = tp_code_ready and m1_ext_closed
+    if not win_ext_closed:
+        tp_blocking.append("windows_signed_release")
+    tp_eligible = tp_code_ready and m1_ext_closed and win_ext_closed
 
     ga_blocking = []
     if not tp_eligible:
@@ -590,6 +647,10 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
         ga_blocking.append("podman_runtime_containment")
     if not onprem_ext_closed:
         ga_blocking.append("onprem_production_signoffs")
+    if not (win_code_ready and win_ext_closed):
+        ga_blocking.append("windows_signed_release")
+    if not (podman_code_ready and podman_ext_closed):
+        ga_blocking.append("podman_runtime_qualification")
     ga_eligible = len(ga_blocking) == 0
 
     onprem_tier_summary = {
@@ -619,6 +680,7 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
                     "ci_gates_green",
                     "signed_and_attested_builds",
                     "M1",
+                    "windows_signed_release",
                 ],
                 "code_readiness": {
                     "status": "READY" if tp_code_ready else "NOT_READY",
@@ -635,7 +697,7 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
                     "windows_msi_marked_unsigned_preview": win["windows_msi_marked_unsigned_preview"],
                 },
                 "external_evidence": {
-                    "status": "CLOSED" if m1_ext_closed else "OPEN",
+                    "status": "CLOSED" if (m1_ext_closed and win_ext_closed) else "OPEN",
                     "blocking_gates": tp_blocking,
                 },
                 "eligible": tp_eligible,
@@ -656,6 +718,8 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
                     "windows_signed_release",
                     "podman_runtime_containment",
                     "onprem_production_signoffs",
+                    "windows_signed_release",
+                    "podman_runtime_qualification",
                 ],
                 "onprem_signoffs": onprem_tier_summary,
                 "external_evidence": {
@@ -1158,7 +1222,8 @@ def main(argv: list[str] | None = None) -> int:
             f"M4={gates['M4']['overall_status']}, "
             f"salesforce_crm_bridge={gates['salesforce_crm_bridge']['overall_status']}, "
             f"onprem_operational_signoffs={gates['onprem_operational_signoffs']['overall_status']}, "
-            f"windows_signed_release={gates['windows_signed_release']['overall_status']})"
+            f"windows_signed_release={gates['windows_signed_release']['overall_status']}, "
+            f"podman_runtime_qualification={gates['podman_runtime_qualification']['overall_status']})"
         )
     return 0
 

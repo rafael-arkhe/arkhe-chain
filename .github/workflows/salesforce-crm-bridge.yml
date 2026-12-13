@@ -238,7 +238,9 @@ jobs:
         if: steps.creds.outputs.configured == 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
-          subject-path: integration/arkhe-crm-bridge/salesforce/evidence/validation.json
+          subject-path: |
+            integration/arkhe-crm-bridge/salesforce/evidence/validation.json
+            integration/arkhe-crm-bridge/salesforce/evidence/ledger-salesforce-sandbox.json
           create-storage-record: ${{ startsWith(github.ref, 'refs/tags/') }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.creds.outputs.configured == 'true'
