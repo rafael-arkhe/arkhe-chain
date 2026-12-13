@@ -1551,17 +1551,102 @@ pub fn build_p256_tsa_leaf_cert_der(
     issuer_signing_key: &p256::ecdsa::SigningKey,
     include_tsa_eku: bool,
 ) -> Result<Vec<u8>, String> {
-    build_p256_tsa_leaf_cert_der_with_cdp(
-        serial,
-        subject_cn,
-        issuer_cn,
-        not_before_unix,
-        not_after_unix,
-        subject_verifying_key,
-        issuer_signing_key,
-        include_tsa_eku,
-        None,
-    )
+    use der::asn1::{BitString, OctetString};
+    use der::{Any, DateTime};
+    use p256::ecdsa::signature::Signer as _;
+    use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
+    use std::str::FromStr;
+    use x509_cert::{
+        ext::Extension,
+        name::Name,
+        serial_number::SerialNumber,
+        time::{Time, Validity},
+        TbsCertificate, Version,
+    };
+
+    let subject = Name::from_str(&format!("CN={subject_cn}"))
+        .map_err(|_| "invalid subject CN".to_string())?;
+    let issuer = Name::from_str(&format!("CN={issuer_cn}"))
+        .map_err(|_| "invalid issuer CN".to_string())?;
+    let nb = DateTime::from_unix_duration(core::time::Duration::from_secs(not_before_unix))
+        .map_err(|_| "invalid not_before".to_string())?;
+    let na = DateTime::from_unix_duration(core::time::Duration::from_secs(not_after_unix))
+        .map_err(|_| "invalid not_after".to_string())?;
+    let validity = Validity {
+        not_before: Time::GeneralTime(der::asn1::GeneralizedTime::from_date_time(nb)),
+        not_after: Time::GeneralTime(der::asn1::GeneralizedTime::from_date_time(na)),
+    };
+    let curve_any =
+        Any::encode_from(&OID_SECP256R1).map_err(|_| "failed to encode curve OID".to_string())?;
+    let spki = SubjectPublicKeyInfoOwned {
+        algorithm: AlgorithmIdentifierOwned {
+            oid: OID_EC_PUBLIC_KEY,
+            parameters: Some(curve_any),
+        },
+        subject_public_key: BitString::from_bytes(
+            subject_verifying_key.to_sec1_point(false).as_bytes(),
+        )
+        .map_err(|_| "failed to encode P-256 SPKI".to_string())?,
+    };
+    let bc_der = BasicConstraints {
+        ca: false,
+        path_len_constraint: None,
+    }
+    .to_der()
+    .map_err(|_| "failed to encode BasicConstraints".to_string())?;
+    let ku_der = KeyUsage(KeyUsages::DigitalSignature.into())
+        .to_der()
+        .map_err(|_| "failed to encode KeyUsage".to_string())?;
+    let mut extensions = vec![
+        Extension {
+            extn_id: OID_BASIC_CONSTRAINTS,
+            critical: true,
+            extn_value: OctetString::new(bc_der).map_err(|_| "octet string error".to_string())?,
+        },
+        Extension {
+            extn_id: OID_KEY_USAGE,
+            critical: true,
+            extn_value: OctetString::new(ku_der).map_err(|_| "octet string error".to_string())?,
+        },
+    ];
+    if include_tsa_eku {
+        let eku_der = ExtendedKeyUsage(vec![OID_KP_TIMESTAMPING])
+            .to_der()
+            .map_err(|_| "failed to encode ExtendedKeyUsage".to_string())?;
+        extensions.push(Extension {
+            extn_id: OID_EXT_KEY_USAGE,
+            critical: true,
+            extn_value: OctetString::new(eku_der).map_err(|_| "octet string error".to_string())?,
+        });
+    }
+    let sig_alg = AlgorithmIdentifierOwned {
+        oid: OID_ECDSA_WITH_SHA256,
+        parameters: None,
+    };
+    let tbs = TbsCertificate {
+        version: Version::V3,
+        serial_number: SerialNumber::from(serial),
+        signature: sig_alg.clone(),
+        issuer,
+        validity,
+        subject,
+        subject_public_key_info: spki,
+        issuer_unique_id: None,
+        subject_unique_id: None,
+        extensions: Some(extensions),
+    };
+    let tbs_der = tbs
+        .to_der()
+        .map_err(|_| "failed to encode TBS certificate".to_string())?;
+    let sig: P256Signature = issuer_signing_key.sign(&tbs_der);
+    let cert = Certificate {
+        tbs_certificate: tbs,
+        signature_algorithm: sig_alg,
+        signature: BitString::from_bytes(sig.to_der().as_bytes())
+            .map_err(|_| "failed to encode signature bitstring".to_string())?,
+    };
+    cert.to_der()
+        .map_err(|_| "failed to encode X.509 certificate".to_string())
 }
 
 /// Build a deterministic P-256 TSA root CA + leaf certificate pair from 32-byte seeds
@@ -2023,8 +2108,10 @@ mod tests {
                 oid: OID_EC_PUBLIC_KEY,
                 parameters: Some(curve_any),
             },
-            subject_public_key: BitString::from_bytes(subject_vk.to_sec1_point(false).as_bytes())
-                .unwrap(),
+            subject_public_key: BitString::from_bytes(
+                subject_vk.to_sec1_point(false).as_bytes(),
+            )
+            .unwrap(),
         };
         let bc_der = BasicConstraints {
             ca: is_ca,

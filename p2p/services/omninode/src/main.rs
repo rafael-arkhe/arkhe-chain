@@ -17,31 +17,18 @@ async fn main() {
         .init();
 
     tracing::info!(service = "omninode", "Iniciando serviço Arkhe OmniNode");
-    let health_addr: SocketAddr = std::env::var("OMNINODE_HEALTH_ADDR")
-        .unwrap_or_else(|_| "127.0.0.1:9002".into())
+    let metrics_addr: SocketAddr = std::env::var("OMNINODE_METRICS_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:9101".into())
         .parse()
-        .expect("OMNINODE_HEALTH_ADDR must be a valid SocketAddr");
-    let health_state = OmniNodeHealthState::new(false);
-    let _health_task = match spawn_loopback_health_server(health_addr, health_state.clone()).await {
-        Ok((addr, handle)) => {
-            tracing::info!(
-                service = "omninode",
-                health_addr = %addr,
-                "Sondas HTTP OmniNode em /healthz e /readyz"
-            );
-            Some(handle)
-        }
-        Err(err) => {
-            tracing::error!(
-                service = "omninode",
-                health_addr = %health_addr,
-                error = %err,
-                "Erro ao iniciar servidor de sondas OmniNode"
-            );
-            std::process::exit(1);
-        }
-    };
-
+        .expect("OMNINODE_METRICS_ADDR must be a valid SocketAddr");
+    if let Err(err) = arkhe_observability::spawn_metrics_http_server(metrics_addr, "omninode").await
+    {
+        tracing::error!(
+            service = "omninode",
+            error = %err,
+            "Erro ao iniciar endpoint /metrics do OmniNode"
+        );
+    }
     let storage = ChunkStorage::new();
     let server = OmniNodeServer::new(storage, 9001);
     health_state.set_ready(true);

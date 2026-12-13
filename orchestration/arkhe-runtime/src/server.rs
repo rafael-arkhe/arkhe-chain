@@ -861,7 +861,7 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
     .merge(runs)
     .merge(tasks)
     .layer(DefaultBodyLimit::max(262144));
-    crate::http_telemetry::instrument(router)
+    http_routes::instrument_with_metrics(router, "arkhe-runtime")
 }
 
 #[cfg(test)]
