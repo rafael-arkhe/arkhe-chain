@@ -170,8 +170,13 @@ async fn main() {
         mode => panic!("unknown ARKHE_AUTH_MODE: {mode}"),
     };
     let brokers = std::env::var("KAFKA_BROKERS").unwrap_or_default();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let worker_config = arkhe_ask::events::OutboxWorkerConfig::from_env();
+    let mut outbox_worker: Option<tokio::task::JoinHandle<()>> = None;
     let app = if !brokers.trim().is_empty() {
-        use arkhe_ask::events::{AskCustodyConfig, KafkaBus, PgProofJournal};
+        use arkhe_ask::events::{
+            spawn_outbox_worker, AskCustodyConfig, PgKafkaOutboxBackend, PgProofJournal,
+        };
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(5)
             .connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL required by outbox"))
@@ -185,7 +190,6 @@ async fn main() {
                 .await
                 .expect("outbox migrations and anchor replay verification"),
         );
-        let worker = Arc::clone(&journal);
         let topic = std::env::var("KAFKA_TOPIC").unwrap_or_else(|_| "arkhe.ask.verified.v1".into());
         let heartbeat_file = std::env::var("ARKHE_HEARTBEAT_FILE")
             .ok()
@@ -246,6 +250,10 @@ async fn main() {
         .with_graceful_shutdown(arkhe_ask::telemetry::shutdown_signal())
         .await
         .expect("server error");
+    let _ = shutdown_tx.send(true);
+    if let Some(handle) = outbox_worker {
+        arkhe_ask::events::drain_outbox_worker(handle, worker_config.drain_timeout).await;
+    }
     if let Some(provider) = telemetry {
         tokio::task::spawn_blocking(move || provider.shutdown())
             .await

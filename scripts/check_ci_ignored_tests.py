@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Static CI inventory gate for #[ignore] integration tests.
 
-Scans `#[ignore]` tests in `apps/arkhe-ask`, `evidence/arkhe-wormgraph`, and
-`orchestration/arkhe-runtime`, then verifies every discovered test is either
-executed by a `cargo test ... --ignored` invocation in `.github/workflows/ci.yml`
-or explicitly listed in ALLOWLIST with a justification.
+Scans `#[ignore]` tests in `apps/arkhe-ask`, `evidence/arkhe-wormgraph`,
+`orchestration/arkhe-runtime`, and `state/arkhe-state`, then verifies every
+discovered test is either executed by a `cargo test ... --ignored` invocation
+in `.github/workflows/ci.yml` or explicitly listed in ALLOWLIST with a
+justification.
 
 Uses Python standard library only so it runs in `kernel-and-contracts` without
 extra dependencies.
@@ -27,6 +28,7 @@ SCANNED_CRATES: dict[str, Path] = {
     "arkhe-ask": Path("apps/arkhe-ask"),
     "arkhe-wormgraph": Path("evidence/arkhe-wormgraph"),
     "arkhe-runtime": Path("orchestration/arkhe-runtime"),
+    "arkhe-state": Path("state/arkhe-state"),
 }
 
 # Tests intentionally excluded from CI with explicit justification.
