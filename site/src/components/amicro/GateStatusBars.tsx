@@ -2,13 +2,14 @@ import { motion, useReducedMotion } from 'motion/react'
 
 export type GateRow = {
   id: string
-  status: 'logged' | 'pending' | 'partial' | 'open' | 'scaffold'
+  status: 'logged' | 'verified' | 'pending' | 'partial' | 'open' | 'scaffold'
   label: string
   detail: string
 }
 
 const fill: Record<GateRow['status'], string> = {
   logged: 'bg-logged',
+  verified: 'bg-logged',
   pending: 'bg-warn',
   partial: 'bg-accent',
   open: 'bg-open',
