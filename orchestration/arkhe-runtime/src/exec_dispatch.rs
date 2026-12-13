@@ -21,7 +21,7 @@ use arkhe_exec_adapter::{
 };
 use arkhe_governance::PolicyBinding;
 use arkhe_kernel::{
-    broker::AsyncCapabilityExecutor, classify, intent_action_name, Classification,
+    broker::AsyncCapabilityExecutor, classify, Classification,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -337,6 +337,11 @@ impl<C: EvidenceCommitter + Send + Sync + 'static> ExecAdapterCapabilityExecutor
             "arkhe-exec-adapter-host",
             env!("CARGO_PKG_VERSION"),
         )
+    }
+
+    /// Local evidence-only host executor alias for [`Self::default_with_store`].
+    pub fn local_evidence_only_with_store(store: Arc<C>) -> Self {
+        Self::default_with_store(store)
     }
 
     /// Build the default host executor wired to external providers loaded from
