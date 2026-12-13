@@ -5,7 +5,7 @@ ROOT=Path(__file__).resolve().parents[1]
 PREFLIGHT_VERSION_RE=re.compile(r'Arkhe Preflight v(\d+)')
 VERSIONED_PREFLIGHT_SCRIPT_RE=re.compile(r'^arkhe_preflight_v\d+\.py$')
 
-def check_migration_prefixes(migrations_dir):
+def check_migration_prefixes(migrations_dir, require_timestamp=False):
     """Fail closed if any SQL migration lacks a numeric prefix before '_' or shares a version."""
     errors=[]
     seen={}
@@ -15,12 +15,85 @@ def check_migration_prefixes(migrations_dir):
         if not sep or not prefix or not (prefix.isascii() and prefix.isdigit()):
             errors.append(f'migration missing numeric prefix before "_": {name}')
             continue
+        if require_timestamp and len(prefix)!=14:
+            errors.append(f'migration prefix must be 14-digit YYYYMMDDNNNNNN timestamp: {name}')
+            continue
         version=int(prefix)
         if version in seen:
             errors.append(f'duplicate migration numeric prefix {version}: {seen[version]} and {name}')
         else:
             seen[version]=name
     return errors
+
+def discover_sql_migration_dirs(root, ignored_roots=None):
+    """Discover all directories named 'migrations' containing '*.sql' files in the repository."""
+    skip_names={'.git','target','node_modules','__pycache__','pkg','dist','.angular'}
+    ignored={p.resolve() for p in (ignored_roots or set())}
+    evidence_dir=(root/'docs/evidence').resolve()
+    found=set()
+    for directory,dirs,files in os.walk(root):
+        current=Path(directory).resolve()
+        if current==evidence_dir or current in ignored:
+            dirs[:]=[]
+            continue
+        dirs[:]=[
+            d for d in dirs
+            if d not in skip_names
+            and (current/d).resolve()!=evidence_dir
+            and (current/d).resolve() not in ignored
+        ]
+        if Path(directory).name=='migrations' and any(f.endswith('.sql') for f in files):
+            found.add(Path(directory).relative_to(root).as_posix())
+    return found
+
+def check_migration_manifest(root, ignored_roots=None):
+    """Validate versioned multi-suite config/migrations.lock.json and reject unregistered SQL migration directories."""
+    errors=[]
+    manifest_path=root/'config/migrations.lock.json'
+    if not manifest_path.is_file():
+        return ['missing unified migration manifest: config/migrations.lock.json'], 0
+    try:
+        manifest=json.loads(manifest_path.read_text(encoding='utf-8'))
+    except Exception as error:
+        return ['invalid config/migrations.lock.json: '+str(error)], 0
+    if manifest.get('schema_version')!=2 or not isinstance(manifest.get('suites'), dict) or not manifest['suites']:
+        return ['config/migrations.lock.json must use schema_version 2 with non-empty suites'], 0
+    default_suite=manifest.get('default_suite')
+    if default_suite not in manifest['suites']:
+        errors.append(f'config/migrations.lock.json default_suite {default_suite!r} not in suites')
+    registered_dirs=set()
+    total_migrations=0
+    for suite_name, suite in manifest['suites'].items():
+        rel_dir=suite.get('directory','')
+        expected=suite.get('migrations',{})
+        if not rel_dir or not isinstance(expected, dict):
+            errors.append(f'invalid migration suite definition: {suite_name}')
+            continue
+        registered_dirs.add(Path(rel_dir).as_posix())
+        suite_dir=root/rel_dir
+        if not suite_dir.is_dir():
+            errors.append(f'migration suite {suite_name} directory missing: {rel_dir}')
+            continue
+        actual={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(suite_dir.glob('*.sql'))}
+        if actual!=expected:
+            errors.append(f'published migration files differ from locked source identities in suite {suite_name} ({rel_dir})')
+        for err in check_migration_prefixes(suite_dir, require_timestamp=True):
+            errors.append(f'[{suite_name}] {err}')
+        total_migrations+=len(expected)
+    # Exclude unregistered independent_workspaces (e.g. isolated experiments with their own lockfiles),
+    # while always scanning any independent workspace that owns a registered suite (such as packaging/core).
+    registered_resolved={(root/d).resolve() for d in registered_dirs}
+    effective_ignored=set()
+    for p in (ignored_roots or set()):
+        rp=p.resolve()
+        if any(reg.is_relative_to(rp) for reg in registered_resolved):
+            continue
+        effective_ignored.add(rp)
+    discovered_dirs=discover_sql_migration_dirs(root, ignored_roots=effective_ignored)
+    unregistered=sorted(discovered_dirs-registered_dirs)
+    for rel_dir in unregistered:
+        errors.append(f'unregistered SQL migration directory: {rel_dir} (register it in config/migrations.lock.json)')
+    return errors, total_migrations
 
 def check_preflight_verifier(root):
     """Fail closed on duplicate versioned preflight scripts under apps/ or version drift."""
@@ -387,10 +460,8 @@ def main():
         check((ROOT/path).is_file(),'missing root authority '+path)
     for path in ['storage/sql/Cargo.lock','verification/Cargo.lock','apps/preflight/bun.lock','apps/melodic-lab/bun.lock']:
         check(not (ROOT/path).exists(),'obsolete active lockfile '+path)
-    expected=json.loads((ROOT/'config/migrations.lock.json').read_text())
-    actual={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted((ROOT/'storage/sql/migrations').glob('*.sql'))}
-    check(actual==expected,'published migration files differ from locked source identities')
-    errors.extend(check_migration_prefixes(ROOT/'storage/sql/migrations'))
+    migration_errors, total_migrations=check_migration_manifest(ROOT, ignored_roots=vendors)
+    errors.extend(migration_errors)
     # Packaged plugin remains an isolated frozen artifact, not a root workspace dependency.
     for path in ['plugins/paybox/pnpm-lock.yaml','plugins/paybox/pnpm-workspace.yaml','plugins/paybox/starter-manifest.json']:
         check((ROOT/path).is_file(),'missing packaged plugin contract '+path)
@@ -410,5 +481,5 @@ def main():
     if errors:
         for error in errors: print('FAIL '+error)
         raise SystemExit(1)
-    print(f"PASS unified architecture: {len(names)} Rust crates, {len(node_names)} Node packages, {len(expected)} immutable migrations; historical and packaged boundaries preserved")
+    print(f"PASS unified architecture: {len(names)} Rust crates, {len(node_names)} Node packages, {total_migrations} immutable migrations; historical and packaged boundaries preserved")
 if __name__=='__main__': main()

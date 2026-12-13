@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from check_architecture import (  # noqa: E402
+    check_migration_manifest,
     check_migration_prefixes,
     check_preflight_verifier,
     function_body,
@@ -117,7 +118,51 @@ class ArchitectureBoundariesTests(unittest.TestCase):
             self.assertTrue(any("apps/preflight/metadata.json" in err for err in errors), errors)
 
     def test_migration_prefix_uniqueness_passes_on_repository(self):
-        self.assertEqual(check_migration_prefixes(ROOT / "storage/sql/migrations"), [])
+        self.assertEqual(check_migration_prefixes(ROOT / "storage/sql/migrations", require_timestamp=True), [])
+        self.assertEqual(check_migration_prefixes(ROOT / "apps/arkhe-ask/migrations", require_timestamp=True), [])
+        self.assertEqual(check_migration_prefixes(ROOT / "packaging/core/deploy/cloud/migrations", require_timestamp=True), [])
+
+    def test_multi_suite_migration_manifest_fails_closed_on_unregistered_dir_or_drift(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            suite_dir = root / "storage/sql/migrations"
+            suite_dir.mkdir(parents=True)
+            sql_file = suite_dir / "20261201000001_init.sql"
+            sql_bytes = b"SELECT 1;\n"
+            sql_file.write_bytes(sql_bytes)
+
+            (root / "config").mkdir()
+            manifest = {
+                "schema_version": 2,
+                "default_suite": "storage-sql",
+                "suites": {
+                    "storage-sql": {
+                        "directory": "storage/sql/migrations",
+                        "migrations": {
+                            "20261201000001_init.sql": hashlib.sha256(sql_bytes).hexdigest()
+                        },
+                    }
+                },
+            }
+            (root / "config/migrations.lock.json").write_text(
+                json.dumps(manifest), encoding="utf-8"
+            )
+
+            errors, total = check_migration_manifest(root)
+            self.assertEqual(errors, [])
+            self.assertEqual(total, 1)
+
+            # Adding an unregistered SQL migration directory must fail closed.
+            rogue_dir = root / "apps/new-service/migrations"
+            rogue_dir.mkdir(parents=True)
+            (rogue_dir / "20261201000001_rogue.sql").write_text("SELECT 2;\n", encoding="utf-8")
+            errors, _ = check_migration_manifest(root)
+            self.assertTrue(
+                any("unregistered SQL migration directory: apps/new-service/migrations" in e for e in errors),
+                errors,
+            )
 
     def test_migration_prefix_uniqueness_rejects_duplicates_and_missing_prefix(self):
         with tempfile.TemporaryDirectory() as tmp:

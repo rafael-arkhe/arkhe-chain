@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import re
 import shlex
@@ -51,6 +52,16 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
         "authenticated_dispatch",
         "process_crash_child",
     ): "Subprocess fault-injection helper invoked by abrupt_process_exit_preserves_uncertainty",
+    (
+        "arkhe-kernel",
+        "formal_predicates",
+        "tdx_hardware_e2e_confidential_spdx_admitted_by_kernel",
+    ): "Requires Intel TDX hardware DCAP quote and PCCS collateral",
+    (
+        "arkhe-runtime",
+        "sqlite_actor_benchmark",
+        "bench_16_writers_16_readers_solana_swap_gateway",
+    ): "Manual multi-threaded SQLite benchmark",
 }
 
 IGNORE_ATTR_RE = re.compile(r"^\s*#\[ignore(?:\s*=\s*\"[^\"]*\")?\s*\]\s*$")
@@ -76,26 +87,53 @@ def _read_package_name(cargo_toml: Path) -> str | None:
         return match.group(1) if match else None
 
 
-def discover_workspace_crates(repo_root: Path = ROOT) -> list[tuple[str, Path]]:
-    """Parse [workspace].members from Cargo.toml and resolve (package_name, rel_path)."""
-    root_manifest = repo_root / "Cargo.toml"
-    data = tomllib.loads(root_manifest.read_text(encoding="utf-8"))
-    members = data.get("workspace", {}).get("members", [])
+def _discover_workspace_roots(repo_root: Path) -> list[Path]:
+    """Return root workspace plus any existing Cargo workspaces in config/architecture.json."""
+    workspace_roots: list[Path] = [Path(".")]
+    arch_file = repo_root / "config" / "architecture.json"
+    if arch_file.is_file():
+        try:
+            arch = json.loads(arch_file.read_text(encoding="utf-8"))
+            for item in arch.get("independent_workspaces", []):
+                rel = item.get("path", "")
+                if not rel:
+                    continue
+                ws_manifest = repo_root / rel / "Cargo.toml"
+                if ws_manifest.is_file():
+                    workspace_roots.append(Path(rel))
+        except (OSError, json.JSONDecodeError):
+            pass
+    return workspace_roots
 
+
+def discover_workspace_crates(repo_root: Path = ROOT) -> list[tuple[str, Path]]:
+    """Parse [workspace].members from root and registered independent workspaces."""
     crates: list[tuple[str, Path]] = []
     seen_paths: set[Path] = set()
-    for member in members:
-        rel_path = Path(member)
-        if rel_path in seen_paths:
+
+    for ws_rel in _discover_workspace_roots(repo_root):
+        ws_manifest = repo_root / ws_rel / "Cargo.toml"
+        if not ws_manifest.is_file():
             continue
-        seen_paths.add(rel_path)
-        manifest = repo_root / rel_path / "Cargo.toml"
-        if not manifest.is_file():
+        try:
+            data = tomllib.loads(ws_manifest.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError:
             continue
-        package_name = _read_package_name(manifest)
-        if package_name is None:
+        members = data.get("workspace", {}).get("members", [])
+        if not members:
             continue
-        crates.append((package_name, rel_path))
+        for member in members:
+            rel_path = (ws_rel / Path(member)) if ws_rel != Path(".") else Path(member)
+            if rel_path in seen_paths:
+                continue
+            seen_paths.add(rel_path)
+            manifest = repo_root / rel_path / "Cargo.toml"
+            if not manifest.is_file():
+                continue
+            package_name = _read_package_name(manifest)
+            if package_name is None:
+                continue
+            crates.append((package_name, rel_path))
 
     return sorted(crates, key=lambda item: (item[0], item[1].as_posix()))
 
