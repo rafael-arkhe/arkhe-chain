@@ -1,0 +1,256 @@
+import { TestBed } from '@angular/core/testing';
+import { vi } from 'vitest';
+import { AudioPlayerBar } from './components/audio-player-bar';
+import { CalibrationView } from './components/calibration-view';
+import { CustomBenchmarkModal } from './components/custom-benchmark-modal';
+import { Header } from './components/header';
+import { MelodicContourD3 } from './components/melodic-contour-d3';
+import { PianoRollView } from './components/piano-roll-view';
+import { ReportExportView } from './components/report-export-view';
+import { ScriptViewerModal } from './components/script-viewer-modal';
+import { SmithWatermanView } from './components/smith-waterman-view';
+import { YoutubeMusicExplorer } from './components/youtube-music-explorer';
+import { AudioSynthService } from './services/audio-synth.service';
+import { NativeDialogRef } from './shared/accessible-dialog';
+import { AccessibleSelect, AccessibleTextInput } from './shared/accessible-form-controls';
+
+describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('uses border-slate-500 defaults on AccessibleTextInput and AccessibleSelect without changing public inputs', async () => {
+    await TestBed.configureTestingModule({
+      imports: [AccessibleTextInput, AccessibleSelect],
+    }).compileComponents();
+
+    const textFixture = TestBed.createComponent(AccessibleTextInput);
+    textFixture.componentRef.setInput('label', 'Campo de teste');
+    textFixture.detectChanges();
+    const input = (textFixture.nativeElement as HTMLElement).querySelector('input');
+    expect(input?.className).toContain('border-slate-500');
+    expect(input?.className).not.toContain('border-slate-700');
+
+    const selectFixture = TestBed.createComponent(AccessibleSelect);
+    selectFixture.componentRef.setInput('label', 'Seleção de teste');
+    selectFixture.componentRef.setInput('options', [{ value: 'a', label: 'Opção A' }]);
+    selectFixture.detectChanges();
+    const select = (selectFixture.nativeElement as HTMLElement).querySelector('select');
+    expect(select?.className).toContain('border-slate-500');
+    expect(select?.className).not.toContain('border-slate-700');
+  });
+
+  it('removes outline-none and applies border-slate-500 with focus-visible outline on CustomBenchmarkModal inputs', async () => {
+    await TestBed.configureTestingModule({
+      imports: [CustomBenchmarkModal],
+      providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(CustomBenchmarkModal);
+    fixture.detectChanges();
+
+    const inputs = Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('input'));
+    expect(inputs.length).toBe(6);
+    for (const input of inputs) {
+      expect(input.className).not.toContain('outline-none');
+      expect(input.className).not.toContain('border-slate-700');
+      expect(input.className).not.toContain('border-slate-800');
+      expect(input.className).toContain('border-slate-500');
+      expect(input.className).toContain('focus-visible:outline-2');
+      expect(input.className).toContain('focus-visible:outline-offset-2');
+    }
+  });
+
+  it('removes outline-none and applies border-slate-500 with focus-visible outline on YoutubeMusicExplorer search input', async () => {
+    await TestBed.configureTestingModule({
+      imports: [YoutubeMusicExplorer],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(YoutubeMusicExplorer);
+    fixture.detectChanges();
+
+    const input = (fixture.nativeElement as HTMLElement).querySelector('input');
+    expect(input).toBeTruthy();
+    expect(input!.className).not.toContain('outline-none');
+    expect(input!.className).not.toContain('border-slate-700');
+    expect(input!.className).toContain('border-slate-500');
+    expect(input!.className).toContain('focus-visible:outline-2');
+    expect(input!.className).toContain('focus-visible:outline-offset-2');
+  });
+
+  it('exposes #codeContainer as a keyboard-focusable labeled region in ScriptViewerModal', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('def smith_waterman():\n  pass', { status: 200 }));
+    await TestBed.configureTestingModule({
+      imports: [ScriptViewerModal],
+      providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(ScriptViewerModal);
+    fixture.detectChanges();
+
+    const codeRegion = (fixture.nativeElement as HTMLElement).querySelector<HTMLElement>('[role="region"]');
+    expect(codeRegion).toBeTruthy();
+    expect(codeRegion?.getAttribute('tabindex')).toBe('0');
+    expect(codeRegion?.getAttribute('aria-label')).toBeTruthy();
+  });
+
+  it('exposes the scrollable JSON preview as a keyboard-focusable labeled region in ReportExportView', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    );
+    await TestBed.configureTestingModule({
+      imports: [ReportExportView],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(ReportExportView);
+    fixture.detectChanges();
+
+    const jsonPre = (fixture.nativeElement as HTMLElement).querySelector<HTMLPreElement>('pre[role="region"]');
+    expect(jsonPre).toBeTruthy();
+    expect(jsonPre?.getAttribute('tabindex')).toBe('0');
+    expect(jsonPre?.getAttribute('aria-label')).toBeTruthy();
+  });
+
+  it('uses bg-purple-700 text-white on threshold badge and native scatter buttons with inline caption in CalibrationView', async () => {
+    await TestBed.configureTestingModule({
+      imports: [CalibrationView],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(CalibrationView);
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const badge = el.querySelector('span.bg-purple-700.text-white');
+    expect(badge).toBeTruthy();
+    expect(el.querySelector('span.bg-purple-500.text-white')).toBeNull();
+
+    const scatterButtons = Array.from(
+      el.querySelectorAll<HTMLButtonElement>('button[type="button"][aria-pressed]'),
+    );
+    expect(scatterButtons.length).toBeGreaterThan(0);
+    for (const btn of scatterButtons) {
+      expect(btn.getAttribute('aria-label')).toBeTruthy();
+    }
+
+    scatterButtons[0].click();
+    fixture.detectChanges();
+    expect(scatterButtons[0].getAttribute('aria-pressed')).toBe('true');
+
+    const caption = el.querySelector('[data-testid="calibration-selected-point"]');
+    expect(caption?.textContent).toContain('Ponto selecionado:');
+    expect(caption?.textContent).toContain('%');
+  });
+
+  it('shifts focus to Stop on Play, restores focus to triggering Play on Stop, and keeps progress outside polite status live region in AudioPlayerBar', async () => {
+    await TestBed.configureTestingModule({
+      imports: [AudioPlayerBar],
+    }).compileComponents();
+
+    const audio = TestBed.inject(AudioSynthService);
+    vi.spyOn(audio, 'playMelody').mockImplementation((_notes, side) => {
+      audio.isPlaying.set(true);
+      audio.playingSide.set(side);
+      audio.playbackProgress.set(42);
+    });
+    vi.spyOn(audio, 'stop').mockImplementation(() => {
+      audio.isPlaying.set(false);
+      audio.playingSide.set(null);
+      audio.playbackProgress.set(0);
+    });
+
+    const fixture = TestBed.createComponent(AudioPlayerBar);
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const statusNode = el.querySelector<HTMLElement>('[role="status"][aria-live="polite"]');
+    expect(statusNode).toBeTruthy();
+    expect(statusNode?.textContent).toContain('Inativo / Pronto');
+    expect(statusNode?.textContent).not.toContain('%');
+
+    const playABtn = fixture.componentInstance.playAButton()?.nativeElement;
+    expect(playABtn).toBeTruthy();
+    playABtn!.click();
+    fixture.detectChanges();
+
+    const stopBtn = fixture.componentInstance.stopButton()?.nativeElement;
+    expect(stopBtn).toBeTruthy();
+    expect(document.activeElement).toBe(stopBtn);
+    expect(statusNode?.textContent).toContain('Reproduzindo');
+    expect(statusNode?.textContent).not.toContain('42%');
+
+    stopBtn!.click();
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.stopButton()).toBeUndefined();
+    expect(playABtn!.disabled).toBe(false);
+    expect(document.activeElement).toBe(playABtn);
+    expect(statusNode?.textContent).toContain('Inativo / Pronto');
+  });
+
+  it('renders D3 axis tick labels in #94a3b8 and domain strokes in #64748b in MelodicContourD3', async () => {
+    await TestBed.configureTestingModule({
+      imports: [MelodicContourD3],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(MelodicContourD3);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const svg = (fixture.nativeElement as HTMLElement).querySelector('svg');
+    const axisGroups = Array.from(svg?.querySelectorAll('g[color="#94a3b8"]') ?? []);
+    expect(axisGroups.length).toBe(2);
+
+    for (const group of axisGroups) {
+      const domain = group.querySelector('.domain');
+      expect(domain?.getAttribute('stroke')).toBe('#64748b');
+    }
+  });
+
+  it('renders Target B piano roll notes with bg-rose-400 text-slate-950 contrast', async () => {
+    await TestBed.configureTestingModule({
+      imports: [PianoRollView],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(PianoRollView);
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const targetBNotes = el.querySelectorAll('.bg-rose-400.text-slate-950');
+    expect(targetBNotes.length).toBeGreaterThan(0);
+    expect(el.querySelectorAll('.bg-rose-500\\/85').length).toBe(0);
+  });
+
+  it('applies min-w-6 and min-h-6 minimum target classes on SmithWatermanView matrix cells', async () => {
+    await TestBed.configureTestingModule({
+      imports: [SmithWatermanView],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(SmithWatermanView);
+    fixture.detectChanges();
+
+    const cells = Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('td[role="gridcell"]'));
+    expect(cells.length).toBeGreaterThan(0);
+    for (const cell of cells) {
+      expect(cell.classList.contains('min-w-6')).toBe(true);
+      expect(cell.classList.contains('min-h-6')).toBe(true);
+    }
+  });
+
+  it('uses min-h-16 flex-wrap gap-2 py-2 instead of fixed h-16 in Header for 320px reflow', async () => {
+    await TestBed.configureTestingModule({
+      imports: [Header],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(Header);
+    fixture.detectChanges();
+
+    const innerBar = (fixture.nativeElement as HTMLElement).querySelector('header > div');
+    expect(innerBar).toBeTruthy();
+    expect(innerBar!.classList.contains('h-16')).toBe(false);
+    expect(innerBar!.classList.contains('min-h-16')).toBe(true);
+    expect(innerBar!.classList.contains('flex-wrap')).toBe(true);
+    expect(innerBar!.classList.contains('gap-2')).toBe(true);
+    expect(innerBar!.classList.contains('py-2')).toBe(true);
+  });
+});

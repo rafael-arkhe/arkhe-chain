@@ -4,7 +4,7 @@
   "rust_members": [
     "kernel/arkhe-core",
     "kernel/arkhe-l10n",
-    "kernel/arkhe-telemetry",
+    "orchestration/arkhe-telemetry",
     "kernel/arkhe-agi-lean-bridge",
     "kernel/arkhe-gate",
     "kernel/arkhe-kernel",
@@ -421,6 +421,12 @@
       "from": "orchestration",
       "to": "evidence",
       "carries": "receipt",
+      "releases_effect": false
+    },
+    {
+      "from": "arkhe-ask",
+      "to": "orchestration",
+      "carries": "telemetry",
       "releases_effect": false
     },
     {
@@ -842,7 +848,7 @@
     },
     {
       "path": "packaging/core",
-      "reason": "Core empacotado das semanas 0 a 6: recibo, armazenamento em diretório e endpoint de verificação. Workspace e lock próprios. Não substitui o runtime nem o verify-core."
+      "reason": "Core empacotado das semanas 0 a 6: recibo, armazenamento em diretório e endpoint de verificação. Workspace e lock próprios. Não substitui o runtime nem o verify-core. Consome orchestration/arkhe-telemetry como dependência de path."
     },
     {
       "path": "verification/c2pa-sidecar",

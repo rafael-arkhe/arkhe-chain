@@ -61,6 +61,9 @@ const WCAG_PAIRS = [
   ['status-partial-fg', 'status-partial-bg', TEXT_MIN],
   ['status-pending-fg', 'status-pending-bg', TEXT_MIN],
   ['status-error-fg', 'status-error-bg', TEXT_MIN],
+  ['text-primary', 'accent-tint-bg', TEXT_MIN],
+  ['text-secondary', 'accent-tint-bg', TEXT_MIN],
+  ['brand', 'accent-tint-bg', TEXT_MIN],
   ['focus-ring', 'surface', UI_MIN],
   ['focus-ring', 'panel', UI_MIN],
   ['border-control', 'surface', UI_MIN],
@@ -69,6 +72,12 @@ const WCAG_PAIRS = [
   ['border-control-strong', 'surface', UI_MIN],
   ['border-control-strong', 'panel', UI_MIN],
   ['border-control-strong', 'control', UI_MIN],
+  ['chart-tick-text', 'surface', TEXT_MIN],
+  ['chart-tick-text', 'panel', TEXT_MIN],
+  ['chart-axis-stroke', 'surface', UI_MIN],
+  ['chart-axis-stroke', 'panel', UI_MIN],
+  ['badge-accent-fg', 'badge-accent-bg', TEXT_MIN],
+  ['note-target-b-fg', 'note-target-b-bg', TEXT_MIN],
 ];
 
 test('WCAG AA contrast passes for every foreground/background pair in both dark and light themes', () => {
@@ -109,6 +118,9 @@ test('tokens.css supports :root, [data-theme="dark"], [data-theme="light"], pref
   assert.match(tokensCss, /\[data-theme="dark"\]\s*\{/);
   assert.match(tokensCss, /\[data-theme="light"\]\s*\{/);
   assert.match(tokensCss, /@media\s*\(prefers-color-scheme:\s*light\)/);
+  assert.match(tokensCss, /--accent-tint-bg:\s*var\(--palette-tint-blue-dark\);/);
+  assert.match(tokensCss, /--accent-tint-bg:\s*var\(--palette-tint-blue-light\);/);
+  assert.match(tokensCss, /--arkhe-accent-tint:\s*var\(--accent-tint-bg\);/);
 
   for (const id of SURFACE_IDS) {
     const blockMatch = tokensCss.match(new RegExp(`\\[data-surface="${id}"\\]\\s*\\{([^}]+)\\}`));
@@ -124,6 +136,8 @@ test('tailwind-v4.css bridges canonical tokens via @theme inline and offline typ
   assert.match(tailwindV4Css, /@import\s+"\.\/tokens\.css";/);
   assert.match(tailwindV4Css, /@theme inline\s*\{/);
   assert.match(tailwindV4Css, /--color-surface:\s*var\(--surface\);/);
+  assert.match(tailwindV4Css, /--color-accent-tint-bg:\s*var\(--accent-tint-bg\);/);
+  assert.match(tailwindV4Css, /--color-accent-tint-border:\s*var\(--accent-tint-border\);/);
   assert.match(tailwindV4Css, /--color-brand:\s*var\(--brand\);/);
   assert.match(tailwindV4Css, /--color-focus-ring:\s*var\(--focus-ring\);/);
   assert.match(tailwindV4Css, /Inter Variable/);

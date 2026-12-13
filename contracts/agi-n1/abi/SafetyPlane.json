@@ -9,69 +9,12 @@
         },
         {
           "internalType": "address",
-          "name": "safetySigner_",
+          "name": "initialGuardian",
           "type": "address"
-        },
-        {
-          "internalType": "uint16",
-          "name": "maxRiskScore_",
-          "type": "uint16"
         }
       ],
       "stateMutability": "nonpayable",
       "type": "constructor"
-    },
-    {
-      "inputs": [],
-      "name": "MAX_BPS",
-      "outputs": [
-        {
-          "internalType": "uint16",
-          "name": "",
-          "type": "uint16"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "VETO_REASON_ACTION_NOT_ALLOWED",
-      "outputs": [
-        {
-          "internalType": "bytes32",
-          "name": "",
-          "type": "bytes32"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "VETO_REASON_PII_WITHOUT_CONSENT",
-      "outputs": [
-        {
-          "internalType": "bytes32",
-          "name": "",
-          "type": "bytes32"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "VETO_REASON_RISK_EXCEEDED",
-      "outputs": [
-        {
-          "internalType": "bytes32",
-          "name": "",
-          "type": "bytes32"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
     },
     {
       "inputs": [],
@@ -90,102 +33,11 @@
       "inputs": [
         {
           "internalType": "bytes32",
-          "name": "",
+          "name": "proposalHash",
           "type": "bytes32"
         }
       ],
-      "name": "allowedActionTypes",
-      "outputs": [
-        {
-          "internalType": "bool",
-          "name": "",
-          "type": "bool"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "components": [
-            {
-              "internalType": "string",
-              "name": "model_name",
-              "type": "string"
-            },
-            {
-              "internalType": "string",
-              "name": "model_version",
-              "type": "string"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "context_hash",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes",
-              "name": "payload",
-              "type": "bytes"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "action_type",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bool",
-              "name": "is_write_action",
-              "type": "bool"
-            },
-            {
-              "internalType": "uint16",
-              "name": "risk_score",
-              "type": "uint16"
-            },
-            {
-              "internalType": "bytes32[]",
-              "name": "evidence_refs",
-              "type": "bytes32[]"
-            },
-            {
-              "internalType": "uint16",
-              "name": "evidence_coverage",
-              "type": "uint16"
-            },
-            {
-              "internalType": "bool",
-              "name": "pii_exposed",
-              "type": "bool"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "consent_scope",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes",
-              "name": "pubkey",
-              "type": "bytes"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "signature_scheme",
-              "type": "bytes32"
-            }
-          ],
-          "internalType": "struct Proposal",
-          "name": "proposal",
-          "type": "tuple"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "vetoReason",
-          "type": "bytes32"
-        }
-      ],
-      "name": "computeVetoHash",
+      "name": "computeVetoDigest",
       "outputs": [
         {
           "internalType": "bytes32",
@@ -199,95 +51,38 @@
     {
       "inputs": [
         {
-          "components": [
-            {
-              "internalType": "string",
-              "name": "model_name",
-              "type": "string"
-            },
-            {
-              "internalType": "string",
-              "name": "model_version",
-              "type": "string"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "context_hash",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes",
-              "name": "payload",
-              "type": "bytes"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "action_type",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bool",
-              "name": "is_write_action",
-              "type": "bool"
-            },
-            {
-              "internalType": "uint16",
-              "name": "risk_score",
-              "type": "uint16"
-            },
-            {
-              "internalType": "bytes32[]",
-              "name": "evidence_refs",
-              "type": "bytes32[]"
-            },
-            {
-              "internalType": "uint16",
-              "name": "evidence_coverage",
-              "type": "uint16"
-            },
-            {
-              "internalType": "bool",
-              "name": "pii_exposed",
-              "type": "bool"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "consent_scope",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes",
-              "name": "pubkey",
-              "type": "bytes"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "signature_scheme",
-              "type": "bytes32"
-            }
-          ],
-          "internalType": "struct Proposal",
-          "name": "proposal",
-          "type": "tuple"
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
         }
       ],
-      "name": "evaluate",
+      "name": "getVeto",
       "outputs": [
         {
           "components": [
             {
               "internalType": "bool",
-              "name": "approved",
+              "name": "vetoed",
               "type": "bool"
             },
             {
               "internalType": "bytes32",
-              "name": "reason_code",
+              "name": "reasonCode",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "address",
+              "name": "guardian",
+              "type": "address"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "vetoDigest",
               "type": "bytes32"
             },
             {
               "internalType": "bytes32",
-              "name": "veto_hash",
+              "name": "signatureScheme",
               "type": "bytes32"
             },
             {
@@ -296,98 +91,35 @@
               "type": "bytes"
             },
             {
-              "internalType": "address",
-              "name": "safety_signer",
-              "type": "address"
+              "internalType": "uint256",
+              "name": "recordedAt",
+              "type": "uint256"
             }
           ],
-          "internalType": "struct SafetyDecision",
-          "name": "decision",
+          "internalType": "struct SafetyPlane.VetoRecord",
+          "name": "",
           "type": "tuple"
         }
       ],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "bytes32",
-          "name": "",
-          "type": "bytes32"
-        }
-      ],
-      "name": "issuedVetos",
-      "outputs": [
-        {
-          "internalType": "bool",
-          "name": "",
-          "type": "bool"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "maxRiskScore",
-      "outputs": [
-        {
-          "internalType": "uint16",
-          "name": "",
-          "type": "uint16"
-        }
-      ],
       "stateMutability": "view",
       "type": "function"
     },
     {
       "inputs": [
-        {
-          "internalType": "bytes32",
-          "name": "vetoHash",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes",
-          "name": "signature",
-          "type": "bytes"
-        }
-      ],
-      "name": "registerVetoSignature",
-      "outputs": [],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "bytes32",
-          "name": "",
-          "type": "bytes32"
-        }
-      ],
-      "name": "registeredVetoSignatures",
-      "outputs": [
-        {
-          "internalType": "bytes",
-          "name": "",
-          "type": "bytes"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "safetySigner",
-      "outputs": [
         {
           "internalType": "address",
           "name": "",
           "type": "address"
         }
       ],
+      "name": "guardians",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
       "stateMutability": "view",
       "type": "function"
     },
@@ -395,16 +127,74 @@
       "inputs": [
         {
           "internalType": "bytes32",
-          "name": "actionType",
+          "name": "proposalHash",
           "type": "bytes32"
         },
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "isActionAllowed",
+      "outputs": [
         {
           "internalType": "bool",
           "name": "allowed",
           "type": "bool"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
         }
       ],
-      "name": "setActionTypeAllowed",
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "isVetoed",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "address",
+          "name": "guardian",
+          "type": "address"
+        },
+        {
+          "internalType": "bytes",
+          "name": "signature",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "signatureScheme",
+          "type": "bytes32"
+        }
+      ],
+      "name": "recordSafetyVeto",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -412,12 +202,17 @@
     {
       "inputs": [
         {
-          "internalType": "uint16",
-          "name": "newThreshold",
-          "type": "uint16"
+          "internalType": "address",
+          "name": "guardian",
+          "type": "address"
+        },
+        {
+          "internalType": "bool",
+          "name": "enabled",
+          "type": "bool"
         }
       ],
-      "name": "setMaxRiskScore",
+      "name": "setGuardian",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -440,37 +235,18 @@
       "inputs": [
         {
           "indexed": true,
-          "internalType": "bytes32",
-          "name": "actionType",
-          "type": "bytes32"
+          "internalType": "address",
+          "name": "guardian",
+          "type": "address"
         },
         {
           "indexed": false,
           "internalType": "bool",
-          "name": "allowed",
+          "name": "enabled",
           "type": "bool"
         }
       ],
-      "name": "SafetyActionAllowlistUpdated",
-      "type": "event"
-    },
-    {
-      "anonymous": false,
-      "inputs": [
-        {
-          "indexed": false,
-          "internalType": "uint16",
-          "name": "previousThreshold",
-          "type": "uint16"
-        },
-        {
-          "indexed": false,
-          "internalType": "uint16",
-          "name": "newThreshold",
-          "type": "uint16"
-        }
-      ],
-      "name": "SafetyRiskThresholdUpdated",
+      "name": "GuardianUpdated",
       "type": "event"
     },
     {
@@ -479,70 +255,62 @@
         {
           "indexed": true,
           "internalType": "bytes32",
-          "name": "vetoHash",
-          "type": "bytes32"
-        },
-        {
-          "indexed": true,
-          "internalType": "bytes32",
-          "name": "contextHash",
-          "type": "bytes32"
-        },
-        {
-          "indexed": true,
-          "internalType": "bytes32",
-          "name": "actionType",
-          "type": "bytes32"
-        },
-        {
-          "indexed": false,
-          "internalType": "bytes32",
-          "name": "vetoReason",
-          "type": "bytes32"
-        },
-        {
-          "indexed": false,
-          "internalType": "bytes",
-          "name": "signature",
-          "type": "bytes"
-        }
-      ],
-      "name": "SafetyVeto",
-      "type": "event"
-    },
-    {
-      "anonymous": false,
-      "inputs": [
-        {
-          "indexed": true,
-          "internalType": "bytes32",
-          "name": "vetoHash",
+          "name": "proposalHash",
           "type": "bytes32"
         },
         {
           "indexed": true,
           "internalType": "address",
-          "name": "signer",
+          "name": "guardian",
           "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "vetoDigest",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "signatureScheme",
+          "type": "bytes32"
         }
       ],
-      "name": "SafetyVetoSignatureRegistered",
+      "name": "SafetyVetoRecorded",
       "type": "event"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidProposalHash",
+      "type": "error"
     },
     {
       "inputs": [
         {
-          "internalType": "uint16",
-          "name": "threshold",
-          "type": "uint16"
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
         }
       ],
-      "name": "InvalidRiskThreshold",
+      "name": "InvalidVetoSignature",
       "type": "error"
     },
     {
-      "inputs": [],
-      "name": "InvalidVetoSignature",
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "SafetyVetoAlreadyRecorded",
       "type": "error"
     },
     {
@@ -551,13 +319,24 @@
       "type": "error"
     },
     {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "guardian",
+          "type": "address"
+        }
+      ],
+      "name": "UnauthorizedGuardian",
+      "type": "error"
+    },
+    {
       "inputs": [],
       "name": "ZeroAddress",
       "type": "error"
     }
   ],
-  "abi_sha256": "d3d6590190f74a8eebd473bbd0d9fad3fcfe64bccfb38a18c819d2dc738e3b7e",
-  "contract": "AgiN1SafetyPlane",
+  "abi_sha256": "56f6f28bc30336c867966f72be971bd800e79971011bfd6dc06f6b3aa07d3e06",
+  "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agi-n1-abi-v1",
   "solc_version": "0.8.28"
