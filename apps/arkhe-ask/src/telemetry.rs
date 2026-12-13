@@ -2,14 +2,14 @@
 //! Query strings, bodies, JWTs and tenant identifiers are not telemetry attributes.
 
 use axum::Router;
-use std::sync::Once;
+use std::sync::OnceLock;
 
 pub use arkhe_telemetry::{capture_context, restore_parent, shutdown_signal, TelemetryGuard};
 
 fn describe_ask_metrics() {
-    static DESCRIBED: Once = Once::new();
-    DESCRIBED.call_once(|| {
-        let _ = arkhe_telemetry::metrics_handle();
+    let _ = arkhe_observability::prometheus_handle();
+    static DESCRIBED: OnceLock<()> = OnceLock::new();
+    DESCRIBED.get_or_init(|| {
         metrics::describe_counter!(
             "arkhe_gate_decisions_total",
             "Citation support gate outcomes, independent of HTTP journal success"
@@ -43,7 +43,7 @@ pub fn record_kafka_consumer_offset_lag(lag: u64) {
 
 pub fn instrument(app: Router) -> Router {
     describe_ask_metrics();
-    arkhe_telemetry::instrument(app)
+    arkhe_telemetry::instrument_with_service(app, "arkhe-ask")
 }
 
 pub async fn init() -> Result<TelemetryGuard, String> {

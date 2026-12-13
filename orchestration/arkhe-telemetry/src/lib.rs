@@ -43,6 +43,16 @@ pub const OTLP_EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default bounded timeout for flushing spans during graceful shutdown.
 pub const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(6);
 
+static RESOLVED_SERVICE_NAME: OnceLock<&'static str> = OnceLock::new();
+
+/// Returns the service name registered during [`init`], or `"arkhe-service"` if unset.
+pub fn resolved_service_name() -> &'static str {
+    RESOLVED_SERVICE_NAME
+        .get()
+        .copied()
+        .unwrap_or("arkhe-service")
+}
+
 /// Guard returned by [`init`] that flushes pending OTLP spans on [`TelemetryGuard::shutdown`].
 pub struct TelemetryGuard {
     provider: Option<SdkTracerProvider>,
@@ -258,12 +268,11 @@ pub async fn init(default_service: &str, default_filter: &str) -> Result<Telemet
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| default_service.to_string());
+    let _ =
+        RESOLVED_SERVICE_NAME.get_or_init(|| Box::leak(resolved_service.clone().into_boxed_str()));
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
-    let fmt = tracing_subscriber::fmt::layer()
-        .json()
-        .with_current_span(false)
-        .with_span_list(false);
+    let fmt = JsonLogLayer::new(resolved_service.clone());
     let endpoint = std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
         .ok()
         .filter(|s| !s.trim().is_empty());
@@ -373,78 +382,56 @@ pub mod http {
         extract::{MatchedPath, Request},
         middleware::{self, Next},
         response::Response,
-        routing::get,
         Router,
     };
-    use axum_prometheus::{EndpointLabel, PrometheusMetricLayerBuilder};
-    use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+    use metrics_exporter_prometheus::PrometheusHandle;
     use opentelemetry::{global, propagation::Extractor};
-    use std::sync::OnceLock;
     use tracing::Instrument;
     use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-    /// Returns the process-wide Prometheus recorder handle, installing it on first use.
+    /// Returns the process-wide Prometheus recorder handle managed by `arkhe-observability`.
     pub fn metrics_handle() -> &'static PrometheusHandle {
-        static HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
-        HANDLE.get_or_init(|| {
-            PrometheusBuilder::new()
-                .set_buckets_for_metric(
-                    metrics_exporter_prometheus::Matcher::Full(
-                        "axum_http_requests_duration_seconds".into(),
-                    ),
-                    &[
-                        0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
-                    ],
-                )
-                .expect("valid metric buckets")
-                .install_recorder()
-                .expect("metrics recorder already installed")
-        })
+        arkhe_observability::prometheus_handle()
     }
 
     /// Runs Prometheus upkeep and returns the rendered Prometheus text exposition payload.
     pub fn render_metrics() -> String {
-        let handle = metrics_handle();
-        handle.run_upkeep();
-        handle.render()
+        arkhe_observability::render_metrics()
     }
 
-    /// Instrumenta um `Router` Axum com endpoint `GET /metrics`, métricas HTTP Prometheus
-    /// e middleware `http_span` com propagação W3C `traceparent`.
+    /// Wraps an Axum [`Router`] with low-cardinality Prometheus metrics at `/metrics`
+    /// (`http_requests_total` and `http_request_duration_seconds` via `arkhe-observability`)
+    /// and W3C `traceparent` server span middleware.
     pub fn instrument(app: Router) -> Router {
-        let handle = metrics_handle().clone();
-        let app = app.route(
-            "/metrics",
-            get(move || {
-                let handle = handle.clone();
-                async move {
-                    handle.run_upkeep();
-                    (
-                        [(
-                            axum::http::header::CONTENT_TYPE,
-                            "text/plain; version=0.0.4; charset=utf-8",
-                        )],
-                        handle.render(),
-                    )
-                }
-            }),
-        );
-        instrument_layers(app)
+        instrument_with_service(app, crate::resolved_service_name())
     }
 
-    /// Applies the low-cardinality Prometheus HTTP metrics layer and W3C `traceparent`
-    /// server span middleware without registering a `/metrics` route.
+    /// Wraps an Axum [`Router`] with an explicit `service` label for Prometheus metrics
+    /// at `/metrics` and W3C `traceparent` server span middleware.
+    pub fn instrument_with_service(app: Router, service: &'static str) -> Router {
+        arkhe_observability::instrument_router(app, service).layer(middleware::from_fn(http_span))
+    }
+
+    /// Applies the low-cardinality Prometheus HTTP metrics layer (`arkhe-observability`)
+    /// and W3C `traceparent` server span middleware without registering a `/metrics` route.
     ///
     /// Use this when a service already mounts `/metrics` and appends [`render_metrics`]
     /// alongside its domain-specific counters.
     pub fn instrument_layers(app: Router) -> Router {
-        let _ = metrics_handle();
-        let layer = PrometheusMetricLayerBuilder::new()
-            .with_endpoint_label_type(EndpointLabel::MatchedPathWithFallbackFn(|_| {
-                "unmatched".into()
-            }))
-            .build();
-        app.layer(layer).layer(middleware::from_fn(http_span))
+        instrument_layers_with_service(app, crate::resolved_service_name())
+    }
+
+    /// Applies the low-cardinality Prometheus HTTP metrics layer with an explicit `service`
+    /// label and W3C `traceparent` server span middleware without registering a `/metrics` route.
+    pub fn instrument_layers_with_service(app: Router, service: &'static str) -> Router {
+        arkhe_observability::apply_http_metrics_layer(app, service)
+            .layer(middleware::from_fn(http_span))
+    }
+
+    /// Applies only the W3C `traceparent` server span middleware (`http_span`) without
+    /// registering `/metrics` or adding a duplicate Prometheus metrics middleware layer.
+    pub fn trace_layer(app: Router) -> Router {
+        app.layer(middleware::from_fn(http_span))
     }
 
     struct Headers<'a>(&'a axum::http::HeaderMap);
@@ -459,47 +446,87 @@ pub mod http {
         }
     }
 
+    fn parse_traceparent(headers: &axum::http::HeaderMap) -> Option<(String, String)> {
+        let raw = headers.get("traceparent")?.to_str().ok()?.trim();
+        let mut parts = raw.split('-');
+        let version = parts.next()?;
+        let trace_id = parts.next()?;
+        let parent_span_id = parts.next()?;
+        let flags = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let is_hex =
+            |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+        if !is_hex(version, 2)
+            || version.eq_ignore_ascii_case("ff")
+            || !is_hex(trace_id, 32)
+            || !is_hex(parent_span_id, 16)
+            || !is_hex(flags, 2)
+            || trace_id.bytes().all(|b| b == b'0')
+            || parent_span_id.bytes().all(|b| b == b'0')
+        {
+            return None;
+        }
+        Some((
+            trace_id.to_ascii_lowercase(),
+            parent_span_id.to_ascii_lowercase(),
+        ))
+    }
+
     /// Middleware Axum que cria o span `http.server` com atributos de baixa cardinalidade
     /// e extrai o contexto pai W3C `traceparent`.
     pub async fn http_span(request: Request, next: Next) -> Response {
         let route = request
             .extensions()
             .get::<MatchedPath>()
-            .map(MatchedPath::as_str)
-            .unwrap_or("unmatched");
-        let method = match request.method().as_str() {
-            "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "CONNECT" | "OPTIONS" | "TRACE"
-            | "PATCH" => request.method().as_str(),
-            _ => "_OTHER",
-        };
+            .map(|m| m.as_str().to_owned())
+            .unwrap_or_else(|| "unmatched".to_owned());
+        let method = arkhe_observability::normalize_http_method(request.method().as_str());
         let span_method = if method == "_OTHER" { "HTTP" } else { method };
         let name = if route == "unmatched" {
             span_method.to_string()
         } else {
             format!("{span_method} {route}")
         };
+        let parsed_tp = parse_traceparent(request.headers());
+        let trace_id = parsed_tp.as_ref().map(|(t, _)| t.as_str());
+        let parent_span_id = parsed_tp.as_ref().map(|(_, p)| p.as_str());
         let span = tracing::info_span!(
             "http.server",
             otel.name = %name,
             otel.kind = "server",
             http.request.method = method,
-            http.route = route,
+            http.route = %route,
+            trace_id = trace_id,
+            parent_span_id = parent_span_id,
             http.response.status_code = tracing::field::Empty,
             otel.status_code = tracing::field::Empty
         );
         let parent = global::get_text_map_propagator(|p| p.extract(&Headers(request.headers())));
         let _ = span.set_parent(parent);
         let response = next.run(request).instrument(span.clone()).await;
-        span.record(
-            "http.response.status_code",
-            response.status().as_u16() as i64,
-        );
+        let status = response.status().as_u16() as i64;
+        span.record("http.response.status_code", status);
         if response.status().is_server_error() {
             span.record("otel.status_code", "ERROR");
         }
+        span.in_scope(|| {
+            tracing::info!(
+                http.request.method = method,
+                http.route = %route,
+                http.response.status_code = status,
+                trace_id = trace_id,
+                parent_span_id = parent_span_id,
+                "http request completed"
+            );
+        });
         response
     }
 }
 
 #[cfg(feature = "http")]
-pub use http::{instrument, instrument_layers, metrics_handle, render_metrics};
+pub use http::{
+    instrument, instrument_layers, instrument_layers_with_service, instrument_with_service,
+    metrics_handle, render_metrics, trace_layer,
+};

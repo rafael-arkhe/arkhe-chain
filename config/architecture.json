@@ -15,7 +15,6 @@
     "state/arkhe-state",
     "probes/arkhe-probes",
     "probes/arkhe-observability",
-    "evidence/arkhe-mmr",
     "evidence/arkhe-wormgraph",
     "evidence/arkhe-memory",
     "governance/arkhe-governance",
@@ -66,10 +65,22 @@
     "p2p/crates/common/arkhe-test-utils",
     "p2p/crates/l1-distribution/arkhe-omninode-client",
     "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
-    "p2p/services/l4-governance-gateway",
-    "p2p/services/governance-sidecar",
+    "p2p/crates/l1-distribution/arkhe-petals-adapter",
+    "p2p/crates/l2-provenance/arkhe-spice",
+    "p2p/crates/l2-provenance/arkhe-afir",
+    "p2p/crates/l2-provenance/arkhe-inference-router",
+    "p2p/crates/l3-evidence/arkhe-mobile-wer",
+    "p2p/crates/l3-evidence/arkhe-mobile-mmr",
+    "p2p/crates/l3-evidence/arkhe-mobile-verify",
+    "p2p/crates/l4-governance/arkhe-openclaw",
+    "p2p/crates/l4-governance/arkhe-ann-spec",
+    "p2p/crates/l4-governance/arkhe-ann-py",
+    "p2p/services/hyperspace-node",
     "p2p/services/omninode",
-    "p2p/services/hyperspace-node"
+    "p2p/services/governance-sidecar",
+    "p2p/services/l4-governance-gateway",
+    "p2p/arkhe-p2p-test",
+    "p2p/tests"
   ],
   "skeleton_members": [
     "barrier/arkhe-barrier",
@@ -530,8 +541,13 @@
     },
     {
       "id": "runtime-does-not-release",
-      "from_members": ["orchestration/arkhe-runtime"],
-      "forbids": ["arkhe-barrier", "arkhe-state"]
+      "from_members": [
+        "orchestration/arkhe-runtime"
+      ],
+      "forbids": [
+        "arkhe-barrier",
+        "arkhe-state"
+      ]
     },
     {
       "id": "policy-does-not-record",
@@ -572,7 +588,13 @@
   "receipt": {
     "file": "orchestration/arkhe-runtime/src/lib.rs",
     "function": "commit_proposed_work",
-    "forbids": ["Command", "std::process", "tokio::process", "arkhe_barrier", "arkhe_state"]
+    "forbids": [
+      "Command",
+      "std::process",
+      "tokio::process",
+      "arkhe_barrier",
+      "arkhe_state"
+    ]
   },
   "unwired_sources": {
     "trees": [
