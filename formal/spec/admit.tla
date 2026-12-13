@@ -94,6 +94,9 @@ MediatedReasonConsistent ==
 UnboundFailsClosed ==
     (~has_binding) => (release = "Held" /\ reason = "Unmediated")
 
+AlwaysUnmediated ==
+    (~has_binding) => (reason = "Unmediated")
+
 HeldHasHoldReason ==
     (release = "Held") => (reason \in HoldReasons)
 ====

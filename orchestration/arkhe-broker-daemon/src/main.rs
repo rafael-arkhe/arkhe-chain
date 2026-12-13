@@ -272,6 +272,7 @@ async fn run() -> Result<(), String> {
         .filter(|&ms| ms > 0)
         .map(Duration::from_millis)
         .unwrap_or(arkhe_broker_daemon::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT);
+    let mut supervisor = WorkerSupervisor::new(drain_timeout);
 
     let supervisor = WorkerSupervisor::new(drain_timeout);
     let shutdown_token = supervisor.shutdown_token();
@@ -286,6 +287,7 @@ async fn run() -> Result<(), String> {
         shutdown_token.clone(),
     )
     .await?;
+    supervisor.track("ks_task", ks_task);
 
     // 5. Recover in-flight checkpoints from arkhe-state and start async reconciler
     //    bound to the configured ProviderAdapterRegistry.
@@ -321,7 +323,6 @@ async fn run() -> Result<(), String> {
         driver,
         receipt_signer,
     );
-
     if args.once {
         let result = daemon.process_one(unix_now()).await;
         if let Ok(ref outcome) = result {
@@ -385,7 +386,7 @@ async fn run() -> Result<(), String> {
         }
     }
 
-    let report = supervisor.wait_for_shutdown_and_drain().await;
+    let report = supervisor.drain().await;
     if !report.is_clean() {
         tracing::warn!(
             completed = ?report.completed,

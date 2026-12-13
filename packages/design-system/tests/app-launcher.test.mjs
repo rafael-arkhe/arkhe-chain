@@ -8,6 +8,7 @@ import {
   ArkheErrorView,
   ArkheLoadingSkeleton,
   ArkheNotFoundView,
+  getArkheSurfaces,
   resolveLauncherFocusIndex,
   resolveMenuKeyTransition,
   resolveTriggerKeyTransition,
@@ -16,19 +17,22 @@ import {
 const PKG_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 test('resolveLauncherFocusIndex navigates ArrowDown, ArrowUp, Home, and End with wrap-around', () => {
-  assert.equal(resolveLauncherFocusIndex(0, 'ArrowDown', 3), 1);
-  assert.equal(resolveLauncherFocusIndex(1, 'ArrowDown', 3), 2);
-  assert.equal(resolveLauncherFocusIndex(2, 'ArrowDown', 3), 0);
+  const count = getArkheSurfaces().length;
+  assert.equal(count, 3);
 
-  assert.equal(resolveLauncherFocusIndex(0, 'ArrowUp', 3), 2);
-  assert.equal(resolveLauncherFocusIndex(2, 'ArrowUp', 3), 1);
-  assert.equal(resolveLauncherFocusIndex(1, 'ArrowUp', 3), 0);
+  assert.equal(resolveLauncherFocusIndex(0, 'ArrowDown', count), 1);
+  assert.equal(resolveLauncherFocusIndex(1, 'ArrowDown', count), 2);
+  assert.equal(resolveLauncherFocusIndex(2, 'ArrowDown', count), 0);
 
-  assert.equal(resolveLauncherFocusIndex(2, 'Home', 3), 0);
-  assert.equal(resolveLauncherFocusIndex(0, 'End', 3), 2);
+  assert.equal(resolveLauncherFocusIndex(0, 'ArrowUp', count), 2);
+  assert.equal(resolveLauncherFocusIndex(2, 'ArrowUp', count), 1);
+  assert.equal(resolveLauncherFocusIndex(1, 'ArrowUp', count), 0);
 
-  assert.equal(resolveLauncherFocusIndex(1, 'Enter', 3), -1);
-  assert.equal(resolveLauncherFocusIndex(1, 'Escape', 3), -1);
+  assert.equal(resolveLauncherFocusIndex(2, 'Home', count), 0);
+  assert.equal(resolveLauncherFocusIndex(0, 'End', count), 2);
+
+  assert.equal(resolveLauncherFocusIndex(1, 'Enter', count), -1);
+  assert.equal(resolveLauncherFocusIndex(1, 'Escape', count), -1);
   assert.equal(resolveLauncherFocusIndex(0, 'ArrowDown', 0), -1);
 });
 
@@ -133,11 +137,24 @@ test('resolveMenuKeyTransition moves focus across surfaces without snapping back
 
 test('AppLauncher source preserves memoized surfaces, aria-controls, and roving tabindex without duplicate declarations', () => {
   const source = readFileSync(join(PKG_DIR, 'src', 'app-launcher.tsx'), 'utf8');
-  const surfacesDeclarations = source.match(/\bconst surfaces\b/g) ?? [];
+  const surfacesDeclarations = source.match(/\bconst\s+surfaces\s*=/g) ?? [];
   assert.equal(surfacesDeclarations.length, 1, 'Expected exactly one const surfaces declaration');
-  assert.match(source, /useMemo\(/, 'surfaces must be memoized with useMemo');
+  assert.match(
+    source,
+    /const surfaces = useMemo\(\s*\(\) => getArkheSurfaces\(urls\)/,
+    'surfaces must be memoized with useMemo',
+  );
+  assert.match(source, /const pendingFocusIndex = useRef<number \| null>\(null\);/);
+  assert.doesNotMatch(source, /\bpendingFocusIndex\s*=\s*\d+/);
+  assert.match(
+    source,
+    /itemRefs\.current\[targetIndex\]\?\.focus\(\);\s*\}, \[open\]\);/,
+    'Initial focus effect must depend only on [open]',
+  );
   assert.match(source, /aria-controls=\{open \? menuId : undefined\}/);
   assert.match(source, /tabIndex=\{index === activeIndex \? 0 : -1\}/);
+  assert.match(source, /onKeyDown=\{handleTriggerKeyDown\}/);
+  assert.match(source, /onKeyDown=\{handleMenuKeyDown\}/);
   assert.match(source, /pendingFocusIndex\.current/);
   assert.equal(typeof AppLauncher, 'function');
 });

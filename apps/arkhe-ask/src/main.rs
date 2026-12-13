@@ -135,8 +135,8 @@ async fn main() {
     let brokers = std::env::var("KAFKA_BROKERS").unwrap_or_default();
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let worker_config = arkhe_ask::events::OutboxWorkerConfig::from_env();
-    let mut outbox_worker: Option<tokio::task::JoinHandle<()>> = None;
-    let custody = arkhe_ask::events::AskCustodyConfig::from_env()
+    let mut supervisor = WorkerSupervisor::new(Duration::from_secs(30));
+    let custody = AskCustodyConfig::from_env()
         .unwrap_or_else(|e| panic!("arkhe-ask custody configuration: {e}"))
         .map(Arc::new);
     let app = if !database_url.trim().is_empty() {
@@ -180,8 +180,9 @@ async fn main() {
                 std::env::var("KAFKA_TOPIC").unwrap_or_else(|_| "arkhe.ask.verified.v1".into());
             let broker_list: Vec<String> = brokers
                 .split(',')
-                .map(|s| s.trim().to_string())
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(str::to_string)
                 .collect();
             let flag = Arc::new(AtomicBool::new(false));
             let backend = Arc::new(

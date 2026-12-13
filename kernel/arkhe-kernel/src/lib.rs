@@ -1,5 +1,7 @@
 #![deny(unsafe_code)]
 
+pub mod constitutional;
+
 use crate::kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
     SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
@@ -270,6 +272,15 @@ pub fn capability_for_intent(
 pub enum AuthorizationDecision {
     Allow { authorization_ref: Digest32 },
     Reject { reason: String },
+}
+
+impl AuthorizationDecision {
+    fn into_authorization_ref(self) -> Result<Digest32, Self> {
+        match self {
+            Self::Allow { authorization_ref } => Ok(authorization_ref),
+            reject => Err(reject),
+        }
+    }
 }
 
 pub struct ContainmentGate<R: PolicyResolver> {
@@ -711,8 +722,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         override_outcomes: &[(arkhe_core::ArkheInvariant, arkhe_core::VerificationOutcome)],
     ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
         let authorization_ref = match decision {
-            AuthorizationDecision::Allow { authorization_ref } => authorization_ref,
             reject @ AuthorizationDecision::Reject { .. } => return Err(reject),
+            allow => allow.into_authorization_ref()?,
         };
         let mut outcomes: BTreeMap<arkhe_core::ArkheInvariant, arkhe_core::VerificationOutcome> =
             arkhe_core::ArkheInvariant::ALL

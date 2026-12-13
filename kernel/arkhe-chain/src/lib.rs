@@ -44,9 +44,10 @@ mod validity_bridge;
 pub use anchor::{
     btc_op_return, build_btc_merkle_branch, check_btc_op_return, compute_btc_merkle_root,
     double_sha256, validate_bitcoin_custody_env, AbsentBitcoinTransport, AnchorGatewayClient,
-    AnchorPlan, AnchorProof, AnchorPublisher, BitcoinAnchorTransport, HttpAnchorGatewayClient,
-    HttpBitcoinRpc, HttpPsbtHsmSigner, BTC_OP_RETURN_LEN, FORBIDDEN_BITCOIN_PRIVKEY_ENV_VARS,
-    MAX_BITCOIN_TX_BYTES, MAX_HEADER_CHAIN_DEPTH, MAX_MERKLE_BRANCH_DEPTH,
+    AnchorPlan, AnchorProof, AnchorPublisher, BitcoinAnchorTransport, BitcoinBroadcastPolicy,
+    HttpAnchorGatewayClient, HttpBitcoinRpc, HttpPsbtHsmSigner, PsbtSigner, BTC_OP_RETURN_LEN,
+    FORBIDDEN_BITCOIN_PRIVKEY_ENV_VARS, MAX_BITCOIN_TX_BYTES, MAX_HEADER_CHAIN_DEPTH,
+    MAX_MERKLE_BRANCH_DEPTH,
 };
 pub use arkhe_p2p_guard::P2pGuardPolicy;
 pub use arkhe_verify_core::anchor_attestation::{
@@ -95,9 +96,10 @@ pub use proof_verification::{
     check_shape, Groth16Verifier, RejectingVerifier, UndeployedVerifier, PHASE0_SELECTOR, SEAL_LEN,
 };
 pub use rekor_witness::{
-    build_hashedrekord_submission, hashedrekord_sha256_digest, synthetic_witness_for_digest,
-    verify_live_witness_rekor_log, verify_recorded_witness, verify_recorded_witness_rekor_log,
-    witness_from_rekor_entry_json, FileRekorWitnessStore, HttpRekorSubmitter,
+    build_hashedrekord_request, build_hashedrekord_submission, hashedrekord_sha256_digest,
+    synthetic_witness_for_digest, verify_live_witness_rekor_log, verify_recorded_witness,
+    verify_recorded_witness_rekor_log, verify_recorded_witness_with_root,
+    witness_from_rekor_entry_json, FileRekorWitnessStore, HttpRekorSubmitter, RekorEntrySigner,
     RekorInclusionWitness, RekorSubmitter, RekorWitnessStore, DEFAULT_REKOR_BASE_URL,
     DEFAULT_REKOR_ORIGIN,
 };

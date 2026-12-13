@@ -571,7 +571,7 @@ fn finalized_storage_proof_authenticates_settles_and_persists_across_reload() {
     assert!(settled.confirmed);
     assert!(settled.settled);
     assert!(settled.proof_digest.is_some());
-    assert!(std::fs::read(&path).unwrap().starts_with(b"AKGCHN11"));
+    assert!(std::fs::read(&path).unwrap().starts_with(b"AKGCHN12"));
     drop(node);
 
     // Reload from disk and verify settled: true and proof_digest persist.

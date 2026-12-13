@@ -50,6 +50,7 @@ members = [
   # Storage (SQL)
   "storage/sql/crates/arkhe-sql",
   "storage/sql/crates/arkhe-sql-migrate",
+  "verification/crates/arkhe-spdx-eval",
   "verification/crates/arkhe-verify-core",
   "verification/crates/arkhe-verify-cli",
   "verification/crates/arkhe-verify-wasm",
@@ -101,7 +102,6 @@ members = [
 ]
 
 # Bindings FFI nativos Android JNI exigem SDK específico de plataforma e permanecem fora do CI Linux padrão.
-# `verification/crates/arkhe-mmr` é mantido excluído para evitar duplicidade com `evidence/arkhe-mmr`.
 exclude = [
   "p2p/mobile/native",
 ]
@@ -118,7 +118,7 @@ arkhe-health = { path = "orchestration/arkhe-health" }
 arkhe-observability = { path = "probes/arkhe-observability" }
 arkhe-p2p-guard = { path = "kernel/arkhe-p2p-guard" }
 arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
-arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "137a0be12491696a2005e636ef8ae7aee22590bd" }
+arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392" }
 arkhe-p2p = { path = "integration/arkhe-p2p" }
 arkhe-p2p-core = { path = "p2p/crates/common/arkhe-p2p-core" }
 arkhe-crypto = { path = "p2p/crates/common/arkhe-crypto" }
@@ -180,3 +180,17 @@ wasmi = "=0.40.0"
 # this. Optimizing only this dependency keeps debug assertions everywhere else.
 [profile.dev.package.curve25519-dalek]
 opt-level = 3
+[profile.dev.package.risc0-core]
+opt-level = 3
+[profile.dev.package.risc0-zkp]
+opt-level = 3
+[profile.dev.package.risc0-circuit-rv32im]
+opt-level = 2
+[profile.dev.package.risc0-circuit-rv32im-sys]
+opt-level = 2
+[profile.dev.package.risc0-circuit-recursion]
+opt-level = 2
+[profile.dev.package.risc0-circuit-recursion-sys]
+opt-level = 2
+[profile.dev.package.risc0-zkvm]
+opt-level = 2

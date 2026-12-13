@@ -21,6 +21,7 @@ arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 async-trait.workspace = true
 axum.workspace = true
 axum-keycloak-auth = { version = "=0.8.1", default-features = false, features = ["rustls-tls"] }
+blake3.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 pgvector.workspace = true

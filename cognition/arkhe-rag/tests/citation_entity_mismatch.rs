@@ -1,7 +1,6 @@
 use arkhe_rag::citation::{
-    build_default_nli_onnx_bytes, extract_entities, keyword_overlap, sha256_hex, CitationError,
-    CitationVerifier, Claim, EntityKind, Evidence, NliEntailmentVerifier, NliLabel, NliModelError,
-    OverlapVerifier,
+    extract_entities, keyword_overlap, CitationError, CitationVerifier, Claim, EntityKind,
+    Evidence, OverlapVerifier,
 };
 
 #[test]

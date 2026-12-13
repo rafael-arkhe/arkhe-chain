@@ -11,16 +11,28 @@
 //! - Unconfigured providers fail closed.
 
 use crate::control_plane::{BrokerDispatchEnqueue, FencedDispatchJob};
-use arkhe_core::{evidence::EvidenceCommitter, work::WorkIntent, Digest32};
+use arkhe_core::{
+    evidence::EvidenceCommitter,
+    work::{WorkIntent, WorkIntentType},
+    Digest32,
+};
 use arkhe_exec_adapter::{
     InvariantProfile, Registry, RunReport, TaskSpec, admit, invariants::NoDirectIdentifier,
 };
 use arkhe_governance::PolicyBinding;
-use arkhe_kernel::{broker::AsyncCapabilityExecutor, classify, Classification};
+use arkhe_kernel::{
+    broker::AsyncCapabilityExecutor, classify, intent_action_name, Classification,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, env, fs, sync::Arc, time::Duration};
+
+/// Returns `true` for work intents that trigger governed external effects and
+/// must be routed to the isolated broker daemon via `PgBrokerDispatchEnqueue`.
+pub fn is_external_effect_intent(intent_type: &WorkIntentType) -> bool {
+    classify(intent_type) == Classification::Protected
+}
 
 /// Outbound execution request sent to a configured external provider after
 /// `arkhe_exec_adapter::admit` succeeds.
@@ -609,7 +621,7 @@ impl<
 
         let intent_digest = intent.digest();
         let operation_id = intent.operation_id();
-        let action = intent_action_name(&intent.intent_type).to_owned();
+        let action = arkhe_kernel::intent_action_name(&intent.intent_type).to_owned();
         let scope = self.policy.policy_id.clone();
         let required_channels = vec!["Network".to_owned()];
         let payload = json!({

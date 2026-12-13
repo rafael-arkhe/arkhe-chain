@@ -132,7 +132,10 @@ impl PgWormGraph {
         self.insert_envelope(&mut tx, outcome_envelope).await?;
         insert_calibration_pair_tx(&self.tenant, &mut tx, pair).await?;
         tx.commit().await.map_err(|e| e.to_string())?;
-        Ok((prediction_envelope.record_hash, outcome_envelope.record_hash))
+        Ok((
+            prediction_envelope.record_hash,
+            outcome_envelope.record_hash,
+        ))
     }
 
     /// Load all resolved calibration pairs and their admitted WormGraph envelopes
@@ -165,8 +168,9 @@ impl PgWormGraph {
         rows.iter()
             .map(|row| {
                 let pair = pair_from_row(row)?;
-                let pred_val: serde_json::Value =
-                    row.try_get("prediction_envelope").map_err(|e| e.to_string())?;
+                let pred_val: serde_json::Value = row
+                    .try_get("prediction_envelope")
+                    .map_err(|e| e.to_string())?;
                 let out_val: serde_json::Value =
                     row.try_get("outcome_envelope").map_err(|e| e.to_string())?;
                 let pred_env: EvidenceEnvelope =
@@ -223,23 +227,20 @@ impl PgWormGraph {
         };
         let worker_bytes = worker_record.canonical_bytes();
         let worker_digest = worker_record.object_digest();
-        let worker_env_json =
-            serde_json::to_value(&worker_envelope).map_err(|e| e.to_string())?;
+        let worker_env_json = serde_json::to_value(&worker_envelope).map_err(|e| e.to_string())?;
         let worker_parents = digest_slices(&worker_envelope.causal_parents);
 
         let mut tx = self.begin("arkhe_append").await?;
-        sqlx::query(
-            "SELECT public.arkhe_wormgraph_commit_verified_worker($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(&self.tenant)
-        .bind(worker_digest.0.as_slice())
-        .bind(&worker_bytes)
-        .bind(worker_envelope.record_hash.0.as_slice())
-        .bind(&worker_env_json)
-        .bind(&worker_parents)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_commit_error)?;
+        sqlx::query("SELECT public.arkhe_wormgraph_commit_verified_worker($1, $2, $3, $4, $5, $6)")
+            .bind(&self.tenant)
+            .bind(worker_digest.0.as_slice())
+            .bind(&worker_bytes)
+            .bind(worker_envelope.record_hash.0.as_slice())
+            .bind(&worker_env_json)
+            .bind(&worker_parents)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_commit_error)?;
 
         insert_work_object_tx(
             &self.tenant,
@@ -278,7 +279,9 @@ impl PgWormGraph {
         .map_err(|e| e.to_string())?;
 
         let sequence = match inserted {
-            Some(seq) => u64::try_from(seq).map_err(|_| "negative snapshot_sequence".to_string())?,
+            Some(seq) => {
+                u64::try_from(seq).map_err(|_| "negative snapshot_sequence".to_string())?
+            }
             None => {
                 let existing = sqlx::query(
                     "SELECT cohort_digest, snapshot_sequence, report_digest, history_digest,
@@ -386,7 +389,10 @@ impl PgWormGraph {
 
     /// Batch-fetch admitted `EvidenceEnvelope` records by hash for building an
     /// immutable `EvidenceReader` snapshot in constant time on the hot path.
-    pub async fn load_envelopes(&self, hashes: &[Digest32]) -> Result<Vec<EvidenceEnvelope>, String> {
+    pub async fn load_envelopes(
+        &self,
+        hashes: &[Digest32],
+    ) -> Result<Vec<EvidenceEnvelope>, String> {
         if hashes.is_empty() {
             return Ok(Vec::new());
         }
@@ -431,7 +437,9 @@ fn validate_outcome_and_pair(
     if outcome_envelope.record_hash == Digest32::ZERO
         || outcome_envelope.record_hash != pair.outcome_ref
         || outcome_envelope.subject != pair.prediction_ref
-        || !outcome_envelope.causal_parents.contains(&pair.prediction_ref)
+        || !outcome_envelope
+            .causal_parents
+            .contains(&pair.prediction_ref)
         || outcome_envelope.policy_digest != pair.policy_digest
         || payload_bytes.is_empty()
     {

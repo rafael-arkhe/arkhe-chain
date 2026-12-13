@@ -77,6 +77,13 @@ const OID_SUBJECT_KEY_IDENTIFIER: ObjectIdentifier = ObjectIdentifier::new_unwra
 const OID_BASIC_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
 /// OID 2.5.29.15 (id-ce-keyUsage)
 const OID_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
+/// OID 2.5.29.31 (id-ce-cRLDistributionPoints)
+const OID_CRL_DISTRIBUTION_POINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.31");
+/// OID 1.3.6.1.5.5.7.1.1 (id-pe-authorityInfoAccess)
+const OID_AUTHORITY_INFO_ACCESS: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.1.1");
+/// OID 1.3.6.1.5.5.7.48.1 (id-ad-ocsp)
+const OID_AD_OCSP: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1");
 /// OID 2.5.29.37 (id-ce-extKeyUsage)
 const OID_EXT_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37");
 /// OID 2.5.29.31 (id-ce-cRLDistributionPoints)
@@ -90,6 +97,13 @@ const OID_AD_OCSP: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.
 pub const OID_KP_TIMESTAMPING: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.8");
 /// OID 1.3.6.1.4.1.99999.1 (Arkhe default TSA policy OID)
 const OID_ARKHE_TSA_POLICY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.1");
+/// OID 2.5.29.31 (id-ce-cRLDistributionPoints)
+const OID_CRL_DISTRIBUTION_POINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.31");
+/// OID 1.3.6.1.5.5.7.1.1 (id-pe-authorityInfoAccess)
+const OID_AUTHORITY_INFO_ACCESS: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.1.1");
+/// OID 1.3.6.1.5.5.7.48.1 (id-ad-ocsp)
+const OID_AD_OCSP: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1");
 
 /// Verified metadata extracted from an RFC 3161 CMS `TimeStampToken`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -969,7 +983,7 @@ fn verify_tsa_leaf_eku(leaf: &Certificate) -> Result<(), String> {
             let eku = ExtendedKeyUsage::from_der(ext.extn_value.as_bytes()).map_err(|_| {
                 "malformed ExtendedKeyUsage extension on TSA leaf certificate".to_string()
             })?;
-            if eku.0.iter().any(|oid| *oid == OID_KP_TIMESTAMPING) {
+            if eku.0.contains(&OID_KP_TIMESTAMPING) {
                 return Ok(());
             }
             return Err(

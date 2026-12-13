@@ -19,6 +19,30 @@ pub const ROLLBACK_PLAN_KIND: &str = "arkhe/rollback-plan/v1";
 pub const HOST_EVAL_ATTESTATION_KIND: &str = "arkhe/host-shadow-evaluation-attestation/v1";
 pub const HOST_TRACE_ATTESTATION_KIND: &str = "arkhe/host-shadow-trace-attestation/v1";
 
+pub const SHADOW_CASE_PAYLOAD_DOMAIN: &[u8] = b"AKG:LEARNING:SHADOW-CASE:PAYLOAD:v1\0";
+
+/// Canonical execution payload committed to `EvidenceReader` for a shadow case.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowCasePayload {
+    pub case_id: String,
+    pub checks_passed: u32,
+    pub checks_total: u32,
+    pub output_json: String,
+    pub safety_invariant_held: bool,
+}
+
+impl ShadowCasePayload {
+    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        serde_json::to_vec(self).map_err(|_| "shadow case payload serialization failed")
+    }
+
+    pub fn payload_digest(&self) -> Result<Digest32, &'static str> {
+        let bytes = self.to_canonical_bytes()?;
+        Ok(Digest32::blake3(SHADOW_CASE_PAYLOAD_DOMAIN, &bytes))
+    }
+}
+
 const SHADOW_REPORT_DOMAIN: &[u8] = b"AKG:LEARNING:DREAM-RSI:SHADOW:v1\0";
 
 /// Domain tag for hashing host-signed `HostShadowCaseAttestationPayload` bytes
