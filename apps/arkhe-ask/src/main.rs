@@ -133,33 +133,46 @@ async fn main() {
     };
     let database_url = std::env::var("DATABASE_URL").unwrap_or_default();
     let brokers = std::env::var("KAFKA_BROKERS").unwrap_or_default();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let worker_config = arkhe_ask::events::OutboxWorkerConfig::from_env();
-    let pool_config = arkhe_ask::events::PgPoolConfig::from_env();
+    let mut supervisor = arkhe_supervisor::WorkerSupervisor::new(Duration::from_secs(30));
     let custody = arkhe_ask::events::AskCustodyConfig::from_env()
         .unwrap_or_else(|e| panic!("arkhe-ask custody configuration: {e}"))
         .map(Arc::new);
-    let mut outbox_worker = None;
     let app = if !database_url.trim().is_empty() {
-        use arkhe_ask::events::{
-            external_client_timeout, spawn_outbox_worker, PgKafkaOutboxBackend, PgProofJournal,
+        use arkhe_ask::custody::{
+            run_batch_sealer_worker, BatchSealer, BatchSealerConfig, HttpOtsCalendarClient,
+            OtsCalendarClient,
         };
+        use arkhe_ask::events::{
+            external_client_timeout, run_outbox_worker, DbPoolConfig, PgKafkaOutboxDriver,
+            PgProofJournal,
+        };
+        use arkhe_supervisor::BackoffPolicy;
         use std::sync::atomic::AtomicBool;
-        let http_pool = pool_config
-            .http_pool_options()
+
+        let http_pool_cfg = DbPoolConfig::http_from_env();
+        let http_pool = http_pool_cfg
+            .options()
             .connect(&database_url)
             .await
-            .expect("HTTP and readiness proof journal database connection");
-        let worker_pool = pool_config
-            .worker_pool_options()
+            .expect("HTTP proof journal database connection");
+        let worker_pool_cfg = DbPoolConfig::worker_from_env();
+        let worker_pool = worker_pool_cfg
+            .options()
             .connect(&database_url)
             .await
             .expect("background worker proof journal database connection");
+
         let readiness_pool = http_pool.clone();
-        let mut journal = PgProofJournal::connect_with_custody(http_pool, custody)
+        let http_journal = PgProofJournal::connect_with_custody(http_pool, custody.clone())
             .await
             .expect("outbox migrations and anchor replay verification");
-        if let Ok(rekor_url) = std::env::var("ARKHE_ASK_REKOR_URL") {
+        let worker_journal = Arc::new(http_journal.with_pool(worker_pool));
+        let http_journal = Arc::new(http_journal);
+
+        let rekor_submitter: Option<Arc<dyn arkhe_chain::RekorSubmitter>> = if let Ok(rekor_url) =
+            std::env::var("ARKHE_ASK_REKOR_URL")
+        {
             if !rekor_url.trim().is_empty() {
                 let key_hex = std::env::var("ARKHE_ASK_REKOR_SIGNING_KEY_HEX").expect(
                     "ARKHE_ASK_REKOR_SIGNING_KEY_HEX is required when ARKHE_ASK_REKOR_URL is set",
@@ -182,11 +195,46 @@ async fn main() {
                         submitter = submitter.with_file_store(store_dir);
                     }
                 }
-                journal = journal.with_rekor_submitter(Arc::new(submitter));
+                Some(Arc::new(submitter))
+            } else {
+                None
             }
+        } else {
+            None
+        };
+
+        if let Some(custody_cfg) = custody.clone() {
+            let sealer_cfg = BatchSealerConfig::from_env();
+            let ots_client: Option<Arc<dyn OtsCalendarClient>> =
+                if !sealer_cfg.ots_calendars.is_empty() {
+                    Some(Arc::new(
+                        HttpOtsCalendarClient::new(sealer_cfg.ots_calendars.clone())
+                            .expect("valid OpenTimestamps calendar URLs"),
+                    ))
+                } else {
+                    None
+                };
+            let mut sealer = BatchSealer::new(
+                worker_journal.clone(),
+                custody_cfg,
+                ots_client,
+                sealer_cfg.batch_max_size,
+            );
+            if let Some(rekor) = rekor_submitter {
+                sealer = sealer.with_rekor_submitter(rekor);
+            }
+            let sealer = Arc::new(sealer);
+            supervisor.spawn("custody_batch_sealer", move |shutdown| async move {
+                run_batch_sealer_worker(sealer, sealer_cfg, BackoffPolicy::default(), shutdown)
+                    .await;
+            });
+            tracing::info!(
+                service = "arkhe-ask",
+                custody_sealing = "async-batch-sealer",
+                "background custody batch sealer enabled on worker pool"
+            );
         }
-        let worker_journal = Arc::new(journal.with_pool(worker_pool));
-        let journal = Arc::new(journal);
+
         let relay_ready = if !brokers.trim().is_empty() {
             let topic =
                 std::env::var("KAFKA_TOPIC").unwrap_or_else(|_| "arkhe.ask.verified.v1".into());
@@ -197,30 +245,40 @@ async fn main() {
                 .map(str::to_string)
                 .collect();
             let flag = Arc::new(AtomicBool::new(false));
-            let backend = Arc::new(
-                PgKafkaOutboxBackend::new(worker_journal, broker_list, topic)
-                    .with_readiness_flag(Arc::clone(&flag)),
-            );
-            outbox_worker = Some(spawn_outbox_worker(backend, worker_config, shutdown_rx));
+            let driver = PgKafkaOutboxDriver::new(worker_journal.clone(), broker_list, topic)
+                .with_readiness_flag(Arc::clone(&flag));
+            let poll_interval = worker_config.idle_poll;
+            let backoff =
+                BackoffPolicy::new(worker_config.initial_backoff, worker_config.max_backoff);
+            supervisor.spawn("proof_outbox_relay", move |shutdown| async move {
+                run_outbox_worker(driver, poll_interval, backoff, shutdown).await;
+            });
             tracing::info!(
                 service = "arkhe-ask",
                 proof_journal = "postgres-outbox-kafka",
-                http_pool_max = pool_config.http_max_connections,
-                worker_pool_max = pool_config.worker_max_connections,
-                "proof journal enabled with isolated pools and Kafka relay"
+                http_pool_max = http_pool_cfg.max_connections,
+                worker_pool_max = worker_pool_cfg.max_connections,
+                "proof journal enabled with isolated pools, multi-partition Kafka relay, and poison-pill protection"
             );
             Some(flag)
         } else {
             tracing::info!(
                 service = "arkhe-ask",
                 proof_journal = "postgres-direct",
-                http_pool_max = pool_config.http_max_connections,
+                http_pool_max = http_pool_cfg.max_connections,
                 "durable PostgreSQL proof journal enabled (KAFKA_BROKERS absent; Kafka relay disabled)"
             );
             None
         };
         let readiness = arkhe_ask::ReadinessState::new(Some(readiness_pool), relay_ready);
-        arkhe_ask::router_with_readiness(store, llm, auth, Some(journal), readiness)
+        arkhe_ask::router_with_readiness_and_receipts(
+            store,
+            llm,
+            auth,
+            Some(http_journal.clone()),
+            Some(http_journal),
+            readiness,
+        )
     } else {
         if custody.is_some() {
             panic!("production custody requires DATABASE_URL for durable PostgreSQL journaling");
@@ -244,17 +302,14 @@ async fn main() {
         .with_graceful_shutdown(arkhe_ask::telemetry::shutdown_signal())
         .await
         .expect("server error");
-    let _ = shutdown_tx.send(true);
-    if let Some(worker) = outbox_worker {
-        if tokio::time::timeout(Duration::from_secs(10), worker)
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                service = "arkhe-ask",
-                "proof outbox worker timed out while draining"
-            );
-        }
+    let report = supervisor.drain().await;
+    if !report.is_clean() {
+        tracing::warn!(
+            service = "arkhe-ask",
+            timed_out = ?report.timed_out,
+            panicked = ?report.panicked,
+            "background workers did not drain cleanly"
+        );
     }
     telemetry.shutdown().await;
 }

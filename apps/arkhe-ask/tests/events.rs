@@ -26,12 +26,12 @@ struct Spy {
 }
 #[async_trait]
 impl ProofJournal for Spy {
-    async fn record(&self, _proof: &CitationProof) -> Result<(), String> {
+    async fn record(&self, _proof: &CitationProof) -> Result<String, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if self.fail {
             Err("unavailable".into())
         } else {
-            Ok(())
+            Ok("spy-receipt-id".into())
         }
     }
 }
@@ -222,20 +222,88 @@ async fn kafka_replays_lost_ack_once_and_rehydrates_wormgraph() {
         Some(envelope)
     );
     assert_eq!(restored.consume_once(&bus).await.unwrap(), 0);
-    // A broker writer cannot manufacture admitted proof events. Cursor must stop.
+    // A forged/unadmitted broker record must be quarantined atomically with the cursor advance
+    // so valid records behind it continue anchoring cleanly.
     let forged = VerifiedEvent::new(event.proof.clone());
     bus.publish(&forged).await.unwrap();
-    assert!(restored.consume_once(&bus).await.is_err());
+    let valid_after_forged = VerifiedEvent::new(CitationProof {
+        tenant_id: "tenant-a".into(),
+        evidence_ids: vec!["e1".into()],
+        record_digest: Digest32::blake3(b"test", b"valid-after-forged"),
+    });
+    restored.enqueue(&valid_after_forged).await.unwrap();
+    assert!(restored.relay_once(&bus).await.unwrap());
+    // Also publish a Kafka tombstone and an invalid JSON payload to verify poison-pill handling.
+    bus.partition
+        .produce(
+            vec![
+                rskafka::record::Record {
+                    key: Some(b"tombstone-key".to_vec()),
+                    value: None,
+                    headers: std::collections::BTreeMap::new(),
+                    timestamp: rskafka::chrono::Utc::now(),
+                },
+                rskafka::record::Record {
+                    key: Some(b"bad-json-key".to_vec()),
+                    value: Some(b"{not-valid-json".to_vec()),
+                    headers: std::collections::BTreeMap::new(),
+                    timestamp: rskafka::chrono::Utc::now(),
+                },
+            ],
+            rskafka::client::partition::Compression::NoCompression,
+        )
+        .await
+        .unwrap();
+
+    let mut post_forged_consumed = 0;
+    for _ in 0..20 {
+        post_forged_consumed += restored.consume_once(&bus).await.unwrap();
+        if post_forged_consumed >= 4 {
+            break;
+        }
+    }
+    assert_eq!(post_forged_consumed, 4);
+
     let (offset,): (i64,) =
-        sqlx::query_as("SELECT next_offset FROM ask_kafka_cursors WHERE topic=$1")
+        sqlx::query_as("SELECT next_offset FROM ask_kafka_cursors WHERE topic=$1 AND partition=0")
             .bind(&topic)
             .fetch_one(journal.pool())
             .await
             .unwrap();
+    let (anchors_after,): (i64,) = sqlx::query_as("SELECT count(*) FROM ask_proof_anchors")
+        .fetch_one(journal.pool())
+        .await
+        .unwrap();
+    let quarantined: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT kafka_offset, error_reason FROM ask_kafka_quarantine \
+         WHERE topic=$1 ORDER BY kafka_offset ASC",
+    )
+    .bind(&topic)
+    .fetch_all(journal.pool())
+    .await
+    .unwrap();
+    let valid_after_env = valid_after_forged.envelope().unwrap();
+    let valid_after_in_graph = restored
+        .graph
+        .get(valid_after_env.record_hash)
+        .await
+        .unwrap();
     cleanup(&journal, admin, schema).await;
     assert_eq!(count, 1);
-    assert_eq!(offset, 2);
-    eprintln!("HTTP verified=1 refused=1; Kafka records=2; durable anchors=1; restart rehydrated; forged event blocked at offset=2");
+    assert_eq!(anchors_after, 2);
+    assert_eq!(offset, 6);
+    assert_eq!(
+        quarantined,
+        vec![
+            (2, "unadmitted_event".to_string()),
+            (4, "tombstone".to_string()),
+            (5, "invalid_json".to_string()),
+        ]
+    );
+    assert_eq!(valid_after_in_graph, Some(valid_after_env));
+    eprintln!(
+        "HTTP verified=1 refused=1; Kafka records=6; durable anchors=2; quarantined=3; cursor=6"
+    );
 }
 
 #[tokio::test]
@@ -754,4 +822,376 @@ async fn isolated_http_pool_serves_readyz_and_ask_while_worker_pool_is_wedged() 
     drop(wedged_tx);
     worker_pool.close().await;
     cleanup(&http_journal, admin, schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn outbox_lease_expires_and_reclaims_after_simulated_worker_crash() {
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    let (journal, admin, schema) = fixture().await;
+    let journal = Arc::new(journal);
+    let ev = event();
+    journal.enqueue(&ev).await.unwrap();
+
+    struct StallingPublisher {
+        entered: Arc<Notify>,
+    }
+    #[async_trait]
+    impl EventPublisher for StallingPublisher {
+        async fn publish(&self, _event: &VerifiedEvent) -> Result<(), String> {
+            self.entered.notify_one();
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+    }
+
+    struct RecordingPublisher {
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    #[async_trait]
+    impl EventPublisher for RecordingPublisher {
+        async fn publish(&self, event: &VerifiedEvent) -> Result<(), String> {
+            self.seen.lock().unwrap().push(event.event_id.clone());
+            Ok(())
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let stalling = StallingPublisher {
+        entered: Arc::clone(&entered),
+    };
+    let j_clone = Arc::clone(&journal);
+    let stalled_task = tokio::spawn(async move {
+        let _ = j_clone
+            .relay_once_with_lease(&stalling, Duration::from_millis(150))
+            .await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("worker should enter stalled Kafka publish");
+
+    // Verify no Postgres transaction is held open ("idle in transaction") while Kafka publish is stalled.
+    let (idle_in_tx,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM pg_stat_activity \
+         WHERE datname = current_database() AND state = 'idle in transaction'",
+    )
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        idle_in_tx, 0,
+        "relay_once must not hold an open Postgres transaction during Kafka publish"
+    );
+
+    // Simulate a hard worker crash mid-publish (aborting task so lease is never released).
+    stalled_task.abort();
+    let _ = stalled_task.await;
+
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorder = RecordingPublisher {
+        seen: Arc::clone(&seen),
+    };
+
+    // While the lease is still valid, another worker must not double-claim the row.
+    assert!(
+        !journal
+            .relay_once_with_lease(&recorder, Duration::from_secs(5))
+            .await
+            .unwrap(),
+        "actively leased outbox row should not be claimed before lease expiry"
+    );
+
+    // Wait for lease expiry and confirm another worker reclaims and publishes the row.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        journal
+            .relay_once_with_lease(&recorder, Duration::from_secs(5))
+            .await
+            .unwrap(),
+        "expired outbox lease must become eligible for another relay attempt"
+    );
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        std::slice::from_ref(&ev.event_id)
+    );
+    assert_eq!(journal.pending_outbox_count().await.unwrap(), 0);
+
+    cleanup(&journal, admin, schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn stalled_kafka_publish_does_not_starve_readyz_or_ask_with_isolated_pools() {
+    use arkhe_ask::{events::DbPoolConfig, router_with_readiness, ReadinessState};
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+    use tokio::sync::Notify;
+
+    let (base_journal, admin, schema) = fixture().await;
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    let path = format!("SET search_path TO {schema}, public");
+
+    let http_cfg = DbPoolConfig {
+        max_connections: 2,
+        acquire_timeout: Duration::from_millis(500),
+    };
+    let http_path = path.clone();
+    let http_pool = http_cfg
+        .options()
+        .after_connect(move |conn, _| {
+            let p = http_path.clone();
+            Box::pin(async move {
+                sqlx::query(sqlx::AssertSqlSafe(p)).execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .unwrap();
+
+    let worker_cfg = DbPoolConfig {
+        max_connections: 1,
+        acquire_timeout: Duration::from_millis(500),
+    };
+    let worker_path = path.clone();
+    let worker_pool = worker_cfg
+        .options()
+        .after_connect(move |conn, _| {
+            let p = worker_path.clone();
+            Box::pin(async move {
+                sqlx::query(sqlx::AssertSqlSafe(p)).execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .unwrap();
+
+    let http_journal = Arc::new(base_journal.with_pool(http_pool.clone()));
+    let worker_journal = Arc::new(http_journal.with_pool(worker_pool.clone()));
+    let relay_ready = Arc::new(AtomicBool::new(true));
+    let app = router_with_readiness(
+        corpus(),
+        Box::new(EchoProvider),
+        None,
+        Some(http_journal.clone()),
+        ReadinessState::new(Some(http_pool.clone()), Some(Arc::clone(&relay_ready))),
+    );
+
+    // Enqueue a row and stall the worker's Kafka publish.
+    http_journal.enqueue(&event()).await.unwrap();
+    struct SlowPublisher {
+        entered: Arc<Notify>,
+    }
+    #[async_trait]
+    impl EventPublisher for SlowPublisher {
+        async fn publish(&self, _event: &VerifiedEvent) -> Result<(), String> {
+            self.entered.notify_one();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(())
+        }
+    }
+    let entered = Arc::new(Notify::new());
+    let wj = Arc::clone(&worker_journal);
+    let entered_clone = Arc::clone(&entered);
+    let relay_task = tokio::spawn(async move {
+        let _ = wj
+            .relay_once(&SlowPublisher {
+                entered: entered_clone,
+            })
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("worker should enter slow Kafka publish");
+
+    // Both /readyz and /v1/ask must succeed promptly within the HTTP pool acquire timeout.
+    let started = Instant::now();
+    let readyz_resp = app
+        .clone()
+        .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(readyz_resp.status(), StatusCode::OK);
+
+    let ask_resp = app.oneshot(request()).await.unwrap();
+    assert_eq!(ask_resp.status(), StatusCode::OK);
+    assert!(
+        started.elapsed() < http_cfg.acquire_timeout,
+        "/readyz and /v1/ask took {:?}, exceeding HTTP acquire_timeout {:?}",
+        started.elapsed(),
+        http_cfg.acquire_timeout
+    );
+
+    relay_task.abort();
+    let _ = relay_task.await;
+    http_pool.close().await;
+    worker_pool.close().await;
+    cleanup(&base_journal, admin, schema).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn record_and_seal_holds_no_db_transaction_during_kms_tsa_io() {
+    use arkhe_ask::events::AskCustodyConfig;
+    use arkhe_runtime::portable_wer::{HttpKmsBackend, KmsHsmSigner, Rfc3161TsaProvider};
+    use arkhe_verify_core::rfc3161::{
+        build_p256_tsa_chain_from_seeds, build_rfc3161_cms_resp_der,
+        build_rfc3161_cms_token_from_seed,
+    };
+    use arkhe_wormgraph::anchor::{CheckpointTrust, TimestampAuthorityTrust};
+    use axum::{body::Bytes, routing::post, Json, Router};
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::collections::BTreeMap;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use tokio::sync::Notify;
+
+    let (base_journal, admin, schema) = fixture().await;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let kms_key = SigningKey::from_bytes(&[0x61u8; 32]);
+    let kms_pk = kms_key.verifying_key().to_bytes();
+    let tsa_root_seed = [0x62u8; 32];
+    let tsa_leaf_seed = [0x63u8; 32];
+    let (tsa_root_der, tsa_leaf_der) =
+        build_p256_tsa_chain_from_seeds(&tsa_root_seed, &tsa_leaf_seed, now - 3600, now + 86_400)
+            .unwrap();
+
+    let tsa_entered = Arc::new(Notify::new());
+    let tsa_release = Arc::new(Notify::new());
+    let tsa_entered_srv = Arc::clone(&tsa_entered);
+    let tsa_release_srv = Arc::clone(&tsa_release);
+
+    let app = Router::new()
+        .route(
+            "/kms/sign",
+            post(move |Json(req): Json<serde_json::Value>| {
+                let sk = kms_key.clone();
+                async move {
+                    let payload = hex::decode(req["payload_hex"].as_str().unwrap()).unwrap();
+                    let sig = sk.sign(&payload);
+                    Json(serde_json::json!({ "signature_hex": hex::encode(sig.to_bytes()) }))
+                }
+            }),
+        )
+        .route(
+            "/tsa",
+            post(move |body: Bytes| {
+                let leaf_der = tsa_leaf_der.clone();
+                let entered = Arc::clone(&tsa_entered_srv);
+                let release = Arc::clone(&tsa_release_srv);
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    let pos = body
+                        .windows(2)
+                        .position(|w| w == [0x04, 0x20])
+                        .expect("SHA-256 imprint in TimeStampReq");
+                    let imprint: [u8; 32] = body[pos + 2..pos + 34].try_into().unwrap();
+                    let token_der = build_rfc3161_cms_token_from_seed(
+                        &imprint,
+                        42,
+                        now,
+                        &tsa_leaf_seed,
+                        &[leaf_der],
+                    )
+                    .unwrap();
+                    (StatusCode::OK, build_rfc3161_cms_resp_der(&token_der))
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let policy_digest = Digest32::blake3(b"AKG:ASK:POLICY:v1\0", b"citation-required-v1");
+    let kms_backend =
+        Arc::new(HttpKmsBackend::new(format!("http://{addr}/kms/sign"), None).unwrap());
+    let signer = Arc::new(KmsHsmSigner::new("ask-kms-key-1", kms_pk, kms_backend).unwrap());
+    let tsa = Arc::new(
+        Rfc3161TsaProvider::new("arkhe-ask-tsa@1", format!("http://{addr}/tsa"), None).unwrap(),
+    );
+    let trust = CheckpointTrust {
+        log_id: Digest32::blake3(b"AKG:ASK:LOG-ID:v1\0", b"arkhe-ask").0,
+        public_key: kms_pk,
+        tenant_id: "arkhe-ask".into(),
+        stream_id: "citation-proofs".into(),
+        minimum_leaf_count: 1,
+        maximum_leaf_count: 1_000_000,
+        earliest_issued_at: now - 3600,
+        latest_issued_at: now + 3600,
+        rotated_keys: vec![],
+        witness_quorum: None,
+        timestamp_trust: None,
+        timestamp_authority: Some(TimestampAuthorityTrust {
+            trusted_authorities: BTreeMap::new(),
+            pinned_tsa_root_certs_der_hex: vec![hex::encode(&tsa_root_der)],
+            max_skew_secs: 300,
+            required: true,
+            require_rfc3161_cms: true,
+        }),
+    };
+    let custody = Arc::new(AskCustodyConfig {
+        policy_digest,
+        signer,
+        tsa_provider: tsa,
+        trust,
+        require_production_custody: true,
+    });
+
+    let journal = Arc::new(
+        PgProofJournal::connect_with_custody(base_journal.pool().clone(), Some(custody))
+            .await
+            .unwrap(),
+    );
+    let proof = CitationProof {
+        tenant_id: "tenant-a".into(),
+        evidence_ids: vec!["e1".into()],
+        record_digest: Digest32::blake3(b"test", b"no-tx-during-tsa"),
+    };
+
+    let j_clone = Arc::clone(&journal);
+    let seal_task = tokio::spawn(async move { j_clone.record_and_seal(&proof).await });
+
+    tokio::time::timeout(Duration::from_secs(5), tsa_entered.notified())
+        .await
+        .expect("record_and_seal should reach TSA HTTP call");
+
+    // Assert zero Postgres connections are idle in transaction while TSA HTTP I/O is blocked.
+    let (idle_in_tx,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM pg_stat_activity \
+         WHERE datname = current_database() AND state = 'idle in transaction'",
+    )
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        idle_in_tx, 0,
+        "record_and_seal must not hold an open Postgres transaction during KMS/TSA/Rekor I/O"
+    );
+
+    tsa_release.notify_one();
+    let sealed = seal_task
+        .await
+        .unwrap()
+        .expect("record_and_seal should succeed");
+    assert!(sealed.is_some());
+
+    let (anchor_count,): (i64,) = sqlx::query_as("SELECT count(*) FROM ask_proof_anchors")
+        .fetch_one(journal.pool())
+        .await
+        .unwrap();
+    assert_eq!(anchor_count, 1);
+
+    server.abort();
+    cleanup(&base_journal, admin, schema).await;
 }

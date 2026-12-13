@@ -23,8 +23,8 @@ use tracing_subscriber::layer::SubscriberExt;
 struct Journal;
 #[async_trait]
 impl ProofJournal for Journal {
-    async fn record(&self, _proof: &CitationProof) -> Result<(), String> {
-        Ok(())
+    async fn record(&self, _proof: &CitationProof) -> Result<String, String> {
+        Ok("test-receipt-id".into())
     }
 }
 
@@ -98,10 +98,12 @@ async fn metrics_and_spans_include_failures_and_pipeline_without_sensitive_label
             .starts_with("text/plain"));
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let metrics = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(metrics.contains("axum_http_requests_total"));
+        assert!(metrics.contains("http_requests_total"));
         assert!(metrics.contains("arkhe_gate_decisions_total"));
+        assert!(metrics.contains("service=\"arkhe-ask\""));
         assert!(metrics.contains("status=\"401\""));
-        assert!(metrics.contains("axum_http_requests_duration_seconds_bucket"));
+        assert!(metrics.contains("http_request_duration_seconds_bucket"));
+        assert!(metrics.contains("le=\"0.25\""));
         assert!(metrics.contains("unmatched"));
         for secret in [
             "tenant-sensitive",

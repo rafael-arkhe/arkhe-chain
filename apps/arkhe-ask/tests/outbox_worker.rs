@@ -92,9 +92,11 @@ impl OutboxWorkerBackend for ScriptedBackend {
             Err("simulated kafka publish timeout".into())
         } else {
             self.succeeded.notify_one();
+            arkhe_ask::telemetry::record_kafka_poison_pill("unadmitted_event");
             Ok(OutboxCycleMetrics {
                 pending_rows: Some(7),
                 consumer_lag: Some(3),
+                quarantine_rows: Some(2),
             })
         }
     }
@@ -213,6 +215,14 @@ async fn outbox_worker_retries_with_backoff_logs_via_tracing_updates_metrics_and
         rendered.contains("arkhe_outbox_worker_retries_total{stage=\"cycle\"} 1"),
         "missing cycle retry counter in /metrics:\n{rendered}"
     );
+    assert!(
+        rendered.contains("arkhe_kafka_poison_pills_total{reason=\"unadmitted_event\"} 1"),
+        "missing poison pill counter in /metrics:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("arkhe_kafka_quarantine_rows 2"),
+        "missing quarantine rows gauge in /metrics:\n{rendered}"
+    );
     assert!(!rendered.contains("tenant_id="));
     assert!(!rendered.contains("event_id="));
 
@@ -288,8 +298,8 @@ impl OutboxWorkerBackend for PoisonPillBackend {
         self.relay_ready.store(false, Ordering::Release);
         self.halted.notify_one();
         Err(arkhe_ask::events::OutboxCycleError::poison_pill(
-            arkhe_ask::events::PoisonPillReason::UnadmittedEvent,
-            "Kafka event is not admitted by the verified outbox",
+            arkhe_ask::events::PoisonPillReason::KeyMismatch,
+            "Kafka key and event id differ",
         ))
     }
 }
@@ -349,7 +359,7 @@ async fn outbox_worker_latches_halted_on_poison_pill_updates_metrics_and_stops_r
     let rendered = String::from_utf8(body.to_vec()).unwrap();
 
     assert!(
-        rendered.contains("arkhe_kafka_poison_pills_total{reason=\"unadmitted_event\"} 1"),
+        rendered.contains("arkhe_kafka_poison_pills_total{reason=\"key_mismatch\"} 1"),
         "missing poison pill counter in /metrics:\n{rendered}"
     );
     assert!(
