@@ -158,8 +158,10 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
         evidence_ids: vec!["doc-1".into()],
         record_digest: Digest32::blake3(b"rls-test", b"empty"),
     };
+    #[allow(deprecated)]
+    let empty_record_and_seal_res = journal.record_and_seal(&empty_proof).await;
     assert!(
-        journal.record_and_seal(&empty_proof).await.is_err(),
+        empty_record_and_seal_res.is_err(),
         "record_and_seal must reject empty tenant_id"
     );
     assert!(

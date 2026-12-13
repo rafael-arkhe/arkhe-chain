@@ -6,6 +6,8 @@
   "apps/arkhe-ask/migrations/005_proof_anchor_custody.sql": "56d258039fcf96ac0d24a8fd741d2480c23c698127f39a070df696d87cb2228a",
   "apps/arkhe-ask/migrations/006_custody_batches_and_receipts.sql": "4d46ca49c587cc1dfdb6f1e8b506db28b8ef02e92a2dc290a9e06060d35bab4d",
   "apps/arkhe-ask/migrations/007_rls_and_roles.sql": "393ec29dfe8b39169739effa9fa8ad7d0f7990312cb7282075c52302aa1a1564",
+  "apps/arkhe-ask/migrations/008_async_outbox_leases_and_kafka_partitions.sql": "7fad45ed3093910387796dd2d94955c46529b86a55dbc430ca9c9283b57a11d2",
+  "apps/arkhe-ask/migrations/009_outbox_leases_and_kafka_quarantine.sql": "57d8ecbdaf62702d2babfef0c5bd39e97ce9bdc290111b57f0275e239d279592",
   "apps/arkhe-custody/migrations/001_custody_records.sql": "406ae15e66cb6c0928ac981fee361751c7ed8b6e0896d7a93e81ce27a63e00fd",
   "integration/arkhe-ritual/migrations/001_ritual.sql": "e92b5f967a184422ddb10300afdff621ec0f36254d0a36a2c9351b5dd8eafbca",
   "integration/arkhe-ritual/migrations/002_stripe_test.sql": "b8e6da3b7a9cc61ceecd207590a7217fdef7c1d821b37e57b80ab45febf3252a",
@@ -14,6 +16,7 @@
   "packaging/core/deploy/cloud/migrations/003_meter_sync_discovery.sql": "fbe49c87d61c63ad249d2b8c0348edce0f6b4ba321f17aad227fba880709dc3b",
   "packaging/core/deploy/cloud/migrations/004_billing_usage_rollups_and_quota_alerts.sql": "6cc114937b2021e30de19d3d2555d74f084b71fffd624cc2f96124434db4ff2d",
   "packaging/core/deploy/cloud/migrations/005_api_keys_rls.sql": "db9fcb9e48bb4fa494c850cc401a45c6b95d723be0851950af70019871e38059",
+  "packaging/core/deploy/cloud/migrations/006_billing_meter_sync_leases.sql": "a20c1c9d0155417eca43cdbc286f89e8989f88cc96a1a8dfd271a18a6f807c74",
   "storage/sql/migrations/20261017000001_init_roles.sql": "0a62089b80165e803b05b9a855f43d11fab66a10a22e67a22ef7fb238ee3d651",
   "storage/sql/migrations/20261017000002_core_tables.sql": "40504188a562ccde4f043084323fcbeb9af8d4dd52be4a74002715b769903bd9",
   "storage/sql/migrations/20261017000003_append_only.sql": "63f5ef42a71f895ba059c4c4d4e011f8864c9ac4376aca15f51b359640a6a8a8",
@@ -44,5 +47,8 @@
   "storage/sql/migrations/20261212000024_calibration_projection.sql": "bb47bef6964d9d7b0440219560f171158bfdd07cc6a030f0ab57016e594db2d3",
   "storage/sql/migrations/20261213000025_ap2_challenge_nonces.sql": "e8e4e80b8f038d0b504ed7f9691a2a4a7a7d68525057da019454cedf55dc39be",
   "storage/sql/migrations/20261213000026_incremental_mmr_peaks.sql": "5443f2df70fd923ef9a9230d3520f185b7c96b95f4061da880e08ecbb96178a1",
-  "storage/sql/migrations/20261213000027_wormgraph_tenant_sequence_idx.sql": "036d29dbdc360d2db202d79f1ccb8d16e07b1a41c8a5fdf2fed8bf61cb88eeb1"
+  "storage/sql/migrations/20261213000027_wormgraph_tenant_sequence_idx.sql": "036d29dbdc360d2db202d79f1ccb8d16e07b1a41c8a5fdf2fed8bf61cb88eeb1",
+  "storage/sql/migrations/20261213000028_broker_dispatches_arkhe_broker_grants.sql": "395a8cce8080cbf55f419a2bb53a9ebab2ce3495350af7dee805783180c3bc1e",
+  "storage/sql/migrations/20261213000029_calibration_pairs_sequence.sql": "99f709363f773f92a7b54f8722f2090b63efc593193bccfd05ae9120a6d3a90d",
+  "storage/sql/migrations/20261213000030_incremental_calibration_accumulator.sql": "3baea3f464308aec9dc26734550ffc74d23cd5fc2036a36ef825b07db5c45ed7"
 }

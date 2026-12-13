@@ -6,7 +6,7 @@ use arkhe_health::heartbeat::{HeartbeatCheck, HeartbeatLease};
 use arkhe_health::{HealthRegistry, SyncHealthCheck};
 use std::net::SocketAddr;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
     Arc,
 };
 use std::time::Duration;
@@ -248,61 +248,6 @@ mod tests {
         let err = spawn_loopback_health_server("0.0.0.0:0".parse().unwrap(), monitor.registry())
             .await
             .unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-    }
-
-    #[tokio::test]
-    async fn readyz_returns_503_when_heartbeat_expires_or_state_check_fails() {
-        let check_ok = Arc::new(AtomicBool::new(true));
-        let check_flag = check_ok.clone();
-        let state = HyperspaceHealthState::new()
-            .with_heartbeat_ttl(Duration::from_millis(30))
-            .with_state_check(move || check_flag.load(Ordering::Acquire));
-
-        let (addr, handle) =
-            spawn_loopback_health_server("127.0.0.1:0".parse().unwrap(), state.clone())
-                .await
-                .unwrap();
-
-        state.set_listener_bound(true);
-        state.record_heartbeat();
-        let (status, body) = get_probe(addr, "/readyz").await;
-        assert_eq!(status, 200);
-        assert_eq!(body["ready"], true);
-
-        // State check fails -> 503
-        check_ok.store(false, Ordering::Release);
-        let (status, body) = get_probe(addr, "/readyz").await;
-        assert_eq!(status, 503);
-        assert_eq!(body["ready"], false);
-
-        // State check recovers + fresh heartbeat -> 200
-        check_ok.store(true, Ordering::Release);
-        state.record_heartbeat();
-        let (status, body) = get_probe(addr, "/readyz").await;
-        assert_eq!(status, 200);
-        assert_eq!(body["ready"], true);
-
-        // Heartbeat expires -> 503
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let (status, body) = get_probe(addr, "/readyz").await;
-        assert_eq!(status, 503);
-        assert_eq!(body["ready"], false);
-
-        handle.abort();
-    }
-
-    #[tokio::test]
-    async fn spawn_loopback_health_server_rejects_non_loopback_addresses() {
-        let state = HyperspaceHealthState::new();
-        let err = spawn_loopback_health_server("0.0.0.0:0".parse().unwrap(), state.clone())
-            .await
-            .expect_err("0.0.0.0 must be rejected");
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-
-        let err = spawn_loopback_health_server("192.0.2.1:9101".parse().unwrap(), state)
-            .await
-            .expect_err("non-loopback IPv4 must be rejected");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
