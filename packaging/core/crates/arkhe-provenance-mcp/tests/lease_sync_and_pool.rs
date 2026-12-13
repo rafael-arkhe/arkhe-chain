@@ -237,7 +237,7 @@ async fn connect_test_pg() -> Option<sqlx::PgPool> {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL with migrations 001..005 (set ARKHE_TEST_BILLING_DATABASE_URL)"]
+#[ignore = "requires PostgreSQL with migrations 001..006 (set ARKHE_TEST_BILLING_DATABASE_URL)"]
 async fn multi_worker_lease_prevents_concurrent_tenant_flush_and_recovers_expired_lease() {
     let pool = connect_test_pg()
         .await
@@ -354,7 +354,7 @@ async fn multi_worker_lease_prevents_concurrent_tenant_flush_and_recovers_expire
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL with migrations 001..005 (set ARKHE_TEST_BILLING_DATABASE_URL)"]
+#[ignore = "requires PostgreSQL with migrations 001..006 (set ARKHE_TEST_BILLING_DATABASE_URL)"]
 async fn slow_stripe_retries_hold_zero_pg_connections_and_do_not_starve_http_handlers() {
     let pool = connect_test_pg()
         .await
