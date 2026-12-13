@@ -8,6 +8,11 @@ license.workspace = true
 name = "arkhe-pix-gateway"
 path = "src/main.rs"
 
+[features]
+default = []
+hsm-pkcs11 = ["arkhe-pix-bcb-native/hsm-pkcs11"]
+kms-aws = ["arkhe-pix-bcb-native/kms-aws"]
+
 [dependencies]
 anyhow = "1"
 arkhe-pix-bcb = { workspace = true }

@@ -11,12 +11,17 @@ use arkhe_pix_bcb_native::certificates::{
     RevocationDecision,
 };
 use arkhe_pix_bcb_native::psp::rustls_http::{RustlsPspTransport, RustlsPspTransportConfig};
+use arkhe_pix_bcb_native::signer::{
+    KmsMessageSigner, KmsSigningBackend, SignerError, SigningAlgorithm,
+};
 use arkhe_pix_bcb_native::x509::{certificate_sha256, IcpBrasilPolicy, TrustAnchorStore};
 use arkhe_pix_bcb_native::{NativeBcbClient, OAuth2Config};
 use arkhe_pix_gateway::{
     PixGatewayConfig, PixGatewayServer, DEFAULT_ATTESTATION_TTL_SECS, DEFAULT_MAX_REQUEST_BYTES,
     DEFAULT_SERVER_IO_TIMEOUT,
 };
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use const_oid::db::rfc5280::{
     ID_CE_BASIC_CONSTRAINTS, ID_CE_CERTIFICATE_POLICIES, ID_CE_EXT_KEY_USAGE, ID_CE_KEY_USAGE,
     ID_CE_SUBJECT_ALT_NAME, ID_KP_CLIENT_AUTH, ID_KP_SERVER_AUTH,
@@ -32,7 +37,7 @@ use rand_core::OsRng;
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-use signature::Signer;
+use signature::{Signer, Verifier};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::str::FromStr;
@@ -118,6 +123,26 @@ impl RevocationChecker for GoodRevocation {
             revoked: false,
             good_until: self.0,
         })
+    }
+}
+
+struct InMemoryKmsBackend {
+    expected_key_id: String,
+    signing_key: SigningKey,
+}
+
+impl KmsSigningBackend for InMemoryKmsBackend {
+    fn sign_with_key_id(
+        &self,
+        key_id: &str,
+        _algorithm: SigningAlgorithm,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, SignerError> {
+        if key_id != self.expected_key_id {
+            return Err(SignerError::UnknownKey);
+        }
+        let sig: DerSignature = self.signing_key.sign(payload);
+        Ok(sig.as_bytes().to_vec())
     }
 }
 
@@ -218,6 +243,33 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
         ],
     );
 
+    let certpia_key = SigningKey::random(&mut OsRng);
+    let certpia_verifying_key = *certpia_key.verifying_key();
+    let certpia_cert = build_cert(
+        4,
+        "CN=certpia-e2e.pix.example.br,O=Participante E2E,C=BR",
+        ca_dn,
+        &certpia_key,
+        &ca_key,
+        not_before,
+        not_after,
+        vec![
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::DigitalSignature | KeyUsages::NonRepudiation),
+            ),
+            ext(
+                ID_CE_CERTIFICATE_POLICIES,
+                false,
+                &CertificatePolicies(vec![PolicyInformation {
+                    policy_identifier: ICP_BRASIL_PIX_OID,
+                    policy_qualifiers: None,
+                }]),
+            ),
+        ],
+    );
+
     let ca_der = ca_cert.to_der().unwrap();
     let ca_pem = ca_cert.to_pem(der::pem::LineEnding::LF).unwrap();
     let certpic_der = certpic_cert.to_der().unwrap();
@@ -228,8 +280,11 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
         .as_bytes()
         .to_vec();
     let certpic_fp = certificate_sha256(&certpic_der);
+    let certpia_der = certpia_cert.to_der().unwrap();
+    let certpia_pem = certpia_cert.to_pem(der::pem::LineEnding::LF).unwrap();
+    let certpia_fp = certificate_sha256(&certpia_der);
 
-    // 1. Start local mTLS PSP stub expecting OAuth2 token + PUT /cob/{txid} + GET /pix/{e2eid}.
+    // 1. Start local mTLS PSP stub expecting OAuth2 token + POST /cob + PUT /cob/{txid} + GET /cob/{txid} + GET /pix/{e2eid}.
     let mut client_roots = RootCertStore::empty();
     client_roots
         .add(CertificateDer::from(ca_der.clone()))
@@ -254,13 +309,14 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
             .unwrap(),
     );
 
+    let post_txid = "E2EPOST12345678901234567890123";
     let txid = "E2E123456789012345678901234567";
     let e2eid = "E98765432202612131030abcdefghijk";
 
     let psp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let psp_port = psp_listener.local_addr().unwrap().port();
     let psp_thread = thread::spawn(move || {
-        for step in 0..3 {
+        for step in 0..5 {
             let (tcp, _) = psp_listener.accept().unwrap();
             let conn = ServerConnection::new(tls_server_config.clone()).unwrap();
             let mut tls = StreamOwned::new(conn, tcp);
@@ -308,6 +364,21 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
                     )
                 }
                 1 => {
+                    assert!(req_text.starts_with("POST /pix/v2/cob HTTP/1.1"));
+                    (
+                        201,
+                        serde_json::json!({
+                            "calendario": { "criacao": "2026-12-13T10:29:00Z", "expiracao": 3600 },
+                            "txid": post_txid,
+                            "revisao": 0,
+                            "status": "ATIVA",
+                            "valor": { "original": "42.00" },
+                            "chave": "merchant@arkhe.example"
+                        })
+                        .to_string(),
+                    )
+                }
+                2 => {
                     assert!(req_text.starts_with(&format!("PUT /pix/v2/cob/{txid} HTTP/1.1")));
                     (
                         201,
@@ -322,7 +393,22 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
                         .to_string(),
                     )
                 }
-                2 => {
+                3 => {
+                    assert!(req_text.starts_with(&format!("GET /pix/v2/cob/{txid} HTTP/1.1")));
+                    (
+                        200,
+                        serde_json::json!({
+                            "calendario": { "criacao": "2026-12-13T10:30:00Z", "expiracao": 3600 },
+                            "txid": txid,
+                            "revisao": 1,
+                            "status": "CONCLUIDA",
+                            "valor": { "original": "88.50" },
+                            "chave": "merchant@arkhe.example"
+                        })
+                        .to_string(),
+                    )
+                }
+                4 => {
                     assert!(req_text.starts_with(&format!("GET /pix/v2/pix/{e2eid} HTTP/1.1")));
                     (
                         200,
@@ -350,7 +436,7 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
         }
     });
 
-    // 2. Enroll CERTPIC in NativeCertificateRegistry and start PixGatewayServer.
+    // 2. Enroll CERTPIC + CERTPIA in NativeCertificateRegistry and start PixGatewayServer.
     let mut anchors = TrustAnchorStore::empty();
     anchors.add_root_ca(&ca_der).unwrap();
     let mut native_registry = NativeCertificateRegistry::empty();
@@ -368,6 +454,20 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
         .unwrap();
     assert_eq!(enrolled_fp, certpic_fp);
 
+    let enrolled_certpia_fp = native_registry
+        .register_x509(
+            certpia_pem.as_bytes(),
+            &[],
+            Purpose::CertpiaMessage,
+            Environment::Pix,
+            &anchors,
+            &IcpBrasilPolicy::default(),
+            &GoodRevocation(now + 3_600),
+            now,
+        )
+        .unwrap();
+    assert_eq!(enrolled_certpia_fp, certpia_fp);
+
     let transport = Arc::new(
         RustlsPspTransport::new(RustlsPspTransportConfig {
             client_cert_chain_pem: certpic_pem.into_bytes(),
@@ -378,9 +478,20 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
         })
         .unwrap(),
     );
+    let kms_backend = Arc::new(InMemoryKmsBackend {
+        expected_key_id: "arn:aws:kms:sa-east-1:123456789012:key/e2e-certpia".into(),
+        signing_key: certpia_key,
+    });
+    let kms_signer = Arc::new(
+        KmsMessageSigner::new(SigningAlgorithm::EcdsaP256Sha256, kms_backend).bind_key(
+            certpia_fp,
+            "arn:aws:kms:sa-east-1:123456789012:key/e2e-certpia",
+        ),
+    );
     let native_client = Arc::new(
         NativeBcbClient::new(format!("https://localhost:{psp_port}/pix/v2"))
             .with_transport(transport)
+            .with_signer(kms_signer)
             .with_oauth2(OAuth2Config {
                 token_url: format!("https://localhost:{psp_port}/oauth/token"),
                 client_id: "gw-client".into(),
@@ -439,7 +550,7 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
     let gw_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let gw_addr = gw_listener.local_addr().unwrap();
     let gw_thread = thread::spawn(move || {
-        gateway.serve_tcp(gw_listener, Some(3)).unwrap();
+        gateway.serve_tcp(gw_listener, Some(6)).unwrap();
     });
 
     // 3. Key-free application node uses arkhe-pix-bcb BcbClient + GatewayHttpClient.
@@ -457,10 +568,54 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
 
     let app_client = BcbClient::new("gateway://pix", gw_client);
 
-    // Fetch signed trust-broker attestations from gateway and build local key-free registry.
+    // Fetch signed trust-broker attestations (both CERTPIC and CERTPIA) and build local key-free registry.
     let attestations = app_client.fetch_attestations(Environment::Pix).unwrap();
-    assert_eq!(attestations.len(), 1);
-    let app_registry = CertificateRegistry::new(attestations, &broker_keys, now).unwrap();
+    assert_eq!(attestations.len(), 2);
+    let verify_now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let app_registry = CertificateRegistry::new(attestations, &broker_keys, verify_now).unwrap();
+
+    // Sign a PIX message via POST /v1/sign using enrolled CERTPIA + KMS signer and verify signature.
+    let payload = b"<pacs.008>e2e-pix-message</pacs.008>";
+    let signed_msg = app_client
+        .prepare_message_signing(
+            &app_registry,
+            &certpia_fp,
+            Environment::Pix,
+            verify_now,
+            payload,
+        )
+        .unwrap();
+    assert_eq!(signed_msg.certificate_sha256, hex::encode(certpia_fp));
+    assert_eq!(signed_msg.algorithm, "ES256");
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(signed_msg.signature_b64.as_bytes())
+        .unwrap();
+    let parsed_sig = DerSignature::from_bytes(&sig_bytes).unwrap();
+    certpia_verifying_key.verify(payload, &parsed_sig).unwrap();
+
+    // Create charge via POST /v1/cob -> POST /cob through gateway -> mTLS PSP.
+    let created_cob = app_client
+        .create_cob(
+            &app_registry,
+            &certpic_fp,
+            Environment::Pix,
+            verify_now,
+            &CobRequest {
+                txid: None,
+                calendario: CobCalendario { expiracao: 3600 },
+                devedor: None,
+                valor: CobValor::from_cents(4_200).unwrap(),
+                chave: "merchant@arkhe.example".into(),
+                solicitacao_pagador: None,
+                info_adicionais: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(created_cob.txid, post_txid);
+    assert_eq!(created_cob.status, CobStatus::Ativa);
 
     // Create charge via PUT /cob/{txid} through gateway -> mTLS PSP.
     let cob = app_client
@@ -468,7 +623,7 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
             &app_registry,
             &certpic_fp,
             Environment::Pix,
-            now,
+            verify_now,
             txid,
             &CobRequest {
                 txid: None,
@@ -484,9 +639,28 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
     assert_eq!(cob.txid, txid);
     assert_eq!(cob.status, CobStatus::Ativa);
 
+    // Query charge via GET /cob/{txid} through gateway -> mTLS PSP.
+    let looked_up = app_client
+        .get_cob(
+            &app_registry,
+            &certpic_fp,
+            Environment::Pix,
+            verify_now,
+            txid,
+        )
+        .unwrap();
+    assert_eq!(looked_up.txid, txid);
+    assert_eq!(looked_up.status, CobStatus::Concluida);
+
     // Verify bank settlement via GET /pix/{e2eid} through gateway -> mTLS PSP.
     let settlement = app_client
-        .get_pix_settlement(&app_registry, &certpic_fp, Environment::Pix, now, e2eid)
+        .get_pix_settlement(
+            &app_registry,
+            &certpic_fp,
+            Environment::Pix,
+            verify_now,
+            e2eid,
+        )
         .unwrap();
     assert_eq!(settlement.end_to_end_id, e2eid);
     assert_eq!(settlement.txid.as_deref(), Some(txid));

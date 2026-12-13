@@ -13,11 +13,12 @@ use thiserror::Error;
 
 /// Configuration for BCB Pix OAuth2 `client_credentials` token acquisition over mTLS.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OAuth2TokenConfig {
+pub struct OAuth2Config {
     pub token_url: String,
     pub client_id: String,
     pub client_secret: String,
     pub scope: Option<String>,
+    pub refresh_margin_secs: u64,
 }
 
 /// OAuth2 bearer token response returned by the PSP authorization server.
