@@ -4,7 +4,8 @@ use arkhe_mobile_wer::{MobileAction, MobileWER, MOBILE_WER_VERSION};
 use arkhe_omninode_client::{CidV1, ContentAddressedFetcher, MockLibp2pFetcher};
 use arkhe_openclaw::{
     BftConsensusSimulator, BftError, BftRoundState, BftVote, EquivocationProof, QuorumCertificate,
-    SelfImprovementProposal, ValidatorSet, MAX_REPUTATION_BPS,
+    SelfImprovementProposal, ValidatorSet, DEFAULT_MIN_VALIDATOR_BOND, DEFAULT_PROBATION_EPOCHS,
+    MAX_REPUTATION_BPS,
 };
 use arkhe_test_utils::TestDeviceIdentity;
 use ed25519_dalek::SigningKey;
@@ -216,11 +217,24 @@ fn make_f5_validator_swarm(
     (validator_set, keys)
 }
 
+fn enroll_f5_bonded_validators(bft: &mut BftConsensusSimulator, keys: &[(String, SigningKey)]) {
+    for (_, signing_key) in keys {
+        let pubkey = signing_key.verifying_key().to_bytes();
+        let record = bft
+            .reputation_tracker_mut()
+            .enroll_validator(pubkey, DEFAULT_MIN_VALIDATOR_BOND, 0)
+            .unwrap();
+        record.record_successes(1);
+    }
+}
+
 /// F5 Criterion: 20-node BFT network with 20% byzantine nodes reaches consensus.
 #[test]
 fn test_roadmap_f5_bft_consensus_with_20_percent_byzantine() {
-    let (vset, keys) = make_f5_validator_swarm("arkhe-f5-mainnet", 1, 20, 4);
+    let (vset, keys) =
+        make_f5_validator_swarm("arkhe-f5-mainnet", DEFAULT_PROBATION_EPOCHS, 20, 4);
     let mut bft = BftConsensusSimulator::new(vset.clone()).unwrap();
+    enroll_f5_bonded_validators(&mut bft, &keys);
     let proposal_hash = arkhe_core::hash_blake3(b"protocol_update_v1_0");
 
     for (voter_id, signing_key) in &keys[0..14] {
@@ -265,8 +279,10 @@ fn test_roadmap_f5_bft_consensus_with_20_percent_byzantine() {
 /// duplicate keys, or invalid configs.
 #[test]
 fn test_roadmap_f5_bft_adversarial_hardening() {
-    let (vset, keys) = make_f5_validator_swarm("arkhe-f5-mainnet", 1, 20, 4);
+    let (vset, keys) =
+        make_f5_validator_swarm("arkhe-f5-mainnet", DEFAULT_PROBATION_EPOCHS, 20, 4);
     let mut bft = BftConsensusSimulator::new(vset.clone()).unwrap();
+    enroll_f5_bonded_validators(&mut bft, &keys);
     let proposal_hash = arkhe_core::hash_blake3(b"adversarial_protocol_update");
 
     // 1. Ballot stuffing: 14 identical signed votes from one validator count as 1 vote
@@ -348,7 +364,7 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
     assert!(bft.is_jailed(attacker_id));
     let rep = bft
         .reputation_tracker()
-        .get(attacker_id)
+        .get(&attacker_key.verifying_key().to_bytes())
         .expect("Equivocator should have a reputation record");
     assert_eq!(rep.disputed_inferences(), 1);
     assert!(rep.reputation_bps() < MAX_REPUTATION_BPS);
