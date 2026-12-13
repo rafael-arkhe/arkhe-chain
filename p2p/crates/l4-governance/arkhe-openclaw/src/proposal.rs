@@ -19,7 +19,7 @@ pub enum ProposalVerdict {
     RequiresHumanQuorum,
 }
 
-const PROPOSAL_HASH_DOMAIN: &str = "ARKHE:OPENCLAW:SELF_IMPROVEMENT_PROPOSAL:v1";
+pub const PROPOSAL_HASH_DOMAIN: &str = "ARKHE:OPENCLAW:SELF_IMPROVEMENT_PROPOSAL:v1";
 
 #[derive(Serialize)]
 struct ProposalHashPayload<'a> {

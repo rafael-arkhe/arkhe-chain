@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/release-evidence/m1-third-party-audit.v1.schema.json",
+  "title": "Arkhe M1 / Gate 0 Third-Party Audit Evidence Bundle (v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "authority",
+    "gate",
+    "release_tag",
+    "commit_sha",
+    "ci_run_id",
+    "auditor",
+    "executed_at_utc",
+    "os_arch",
+    "archive",
+    "archive_sha256",
+    "report_path",
+    "report_sha256",
+    "verdicts_checked",
+    "verdicts_passed",
+    "sigstore_verified",
+    "independence_confirmed",
+    "clean_environment_confirmed",
+    "no_private_secrets_confirmed",
+    "signature"
+  ],
+  "properties": {
+    "schema": {
+      "const": "arkhe-evidence-m1-audit/v1"
+    },
+    "authority": {
+      "const": false
+    },
+    "gate": {
+      "const": "M1"
+    },
+    "release_tag": {
+      "type": "string",
+      "minLength": 1
+    },
+    "commit_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "ci_run_id": {
+      "type": "string",
+      "pattern": "^[0-9]+$"
+    },
+    "auditor": {
+      "type": "string",
+      "minLength": 3
+    },
+    "executed_at_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "os_arch": {
+      "type": "string",
+      "minLength": 3
+    },
+    "archive": {
+      "type": "string",
+      "pattern": "^arkhe-verify-gate0-.+\\.zip$"
+    },
+    "archive_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "report_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "report_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "verdicts_checked": {
+      "const": 9
+    },
+    "verdicts_passed": {
+      "const": 9
+    },
+    "sigstore_verified": {
+      "const": true
+    },
+    "independence_confirmed": {
+      "const": true
+    },
+    "clean_environment_confirmed": {
+      "const": true
+    },
+    "no_private_secrets_confirmed": {
+      "const": true
+    },
+    "signature": {
+      "$ref": "./signature-envelope.v1.schema.json"
+    }
+  }
+}

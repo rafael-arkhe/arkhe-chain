@@ -602,15 +602,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 reason: "policy requires review routing".into(),
             };
         }
-        self.authorize_admitted_inner(
-            intent,
-            worker,
-            policy,
-            evidence,
-            metrics,
-            None,
-        )
-        .await
+        self.authorize_admitted_inner(intent, worker, policy, evidence, metrics, None)
+            .await
     }
 
     /// Authorize an admitted proposal after evaluating an AGI constitutional/RSI invariant
@@ -723,13 +716,25 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 _ => return reject("human review attestation not admitted"),
             }
         }
-        self.authorize_admitted_inner(
-            intent,
-            worker,
-            policy,
-            evidence,
-            metrics,
-            Some(now),
+        self.authorize_admitted_inner(intent, worker, policy, evidence, metrics, Some(now))
+            .await
+    }
+
+    /// Explicit metrics-bearing alias for `authorize_routed_admitted`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn authorize_routed_admitted_with_metrics<E: arkhe_core::evidence::EvidenceReader>(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        decision: &arkhe_core::review::ReviewDecision,
+        human: Option<&arkhe_core::review::HumanReviewEvidence>,
+        now: i64,
+        metrics: &agi_gate::AgiAuthorizationMetrics,
+    ) -> AuthorizationDecision {
+        self.authorize_routed_admitted(
+            intent, worker, policy, evidence, decision, human, now, metrics,
         )
         .await
     }
@@ -1046,3 +1051,146 @@ pub mod kill_switch_model;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_sqlite;
 pub mod wasm_verifier;
+
+#[cfg(test)]
+mod agi_gate_containment_tests {
+    use super::*;
+    use arkhe_core::{
+        evidence::{EvidenceEnvelope, EvidenceReader},
+        review::{ReviewDecision, ReviewVerdict},
+        work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType},
+        worker::CognitiveOperation,
+    };
+    use arkhe_governance::EvidenceKindRequirement;
+
+    struct AlwaysAllowPolicy;
+
+    impl PolicyResolver for AlwaysAllowPolicy {
+        fn resolve(&self, _: &WorkIntent, _: &PolicyBinding) -> PolicyVerdict {
+            PolicyVerdict::Allow
+        }
+
+        fn required_worker_evidence(
+            &self,
+            _: &WorkIntent,
+            _: &PolicyBinding,
+        ) -> Option<EvidenceKindRequirement> {
+            Some(EvidenceKindRequirement {
+                allowed_modules: vec!["worker-mod".into()],
+                allowed_operations: vec![CognitiveOperation::Analyze],
+            })
+        }
+    }
+
+    struct EmptyEvidence;
+
+    #[async_trait::async_trait]
+    impl EvidenceReader for EmptyEvidence {
+        async fn get(&self, _: Digest32) -> Result<Option<EvidenceEnvelope>, String> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn containment_gate_failed_closed_agi_gate_rejects_admitted_and_routed_calls() {
+        let gate = ContainmentGate::with_agi_gate(
+            AlwaysAllowPolicy,
+            AgiGateBinding::FailedClosed("missing lean4 artifact".into()),
+        );
+        let source = Digest32::blake3(b"test:source", b"1");
+        let params = Digest32::blake3(b"test:params", b"1");
+        let worker = WorkerExecutionRecord {
+            classification: None,
+            operation: Some(CognitiveOperation::Analyze),
+            module_id: "worker-mod".into(),
+            module_version: "1.0.0".into(),
+            input_digest: source,
+            output_digest: params,
+            evidence_refs: vec![source],
+            confidence_bps: Some(9500),
+            uncertainty_note: None,
+            execution_id: "exec-1".into(),
+        };
+        let policy = PolicyBinding {
+            policy_id: "pol-1".into(),
+            version: 1,
+            policy_digest: Digest32::blake3(b"test:pol", b"1"),
+        };
+        let decision = ReviewDecision {
+            verdict: ReviewVerdict::AutoAccept,
+            reasons: vec![],
+            review_policy_digest: policy.policy_digest,
+        };
+        let intent = WorkIntent {
+            intent_type: WorkIntentType::Publish,
+            requested_by: "agent-1".into(),
+            request_identity: RequestIdentity::new(b"req-agi-gate-test"),
+            target: Digest32::blake3(b"test:target", b"1"),
+            parameters_digest: params,
+            claimed_created_at: 100,
+            context_refs: vec![],
+            context: vec![
+                ContextEntry {
+                    kind: ContextKind::SourceReport,
+                    hash: source,
+                },
+                ContextEntry {
+                    kind: ContextKind::AnalysisRecord,
+                    hash: worker.digest(),
+                },
+                ContextEntry {
+                    kind: ContextKind::ReviewDecision,
+                    hash: decision.digest(),
+                },
+            ],
+        };
+        let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker);
+
+        let d1 = gate
+            .authorize_admitted(&intent, &worker, &policy, &EmptyEvidence)
+            .await;
+        assert!(matches!(d1, AuthorizationDecision::Reject { .. }));
+
+        let d2 = gate
+            .authorize_admitted_with_metrics(&intent, &worker, &policy, &EmptyEvidence, &metrics)
+            .await;
+        assert!(
+            matches!(d2, AuthorizationDecision::Reject { ref reason } if reason.contains("AGI formal gate rejected")),
+            "expected AGI formal gate rejection, got {d2:?}"
+        );
+
+        let d3 = gate
+            .authorize_routed_admitted(
+                &intent,
+                &worker,
+                &policy,
+                &EmptyEvidence,
+                &decision,
+                None,
+                100,
+                &metrics,
+            )
+            .await;
+        assert!(
+            matches!(d3, AuthorizationDecision::Reject { ref reason } if reason.contains("AGI formal gate rejected")),
+            "expected AGI formal gate rejection on routed path, got {d3:?}"
+        );
+
+        let d4 = gate
+            .authorize_routed_admitted_with_metrics(
+                &intent,
+                &worker,
+                &policy,
+                &EmptyEvidence,
+                &decision,
+                None,
+                100,
+                &metrics,
+            )
+            .await;
+        assert!(
+            matches!(d4, AuthorizationDecision::Reject { ref reason } if reason.contains("AGI formal gate rejected")),
+            "expected AGI formal gate rejection on routed_with_metrics path, got {d4:?}"
+        );
+    }
+}

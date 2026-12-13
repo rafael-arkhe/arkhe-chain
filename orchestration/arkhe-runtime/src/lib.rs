@@ -11,8 +11,7 @@ use arkhe_core::{
 use arkhe_governance::{PolicyBinding, PolicyResolver};
 use arkhe_kernel::{
     broker::{AsyncCapabilityExecutor, AsyncDispatchJournal, Reservation},
-    classify, AuthorizationDecision, Classification, ContainmentGate,
-    GateDecision,
+    classify, AuthorizationDecision, Classification, ContainmentGate, GateDecision,
 };
 use arkhe_verify_core::pipeline_receipt::{
     AgiPipelineReceiptBundle, EXECUTION_RECEIPT_ENVELOPE_DOMAIN, KIND_COGNITIVE_PROPOSAL,
@@ -346,7 +345,6 @@ impl<R: PolicyResolver> Runtime<R> {
         X: AsyncCapabilityExecutor,
     {
         // Layer 1: Bounded cognitive proposal (never holds execution authority).
-        let _telemetry_for_metrics = telemetry.clone();
         let evaluation = self
             .evaluate_cognitive_proposal_async(bridge, intent.clone(), telemetry, policy.clone())
             .await;
