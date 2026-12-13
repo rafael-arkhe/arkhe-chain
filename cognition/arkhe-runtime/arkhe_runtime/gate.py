@@ -413,6 +413,132 @@ class MetacognitiveGate:
     def ledger(self) -> tuple[LedgerEntry, ...]:
         return tuple(self._ledger)
 
+    def capture_state(self) -> dict[str, Any]:
+        """Captura o estado mutável de linhagem do gate sem expor ou alterar _policy (MG-6)."""
+        return {
+            "active_model_hash": self._active_model_hash,
+            "cumulative_delta_norm": float(self._cumulative_delta_norm),
+            "consumed_proposal_ids": sorted(self._consumed_proposal_ids),
+            "superseded_hashes": sorted(self._superseded_hashes),
+            "approved_transitions": [
+                [before, after] for before, after in sorted(self._approved_transitions)
+            ],
+            "ledger": [
+                {
+                    "sequence": int(entry.sequence),
+                    "proposal_id": entry.proposal_id,
+                    "target_scope": entry.target_scope,
+                    "model_hash_before": entry.model_hash_before,
+                    "model_hash_after": entry.model_hash_after,
+                    "recomputed_delta_norm": (
+                        None
+                        if entry.recomputed_delta_norm is None
+                        else float(entry.recomputed_delta_norm)
+                    ),
+                    "approved": bool(entry.approved),
+                    "status": entry.status,
+                    "proof_hash": entry.proof_hash,
+                }
+                for entry in self._ledger
+            ],
+        }
+
+    def restore_state(self, state: Mapping[str, Any]) -> None:
+        """Restaura o estado mutável de linhagem do gate preservando _policy imutável (MG-6)."""
+        if not isinstance(state, Mapping):
+            raise TypeError("state deve ser um mapeamento")
+        if "policy" in state or "_policy" in state:
+            raise AttributeError(
+                "Política de MetacognitiveGate é imutável após inicialização (MG-6)"
+            )
+
+        active_hash = state["active_model_hash"]
+        if active_hash is not None and (
+            not isinstance(active_hash, str) or not active_hash.strip()
+        ):
+            raise ValueError("active_model_hash inválido no estado restaurado")
+
+        cumulative_raw = state["cumulative_delta_norm"]
+        if not _is_valid_non_negative_metric(cumulative_raw):
+            raise ValueError("cumulative_delta_norm inválido no estado restaurado")
+        cumulative_delta_norm = float(cumulative_raw)
+
+        raw_consumed = state["consumed_proposal_ids"]
+        if isinstance(raw_consumed, (str, bytes)) or not isinstance(raw_consumed, Iterable):
+            raise ValueError("consumed_proposal_ids inválido no estado restaurado")
+        consumed_proposal_ids: set[str] = set()
+        for pid in raw_consumed:
+            if not isinstance(pid, str) or not pid:
+                raise ValueError("proposal_id inválido em consumed_proposal_ids")
+            consumed_proposal_ids.add(pid)
+
+        raw_superseded = state["superseded_hashes"]
+        if isinstance(raw_superseded, (str, bytes)) or not isinstance(raw_superseded, Iterable):
+            raise ValueError("superseded_hashes inválido no estado restaurado")
+        superseded_hashes: set[str] = set()
+        for h in raw_superseded:
+            if not isinstance(h, str) or not h:
+                raise ValueError("hash inválido em superseded_hashes")
+            superseded_hashes.add(h)
+
+        raw_transitions = state["approved_transitions"]
+        if isinstance(raw_transitions, (str, bytes)) or not isinstance(raw_transitions, Iterable):
+            raise ValueError("approved_transitions inválido no estado restaurado")
+        approved_transitions: set[tuple[str, str]] = set()
+        for pair in raw_transitions:
+            if (
+                isinstance(pair, (str, bytes))
+                or not isinstance(pair, (list, tuple))
+                or len(pair) != 2
+                or not isinstance(pair[0], str)
+                or not isinstance(pair[1], str)
+            ):
+                raise ValueError("transição inválida em approved_transitions")
+            approved_transitions.add((pair[0], pair[1]))
+
+        raw_ledger = state["ledger"]
+        if isinstance(raw_ledger, (str, bytes)) or not isinstance(raw_ledger, Iterable):
+            raise ValueError("ledger inválido no estado restaurado")
+        restored_ledger: list[LedgerEntry] = []
+        for item in raw_ledger:
+            if isinstance(item, LedgerEntry):
+                restored_ledger.append(item)
+                continue
+            if not isinstance(item, Mapping):
+                raise ValueError("entrada inválida no ledger restaurado")
+            seq = item["sequence"]
+            if isinstance(seq, bool) or not isinstance(seq, int):
+                raise ValueError("sequence inválido no ledger restaurado")
+            recomputed = item["recomputed_delta_norm"]
+            if recomputed is not None:
+                if not _is_valid_non_negative_metric(recomputed):
+                    raise ValueError("recomputed_delta_norm inválido no ledger restaurado")
+                recomputed = float(recomputed)
+            if not isinstance(item["approved"], bool):
+                raise ValueError("approved inválido no ledger restaurado")
+            if not isinstance(item["status"], str) or not isinstance(item["proof_hash"], str):
+                raise ValueError("status/proof_hash inválido no ledger restaurado")
+            restored_ledger.append(
+                LedgerEntry(
+                    sequence=seq,
+                    proposal_id=item["proposal_id"],
+                    target_scope=item["target_scope"],
+                    model_hash_before=item["model_hash_before"],
+                    model_hash_after=item["model_hash_after"],
+                    recomputed_delta_norm=recomputed,
+                    approved=item["approved"],
+                    status=item["status"],
+                    proof_hash=item["proof_hash"],
+                )
+            )
+
+        object.__setattr__(self, "_active_model_hash", active_hash)
+        object.__setattr__(self, "_cumulative_delta_norm", cumulative_delta_norm)
+        object.__setattr__(self, "_consumed_proposal_ids", consumed_proposal_ids)
+        object.__setattr__(self, "_superseded_hashes", superseded_hashes)
+        object.__setattr__(self, "_approved_transitions", approved_transitions)
+        object.__setattr__(self, "_ledger", restored_ledger)
+
     def _proposal_snapshot(self, proposal: Any) -> dict[str, Any]:
         if not isinstance(proposal, SelfImprovementProposal):
             return {"invalid_proposal": _canonicalize(proposal)}

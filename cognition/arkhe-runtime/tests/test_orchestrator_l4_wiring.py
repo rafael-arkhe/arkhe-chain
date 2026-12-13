@@ -189,3 +189,113 @@ def test_broker_service_surfaces_readonly_l4_gate_and_blocks_action_on_halt():
         service.shutdown()
         thread.join(timeout=2)
         service.server_close()
+
+
+def test_evaluate_l4_gate_readonly_fails_closed_on_kill_switch_halt_latch_and_inconsistent_signal():
+    cycle = AgenticCognitiveCycle()
+    decision = cycle.decide(NOMINAL, mutate=False)
+
+    # Baseline passes
+    assert cycle.evaluate_l4_gate_readonly(decision)["allowed"] is True
+
+    # 1. rollback_manager is None -> fail closed halt
+    saved_rm = cycle.rollback_manager
+    cycle.rollback_manager = None  # type: ignore[assignment]
+    res_none = cycle.evaluate_l4_gate_readonly(decision)
+    assert res_none["allowed"] is False
+    assert res_none["action"] == "halt"
+    cycle.rollback_manager = saved_rm
+
+    # 2. Persisted L2 kill switch engaged -> fail closed halt (and step() halts too)
+    cycle.rollback_manager._backend.engage_kill_switch("test-op", "split_brain")
+    res_ks = cycle.evaluate_l4_gate_readonly(decision)
+    assert res_ks["allowed"] is False
+    assert res_ks["action"] == "halt"
+    step_ks = cycle.step(NOMINAL)
+    assert step_ks["halted"] is True
+    assert step_ks["l4_gate"]["action"] == "halt"
+
+    # 3. Inconsistent InterruptSignal (requires_interrupt=False, suggested_action="halt") -> halt
+    class _InconsistentAuthority(InterruptAuthority):
+        def analyze_profile(self, profile):
+            return InterruptSignal(
+                requires_interrupt=False,
+                reason="contradictory signal",
+                suggested_action="halt",
+            )
+
+    cycle_inc = AgenticCognitiveCycle(interrupt_authority=_InconsistentAuthority())
+    dec_inc = cycle_inc.decide(NOMINAL, mutate=False)
+    res_inc = cycle_inc.evaluate_l4_gate_readonly(dec_inc)
+    assert res_inc["allowed"] is False
+    assert res_inc["action"] == "halt"
+
+    # 4. L4 halt in step() latches _halted and blocks subsequent step() and readonly calls until cleared
+    cycle_latch = AgenticCognitiveCycle()
+    halt_step = cycle_latch.step(
+        NOMINAL,
+        metacognitive_profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.FAIL,
+            error_recovery=VerificationOutcome.FAIL,
+        ),
+    )
+    assert halt_step["halted"] is True
+    assert halt_step["l4_gate"]["action"] == "halt"
+    assert cycle_latch._halted is True
+    assert cycle_latch._halt_reason is not None
+
+    dec_latch = cycle_latch.decide(NOMINAL, mutate=False)
+    ro_latched = cycle_latch.evaluate_l4_gate_readonly(dec_latch)
+    assert ro_latched["allowed"] is False
+    assert ro_latched["action"] == "halt"
+
+    next_step_blocked = cycle_latch.step(NOMINAL)
+    assert next_step_blocked["halted"] is True
+    assert next_step_blocked["l4_gate"]["action"] == "halt"
+
+    # Clearing the latch restores normal operation
+    cycle_latch.clear_halt()
+    assert cycle_latch._halted is False
+    assert cycle_latch.evaluate_l4_gate_readonly(dec_latch)["allowed"] is True
+    resumed = cycle_latch.step(NOMINAL)
+    assert resumed["halted"] is False
+    assert resumed["l4_gate"]["allowed"] is True
+
+
+def test_step_exception_after_projector_update_rolls_back_projector_gate_lineage(monkeypatch):
+    cycle = AgenticCognitiveCycle()
+
+    # Run an initial valid step so projector and projector.gate have non-trivial lineage
+    first = cycle.step(NOMINAL)
+    assert first["halted"] is False
+    assert first["lifelong"]["applied"] is True
+
+    hash_before = cycle.projector.gate.active_model_hash
+    cum_before = cycle.projector.gate.cumulative_delta_norm
+    ledger_len_before = len(cycle.projector.gate.ledger)
+    w1_before = cycle.projector.W1.copy()
+
+    # Inject a crash right after projector.propose_and_apply (inside projector.note_anchor)
+    orig_note_anchor = cycle.projector.note_anchor
+
+    def _boom(_anchor):
+        raise RuntimeError("injected crash after projector.propose_and_apply")
+
+    monkeypatch.setattr(cycle.projector, "note_anchor", _boom)
+    crashed = cycle.step(NOMINAL)
+    assert crashed["halted"] is True
+    assert crashed["l4_gate"]["restored_checkpoint_id"] is not None
+
+    # Both projector weights and projector.gate lineage must be rolled back
+    assert np.array_equal(cycle.projector.W1, w1_before)
+    assert cycle.projector.gate.active_model_hash == hash_before
+    assert cycle.projector.gate.cumulative_delta_norm == cum_before
+    assert len(cycle.projector.gate.ledger) == ledger_len_before
+
+    # Restore note_anchor and verify the next valid step applies weight updates normally
+    monkeypatch.setattr(cycle.projector, "note_anchor", orig_note_anchor)
+    recovered = cycle.step(NOMINAL)
+    assert recovered["halted"] is False
+    assert recovered["l4_gate"]["allowed"] is True
+    assert recovered["lifelong"]["applied"] is True
+    assert cycle.projector.gate.active_model_hash != hash_before
