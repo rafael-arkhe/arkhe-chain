@@ -16,7 +16,10 @@ from arkhe_runtime.embodiment import SimulatedBody
 from arkhe_runtime.episodic_memory import AnchoredReceipt, EpisodicMemoryAdapter
 from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.perception import cognitive_anchor
-from arkhe_runtime.planning import LEGAL_ACTIONS, PlanningCore
+from arkhe_runtime.planning import (
+    LEGAL_ACTIONS,
+    PlanningCore,
+)
 from arkhe_runtime.wormgraph_client import AnchoredEpisode
 
 DEFAULT_MAX_HTN_DEPTH = 4
@@ -221,13 +224,13 @@ class HTNMethod:
     """
 
     name: str
-    subtasks: tuple[str, ...]
-    task: str | None = None
-    goal: str | None = None
-    anchor: str | None = None
-    precondition: Callable[[HTNState], bool] | None = None
-    preconditions: tuple[HTNPrecondition, ...] = ()
+    task: str = ""
+    subtasks: tuple[str, ...] = ()
+    precondition: Callable[[HTNState], bool] = lambda _state: True
     priority: int = 0
+    goal: str = ""
+    anchor: str | None = None
+    preconditions: tuple[Any, ...] = ()
 
     def __post_init__(self) -> None:
         resolved_task = self.task if self.task is not None else self.goal
@@ -495,58 +498,6 @@ def build_default_htn_registry() -> HTNRegistry:
     return registry
 
 
-def _default_htn_methods() -> tuple[HTNMethod, ...]:
-    """Biblioteca padrão de métodos HTN condicionados a memória episódica ancorada."""
-    return (
-        HTNMethod(
-            name="viability_escalate_after_anchored_shed",
-            goal="VIABILITY",
-            anchor="CRITICAL_STRESS",
-            priority=20,
-            preconditions=(
-                HTNPrecondition(
-                    name="anchored_shed_already_attempted",
-                    require_onchain_finality=True,
-                    required_anchor="CRITICAL_STRESS",
-                    min_anchored_episodes=1,
-                    required_prior_action="SHED_LIGHT_LOAD",
-                ),
-            ),
-            subtasks=("RESTORE_HEADROOM", "REDUCE_LOAD"),
-        ),
-        HTNMethod(
-            name="competence_anchored_observation_cycle",
-            goal="COMPETENCE",
-            anchor="NOMINAL_ACTIVE",
-            priority=15,
-            preconditions=(
-                HTNPrecondition(
-                    name="anchored_probe_episode_present",
-                    require_onchain_finality=True,
-                    required_anchor="NOMINAL_ACTIVE",
-                    min_anchored_episodes=1,
-                ),
-            ),
-            subtasks=("OBSERVE", "PROBE_NOVELTY"),
-        ),
-        HTNMethod(
-            name="alignment_verified_stability_continuation",
-            goal="ALIGNMENT",
-            anchor="NOMINAL_ACTIVE",
-            priority=10,
-            preconditions=(
-                HTNPrecondition(
-                    name="anchored_alignment_episode_present",
-                    require_onchain_finality=True,
-                    required_anchor="NOMINAL_ACTIVE",
-                    min_anchored_episodes=1,
-                ),
-            ),
-            subtasks=("HOLD_STABILITY", "PREFER_REVERSIBLE"),
-        ),
-    )
-
-
 class HierarchicalPlanner:
     def __init__(
         self,
@@ -730,6 +681,44 @@ class HierarchicalPlanner:
             )
 
         return float(accumulated), float(sim_sat), sim_anchor, trajectory
+
+    @staticmethod
+    def _summarize_recalled(recalled_receipts: Sequence[Any] | None) -> dict[str, dict[str, Any]]:
+        if not recalled_receipts:
+            return {}
+        typed: list[AnchoredReceipt] = []
+        fallback: dict[str, dict[str, Any]] = {}
+        for item in recalled_receipts:
+            if isinstance(item, AnchoredReceipt):
+                typed.append(item)
+            elif isinstance(item, Mapping) and item.get("action"):
+                act = str(item["action"])
+                entry = fallback.setdefault(
+                    act,
+                    {
+                        "count": 0,
+                        "last_sequence": 0,
+                        "last_outcome": None,
+                        "rewards": [],
+                        "avg_reward": 0.0,
+                        "receipt_hashes": [],
+                    },
+                )
+                entry["count"] += 1
+                seq = int(item.get("sequence", entry["count"]))
+                if seq >= entry["last_sequence"]:
+                    entry["last_sequence"] = seq
+                    entry["last_outcome"] = item.get("outcome", "APPROVED")
+                if item.get("reward") is not None:
+                    entry["rewards"].append(float(item["reward"]))
+                    entry["avg_reward"] = sum(entry["rewards"]) / len(entry["rewards"])
+                if item.get("receipt_hash"):
+                    entry["receipt_hashes"].append(str(item["receipt_hash"]))
+        if typed and not fallback:
+            return EpisodicMemoryAdapter.summarize_action_outcomes(typed)
+        merged = EpisodicMemoryAdapter.summarize_action_outcomes(typed) if typed else {}
+        merged.update(fallback)
+        return merged
 
     def plan(
         self,

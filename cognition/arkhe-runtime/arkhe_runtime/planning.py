@@ -311,9 +311,7 @@ class PlanningCore:
             spec = self._spec_by_name.get(action["name"])
             weight = spec.receipt_utility_weight if spec is not None else 15.0
             receipt_adj = compute_receipt_utility_adjustment(
-                action["name"],
-                recalled_receipts,
-                weight=weight,
+                action["name"], recalled_receipts, weight=weight
             )
             expected, immediate, rollout_utilities = self._rollout_utility(
                 action,
@@ -323,6 +321,10 @@ class PlanningCore:
                 discount=effective_discount,
                 transition_model=transition_model,
                 action_embeddings=action_embeddings,
+            )
+            receipt_adj = compute_receipt_utility_adjustment(
+                action["name"],
+                recalled_receipts,
             )
             plans.append(
                 {

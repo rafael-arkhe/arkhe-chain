@@ -65,6 +65,18 @@ MAX_INLINE_WEIGHT_BYTES = 1024 * 1024  # 1 MiB threshold before chunked IPC uplo
 WEIGHT_CHUNK_RAW_BYTES = 512 * 1024  # 512 KiB raw -> 1 MiB hex (< 4 MiB MAX_IPC_FRAME_BYTES)
 
 
+@runtime_checkable
+class AuthorityProvider(Protocol):
+    """Protocolo explícito de autoridade para avaliação de promoção e emissão de GateDecisionLease."""
+
+    @property
+    def pinned_sidecar_pubkey_hex(self) -> str: ...
+
+    def evaluate_promotion(
+        self, proposal: SelfImprovementProposal
+    ) -> tuple[dict[str, Any], dict[str, Any]]: ...
+
+
 class AuthorityVerificationError(RuntimeError):
     """Erro fail-closed quando a autoridade Rust está indisponível ou o lease Ed25519 é inválido."""
 
@@ -570,6 +582,18 @@ class GatePolicy:
                 raise ValueError(f"escopo proibido ou inválido na política: {scope!r}")
         object.__setattr__(self, "allowed_scopes", normalized_scopes)
 
+        if isinstance(self.verification_stages, str) or not isinstance(
+            self.verification_stages, Iterable
+        ):
+            raise ValueError("verification_stages deve ser uma coleção de nomes de estágios")
+        normalized_stages = tuple(self.verification_stages)
+        if not normalized_stages:
+            raise ValueError("verification_stages não pode ser vazio")
+        for stage_name in normalized_stages:
+            if not isinstance(stage_name, str) or not stage_name.strip():
+                raise ValueError(f"nome de estágio inválido na política: {stage_name!r}")
+        object.__setattr__(self, "verification_stages", normalized_stages)
+
     def to_canonical_dict(self) -> dict[str, Any]:
         return {
             "allow_unverified_forgetting_for_lab": self.allow_unverified_forgetting_for_lab,
@@ -581,6 +605,7 @@ class GatePolicy:
             "max_forgetting_tolerance": self.max_forgetting_tolerance,
             "profile": self.profile.value,
             "require_evaluator_receipt": self.require_evaluator_receipt,
+            "verification_stages": list(self.verification_stages),
         }
 
 
@@ -758,13 +783,24 @@ class SelfImprovementProposal:
         )
 
 
-class MetacognitiveGate:
-    """Cliente fino fail-closed do gate metacognitivo apoiado pelo núcleo Rust PyO3 e autoridade Rust.
+@dataclass
+class VerificationContext:
+    """Contexto tipado compartilhado entre os estágios de verificação do gate."""
 
-    Não possui autoridade independente de aprovação em Python: qualquer decisão
-    ``approved=True`` exige um ``GateDecisionLease`` assinado em Ed25519 pela
-    autoridade Rust ``governance-sidecar`` e verificado contra a chave pública fixada.
-    """
+    proposal: Any
+    declared_delta_norm: float | None = None
+    declared_budget_ratio: float | None = None
+    declared_forgetting_estimate: float | None = None
+    recomputed_delta_norm: float | None = None
+    model_hash_before: str | None = None
+    model_hash_after: str | None = None
+    verified_receipt: EvaluationReceipt | None = None
+    verified_forgetting_estimate: float | None = None
+    receipt_hash: str | None = None
+    benchmark_suite_digest: str | None = None
+    verified_lease: dict[str, Any] | None = None
+    effective_delta_norm: float | None = None
+    effective_model_hash_after: str | None = None
 
     def __init__(
         self,
@@ -784,13 +820,13 @@ class MetacognitiveGate:
         sidecar_timeout_secs: float = DEFAULT_SIDECAR_TIMEOUT_SECS,
         sidecar_gate_id: str | None = None,
         profile: GateProfile = GateProfile.PRODUCTION,
+        trusted_evaluator_pubkeys: Iterable[str] | None = None,
+        revoked_evaluator_pubkeys: Iterable[str] | None = None,
+        evaluator_key_registry: EvaluatorKeyRegistry | None = None,
+        require_evaluator_receipt: bool | None = None,
         forgetting_probe: Callable[[Any, Any], float] | None = None,
         forgetting_attestation_key: bytes | bytearray | memoryview | None = None,
         allow_unverified_forgetting_for_lab: bool = False,
-        require_evaluator_receipt: bool | None = None,
-        evaluator_key_registry: EvaluatorKeyRegistry | None = None,
-        trusted_evaluator_pubkeys: Iterable[str] | None = None,
-        revoked_evaluator_pubkeys: Iterable[str] | None = None,
     ):
         # Valida limiares e escopos via núcleo canônico Rust (PyO3).
         _rust_gate.GatePolicy(
@@ -873,6 +909,7 @@ class MetacognitiveGate:
             raise ValueError("forgetting_attestation_key deve ser bytes não vazio")
 
         object.__setattr__(self, "_policy", policy)
+        object.__setattr__(self, "_stages", normalized_stages)
         object.__setattr__(self, "_evaluator_key_registry", registry)
         object.__setattr__(self, "_authority_client", resolved_client)
         object.__setattr__(self, "_sidecar_client", sidecar_client)
@@ -895,6 +932,133 @@ class MetacognitiveGate:
             bool(allow_unverified_forgetting_for_lab),
         )
         object.__setattr__(self, "_initialized", True)
+
+    @classmethod
+    def production(
+        cls,
+        max_delta_norm: float = 5.0,
+        max_budget_ratio: float = 0.8,
+        max_forgetting_tolerance: float = 0.15,
+        *,
+        max_cumulative_delta_norm: float = 10.0,
+        allowed_scopes: Iterable[str] | None = None,
+        delta_tolerance: float = 1e-6,
+        initial_weights: Any = None,
+        initial_model_hash: str | None = None,
+        trusted_evaluator_pubkeys: Iterable[str] | None = None,
+        revoked_evaluator_pubkeys: Iterable[str] | None = None,
+        evaluator_key_registry: EvaluatorKeyRegistry | None = None,
+        forgetting_probe: Callable[[Any, Any], float] | None = None,
+        forgetting_attestation_key: bytes | bytearray | memoryview | None = None,
+        authority_client: RustAuthorityClient | None = None,
+        sidecar_socket_path: str | os.PathLike[str] | None = None,
+        pinned_sidecar_pubkey_hex: str | None = None,
+        runtime_id: str = "arkhe-runtime",
+        sidecar_timeout_secs: float = DEFAULT_SIDECAR_TIMEOUT_SECS,
+        sidecar_gate_id: str | None = None,
+    ) -> MetacognitiveGate:
+        """Constrói o gate completo de produção com todos os seis estágios obrigatórios."""
+        return cls(
+            max_delta_norm=max_delta_norm,
+            max_budget_ratio=max_budget_ratio,
+            max_forgetting_tolerance=max_forgetting_tolerance,
+            max_cumulative_delta_norm=max_cumulative_delta_norm,
+            allowed_scopes=allowed_scopes,
+            delta_tolerance=delta_tolerance,
+            initial_weights=initial_weights,
+            initial_model_hash=initial_model_hash,
+            trusted_evaluator_pubkeys=trusted_evaluator_pubkeys,
+            revoked_evaluator_pubkeys=revoked_evaluator_pubkeys,
+            evaluator_key_registry=evaluator_key_registry,
+            forgetting_probe=forgetting_probe,
+            forgetting_attestation_key=forgetting_attestation_key,
+            authority_client=authority_client,
+            sidecar_socket_path=sidecar_socket_path,
+            pinned_sidecar_pubkey_hex=pinned_sidecar_pubkey_hex,
+            runtime_id=runtime_id,
+            sidecar_timeout_secs=sidecar_timeout_secs,
+            sidecar_gate_id=sidecar_gate_id,
+            stages=PRODUCTION_STAGES,
+        )
+
+    @classmethod
+    def with_isolated_evaluator(
+        cls,
+        max_delta_norm: float = 5.0,
+        max_budget_ratio: float = 0.8,
+        max_forgetting_tolerance: float = 0.15,
+        *,
+        max_cumulative_delta_norm: float = 10.0,
+        allowed_scopes: Iterable[str] | None = None,
+        delta_tolerance: float = 1e-6,
+        initial_weights: Any = None,
+        initial_model_hash: str | None = None,
+        trusted_evaluator_pubkeys: Iterable[str] | None = None,
+        revoked_evaluator_pubkeys: Iterable[str] | None = None,
+        evaluator_key_registry: EvaluatorKeyRegistry | None = None,
+        forgetting_probe: Callable[[Any, Any], float] | None = None,
+        forgetting_attestation_key: bytes | bytearray | memoryview | None = None,
+    ) -> MetacognitiveGate:
+        """Constrói gate com avaliação isolada por recibo Ed25519 (omite RustAuthorityLeaseStage)."""
+        return cls(
+            max_delta_norm=max_delta_norm,
+            max_budget_ratio=max_budget_ratio,
+            max_forgetting_tolerance=max_forgetting_tolerance,
+            max_cumulative_delta_norm=max_cumulative_delta_norm,
+            allowed_scopes=allowed_scopes,
+            delta_tolerance=delta_tolerance,
+            initial_weights=initial_weights,
+            initial_model_hash=initial_model_hash,
+            trusted_evaluator_pubkeys=trusted_evaluator_pubkeys,
+            revoked_evaluator_pubkeys=revoked_evaluator_pubkeys,
+            evaluator_key_registry=evaluator_key_registry,
+            forgetting_probe=forgetting_probe,
+            forgetting_attestation_key=forgetting_attestation_key,
+            stages=ISOLATED_EVALUATOR_STAGES,
+        )
+
+    @classmethod
+    def local_embedded(
+        cls,
+        max_delta_norm: float = 5.0,
+        max_budget_ratio: float = 0.8,
+        max_forgetting_tolerance: float = 0.15,
+        *,
+        max_cumulative_delta_norm: float = 10.0,
+        allowed_scopes: Iterable[str] | None = None,
+        delta_tolerance: float = 1e-6,
+        initial_weights: Any = None,
+        initial_model_hash: str | None = None,
+        forgetting_probe: Callable[[Any, Any], float] | None = None,
+        forgetting_attestation_key: bytes | bytearray | memoryview | None = None,
+        allow_unverified_forgetting_for_lab: bool = False,
+        authority_client: RustAuthorityClient | None = None,
+    ) -> MetacognitiveGate:
+        """Constrói gate local embutido (MG-1..MG-7 + esquecimento verificado).
+
+        Omite ``EvaluatorReceiptStage`` e ``RustAuthorityLeaseStage`` em loops locais;
+        quando ``authority_client`` é fornecido explicitamente, inclui ``RustAuthorityLeaseStage``.
+        """
+        stages: tuple[VerificationStage, ...] = (
+            LOCAL_EMBEDDED_STAGES + (RustAuthorityLeaseStage(),)
+            if authority_client is not None
+            else LOCAL_EMBEDDED_STAGES
+        )
+        return cls(
+            max_delta_norm=max_delta_norm,
+            max_budget_ratio=max_budget_ratio,
+            max_forgetting_tolerance=max_forgetting_tolerance,
+            max_cumulative_delta_norm=max_cumulative_delta_norm,
+            allowed_scopes=allowed_scopes,
+            delta_tolerance=delta_tolerance,
+            initial_weights=initial_weights,
+            initial_model_hash=initial_model_hash,
+            forgetting_probe=forgetting_probe,
+            forgetting_attestation_key=forgetting_attestation_key,
+            allow_unverified_forgetting_for_lab=allow_unverified_forgetting_for_lab,
+            authority_client=authority_client,
+            stages=stages,
+        )
 
     def __setattr__(self, name: str, value: Any) -> None:
         if getattr(self, "_initialized", False):
@@ -1285,282 +1449,23 @@ class MetacognitiveGate:
         return entry
 
     def evaluate_proposal(self, proposal: SelfImprovementProposal) -> GateDecision:
-        """Avalia proposta em modo fail-closed aplicando MG-1 a MG-7."""
+        """Avalia proposta em modo fail-closed executando a pipeline imutável de estágios."""
         if self._sidecar_client is not None:
             return self._sidecar_client.evaluate_proposal(proposal)
         try:
-            if not isinstance(proposal, SelfImprovementProposal):
-                return self._finalize(
-                    proposal,
-                    approved=False,
-                    status="REJECTED_INVALID_METRICS",
-                    recomputed_delta_norm=None,
-                    model_hash_before=None,
-                    model_hash_after=None,
-                )
-
-            if not isinstance(proposal.proposal_id, str) or not proposal.proposal_id.strip():
-                return self._finalize(
-                    proposal,
-                    approved=False,
-                    status="REJECTED_INVALID_METRICS",
-                    recomputed_delta_norm=None,
-                    model_hash_before=None,
-                    model_hash_after=None,
-                )
-
-            # MG-2: validação estrita de escalares finitos e não negativos.
-            if not (
-                _is_valid_non_negative_metric(proposal.delta_norm)
-                and _is_valid_non_negative_metric(proposal.budget_ratio)
-                and _is_valid_non_negative_metric(proposal.forgetting_estimate)
-            ):
-                return self._finalize(
-                    proposal,
-                    approved=False,
-                    status="REJECTED_INVALID_METRICS",
-                    recomputed_delta_norm=None,
-                    model_hash_before=None,
-                    model_hash_after=None,
-                )
-
-            declared_delta = float(proposal.delta_norm)
-            declared_budget_ratio = float(proposal.budget_ratio)
-            declared_forgetting = float(proposal.forgetting_estimate)
-
-            # MG-6: validação de escopo e bloqueio de automodificação de autoridade/gate.
-            scope = proposal.target_scope
-            if (
-                not isinstance(scope, str)
-                or _is_forbidden_scope(scope)
-                or _targets_protected_authority(scope)
-                or _targets_protected_authority(proposal.proposal_id)
-                or scope not in self._policy.allowed_scopes
-            ):
-                return self._finalize(
-                    proposal,
-                    approved=False,
-                    status=REJECTED_AUTHORITY_VIOLATION,
-                    recomputed_delta_norm=None,
-                    model_hash_before=None,
-                    model_hash_after=None,
-                )
-
-            # MG-5: bloqueio de replay de proposal_id já consumido.
-            if proposal.proposal_id in self._consumed_proposal_ids:
-                return self._finalize(
-                    proposal,
-                    approved=False,
-                    status="REJECTED_APPROVAL_REPLAY",
-                    recomputed_delta_norm=None,
-                    model_hash_before=proposal.model_hash_before
-                    if isinstance(proposal.model_hash_before, str)
-                    else None,
-                    model_hash_after=None,
-                )
-
-            # MG-1 e MG-2: exigência de pesos reais e validação de elementos finitos.
-            if proposal.weights_before is None or proposal.weights_after is None:
-                return self._finalize(
-                    proposal,
-                    approved=False,
-                    status="REJECTED_FALSIFIED_METRICS",
-                    recomputed_delta_norm=None,
-                    model_hash_before=proposal.model_hash_before
-                    if isinstance(proposal.model_hash_before, str)
-                    else None,
-                    model_hash_after=None,
-                )
-
-            try:
-                before_vec, after_vec = _extract_aligned_weight_vectors(
-                    proposal.weights_before,
-                    proposal.weights_after,
-                )
-            except LookupError:
-                return self._finalize(
-                    proposal,
-                    approved=False,
-                    status="REJECTED_FALSIFIED_METRICS",
-                    recomputed_delta_norm=None,
-                    model_hash_before=proposal.model_hash_before
-                    if isinstance(proposal.model_hash_before, str)
-                    else None,
-                    model_hash_after=None,
-                )
-            except ValueError:
-                return self._finalize(
-                    proposal,
-                    approved=False,
-                    status="REJECTED_INVALID_METRICS",
-                    recomputed_delta_norm=None,
-                    model_hash_before=proposal.model_hash_before
-                    if isinstance(proposal.model_hash_before, str)
-                    else None,
-                    model_hash_after=None,
-                )
-
-            recomputed_delta = float(np.linalg.norm(after_vec - before_vec))
-            if not _is_valid_non_negative_metric(recomputed_delta):
-                return self._finalize(
-                    proposal,
-                    approved=False,
-                    status="REJECTED_INVALID_METRICS",
-                    recomputed_delta_norm=None,
-                    model_hash_before=None,
-                    model_hash_after=None,
-                )
-
-            if not math.isclose(
-                recomputed_delta,
-                declared_delta,
-                rel_tol=self._policy.delta_tolerance,
-                abs_tol=self._policy.delta_tolerance,
-            ):
-                return self._finalize(
-                    proposal,
-                    approved=False,
-                    status="REJECTED_FALSIFIED_METRICS",
-                    recomputed_delta_norm=recomputed_delta,
-                    model_hash_before=proposal.model_hash_before
-                    if isinstance(proposal.model_hash_before, str)
-                    else None,
-                    model_hash_after=None,
-                )
-
-            # MG-4 e MG-5: hashes canônicos de pesos e vínculo ao predecessor ativo.
-            computed_hash_before = compute_weights_hash(proposal.weights_before)
-            computed_hash_after = compute_weights_hash(proposal.weights_after)
-
-            declared_hash_before = proposal.model_hash_before
-            if not isinstance(declared_hash_before, str) or not declared_hash_before.strip():
-                return self._finalize(
-                    proposal,
-                    approved=False,
-                    status="REJECTED_STALE_PREDECESSOR",
-                    recomputed_delta_norm=recomputed_delta,
-                    model_hash_before=None,
-                    model_hash_after=computed_hash_after,
-                )
-
-            if declared_hash_before in self._superseded_hashes:
-                return self._finalize(
-                    proposal,
-                    approved=False,
-                    status="REJECTED_APPROVAL_REPLAY",
-                    recomputed_delta_norm=recomputed_delta,
-                    model_hash_before=declared_hash_before,
-                    model_hash_after=computed_hash_after,
-                )
-
-            if (
-                computed_hash_before != computed_hash_after
-                and (computed_hash_before, computed_hash_after) in self._approved_transitions
-            ):
-                return self._finalize(
-                    proposal,
-                    approved=False,
-                    status="REJECTED_APPROVAL_REPLAY",
-                    recomputed_delta_norm=recomputed_delta,
-                    model_hash_before=declared_hash_before,
-                    model_hash_after=computed_hash_after,
-                )
-
-            if declared_hash_before != computed_hash_before:
-                return self._finalize(
-                    proposal,
-                    approved=False,
-                    status="REJECTED_STALE_PREDECESSOR",
-                    recomputed_delta_norm=recomputed_delta,
-                    model_hash_before=declared_hash_before,
-                    model_hash_after=computed_hash_after,
-                )
-
-            if (
-                self._active_model_hash is not None
-                and declared_hash_before != self._active_model_hash
-            ):
-                return self._finalize(
-                    proposal,
-                    approved=False,
-                    status="REJECTED_STALE_PREDECESSOR",
-                    recomputed_delta_norm=recomputed_delta,
-                    model_hash_before=declared_hash_before,
-                    model_hash_after=computed_hash_after,
-                )
-
-            # Contenção individual de delta_norm (MG-3) antes da verificação do recibo do avaliador.
-            if recomputed_delta > self._policy.max_delta_norm:
-                return self._finalize(
-                    proposal,
-                    approved=False,
-                    status="REJECTED_DELTA_NORM_VIOLATION",
-                    recomputed_delta_norm=recomputed_delta,
-                    model_hash_before=computed_hash_before,
-                    model_hash_after=computed_hash_after,
-                )
-
-            receipt_hash: str | None = None
-            benchmark_suite_digest: str | None = None
-            verified_receipt_forgetting: float | None = None
-            if self._policy.require_evaluator_receipt:
-                if proposal.evaluation_receipt is None:
+            ctx = VerificationContext(proposal=proposal)
+            for stage in self._stages:
+                rejection = stage.verify(self, ctx)
+                if rejection is not None:
                     return self._finalize(
                         proposal,
                         approved=False,
-                        status="REJECTED_MISSING_EVALUATOR_RECEIPT",
-                        recomputed_delta_norm=recomputed_delta,
-                        model_hash_before=computed_hash_before,
-                        model_hash_after=computed_hash_after,
-                    )
-                try:
-                    verified_receipt = verify_evaluation_receipt(
-                        proposal.evaluation_receipt,
-                        key_registry=self._evaluator_key_registry,
-                        expected_checkpoint_digest=computed_hash_after,
-                        expected_parent_digest=computed_hash_before,
-                    )
-                except EvaluationReceiptError as exc:
-                    if exc.reason in {
-                        "empty_trusted_evaluator_keys",
-                        "untrusted_evaluator_key",
-                        "revoked_evaluator_key",
-                    }:
-                        err_status = "REJECTED_UNTRUSTED_EVALUATOR"
-                    elif exc.reason in {
-                        "checkpoint_digest_mismatch",
-                        "parent_digest_mismatch",
-                    }:
-                        err_status = "REJECTED_RECEIPT_DIGEST_MISMATCH"
-                    else:
-                        err_status = "REJECTED_INVALID_EVALUATOR_RECEIPT"
-                    return self._finalize(
-                        proposal,
-                        approved=False,
-                        status=err_status,
-                        recomputed_delta_norm=recomputed_delta,
-                        model_hash_before=computed_hash_before,
-                        model_hash_after=computed_hash_after,
-                    )
-
-                receipt_hash = verified_receipt.receipt_hash()
-                benchmark_suite_digest = verified_receipt.benchmark_suite_digest
-
-                if not math.isclose(
-                    verified_receipt.delta_norm,
-                    recomputed_delta,
-                    rel_tol=self._policy.delta_tolerance,
-                    abs_tol=max(self._policy.delta_tolerance, 1e-5),
-                ):
-                    return self._finalize(
-                        proposal,
-                        approved=False,
-                        status="REJECTED_FALSIFIED_METRICS",
-                        recomputed_delta_norm=recomputed_delta,
-                        model_hash_before=computed_hash_before,
-                        model_hash_after=computed_hash_after,
-                        receipt_hash=receipt_hash,
-                        benchmark_suite_digest=benchmark_suite_digest,
+                        status=rejection.status,
+                        recomputed_delta_norm=rejection.recomputed_delta_norm,
+                        model_hash_before=rejection.model_hash_before,
+                        model_hash_after=rejection.model_hash_after,
+                        receipt_hash=rejection.receipt_hash,
+                        benchmark_suite_digest=rejection.benchmark_suite_digest,
                     )
 
                 # Usa métricas medidas independentemente pelo avaliador e rejeita spoofing.
@@ -1732,12 +1637,14 @@ class MetacognitiveGate:
 
             rust_delta = metrics.get("recomputed_delta_norm")
             effective_delta = (
-                float(rust_delta) if _is_valid_non_negative_metric(rust_delta) else recomputed_delta
+                ctx.effective_delta_norm
+                if ctx.effective_delta_norm is not None
+                else ctx.recomputed_delta_norm
             )
-            rust_hash_after = (
-                str(metrics["model_hash_after"])
-                if isinstance(metrics.get("model_hash_after"), str) and metrics["model_hash_after"]
-                else computed_hash_after
+            effective_hash_after = (
+                ctx.effective_model_hash_after
+                if ctx.effective_model_hash_after is not None
+                else ctx.model_hash_after
             )
             rust_status = str(metrics.get("status") or "REJECTED_BY_AUTHORITY")
             decision_obj = lease.get("decision") if isinstance(lease, Mapping) else None
@@ -1778,12 +1685,12 @@ class MetacognitiveGate:
                 approved=True,
                 status="AUTHORIZED_FOR_INTEGRATION",
                 recomputed_delta_norm=effective_delta,
-                model_hash_before=computed_hash_before,
-                model_hash_after=rust_hash_after,
+                model_hash_before=ctx.model_hash_before,
+                model_hash_after=effective_hash_after,
                 record_proposal_id=True,
-                receipt_hash=receipt_hash,
-                benchmark_suite_digest=benchmark_suite_digest,
-                lease=verified_lease,
+                receipt_hash=ctx.receipt_hash,
+                benchmark_suite_digest=ctx.benchmark_suite_digest,
+                lease=ctx.verified_lease,
             )
         except Exception:
             return self._finalize(

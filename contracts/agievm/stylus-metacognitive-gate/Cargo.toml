@@ -5,8 +5,7 @@ edition = "2021"
 license = "Apache-2.0 OR MIT"
 description = "Contrato Arbitrum Stylus unificado para verificação Ed25519 e MetacognitiveGate em ponto fixo."
 
-# Workspace isolado: nenhuma dependência de arkhe-core ou membros do workspace raiz.
-[workspace]
+# Pacote isolado (excluído do workspace raiz): nenhuma dependência de arkhe-core ou membros do workspace raiz.
 
 [dependencies]
 alloy-primitives = { version = "1", default-features = false }
