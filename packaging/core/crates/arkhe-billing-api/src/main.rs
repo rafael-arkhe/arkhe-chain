@@ -1,9 +1,11 @@
 use arkhe_billing_api::{
-    router, BillingAppState, BillingMetrics, HttpStripeClient, MeterSyncWorker,
+    load_required_stripe_prices, router, BillingAppState, BillingMetrics, HttpStripeClient,
+    MeterEventConsumer, MeterSyncWorker,
 };
 use arkhe_platform::{
-    commercial_plans, load_caller_auth_key, BillingLedger, KmsKeyRing, OidcConfig, RevocationList,
-    StripeBillingConfig, TenantRateLimiter,
+    commercial_plans, load_caller_auth_key, BillingEventBroker, BillingLedger, KmsKeyRing,
+    NatsJetStreamBroker, OidcConfig, RevocationList, StripeBillingConfig, TenantRateLimiter,
+    DEFAULT_METER_CONSUMER_GROUP,
 };
 use clap::{Parser, Subcommand};
 use sqlx::postgres::PgPoolOptions;
@@ -114,14 +116,13 @@ async fn main() -> anyhow::Result<()> {
                     .filter(|s| !s.is_empty())
                     .collect();
 
+            let (starter_price_id, pro_price_id, enterprise_price_id) =
+                load_required_stripe_prices()?;
             let plans = commercial_plans(
                 &stripe_config.currency,
-                std::env::var("ARKHE_STRIPE_PRICE_STARTER")
-                    .unwrap_or_else(|_| "price_arkhe_starter".into()),
-                std::env::var("ARKHE_STRIPE_PRICE_PRO")
-                    .unwrap_or_else(|_| "price_arkhe_pro".into()),
-                std::env::var("ARKHE_STRIPE_PRICE_ENTERPRISE")
-                    .unwrap_or_else(|_| "price_arkhe_enterprise".into()),
+                starter_price_id,
+                pro_price_id,
+                enterprise_price_id,
             );
 
             let ledger = Arc::new(BillingLedger::new());
@@ -130,6 +131,16 @@ async fn main() -> anyhow::Result<()> {
                 Some(Arc::new(RevocationList::new()))
             } else {
                 None
+            };
+
+            let broker: Option<Arc<dyn BillingEventBroker>> = match std::env::var("ARKHE_BROKER_URL")
+            {
+                Ok(url) if !url.trim().is_empty() => {
+                    let nats = NatsJetStreamBroker::connect(url.trim()).await?;
+                    tracing::info!(broker_url = %url.trim(), "connected to NATS JetStream broker");
+                    Some(Arc::new(nats))
+                }
+                _ => None,
             };
 
             let sync_interval_secs: u64 = std::env::var("ARKHE_BILLING_SYNC_INTERVAL_SECS")
@@ -145,6 +156,23 @@ async fn main() -> anyhow::Result<()> {
                 stripe_client.clone(),
                 metrics.clone(),
             );
+            let consumer_handle = if let Some(b) = &broker {
+                let consumer_group = std::env::var("ARKHE_BROKER_CONSUMER_GROUP")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| DEFAULT_METER_CONSUMER_GROUP.to_string());
+                let consumer = MeterEventConsumer::new(
+                    Arc::clone(b),
+                    pool.clone(),
+                    ledger.clone(),
+                    worker.clone(),
+                    metrics.clone(),
+                )
+                .with_consumer_group(consumer_group);
+                Some(consumer.spawn_background_loop(shutdown_rx.clone()))
+            } else {
+                None
+            };
             let worker_handle = worker
                 .spawn_background_loop(Duration::from_secs(sync_interval_secs.max(1)), shutdown_rx);
 
@@ -158,6 +186,7 @@ async fn main() -> anyhow::Result<()> {
                 stripe_config,
                 stripe_client,
                 ledger,
+                broker,
                 plans,
                 allowed_redirect_origins,
                 metrics,
@@ -180,6 +209,9 @@ async fn main() -> anyhow::Result<()> {
                 let _ = shutdown_tx.send(true);
             })
             .await?;
+            if let Some(h) = consumer_handle {
+                let _ = h.await;
+            }
             let _ = worker_handle.await;
             if let Some(guard) = telemetry {
                 let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;

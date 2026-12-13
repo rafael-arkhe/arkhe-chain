@@ -154,6 +154,35 @@ pub async fn persist_webhook_atomically(
     Ok(true)
 }
 
+/// Insert a consumed `billing_meter_events` row idempotently under PostgreSQL RLS
+/// (`SET LOCAL app.tenant_id`). Returns `Ok(true)` if inserted, `Ok(false)` on duplicate
+/// `(tenant_id, idempotency_key)`.
+pub async fn insert_meter_event_rls(
+    pool: &PgPool,
+    event: &LedgerMeterEvent,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = begin_tenant_tx(pool, &event.tenant_id).await?;
+    let units_i64 = i64::try_from(event.units).unwrap_or(1);
+    let inserted = sqlx::query(
+        "INSERT INTO billing_meter_events (
+             tenant_id, seat, idempotency_key, receipt_id, overall, units, recorded_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
+         RETURNING id",
+    )
+    .bind(&event.tenant_id)
+    .bind(&event.seat)
+    .bind(&event.idempotency_key)
+    .bind(&event.receipt_id)
+    .bind(&event.overall)
+    .bind(units_i64)
+    .bind(event.recorded_at)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(inserted.is_some())
+}
+
 /// Fetch unsent `billing_meter_events` rows for a single tenant under PostgreSQL RLS.
 pub async fn fetch_unsent_meter_events_for_tenant(
     pool: &PgPool,

@@ -87,6 +87,7 @@ async fn billing_api_metrics_emit_http_counters_histograms_and_unmatched_fallbac
         },
         stripe_client: Arc::new(StubStripeClient),
         ledger: Arc::new(BillingLedger::new()),
+        broker: None,
         plans: vec![],
         allowed_redirect_origins: vec![],
         metrics: Arc::new(BillingMetrics::default()),

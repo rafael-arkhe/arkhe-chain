@@ -17,6 +17,7 @@ REQUIRED_MANIFESTS = [
     "billing-networkpolicy.yaml",
     "ingress-tls-waf.yaml",
     "networkpolicy.yaml",
+    "nats-jetstream.yaml",
     "postgres-ha.yaml",
     "monitoring.yaml",
 ]
@@ -64,6 +65,8 @@ def main() -> int:
         "ARKHE_OIDC_CONFIG",
         "ARKHE_KMS_KEYRING",
         "ARKHE_RATE_LIMIT_CAPACITY",
+        "ARKHE_BROKER_URL",
+        "ARKHE_BROKER_OUTAGE_POLICY",
     ]:
         if token not in deployment:
             errors.append(f"deployment.yaml missing required setting: {token}")
@@ -73,15 +76,18 @@ def main() -> int:
         "ARKHE_STRIPE_ACCOUNT_ID",
         "ARKHE_STRIPE_WEBHOOK_SECRET",
         "arkhe-stripe-billing",
+        "ARKHE_BILLING_LEDGER",
     ]:
         if forbidden in deployment:
             errors.append(
-                f"deployment.yaml (arkhe-verify-api) must not mount Stripe secret/env: {forbidden}"
+                f"deployment.yaml (arkhe-verify-api) must not mount Stripe/billing secret/env: {forbidden}"
             )
 
     netpol = (CLOUD_DIR / "networkpolicy.yaml").read_text(encoding="utf-8")
     if "port: 443" in netpol:
         errors.append("networkpolicy.yaml (arkhe-verify-api) must not allow port 443 egress")
+    if "port: 4222" not in netpol or "app: arkhe-nats" not in netpol:
+        errors.append("networkpolicy.yaml (arkhe-verify-api) must allow port 4222 egress to arkhe-nats")
 
     billing_deploy = (CLOUD_DIR / "billing-deployment.yaml").read_text(encoding="utf-8")
     for token in [
@@ -97,15 +103,24 @@ def main() -> int:
         "ARKHE_STRIPE_SECRET_KEY",
         "ARKHE_STRIPE_ACCOUNT_ID",
         "ARKHE_STRIPE_WEBHOOK_SECRET",
+        "ARKHE_STRIPE_PRICE_STARTER",
+        "ARKHE_STRIPE_PRICE_PRO",
+        "ARKHE_STRIPE_PRICE_ENTERPRISE",
+        "ARKHE_BROKER_URL",
         "ARKHE_BILLING_ALLOWED_ORIGINS",
     ]:
         if token not in billing_deploy:
             errors.append(f"billing-deployment.yaml missing required setting: {token}")
 
     billing_netpol = (CLOUD_DIR / "billing-networkpolicy.yaml").read_text(encoding="utf-8")
-    for token in ["app: arkhe-billing-api", "port: 5432", "port: 443"]:
+    for token in ["app: arkhe-billing-api", "port: 5432", "port: 4222", "app: arkhe-nats", "port: 443"]:
         if token not in billing_netpol:
             errors.append(f"billing-networkpolicy.yaml missing required setting: {token}")
+
+    nats = (CLOUD_DIR / "nats-jetstream.yaml").read_text(encoding="utf-8")
+    for token in ["--jetstream", "port: 4222", "name: arkhe-nats", "readOnlyRootFilesystem: true"]:
+        if token not in nats:
+            errors.append(f"nats-jetstream.yaml missing required setting: {token}")
 
     ingress = (CLOUD_DIR / "ingress-tls-waf.yaml").read_text(encoding="utf-8")
     for token in [

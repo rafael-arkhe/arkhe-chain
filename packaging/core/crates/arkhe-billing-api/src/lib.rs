@@ -13,11 +13,13 @@
 //!   validated against a strict origin allowlist.
 //! - Payment card details are NEVER accepted or persisted.
 
+pub mod consumer;
 pub mod db;
 pub mod stripe_client;
 pub mod telemetry;
 pub mod worker;
 
+pub use consumer::MeterEventConsumer;
 pub use stripe_client::{
     CreateCheckoutRequest, CreatePortalRequest, HttpStripeClient, StripeApiError, StripeClient,
     StripeSessionResponse,
@@ -25,8 +27,9 @@ pub use stripe_client::{
 pub use worker::{MeterSyncWorker, RetryPolicy, SyncPassReport};
 
 use arkhe_platform::{
-    BillingLedger, CallerAuthKey, CommercialPlan, KmsKeyRing, OidcConfig, RevocationList,
-    StripeBillingConfig, StripeWebhookEvent, TenantRateLimiter,
+    BillingEventBroker, BillingLedger, CallerAuthKey, CommercialPlan, EntitlementUpdateEvent,
+    KmsKeyRing, OidcConfig, RevocationList, StripeBillingConfig, StripeBillingWebhookEvent,
+    TenantRateLimiter, WebhookApplyOutcome,
 };
 use axum::body::Bytes;
 use axum::extract::{MatchedPath, Request, State};
@@ -201,6 +204,10 @@ pub struct BillingMetrics {
     pub meter_sync_flushed: AtomicU64,
     pub meter_sync_retries: AtomicU64,
     pub meter_sync_failed: AtomicU64,
+    pub meter_events_consumed: AtomicU64,
+    pub meter_events_persisted: AtomicU64,
+    pub entitlement_updates_published: AtomicU64,
+    pub entitlement_publish_failed: AtomicU64,
     pub http: HttpMetrics,
 }
 
@@ -228,7 +235,15 @@ impl BillingMetrics {
              # TYPE arkhe_billing_meter_sync_total counter\n\
              arkhe_billing_meter_sync_total{{outcome=\"flushed\"}} {}\n\
              arkhe_billing_meter_sync_total{{outcome=\"retried\"}} {}\n\
-             arkhe_billing_meter_sync_total{{outcome=\"failed\"}} {}\n",
+             arkhe_billing_meter_sync_total{{outcome=\"failed\"}} {}\n\
+             # HELP arkhe_billing_meter_consumed_total Broker meter events consumed and persisted.\n\
+             # TYPE arkhe_billing_meter_consumed_total counter\n\
+             arkhe_billing_meter_consumed_total{{outcome=\"consumed\"}} {}\n\
+             arkhe_billing_meter_consumed_total{{outcome=\"persisted\"}} {}\n\
+             # HELP arkhe_billing_entitlement_broadcasts_total Entitlement updates published to broker.\n\
+             # TYPE arkhe_billing_entitlement_broadcasts_total counter\n\
+             arkhe_billing_entitlement_broadcasts_total{{outcome=\"published\"}} {}\n\
+             arkhe_billing_entitlement_broadcasts_total{{outcome=\"failed\"}} {}\n",
             self.checkout_sessions_created.load(Ordering::Relaxed),
             self.portal_sessions_created.load(Ordering::Relaxed),
             self.webhook_accepted.load(Ordering::Relaxed),
@@ -239,8 +254,52 @@ impl BillingMetrics {
             self.meter_sync_flushed.load(Ordering::Relaxed),
             self.meter_sync_retries.load(Ordering::Relaxed),
             self.meter_sync_failed.load(Ordering::Relaxed),
+            self.meter_events_consumed.load(Ordering::Relaxed),
+            self.meter_events_persisted.load(Ordering::Relaxed),
+            self.entitlement_updates_published.load(Ordering::Relaxed),
+            self.entitlement_publish_failed.load(Ordering::Relaxed),
         ) + &self.http.render_prometheus()
     }
+}
+
+const PLACEHOLDER_STRIPE_PRICES: &[&str] = &[
+    "price_arkhe_starter",
+    "price_arkhe_pro",
+    "price_arkhe_enterprise",
+    "price_starter",
+    "price_pro",
+    "price_enterprise",
+    "price_placeholder",
+    "price_changeme",
+];
+
+/// Validate that a configured Stripe Price ID is non-empty, starts with `price_`,
+/// and is not a placeholder value.
+pub fn validate_stripe_price_id(var_name: &str, raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("{var_name} must be set and non-empty");
+    }
+    if !trimmed.starts_with("price_") || trimmed.len() <= "price_".len() {
+        anyhow::bail!("{var_name} must be a valid Stripe price ID starting with 'price_'");
+    }
+    if PLACEHOLDER_STRIPE_PRICES.contains(&trimmed) {
+        anyhow::bail!("{var_name} cannot use placeholder value '{trimmed}'");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Strictly load and validate `ARKHE_STRIPE_PRICE_{STARTER,PRO,ENTERPRISE}` from environment.
+pub fn load_required_stripe_prices() -> anyhow::Result<(String, String, String)> {
+    let read_var = |name: &str| -> anyhow::Result<String> {
+        let val = std::env::var(name)
+            .map_err(|_| anyhow::anyhow!("{name} is required and cannot fall back to placeholders"))?;
+        validate_stripe_price_id(name, &val)
+    };
+    let starter = read_var("ARKHE_STRIPE_PRICE_STARTER")?;
+    let pro = read_var("ARKHE_STRIPE_PRICE_PRO")?;
+    let enterprise = read_var("ARKHE_STRIPE_PRICE_ENTERPRISE")?;
+    Ok((starter, pro, enterprise))
 }
 
 /// Shared application state for `arkhe-billing-api`.
@@ -255,6 +314,7 @@ pub struct BillingAppState {
     pub stripe_config: StripeBillingConfig,
     pub stripe_client: Arc<dyn StripeClient>,
     pub ledger: Arc<BillingLedger>,
+    pub broker: Option<Arc<dyn BillingEventBroker>>,
     pub plans: Vec<CommercialPlan>,
     pub allowed_redirect_origins: Vec<String>,
     pub metrics: Arc<BillingMetrics>,
@@ -537,12 +597,22 @@ async fn readyz(State(state): State<BillingAppState>) -> axum::response::Respons
                 .into_response();
         }
     }
+    if let Some(broker) = &state.broker {
+        if broker.health_check().await.is_err() {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"ready": false, "broker": "unavailable"})),
+            )
+                .into_response();
+        }
+    }
     (
         StatusCode::OK,
         Json(json!({
             "ready": true,
             "service": "arkhe-billing-api",
-            "postgres": if state.pool.is_some() { "ready" } else { "absent" }
+            "postgres": if state.pool.is_some() { "ready" } else { "absent" },
+            "broker": if state.broker.is_some() { "ready" } else { "absent" }
         })),
     )
         .into_response()
@@ -946,7 +1016,22 @@ async fn stripe_webhook_http(
             .into_response();
     }
 
-    let event: StripeWebhookEvent = match serde_json::from_slice(&body) {
+    let raw_json: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            state
+                .metrics
+                .webhook_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("invalid stripe webhook JSON: {err}")})),
+            )
+                .into_response();
+        }
+    };
+
+    let event = match StripeBillingWebhookEvent::parse(&raw_json) {
         Ok(ev) => ev,
         Err(err) => {
             state
@@ -961,8 +1046,8 @@ async fn stripe_webhook_http(
         }
     };
 
-    let settled_invoice = match state.ledger.apply_webhook(&event, &state.stripe_config) {
-        Ok(inv) => inv,
+    let outcome = match state.ledger.apply_billing_webhook(&event, &state.stripe_config) {
+        Ok(o) => o,
         Err(err) => {
             state
                 .metrics
@@ -976,20 +1061,36 @@ async fn stripe_webhook_http(
         }
     };
 
-    let resolved_tenant = if !event.data.tenant_id.trim().is_empty() {
-        Some(event.data.tenant_id.clone())
-    } else {
-        state
-            .ledger
-            .list_accounts()
-            .into_iter()
-            .find(|a| a.stripe_customer_id == event.data.stripe_customer_id)
-            .map(|a| a.tenant_id)
+    let (settled_invoice, updated_account, is_replayed) = match outcome {
+        WebhookApplyOutcome::Invoice(inv) => (Some(inv), None, false),
+        WebhookApplyOutcome::Account(acc) => (None, Some(acc), false),
+        WebhookApplyOutcome::Replayed { invoice, account } => (invoice, account, true),
     };
 
-    let updated_account = resolved_tenant
-        .as_deref()
-        .and_then(|tid| state.ledger.get_account(tid));
+    if is_replayed {
+        state
+            .metrics
+            .webhook_replayed
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "received": true,
+                "replayed": true,
+                "event_id": event.id,
+                "invoice": settled_invoice,
+                "account": updated_account,
+            })),
+        )
+            .into_response();
+    }
+
+    let resolved_tenant = updated_account
+        .as_ref()
+        .map(|a| a.tenant_id.clone())
+        .or_else(|| settled_invoice.as_ref().map(|i| i.tenant_id.clone()))
+        .or_else(|| event.tenant_id().map(str::to_string))
+        .or_else(|| state.ledger.tenant_for_customer(event.stripe_customer_id()));
 
     if let (Some(pool), Some(tid)) = (&state.pool, &resolved_tenant) {
         let payload_sha256 = hex::encode(Sha256::digest(&body));
@@ -1031,6 +1132,31 @@ async fn stripe_webhook_http(
                     Json(json!({"error": "failed to persist webhook state"})),
                 )
                     .into_response();
+            }
+        }
+    }
+
+    // Broadcast entitlement state change to all arkhe-provenance-mcp verification pods.
+    if let (Some(broker), Some(acc)) = (&state.broker, &updated_account) {
+        let update_event = EntitlementUpdateEvent::from_account(&event.id, acc);
+        match broker.publish_entitlement_update(&update_event).await {
+            Ok(()) => {
+                state
+                    .metrics
+                    .entitlement_updates_published
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) => {
+                state
+                    .metrics
+                    .entitlement_publish_failed
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::error!(
+                    event_id = %event.id,
+                    tenant_id = %acc.tenant_id,
+                    error = %err,
+                    "failed to broadcast entitlement update to event broker"
+                );
             }
         }
     }
@@ -1207,6 +1333,8 @@ mod tests {
             currency: "USD".into(),
             unit_price_minor: 25,
             webhook_tolerance_seconds: 300,
+            payment_links: Default::default(),
+            customer_portal_url: None,
         };
         BillingAppState {
             pool: None,
@@ -1218,6 +1346,7 @@ mod tests {
             stripe_config,
             stripe_client,
             ledger: Arc::new(BillingLedger::new()),
+            broker: None,
             plans: commercial_plans(
                 "USD",
                 "price_starter".into(),
@@ -1545,6 +1674,8 @@ mod tests {
             currency: "USD".into(),
             unit_price_minor: 25,
             webhook_tolerance_seconds: 300,
+            payment_links: Default::default(),
+            customer_portal_url: None,
         };
         let metrics = Arc::new(BillingMetrics::default());
         let policy = RetryPolicy {
@@ -1663,6 +1794,8 @@ mod tests {
             currency: "USD".into(),
             unit_price_minor: 25,
             webhook_tolerance_seconds: 300,
+            payment_links: Default::default(),
+            customer_portal_url: None,
         };
         let ev = LedgerMeterEvent::new_now(
             "acme".into(),
@@ -1679,5 +1812,213 @@ mod tests {
 
         let second = client.send_meter_event(&payload).await.unwrap();
         assert_eq!(second, "acme:idem-http-1");
+    }
+
+    #[test]
+    fn strict_stripe_price_id_validation_rejects_placeholders_and_invalid_prefixes() {
+        assert!(validate_stripe_price_id("ARKHE_STRIPE_PRICE_STARTER", "").is_err());
+        assert!(validate_stripe_price_id("ARKHE_STRIPE_PRICE_STARTER", "   ").is_err());
+        assert!(validate_stripe_price_id("ARKHE_STRIPE_PRICE_STARTER", "price_").is_err());
+        assert!(validate_stripe_price_id("ARKHE_STRIPE_PRICE_STARTER", "prod_12345").is_err());
+        assert!(validate_stripe_price_id("ARKHE_STRIPE_PRICE_STARTER", "price_arkhe_starter").is_err());
+        assert!(validate_stripe_price_id("ARKHE_STRIPE_PRICE_PRO", "price_arkhe_pro").is_err());
+        assert!(validate_stripe_price_id("ARKHE_STRIPE_PRICE_ENTERPRISE", "price_arkhe_enterprise").is_err());
+        assert!(validate_stripe_price_id("ARKHE_STRIPE_PRICE_PRO", "price_placeholder").is_err());
+        assert_eq!(
+            validate_stripe_price_id("ARKHE_STRIPE_PRICE_STARTER", "price_1Q2w3e4r5t6y7u8i").unwrap(),
+            "price_1Q2w3e4r5t6y7u8i"
+        );
+    }
+
+    #[tokio::test]
+    async fn stripe_data_object_webhooks_broadcast_entitlement_updates_to_all_pods() {
+        use arkhe_platform::{EntitlementCache, EntitlementDecision, InMemoryBroker};
+        use futures_util::StreamExt;
+
+        let broker = Arc::new(InMemoryBroker::new());
+        let mock_stripe = Arc::new(MockStripeClient::default());
+        let mut state = test_state([0x51u8; 32], [0x52u8; 32], mock_stripe);
+        state.broker = Some(broker.clone());
+        let webhook_secret = state.stripe_config.webhook_secret.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router(state)).await.unwrap();
+        });
+
+        // Two independent verification pod subscribers.
+        let mut pod1 = broker.subscribe_entitlement_updates("pod-1").await.unwrap();
+        let mut pod2 = broker.subscribe_entitlement_updates("pod-2").await.unwrap();
+        let cache1 = EntitlementCache::new();
+        let cache2 = EntitlementCache::new();
+
+        let now = now_unix();
+
+        // 1. Real Stripe checkout.session.completed data.object webhook -> active.
+        let chk_body = serde_json::to_vec(&json!({
+            "id": "evt_do_chk_1",
+            "type": "checkout.session.completed",
+            "data": {
+                "object": {
+                    "id": "cs_live_100",
+                    "customer": "cus_do_acme",
+                    "subscription": "sub_do_acme",
+                    "client_reference_id": "acme",
+                    "status": "complete",
+                    "metadata": {
+                        "tenant_id": "acme",
+                        "plan_tier": "pro"
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let sig1 = sign_stripe_webhook_payload(&webhook_secret, now, &chk_body);
+        let (s1, t1) = raw_http(
+            addr,
+            "POST",
+            "/v1/billing/webhooks/stripe",
+            &[("Stripe-Signature", &sig1)],
+            &chk_body,
+        )
+        .await;
+        assert_eq!(s1, 200, "{t1}");
+
+        let msg1_p1 = pod1.next().await.unwrap();
+        let msg1_p2 = pod2.next().await.unwrap();
+        cache1.apply_update(&msg1_p1.payload);
+        cache2.apply_update(&msg1_p2.payload);
+        assert_eq!(
+            cache1.check("acme"),
+            EntitlementDecision::Allowed {
+                plan_tier: "pro".into(),
+                status: "active".into()
+            }
+        );
+        assert_eq!(
+            cache2.check("acme"),
+            EntitlementDecision::Allowed {
+                plan_tier: "pro".into(),
+                status: "active".into()
+            }
+        );
+
+        // 2. Real Stripe customer.subscription.deleted data.object webhook -> canceled.
+        let del_body = serde_json::to_vec(&json!({
+            "id": "evt_do_sub_del_1",
+            "type": "customer.subscription.deleted",
+            "data": {
+                "object": {
+                    "id": "sub_do_acme",
+                    "customer": "cus_do_acme"
+                }
+            }
+        }))
+        .unwrap();
+        let sig2 = sign_stripe_webhook_payload(&webhook_secret, now, &del_body);
+        let (s2, t2) = raw_http(
+            addr,
+            "POST",
+            "/v1/billing/webhooks/stripe",
+            &[("Stripe-Signature", &sig2)],
+            &del_body,
+        )
+        .await;
+        assert_eq!(s2, 200, "{t2}");
+
+        let msg2_p1 = pod1.next().await.unwrap();
+        let msg2_p2 = pod2.next().await.unwrap();
+        cache1.apply_update(&msg2_p1.payload);
+        cache2.apply_update(&msg2_p2.payload);
+        assert_eq!(
+            cache1.check("acme"),
+            EntitlementDecision::Denied {
+                status: "canceled".into()
+            }
+        );
+        assert_eq!(
+            cache2.check("acme"),
+            EntitlementDecision::Denied {
+                status: "canceled".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn meter_consumer_survives_crash_redelivery_and_flushes_idempotently_to_stripe() {
+        use arkhe_platform::{InMemoryBroker, MeterUsageEvent, DEFAULT_METER_CONSUMER_GROUP};
+        use futures_util::StreamExt;
+
+        let broker = Arc::new(InMemoryBroker::new());
+        let mock_stripe = Arc::new(MockStripeClient::default());
+        let ledger = Arc::new(BillingLedger::new());
+        ledger
+            .upsert_account(arkhe_platform::TenantBillingAccount {
+                tenant_id: "acme".into(),
+                stripe_customer_id: "cus_acme_consumer".into(),
+                stripe_subscription_id: Some("sub_acme_consumer".into()),
+                plan_tier: "pro".into(),
+                status: "active".into(),
+                updated_at: chrono::Utc::now(),
+            })
+            .unwrap();
+
+        let ev = MeterUsageEvent::new_now(
+            "acme".into(),
+            "acme-prod".into(),
+            "idem-broker-e2e-1".into(),
+            "ee".repeat(32),
+            "PASS".into(),
+        );
+        broker.publish_meter_event(&ev).await.unwrap();
+
+        // Simulate consumer pod 1 crashing before acking.
+        {
+            let mut s1 = broker
+                .subscribe_meter_events(DEFAULT_METER_CONSUMER_GROUP)
+                .await
+                .unwrap();
+            let _unacked = s1.next().await.unwrap();
+        }
+        assert_eq!(broker.unacked_meter_count(DEFAULT_METER_CONSUMER_GROUP), 1);
+
+        // Consumer pod 2 restarts, processes redelivered message, and flushes to Stripe.
+        let cfg = StripeBillingConfig {
+            stripe_account_id: "acct_test".into(),
+            meter_event_name: "arkhe_verify_units".into(),
+            webhook_secret: "whsec_test".into(),
+            currency: "USD".into(),
+            unit_price_minor: 25,
+            webhook_tolerance_seconds: 300,
+            payment_links: Default::default(),
+            customer_portal_url: None,
+        };
+        let metrics = Arc::new(BillingMetrics::default());
+        let worker = MeterSyncWorker::new(None, ledger.clone(), cfg, mock_stripe.clone(), metrics.clone());
+        let consumer = MeterEventConsumer::new(
+            broker.clone(),
+            None,
+            ledger.clone(),
+            worker.clone(),
+            metrics.clone(),
+        );
+
+        let mut s2 = broker
+            .subscribe_meter_events(DEFAULT_METER_CONSUMER_GROUP)
+            .await
+            .unwrap();
+        let redelivered = s2.next().await.unwrap();
+        assert!(consumer.process_message(redelivered).await.unwrap());
+        assert_eq!(broker.unacked_meter_count(DEFAULT_METER_CONSUMER_GROUP), 0);
+
+        let report1 = worker.flush_once().await;
+        assert_eq!(report1.flushed, 1);
+        assert_eq!(report1.failed, 0);
+
+        // Second flush pass sends zero duplicate charges to Stripe.
+        let report2 = worker.flush_once().await;
+        assert_eq!(report2.flushed, 0);
+        assert_eq!(mock_stripe.meter_calls.lock().unwrap().len(), 1);
     }
 }

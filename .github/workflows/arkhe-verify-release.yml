@@ -59,12 +59,13 @@ jobs:
           cargo clippy --all-targets --locked -- -D warnings
           cargo clippy -p arkhe-flow --features external-signer --all-targets --locked -- -D warnings
           python -B audit_receipt.py fixtures/gate0
+          python -B deploy/cloud/validate_cloud_manifests.py
       - name: Build deterministic release binaries
         working-directory: packaging/core
         env:
           RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/arkhe-src"
         run: |
-          cargo build --locked --release -p arkhe-provenance-mcp -p arkhe-flow -p arkhe-platform -p arkhe-anonymize
+          cargo build --locked --release -p arkhe-provenance-mcp -p arkhe-billing-api -p arkhe-flow -p arkhe-platform -p arkhe-anonymize
       - name: Run Python tamper and SDK smoke checks
         working-directory: packaging/core
         run: |
@@ -95,6 +96,9 @@ jobs:
       oci_image_name: ${{ steps.publish.outputs.oci_image_name }}
       oci_image_ref: ${{ steps.publish.outputs.oci_image_ref }}
       oci_image_digest: ${{ steps.publish.outputs.oci_image_digest }}
+      billing_oci_image_name: ${{ steps.publish_billing.outputs.oci_image_name }}
+      billing_oci_image_ref: ${{ steps.publish_billing.outputs.oci_image_ref }}
+      billing_oci_image_digest: ${{ steps.publish_billing.outputs.oci_image_digest }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -121,6 +125,13 @@ jobs:
           rc=$?
           set -e
           test "$rc" -eq 1
+      - name: Build arkhe-billing-api:local image and run CLI smoke check
+        working-directory: packaging/core
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build -f deploy/Dockerfile.billing -t arkhe-billing-api:local .
+          docker run --rm arkhe-billing-api:local --help
       - name: Smoke test compose internal network with PostgreSQL + seats + caller auth + rosters
         working-directory: packaging/core/deploy
         shell: bash
@@ -187,12 +198,44 @@ jobs:
           echo "oci_image_ref=$OCI_REF" >> "$GITHUB_OUTPUT"
           echo "oci_image_digest=$OCI_DIGEST" >> "$GITHUB_OUTPUT"
           cat packaging/core/dist/oci-image-ref.txt
+      - name: Push arkhe-billing-api to GHCR and record immutable OCI digest
+        id: publish_billing
+        shell: bash
+        env:
+          OWNER: ${{ github.repository_owner }}
+          SHA: ${{ github.sha }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          OWNER_LOWER=$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')
+          REPO="ghcr.io/${OWNER_LOWER}/arkhe-billing-api"
+          SHA_TAG="${REPO}:sha-${GITHUB_SHA::12}"
+          docker tag arkhe-billing-api:local "$SHA_TAG"
+          docker push "$SHA_TAG"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            RELEASE_TAG="${REPO}:${GITHUB_REF#refs/tags/}"
+            docker tag arkhe-billing-api:local "$RELEASE_TAG"
+            docker push "$RELEASE_TAG"
+          fi
+          OCI_REF=$(docker image inspect --format '{{index .RepoDigests 0}}' "$SHA_TAG")
+          OCI_DIGEST="${OCI_REF#*@}"
+          [[ "$OCI_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          mkdir -p packaging/core/dist
+          printf '%s\n' "$OCI_DIGEST" > packaging/core/dist/billing-docker-image-digest.txt
+          printf '%s\n' "$OCI_REF" > packaging/core/dist/billing-oci-image-ref.txt
+          echo "oci_image_name=$REPO" >> "$GITHUB_OUTPUT"
+          echo "oci_image_ref=$OCI_REF" >> "$GITHUB_OUTPUT"
+          echo "oci_image_digest=$OCI_DIGEST" >> "$GITHUB_OUTPUT"
+          cat packaging/core/dist/billing-oci-image-ref.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arkhe-verify-docker-digest
           path: |
             packaging/core/dist/docker-image-digest.txt
             packaging/core/dist/oci-image-ref.txt
+            packaging/core/dist/billing-docker-image-digest.txt
+            packaging/core/dist/billing-oci-image-ref.txt
           retention-days: 30
 
   sign-and-attest-release:
@@ -227,21 +270,26 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p signed-bundle
-          find release-assets -type f \( -name '*.zip' -o -name 'docker-image-digest.txt' -o -name 'oci-image-ref.txt' \) -exec cp {} signed-bundle/ \;
+          find release-assets -type f \( -name '*.zip' -o -name 'docker-image-digest.txt' -o -name 'oci-image-ref.txt' -o -name 'billing-docker-image-digest.txt' -o -name 'billing-oci-image-ref.txt' \) -exec cp {} signed-bundle/ \;
           cd signed-bundle
-          sha256sum *.zip docker-image-digest.txt oci-image-ref.txt | tee RELEASE-SHA256SUMS
+          sha256sum *.zip docker-image-digest.txt oci-image-ref.txt billing-docker-image-digest.txt billing-oci-image-ref.txt | tee RELEASE-SHA256SUMS
           sha256sum --check --strict RELEASE-SHA256SUMS
           IMAGE_REF=$(tr -d '\r\n' < oci-image-ref.txt)
           [[ "$IMAGE_REF" =~ ^ghcr\.io/[a-z0-9._-]+/arkhe-provenance-mcp@sha256:[0-9a-f]{64}$ ]]
+          BILLING_IMAGE_REF=$(tr -d '\r\n' < billing-oci-image-ref.txt)
+          [[ "$BILLING_IMAGE_REF" =~ ^ghcr\.io/[a-z0-9._-]+/arkhe-billing-api@sha256:[0-9a-f]{64}$ ]]
           echo "oci_image_name=${IMAGE_REF%@*}" >> "$GITHUB_OUTPUT"
-      - name: Sign published OCI image digest and RELEASE-SHA256SUMS via keyless Cosign OIDC
+      - name: Sign published OCI image digests and RELEASE-SHA256SUMS via keyless Cosign OIDC
         shell: bash
         run: |
           set -euo pipefail
           IMAGE_REF=$(tr -d '\r\n' < signed-bundle/oci-image-ref.txt)
           [[ "$IMAGE_REF" =~ ^ghcr\.io/[a-z0-9._-]+/arkhe-provenance-mcp@sha256:[0-9a-f]{64}$ ]]
+          BILLING_IMAGE_REF=$(tr -d '\r\n' < signed-bundle/billing-oci-image-ref.txt)
+          [[ "$BILLING_IMAGE_REF" =~ ^ghcr\.io/[a-z0-9._-]+/arkhe-billing-api@sha256:[0-9a-f]{64}$ ]]
           cosign initialize
           cosign sign --yes "$IMAGE_REF"
+          cosign sign --yes "$BILLING_IMAGE_REF"
           cosign sign-blob --yes --new-bundle-format \
             --bundle signed-bundle/RELEASE-SHA256SUMS.sigstore.json \
             signed-bundle/RELEASE-SHA256SUMS
@@ -261,6 +309,13 @@ jobs:
           subject-name: ${{ needs.docker-image.outputs.oci_image_name }}
           subject-digest: ${{ needs.docker-image.outputs.oci_image_digest }}
           push-to-registry: true
+      - name: Attest published billing OCI image digest via SLSA build provenance
+        id: attest_billing_image
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-name: ${{ needs.docker-image.outputs.billing_oci_image_name }}
+          subject-digest: ${{ needs.docker-image.outputs.billing_oci_image_digest }}
+          push-to-registry: true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arkhe-verify-release-attestation
@@ -268,9 +323,11 @@ jobs:
             signed-bundle/RELEASE-SHA256SUMS
             signed-bundle/RELEASE-SHA256SUMS.sigstore.json
             signed-bundle/oci-image-ref.txt
+            signed-bundle/billing-oci-image-ref.txt
             signed-bundle/trusted_root.json
             ${{ steps.attest.outputs.bundle-path }}
             ${{ steps.attest_image.outputs.bundle-path }}
+            ${{ steps.attest_billing_image.outputs.bundle-path }}
           if-no-files-found: error
           retention-days: 30
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -282,6 +339,8 @@ jobs:
             signed-bundle/RELEASE-SHA256SUMS.sigstore.json
             signed-bundle/oci-image-ref.txt
             signed-bundle/docker-image-digest.txt
+            signed-bundle/billing-oci-image-ref.txt
+            signed-bundle/billing-docker-image-digest.txt
             signed-bundle/trusted_root.json
           if-no-files-found: error
           retention-days: 30

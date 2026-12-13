@@ -7,8 +7,9 @@ use crate::stripe_client::{StripeApiError, StripeClient};
 use crate::BillingMetrics;
 use arkhe_platform::{build_stripe_usage_payload, BillingLedger, LedgerMeterEvent, StripeBillingConfig};
 use sqlx::PgPool;
+use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -58,6 +59,7 @@ pub struct MeterSyncWorker {
     pub metrics: Arc<BillingMetrics>,
     pub retry_policy: RetryPolicy,
     pub batch_size: usize,
+    known_tenants: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl MeterSyncWorker {
@@ -76,6 +78,17 @@ impl MeterSyncWorker {
             metrics,
             retry_policy: RetryPolicy::default(),
             batch_size: 100,
+            known_tenants: Arc::new(Mutex::new(BTreeSet::new())),
+        }
+    }
+
+    /// Record a tenant ID discovered via webhook or broker consumption so PostgreSQL
+    /// `billing_meter_events` are flushed even when the in-memory `BillingLedger`
+    /// starts empty after a pod restart.
+    pub fn register_tenant(&self, tenant_id: &str) {
+        if !tenant_id.trim().is_empty() {
+            let mut guard = self.known_tenants.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(tenant_id.to_string());
         }
     }
 
@@ -99,10 +112,23 @@ impl MeterSyncWorker {
                 .await;
         }
 
-        // 2. If PostgreSQL is attached, also flush unsent DB rows per known tenant under RLS.
+        // 2. If PostgreSQL is attached, flush unsent DB rows for all known/discovered tenants under RLS.
         if let Some(pool) = &self.pool {
-            let accounts = self.ledger.list_accounts();
-            for acc in accounts {
+            let mut tenant_ids: BTreeSet<String> = self
+                .ledger
+                .list_accounts()
+                .into_iter()
+                .map(|a| a.tenant_id)
+                .collect();
+            {
+                let guard = self.known_tenants.lock().unwrap_or_else(|e| e.into_inner());
+                tenant_ids.extend(guard.iter().cloned());
+            }
+            for tenant_id in tenant_ids {
+                let Some(acc) = self.resolve_account(&tenant_id).await else {
+                    report.skipped_no_account += 1;
+                    continue;
+                };
                 match db::fetch_unsent_meter_events_for_tenant(
                     pool,
                     &acc.tenant_id,

@@ -56,6 +56,7 @@ fn test_state() -> BillingAppState {
         },
         stripe_client: Arc::new(HttpStripeClient::new("sk_test_mock".into(), None, None).unwrap()),
         ledger: Arc::new(BillingLedger::new()),
+        broker: None,
         plans: commercial_plans("USD", "p1".into(), "p2".into(), "p3".into()),
         allowed_redirect_origins: vec!["https://verify.arkhe.cloud".into()],
         metrics: Arc::new(BillingMetrics::default()),

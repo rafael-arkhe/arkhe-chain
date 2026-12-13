@@ -86,6 +86,23 @@ spec:
                 secretKeyRef:
                   name: arkhe-stripe-billing
                   key: webhook_secret
+            - name: ARKHE_STRIPE_PRICE_STARTER
+              valueFrom:
+                secretKeyRef:
+                  name: arkhe-stripe-billing
+                  key: price_starter
+            - name: ARKHE_STRIPE_PRICE_PRO
+              valueFrom:
+                secretKeyRef:
+                  name: arkhe-stripe-billing
+                  key: price_pro
+            - name: ARKHE_STRIPE_PRICE_ENTERPRISE
+              valueFrom:
+                secretKeyRef:
+                  name: arkhe-stripe-billing
+                  key: price_enterprise
+            - name: ARKHE_BROKER_URL
+              value: "nats://arkhe-nats.arkhe-verify-cloud.svc.cluster.local:4222"
             - name: ARKHE_BILLING_CURRENCY
               value: "USD"
             - name: ARKHE_BILLING_UNIT_PRICE_MINOR
