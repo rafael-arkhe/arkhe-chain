@@ -37,7 +37,7 @@ jobs:
         with:
           dotnet-version: "8.0.x"
       - name: Install wasm-pack
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: wasm-pack@0.14.0
       - name: Install WiX 5.0.2
@@ -92,3 +92,16 @@ jobs:
             dist/Arkhe-0.1.0-windows-x64.sha256.json
           if-no-files-found: error
           retention-days: 30
+
+  attest-windows-msi:
+    name: Checksum & Attest Windows MSI Artifacts
+    needs: windows-msi
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-artifact-attest.yml@bbd41831c9f3aa183146f5fcfcfd2dbbb0067d7c
+    with:
+      artifact_pattern: arkhe-windows-msi-${{ github.run_attempt }}
+      output_artifact_name: arkhe-windows-msi-attested-${{ github.run_attempt }}
