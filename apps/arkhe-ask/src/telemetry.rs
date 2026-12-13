@@ -14,7 +14,31 @@ fn describe_ask_metrics() {
             "arkhe_gate_decisions_total",
             "Citation support gate outcomes, independent of HTTP journal success"
         );
+        metrics::describe_gauge!(
+            "arkhe_outbox_pending_rows",
+            "Number of unrelayed rows currently pending in ask_verified_outbox"
+        );
+        metrics::describe_counter!(
+            "arkhe_outbox_worker_retries_total",
+            "Total Kafka outbox worker retry attempts by stage"
+        );
+        metrics::describe_gauge!(
+            "arkhe_kafka_consumer_offset_lag",
+            "Kafka consumer offset lag between partition high watermark and durable cursor"
+        );
     });
+}
+
+pub fn record_outbox_pending_rows(pending: u64) {
+    metrics::gauge!("arkhe_outbox_pending_rows").set(pending as f64);
+}
+
+pub fn record_outbox_worker_retry(stage: &'static str) {
+    metrics::counter!("arkhe_outbox_worker_retries_total", "stage" => stage).increment(1);
+}
+
+pub fn record_kafka_consumer_offset_lag(lag: u64) {
+    metrics::gauge!("arkhe_kafka_consumer_offset_lag").set(lag as f64);
 }
 
 pub fn instrument(app: Router) -> Router {

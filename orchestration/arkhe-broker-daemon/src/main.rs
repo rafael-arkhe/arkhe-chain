@@ -9,12 +9,13 @@ use arkhe_barrier::{container::OsPreemptionDriver, MediatedGrant};
 use arkhe_broker_daemon::{
     config::BrokerDaemonConfig,
     daemon::{BrokerDaemon, BrokerEffectExecutor, ProcessOutcome},
-    kill_switch::{serve_unix_socket, KillSwitchController},
+    kill_switch::{serve_unix_socket_with_shutdown, KillSwitchController},
     queue::{LeasedBrokerJob, PgBrokerDispatchStore},
     reconciler::{ProviderIdempotencyClient, ProviderQueryOutcome, ReconcilerWorker},
 };
 use arkhe_core::Digest32;
 use arkhe_kernel::broker_sqlite::InitialKillSwitchMode;
+use arkhe_supervisor::{BackoffPolicy, WorkerSupervisor};
 use async_trait::async_trait;
 use clap::Parser;
 use ed25519_dalek::SigningKey;
@@ -38,6 +39,9 @@ struct Args {
     /// Process at most one job and exit (useful for supervised oneshot execution).
     #[arg(long, default_value_t = false)]
     once: bool,
+    /// Optional heartbeat timestamp file updated on each healthy dispatch iteration for arkhe-health-agent.
+    #[arg(long)]
+    heartbeat_file: Option<PathBuf>,
 }
 
 /// Fail-closed default provider client when no external provider adapter is
@@ -109,6 +113,18 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+fn touch_heartbeat(path: Option<&std::path::Path>) {
+    let Some(path) = path else {
+        return;
+    };
+    let payload = format!("{}\n", unix_now());
+    let tmp = path.with_extension("heartbeat.tmp");
+    if std::fs::write(&tmp, &payload).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return;
+    }
+    let _ = std::fs::write(path, payload);
+}
+
 #[tokio::main]
 async fn main() {
     let telemetry =
@@ -154,13 +170,16 @@ async fn run() -> Result<(), String> {
         InitialKillSwitchMode::Halted,
     )?);
     let driver = Arc::new(OsPreemptionDriver);
-    let _ks_task = serve_unix_socket(
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let ks_task = serve_unix_socket(
         &config.kill_switch_socket,
         config.allowed_operator_uids.clone(),
         kill_switch.clone(),
         driver.clone(),
+        shutdown_rx.clone(),
     )
     .await?;
+    supervisor.track("ks_task", ks_task);
 
     // 4. Recover in-flight checkpoints from arkhe-state and start async reconciler.
     let reconciler = Arc::new(ReconcilerWorker::new(
@@ -178,13 +197,12 @@ async fn run() -> Result<(), String> {
         "broker daemon started"
     );
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let _reconcile_task = reconciler.clone().spawn_loop(
+    let reconcile_task = reconciler.clone().spawn_loop(
         Duration::from_millis(config.reconcile_interval_ms),
         shutdown_rx,
     );
 
-    // 5. Run broker dispatch loop.
+    // 5. Run broker dispatch loop under WorkerSupervisor.
     let daemon = BrokerDaemon::new(
         config,
         store,
@@ -194,34 +212,78 @@ async fn run() -> Result<(), String> {
         signing_key,
     );
 
+    let drain_timeout = std::env::var("ARKHE_BROKER_SHUTDOWN_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(arkhe_broker_daemon::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT);
+
     if args.once {
-        let outcome = daemon.process_one(unix_now()).await?;
-        tracing::info!(event = "oneshot_complete", outcome = ?outcome, "oneshot job complete");
+        let result = daemon.process_one(unix_now()).await;
+        if let Ok(ref outcome) = result {
+            tracing::info!(
+                event = "oneshot_complete",
+                outcome = ?outcome,
+                "broker oneshot job complete"
+            );
+        }
         let _ = shutdown_tx.send(true);
-        return Ok(());
+        arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
+        return result.map(|_| ());
     }
+
+    let heartbeat_file = args.heartbeat_file.or_else(|| {
+        std::env::var("ARKHE_BROKER_HEARTBEAT_FILE")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+
+    touch_heartbeat(heartbeat_file.as_deref());
 
     loop {
         tokio::select! {
-            _ = arkhe_telemetry::shutdown_signal() => {
+            _ = &mut shutdown => {
                 let _ = shutdown_tx.send(true);
                 break;
             }
             res = daemon.process_one(unix_now()) => {
                 match res {
                     Ok(ProcessOutcome::Idle) => {
+                        touch_heartbeat(heartbeat_file.as_deref());
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                     Ok(outcome) => {
-                        tracing::info!(event = "job_processed", outcome = ?outcome, "broker job processed");
+                        touch_heartbeat(heartbeat_file.as_deref());
+                        tracing::info!(
+                            event = "job_processed",
+                            outcome = ?outcome,
+                            "broker job processed"
+                        );
                     }
                     Err(err) => {
-                        tracing::error!(error = %err, "arkhe-broker-daemon dispatch error");
+                        tracing::error!(
+                            error = %err,
+                            "arkhe-broker-daemon dispatch error"
+                        );
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 }
             }
         }
+    });
+
+    let report = supervisor.wait_for_shutdown_and_drain().await;
+    if !report.is_clean() {
+        tracing::warn!(
+            completed = ?report.completed,
+            panicked = ?report.panicked,
+            timed_out = ?report.timed_out,
+            "arkhe-broker-daemon drain finished with warnings"
+        );
     }
+    arkhe_broker_daemon::drain_background_tasks(reconcile_task, ks_task, drain_timeout).await;
     Ok(())
 }

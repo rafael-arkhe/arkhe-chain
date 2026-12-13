@@ -28,19 +28,163 @@ use arkhe_platform::{
     StripeBillingConfig, StripeWebhookEvent, TenantRateLimiter,
 };
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::IntoResponse;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
+
+const HTTP_DURATION_BUCKETS: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+];
+
+fn normalize_http_method(method: &str) -> &'static str {
+    match method {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "DELETE" => "DELETE",
+        "CONNECT" => "CONNECT",
+        "OPTIONS" => "OPTIONS",
+        "TRACE" => "TRACE",
+        "PATCH" => "PATCH",
+        _ => "_OTHER",
+    }
+}
+
+fn escape_prom_label(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+#[derive(Debug, Default)]
+struct LatencyHistogram {
+    buckets: [u64; 12],
+    count: u64,
+    sum_secs: f64,
+}
+
+impl LatencyHistogram {
+    fn observe(&mut self, secs: f64) {
+        self.count += 1;
+        self.sum_secs += secs;
+        for (idx, bound) in HTTP_DURATION_BUCKETS.iter().enumerate() {
+            if secs <= *bound {
+                self.buckets[idx] += 1;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct HttpMetricsInner {
+    requests: BTreeMap<(&'static str, String, u16), u64>,
+    durations: BTreeMap<(&'static str, String), LatencyHistogram>,
+}
+
+/// Bounded-cardinality HTTP request counter and latency histogram registry.
+#[derive(Debug, Default)]
+pub struct HttpMetrics {
+    inner: Mutex<HttpMetricsInner>,
+}
+
+impl HttpMetrics {
+    pub fn record(&self, method: &str, endpoint: &str, status: u16, duration_secs: f64) {
+        let method = normalize_http_method(method);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        *guard
+            .requests
+            .entry((method, endpoint.to_string(), status))
+            .or_insert(0) += 1;
+        guard
+            .durations
+            .entry((method, endpoint.to_string()))
+            .or_default()
+            .observe(duration_secs);
+    }
+
+    pub fn render_prometheus(&self) -> String {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = String::new();
+        out.push_str(
+            "# HELP http_requests_total Total HTTP requests handled by method, matched endpoint, and status.\n\
+             # TYPE http_requests_total counter\n",
+        );
+        for ((method, endpoint, status), count) in &guard.requests {
+            let ep = escape_prom_label(endpoint);
+            let _ = writeln!(
+                out,
+                "http_requests_total{{method=\"{method}\",endpoint=\"{ep}\",status=\"{status}\"}} {count}"
+            );
+        }
+        out.push_str(
+            "# HELP http_request_duration_seconds HTTP request latency in seconds by method and matched endpoint.\n\
+             # TYPE http_request_duration_seconds histogram\n",
+        );
+        for ((method, endpoint), hist) in &guard.durations {
+            let ep = escape_prom_label(endpoint);
+            for (idx, bound) in HTTP_DURATION_BUCKETS.iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "http_request_duration_seconds_bucket{{method=\"{method}\",endpoint=\"{ep}\",le=\"{bound}\"}} {}",
+                    hist.buckets[idx]
+                );
+            }
+            let _ = writeln!(
+                out,
+                "http_request_duration_seconds_bucket{{method=\"{method}\",endpoint=\"{ep}\",le=\"+Inf\"}} {}",
+                hist.count
+            );
+            let _ = writeln!(
+                out,
+                "http_request_duration_seconds_sum{{method=\"{method}\",endpoint=\"{ep}\"}} {:.6}",
+                hist.sum_secs
+            );
+            let _ = writeln!(
+                out,
+                "http_request_duration_seconds_count{{method=\"{method}\",endpoint=\"{ep}\"}} {}",
+                hist.count
+            );
+        }
+        out
+    }
+}
+
+async fn http_metrics_middleware(
+    State(metrics): State<Arc<BillingMetrics>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let endpoint = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str)
+        .unwrap_or("unmatched")
+        .to_string();
+    let method = request.method().as_str().to_string();
+    let start = Instant::now();
+    let response = next.run(request).await;
+    metrics.http.record(
+        &method,
+        &endpoint,
+        response.status().as_u16(),
+        start.elapsed().as_secs_f64(),
+    );
+    response
+}
 
 /// Lock-free Prometheus metrics for `arkhe-billing-api`.
 #[derive(Debug, Default)]
@@ -55,6 +199,7 @@ pub struct BillingMetrics {
     pub meter_sync_flushed: AtomicU64,
     pub meter_sync_retries: AtomicU64,
     pub meter_sync_failed: AtomicU64,
+    pub http: HttpMetrics,
 }
 
 impl BillingMetrics {
@@ -92,7 +237,7 @@ impl BillingMetrics {
             self.meter_sync_flushed.load(Ordering::Relaxed),
             self.meter_sync_retries.load(Ordering::Relaxed),
             self.meter_sync_failed.load(Ordering::Relaxed),
-        )
+        ) + &self.http.render_prometheus()
     }
 }
 
@@ -113,8 +258,37 @@ pub struct BillingAppState {
     pub metrics: Arc<BillingMetrics>,
 }
 
+/// Extrai `(trace_id, parent_span_id)` de um cabeçalho W3C `traceparent` válido.
+pub fn parse_traceparent(headers: &HeaderMap) -> Option<(String, String)> {
+    let raw = headers.get("traceparent")?.to_str().ok()?.trim();
+    let mut parts = raw.split('-');
+    let version = parts.next()?;
+    let trace_id = parts.next()?;
+    let parent_span_id = parts.next()?;
+    let flags = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let is_hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !is_hex(version, 2)
+        || version.eq_ignore_ascii_case("ff")
+        || !is_hex(trace_id, 32)
+        || !is_hex(parent_span_id, 16)
+        || !is_hex(flags, 2)
+        || trace_id.bytes().all(|b| b == b'0')
+        || parent_span_id.bytes().all(|b| b == b'0')
+    {
+        return None;
+    }
+    Some((
+        trace_id.to_ascii_lowercase(),
+        parent_span_id.to_ascii_lowercase(),
+    ))
+}
+
 /// Build the Axum router for `arkhe-billing-api`.
 pub fn router(state: BillingAppState) -> Router {
+    let metrics = Arc::clone(&state.metrics);
     arkhe_telemetry::instrument_layers(
         Router::new()
             .route("/health", get(health))
@@ -131,6 +305,10 @@ pub fn router(state: BillingAppState) -> Router {
                 post(create_portal_session_http),
             )
             .route("/v1/billing/webhooks/stripe", post(stripe_webhook_http))
+            .layer(middleware::from_fn_with_state(
+                metrics,
+                http_metrics_middleware,
+            ))
             .with_state(state),
     )
 }
@@ -181,11 +359,10 @@ pub fn authenticate_caller(
     if let Some(oidc_cfg) = &state.oidc {
         if let Some(raw) = auth_header.strip_prefix("Bearer ").map(str::trim) {
             if raw.split('.').count() == 3 {
-                let claims =
-                    arkhe_platform::verify_oidc_jwt(raw, oidc_cfg, now).map_err(|_| {
-                        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
-                        (StatusCode::UNAUTHORIZED, "oidc jwt verification failed")
-                    })?;
+                let claims = arkhe_platform::verify_oidc_jwt(raw, oidc_cfg, now).map_err(|_| {
+                    state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+                    (StatusCode::UNAUTHORIZED, "oidc jwt verification failed")
+                })?;
                 if state
                     .revocations
                     .as_ref()
@@ -486,21 +663,21 @@ async fn create_checkout_session_http(
             .into_response();
     };
 
-    let success_url = match validate_redirect_url(&input.success_url, &state.allowed_redirect_origins)
-    {
-        Ok(u) => u,
-        Err(err) => {
-            state
-                .metrics
-                .redirect_rejected
-                .fetch_add(1, Ordering::Relaxed);
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("invalid success_url: {err}")})),
-            )
-                .into_response();
-        }
-    };
+    let success_url =
+        match validate_redirect_url(&input.success_url, &state.allowed_redirect_origins) {
+            Ok(u) => u,
+            Err(err) => {
+                state
+                    .metrics
+                    .redirect_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": format!("invalid success_url: {err}")})),
+                )
+                    .into_response();
+            }
+        };
     let cancel_url = match validate_redirect_url(&input.cancel_url, &state.allowed_redirect_origins)
     {
         Ok(u) => u,
@@ -530,14 +707,8 @@ async fn create_checkout_session_http(
             .map(|a| a.stripe_customer_id)
     };
 
-    let idempotency_key = header_text(&headers, "idempotency-key").unwrap_or_else(|| {
-        format!(
-            "chk:{}:{}:{}",
-            caller.tenant_id,
-            plan.plan_tier,
-            now_unix()
-        )
-    });
+    let idempotency_key = header_text(&headers, "idempotency-key")
+        .unwrap_or_else(|| format!("chk:{}:{}:{}", caller.tenant_id, plan.plan_tier, now_unix()));
 
     let stripe_req = CreateCheckoutRequest {
         tenant_id: caller.tenant_id.clone(),
@@ -550,7 +721,11 @@ async fn create_checkout_session_http(
         idempotency_key,
     };
 
-    match state.stripe_client.create_checkout_session(&stripe_req).await {
+    match state
+        .stripe_client
+        .create_checkout_session(&stripe_req)
+        .await
+    {
         Ok(session) => {
             state
                 .metrics
@@ -880,7 +1055,10 @@ mod tests {
                 self.checkout_calls.lock().unwrap().push(req.clone());
                 Ok(StripeSessionResponse {
                     id: format!("cs_test_{}", req.tenant_id),
-                    url: format!("https://checkout.stripe.com/c/pay/cs_test_{}", req.tenant_id),
+                    url: format!(
+                        "https://checkout.stripe.com/c/pay/cs_test_{}",
+                        req.tenant_id
+                    ),
                 })
             })
         }
@@ -1028,9 +1206,7 @@ mod tests {
         assert!(
             validate_redirect_url("https://user:pass@verify.arkhe.cloud/ok", &allowed).is_err()
         );
-        assert!(
-            validate_redirect_url("https://verify.arkhe.cloud.evil.com/ok", &allowed).is_err()
-        );
+        assert!(validate_redirect_url("https://verify.arkhe.cloud.evil.com/ok", &allowed).is_err());
         assert!(validate_redirect_url("javascript:alert(1)", &allowed).is_err());
     }
 
@@ -1089,8 +1265,8 @@ mod tests {
             )
             .unwrap()
         );
-        let kms_tok = sign_caller_token("acme", "op-svc", now - 10, now + 600, "n-1", kms_seed)
-            .unwrap();
+        let kms_tok =
+            sign_caller_token("acme", "op-svc", now - 10, now + 600, "n-1", kms_seed).unwrap();
         let kms_bearer = format!("Bearer {}", serde_json::to_string(&kms_tok).unwrap());
 
         // 1. Health & readiness probes pass.
@@ -1115,7 +1291,9 @@ mod tests {
         )
         .await;
         assert_eq!(sp, 200, "{tp}");
-        assert!(tp.contains("\"starter\"") && tp.contains("\"pro\"") && tp.contains("\"enterprise\""));
+        assert!(
+            tp.contains("\"starter\"") && tp.contains("\"pro\"") && tp.contains("\"enterprise\"")
+        );
 
         let (sp_kms, _) = raw_http(
             addr,
@@ -1291,9 +1469,15 @@ mod tests {
         // 10. Prometheus /metrics reports checkout, portal, and webhook counters.
         let (sm, tm) = raw_http(addr, "GET", "/metrics", &[], b"").await;
         assert_eq!(sm, 200);
-        assert!(tm.contains("arkhe_billing_checkout_sessions_total 1"), "{tm}");
+        assert!(
+            tm.contains("arkhe_billing_checkout_sessions_total 1"),
+            "{tm}"
+        );
         assert!(tm.contains("arkhe_billing_portal_sessions_total 1"), "{tm}");
-        assert!(tm.contains("arkhe_billing_redirect_rejections_total 1"), "{tm}");
+        assert!(
+            tm.contains("arkhe_billing_redirect_rejections_total 1"),
+            "{tm}"
+        );
     }
 
     #[tokio::test]

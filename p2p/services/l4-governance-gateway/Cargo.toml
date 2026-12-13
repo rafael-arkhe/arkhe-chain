@@ -11,8 +11,11 @@ arkhe-crypto.workspace = true
 arkhe-openclaw.workspace = true
 arkhe-telemetry = { workspace = true, features = ["axum"] }
 axum.workspace = true
+axum-prometheus = "0.10.1"
 ed25519-dalek.workspace = true
 hex.workspace = true
+metrics = "0.24"
+metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1,0 +1,82 @@
+name: P2P ZK Verifier & Foundry Contracts
+
+on:
+  push:
+    paths:
+      - "p2p/contracts/**"
+      - "p2p/crates/common/arkhe-zkvm-guest/**"
+      - "p2p/crates/l1-distribution/arkhe-hyperspace-sdk/src/payment.rs"
+      - "p2p/scripts/**"
+      - ".github/workflows/p2p-zk-contracts.yml"
+  pull_request:
+    paths:
+      - "p2p/contracts/**"
+      - "p2p/crates/common/arkhe-zkvm-guest/**"
+      - "p2p/crates/l1-distribution/arkhe-hyperspace-sdk/src/payment.rs"
+      - "p2p/scripts/**"
+      - ".github/workflows/p2p-zk-contracts.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  foundry-contracts:
+    name: Foundry Contracts & Gas Guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Foundry v1.0.0 with SHA-256 check
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl --fail --location --silent --show-error --retry 3 \
+            https://github.com/foundry-rs/foundry/releases/download/v1.0.0/foundry_v1.0.0_linux_amd64.tar.gz \
+            -o /tmp/foundry_v1.0.0_linux_amd64.tar.gz
+          echo "8c078eaced6bfce76af902def65e36db677842ffbf53f76730647082a5b1e45a  /tmp/foundry_v1.0.0_linux_amd64.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/foundry_v1.0.0_linux_amd64.tar.gz -C "$HOME/.local/bin" forge cast
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run Foundry test suite and gas report
+        working-directory: p2p/contracts
+        run: forge test -vv --gas-report
+
+      - name: Check canonical contract consolidation
+        run: python3 p2p/scripts/check_p2p_parity.py --arkhe-chain-p2p p2p
+
+  zkvm-guest:
+    name: Deterministic zkVM Guest & ELF Hash
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: p2p/crates/common/arkhe-zkvm-guest
+
+      - name: Format, clippy, and integration tests (arkhe-zkvm-guest)
+        working-directory: p2p/crates/common/arkhe-zkvm-guest
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+
+      - name: Verify deterministic guest ELF SHA-256
+        run: bash p2p/scripts/verify_zkvm_guest_elf.sh

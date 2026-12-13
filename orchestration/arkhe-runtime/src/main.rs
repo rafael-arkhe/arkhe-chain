@@ -62,10 +62,14 @@ async fn audit_expectation(path: &str, from_window: u64) -> Result<(), Box<dyn s
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if env::args().nth(1).as_deref() == Some("migrate") {
+        let telemetry = arkhe_telemetry::init("arkhe-runtime", "info,arkhe_runtime=info")
+            .await
+            .map_err(std::io::Error::other)?;
         PgWormGraph::migrate(&env::var("DATABASE_URL")?)
             .await
             .map_err(std::io::Error::other)?;
-        println!("arkhe-sql migrations applied and checksums verified");
+        tracing::info!("arkhe-sql migrations applied and checksums verified");
+        telemetry.shutdown().await;
         return Ok(());
     }
     if env::args().nth(1).as_deref() == Some("audit-expectation") {
@@ -227,7 +231,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "sqlite-activation"))]
     let _ = api_token_for_mount;
 
-    let app = arkhe_telemetry::instrument(app);
+    let app = arkhe_telemetry::instrument_layers(app);
     let listener = tokio::net::TcpListener::bind(
         env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8788".into()),
     )

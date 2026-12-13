@@ -11,6 +11,7 @@ arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
 arkhe-rag = { path = "../../cognition/arkhe-rag" }
 arkhe-runtime = { path = "../../orchestration/arkhe-runtime", default-features = false }
 arkhe-telemetry = { workspace = true, features = ["axum"] }
+arkhe-supervisor = { path = "../../orchestration/arkhe-supervisor", features = ["metrics"] }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 
 async-trait.workspace = true

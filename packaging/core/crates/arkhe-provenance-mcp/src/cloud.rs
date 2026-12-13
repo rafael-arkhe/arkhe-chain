@@ -8,15 +8,161 @@
 //! - `POST /v1/billing/webhooks/stripe` verified Stripe webhook settlement & subscription sync
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::IntoResponse;
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+const HTTP_DURATION_BUCKETS: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+];
+
+fn normalize_http_method(method: &str) -> &'static str {
+    match method {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "DELETE" => "DELETE",
+        "CONNECT" => "CONNECT",
+        "OPTIONS" => "OPTIONS",
+        "TRACE" => "TRACE",
+        "PATCH" => "PATCH",
+        _ => "_OTHER",
+    }
+}
+
+fn escape_prom_label(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+#[derive(Debug, Default)]
+struct LatencyHistogram {
+    buckets: [u64; 12],
+    count: u64,
+    sum_secs: f64,
+}
+
+impl LatencyHistogram {
+    fn observe(&mut self, secs: f64) {
+        self.count += 1;
+        self.sum_secs += secs;
+        for (idx, bound) in HTTP_DURATION_BUCKETS.iter().enumerate() {
+            if secs <= *bound {
+                self.buckets[idx] += 1;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct HttpMetricsInner {
+    requests: BTreeMap<(&'static str, String, u16), u64>,
+    durations: BTreeMap<(&'static str, String), LatencyHistogram>,
+}
+
+/// Bounded-cardinality HTTP request counter and latency histogram registry.
+#[derive(Debug, Default)]
+pub struct HttpMetrics {
+    inner: Mutex<HttpMetricsInner>,
+}
+
+impl HttpMetrics {
+    pub fn record(&self, method: &str, endpoint: &str, status: u16, duration_secs: f64) {
+        let method = normalize_http_method(method);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        *guard
+            .requests
+            .entry((method, endpoint.to_string(), status))
+            .or_insert(0) += 1;
+        guard
+            .durations
+            .entry((method, endpoint.to_string()))
+            .or_default()
+            .observe(duration_secs);
+    }
+
+    pub fn render_prometheus(&self) -> String {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = String::new();
+        out.push_str(
+            "# HELP http_requests_total Total HTTP requests handled by method, matched endpoint, and status.\n\
+             # TYPE http_requests_total counter\n",
+        );
+        for ((method, endpoint, status), count) in &guard.requests {
+            let ep = escape_prom_label(endpoint);
+            let _ = writeln!(
+                out,
+                "http_requests_total{{method=\"{method}\",endpoint=\"{ep}\",status=\"{status}\"}} {count}"
+            );
+        }
+        out.push_str(
+            "# HELP http_request_duration_seconds HTTP request latency in seconds by method and matched endpoint.\n\
+             # TYPE http_request_duration_seconds histogram\n",
+        );
+        for ((method, endpoint), hist) in &guard.durations {
+            let ep = escape_prom_label(endpoint);
+            for (idx, bound) in HTTP_DURATION_BUCKETS.iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "http_request_duration_seconds_bucket{{method=\"{method}\",endpoint=\"{ep}\",le=\"{bound}\"}} {}",
+                    hist.buckets[idx]
+                );
+            }
+            let _ = writeln!(
+                out,
+                "http_request_duration_seconds_bucket{{method=\"{method}\",endpoint=\"{ep}\",le=\"+Inf\"}} {}",
+                hist.count
+            );
+            let _ = writeln!(
+                out,
+                "http_request_duration_seconds_sum{{method=\"{method}\",endpoint=\"{ep}\"}} {:.6}",
+                hist.sum_secs
+            );
+            let _ = writeln!(
+                out,
+                "http_request_duration_seconds_count{{method=\"{method}\",endpoint=\"{ep}\"}} {}",
+                hist.count
+            );
+        }
+        out
+    }
+}
+
+/// Axum middleware recording bounded-cardinality `http_requests_total` counters
+/// and `http_request_duration_seconds` histograms using matched route templates.
+pub async fn http_metrics_middleware(
+    State(metrics): State<Arc<MetricsRegistry>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let endpoint = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str)
+        .unwrap_or("unmatched")
+        .to_string();
+    let method = request.method().as_str().to_string();
+    let start = Instant::now();
+    let response = next.run(request).await;
+    metrics.http.record(
+        &method,
+        &endpoint,
+        response.status().as_u16(),
+        start.elapsed().as_secs_f64(),
+    );
+    response
+}
 
 use crate::AppState;
 
@@ -58,6 +204,7 @@ pub struct MetricsRegistry {
     pub webhook_rejected: AtomicU64,
     pub pg_obs_recorded: AtomicU64,
     pub pg_obs_unavailable: AtomicU64,
+    pub http: HttpMetrics,
 }
 
 impl MetricsRegistry {
@@ -148,15 +295,12 @@ impl MetricsRegistry {
              # TYPE arkhe_postgres_observations_total counter\n\
              arkhe_postgres_observations_total{{status=\"recorded\"}} {pg_ok}\n\
              arkhe_postgres_observations_total{{status=\"unavailable\"}} {pg_err}\n"
-        )
+        ) + &self.http.render_prometheus()
     }
 }
 
 /// `GET /readyz`: verifies PostgreSQL connectivity when configured.
-pub async fn readyz(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> axum::response::Response {
+pub async fn readyz(State(state): State<AppState>, headers: HeaderMap) -> axum::response::Response {
     let locale = crate::http_error::resolve_locale(&headers);
     if let Some(pool) = &state.pool {
         if sqlx::query("SELECT 1").execute(pool).await.is_err() {

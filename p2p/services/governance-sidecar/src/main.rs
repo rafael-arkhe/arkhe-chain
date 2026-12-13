@@ -205,7 +205,7 @@ async fn main() {
         }
     };
 
-    // Emit structured JSON readiness log for orchestrators and integration tests.
+    // Emite banner JSON de prontidão em stdout para orquestradores e testes de integração.
     tracing::info!(
         status = "ready",
         socket_path = %socket_path.to_string_lossy(),
