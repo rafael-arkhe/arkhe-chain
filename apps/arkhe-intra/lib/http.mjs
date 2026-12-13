@@ -15,7 +15,7 @@ import { overview as developmentOverview, startRun, readRun, reviewChallenge, de
 import {previewStatus,previewChallenge,approvePreview} from './preview.mjs';
 import {nativeDraftStatus,registerNativeDraft,nativeDraftRecords} from './native-drafts.mjs';
 import { evaluationOverview, readEvaluation, createStudy, createCycle, replayBaseline, evaluationChallenge, decideEvaluation } from './evaluations.mjs';
-import { createInvitation, inspectInvitation, requestCredential, credentialOverview, approvalChallenge, approveCredential, rejectCredential, exportTrust, keyFingerprint } from './credentials.mjs';
+import { createInvitation, revokeInvitation as revokeCredentialInvitation, inspectInvitation, requestCredential, credentialOverview, approvalChallenge, approveCredential, rejectCredential, exportTrust, keyFingerprint } from './credentials.mjs';
 import { listTeamMembers, listTeamInvitations, createBatchInvitations, revokeInvitation, roleChangeChallenge, executeRoleChange } from './team.mjs';
 import { listApiKeys, createApiKey, rotateApiKey, revokeApiKey } from './api-keys.mjs';
 export const origin = () => process.env.ARKHE_INTRA_ORIGIN || 'http://127.0.0.1:3003';
@@ -153,6 +153,9 @@ async function dispatch(request, segments = []) {
     }
     if (path === 'credentials' && method === 'GET') return json(credentialOverview(user));
     if (path === 'credentials/invitations' && method === 'POST') return json(createInvitation(user, await body(request)), 201);
+    if (segments[0] === 'credentials' && segments[1] === 'invitations' && /^[a-f0-9-]{36}$/.test(segments[2] || '') && segments.length === 3 && method === 'DELETE') {
+      return json(revokeCredentialInvitation(user, segments[2]));
+    }
     if (path === 'credentials/trust' && method === 'GET') {
       const version = new URL(request.url).searchParams.get('version') === 'v1' ? 'v1' : 'v2';
       return json(exportTrust(user, version), 200, { 'Content-Disposition': `attachment; filename="arkhe-trust-${version}.json"` });
