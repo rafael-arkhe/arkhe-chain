@@ -21,10 +21,13 @@ Regras fail-closed:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 from typing import Any
 
@@ -32,7 +35,12 @@ COMPONENT_SCHEMA_VERSION = "humanoid-conformance-report/v1"
 CONSOLIDATED_SCHEMA_VERSION = "humanoid-consolidated-conformance-report/v1"
 SPEC_DOCUMENT_PATH = "docs/humanoid/architecture-spec-v1.md"
 
+PRIMARY_REPOSITORY = "rafael-arkhe/arkhe-chain"
+EXTERNAL_REPOSITORY = "rafael-arkhe/arkhe"
+
 VALID_STATUSES = frozenset({"PASS", "FAIL", "NOT_VERIFIED"})
+VALID_VERIFICATION_MODES = frozenset({"REAL_PIPELINE", "SYNTHETIC_STUB"})
+REAL_PIPELINE_REQUIRED_INVARIANTS = frozenset({"PC-5", "PC-4", "AAE-6"})
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 RELEASE_BLOCKERS: tuple[str, ...] = ("MG-6", "PC-3", "PC-6", "CG-3", "CG-7")
@@ -63,6 +71,23 @@ COMPONENT_FILES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 ALL_EXPECTED_INVARIANTS: tuple[str, ...] = tuple(
     inv_id for _, _, ids in COMPONENT_FILES for inv_id in ids
 )
+
+
+def resolve_git_head(repo_dir: Path | None = None) -> str | None:
+    """Resolve live `git rev-parse HEAD` for the audited repository."""
+    cwd = repo_dir or Path(__file__).resolve().parents[1]
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    sha = proc.stdout.strip().lower()
+    return sha if HEX40_RE.match(sha) else None
 
 
 def _validate_component_report(
@@ -138,6 +163,21 @@ def _validate_component_report(
             errors.append(f"{file_path.name}: {inv_id} sem campo 'title'")
         if not isinstance(entry.get("requirement"), str) or not entry["requirement"].strip():
             errors.append(f"{file_path.name}: {inv_id} sem campo 'requirement'")
+        verification_mode = entry.get("verification_mode")
+        if verification_mode not in VALID_VERIFICATION_MODES:
+            errors.append(
+                f"{file_path.name}: {inv_id} com verification_mode ausente ou inválido "
+                f"({verification_mode!r}); esperado 'REAL_PIPELINE' ou 'SYNTHETIC_STUB'"
+            )
+        elif (
+            status == "PASS"
+            and verification_mode == "SYNTHETIC_STUB"
+            and inv_id in REAL_PIPELINE_REQUIRED_INVARIANTS
+        ):
+            errors.append(
+                f"{file_path.name}: {inv_id} registrou PASS com verification_mode='SYNTHETIC_STUB'; "
+                f"invariante sensível a latência exige 'REAL_PIPELINE'"
+            )
         seen_ids[inv_id] = entry
 
     expected_set = set(expected_ids)
@@ -155,12 +195,37 @@ def _validate_component_report(
 def consolidate_reports(
     audits_dir: Path,
     generated_at_utc: str | None = None,
+    expected_commits: Mapping[str, str] | None = None,
+    repo_root: Path | None = None,
 ) -> dict[str, Any]:
     validation_errors: list[str] = []
     audited_commits: dict[str, str] = {}
+    resolved_expected_commits: dict[str, str] = {}
     component_summaries: list[dict[str, Any]] = []
     invariant_matrix: list[dict[str, Any]] = []
     invariants_by_id: dict[str, dict[str, Any]] = {}
+
+    if expected_commits is None:
+        live_head = resolve_git_head(repo_root)
+        if live_head is None:
+            validation_errors.append(
+                f"Não foi possível resolver git rev-parse HEAD para '{PRIMARY_REPOSITORY}'"
+            )
+        else:
+            resolved_expected_commits[PRIMARY_REPOSITORY] = live_head
+    else:
+        for exp_repo, exp_sha in expected_commits.items():
+            norm_sha = exp_sha.strip().lower() if isinstance(exp_sha, str) else ""
+            if not isinstance(exp_repo, str) or not exp_repo.strip():
+                validation_errors.append(
+                    f"Repositório esperado inválido em expected_commits: {exp_repo!r}"
+                )
+            elif not HEX40_RE.match(norm_sha):
+                validation_errors.append(
+                    f"Commit esperado inválido para '{exp_repo}': {exp_sha!r}; esperado SHA-1 hex de 40 caracteres"
+                )
+            else:
+                resolved_expected_commits[exp_repo.strip()] = norm_sha
 
     for filename, expected_component, expected_ids in COMPONENT_FILES:
         file_path = audits_dir / filename
@@ -187,6 +252,7 @@ def consolidate_reports(
                     "component": expected_component,
                     "title": "Relatório ausente ou corrompido",
                     "status": "FAIL",
+                    "verification_mode": "UNKNOWN",
                     "is_release_blocker": inv_id in RELEASE_BLOCKERS,
                     "wave": 1 if inv_id in RELEASE_BLOCKERS else 2,
                     "source_report": filename,
@@ -208,6 +274,18 @@ def consolidate_reports(
             else:
                 audited_commits[repo] = commit_sha
 
+            expected_sha = resolved_expected_commits.get(repo)
+            if expected_sha is None:
+                validation_errors.append(
+                    f"Commit esperado não fornecido para repositório '{repo}' em {filename}; "
+                    f"informe --expected-commit {repo}=<sha40>"
+                )
+            elif commit_sha != expected_sha:
+                validation_errors.append(
+                    f"Commit obsoleto (stale) para repositório '{repo}' em {filename}: "
+                    f"relatório={commit_sha}, esperado={expected_sha}"
+                )
+
         by_id = {
             entry["id"]: entry
             for entry in report.get("invariants", [])
@@ -222,9 +300,14 @@ def consolidate_reports(
             if entry is None or entry.get("status") not in VALID_STATUSES:
                 status = "FAIL"
                 title = "Invariante ausente ou inválida no relatório"
+                verification_mode = "UNKNOWN"
             else:
                 status = entry["status"]
                 title = entry.get("title", "")
+                raw_mode = entry.get("verification_mode")
+                verification_mode = (
+                    raw_mode if raw_mode in VALID_VERIFICATION_MODES else "UNKNOWN"
+                )
             if status == "PASS":
                 pass_count += 1
             elif status == "NOT_VERIFIED":
@@ -237,6 +320,7 @@ def consolidate_reports(
                 "component": expected_component,
                 "title": title,
                 "status": status,
+                "verification_mode": verification_mode,
                 "is_release_blocker": inv_id in RELEASE_BLOCKERS,
                 "wave": 1 if inv_id in RELEASE_BLOCKERS else 2,
                 "source_report": filename,
@@ -281,12 +365,23 @@ def consolidate_reports(
         if item["wave"] == 2 and item["status"] != "PASS"
     ]
 
+    synthetic_stub_invariants = [
+        item["id"]
+        for item in invariant_matrix
+        if item["verification_mode"] == "SYNTHETIC_STUB"
+    ]
+    real_pipeline_invariants = sum(
+        1 for item in invariant_matrix if item["verification_mode"] == "REAL_PIPELINE"
+    )
+    all_real_pipeline = real_pipeline_invariants == total_invariants
+
     # Strictly fail-closed verdict transition
     if (
         not validation_errors
         and passed_invariants == total_invariants
         and not failing_blockers
         and bool(audited_commits)
+        and all_real_pipeline
     ):
         verdict = "READY_FOR_HARDWARE"
     else:
@@ -305,6 +400,8 @@ def consolidate_reports(
             "passed_invariants": passed_invariants,
             "failed_invariants": failed_invariants,
             "not_verified_invariants": not_verified_invariants,
+            "real_pipeline_invariants": real_pipeline_invariants,
+            "synthetic_stub_invariants": synthetic_stub_invariants,
             "release_blockers_total": len(RELEASE_BLOCKERS),
             "release_blockers_passed": len(passing_blockers),
             "release_blockers_failing": failing_blockers,
@@ -313,6 +410,7 @@ def consolidate_reports(
             "wave2_remaining": wave2_remaining,
             "validation_errors_count": len(validation_errors),
         },
+        "expected_commits": dict(sorted(resolved_expected_commits.items())),
         "audited_commits": dict(sorted(audited_commits.items())),
         "validation_errors": validation_errors,
         "components": component_summaries,
@@ -372,15 +470,15 @@ def render_markdown(consolidated: dict[str, Any]) -> str:
             "",
             "## Matriz consolidada das 26 invariantes",
             "",
-            "| ID | Subsistema | Onda | Bloqueador | Status | Título |",
-            "|---|---|---|---|---|---|",
+            "| ID | Subsistema | Onda | Bloqueador | Status | Modo | Título |",
+            "|---|---|---|---|---|---|---|",
         ]
     )
     for inv in consolidated["invariants"]:
         blocker_label = "Sim" if inv["is_release_blocker"] else "Não"
         lines.append(
             f"| `{inv['id']}` | `{inv['component']}` | Onda {inv['wave']} | "
-            f"{blocker_label} | `{inv['status']}` | {inv['title']} |"
+            f"{blocker_label} | `{inv['status']}` | `{inv['verification_mode']}` | {inv['title']} |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -422,9 +520,64 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Timestamp UTC determinístico opcional (YYYY-MM-DDTHH:MM:SSZ).",
     )
+    parser.add_argument(
+        "--expected-commit",
+        action="append",
+        default=[],
+        metavar="REPO=SHA",
+        help="SHA-1 hex esperado para um repositório (ex.: rafael-arkhe/arkhe-chain=<sha40>). Pode ser repetido.",
+    )
+    parser.add_argument(
+        "--expected-chain-sha",
+        default=None,
+        help="SHA-1 hex esperado para rafael-arkhe/arkhe-chain (padrão: git rev-parse HEAD).",
+    )
+    parser.add_argument(
+        "--expected-arkhe-sha",
+        default=None,
+        help="SHA-1 hex esperado para rafael-arkhe/arkhe (ou variável ARKHE_EXPECTED_COMMIT_SHA).",
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=None,
+        help="Diretório raiz do repositório git para resolver HEAD ao vivo.",
+    )
     args = parser.parse_args(argv)
 
-    consolidated = consolidate_reports(args.audits_dir, generated_at_utc=args.timestamp)
+    expected_commits: dict[str, str] = {}
+    parse_errors: list[str] = []
+    for raw_spec in args.expected_commit:
+        if "=" not in raw_spec:
+            parse_errors.append(
+                f"Formato inválido em --expected-commit {raw_spec!r}; esperado REPO=SHA"
+            )
+            continue
+        repo_name, sha_val = raw_spec.split("=", 1)
+        expected_commits[repo_name.strip()] = sha_val.strip().lower()
+
+    if args.expected_chain_sha:
+        expected_commits[PRIMARY_REPOSITORY] = args.expected_chain_sha.strip().lower()
+    elif PRIMARY_REPOSITORY not in expected_commits:
+        live_head = resolve_git_head(args.repo_root)
+        if live_head is not None:
+            expected_commits[PRIMARY_REPOSITORY] = live_head
+
+    arkhe_sha = args.expected_arkhe_sha or os.environ.get("ARKHE_EXPECTED_COMMIT_SHA")
+    if arkhe_sha and EXTERNAL_REPOSITORY not in expected_commits:
+        expected_commits[EXTERNAL_REPOSITORY] = arkhe_sha.strip().lower()
+
+    if parse_errors:
+        for err in parse_errors:
+            print(f"ERRO: {err}", file=sys.stderr)
+        return 1
+
+    consolidated = consolidate_reports(
+        args.audits_dir,
+        generated_at_utc=args.timestamp,
+        expected_commits=expected_commits if expected_commits else None,
+        repo_root=args.repo_root,
+    )
     markdown = render_markdown(consolidated)
 
     json_path = args.audits_dir / "consolidated_conformance_report.json"

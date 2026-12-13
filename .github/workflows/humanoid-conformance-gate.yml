@@ -6,6 +6,7 @@ on:
       - "docs/humanoid/**"
       - "audits/humanoid/**"
       - "scripts/consolidate_humanoid_conformance.py"
+      - "scripts/generate_live_humanoid_reports.py"
       - "tests/test_humanoid_conformance_gate.py"
       - "cognition/arkhe-runtime/arkhe_runtime/gate.py"
       - "cognition/arkhe-runtime/arkhe_runtime/perception.py"
@@ -51,24 +52,70 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.100.1
 
+      - name: Install Python test dependencies
+        run: python3 -m pip install --quiet numpy
+
       - name: Verify canonical architecture specification exists
         run: test -f docs/humanoid/architecture-spec-v1.md
 
       - name: Test Rust SafetyPlane Wave 1 blockers (CG-3, CG-7)
         run: cargo test -p arkhe-gate -- --nocapture
 
+      - name: Test Rust PerceptionCore dual-tier conformance (PC-1..PC-6)
+        run: cargo test -p arkhe-perception -- --nocapture
+
       - name: Test fail-closed consolidator and Wave 1 blockers (MG-6, PC-3, PC-6, CG-3, CG-7)
         run: python3 -B -m unittest discover -s tests -p "test_humanoid_conformance_gate.py" -v
 
-      - name: Validate component schemas and consolidated conformance report
-        run: python3 scripts/consolidate_humanoid_conformance.py --audits-dir audits/humanoid --check
+      - name: Generate live component conformance reports at HEAD
+        shell: bash
+        run: |
+          set -euo pipefail
+          LIVE_DIR="${RUNNER_TEMP}/humanoid-conformance-live"
+          rm -rf "$LIVE_DIR"
+          mkdir -p "$LIVE_DIR"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          echo "LIVE_AUDITS_DIR=$LIVE_DIR" >> "$GITHUB_ENV"
+          echo "AUDITED_CHAIN_SHA=$HEAD_SHA" >> "$GITHUB_ENV"
+
+          IS_HARDWARE_GATE=false
+          if [[ "${GITHUB_EVENT_NAME}" == "release" || "${GITHUB_REF}" == refs/tags/hardware-* ]]; then
+            IS_HARDWARE_GATE=true
+          fi
+
+          if [[ "$IS_HARDWARE_GATE" == "true" ]]; then
+            cargo run --release -p arkhe-perception --features real-vision --bin perception_conformance_audit -- \
+              --out-dir "$LIVE_DIR" \
+              --commit-sha "$HEAD_SHA"
+          else
+            cargo run -p arkhe-perception --bin perception_conformance_audit -- \
+              --out-dir "$LIVE_DIR" \
+              --commit-sha "$HEAD_SHA"
+          fi
+
+          python3 scripts/generate_live_humanoid_reports.py \
+            --out-dir "$LIVE_DIR" \
+            --commit-sha "$HEAD_SHA"
+
+      - name: Consolidate live reports with strict HEAD freshness checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARKHE_EXPECTED_SHA="${ARKHE_EXPECTED_COMMIT_SHA:-$(python3 -c 'import json; print(json.load(open("audits/humanoid/aae_conformance_report.json"))["target"]["commit_sha"])')}"
+          echo "AUDITED_ARKHE_SHA=$ARKHE_EXPECTED_SHA" >> "$GITHUB_ENV"
+          python3 scripts/consolidate_humanoid_conformance.py \
+            --audits-dir "$LIVE_AUDITS_DIR" \
+            --expected-commit "rafael-arkhe/arkhe-chain=${AUDITED_CHAIN_SHA}" \
+            --expected-commit "rafael-arkhe/arkhe=${ARKHE_EXPECTED_SHA}" \
+            --write \
+            --check
 
       - name: Publish consolidated conformance matrix to step summary
         if: always()
         shell: bash
         run: |
-          if [ -f audits/humanoid/consolidated_conformance_report.md ]; then
-            cat audits/humanoid/consolidated_conformance_report.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "${LIVE_AUDITS_DIR:-}" ] && [ -f "${LIVE_AUDITS_DIR}/consolidated_conformance_report.md" ]; then
+            cat "${LIVE_AUDITS_DIR}/consolidated_conformance_report.md" >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Enforce hardware release gate (fail-closed while BLOCKED)
@@ -76,7 +123,12 @@ jobs:
           github.event_name == 'release' ||
           startsWith(github.ref, 'refs/tags/hardware-') ||
           (github.event_name == 'workflow_dispatch' && inputs.enforce_hardware_release_gate == true)
-        run: python3 scripts/consolidate_humanoid_conformance.py --audits-dir audits/humanoid --require-ready-for-hardware
+        run: |
+          python3 scripts/consolidate_humanoid_conformance.py \
+            --audits-dir "$LIVE_AUDITS_DIR" \
+            --expected-commit "rafael-arkhe/arkhe-chain=${AUDITED_CHAIN_SHA}" \
+            --expected-commit "rafael-arkhe/arkhe=${AUDITED_ARKHE_SHA}" \
+            --require-ready-for-hardware
 
       - name: Preserve conformance audit evidence
         if: always()
@@ -85,5 +137,5 @@ jobs:
           name: humanoid-conformance-${{ github.sha }}
           path: |
             docs/humanoid/architecture-spec-v1.md
-            audits/humanoid/
+            ${{ runner.temp }}/humanoid-conformance-live/
           if-no-files-found: error

@@ -6,9 +6,12 @@ use crate::clock::{MonotonicClock, TemporalAlignmentValidator, DEFAULT_MAX_SKEW_
 #[cfg(not(target_arch = "wasm32"))]
 use crate::engine::{DualTierConfig, DualTierPerceptionEngine};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::vision::{CameraFaultMode, StereoCameraCaptureAdapter, VisionPipeline};
+use crate::vision::{
+    CameraFaultMode, StereoCameraCaptureAdapter, VerificationMode, VisionPipeline,
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Resumo de percentis de latência em milissegundos para um estágio da camada de percepção.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,9 +54,118 @@ pub struct InvariantAuditResult {
     pub requirement: String,
     pub name: String,
     pub status: String,
+    pub verification_mode: String,
     pub threshold: String,
     pub measured: String,
     pub details: String,
+}
+
+/// Metadados de execução injetados em tempo real (HEAD SHA, branch e timestamp UTC).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditContext {
+    pub commit_sha: String,
+    pub branch: String,
+    pub generated_at_utc: String,
+}
+
+/// Formata segundos desde a época Unix em ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_utc_timestamp(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Conversão civil a partir de dias desde 1970-01-01 (algoritmo de Howard Hinnant).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Retorna o timestamp UTC atual no formato `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn current_utc_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_utc_timestamp(secs)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_hex40(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_git_cmd(args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("git").args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let val = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+/// Resolve `git rev-parse HEAD` no repositório atual.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn detect_git_head() -> Option<String> {
+    let sha = run_git_cmd(&["rev-parse", "HEAD"])?.to_ascii_lowercase();
+    is_hex40(&sha).then_some(sha)
+}
+
+/// Resolve o nome da branch atual via git.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn detect_git_branch() -> Option<String> {
+    run_git_cmd(&["rev-parse", "--abbrev-ref", "HEAD"])
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AuditContext {
+    /// Detecta `commit_sha`, `branch` e `generated_at_utc` via variáveis de ambiente ou git/relógio ao vivo.
+    pub fn detect() -> Self {
+        let env_sha = std::env::var("ARKHE_COMMIT_SHA")
+            .ok()
+            .or_else(|| std::env::var("GITHUB_SHA").ok())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| is_hex40(s));
+
+        let commit_sha = env_sha
+            .or_else(detect_git_head)
+            .unwrap_or_else(|| "0000000000000000000000000000000000000000".to_string());
+
+        let branch = std::env::var("ARKHE_BRANCH")
+            .ok()
+            .or_else(|| std::env::var("GITHUB_REF_NAME").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(detect_git_branch)
+            .unwrap_or_else(|| "main".to_string());
+
+        let generated_at_utc = std::env::var("ARKHE_GENERATED_AT_UTC")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(current_utc_timestamp);
+
+        Self {
+            commit_sha,
+            branch,
+            generated_at_utc,
+        }
+    }
 }
 
 /// Relatório completo de conformidade de percepção humanoide (`perception_conformance_report.json`).
@@ -84,9 +196,16 @@ pub fn percentile_ms(samples_ns: &[u64], quantile: f64) -> f64 {
     sorted[idx] as f64 / 1_000_000.0
 }
 
-/// Executa a suíte determinística com injeção de falhas e gera o relatório das 6 invariantes (`PC-1`..`PC-6`).
+/// Executa a suíte determinística com injeção de falhas e gera o relatório das 6 invariantes (`PC-1`..`PC-6`),
+/// utilizando metadados ao vivo (HEAD SHA e timestamp UTC).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_conformance_audit() -> PerceptionConformanceReport {
+    run_conformance_audit_with_context(AuditContext::detect())
+}
+
+/// Executa a suíte determinística com contexto explícito de auditoria (`commit_sha`, `branch`, `generated_at_utc`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_conformance_audit_with_context(ctx: AuditContext) -> PerceptionConformanceReport {
     // PC-1: Base temporal comum e rejeição de skew.
     let validator = TemporalAlignmentValidator::new(DEFAULT_MAX_SKEW_NS);
     let aligned_ok = validator.validate_pair(10_000_000, 12_000_000).is_ok();
@@ -105,20 +224,44 @@ pub fn run_conformance_audit() -> PerceptionConformanceReport {
     }
     let nominal_metrics = nominal_engine.stop();
 
-    // Amostras extras determinísticas de visão para garantir estatística estável de p95.
+    // Amostras de visão para PC-5: backend real 640x480 ONNX YOLOv8 + estéreo quando `real-vision` está ativo;
+    // caso contrário, backend sintético (PC-5 emitido como NOT_VERIFIED).
     let clock = MonotonicClock::new();
-    let mut cam =
-        StereoCameraCaptureAdapter::new(config.frame_width, config.frame_height, 0.12, 320.0);
-    let pipeline = VisionPipeline::default();
-    let mut vision_samples_ns = nominal_metrics.vision_pipeline_ns.clone();
     let mut capture_samples_ns = nominal_metrics.capture_to_timestamp_ns.clone();
-    for _ in 0..40 {
-        if let Ok(frame) = cam.capture_synthetic(&clock, CameraFaultMode::Nominal) {
-            capture_samples_ns.push(frame.timing.capture_to_timestamp_ns);
-            let snap = pipeline.process_frame(&frame, &clock);
-            vision_samples_ns.push(snap.pipeline_latency_ns);
+    #[cfg(feature = "real-vision")]
+    let (pipeline, vision_samples_ns) = {
+        let mut cam = StereoCameraCaptureAdapter::new(640, 480, 0.12, 520.0);
+        let pipeline = VisionPipeline::onnx_yolov8_stereo()
+            .expect("falha ao inicializar OnnxYolov8StereoBackend com feature real-vision");
+        // Warmup de 1 quadro fora da estatística.
+        if let Ok(warmup_frame) = cam.capture_synthetic(&clock, CameraFaultMode::Nominal) {
+            let _ = pipeline.process_frame(&warmup_frame, &clock);
         }
-    }
+        let mut samples = Vec::with_capacity(20);
+        for _ in 0..20 {
+            if let Ok(frame) = cam.capture_synthetic(&clock, CameraFaultMode::Nominal) {
+                capture_samples_ns.push(frame.timing.capture_to_timestamp_ns);
+                let snap = pipeline.process_frame(&frame, &clock);
+                samples.push(snap.pipeline_latency_ns);
+            }
+        }
+        (pipeline, samples)
+    };
+    #[cfg(not(feature = "real-vision"))]
+    let (pipeline, vision_samples_ns) = {
+        let mut cam =
+            StereoCameraCaptureAdapter::new(config.frame_width, config.frame_height, 0.12, 320.0);
+        let pipeline = VisionPipeline::synthetic_stub();
+        let mut samples = nominal_metrics.vision_pipeline_ns.clone();
+        for _ in 0..40 {
+            if let Ok(frame) = cam.capture_synthetic(&clock, CameraFaultMode::Nominal) {
+                capture_samples_ns.push(frame.timing.capture_to_timestamp_ns);
+                let snap = pipeline.process_frame(&frame, &clock);
+                samples.push(snap.pipeline_latency_ns);
+            }
+        }
+        (pipeline, samples)
+    };
 
     // PC-3: Injeção de atraso de 500 ms na câmera — EKF deve manter 1 kHz sem bloqueio.
     let delayed_engine =
@@ -158,7 +301,6 @@ pub fn run_conformance_audit() -> PerceptionConformanceReport {
     let pc2_pass = cap_p99 <= 0.2;
     let pc3_pass = delayed_metrics.ekf_effective_hz >= 850.0 && delayed_metrics.ekf_cycles >= 450;
     let pc4_pass = prop_p99 <= 2.0 && nominal_metrics.ekf_cycles >= 150;
-    let pc5_pass = vis_p95 <= 35.0 && !vision_samples_ns.is_empty();
     let pc6_pass = offline_mcu_packets >= 100
         && saw_stale_flag
         && !offline_metrics.vision_fault_records.is_empty();
@@ -171,6 +313,29 @@ pub fn run_conformance_audit() -> PerceptionConformanceReport {
         }
     };
 
+    let pc5_verification_mode = pipeline.verification_mode();
+    let (pc5_status, pc5_details) = match pc5_verification_mode {
+        VerificationMode::RealPipeline => {
+            let pc5_pass = vis_p95 <= 35.0 && !vision_samples_ns.is_empty();
+            (
+                status_str(pc5_pass),
+                format!(
+                    "Backend real '{}' processou {} quadros estéreo 640x480 com inferência ONNX YOLOv8 e projeção 3D de obstáculos.",
+                    pipeline.backend_name(),
+                    vision_samples_ns.len()
+                ),
+            )
+        }
+        VerificationMode::SyntheticStub => (
+            "NOT_VERIFIED".to_string(),
+            format!(
+                "Executado com backend sintético '{}' sem feature 'real-vision'; PC-5 permanece NOT_VERIFIED até execução com estéreo 640x480 + ONNX YOLOv8.",
+                pipeline.backend_name()
+            ),
+        ),
+    };
+    let real_mode = VerificationMode::RealPipeline.as_str().to_string();
+
     let invariants = vec![
         InvariantAuditResult {
             id: "PC-1".into(),
@@ -178,6 +343,7 @@ pub fn run_conformance_audit() -> PerceptionConformanceReport {
             requirement: "Todas as observações fundidas (IMU, encoder, visão) devem carregar capture_timestamp_ns monotônico comum e rejeitar skew acima de 5 ms.".into(),
             name: "Base temporal comum e rejeição de skew".into(),
             status: status_str(pc1_pass),
+            verification_mode: real_mode.clone(),
             threshold: format!("|t_i - t_j| <= {:.2} ms", DEFAULT_MAX_SKEW_NS as f64 / 1_000_000.0),
             measured: format!("rejeicoes_skew={}", validator.rejected_count()),
             details: "Validador monotônico em nanossegundos aceitou amostras alinhadas e rejeitou fusão acima do limiar.".into(),
@@ -188,6 +354,7 @@ pub fn run_conformance_audit() -> PerceptionConformanceReport {
             requirement: "O carimbo temporal monotônico deve ser atribuído no ponto de captura com latência capture -> timestamp p99 <= 0,200 ms.".into(),
             name: "Timestamp no ponto de captura".into(),
             status: status_str(pc2_pass),
+            verification_mode: real_mode.clone(),
             threshold: "capture -> timestamp p99 <= 0.200 ms".into(),
             measured: format!("p99={cap_p99:.4} ms (max={cap_max:.4} ms)"),
             details: format!("Latência medida em {} amostras de IMU e câmera estéreo.", capture_samples_ns.len()),
@@ -198,6 +365,7 @@ pub fn run_conformance_audit() -> PerceptionConformanceReport {
             requirement: "O loop proprioceptivo EKF de 1 kHz deve executar desacoplado do tier de visão assíncrono, sem bloqueio por atraso de câmera de 500 ms.".into(),
             name: "Isolamento do loop EKF sob atraso de câmera de 500 ms".into(),
             status: status_str(pc3_pass),
+            verification_mode: real_mode.clone(),
             threshold: "EKF ~1 kHz (>= 850 Hz) sem bloqueio sob atraso de 500 ms".into(),
             measured: format!(
                 "{:.1} Hz ({} ciclos em {:.0} ms)",
@@ -213,6 +381,7 @@ pub fn run_conformance_audit() -> PerceptionConformanceReport {
             requirement: "O tier proprioceptivo dedicado (IMU + EKF + fusão) deve manter latência p99 <= 2,000 ms sem alocações dinâmicas no caminho crítico.".into(),
             name: "Orçamento de latência do tier proprioceptivo (IMU + EKF + fusão)".into(),
             status: status_str(pc4_pass),
+            verification_mode: real_mode.clone(),
             threshold: "p99 <= 2.000 ms".into(),
             measured: format!(
                 "p50={prop_p50:.4} ms, p95={prop_p95:.4} ms, p99={prop_p99:.4} ms (mcu_consumidos={nominal_mcu_consumed})"
@@ -224,10 +393,11 @@ pub fn run_conformance_audit() -> PerceptionConformanceReport {
             title: "Orçamento de latência do tier de detecção (estéreo + YOLOv8 + mapa de obstáculos)".into(),
             requirement: "O pipeline assíncrono de detecção (estéreo + YOLOv8 + mapa de obstáculos) deve manter latência p95 <= 35,000 ms.".into(),
             name: "Orçamento de latência do tier de detecção (estéreo + YOLOv8 + mapa de obstáculos)".into(),
-            status: status_str(pc5_pass),
+            status: pc5_status.clone(),
+            verification_mode: pc5_verification_mode.as_str().to_string(),
             threshold: "p95 <= 35.000 ms".into(),
             measured: format!("p50={vis_p50:.4} ms, p95={vis_p95:.4} ms, p99={vis_p99:.4} ms"),
-            details: format!("Pipeline assíncrono processou {} quadros estéreo com projeção 3D de obstáculos.", vision_samples_ns.len()),
+            details: pc5_details,
         },
         InvariantAuditResult {
             id: "PC-6".into(),
@@ -235,6 +405,7 @@ pub fn run_conformance_audit() -> PerceptionConformanceReport {
             requirement: "Mesmo com câmeras offline, o loop proprioceptivo deve manter entrega contínua ao MCU, marcar snapshot obsoleto e registrar falha em WorkerExecutionRecord.".into(),
             name: "Continuidade do MCU e degradação graciosa com câmera offline".into(),
             status: status_str(pc6_pass),
+            verification_mode: real_mode,
             threshold: "entrega contínua ao MCU, snapshot obsoleto e registro em WorkerExecutionRecord".into(),
             measured: format!(
                 "pacotes_mcu={offline_mcu_packets}, snapshot_obsoleto={saw_stale_flag}, registros_falha={}",
@@ -245,11 +416,14 @@ pub fn run_conformance_audit() -> PerceptionConformanceReport {
     ];
 
     let passed_invariants = invariants.iter().filter(|inv| inv.status == "PASS").count();
+    let failed_invariants = invariants.iter().filter(|inv| inv.status == "FAIL").count();
     let total_invariants = invariants.len();
-    let overall_status = if passed_invariants == total_invariants {
+    let overall_status = if failed_invariants > 0 {
+        "FAIL".to_string()
+    } else if passed_invariants == total_invariants {
         "PASS".to_string()
     } else {
-        "FAIL".to_string()
+        "NOT_VERIFIED".to_string()
     };
 
     let latency_breakdown = vec![
@@ -287,7 +461,7 @@ pub fn run_conformance_audit() -> PerceptionConformanceReport {
             max_ms: vis_max,
             budget_metric: "p95".into(),
             budget_ms: 35.0,
-            status: status_str(pc5_pass),
+            status: pc5_status,
         },
     ];
 
@@ -295,14 +469,15 @@ pub fn run_conformance_audit() -> PerceptionConformanceReport {
         schema_version: "humanoid-conformance-report/v1".into(),
         report_type: "component_conformance_audit".into(),
         task_id: "task-4-audit-perception".into(),
-        generated_at_utc: "2026-12-12T06:45:00Z".into(),
+        generated_at_utc: ctx.generated_at_utc,
         target: AuditTargetMetadata {
             component: "PerceptionCore".into(),
             repository: "rafael-arkhe/arkhe-chain".into(),
-            branch: "main".into(),
-            commit_sha: "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a".into(),
+            branch: ctx.branch,
+            commit_sha: ctx.commit_sha,
             primary_files: vec![
                 "cognition/arkhe-perception/src/lib.rs".into(),
+                "cognition/arkhe-perception/src/vision.rs".into(),
                 "cognition/arkhe-runtime/arkhe_runtime/perception.py".into(),
             ],
         },

@@ -54,7 +54,11 @@ def _write_report(directory: Path, filename: str, payload: dict) -> None:
     )
 
 
-def _make_all_pass_reports(directory: Path, commit_sha: str = "a" * 40) -> None:
+def _make_all_pass_reports(
+    directory: Path,
+    commit_sha: str = "a" * 40,
+    verification_mode: str = "REAL_PIPELINE",
+) -> None:
     for filename, component, inv_ids in consolidator.COMPONENT_FILES:
         payload = {
             "schema_version": consolidator.COMPONENT_SCHEMA_VERSION,
@@ -78,6 +82,7 @@ def _make_all_pass_reports(directory: Path, commit_sha: str = "a" * 40) -> None:
                     "title": f"Invariante {inv_id}",
                     "requirement": f"Requisito formal de {inv_id}",
                     "status": "PASS",
+                    "verification_mode": verification_mode,
                 }
                 for inv_id in inv_ids
             ],
@@ -86,22 +91,17 @@ def _make_all_pass_reports(directory: Path, commit_sha: str = "a" * 40) -> None:
 
 
 class HumanoidConformanceConsolidatorTests(unittest.TestCase):
-    def test_repository_audits_are_valid_and_blocked_until_wave2_complete(self) -> None:
+    def test_repository_audits_fail_closed_on_stale_head_commit(self) -> None:
         audits_dir = REPO_ROOT / "audits" / "humanoid"
         result = consolidator.consolidate_reports(audits_dir)
-        self.assertEqual(result["validation_errors"], [])
         self.assertEqual(result["verdict"], "BLOCKED")
-        self.assertEqual(result["summary"]["total_invariants"], 26)
-        self.assertEqual(result["summary"]["passed_invariants"], 9)
-        self.assertEqual(result["summary"]["release_blockers_passed"], 5)
-        self.assertEqual(result["summary"]["release_blockers_failing"], [])
-        self.assertTrue(result["summary"]["wave1_complete"])
-        self.assertEqual(result["summary"]["wave2_remaining_count"], 17)
-
-        # CLI --check succeeds (files are in sync), while --require-ready-for-hardware MUST fail.
+        self.assertTrue(
+            any("Commit obsoleto (stale)" in err for err in result["validation_errors"]),
+            result["validation_errors"],
+        )
         self.assertEqual(
-            consolidator.main(["--audits-dir", str(audits_dir), "--check"]),
-            0,
+            consolidator.main(["--audits-dir", str(audits_dir)]),
+            1,
         )
         self.assertEqual(
             consolidator.main(
@@ -113,10 +113,14 @@ class HumanoidConformanceConsolidatorTests(unittest.TestCase):
     def test_missing_report_forces_blocked_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            _make_all_pass_reports(tmp_dir)
+            commit_sha = "a" * 40
+            _make_all_pass_reports(tmp_dir, commit_sha=commit_sha)
             (tmp_dir / "perception_conformance_report.json").unlink()
 
-            result = consolidator.consolidate_reports(tmp_dir)
+            result = consolidator.consolidate_reports(
+                tmp_dir,
+                expected_commits={"rafael-arkhe/arkhe-chain": commit_sha},
+            )
             self.assertEqual(result["verdict"], "BLOCKED")
             self.assertTrue(
                 any("ausente" in err for err in result["validation_errors"]),
@@ -126,12 +130,16 @@ class HumanoidConformanceConsolidatorTests(unittest.TestCase):
     def test_corrupted_json_forces_blocked_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            _make_all_pass_reports(tmp_dir)
+            commit_sha = "a" * 40
+            _make_all_pass_reports(tmp_dir, commit_sha=commit_sha)
             (tmp_dir / "mgate_conformance_report.json").write_text(
                 "{invalid-json", encoding="utf-8"
             )
 
-            result = consolidator.consolidate_reports(tmp_dir)
+            result = consolidator.consolidate_reports(
+                tmp_dir,
+                expected_commits={"rafael-arkhe/arkhe-chain": commit_sha},
+            )
             self.assertEqual(result["verdict"], "BLOCKED")
             self.assertTrue(
                 any("corrompido" in err for err in result["validation_errors"]),
@@ -141,34 +149,110 @@ class HumanoidConformanceConsolidatorTests(unittest.TestCase):
     def test_divergent_commit_sha_for_same_repo_forces_blocked(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            _make_all_pass_reports(tmp_dir, commit_sha="a" * 40)
+            commit_sha = "a" * 40
+            _make_all_pass_reports(tmp_dir, commit_sha=commit_sha)
             mgate_path = tmp_dir / "mgate_conformance_report.json"
             mgate = json.loads(mgate_path.read_text(encoding="utf-8"))
             mgate["target"]["commit_sha"] = "b" * 40
             _write_report(tmp_dir, "mgate_conformance_report.json", mgate)
 
-            result = consolidator.consolidate_reports(tmp_dir)
+            result = consolidator.consolidate_reports(
+                tmp_dir,
+                expected_commits={"rafael-arkhe/arkhe-chain": commit_sha},
+            )
             self.assertEqual(result["verdict"], "BLOCKED")
             self.assertTrue(
                 any("Commit divergente" in err for err in result["validation_errors"]),
                 result["validation_errors"],
             )
 
+    def test_stale_commit_sha_against_expected_head_forces_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            stale_sha = "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a"
+            head_sha = "f" * 40
+            _make_all_pass_reports(tmp_dir, commit_sha=stale_sha)
+
+            result = consolidator.consolidate_reports(
+                tmp_dir,
+                expected_commits={"rafael-arkhe/arkhe-chain": head_sha},
+            )
+            self.assertEqual(result["verdict"], "BLOCKED")
+            self.assertTrue(
+                any("Commit obsoleto (stale)" in err for err in result["validation_errors"]),
+                result["validation_errors"],
+            )
+
+    def test_pc5_pass_with_synthetic_stub_forces_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            commit_sha = "a" * 40
+            _make_all_pass_reports(tmp_dir, commit_sha=commit_sha)
+            perc_path = tmp_dir / "perception_conformance_report.json"
+            perc = json.loads(perc_path.read_text(encoding="utf-8"))
+            for inv in perc["invariants"]:
+                if inv["id"] == "PC-5":
+                    inv["status"] = "PASS"
+                    inv["verification_mode"] = "SYNTHETIC_STUB"
+            _write_report(tmp_dir, "perception_conformance_report.json", perc)
+
+            result = consolidator.consolidate_reports(
+                tmp_dir,
+                expected_commits={"rafael-arkhe/arkhe-chain": commit_sha},
+            )
+            self.assertEqual(result["verdict"], "BLOCKED")
+            self.assertTrue(
+                any("PC-5" in err and "SYNTHETIC_STUB" in err for err in result["validation_errors"]),
+                result["validation_errors"],
+            )
+
+    def test_pc5_not_verified_with_synthetic_stub_blocks_ready_for_hardware(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            commit_sha = "a" * 40
+            _make_all_pass_reports(tmp_dir, commit_sha=commit_sha)
+            perc_path = tmp_dir / "perception_conformance_report.json"
+            perc = json.loads(perc_path.read_text(encoding="utf-8"))
+            for inv in perc["invariants"]:
+                if inv["id"] == "PC-5":
+                    inv["status"] = "NOT_VERIFIED"
+                    inv["verification_mode"] = "SYNTHETIC_STUB"
+            _write_report(tmp_dir, "perception_conformance_report.json", perc)
+
+            result = consolidator.consolidate_reports(
+                tmp_dir,
+                expected_commits={"rafael-arkhe/arkhe-chain": commit_sha},
+            )
+            self.assertEqual(result["validation_errors"], [])
+            self.assertEqual(result["verdict"], "BLOCKED")
+            self.assertEqual(result["summary"]["not_verified_invariants"], 1)
+            self.assertEqual(result["summary"]["synthetic_stub_invariants"], ["PC-5"])
+
     def test_single_failing_invariant_keeps_verdict_blocked(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            _make_all_pass_reports(tmp_dir)
+            commit_sha = "a" * 40
+            _make_all_pass_reports(tmp_dir, commit_sha=commit_sha)
             aae_path = tmp_dir / "aae_conformance_report.json"
             aae = json.loads(aae_path.read_text(encoding="utf-8"))
             aae["invariants"][-1]["status"] = "FAIL"
             _write_report(tmp_dir, "aae_conformance_report.json", aae)
 
-            result = consolidator.consolidate_reports(tmp_dir)
+            result = consolidator.consolidate_reports(
+                tmp_dir,
+                expected_commits={"rafael-arkhe/arkhe-chain": commit_sha},
+            )
             self.assertEqual(result["verdict"], "BLOCKED")
             self.assertEqual(result["summary"]["passed_invariants"], 25)
             self.assertEqual(
                 consolidator.main(
-                    ["--audits-dir", str(tmp_dir), "--require-ready-for-hardware"]
+                    [
+                        "--audits-dir",
+                        str(tmp_dir),
+                        "--expected-commit",
+                        f"rafael-arkhe/arkhe-chain={commit_sha}",
+                        "--require-ready-for-hardware",
+                    ]
                 ),
                 1,
             )
@@ -176,18 +260,25 @@ class HumanoidConformanceConsolidatorTests(unittest.TestCase):
     def test_ready_for_hardware_only_when_all_26_pass_on_consistent_commits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            _make_all_pass_reports(tmp_dir)
+            commit_sha = "a" * 40
+            _make_all_pass_reports(tmp_dir, commit_sha=commit_sha)
 
-            result = consolidator.consolidate_reports(tmp_dir)
+            result = consolidator.consolidate_reports(
+                tmp_dir,
+                expected_commits={"rafael-arkhe/arkhe-chain": commit_sha},
+            )
             self.assertEqual(result["validation_errors"], [])
             self.assertEqual(result["verdict"], "READY_FOR_HARDWARE")
             self.assertEqual(result["summary"]["passed_invariants"], 26)
+            self.assertEqual(result["summary"]["real_pipeline_invariants"], 26)
             self.assertEqual(result["summary"]["release_blockers_passed"], 5)
             self.assertEqual(
                 consolidator.main(
                     [
                         "--audits-dir",
                         str(tmp_dir),
+                        "--expected-commit",
+                        f"rafael-arkhe/arkhe-chain={commit_sha}",
                         "--write",
                         "--check",
                         "--require-ready-for-hardware",

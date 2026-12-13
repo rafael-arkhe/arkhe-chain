@@ -179,21 +179,82 @@ fn pc6_camera_offline_mantem_entrega_ao_mcu_e_registra_worker_execution_record()
 }
 
 #[test]
-fn auditoria_gera_artefatos_com_6_de_6_invariantes_pass() {
+fn auditoria_gera_artefatos_com_metadados_ao_vivo_e_modo_pc5() {
     let report = run_conformance_audit();
-    assert_eq!(report.overall_status, "PASS");
-    assert_eq!(report.passed_invariants, 6);
     assert_eq!(report.total_invariants, 6);
+    assert_ne!(
+        report.target.commit_sha,
+        "4a7e5bdcef287cf9e02ca73bbeab1c009cbbe99a",
+        "commit_sha não pode permanecer fixo no snapshot obsoleto"
+    );
+    assert_ne!(
+        report.generated_at_utc, "2026-12-12T06:45:00Z",
+        "generated_at_utc deve refletir o relógio UTC em tempo de execução"
+    );
+    assert_eq!(report.target.commit_sha.len(), 40);
+
     for inv in &report.invariants {
-        assert_eq!(
-            inv.status, "PASS",
-            "invariante {} falhou: {} ({})",
-            inv.id, inv.measured, inv.details
-        );
+        if inv.id == "PC-5" {
+            #[cfg(feature = "real-vision")]
+            {
+                assert_eq!(inv.verification_mode, "REAL_PIPELINE");
+                assert!(
+                    inv.status == "PASS" || inv.status == "FAIL",
+                    "PC-5 com real-vision deve avaliar orçamento real (encontrado {})",
+                    inv.status
+                );
+            }
+            #[cfg(not(feature = "real-vision"))]
+            {
+                assert_eq!(inv.status, "NOT_VERIFIED");
+                assert_eq!(inv.verification_mode, "SYNTHETIC_STUB");
+            }
+        } else {
+            assert_eq!(inv.verification_mode, "REAL_PIPELINE");
+            assert_eq!(
+                inv.status, "PASS",
+                "invariante {} falhou: {} ({})",
+                inv.id, inv.measured, inv.details
+            );
+        }
+    }
+
+    #[cfg(not(feature = "real-vision"))]
+    {
+        assert_eq!(report.overall_status, "NOT_VERIFIED");
+        assert_eq!(report.passed_invariants, 5);
     }
 
     let tmp_dir = PathBuf::from("/tmp/arkhe-perception-audit-test");
     write_audit_artifacts(&report, &tmp_dir).expect("escrita de artefatos");
     assert!(tmp_dir.join("perception_conformance_report.json").is_file());
     assert!(tmp_dir.join("perception_latency_breakdown.csv").is_file());
+}
+
+#[cfg(feature = "real-vision")]
+#[test]
+fn real_vision_onnx_yolov8_stereo_processa_quadro_640x480_em_milissegundos() {
+    use arkhe_perception::VerificationMode;
+
+    let clock = MonotonicClock::new();
+    let mut cam = StereoCameraCaptureAdapter::new(640, 480, 0.12, 520.0);
+    let pipeline =
+        VisionPipeline::onnx_yolov8_stereo().expect("inicialização do backend ONNX YOLOv8 estéreo");
+    assert_eq!(pipeline.verification_mode(), VerificationMode::RealPipeline);
+
+    let frame = cam
+        .capture_synthetic(&clock, CameraFaultMode::Nominal)
+        .expect("captura estéreo 640x480");
+    let snapshot = pipeline.process_frame(&frame, &clock);
+    assert!(snapshot.camera_online);
+    assert!(
+        snapshot.obstacle_count >= 1,
+        "detector ONNX YOLOv8 + estéreo deve detectar ao menos 1 obstáculo na fixture 640x480"
+    );
+    assert!(snapshot.nearest_obstacle_distance_m.is_finite());
+    assert!(
+        snapshot.pipeline_latency_ns >= 100_000,
+        "pipeline real 640x480 deve registrar latência realista (> 0.1 ms), obtido {} ns",
+        snapshot.pipeline_latency_ns
+    );
 }
