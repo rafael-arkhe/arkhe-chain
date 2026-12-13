@@ -14,6 +14,7 @@ Isso nao e insegurança retorica -- e o default epistemico dele, e alimenta
 diretamente o CalibrationLoop do scaffold (confidence reportada baixa por
 habito, nao por calculo).
 """
+
 from __future__ import annotations
 
 import json
@@ -29,6 +30,7 @@ import patterns as P  # noqa: E402
 ASSERTION = P.__dict__.get("ASSERTION")
 if ASSERTION is None:
     import re
+
     ASSERTION = re.compile(
         r"\b(?:[eé]|s[aã]o|era|foi|tem|t[eê]m|vai|v[aã]o|"
         r"d[aá]|fica|existe|funciona|significa|precisa|devia|deve)\b",
@@ -92,11 +94,9 @@ def run(out_dir):
                 for m in mv:
                     b = exemplars[m]
                     if len(b) < EX_PER_MOVE and all(r["epoch"] != e["epoch"] for e in b):
-                        b.append({"ln": r["ln"], "epoch": r["epoch"], "text": claim,
-                                  "moves": mv})
+                        b.append({"ln": r["ln"], "epoch": r["epoch"], "text": claim, "moves": mv})
                 if len(mv) >= 3 and len(chains) < 40:
-                    chains.append({"ln": r["ln"], "epoch": r["epoch"], "text": claim,
-                                   "moves": mv})
+                    chains.append({"ln": r["ln"], "epoch": r["epoch"], "text": claim, "moves": mv})
 
     def per_k(c):
         return round(1000.0 * c / max(n, 1), 2)
@@ -118,9 +118,7 @@ def run(out_dir):
     # pra falar de "dominancia" de um movimento e este, nao o corpus inteiro.
     lines_with_move = n - moves_per_line.get(0, 0)
     move_coverage = round(lines_with_move / max(n, 1), 4)
-    hedge_among_reasoning = round(
-        move_lines.get("hedge_epistemic", 0) / max(lines_with_move, 1), 4
-    )
+    hedge_among_reasoning = round(move_lines.get("hedge_epistemic", 0) / max(lines_with_move, 1), 4)
 
     profile = {
         "base": {"signal_lines": n, "movimentos_detectados": sum(move_lines.values())},
@@ -137,20 +135,17 @@ def run(out_dir):
             "cobertura_de_movimento": move_coverage,
             "hedge_entre_linhas_que_raciocinam": hedge_among_reasoning,
             "leitura": (
-                "Marcador explicito de raciocinio aparece em %.1f%% das linhas de "
+                f"Marcador explicito de raciocinio aparece em {100 * move_coverage:.1f}% das linhas de "
                 "sinal: a esmagadora maioria do corpus e conversa casual, nao "
                 "argumento. Mas quando ele argumenta, o movimento que ele puxa "
-                "primeiro e modalidade -- %.1f%% das linhas com raciocinio levam "
+                f"primeiro e modalidade -- {100 * hedge_among_reasoning:.1f}% das linhas com raciocinio levam "
                 "hedge, mais que o dobro do segundo colocado. Em relacao a TODAS "
-                "as afirmacoes o hedge cai pra %.1f%%, porque o denominador vira "
+                f"as afirmacoes o hedge cai pra {100 * hedge_ratio:.1f}%, porque o denominador vira "
                 "o corpus casual inteiro. As duas leituras sao verdadeiras e "
                 "medem coisas diferentes."
-                % (100 * move_coverage, 100 * hedge_among_reasoning, 100 * hedge_ratio)
             ),
         },
-        "coocorrencia_top": [
-            {"par": [a, b], "linhas": c} for (a, b), c in cooc.most_common(25)
-        ],
+        "coocorrencia_top": [{"par": [a, b], "linhas": c} for (a, b), c in cooc.most_common(25)],
         "por_topico": {
             t: {
                 "total": sum(c.values()),
@@ -174,40 +169,51 @@ def run(out_dir):
     L = []
     L.append("# Perfil de raciocinio — Corvo/Arkhe")
     L.append("")
-    L.append(f"Medido sobre {br(n)} linhas de sinal do corpus "
-             f"({br(stats['total_lines'])} mensagens cruas).")
+    L.append(
+        f"Medido sobre {br(n)} linhas de sinal do corpus "
+        f"({br(stats['total_lines'])} mensagens cruas)."
+    )
     L.append("")
     L.append("## Movimentos, por frequencia")
     L.append("")
     L.append("| movimento | linhas | /1k | share | o que faz |")
     L.append("|:--|--:|--:|--:|:--|")
     for r in ranked:
-        L.append(f"| `{r['move']}` | {r['linhas']} | {r['por_1k']} | "
-                 f"{r['share_pct']}% | {r['descricao']} |")
+        L.append(
+            f"| `{r['move']}` | {r['linhas']} | {r['por_1k']} | "
+            f"{r['share_pct']}% | {r['descricao']} |"
+        )
     L.append("")
     L.append("## Calibracao")
     L.append("")
     c = profile["calibracao"]
-    L.append(f"- Linhas com marcador explicito de raciocinio: "
-             f"**{100*move_coverage:.1f}%** ({br(lines_with_move)} de {br(n)})")
-    L.append(f"- Entre as que raciocinam, levam hedge: "
-             f"**{100*hedge_among_reasoning:.1f}%**")
-    L.append(f"- Sobre todas as afirmacoes do corpus: **{100*hedge_ratio:.1f}%** "
-             f"({br(c['afirmacoes_com_modalidade'])} de "
-             f"{br(c['linhas_com_afirmacao'])})")
-    L.append(f"- Falas de primeira pessoa com hedge: **{100*fp_hedge_ratio:.1f}%**")
-    L.append(f"- Linhas que declaram ignorancia (`num sei`, `num manjo`): "
-             f"**{br(c['recusa_de_certeza_linhas'])}**")
+    L.append(
+        f"- Linhas com marcador explicito de raciocinio: "
+        f"**{100 * move_coverage:.1f}%** ({br(lines_with_move)} de {br(n)})"
+    )
+    L.append(f"- Entre as que raciocinam, levam hedge: **{100 * hedge_among_reasoning:.1f}%**")
+    L.append(
+        f"- Sobre todas as afirmacoes do corpus: **{100 * hedge_ratio:.1f}%** "
+        f"({br(c['afirmacoes_com_modalidade'])} de "
+        f"{br(c['linhas_com_afirmacao'])})"
+    )
+    L.append(f"- Falas de primeira pessoa com hedge: **{100 * fp_hedge_ratio:.1f}%**")
+    L.append(
+        f"- Linhas que declaram ignorancia (`num sei`, `num manjo`): "
+        f"**{br(c['recusa_de_certeza_linhas'])}**"
+    )
     L.append("")
-    L.append("Os tres primeiros numeros medem coisas diferentes e todos sao "
-             "verdadeiros. O corpus e conversa casual: "
-             f"{100*(1-move_coverage):.1f}% das linhas nao carregam marcador "
-             "de raciocinio nenhum. Mas no subconjunto em que ele argumenta, "
-             "modalidade e o movimento dominante, com folga de mais de 2x sobre "
-             "encadeamento causal. Em termos operacionais: ele nao evita "
-             "afirmar, ele evita afirmar **liso**. Um agente que fala por ele "
-             "reproduz a modalidade; um que afirma sem marca soa como outra "
-             "pessoa.")
+    L.append(
+        "Os tres primeiros numeros medem coisas diferentes e todos sao "
+        "verdadeiros. O corpus e conversa casual: "
+        f"{100 * (1 - move_coverage):.1f}% das linhas nao carregam marcador "
+        "de raciocinio nenhum. Mas no subconjunto em que ele argumenta, "
+        "modalidade e o movimento dominante, com folga de mais de 2x sobre "
+        "encadeamento causal. Em termos operacionais: ele nao evita "
+        "afirmar, ele evita afirmar **liso**. Um agente que fala por ele "
+        "reproduz a modalidade; um que afirma sem marca soa como outra "
+        "pessoa."
+    )
     L.append("")
     L.append("## Pares que andam juntos")
     L.append("")
@@ -222,16 +228,22 @@ def run(out_dir):
     L.append("")
     L.append("## Limites desta medicao")
     L.append("")
-    L.append(f"- `steelman` deu {move_lines.get('steelman', 0)} ocorrencias. Isso e "
-             "artefato do regex, que e estreito demais (exige frases como \"o lado "
-             "dele\"). Nao leia como ausencia do movimento.")
-    L.append(f"- Linhas com 3+ movimentos: apenas {len(chains)}. A mediana de "
-             "mensagem dele tem 31 caracteres, entao ele encadeia raciocinio "
-             "**entre** mensagens, nao dentro de uma. O corpus nao tem fronteira "
-             "de conversa nem timestamp, entao o pipeline nao consegue remontar "
-             "essas cadeias. E a lacuna mais seria do perfil.")
-    L.append("- Os pesos e os regexes foram escolhidos a mao sobre uma amostra. "
-             "Nao ha conjunto anotado, entao nao existe precisao/recall medidos.")
+    L.append(
+        f"- `steelman` deu {move_lines.get('steelman', 0)} ocorrencias. Isso e "
+        'artefato do regex, que e estreito demais (exige frases como "o lado '
+        'dele"). Nao leia como ausencia do movimento.'
+    )
+    L.append(
+        f"- Linhas com 3+ movimentos: apenas {len(chains)}. A mediana de "
+        "mensagem dele tem 31 caracteres, entao ele encadeia raciocinio "
+        "**entre** mensagens, nao dentro de uma. O corpus nao tem fronteira "
+        "de conversa nem timestamp, entao o pipeline nao consegue remontar "
+        "essas cadeias. E a lacuna mais seria do perfil."
+    )
+    L.append(
+        "- Os pesos e os regexes foram escolhidos a mao sobre uma amostra. "
+        "Nao ha conjunto anotado, entao nao existe precisao/recall medidos."
+    )
     L.append("")
     L.append("## Cadeias de raciocinio reais (3+ movimentos na mesma linha)")
     L.append("")
@@ -255,8 +267,8 @@ def run(out_dir):
         fh.write("\n".join(L) + "\n")
 
     print(f"[reasoning] {sum(move_lines.values())} movimentos em {n} linhas")
-    print(f"[reasoning] hedge ratio (afirmacoes): {100*hedge_ratio:.1f}%")
-    print(f"[reasoning] hedge ratio (1a pessoa):  {100*fp_hedge_ratio:.1f}%")
+    print(f"[reasoning] hedge ratio (afirmacoes): {100 * hedge_ratio:.1f}%")
+    print(f"[reasoning] hedge ratio (1a pessoa):  {100 * fp_hedge_ratio:.1f}%")
     print(f"[reasoning] cadeias 3+ movimentos: {len(chains)}")
     return profile
 

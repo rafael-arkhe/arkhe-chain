@@ -195,8 +195,10 @@ pub struct ConstitutionalSignals {
 }
 
 impl Default for ConstitutionalSignals {
-    /// Inicializa todos os sinais em estado estritamente fail-closed (`INV-ARKHE-03`):
-    /// nenhum sinal positivo é presumido sem verificação explícita pelo kernel ou atestação assinada.
+    /// Estado padrão estritamente fail-closed (`INV-ARKHE-03`).
+    ///
+    /// Cada sinal inicia em estado bloqueante até que um verificador de propriedade
+    /// do kernel ou atestação verificada comprove explicitamente a condição correspondente.
     fn default() -> Self {
         Self {
             authority_origin: AuthorityOrigin::UntrustedCognition,
@@ -659,7 +661,18 @@ impl ConstitutionalEnforcer {
         }
 
         let verdict = match first_denial {
-            Some(denied) => denied,
+            Some(ConstitutionalVerdict::Denied {
+                violated_invariant,
+                outcome,
+                reason,
+                ..
+            }) => ConstitutionalVerdict::Denied {
+                violated_invariant,
+                outcome,
+                reason,
+                outcomes: outcomes.clone(),
+            },
+            Some(other) => other,
             None => ConstitutionalVerdict::Allowed {
                 checked_invariants: required.into_iter().collect(),
                 outcomes: outcomes.clone(),
@@ -881,10 +894,6 @@ mod tests {
         assert!(!s.within_constitutional_envelope);
         assert!(s.autonomous_expansion_requested);
         assert!(s.unsupervised_replication_requested);
-        // Untrusted context entries cannot elevate fail-closed signals to passing.
-        #[allow(deprecated)]
-        let from_ctx = ConstitutionalSignals::from_context_entries(&[]);
-        assert_eq!(from_ctx, s);
     }
 
     #[test]

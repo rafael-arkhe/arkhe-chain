@@ -44,6 +44,17 @@ pub trait ProviderIdempotencyClient: Send + Sync {
         action: &str,
         scope: &str,
     ) -> Result<ProviderQueryOutcome, String>;
+
+    /// Job-aware idempotency query allowing payment/channel adapters to inspect
+    /// `job.payload` (e.g. AP2 `PaymentExecution` network & metadata) during
+    /// crash reconciliation. Defaults to [`Self::query_idempotency`].
+    async fn query_idempotency_for_job(
+        &self,
+        job: &UncertainJob,
+    ) -> Result<ProviderQueryOutcome, String> {
+        self.query_idempotency(&job.requested_by, job.operation_id, &job.action, &job.scope)
+            .await
+    }
 }
 
 /// Summary of one reconciliation sweep.
@@ -131,10 +142,7 @@ impl<S: BrokerDispatchStore + 'static, P: ProviderIdempotencyClient + 'static>
         report: &mut ReconcileReport,
     ) -> Result<(), String> {
         let key = (job.requested_by.clone(), job.operation_id);
-        let outcome = self
-            .provider
-            .query_idempotency(&job.requested_by, job.operation_id, &job.action, &job.scope)
-            .await;
+        let outcome = self.provider.query_idempotency_for_job(job).await;
 
         match outcome {
             Ok(ProviderQueryOutcome::ConfirmedCompleted { receipt }) => {

@@ -24,6 +24,7 @@ license = "Apache-2.0 OR MIT"
 arkhe-spdx-eval = { path = "../crates/arkhe-spdx-eval" }
 postcard = { version = "1.0", features = ["alloc"] }
 risc0-zkvm = { version = "3.1.0", default-features = false, features = ["std"] }
+serde_json = { workspace = true }
 
 [profile.release]
 opt-level = 3

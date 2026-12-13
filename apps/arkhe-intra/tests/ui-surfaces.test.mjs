@@ -38,29 +38,22 @@ test('UI surfaces: shared design system, isolated surfaces, redirects, and offli
   assert.doesNotMatch(layout, /cockpit\.css/);
 
   const shell = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
-  for (const route of ['/desenvolvimento', '/avaliacoes']) {
+  for (const route of ['/desenvolvimento', '/bancada', '/avaliacoes']) {
     assert.ok(shell.includes(`'${route}'`), `Shell navigation missing ${route}`);
   }
   assert.match(shell, /AppLauncher/);
   assert.match(shell, /Escape/);
-  assert.equal(shell.includes("'/bancada'"), false, 'Bancada stub must not be in Core nav');
-  assert.equal(shell.includes('Bancada Arkhe'), false, 'Bancada Arkhe label must not be in Core nav');
   assert.equal(shell.includes("'/cockpit'"), false, 'Cockpit showcase must not be in Core nav');
   assert.equal(shell.includes("'/enterprise'"), false, 'Enterprise moved to standalone app');
   assert.equal(shell.includes("'/govtech'"), false, 'GovTech moved to standalone app');
   assert.equal(shell.includes('gov-account-bar'), false, 'Legacy GovTech bypass must be removed');
 
-  assert.equal(existsSync(join(root, 'app/bancada')), false, '/bancada route must be removed from Core');
   assert.equal(existsSync(join(root, 'components/bench-modal.tsx')), false, 'bench-modal.tsx must be removed');
-  assert.equal(existsSync(join(root, 'components/bench-result.tsx')), false, 'bench-result.tsx must be removed');
-  assert.equal(existsSync(join(root, 'lib/bench.mjs')), false, 'lib/bench.mjs must be removed');
   assert.equal(existsSync(join(root, 'app/cockpit')), false, '/cockpit route must be removed from Core');
   assert.equal(existsSync(join(root, 'app/enterprise')), false, '/enterprise route must be removed from Core');
   assert.equal(existsSync(join(root, 'app/govtech')), false, '/govtech route must be removed from Core');
 
   const nextConfig = readFileSync(join(root, 'next.config.mjs'), 'utf8');
-  assert.match(nextConfig, /source:\s*'\/bancada',\s*destination:\s*'\/desenvolvimento',\s*permanent:\s*false/);
-  assert.match(nextConfig, /source:\s*'\/bancada\/:path\*',\s*destination:\s*'\/desenvolvimento',\s*permanent:\s*false/);
   assert.match(nextConfig, /source:\s*'\/enterprise'/);
   assert.match(nextConfig, /source:\s*'\/govtech'/);
 
@@ -78,6 +71,9 @@ test('UI surfaces: shared design system, isolated surfaces, redirects, and offli
   const pixVerifier = readFileSync(join(root, 'components/pix-verifier.tsx'), 'utf8');
   assert.ok(pixPage.includes('PublicMain'), '/verificar/pix must wrap content in PublicMain');
   assert.equal(pixVerifier.includes('<main'), false, 'PixVerifier must remain a section to avoid nested <main> landmarks');
+
+  const benchResult = readFileSync(join(root, 'components/bench-result.tsx'), 'utf8');
+  assert.equal(benchResult.includes("'pass'"), false, 'Bancada must not define a pass tone');
 
   const offlineGov = readFileSync(join(root, 'public/govtech/offline.html'), 'utf8');
   assert.ok(offlineGov.includes("connect-src 'none'"));
@@ -159,4 +155,51 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
   const docDetailSrc = readFileSync(join(root, 'components/document-detail.tsx'), 'utf8');
   assert.ok(docDetailSrc.includes('errorStatus === 402'), 'document-detail.tsx must detect HTTP 402');
   assert.ok(docDetailSrc.includes('href="/faturamento"'), 'document-detail.tsx 402 notice must link to /faturamento');
+});
+
+test('Bancada Arkhe: owner-gated navigation, read-only reference, no composer, external links, or BenchModal', () => {
+  const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.match(
+    shellSrc,
+    /\['\/bancada',\s*'Bancada Arkhe',\s*PanelsTopLeft,\s*true\]/,
+    'Shell must gate /bancada behind ownerOnly=true',
+  );
+
+  assert.equal(
+    existsSync(join(root, 'components/bench-modal.tsx')),
+    false,
+    'BenchModal component must be removed',
+  );
+
+  const bancadaPage = readFileSync(join(root, 'app/bancada/page.tsx'), 'utf8');
+  const camadaPage = readFileSync(join(root, 'app/bancada/[camada]/page.tsx'), 'utf8');
+
+  for (const [label, src] of [
+    ['/bancada', bancadaPage],
+    ['/bancada/[camada]', camadaPage],
+  ]) {
+    assert.match(src, /user\.data\?\.role\s*===\s*'owner'/, `${label} must enforce owner role guard`);
+    assert.ok(
+      src.includes('Esta bancada exige uma credencial de governança.'),
+      `${label} must show governance credential notice to non-owners`,
+    );
+    assert.equal(src.includes('BenchModal'), false, `${label} must not reference BenchModal`);
+    assert.equal(src.includes('Ver função'), false, `${label} must not render Ver função button`);
+    assert.equal(src.includes('Abrir função'), false, `${label} must not render Abrir função button`);
+    assert.equal(src.includes('opencode.ai'), false, `${label} must not link to opencode.ai`);
+    assert.equal(src.includes('cursor.com'), false, `${label} must not link to cursor.com`);
+    assert.equal(src.includes('learn.chatgpt.com'), false, `${label} must not link to learn.chatgpt.com`);
+  }
+
+  assert.equal(bancadaPage.includes('<form'), false, '/bancada must not render a proposal form');
+  assert.equal(bancadaPage.includes('<textarea'), false, '/bancada must not render a proposal textarea');
+  assert.equal(bancadaPage.includes('submitProposal'), false, '/bancada must not include submitProposal');
+  assert.equal(bancadaPage.includes('presets'), false, '/bancada must not include proposal presets');
+  assert.ok(
+    bancadaPage.includes('Referência somente leitura para governança'),
+    '/bancada must display a clear read-only architectural reference banner',
+  );
+
+  const benchResult = readFileSync(join(root, 'components/bench-result.tsx'), 'utf8');
+  assert.equal(benchResult.includes("'pass'"), false, 'BenchResult must not define a pass tone');
 });
