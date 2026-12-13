@@ -29,37 +29,55 @@ class LatentTransitionModel:
         self.T = rng.uniform(-0.1, 0.1, (dim, dim))
         self.B = rng.uniform(-0.1, 0.1, (dim, dim))
 
+    @staticmethod
+    def _resolve_action_embedding(
+        action_embedding: np.ndarray | None,
+        action_embed: np.ndarray | None,
+    ) -> np.ndarray | None:
+        if action_embedding is not None and action_embed is not None:
+            raise ValueError("Specify either action_embedding or action_embed, not both")
+        return action_embedding if action_embedding is not None else action_embed
+
     def predict_raw(
         self,
         latent: np.ndarray,
         action_embedding: np.ndarray | None = None,
+        *,
+        action_embed: np.ndarray | None = None,
     ) -> np.ndarray:
+        resolved = self._resolve_action_embedding(action_embedding, action_embed)
         raw = np.asarray(latent, dtype=float) @ self.T
-        if action_embedding is not None:
-            raw = raw + np.asarray(action_embedding, dtype=float) @ self.B
+        if resolved is not None:
+            raw = raw + np.asarray(resolved, dtype=float) @ self.B
         return raw
 
     def predict(
         self,
         latent: np.ndarray,
         action_embedding: np.ndarray | None = None,
+        *,
+        action_embed: np.ndarray | None = None,
     ) -> np.ndarray:
-        return l2_normalize(self.predict_raw(latent, action_embedding=action_embedding))
+        resolved = self._resolve_action_embedding(action_embedding, action_embed)
+        return l2_normalize(self.predict_raw(latent, action_embedding=resolved))
 
     def learn(
         self,
         previous: np.ndarray,
         actual: np.ndarray,
         action_embedding: np.ndarray | None = None,
+        *,
+        action_embed: np.ndarray | None = None,
     ) -> float:
+        resolved = self._resolve_action_embedding(action_embedding, action_embed)
         previous = np.asarray(previous, dtype=float)
         actual = np.asarray(actual, dtype=float)
-        predicted = self.predict(previous, action_embedding=action_embedding)
+        predicted = self.predict(previous, action_embedding=resolved)
         error = actual - predicted
         mse = float(np.mean(error**2))
         self.T += self.lr * np.outer(previous, error)
-        if action_embedding is not None:
-            embed = np.asarray(action_embedding, dtype=float)
+        if resolved is not None:
+            embed = np.asarray(resolved, dtype=float)
             self.B += self.lr * np.outer(embed, error)
         return mse
 
