@@ -1,0 +1,25 @@
+# Manifesto declarativo YAML de sondas para arkhe-ask (HTTP + PostgreSQL + Kafka relay heartbeat).
+service: arkhe-ask
+listen: 0.0.0.0:9091
+probe_interval_ms: 5000
+shutdown_grace_ms: 1000
+probes:
+  - name: http-healthz
+    type: http
+    scope: liveness
+    url: http://127.0.0.1:3000/healthz
+    expected_status_min: 200
+    expected_status_max: 299
+    timeout_ms: 1000
+  - name: postgres-ro
+    type: postgres
+    scope: readiness
+    dsn_env: ARKHE_HEALTH_DATABASE_URL
+    query: SELECT 1
+    timeout_ms: 1500
+  - name: kafka-relay-heartbeat
+    type: heartbeat
+    scope: readiness
+    path: /tmp/arkhe-ask.heartbeat
+    max_age_secs: 15
+    timeout_ms: 500

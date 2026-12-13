@@ -411,6 +411,7 @@ pub struct SolanaSwapGatewayState {
     pub test_signer_calls: AtomicU64,
     pub real_signatures_produced: AtomicU64,
     pub broadcast_calls: AtomicU64,
+    pub http_metrics: Arc<crate::http_telemetry::HttpMetrics>,
 }
 
 impl SolanaSwapGatewayState {
@@ -448,6 +449,7 @@ impl SolanaSwapGatewayState {
             test_signer_calls: AtomicU64::new(0),
             real_signatures_produced: AtomicU64::new(0),
             broadcast_calls: AtomicU64::new(0),
+            http_metrics: Arc::new(crate::http_telemetry::HttpMetrics::default()),
         }
     }
 
@@ -2293,6 +2295,7 @@ async fn get_metrics_prometheus(
         state.real_signatures_produced.load(Ordering::SeqCst),
         state.broadcast_calls.load(Ordering::SeqCst),
     );
+    let body = format!("{body}{}", state.http_metrics.render_prometheus());
     Ok((
         [(
             header::CONTENT_TYPE,
@@ -3037,5 +3040,9 @@ pub fn router(state: Arc<SolanaSwapGatewayState>) -> Router {
         .route("/v1/solana/swap/verify-bundle", post(verify_bundle_http))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(middleware::from_fn(security_headers_middleware))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state.http_metrics),
+            crate::http_telemetry::scoped_http_metrics_middleware,
+        ))
         .with_state(state)
 }
