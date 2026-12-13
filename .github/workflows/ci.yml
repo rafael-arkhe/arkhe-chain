@@ -89,6 +89,25 @@ jobs:
       - run: python scripts/record_gate.py format -- cargo fmt --all --check
       - run: python scripts/record_gate.py rust-workspaces -- python scripts/check_rust_workspaces.py
       - run: python scripts/record_gate.py lockfile-integrity -- cargo metadata --format-version 1 --locked
+      - name: Verify arkhe-kernel normal dependencies exclude RISC Zero prover circuit crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          TREE=$(cargo tree --locked -p arkhe-kernel -e normal)
+          if echo "$TREE" | grep -E 'risc0-circuit-(keccak|rv32im|recursion)-sys'; then
+            echo "ERROR: arkhe-kernel normal dependency tree reintroduced risc0-circuit-*-sys prover crates" >&2
+            exit 1
+          fi
+          FEATURES=$(cargo tree --locked -p arkhe-kernel -e normal -e features -i risc0-zkvm)
+          echo "$FEATURES"
+          echo "$FEATURES" | grep -q 'risc0-zkvm feature "disable-dev-mode"' || {
+            echo "ERROR: arkhe-kernel must retain risc0-zkvm disable-dev-mode" >&2
+            exit 1
+          }
+          if echo "$FEATURES" | grep -E 'risc0-zkvm feature "(prove|client)"'; then
+            echo "ERROR: arkhe-kernel normal dependency tree must not enable risc0-zkvm prove or client features" >&2
+            exit 1
+          fi
       - run: python scripts/record_gate.py cargo-check -- cargo check --workspace --locked
       - run: python scripts/record_gate.py runtime-router-probes -- cargo test --locked -p arkhe-runtime --lib probe_tests
       - run: python scripts/record_gate.py clippy -- cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -264,7 +283,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
   pix-integration:
-    # integration/arkhe-pix is an independent workspace (config/architecture.json):
+    # Crates Pix unificados no workspace raiz de arkhe-chain:
     # Pix receipt verification, key-free BCB gateway client (arkhe-pix-bcb), and
     # native ICP-Brasil X.509/mTLS/HSM adapters (arkhe-pix-bcb-native).
     # Offline: local fixtures and loopback listeners only, no live BCB/PSP calls.
@@ -281,11 +300,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
       - run: python scripts/record_gate.py cargo-manifests -- python3 scripts/check_cargo_manifests.py
-      - run: python scripts/record_gate.py pix-format -- cargo fmt --manifest-path integration/arkhe-pix/Cargo.toml --all --check
-      - run: python scripts/record_gate.py pix-clippy -- cargo clippy --manifest-path integration/arkhe-pix/Cargo.toml --workspace --all-targets --locked -- -D warnings
-      - run: python scripts/record_gate.py pix-clippy-native -- cargo clippy --manifest-path integration/arkhe-pix/Cargo.toml -p arkhe-pix-bcb-native --all-targets --all-features --locked -- -D warnings
-      - run: python scripts/record_gate.py pix-tests -- cargo test --manifest-path integration/arkhe-pix/Cargo.toml --workspace --locked
-      - run: python scripts/record_gate.py pix-native-tests -- cargo test --manifest-path integration/arkhe-pix/Cargo.toml -p arkhe-pix-bcb-native --features x509,psp-http --locked
+      - run: python scripts/record_gate.py pix-format -- cargo fmt -p arkhe-pix-receipt -p arkhe-pix-bcb -p arkhe-pix-bcb-native -p arkhe-pix-gateway -p arkhe-pix-cli -p arkhe-pix-wasm -- --check
+      - run: python scripts/record_gate.py pix-clippy -- cargo clippy -p arkhe-pix-receipt -p arkhe-pix-bcb -p arkhe-pix-bcb-native -p arkhe-pix-gateway -p arkhe-pix-cli -p arkhe-pix-wasm --all-targets --locked -- -D warnings
+      - run: python scripts/record_gate.py pix-clippy-native -- cargo clippy -p arkhe-pix-bcb-native --all-targets --all-features --locked -- -D warnings
+      - run: python scripts/record_gate.py pix-tests -- cargo test -p arkhe-pix-receipt -p arkhe-pix-bcb -p arkhe-pix-bcb-native -p arkhe-pix-gateway -p arkhe-pix-cli -p arkhe-pix-wasm --locked
+      - run: python scripts/record_gate.py pix-native-tests -- cargo test -p arkhe-pix-bcb-native --features x509,psp-http --locked
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -794,8 +813,8 @@ jobs:
           GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO arkhe_cloud_billing_app;
           SQL
           DATABASE_URL="$ARKHE_ADMIN_DATABASE_URL" ./target/debug/arkhe-sql-migrate --suite cloud-billing rls-audit
-          DATABASE_URL="$CLOUD_BILLING_DATABASE_URL" python scripts/record_gate.py cloud-billing-consolidated-postgres -- cargo test --manifest-path packaging/core/Cargo.toml --locked -p arkhe-provenance-mcp --test consolidated_billing -- --ignored --nocapture
-          ARKHE_TEST_BILLING_DATABASE_URL="$CLOUD_BILLING_DATABASE_URL" python scripts/record_gate.py cloud-billing-lease-sync-postgres -- cargo test --manifest-path packaging/core/Cargo.toml --locked -p arkhe-provenance-mcp --test lease_sync_and_pool -- --ignored --nocapture
+          DATABASE_URL="$CLOUD_BILLING_DATABASE_URL" python scripts/record_gate.py cloud-billing-consolidated-postgres -- cargo test --locked -p arkhe-provenance-mcp --test consolidated_billing -- --ignored --nocapture
+          ARKHE_TEST_BILLING_DATABASE_URL="$CLOUD_BILLING_DATABASE_URL" python scripts/record_gate.py cloud-billing-lease-sync-postgres -- cargo test --locked -p arkhe-provenance-mcp --test lease_sync_and_pool -- --ignored --nocapture
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Gerador automatizado de auditorias assinadas Ed25519 para `rafael-arkhe/arkhe-chain`.
+"""Gerador automatizado de relatórios de conformidade humanóide para `rafael-arkhe/arkhe-chain`.
 
-Executa verificações vivas no HEAD atual de `rafael-arkhe/arkhe-chain` e emite envelopes
-assinados (`humanoid-conformance-attestation/v1`) para:
-  - MetacognitiveGate (`MG-1..MG-7`) -> `mgate_conformance_report.attestation.json`
-  - PerceptionCore (`PC-1..PC-6`)    -> `perception_conformance_report.attestation.json`
-  - ContainmentGate (`CG-1..CG-7`)   -> `containment_conformance_report.attestation.json`
+Executa verificações vivas no HEAD atual de `rafael-arkhe/arkhe-chain` e emite predicados
+`humanoid-conformance-report/v1` (com metadados `runner_environment`) prontos para assinatura
+keyless OIDC Sigstore via `actions/attest`:
+  - AuthorizedActionExecutor (`AAE-1..AAE-6`) -> `aae_conformance_report.json`
+  - MetacognitiveGate (`MG-1..MG-7`)          -> `mgate_conformance_report.json`
+  - PerceptionCore (`PC-1..PC-6`)             -> `perception_conformance_report.json`
+  - ContainmentGate (`CG-1..CG-7`)            -> `containment_conformance_report.json`
 
-A chave privada Ed25519 é lida exclusivamente de segredos de ambiente de CI
-(`HUMANOID_CONFORMANCE_SIGNING_KEY_PEM`, `HUMANOID_CONFORMANCE_SIGNING_KEY_SEED_HEX`
-ou `HUMANOID_CONFORMANCE_SIGNING_KEY_FILE`) — nunca de arquivos versionados.
+Segurança: zero chaves privadas estáticas Ed25519 são usadas; a assinatura criptográfica é
+emitida de forma efêmera via GitHub Actions OIDC + Sigstore (Fulcio/Rekor).
 """
 
 from __future__ import annotations
@@ -33,9 +34,7 @@ if str(REPO_ROOT / "cognition" / "arkhe-runtime") not in sys.path:
 
 from conformance_attestation import (  # noqa: E402
     collect_runner_environment,
-    load_private_key_from_env,
     resolve_git_head_sha,
-    sign_conformance_report,
     utc_now_iso,
 )
 
@@ -54,7 +53,138 @@ def _run_cmd(cmd: list[str], cwd: Path = REPO_ROOT) -> tuple[bool, str]:
     return proc.returncode == 0, proc.stdout.strip()
 
 
-def generate_mgate_report(commit_sha: str, generated_at_utc: str) -> dict[str, Any]:
+def generate_aae_report(
+    commit_sha: str,
+    generated_at_utc: str,
+    *,
+    hardware_profile: str | None = None,
+) -> dict[str, Any]:
+    """Executa verificações vivas de `AuthorizedActionExecutor` (`AAE-1..AAE-6`) em `arkhe-kernel`."""
+    cargo = shutil.which("cargo")
+    if cargo:
+        ok_aae, out_aae = _run_cmd(
+            [
+                cargo,
+                "test",
+                "-p",
+                "arkhe-kernel",
+                "--test",
+                "authorized_action_executor",
+                "--",
+                "--nocapture",
+            ]
+        )
+        ok_ecat, out_ecat = _run_cmd(
+            [
+                cargo,
+                "test",
+                "-p",
+                "arkhe-kernel",
+                "--test",
+                "ethercat_dispatch",
+                "--",
+                "--nocapture",
+            ]
+        )
+    else:
+        ok_aae, out_aae = False, "cargo indisponível"
+        ok_ecat, out_ecat = False, "cargo indisponível"
+
+    all_ok = ok_aae and ok_ecat
+    status = "PASS" if all_ok else "FAIL"
+    combined_excerpt = f"{out_aae[-250:]}\n{out_ecat[-250:]}".strip()
+
+    definitions = [
+        (
+            "AAE-1",
+            "Autorização assinada Ed25519 pré-atuação",
+            "Toda atuação física exige token Ed25519 válido emitido pelo AuthorizedActionExecutor e verificado antes do despacho.",
+        ),
+        (
+            "AAE-2",
+            "Consumo transacional imediato de nonce",
+            "Journal durável com consumo atômico de nonce por (caller, nonce) sem reutilização.",
+        ),
+        (
+            "AAE-3",
+            "Replay idempotente e preservação de UNCERTAIN",
+            "Falhas ou reinícios após início de efeito externo preservam UNCERTAIN sem redespacho duplicado.",
+        ),
+        (
+            "AAE-4",
+            "Vinculação criptográfica intenção-política-parâmetros e precedência da safety plane",
+            "Clamps da safety plane executados antes da verificação do token e adulteração rejeitada fail-closed.",
+        ),
+        (
+            "AAE-5",
+            "Isolamento concorrente at-most-once e kill switch fail-closed",
+            "Conexões concorrentes sobre o journal nunca consomem o mesmo nonce e falhas de dependência/kill switch bloqueiam.",
+        ),
+        (
+            "AAE-6",
+            "Orçamento de latência do caminho crítico do broker (<= 100 us p99)",
+            "Verificação de token e consumo de nonce no caminho crítico mantêm p99 <= 100 us.",
+        ),
+    ]
+    invariants = [
+        {
+            "id": inv_id,
+            "title": title,
+            "requirement": req,
+            "status": status,
+            "verification_mode": "REAL_PIPELINE",
+            "wave": 2,
+            "evidence": {
+                "files": [
+                    "kernel/arkhe-kernel/src/authorized_action_executor.rs",
+                    "kernel/arkhe-kernel/tests/authorized_action_executor.rs",
+                    "kernel/arkhe-kernel/tests/ethercat_dispatch.rs",
+                ],
+                "command": (
+                    "cargo test -p arkhe-kernel --test authorized_action_executor -- --nocapture && "
+                    "cargo test -p arkhe-kernel --test ethercat_dispatch -- --nocapture"
+                ),
+                "output_excerpt": combined_excerpt,
+            },
+        }
+        for inv_id, title, req in definitions
+    ]
+    passed = sum(1 for inv in invariants if inv["status"] == "PASS")
+    return {
+        "schema_version": "humanoid-conformance-report/v1",
+        "report_type": "component_conformance_audit",
+        "task_id": "ci-audit-aae",
+        "generated_at_utc": generated_at_utc,
+        "runner_environment": collect_runner_environment(hardware_profile),
+        "target": {
+            "component": "AuthorizedActionExecutor",
+            "repository": REPOSITORY,
+            "branch": os.environ.get("GITHUB_REF_NAME", "main"),
+            "commit_sha": commit_sha,
+            "primary_files": [
+                "kernel/arkhe-kernel/src/authorized_action_executor.rs",
+                "kernel/arkhe-kernel/tests/authorized_action_executor.rs",
+                "kernel/arkhe-kernel/tests/ethercat_dispatch.rs",
+            ],
+        },
+        "specification": {
+            "document_path": SPEC_PATH,
+            "document_status": "PUBLISHED",
+            "invariant_range": "AAE-1..AAE-6",
+        },
+        "overall_status": "PASS" if passed == len(invariants) else "FAIL",
+        "passed_invariants": passed,
+        "total_invariants": len(invariants),
+        "invariants": invariants,
+    }
+
+
+def generate_mgate_report(
+    commit_sha: str,
+    generated_at_utc: str,
+    *,
+    hardware_profile: str | None = None,
+) -> dict[str, Any]:
     """Executa verificações vivas das invariantes MG-1..MG-7 em `arkhe_runtime.gate`."""
     ok_tests, output = _run_cmd(
         [
@@ -132,6 +262,7 @@ def generate_mgate_report(commit_sha: str, generated_at_utc: str) -> dict[str, A
         "report_type": "component_conformance_audit",
         "task_id": "ci-audit-mgate",
         "generated_at_utc": generated_at_utc,
+        "runner_environment": collect_runner_environment(hardware_profile),
         "target": {
             "component": "MetacognitiveGate",
             "repository": REPOSITORY,
@@ -154,7 +285,12 @@ def generate_mgate_report(commit_sha: str, generated_at_utc: str) -> dict[str, A
     }
 
 
-def generate_containment_report(commit_sha: str, generated_at_utc: str) -> dict[str, Any]:
+def generate_containment_report(
+    commit_sha: str,
+    generated_at_utc: str,
+    *,
+    hardware_profile: str | None = None,
+) -> dict[str, Any]:
     """Executa verificações vivas de `arkhe-safety-core`, `arkhe-safety-mcu`, `arkhe-gate` e HIL para CG-1..CG-7."""
     cargo = shutil.which("cargo")
     if cargo:
@@ -296,6 +432,7 @@ def generate_containment_report(commit_sha: str, generated_at_utc: str) -> dict[
         "report_type": "component_conformance_audit",
         "task_id": "ci-audit-containment",
         "generated_at_utc": generated_at_utc,
+        "runner_environment": collect_runner_environment(hardware_profile),
         "target": {
             "component": "ContainmentGate",
             "repository": REPOSITORY,
@@ -330,6 +467,7 @@ def generate_perception_report(
     trt_engine: Path | None = None,
     stereo_dataset: Path | None = None,
     worker_cmd: Path | None = None,
+    hardware_profile: str | None = None,
 ) -> dict[str, Any]:
     """Executa o binário Rust `perception_conformance_audit` e retorna o relatório gerado."""
     cargo = shutil.which("cargo")
@@ -371,21 +509,28 @@ def generate_perception_report(
         report = json.loads(report_file.read_text(encoding="utf-8"))
         if not ok and report.get("overall_status") == "PASS":
             report["overall_status"] = "FAIL"
+        report["runner_environment"] = collect_runner_environment(
+            hardware_profile="jetson-orin-hil" if hil_orin else hardware_profile,
+            hil_verified=hil_orin and bool(report.get("hardware_accelerated")),
+            vision_backend=report.get("vision_backend"),
+        )
         return report
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Gera e assina atestações de conformidade Ed25519 para rafael-arkhe/arkhe-chain."
+        description=(
+            "Gera predicados de conformidade humanóide para rafael-arkhe/arkhe-chain "
+            "prontos para assinatura keyless OIDC Sigstore (actions/attest)."
+        )
     )
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--key-id", default="ci-arkhe-chain-ed25519-v1")
     parser.add_argument(
         "--components",
         nargs="+",
-        choices=("mgate", "perception", "containment"),
-        default=["mgate", "containment"],
-        help="Subsistemas a auditar e assinar.",
+        choices=("aae", "mgate", "perception", "containment"),
+        default=["aae", "mgate", "containment"],
+        help="Subsistemas a auditar.",
     )
     parser.add_argument("--hil-orin", action="store_true")
     parser.add_argument("--trt-engine", type=Path, default=None)
@@ -396,37 +541,30 @@ def main(argv: list[str] | None = None) -> int:
 
     commit_sha = resolve_git_head_sha(REPO_ROOT)
     generated_at = utc_now_iso()
-    private_key = load_private_key_from_env()
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    if "mgate" in args.components:
-        mgate_report = generate_mgate_report(commit_sha, generated_at)
-        env = sign_conformance_report(
-            mgate_report,
-            repository=REPOSITORY,
-            commit_sha=commit_sha,
-            key_id=args.key_id,
-            private_key=private_key,
-            generated_at_utc=generated_at,
-            runner_environment=collect_runner_environment(args.hardware_profile),
+    if "aae" in args.components:
+        aae_report = generate_aae_report(
+            commit_sha, generated_at, hardware_profile=args.hardware_profile
         )
-        (args.output_dir / "mgate_conformance_report.attestation.json").write_text(
-            json.dumps(env, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        (args.output_dir / "aae_conformance_report.json").write_text(
+            json.dumps(aae_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+
+    if "mgate" in args.components:
+        mgate_report = generate_mgate_report(
+            commit_sha, generated_at, hardware_profile=args.hardware_profile
+        )
+        (args.output_dir / "mgate_conformance_report.json").write_text(
+            json.dumps(mgate_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
 
     if "containment" in args.components:
-        cg_report = generate_containment_report(commit_sha, generated_at)
-        env = sign_conformance_report(
-            cg_report,
-            repository=REPOSITORY,
-            commit_sha=commit_sha,
-            key_id=args.key_id,
-            private_key=private_key,
-            generated_at_utc=generated_at,
-            runner_environment=collect_runner_environment(args.hardware_profile),
+        cg_report = generate_containment_report(
+            commit_sha, generated_at, hardware_profile=args.hardware_profile
         )
-        (args.output_dir / "containment_conformance_report.attestation.json").write_text(
-            json.dumps(env, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        (args.output_dir / "containment_conformance_report.json").write_text(
+            json.dumps(cg_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
 
     if "perception" in args.components:
@@ -437,27 +575,14 @@ def main(argv: list[str] | None = None) -> int:
             trt_engine=args.trt_engine,
             stereo_dataset=args.stereo_dataset,
             worker_cmd=args.worker_cmd,
+            hardware_profile=args.hardware_profile,
         )
-        runner_env = collect_runner_environment(
-            hardware_profile="jetson-orin-hil" if args.hil_orin else args.hardware_profile,
-            hil_verified=args.hil_orin and bool(pc_report.get("hardware_accelerated")),
-            vision_backend=pc_report.get("vision_backend"),
-        )
-        env = sign_conformance_report(
-            pc_report,
-            repository=REPOSITORY,
-            commit_sha=commit_sha,
-            key_id=args.key_id,
-            private_key=private_key,
-            generated_at_utc=pc_report.get("generated_at_utc", generated_at),
-            runner_environment=runner_env,
-        )
-        (args.output_dir / "perception_conformance_report.attestation.json").write_text(
-            json.dumps(env, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        (args.output_dir / "perception_conformance_report.json").write_text(
+            json.dumps(pc_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
 
     print(
-        f"Atestações assinadas geradas em {args.output_dir} para {REPOSITORY}@{commit_sha[:12]} "
+        f"Predicados de conformidade gerados em {args.output_dir} para {REPOSITORY}@{commit_sha[:12]} "
         f"(componentes: {', '.join(args.components)})"
     )
     return 0
