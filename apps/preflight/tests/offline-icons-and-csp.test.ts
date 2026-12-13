@@ -40,9 +40,9 @@ test('index.html blocks external Google Fonts and Material Icons CDN links', () 
   assert.doesNotMatch(indexHtml, /Material\+Icons/i);
 });
 
-test('styles.css imports @arkhe/ui-tokens and maps offline typography variables', () => {
+test('styles.css imports @arkhe/design-system and maps offline typography variables', () => {
   const stylesCss = readFileSync(join(srcRoot, 'styles.css'), 'utf-8');
-  assert.match(stylesCss, /@import\s+["']@arkhe\/ui-tokens\/tokens\.css["'];/);
+  assert.match(stylesCss, /@import\s+["']@arkhe\/design-system\/tokens\.css["'];/);
   assert.match(stylesCss, /--font-sans:\s*var\(--arkhe-font-sans\)/);
   assert.match(stylesCss, /--font-mono:\s*var\(--arkhe-font-mono\)/);
 });

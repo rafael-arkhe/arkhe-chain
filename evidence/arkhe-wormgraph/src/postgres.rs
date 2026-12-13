@@ -168,21 +168,8 @@ impl PgWormGraph {
         tx.commit().await.map_err(|e| e.to_string())
     }
 
-    pub fn calibration_full_scans(&self) -> u64 {
-        self.calibration_full_scans
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub fn calibration_delta_rows_loaded(&self) -> u64 {
-        self.calibration_delta_rows_loaded
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub fn reset_calibration_scan_stats(&self) {
-        self.calibration_full_scans
-            .store(0, std::sync::atomic::Ordering::Relaxed);
-        self.calibration_delta_rows_loaded
-            .store(0, std::sync::atomic::Ordering::Relaxed);
+    pub fn tenant(&self) -> &str {
+        &self.tenant
     }
 
     pub async fn load_checkpoint(

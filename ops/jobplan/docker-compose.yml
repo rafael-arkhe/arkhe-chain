@@ -120,7 +120,7 @@ services:
     command: ["--config=/etc/otelcol/config.yaml"]
     mem_limit: 320m
     volumes:
-      - ./telemetry/collector.yaml:/etc/otelcol/config.yaml:ro
+      - ../otel/collector-config.yaml:/etc/otelcol/config.yaml:ro
     ports:
       - "127.0.0.1:${ARKHE_JOBPLAN_OTLP_PORT:-54318}:4318"
 
@@ -132,7 +132,7 @@ services:
       - "--enable-feature=exemplar-storage"
     volumes:
       - ./telemetry/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ../prometheus/slo-rules.yml:/etc/prometheus/slo-rules.yml:ro
+      - ../prometheus/rules:/etc/prometheus/rules:ro
     ports:
       - "127.0.0.1:${ARKHE_JOBPLAN_PROMETHEUS_PORT:-59095}:9090"
     depends_on:

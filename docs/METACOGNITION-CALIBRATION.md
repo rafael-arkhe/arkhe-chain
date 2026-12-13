@@ -49,21 +49,25 @@ referências em confiança ou cobertura.
 
 O fluxo unificado de projeção persistente no host funciona em duas camadas:
 
-1. **Ingestão e materialização (`orchestration/arkhe-runtime/src/calibration.rs` e
+1. **Ingestão em tempo constante e reconciliação assíncrona coalescida
+   (`orchestration/arkhe-runtime/src/calibration.rs` e
    `evidence/arkhe-wormgraph/src/postgres/calibration.rs`)**: rotas autenticadas
    (`/v1/calibration/predictions`, `/v1/calibration/outcomes`,
    `/v1/calibration/pairs`) recebem registros de tarefas nativas e do padrão
    outbox do Intra, validam cada envelope via `HostAdmission::admit`, persistem
    de forma idempotente em `work_objects`, `wormgraph_records` e na tabela
-   append-only `calibration_pairs` (com RLS por tenant e marca d'água monotônica
-   `pair_sequence`), avançam o acumulador incremental `CohortAccumulator`
-   (`self_model::advance_calibration_accumulator`) em tempo `O(delta)` com
-   `history_digest` encadeado v2 separado por domínio e gravam o
-   `CalibrationReport` canônico, o `WorkerExecutionRecord` vinculado ao snapshot
-   anterior mais os novos pares e o estado do acumulador em
-   `calibration_snapshots`. A função `self_model::calibrate_history` é mantida
-   para verificação em lote offline, e a reconstrução completa a partir da
-   sequência 1 ocorre automaticamente quando não existe checkpoint prévio.
+   append-only `calibration_pairs` (com RLS por tenant) em `O(1)` e enfileiram o
+   `cohort_digest` afetado em um agendador deduplicado em segundo plano. As
+   respostas de escrita retornam a identidade do par, `reconciliation_pending` e
+   o resumo do snapshot mais recente já disponível (`O(1)`). Um worker em
+   segundo plano agrupa coortes sujas dentro de uma janela de debounce
+   configurável, executa `reconcile_cohort` (`self_model::calibrate_history`) no
+   máximo uma vez por coorte ativa por vez, reagenda automaticamente em caso de
+   falha transitória e grava o `CalibrationReport` canônico e o
+   `WorkerExecutionRecord` em `calibration_snapshots`. Métodos explícitos
+   (`flush_cohort`, `flush_all`, `recover_pending_cohorts` e `shutdown`)
+   garantem recuperação na inicialização, drenagem limpa no encerramento e
+   testes determinísticos.
 2. **Avaliação em tempo constante (`assess_with_snapshot`)**: a rota
    `/v1/calibration/assess` e `CalibrationProjectionService::assess_with_projection`
    consultam apenas o snapshot mais recente da coorte (`O(1)`) e os envelopes das
