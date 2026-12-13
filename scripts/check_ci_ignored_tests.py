@@ -51,6 +51,16 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
         "authenticated_dispatch",
         "process_crash_child",
     ): "Subprocess fault-injection helper invoked by abrupt_process_exit_preserves_uncertainty",
+    (
+        "arkhe-kernel",
+        "formal_predicates",
+        "tdx_hardware_e2e_confidential_spdx_admitted_by_kernel",
+    ): "Requires Intel TDX hardware DCAP quote and PCCS collateral",
+    (
+        "arkhe-runtime",
+        "sqlite_actor_benchmark",
+        "bench_16_writers_16_readers_solana_swap_gateway",
+    ): "Manual throughput/latency benchmark; run explicitly with -- --ignored --nocapture",
 }
 
 IGNORE_ATTR_RE = re.compile(r"^\s*#\[ignore(?:\s*=\s*\"[^\"]*\")?\s*\]\s*$")

@@ -44,13 +44,17 @@ cargo test --manifest-path integration/arkhe-p2p/Cargo.toml --locked
 
 ### Python
 
-Workflow de CI: job `kernel-and-contracts` em `.github/workflows/ci.yml`.
+Workflow de CI: jobs `kernel-and-contracts` e `repo-hygiene` em `.github/workflows/ci.yml`.
 
 ```bash
 python3 -m unittest discover -s scripts/tests -v
+python3 scripts/check_ci_ignored_tests.py
 python3 scripts/check_architecture.py
+python3 scripts/check_telemetry_deps.py
+python3 scripts/check_evm_artifacts.py
 python3 scripts/check_pt_br_locale.py
 python3 scripts/check_domains.py
+python3 tools/scripts/check_repo_hygiene.py
 ```
 
 ### TypeScript e Node (`surfaces-and-wasm` e `ptbr-localization`)

@@ -14,6 +14,7 @@ arkhe-spice.workspace = true
 arkhe-inference-router.workspace = true
 arkhe-omninode-client.workspace = true
 arkhe-observability = { path = "../../../probes/arkhe-observability", default-features = false, features = ["tokio-server"] }
+arkhe-telemetry.workspace = true
 hyperspace-node-service = { path = "../hyperspace-node" }
 metrics = "0.24"
 ed25519-dalek.workspace = true

@@ -562,6 +562,7 @@ jobs:
           python scripts/record_gate.py wormgraph-memo-postgres -- cargo test --locked -p arkhe-wormgraph --test memo_postgres -- --ignored --nocapture
           python scripts/record_gate.py wormgraph-batch-and-conflict-postgres -- cargo test --locked -p arkhe-wormgraph --test postgres_batch_and_conflict -- --ignored --nocapture
           python scripts/record_gate.py wormgraph-regenerate-postgres -- cargo test --locked -p arkhe-wormgraph --test postgres_regenerate -- --ignored --nocapture
+          python scripts/record_gate.py wormgraph-incremental-mmr-peaks -- cargo test --locked -p arkhe-wormgraph --test incremental_mmr_peaks -- --ignored --nocapture
       - name: Run arkhe-state PostgreSQL integration tests
         run: |
           python scripts/record_gate.py state-postgres-resume -- cargo test --locked -p arkhe-state --test postgres_resume -- --ignored --nocapture
@@ -570,6 +571,8 @@ jobs:
           python scripts/record_gate.py runtime-absence-postgres -- cargo test --locked -p arkhe-runtime --test absence_postgres -- --ignored --nocapture
           python scripts/record_gate.py runtime-pg-broker-postgres -- cargo test --locked -p arkhe-runtime --test pg_broker_postgres -- --ignored --nocapture
           python scripts/record_gate.py runtime-preview-postgres -- cargo test --locked -p arkhe-runtime --test preview_postgres -- --ignored --nocapture
+          python scripts/record_gate.py runtime-incremental-portable-wer -- cargo test --locked -p arkhe-runtime --test incremental_portable_wer -- --ignored --nocapture
+          python scripts/record_gate.py runtime-portable-wer-postgres -- cargo test --locked -p arkhe-runtime --test portable_wer -- --ignored --nocapture
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
