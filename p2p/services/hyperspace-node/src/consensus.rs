@@ -1,3 +1,4 @@
+use crate::health::HyperspaceHealthMonitor;
 use crate::p2p::{
     read_frame, sign_frame, write_frame, AfirReplaySnapshot, HyperspaceMessage, HyperspaceResponse,
     P2pError, SignedP2pFrame,
@@ -235,6 +236,27 @@ impl MysticetiConsensusEngine {
         }
     }
 
+    /// Verifica se o estado DAG Mysticeti está acessível (mutex não envenenado).
+    pub fn is_dag_healthy(&self) -> bool {
+        use arkhe_hyperspace_sdk::DagConsensusReader;
+        self.dag
+            .lock()
+            .map(|dag| {
+                let _ = dag.get_round();
+            })
+            .is_ok()
+    }
+
+    /// Verifica se a guarda de replay AFiR está acessível (mutex não envenenado).
+    pub fn is_replay_guard_healthy(&self) -> bool {
+        self.replay_guard
+            .lock()
+            .map(|guard| {
+                let _ = guard.len();
+            })
+            .is_ok()
+    }
+
     fn now_unix_secs() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -378,16 +400,110 @@ impl MysticetiConsensusEngine {
         &self,
         bind_addr: SocketAddr,
     ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), P2pError> {
+        self.bind_and_serve_with_health(bind_addr, None).await
+    }
+
+    /// Binds a real TCP listener and spawns the authenticated P2P accept loop, reporting
+    /// readiness only after binding succeeds and refreshing the loop heartbeat periodically.
+    pub async fn bind_and_serve_with_health(
+        &self,
+        bind_addr: SocketAddr,
+        health: Option<HyperspaceHealthState>,
+    ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), P2pError> {
         let listener = TcpListener::bind(bind_addr).await?;
         let local_addr = listener.local_addr()?;
         let engine = self.clone();
 
+        struct BoundGuard(Option<HyperspaceHealthState>);
+        impl Drop for BoundGuard {
+            fn drop(&mut self) {
+                if let Some(ref state) = self.0 {
+                    state.set_listener_bound(false);
+                }
+            }
+        }
+
+        if let Some(ref health_state) = health {
+            health_state.set_listener_bound(true);
+            health_state.record_heartbeat();
+        }
+        let guard = BoundGuard(health.clone());
+
         let handle = tokio::spawn(async move {
-            while let Ok((stream, _remote)) = listener.accept().await {
-                let conn_engine = engine.clone();
-                let _ = engine.worker_pool.try_spawn(async move {
-                    let _ = conn_engine.handle_connection(stream).await;
-                });
+            let _guard = guard;
+
+            let interval_duration = health
+                .as_ref()
+                .map(HyperspaceHealthState::heartbeat_interval)
+                .unwrap_or(DEFAULT_HEARTBEAT_INTERVAL);
+            let mut heartbeat = tokio::time::interval(interval_duration);
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            loop {
+                tokio::select! {
+                    _ = heartbeat.tick() => {
+                        if let Some(ref state) = health {
+                            state.record_heartbeat();
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        let Ok((stream, _remote)) = accepted else {
+                            break;
+                        };
+                        if let Some(ref state) = health {
+                            state.record_heartbeat();
+                        }
+                        let conn_engine = engine.clone();
+                        let _ = engine.worker_pool.try_spawn(async move {
+                            let _ = conn_engine.handle_connection(stream).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok((local_addr, handle))
+    }
+
+    /// Vincula o listener TCP e inicia o loop de aceite P2P autenticado atualizando o [`HyperspaceHealthMonitor`].
+    pub async fn bind_and_serve_with_health(
+        &self,
+        bind_addr: SocketAddr,
+        health: &HyperspaceHealthMonitor,
+    ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), P2pError> {
+        let listener = TcpListener::bind(bind_addr).await?;
+        let local_addr = listener.local_addr()?;
+        let engine = self.clone();
+        let health = health.clone();
+        let exit_guard = health.loop_exit_guard();
+        health.set_listener_ready(true);
+        health.beat();
+
+        let handle = tokio::spawn(async move {
+            let _guard = exit_guard;
+            let mut heartbeat_ticker = tokio::time::interval(health.heartbeat_interval());
+            heartbeat_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+            loop {
+                tokio::select! {
+                    _ = heartbeat_ticker.tick() => {
+                        health.beat();
+                    }
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, _remote)) => {
+                                health.beat();
+                                let conn_engine = engine.clone();
+                                let _ = engine.worker_pool.try_spawn(async move {
+                                    let _ = conn_engine.handle_connection(stream).await;
+                                });
+                            }
+                            Err(_) => {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         });
 
@@ -438,8 +554,14 @@ impl MysticetiConsensusEngine {
     }
 
     /// Starts the authenticated TCP listener for the Hyperspace node at `bind_addr`.
-    pub async fn start(&self, bind_addr: SocketAddr) -> Result<(), P2pError> {
-        let (local_addr, handle) = self.bind_and_serve(bind_addr).await?;
+    pub async fn start(
+        &self,
+        bind_addr: SocketAddr,
+        health: HyperspaceHealthState,
+    ) -> Result<(), P2pError> {
+        let (local_addr, handle) = self
+            .bind_and_serve_with_health(bind_addr, Some(health.clone()))
+            .await?;
         tracing::info!(
             service = "hyperspace-node",
             node_id = %self.node_id,
@@ -447,6 +569,25 @@ impl MysticetiConsensusEngine {
             "Advancing DAG consensus rounds"
         );
         let _ = handle.await;
+        health.set_listener_bound(false);
+        Ok(())
+    }
+
+    /// Inicia o listener TCP autenticado do Hyperspace Node atualizando o [`HyperspaceHealthMonitor`].
+    pub async fn start_with_health(
+        &self,
+        bind_addr: SocketAddr,
+        health: &HyperspaceHealthMonitor,
+    ) -> Result<(), P2pError> {
+        let (local_addr, handle) = self.bind_and_serve_with_health(bind_addr, health).await?;
+        tracing::info!(
+            service = "hyperspace-node",
+            node_id = %self.node_id,
+            local_addr = %local_addr,
+            "Advancing DAG consensus rounds"
+        );
+        let _ = handle.await;
+        health.mark_unhealthy();
         Ok(())
     }
 }
@@ -611,5 +752,41 @@ mod tests {
         }
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_hyperspace_readiness_tracks_bind_state_locks_and_loop_exit() {
+        let engine = MysticetiConsensusEngine::new("node-health-test".into());
+        let health = engine.health_state();
+
+        // Not ready before listener bind
+        assert!(!health.is_ready());
+
+        let (_addr, handle) = engine
+            .bind_and_serve_with_health("127.0.0.1:0".parse().unwrap(), Some(health.clone()))
+            .await
+            .expect("bind loopback");
+
+        // Ready immediately after bind + initial heartbeat
+        assert!(health.is_ready());
+
+        // Holding DAG mutex makes readiness false
+        {
+            let _dag_guard = engine.dag.lock().unwrap();
+            assert!(!health.is_ready());
+        }
+        assert!(health.is_ready());
+
+        // Holding replay_guard mutex makes readiness false
+        {
+            let _replay_guard = engine.replay_guard.lock().unwrap();
+            assert!(!health.is_ready());
+        }
+        assert!(health.is_ready());
+
+        // Aborting the accept loop triggers Drop guard and clears listener_bound
+        handle.abort();
+        let _ = handle.await;
+        assert!(!health.is_ready());
     }
 }

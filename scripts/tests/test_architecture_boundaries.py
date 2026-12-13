@@ -11,6 +11,7 @@ from check_architecture import (  # noqa: E402
     check_migration_manifest,
     check_migration_prefixes,
     check_preflight_verifier,
+    discover_migration_dirs,
     function_body,
 )
 from check_architecture_registry import validate_repository  # noqa: E402
@@ -118,8 +119,23 @@ class ArchitectureBoundariesTests(unittest.TestCase):
             self.assertTrue(any("apps/preflight/metadata.json" in err for err in errors), errors)
 
     def test_migration_prefix_uniqueness_passes_on_repository(self):
+        migration_dirs = discover_migration_dirs(ROOT)
+        rel_dirs = [d.relative_to(ROOT).as_posix() for d in migration_dirs]
+        self.assertEqual(
+            rel_dirs,
+            [
+                "apps/arkhe-ask/migrations",
+                "apps/arkhe-custody/migrations",
+                "integration/arkhe-ritual/migrations",
+                "packaging/core/deploy/cloud/migrations",
+                "storage/sql/migrations",
+            ],
+        )
+        for d in migration_dirs:
+            self.assertEqual(check_migration_prefixes(d), [], f"prefix errors in {d}")
         self.assertEqual(check_migration_prefixes(ROOT / "storage/sql/migrations", require_timestamp=True), [])
         self.assertEqual(check_migration_prefixes(ROOT / "apps/arkhe-ask/migrations", require_timestamp=True), [])
+        self.assertEqual(check_migration_prefixes(ROOT / "apps/arkhe-custody/migrations", require_timestamp=True), [])
         self.assertEqual(check_migration_prefixes(ROOT / "packaging/core/deploy/cloud/migrations", require_timestamp=True), [])
 
     def test_multi_suite_migration_manifest_fails_closed_on_unregistered_dir_or_drift(self):
@@ -161,6 +177,30 @@ class ArchitectureBoundariesTests(unittest.TestCase):
             errors, _ = check_migration_manifest(root)
             self.assertTrue(
                 any("unregistered SQL migration directory: apps/new-service/migrations" in e for e in errors),
+                errors,
+            )
+
+    def test_cloud_manifest_validator_checks_migration_prefixes(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "validate_cloud_manifests",
+            ROOT / "packaging/core/deploy/cloud/validate_cloud_manifests.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        self.assertEqual(
+            mod.check_migration_prefixes(ROOT / "packaging/core/deploy/cloud/migrations"),
+            [],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            migrations_dir = Path(tmp)
+            (migrations_dir / "001_first.sql").write_text("SELECT 1;\n", encoding="utf-8")
+            (migrations_dir / "001_dup.sql").write_text("SELECT 2;\n", encoding="utf-8")
+            errors = mod.check_migration_prefixes(migrations_dir)
+            self.assertTrue(
+                any("001_first.sql" in e and "001_dup.sql" in e for e in errors),
                 errors,
             )
 

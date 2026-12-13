@@ -26,6 +26,26 @@ RETIRED_MANIFESTS = [
 ]
 
 
+def check_migration_prefixes(migrations_dir: Path) -> list[str]:
+    """Fail closed if any SQL migration lacks a numeric prefix before '_' or shares a version."""
+    errors: list[str] = []
+    seen: dict[int, str] = {}
+    for path in sorted(migrations_dir.glob("*.sql")):
+        name = path.name
+        prefix, sep, _ = name.partition("_")
+        if not sep or not prefix or not (prefix.isascii() and prefix.isdigit()):
+            errors.append(f'migration missing numeric prefix before "_": {name}')
+            continue
+        version = int(prefix)
+        if version in seen:
+            errors.append(
+                f"duplicate migration numeric prefix {version}: {seen[version]} and {name}"
+            )
+        else:
+            seen[version] = name
+    return errors
+
+
 def parse_ingress_routes(ingress_text: str) -> dict[str, tuple[str, str]]:
     """Extract (path -> (pathType, service_name)) pairs from ingress-tls-waf.yaml."""
     routes: dict[str, tuple[str, str]] = {}
@@ -190,6 +210,8 @@ def main() -> int:
             )
     if "GRANT BYPASSRLS" in sql3.upper() or "ALTER ROLE" in sql3.upper():
         errors.append("20261201000004_meter_sync_discovery.sql must not grant BYPASSRLS to any role")
+
+    errors.extend(check_migration_prefixes(CLOUD_DIR / "migrations"))
 
     if errors:
         for err in errors:

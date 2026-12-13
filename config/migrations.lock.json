@@ -88,7 +88,8 @@
       ],
       "rls_tables": [
         "chunks",
-        "ask_verified_outbox"
+        "ask_verified_outbox",
+        "ask_custody_receipts"
       ],
       "append_only_roles": [],
       "migrations": {
@@ -98,7 +99,7 @@
         "20261201000004_outbox_trace_context.sql": "c74553acd67ad06165207dbab67559de5e7c506dcff810b85a3ac85fda8d14a7",
         "20261201000005_proof_anchor_custody.sql": "56d258039fcf96ac0d24a8fd741d2480c23c698127f39a070df696d87cb2228a",
         "20261201000006_custody_batches_and_receipts.sql": "4d46ca49c587cc1dfdb6f1e8b506db28b8ef02e92a2dc290a9e06060d35bab4d",
-        "20261201000007_rls_and_roles.sql": "3e0613733df08493e1dfee28e0985ecfacaefb2b38b1bda29deb1c974acf8d6f"
+        "20261201000007_rls_and_roles.sql": "977f38543386612df76e01561e3376d9bef1ce77a2f3b76ad213d6e6d972f564"
       }
     },
     "cloud-billing": {

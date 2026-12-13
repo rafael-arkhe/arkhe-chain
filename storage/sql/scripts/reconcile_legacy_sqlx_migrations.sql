@@ -39,11 +39,13 @@ BEGIN
             (5::BIGINT, 'proof anchor custody'::TEXT, 20261201000005::BIGINT),
             (6::BIGINT, 'custody batches and receipts'::TEXT, 20261201000006::BIGINT),
             (6::BIGINT, 'rls and roles'::TEXT, 20261201000007::BIGINT),
+            (7::BIGINT, 'rls and roles'::TEXT, 20261201000007::BIGINT),
 
             -- Suíte: cloud-billing (packaging/core/deploy/cloud/migrations)
             (1::BIGINT, 'cloud billing rls'::TEXT, 20261201000001::BIGINT),
             (2::BIGINT, 'billing meter sync trigger'::TEXT, 20261201000002::BIGINT),
             (3::BIGINT, 'api keys rls'::TEXT, 20261201000003::BIGINT),
+            (5::BIGINT, 'api keys rls'::TEXT, 20261201000003::BIGINT),
             (3::BIGINT, 'meter sync discovery'::TEXT, 20261201000004::BIGINT),
             (4::BIGINT, 'billing usage rollups and quota alerts'::TEXT, 20261201000005::BIGINT),
 

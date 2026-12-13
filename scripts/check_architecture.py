@@ -46,6 +46,21 @@ def discover_sql_migration_dirs(root, ignored_roots=None):
             found.add(Path(directory).relative_to(root).as_posix())
     return found
 
+def discover_migration_dirs(root, excluded=None):
+    """Discover every SQL migrations directory in the repository, skipping build/vendor trees."""
+    excluded=set(excluded or ())
+    found=[]
+    for directory,dirs,files in os.walk(root):
+        dirs[:]=[
+            d for d in sorted(dirs)
+            if d not in ['target','node_modules','__pycache__','.git','pkg','dist','.angular']
+            and (Path(directory)/d).resolve() not in excluded
+        ]
+        current=Path(directory)
+        if current.name=='migrations' and any(name.endswith('.sql') for name in files):
+            found.append(current)
+    return sorted(found)
+
 def check_migration_manifest(root, ignored_roots=None):
     """Validate versioned multi-suite config/migrations.lock.json and reject unregistered SQL migration directories."""
     errors=[]
@@ -233,10 +248,17 @@ def main():
     asset_errors,_=audit_workspace(ROOT)
     errors.extend(asset_errors)
     names=[]
+    parsed_manifests={}
     for member in workspace['members']:
         file=ROOT/member/'Cargo.toml'
         if not file.is_file(): errors.append('missing '+member); continue
-        data=tomllib.loads(file.read_text());names.append(data['package']['name'])
+        try:
+            data=tomllib.loads(file.read_text(encoding='utf-8'))
+        except tomllib.TOMLDecodeError as error:
+            errors.append(f'invalid Cargo.toml in {member}: {error}')
+            continue
+        parsed_manifests[member]=data
+        names.append(data['package']['name'])
         check('workspace' not in data,'nested workspace in '+member)
         for group in ['dependencies','dev-dependencies','build-dependencies']:
             for dep,value in data.get(group,{}).items():
@@ -267,11 +289,12 @@ def main():
         check(edge.get('releases_effect') in (True,False),'edge lacks a release flag')
     skeleton_names=set()
     for path in skeleton:
-        data=tomllib.loads((ROOT/path/'Cargo.toml').read_text())
+        data=parsed_manifests.get(path)
+        if data is None: continue
         skeleton_names.add(data['package']['name'])
         for group in ['dependencies','dev-dependencies','build-dependencies']:
             check('arkhe-kernel' not in data.get(group,{}),'skeleton crate depends on the live gate: '+path)
-    kernel_manifest=tomllib.loads((ROOT/'kernel/arkhe-kernel/Cargo.toml').read_text())
+    kernel_manifest=parsed_manifests.get('kernel/arkhe-kernel', {})
     for group in ['dependencies','dev-dependencies','build-dependencies']:
         overlap=skeleton_names.intersection(kernel_manifest.get(group,{}))
         check(not overlap,'live gate depends on the skeleton: '+', '.join(sorted(overlap)))
@@ -285,7 +308,8 @@ def main():
         members=[member for member in workspace['members'] if member in wall.get('from_members', []) or any(member.startswith(prefix) for prefix in wall.get('from_prefixes', []))]
         check(bool(members),'dependency wall matches no crate: '+wall['id'])
         for member in members:
-            manifest=tomllib.loads((ROOT/member/'Cargo.toml').read_text())
+            manifest=parsed_manifests.get(member)
+            if manifest is None: continue
             crossed=dependency_names(manifest, groups).intersection(wall['forbids'])
             check(not crossed, member+' crosses '+wall['id']+': '+', '.join(sorted(crossed)))
     client=architecture['unpinned_client']
@@ -360,7 +384,7 @@ def main():
                 path=Path(directory)/name
                 check(producers['token'] not in path.read_text(encoding='utf-8'),'producer source holds a signing key: '+str(path.relative_to(ROOT)))
     pure=architecture['pure_verifier']
-    pure_manifest=tomllib.loads((ROOT/pure['member']/'Cargo.toml').read_text())
+    pure_manifest=parsed_manifests.get(pure['member'], {})
     pure_deps=set()
     for group in ['dependencies','dev-dependencies','build-dependencies']:
         pure_deps.update(pure_manifest.get(group, {}))
