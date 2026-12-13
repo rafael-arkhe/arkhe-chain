@@ -12,6 +12,8 @@
 
 pub mod active_stop;
 pub mod affinity;
+pub mod audit;
 pub mod clamp;
+pub mod hardware;
 pub mod ipc;
 pub mod watchdog;

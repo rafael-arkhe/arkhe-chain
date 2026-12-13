@@ -80,32 +80,38 @@ jobs:
         run: |
           python -B scripts/package_buyer_kit.py --profile release --out dist/arkhe-verify-gate0-${{ matrix.target }}
           python -B scripts/verify_release.py --kit dist/arkhe-verify-gate0-${{ matrix.target }} --run-gate0
-      - name: Generate release SPDX-2.3 shards and CycloneDX 1.5 SBOMs
-        shell: bash
-        run: |
-          set -euo pipefail
-          bash scripts/generate-sbom.sh packaging/core/dist/sbom "packaging/core/dist/arkhe-verify-gate0-${{ matrix.target }}.zip"
-      - name: Verify generated SPDX-2.3 shards against governance policy bundle
+      - name: Install pinned cargo-sbom (v0.10.0) and cargo-deny (0.20.2) with SHA-256 verification
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          shards=(packaging/core/dist/sbom/arkhe-verify-gate0-${{ matrix.target }}.part-*.spdx.json)
-          test ${#shards[@]} -gt 0
-          cargo build --locked -p arkhe-verify-cli
-          ./target/debug/arkhe-verify verify-spdx \
+          mkdir -p "$HOME/.local/bin" "${RUNNER_TEMP}/sbom-tools"
+          SBOM_URL="https://github.com/psastras/sbom-rs/releases/download/cargo-sbom-v0.10.0/cargo-sbom-x86_64-unknown-linux-gnu"
+          SBOM_SHA256="860a50d3e009c72fefc12506869cc11ea34d240c65da65cda2c491ed2aaa34f3"
+          curl -fsSL -o "${RUNNER_TEMP}/sbom-tools/cargo-sbom" "$SBOM_URL"
+          printf '%s  %s\n' "$SBOM_SHA256" "${RUNNER_TEMP}/sbom-tools/cargo-sbom" | sha256sum -c -
+          install -m 0755 "${RUNNER_TEMP}/sbom-tools/cargo-sbom" "$HOME/.local/bin/cargo-sbom"
+
+          DENY_URL="https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz"
+          DENY_SHA256="9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f"
+          curl -fsSL -o "${RUNNER_TEMP}/sbom-tools/cargo-deny.tar.gz" "$DENY_URL"
+          printf '%s  %s\n' "$DENY_SHA256" "${RUNNER_TEMP}/sbom-tools/cargo-deny.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/sbom-tools/cargo-deny.tar.gz" -C "$HOME/.local/bin" \
+            --strip-components=1 cargo-deny-0.20.2-x86_64-unknown-linux-musl/cargo-deny
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Generate and verify release SPDX-2.3 and CycloneDX 1.5 SBOMs
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/generate-sbom.sh \
+            packaging/core/dist/sbom \
+            "packaging/core/dist/arkhe-verify-gate0-${{ matrix.target }}.zip" \
+            packaging/core
+          cargo run --locked -p arkhe-verify-cli -- verify-spdx \
             --policy-bundle config/license-policy.signed.json \
             --trust config/license-policy-trust.json \
             --verify-bundle-only
-          for spdx_file in "${shards[@]}"; do
-            ./target/debug/arkhe-verify verify-spdx \
-              --spdx "$spdx_file" \
-              --artifact "packaging/core/dist/arkhe-verify-gate0-${{ matrix.target }}.zip" \
-              --policy-bundle config/license-policy.signed.json \
-              --trust config/license-policy-trust.json \
-              --allow-unsigned-sbom
-          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: arkhe-verify-${{ matrix.target }}
@@ -393,15 +399,15 @@ jobs:
             --bundle verified-release/RELEASE-SHA256SUMS.sigstore.json \
             --trusted-root verified-release/trusted_root.json \
             --policy /tmp/release-cosign-policy.json
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arkhe-verify-release-assets
           path: verified-release-assets
-      - uses: dtolnay/rust-toolchain@d86e0fa8f147d6539442c26a61ebba8becc19489 # 1.96.0
-      - name: Verify release SPDX-2.3 SBOMs against governance policy via arkhe-verify-cli
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
+      - name: Verify release SPDX-2.3 and CycloneDX 1.5 SBOMs offline via Sigstore OIDC and arkhe-verify-cli
         shell: bash
-        env:
-          ARKHE_SBOM_ISSUER_KEY_HEX: ${{ secrets.ARKHE_SBOM_ISSUER_KEY_HEX }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -414,29 +420,34 @@ jobs:
             --policy-bundle config/license-policy.signed.json \
             --trust config/license-policy-trust.json \
             --verify-bundle-only
-          zips=(verified-release-assets/arkhe-verify-gate0-*.zip)
-          test ${#zips[@]} -gt 0
-          for zip_file in "${zips[@]}"; do
-            stem="${zip_file%.zip}"
-            shards=("${stem}".part-*.spdx.json)
-            if [[ ${#shards[@]} -eq 0 ]]; then
-              echo "ERROR: missing SPDX-2.3 shard manifests for release archive ${zip_file}" >&2
-              exit 1
+
+          # Verify CycloneDX 1.5 SBOM Sigstore OIDC bundle offline.
+          node integrations/cosign/cli.mjs verify-blob \
+            verified-release-assets/arkhe-os.cdx.json \
+            --bundle verified-release-assets/arkhe-os.cdx.json.sigstore.json \
+            --trusted-root verified-release-assets/trusted_root.json \
+            --policy /tmp/release-cosign-policy.json
+
+          # Verify every release SPDX-2.3 SBOM against its keyless Sigstore OIDC bundle,
+          # matching release archive SHA-256, and canonical governance license policy.
+          for spdx_file in verified-release-assets/*.spdx.json; do
+            base_name="$(basename "$spdx_file")"
+            if [[ "$base_name" == "arkhe-os.spdx.json" ]]; then
+              zip_file="verified-release-assets/arkhe-verify-gate0-x86_64-unknown-linux-gnu.zip"
+            else
+              zip_file="${spdx_file%.spdx.json}.zip"
             fi
-            for spdx_file in "${shards[@]}"; do
-              ./target/release/arkhe-verify sign-sbom \
-                --spdx "$spdx_file" \
-                --artifact "$zip_file" \
-                --key-id arkhe-release-sbom-issuer-v1 \
-                --signing-key-env ARKHE_SBOM_ISSUER_KEY_HEX \
-                --out "${spdx_file}.sig.json"
-              ./target/release/arkhe-verify verify-spdx \
-                --policy-bundle config/license-policy.signed.json \
-                --trust config/license-policy-trust.json \
-                --spdx "$spdx_file" \
-                --artifact "$zip_file" \
-                --signature "${spdx_file}.sig.json"
-            done
+            test -f "$zip_file"
+            test -f "${spdx_file}.sigstore.json"
+            ./target/release/arkhe-verify verify-spdx \
+              --policy-bundle config/license-policy.signed.json \
+              --trust config/license-policy-trust.json \
+              --spdx "$spdx_file" \
+              --artifact "$zip_file" \
+              --sigstore-bundle "${spdx_file}.sigstore.json" \
+              --trusted-root verified-release-assets/trusted_root.json \
+              --sigstore-policy /tmp/release-cosign-policy.json \
+              --cosign-verifier integrations/cosign/cli.mjs
           done
 
   promote-staging:
