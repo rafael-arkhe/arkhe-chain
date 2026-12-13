@@ -12,6 +12,8 @@ dcap-qvl = { version = "0.6.3", default-features = false, features = ["std", "ru
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+halo2-axiom = { version = "0.5.3", default-features = false, features = ["circuit-params"], optional = true }
+rand = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 arkhe-tee.workspace = true
@@ -19,10 +21,12 @@ async-trait.workspace = true
 
 [features]
 default = []
-# Features reservadas para futuros verificadores criptográficos auditados (sem stubs forjáveis).
-zkml-halo2 = []
+zkml-halo2 = ["dep:halo2-axiom", "dep:rand"]
 pccs = ["arkhe-tee/pccs"]
 zkml-risc0 = []
 
 [dev-dependencies]
 scale = { package = "parity-scale-codec", version = "3.7.5", features = ["std"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio.workspace = true

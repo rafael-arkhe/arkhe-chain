@@ -177,6 +177,11 @@ class ArchitectureBoundariesTests(unittest.TestCase):
                     encoding="utf-8",
                 )
 
+            (root / "formal").mkdir(parents=True, exist_ok=True)
+            (root / "formal/constitutional_invariants.json").write_bytes(
+                (ROOT / "formal/constitutional_invariants.json").read_bytes()
+            )
+
             self.assertEqual(
                 validate_repository(root, "rafael-arkhe/arkhe-chain", registry_path),
                 [],
@@ -192,6 +197,18 @@ class ArchitectureBoundariesTests(unittest.TestCase):
             errors = validate_repository(root, "rafael-arkhe/arkhe-chain", registry_path)
             self.assertTrue(any("Espelho OS (AGPL-3.0-only)" in e for e in errors), errors)
             self.assertTrue(any("arkhe-os-wormgraph" in e for e in errors), errors)
+
+            # Declaring os as a canonical git submodule pointing to rafael-arkhe/arkhe-os is allowed
+            (root / ".gitmodules").write_text(
+                '[submodule "os"]\n'
+                "\tpath = os\n"
+                "\turl = https://github.com/rafael-arkhe/arkhe-os.git\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                validate_repository(root, "rafael-arkhe/arkhe-chain", registry_path),
+                [],
+            )
 
 
 if __name__ == "__main__":

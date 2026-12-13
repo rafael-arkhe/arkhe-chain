@@ -1,10 +1,18 @@
 //! Registro tipado dos 18 invariantes constitucionais do ecossistema Arkhe (`INV-ARKHE-01`..`INV-ARKHE-18`).
 //!
-//! Incorporado de `quadratic-agi/arkhe/crates/arkhe-core` para consolidar os contratos
-//! constitucionais no crate canônico `arkhe-core`.
+//! ARQUIVO GERADO AUTOMATICAMENTE a partir de `formal/constitutional_invariants.json`.
+//! Gerador: `python3 scripts/sync_constitutional_invariants.py --generate`
+//! NÃO EDITE MANUALMENTE — atualize o manifesto constitucional e reexecute o gerador.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+/// Versão canônica do manifesto constitucional (`formal/constitutional_invariants.json`).
+pub const CONSTITUTIONAL_MANIFEST_VERSION: &str = "1.0.0";
+
+/// Resumo SHA-256 canônico (hexadecimal minúsculo) de `formal/constitutional_invariants.json`.
+pub const CONSTITUTIONAL_MANIFEST_SHA256: &str =
+    "c5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e";
 
 /// Domínio normativo do invariante conforme a arquitetura canônica e RFC-0003.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -318,6 +326,15 @@ pub enum VerificationOutcome {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn manifest_metadata_constants_are_valid() {
+        assert!(!CONSTITUTIONAL_MANIFEST_VERSION.is_empty());
+        assert_eq!(CONSTITUTIONAL_MANIFEST_SHA256.len(), 64);
+        assert!(CONSTITUTIONAL_MANIFEST_SHA256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    }
 
     #[test]
     fn registry_contains_all_18_unique_invariants() {

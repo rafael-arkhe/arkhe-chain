@@ -69,11 +69,10 @@ export function transition(user, id, input) {
 }
 export async function publish(user, id) {
   demand(user.role === 'owner', 403, 'Publicação exige o responsável pela governança.');
-  requireBillingAccess();
+  await requireBillingAccess();
   const config = rekorConfig();
   demand(config, 503, 'Rekor não configurado. Informe URL HTTPS e chave pública confiável no servidor.');
   const doc = transaction(() => {
-    requireBillingAccess();
     const value = requireDocument(id);
     demand(value.state === 'approved', 409, 'Exige aprovação assinada. Tentativas pendentes precisam de reconciliação.');
     value.state = 'anchoring'; saveDocument(value); appendEvent(user.id, 'anchor-intent', id); return value;

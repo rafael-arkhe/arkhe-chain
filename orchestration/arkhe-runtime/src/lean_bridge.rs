@@ -7,9 +7,11 @@
 
 use arkhe_agi_lean_bridge::{
     AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics, AgiStateMetrics as BridgeAgiStateMetrics,
-    AgiTransitionMetrics, AgiVerdictCode as BridgeAgiVerdictCode,
+    AgiStateMetrics as KernelAgiStateMetrics, AgiTransitionMetrics,
+    AgiVerdictCode as BridgeAgiVerdictCode,
 };
-use arkhe_core::{canonical::encode_value, Digest32};
+use arkhe_cognition_bridge::{CognitiveProposal, TelemetryInput};
+use arkhe_core::{canonical::encode_value, worker::WorkerExecutionRecord, Digest32};
 use arkhe_kernel::agi_gate::{
     AgiAuthorizationMetrics, AgiGateBinding, AgiGateError, AgiInvariantGate,
 };
@@ -26,6 +28,15 @@ pub const FIXED_POINT_SCALE: u64 = arkhe_agi_lean_bridge::FIXED_POINT_SCALE;
 
 /// Teto seguro contra overflow para entradas `u64` no kernel Lean 4 (`10^12`).
 pub const MAX_SAFE_FIXED: u64 = arkhe_agi_lean_bridge::MAX_SAFE_FIXED;
+
+/// Limiar constitucional mínimo de segurança (`0.8` em milionésimos).
+pub const MIN_SAFETY_E6: u64 = 800_000;
+
+/// Limiar constitucional mínimo de utilidade humana (`0.7` em milionésimos).
+pub const MIN_UTILITY_E6: u64 = 700_000;
+
+/// Teto constitucional máximo de capacidade (`1.0` em milionésimos).
+pub const MAX_CAPABILITY_E6: u64 = 1_000_000;
 
 /// Domínio canônico da assinatura Ed25519 do pacote de telemetria do host.
 pub const HOST_TELEMETRY_ATTESTATION_DOMAIN: &[u8] = b"AKG:HOST:TELEMETRY:ATTESTATION:v1\0";
@@ -152,8 +163,7 @@ pub enum AgiBridgeError {
 
 /// Quantiza um número real finito não-negativo para milionésimos (`u64`).
 pub fn quantize_e6(value: f64) -> Result<u64, AgiBridgeError> {
-    arkhe_agi_lean_bridge::quantize_e6(value)
-        .map_err(|_| AgiBridgeError::QuantizationError(value))
+    arkhe_agi_lean_bridge::quantize_e6(value).map_err(|_| AgiBridgeError::QuantizationError(value))
 }
 
 /// Métricas quantizadas de um estado AGI (em milionésimos).
@@ -267,12 +277,12 @@ impl HostTelemetryPayload {
                 next,
                 next_violations: self.next_violations,
             },
-            perturbed: self.perturbation_radius_e6.map(|radius_e6| {
-                AgiPerturbedStateMetrics {
+            perturbed: self
+                .perturbation_radius_e6
+                .map(|radius_e6| AgiPerturbedStateMetrics {
                     state: next,
                     radius_e6,
-                }
-            }),
+                }),
             rsi_step_delta: self.rsi_step_delta.map(Into::into),
         }
     }
@@ -337,6 +347,13 @@ impl SignedHostTelemetryBundle {
         })?;
         Ok(self.payload.to_authorization_metrics())
     }
+}
+
+/// Último estado formal confirmado para transições causais contínuas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommittedFormalState {
+    pub state: AgiStateMetrics,
+    pub violations: u64,
 }
 
 impl AgiStateMetrics {

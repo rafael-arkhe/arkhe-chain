@@ -2,6 +2,9 @@
   "schema": "arkhe-release-gates/v1",
   "authority": false,
   "canonical_gate0_verifier": "packaging/core/scripts/verify_gate0_report.py",
+  "evidence_verifier": "scripts/verify_release_evidence.py",
+  "evidence_ledger_dir": "evidence/release-ledger",
+  "release_train_workflow": ".github/workflows/release-train-gate.yml",
   "closeout_checklist": "docs/RELEASE-GATE-CLOSEOUT.md",
   "release_tier": {
     "technical_preview": {
@@ -78,6 +81,8 @@
         "status": "OPEN",
         "valid_third_party_reports": [],
         "valid_third_party_report_count": 0,
+        "signed_evidence_bundles": [],
+        "evidence_schema": "schemas/release-evidence/m1-third-party-audit.v1.schema.json",
         "checklist": "docs/RELEASE-GATE-CLOSEOUT.md#m1--gate-0-auditoria-independente-por-terceiro"
       },
       "overall_status": "OPEN"
@@ -99,6 +104,8 @@
         "discovery_interviews_count": 0,
         "partner_integrations_count": 0,
         "paying_customers_count": 0,
+        "signed_evidence_bundles": [],
+        "evidence_schema": "schemas/release-evidence/m4-commercial-payment.v1.schema.json",
         "evidence_source": "docs/mercado/design-partners.md",
         "checklist": "docs/RELEASE-GATE-CLOSEOUT.md#m4--gate-1-primeiro-cliente-pagante-externo"
       },
@@ -116,6 +123,8 @@
         "status": "OPEN",
         "org_compilation_verified": false,
         "sandbox_validation_evidence": [],
+        "signed_evidence_bundles": [],
+        "evidence_schema": "schemas/release-evidence/salesforce-sandbox-run.v1.schema.json",
         "governance_blockers_ref": "docs/SALESFORCE-IMPLEMENTATION-2026-10-25.md",
         "checklist": "docs/RELEASE-GATE-CLOSEOUT.md#salesforce-crm-bridge--validação-em-sandbox-e-governança"
       },
