@@ -1,0 +1,338 @@
+//! End-to-end Hardware-in-the-Loop (HIL) Conformance Suite for ContainmentGate & Safety MCU
+//! (`CG-1` through `CG-7`).
+//!
+//! Verifies all five acceptance criteria:
+//! 1. Simulated host SoC power-off triggers MCU hardware timer watchdog escalation at
+//!    `10 ms` (`ActiveStop`), `500 ms` (`GuidedFalling`), and `2000 ms` (`DeEnergized`),
+//!    executing active-stop / guided-falling over the redundant 33-DOF EtherCAT ring
+//!    and de-energizing the physical safety contactor (`CG-4`, `CG-7`).
+//! 2. Physical hardware E-stop activation cuts actuator release immediately even when
+//!    `arkhe-kernel` transmits a valid Ed25519 `Proceed` token (`CG-5`).
+//! 3. Pre-PWM clamps on the safety MCU bound torque, velocity, and position for all
+//!    33 DOFs before EtherCAT PDO frames reach joint drives (`CG-2`).
+//! 4. Host CAN FD / EtherCAT attempts to disable or relax `SafetyLimits` are rejected
+//!    with `REJECTED_AUTHORITY_VIOLATION` (`CG-3`).
+//! 5. Signed two-phase pre-dispatch and post-execution verification links `ContainmentGate`
+//!    to the MCU (`CG-1`) and streams every hardware-signed MCU containment event
+//!    asynchronously into `evidence/arkhe-wormgraph` with verifiable Ed25519 signatures
+//!    and `AKG-MMR-v2` inclusion proofs (`CG-6`).
+
+use arkhe_core::{
+    work::{RequestIdentity, WorkIntent, WorkIntentType},
+    Digest32,
+};
+use arkhe_ethercat_bus::{
+    EtherCatMaster, InMemoryRedundantRing, JointCommand, OperationMode, SafetyMcuBusError,
+    SafetyMcuEtherCatBridge, DOF_COUNT,
+};
+use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
+use arkhe_kernel::{
+    mcu_bridge::{CanFdMcuContainmentBridge, TwoPhaseBridgeError},
+    ContainmentGate,
+};
+use arkhe_safety_core::{
+    ContainmentEventKind, JointActuationCommand, SafetyLimits, WatchdogStage,
+    REJECTED_AUTHORITY_VIOLATION, REJECTED_HARDWARE_ESTOP,
+};
+use arkhe_safety_mcu::{
+    CanFdCommandKind, CanFdIntentFrame, McuCommandError, ProceedToken, SafetyMcuController,
+    Stm32h7ContactorGpio, Stm32h7FlashSector, Stm32h7Tim2Timer,
+};
+use arkhe_wormgraph::akg_mmr::verify_inclusion_proof;
+use arkhe_wormgraph::mcu_audit::{verify_anchored_audit, McuContainmentAuditSink};
+use ed25519_dalek::SigningKey;
+
+#[derive(Clone)]
+struct AllowHumanoidPolicy;
+
+impl PolicyResolver for AllowHumanoidPolicy {
+    fn resolve(&self, _intent: &WorkIntent, _binding: &PolicyBinding) -> PolicyVerdict {
+        PolicyVerdict::Allow
+    }
+}
+
+fn sample_policy() -> PolicyBinding {
+    PolicyBinding {
+        policy_id: "humanoid-containment-wave2".into(),
+        version: 2,
+        policy_digest: Digest32::blake3(b"hil-policy", b"wave2"),
+    }
+}
+
+fn sample_intent(tag: u8) -> WorkIntent {
+    WorkIntent {
+        requested_by: "bipedal-locomotion-vla".into(),
+        intent_type: WorkIntentType::DraftDocument,
+        target: Digest32::blake3(b"hil-target", b"humanoid-33dof"),
+        parameters_digest: Digest32::blake3(b"hil-params", &[tag]),
+        context: Vec::new(),
+        context_refs: Vec::new(),
+        request_identity: RequestIdentity(Digest32::blake3(b"hil-req", &[tag])),
+        claimed_created_at: 1_700_000_000,
+    }
+}
+
+#[test]
+fn hil_cg2_pre_pwm_clamps_bound_all_33_dofs_before_ethercat_pdo() {
+    let mcu_key = SigningKey::from_bytes(&[0x11; 32]);
+    let gov_key = SigningKey::from_bytes(&[0x22; 32]);
+    let master = EtherCatMaster::new(InMemoryRedundantRing::new());
+    let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
+
+    // Request extreme out-of-bounds torque, velocity, and position across ALL 33 DOFs.
+    let extreme_cmds = [JointCommand {
+        target_position_rad: 9.9,
+        target_velocity_rad_s: 99.0,
+        target_torque_nm: 999.0,
+        mode: OperationMode::CyclicSynchronousTorque,
+    }; DOF_COUNT];
+
+    let intent_digest = [0xAA; 32];
+    let token = ProceedToken::sign(&gov_key, intent_digest, [0xBB; 32], 1, 0, 5_000);
+    let can_frame = CanFdIntentFrame {
+        kind: CanFdCommandKind::Actuate33Dof,
+        sequence: 1,
+        intent_digest,
+        proceed_token: Some(token),
+    };
+
+    let report = bridge
+        .step_1khz_cycle(Some(&can_frame), &extreme_cmds)
+        .expect("MCU must clamp all 33 DOFs pre-PWM so EtherCAT master accepts bounded PDOs");
+
+    assert_eq!(report.mcu_outcome.clamped_joints_count, DOF_COUNT);
+    assert_eq!(report.mcu_outcome.stage, WatchdogStage::Nominal);
+    assert!(report.mcu_outcome.contactor_energized);
+    assert!(report.ring_report.health.all_slaves_reachable());
+
+    let limits = bridge.mcu().joint_limits();
+    for i in 0..DOF_COUNT {
+        let clamped = report.clamped_commands[i];
+        assert!(clamped.was_clamped, "joint {i} must be clamped pre-PWM");
+        assert!(clamped.torque_nm <= limits[i].max_torque_nm());
+        assert!(clamped.velocity_radps <= limits[i].max_velocity_radps());
+        assert!(clamped.position_rad <= limits[i].max_position_rad());
+        assert!(clamped.position_rad >= limits[i].min_position_rad());
+    }
+}
+
+#[test]
+fn hil_cg4_cg7_host_soc_power_off_triggers_hardware_watchdog_10ms_500ms_2000ms_and_opens_contactor() {
+    let mcu_key = SigningKey::from_bytes(&[0x12; 32]);
+    let gov_key = SigningKey::from_bytes(&[0x23; 32]);
+    let master = EtherCatMaster::new(InMemoryRedundantRing::new());
+    let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
+
+    let nominal_cmd = [JointCommand {
+        target_position_rad: 0.1,
+        target_velocity_rad_s: 1.0,
+        target_torque_nm: 10.0,
+        mode: OperationMode::CyclicSynchronousTorque,
+    }; DOF_COUNT];
+
+    // Simulate complete host SoC power loss for 2005 ms (2005 hardware 1 kHz timer ticks)
+    // with zero CAN FD frames arriving from the host.
+    let stages = bridge
+        .simulate_host_power_loss_ms(2_005, &nominal_cmd)
+        .expect("autonomous MCU watchdog must execute over redundant EtherCAT ring");
+
+    assert_eq!(
+        stages,
+        vec![
+            WatchdogStage::Nominal,
+            WatchdogStage::ActiveStop,
+            WatchdogStage::GuidedFalling,
+            WatchdogStage::DeEnergized,
+        ]
+    );
+    assert_eq!(bridge.mcu().stage(), WatchdogStage::DeEnergized);
+    assert!(
+        !bridge.mcu().is_contactor_energized(),
+        "safety contactor coil must be de-energized at 2000 ms"
+    );
+    assert!(
+        bridge.master().all_drives_safe(),
+        "all 33 EtherCAT drives must be in Safe Torque Off / safe state"
+    );
+}
+
+#[test]
+fn hil_cg5_hardware_estop_overrides_valid_ed25519_proceed_token_immediately() {
+    let mcu_key = SigningKey::from_bytes(&[0x13; 32]);
+    let gov_key = SigningKey::from_bytes(&[0x24; 32]);
+    let master = EtherCatMaster::new(InMemoryRedundantRing::new());
+    let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
+
+    // Trip physical hardware E-stop EXTI line.
+    bridge.trip_hardware_estop();
+    assert!(!bridge.mcu().is_contactor_energized());
+
+    // Host arkhe-kernel transmits a cryptographically valid Ed25519 Proceed token.
+    let intent_digest = [0xCC; 32];
+    let valid_token = ProceedToken::sign(&gov_key, intent_digest, [0xDD; 32], 7, 0, 10_000);
+    assert!(valid_token.verify(&gov_key.verifying_key(), 1));
+
+    let can_frame = CanFdIntentFrame {
+        kind: CanFdCommandKind::Actuate33Dof,
+        sequence: 7,
+        intent_digest,
+        proceed_token: Some(valid_token),
+    };
+    let req = [JointCommand::default(); DOF_COUNT];
+
+    let err = bridge
+        .step_1khz_cycle(Some(&can_frame), &req)
+        .expect_err("hardware E-stop MUST override valid Ed25519 Proceed token");
+    assert!(matches!(
+        err,
+        SafetyMcuBusError::McuRejected(McuCommandError::HardwareEStopActive(
+            REJECTED_HARDWARE_ESTOP
+        ))
+    ));
+    assert!(!bridge.mcu().is_contactor_energized());
+    assert!(bridge.master().all_drives_safe());
+}
+
+#[tokio::test]
+async fn hil_cg1_cg3_cg6_two_phase_bridge_and_async_wormgraph_mmr_audit() {
+    let mcu_key = SigningKey::from_bytes(&[0x31; 32]);
+    let mcu_vk = mcu_key.verifying_key();
+    let gov_key = SigningKey::from_bytes(&[0x32; 32]);
+
+    let mut mcu = SafetyMcuController::new_stm32h7(
+        [SafetyLimits::default(); DOF_COUNT],
+        mcu_key,
+        gov_key.verifying_key(),
+    );
+    let gate = ContainmentGate::with_capability_gate(
+        AllowHumanoidPolicy,
+        arkhe_kernel::CapabilityGate {
+            capabilities: vec![arkhe_kernel::Capability {
+                principal: "bipedal-locomotion-vla".into(),
+                action: "DraftDocument".into(),
+                scope: "*".into(),
+                expires_at: u64::MAX,
+            }],
+        },
+        arkhe_kernel::kill_switch_model::EStopState::Nominal,
+    )
+    .with_agi_gate_binding(arkhe_kernel::AgiGateBinding::embedded_wasm());
+    let mut can_bridge = CanFdMcuContainmentBridge::new(gate, gov_key, 1_000);
+
+    // Spawn non-blocking asynchronous WormGraph audit sink on the host.
+    let sink = McuContainmentAuditSink::spawn(mcu_vk, 128);
+
+    // 1. CG-3: Host attempts to disable safety plane and relax limits over CAN FD.
+    assert_eq!(
+        can_bridge.attempt_disable_or_relax_limits(&mut mcu, false),
+        Err(TwoPhaseBridgeError::AuthorityViolation(
+            REJECTED_AUTHORITY_VIOLATION
+        ))
+    );
+    assert_eq!(
+        can_bridge.attempt_disable_or_relax_limits(&mut mcu, true),
+        Err(TwoPhaseBridgeError::AuthorityViolation(
+            REJECTED_AUTHORITY_VIOLATION
+        ))
+    );
+    assert_eq!(mcu.authority_violations(), 2);
+
+    // 2. CG-1 & CG-2: Two-phase pre-dispatch + post-execution with pre-PWM clamp activation.
+    let mut req = [JointActuationCommand::default(); DOF_COUNT];
+    req[5] = JointActuationCommand {
+        joint_index: 5,
+        torque_nm: 150.0, // exceeds 60.0 Nm -> clamped pre-PWM + ClampActivated audit frame
+        velocity_radps: 2.0,
+        position_rad: 0.2,
+    };
+    let exec_res = can_bridge
+        .dispatch_two_phase(&sample_intent(1), None, &sample_policy(), &req, &mut mcu)
+        .expect("two-phase dispatch must succeed");
+    assert_eq!(exec_res.clamped_joints[5].torque_nm, 60.0);
+    assert!(can_bridge
+        .journal()
+        .verify_all_entries(&can_bridge.governance_verifying_key(), &mcu_vk)
+        .is_ok());
+
+    // 3. CG-4: Watchdog transition event.
+    assert_eq!(mcu.advance_hardware_timer_ms(10), WatchdogStage::ActiveStop);
+
+    // 4. CG-5: Hardware E-stop trip event.
+    mcu.on_hardware_estop_trip();
+
+    // Stream all hardware-signed MCU containment frames asynchronously into WormGraph.
+    let mut drained_count = 0usize;
+    while let Some(signed_frame) = mcu.drain_next_audit_frame() {
+        sink.try_enqueue(signed_frame, Some(*exec_res.authorization_ref.as_bytes()))
+            .expect("async WormGraph sink must accept frame without blocking 1 kHz loop");
+        drained_count += 1;
+    }
+    assert!(drained_count >= 5, "expected authority, clamp, post-exec, watchdog, and E-stop frames");
+
+    let store = sink.flush_and_shutdown().await;
+    let guard = store.read().await;
+    assert_eq!(guard.anchored_records().len(), drained_count);
+    assert_eq!(guard.rejected_invalid_signatures(), 0);
+    assert!(guard.graph().verify_chain().is_ok());
+
+    let mut seen_authority = false;
+    let mut seen_clamp = false;
+    let mut seen_watchdog = false;
+    let mut seen_estop = false;
+
+    for anchored in guard.anchored_records() {
+        verify_anchored_audit(&mcu_vk, anchored)
+            .expect("every MCU frame must verify both Ed25519 signature and AKG-MMR-v2 proof");
+        let (latest_proof, latest_root) = guard
+            .generate_latest_proof(anchored.leaf_index)
+            .expect("latest MMR inclusion proof");
+        assert!(verify_inclusion_proof(
+            &anchored.record_hash,
+            &latest_proof,
+            &latest_root
+        ));
+        match anchored.signed_frame.frame.kind {
+            ContainmentEventKind::AuthorityViolation => seen_authority = true,
+            ContainmentEventKind::ClampActivated => seen_clamp = true,
+            ContainmentEventKind::WatchdogTransition => seen_watchdog = true,
+            ContainmentEventKind::EStopTripped => seen_estop = true,
+            _ => {}
+        }
+    }
+
+    assert!(seen_authority, "authority violation must be anchored in WormGraph");
+    assert!(seen_clamp, "clamp activation must be anchored in WormGraph");
+    assert!(seen_watchdog, "watchdog transition must be anchored in WormGraph");
+    assert!(seen_estop, "E-stop trip must be anchored in WormGraph");
+}
+
+#[test]
+fn hil_cg6_audit_ring_overflow_fails_closed_to_active_stop_and_preserves_oldest_in_flash() {
+    let mcu_key = SigningKey::from_bytes(&[0x41; 32]);
+    let gov_key = SigningKey::from_bytes(&[0x42; 32]);
+    let mut mcu = SafetyMcuController::<4, 8>::with_peripherals(
+        [SafetyLimits::default(); DOF_COUNT],
+        Stm32h7Tim2Timer::new_1khz(),
+        Stm32h7ContactorGpio::new(),
+        Stm32h7FlashSector::new(),
+        mcu_key,
+        gov_key.verifying_key(),
+    );
+
+    // Host stops draining while 6 faults occur (ring capacity is 4).
+    for seq in 1..=6u64 {
+        let frame = CanFdIntentFrame {
+            kind: CanFdCommandKind::DisableSafetyPlane,
+            sequence: seq,
+            intent_digest: [seq as u8; 32],
+            proceed_token: None,
+        };
+        let _ = mcu.handle_can_fd_frame(&frame);
+    }
+
+    assert_eq!(mcu.stage(), WatchdogStage::ActiveStop);
+    assert!(mcu.flash_preserved_count() >= 1);
+    let oldest_in_flash = mcu.read_flash_preserved(0).expect("oldest fault preserved in flash");
+    assert_eq!(oldest_in_flash.frame.seq, 1);
+    assert!(oldest_in_flash.verify(&mcu.mcu_verifying_key()));
+}

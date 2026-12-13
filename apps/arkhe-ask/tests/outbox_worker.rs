@@ -92,9 +92,11 @@ impl OutboxWorkerBackend for ScriptedBackend {
             Err("simulated kafka publish timeout".into())
         } else {
             self.succeeded.notify_one();
+            arkhe_ask::telemetry::record_kafka_poison_pill("unadmitted_event");
             Ok(OutboxCycleMetrics {
                 pending_rows: Some(7),
                 consumer_lag: Some(3),
+                quarantine_rows: Some(2),
             })
         }
     }
@@ -212,6 +214,14 @@ async fn outbox_worker_retries_with_backoff_logs_via_tracing_updates_metrics_and
     assert!(
         rendered.contains("arkhe_outbox_worker_retries_total{stage=\"cycle\"} 1"),
         "missing cycle retry counter in /metrics:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("arkhe_kafka_poison_pills_total{reason=\"unadmitted_event\"} 1"),
+        "missing poison pill counter in /metrics:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("arkhe_kafka_quarantine_rows 2"),
+        "missing quarantine rows gauge in /metrics:\n{rendered}"
     );
     assert!(!rendered.contains("tenant_id="));
     assert!(!rendered.contains("event_id="));

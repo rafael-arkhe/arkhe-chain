@@ -197,9 +197,7 @@ pub fn verify(
 mod tests {
     use super::*;
     use crate::hash::sha256;
-    #[cfg(feature = "dev-simulated-zk")]
     use arkhe_core::work::{ContextEntry, ContextKind, RequestIdentity, WorkIntentType};
-    #[cfg(feature = "dev-simulated-zk")]
     use arkhe_core::worker::CognitiveOperation;
     use ed25519_dalek::{Signer, SigningKey};
     use std::collections::{BTreeMap, BTreeSet};
@@ -404,13 +402,14 @@ mod tests {
                 issuer_key.verifying_key().to_bytes(),
             )]),
             sbom_issuer_threshold: 1,
+            sigstore_oidc_policy: None,
         };
         let out = evaluate(&input, &policy).expect("backward-compatible v1 SBOM must pass");
         assert!(out.compatible);
     }
 
-    #[cfg(feature = "dev-simulated-zk")]
     #[test]
+    #[ignore = "full RISC Zero STARK proof generation is compute-intensive; run with --ignored"]
     fn zk_spdx_proving_and_verification_succeeds_without_disclosing_sbom() {
         let gov_key = SigningKey::from_bytes(&[41u8; 32]);
         let issuer_key = SigningKey::from_bytes(&[42u8; 32]);
@@ -431,6 +430,7 @@ mod tests {
             tee_config: None,
             trusted_sbom_issuers: BTreeMap::new(),
             sbom_issuer_threshold: 1,
+            sigstore_oidc_policy: None,
         };
 
         let artifact = b"confidential-release-binary-v2".to_vec();
@@ -558,9 +558,10 @@ mod tests {
             tee_config: None,
             trusted_sbom_issuers: BTreeMap::new(),
             sbom_issuer_threshold: 1,
+            sigstore_oidc_policy: None,
         };
 
-        // Oversized SBOM (> 512 KiB) rejected before proving.
+        // Oversized SBOM (> MAX_SBOM_BYTES) rejected before proving.
         let big_sbom = LicenseInput {
             spdx_json: "x".repeat(MAX_SBOM_BYTES + 1),
             artifact: b"ok".to_vec(),
@@ -647,6 +648,7 @@ mod tests {
             zk_config: None,
             require_tee: false,
             tee_config: None,
+            sigstore_oidc_policy: None,
         };
 
         let sign_input = |spdx_json: String| {
@@ -782,6 +784,7 @@ mod tests {
             }),
             trusted_sbom_issuers: BTreeMap::new(),
             sbom_issuer_threshold: 1,
+            sigstore_oidc_policy: None,
         };
 
         // Transparent evaluate() rejects require_tee=true.

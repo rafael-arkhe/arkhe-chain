@@ -215,15 +215,18 @@ async fn main() {
             .map(Arc::new)
     };
     let app = if !database_url.trim().is_empty() {
-        use arkhe_ask::events::{spawn_outbox_worker, PgKafkaOutboxBackend, PgProofJournal};
+        use arkhe_ask::events::{
+            spawn_outbox_worker, DbPoolConfig, PgKafkaOutboxBackend, PgProofJournal,
+        };
         use std::sync::atomic::AtomicBool;
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(5)
+        let http_pool_cfg = DbPoolConfig::http_from_env();
+        let http_pool = http_pool_cfg
+            .options()
             .connect(&database_url)
             .await
-            .expect("proof journal database connection");
-        let readiness_pool = pool.clone();
-        let journal = PgProofJournal::connect_with_custody(pool, legacy_custody)
+            .expect("HTTP proof journal database connection");
+        let readiness_pool = http_pool.clone();
+        let journal = PgProofJournal::connect_with_custody(http_pool, legacy_custody)
             .await
             .expect("outbox migrations and anchor replay verification");
         let journal = Arc::new(journal);
@@ -237,8 +240,15 @@ async fn main() {
                 .map(str::to_string)
                 .collect();
             let flag = Arc::new(AtomicBool::new(false));
+            let worker_pool_cfg = DbPoolConfig::worker_from_env();
+            let worker_pool = worker_pool_cfg
+                .options()
+                .connect(&database_url)
+                .await
+                .expect("outbox worker database connection");
+            let worker_journal = Arc::new(journal.with_pool(worker_pool));
             let backend = Arc::new(
-                PgKafkaOutboxBackend::new(journal.clone(), broker_list, topic)
+                PgKafkaOutboxBackend::new(worker_journal, broker_list, topic)
                     .with_readiness_flag(Arc::clone(&flag)),
             );
             outbox_worker = Some(spawn_outbox_worker(backend, worker_config, shutdown_rx));
