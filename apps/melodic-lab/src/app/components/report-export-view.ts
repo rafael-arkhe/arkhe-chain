@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, afterNextRender, inject, signal } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { reportPreimage } from '../services/report-integrity';
 import { PipelineReport } from '../models/pipeline.model';
@@ -45,8 +45,10 @@ import { PipelineService } from '../services/pipeline.service';
       </div>
 
       <div class="space-y-3 text-sm">
-        <button type="button" (click)="saveReport()" [disabled]="busy()" class="px-3 py-2 rounded bg-slate-800 text-white">{{ busy() ? 'Salvando…' : 'Salvar análise no servidor' }}</button>
-        <button type="button" (click)="loadHistory()" [disabled]="busy()" class="px-3 py-2 rounded bg-slate-800 text-white">Atualizar histórico</button>
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" (click)="saveReport()" [disabled]="busy()" class="px-3 py-2 rounded bg-slate-800 text-white">{{ busy() ? 'Salvando…' : 'Salvar análise no servidor' }}</button>
+          <button type="button" (click)="loadHistory()" [disabled]="busy()" class="px-3 py-2 rounded bg-slate-800 text-white">Atualizar histórico</button>
+        </div>
         <p role="status" aria-live="polite">{{ status() }}</p>
         @for (entry of history(); track entry.id) {
           <div class="flex gap-3 text-slate-300"><span>{{ entry.title }} · {{ entry.generated_at }}</span><button type="button" (click)="downloadSaved(entry.id)" class="underline">Baixar análise salva</button></div>
@@ -159,8 +161,8 @@ import { PipelineService } from '../services/pipeline.service';
             </span>
           </div>
           <pre class="p-2.5 rounded-lg bg-slate-900 border border-slate-800/80 text-[11px] text-emerald-300 overflow-x-auto select-all">python3 preflight_check.py arkhe_report.json \
-  --audio-a data/audio/taj_mahal_1972.wav \
-  --audio-b data/audio/da_ya_think_1978.wav</pre>
+  --audio-a "data/{{ sanitizeForFilename(report().target_a.title) }}_{{ report().target_a.year }}.wav" \
+  --audio-b "data/{{ sanitizeForFilename(report().target_b.title) }}_{{ report().target_b.year }}.wav"</pre>
           <div class="text-[10px] text-slate-400 flex flex-wrap gap-x-3 gap-y-1 pt-1">
             <span class="text-emerald-400">Hash do arquivo: não medido</span>
             <span class="text-emerald-400">Hash do relatório: calculado na exportação</span>
@@ -203,6 +205,12 @@ export class ReportExportView {
   private readonly exported = signal<{ report: PipelineReport; hash: string } | null>(null);
   exportHash(): string { const exported = this.exported(); return exported?.report === this.report() ? exported.hash : ''; }
   readonly history = signal<{id: string; title: string; generated_at: string}[]>([]);
+
+  constructor() {
+    afterNextRender(() => {
+      void this.loadHistory();
+    });
+  }
 
   private async exportReport(): Promise<PipelineReport> {
     const report = this.report();
