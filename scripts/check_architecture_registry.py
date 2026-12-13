@@ -8,6 +8,8 @@ fora do par `(owner_repo, canonical_path)` registrado em `architecture-registry.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import re
 import subprocess
@@ -16,6 +18,7 @@ import tomllib
 from pathlib import Path
 
 IGNORED_DIRS = {".git", "target", "node_modules", "__pycache__", ".venv"}
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def detect_repo_name(repo_root: Path) -> str:
@@ -118,6 +121,53 @@ def validate_repository(repo_root: Path, repo_name: str, registry_path: Path) ->
             f"Espelho Solana proibido em {repo_name} (diretório 'solana/' encontrado); "
             f"repositório Solana canônico único: {solana_repo}"
         )
+
+    errors.extend(validate_constitutional_manifest(repo_root, repo_name, registry))
+
+    return errors
+
+
+def validate_constitutional_manifest(repo_root: Path, repo_name: str, registry: dict) -> list[str]:
+    """Valida a integridade do manifesto constitucional versionado."""
+    errors: list[str] = []
+    cm = registry.get("constitutional_manifest")
+    if not isinstance(cm, dict):
+        return ["Seção [constitutional_manifest] ausente em architecture-registry.toml"]
+
+    for field in ("version", "canonical_repo", "canonical_path", "sha256", "min_arkhe_core_rev"):
+        val = cm.get(field)
+        if not isinstance(val, str) or not val.strip():
+            errors.append(f"Campo obrigatório [constitutional_manifest].{field} ausente ou vazio")
+
+    expected_sha = cm.get("sha256", "")
+    if isinstance(expected_sha, str) and not SHA256_RE.match(expected_sha):
+        errors.append(f"[constitutional_manifest].sha256 inválido (esperado 64 hex minúsculos): {expected_sha!r}")
+
+    if repo_name == cm.get("canonical_repo"):
+        manifest_path = repo_root / cm.get("canonical_path", "")
+        if not manifest_path.is_file():
+            errors.append(f"Manifesto constitucional canônico ausente: {manifest_path}")
+        else:
+            raw = manifest_path.read_bytes()
+            actual_sha = hashlib.sha256(raw).hexdigest()
+            if actual_sha != expected_sha:
+                errors.append(
+                    f"Divergência de hash SHA-256 no manifesto constitucional ({cm.get('canonical_path')}): "
+                    f"esperado {expected_sha}, obtido {actual_sha}"
+                )
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+                invariants = parsed.get("invariants", [])
+                if not isinstance(invariants, list) or len(invariants) != 18:
+                    errors.append(
+                        f"Manifesto constitucional deve conter exatamente 18 invariantes (obtido: {len(invariants) if isinstance(invariants, list) else 'inválido'})"
+                    )
+                if parsed.get("manifest_version") != cm.get("version"):
+                    errors.append(
+                        f"Versão do manifesto constitucional divergente: registro={cm.get('version')!r}, arquivo={parsed.get('manifest_version')!r}"
+                    )
+            except Exception as exc:
+                errors.append(f"Manifesto constitucional JSON inválido: {exc}")
 
     return errors
 
