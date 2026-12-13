@@ -12,7 +12,7 @@ pub mod http_error;
 pub mod meter_worker;
 pub use api_keys::ApiKeyStore;
 pub use billing_api::{HttpStripeClient, StripeApiClient};
-pub use cloud::{CloudState, MetricsRegistry};
+pub use cloud::{CloudState, MetricsRegistry, OperatorSigningSeed};
 pub use meter_worker::{MeterSyncWorker, RetryPolicy, SyncPassReport};
 
 use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope};
@@ -24,7 +24,6 @@ use arkhe_verify_core::cbor::canonical::encode_json as encode_canonical_cbor;
 use arkhe_verify_core::mmr::{
     verify_inclusion_proof as verify_akg_mmr_v2_proof, InclusionProof as AkgMmrV2InclusionProof,
 };
-use arkhe_verify_primitives::verify_ml_dsa_65_with_context_bytes as verify_mldsa65;
 pub use arkhe_verify_primitives::{
     decode_and_verify_receipt_envelope, verify_ml_dsa_65_with_context_bytes,
     verify_receipt_envelope, EnvelopeError, Fips204Context, MmrProofRef, ReceiptEnvelope, SuiteId,
@@ -646,6 +645,8 @@ pub(crate) async fn authenticate_request(
                     return Ok(Some(AuthenticatedCaller {
                         seat: verified.seat,
                         tenant: Some(verified.tenant_id),
+                        roles: Vec::new(),
+                        scopes: verified.scopes,
                     }));
                 }
                 Err(api_keys::VerifyKeyError::Revoked) => {
@@ -828,14 +829,16 @@ async fn verify_http(
                     "O token do chamador não possui o escopo obrigatório 'verify:read'."
                 }
             };
-            return http_error::HttpApiError::with_message(
+            let mut err = http_error::HttpApiError::with_message(
                 StatusCode::FORBIDDEN,
                 locale,
                 "INSUFFICIENT_SCOPE",
                 msg,
-            )
-            .with_header("traceparent", &traceparent)
-            .into_response();
+            );
+            if let Some(tp) = traceparent.as_deref() {
+                err = err.with_header("traceparent", tp);
+            }
+            return err.into_response();
         }
     }
 

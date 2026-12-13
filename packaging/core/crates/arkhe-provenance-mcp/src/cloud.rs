@@ -343,7 +343,7 @@ pub async fn mint_caller_token_http(
     let locale = crate::http_error::resolve_locale(&headers);
     let traceparent = resolve_traceparent(&headers);
 
-    let caller = match crate::authenticate_request(&state, &headers) {
+    let caller = match crate::authenticate_request(&state, &headers).await {
         Ok(Some(c)) => c,
         Ok(None) => {
             state
@@ -628,13 +628,20 @@ pub async fn revoke_token_http(
         || state.cloud.kms_keyring.is_some()
         || state.cloud.oidc.is_some()
         || state.cloud.api_keys.has_any_keys();
-    if auth_configured && crate::authenticate_request(&state, &headers).await.is_err() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "credencial de operador autenticada é obrigatória para revogar tokens"})),
-        )
-            .into_response();
-    }
+    let authenticated = if auth_configured {
+        match crate::authenticate_request(&state, &headers).await {
+            Ok(caller) => caller,
+            Err(_) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error": "credencial de operador autenticada é obrigatória para revogar tokens"})),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
     if let Err(err) = revocations.revoke(&req.token_id, req.expires_at) {
         return (
             StatusCode::BAD_REQUEST,
