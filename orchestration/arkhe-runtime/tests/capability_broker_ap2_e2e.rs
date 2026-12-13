@@ -93,8 +93,7 @@ struct MockHttpsRail {
 
 impl MockHttpsRail {
     async fn start() -> Self {
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let certified =
             rcgen::generate_simple_self_signed(vec!["127.0.0.1".into(), "localhost".into()])
@@ -103,11 +102,14 @@ impl MockHttpsRail {
         let key_der =
             rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
 
-        #[allow(deprecated)]
-        let server_cfg = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert_der.clone()], key_der)
-            .expect("rustls server config");
+        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("rustls protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], key_der)
+        .expect("rustls server config");
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
 
         let reqwest_cert = reqwest::Certificate::from_der(cert_der.as_ref()).expect("reqwest cert");
