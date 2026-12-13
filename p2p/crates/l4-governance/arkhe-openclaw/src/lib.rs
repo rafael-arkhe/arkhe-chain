@@ -9,10 +9,8 @@ pub use bft::{
 };
 pub use gate::{
     GovernanceExecutionGate, GovernanceExecutionPermit, GovernanceGateError,
-    HumanQuorumAttestation, HumanQuorumRegistry, ProposalScope, SignedGovernanceEnvelope,
-    DEFAULT_MAX_ATTESTATION_AGE_SECS, HUMAN_QUORUM_ATTESTATION_DOMAIN,
-    HUMAN_QUORUM_REGISTRY_DOMAIN, SIGNED_GOVERNANCE_ENVELOPE_DOMAIN,
-    SIGNED_GOVERNANCE_ENVELOPE_VERSION,
+    HumanQuorumAttestation, ProposalScope, DEFAULT_ATTESTATION_MAX_AGE_SECS,
+    DEFAULT_ATTESTATION_MAX_FUTURE_SKEW_SECS,
 };
 pub use proposal::{ProposalVerdict, SelfImprovementProposal};
 pub use reputation::{

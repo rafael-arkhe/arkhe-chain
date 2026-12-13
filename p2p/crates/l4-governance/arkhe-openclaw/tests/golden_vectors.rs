@@ -6,11 +6,8 @@ use arkhe_openclaw::bft::{
     BFT_APPROVAL_RECEIPT_DOMAIN, BFT_VOTE_DOMAIN, EQUIVOCATION_PROOF_DOMAIN,
     QUORUM_CERTIFICATE_DOMAIN, VALIDATOR_SET_DOMAIN,
 };
-use arkhe_openclaw::gate::{
-    HUMAN_QUORUM_ATTESTATION_DOMAIN, HUMAN_QUORUM_DOMAIN, HUMAN_QUORUM_REGISTRY_DOMAIN,
-    SIGNED_GOVERNANCE_ENVELOPE_DOMAIN,
-};
-use arkhe_openclaw::proposal::{SelfImprovementProposal, PROPOSAL_HASH_DOMAIN};
+use arkhe_openclaw::gate::HUMAN_QUORUM_DOMAIN;
+use arkhe_openclaw::proposal::{ProposalScope, SelfImprovementProposal, PROPOSAL_HASH_DOMAIN};
 
 #[test]
 fn test_openclaw_domain_separator_constants_are_canonical() {
@@ -44,10 +41,6 @@ fn test_openclaw_domain_separator_constants_are_canonical() {
         HUMAN_QUORUM_DOMAIN,
         "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v2"
     );
-    assert_eq!(
-        SIGNED_GOVERNANCE_ENVELOPE_DOMAIN,
-        "ARKHE:OPENCLAW:SIGNED_GOVERNANCE_ENVELOPE:v1"
-    );
 }
 
 #[test]
@@ -59,6 +52,7 @@ fn test_self_improvement_proposal_canonical_cbor_golden_vector() {
         "bafk2-blake3-lora-v1".to_string(),
         eval_verdict_hash,
         1_770_000_000,
+        ProposalScope::ProtectedWeights,
     );
 
     assert!(proposal.verify_id());

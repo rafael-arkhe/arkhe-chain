@@ -1,12 +1,9 @@
 use crate::gate::{MetacognitiveProfile, VerificationOutcome};
-use crate::lease::{GateDecisionLease, HumanQuorumSignature};
+use crate::lease::GateDecisionLease;
 use crate::ledger::AuditLedgerEntry;
 use crate::quorum::{GovernanceEngine, ProposalEvaluationResult};
 use arkhe_ann_spec::RsiEvidenceBundle;
-use arkhe_openclaw::{
-    BftVote, GovernanceExecutionPermit, HumanQuorumAttestation, SelfImprovementProposal,
-    SignedGovernanceEnvelope,
-};
+use arkhe_openclaw::{BftVote, HumanQuorumAttestation, SelfImprovementProposal};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -54,21 +51,10 @@ pub enum IpcRequest {
         #[serde(default)]
         bft_votes: Vec<BftVote>,
     },
-    SubmitHumanQuorumAttestations {
-        runtime_id: String,
-        proposal_id: String,
-        attestations: Vec<HumanQuorumAttestation>,
-    },
-    VerifyGovernanceEnvelope {
-        runtime_id: String,
-        envelope: SignedGovernanceEnvelope,
-        #[serde(default)]
-        now: Option<u64>,
-    },
     SubmitHumanQuorumSignatures {
         runtime_id: String,
         proposal_id: String,
-        signatures: Vec<HumanQuorumSignature>,
+        attestations: Vec<HumanQuorumAttestation>,
     },
     GetAuditLedger,
 }
@@ -160,45 +146,14 @@ pub async fn dispatch_request(
             round,
             evidence_bundle,
             bft_votes,
-        } => {
-            if protocol_version > IPC_PROTOCOL_VERSION || protocol_version == 0 {
-                return IpcResponse::Error {
-                    message: format!(
-                        "Versão de protocolo IPC não suportada: {protocol_version} (suportado: 1..={IPC_PROTOCOL_VERSION})"
-                    ),
-                };
-            }
-            match guard.submit_proposal(
-                &runtime_id,
-                proposal,
-                round,
-                evidence_bundle.as_ref(),
-                bft_votes,
-            ) {
-                Ok(result) => IpcResponse::ProposalEvaluated { result },
-                Err(err) => IpcResponse::Error {
-                    message: err.to_string(),
-                },
-            }
-        }
-        IpcRequest::SubmitHumanQuorumAttestations {
-            runtime_id,
-            proposal_id,
-            attestations,
-        } => {
-            match guard.submit_human_quorum_attestations(&runtime_id, &proposal_id, attestations) {
-                Ok(result) => IpcResponse::ProposalEvaluated { result },
-                Err(err) => IpcResponse::Error {
-                    message: err.to_string(),
-                },
-            }
-        }
-        IpcRequest::VerifyGovernanceEnvelope {
-            runtime_id,
-            envelope,
-            now,
-        } => match guard.verify_governance_envelope(&runtime_id, &envelope, now) {
-            Ok(permit) => IpcResponse::EnvelopeVerified { permit },
+        } => match guard.submit_proposal(
+            &runtime_id,
+            proposal,
+            round,
+            evidence_bundle.as_ref(),
+            bft_votes,
+        ) {
+            Ok(result) => IpcResponse::ProposalEvaluated { result },
             Err(err) => IpcResponse::Error {
                 message: err.to_string(),
             },
@@ -206,8 +161,8 @@ pub async fn dispatch_request(
         IpcRequest::SubmitHumanQuorumSignatures {
             runtime_id,
             proposal_id,
-            signatures,
-        } => match guard.submit_human_quorum_signatures(&runtime_id, &proposal_id, signatures) {
+            attestations,
+        } => match guard.submit_human_quorum_signatures(&runtime_id, &proposal_id, attestations) {
             Ok(result) => IpcResponse::ProposalEvaluated { result },
             Err(err) => IpcResponse::Error {
                 message: err.to_string(),

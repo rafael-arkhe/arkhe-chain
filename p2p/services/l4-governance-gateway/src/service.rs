@@ -151,7 +151,7 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
             req.new_weights_cid,
             final_accumulator_hash,
             created_at,
-            req.scope,
+            ProposalScope::ProtectedWeights,
         );
 
         // 4. Issue domain-separated DistributedHybridSignature admission certificate

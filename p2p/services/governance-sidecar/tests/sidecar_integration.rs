@@ -1,13 +1,14 @@
 use arkhe_ann_spec::rsi_evidence::RsiEvidenceBundle;
-use arkhe_core::Digest32;
+use arkhe_core::hash_blake3;
 use arkhe_openclaw::{
-    BftVote, GovernanceExecutionGate, HumanQuorumAttestation, ProposalScope, ProposalVerdict,
-    SelfImprovementProposal, DEFAULT_MAX_ATTESTATION_AGE_SECS,
+    BftVote, GovernanceGateError, HumanQuorumAttestation, ProposalScope, ProposalVerdict,
+    SelfImprovementProposal,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use governance_sidecar::{
-    current_unix_timestamp, GateAction, GovernanceConfig, GovernanceEngine, IpcRequest,
-    IpcResponse, MetacognitiveProfile, SidecarIpcClient, SidecarServer, VerificationOutcome,
+    current_unix_timestamp, GateAction, GovernanceConfig, GovernanceEngine, GovernanceError,
+    IpcRequest, IpcResponse, MetacognitiveProfile, SidecarIpcClient, SidecarServer,
+    VerificationOutcome,
 };
 use std::collections::{BTreeMap, HashMap};
 
@@ -65,11 +66,44 @@ fn build_test_engine() -> (GovernanceEngine, KeyList, KeyList) {
     (engine, val_keys, op_keys)
 }
 
+#[test]
+fn test_governance_engine_rejects_duplicate_human_verifying_key() {
+    let sidecar_key = deterministic_key(1001);
+    let mut validators = HashMap::new();
+    for i in 0..4u64 {
+        let sk = deterministic_key(30 + i);
+        validators.insert(format!("val_{i}"), sk.verifying_key());
+    }
+
+    let dup_key = deterministic_key(300).verifying_key();
+    let mut human_ops = HashMap::new();
+    human_ops.insert("op_a".to_string(), dup_key);
+    human_ops.insert("op_b".to_string(), dup_key);
+
+    let err = match GovernanceEngine::new(GovernanceConfig {
+        sidecar_signing_key: sidecar_key,
+        validators,
+        byzantine_nodes: 1,
+        human_operators: human_ops,
+        human_quorum_threshold: 2,
+        lease_ttl_secs: 120,
+        ledger_path: None,
+        trusted_telemetry_pubkeys: vec![TRUSTED_PUBKEY_BYTES],
+    }) {
+        Ok(_) => panic!("Chave pública duplicada entre operadores humanos deve ser rejeitada"),
+        Err(err) => err,
+    };
+
+    assert!(matches!(
+        err,
+        GovernanceError::Gate(GovernanceGateError::DuplicateVerifyingKey { .. })
+    ));
+}
+
 #[tokio::test]
 async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
     let (engine, val_keys, op_keys) = build_test_engine();
     let verifier = engine.verifier();
-    let human_registry = engine.human_registry().clone();
     let validator_set = engine.validator_set().clone();
     let sock_path = std::env::temp_dir().join(format!(
         "arkhe_sidecar_integ_{}_{}.sock",
@@ -158,9 +192,8 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
         other => panic!("Expected GateLease denial, got {other:?}"),
     }
 
-    // 4. Protected SelfImprovementProposal: scope tampering is rejected fail-closed
-    let acc_hash = Digest32::from_hex(&valid_bundle.final_accumulator_hash).unwrap();
-    let proposal = SelfImprovementProposal::new_with_scope(
+    // 4. Protected SelfImprovementProposal: scope downgrade attempt fails closed via verify_id()
+    let proposal = SelfImprovementProposal::new(
         "quadratic-agi".to_string(),
         "Update LoRA policy weights".to_string(),
         "bafk2-weights-v2".to_string(),
@@ -184,22 +217,92 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
         })
         .collect();
 
-    let mut tampered_proposal = proposal.clone();
-    tampered_proposal.scope = ProposalScope::Standard;
-    let rejected_tamper = client
+    let mut downgraded = proposal.clone();
+    downgraded.scope = ProposalScope::Standard;
+    let rejected_downgrade = client
         .send(&IpcRequest::SubmitProposal {
             protocol_version: 2,
             runtime_id: "quadratic-agi".to_string(),
-            proposal: tampered_proposal,
+            proposal: downgraded,
             round: 1,
             evidence_bundle: Some(valid_bundle.clone()),
             bft_votes: bft_votes.clone(),
         })
         .await
         .unwrap();
-    assert!(matches!(rejected_tamper, IpcResponse::Error { .. }));
+    assert!(matches!(rejected_downgrade, IpcResponse::Error { .. }));
 
-    // 5. Submit protected proposal properly (no caller-controlled is_protected or requested_verdict)
+    // 5. Protected proposal without BFT QuorumCertificate cannot get a lease even with 2 human attestations
+    let no_qc_proposal = SelfImprovementProposal::new(
+        "quadratic-agi".to_string(),
+        "Update LoRA policy weights without BFT quorum".to_string(),
+        "bafk2-weights-no-qc".to_string(),
+        hash_blake3(b"eval-verdict-no-qc"),
+        current_unix_timestamp(),
+        ProposalScope::ProtectedWeights,
+    );
+    let no_qc_resp = client
+        .send(&IpcRequest::SubmitProposal {
+            runtime_id: "quadratic-agi".to_string(),
+            proposal: no_qc_proposal.clone(),
+            round: 1,
+            evidence_bundle: Some(valid_bundle.clone()),
+            bft_votes: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let no_qc_id = match no_qc_resp {
+        IpcResponse::ProposalEvaluated { result } => {
+            assert_eq!(result.verdict, ProposalVerdict::Pending);
+            assert!(result.lease.is_none());
+            assert!(result.execution_permit.is_none());
+            result.proposal_id
+        }
+        other => panic!("Expected ProposalEvaluated, got {other:?}"),
+    };
+
+    let now = current_unix_timestamp();
+    let no_qc_att0 = HumanQuorumAttestation::new_signed(
+        validator_set.chain_id(),
+        validator_set.epoch(),
+        op_keys[0].0.clone(),
+        &no_qc_proposal,
+        true,
+        now,
+        &op_keys[0].1,
+    )
+    .unwrap();
+    let no_qc_att1 = HumanQuorumAttestation::new_signed(
+        validator_set.chain_id(),
+        validator_set.epoch(),
+        op_keys[1].0.clone(),
+        &no_qc_proposal,
+        true,
+        now,
+        &op_keys[1].1,
+    )
+    .unwrap();
+    let no_qc_quorum_resp = client
+        .send(&IpcRequest::SubmitHumanQuorumSignatures {
+            runtime_id: "quadratic-agi".to_string(),
+            proposal_id: no_qc_id,
+            attestations: vec![no_qc_att0, no_qc_att1],
+        })
+        .await
+        .unwrap();
+    match no_qc_quorum_resp {
+        IpcResponse::ProposalEvaluated { result } => {
+            assert_eq!(result.human_signatures_collected, 2);
+            assert!(
+                result.lease.is_none(),
+                "Proposta protegida sem QuorumCertificate BFT não pode receber lease"
+            );
+            assert!(result.execution_permit.is_none());
+        }
+        other => panic!("Expected ProposalEvaluated without lease, got {other:?}"),
+    }
+
+    // 6. Submit protected proposal with BFT QuorumCertificate -> RequiresHumanQuorum, no lease yet
     let prop_resp = client
         .send(&IpcRequest::SubmitProposal {
             protocol_version: 2,
@@ -216,17 +319,38 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
         IpcResponse::ProposalEvaluated { result } => {
             assert_eq!(result.verdict, ProposalVerdict::RequiresHumanQuorum);
             assert!(result.human_quorum_certificate.is_none());
-            assert!(result.governance_envelope.is_none());
+            assert!(result.execution_permit.is_none());
             assert!(result.lease.is_none());
             result.proposal_id
         }
         other => panic!("Expected ProposalEvaluated, got {other:?}"),
     };
 
-    // 6. Submit 2 valid HumanQuorumAttestations -> receives SignedGovernanceEnvelope + signed lease
-    let now = current_unix_timestamp();
+    // 7. Cross-epoch attestation replay is rejected fail-closed
+    let stale_epoch_att = HumanQuorumAttestation::new_signed(
+        validator_set.chain_id(),
+        validator_set.epoch() + 99,
+        op_keys[0].0.clone(),
+        &proposal,
+        true,
+        now,
+        &op_keys[0].1,
+    )
+    .unwrap();
+    let bad_epoch_resp = client
+        .send(&IpcRequest::SubmitHumanQuorumSignatures {
+            runtime_id: "quadratic-agi".to_string(),
+            proposal_id: prop_id_hex.clone(),
+            attestations: vec![stale_epoch_att],
+        })
+        .await
+        .unwrap();
+    assert!(matches!(bad_epoch_resp, IpcResponse::Error { .. }));
+
+    // 8. Submit 2 valid fresh human operator Ed25519 attestations -> permit + certificate + signed lease
     let att0 = HumanQuorumAttestation::new_signed(
-        &human_registry,
+        validator_set.chain_id(),
+        validator_set.epoch(),
         op_keys[0].0.clone(),
         &proposal,
         true,
@@ -235,7 +359,8 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
     )
     .unwrap();
     let att1 = HumanQuorumAttestation::new_signed(
-        &human_registry,
+        validator_set.chain_id(),
+        validator_set.epoch(),
         op_keys[1].0.clone(),
         &proposal,
         true,
@@ -256,12 +381,22 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
     let envelope = match quorum_resp {
         IpcResponse::ProposalEvaluated { result } => {
             assert_eq!(result.human_signatures_collected, 2);
-            let env = result
-                .governance_envelope
-                .expect("SignedGovernanceEnvelope must be issued");
+            let permit = result
+                .execution_permit
+                .expect("GovernanceExecutionPermit issued");
+            assert_eq!(permit.proposal_id, proposal.proposal_id);
+            assert_eq!(permit.scope, ProposalScope::ProtectedWeights);
+            assert_eq!(permit.verified_human_signers.len(), 2);
+            let cert = result.human_quorum_certificate.expect("certificate issued");
             let lease = result.lease.expect("commit lease issued");
             verifier
-                .verify_lease(&lease, Some(&proposal.proposal_id.to_hex()), now)
+                .verify_proposal_commit(
+                    &proposal,
+                    &ProposalVerdict::RequiresHumanQuorum,
+                    &lease,
+                    Some(&cert),
+                    current_unix_timestamp(),
+                )
                 .unwrap();
 
             // Verify offline against pinned ValidatorSet and HumanQuorumRegistry
@@ -298,7 +433,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
         other => panic!("Expected EnvelopeVerified, got {other:?}"),
     }
 
-    // 7. Verify hash-chained audit ledger
+    // 9. Verify hash-chained audit ledger
     let ledger_resp = client.send(&IpcRequest::GetAuditLedger).await.unwrap();
     match ledger_resp {
         IpcResponse::AuditLedger {
@@ -307,7 +442,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
             ..
         } => {
             assert!(chain_valid);
-            assert!(entries.len() >= 8);
+            assert!(entries.len() >= 10);
         }
         other => panic!("Expected AuditLedger, got {other:?}"),
     }

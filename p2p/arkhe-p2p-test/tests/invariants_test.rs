@@ -489,6 +489,7 @@ fn test_invariant_i07_human_governance_constitution_protected() {
         "bafk2-illegal-weights".into(),
         arkhe_core::hash_blake3(b"fake_eval"),
         1770000000,
+        arkhe_openclaw::ProposalScope::ConstitutionalAmendment,
     );
 
     let res = manager.apply_proposal(&autonomous_proposal, ProposalVerdict::ApprovedByBft);
@@ -760,7 +761,7 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
         "Emenda constitucional e atualização de pesos protegidos".into(),
         "bafk2-protected-weights-v2".into(),
         arkhe_core::hash_blake3(b"canonical_python_rlvr_evidence"),
-        1_770_000_000,
+        1770000000,
         ProposalScope::ConstitutionalAmendment,
     );
 
@@ -779,23 +780,31 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
     }
     let round_state = bft.evaluate_proposal(&proposal.proposal_id, 1);
     assert_eq!(round_state, BftRoundState::FinalizedCommit);
-    let qc = bft
+    let quorum_cert = bft
         .quorum_certificate(&proposal.proposal_id, 1)
-        .expect("QC must be sealed")
+        .expect("QuorumCertificate must be sealed")
         .clone();
 
-    // Without human quorum attestations -> blocked fail-closed
+    // Verdict for constitutional amendment must be RequiresHumanQuorum, never ApprovedByBft
     assert_eq!(
-        SignedGovernanceEnvelope::seal(
-            &validator_set,
-            &human_registry,
-            proposal.clone(),
-            qc.clone(),
-            Vec::new(),
-            now,
-            DEFAULT_MAX_ATTESTATION_AGE_SECS,
-        )
-        .unwrap_err(),
+        gate.evaluate_verdict(&round_state, proposal.scope),
+        ProposalVerdict::RequiresHumanQuorum
+    );
+
+    let now_unix = 1770000060;
+
+    // Attempting to downgrade scope without recomputing proposal_id must fail closed
+    let mut downgraded = proposal.clone();
+    downgraded.scope = ProposalScope::Standard;
+    assert!(matches!(
+        gate.authorize_execution(&downgraded, &quorum_cert, &validator_set, &[], now_unix),
+        Err(GovernanceGateError::InvalidProposalId { .. })
+    ));
+
+    // Without human quorum signatures -> blocked
+    assert_eq!(
+        gate.authorize_execution(&proposal, &quorum_cert, &validator_set, &[], now_unix)
+            .unwrap_err(),
         GovernanceGateError::HumanQuorumRequired {
             verdict: ProposalVerdict::RequiresHumanQuorum,
             verified: 0,
@@ -805,7 +814,8 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
 
     // With 2 valid Ed25519 human attestations -> SignedGovernanceEnvelope verifies offline
     let att0 = HumanQuorumAttestation::new_signed(
-        &human_registry,
+        validator_set.chain_id(),
+        validator_set.epoch(),
         human_keys[0].0.clone(),
         &proposal,
         true,
@@ -814,7 +824,8 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
     )
     .unwrap();
     let att1 = HumanQuorumAttestation::new_signed(
-        &human_registry,
+        validator_set.chain_id(),
+        validator_set.epoch(),
         human_keys[1].0.clone(),
         &proposal,
         true,
@@ -823,25 +834,15 @@ fn test_invariant_i07_production_governance_execution_gate_requires_human_quorum
     )
     .unwrap();
 
-    let envelope = SignedGovernanceEnvelope::seal(
-        &validator_set,
-        &human_registry,
-        proposal.clone(),
-        qc,
-        vec![att0, att1],
-        now,
-        DEFAULT_MAX_ATTESTATION_AGE_SECS,
-    )
-    .expect("2-of-3 valid Ed25519 human attestations must seal envelope");
-
-    let permit = GovernanceExecutionGate::verify_envelope(
-        &envelope,
-        &validator_set,
-        &human_registry,
-        now,
-        DEFAULT_MAX_ATTESTATION_AGE_SECS,
-    )
-    .expect("offline SignedGovernanceEnvelope verification must authorize execution");
+    let permit = gate
+        .authorize_execution(
+            &proposal,
+            &quorum_cert,
+            &validator_set,
+            &[att0, att1],
+            now_unix,
+        )
+        .expect("2-of-3 valid Ed25519 human attestations must authorize execution");
     assert_eq!(permit.proposal_id, proposal.proposal_id);
     assert_eq!(permit.eval_verdict_hash, proposal.eval_verdict_hash);
     assert_eq!(permit.verdict, ProposalVerdict::RequiresHumanQuorum);
@@ -895,6 +896,7 @@ fn test_python_rsi_evidence_bundle_verified_and_bound_to_governance_proposal() {
         "bafk2-python-rlvr-weights".into(),
         acc.accumulator_hash(),
         1770000100,
+        arkhe_openclaw::ProposalScope::ProtectedWeights,
     );
     assert_eq!(proposal.eval_verdict_hash, expected_digest);
 }
