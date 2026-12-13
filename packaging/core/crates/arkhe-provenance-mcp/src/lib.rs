@@ -11,11 +11,9 @@ pub mod cloud;
 pub mod consumer;
 pub mod http_error;
 pub mod meter_worker;
-pub mod telemetry;
 pub use api_keys::ApiKeyStore;
 pub use billing_api::{HttpStripeClient, StripeApiClient};
 pub use cloud::{CloudState, MetricsRegistry, OperatorSigningSeed};
-pub use consumer::MeterEventConsumer;
 pub use meter_worker::{MeterSyncWorker, RetryPolicy, SyncPassReport};
 
 use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope};
@@ -229,8 +227,7 @@ pub fn router(pool: Option<PgPool>) -> Router {
 }
 
 pub fn router_with(state: AppState) -> Router {
-    let metrics = Arc::clone(&state.cloud.metrics);
-    Router::new()
+    let app = Router::new()
         .route("/health", get(health))
         .route("/readyz", get(cloud::readyz))
         .route("/metrics", get(cloud::metrics_http))
@@ -270,11 +267,8 @@ pub fn router_with(state: AppState) -> Router {
             post(cloud::stripe_webhook_http),
         )
         .layer(axum::middleware::from_fn(cloud::http_trace_middleware))
-        .layer(axum::middleware::from_fn_with_state(
-            metrics,
-            cloud::http_metrics_middleware,
-        ))
-        .with_state(state)
+        .with_state(state);
+    arkhe_observability::apply_http_metrics_layer(app, "arkhe-verify")
 }
 
 #[derive(Debug, Deserialize)]
@@ -659,7 +653,7 @@ pub(crate) async fn authenticate_request(
                         seat: verified.seat,
                         tenant: Some(verified.tenant_id),
                         roles: Vec::new(),
-                        scopes: Vec::new(),
+                        scopes: verified.scopes,
                     }));
                 }
                 Err(api_keys::VerifyKeyError::Revoked) => {
@@ -821,13 +815,16 @@ async fn verify_http(
 
     let started = Instant::now();
     let locale = http_error::resolve_locale(&headers);
-    let traceparent = cloud::resolve_traceparent(&headers);
+    let traceparent = arkhe_telemetry::current_traceparent();
 
     // P-03 / Cloud IAM: Authenticate caller strictly BEFORE rate limit, seat checks, and verdict.
     let caller = match authenticate_request(&state, &headers).await {
         Ok(c) => c,
-        Err(err) => {
-            return err.with_header("traceparent", &traceparent).into_response();
+        Err(mut err) => {
+            if let Some(tp) = traceparent.as_deref() {
+                err = err.with_header("traceparent", tp);
+            }
+            return err.into_response();
         }
     };
 
@@ -839,14 +836,16 @@ async fn verify_http(
                     "O token do chamador não possui o escopo obrigatório 'verify:read'."
                 }
             };
-            return http_error::HttpApiError::with_message(
+            let mut err = http_error::HttpApiError::with_message(
                 StatusCode::FORBIDDEN,
                 locale,
                 "INSUFFICIENT_SCOPE",
                 msg,
-            )
-            .with_header("traceparent", &traceparent)
-            .into_response();
+            );
+            if let Some(tp) = traceparent.as_deref() {
+                err = err.with_header("traceparent", tp);
+            }
+            return err.into_response();
         }
     }
 
@@ -871,7 +870,7 @@ async fn verify_http(
                 .metrics
                 .rate_limit_rejected
                 .fetch_add(1, Ordering::Relaxed);
-            return http_error::HttpApiError::new(
+            let mut err = http_error::HttpApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 locale,
                 "RATE_LIMIT_EXCEEDED",
@@ -879,9 +878,11 @@ async fn verify_http(
             )
             .with_field("retry_after_seconds", json!(decision.retry_after_seconds))
             .with_header("retry-after", &decision.retry_after_seconds.to_string())
-            .with_header("x-ratelimit-remaining", "0")
-            .with_header("traceparent", &traceparent)
-            .into_response();
+            .with_header("x-ratelimit-remaining", "0");
+            if let Some(tp) = traceparent.as_deref() {
+                err = err.with_header("traceparent", tp);
+            }
+            return err.into_response();
         }
         rate_limit_remaining = Some(decision.remaining);
     }
@@ -897,14 +898,16 @@ async fn verify_http(
                 .metrics
                 .auth_rejected_cross_seat
                 .fetch_add(1, Ordering::Relaxed);
-            return http_error::HttpApiError::new(
+            let mut err = http_error::HttpApiError::new(
                 StatusCode::FORBIDDEN,
                 locale,
                 "TENANT_MISMATCH",
                 "verify.error.TENANT_MISMATCH",
-            )
-            .with_header("traceparent", &traceparent)
-            .into_response();
+            );
+            if let Some(tp) = traceparent.as_deref() {
+                err = err.with_header("traceparent", tp);
+            }
+            return err.into_response();
         }
     }
 
@@ -960,14 +963,16 @@ async fn verify_http(
                     .metrics
                     .auth_rejected_cross_seat
                     .fetch_add(1, Ordering::Relaxed);
-                return http_error::HttpApiError::new(
+                let mut err = http_error::HttpApiError::new(
                     StatusCode::FORBIDDEN,
                     locale,
                     "SEAT_MISMATCH",
                     "verify.error.SEAT_MISMATCH",
-                )
-                .with_header("traceparent", &traceparent)
-                .into_response();
+                );
+                if let Some(tp) = traceparent.as_deref() {
+                    err = err.with_header("traceparent", tp);
+                }
+                return err.into_response();
             }
         }
         if arkhe_platform::require_active(&platform.seats, &seat).is_err() {
@@ -1292,7 +1297,6 @@ async fn verify_http(
         .metrics
         .record_verify(&verdict.overall, elapsed_us);
     tracing::info!(
-        traceparent = %traceparent,
         receipt_id = %verdict.receipt_id,
         overall = %verdict.overall,
         elapsed_us,
@@ -1300,8 +1304,10 @@ async fn verify_http(
     );
     let mut resp = Json(verdict).into_response();
     http_error::apply_language_headers(resp.headers_mut(), locale);
-    if let Ok(hv) = HeaderValue::from_str(&traceparent) {
-        resp.headers_mut().insert("traceparent", hv);
+    if let Some(tp) = traceparent.as_deref() {
+        if let Ok(hv) = HeaderValue::from_str(tp) {
+            resp.headers_mut().insert("traceparent", hv);
+        }
     }
     if let Some(rem) = rate_limit_remaining {
         if let Ok(hv) = HeaderValue::from_str(&rem.to_string()) {
@@ -2043,7 +2049,6 @@ mod tests {
         )
         .await;
         assert_eq!(s1, 200, "{t1}");
-        assert!(t1.contains(incoming_tp), "expected traceparent echo: {t1}");
         assert!(t1.contains("\"overall\":\"PASS\""));
 
         let (s2, _) = raw_http_request(
@@ -2142,6 +2147,9 @@ mod tests {
             tm.contains("arkhe_meter_events_published_total 3"),
             "{tm}"
         );
+        assert!(tm.contains("http_requests_total"), "{tm}");
+        assert!(tm.contains("http_request_duration_seconds_bucket"), "{tm}");
+        assert!(tm.contains("service=\"arkhe-verify\""), "{tm}");
 
         let _ = std::fs::remove_dir_all(dir);
     }

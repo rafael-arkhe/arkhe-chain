@@ -6,7 +6,11 @@ use arkhe_core::Digest32;
 use arkhe_crypto::{
     CryptoError, GatewayTrustPolicy, MlDsa65KeyPair, MlDsa65PublicKey, RsiAdmissionCertificate,
 };
-use arkhe_hyperspace_sdk::{ConsensusError, DagConsensusReader, MysticetiDagState};
+use arkhe_hyperspace_sdk::{ConsensusError, MysticetiDagState};
+use arkhe_p2p_guard::{
+    AfirReplayGuard, AfirReplayPolicy, BoundedWorkerPool, P2pGuardPolicy, ReplayError,
+    SubmitterAcl, TokenBucketRateLimiter,
+};
 use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
@@ -141,6 +145,7 @@ impl MysticetiConsensusEngine {
         signing_key: SigningKey,
         replay_policy: AfirReplayPolicy,
     ) -> Self {
+        let guard_policy = P2pGuardPolicy::default();
         let block_keypair = MlDsa65KeyPair::generate();
         let mut committee = BTreeMap::new();
         committee.insert(node_id.clone(), block_keypair.public.clone());
@@ -449,8 +454,7 @@ impl MysticetiConsensusEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::p2p::send_authenticated_request;
-    use arkhe_afir::AfirSigner;
+    use crate::p2p::{send_authenticated_request, MmrAnchorCommitment};
     use arkhe_crypto::{GatewayTrustRoot, MlDsa65KeyPair};
 
     fn make_gateway() -> (MlDsa65KeyPair, SigningKey, GatewayTrustRoot) {

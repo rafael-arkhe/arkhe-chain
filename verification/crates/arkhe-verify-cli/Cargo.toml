@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+arkhe-core = { path = "../../../kernel/arkhe-core" }
+arkhe-governance = { path = "../../../governance/arkhe-governance" }
 arkhe-verify-core = { path = "../arkhe-verify-core" }
 clap.workspace = true
 hex.workspace = true

@@ -99,6 +99,14 @@ UPDATE billing_meter_events \
 SET stripe_usage_record_id = $1 \
 WHERE tenant_id = $2 AND idempotency_key = $3 AND stripe_usage_record_id IS NULL";
 
+pub const SQL_MARK_METER_EVENTS_SYNCED_BATCH: &str = "\
+UPDATE billing_meter_events AS bme \
+SET stripe_usage_record_id = v.stripe_usage_record_id \
+FROM UNNEST($2::text[], $3::text[]) AS v(idempotency_key, stripe_usage_record_id) \
+WHERE bme.tenant_id = $1 \
+  AND bme.idempotency_key = v.idempotency_key \
+  AND bme.stripe_usage_record_id IS NULL";
+
 pub const SQL_SELECT_USAGE_BUCKETS_DAY: &str = "\
 SELECT to_char(date_trunc('day', recorded_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS bucket, \
        COALESCE(SUM(units), 0)::bigint AS total \
@@ -742,6 +750,37 @@ pub async fn pg_mark_meter_event_synced(
         .await?;
     tx.commit().await?;
     Ok(res.rows_affected() > 0)
+}
+
+/// Batch-mark flushed `billing_meter_events` rows with their `stripe_usage_record_id`
+/// in a single PostgreSQL transaction scoped by `SET LOCAL app.tenant_id`.
+///
+/// Preserves `FORCE ROW LEVEL SECURITY` and the write-once trigger by only updating rows
+/// where `stripe_usage_record_id IS NULL`.
+pub async fn pg_mark_meter_events_synced_batch(
+    pool: &PgPool,
+    tenant_id: &str,
+    updates: &[(String, String)],
+) -> Result<u64, sqlx::Error> {
+    if updates.is_empty() {
+        return Ok(0);
+    }
+    let idempotency_keys: Vec<&str> = updates.iter().map(|(k, _)| k.as_str()).collect();
+    let record_ids: Vec<&str> = updates.iter().map(|(_, r)| r.as_str()).collect();
+
+    let mut tx = pool.begin().await?;
+    sqlx::query(SQL_SET_LOCAL_TENANT)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    let res = sqlx::query(SQL_MARK_METER_EVENTS_SYNCED_BATCH)
+        .bind(tenant_id)
+        .bind(&idempotency_keys)
+        .bind(&record_ids)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(res.rows_affected())
 }
 
 /// Aggregate metered units for `tenant_id` in `[from, to)` grouped by UTC day or month

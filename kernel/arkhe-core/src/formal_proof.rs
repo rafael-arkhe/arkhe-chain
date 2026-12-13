@@ -12,9 +12,20 @@ pub fn commitment(domain: &[u8], value: &impl Serialize) -> Digest32 {
 }
 
 pub const SBOM_ORIGIN_DOMAIN: &[u8] = b"AKG:LICENSE:SBOM-ORIGIN:v1\0";
+pub const CHECKER_SPDX_V1: &str = "arkhe/spdx23-obligations/v1";
+pub const CHECKER_SPDX_V2_ZK: &str = "arkhe/spdx23-obligations/v2-zk";
+pub const CHECKER_SPDX_V2_TEE: &str = "arkhe/spdx23-obligations/v2-tee";
 
 fn default_sbom_issuer_threshold() -> u16 {
     1
+}
+
+fn default_tee_collateral_ttl_secs() -> u64 {
+    24 * 60 * 60
+}
+
+fn default_allowed_tcb_statuses() -> Vec<String> {
+    vec!["UpToDate".into()]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +33,106 @@ fn default_sbom_issuer_threshold() -> u16 {
 pub struct SbomIssuerSignature {
     pub key_id: String,
     pub signature_hex: String,
+}
+
+/// Collateral freshness posture for TEE-attested SPDX verification.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeeCollateralPolicy {
+    /// Fail closed whenever collateral did not come from a fresh live PCCS fetch
+    /// (`degraded == true` or `StaleCache` is rejected via `enforce_strict_collateral`).
+    #[default]
+    StrictLivePccs,
+    /// Allow fresh local cached collateral within `max_collateral_ttl_secs`;
+    /// expired/stale collateral is still rejected fail-closed.
+    FreshLocalCacheAllowed,
+}
+
+/// Pinned Intel TDX enclave measurement (`MRTD` and optional `RTMR0..3`, 48-byte lowercase hex).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeeMeasurementPin {
+    /// Required 48-byte `MRTD` measurement (96 lowercase hex chars).
+    pub mr_td_hex: String,
+    /// Optional pinned `RTMR0..RTMR3` measurements (each 96 lowercase hex chars when `Some`).
+    #[serde(default)]
+    pub rtmrs_hex: [Option<String>; 4],
+}
+
+/// Pinned Intel TDX TEE attestation policy inside an operator's `LicensePolicy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeeLicenseConfig {
+    /// Non-empty set of allowed TDX enclave measurement pins (`MRTD` + `RTMR0..3`).
+    pub pinned_measurements: Vec<TeeMeasurementPin>,
+    /// Collateral freshness and degradation posture enforced during DCAP verification.
+    #[serde(default)]
+    pub collateral_policy: TeeCollateralPolicy,
+    /// Maximum allowed collateral age in seconds before it is treated as expired/stale.
+    #[serde(default = "default_tee_collateral_ttl_secs")]
+    pub max_collateral_ttl_secs: u64,
+    /// Pinned governance Ed25519 verifying key that signed the `SignedPolicyBundle`.
+    pub governance_public_key: [u8; 32],
+    /// Pinned governance `key_id` in the deployment `TrustStore`.
+    pub governance_key_id: String,
+    /// Canonical digest of the governance-signed `SignedPolicyBundle`.
+    pub policy_bundle_digest: Digest32,
+    /// Minimum governance policy bundle version accepted by the enclave.
+    pub min_policy_version: u64,
+    /// Allowed Intel DCAP TCB status strings (defaults to `["UpToDate"]`).
+    #[serde(default = "default_allowed_tcb_statuses")]
+    pub allowed_tcb_statuses: Vec<String>,
+}
+
+/// Public journal outputs emitted by a TDX-attested `arkhe/spdx23-obligations/v2-tee` worker.
+/// Contains only cryptographic commitments; never raw SBOM or artifact bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeeSpdxPublicInputs {
+    pub checker: String,
+    pub policy_digest: Digest32,
+    pub policy_bundle_digest: Digest32,
+    pub governance_public_key: [u8; 32],
+    pub sbom_digest: Digest32,
+    pub artifact_digest: Digest32,
+    pub compatible: bool,
+    pub evaluated_at_unix_secs: u64,
+}
+
+impl TeeSpdxPublicInputs {
+    pub fn digest(&self) -> Digest32 {
+        commitment(b"AKG:LICENSE:TEE-PUBLIC-INPUTS:v2\0", self)
+    }
+}
+
+/// Serialized PCCS collateral and provenance bundled with a TEE receipt for
+/// deterministic offline verification inside pure verifiers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeeSpdxCollateral {
+    /// JSON-serialized `dcap_qvl::QuoteCollateralV3`.
+    pub collateral_json: String,
+    /// Unix timestamp in microseconds when the collateral was fetched.
+    pub fetched_at_unix_us: u64,
+    /// Live PCCS URL if fetched directly from PCCS; `None` indicates local cache (`degraded = true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pccs_url: Option<String>,
+}
+
+/// Hardware-attested confidential SPDX-2.3 receipt backed by an Intel TDX DCAP quote.
+/// Binds `journal_digest` into the 64-byte TDX `report_data` via `arkhe_tee::derive_report_data`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeeSpdxReceipt {
+    pub public_inputs: TeeSpdxPublicInputs,
+    pub journal_digest: Digest32,
+    /// Raw binary Intel TDX DCAP quote (v4 or v5), lowercase hex-encoded.
+    pub tdx_quote_hex: String,
+    /// PCCS collateral and provenance used to verify the DCAP quote deterministically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collateral: Option<TeeSpdxCollateral>,
+    /// Explicit verification timestamp (Unix seconds) for deterministic DCAP and TTL checks.
+    pub verified_at_unix_secs: u64,
 }
 
 /// Pinned ZK verifier configuration inside an operator's `LicensePolicy`.
@@ -120,6 +231,10 @@ pub struct LicensePolicy {
     pub require_zk: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zk_config: Option<ZkLicenseConfig>,
+    #[serde(default)]
+    pub require_tee: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tee_config: Option<TeeLicenseConfig>,
     /// Pinned Ed25519 verifying keys of trusted SBOM issuers (`key_id -> [u8; 32]`).
     #[serde(default)]
     pub trusted_sbom_issuers: BTreeMap<String, [u8; 32]>,
@@ -187,6 +302,8 @@ pub struct LicenseProof {
     pub output: LicenseOutput,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zk_receipt: Option<ZkSpdxReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tee_receipt: Option<TeeSpdxReceipt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

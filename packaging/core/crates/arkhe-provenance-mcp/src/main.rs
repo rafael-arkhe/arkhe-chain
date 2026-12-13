@@ -158,12 +158,12 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(verdict.exit_code());
         }
         Command::Serve { bind } => {
-            let telemetry = arkhe_provenance_mcp::telemetry::init()
-                .await
-                .unwrap_or_else(|e| {
-                    eprintln!("arkhe-provenance-mcp telemetry init warning: {e}");
-                    None
-                });
+            let telemetry = arkhe_platform::telemetry::init(
+                "arkhe-provenance-mcp",
+                "info,arkhe_provenance_mcp=info",
+            )
+            .await
+            .map_err(anyhow::Error::msg)?;
             let pool = connect_if_configured().await?;
             let platform = match std::env::var("ARKHE_SEATS") {
                 Ok(path) if !path.is_empty() => {
@@ -510,41 +510,36 @@ async fn main() -> anyhow::Result<()> {
             }
             let listener = tokio::net::TcpListener::bind(&bind).await?;
             tracing::info!(%bind, postgres, seats, auth, rosters, "verification endpoint listening");
-            let app = arkhe_provenance_mcp::telemetry::instrument_http(router_with(AppState {
-                pool,
-                platform,
-                caller_auth,
-                tenant_rosters,
-                wormgraph: std::sync::Arc::new(arkhe_wormgraph::WormGraph::new()),
-                cloud: arkhe_provenance_mcp::CloudState {
-                    oidc,
-                    kms_keyring,
-                    caller_token_signing_seed,
-                    revocations,
-                    rate_limiter,
-                    entitlement_cache,
-                    meter_publisher,
-                    broker,
-                    stripe_billing,
-                    stripe_checkout,
-                    stripe_client,
-                    billing_ledger,
-                    api_keys: std::sync::Arc::new(arkhe_provenance_mcp::ApiKeyStore::new()),
-                    metrics,
-                },
-            }));
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = tokio::signal::ctrl_c().await;
-                    let _ = shutdown_tx.send(true);
-                })
-                .await?;
-            for handle in bg_handles {
+            axum::serve(
+                listener,
+                router_with(AppState {
+                    pool,
+                    platform,
+                    caller_auth,
+                    tenant_rosters,
+                    wormgraph: std::sync::Arc::new(arkhe_wormgraph::WormGraph::new()),
+                    cloud: arkhe_provenance_mcp::CloudState {
+                        oidc,
+                        kms_keyring,
+                        caller_token_signing_seed,
+                        revocations,
+                        rate_limiter,
+                        stripe_billing,
+                        stripe_checkout,
+                        stripe_client,
+                        billing_ledger,
+                        api_keys: std::sync::Arc::new(arkhe_provenance_mcp::ApiKeyStore::new()),
+                        metrics: std::sync::Arc::clone(&metrics),
+                    },
+                }),
+            )
+            .with_graceful_shutdown(arkhe_platform::telemetry::shutdown_signal())
+            .await?;
+            let _ = worker_shutdown_tx.send(true);
+            if let Some(handle) = worker_handle {
                 let _ = handle.await;
             }
-            if let Some(guard) = telemetry {
-                let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
-            }
+            arkhe_platform::telemetry::shutdown(telemetry).await;
         }
         Command::Mcp => serve_stdio()?,
     }
