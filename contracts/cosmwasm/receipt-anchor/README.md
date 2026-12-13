@@ -1,4 +1,4 @@
-# `ReceiptAnchor` — Protótipo 2 (Integração 5: `x/feepay` Arkhe–Juno, Esquema v1.3)
+# `ReceiptAnchor` — Protótipo 2 (Integração 5: `x/feepay` Arkhe–Juno, Esquema v1.3 / Documentação v1.5)
 
 Contrato CosmWasm responsável por ancorar recibos imutáveis de proveniência/execução gerados em cadeias Arkhe na rede **Juno**, utilizando o módulo nativo `x/feepay` para patrocínio de taxas de gás (*gasless relayer execution* com `--fees 0ujuno`).
 
@@ -140,12 +140,23 @@ junod tx wasm instantiate "$CODE_ID" \
 export CONTRACT_ADDR="<ENDERECO_DO_CONTRATO>"
 ```
 
-### 2. Registrar o Contrato no `x/feepay` (`wallet_limit ∈ [1, 1_000_000]`)
+### 2. Registrar o Contrato e Configurar `wallet_limit` no `x/feepay`
 ```bash
-# Use sempre um wallet_limit finito no intervalo [1, 1_000_000].
-# ATENÇÃO: wallet_limit = 0 desabilita/quebra o patrocínio x/feepay para o contrato.
-# Recomendação: valor finito pequeno (ex.: 100) como segunda linha de defesa ao lado de allowed_relayers.
+# Registre o contrato no x/feepay com o valor operacional recomendado wallet_limit = 100.
+# ATENÇÃO: wallet_limit = 0 desabilita o patrocínio (fee-pay) para o contrato.
+# Não há limite superior rígido de 1.000.000 imposto pelo próprio módulo x/feepay;
+# escolher um valor finito baixo como 100 é uma escolha operacional de defesa em
+# profundidade ao lado da allowlist de relayers (allowed_relayers).
 junod tx feepay register "$CONTRACT_ADDR" 100 \
+  --from "$ADMIN_KEY" \
+  --chain-id "$JUNO_CHAIN_ID" \
+  --node "$JUNO_NODE" \
+  --gas auto --gas-adjustment 1.3 --gas-prices 0.025ujunox -y
+
+# Para atualizar posteriormente o wallet_limit do contrato registrado:
+# Sintaxe: junod tx feepay update-wallet-limit [contract_address] [wallet_limit]
+# Valor operacional recomendado: wallet_limit = 100 (0 desabilita o fee-pay do contrato).
+junod tx feepay update-wallet-limit "$CONTRACT_ADDR" 100 \
   --from "$ADMIN_KEY" \
   --chain-id "$JUNO_CHAIN_ID" \
   --node "$JUNO_NODE" \
@@ -193,11 +204,11 @@ junod query wasm contract-state smart "$CONTRACT_ADDR" \
 - O relayer atua exclusivamente como transportador patrocinado e **não** é confiável como notário de hashes.
 - Após aprovar o relayer, `execute_anchor` exige que `emitter_address` pertença à allowlist `emitter_addresses` (`REJECTED_UNKNOWN_EMITTER`), aplica explicitamente `is_low_s` antes de `secp256k1_verify` para bloquear assinaturas maleáveis `(r, N - s)` com `REJECTED_HIGH_S_SIGNATURE`, e verifica a assinatura compacta de 64 bytes sobre `SHA-256("{source_chain}:{receipt_hash}:{timestamp}")` via `deps.api.secp256k1_verify` (`REJECTED_INVALID_SIGNATURE`).
 
-### 3. Limite de Taxa por Emissor (Configurável pelo `admin`) e `wallet_limit ∈ [1, 1_000_000]` no `x/feepay`
+### 3. Limite de Taxa por Emissor (Configurável pelo `admin`) e `wallet_limit` no `x/feepay`
 - **Rate limit on-chain por emissor**: `ReceiptAnchor` limita ancoragens por emissor por bloco (`max_anchors_per_block`, padrão `10`) e por dia UTC (`max_anchors_per_day`, padrão `1000`), rejeitando excessos com `REJECTED_RATE_LIMIT_EXCEEDED` e permitindo ajuste exclusivo pelo `admin` via `ExecuteMsg::UpdateRateLimits`.
-- **Intervalo válido (`wallet_limit ∈ [1, 1_000_000]`)**: no módulo `x/feepay` da Juno, o parâmetro `wallet_limit` define o teto de execuções patrocinadas por carteira e deve permanecer dentro do intervalo `[1, 1_000_000]`.
-- **`0` desabilita/quebra o patrocínio**: configurar `wallet_limit = 0` impede qualquer execução patrocinada do contrato no `x/feepay` e quebra o fluxo gasless.
-- **Valor finito pequeno recomendado (`100`)**: registre o contrato com um valor finito pequeno (por exemplo, `junod tx feepay register <contract> 100`). Essa configuração atua como **segunda linha de defesa** ao lado da allowlist `allowed_relayers` (defesa primária) e do rate limit por emissor: mesmo que uma chave de relayer autorizada seja comprometida, o limite por carteira contém o raio de impacto antes que o saldo patrocinador seja esgotado.
+- **Comando e semântica de `wallet_limit` no `x/feepay`**: utilize `junod tx feepay update-wallet-limit [contract_address] [wallet_limit]` (ou o valor inicial no `junod tx feepay register`) com o valor operacional recomendado **`wallet_limit = 100`**.
+- **`0` desabilita o `fee-pay` para o contrato**: configurar `wallet_limit = 0` desabilita explicitamente o patrocínio de taxas (`fee-pay`) para o contrato no módulo `x/feepay`, interrompendo o fluxo gasless.
+- **Sem limite superior rígido de `1.000.000` no módulo**: não existe limite superior rígido de `1.000.000` (`1,000,000`) imposto pelo próprio módulo `x/feepay`. Escolher um valor finito baixo como **`100`** é uma **escolha operacional de defesa em profundidade** ao lado da allowlist de relayers (`allowed_relayers`, defesa primária) e do rate limit por emissor: mesmo que uma chave de relayer autorizada seja comprometida, o limite por carteira contém o raio de impacto antes que o saldo patrocinador seja esgotado.
 - **Imutabilidade WORM e financiamento fatiado**: `REJECTED_DUPLICATE_RECEIPT` impede reancoragens repetidas do mesmo `receipt_hash`, `REJECTED_UNEXPECTED_FUNDS` evita retenção acidental de tokens no contrato, e o saldo em `x/feepay fund` deve ser abastecido em parcelas operacionais monitoradas.
 
 ### 4. Tratamento Fail-Closed (`REJECTED_SPONSOR_EXHAUSTED`)
@@ -205,4 +216,8 @@ junod query wasm contract-state smart "$CONTRACT_ADDR" \
 - O serviço relayer/gateway da Arkhe deve tratar essa condição em modo **fail-closed**, retornando/registrando explicitamente o código **`REJECTED_SPONSOR_EXHAUSTED`**:
   1. **Sem fallback silencioso**: não pagar taxas automaticamente a partir de carteiras não autorizadas nem descartar o recibo pendente.
   2. **Preservação na fila de ancoragem**: manter o recibo em estado pendente/auditável para reprocessamento determinístico após reposição.
-  3. **Alerta operacional e reposição controlada**: emitir alerta crítico para o operador executar `junod tx feepay fund <contract> <amount>` (ou rotacionar/reajustar o `wallet_limit`) antes de retomar o envio.
+  3. **Alerta operacional e reposição controlada**: emitir alerta crítico para o operador executar `junod tx feepay fund <contract> <amount>` (ou reajustar o limite via `junod tx feepay update-wallet-limit [contract_address] [wallet_limit]`) antes de retomar o envio.
+
+### 5. Premissa de Confiança da Ponte Cross-Chain Axelar
+- Para fluxos *cross-chain* que utilizam a ponte **Axelar**, a segurança do transporte entre cadeias depende explicitamente do conjunto de validadores da rede Axelar: até **50 validadores** (**48 ativos**), operando sob **votação quadrática** (*quadratic voting*, na qual o peso de voto de cada validador é igual à **raiz quadrada do *stake***) com limiar de consenso de **2/3** (*2/3 threshold*).
+- O **valor em risco no piloto é limitado em conformidade** com essa premissa de confiança (*value at risk* mantido estritamente acotado ao perfil de segurança desse conjunto de validadores e aos tetos operacionais do piloto).
