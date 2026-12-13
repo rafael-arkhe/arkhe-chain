@@ -11,7 +11,8 @@ document.querySelector('#form').addEventListener('submit', async event => {
     await init();
     result = await verifyBundle(JSON.parse(await file.text()), trust ? JSON.parse(await trust.text()) : null, wasm);
     const checks = document.querySelector('#checks'); checks.replaceChildren();
-    for (const [label, key] of [['Integridade BLAKE3', 'integrity'], ['Transições', 'state'], ['Assinaturas e confiança', 'signatures'], ['Ancoragem Rekor', 'anchor'], ['Veredito completo', 'verdict']]) {
+    const rows = [['Integridade BLAKE3', 'integrity'], ['Transições', 'state'], ['Assinaturas e confiança', 'signatures'], ...(result.lineage ? [['Cadeia de linhagem', 'lineage']] : []), ['Ancoragem Rekor', 'anchor'], ['Veredito completo', 'verdict']];
+    for (const [label, key] of rows) {
       const row = document.createElement('div'), dt = document.createElement('dt'), dd = document.createElement('dd'); dt.textContent = label; dd.textContent = result[key]; dd.dataset.state = result[key]; row.append(dt, dd); checks.append(row);
     }
     document.querySelector('#details').textContent = JSON.stringify(result, null, 2); document.querySelector('#result').hidden = false; status.dataset.state = 'done'; status.textContent = 'Conferência concluída. Observe o escopo de cada resultado.';

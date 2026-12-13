@@ -6,7 +6,12 @@ import { login, session, logout } from './auth.mjs';
 import { enterpriseState, savePersonas, previewEnterprise, commitEnterprise } from './enterprise.mjs';
 import { representationChallenge, recordRepresentation } from './enterprise-representation.mjs';
 import { billingAction, billingAlerts, billingInvoices, billingPlans, billingState, billingUsage, saveBillingAlerts, stripeWebhook } from './billing.mjs';
-import { readDocument, readAudit, createDocument, updateDocument, challenge, transition, publish, reconcile, exportDocument, requireDocument, verifyDocument, summary, demand, Fault } from './documents.mjs';
+import {
+  readDocument, readAudit, createDocument, updateDocument, challenge, transition,
+  publish, reconcile, exportDocument, requireDocument, verifyDocument, summary,
+  createRevision, listLineageRevisions, listComments, createComment, resolveComment,
+  demand, Fault,
+} from './documents.mjs';
 import { existsSync } from 'node:fs';
 import { readiness } from './store.mjs';
 import { events } from './store.mjs';
@@ -172,13 +177,24 @@ async function dispatch(request, segments = []) {
       if (segments.length === 3) {
         readDocument(user, id);
         if (segments[2] === 'verify' && method === 'GET') return json(await verifyDocument(id));
-        if (segments[2] === 'export' && method === 'GET') return json({...exportDocument(id), nativeDrafts: nativeDraftRecords(id)}, 200, { 'Content-Disposition': `attachment; filename="arkhe-${id}.json"` });
+        if (segments[2] === 'export' && method === 'GET') {
+          const format = new URL(request.url).searchParams.get('format') || undefined;
+          return json({ ...exportDocument(id, { format }), nativeDrafts: nativeDraftRecords(id) }, 200, { 'Content-Disposition': `attachment; filename="arkhe-${id}.json"` });
+        }
         if (segments[2] === 'native-draft' && method === 'GET') return json(nativeDraftStatus(user,id));
         if (segments[2] === 'native-draft' && method === 'POST') return json(await registerNativeDraft(user,id));
         if (segments[2] === 'challenge' && method === 'POST') return json(challenge(user, id, (await body(request)).action));
         if (segments[2] === 'transition' && method === 'POST') return json(transition(user, id, await body(request)));
+        if (segments[2] === 'revisions' && method === 'GET') return json(listLineageRevisions(user, id));
+        if (segments[2] === 'revisions' && method === 'POST') return json(createRevision(user, id), 201);
+        if (segments[2] === 'comments' && method === 'GET') return json(listComments(user, id));
+        if (segments[2] === 'comments' && method === 'POST') return json(createComment(user, id, await body(request)), 201);
         if (segments[2] === 'publish' && method === 'POST') return json(await publish(user, id));
         if (segments[2] === 'reconcile' && method === 'POST') return json(reconcile(user, id, await body(request)));
+      }
+      if (segments.length === 5 && segments[2] === 'comments' && /^[a-f0-9-]{36}$/.test(segments[3] || '') && segments[4] === 'resolve' && method === 'POST') {
+        readDocument(user, id);
+        return json(resolveComment(user, id, segments[3]));
       }
     }
     throw new Fault(404, 'Rota não encontrada.');

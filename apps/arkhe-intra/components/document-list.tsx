@@ -8,7 +8,24 @@ import type { Dashboard, User, Document } from '@/lib/types';
 import { stateNames } from '@/lib/types';
 import { useUi } from '@/lib/ui-store';
 import { Badge, Empty, Notice, PageTitle, LoadingCards } from './ui';
-export function DocumentCard({ document }: { document: Document }) { return <Link href={'/documentos/' + document.id} className="document-card"><div className="card-meta"><span className="tag">{document.department}</span><span className="state" data-state={document.state}>{stateNames[document.state]}</span></div><h3>{document.title}</h3><p>{document.body.slice(0, 155)}{document.body.length > 155 ? '…' : ''}</p><div className="card-bottom"><span className="mono">{document.digest.slice(0, 8)}… · v{document.revision}</span><ArrowUpRight size={16} /></div></Link>; }
+export function DocumentCard({ document }: { document: Document }) {
+  const version = document.versionNumber ?? 1;
+  return (
+    <Link href={'/documentos/' + document.id} className="document-card">
+      <div className="card-meta">
+        <span className="tag">{document.department}</span>
+        <span className="version-badge">v{version}</span>
+        <span className="state" data-state={document.state}>{stateNames[document.state] ?? document.state}</span>
+      </div>
+      <h3>{document.title}</h3>
+      <p>{document.body.slice(0, 155)}{document.body.length > 155 ? '…' : ''}</p>
+      <div className="card-bottom">
+        <span className="mono">{document.digest.slice(0, 8)}… · v{version} (rev {document.revision})</span>
+        <ArrowUpRight size={16} />
+      </div>
+    </Link>
+  );
+}
 export function DocumentList({ legal = false }: { legal?: boolean }) {
   const dashboard = useQuery({ queryKey: ['dashboard'], queryFn: () => api<Dashboard>('dashboard') });
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
