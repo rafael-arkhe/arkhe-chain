@@ -103,6 +103,7 @@ impl MockHttpsRail {
         let key_der =
             rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
 
+        #[allow(deprecated)]
         let server_cfg = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert_der.clone()], key_der)

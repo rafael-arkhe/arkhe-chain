@@ -2,14 +2,14 @@
 //!
 //! Speaks `arkhe-ap2-payment-role@1`:
 //! - `GET /health`
-//! - `POST /v1/ap2/challenge` — issues single-use `kb+jwt` challenge nonces
+//! - `POST /v1/ap2/challenge` — issues single-use `kb+jwt` challenge nonces persisted in PostgreSQL
 //! - `POST /v1/ap2/attest` — verifies SD-JWT, selective disclosures, `kb+jwt`
-//!   (including single-use nonce consumption), and `checkout_jwt`, returning a
-//!   signed `Ap2RoleAttestation`.
+//!   (including atomic single-use nonce consumption), and `checkout_jwt`, returning a
+//!   KMS/HSM-signed `Ap2RoleAttestation`.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use arkhe_runtime::ap2_role_connector::{
@@ -18,14 +18,13 @@ use arkhe_runtime::ap2_role_connector::{
 };
 use arkhe_runtime::policy::load_strict_signing_key_file;
 use clap::Parser;
-use ed25519_dalek::SigningKey;
 use serde::Deserialize;
 use serde_json::json;
 
 #[derive(Parser)]
 #[command(
     name = "arkhe-ap2-role",
-    about = "Standalone AP2 v0.2 role verifier HTTP service with single-use kb+jwt challenge nonces"
+    about = "Standalone AP2 v0.2 role verifier HTTP service with KMS signing and PostgreSQL single-use kb+jwt challenge nonces"
 )]
 struct Cli {
     /// Listen address (host:port) for the HTTP service (or ARKHE_AP2_ROLE_LISTEN).
@@ -58,12 +57,6 @@ struct Ap2RoleConfigFile {
     trusted_issuer_keys: BTreeMap<String, String>,
     /// Map of trusted Shopping Agent / Merchant `iss` -> 64-char hex Ed25519 public key.
     trusted_checkout_keys: BTreeMap<String, String>,
-}
-
-fn decode_hex_32(hex_str: &str, label: &str) -> Result<[u8; 32], String> {
-    let raw = hex::decode(hex_str.trim()).map_err(|e| format!("invalid hex for {label}: {e}"))?;
-    raw.try_into()
-        .map_err(|_| format!("{label} must be exactly 32 bytes (64 hex chars)"))
 }
 
 fn decode_key_map(
@@ -205,6 +198,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             "rolePublicKeyHex": role_vk_hex,
             "listenAddr": local_addr.to_string(),
             "challengeTtlSecs": challenge_ttl_secs,
+            "nonceStore": "postgresql",
         }))
         .unwrap()
     );
