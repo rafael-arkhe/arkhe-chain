@@ -16,6 +16,7 @@
     "integration/arkhe-federation-proto",
     "kernel/arkhe-core",
     "kernel/arkhe-l10n",
+    "kernel/arkhe-telemetry",
     "kernel/arkhe-agi-lean-bridge",
     "kernel/arkhe-gate",
     "kernel/arkhe-kernel",

@@ -28,6 +28,8 @@ services:
       ARKHE_ACTOR: local-operator
       ARKHE_TENANT_ID: local
       ARKHE_LISTEN: 0.0.0.0:8080
+      OTEL_SERVICE_NAME: arkhe-runtime
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://otel-collector:4318/v1/traces
     ports: ["127.0.0.1:8788:8080"]
     depends_on:
       postgres:
@@ -42,7 +44,32 @@ services:
     build: {context: ., dockerfile: ops/mcp/Dockerfile}
     container_name: arkhe-live-mcp
     labels: {io.arkhe.environment: live-v1}
+    environment:
+      OTEL_SERVICE_NAME: arkhe-provenance-mcp
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://otel-collector:4318/v1/traces
     ports: ["127.0.0.1:8787:8787"]
+  tempo:
+    image: docker.io/grafana/tempo:2.7.1
+    container_name: arkhe-live-tempo
+    labels: {io.arkhe.environment: live-v1}
+    command: ["-config.file=/etc/tempo/tempo.yml"]
+    ports: ["127.0.0.1:3200:3200"]
+    volumes:
+      - ./ops/tempo/tempo.yml:/etc/tempo/tempo.yml:ro
+      - tempo-data:/var/tempo
+  otel-collector:
+    image: docker.io/otel/opentelemetry-collector-contrib:0.120.0
+    container_name: arkhe-live-otel-collector
+    labels: {io.arkhe.environment: live-v1}
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+      - "127.0.0.1:8889:8889"
+    volumes:
+      - ./ops/otel/otel-collector-config.yml:/etc/otelcol-contrib/config.yaml:ro
+    depends_on:
+      - tempo
   prometheus:
     image: docker.io/prom/prometheus:v2.55.1
     container_name: arkhe-live-prometheus
@@ -69,3 +96,4 @@ volumes:
     external: true
     name: arkhe-live-pgdata
   grafana-data:
+  tempo-data:

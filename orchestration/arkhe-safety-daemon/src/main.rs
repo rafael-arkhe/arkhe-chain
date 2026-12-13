@@ -133,6 +133,8 @@ fn main() -> Result<(), String> {
     let capabilities = load_capabilities(args.capabilities.as_ref())?;
 
     rt.block_on(async move {
+        let telemetry =
+            arkhe_telemetry::init("arkhe-safety-daemon", "info,arkhe_safety_daemon=info").await?;
         let clock = Arc::new(SystemMonotonicClock::new());
         let engine = Arc::new(SafetyPlaneEngine::new(
             SafetyPlaneConfig {
@@ -161,17 +163,16 @@ fn main() -> Result<(), String> {
             }
         });
 
-        // Print readiness line on stdout for supervisors/tests.
-        println!(
-            "{}",
-            serde_json::json!({
-                "status": "ready",
-                "pinned_cpu": pinned_cpu,
-                "socket": args.socket.display().to_string(),
-            })
+        // Emit structured JSON readiness log on stdout for supervisors/tests.
+        tracing::info!(
+            status = "ready",
+            pinned_cpu = pinned_cpu as u64,
+            socket = %args.socket.display(),
+            "arkhe-safety-daemon ready"
         );
 
-        let _ = tokio::signal::ctrl_c().await;
+        arkhe_telemetry::shutdown_signal().await;
+        telemetry.shutdown().await;
         Ok(())
     })
 }

@@ -80,6 +80,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return audit_expectation(&path, from_window).await;
     }
 
+    let telemetry = arkhe_telemetry::init("arkhe-runtime", "info,arkhe_runtime=info")
+        .await
+        .map_err(std::io::Error::other)?;
+
     let retention_policy = RetentionPolicy::from_settings(
         env::var("ARKHE_EVIDENCE_RETENTION_DAYS").ok().as_deref(),
         env::var("ARKHE_EVIDENCE_IMMEDIATE_DAYS").ok().as_deref(),
@@ -179,7 +183,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(std::io::Error::other)?
     {
         Some((role_url, ap2_router)) => {
-            println!("Mounted /v1/ap2/* role connector proxy (upstream={role_url})");
+            tracing::info!(upstream = %role_url, "mounted /v1/ap2/* role connector proxy");
             app.merge(ap2_router)
         }
         None => app,
@@ -190,9 +194,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(std::io::Error::other)?
     {
         Some((swap_state, swap_router)) => {
-            println!(
-                "Mounted /v1/solana/swap/* gateway (policyDigest={})",
-                swap_state.policy_digest_hex()
+            tracing::info!(
+                policy_digest = %swap_state.policy_digest_hex(),
+                "mounted /v1/solana/swap/* gateway"
             );
             app.merge(swap_router)
         }
@@ -208,9 +212,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .map_err(std::io::Error::other)?
     {
         Some((gov_state, gov_router)) => {
-            println!(
-                "Mounted /v1/governed/* single-node SQLite gateway (killSwitchEngaged={}; OS process isolation remains a deployment obligation)",
-                gov_state.is_kill_switch_engaged().unwrap_or(true)
+            tracing::info!(
+                kill_switch_engaged = gov_state.is_kill_switch_engaged().unwrap_or(true),
+                "mounted /v1/governed/* single-node SQLite gateway"
             );
             let _mirror_worker =
                 arkhe_runtime::governed_gateway::spawn_mirror_replay_worker(Arc::clone(&gov_state));
@@ -223,11 +227,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "sqlite-activation"))]
     let _ = api_token_for_mount;
 
+    let app = arkhe_telemetry::instrument(app);
     let listener = tokio::net::TcpListener::bind(
         env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8788".into()),
     )
     .await?;
-    println!("Arkhe runtime listening on {}", listener.local_addr()?);
-    axum::serve(listener, app).await?;
+    tracing::info!(listen = %listener.local_addr()?, "Arkhe runtime listening");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
+        .await?;
+    telemetry.shutdown().await;
     Ok(())
 }

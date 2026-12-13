@@ -75,6 +75,9 @@ fn build_default_config(ledger_path: Option<PathBuf>) -> GovernanceConfig {
 
 #[tokio::main]
 async fn main() {
+    let telemetry = arkhe_telemetry::init("governance-sidecar", "info,governance_sidecar=info")
+        .await
+        .expect("falha ao inicializar telemetria");
     let mut args = std::env::args().skip(1);
     let mut config_path: Option<PathBuf> = None;
     let mut socket_override: Option<PathBuf> = None;
@@ -92,37 +95,58 @@ async fn main() {
                 ledger_override = args.next().map(PathBuf::from);
             }
             _ => {
-                eprintln!("Argumento desconhecido: {arg}");
+                tracing::error!(%arg, "argumento desconhecido");
+                telemetry.shutdown().await;
                 std::process::exit(2);
             }
         }
     }
 
     let (socket_path, gov_config) = if let Some(cfg_path) = config_path {
-        let raw = std::fs::read_to_string(&cfg_path).unwrap_or_else(|e| {
-            eprintln!("Falha ao ler configuração '{}': {e}", cfg_path.display());
-            std::process::exit(1);
-        });
-        let file_cfg: SidecarFileConfig = serde_json::from_str(&raw).unwrap_or_else(|e| {
-            eprintln!("Configuração JSON inválida: {e}");
-            std::process::exit(1);
-        });
-        let signing_key = match file_cfg.sidecar_signing_key_hex {
-            Some(hex_sk) => parse_signing_key(&hex_sk).unwrap_or_else(|e| {
-                eprintln!("{e}");
+        let raw = match std::fs::read_to_string(&cfg_path) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!(path = %cfg_path.display(), error = %e, "falha ao ler configuração");
+                telemetry.shutdown().await;
                 std::process::exit(1);
-            }),
+            }
+        };
+        let file_cfg: SidecarFileConfig = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!(error = %e, "configuração JSON inválida");
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            }
+        };
+        let signing_key = match file_cfg.sidecar_signing_key_hex {
+            Some(hex_sk) => match parse_signing_key(&hex_sk) {
+                Ok(k) => k,
+                Err(e) => {
+                    tracing::error!(error = %e, "chave privada do sidecar inválida");
+                    telemetry.shutdown().await;
+                    std::process::exit(1);
+                }
+            },
             None => SigningKey::generate(&mut OsRng),
         };
-        let validators = parse_key_map(&file_cfg.validators).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(1);
-        });
-        let human_operators = parse_key_map(&file_cfg.human_operators).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(1);
-        });
-        let trusted_telemetry_pubkeys: Vec<[u8; 32]> = file_cfg
+        let validators = match parse_key_map(&file_cfg.validators) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!(error = %e, "mapa de validadores inválido");
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            }
+        };
+        let human_operators = match parse_key_map(&file_cfg.human_operators) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!(error = %e, "mapa de operadores humanos inválido");
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            }
+        };
+        let trusted_telemetry_pubkeys: Vec<[u8; 32]> = match file_cfg
             .trusted_telemetry_pubkeys
             .iter()
             .map(|hex_pk| {
@@ -131,10 +155,14 @@ async fn main() {
                     .map_err(|e| format!("chave pública de telemetria inválida: {e}"))
             })
             .collect::<Result<Vec<_>, _>>()
-            .unwrap_or_else(|e| {
-                eprintln!("{e}");
+        {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!(error = %e, "chaves de telemetria inválidas");
+                telemetry.shutdown().await;
                 std::process::exit(1);
-            });
+            }
+        };
         let socket = socket_override
             .or(file_cfg.socket_path)
             .unwrap_or_else(|| PathBuf::from("/tmp/arkhe-governance-sidecar.sock"));
@@ -159,29 +187,46 @@ async fn main() {
         (socket, cfg)
     };
 
-    let engine = GovernanceEngine::new(gov_config).unwrap_or_else(|e| {
-        eprintln!("Falha ao inicializar GovernanceEngine: {e}");
-        std::process::exit(1);
-    });
+    let engine = match GovernanceEngine::new(gov_config) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(error = %e, "falha ao inicializar GovernanceEngine");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
     let pubkey_hex = engine.sidecar_pubkey_hex();
-    let server = SidecarServer::bind(&socket_path, engine).unwrap_or_else(|e| {
-        eprintln!(
-            "Falha ao abrir socket IPC em '{}': {e}",
-            socket_path.display()
-        );
-        std::process::exit(1);
-    });
+    let server = match SidecarServer::bind(&socket_path, engine) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(socket_path = %socket_path.display(), error = %e, "falha ao abrir socket IPC");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
 
-    // Emit machine-readable startup banner for orchestrators and integration tests.
-    let ready = serde_json::json!({
-        "status": "ready",
-        "socket_path": socket_path.to_string_lossy(),
-        "sidecar_pubkey_hex": pubkey_hex,
-    });
-    println!("{ready}");
+    // Emit structured JSON readiness log for orchestrators and integration tests.
+    tracing::info!(
+        status = "ready",
+        socket_path = %socket_path.to_string_lossy(),
+        sidecar_pubkey_hex = %pubkey_hex,
+        "governance-sidecar pronto"
+    );
 
-    if let Err(err) = server.serve().await {
-        eprintln!("Erro no loop IPC do sidecar: {err}");
-        std::process::exit(1);
+    let mut exit_code = 0;
+    tokio::select! {
+        _ = arkhe_telemetry::shutdown_signal() => {
+            tracing::info!("governance-sidecar encerrando por sinal");
+        }
+        res = server.serve() => {
+            if let Err(err) = res {
+                tracing::error!(error = %err, "erro no loop IPC do sidecar");
+                exit_code = 1;
+            }
+        }
+    }
+    telemetry.shutdown().await;
+    if exit_code != 0 {
+        std::process::exit(exit_code);
     }
 }

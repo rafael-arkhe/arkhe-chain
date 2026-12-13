@@ -190,7 +190,7 @@ async fn activate(
         // Includes activation-limit refusals; the provider's text is not echoed.
         403 | 409 | 422 => return refuse(StatusCode::FORBIDDEN, "license cannot be activated"),
         s => {
-            eprintln!("creem activate returned {s}");
+            tracing::warn!(status = s, "creem activate returned unexpected status");
             return refuse(StatusCode::BAD_GATEWAY, "checkout provider error");
         }
     }
@@ -209,10 +209,12 @@ async fn activate(
 }
 
 pub fn router(cfg: Arc<Config>) -> Router {
-    Router::new()
-        .route("/v1/activate", post(activate))
-        .layer(axum::extract::DefaultBodyLimit::max(4096))
-        .with_state((cfg, reqwest::Client::new()))
+    arkhe_telemetry::instrument(
+        Router::new()
+            .route("/v1/activate", post(activate))
+            .layer(axum::extract::DefaultBodyLimit::max(4096))
+            .with_state((cfg, reqwest::Client::new())),
+    )
 }
 
 #[tokio::main]
@@ -254,15 +256,23 @@ async fn main() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string(&token)?);
         }
         Command::Serve => {
+            let telemetry =
+                arkhe_telemetry::init("arkhe-license-issuer", "info,arkhe_license_issuer=info")
+                    .await
+                    .map_err(anyhow::Error::msg)?;
             let cfg = Arc::new(Config::from_env()?);
             let listen =
                 std::env::var("ARKHE_ISSUER_LISTEN").unwrap_or_else(|_| "127.0.0.1:8790".into());
             let listener = tokio::net::TcpListener::bind(&listen).await?;
-            eprintln!(
-                "arkhe-license-issuer listening on {listen} -> {}",
-                cfg.creem_base
+            tracing::info!(
+                %listen,
+                creem_base = %cfg.creem_base,
+                "arkhe-license-issuer listening"
             );
-            axum::serve(listener, router(cfg)).await?;
+            axum::serve(listener, router(cfg))
+                .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
+                .await?;
+            telemetry.shutdown().await;
         }
     }
     Ok(())
@@ -373,5 +383,44 @@ mod tests {
             entitlement::verify(&ok.bytes().await.unwrap(), &[pk], 1_900_000_000, true).unwrap();
         assert_eq!((e.instance_id.as_str(), e.expires_at), ("ins_9", None));
         assert_eq!(call("BAD-KEY").await.unwrap().status(), 403);
+    }
+
+    #[tokio::test]
+    async fn exposes_metrics_and_handles_traceparent_without_leaking_query() {
+        let c = Arc::new(cfg("http://127.0.0.1:1".into()));
+        let issuer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer_addr = issuer.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(issuer, router(c)).await.unwrap() });
+
+        let http = reqwest::Client::new();
+        let resp = http
+            .post(format!(
+                "http://{issuer_addr}/v1/activate?secret_token=do_not_leak"
+            ))
+            .header(
+                "traceparent",
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            )
+            .json(&serde_json::json!({ "key": "", "instance_name": "ci" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+
+        let metrics_resp = http
+            .get(format!("http://{issuer_addr}/metrics"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(metrics_resp.status(), 200);
+        let body = metrics_resp.text().await.unwrap();
+        assert!(
+            body.contains("axum_http_requests"),
+            "expected Prometheus HTTP metrics, got: {body}"
+        );
+        assert!(
+            !body.contains("secret_token") && !body.contains("do_not_leak"),
+            "query string leaked into Prometheus metrics: {body}"
+        );
     }
 }

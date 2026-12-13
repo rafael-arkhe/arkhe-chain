@@ -24,12 +24,12 @@ fn dev_corpus() -> Vec<StoredChunk> {
 fn select_llm() -> (Box<dyn LlmProvider>, Option<Arc<dyn Embedder>>) {
     match AzureOpenAiProvider::from_env() {
         Ok(provider) => {
-            eprintln!("llm: azure-openai");
+            tracing::info!(provider = "azure-openai", "configured LLM provider");
             let embedder: Arc<dyn Embedder> = Arc::new(provider.clone());
             (Box::new(provider), Some(embedder))
         }
         Err(reason) => {
-            eprintln!("llm: grounded echo ({reason})");
+            tracing::info!(provider = "grounded-echo", %reason, "configured fallback LLM provider");
             (Box::new(EchoProvider), None)
         }
     }
@@ -73,13 +73,16 @@ fn select_store(embedder: Option<Arc<dyn Embedder>>) -> Box<dyn ChunkStore> {
                 32,
             )
             .expect("valid invariant snapshot");
-            eprintln!("store: hybrid-invariants (BM25 + pgvector + RRF + overlap; immutable local snapshot)");
+            tracing::info!(
+                store = "hybrid-invariants",
+                "configured BM25 + pgvector + RRF + overlap retriever"
+            );
             return Box::new(store);
         }
         mode => panic!("unknown ARKHE_RETRIEVER: {mode}"),
     }
     if database_url.is_empty() {
-        eprintln!("store: in-memory dev corpus");
+        tracing::info!(store = "in-memory", "configured dev corpus store");
         return Box::new(InMemoryStore {
             chunks: dev_corpus(),
         });
@@ -87,15 +90,15 @@ fn select_store(embedder: Option<Arc<dyn Embedder>>) -> Box<dyn ChunkStore> {
     let Some(embedder) = embedder else {
         // No embedder means no way to index or search vectors: fail loudly
         // into the dev store rather than silently mis-answering.
-        eprintln!(
-            "store: DATABASE_URL is set but no AZURE_OPENAI_* embedder; \
-             falling back to in-memory (pgvector needs embeddings)"
+        tracing::warn!(
+            store = "in-memory",
+            "DATABASE_URL is set but no AZURE_OPENAI_* embedder; falling back to in-memory"
         );
         return Box::new(InMemoryStore {
             chunks: dev_corpus(),
         });
     };
-    eprintln!("store: pgvector");
+    tracing::info!(store = "pgvector", "configured pgvector store");
     Box::new(PgVectorStore::lazy(database_url, embedder))
 }
 
@@ -115,11 +118,14 @@ async fn main() {
             let auth = arkhe_ask::auth::KeycloakAuth::from_env()
                 .await
                 .unwrap_or_else(|e| panic!("Keycloak authentication configuration: {e}"));
-            eprintln!("auth: keycloak JWT");
+            tracing::info!(auth = "keycloak-jwt", "configured authentication mode");
             Some(auth)
         }
         "dev-header" => {
-            eprintln!("auth: explicit development X-Tenant-Id mode");
+            tracing::warn!(
+                auth = "dev-header",
+                "explicit development X-Tenant-Id mode enabled"
+            );
             None
         }
         mode => panic!("unknown ARKHE_AUTH_MODE: {mode}"),
@@ -158,20 +164,23 @@ async fn main() {
                         }
                         .await;
                         if let Err(err) = result {
-                            eprintln!("proof worker retry: {err}");
+                            tracing::warn!(error = %err, "proof worker retry");
                             break;
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                     },
-                    Err(err) => eprintln!("Kafka connect retry: {err}"),
+                    Err(err) => tracing::warn!(error = %err, "Kafka connect retry"),
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         });
-        eprintln!("proof journal: PostgreSQL outbox + Kafka");
+        tracing::info!(
+            proof_journal = "postgres-outbox-kafka",
+            "proof journal enabled"
+        );
         arkhe_ask::router_with_journal(store, llm, auth, journal)
     } else {
-        eprintln!("proof journal: disabled (KAFKA_BROKERS absent)");
+        tracing::info!(proof_journal = "disabled", "KAFKA_BROKERS absent");
         match auth {
             Some(auth) => arkhe_ask::router_with_auth(store, llm, auth),
             None => arkhe_ask::router(store, llm),
@@ -180,15 +189,10 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
         .unwrap_or_else(|e| panic!("cannot bind {listen}: {e}"));
-    eprintln!("arkhe-ask listening on {listen}");
+    tracing::info!(%listen, "arkhe-ask listening");
     axum::serve(listener, app)
         .with_graceful_shutdown(arkhe_ask::telemetry::shutdown_signal())
         .await
         .expect("server error");
-    if let Some(provider) = telemetry {
-        tokio::task::spawn_blocking(move || provider.shutdown())
-            .await
-            .expect("telemetry shutdown task")
-            .expect("telemetry export shutdown");
-    }
+    telemetry.shutdown().await;
 }

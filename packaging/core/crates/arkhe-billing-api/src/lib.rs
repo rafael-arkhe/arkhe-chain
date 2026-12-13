@@ -115,22 +115,24 @@ pub struct BillingAppState {
 
 /// Build the Axum router for `arkhe-billing-api`.
 pub fn router(state: BillingAppState) -> Router {
-    Router::new()
-        .route("/health", get(health))
-        .route("/readyz", get(readyz))
-        .route("/metrics", get(metrics_http))
-        .route("/v1/billing/plans", get(list_plans_http))
-        .route("/v1/billing/account", get(get_account_http))
-        .route(
-            "/v1/billing/checkout-sessions",
-            post(create_checkout_session_http),
-        )
-        .route(
-            "/v1/billing/portal-sessions",
-            post(create_portal_session_http),
-        )
-        .route("/v1/billing/webhooks/stripe", post(stripe_webhook_http))
-        .with_state(state)
+    arkhe_telemetry::instrument_layers(
+        Router::new()
+            .route("/health", get(health))
+            .route("/readyz", get(readyz))
+            .route("/metrics", get(metrics_http))
+            .route("/v1/billing/plans", get(list_plans_http))
+            .route("/v1/billing/account", get(get_account_http))
+            .route(
+                "/v1/billing/checkout-sessions",
+                post(create_checkout_session_http),
+            )
+            .route(
+                "/v1/billing/portal-sessions",
+                post(create_portal_session_http),
+            )
+            .route("/v1/billing/webhooks/stripe", post(stripe_webhook_http))
+            .with_state(state),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -336,13 +338,15 @@ async fn readyz(State(state): State<BillingAppState>) -> axum::response::Respons
 }
 
 async fn metrics_http(State(state): State<BillingAppState>) -> axum::response::Response {
+    let mut body = state.metrics.render_prometheus();
+    body.push_str(&arkhe_telemetry::render_metrics());
     (
         StatusCode::OK,
         [(
             axum::http::header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
         )],
-        state.metrics.render_prometheus(),
+        body,
     )
         .into_response()
 }

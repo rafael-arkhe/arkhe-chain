@@ -32,12 +32,10 @@ enum Command {
 async fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Serve { bind } => {
-            tracing_subscriber::fmt()
-                .with_env_filter(
-                    tracing_subscriber::EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| "info,arkhe_billing_api=info".into()),
-                )
-                .init();
+            let telemetry =
+                arkhe_telemetry::init("arkhe-billing-api", "info,arkhe_billing_api=info")
+                    .await
+                    .map_err(anyhow::Error::msg)?;
 
             let pool = match std::env::var("DATABASE_URL") {
                 Ok(url) if !url.trim().is_empty() => {
@@ -161,11 +159,12 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!(%bind, sync_interval_secs, "billing control-plane listening");
             axum::serve(listener, router(state))
                 .with_graceful_shutdown(async move {
-                    let _ = tokio::signal::ctrl_c().await;
+                    arkhe_telemetry::shutdown_signal().await;
                     let _ = shutdown_tx.send(true);
                 })
                 .await?;
             let _ = worker_handle.await;
+            telemetry.shutdown().await;
         }
     }
     Ok(())

@@ -158,12 +158,10 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(verdict.exit_code());
         }
         Command::Serve { bind } => {
-            tracing_subscriber::fmt()
-                .with_env_filter(
-                    tracing_subscriber::EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| "info,arkhe_provenance_mcp=info".into()),
-                )
-                .init();
+            let telemetry =
+                arkhe_telemetry::init("arkhe-provenance-mcp", "info,arkhe_provenance_mcp=info")
+                    .await
+                    .map_err(anyhow::Error::msg)?;
             let pool = connect_if_configured().await?;
             let platform = match std::env::var("ARKHE_SEATS") {
                 Ok(path) if !path.is_empty() => {
@@ -363,7 +361,9 @@ async fn main() -> anyhow::Result<()> {
                     },
                 }),
             )
+            .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
             .await?;
+            telemetry.shutdown().await;
         }
         Command::Mcp => serve_stdio()?,
     }

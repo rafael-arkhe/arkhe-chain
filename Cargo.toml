@@ -15,6 +15,7 @@ members = [
   "integration/arkhe-federation-proto",
   "kernel/arkhe-core",
   "kernel/arkhe-l10n",
+  "kernel/arkhe-telemetry",
   "kernel/arkhe-agi-lean-bridge",
   "kernel/arkhe-gate",
   "kernel/arkhe-kernel",
@@ -57,7 +58,6 @@ members = [
   # Storage (SQL)
   "storage/sql/crates/arkhe-sql",
   "storage/sql/crates/arkhe-sql-migrate",
-  "verification/crates/arkhe-mmr",
   "verification/crates/arkhe-verify-core",
   "verification/crates/arkhe-verify-cli",
   "verification/crates/arkhe-verify-wasm",
@@ -65,16 +65,6 @@ members = [
   "verification/arkhe-native-control-lab",
 
   # Integrations & Apps
-  "integration/arkhe-crm-bridge",
-  "integration/arkhe-depin",
-  "integration/arkhe-p2p",
-  "integration/arkhe-network",
-  "integration/auth-md",
-  "integration/orkut",
-  "integration/arkhe-ollama",
-  "integration/arkhe-bugbounty",
-  "integration/arkhe-exec-adapter",
-  "integration/arkhe-ethercat-bus",
   "integrations/arkhe-python-runtime/bridge",
   "apps/arkhe-ask",
   "formal/arkhe-tla-trace",
@@ -87,6 +77,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 # Internal canonical & layer crates
+arkhe-telemetry = { path = "kernel/arkhe-telemetry" }
 arkhe-mmr = { path = "evidence/arkhe-mmr" }
 arkhe-crypto = { path = "p2p/crates/common/arkhe-crypto" }
 arkhe-test-utils = { path = "p2p/crates/common/arkhe-test-utils" }

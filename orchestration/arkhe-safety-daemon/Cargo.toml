@@ -8,6 +8,7 @@ description = "Dedicated out-of-process Rust safety plane daemon with CPU core i
 [dependencies]
 arkhe-gate = { path = "../../kernel/arkhe-gate" }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
+arkhe-telemetry.workspace = true
 blake3.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
@@ -17,3 +18,4 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "signal", "macros", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
