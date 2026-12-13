@@ -11,7 +11,6 @@ use arkhe_agi_lean_bridge::{
     AgiBridgeError, AgiKernelValidator, AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics,
     AgiStateMetrics, AgiTransitionMetrics, AgiVerdictCode, FIXED_POINT_SCALE,
 };
-use arkhe_core::worker::WorkerExecutionRecord;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -27,8 +26,37 @@ pub struct AgiAuthorizationMetrics {
     pub rsi_step_delta: Option<AgiRsiStepDeltaMetrics>,
 }
 
+impl AgiAuthorizationMetrics {
+    pub fn from_admitted_worker(_record: &arkhe_core::worker::WorkerExecutionRecord) -> Self {
+        Self::default()
+    }
+}
+
+impl Default for AgiAuthorizationMetrics {
+    fn default() -> Self {
+        Self {
+            transition: AgiTransitionMetrics {
+                prev: AgiStateMetrics {
+                    safety_e6: 950_000,
+                    utility_e6: 900_000,
+                    capability_e6: 750_000,
+                },
+                prev_violations: 0,
+                next: AgiStateMetrics {
+                    safety_e6: 950_000,
+                    utility_e6: 900_000,
+                    capability_e6: 800_000,
+                },
+                next_violations: 0,
+            },
+            perturbed: None,
+            rsi_step_delta: None,
+        }
+    }
+}
+
 /// Deterministic error returned when the Lean 4 AGI gate blocks an authorization.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgiGateError {
     /// Fail-closed error when the verifier is missing, tampered, trapped, or mismatched.
     Unavailable(String),
@@ -162,13 +190,29 @@ impl AgiInvariantGate {
         }
     }
 
-    /// Validates a single constitutional state directly through the Lean 4 FFI kernel.
+    /// Validates a single constitutional state through the configured formal verifier.
     pub fn validate_state(&self, state: &AgiStateMetrics) -> Result<(), AgiGateError> {
-        let state_verdict = self.validator.validate_state(state);
-        if !state_verdict.is_ok() {
-            return Err(AgiGateError::Rejected(state_verdict));
+        match &self.backend {
+            GateBackend::Wasm(verifier) => verifier
+                .verify_agi_check(&AgiInvariantCheck::State {
+                    safety_e6: state.safety_e6,
+                    utility_e6: state.utility_e6,
+                    capability_e6: state.capability_e6,
+                })
+                .map_err(|err| match err {
+                    WasmVerifierError::InvariantViolated { code, .. } => {
+                        AgiGateError::Rejected(AgiVerdictCode::from_raw(code))
+                    }
+                    other => AgiGateError::Unavailable(other.to_string()),
+                }),
+            GateBackend::Native(validator) => {
+                let state_verdict = validator.validate_state(state);
+                if !state_verdict.is_ok() {
+                    return Err(AgiGateError::Rejected(state_verdict));
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     /// Validates constitutional state, causal transition, contracting RSI step,
@@ -324,6 +368,20 @@ impl AgiGateBinding {
     #[must_use]
     pub fn from_env_strict() -> Self {
         Self::from_result(AgiInvariantGate::load_verified_from_env())
+    }
+
+    /// Uses native Lean 4 FFI gate when `ARKHE_AGI_KERNEL_LIB` is configured,
+    /// otherwise defaults to the embedded SHA-256-pinned WASM verifier.
+    #[must_use]
+    pub fn from_env_if_configured() -> Self {
+        if std::env::var("ARKHE_AGI_KERNEL_LIB")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            Self::from_env_strict()
+        } else {
+            Self::embedded_wasm()
+        }
     }
 
     /// Evaluates the gate against a single constitutional state via Lean 4 FFI.

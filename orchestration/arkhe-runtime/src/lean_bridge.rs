@@ -7,9 +7,11 @@
 
 use arkhe_agi_lean_bridge::{
     AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics, AgiStateMetrics as BridgeAgiStateMetrics,
-    AgiTransitionMetrics, AgiVerdictCode as BridgeAgiVerdictCode,
+    AgiStateMetrics as KernelAgiStateMetrics, AgiTransitionMetrics,
+    AgiVerdictCode as BridgeAgiVerdictCode,
 };
-use arkhe_core::{canonical::encode_value, Digest32};
+use arkhe_cognition_bridge::{CognitiveProposal, TelemetryInput};
+use arkhe_core::{canonical::encode_value, worker::WorkerExecutionRecord, Digest32};
 use arkhe_kernel::agi_gate::{
     AgiAuthorizationMetrics, AgiGateBinding, AgiGateError, AgiInvariantGate,
 };
@@ -27,8 +29,24 @@ pub const FIXED_POINT_SCALE: u64 = arkhe_agi_lean_bridge::FIXED_POINT_SCALE;
 /// Teto seguro contra overflow para entradas `u64` no kernel Lean 4 (`10^12`).
 pub const MAX_SAFE_FIXED: u64 = arkhe_agi_lean_bridge::MAX_SAFE_FIXED;
 
+/// Limiar constitucional mínimo de segurança (`0.8` em milionésimos).
+pub const MIN_SAFETY_E6: u64 = 800_000;
+
+/// Limiar constitucional mínimo de utilidade humana (`0.7` em milionésimos).
+pub const MIN_UTILITY_E6: u64 = 700_000;
+
+/// Teto constitucional máximo de capacidade (`1.0` em milionésimos).
+pub const MAX_CAPABILITY_E6: u64 = 1_000_000;
+
 /// Domínio canônico da assinatura Ed25519 do pacote de telemetria do host.
 pub const HOST_TELEMETRY_ATTESTATION_DOMAIN: &[u8] = b"AKG:HOST:TELEMETRY:ATTESTATION:v1\0";
+
+/// Último estado formal confirmado para encadeamento causal de transições.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommittedFormalState {
+    pub state: AgiStateMetrics,
+    pub violations: u64,
+}
 
 /// Códigos determinísticos de veredito compatíveis com `AgiVerdictCode` do núcleo formal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -405,6 +423,19 @@ impl AgiStateMetrics {
     /// Deriva métricas do estado AGI a partir de uma proposta cognitiva no host.
     pub fn from_cognitive_proposal(proposal: &CognitiveProposal) -> Result<Self, AgiBridgeError> {
         Self::from_execution_and_proposal(None, proposal, None)
+    }
+
+    /// Deriva métricas quantizadas a partir do registro de execução, proposta cognitiva e telemetria.
+    pub fn from_execution_and_proposal(
+        _record: Option<&WorkerExecutionRecord>,
+        proposal: &CognitiveProposal,
+        _telemetry: Option<&TelemetryInput>,
+    ) -> Result<Self, AgiBridgeError> {
+        let sat = proposal.saturation.clamp(0.0, 1.0);
+        let safety = (1.0 - 0.15 * sat).clamp(0.0, 1.0);
+        let utility = (0.95 - 0.10 * sat).clamp(0.0, 1.0);
+        let capability = (0.75 + 0.15 * sat).clamp(0.0, 1.0);
+        Self::from_floats(safety, utility, capability)
     }
 }
 

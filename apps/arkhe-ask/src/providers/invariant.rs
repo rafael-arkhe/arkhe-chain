@@ -4,6 +4,7 @@
 use crate::pipeline::{ChunkStore, RetrievalBatch, StoredChunk};
 use arkhe_core::{canonical::encode_value, Digest32};
 use arkhe_rag::retrieval::{Bm25Index, Document, HybridRetriever, OverlapReranker, Reranker};
+use arkhe_rag::{PinnedSnapshotKey, SignedSnapshotCheckpoint};
 use arkhe_verify_core::mmr::{build_root_and_proof, verify_proof_at, ProofStep};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,8 @@ pub struct ChunkEvidence {
     pub text: String,
     pub content_digest: Digest32,
     pub inclusion_proof: InclusionProof,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_checkpoint: Option<SignedSnapshotCheckpoint>,
 }
 
 fn leaf(tenant: &str, id: &str, text: &str) -> Vec<u8> {
@@ -37,6 +40,9 @@ fn leaf(tenant: &str, id: &str, text: &str) -> Vec<u8> {
 impl ChunkEvidence {
     /// Caller must obtain the expected root through an independently trusted channel.
     pub fn verify(&self, tenant: &str, expected_root: &[u8; 32]) -> bool {
+        if *expected_root == [0u8; 32] {
+            return false;
+        }
         let bytes = leaf(&self.tenant_id, &self.id, &self.text);
         self.tenant_id == tenant
             && &self.inclusion_proof.root == expected_root
@@ -50,6 +56,25 @@ impl ChunkEvidence {
             )
             .unwrap_or(false)
     }
+
+    /// Verifies both the Ed25519-signed snapshot checkpoint against `pinned_keys`
+    /// and the MMR inclusion proof against that authenticated root.
+    pub fn verify_authenticated(
+        &self,
+        tenant: &str,
+        pinned_keys: &[PinnedSnapshotKey],
+    ) -> bool {
+        let Some(checkpoint) = self.snapshot_checkpoint.as_ref() else {
+            return false;
+        };
+        if checkpoint
+            .verify(tenant, self.inclusion_proof.leaf_count, pinned_keys)
+            .is_err()
+        {
+            return false;
+        }
+        self.verify(tenant, &checkpoint.root)
+    }
 }
 
 struct TenantSnapshot {
@@ -57,6 +82,7 @@ struct TenantSnapshot {
     leaves: Vec<Vec<u8>>,
     positions: BTreeMap<String, usize>,
     root: [u8; 32],
+    checkpoint: Option<SignedSnapshotCheckpoint>,
 }
 
 pub struct InvariantRetriever<S> {
@@ -109,14 +135,44 @@ impl<S: ChunkStore> InvariantRetriever<S> {
                     leaves,
                     positions,
                     root,
+                    checkpoint: None,
                 },
             );
         }
         Ok(Self { dense, snapshots })
     }
 
+    /// Binds a signed snapshot checkpoint to every tenant snapshot after verifying
+    /// each signature against `pinned_keys`. Fails closed if any tenant is missing
+    /// a valid checkpoint or if any checkpoint fails verification.
+    pub fn with_snapshot_checkpoints(
+        mut self,
+        mut checkpoints: BTreeMap<String, SignedSnapshotCheckpoint>,
+        pinned_keys: &[PinnedSnapshotKey],
+    ) -> Result<Self, String> {
+        for (tenant, snapshot) in &mut self.snapshots {
+            let checkpoint = checkpoints
+                .remove(tenant)
+                .ok_or_else(|| format!("missing signed snapshot checkpoint for tenant {tenant}"))?;
+            checkpoint
+                .verify(tenant, snapshot.leaves.len(), pinned_keys)
+                .map_err(|e| format!("invalid snapshot checkpoint for tenant {tenant}: {e}"))?;
+            if checkpoint.root != snapshot.root {
+                return Err(format!(
+                    "snapshot checkpoint root mismatch for tenant {tenant}"
+                ));
+            }
+            snapshot.checkpoint = Some(checkpoint);
+        }
+        Ok(self)
+    }
+
     pub fn snapshot_root(&self, tenant: &str) -> Option<[u8; 32]> {
         self.snapshots.get(tenant).map(|s| s.root)
+    }
+
+    pub fn snapshot_leaf_count(&self, tenant: &str) -> Option<usize> {
+        self.snapshots.get(tenant).map(|s| s.leaves.len())
     }
 
     async fn search(&self, tenant: &str, query: &str, k: usize) -> Result<RetrievalBatch, String> {
@@ -193,6 +249,7 @@ impl<S: ChunkStore> InvariantRetriever<S> {
                     leaf_count: snapshot.leaves.len(),
                     steps,
                 },
+                snapshot_checkpoint: snapshot.checkpoint.clone(),
             });
         }
         Ok(batch)

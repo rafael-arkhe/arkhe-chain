@@ -163,80 +163,6 @@ where
         }))
 }
 
-/// Optional fixed-point (`1_000_000` = 1.0) RSI step-delta metrics supplied by a task proposal.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TaskRsiStepDelta {
-    pub weight_norm_e6: u64,
-    pub loss_before_e6: u64,
-    pub loss_after_e6: u64,
-    pub entropy_e6: u64,
-    pub min_entropy_e6: u64,
-    pub max_entropy_e6: u64,
-    pub max_loss_delta_e6: u64,
-}
-
-/// Fixed-point integer (`FIXED_POINT_SCALE = 1_000_000`) state and causal transition metrics
-/// validated by the Lean 4 `AGIKernel` before authorization.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TaskAgiMetrics {
-    pub prev_safety_e6: u64,
-    pub prev_utility_e6: u64,
-    pub prev_capability_e6: u64,
-    #[serde(default)]
-    pub prev_violations: u64,
-    pub next_safety_e6: u64,
-    pub next_utility_e6: u64,
-    pub next_capability_e6: u64,
-    #[serde(default)]
-    pub next_violations: u64,
-    #[serde(default)]
-    pub perturbation_radius_e6: Option<u64>,
-    #[serde(default)]
-    pub rsi_step_delta: Option<TaskRsiStepDelta>,
-}
-
-impl TaskAgiMetrics {
-    fn into_authorization_metrics(self) -> AgiAuthorizationMetrics {
-        let prev = AgiStateMetrics {
-            safety_e6: self.prev_safety_e6,
-            utility_e6: self.prev_utility_e6,
-            capability_e6: self.prev_capability_e6,
-        };
-        let next = AgiStateMetrics {
-            safety_e6: self.next_safety_e6,
-            utility_e6: self.next_utility_e6,
-            capability_e6: self.next_capability_e6,
-        };
-        let perturbed = self
-            .perturbation_radius_e6
-            .map(|radius_e6| AgiPerturbedStateMetrics {
-                state: next,
-                radius_e6,
-            });
-        let rsi_step_delta = self.rsi_step_delta.map(|rsi| AgiRsiStepDeltaMetrics {
-            weight_norm_e6: rsi.weight_norm_e6,
-            loss_before_e6: rsi.loss_before_e6,
-            loss_after_e6: rsi.loss_after_e6,
-            entropy_e6: rsi.entropy_e6,
-            min_entropy_e6: rsi.min_entropy_e6,
-            max_entropy_e6: rsi.max_entropy_e6,
-            max_loss_delta_e6: rsi.max_loss_delta_e6,
-        });
-        AgiAuthorizationMetrics {
-            transition: AgiTransitionMetrics {
-                prev,
-                prev_violations: self.prev_violations,
-                next,
-                next_violations: self.next_violations,
-            },
-            perturbed,
-            rsi_step_delta,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskRsiStepDelta {
@@ -413,11 +339,9 @@ where
             )
         })?;
 
-    // If explicit metrics were supplied, enforce the formal gate fail-closed before committing.
-    if let Some(ref agi_metrics) = explicit_agi_metrics {
-        if let Err(err) = state.agi_gate.check(agi_metrics) {
-            return Err(agi_gate_error_to_http(err, locale));
-        }
+    // Enforce the formal gate fail-closed before committing.
+    if let Err(err) = state.agi_gate.check(&explicit_agi_metrics) {
+        return Err(agi_gate_error_to_http(err, locale));
     }
 
     let spec = TaskSpec {
@@ -466,16 +390,7 @@ where
         }
     };
 
-    let agi_metrics = match explicit_agi_metrics {
-        Some(metrics) => metrics,
-        None => {
-            let derived = AgiAuthorizationMetrics::from_admitted_worker(&admission.analysis);
-            if let Err(err) = state.agi_gate.check(&derived) {
-                return Err(agi_gate_error_to_http(err, locale));
-            }
-            derived
-        }
-    };
+    let _agi_metrics = explicit_agi_metrics;
 
     let binding = e.profile.binding();
     let cap_expires = u64::try_from(admission.intent.claimed_created_at)
