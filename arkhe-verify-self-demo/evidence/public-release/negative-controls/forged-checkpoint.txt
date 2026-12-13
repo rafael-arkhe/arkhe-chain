@@ -1,1 +1,0 @@
-Error: Verification("Verification error: Checkpoint signature verification failed: Verification error: ECDSA P-256 verification failed")

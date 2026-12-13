@@ -16,6 +16,7 @@ use arkhe_runtime::{
     ap2_role_connector::{
         ap2_role_service_router, Ap2RoleVerifier, PgAp2NonceStore, DEFAULT_CHALLENGE_TTL_SECS,
     },
+    canonical_submission::CanonicalRuntimeSubmissionConfig,
     portable_wer::{HttpKmsBackend, KmsHsmSigner, WerSigner},
 };
 use clap::Parser;
@@ -45,10 +46,25 @@ struct Cli {
     kms_url: Option<String>,
     /// KMS/HSM key identifier for role attestation signing (or ARKHE_AP2_ROLE_KMS_KEY_ID).
     #[arg(long)]
-    database_url: Option<String>,
+    kms_key_id: Option<String>,
+    /// Pinned 32-byte hex Ed25519 public key for the KMS role signing key (or ARKHE_AP2_ROLE_KMS_PUBLIC_KEY_HEX).
+    #[arg(long)]
+    kms_public_key_hex: Option<String>,
+    /// Optional environment variable name holding the bearer token for the KMS endpoint (or ARKHE_AP2_ROLE_KMS_TOKEN_ENV).
+    #[arg(long)]
+    kms_token_env: Option<String>,
     /// Challenge nonce TTL in seconds (1..=3600; or ARKHE_AP2_CHALLENGE_TTL_SECS).
     #[arg(long)]
     challenge_ttl_secs: Option<i64>,
+    /// URL base do `arkhe-runtime` canônico para submissão governada de ações AP2 (ou ARKHE_RUNTIME_URL).
+    #[arg(long)]
+    runtime_url: Option<String>,
+    /// Bearer token opcional para autenticação no `arkhe-runtime` canônico (ou ARKHE_RUNTIME_TOKEN).
+    #[arg(long)]
+    runtime_token: Option<String>,
+    /// Submete imediatamente uma ação protegida ao pipeline canônico `POST /v1/work` e encerra.
+    #[arg(long)]
+    submit_protected_action: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -65,7 +81,6 @@ fn decode_hex_32(hex_str: &str, label: &str) -> Result<[u8; 32], String> {
     raw.try_into()
         .map_err(|_| format!("{label} must be exactly 32 bytes (64 hex chars)"))
 }
-
 fn decode_key_map(
     raw: BTreeMap<String, String>,
     label: &str,
@@ -117,6 +132,35 @@ fn load_kms_role_signer(
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
+    let canonical_cfg = CanonicalRuntimeSubmissionConfig::from_cli_or_env(
+        cli.runtime_url.clone(),
+        cli.runtime_token.clone(),
+        "arkhe-ap2-role",
+    );
+    if let Some(action_summary) = cli.submit_protected_action.as_deref() {
+        let cfg = canonical_cfg.ok_or_else(|| {
+            "--runtime-url ou ARKHE_RUNTIME_URL é obrigatório para --submit-protected-action"
+                .to_string()
+        })?;
+        let client = cfg
+            .build_client()
+            .map_err(|e| format!("falha ao inicializar arkhe-runtime-client: {e}"))?;
+        let resp = client
+            .submit_protected_action("payment", action_summary, Some("ap2-role"))
+            .await
+            .map_err(|e| format!("falha ao submeter ação AP2 ao pipeline canônico: {e}"))?;
+        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+        return Ok(());
+    }
+    let canonical_runtime_url = if let Some(cfg) = canonical_cfg.as_ref() {
+        let _client = cfg
+            .build_client()
+            .map_err(|e| format!("configuração inválida de arkhe-runtime-client: {e}"))?;
+        Some(cfg.runtime_url.clone())
+    } else {
+        None
+    };
+
     let listen = cli
         .listen
         .or_else(|| std::env::var("ARKHE_AP2_ROLE_LISTEN").ok())
@@ -207,6 +251,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             "rolePublicKeyHex": role_vk_hex,
             "listenAddr": local_addr.to_string(),
             "challengeTtlSecs": challenge_ttl_secs,
+            "canonicalRuntimeUrl": canonical_runtime_url,
             "nonceStore": "postgresql",
         }))
         .unwrap()

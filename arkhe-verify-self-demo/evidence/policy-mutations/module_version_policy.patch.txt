@@ -1,4 +1,0 @@
-- self
-                .allowed
-                .contains(&(action.module_id.clone(), action.module_version.clone()))
-+ true /* MUTANT: any module/version */

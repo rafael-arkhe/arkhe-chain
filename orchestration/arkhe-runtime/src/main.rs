@@ -304,7 +304,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mounted_gov_state,
         #[cfg(feature = "sqlite-activation")]
         mounted_swap_state,
-        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(5),
     )
     .await;
     telemetry.shutdown().await;
